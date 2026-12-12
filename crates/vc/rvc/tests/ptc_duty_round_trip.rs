@@ -276,7 +276,8 @@ async fn test_ptc_duty_round_trip() {
     key_manager.insert(secret_key);
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let signer = Arc::new(
-        SignerService::new(composite, Arc::clone(&slashing_db)).with_enablement(always_enabled()),
+        SignerService::for_test(composite, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled()),
     );
 
     let duty_tracker =

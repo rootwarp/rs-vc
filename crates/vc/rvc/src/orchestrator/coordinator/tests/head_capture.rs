@@ -195,7 +195,7 @@ async fn hung_head_submits_before_slot_end(equal_sync: bool) {
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret);
     let signer = Arc::new(
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )
@@ -292,7 +292,7 @@ async fn snapshot_ctx_returns_while_the_head_fetch_is_pending() {
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()])),
-        Arc::new(SignerService::new(
+        Arc::new(SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )),
@@ -417,7 +417,7 @@ async fn equal_deadlines_run_contributions_with_aggregation(sync_enabled: bool) 
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret);
     let signer = Arc::new(
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )
@@ -607,7 +607,7 @@ async fn head_delay_publishes(head_delay: Duration, expect: [u8; 32], submit_ms:
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret);
     let signer = Arc::new(
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )
@@ -785,7 +785,7 @@ async fn run_hung_contribution_head(
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret);
     let signer = Arc::new(
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )
@@ -854,7 +854,7 @@ async fn shared_contribution_head_fetch_stops_at_slot_end() {
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock.clone(),
         Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()])),
-        Arc::new(SignerService::new(
+        Arc::new(SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )),
@@ -1054,7 +1054,7 @@ async fn slot_end_already_passed_does_not_fetch_a_contribution_head() {
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()])),
-        Arc::new(SignerService::new(
+        Arc::new(SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )),
@@ -1209,7 +1209,7 @@ async fn run_with_head_events(
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret);
     let signer = Arc::new(
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("memory slashing db")),
         )

@@ -159,7 +159,7 @@ mod tests {
             let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
             let enablement: Arc<dyn SigningEnablement> = machine.clone();
             let signer = Arc::new(
-                SignerService::new(composite, db.clone())
+                SignerService::for_test(composite, db.clone())
                     .with_enablement(enablement)
                     .with_sign_backend(backend),
             );

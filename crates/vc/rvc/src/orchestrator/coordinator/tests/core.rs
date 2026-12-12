@@ -21,7 +21,7 @@ fn test_duty_orchestrator_run_future_is_send() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -117,7 +117,7 @@ async fn test_orchestrator_handle_shutdown() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -234,7 +234,7 @@ async fn test_key_gen_notification_clears_duty_cache() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
 
@@ -317,7 +317,7 @@ async fn test_key_gen_notification_clears_only_once_until_next_notify() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
 
@@ -409,7 +409,7 @@ async fn test_orchestrator_no_duties_for_slot() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -449,7 +449,7 @@ async fn test_orchestrator_slot_missed() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -593,7 +593,7 @@ async fn test_orchestrator_with_validator_keys() {
 
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -632,7 +632,7 @@ async fn test_find_pubkey_exact_match() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -675,7 +675,7 @@ async fn test_find_pubkey_case_insensitive() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -717,7 +717,7 @@ async fn test_find_pubkey_not_found() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -753,7 +753,7 @@ fn orchestrator_with_slot(
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(

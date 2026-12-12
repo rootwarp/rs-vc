@@ -65,7 +65,7 @@ async fn test_signer_failure_does_not_commit_row_attestation() {
     // Signer with no keys — signing will fail with KeyNotFound.
     let empty_signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(Arc::clone(&empty_signer), Arc::clone(&db))
+    let service = SignerService::for_test(Arc::clone(&empty_signer), Arc::clone(&db))
         .with_enablement(common::always_allowed());
 
     let sk = SecretKey::generate();
@@ -93,7 +93,7 @@ async fn test_signer_failure_does_not_commit_row_attestation() {
 async fn test_signer_failure_does_not_commit_row_block() {
     let empty_signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(Arc::clone(&empty_signer), Arc::clone(&db))
+    let service = SignerService::for_test(Arc::clone(&empty_signer), Arc::clone(&db))
         .with_enablement(common::always_allowed());
 
     let sk = SecretKey::generate();
@@ -130,7 +130,7 @@ async fn test_retry_after_signer_failure_succeeds() {
     // First call: signer with no key.
     let empty_signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service_fail = SignerService::new(Arc::clone(&empty_signer), Arc::clone(&db))
+    let service_fail = SignerService::for_test(Arc::clone(&empty_signer), Arc::clone(&db))
         .with_enablement(common::always_allowed());
 
     let data_first = make_attestation_data(10, 11);
@@ -147,7 +147,7 @@ async fn test_retry_after_signer_failure_succeeds() {
     let mut manager = KeyManager::new();
     manager.insert(sk);
     let real_signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(manager)));
-    let service_ok = SignerService::new(Arc::clone(&real_signer), Arc::clone(&db))
+    let service_ok = SignerService::for_test(Arc::clone(&real_signer), Arc::clone(&db))
         .with_enablement(common::always_allowed());
 
     let data_retry = make_attestation_data(10, 11);
@@ -179,7 +179,7 @@ async fn test_successful_sign_commits_row_and_double_vote_rejected() {
     manager.insert(sk);
     let signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(manager)));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(Arc::clone(&signer), Arc::clone(&db))
+    let service = SignerService::for_test(Arc::clone(&signer), Arc::clone(&db))
         .with_enablement(common::always_allowed());
 
     let data_first = make_attestation_data(20, 30);
@@ -222,7 +222,7 @@ async fn test_successful_sign_block_commits_row_and_double_proposal_rejected() {
     manager.insert(sk);
     let signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(manager)));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(Arc::clone(&signer), Arc::clone(&db))
+    let service = SignerService::for_test(Arc::clone(&signer), Arc::clone(&db))
         .with_enablement(common::always_allowed());
 
     let block_root_a: Root = [0xaa; 32];

@@ -1341,8 +1341,8 @@ async fn disconnect_import_withholds_signing_without_on_import() {
     );
 
     let enablement: Arc<dyn SigningEnablement> = Arc::clone(&machine) as _;
-    let signer =
-        SignerService::new(Arc::clone(&composite), Arc::clone(&db)).with_enablement(enablement);
+    let signer = SignerService::for_test(Arc::clone(&composite), Arc::clone(&db))
+        .with_enablement(enablement);
     let sign_result =
         signer.sign_block(&[0xcd; 32], 1, &public, &ForkSchedule::unscheduled_gloas(), &GVR).await;
     assert!(

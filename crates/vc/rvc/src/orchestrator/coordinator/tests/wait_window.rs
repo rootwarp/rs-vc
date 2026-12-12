@@ -19,7 +19,7 @@ fn wait_window_orchestrator(
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
 
     DutyOrchestrator::new(OrchestratorDeps::for_test(
@@ -154,7 +154,7 @@ fn observe_orchestrator(
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
     DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -376,7 +376,7 @@ async fn test_pre_gloas_epoch_does_not_call_ptc_endpoint() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let duty_tracker = Arc::new(DutyTracker::for_test(mock.clone(), vec!["1".to_string()]));
     duty_tracker.fetch_ptc_duties(0, &["1".to_string()]).await.unwrap();
     let mut map = HashMap::new();
@@ -560,7 +560,7 @@ async fn run_zero_window(start_slot: Slot, run_for: Duration) -> ZeroWindowRun {
     let mut key_manager = KeyManager::new();
     key_manager.insert(secret);
     let signer = Arc::new(
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("slashing db")),
         )

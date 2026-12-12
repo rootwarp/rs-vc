@@ -1224,7 +1224,7 @@ async fn orchestrator_at_slot(slot: u64, opts: OrchestratorOpts) -> Orchestrated
     }
     let slashing =
         SlashingDb::open_in_memory().expect("The test must open the slashing database in memory.");
-    let service = SignerService::new(
+    let service = SignerService::for_test(
         Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
         Arc::new(slashing),
     );

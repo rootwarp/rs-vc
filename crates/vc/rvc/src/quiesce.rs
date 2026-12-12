@@ -387,7 +387,7 @@ fn open_db() -> Arc<slashing::SlashingDb> {
 fn signer_for(enablement: Arc<dyn SigningEnablement>) -> SignerService {
     let composite =
         Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(crypto::KeyManager::new())));
-    SignerService::new(composite, open_db()).with_enablement(enablement)
+    SignerService::for_test(composite, open_db()).with_enablement(enablement)
 }
 
 #[cfg(test)]

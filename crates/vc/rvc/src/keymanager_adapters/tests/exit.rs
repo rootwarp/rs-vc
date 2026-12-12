@@ -81,7 +81,7 @@ fn create_exit_adapter(beacon_url: &str, secret_key: SecretKey) -> VoluntaryExit
 
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let fork_schedule = Arc::new(ForkSchedule {
         genesis_fork_version: [0, 0, 0, 0],

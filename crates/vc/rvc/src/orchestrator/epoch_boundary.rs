@@ -1525,8 +1525,9 @@ mod tests {
         }
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
 
         let validator_signer: Arc<dyn ValidatorSigner> = signer.clone();
         let registrations = CountingRegistrationSigner::new(validator_signer);
@@ -2627,8 +2628,9 @@ mod tests {
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
         DutyOrchestrator::new(OrchestratorDeps::for_test(
             clock,
@@ -6778,8 +6780,9 @@ mod tests {
                 .expect("The store must add each key.");
         }
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let pubkey_map: PubkeyMap = Arc::new(parking_lot::RwLock::new(
             pubkeys.into_iter().map(|pubkey| (pubkey.to_bytes(), pubkey)).collect(),
         ));

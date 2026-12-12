@@ -64,7 +64,7 @@ fn signer_with_one_key() -> (SignerService, PublicKey) {
     manager.insert(key);
     let signer = Arc::new(CompositeSigner::new(LocalSigner::new(manager)));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    (SignerService::new(signer, db).with_enablement(common::always_allowed()), pubkey)
+    (SignerService::for_test(signer, db).with_enablement(common::always_allowed()), pubkey)
 }
 
 fn fork_schedule() -> ForkSchedule {

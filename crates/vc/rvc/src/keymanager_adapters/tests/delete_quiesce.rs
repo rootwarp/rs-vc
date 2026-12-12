@@ -231,7 +231,7 @@ fn rig(extra: &[Pubkey]) -> Rig {
     let enablement: Arc<dyn SigningEnablement> =
         Arc::new(QuiescingEnablement::new(inner, Arc::clone(&registry)));
     let signer =
-        Arc::new(SignerService::new(composite, Arc::clone(&db)).with_enablement(enablement));
+        Arc::new(SignerService::for_test(composite, Arc::clone(&db)).with_enablement(enablement));
     signer.set_pre_reserve_barrier(Some(Arc::clone(&park) as Arc<dyn PreReserveBarrier>));
 
     let store = Arc::new(ValidatorStore::new([1u8; 20], 30_000_000));

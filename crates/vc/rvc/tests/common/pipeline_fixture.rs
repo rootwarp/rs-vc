@@ -1242,7 +1242,7 @@ fn finish_fixture(
         (Arc::new(SlashingDb::open_in_memory().expect("open in-memory slashing db")), None)
     };
     let signer = Arc::new(
-        SignerService::new(Arc::clone(&composite), Arc::clone(&slashing_db))
+        SignerService::for_test(Arc::clone(&composite), Arc::clone(&slashing_db))
             .with_enablement(opts.enablement),
     );
 

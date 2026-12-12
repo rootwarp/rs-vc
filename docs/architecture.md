@@ -262,7 +262,7 @@ impl MockBeacon {
 │  Integration Test: Double-Vote Rejection        │
 │                                                 │
 │  1. SlashingDb::open_in_memory() (shared)       │
-│  2. SignerService::new(composite, slashing_db)  │
+│  2. SignerService::for_test(composite, db)      │
 │  3. DutyOrchestrator::new(... signer ...)       │
 │  4. CapturingSubmitter::new()                   │
 │                                                 │

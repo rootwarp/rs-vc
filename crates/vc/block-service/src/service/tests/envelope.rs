@@ -396,7 +396,9 @@ fn signer_service_for(secret: crypto::SecretKey) -> Arc<signer::SignerService> {
     keys.insert(secret);
     let composite = Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(keys)));
     let db = Arc::new(slashing::SlashingDb::open_in_memory().expect("memory slashing db"));
-    Arc::new(signer::SignerService::new(composite, db).with_enablement(signer::always_enabled()))
+    Arc::new(
+        signer::SignerService::for_test(composite, db).with_enablement(signer::always_enabled()),
+    )
 }
 
 /// The envelope signs under the produce fence. A capture fence that no longer

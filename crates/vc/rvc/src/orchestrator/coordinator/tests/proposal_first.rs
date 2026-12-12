@@ -320,7 +320,7 @@ async fn build_proposal_first(opts: ProposalFirstOpts) -> ProposalFirstParts {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let block_beacon = Arc::new(RecordingBlockBeacon::new(1, log.clone()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
@@ -604,7 +604,7 @@ async fn test_proposal_still_happens_when_duty_fetches_stall() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let block_beacon = Arc::new(RecordingBlockBeacon::new(1, log));
     let produce_calls = block_beacon.produce_calls.clone();

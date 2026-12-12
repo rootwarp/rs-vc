@@ -121,7 +121,7 @@ fn local_signer_service(sk: SecretKey) -> Arc<SignerService> {
     key_manager.insert(sk);
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
-    Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()))
+    Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()))
 }
 
 fn electra_aggregate(slot: u64) -> ElectraAggregateAndProof {

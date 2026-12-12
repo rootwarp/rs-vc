@@ -788,7 +788,7 @@ async fn build_aggregation_orchestrator_with_signer(
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -895,7 +895,7 @@ async fn arm_operation_deadline_is_the_time_left_in_the_slot() {
     let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), Vec::new()));
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let signer = Arc::new(
-        SignerService::new(composite, Arc::new(SlashingDb::open_in_memory().unwrap()))
+        SignerService::for_test(composite, Arc::new(SlashingDb::open_in_memory().unwrap()))
             .with_enablement(always_enabled()),
     );
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));

@@ -681,7 +681,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let signer = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )

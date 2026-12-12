@@ -1155,8 +1155,9 @@ mod tests {
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
         DutyManagementService::new(
@@ -1269,8 +1270,9 @@ mod tests {
             Arc::new(DutyTracker::for_test(beacon_client.clone(), vec!["1".to_string()]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
         let service = DutyManagementService::new(
@@ -1532,8 +1534,9 @@ mod tests {
 
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
         let service = DutyManagementService::new(
@@ -1620,8 +1623,9 @@ mod tests {
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
         DutyManagementService::new(
@@ -2064,8 +2068,9 @@ mod tests {
         key_manager.insert(local);
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::from([(pk_bytes, pubkey)])));
         let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
         validator_store
@@ -2375,7 +2380,7 @@ mod tests {
             // store just before each backend call and again after it.
             let store = Arc::clone(&validator_store);
             let signer = Arc::new(
-                SignerService::new(composite, slashing_db)
+                SignerService::for_test(composite, slashing_db)
                     .with_enablement(always_enabled())
                     .with_store_gate(Arc::new(move |pubkey: &[u8; 48], _: signer::SigningDuty| {
                         store.is_signing_enabled(pubkey)

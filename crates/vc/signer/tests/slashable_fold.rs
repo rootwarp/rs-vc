@@ -216,8 +216,8 @@ async fn test_gate_and_service_produce_identical_slashing_rows_for_the_same_duty
         Arc::clone(&signer),
         Arc::new(ValidatorLockMap::new()),
     );
-    let service =
-        SignerService::new(signer, Arc::clone(&db_svc)).with_enablement(common::always_allowed());
+    let service = SignerService::for_test(signer, Arc::clone(&db_svc))
+        .with_enablement(common::always_allowed());
 
     const GVR: Root = [0x5d; 32];
     const GATE_CN: &str = "mtls-client-alpha";
@@ -742,7 +742,7 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
     let result_of = |observed: &Observed| observed.span.get("slashing_result").cloned();
     for facade in [Facade::Attestation, Facade::Block, Facade::BlockHeader] {
         let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
-        let open = SignerService::new(Arc::clone(&composite), common::open_db())
+        let open = SignerService::for_test(Arc::clone(&composite), common::open_db())
             .with_enablement(common::always_allowed());
 
         let safe = observe(facade, &open, &pubkey, (ELECTRA, 0, 1)).await;
@@ -757,7 +757,7 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
         );
         assert_eq!(result_of(&blocked).as_deref(), Some("blocked"), "{facade:?}");
 
-        let closed = SignerService::new(Arc::clone(&composite), common::open_db())
+        let closed = SignerService::for_test(Arc::clone(&composite), common::open_db())
             .with_enablement(common::always_denied());
         let refused = observe(facade, &closed, &pubkey, (ELECTRA, 0, 1)).await;
         assert!(
@@ -768,7 +768,7 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
         assert_eq!(result_of(&refused), None, "{facade:?}: refused at admission");
         assert!(refused.ops.is_empty(), "{facade:?}: core not reached: {:?}", refused.ops);
 
-        let closes = SignerService::new(Arc::clone(&composite), common::open_db())
+        let closes = SignerService::for_test(Arc::clone(&composite), common::open_db())
             .with_enablement(Arc::new(OpenOnce(AtomicBool::new(false))));
         let under_lock = observe(facade, &closes, &pubkey, (ELECTRA, 0, 1)).await;
         assert!(
@@ -779,7 +779,7 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
         assert_eq!(result_of(&under_lock), None, "{facade:?}: refused under the lock");
         assert_eq!(under_lock.ops, vec![facade.op_name().to_string()], "{facade:?}: op_name");
 
-        let rejecting = SignerService::new(composite, common::open_db())
+        let rejecting = SignerService::for_test(composite, common::open_db())
             .with_enablement(common::always_allowed())
             .with_sign_backend(Arc::new(GloasRejectingSigner));
         // Attestations: target at Electra (source in Deneb). Blocks: the last
@@ -850,7 +850,7 @@ async fn test_vc_slashable_facades_record_their_own_hooks() {
         (Facade::BlockHeader, [0, 1, 0]),
     ] {
         let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
-        let service = SignerService::new(composite, common::open_db())
+        let service = SignerService::for_test(composite, common::open_db())
             .with_enablement(common::always_allowed());
         let before = hook_counts();
         let (result, _) = facade.sign(&service, &pubkey, ELECTRA, 0, 1).await;
@@ -869,7 +869,7 @@ async fn test_vc_slashable_facades_record_their_own_hooks() {
 async fn test_vc_attestation_fork_label_follows_the_target_epoch() {
     let _metrics = SIGN_METRICS.read().await;
     let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
-    let service = SignerService::new(composite, common::open_db())
+    let service = SignerService::for_test(composite, common::open_db())
         .with_enablement(common::always_allowed())
         .with_sign_backend(Arc::new(GloasRejectingSigner));
     let data = AttestationData {
@@ -937,7 +937,7 @@ async fn test_vc_backend_policy_retains_for_a_remote_seen_before_bls() {
     let schedule = make_fork_schedule();
     const GVR: Root = [0x7a; 32];
     let open = |composite: &Arc<CompositeSigner>, db: &Arc<SlashingDb>| {
-        SignerService::new(Arc::clone(composite), Arc::clone(db))
+        SignerService::for_test(Arc::clone(composite), Arc::clone(db))
             .with_enablement(common::always_allowed())
             .with_sign_backend(Arc::new(common::AmbiguousErrorSigner))
     };

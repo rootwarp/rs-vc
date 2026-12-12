@@ -34,7 +34,7 @@ fn spawn_test_deps(
     let composite = create_empty_composite_signer();
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer = Arc::new(
-        SignerService::new(composite.clone(), Arc::clone(&slashing_db))
+        SignerService::for_test(composite.clone(), Arc::clone(&slashing_db))
             .with_enablement(always_enabled()),
     );
     let beacon_config = beacon::BeaconClientConfig::new("http://127.0.0.1:9");

@@ -223,7 +223,7 @@ impl Fixture {
             })
         };
         let db = common::open_db();
-        let service = SignerService::new(composite, Arc::clone(&db))
+        let service = SignerService::for_test(composite, Arc::clone(&db))
             .with_enablement(Arc::new(DetectionLatch(Arc::clone(&record))))
             .with_sign_backend(Arc::clone(&backend) as Arc<dyn Signer>)
             .with_sign_timeout(JOIN_GUARD);

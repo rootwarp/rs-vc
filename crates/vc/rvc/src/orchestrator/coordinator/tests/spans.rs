@@ -114,7 +114,7 @@ async fn test_slot_processing_creates_root_and_phase_spans() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -190,7 +190,7 @@ async fn test_epoch_boundary_creates_epoch_span() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -433,7 +433,7 @@ async fn test_phase_spans_are_children_of_slot_process() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -520,7 +520,7 @@ async fn test_epoch_boundary_span_is_a_root_span() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
     let propagator = Arc::new(Propagator::new(submitter));
@@ -601,7 +601,7 @@ async fn test_signer_span_created_on_sign_attestation() {
     manager.insert(secret_key);
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-    let signer = SignerService::new(composite, slashing_db).with_enablement(always_enabled());
+    let signer = SignerService::for_test(composite, slashing_db).with_enablement(always_enabled());
 
     let attestation_data = AttestationData {
         slot: 1000,
@@ -707,7 +707,7 @@ fn t15_orchestrator(
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
     DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -969,7 +969,7 @@ async fn attestation_span_time_into_slot_includes_a_late_wake() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
     let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,

@@ -201,8 +201,11 @@ fn wire(spec: Spec) -> Harness {
         SlashingDb::open(db_dir.path().join("slashing.sqlite")).expect("open slashing db"),
     );
     let signer = Arc::new(
-        SignerService::new(Arc::new(CompositeSigner::new(LocalSigner::new(manager))), slashing_db)
-            .with_enablement(always_enabled()),
+        SignerService::for_test(
+            Arc::new(CompositeSigner::new(LocalSigner::new(manager))),
+            slashing_db,
+        )
+        .with_enablement(always_enabled()),
     );
     let indices: Vec<String> = validators.iter().map(|val| val.index.clone()).collect();
     let beacon: Arc<dyn BeaconNodeClient> = mock.clone();

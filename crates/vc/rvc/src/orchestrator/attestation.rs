@@ -1334,7 +1334,7 @@ mod dispatch_pipeline {
             SlashingDb::open(db_dir.path().join("slashing.sqlite")).expect("open slashing db"),
         );
         let signer = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(manager))),
                 slashing_db,
             )

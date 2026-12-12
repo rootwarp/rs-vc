@@ -106,7 +106,7 @@ fn service(signer: Arc<CompositeSigner>, enablement: Arc<dyn SigningEnablement>)
     let db = open_pinned_db();
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::new(CallCounter { inner: signer.clone(), calls: Arc::clone(&calls) });
-    let service = SignerService::new(signer, Arc::clone(&db))
+    let service = SignerService::for_test(signer, Arc::clone(&db))
         .with_enablement(enablement)
         .with_sign_backend(counter);
     Wired { service, db, calls }
@@ -396,7 +396,7 @@ fn unsupported_type_rejections(sign_type: &str, version: &str) -> u64 {
 async fn test_signer_service_selection_proof_rejection_is_labelled_aggregation_slot() {
     let key = SecretKey::generate();
     let pk = key.public_key();
-    let svc = SignerService::new(composite([key]), open_pinned_db())
+    let svc = SignerService::for_test(composite([key]), open_pinned_db())
         .with_enablement(Arc::new(DoppelgangerDisabledByOperator))
         .with_sign_backend(Arc::new(UnsupportedType));
     let fs = schedule();

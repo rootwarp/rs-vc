@@ -979,7 +979,7 @@ pub(super) async fn orchestrator_with_counting_remote_key(
     composite.add_raw_remote_key(pubkey.to_bytes(), Arc::new(remote.clone()));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let validator_store = create_mock_validator_store();
     validator_store
@@ -1712,7 +1712,7 @@ impl TwoKeys {
         composite.add_raw_remote_key(healthy.to_bytes(), Arc::new(healthy_remote.clone()));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
         let signer = Arc::new(
-            SignerService::new(Arc::clone(&composite), slashing_db)
+            SignerService::for_test(Arc::clone(&composite), slashing_db)
                 .with_enablement(always_enabled()),
         );
         let validator_store = create_mock_validator_store();

@@ -261,7 +261,7 @@ async fn one_iteration(world: &World, n: u64) {
     let enablement: Arc<dyn SigningEnablement> =
         Arc::new(QuiescingEnablement::new(inner, Arc::clone(&registry)));
     let signer = Arc::new(
-        SignerService::new(Arc::clone(&world.composite), Arc::clone(&world.db))
+        SignerService::for_test(Arc::clone(&world.composite), Arc::clone(&world.db))
             .with_enablement(enablement),
     );
     signer.set_pre_reserve_barrier(Some(Arc::clone(&park) as Arc<dyn PreReserveBarrier>));

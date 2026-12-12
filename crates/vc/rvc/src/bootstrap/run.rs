@@ -1537,7 +1537,7 @@ mod tests {
         let keys = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
         let signer = Arc::new(
-            ::signer::SignerService::new(keys, slashing_db)
+            ::signer::SignerService::for_test(keys, slashing_db)
                 .with_enablement(::signer::always_enabled()),
         );
         let deps = OrchestratorDeps::for_test(

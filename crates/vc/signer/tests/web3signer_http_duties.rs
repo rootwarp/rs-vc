@@ -156,7 +156,7 @@ impl Web3SignerKey {
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         composite.add_remote_key(pk, Arc::new(remote));
         let db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
-        let service = configure(SignerService::new(composite, Arc::clone(&db)));
+        let service = configure(SignerService::for_test(composite, Arc::clone(&db)));
         Self { server, service, pubkey, db }
     }
 
@@ -604,7 +604,7 @@ async fn web3signer_key_ignores_a_local_sign_backend_override() {
     local_keys.insert(SecretKey::generate());
     key.service = std::mem::replace(
         &mut key.service,
-        SignerService::new(
+        SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new()))),
             Arc::new(SlashingDb::open_in_memory().expect("db")),
         ),

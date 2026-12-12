@@ -61,7 +61,7 @@ async fn test_metric_recorded_on_stage_commit() {
     manager.insert(sk);
     let signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(manager)));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(signer, db).with_enablement(common::always_allowed());
+    let service = SignerService::for_test(signer, db).with_enablement(common::always_allowed());
 
     let fs = make_fork_schedule();
     let data = make_attestation_data(1, 2);
@@ -106,7 +106,8 @@ async fn test_metric_recorded_on_stage_discard() {
     // Empty signer — sign call will fail with KeyNotFound, triggering discard.
     let empty_signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(empty_signer, db).with_enablement(common::always_allowed());
+    let service =
+        SignerService::for_test(empty_signer, db).with_enablement(common::always_allowed());
 
     let sk = SecretKey::generate();
     let pubkey = sk.public_key();
@@ -153,7 +154,7 @@ async fn test_metric_recorded_on_stage_slashing_rejected() {
     manager.insert(sk);
     let signer = Arc::new(crypto::CompositeSigner::new(LocalSigner::new(manager)));
     let db = Arc::new(SlashingDb::open_in_memory().expect("open in-memory DB"));
-    let service = SignerService::new(signer, db).with_enablement(common::always_allowed());
+    let service = SignerService::for_test(signer, db).with_enablement(common::always_allowed());
 
     let fs = make_fork_schedule();
 

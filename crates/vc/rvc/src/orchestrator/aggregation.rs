@@ -1625,7 +1625,7 @@ mod tests {
         let local_signer = LocalSigner::new(key_manager);
         let composite = Arc::new(CompositeSigner::new(local_signer));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()))
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()))
     }
 
     fn enabled_store(pk_bytes: [u8; 48]) -> Arc<ValidatorStore> {

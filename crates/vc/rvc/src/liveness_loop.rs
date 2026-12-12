@@ -1467,7 +1467,7 @@ mod tests {
         let composite = Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(km)));
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let enablement: Arc<dyn SigningEnablement> = Arc::clone(&m) as _;
-        let _signer = SignerService::new(composite, db).with_enablement(enablement);
+        let _signer = SignerService::for_test(composite, db).with_enablement(enablement);
 
         let reg = PubkeyIndexRegistry::shared();
         reg.write().insert(pk.to_bytes(), "1".to_string());

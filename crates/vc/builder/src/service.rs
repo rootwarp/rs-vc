@@ -3501,7 +3501,8 @@ mod tests {
         let composite = Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(keys)));
         let db = Arc::new(slashing::SlashingDb::open_in_memory().expect("memory slashing db"));
         let service = Arc::new(
-            signer::SignerService::new(composite, db).with_enablement(signer::always_enabled()),
+            signer::SignerService::for_test(composite, db)
+                .with_enablement(signer::always_enabled()),
         );
         let validator: Arc<dyn signer::ValidatorSigner> = service.clone();
         (service, pubkey, Arc::new(validator))

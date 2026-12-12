@@ -156,7 +156,7 @@ impl Bridge {
             pubkeys.push(pubkey);
         }
         pubkeys.sort_unstable();
-        let service = SignerService::new(
+        let service = SignerService::for_test(
             Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
             Arc::new(SlashingDb::open_in_memory().expect("The slashing database must open.")),
         )

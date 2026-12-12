@@ -34,7 +34,7 @@ async fn build_slashing_integration_orchestrator(
     key_manager.insert(secret_key);
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let capturing_submitter = Arc::new(CapturingSubmitter::new());
     let propagator = Arc::new(Propagator::new(capturing_submitter.clone()));

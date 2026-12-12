@@ -64,7 +64,7 @@ async fn test_orchestrator_skips_duty_during_doppelganger_window() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let propagator = Arc::new(Propagator::new(submitter.clone()));
     let config = create_test_config();

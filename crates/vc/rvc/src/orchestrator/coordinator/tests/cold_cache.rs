@@ -288,7 +288,7 @@ where
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let block_beacon = Arc::new(RecordingBlockBeacon::new(1, log.clone()));
     let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));

@@ -817,7 +817,7 @@ mod tests {
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let mut signer =
-            SignerService::new(composite, slashing_db).with_enablement(always_enabled());
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled());
         if let Some(backend) = sign_backend {
             signer = signer.with_sign_backend(backend);
         }
@@ -1908,7 +1908,7 @@ mod tests {
             let mut key_manager = KeyManager::new();
             key_manager.insert(key.sk);
             let signer = Arc::new(
-                SignerService::new(
+                SignerService::for_test(
                     Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                     Arc::clone(&db),
                 )

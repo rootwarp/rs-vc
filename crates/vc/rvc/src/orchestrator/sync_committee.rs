@@ -1060,8 +1060,9 @@ mod tests {
         let local_signer = LocalSigner::new(key_manager);
         let composite = Arc::new(CompositeSigner::new(local_signer));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
 
         // Upcast: wide object only.
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
@@ -1451,8 +1452,9 @@ mod tests {
         let local_signer = LocalSigner::new(key_manager);
         let composite = Arc::new(CompositeSigner::new(local_signer));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
 
         // Upcast: wide object only.
         let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec!["1".to_string()]));
@@ -1559,8 +1561,9 @@ mod tests {
         let local_signer = LocalSigner::new(key_manager);
         let composite = Arc::new(CompositeSigner::new(local_signer));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
 
         // Upcast: wide object only.
         let duty_tracker = Arc::new(DutyTracker::for_test(
@@ -1662,8 +1665,9 @@ mod tests {
         let local_signer = LocalSigner::new(key_manager);
         let composite = Arc::new(CompositeSigner::new(local_signer));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
 
         // Upcast: wide object only.
         let duty_tracker = Arc::new(DutyTracker::for_test(
@@ -1931,7 +1935,7 @@ mod tests {
             let mut key_manager = KeyManager::new();
             key_manager.insert(sk);
             let signer = Arc::new(
-                SignerService::new(
+                SignerService::for_test(
                     Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                     Arc::clone(&db),
                 )
@@ -2074,7 +2078,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let signer = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )
@@ -2717,7 +2721,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let inner = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )
@@ -2853,7 +2857,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let inner = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )
@@ -2986,7 +2990,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let inner = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )
@@ -3116,7 +3120,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let inner = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )
@@ -3233,7 +3237,7 @@ mod tests {
         let mut key_manager = KeyManager::new();
         key_manager.insert(sk);
         let inner = Arc::new(
-            SignerService::new(
+            SignerService::for_test(
                 Arc::new(CompositeSigner::new(LocalSigner::new(key_manager))),
                 Arc::new(SlashingDb::open_in_memory().unwrap()),
             )
@@ -3376,8 +3380,9 @@ mod tests {
         }
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         // Upcast: wide object only.
         let duty_tracker =
             Arc::new(DutyTracker::for_test(beacon.clone(), vec!["10".into(), "11".into()]));

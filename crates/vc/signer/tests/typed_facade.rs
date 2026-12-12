@@ -632,7 +632,7 @@ fn grpc_service(sk: SecretKey, typed: Arc<dyn TypedSigner + Send + Sync>) -> Sig
     let pk = sk.public_key().to_bytes();
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     composite.add_grpc_remote_signer(vec![pk], typed);
-    SignerService::new(composite, open_db()).with_enablement(always_enabled())
+    SignerService::for_test(composite, open_db()).with_enablement(always_enabled())
 }
 
 struct Denied;
@@ -1079,7 +1079,7 @@ fn grpc_vc(grpc: GrpcRemoteSigner) -> SignerService {
     let keys = grpc.public_keys();
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     composite.add_grpc_remote_signer(keys, Arc::new(grpc));
-    SignerService::new(composite, open_db()).with_enablement(always_enabled())
+    SignerService::for_test(composite, open_db()).with_enablement(always_enabled())
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1276,21 +1276,24 @@ fn attestation_services(
             BackendKind::InProcess,
             BackendKind::InProcess,
             TimeoutPolicy::DiscardStagedRow,
-            SignerService::new(mk_local(), Arc::clone(&local_db)).with_enablement(always_enabled()),
+            SignerService::for_test(mk_local(), Arc::clone(&local_db))
+                .with_enablement(always_enabled()),
             local_db,
         ),
         (
             BackendKind::Remote,
             BackendKind::Remote,
             TimeoutPolicy::RetainStagedRow,
-            SignerService::new(mk_http(), Arc::clone(&http_db)).with_enablement(always_enabled()),
+            SignerService::for_test(mk_http(), Arc::clone(&http_db))
+                .with_enablement(always_enabled()),
             http_db,
         ),
         (
             BackendKind::Unknown, // label: gRPC registry
             BackendKind::Remote,
             TimeoutPolicy::RetainStagedRow,
-            SignerService::new(mk_grpc(), Arc::clone(&grpc_db)).with_enablement(always_enabled()),
+            SignerService::for_test(mk_grpc(), Arc::clone(&grpc_db))
+                .with_enablement(always_enabled()),
             grpc_db,
         ),
     ]
@@ -1321,7 +1324,7 @@ async fn test_grpc_enablement_rejection_writes_no_row() {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
     composite.add_grpc_remote_signer(vec![pk.to_bytes()], Arc::new(LocalBlsTyped::new(&sk)));
     let db = open_db();
-    let svc = SignerService::new(composite, Arc::clone(&db)).with_enablement(Arc::new(Denied));
+    let svc = SignerService::for_test(composite, Arc::clone(&db)).with_enablement(Arc::new(Denied));
     let err =
         svc.sign_attestation(&att_data(), &pk, &phase0_schedule(), &GVR).await.expect_err("denied");
     assert!(matches!(err, SignerError::BlockedByDoppelganger));
@@ -1338,7 +1341,7 @@ async fn test_grpc_timeout_retains_staged_row() {
         Arc::new(HangingTyped { sleep: Duration::from_millis(400) }),
     );
     let db = open_db();
-    let svc = SignerService::new(composite, Arc::clone(&db))
+    let svc = SignerService::for_test(composite, Arc::clone(&db))
         .with_enablement(always_enabled())
         .with_sign_timeout(Duration::from_millis(50));
     assert_eq!(svc.backend_kind(&pk), BackendKind::Remote);
@@ -1475,8 +1478,8 @@ async fn test_sign_block_header_matches_sign_block_at_fulu_via_local_key() {
     let db1 = open_db();
     let db2 = open_db();
     let header_svc =
-        SignerService::new(Arc::clone(&composite), db1).with_enablement(always_enabled());
-    let block_svc = SignerService::new(composite, db2).with_enablement(always_enabled());
+        SignerService::for_test(Arc::clone(&composite), db1).with_enablement(always_enabled());
+    let block_svc = SignerService::for_test(composite, db2).with_enablement(always_enabled());
     let schedule = fulu_schedule();
     let slot = 60 * SLOTS_PER_EPOCH;
     let hdr = header(slot);
@@ -1729,9 +1732,11 @@ async fn test_local_and_grpc_envelope_signatures_match() {
 
     let mut local_km = KeyManager::new();
     local_km.insert(SecretKey::from_bytes(&sk.to_bytes()).unwrap());
-    let local =
-        SignerService::new(Arc::new(CompositeSigner::new(LocalSigner::new(local_km))), open_db())
-            .with_enablement(always_enabled());
+    let local = SignerService::for_test(
+        Arc::new(CompositeSigner::new(LocalSigner::new(local_km))),
+        open_db(),
+    )
+    .with_enablement(always_enabled());
     let local_sig = local
         .sign_execution_payload_envelope_root(&object_root, slot, &pk, &schedule, &gvr)
         .await

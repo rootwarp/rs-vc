@@ -223,7 +223,7 @@ async fn run_round_trip(fork: ForkName, bn_index: &str) -> RoundTrip {
     let recording = Arc::new(RecordingSigner::new(Arc::clone(&composite)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
     let signer = Arc::new(
-        SignerService::new(Arc::clone(&composite), slashing_db)
+        SignerService::for_test(Arc::clone(&composite), slashing_db)
             .with_enablement(always_enabled())
             .with_sign_backend(recording.clone()),
     );

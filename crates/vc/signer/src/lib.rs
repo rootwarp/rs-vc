@@ -737,7 +737,7 @@ mod offline_exit_enablement_tests {
         manager.insert(secret_key);
         let composite = std::sync::Arc::new(CompositeSigner::new(LocalSigner::new(manager)));
         let slashing_db = std::sync::Arc::new(SlashingDb::open_in_memory().expect("memory db"));
-        let service = SignerService::new(composite, slashing_db)
+        let service = SignerService::for_test(composite, slashing_db)
             .with_enablement(std::sync::Arc::new(OfflineExitEnablement::new(&pubkey)));
 
         let schedule = ForkSchedule {
@@ -966,6 +966,14 @@ impl SignerService {
             nonslashable_barrier: parking_lot::Mutex::new(None),
             store_gate: None,
         }
+    }
+
+    /// [`Self::new`] for a test. A test calls this function, so a new argument
+    /// of [`Self::new`] changes only the production callers.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn for_test(signer: Arc<CompositeSigner>, slashing_db: Arc<SlashingDb>) -> Self {
+        Self::new(signer, slashing_db)
     }
 
     /// Install a test barrier on later slashable signs.
@@ -2459,7 +2467,8 @@ mod tests {
         let full_pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
 
@@ -2637,7 +2646,8 @@ mod tests {
         let signer = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         assert!(service.signer().public_keys().is_empty());
     }
@@ -2650,7 +2660,7 @@ mod tests {
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
         let service =
-            SignerService::new(signer, slashing_db.clone()).with_enablement(always_enabled());
+            SignerService::for_test(signer, slashing_db.clone()).with_enablement(always_enabled());
 
         let attestation_data = create_test_attestation_data(100, 101);
         let fork_schedule = create_test_fork_schedule_for_attestation();
@@ -2685,7 +2695,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         // Use a schedule where target_epoch=51 falls in the Phase0 range (before altair at 100)
         let fork_schedule = ForkSchedule {
@@ -2733,7 +2744,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let attestation_data1 = create_test_attestation_data(100, 101);
         let fork_schedule = create_test_fork_schedule_for_attestation();
@@ -2764,7 +2776,7 @@ mod tests {
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
         let service =
-            SignerService::new(signer, slashing_db.clone()).with_enablement(always_enabled());
+            SignerService::for_test(signer, slashing_db.clone()).with_enablement(always_enabled());
 
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
@@ -2796,7 +2808,8 @@ mod tests {
     async fn test_sign_attestation_key_not_found() {
         let signer = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let secret_key = SecretKey::generate();
         let pubkey = secret_key.public_key();
@@ -2831,7 +2844,8 @@ mod tests {
             .expect("record should succeed");
 
         let signer = create_empty_composite_signer();
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let attestation_data = create_test_attestation_data(99, 101);
         let fork_schedule = create_test_fork_schedule_for_attestation();
@@ -2860,7 +2874,8 @@ mod tests {
         signer.add_local_key(secret_key2);
 
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let attestation_data = create_test_attestation_data(100, 101);
         let fork_schedule = create_test_fork_schedule_for_attestation();
@@ -2945,7 +2960,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
         let attestation_data = create_test_attestation_data(100, 101);
@@ -3083,7 +3099,8 @@ mod tests {
             let pubkey = secret_key.public_key();
             let signer = create_test_composite_signer_with_key(secret_key);
             let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-            let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+            let service =
+                SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
             Self { service, pubkey, schedule: create_test_fork_schedule() }
         }
     }
@@ -3437,8 +3454,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -3495,8 +3512,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let attestation_data = create_test_attestation_data(100, 101);
         let fork_schedule = create_test_fork_schedule_for_attestation();
@@ -3543,7 +3560,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -3741,7 +3759,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let keys = service.signer().public_keys();
         assert_eq!(keys.len(), 1);
@@ -3778,7 +3797,7 @@ mod tests {
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
         let service =
-            SignerService::new(signer, slashing_db.clone()).with_enablement(always_enabled());
+            SignerService::for_test(signer, slashing_db.clone()).with_enablement(always_enabled());
 
         let block_root = [0x11; 32];
         let slot = 5;
@@ -3809,9 +3828,9 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let db_header = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
         let db_block = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let header_svc =
-            SignerService::new(Arc::clone(&signer), db_header).with_enablement(always_enabled());
-        let block_svc = SignerService::new(signer, db_block).with_enablement(always_enabled());
+        let header_svc = SignerService::for_test(Arc::clone(&signer), db_header)
+            .with_enablement(always_enabled());
+        let block_svc = SignerService::for_test(signer, db_block).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -3846,7 +3865,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, Arc::clone(&db)).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, Arc::clone(&db)).with_enablement(always_enabled());
         let schedule = create_test_fork_schedule();
         let gvr = [0xaa; 32];
 
@@ -3893,7 +3913,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -3913,7 +3934,8 @@ mod tests {
     async fn test_sign_block_key_not_found() {
         let signer = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let secret_key = SecretKey::generate();
         let pubkey = secret_key.public_key();
@@ -3937,7 +3959,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -3966,7 +3989,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
         let primary = Arc::new(AtomicU64::new(0));
@@ -4045,7 +4069,7 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(Detected));
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let attestation = create_test_attestation_data(3, 4);
@@ -4083,8 +4107,8 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let attestation = create_test_attestation_data(3, 4);
         let generation = Arc::new(AtomicU64::new(0));
@@ -4120,7 +4144,7 @@ mod tests {
         let truncated = TruncatedPubkey::new(&pubkey_hex).to_string();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(OfflineExitEnablement::new(&pubkey)));
         let attestation_schedule = create_test_fork_schedule_for_attestation();
         let schedule = create_test_fork_schedule();
@@ -4201,7 +4225,7 @@ mod tests {
             entered: parking_lot::Mutex::new(Some(entered_tx)),
         };
         let service = Arc::new(
-            SignerService::new(signer, Arc::clone(&slashing_db))
+            SignerService::for_test(signer, Arc::clone(&slashing_db))
                 .with_enablement(Arc::new(enablement)),
         );
         let schedule = create_test_fork_schedule();
@@ -4256,7 +4280,8 @@ mod tests {
     async fn test_sign_randao_reveal_key_not_found() {
         let signer = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let secret_key = SecretKey::generate();
         let pubkey = secret_key.public_key();
@@ -4296,8 +4321,8 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let before_blocks = slashing_db.get_blocks(&pubkey_hex).expect("query blocks").len();
         let before_attestations =
@@ -4350,8 +4375,8 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let before_blocks = slashing_db.get_blocks(&pubkey_hex).expect("query blocks").len();
         let before_attestations =
@@ -4397,8 +4422,8 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let before_blocks = slashing_db.get_blocks(&pubkey_hex).expect("query blocks").len();
         let before_attestations =
@@ -4447,8 +4472,8 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let before_blocks = slashing_db.get_blocks(&pubkey_hex).expect("query blocks").len();
         let before_attestations =
@@ -4518,7 +4543,7 @@ mod tests {
             Arc::new(SlowSigner { inner: LocalSigner::new(km), sleep: Duration::from_millis(400) });
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, slashing_db)
+        let service = SignerService::for_test(composite, slashing_db)
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(slow);
@@ -4563,7 +4588,7 @@ mod tests {
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
         let service = Arc::new(
-            SignerService::new(composite, slashing_db)
+            SignerService::for_test(composite, slashing_db)
                 .with_enablement(always_enabled())
                 .with_sign_timeout(Duration::from_secs(30))
                 .with_sign_backend(slow),
@@ -4604,8 +4629,9 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service =
-            Arc::new(SignerService::new(signer, slashing_db).with_enablement(always_enabled()));
+        let service = Arc::new(
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled()),
+        );
         let schedule = gloas_ptc_fork_schedule();
         let gvr = [0u8; 32];
         let slot = 7;
@@ -4632,7 +4658,7 @@ mod tests {
         let pubkey = secret_key.public_key();
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(Arc::clone(&composite), slashing_db)
+        let service = SignerService::for_test(Arc::clone(&composite), slashing_db)
             .with_enablement(always_enabled());
         let schedule = gloas_ptc_fork_schedule();
         let gvr = [0u8; 32];
@@ -4679,7 +4705,7 @@ mod tests {
                 false
             }
         }
-        let service = SignerService::new(signer, slashing_db)
+        let service = SignerService::for_test(signer, slashing_db)
             .with_enablement(Arc::new(FlipEnablement(Arc::clone(&gate))));
         let schedule = gloas_ptc_fork_schedule();
         let gvr = [0u8; 32];
@@ -4725,7 +4751,7 @@ mod tests {
         }
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, slashing_db)
+        let service = SignerService::for_test(composite, slashing_db)
             .with_enablement(always_enabled())
             .with_sign_backend(Arc::new(RemoteErr));
         let schedule = gloas_ptc_fork_schedule();
@@ -4772,7 +4798,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let beacon_block_root = [0x11; 32];
         let slot = SLOTS_PER_EPOCH * 15; // Altair epoch
@@ -4808,7 +4835,7 @@ mod tests {
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
         let service =
-            SignerService::new(signer, slashing_db.clone()).with_enablement(always_enabled());
+            SignerService::for_test(signer, slashing_db.clone()).with_enablement(always_enabled());
         let trait_signer: &dyn ValidatorSigner = &service;
 
         let block_root = [0x11; 32];
@@ -4835,7 +4862,7 @@ mod tests {
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
         let service =
-            SignerService::new(signer, slashing_db.clone()).with_enablement(always_enabled());
+            SignerService::for_test(signer, slashing_db.clone()).with_enablement(always_enabled());
         let trait_signer: &dyn ValidatorSigner = &service;
 
         let attestation_data = create_test_attestation_data(100, 101);
@@ -4860,7 +4887,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         _assert_returns_signature(&service);
 
         let schedule = create_test_fork_schedule();
@@ -4885,7 +4913,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -4939,7 +4968,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -4964,7 +4994,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -4992,7 +5023,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let schedule = create_test_fork_schedule();
         let mut agg = create_test_aggregate_and_proof(100);
         // 258 bytes is past Bitlist[2048] (257). `try_tree_hash_root` fails;
@@ -5026,7 +5058,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let schedule = create_test_fork_schedule();
         for (fork, epoch) in [
             (eth_types::ForkName::Electra, schedule.electra_fork_epoch),
@@ -5052,7 +5085,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let schedule = create_test_fork_schedule();
         let agg =
             create_test_aggregate_and_proof(schedule.electra_fork_epoch * SLOTS_PER_EPOCH - 1);
@@ -5068,7 +5102,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
         let schedule = create_test_fork_schedule();
         let mut agg =
             create_test_electra_aggregate_and_proof(schedule.electra_fork_epoch * SLOTS_PER_EPOCH);
@@ -5127,7 +5162,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5156,7 +5192,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5184,7 +5221,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5209,7 +5247,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5239,7 +5278,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5268,7 +5308,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5309,7 +5350,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let registration = create_test_registration();
         let fork_version = [0x01, 0x00, 0x00, 0x00];
@@ -5336,7 +5378,7 @@ mod tests {
         let signer = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
         let service =
-            SignerService::new(signer.clone(), slashing_db).with_enablement(always_enabled());
+            SignerService::for_test(signer.clone(), slashing_db).with_enablement(always_enabled());
 
         let secret_key = SecretKey::generate();
         let pubkey = secret_key.public_key();
@@ -5364,7 +5406,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let slot: Slot = 100;
         let subcommittee_index: u64 = 2;
@@ -5401,7 +5444,8 @@ mod tests {
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
 
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let genesis_root = [0xaa; 32];
@@ -5462,8 +5506,9 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            Arc::new(SignerService::new(signer, slashing_db).with_enablement(always_enabled()));
+        let service = Arc::new(
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled()),
+        );
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
         let barrier = Arc::new(Barrier::new(2));
@@ -5513,8 +5558,9 @@ mod tests {
         manager.insert(sk2);
         let signer = Arc::new(CompositeSigner::new(LocalSigner::new(manager)));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            Arc::new(SignerService::new(signer, slashing_db).with_enablement(always_enabled()));
+        let service = Arc::new(
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled()),
+        );
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
         let barrier = Arc::new(Barrier::new(2));
@@ -5548,8 +5594,8 @@ mod tests {
         // Signer with no keys — signing will fail with KeyNotFound.
         let empty_signer = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("failed to open db"));
-        let service =
-            SignerService::new(empty_signer, slashing_db.clone()).with_enablement(always_enabled());
+        let service = SignerService::for_test(empty_signer, slashing_db.clone())
+            .with_enablement(always_enabled());
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
 
@@ -5585,7 +5631,8 @@ mod tests {
             let pk = sk.public_key();
             let signer = create_test_composite_signer_with_key(sk);
             let slashing_db = Arc::new(SlashingDb::open(&db_path).expect("failed to open db"));
-            let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+            let service =
+                SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
             let data = create_test_attestation_data(59, 60);
             let result = service.sign_attestation(&data, &pk, &fork_schedule, &genesis_root).await;
             assert!(result.is_ok(), "first attestation should succeed");
@@ -5610,7 +5657,7 @@ mod tests {
             Ok(db) => {
                 // SQLite may open a corrupt file and surface the error on first query.
                 let service =
-                    SignerService::new(signer, Arc::new(db)).with_enablement(always_enabled());
+                    SignerService::for_test(signer, Arc::new(db)).with_enablement(always_enabled());
                 let data = create_test_attestation_data(60, 61);
                 let result =
                     service.sign_attestation(&data, &pk2, &fork_schedule, &genesis_root).await;
@@ -5663,7 +5710,7 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(DenyAllEnablement));
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
@@ -5690,7 +5737,7 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(DenyAllEnablement));
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
@@ -5718,7 +5765,7 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db));
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db));
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
 
@@ -5757,7 +5804,7 @@ mod tests {
             .check_and_record_block(&pubkey_hex, 50, Some(hex::encode([0xaa; 32])), &gvr)
             .expect("seed block row");
 
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(DenyAllEnablement));
         let fork_schedule = create_test_fork_schedule_for_attestation();
 
@@ -5819,7 +5866,7 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(AllowOnceThenDeny::new()));
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
@@ -5842,7 +5889,7 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
             .with_enablement(Arc::new(AllowOnceThenDeny::new()));
         let fork_schedule = create_test_fork_schedule_for_attestation();
         let genesis_root = [0xaa; 32];
@@ -5871,7 +5918,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         // Compressed, non-default schedule so an accidental hardcoded fork fails.
         let schedule = ForkSchedule {
@@ -6025,7 +6073,7 @@ mod tests {
         // Composite can be empty: non-slashable path uses sign_backend override.
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, slashing_db)
+        let service = SignerService::for_test(composite, slashing_db)
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(slow);
@@ -6052,7 +6100,8 @@ mod tests {
         let pubkey_bytes = pubkey.to_bytes();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         // Hold the per-validator lock. If sign_nonslashable tried to acquire it,
         // this would deadlock (tokio Mutex is not reentrant on the same task).
@@ -6079,8 +6128,8 @@ mod tests {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service =
-            SignerService::new(signer, Arc::clone(&slashing_db)).with_enablement(always_enabled());
+        let service = SignerService::for_test(signer, Arc::clone(&slashing_db))
+            .with_enablement(always_enabled());
 
         let schedule = create_test_fork_schedule();
         let gvr = [0xaa; 32];
@@ -6211,7 +6260,7 @@ mod tests {
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_secs(4),
             );
-            let service = SignerService::new(create_empty_composite_signer(), db)
+            let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
                 .with_sign_backend(backend);
 
@@ -6245,7 +6294,7 @@ mod tests {
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_millis(50),
             );
-            let service = SignerService::new(create_empty_composite_signer(), db)
+            let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
                 .with_sign_timeout(Duration::from_millis(50))
                 .with_sign_backend(slow);
@@ -6274,7 +6323,7 @@ mod tests {
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_secs(4),
             );
-            let service = SignerService::new(create_empty_composite_signer(), db)
+            let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
                 .with_sign_backend(empty);
 
@@ -6305,7 +6354,7 @@ mod tests {
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_secs(4),
             );
-            let service = SignerService::new(create_empty_composite_signer(), db)
+            let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
                 .with_sign_backend(failing);
 
@@ -6341,7 +6390,7 @@ mod tests {
             // Key material is irrelevant: the gate refuses before the BLS sign.
             let signer = create_test_composite_signer_with_key(SecretKey::generate());
             let db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-            let service = SignerService::new(signer, db); // no with_enablement
+            let service = SignerService::for_test(signer, db); // no with_enablement
 
             let results = vec![
                 ("randao", service.sign_randao_reveal(5, &pubkey, &schedule, &gvr).await),
@@ -6429,7 +6478,7 @@ mod tests {
         {
             let empty = create_empty_composite_signer();
             let db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-            let service = SignerService::new(empty, db).with_enablement(always_enabled());
+            let service = SignerService::for_test(empty, db).with_enablement(always_enabled());
             let unknown = SecretKey::generate().public_key();
 
             let results = vec![
@@ -6619,7 +6668,7 @@ mod tests {
         register_http_remote_marker(&composite, pk);
         let slow = make_slow_backend(secret_key, Duration::from_millis(400));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(composite, Arc::clone(&slashing_db))
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(slow);
@@ -6672,7 +6721,7 @@ mod tests {
         register_http_remote_marker(&composite, pubkey.to_bytes());
         let slow = make_slow_backend(secret_key, Duration::from_millis(400));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(composite, Arc::clone(&slashing_db))
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(slow);
@@ -6724,7 +6773,7 @@ mod tests {
             sleep: Duration::from_millis(400),
         });
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(composite, Arc::clone(&slashing_db))
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(slow);
@@ -6750,7 +6799,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled());
 
         assert_eq!(service.backend_kind(&pubkey), BackendKind::Unknown);
         assert_eq!(
@@ -6790,7 +6840,7 @@ mod tests {
         let composite = create_empty_composite_signer();
         register_http_remote_marker(&composite, pk);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(composite, Arc::clone(&slashing_db))
             .with_enablement(always_enabled())
             .with_sign_backend(Arc::new(LocalRejectSigner));
 
@@ -6845,7 +6895,7 @@ mod tests {
         }
 
         assert_eq!(
-            SignerService::new(Arc::clone(&composite), Arc::clone(&slashing_db))
+            SignerService::for_test(Arc::clone(&composite), Arc::clone(&slashing_db))
                 .backend_kind(&pubkey),
             BackendKind::InProcess
         );
@@ -6855,12 +6905,12 @@ mod tests {
         // is covered by pre-sign recheck using the same resolver Arc.)
         register_http_remote_marker(&composite, pk);
         assert_eq!(
-            SignerService::new(Arc::clone(&composite), Arc::clone(&slashing_db))
+            SignerService::for_test(Arc::clone(&composite), Arc::clone(&slashing_db))
                 .backend_kind(&pubkey),
             BackendKind::Unknown, // local + remote → fail-closed Unknown
         );
 
-        let service = SignerService::new(Arc::clone(&composite), Arc::clone(&slashing_db))
+        let service = SignerService::for_test(Arc::clone(&composite), Arc::clone(&slashing_db))
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(Arc::new(AlwaysTimeout));
@@ -6896,7 +6946,7 @@ mod tests {
         // Unknown → retain so first timeout commits the root; second same-root re-signs.
         let composite = create_empty_composite_signer();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, slashing_db)
+        let service = SignerService::for_test(composite, slashing_db)
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(once);
@@ -6931,7 +6981,7 @@ mod tests {
             })
         };
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, slashing_db)
+        let service = SignerService::for_test(composite, slashing_db)
             .with_enablement(always_enabled())
             .with_sign_timeout(Duration::from_millis(50))
             .with_sign_backend(once);
@@ -6966,7 +7016,7 @@ mod tests {
         register_http_remote_marker(&composite, pk_bytes);
         let failing: Arc<dyn Signer> = Arc::new(FailingRemoteSigner { pubkeys: vec![pk_bytes] });
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(composite, Arc::clone(&slashing_db))
+        let service = SignerService::for_test(composite, Arc::clone(&slashing_db))
             .with_enablement(always_enabled())
             .with_sign_backend(failing);
         assert_eq!(service.backend_kind(&pubkey), BackendKind::Remote);
@@ -7003,7 +7053,8 @@ mod tests {
         let pubkey = secret_key.public_key();
         let signer = create_test_composite_signer_with_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
-        let service = SignerService::new(signer, slashing_db).with_enablement(always_enabled());
+        let service =
+            SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
 
         let safe_before =
             RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::SAFE]).get();

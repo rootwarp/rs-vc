@@ -301,7 +301,8 @@ fn build(opts: Build) -> Harness {
     let gate = Arc::new(QuiescingEnablement::new(inner, Arc::clone(&registry)));
     let enablement: Arc<dyn SigningEnablement> = Arc::clone(&gate) as _;
     let signer = Arc::new(
-        SignerService::new(Arc::clone(&composite), Arc::clone(&db)).with_enablement(enablement),
+        SignerService::for_test(Arc::clone(&composite), Arc::clone(&db))
+            .with_enablement(enablement),
     );
     let park = if opts.park {
         let park = Park::new();

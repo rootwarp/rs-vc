@@ -277,8 +277,9 @@ mod tests {
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
         composite.add_local_key(secret_key);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("memory db"));
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        let signer = Arc::new(
+            SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
+        );
         VoluntaryExitManagerAdapter::new(
             beacon,
             signer,

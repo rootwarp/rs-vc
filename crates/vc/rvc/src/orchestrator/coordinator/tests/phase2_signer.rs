@@ -334,7 +334,7 @@ async fn run_capped_phase(slot: Slot, epoch: u64, shape: AggregateShape) {
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
-        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+        Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(60), 32));
     clock.set_slot_with_offset_ms(slot, 50_000);
     let config = create_test_config().with_dispatch_limits(
