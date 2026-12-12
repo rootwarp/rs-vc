@@ -14,8 +14,8 @@ use block_service::{BeaconBlockClient, BlockServiceError, BuilderConfig};
 use common::pipeline_fixture::{
     pipeline_fixture, FixtureBlockProduction, PipelineFixture, PipelineFixtureOpts, SLOTS_PER_EPOCH,
 };
-use metrics::definitions::{slot_phase_cache, tx_hold_kind, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS};
-use signer::metrics::RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS;
+use metrics::definitions::{slot_phase_cache, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS};
+use signer::metrics::tx_hold_kind;
 use slashing::SignedBlock;
 use timing::SlotClock;
 
@@ -34,11 +34,6 @@ fn proposer_fixture(production: FixtureBlockProduction) -> PipelineFixture {
         .with_proposer(true)
         .with_block_production(production),
     )
-}
-
-fn block_hold() -> (u64, f64) {
-    let hist = RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS.with_label_values(&[tx_hold_kind::BLOCK]);
-    (hist.get_sample_count(), hist.get_sample_sum())
 }
 
 fn cold_block_phase_offset() -> (u64, f64) {
@@ -96,7 +91,6 @@ async fn fixture_proposer_duty_produces_a_block_reserve() {
         "no block row before the proposal"
     );
 
-    let (hold_count_before, hold_sum_before) = block_hold();
     let (offset_count_before, offset_sum_before) = cold_block_phase_offset();
 
     let blocks = drive_proposal(&mut fixture).await;
@@ -113,13 +107,16 @@ async fn fixture_proposer_duty_produces_a_block_reserve() {
         "the reserve stores the block signing root committed with the row"
     );
 
-    let (hold_count_after, hold_sum_after) = block_hold();
-    let hold_samples = hold_count_after - hold_count_before;
-    let hold_ms = hold_sum_after - hold_sum_before;
+    let hold = fixture
+        .signer_metrics
+        .reserve_tx_hold_duration_ms
+        .with_label_values(&[tx_hold_kind::BLOCK]);
     assert_eq!(
-        hold_samples, 1,
+        hold.get_sample_count(),
+        1,
         "the block reserve is one conn-hold interval (reserve tx hold sample)"
     );
+    let hold_ms = hold.get_sample_sum();
     assert!(
         hold_ms.is_finite() && hold_ms >= 0.0,
         "conn-hold interval must be a duration, got {hold_ms} ms"

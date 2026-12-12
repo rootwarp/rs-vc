@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tracing::{error, info, warn};
 
-use crate::metrics::BN_MANAGER_METRICS;
+use crate::metrics::{BN_MANAGER_METRICS, SIGNER_METRICS, SLASHING_METRICS};
 use crate::orchestrator::dispatch::DispatchLimits;
 use crate::orchestrator::{OrchestratorConfig, PubkeyMap};
 use crate::quiesce::{QuiesceRegistry, QuiescingEnablement, TrackedKeys};
@@ -815,18 +815,17 @@ impl ServiceBuilder {
             );
         }
 
-        let (db, created_fresh) =
-            SlashingDb::open_with_create_info(path, signer::metrics::SLASHING_METRICS.clone())
-                .map_err(|e| {
-                    // Surface corrupt/empty as the dedicated config error for clearer
-                    // operator guidance; other slashing errors pass through unchanged.
-                    match e {
-                        slashing::SlashingError::CorruptOrEmpty { .. } => {
-                            ConfigError::SlashingDbCorrupt(path.clone())
-                        }
-                        other => ConfigError::SlashingDbError(other),
+        let (db, created_fresh) = SlashingDb::open_with_create_info(path, SLASHING_METRICS.clone())
+            .map_err(|e| {
+                // Surface corrupt/empty as the dedicated config error for clearer
+                // operator guidance; other slashing errors pass through unchanged.
+                match e {
+                    slashing::SlashingError::CorruptOrEmpty { .. } => {
+                        ConfigError::SlashingDbCorrupt(path.clone())
                     }
-                })?;
+                    other => ConfigError::SlashingDbError(other),
+                }
+            })?;
 
         // SEC-3 TOCTOU close: pre-open `path.exists()` can race with a disappearing
         // volume / concurrent delete. `open_with_create_info` reports whether it
@@ -884,7 +883,7 @@ impl ServiceBuilder {
         let enablement: Arc<dyn SigningEnablement> =
             Arc::new(QuiescingEnablement::new(enablement, Arc::clone(&registry)));
         let store = Arc::clone(&self.signer_store);
-        let signer = SignerService::new(composite_signer, slashing_db)
+        let signer = SignerService::new(composite_signer, slashing_db, SIGNER_METRICS.clone())
             .with_enablement(enablement)
             .with_store_gate(Arc::new(move |pubkey: &[u8; 48], duty: SigningDuty| {
                 store.get().is_none_or(|store| store_allows(store, pubkey, duty))
@@ -2549,6 +2548,26 @@ mod tests {
         let (signer, _quiesce_registry) = builder.build_signer(composite, slashing_db, enablement);
 
         assert!(signer.signer().public_keys().is_empty());
+    }
+
+    /// A second boot in one process must not register the families again, and
+    /// each boot reports on the registry that rvc serves. The labels
+    /// belong to this test only, so the count is exact under `cargo test` too.
+    #[test]
+    fn each_build_signer_reports_on_the_served_registry() {
+        let labels = ["two-boots", "two-boots", "two-boots"];
+        for _ in 0..2 {
+            let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
+            let db = Arc::new(SlashingDb::open_in_memory().unwrap());
+            let open: Arc<dyn SigningEnablement> = Arc::new(DoppelgangerDisabledByOperator);
+            let builder = ServiceBuilder::new(create_minimal_config());
+            let (signer, _registry) = builder.build_signer(composite, db, open);
+            signer.metrics().rejections.with_label_values(&labels).inc();
+        }
+
+        let served = metrics::REGISTRY.encode().unwrap();
+        let sample = "rvc_signer_rejections_total{reason=\"two-boots\",sign_type=\"two-boots\",version=\"two-boots\"} 2\n";
+        assert!(served.contains(sample), "{served}");
     }
 
     #[test]

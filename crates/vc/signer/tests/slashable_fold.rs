@@ -20,12 +20,10 @@ use crypto::{
 use eth_types::{AttestationData, Checkpoint, ForkSchedule, Root, SLOTS_PER_EPOCH};
 use rvc_signer::metrics::{
     attestation_sign_status, rejection_reason, rejection_sign_type, tx_hold_kind,
-    RVC_SIGNER_ATTESTATION_SIGNS_TOTAL, RVC_SIGNER_REJECTIONS_TOTAL,
-    RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS,
 };
 use rvc_signer::{
-    BackendKind, BeaconBlockHeaderFields, PreReserveBarrier, SignerError, SignerService,
-    SigningEnablement, SigningGate, ValidatorLockMap, ValidatorSigner,
+    BackendKind, BeaconBlockHeaderFields, PreReserveBarrier, SignerError, SignerMetrics,
+    SignerService, SigningEnablement, SigningGate, ValidatorLockMap, ValidatorSigner,
 };
 use slashing::SlashingDb;
 use tracing::field::{Field, Visit};
@@ -198,7 +196,6 @@ where
 /// `"local-vc"` on the VC path (RED if the fold unifies the CN).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_gate_and_service_produce_identical_slashing_rows_for_the_same_duty() {
-    let _metrics = SIGN_METRICS.read().await;
     let audit_cns = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry()
         .with(LevelFilter::INFO)
@@ -215,6 +212,7 @@ async fn test_gate_and_service_produce_identical_slashing_rows_for_the_same_duty
         common::always_allowed(),
         Arc::clone(&signer),
         Arc::new(ValidatorLockMap::new()),
+        SignerMetrics::for_test(),
     );
     let service = SignerService::for_test(signer, Arc::clone(&db_svc))
         .with_enablement(common::always_allowed());
@@ -722,8 +720,10 @@ async fn observe(
     Observed { result, span: span.fields, ops }
 }
 
-fn rejections(sign_type: &'static str, version: &'static str) -> u64 {
-    RVC_SIGNER_REJECTIONS_TOTAL
+fn rejections(service: &SignerService, sign_type: &str, version: &str) -> u64 {
+    service
+        .metrics()
+        .rejections
         .with_label_values(&[rejection_reason::UNSUPPORTED_TYPE, sign_type, version])
         .get()
 }
@@ -733,12 +733,9 @@ fn rejections(sign_type: &'static str, version: &'static str) -> u64 {
 /// the `sign_type` (from `op_name`) and `version` (from `fork_name`) labels.
 ///
 /// Green on the pre-fold facades; it pins them so the shared helper cannot
-/// drift. Rejection deltas are exact: nextest runs each test in its own
-/// process, and no other test in this binary records a rejection with the
-/// same labels.
+/// drift.
 #[tokio::test]
 async fn test_vc_slashable_spans_record_op_name_and_outcome() {
-    let _metrics = SIGN_METRICS.read().await;
     let result_of = |observed: &Observed| observed.span.get("slashing_result").cloned();
     for facade in [Facade::Attestation, Facade::Block, Facade::BlockHeader] {
         let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
@@ -792,7 +789,6 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
         };
         let label_cases = [below, ((GLOAS, 0), "gloas")];
         for (variant, ((epoch, slot_in_epoch), version)) in (1u8..).zip(label_cases) {
-            let before = rejections(facade.sign_type(), version);
             let rejected =
                 observe(facade, &rejecting, &pubkey, (epoch, slot_in_epoch, variant)).await;
             assert!(
@@ -806,7 +802,7 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
                 "{facade:?}: a backend rejection is not blocked"
             );
             assert_eq!(
-                rejections(facade.sign_type(), version) - before,
+                rejections(&rejecting, facade.sign_type(), version),
                 1,
                 "{facade:?}: one rejection labelled sign_type={}, version={version}",
                 facade.sign_type()
@@ -815,35 +811,22 @@ async fn test_vc_slashable_spans_record_op_name_and_outcome() {
     }
 }
 
-/// Every test in this binary that signs holds this lock: for write when it
-/// reads exact deltas of the shared sign metrics, for read otherwise. Plain
-/// `cargo test` runs the tests of a binary in one process, so the metrics are
-/// shared.
-static SIGN_METRICS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
-
 /// `[attestation tx holds, block tx holds, attestation signs]` recorded by the
 /// slashable hooks.
-fn hook_counts() -> [u64; 3] {
-    let tx_holds = |kind| {
-        RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS.with_label_values(&[kind]).get_sample_count()
-    };
+fn hook_counts(metrics: &SignerMetrics) -> [u64; 3] {
+    let tx_holds =
+        |kind| metrics.slashing_tx_hold_duration_ms.with_label_values(&[kind]).get_sample_count();
     [
         tx_holds(tx_hold_kind::ATTESTATION),
         tx_holds(tx_hold_kind::BLOCK),
-        RVC_SIGNER_ATTESTATION_SIGNS_TOTAL
-            .with_label_values(&[attestation_sign_status::SUCCESS])
-            .get(),
+        metrics.attestation_signs.with_label_values(&[attestation_sign_status::SUCCESS]).get(),
     ]
 }
 
 /// Each slashable `ValidatorSigner` method passes its own hooks. A block
 /// header records a block tx hold and no attestation sign.
-///
-/// The deltas are exact under nextest and under `cargo test`: this test holds
-/// [`SIGN_METRICS`] for write, so no other sign runs in this process.
 #[tokio::test]
 async fn test_vc_slashable_facades_record_their_own_hooks() {
-    let _metrics = SIGN_METRICS.write().await;
     for (facade, expected) in [
         (Facade::Attestation, [1, 0, 1]),
         (Facade::Block, [0, 1, 0]),
@@ -852,12 +835,11 @@ async fn test_vc_slashable_facades_record_their_own_hooks() {
         let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
         let service = SignerService::for_test(composite, common::open_db())
             .with_enablement(common::always_allowed());
-        let before = hook_counts();
         let (result, _) = facade.sign(&service, &pubkey, ELECTRA, 0, 1).await;
         assert!(result.is_ok(), "{facade:?}: {result:?}");
-        let delta: Vec<u64> = hook_counts().iter().zip(before).map(|(a, b)| a - b).collect();
         assert_eq!(
-            delta, expected,
+            hook_counts(service.metrics()),
+            expected,
             "{facade:?}: [attestation tx holds, block tx holds, attestation signs]"
         );
     }
@@ -867,7 +849,6 @@ async fn test_vc_slashable_facades_record_their_own_hooks() {
 /// and the source are in the Electra epoch before the Fulu target.
 #[tokio::test]
 async fn test_vc_attestation_fork_label_follows_the_target_epoch() {
-    let _metrics = SIGN_METRICS.read().await;
     let (pubkey, composite) = common::composite_with_key(SecretKey::generate());
     let service = SignerService::for_test(composite, common::open_db())
         .with_enablement(common::always_allowed())
@@ -879,12 +860,11 @@ async fn test_vc_attestation_fork_label_follows_the_target_epoch() {
         source: Checkpoint { epoch: FULU - 1, root: [0x11; 32] },
         target: Checkpoint { epoch: FULU, root: [0x22; 32] },
     };
-    let before = rejections(rejection_sign_type::ATTESTATION_DATA, "fulu");
     let result =
         service.sign_attestation(&data, &pubkey, &fork_boundary_schedule(), &FACADE_GVR).await;
     assert!(matches!(result, Err(SignerError::SigningFailed(_))), "{result:?}");
     assert_eq!(
-        rejections(rejection_sign_type::ATTESTATION_DATA, "fulu") - before,
+        rejections(&service, rejection_sign_type::ATTESTATION_DATA, "fulu"),
         1,
         "one rejection labelled with the fork of the target epoch"
     );
@@ -933,7 +913,6 @@ fn retained_blocks(db: &SlashingDb, pubkey: &PublicKey) -> usize {
 /// runs before that resolve, so a removal there makes both resolves discard.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_vc_backend_policy_retains_for_a_remote_seen_before_bls() {
-    let _metrics = SIGN_METRICS.read().await;
     let schedule = make_fork_schedule();
     const GVR: Root = [0x7a; 32];
     let open = |composite: &Arc<CompositeSigner>, db: &Arc<SlashingDb>| {

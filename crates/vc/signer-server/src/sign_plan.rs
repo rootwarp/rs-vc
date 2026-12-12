@@ -965,6 +965,7 @@ mod tests {
         let gate = crate::service::SignerServiceImpl::build_gate(
             std::sync::Arc::clone(&backend) as std::sync::Arc<dyn crate::backend::SigningBackend>,
             db,
+            crate::metrics::gate_metrics_for_test(),
         );
         let ctx = RequestCtx {
             client_cn: "test".into(),
@@ -984,6 +985,7 @@ mod tests {
         let gate = crate::service::SignerServiceImpl::build_gate(
             std::sync::Arc::clone(&backend) as std::sync::Arc<dyn crate::backend::SigningBackend>,
             std::sync::Arc::new(db),
+            crate::metrics::gate_metrics_for_test(),
         );
 
         for (input, _) in every_input() {
@@ -1089,6 +1091,7 @@ mod tests {
         let gate = crate::service::SignerServiceImpl::build_gate(
             std::sync::Arc::clone(&backend) as std::sync::Arc<dyn crate::backend::SigningBackend>,
             db,
+            crate::metrics::gate_metrics_for_test(),
         );
         let ctx = RequestCtx {
             client_cn: "test".into(),
@@ -1175,6 +1178,7 @@ mod tests {
         let gate = crate::service::SignerServiceImpl::build_gate(
             std::sync::Arc::clone(&backend) as std::sync::Arc<dyn crate::backend::SigningBackend>,
             db,
+            crate::metrics::gate_metrics_for_test(),
         );
         let ctx = RequestCtx {
             client_cn: "test".into(),
@@ -1262,6 +1266,7 @@ mod tests {
         let gate = crate::service::SignerServiceImpl::build_gate(
             std::sync::Arc::clone(&backend) as std::sync::Arc<dyn crate::backend::SigningBackend>,
             db,
+            crate::metrics::gate_metrics_for_test(),
         );
         let ctx = RequestCtx {
             client_cn: "test".into(),

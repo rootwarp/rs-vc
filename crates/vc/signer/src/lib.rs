@@ -284,6 +284,7 @@ pub use error::{classify, GateErrClass, SigningGateError};
 pub use fail_closed::FailClosedDefault;
 pub use gate::{SigningGate, AUDIT_CN_DEFAULT};
 pub use locks::ValidatorLockMap;
+pub use metrics::SignerMetrics;
 /// Shared duty-crate helpers (circuit breaker, …). Home for types that must not
 /// create peer domain edges (block-service must not depend on builder for this).
 pub use service_util::CircuitBreakerState;
@@ -570,6 +571,7 @@ pub struct SignerService {
     /// The validator store gate. With `None` (the default), the sign-start
     /// check reads only the doppelganger detection latch.
     store_gate: Option<StoreGate>,
+    metrics: Arc<SignerMetrics>,
 }
 
 /// Per-slot envelope reservation. In-flight is refused the same as signed so
@@ -947,7 +949,13 @@ impl SignerService {
     ///
     /// Signs use a **4-second** default timeout (matching `SigningGate`).
     /// Override with [`with_sign_timeout`](Self::with_sign_timeout).
-    pub fn new(signer: Arc<CompositeSigner>, slashing_db: Arc<SlashingDb>) -> Self {
+    ///
+    /// The service reports on `metrics` only.
+    pub fn new(
+        signer: Arc<CompositeSigner>,
+        slashing_db: Arc<SlashingDb>,
+        metrics: SignerMetrics,
+    ) -> Self {
         // Coerce CompositeSigner → dyn Signer for the shared sign backend.
         let sign_backend: Arc<dyn Signer> = signer.clone();
         Self {
@@ -965,15 +973,21 @@ impl SignerService {
             #[cfg(any(test, feature = "test-utils"))]
             nonslashable_barrier: parking_lot::Mutex::new(None),
             store_gate: None,
+            metrics: Arc::new(metrics),
         }
     }
 
-    /// [`Self::new`] for a test. A test calls this function, so a new argument
-    /// of [`Self::new`] changes only the production callers.
+    /// [`Self::new`] with [`SignerMetrics::for_test`]. [`Self::metrics`] reads
+    /// the counts.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn for_test(signer: Arc<CompositeSigner>, slashing_db: Arc<SlashingDb>) -> Self {
-        Self::new(signer, slashing_db)
+        Self::new(signer, slashing_db, SignerMetrics::for_test())
+    }
+
+    /// The metric handles that this service reports on.
+    pub fn metrics(&self) -> &SignerMetrics {
+        &self.metrics
     }
 
     /// Install a test barrier on later slashable signs.
@@ -1189,7 +1203,7 @@ impl SignerService {
         std::future::ready(()).await;
         let result = self.ensure_duty_enabled(pubkey, duty);
         if let Err(err) = &result {
-            crate::metrics::record_refusal(duty, err);
+            self.metrics.record_refusal(duty, err);
         }
         result
     }
@@ -1277,6 +1291,7 @@ impl SignerService {
             sign_timeout: self.sign_timeout,
             policy,
             hooks: Arc::new(req.hooks),
+            metrics: Arc::clone(&self.metrics),
             op_name: req.op_name,
             slashing_db: Arc::clone(&self.slashing_db),
             client_cn: AUDIT_CN_VC.to_string(),
@@ -1311,7 +1326,7 @@ impl SignerService {
                     );
                 }
                 let err = Self::map_gate_error(e, &req.pubkey_hex);
-                crate::metrics::record_refusal(req.kind.signing_duty(), &err);
+                self.metrics.record_refusal(req.kind.signing_duty(), &err);
                 Err(err)
             }
         }
@@ -1469,7 +1484,7 @@ impl SignerService {
                     signing_type = op_name,
                     "Signing failed"
                 );
-                crate::metrics::record_signing_error(
+                self.metrics.record_signing_error(
                     &e,
                     crate::metrics::sign_type_from_op_name(op_name),
                     crate::metrics::version_label(fork_name),
@@ -1478,7 +1493,7 @@ impl SignerService {
             }
         };
         if let Err(err) = &result {
-            crate::metrics::record_refusal(duty, err);
+            self.metrics.record_refusal(duty, err);
         }
         (result, dropped)
     }
@@ -1599,7 +1614,7 @@ impl ValidatorSigner for SignerService {
             pubkey_hex,
             op_name: "sign_attestation",
             signing_type: "attestation",
-            hooks: StandardSlashableHooks::attestation(),
+            hooks: StandardSlashableHooks::attestation(Arc::clone(&self.metrics)),
             kind: SlashableKind::Attestation { source_epoch, target_epoch },
             fork_name: ForkName::from_epoch(data.target.epoch, fork_schedule),
             signing_root,
@@ -1641,7 +1656,7 @@ impl ValidatorSigner for SignerService {
             pubkey_hex,
             op_name: "sign_block",
             signing_type: "block",
-            hooks: StandardSlashableHooks::block(),
+            hooks: StandardSlashableHooks::block(Arc::clone(&self.metrics)),
             kind: SlashableKind::Block { slot },
             fork_name: ForkName::from_epoch(slot / SLOTS_PER_EPOCH, fork_schedule),
             signing_root,
@@ -1720,7 +1735,7 @@ impl ValidatorSigner for SignerService {
             pubkey_hex,
             op_name: "sign_block_header",
             signing_type: "block",
-            hooks: StandardSlashableHooks::block(),
+            hooks: StandardSlashableHooks::block(Arc::clone(&self.metrics)),
             kind: SlashableKind::Block { slot },
             fork_name,
             signing_root,
@@ -1944,7 +1959,7 @@ impl ValidatorSigner for SignerService {
 
         let reserved = EnvelopeSlotGuard::reserve(&self.envelope_slots, pubkey.to_bytes(), slot);
         if let Err(err) = &reserved {
-            crate::metrics::record_refusal(SigningDuty::ExecutionPayloadEnvelope, err);
+            self.metrics.record_refusal(SigningDuty::ExecutionPayloadEnvelope, err);
         }
         let mut guard = reserved?;
         let (result, dropped) = self
@@ -2014,7 +2029,7 @@ impl ValidatorSigner for SignerService {
     ) -> Result<Signature, SignerError> {
         let epoch = aggregate_and_proof.aggregate.data.slot / SLOTS_PER_EPOCH;
         if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Electra {
-            crate::metrics::record_rejection(
+            self.metrics.record_rejection(
                 crate::metrics::rejection_reason::UNSUPPORTED_TYPE,
                 crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
                 crate::metrics::version_label(Some(ForkName::from_epoch(epoch, fork_schedule))),
@@ -2096,7 +2111,7 @@ impl ValidatorSigner for SignerService {
     ) -> Result<Signature, SignerError> {
         let epoch = aggregate_and_proof.aggregate.data.slot / SLOTS_PER_EPOCH;
         if ForkName::from_epoch(epoch, fork_schedule) >= ForkName::Gloas {
-            crate::metrics::record_rejection(
+            self.metrics.record_rejection(
                 crate::metrics::rejection_reason::UNSUPPORTED_TYPE,
                 crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
                 crate::metrics::version_label(Some(ForkName::from_epoch(epoch, fork_schedule))),
@@ -5042,8 +5057,10 @@ mod tests {
         }
     }
 
-    fn aggregate_rejections(fork: eth_types::ForkName) -> u64 {
-        crate::metrics::RVC_SIGNER_REJECTIONS_TOTAL
+    fn aggregate_rejections(service: &SignerService, fork: eth_types::ForkName) -> u64 {
+        service
+            .metrics()
+            .rejections
             .with_label_values(&[
                 crate::metrics::rejection_reason::UNSUPPORTED_TYPE,
                 crate::metrics::rejection_sign_type::AGGREGATE_AND_PROOF,
@@ -5066,7 +5083,6 @@ mod tests {
             (eth_types::ForkName::Fulu, schedule.fulu_fork_epoch),
         ] {
             let agg = create_test_aggregate_and_proof(epoch * SLOTS_PER_EPOCH);
-            let before = aggregate_rejections(fork);
             let err = service
                 .sign_aggregate_and_proof(&agg, &pubkey, &schedule, &[0xaa; 32])
                 .await
@@ -5075,7 +5091,7 @@ mod tests {
                 matches!(err, SignerError::UnsupportedDuty { duty: "aggregate_and_proof" }),
                 "{fork:?}: got {err:?}"
             );
-            assert_eq!(aggregate_rejections(fork), before + 1, "{fork:?}");
+            assert_eq!(aggregate_rejections(&service, fork), 1, "{fork:?}");
         }
     }
 
@@ -6259,6 +6275,7 @@ mod tests {
                 Arc::clone(&backend),
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_secs(4),
+                SignerMetrics::for_test(),
             );
             let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
@@ -6293,6 +6310,7 @@ mod tests {
                 Arc::clone(&slow),
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_millis(50),
+                SignerMetrics::for_test(),
             );
             let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
@@ -6322,6 +6340,7 @@ mod tests {
                 Arc::clone(&empty),
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_secs(4),
+                SignerMetrics::for_test(),
             );
             let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
@@ -6353,6 +6372,7 @@ mod tests {
                 Arc::clone(&failing),
                 Arc::new(ValidatorLockMap::new()),
                 Duration::from_secs(4),
+                SignerMetrics::for_test(),
             );
             let service = SignerService::for_test(create_empty_composite_signer(), db)
                 .with_enablement(always_enabled())
@@ -7043,11 +7063,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_all_signer_metrics_still_recorded_after_core_delegation() {
-        use crate::metrics::{
-            attestation_sign_status, slashing_result, tx_hold_kind,
-            RVC_SIGNER_ATTESTATION_SIGNS_TOTAL, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS,
-            RVC_SIGNING_DURATION_SECONDS, RVC_SLASHING_PROTECTION_CHECKS_TOTAL,
-        };
+        use crate::metrics::{attestation_sign_status, slashing_result, tx_hold_kind};
 
         let secret_key = SecretKey::generate();
         let pubkey = secret_key.public_key();
@@ -7055,20 +7071,6 @@ mod tests {
         let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
         let service =
             SignerService::for_test(signer, slashing_db).with_enablement(always_enabled());
-
-        let safe_before =
-            RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::SAFE]).get();
-        let blocked_before = RVC_SLASHING_PROTECTION_CHECKS_TOTAL
-            .with_label_values(&[slashing_result::BLOCKED])
-            .get();
-        let att_signs = |status| RVC_SIGNER_ATTESTATION_SIGNS_TOTAL.with_label_values(&[status]);
-        let att_ok_before = att_signs(attestation_sign_status::SUCCESS).get();
-        let att_blocked_before = att_signs(attestation_sign_status::BLOCKED).get();
-        let tx_hold_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-            .with_label_values(&[tx_hold_kind::ATTESTATION])
-            .get_sample_count();
-        let sign_dur_before =
-            RVC_SIGNING_DURATION_SECONDS.with_label_values(&[] as &[&str]).get_sample_count();
 
         let schedule = create_test_fork_schedule_for_attestation();
         let gvr = [0xaa; 32];
@@ -7083,38 +7085,46 @@ mod tests {
         let blocked = service.sign_attestation(&conflict, &pubkey, &schedule, &gvr).await;
         assert!(matches!(blocked, Err(SignerError::SlashingBlocked(_))));
 
-        // Global prometheus counters race with parallel tests — assert growth, not exact deltas.
-        assert!(
-            RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::SAFE]).get()
-                > safe_before,
-            "safe check metric must increment on success"
+        let metrics = service.metrics();
+        let checks = |result| metrics.slashing_protection_checks.with_label_values(&[result]).get();
+        assert_eq!((checks(slashing_result::SAFE), checks(slashing_result::BLOCKED)), (1, 1));
+        let signs = |status| metrics.attestation_signs.with_label_values(&[status]).get();
+        assert_eq!(
+            (signs(attestation_sign_status::SUCCESS), signs(attestation_sign_status::BLOCKED)),
+            (1, 1)
         );
-        assert!(
-            RVC_SLASHING_PROTECTION_CHECKS_TOTAL
-                .with_label_values(&[slashing_result::BLOCKED])
-                .get()
-                > blocked_before,
-            "blocked check metric must increment on slashing rejection"
-        );
-        assert!(
-            att_signs(attestation_sign_status::SUCCESS).get() > att_ok_before,
-            "attestation sign success counter must increment"
-        );
-        assert!(
-            att_signs(attestation_sign_status::BLOCKED).get() > att_blocked_before,
-            "attestation sign blocked counter must increment on slashing rejection"
-        );
-        assert!(
-            RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-                .with_label_values(&[tx_hold_kind::ATTESTATION])
-                .get_sample_count()
-                > tx_hold_before,
-            "tx-hold must observe stage paths"
-        );
-        assert!(
-            RVC_SIGNING_DURATION_SECONDS.with_label_values(&[] as &[&str]).get_sample_count()
-                > sign_dur_before,
-            "signing duration must observe successful sign"
-        );
+        let kind = [tx_hold_kind::ATTESTATION];
+        let holds = metrics.slashing_tx_hold_duration_ms.with_label_values(&kind);
+        assert_eq!(holds.get_sample_count(), 2, "the tx hold covers the safe and the blocked sign");
+        let reserves = metrics.reserve_tx_hold_duration_ms.with_label_values(&kind);
+        assert_eq!(reserves.get_sample_count(), 1, "only the safe sign reserved a row");
+        let durations = metrics.signing_duration_seconds.with_label_values(&[] as &[&str]);
+        assert_eq!(durations.get_sample_count(), 1, "only the safe sign completed");
+    }
+
+    /// Two services in one process: a sign moves only the registry of its own
+    /// service.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_service_reports_only_on_its_own_registry() {
+        let (own, other) = (common_metrics::Registry::new(), common_metrics::Registry::new());
+        let secret_key = SecretKey::generate();
+        let pubkey = secret_key.public_key();
+        let signer = create_test_composite_signer_with_key(secret_key);
+        let service = |registry| {
+            let db = Arc::new(SlashingDb::open_in_memory().expect("open db"));
+            let metrics = SignerMetrics::register(registry).expect("register");
+            SignerService::new(Arc::clone(&signer), db, metrics).with_enablement(always_enabled())
+        };
+        let (_idle, signing) = (service(&other), service(&own));
+        let (own_before, other_before) = (own.encode().unwrap(), other.encode().unwrap());
+        assert_eq!(own_before, other_before, "both registries start with the same zero children");
+
+        let schedule = create_test_fork_schedule_for_attestation();
+        let data = create_test_attestation_data(30, 31);
+        signing.sign_attestation(&data, &pubkey, &schedule, &[0xaa; 32]).await.expect("sign");
+
+        let own_after = own.encode().unwrap();
+        assert!(own_after.contains("rvc_signer_attestation_signs_total{status=\"success\"} 1\n"));
+        assert_eq!(other.encode().unwrap(), other_before);
     }
 }

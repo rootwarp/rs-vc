@@ -99,7 +99,11 @@ fn shared(genesis_fork_version: [u8; 4]) -> Shared {
     let (sk_backend, _) = test_keypair();
     let backend: Arc<dyn SigningBackend> = Arc::new(RealBackend::with_key(sk_backend));
     let db = Arc::new(slashing::SlashingDb::open_in_memory().expect("in-memory slashing DB"));
-    let gate = Arc::new(SignerServiceImpl::build_gate(Arc::clone(&backend), db));
+    let gate = Arc::new(SignerServiceImpl::build_gate(
+        Arc::clone(&backend),
+        db,
+        signer_server::metrics::gate_metrics_for_test(),
+    ));
     Shared { backend, gate, pubkey, sk, genesis_fork_version }
 }
 

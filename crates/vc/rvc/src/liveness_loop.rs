@@ -6736,6 +6736,7 @@ mod tests {
                 sign_timeout: CHILD_WATCHDOG,
                 policy: signer::TimeoutPolicySource::Fixed(signer::TimeoutPolicy::DiscardStagedRow),
                 hooks: Arc::new(signer::NoopSignHooks),
+                metrics: Arc::new(signer::SignerMetrics::for_test()),
                 op_name: "hung_keystore_exit_child",
                 slashing_db: db,
                 client_cn: "local-vc".to_string(),

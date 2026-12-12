@@ -21,7 +21,7 @@ use eth_types::Root;
 use observability::logging::TruncatedPubkey;
 use rvc_signer::{
     require_beacon_admission_scope, with_beacon_admission, BeaconAdmission, OfflineExitEnablement,
-    SigningGate, SigningGateError, ValidatorLockMap,
+    SignerMetrics, SigningGate, SigningGateError, ValidatorLockMap,
 };
 use slashing::SlashingDb;
 
@@ -97,6 +97,7 @@ impl Fixture {
             Arc::clone(&signer) as Arc<dyn Signer>,
             Arc::clone(&locks),
             Duration::from_secs(4),
+            SignerMetrics::for_test(),
         ));
         Self { pubkey, gate, db, locks, signer }
     }

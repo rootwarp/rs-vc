@@ -9,11 +9,8 @@ use std::time::Duration;
 use crypto::{KeyManager, LocalSigner, PublicKey, SecretKey};
 use doppelganger::SigningEnablement;
 use eth_types::Root;
-use rvc_signer::metrics::{
-    slashing_result, tx_hold_kind, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS,
-    RVC_SIGNING_DURATION_SECONDS, RVC_SLASHING_PROTECTION_CHECKS_TOTAL,
-};
-use rvc_signer::{SigningGate, SigningGateError, ValidatorLockMap};
+use rvc_signer::metrics::{slashing_result, tx_hold_kind};
+use rvc_signer::{SignerMetrics, SigningGate, SigningGateError, ValidatorLockMap};
 
 const GVR: Root = [0xa5; 32];
 
@@ -40,31 +37,24 @@ async fn test_gate_metrics_recorded_on_success_and_on_block() {
     let db = common::open_db();
     let (pubkey, gate) = common::gate_allowed(SecretKey::generate(), Arc::clone(&db));
 
-    let safe_before =
-        RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::SAFE]).get();
-    let blocked_before =
-        RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::BLOCKED]).get();
-    let hold_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::BLOCK])
-        .get_sample_count();
-    let dur_before =
-        RVC_SIGNING_DURATION_SECONDS.with_label_values(&[] as &[&str]).get_sample_count();
+    let metrics = gate.metrics();
+    let checks = |result| metrics.slashing_protection_checks.with_label_values(&[result]).get();
+    let holds = || {
+        let kind = [tx_hold_kind::BLOCK];
+        metrics.slashing_tx_hold_duration_ms.with_label_values(&kind).get_sample_count()
+    };
+    let durations = || {
+        let histogram = metrics.signing_duration_seconds.with_label_values(&[] as &[&str]);
+        histogram.get_sample_count()
+    };
 
     // Success path.
     let ok = gate.sign_block(&pubkey, 100, [0x01; 32], GVR, "test").await;
     assert!(ok.is_ok(), "first sign_block must succeed: {ok:?}");
 
-    let safe_after =
-        RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::SAFE]).get();
-    let hold_after = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::BLOCK])
-        .get_sample_count();
-    let dur_after =
-        RVC_SIGNING_DURATION_SECONDS.with_label_values(&[] as &[&str]).get_sample_count();
-
-    assert!(safe_after > safe_before, "safe check metric must increment on success");
-    assert!(hold_after > hold_before, "tx-hold metric must increment on success");
-    assert!(dur_after > dur_before, "signing duration metric must increment on success");
+    assert_eq!(checks(slashing_result::SAFE), 1, "one safe check on success");
+    assert_eq!(checks(slashing_result::BLOCKED), 0);
+    assert_eq!((holds(), durations()), (1, 1), "one tx hold and one duration on success");
 
     // Blocked path (double proposal, different root).
     let blocked = gate.sign_block(&pubkey, 100, [0x02; 32], GVR, "test").await;
@@ -73,12 +63,9 @@ async fn test_gate_metrics_recorded_on_success_and_on_block() {
         "conflicting block must be SlashingBlocked: {blocked:?}"
     );
 
-    let blocked_after =
-        RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::BLOCKED]).get();
-    assert!(
-        blocked_after > blocked_before,
-        "blocked check metric must increment on slashing rejection"
-    );
+    assert_eq!(checks(slashing_result::SAFE), 1);
+    assert_eq!(checks(slashing_result::BLOCKED), 1, "one blocked check on slashing rejection");
+    assert_eq!((holds(), durations()), (2, 1), "a blocked sign has a tx hold and no duration");
 }
 
 /// Gate re-checks enablement under the per-validator lock (Safe→Detected TOCTOU).
@@ -102,6 +89,7 @@ async fn test_gate_reenables_check_under_lock() {
         Arc::clone(&enablement) as Arc<dyn SigningEnablement>,
         signer,
         Arc::clone(&locks),
+        SignerMetrics::for_test(),
     );
 
     // Hold the lock so sign_block waits after its outer enablement check.

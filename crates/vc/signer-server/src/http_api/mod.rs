@@ -231,8 +231,11 @@ pub(crate) mod test_support {
     /// `/publicKeys` paths never invoke it.
     pub fn test_state(backend: Arc<dyn SigningBackend>) -> Web3SignerState {
         let db = Arc::new(slashing::SlashingDb::open_in_memory().expect("in-memory slashing DB"));
-        let gate =
-            Arc::new(crate::service::SignerServiceImpl::build_gate(Arc::clone(&backend), db));
+        let gate = Arc::new(crate::service::SignerServiceImpl::build_gate(
+            Arc::clone(&backend),
+            db,
+            crate::metrics::gate_metrics_for_test(),
+        ));
         Web3SignerState {
             gate,
             backend,

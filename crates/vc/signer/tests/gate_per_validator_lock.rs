@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crypto::SecretKey;
 use eth_types::Root;
-use rvc_signer::{SigningGate, ValidatorLockMap};
+use rvc_signer::{SignerMetrics, SigningGate, ValidatorLockMap};
 
 const GVR: Root = [0xd3; 32];
 
@@ -49,6 +49,7 @@ async fn test_sign_block_per_validator_lock_serializes_concurrent_calls() {
             common::always_allowed(),
             Arc::clone(&signer),
             Arc::clone(&lock_map),
+            SignerMetrics::for_test(),
         )
         .with_sign_timeout(std::time::Duration::from_secs(60)),
     );

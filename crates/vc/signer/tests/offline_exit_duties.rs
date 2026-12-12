@@ -20,12 +20,10 @@ use eth_types::{
     PayloadAttestationData, ProposerPreferences, Root, SyncCommitteeContribution,
     ValidatorRegistrationV1, VoluntaryExit, SLOTS_PER_EPOCH,
 };
-use rvc_signer::metrics::{
-    rejection_reason, rejection_sign_type, version_label, RVC_SIGNER_REJECTIONS_TOTAL,
-};
+use rvc_signer::metrics::{rejection_reason, rejection_sign_type, version_label};
 use rvc_signer::{
-    BeaconBlockHeaderFields, OfflineExitEnablement, SignerError, SignerService, SigningGate,
-    SigningGateError, ValidatorLockMap, ValidatorSigner,
+    BeaconBlockHeaderFields, OfflineExitEnablement, SignerError, SignerMetrics, SignerService,
+    SigningGate, SigningGateError, ValidatorLockMap, ValidatorSigner,
 };
 use slashing::SlashingDb;
 
@@ -289,6 +287,7 @@ fn gate_for(signer: Arc<CompositeSigner>, enablement: Arc<dyn SigningEnablement>
         counter,
         Arc::new(ValidatorLockMap::new()),
         Duration::from_secs(4),
+        SignerMetrics::for_test(),
     );
     WiredGate { gate, db, calls }
 }
@@ -384,10 +383,9 @@ impl Signer for UnsupportedType {
     }
 }
 
-/// The counter only grows, so callers compare with `>`. Each surface uses its
-/// own `version` label, and no other test in this binary records a rejection.
-fn unsupported_type_rejections(sign_type: &str, version: &str) -> u64 {
-    RVC_SIGNER_REJECTIONS_TOTAL
+fn unsupported_type_rejections(metrics: &SignerMetrics, sign_type: &str, version: &str) -> u64 {
+    metrics
+        .rejections
         .with_label_values(&[rejection_reason::UNSUPPORTED_TYPE, sign_type, version])
         .get()
 }
@@ -403,20 +401,20 @@ async fn test_signer_service_selection_proof_rejection_is_labelled_aggregation_s
     let slot = 12 * SLOTS_PER_EPOCH;
     let version = version_label(Some(ForkName::Electra));
 
-    let attester = unsupported_type_rejections(rejection_sign_type::AGGREGATION_SLOT, version);
     let result = svc.sign_selection_proof(slot, &pk, &fs, &GVR).await;
     assert!(result.is_err(), "the backend refuses: {result:?}");
-    assert!(
-        unsupported_type_rejections(rejection_sign_type::AGGREGATION_SLOT, version) > attester,
+    assert_eq!(
+        unsupported_type_rejections(svc.metrics(), rejection_sign_type::AGGREGATION_SLOT, version),
+        1,
         "SignerService::sign_selection_proof must count under aggregation_slot"
     );
 
     let sync_label = rejection_sign_type::SYNC_AGGREGATOR_SELECTION_DATA;
-    let sync = unsupported_type_rejections(sync_label, version);
     let result = svc.sign_sync_committee_selection_proof(slot, 1, &pk, &fs, &GVR).await;
     assert!(result.is_err(), "the backend refuses: {result:?}");
-    assert!(
-        unsupported_type_rejections(sync_label, version) > sync,
+    assert_eq!(
+        unsupported_type_rejections(svc.metrics(), sync_label, version),
+        1,
         "SignerService::sign_sync_committee_selection_proof must count under {sync_label}"
     );
 }
@@ -430,23 +428,24 @@ async fn test_signing_gate_selection_proof_rejection_is_labelled_aggregation_slo
         Arc::new(UnsupportedType),
         Arc::new(ValidatorLockMap::new()),
         Duration::from_secs(4),
+        SignerMetrics::for_test(),
     );
     let version = rejection_reason::UNKNOWN;
 
-    let attester = unsupported_type_rejections(rejection_sign_type::AGGREGATION_SLOT, version);
     let result = gate.sign_selection_proof(&pk, [0x42; 32]).await;
     assert!(result.is_err(), "the backend refuses: {result:?}");
-    assert!(
-        unsupported_type_rejections(rejection_sign_type::AGGREGATION_SLOT, version) > attester,
+    assert_eq!(
+        unsupported_type_rejections(gate.metrics(), rejection_sign_type::AGGREGATION_SLOT, version),
+        1,
         "SigningGate::sign_selection_proof must count under aggregation_slot"
     );
 
     let sync_label = rejection_sign_type::SYNC_AGGREGATOR_SELECTION_DATA;
-    let sync = unsupported_type_rejections(sync_label, version);
     let result = gate.sign_sync_committee_selection_proof(&pk, [0x42; 32]).await;
     assert!(result.is_err(), "the backend refuses: {result:?}");
-    assert!(
-        unsupported_type_rejections(sync_label, version) > sync,
+    assert_eq!(
+        unsupported_type_rejections(gate.metrics(), sync_label, version),
+        1,
         "SigningGate::sign_sync_committee_selection_proof must count under {sync_label}"
     );
 }

@@ -47,10 +47,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::metrics::{
-    attestation_sign_status, record_signing_error, sign_type_from_op_name, slashing_result,
-    tx_hold_kind, version_label, RVC_SIGNER_ATTESTATION_SIGNS_TOTAL,
-    RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS, RVC_SIGNING_DURATION_SECONDS,
-    RVC_SLASHING_PROTECTION_CHECKS_TOTAL, RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS,
+    attestation_sign_status, sign_type_from_op_name, slashing_result, tx_hold_kind, version_label,
+    SignerMetrics,
 };
 use crypto::{PublicKey, Signature, Signer, SigningError};
 use doppelganger::SigningEnablement;
@@ -505,6 +503,7 @@ impl SignHooks for NoopSignHooks {
 /// | `rvc_signing_duration_seconds` | (none) |
 /// | `rvc_signer_attestation_signs_total` | `status=success\|blocked` (attestation only) |
 pub struct StandardSlashableHooks {
+    metrics: Arc<SignerMetrics>,
     tx_kind: &'static str,
     is_attestation: bool,
 }
@@ -512,41 +511,47 @@ pub struct StandardSlashableHooks {
 impl StandardSlashableHooks {
     /// Hooks for block-proposal signs.
     #[must_use]
-    pub fn block() -> Self {
-        Self { tx_kind: tx_hold_kind::BLOCK, is_attestation: false }
+    pub fn block(metrics: Arc<SignerMetrics>) -> Self {
+        Self { metrics, tx_kind: tx_hold_kind::BLOCK, is_attestation: false }
     }
 
     /// Hooks for attestation signs.
     #[must_use]
-    pub fn attestation() -> Self {
-        Self { tx_kind: tx_hold_kind::ATTESTATION, is_attestation: true }
+    pub fn attestation(metrics: Arc<SignerMetrics>) -> Self {
+        Self { metrics, tx_kind: tx_hold_kind::ATTESTATION, is_attestation: true }
     }
 }
 
 impl SignHooks for StandardSlashableHooks {
     fn on_stage_safe(&self) {
-        RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::SAFE]).inc();
+        self.metrics.slashing_protection_checks.with_label_values(&[slashing_result::SAFE]).inc();
     }
 
     fn on_stage_blocked(&self) {
-        RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::BLOCKED]).inc();
+        self.metrics
+            .slashing_protection_checks
+            .with_label_values(&[slashing_result::BLOCKED])
+            .inc();
         if self.is_attestation {
-            RVC_SIGNER_ATTESTATION_SIGNS_TOTAL
+            self.metrics
+                .attestation_signs
                 .with_label_values(&[attestation_sign_status::BLOCKED])
                 .inc();
         }
     }
 
     fn on_tx_hold_ms(&self, ms: f64) {
-        RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS.with_label_values(&[self.tx_kind]).observe(ms);
+        self.metrics.slashing_tx_hold_duration_ms.with_label_values(&[self.tx_kind]).observe(ms);
     }
 
     fn on_success(&self, duration: Duration) {
-        RVC_SIGNING_DURATION_SECONDS
+        self.metrics
+            .signing_duration_seconds
             .with_label_values(&[] as &[&str])
             .observe(duration.as_secs_f64());
         if self.is_attestation {
-            RVC_SIGNER_ATTESTATION_SIGNS_TOTAL
+            self.metrics
+                .attestation_signs
                 .with_label_values(&[attestation_sign_status::SUCCESS])
                 .inc();
         }
@@ -573,6 +578,8 @@ pub struct SlashableSignSession {
     /// When present, re-evaluated immediately before BLS sign; Retain wins.
     policy_recheck: Option<Arc<dyn Fn() -> TimeoutPolicy + Send + Sync>>,
     hooks: Arc<dyn SignHooks>,
+    /// The reserve hold and the backend rejections, which `hooks` does not see.
+    metrics: Arc<SignerMetrics>,
     op_name: &'static str,
     /// Used by [`Self::reserve_then_sign`] to build [`PubkeyScopedDb`] for
     /// `reconcile_unsigned` (C2 / ARCH-5g). Unused by `stage_then_sign`.
@@ -612,6 +619,7 @@ impl SlashableSignSession {
         policy_recheck: Option<Arc<dyn Fn() -> TimeoutPolicy + Send + Sync>>,
         slashing_db: Arc<SlashingDb>,
         hooks: Arc<dyn SignHooks>,
+        metrics: Arc<SignerMetrics>,
         op_name: &'static str,
     ) -> Self {
         let pubkey_bytes = pubkey.to_bytes();
@@ -625,6 +633,7 @@ impl SlashableSignSession {
             policy,
             policy_recheck,
             hooks,
+            metrics,
             op_name,
             slashing_db,
             // Tests that pass a raw db still reconcile via a scoped handle.
@@ -780,7 +789,8 @@ impl SlashableSignSession {
                 let reserve_ms =
                     reserve_end.saturating_duration_since(tx_start).as_secs_f64() * 1000.0;
                 let kind_label = reservation_metric_kind(r.kind);
-                RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS
+                self.metrics
+                    .reserve_tx_hold_duration_ms
                     .with_label_values(&[kind_label])
                     .observe(reserve_ms);
                 #[cfg(any(test, feature = "test-utils"))]
@@ -932,7 +942,7 @@ impl SlashableSignSession {
     }
 
     fn record_backend_rejection(&self, err: &SigningError) {
-        record_signing_error(
+        self.metrics.record_signing_error(
             err,
             sign_type_from_op_name(self.op_name),
             version_label(self.fork_name),
@@ -1212,6 +1222,8 @@ pub struct SignSlashableRequest<'a> {
     /// Explicit policy source — no `Default` (see [`TimeoutPolicy`] / [`TimeoutPolicySource`]).
     pub policy: TimeoutPolicySource,
     pub hooks: Arc<dyn SignHooks>,
+    /// Handles for the reserve hold and for the backend rejections.
+    pub metrics: Arc<SignerMetrics>,
     pub op_name: &'static str,
     /// Slashing DB used to build `PubkeyScopedDb` on the blocking thread.
     pub slashing_db: Arc<SlashingDb>,
@@ -1504,6 +1516,7 @@ where
         policy,
         policy_recheck,
         hooks: req.hooks,
+        metrics: req.metrics,
         op_name,
         slashing_db: Arc::clone(&req.slashing_db),
         client_cn: req.client_cn,
@@ -1680,6 +1693,7 @@ mod tests {
             sign_timeout: TEST_TIMEOUT,
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::RetainStagedRow),
             hooks,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_retain",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -1756,6 +1770,7 @@ mod tests {
             sign_timeout: Duration::from_secs(4),
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::RetainStagedRow),
             hooks,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_local_rejected",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -1796,6 +1811,7 @@ mod tests {
             sign_timeout: Duration::from_secs(4),
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::RetainStagedRow),
             hooks,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_retain_remote_err",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -1846,6 +1862,7 @@ mod tests {
             sign_timeout: TEST_TIMEOUT,
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
             hooks,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_discard",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -1888,6 +1905,7 @@ mod tests {
             sign_timeout: Duration::from_secs(4),
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
             hooks: hooks_c,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_hooks",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -1950,6 +1968,7 @@ mod tests {
             sign_timeout: Duration::from_secs(4),
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
             hooks: Arc::clone(&hooks) as Arc<dyn SignHooks>,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_source_above_target",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -2065,6 +2084,7 @@ mod tests {
                     sign_timeout: Duration::from_secs(4),
                     policy,
                     hooks,
+                    metrics: Arc::new(SignerMetrics::for_test()),
                     op_name: "test_parked_sign",
                     slashing_db: db,
                     client_cn: "test".into(),
@@ -2337,6 +2357,7 @@ mod tests {
                     sign_timeout: Duration::from_secs(4),
                     policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
                     hooks: Arc::clone(&hooks) as Arc<dyn SignHooks>,
+                    metrics: Arc::new(SignerMetrics::for_test()),
                     op_name: "test_missing_scope",
                     slashing_db: Arc::clone(&db),
                     client_cn: "test".into(),
@@ -2463,6 +2484,7 @@ mod tests {
                 sign_timeout: Duration::from_secs(4),
                 policy: TimeoutPolicySource::ResolveUnderLock(Arc::new(resolve)),
                 hooks: Arc::clone(&hooks) as Arc<dyn SignHooks>,
+                metrics: Arc::new(SignerMetrics::for_test()),
                 op_name: "test_after_reserve",
                 slashing_db: Arc::clone(&db),
                 client_cn: "test".into(),
@@ -2796,6 +2818,7 @@ mod tests {
             sign_timeout: Duration::from_secs(4),
             policy: TimeoutPolicySource::Fixed(TimeoutPolicy::DiscardStagedRow),
             hooks: Arc::new(NoopSignHooks),
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_panic",
             slashing_db: Arc::clone(&db),
             client_cn: "test".into(),
@@ -3118,6 +3141,7 @@ mod tests {
             policy,
             policy_recheck,
             hooks,
+            metrics: Arc::new(SignerMetrics::for_test()),
             op_name: "test_reserve_then_sign",
             slashing_db,
             client_cn: "test".to_string(),

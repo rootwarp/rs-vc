@@ -5,7 +5,8 @@ use super::*;
 // --- Issue 1.3: Slashing protection integration test ---
 
 /// Builds an orchestrator with a shared SlashingDb for slashing integration tests.
-/// Returns the orchestrator, handle, pubkey hex, capturing submitter, and clock.
+/// Returns the orchestrator, handle, pubkey hex, capturing submitter, clock,
+/// and the metrics of the signer.
 async fn build_slashing_integration_orchestrator(
     mock_server_uri: &str,
     initial_slot: u64,
@@ -16,6 +17,7 @@ async fn build_slashing_integration_orchestrator(
     String,
     Arc<CapturingSubmitter>,
     Arc<MockSlotClock>,
+    signer::SignerMetrics,
 ) {
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     clock.set_slot(initial_slot);
@@ -35,6 +37,7 @@ async fn build_slashing_integration_orchestrator(
     let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
+    let signer_metrics = signer.metrics().clone();
 
     let capturing_submitter = Arc::new(CapturingSubmitter::new());
     let propagator = Arc::new(Propagator::for_test(capturing_submitter.clone()));
@@ -63,7 +66,7 @@ async fn build_slashing_integration_orchestrator(
         pubkey_map,
     ));
 
-    (orchestrator, handle, pubkey_hex, capturing_submitter, clock)
+    (orchestrator, handle, pubkey_hex, capturing_submitter, clock, signer_metrics)
 }
 
 /// Mounts attester duties for multiple slots in a single response.
@@ -145,7 +148,7 @@ async fn test_double_vote_rejected_through_full_pipeline() {
     let slot_2 = 193u64;
     let epoch = slot_1 / SLOTS_PER_EPOCH;
 
-    let (orchestrator, _handle, pubkey_hex, capturing, clock) =
+    let (orchestrator, _handle, pubkey_hex, capturing, clock, _) =
         build_slashing_integration_orchestrator(&mock_server.uri(), slot_1, slashing_db).await;
 
     // Mount duties for both slots in a single response
@@ -210,13 +213,13 @@ async fn test_double_vote_rejected_through_full_pipeline() {
 #[tokio::test]
 async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcome() {
     use crate::metrics::attestation_status;
-    use signer::metrics::{refusal_reason, RVC_SIGNER_REFUSALS_TOTAL};
+    use signer::metrics::refusal_reason;
 
     let mock_server = wiremock::MockServer::start().await;
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let (slot_1, slot_2) = (192u64, 193u64);
 
-    let (orchestrator, _handle, pubkey_hex, capturing, clock) =
+    let (orchestrator, _handle, pubkey_hex, capturing, clock, signer_metrics) =
         build_slashing_integration_orchestrator(&mock_server.uri(), slot_1, slashing_db).await;
     mount_multi_slot_duties(&mock_server, &[slot_1, slot_2], &pubkey_hex).await;
     mount_attestation_data_with_epochs(&mock_server, slot_1, 5, 6).await;
@@ -229,7 +232,8 @@ async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcom
             .map(|status| attestations.with_label_values(&[status]).get())
     };
     let refused = || {
-        RVC_SIGNER_REFUSALS_TOTAL
+        signer_metrics
+            .refusals
             .with_label_values(&["attestation", refusal_reason::SLASHING_PROTECTION])
             .get()
     };
@@ -243,7 +247,8 @@ async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcom
         "the published attestation must count as a beacon node success"
     );
 
-    let (before_outcomes, before_refused) = (outcomes(), refused());
+    assert_eq!(refused(), 0, "the published attestation is not a refusal");
+    let before_outcomes = outcomes();
     clock.set_slot(slot_2);
     let refusal = orchestrator.process_slot(slot_2).await.unwrap();
     assert!(
@@ -252,6 +257,6 @@ async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcom
         refusal[0].outcome
     );
     assert_eq!(capturing.captured().len(), 1, "the refused attestation must not be submitted");
-    assert_eq!(refused(), before_refused + 1, "one refusal in the signer");
+    assert_eq!(refused(), 1, "one refusal in the signer");
     assert_eq!(outcomes(), before_outcomes, "no beacon node success or failure");
 }

@@ -90,7 +90,11 @@ fn service() -> (SignerService, PublicKey) {
     keys.insert(secret_key);
     let signer = Arc::new(CompositeSigner::new(LocalSigner::new(keys)));
     let db = Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing DB"));
-    (SignerService::new(signer, db).with_enablement(Arc::new(Enabled)), pubkey)
+    (
+        SignerService::new(signer, db, signer_server::metrics::gate_metrics_for_test())
+            .with_enablement(Arc::new(Enabled)),
+        pubkey,
+    )
 }
 
 /// RSA N7: with no admission scope, a sign follows the missing-scope rule of

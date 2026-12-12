@@ -46,7 +46,11 @@ fn shared_with(
     let (sk, pubkey) = test_keypair();
     let backend: Arc<dyn SigningBackend> = Arc::new(RealSigningBackend::with_key(sk));
     let db = Arc::new(db);
-    let gate = Arc::new(SignerServiceImpl::build_gate(Arc::clone(&backend), db));
+    let gate = Arc::new(SignerServiceImpl::build_gate(
+        Arc::clone(&backend),
+        db,
+        crate::metrics::gate_metrics_for_test(),
+    ));
     (backend, gate, pubkey)
 }
 

@@ -41,8 +41,8 @@ use grpc_signer::{
 };
 use prost::Message;
 use rvc_signer::{
-    always_enabled, BackendKind, BeaconBlockHeaderFields, SignerError, SignerService,
-    TimeoutPolicy, ValidatorSigner,
+    always_enabled, BackendKind, BeaconBlockHeaderFields, SignerError, SignerMetrics,
+    SignerService, TimeoutPolicy, ValidatorSigner,
 };
 use slashing::SlashingDb;
 use tokio::net::TcpListener;
@@ -1211,8 +1211,12 @@ async fn in_process_signer_server_signs_electra_and_fulu_aggregates() {
     km.insert(SecretKey::from_bytes(&sk.to_bytes()).unwrap());
     let backend = Arc::new(MemBackend { km });
     let db = open_db();
-    let impl_svc =
-        signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), db);
+    let impl_svc = signer_server::service::SignerServiceImpl::new_v2(
+        backend,
+        "test".to_string(),
+        db,
+        SignerMetrics::for_test(),
+    );
 
     allow_insecure();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1522,8 +1526,12 @@ async fn test_in_process_signer_server_attestation_via_facade() {
     km.insert(SecretKey::from_bytes(&sk.to_bytes()).unwrap());
     let backend = Arc::new(MemBackend { km });
     let db = open_db();
-    let impl_svc =
-        signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), db);
+    let impl_svc = signer_server::service::SignerServiceImpl::new_v2(
+        backend,
+        "test".to_string(),
+        db,
+        SignerMetrics::for_test(),
+    );
 
     let (addr, _handle) = serve(
         tonic::transport::Server::builder()
@@ -1570,6 +1578,7 @@ async fn signer_server_signs_the_blocks_of_each_network_and_of_a_devnet() {
             Arc::new(MemBackend { km }),
             "test".to_string(),
             open_db(),
+            SignerMetrics::for_test(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1627,8 +1636,12 @@ async fn test_gloas_vc_path_reaches_in_process_signer_server() {
     km.insert(SecretKey::from_bytes(&sk.to_bytes()).unwrap());
     let backend = Arc::new(MemBackend { km });
     let db = open_db();
-    let impl_svc =
-        signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), db);
+    let impl_svc = signer_server::service::SignerServiceImpl::new_v2(
+        backend,
+        "test".to_string(),
+        db,
+        SignerMetrics::for_test(),
+    );
 
     let (addr, _handle) = serve(
         tonic::transport::Server::builder()
@@ -1745,8 +1758,12 @@ async fn test_local_and_grpc_envelope_signatures_match() {
     let mut km = KeyManager::new();
     km.insert(SecretKey::from_bytes(&sk.to_bytes()).unwrap());
     let backend = Arc::new(MemBackend { km });
-    let impl_svc =
-        signer_server::service::SignerServiceImpl::new_v2(backend, "test".to_string(), open_db());
+    let impl_svc = signer_server::service::SignerServiceImpl::new_v2(
+        backend,
+        "test".to_string(),
+        open_db(),
+        SignerMetrics::for_test(),
+    );
     let (addr, _handle) = serve(
         tonic::transport::Server::builder()
             .add_service(signer_server::SignerServiceServerV2::new(impl_svc)),

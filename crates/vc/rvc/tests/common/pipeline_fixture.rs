@@ -36,7 +36,7 @@ use rvc::orchestrator::{
     DutyOrchestrator, OrchestratorConfig, OrchestratorDeps, OrchestratorHandle, PubkeyMap,
 };
 use signer::CircuitBreakerState;
-use signer::{always_enabled, SignerService};
+use signer::{always_enabled, SignerMetrics, SignerService};
 use slashing::SlashingDb;
 use timing::MockSlotClock;
 use tokio::sync::watch;
@@ -1046,6 +1046,8 @@ pub struct PipelineFixture {
     pub duty_tracker: Arc<DutyTracker>,
     pub pubkey_map: PubkeyMap,
     pub composite_signer: Arc<CompositeSigner>,
+    /// Handles of the [`SignerService`] inside [`Self::orchestrator`].
+    pub signer_metrics: SignerMetrics,
     pub validator_store: Arc<ValidatorStore>,
     pub pubkey: PublicKey,
     /// Lowercase hex **without** `0x` — matches `SlashingDb` / signer storage.
@@ -1245,6 +1247,7 @@ fn finish_fixture(
         SignerService::for_test(Arc::clone(&composite), Arc::clone(&slashing_db))
             .with_enablement(opts.enablement),
     );
+    let signer_metrics = signer.metrics().clone();
 
     let beacon_attesters: Vec<BeaconAttester> = seeded
         .iter()
@@ -1364,6 +1367,7 @@ fn finish_fixture(
         duty_tracker,
         pubkey_map,
         composite_signer: composite,
+        signer_metrics,
         validator_store,
         pubkey,
         pubkey_hex,

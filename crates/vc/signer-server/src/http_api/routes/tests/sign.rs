@@ -531,6 +531,7 @@ async fn proposer_preferences_http_writes_no_slashing_row() {
     let gate = Arc::new(crate::service::SignerServiceImpl::build_gate(
         Arc::clone(&backend),
         Arc::clone(&db),
+        crate::metrics::gate_metrics_for_test(),
     ));
     let state = crate::http_api::Web3SignerState {
         gate,
@@ -568,6 +569,7 @@ async fn builder_request_auth_http_writes_no_slashing_row() {
     let gate = Arc::new(crate::service::SignerServiceImpl::build_gate(
         Arc::clone(&backend),
         Arc::clone(&db),
+        crate::metrics::gate_metrics_for_test(),
     ));
     let state = crate::http_api::Web3SignerState {
         gate,

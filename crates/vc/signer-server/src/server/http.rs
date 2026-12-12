@@ -206,7 +206,11 @@ mod tests {
 
     fn make_gate(backend: Arc<dyn crate::backend::SigningBackend>) -> Arc<signer::SigningGate> {
         let db = Arc::new(::slashing::SlashingDb::open_in_memory().unwrap());
-        Arc::new(SignerServiceImpl::build_gate(backend, db))
+        Arc::new(SignerServiceImpl::build_gate(
+            backend,
+            db,
+            crate::metrics::gate_metrics_for_test(),
+        ))
     }
 
     /// HTTP API without a gate refuses at startup (fail-closed).

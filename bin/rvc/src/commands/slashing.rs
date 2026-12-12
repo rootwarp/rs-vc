@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use signer::metrics::SLASHING_METRICS;
+use rvc::metrics::SLASHING_METRICS;
 use slashing::{PruneStats, SlashingDb, SlashingError};
 
 /// Arguments for `rvc slashing prune`.

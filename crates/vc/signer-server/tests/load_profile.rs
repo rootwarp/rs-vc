@@ -49,10 +49,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use metrics::Histogram;
-use signer::metrics::{
-    tx_hold_kind, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS, RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS,
-};
+use common_metrics::Histogram;
+use signer::metrics::tx_hold_kind;
+use signer::SignerMetrics;
 use slashing::metrics::reconcile_outcome;
 use slashing::SlashingDb;
 use tonic::Request;
@@ -302,15 +301,16 @@ fn p99_meets_serialized_floor(
 
 async fn drive_concurrent_attestations(
     service: signer_server::service::SignerServiceImpl,
+    metrics: &SignerMetrics,
     db: &SlashingDb,
     pubkeys: &[[u8; 48]],
     injected_latency_ms: f64,
     slow: &helpers::SlowSigner,
 ) -> LoadSummary {
     let tx_hist =
-        RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS.with_label_values(&[tx_hold_kind::ATTESTATION]);
+        metrics.slashing_tx_hold_duration_ms.with_label_values(&[tx_hold_kind::ATTESTATION]);
     let reserve_hist =
-        RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS.with_label_values(&[tx_hold_kind::ATTESTATION]);
+        metrics.reserve_tx_hold_duration_ms.with_label_values(&[tx_hold_kind::ATTESTATION]);
 
     let kind = tx_hold_kind::ATTESTATION;
     let rec_deleted_start = reconcile_count(db, kind, reconcile_outcome::DELETED);
@@ -485,10 +485,10 @@ fn test_load_summary_json_includes_reserve_series_and_reconcile_failed() {
 async fn test_slow_signer_delays_are_observed_through_the_blocking_bridge() {
     let fixture = make_load_fixture_with(1, LOAD_PROFILE_INJECTED_LATENCY);
     let injected_ms = fixture.injected_latency.as_secs_f64() * 1000.0;
-    let hist =
-        RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS.with_label_values(&[tx_hold_kind::ATTESTATION]);
-    let count_before = hist.get_sample_count();
-    let sum_before = hist.get_sample_sum();
+    let hist = fixture
+        .metrics
+        .slashing_tx_hold_duration_ms
+        .with_label_values(&[tx_hold_kind::ATTESTATION]);
 
     let start = Instant::now();
     let pubkey = fixture.pubkeys[0];
@@ -499,13 +499,12 @@ async fn test_slow_signer_delays_are_observed_through_the_blocking_bridge() {
         .expect("single-key load sign must succeed");
     let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    let count_after = hist.get_sample_count();
-    let sum_after = hist.get_sample_sum();
-    assert!(
-        count_after > count_before,
-        "tx-hold histogram must be observed through the blocking bridge; before={count_before} after={count_after}"
+    assert_eq!(
+        hist.get_sample_count(),
+        1,
+        "tx-hold histogram must be observed through the blocking bridge"
     );
-    let hold_ms = (sum_after - sum_before) / (count_after - count_before) as f64;
+    let hold_ms = hist.get_sample_sum();
     assert!(
         hold_ms + 1e-9 >= injected_ms,
         "recorded hold {hold_ms} ms must be ≥ injected {injected_ms} ms (spawn_blocking must not drop the async sleep)"
@@ -531,11 +530,17 @@ async fn test_load_profile_reports_p99_above_serialized_floor() {
     assert_eq!(fixture.pubkeys.len(), keys);
 
     let slow = Arc::clone(&fixture.slow);
-    let service = fixture.service;
+    let (service, metrics) = (fixture.service, fixture.metrics);
     let pubkeys = fixture.pubkeys;
-    let summary =
-        drive_concurrent_attestations(service, &fixture.db, &pubkeys, injected_ms, slow.as_ref())
-            .await;
+    let summary = drive_concurrent_attestations(
+        service,
+        &metrics,
+        &fixture.db,
+        &pubkeys,
+        injected_ms,
+        slow.as_ref(),
+    )
+    .await;
     emit_summary(&summary);
 
     assert_eq!(

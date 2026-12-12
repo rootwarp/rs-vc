@@ -1,8 +1,7 @@
 //! Cross-cutting metric definitions and shared label vocabularies.
 //!
 //! Domain-named families live in their owning crates (ARCH-6h). This module
-//! keeps process-wide primitives, label constants, and a compatibility alias
-//! so `crates/vc/signer/tests/tx_hold_metric.rs` stays byte-unmodified.
+//! keeps process-wide primitives and label constants.
 
 use lazy_static::lazy_static;
 
@@ -72,22 +71,6 @@ lazy_static! {
         define_int_counter(
             "rvc_monitoring_push_failures_total",
             "Total number of failed monitoring metric pushes",
-        )
-    };
-
-    /// Compatibility handle for `rvc_signer_slashing_tx_hold_duration_ms`.
-    ///
-    /// The owning declaration is `signer::metrics`. This rust identifier is
-    /// deliberately not domain-named so the ARCH-6h scanner stays green, while
-    /// [`RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS`] keeps the pre-change path
-    /// used by `tx_hold_metric.rs`.
-    pub static ref RVC_TX_HOLD_DURATION_MS: HistogramVec = {
-        define_histogram_vec(
-            "rvc_signer_slashing_tx_hold_duration_ms",
-            "Duration (ms) that the slashing-DB transaction is held per stage→commit/discard cycle",
-            &["kind"],
-            &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0],
-            &[],
         )
     };
 
@@ -187,9 +170,6 @@ lazy_static! {
     };
 }
 
-/// Pre-change path for `tx_hold_metric.rs` (byte-unmodified).
-pub use RVC_TX_HOLD_DURATION_MS as RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS;
-
 /// Initializes cross-cutting metrics by accessing the lazy_static variables.
 pub fn init_metrics() {
     lazy_static::initialize(&RVC_ATTESTING_ENABLED);
@@ -199,7 +179,6 @@ pub fn init_metrics() {
     lazy_static::initialize(&RVC_BUILDER_EPOCH_MISSES);
     lazy_static::initialize(&RVC_MONITORING_PUSH_SUCCESS_TOTAL);
     lazy_static::initialize(&RVC_MONITORING_PUSH_FAILURES_TOTAL);
-    lazy_static::initialize(&RVC_TX_HOLD_DURATION_MS);
     lazy_static::initialize(&RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS);
     lazy_static::initialize(&RVC_SLOT_PHASE_OFFSET_MS);
     lazy_static::initialize(&RVC_SLOT_PHASE_LATE_TOTAL);
@@ -219,23 +198,11 @@ pub fn init_metrics() {
     }
 }
 
-/// Slashing protection result label values.
-pub mod slashing_result {
-    pub const SAFE: &str = "safe";
-    pub const BLOCKED: &str = "blocked";
-}
-
 /// Orchestrator slot processing result label values.
 pub mod orchestrator_result {
     pub const SUCCESS: &str = "success";
     pub const FAILED: &str = "failed";
     pub const NO_DUTIES: &str = "no_duties";
-}
-
-/// `kind` label values for `rvc_signer_slashing_tx_hold_duration_ms`.
-pub mod tx_hold_kind {
-    pub const ATTESTATION: &str = "attestation";
-    pub const BLOCK: &str = "block";
 }
 
 /// `cache` label values for deprecated `rvc_slot_phase_block_start_offset_ms`.
@@ -370,7 +337,6 @@ mod tests {
 
         RVC_SSE_EVENTS_DROPPED_TOTAL.inc();
         RVC_VALIDATORS_SLASHED_TOTAL.inc();
-        RVC_TX_HOLD_DURATION_MS.with_label_values(&[tx_hold_kind::BLOCK]).observe(1.0);
 
         let metrics = REGISTRY.gather();
         let metric_names: Vec<&str> = metrics.iter().map(|m| m.name()).collect();
@@ -382,10 +348,6 @@ mod tests {
         assert!(
             metric_names.contains(&"rvc_validators_slashed_total"),
             "rvc_validators_slashed_total should be registered"
-        );
-        assert!(
-            metric_names.contains(&"rvc_signer_slashing_tx_hold_duration_ms"),
-            "rvc_signer_slashing_tx_hold_duration_ms should be registered"
         );
     }
 
@@ -534,19 +496,5 @@ mod tests {
         assert_eq!(RVC_BUILDER_EPOCH_MISSES.get(), 5);
         RVC_BUILDER_EPOCH_MISSES.set(0);
         assert_eq!(RVC_BUILDER_EPOCH_MISSES.get(), 0);
-    }
-
-    #[test]
-    fn tx_hold_alias_is_the_same_handle() {
-        RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-            .with_label_values(&[tx_hold_kind::ATTESTATION])
-            .observe(2.0);
-        let via_alias = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-            .with_label_values(&[tx_hold_kind::ATTESTATION])
-            .get_sample_count();
-        let via_prim = RVC_TX_HOLD_DURATION_MS
-            .with_label_values(&[tx_hold_kind::ATTESTATION])
-            .get_sample_count();
-        assert_eq!(via_alias, via_prim);
     }
 }

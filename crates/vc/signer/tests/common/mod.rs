@@ -18,7 +18,7 @@ use crypto::{
 };
 use doppelganger::SigningEnablement;
 use eth_types::Root;
-use rvc_signer::{SigningGate, ValidatorLockMap};
+use rvc_signer::{SignerMetrics, SigningGate, ValidatorLockMap};
 use slashing::SlashingDb;
 
 // ── Enablement mocks (sole definitions in crates/vc/signer) ─────────────────────
@@ -96,7 +96,13 @@ pub fn gate_fixture(
     enablement: Arc<dyn SigningEnablement>,
 ) -> (PublicKey, SigningGate) {
     let (pubkey, signer) = composite_with_key(sk);
-    let gate = SigningGate::new(db, enablement, signer, Arc::new(ValidatorLockMap::new()));
+    let gate = SigningGate::new(
+        db,
+        enablement,
+        signer,
+        Arc::new(ValidatorLockMap::new()),
+        SignerMetrics::for_test(),
+    );
     (pubkey, gate)
 }
 
@@ -115,7 +121,13 @@ pub fn gate_denied(sk: SecretKey, db: Arc<SlashingDb>) -> (PublicKey, SigningGat
 /// Gate whose BLS backend holds no keys (enablement still open).
 #[must_use]
 pub fn gate_empty_signer(db: Arc<SlashingDb>) -> SigningGate {
-    SigningGate::new(db, always_allowed(), empty_composite(), Arc::new(ValidatorLockMap::new()))
+    SigningGate::new(
+        db,
+        always_allowed(),
+        empty_composite(),
+        Arc::new(ValidatorLockMap::new()),
+        SignerMetrics::for_test(),
+    )
 }
 
 /// Gate with a custom raw [`Signer`] backend (timeout / fault injection).
@@ -132,6 +144,7 @@ pub fn gate_with_raw_signer(
         signer,
         Arc::new(ValidatorLockMap::new()),
         sign_timeout,
+        SignerMetrics::for_test(),
     )
 }
 

@@ -280,7 +280,11 @@ mod tests {
     fn make_gate() -> Arc<signer::SigningGate> {
         let db = Arc::new(::slashing::SlashingDb::open_in_memory().unwrap());
         let backend: Arc<dyn crate::backend::SigningBackend> = Arc::new(EmptyBackend);
-        Arc::new(SignerServiceImpl::build_gate(backend, db))
+        Arc::new(SignerServiceImpl::build_gate(
+            backend,
+            db,
+            crate::metrics::gate_metrics_for_test(),
+        ))
     }
 
     /// Hardened-builder limits and the 1 MiB decode cap stay pinned.

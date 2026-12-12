@@ -494,6 +494,7 @@ async fn run_inner(
         Arc::new(service::SignerServiceImpl::build_gate(
             Arc::clone(&signing_backend),
             Arc::clone(db),
+            metrics::GATE_METRICS.clone(),
         ))
     });
 

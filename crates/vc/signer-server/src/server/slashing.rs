@@ -88,7 +88,7 @@ pub(crate) fn open_slashing_db(
 
             let (db, created_fresh) = ::slashing::SlashingDb::open_with_create_info(
                 db_path,
-                signer::metrics::SLASHING_METRICS.clone(),
+                crate::metrics::SLASHING_METRICS.clone(),
             )
             .map_err(|e| {
                 ServerError::slashing_db(format!(
@@ -366,7 +366,7 @@ mod tests {
             .expect("init should create fresh DB")
             .expect("protection required");
         // The registry refuses a second registration, so the handles are shared.
-        let batches = &signer::metrics::SLASHING_METRICS.group_commit_batch_size;
+        let batches = &crate::metrics::SLASHING_METRICS.group_commit_batch_size;
         let before = batches.get_sample_count();
         db.reserve_block(&"ab".repeat(48), 1, None, &[0x22; 32]).expect("reserve");
         assert!(batches.get_sample_count() > before);

@@ -80,8 +80,13 @@ pub fn make_service_with_genesis(genesis_fork_version: [u8; 4]) -> (SignerServic
     let backend = Arc::new(TestBackend { km: Arc::new(km) });
     let db = Arc::new(SlashingDb::open(&db_path).expect("open test DB"));
 
-    let svc = SignerServiceImpl::new_v2(backend as Arc<dyn SigningBackend>, "test".to_string(), db)
-        .with_genesis_fork_version(genesis_fork_version);
+    let svc = SignerServiceImpl::new_v2(
+        backend as Arc<dyn SigningBackend>,
+        "test".to_string(),
+        db,
+        signer_server::metrics::gate_metrics_for_test(),
+    )
+    .with_genesis_fork_version(genesis_fork_version);
     (svc, TempDbPath { _dir: dir, path: db_path })
 }
 
@@ -91,7 +96,12 @@ pub fn make_service_with_db_unknown_key() -> (SignerServiceImpl, TempDbPath) {
     let (dir, db_path) = make_temp_db_path();
     let backend = Arc::new(TestBackend { km: Arc::new(KeyManager::new()) });
     let db = Arc::new(SlashingDb::open(&db_path).expect("open test DB"));
-    let svc = SignerServiceImpl::new_v2(backend as Arc<dyn SigningBackend>, "test".to_string(), db);
+    let svc = SignerServiceImpl::new_v2(
+        backend as Arc<dyn SigningBackend>,
+        "test".to_string(),
+        db,
+        signer_server::metrics::gate_metrics_for_test(),
+    );
     (svc, TempDbPath { _dir: dir, path: db_path })
 }
 
@@ -217,6 +227,8 @@ impl SigningEnablement for LoadEnablement {
 /// signer-server load-profile fixture: N keys, [`SlowSigner`], real `SlashingDb::open`.
 pub struct LoadFixture {
     pub service: SignerServiceImpl,
+    /// The handles of the service's gate.
+    pub metrics: signer::SignerMetrics,
     pub db_path: PathBuf,
     pub db: Arc<SlashingDb>,
     pub pubkeys: Vec<[u8; 48]>,
@@ -259,7 +271,9 @@ pub fn make_load_fixture_with(key_count: usize, injected_latency: Duration) -> L
         Arc::clone(&slow) as Arc<dyn Signer>,
         Arc::new(ValidatorLockMap::new()),
         Duration::from_secs(4),
+        signer_server::metrics::gate_metrics_for_test(),
     );
+    let metrics = gate.metrics().clone();
     // Slashable RPCs sign through the gate's SlowSigner. The service still
     // requires a SigningBackend; an empty one is enough for this profile.
     let backend = Arc::new(TestBackend { km: Arc::new(KeyManager::new()) });
@@ -268,7 +282,17 @@ pub fn make_load_fixture_with(key_count: usize, injected_latency: Duration) -> L
         "load-harness".to_string(),
         Arc::new(gate),
     );
-    LoadFixture { service, db_path, db, pubkeys, slow, injected_latency, key_count, _dir: dir }
+    LoadFixture {
+        service,
+        metrics,
+        db_path,
+        db,
+        pubkeys,
+        slow,
+        injected_latency,
+        key_count,
+        _dir: dir,
+    }
 }
 
 // ── SSZ helpers ───────────────────────────────────────────────────────────────

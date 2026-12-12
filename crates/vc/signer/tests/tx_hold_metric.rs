@@ -7,9 +7,10 @@ mod common;
 
 use std::sync::Arc;
 
+use common_metrics::Histogram;
 use crypto::{KeyManager, LocalSigner, SecretKey};
 use eth_types::{AttestationData, Checkpoint, ForkSchedule, Root};
-use metrics::definitions::{tx_hold_kind, RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS};
+use rvc_signer::metrics::tx_hold_kind;
 use rvc_signer::{SignerService, ValidatorSigner};
 use slashing::SlashingDb;
 
@@ -47,6 +48,10 @@ fn make_attestation_data(source_epoch: u64, target_epoch: u64) -> AttestationDat
 
 const GVR: Root = [0xaa; 32];
 
+fn tx_hold(service: &SignerService, kind: &str) -> Histogram {
+    service.metrics().slashing_tx_hold_duration_ms.with_label_values(&[kind])
+}
+
 // ── Test: histogram observed on stage → commit (happy path) ──────────────────
 
 /// ISSUE-3.12: after a successful `sign_attestation`, the histogram
@@ -66,33 +71,12 @@ async fn test_metric_recorded_on_stage_commit() {
     let fs = make_fork_schedule();
     let data = make_attestation_data(1, 2);
 
-    // Snapshot before
-    let count_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::ATTESTATION])
-        .get_sample_count();
-    let sum_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::ATTESTATION])
-        .get_sample_sum();
-
     let result = service.sign_attestation(&data, &pubkey, &fs, &GVR).await;
     assert!(result.is_ok(), "sign_attestation must succeed; err: {:?}", result.err());
 
-    // Assert: exactly one new observation was added for kind=attestation
-    let count_after = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::ATTESTATION])
-        .get_sample_count();
-    let sum_after = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::ATTESTATION])
-        .get_sample_sum();
-
-    assert!(
-        count_after > count_before,
-        "histogram must be observed at least once on commit; before={count_before}, after={count_after}"
-    );
-    assert!(
-        sum_after >= sum_before,
-        "histogram sum must be non-decreasing; before={sum_before}, after={sum_after}"
-    );
+    let hold = tx_hold(&service, tx_hold_kind::ATTESTATION);
+    assert_eq!(hold.get_sample_count(), 1, "one observation on commit");
+    assert!(hold.get_sample_sum() > 0.0, "the hold is a duration");
 }
 
 // ── Test: histogram observed on stage → discard (signer failure) ─────────────
@@ -116,23 +100,11 @@ async fn test_metric_recorded_on_stage_discard() {
     let slot = 300u64;
     let fs = make_fork_schedule();
 
-    // Snapshot before
-    let count_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::BLOCK])
-        .get_sample_count();
-
     let result = service.sign_block(&block_root, slot, &pubkey, &fs, &GVR).await;
     assert!(result.is_err(), "sign_block must fail when key is absent");
 
-    // Assert: histogram was still observed for kind=block despite the discard
-    let count_after = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::BLOCK])
-        .get_sample_count();
-
-    assert!(
-        count_after > count_before,
-        "histogram must be observed on discard too; before={count_before}, after={count_after}"
-    );
+    let hold = tx_hold(&service, tx_hold_kind::BLOCK);
+    assert_eq!(hold.get_sample_count(), 1, "one observation on discard too");
 }
 
 // ── Test: histogram observed on stage → slashing-rejection (review MF-1) ─────
@@ -162,11 +134,8 @@ async fn test_metric_recorded_on_stage_slashing_rejected() {
     let first = make_attestation_data(10, 11);
     service.sign_attestation(&first, &pubkey, &fs, &GVR).await.expect("first must succeed");
 
-    // Snapshot AFTER the first (successful) sign so we measure only the
-    // contribution of the rejection path.
-    let count_before = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::ATTESTATION])
-        .get_sample_count();
+    let hold = tx_hold(&service, tx_hold_kind::ATTESTATION);
+    assert_eq!(hold.get_sample_count(), 1, "the first sign");
 
     // Second call: same (source, target) but with a different beacon_block_root
     // (which changes the signing_root). slashing-DB sees a DoubleVote and
@@ -176,14 +145,5 @@ async fn test_metric_recorded_on_stage_slashing_rejected() {
     let result = service.sign_attestation(&second, &pubkey, &fs, &GVR).await;
     assert!(result.is_err(), "second sign must be rejected as DoubleVote");
 
-    // The rejection path must still observe the histogram.
-    let count_after = RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS
-        .with_label_values(&[tx_hold_kind::ATTESTATION])
-        .get_sample_count();
-
-    assert!(
-        count_after > count_before,
-        "histogram must be observed on slashing-rejection path; \
-         before={count_before}, after={count_after}"
-    );
+    assert_eq!(hold.get_sample_count(), 2, "one observation on the slashing-rejection path too");
 }

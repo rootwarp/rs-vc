@@ -11,6 +11,8 @@ use metrics::{
     IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 };
 use secret_provider::SecretProviderMetrics;
+use signer::SignerMetrics;
+use slashing::SlashingMetrics;
 
 pub use bn_manager::metrics::attestation_status;
 pub use metrics::definitions::{
@@ -58,6 +60,26 @@ pub(crate) static SECRET_PROVIDER_METRICS: LazyLock<SecretProviderMetrics> = Laz
 pub static BN_MANAGER_METRICS: LazyLock<BnManagerMetrics> = LazyLock::new(|| {
     BnManagerMetrics::register(&metrics::REGISTRY)
         .unwrap_or_else(|e| panic!("Failed to register the beacon-node-manager metrics: {e}"))
+});
+
+/// Signer handles on the process-global registry.
+///
+/// The validator client and the exit commands of `bin/rvc` share these handles,
+/// because a registry accepts the families once. #1658 removes this static when
+/// rvc gets a registry of its own.
+pub static SIGNER_METRICS: LazyLock<SignerMetrics> = LazyLock::new(|| {
+    SignerMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the signer metrics: {e}"))
+});
+
+/// Slashing-protection handles on the process-global registry.
+///
+/// One process can open more than one database, thus each production database of
+/// rvc and of `bin/rvc` shares these handles. #1658 removes this static when rvc
+/// gets a registry of its own.
+pub static SLASHING_METRICS: LazyLock<SlashingMetrics> = LazyLock::new(|| {
+    SlashingMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the slashing metrics: {e}"))
 });
 
 /// Counter for slots processed by the orchestrator.
@@ -313,7 +335,8 @@ pub static RVC_FORK_NEXT_ACTIVATION_EPOCH: LazyLock<IntGaugeVec> = LazyLock::new
 /// Force-register orchestrator families and the other owners rvc composes.
 pub fn init() {
     metrics::definitions::init_metrics();
-    signer::metrics::init();
+    LazyLock::force(&SLASHING_METRICS);
+    LazyLock::force(&SIGNER_METRICS);
     LazyLock::force(&DUTY_TRACKER_METRICS);
     LazyLock::force(&SECRET_PROVIDER_METRICS);
     LazyLock::force(&BN_MANAGER_METRICS);
@@ -354,7 +377,8 @@ pub fn init() {
 mod tests {
     use std::collections::BTreeSet;
 
-    use metrics::definitions::{slashing_result, task_exit_outcome};
+    use metrics::definitions::task_exit_outcome;
+    use signer::metrics::slashing_result;
 
     #[test]
     fn init_twice_does_not_panic() {

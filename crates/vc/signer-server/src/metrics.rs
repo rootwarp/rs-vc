@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 #[cfg(feature = "dvt")]
@@ -7,6 +8,7 @@ use common_metrics::{
     GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, MetricsError, Opts, Registry,
     OPENMETRICS_CONTENT_TYPE,
 };
+use slashing::SlashingMetrics;
 use tokio::task::JoinHandle;
 use tracing::info;
 
@@ -56,6 +58,39 @@ pub mod grpc_sign_type {
     ];
 }
 
+/// The slashing and gate families of this process. `:9101` does not serve them:
+/// `rvc_signer_rejections_total` is also a family of [`SignerMetrics::registry`],
+/// and one scrape must not hold a name twice.
+static UNSERVED: LazyLock<Registry> = LazyLock::new(Registry::new);
+
+/// Slashing-protection handles of this process, on [`UNSERVED`].
+///
+/// A registry accepts the families once, thus each database that a process opens
+/// shares these handles. #1658 removes this static when the server owns them.
+pub(crate) static SLASHING_METRICS: LazyLock<SlashingMetrics> = LazyLock::new(|| {
+    SlashingMetrics::register(&UNSERVED)
+        .unwrap_or_else(|e| panic!("Failed to register the slashing metrics: {e}"))
+});
+
+/// Handles of the production `SigningGate`, on [`UNSERVED`]. #1658 removes this
+/// static when the server owns them.
+pub(crate) static GATE_METRICS: LazyLock<signer::SignerMetrics> = LazyLock::new(|| {
+    signer::SignerMetrics::register(&UNSERVED)
+        .unwrap_or_else(|e| panic!("Failed to register the signing gate metrics: {e}"))
+});
+
+/// Gate handles on a registry of their own, for a test.
+///
+/// The tests of this crate do not call `SignerMetrics::for_test` of `signer`:
+/// it needs `signer/test-utils`, and the standalone CI run of this crate must
+/// link `signer` without that feature (`tests/signer_production_arms.rs`).
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn gate_metrics_for_test() -> signer::SignerMetrics {
+    signer::SignerMetrics::register(&Registry::new())
+        .expect("a new registry accepts the signer families")
+}
+
 #[cfg(feature = "dvt")]
 #[derive(Clone)]
 pub struct DvtMetrics {
@@ -82,8 +117,8 @@ pub struct SignerMetrics {
     /// gRPC `sign_duration_seconds` histogram.
     pub http_sign_duration_seconds: HistogramVec,
     /// Fail-closed type/version rejections (issue 8.4). Same family name as
-    /// `signer::metrics::RVC_SIGNER_REJECTIONS_TOTAL`; this handle is registered
-    /// on the process-local `:9101` registry (not the VC global `REGISTRY`).
+    /// `rejections` of [`signer::SignerMetrics`]; this handle is registered on
+    /// the process-local `:9101` registry (not on the one of `GATE_METRICS`).
     pub rejections_total: IntCounterVec,
     #[cfg(feature = "dvt")]
     pub dvt: DvtMetrics,

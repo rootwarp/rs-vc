@@ -212,8 +212,9 @@ impl SignerServiceImpl {
         backend: Arc<dyn SigningBackend>,
         backend_name: String,
         slashing_db: Arc<SlashingDb>,
+        gate_metrics: signer::SignerMetrics,
     ) -> Self {
-        let gate = Arc::new(Self::build_gate(Arc::clone(&backend), slashing_db));
+        let gate = Arc::new(Self::build_gate(Arc::clone(&backend), slashing_db, gate_metrics));
         Self::new_v2_with_gate(backend, backend_name, gate)
     }
 
@@ -229,9 +230,11 @@ impl SignerServiceImpl {
     /// - `AlwaysEnabled` enablement (doppelganger is the calling VC's concern).
     /// - A fresh `ValidatorLockMap` for per-pubkey serialization.
     /// - Default 4-second sign timeout (BUG-003 mitigation).
+    /// - `gate_metrics`: the handles of the `signer` crate that the gate reports on.
     pub fn build_gate(
         backend: Arc<dyn SigningBackend>,
         slashing_db: Arc<SlashingDb>,
+        gate_metrics: signer::SignerMetrics,
     ) -> SigningGate {
         let adapted_signer = Arc::new(SigningBackendAsSigner(backend)) as Arc<dyn crypto::Signer>;
         SigningGate::new_with_raw_signer(
@@ -240,6 +243,7 @@ impl SignerServiceImpl {
             adapted_signer,
             Arc::new(ValidatorLockMap::new()),
             DEFAULT_SIGN_TIMEOUT,
+            gate_metrics,
         )
     }
 
@@ -1723,15 +1727,24 @@ mod tests {
     fn make_service_v2(backend: MockBackend) -> SignerServiceImpl {
         // In-memory: avoids SEC-3 CorruptOrEmpty on 0-byte NamedTempFile paths.
         let db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
-        SignerServiceImpl::new_v2(Arc::new(backend), "basic".to_string(), db)
+        SignerServiceImpl::new_v2(
+            Arc::new(backend),
+            "basic".to_string(),
+            db,
+            crate::metrics::gate_metrics_for_test(),
+        )
     }
 
     fn make_service_v2_with_db(
         backend: MockBackend,
     ) -> (SignerServiceImpl, Arc<slashing::SlashingDb>) {
         let db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
-        let svc =
-            SignerServiceImpl::new_v2(Arc::new(backend), "basic".to_string(), Arc::clone(&db));
+        let svc = SignerServiceImpl::new_v2(
+            Arc::new(backend),
+            "basic".to_string(),
+            Arc::clone(&db),
+            crate::metrics::gate_metrics_for_test(),
+        );
         (svc, db)
     }
 
@@ -1765,7 +1778,12 @@ mod tests {
 
     fn make_service_v2_from_backend(backend: Arc<dyn SigningBackend>) -> SignerServiceImpl {
         let db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
-        SignerServiceImpl::new_v2(backend, "basic".to_string(), db)
+        SignerServiceImpl::new_v2(
+            backend,
+            "basic".to_string(),
+            db,
+            crate::metrics::gate_metrics_for_test(),
+        )
     }
 
     fn sample_header(slot: u64) -> crate::proto::signer_v2::BeaconBlockHeader {
@@ -1917,7 +1935,12 @@ mod tests {
             let service = || {
                 let db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
                 let backend = Arc::new(MockBackend::with_test_key());
-                let svc = SignerServiceImpl::new_v2(backend, "basic".to_string(), Arc::clone(&db));
+                let svc = SignerServiceImpl::new_v2(
+                    backend,
+                    "basic".to_string(),
+                    Arc::clone(&db),
+                    crate::metrics::gate_metrics_for_test(),
+                );
                 (svc, db)
             };
             let (full_svc, full_db) = service();
@@ -2200,6 +2223,7 @@ mod tests {
             Arc::new(MockBackend::empty()),
             "basic".to_string(),
             Arc::clone(&db),
+            crate::metrics::gate_metrics_for_test(),
         );
 
         // Use a valid BLS pubkey so it passes gate validation.
@@ -2394,7 +2418,11 @@ mod tests {
         // Hoisted path: build ONE gate at the composition root, inject a clone.
         let db = Arc::new(slashing::SlashingDb::open_in_memory().unwrap());
         let backend = Arc::new(MockBackend::with_test_key());
-        let shared_gate = Arc::new(SignerServiceImpl::build_gate(backend.clone(), db));
+        let shared_gate = Arc::new(SignerServiceImpl::build_gate(
+            backend.clone(),
+            db,
+            crate::metrics::gate_metrics_for_test(),
+        ));
 
         let svc = SignerServiceImpl::new_v2_with_gate(
             backend,
@@ -2501,6 +2529,7 @@ mod tests {
             Arc::new(MockBackend::empty()),
             "basic".to_string(),
             Arc::clone(&db),
+            crate::metrics::gate_metrics_for_test(),
         )
         .with_metrics(Arc::clone(&metrics));
 

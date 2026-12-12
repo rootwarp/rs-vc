@@ -132,6 +132,7 @@ use crate::core::{
 use crate::error::SigningGateError;
 use crate::fail_closed::FailClosedDefault;
 use crate::locks::ValidatorLockMap;
+use crate::metrics::SignerMetrics;
 
 /// Audit CN used in `PubkeyScopedDb` when no caller-supplied CN is available.
 ///
@@ -168,15 +169,19 @@ pub struct SigningGate {
     /// `Err(SigningFailed("signer timed out"))`.  Defaults to 4 seconds.
     sign_timeout: Duration,
     timeout_policy: TimeoutPolicy,
+    metrics: Arc<SignerMetrics>,
 }
 
 impl SigningGate {
     /// Construct a new `SigningGate` with the default 4-second sign timeout.
+    ///
+    /// The gate reports on `metrics` only.
     pub fn new(
         slashing_db: Arc<SlashingDb>,
         enablement: Arc<dyn SigningEnablement>,
         signer: Arc<CompositeSigner>,
         locks: Arc<ValidatorLockMap>,
+        metrics: SignerMetrics,
     ) -> Self {
         Self {
             slashing_db,
@@ -185,7 +190,13 @@ impl SigningGate {
             locks,
             sign_timeout: DEFAULT_SIGN_TIMEOUT,
             timeout_policy: TimeoutPolicy::DiscardStagedRow,
+            metrics: Arc::new(metrics),
         }
+    }
+
+    /// The metric handles that this gate reports on.
+    pub fn metrics(&self) -> &SignerMetrics {
+        &self.metrics
     }
 
     /// Override the per-sign timeout (builder style).
@@ -212,6 +223,7 @@ impl SigningGate {
         signer: Arc<dyn Signer>,
         locks: Arc<ValidatorLockMap>,
         sign_timeout: Duration,
+        metrics: SignerMetrics,
     ) -> Self {
         Self {
             slashing_db,
@@ -220,6 +232,7 @@ impl SigningGate {
             locks,
             sign_timeout,
             timeout_policy: TimeoutPolicy::DiscardStagedRow,
+            metrics: Arc::new(metrics),
         }
     }
 
@@ -236,6 +249,7 @@ impl SigningGate {
             locks: Arc::clone(&self.locks),
             sign_timeout: self.sign_timeout,
             timeout_policy: TimeoutPolicy::RetainStagedRow,
+            metrics: Arc::clone(&self.metrics),
         }
     }
 
@@ -345,7 +359,8 @@ impl SigningGate {
             signing_root,
             sign_timeout: self.sign_timeout,
             policy: TimeoutPolicySource::Fixed(self.timeout_policy),
-            hooks: Arc::new(StandardSlashableHooks::block()),
+            hooks: Arc::new(StandardSlashableHooks::block(Arc::clone(&self.metrics))),
+            metrics: Arc::clone(&self.metrics),
             op_name: "sign_block",
             slashing_db: Arc::clone(&self.slashing_db),
             client_cn: client_cn.to_string(),
@@ -417,7 +432,8 @@ impl SigningGate {
             signing_root,
             sign_timeout: self.sign_timeout,
             policy: TimeoutPolicySource::Fixed(self.timeout_policy),
-            hooks: Arc::new(StandardSlashableHooks::attestation()),
+            hooks: Arc::new(StandardSlashableHooks::attestation(Arc::clone(&self.metrics))),
+            metrics: Arc::clone(&self.metrics),
             op_name: "sign_attestation",
             slashing_db: Arc::clone(&self.slashing_db),
             client_cn: client_cn.to_string(),
@@ -530,7 +546,7 @@ impl SigningGate {
                 );
                 // Public gate methods take a precomputed signing_root; fork is not
                 // on this API. Bounded `unknown` rather than a request string.
-                crate::metrics::record_signing_error(
+                self.metrics.record_signing_error(
                     &e,
                     crate::metrics::sign_type_from_op_name(op_name),
                     crate::metrics::rejection_reason::UNKNOWN,

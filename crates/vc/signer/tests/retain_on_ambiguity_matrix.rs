@@ -20,7 +20,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crypto::{PublicKey, SecretKey, Signature, Signer, SigningError};
 use eth_types::Root;
-use rvc_signer::{NoopSignHooks, SigningGateError, SlashableSignSession, TimeoutPolicy};
+use rvc_signer::{
+    NoopSignHooks, SignerMetrics, SigningGateError, SlashableSignSession, TimeoutPolicy,
+};
 use slashing::metrics::{reconcile_kind, reconcile_outcome};
 use slashing::{
     BlockSlashingViolation, CommittedReservation, GroupCommitConfig, SlashingDb, SlashingError,
@@ -136,6 +138,7 @@ fn make_session(
         None,
         db,
         Arc::new(NoopSignHooks),
+        Arc::new(SignerMetrics::for_test()),
         op_name,
     )
 }

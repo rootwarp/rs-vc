@@ -1,32 +1,30 @@
-//! Signer Prometheus families (ARCH-6h).
+//! Signer metric families, registered on the registry of the caller.
 
-use std::sync::LazyLock;
-
+use common_metrics::{HistogramOpts, HistogramVec, IntCounterVec, MetricsError, Opts, Registry};
 use crypto::SigningError;
 use doppelganger::SigningDuty;
 use eth_types::ForkName;
-use metrics::{define_histogram_vec, define_int_counter_vec, HistogramVec, IntCounterVec};
-use slashing::SlashingMetrics;
 
-pub use metrics::definitions::{slashing_result, tx_hold_kind};
+/// `result` label values for `rvc_slashing_protection_checks_total`.
+pub mod slashing_result {
+    pub const SAFE: &str = "safe";
+    pub const BLOCKED: &str = "blocked";
+}
 
-/// Slashing-protection handles on the process-global registry.
-///
-/// A registry accepts the families once, and one process can open more than one
-/// database, thus each production database shares these handles. #1658 removes
-/// this static when the callers get a registry of their own.
-pub static SLASHING_METRICS: LazyLock<SlashingMetrics> = LazyLock::new(|| {
-    SlashingMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the slashing metrics: {e}"))
-});
+/// `kind` label values for `rvc_signer_slashing_tx_hold_duration_ms` and
+/// `rvc_slashing_reserve_tx_hold_duration_ms`.
+pub mod tx_hold_kind {
+    pub const ATTESTATION: &str = "attestation";
+    pub const BLOCK: &str = "block";
+}
 
-/// `status` label values for [`RVC_SIGNER_ATTESTATION_SIGNS_TOTAL`].
+/// `status` label values for `rvc_signer_attestation_signs_total`.
 pub mod attestation_sign_status {
     pub const SUCCESS: &str = "success";
     pub const BLOCKED: &str = "blocked";
 }
 
-/// `reason` label values for [`RVC_SIGNER_REFUSALS_TOTAL`]: one for each
+/// `reason` label values for `rvc_signer_refusals_total`: one for each
 /// refusal variant of [`crate::SignerError`].
 pub mod refusal_reason {
     /// `BlockedByDoppelganger`: the doppelganger enablement gate or the
@@ -46,7 +44,7 @@ pub mod refusal_reason {
 }
 
 /// Bounded `reason` (and fallback `version` / `sign_type`) labels for
-/// [`RVC_SIGNER_REJECTIONS_TOTAL`]. Never a raw request string.
+/// `rvc_signer_rejections_total`. Never a raw request string.
 pub mod rejection_reason {
     pub const UNSUPPORTED_TYPE: &str = "unsupported_type";
     pub const UNSUPPORTED_VERSION: &str = "unsupported_version";
@@ -54,7 +52,7 @@ pub mod rejection_reason {
     pub const UNKNOWN: &str = "unknown";
 }
 
-/// Bounded `sign_type` labels for [`RVC_SIGNER_REJECTIONS_TOTAL`].
+/// Bounded `sign_type` labels for `rvc_signer_rejections_total`.
 pub mod rejection_sign_type {
     pub const UNKNOWN: &str = super::rejection_reason::UNKNOWN;
     pub const BEACON_BLOCK: &str = "beacon_block";
@@ -91,116 +89,194 @@ pub mod rejection_sign_type {
     ];
 }
 
-/// Attestation signs by result.
+/// Buckets of the two slashing-DB hold histograms, in milliseconds.
+const TX_HOLD_BUCKETS_MS: [f64; 11] =
+    [1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0];
+
+/// Handles to the signer families of one [`Registry`].
 ///
-/// Labels: `status` ([`attestation_sign_status`]). `success` counts a signed
-/// attestation. `blocked` counts a sign that slashing protection refused, or
-/// that failed on a slashing database error. A timeout or a signer error adds
-/// nothing. [`RVC_SIGNER_REFUSALS_TOTAL`] counts each refusal, also a
-/// doppelganger or admission refusal. The beacon node outcomes are in
-/// `rvc_attestations_total`, which the signer does not write.
-pub static RVC_SIGNER_ATTESTATION_SIGNS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_signer_attestation_signs_total",
-        "Attestation signs by result (success, or blocked by slashing protection)",
-        &["status"],
-    )
-});
-
-/// Duties that the VC signer refused, by duty and reason.
+/// The crate holds no process-global metric state. The owner of a registry
+/// calls [`Self::register`] once and gives the handles to each
+/// [`SignerService`](crate::SignerService) and [`SigningGate`](crate::SigningGate)
+/// that reports there. A clone shares the same series.
 ///
-/// Labels: `duty` ([`SigningDuty::as_str`]) and `reason` ([`refusal_reason`]). One
-/// increment for each sign call of `SignerService` that returns a refusal. A
-/// refusal is not a beacon node outcome, so `rvc_attestations_total` does not
-/// count a refused attestation. `rvc-signer` does not write this family.
-/// [`init`] creates each child at 0.
-pub static RVC_SIGNER_REFUSALS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_signer_refusals_total",
-        "Duties that the VC signer refused (doppelganger, admission revoked, slashing protection, \
-         or envelope slot already signed)",
-        &["duty", "reason"],
-    )
-});
-
-/// Histogram for signing operation latency in seconds.
-pub static RVC_SIGNING_DURATION_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    define_histogram_vec(
-        "rvc_signing_duration_seconds",
-        "Duration of signing operations in seconds",
-        &[],
-        &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
-        &[],
-    )
-});
-
-/// Counter for slashing protection database checks.
-/// Labels: result (safe, blocked)
-pub static RVC_SLASHING_PROTECTION_CHECKS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_slashing_protection_checks_total",
-        "Total number of slashing protection checks",
-        &["result"],
-    )
-});
-
-/// Fail-closed signer rejections by reason, sign type, and fork version.
+/// ```
+/// use common_metrics::Registry;
+/// use rvc_signer::SignerMetrics;
 ///
-/// Labels: `reason` ([`rejection_reason`]), `sign_type` ([`rejection_sign_type`]),
-/// `version` ([`ForkName::as_ref`] or [`rejection_reason::UNKNOWN`]).
-pub static RVC_SIGNER_REJECTIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_signer_rejections_total",
-        "Fail-closed signer rejections by reason, sign type, and consensus version",
-        &["reason", "sign_type", "version"],
-    )
-});
+/// let registry = Registry::new();
+/// let metrics = SignerMetrics::register(&registry)?;
+/// assert!(SignerMetrics::register(&registry).is_err(), "one registration per registry");
+/// # drop(metrics);
+/// # Ok::<(), common_metrics::MetricsError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct SignerMetrics {
+    /// Attestation signs by result.
+    ///
+    /// Label `status` is an [`attestation_sign_status`] value. `success` counts
+    /// a signed attestation. `blocked` counts a sign that slashing protection
+    /// refused, or that failed on a slashing database error. A timeout or a
+    /// signer error adds nothing. [`Self::refusals`] counts each refusal, also a
+    /// doppelganger or admission refusal. The beacon node outcomes are in
+    /// `rvc_attestations_total`, which the signer does not write.
+    pub attestation_signs: IntCounterVec,
+    /// Duties that the VC signer refused, by duty and reason.
+    ///
+    /// Labels: `duty` ([`SigningDuty::as_str`]) and `reason`
+    /// ([`refusal_reason`]). One increment for each sign call of
+    /// `SignerService` that returns a refusal. A refusal is not a beacon node
+    /// outcome, so `rvc_attestations_total` does not count a refused
+    /// attestation. `SigningGate` does not write this family.
+    /// [`Self::register`] creates each child at 0.
+    pub refusals: IntCounterVec,
+    /// Signing operation latency in seconds. No labels.
+    pub signing_duration_seconds: HistogramVec,
+    /// Slashing protection database checks. Label `result` is a
+    /// [`slashing_result`] value. [`Self::register`] creates `blocked` at 0.
+    pub slashing_protection_checks: IntCounterVec,
+    /// Fail-closed signer rejections by reason, sign type, and fork version.
+    ///
+    /// Labels: `reason` ([`rejection_reason`]), `sign_type`
+    /// ([`rejection_sign_type`]), `version` ([`ForkName::as_ref`] or
+    /// [`rejection_reason::UNKNOWN`]).
+    pub rejections: IntCounterVec,
+    /// Slashing-DB transaction hold duration in milliseconds. Label `kind` is a
+    /// [`tx_hold_kind`] value.
+    pub slashing_tx_hold_duration_ms: HistogramVec,
+    /// Reserve-transaction-only hold duration in milliseconds (ARCH-5b / X6).
+    /// Label `kind` is a [`tx_hold_kind`] value.
+    pub reserve_tx_hold_duration_ms: HistogramVec,
+}
 
-/// Histogram for slashing-DB transaction hold duration in milliseconds.
-///
-/// Labels: `kind` — either `"attestation"` or `"block"`.
-pub static RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    define_histogram_vec(
-        "rvc_signer_slashing_tx_hold_duration_ms",
-        "Duration (ms) that the slashing-DB transaction is held per stage→commit/discard cycle",
-        &["kind"],
-        &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0],
-        &[],
-    )
-});
+impl SignerMetrics {
+    /// Registers the signer families on `registry` and creates the zero
+    /// children that a scrape must show before the first sign.
+    ///
+    /// # Errors
+    /// [`MetricsError::DuplicateMetric`] when `registry` already holds one of
+    /// the families. Clone the first handles to share them.
+    pub fn register(registry: &Registry) -> Result<Self, MetricsError> {
+        let counter_vec = |opts: Opts, labels: &[&str]| {
+            let family = IntCounterVec::new(opts, labels)?;
+            registry.register(family.clone())?;
+            Ok::<_, MetricsError>(family)
+        };
+        let histogram_vec = |opts: HistogramOpts, labels: &[&str], buckets: &[f64]| {
+            let family = HistogramVec::new(opts.buckets(buckets.to_vec()), labels)?;
+            registry.register(family.clone())?;
+            Ok::<_, MetricsError>(family)
+        };
+        let metrics = Self {
+            attestation_signs: counter_vec(
+                Opts::new(
+                    "rvc_signer_attestation_signs_total",
+                    "Attestation signs by result (success, or blocked by slashing protection)",
+                ),
+                &["status"],
+            )?,
+            refusals: counter_vec(
+                Opts::new(
+                    "rvc_signer_refusals_total",
+                    "Duties that the VC signer refused (doppelganger, admission revoked, slashing \
+                     protection, or envelope slot already signed)",
+                ),
+                &["duty", "reason"],
+            )?,
+            signing_duration_seconds: histogram_vec(
+                HistogramOpts::new(
+                    "rvc_signing_duration_seconds",
+                    "Duration of signing operations in seconds",
+                ),
+                &[],
+                &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+            )?,
+            slashing_protection_checks: counter_vec(
+                Opts::new(
+                    "rvc_slashing_protection_checks_total",
+                    "Total number of slashing protection checks",
+                ),
+                &["result"],
+            )?,
+            rejections: counter_vec(
+                Opts::new(
+                    "rvc_signer_rejections_total",
+                    "Fail-closed signer rejections by reason, sign type, and consensus version",
+                ),
+                &["reason", "sign_type", "version"],
+            )?,
+            slashing_tx_hold_duration_ms: histogram_vec(
+                HistogramOpts::new(
+                    "rvc_signer_slashing_tx_hold_duration_ms",
+                    "Duration (ms) that the slashing-DB transaction is held per stage→commit/discard cycle",
+                ),
+                &["kind"],
+                &TX_HOLD_BUCKETS_MS,
+            )?,
+            reserve_tx_hold_duration_ms: histogram_vec(
+                HistogramOpts::new(
+                    "rvc_slashing_reserve_tx_hold_duration_ms",
+                    "Duration (ms) of the slashing-DB reserve write transaction (mutex acquire → COMMIT)",
+                ),
+                &["kind"],
+                &TX_HOLD_BUCKETS_MS,
+            )?,
+        };
+        // DSR-2.4: a scrape shows the S7 `blocked` child before the first refusal.
+        let _ = metrics.slashing_protection_checks.with_label_values(&[slashing_result::BLOCKED]);
+        for duty in SigningDuty::ALL {
+            for reason in refusal_reason::ALL {
+                let _ = metrics.refusals.with_label_values(&[duty.as_str(), reason]);
+            }
+        }
+        Ok(metrics)
+    }
 
-/// Reserve-transaction-only hold duration in milliseconds (ARCH-5b / X6).
-///
-/// Labels: `kind` — `"attestation"` or `"block"`.
-pub static RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    define_histogram_vec(
-        "rvc_slashing_reserve_tx_hold_duration_ms",
-        "Duration (ms) of the slashing-DB reserve write transaction (mutex acquire → COMMIT)",
-        &["kind"],
-        &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0],
-        &[],
-    )
-});
+    /// Handles on a registry of their own, for a test.
+    ///
+    /// No scrape reaches that registry, so a library build does not have this
+    /// constructor.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn for_test() -> Self {
+        Self::register(&Registry::new())
+            .unwrap_or_else(|e| panic!("a new registry refused a signer family: {e}"))
+    }
 
-pub fn init() {
-    LazyLock::force(&SLASHING_METRICS);
-    LazyLock::force(&RVC_SIGNER_ATTESTATION_SIGNS_TOTAL);
-    LazyLock::force(&RVC_SIGNING_DURATION_SECONDS);
-    LazyLock::force(&RVC_SLASHING_PROTECTION_CHECKS_TOTAL);
-    LazyLock::force(&RVC_SIGNER_SLASHING_TX_HOLD_DURATION_MS);
-    LazyLock::force(&RVC_SLASHING_RESERVE_TX_HOLD_DURATION_MS);
-    LazyLock::force(&RVC_SIGNER_REJECTIONS_TOTAL);
-    LazyLock::force(&RVC_SIGNER_REFUSALS_TOTAL);
-    // DSR-2.4: force-register S7 `blocked` zero child (same pattern as PTC / envelope_late).
-    let _ = RVC_SLASHING_PROTECTION_CHECKS_TOTAL.with_label_values(&[slashing_result::BLOCKED]);
-    for duty in SigningDuty::ALL {
-        for reason in refusal_reason::ALL {
-            let _ = RVC_SIGNER_REFUSALS_TOTAL.with_label_values(&[duty.as_str(), reason]);
+    /// Increment [`Self::refusals`] when `err` is a refusal of `duty`.
+    pub(crate) fn record_refusal(&self, duty: SigningDuty, err: &crate::SignerError) {
+        if let Some(reason) = refusal_reason_label(err) {
+            self.refusals.with_label_values(&[duty.as_str(), reason]).inc();
+        }
+    }
+
+    /// Increment [`Self::rejections`] with caller-supplied bounded labels.
+    pub(crate) fn record_rejection(
+        &self,
+        reason: &'static str,
+        sign_type: &'static str,
+        version: &'static str,
+    ) {
+        self.rejections.with_label_values(&[reason, sign_type, version]).inc();
+    }
+
+    /// Increment when `err` is a fail-closed type/version rejection.
+    ///
+    /// `sign_type` / `version` must already be bounded ([`rejection_sign_type`] /
+    /// [`version_label`]). No-op for transient HTTP 400 (`RemoteSignerError`).
+    pub(crate) fn record_signing_error(
+        &self,
+        err: &SigningError,
+        sign_type: &'static str,
+        version: &'static str,
+    ) {
+        if let Some(reason) = classified_rejection_reason(err) {
+            self.record_rejection(reason, sign_type, version);
         }
     }
 }
 
-/// `reason` label of [`RVC_SIGNER_REFUSALS_TOTAL`] for `err`, or `None` when
+/// `reason` label of [`SignerMetrics::refusals`] for `err`, or `None` when
 /// `err` is not a refusal. The match names each variant, so a new variant
 /// does not compile until it is classified.
 #[must_use]
@@ -215,13 +291,6 @@ pub(crate) fn refusal_reason_label(err: &crate::SignerError) -> Option<&'static 
         | SignerError::CommitFailed { .. }
         | SignerError::SigningFailed(_)
         | SignerError::UnsupportedDuty { .. } => None,
-    }
-}
-
-/// Increment [`RVC_SIGNER_REFUSALS_TOTAL`] when `err` is a refusal of `duty`.
-pub(crate) fn record_refusal(duty: SigningDuty, err: &crate::SignerError) {
-    if let Some(reason) = refusal_reason_label(err) {
-        RVC_SIGNER_REFUSALS_TOTAL.with_label_values(&[duty.as_str(), reason]).inc();
     }
 }
 
@@ -326,53 +395,133 @@ fn is_unknown_version_reject(msg: &str) -> bool {
     msg.contains("unresolvable fork version") || msg.contains("unknown version:")
 }
 
-/// Increment [`RVC_SIGNER_REJECTIONS_TOTAL`] with caller-supplied bounded labels.
-pub fn record_rejection(reason: &'static str, sign_type: &'static str, version: &'static str) {
-    RVC_SIGNER_REJECTIONS_TOTAL.with_label_values(&[reason, sign_type, version]).inc();
-}
-
-/// Increment when `err` is a fail-closed type/version rejection.
-///
-/// `sign_type` / `version` must already be bounded ([`rejection_sign_type`] /
-/// [`version_label`]). No-op for transient HTTP 400 (`RemoteSignerError`).
-pub fn record_signing_error(err: &SigningError, sign_type: &'static str, version: &'static str) {
-    if let Some(reason) = classified_rejection_reason(err) {
-        record_rejection(reason, sign_type, version);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn init_twice_does_not_panic() {
-        super::init();
-        super::init();
+    /// `(sample name, help, labels)` of each counter, then `(name, help,
+    /// labels, buckets)` of each histogram, as the process-global statics
+    /// declared them.
+    const COUNTERS: [(&str, &str, &[&str]); 4] = [
+        (
+            "rvc_signer_attestation_signs_total",
+            "Attestation signs by result (success, or blocked by slashing protection)",
+            &["status"],
+        ),
+        (
+            "rvc_signer_refusals_total",
+            "Duties that the VC signer refused (doppelganger, admission revoked, slashing protection, or envelope slot already signed)",
+            &["duty", "reason"],
+        ),
+        (
+            "rvc_slashing_protection_checks_total",
+            "Total number of slashing protection checks",
+            &["result"],
+        ),
+        (
+            "rvc_signer_rejections_total",
+            "Fail-closed signer rejections by reason, sign type, and consensus version",
+            &["reason", "sign_type", "version"],
+        ),
+    ];
+    type HistogramPin = (&'static str, &'static str, &'static [&'static str], &'static [f64]);
+    const HISTOGRAMS: [HistogramPin; 3] = [
+        (
+            "rvc_signing_duration_seconds",
+            "Duration of signing operations in seconds",
+            &[],
+            &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+        ),
+        (
+            "rvc_signer_slashing_tx_hold_duration_ms",
+            "Duration (ms) that the slashing-DB transaction is held per stage→commit/discard cycle",
+            &["kind"],
+            &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0],
+        ),
+        (
+            "rvc_slashing_reserve_tx_hold_duration_ms",
+            "Duration (ms) of the slashing-DB reserve write transaction (mutex acquire → COMMIT)",
+            &["kind"],
+            &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0],
+        ),
+    ];
+
+    /// Label pairs and value of each child of the counter `name`.
+    fn counter_children(registry: &Registry, name: &str) -> Vec<(Vec<(String, String)>, u64)> {
+        let families = registry.gather();
+        let Some(family) = families.iter().find(|f| f.name() == name) else {
+            return Vec::new();
+        };
+        let pair = |l: &common_metrics::LabelPair| (l.name().to_string(), l.value().to_string());
+        family
+            .get_metric()
+            .iter()
+            .map(|m| (m.get_label().iter().map(pair).collect(), m.get_counter().value_u64()))
+            .collect()
     }
 
     #[test]
-    fn init_registers_slashing_blocked_child() {
-        super::init();
-        let gathered = metrics::REGISTRY.gather();
-        let family = gathered
-            .iter()
-            .find(|m| m.name() == "rvc_slashing_protection_checks_total")
-            .expect("rvc_slashing_protection_checks_total must be gatherable after init");
-        let results: std::collections::BTreeSet<&str> = family
-            .get_metric()
-            .iter()
-            .filter_map(|metric| {
-                metric
-                    .get_label()
-                    .iter()
-                    .find(|label| label.name() == "result")
-                    .map(|label| label.value())
-            })
-            .collect();
-        assert!(
-            results.contains(slashing_result::BLOCKED),
-            "blocked child must be force-registered at init, got {results:?}"
+    fn register_exposes_the_pinned_names_help_labels_and_buckets() {
+        let registry = Registry::new();
+        let metrics = SignerMetrics::register(&registry).expect("register");
+        metrics.attestation_signs.with_label_values(&["s"]).inc();
+        metrics.record_rejection("r", "t", "v");
+        metrics.signing_duration_seconds.with_label_values(&[] as &[&str]).observe(0.2);
+        for hold in [&metrics.slashing_tx_hold_duration_ms, &metrics.reserve_tx_hold_duration_ms] {
+            hold.with_label_values(&[tx_hold_kind::BLOCK]).observe(2.0);
+        }
+
+        let families = registry.gather();
+        assert_eq!(families.len(), COUNTERS.len() + HISTOGRAMS.len());
+        let family = |name: &str| {
+            families.iter().find(|f| f.name() == name).unwrap_or_else(|| panic!("{name} missing"))
+        };
+        for (name, help, labels) in COUNTERS {
+            let family = family(name);
+            assert_eq!(family.help(), help, "{name} help");
+            for sample in family.get_metric() {
+                let names: Vec<&str> = sample.get_label().iter().map(|l| l.name()).collect();
+                assert_eq!(names, labels, "{name} labels");
+            }
+        }
+        for (name, help, labels, buckets) in HISTOGRAMS {
+            let family = family(name);
+            assert_eq!(family.help(), help, "{name} help");
+            assert_eq!(family.get_metric().len(), 1, "{name} has one child");
+            let sample = &family.get_metric()[0];
+            let names: Vec<&str> = sample.get_label().iter().map(|l| l.name()).collect();
+            assert_eq!(names, labels, "{name} labels");
+            let histogram = sample.get_histogram();
+            assert_eq!(histogram.get_sample_count(), 1, "{name} samples");
+            let bounds: Vec<f64> = histogram
+                .get_bucket()
+                .iter()
+                .map(|bucket| bucket.upper_bound())
+                .filter(|bound| bound.is_finite())
+                .collect();
+            assert_eq!(bounds, buckets, "{name} buckets");
+        }
+    }
+
+    #[test]
+    fn register_rejects_a_second_registration_on_one_registry() {
+        let registry = Registry::new();
+        SignerMetrics::register(&registry).expect("first registration");
+        assert!(matches!(
+            SignerMetrics::register(&registry),
+            Err(MetricsError::DuplicateMetric { name }) if name == "rvc_signer_attestation_signs"
+        ));
+    }
+
+    /// `blocked` is the only check child that exists before the first sign.
+    #[test]
+    fn register_creates_the_slashing_blocked_child_at_zero() {
+        let registry = Registry::new();
+        SignerMetrics::register(&registry).expect("register");
+        let blocked = vec![("result".to_string(), slashing_result::BLOCKED.to_string())];
+        assert_eq!(
+            counter_children(&registry, "rvc_slashing_protection_checks_total"),
+            [(blocked, 0)]
         );
     }
 
@@ -408,81 +557,53 @@ mod tests {
     }
 
     #[test]
-    fn test_init_creates_each_refusal_child_and_no_other() {
-        init();
-        let gathered = metrics::REGISTRY.gather();
-        let family = gathered
-            .iter()
-            .find(|m| m.name() == "rvc_signer_refusals_total")
-            .expect("rvc_signer_refusals_total must be gatherable after init");
-        let children: std::collections::BTreeSet<(String, String)> = family
-            .get_metric()
-            .iter()
-            .map(|metric| {
-                let label = |name: &str| {
-                    metric
-                        .get_label()
-                        .iter()
-                        .find(|l| l.name() == name)
-                        .map(|l| l.value().to_string())
-                        .expect("each child has both labels")
-                };
-                (label("duty"), label("reason"))
-            })
-            .collect();
-        let expected: std::collections::BTreeSet<(String, String)> = SigningDuty::ALL
+    fn register_creates_each_refusal_child_at_zero_and_no_other() {
+        let registry = Registry::new();
+        SignerMetrics::register(&registry).expect("register");
+        let mut children = counter_children(&registry, "rvc_signer_refusals_total");
+        children.sort();
+        let mut expected: Vec<_> = SigningDuty::ALL
             .iter()
             .flat_map(|d| {
-                refusal_reason::ALL.iter().map(|r| (d.as_str().to_string(), r.to_string()))
+                refusal_reason::ALL.iter().map(|r| {
+                    let duty = ("duty".to_string(), d.as_str().to_string());
+                    (vec![duty, ("reason".to_string(), r.to_string())], 0)
+                })
             })
             .collect();
+        expected.sort();
         assert_eq!(expected.len(), 16 * 4);
         assert_eq!(children, expected);
     }
 
     #[test]
     fn test_unsupported_signing_type_increments_with_bounded_labels() {
-        init();
+        let metrics = SignerMetrics::for_test();
         let err = SigningError::UnsupportedSigningType(
             "raw-root signing is not supported for Web3Signer HTTP".into(),
         );
         assert_eq!(classified_rejection_reason(&err), Some(rejection_reason::UNSUPPORTED_TYPE));
         let sign_type = rejection_sign_type::PAYLOAD_ATTESTATION;
         let version = ForkName::Gloas.as_ref();
-        let before = RVC_SIGNER_REJECTIONS_TOTAL
-            .with_label_values(&[rejection_reason::UNSUPPORTED_TYPE, sign_type, version])
-            .get();
-        record_signing_error(&err, sign_type, version);
-        assert!(
-            RVC_SIGNER_REJECTIONS_TOTAL
-                .with_label_values(&[rejection_reason::UNSUPPORTED_TYPE, sign_type, version])
-                .get()
-                > before,
-            "unsupported_type must increment with bounded sign_type/version"
-        );
+        metrics.record_signing_error(&err, sign_type, version);
+        let labels = [rejection_reason::UNSUPPORTED_TYPE, sign_type, version];
+        assert_eq!(metrics.rejections.with_label_values(&labels).get(), 1);
         assert!(rejection_sign_type::ALL.contains(&sign_type));
         assert_eq!(version, "gloas");
     }
 
     #[test]
     fn test_unknown_version_increments_unsupported_version_reason() {
-        init();
+        let metrics = SignerMetrics::for_test();
         // 4.9 fail-closed unknown version (never the raw request token as a label).
         let err = SigningError::RemoteSignerError("unknown version: NOT_A_FORK".into());
         assert_eq!(classified_rejection_reason(&err), Some(rejection_reason::UNSUPPORTED_VERSION));
         let sign_type = rejection_sign_type::BEACON_BLOCK;
         let version = version_label(None);
         assert_eq!(version, rejection_reason::UNKNOWN);
-        let before = RVC_SIGNER_REJECTIONS_TOTAL
-            .with_label_values(&[rejection_reason::UNSUPPORTED_VERSION, sign_type, version])
-            .get();
-        record_signing_error(&err, sign_type, version);
-        assert!(
-            RVC_SIGNER_REJECTIONS_TOTAL
-                .with_label_values(&[rejection_reason::UNSUPPORTED_VERSION, sign_type, version])
-                .get()
-                > before
-        );
+        metrics.record_signing_error(&err, sign_type, version);
+        let labels = [rejection_reason::UNSUPPORTED_VERSION, sign_type, version];
+        assert_eq!(metrics.rejections.with_label_values(&labels).get(), 1);
         let resolve_err =
             SigningError::RemoteSignerError("unresolvable fork version 0xdeadbeef".into());
         assert_eq!(
@@ -493,7 +614,8 @@ mod tests {
 
     #[test]
     fn test_http_400_does_not_increment_unsupported_type() {
-        init();
+        let registry = Registry::new();
+        let metrics = SignerMetrics::register(&registry).expect("register");
         // 4.10: generic HTTP 400 stays RemoteSignerError (transient).
         let err = SigningError::RemoteSignerError(
             "Web3Signer returned 400 Bad Request: bad request".into(),
@@ -501,17 +623,8 @@ mod tests {
         assert!(classified_rejection_reason(&err).is_none());
         let sign_type = rejection_sign_type::ATTESTATION_DATA;
         let version = ForkName::Phase0.as_ref();
-        let before = RVC_SIGNER_REJECTIONS_TOTAL
-            .with_label_values(&[rejection_reason::UNSUPPORTED_TYPE, sign_type, version])
-            .get();
-        record_signing_error(&err, sign_type, version);
-        assert_eq!(
-            RVC_SIGNER_REJECTIONS_TOTAL
-                .with_label_values(&[rejection_reason::UNSUPPORTED_TYPE, sign_type, version])
-                .get(),
-            before,
-            "HTTP 400 must not increment unsupported_type"
-        );
+        metrics.record_signing_error(&err, sign_type, version);
+        assert_eq!(counter_children(&registry, "rvc_signer_rejections_total"), []);
     }
 
     /// `SignerService` passes `selection_proof` and `SigningGate` passes

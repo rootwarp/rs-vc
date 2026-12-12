@@ -15,6 +15,7 @@ use crypto::KeyManager;
 use eth_types::canonical::gvr_hex::parse_gvr_hex;
 use eth_types::{SignedVoluntaryExit, VoluntaryExit, SLOTS_PER_EPOCH};
 use rvc::config::{Config, ServiceBuilder};
+use rvc::metrics::SIGNER_METRICS;
 use signer::{SignerService, ValidatorSigner};
 use tracing::{info, warn};
 
@@ -373,7 +374,7 @@ async fn build_signed_exit_at(
     let composite_signer =
         Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(key_manager)));
     // Offline CLI: permit only this pubkey. Not the test-only always-enabled helper.
-    let signer = SignerService::new(composite_signer, slashing_db)
+    let signer = SignerService::new(composite_signer, slashing_db, SIGNER_METRICS.clone())
         .with_enablement(Arc::new(signer::OfflineExitEnablement::new(&pubkey)));
 
     let voluntary_exit = VoluntaryExit { epoch, validator_index };

@@ -13,7 +13,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crypto::{KeyManager, LocalSigner, PublicKey, SecretKey, Signature, Signer, SigningError};
 use eth_types::Root;
-use rvc_signer::{NoopSignHooks, SlashableSignSession, TimeoutPolicy, ValidatorLockMap};
+use rvc_signer::{
+    NoopSignHooks, SignerMetrics, SlashableSignSession, TimeoutPolicy, ValidatorLockMap,
+};
 use slashing::{BlockSlashingViolation, GroupCommitConfig, SlashingDb, SlashingError};
 use tokio::sync::{oneshot, Notify};
 
@@ -145,6 +147,7 @@ fn session(
         None,
         slashing_db,
         Arc::new(NoopSignHooks),
+        Arc::new(SignerMetrics::for_test()),
         op_name,
     )
 }
