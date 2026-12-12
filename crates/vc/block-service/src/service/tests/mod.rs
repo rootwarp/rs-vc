@@ -7,9 +7,10 @@
 pub(super) use super::{
     compute_blinded_block_root, compute_blinded_block_root_for_layout, compute_block_root,
     compute_block_root_for_layout, demote_post_sign, gloas_header_and_root, header_from_blinded,
-    header_from_full, note_signed_fee_penalty, ssz_block_format, with_shape_rejection_lock,
-    with_signed_fee_penalty_lock, BlockProposalResult, BlockService, PayloadDeadline,
+    header_from_full, note_signed_fee_penalty, ssz_block_format, BlockProposalResult, BlockService,
+    PayloadDeadline,
 };
+pub(super) use crate::metrics::{proposal_outcome, BlockServiceMetrics};
 pub(super) use crate::traits::{
     BeaconBlockClient, BuilderConfig, BuilderConfigProvider, ProduceBlockResponse, RankedBlock,
 };
@@ -23,6 +24,12 @@ pub(super) use signer::ValidatorSigner;
 
 mod mocks;
 pub(crate) use mocks::*;
+
+/// Handles on a new registry, for a test that reads its own counts.
+pub(crate) fn isolated_metrics() -> BlockServiceMetrics {
+    BlockServiceMetrics::register(&common_metrics::Registry::new())
+        .expect("a new registry holds no family")
+}
 
 mod boost;
 mod breaker_miss;

@@ -13,7 +13,7 @@ fn gloas_service(
     beacon: Arc<MockBeaconClient>,
     pubkey: &PublicKey,
 ) -> BlockService<MockSigner, MockBeaconClient> {
-    BlockService::new(
+    BlockService::for_test(
         signer,
         beacon,
         Arc::new(test_validator_store(pubkey)),
@@ -337,6 +337,11 @@ async fn test_envelope_late_increments_on_slow_publish() {
         "overrun must record the first crossing stage, got {note:?}"
     );
     assert!(note.elapsed_ms > note.deadline_ms);
+    assert_eq!(late_envelopes(&service), 1);
+}
+
+fn late_envelopes(service: &BlockService<MockSigner, MockBeaconClient>) -> u64 {
+    service.metrics.proposals().with_label_values(&[proposal_outcome::ENVELOPE_LATE]).get()
 }
 
 #[tokio::test]
@@ -352,6 +357,7 @@ async fn test_default_deadline_does_not_mark_fast_envelope_late() {
     let note = service.last_envelope_deadline_note().expect("deadline note");
     assert!(note.overrun_stage.is_none(), "fast self-build must not be late, got {note:?}");
     assert!(note.elapsed_ms <= note.deadline_ms);
+    assert_eq!(late_envelopes(&service), 0);
 }
 
 #[test]
@@ -405,7 +411,7 @@ async fn gloas_envelope_signs_under_its_scope_and_is_refused_without_one() {
     let slot = test_gloas_slot();
     let beacon = Arc::new(MockBeaconClient::from_response(self_build_json_response(slot)));
     let schedule = Arc::new(test_fork_schedule_with_near_gloas());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),

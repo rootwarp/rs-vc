@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use block_service::BlockServiceMetrics;
 use duty_tracker::DutyTrackerMetrics;
 use metrics::{
     define_gauge, define_histogram_vec, define_int_counter, define_int_counter_vec,
@@ -24,6 +25,16 @@ pub use metrics::definitions::{
 pub(crate) static DUTY_TRACKER_METRICS: LazyLock<DutyTrackerMetrics> = LazyLock::new(|| {
     DutyTrackerMetrics::register(&metrics::REGISTRY)
         .unwrap_or_else(|e| panic!("Failed to register the duty-tracker metrics: {e}"))
+});
+
+/// Block-proposal handles on the process-global registry.
+///
+/// A registry accepts the families once, and one process can build more than
+/// one orchestrator, thus the orchestrators share these handles. #1658 removes
+/// this static when rvc gets a registry of its own.
+pub(crate) static BLOCK_SERVICE_METRICS: LazyLock<BlockServiceMetrics> = LazyLock::new(|| {
+    BlockServiceMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the block-proposal metrics: {e}"))
 });
 
 /// Counter for slots processed by the orchestrator.
@@ -282,7 +293,7 @@ pub fn init() {
     signer::metrics::init();
     LazyLock::force(&DUTY_TRACKER_METRICS);
     bn_manager::metrics::init();
-    block_service::metrics::init();
+    LazyLock::force(&BLOCK_SERVICE_METRICS);
     LazyLock::force(&RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL);
     LazyLock::force(&RVC_ORCHESTRATOR_MISSED_SLOTS_TOTAL);
     LazyLock::force(&RVC_ORCHESTRATOR_ACTIVE_ATTESTATIONS);

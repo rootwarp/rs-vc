@@ -15,7 +15,7 @@ fn gloas_schedule() -> DeadlineSchedule {
 
 fn service(slot_duration_ms: u64) -> BlockService<MockSigner, MockBeaconClient> {
     let pubkey = test_pubkey();
-    BlockService::new(
+    BlockService::for_test(
         Arc::new(MockSigner::new()),
         Arc::new(MockBeaconClient::from_response(ProduceBlockResponse {
             data: serde_json::json!({}),
@@ -52,7 +52,7 @@ fn gloas_payload_deadline_is_half_the_slot() {
 
 #[test]
 fn block_service_payload_deadline_uses_stored_slot_duration() {
-    let untouched = BlockService::new(
+    let untouched = BlockService::for_test(
         Arc::new(MockSigner::new()),
         Arc::new(MockBeaconClient::from_response(ProduceBlockResponse {
             data: serde_json::json!({}),

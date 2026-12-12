@@ -94,7 +94,7 @@ async fn contents_publish_through_the_production_adapter_uses_the_bn_pool() {
     let mut schedule = ForkSchedule::unscheduled_gloas();
     schedule.electra_fork_epoch = u64::MAX;
     schedule.fulu_fork_epoch = u64::MAX;
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(StubValidatorSigner::new()),
         beacon,
         Arc::new(store),
@@ -193,7 +193,7 @@ async fn blinded_electra_json_publishes_once_and_skips_the_full_block_endpoint()
     let mut schedule = ForkSchedule::unscheduled_gloas();
     schedule.fulu_fork_epoch = u64::MAX;
     schedule.gloas_fork_epoch = u64::MAX;
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(StubValidatorSigner::new()),
         beacon,
         Arc::new(store),
@@ -376,8 +376,13 @@ async fn blinded_electra_json_wire_carries_the_signed_header_and_signature() {
     schedule.fulu_fork_epoch = u64::MAX;
     schedule.gloas_fork_epoch = u64::MAX;
     let signer = Arc::new(RecordingSigner::new());
-    let service =
-        BlockService::new(signer.clone(), beacon, Arc::new(store), Arc::new(schedule), [0xaa; 32]);
+    let service = BlockService::for_test(
+        signer.clone(),
+        beacon,
+        Arc::new(store),
+        Arc::new(schedule),
+        [0xaa; 32],
+    );
     let pubkey = SecretKey::generate().public_key();
     let result = service.propose_block(slot, &pubkey, proposer, None).await.expect("publish");
     assert!(result.is_blinded);

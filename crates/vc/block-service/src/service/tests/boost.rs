@@ -104,6 +104,7 @@ async fn test_builder_only_fails_on_circuit_breaker_tripped() {
         Arc::new(test_fork_schedule()),
         [0xaa; 32],
         cb,
+        isolated_metrics(),
     );
     let err = service
         .propose_block_with_mode(slot, &pubkey, BlockSelectionMode::BuilderOnly)
@@ -234,6 +235,7 @@ fn opened(
         Arc::new(test_fork_schedule()),
         [0xaa; 32],
         breaker,
+        isolated_metrics(),
     );
     (service, beacon)
 }
@@ -285,41 +287,36 @@ async fn test_tripped_breaker_rejects_a_blinded_block_under_max_profit() {
 
 /// A tripped breaker turns max-profit and builder-always into execution-only.
 /// The rejection names both modes: the metric child and the error text.
-#[test]
-fn test_tripped_shape_rejection_names_the_configured_and_effective_mode() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    with_shape_rejection_lock(|| {
-        rt.block_on(async {
-            for configured in [BlockSelectionMode::MaxProfit, BlockSelectionMode::BuilderAlways] {
-                let label = configured.to_string();
-                let child = |configured: &str| {
-                    crate::metrics::RVC_BLOCK_SHAPE_REJECTIONS_TOTAL
-                        .with_label_values(&["execution-only", configured, "blinded"])
-                        .get()
-                };
-                let before = child(&label);
-                let before_same = child("execution-only");
-                let pubkey = test_pubkey();
-                let slot = 100;
-                let (service, _) = opened(
-                    MockBeaconClient::blinded(test_blinded_block(slot)),
-                    Arc::new(MockSigner::new()),
-                    &pubkey,
-                    tripped(1),
-                );
-                let err = service
-                    .propose_block_with_mode(slot, &pubkey, configured)
-                    .await
-                    .expect_err("tripped breaker rejects a blinded block");
-                assert_eq!(
-                    err.to_string(),
-                    format!("mode execution-only (configured {label}) rejects shape blinded")
-                );
-                assert_eq!(child(&label), before + 1, "{label}");
-                assert_eq!(child("execution-only"), before_same, "{label}");
-            }
-        });
-    });
+#[tokio::test]
+async fn test_tripped_shape_rejection_names_the_configured_and_effective_mode() {
+    for configured in [BlockSelectionMode::MaxProfit, BlockSelectionMode::BuilderAlways] {
+        let label = configured.to_string();
+        let pubkey = test_pubkey();
+        let slot = 100;
+        let (service, _) = opened(
+            MockBeaconClient::blinded(test_blinded_block(slot)),
+            Arc::new(MockSigner::new()),
+            &pubkey,
+            tripped(1),
+        );
+        let err = service
+            .propose_block_with_mode(slot, &pubkey, configured)
+            .await
+            .expect_err("tripped breaker rejects a blinded block");
+        assert_eq!(
+            err.to_string(),
+            format!("mode execution-only (configured {label}) rejects shape blinded")
+        );
+        let child = |configured: &str| {
+            service
+                .metrics
+                .block_shape_rejections
+                .with_label_values(&["execution-only", configured, "blinded"])
+                .get()
+        };
+        assert_eq!(child(&label), 1, "{label}");
+        assert_eq!(child("execution-only"), 0, "{label}");
+    }
 }
 
 /// Builder-always uses the same tripped gate.
@@ -442,6 +439,7 @@ async fn test_breaker_sample_follows_the_duty_fence() {
         Arc::new(test_fork_schedule()),
         [0xaa; 32],
         Arc::clone(&breaker),
+        isolated_metrics(),
     );
     service.propose_block(slot, &pubkey, 42, None).await.expect("local block signs");
     assert!(breaker.is_tripped());
@@ -484,6 +482,7 @@ async fn test_duty_shape_follows_the_breaker_sample() {
             Arc::new(test_fork_schedule()),
             [0xaa; 32],
             breaker,
+            isolated_metrics(),
         );
         let result = service.propose_block(slot, &pubkey, 42, None).await;
         assert!(result.is_ok(), "{mode} tripped={trip}: {result:?}");

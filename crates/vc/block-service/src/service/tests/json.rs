@@ -69,7 +69,7 @@ fn harness_on(
 ) -> JsonHarness {
     let signer = Arc::new(MockSigner::new());
     let beacon = Arc::new(MockBeaconClient::from_response(response));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(pubkey)),
@@ -88,13 +88,13 @@ async fn a_real_beacon_api_json_block_is_produced_signed_and_published() {
     let proposer = quoted_u64(&doc["data"]["block"]["proposer_index"]);
     let harness = harness(response, &pubkey);
 
-    let sidecars_before = blob_sidecars_published("deneb");
     let result = harness.service.propose_block(slot, &pubkey, proposer, None).await;
     assert!(result.is_ok(), "real JSON block must publish, got {result:?}");
     assert_eq!(harness.signer.block_calls.lock().unwrap().len(), 1, "block must be signed");
     assert_eq!(harness.beacon.publish_contents_calls.lock().unwrap().len(), 1);
-    assert!(
-        blob_sidecars_published("deneb") > sidecars_before,
+    assert_eq!(
+        blob_sidecars_published(&harness.service, "deneb"),
+        1,
         "JSON contents publish increments the counter"
     );
     assert!(
@@ -121,14 +121,13 @@ async fn published_contents_carry_the_original_kzg_proofs_and_blobs() {
         let proposer = quoted_u64(&data["block"]["proposer_index"]);
         let pubkey = test_pubkey();
         let harness = harness(contents_response(text), &pubkey);
-        let sidecars_before = blob_sidecars_published(label);
         let result = harness.service.propose_block(slot, &pubkey, proposer, None).await;
         assert!(result.is_ok(), "{label} publish failed: {result:?}");
         let calls = harness.beacon.publish_contents_calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "{label}");
         assert_eq!(calls[0].contents.kzg_proofs, proofs, "{label} kzg_proofs");
         assert_eq!(calls[0].contents.blobs, blobs, "{label} blobs");
-        assert!(blob_sidecars_published(label) > sidecars_before, "{label} counter");
+        assert_eq!(blob_sidecars_published(&harness.service, label), 1, "{label} counter");
     }
 }
 
@@ -188,11 +187,41 @@ async fn gloas_json_body_fails_closed_and_publishes_nothing() {
     assert!(harness.beacon.publish_calls.lock().unwrap().is_empty());
     assert!(harness.beacon.publish_contents_calls.lock().unwrap().is_empty());
     assert!(harness.beacon.publish_ssz_calls.lock().unwrap().is_empty());
-    assert_eq!(blob_sidecars_published("gloas"), 0, "Gloas must not increment");
+    assert_eq!(blob_sidecars_published(&harness.service, "gloas"), 0, "Gloas must not increment");
 }
 
-fn blob_sidecars_published(fork: &str) -> u64 {
-    crate::metrics::RVC_BLOB_SIDECARS_PUBLISHED_TOTAL.with_label_values(&[fork]).get()
+/// Each service counts on the registry that it was given, and nowhere else.
+#[tokio::test]
+async fn a_service_counts_only_on_its_own_registry() {
+    let doc = fixture_doc(DENEB_CONTENTS_JSON);
+    let slot = quoted_u64(&doc["data"]["block"]["slot"]);
+    let proposer = quoted_u64(&doc["data"]["block"]["proposer_index"]);
+    let pubkey = test_pubkey();
+    let registries = [common_metrics::Registry::new(), common_metrics::Registry::new()];
+    let [active, _idle] = registries.each_ref().map(|registry| {
+        let response = contents_response(DENEB_CONTENTS_JSON);
+        let fork = test_fork_schedule_for(&response.consensus_version);
+        BlockService::new(
+            Arc::new(MockSigner::new()),
+            Arc::new(MockBeaconClient::from_response(response)),
+            Arc::new(test_validator_store(&pubkey)),
+            Arc::new(fork),
+            [0xaa; 32],
+            BlockServiceMetrics::register(registry).expect("register"),
+        )
+    });
+    active.propose_block(slot, &pubkey, proposer, None).await.expect("publish");
+
+    let sample = "rvc_blob_sidecars_published_total{fork=\"deneb\"} 1\n";
+    let served = registries.map(|registry| registry.encode().expect("encode").contains(sample));
+    assert_eq!(served, [true, false]);
+}
+
+fn blob_sidecars_published(
+    service: &BlockService<MockSigner, MockBeaconClient>,
+    fork: &str,
+) -> u64 {
+    service.metrics.blob_sidecars_published.with_label_values(&[fork]).get()
 }
 
 #[tokio::test]
@@ -841,7 +870,7 @@ async fn sign_block_header_sees_the_second_admission_generation() {
             false
         }));
     }
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -865,7 +894,7 @@ async fn stale_parent_capture_fence_signs_no_randao() {
     let version = response.consensus_version.clone();
     let beacon = Arc::new(MockBeaconClient::from_response(response));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(test_validator_store(&pubkey)),
@@ -933,7 +962,7 @@ async fn sign_block_header_sees_each_of_three_admission_generations() {
             false
         }));
     }
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -966,7 +995,7 @@ async fn prepared_discard_refuses_the_header_when_admission_moves() {
     let version = response.consensus_version.clone();
     let beacon = Arc::new(MockBeaconClient::from_response(response));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -1012,7 +1041,7 @@ async fn bare_json_block_is_never_signed_and_the_next_candidate_is_used() {
             MockBeaconClient::unblinded(test_block(1))
                 .with_ranked_responses(vec![bare, full_produce(contents, version)]),
         );
-        let service = BlockService::new(
+        let service = BlockService::for_test(
             signer.clone(),
             beacon.clone(),
             Arc::new(test_validator_store(&pubkey)),

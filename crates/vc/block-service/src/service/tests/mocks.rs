@@ -1368,7 +1368,7 @@ pub(crate) fn build_service(
     pubkey: &PublicKey,
 ) -> BlockService<MockSigner, MockBeaconClient> {
     let store = test_validator_store(pubkey);
-    BlockService::new(
+    BlockService::for_test(
         Arc::new(signer),
         Arc::new(beacon),
         Arc::new(store),
@@ -1390,6 +1390,7 @@ pub(crate) fn build_service_with_mode(
         Arc::new(test_fork_schedule()),
         [0xaa; 32],
         circuit_breaker,
+        isolated_metrics(),
     )
 }
 
@@ -1445,7 +1446,7 @@ pub(crate) async fn test_produce_call_captures_slot_and_args() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1472,7 +1473,7 @@ pub(crate) async fn test_publish_call_captures_block_fields() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1532,7 +1533,7 @@ pub(crate) async fn test_publish_blinded_call_captures_block_fields() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1561,7 +1562,7 @@ pub(crate) async fn test_sign_block_captures_fork_schedule_and_genesis_root() {
     let fork = test_fork_schedule();
     let gvr: Root = [0xaa; 32];
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),
@@ -1617,7 +1618,7 @@ pub(crate) async fn test_assert_last_produce_slot_passes_on_correct_slot() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1641,7 +1642,7 @@ pub(crate) async fn test_assert_last_produce_slot_fails_on_wrong_slot() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1665,7 +1666,7 @@ pub(crate) async fn test_assert_last_published_block_passes_on_correct_fields() 
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1689,7 +1690,7 @@ pub(crate) async fn test_assert_last_published_block_fails_on_wrong_slot() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1713,7 +1714,7 @@ pub(crate) async fn test_assert_last_published_block_fails_on_wrong_proposer() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1736,7 +1737,7 @@ pub(crate) async fn test_assert_last_published_block_checks_signature() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1762,7 +1763,7 @@ pub(crate) async fn test_assert_last_published_blinded_block_passes() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1788,7 +1789,7 @@ pub(crate) async fn test_assert_last_sign_block_domain_passes_on_correct_values(
 
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),
@@ -1815,7 +1816,7 @@ pub(crate) async fn test_assert_last_sign_block_domain_fails_on_wrong_fork() {
 
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),
@@ -1844,7 +1845,7 @@ pub(crate) async fn test_assert_last_sign_block_domain_fails_on_wrong_gvr() {
 
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),

@@ -19,10 +19,7 @@ use signer::{
 use timing::{due_ms, DeadlineBps, DeadlineSchedule};
 use validator_store::ValidatorStore;
 
-use crate::metrics::{
-    proposal_outcome, RVC_BLOCK_SHAPE_REJECTIONS_TOTAL, RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL,
-    RVC_PROPOSALS_TOTAL,
-};
+use crate::metrics::{proposal_outcome, BlockServiceMetrics};
 use crate::traits::{
     BeaconBlockClient, BuilderConfig, BuilderConfigProvider, ProduceBlockResponse, ProduceDuty,
 };
@@ -62,6 +59,7 @@ pub struct BlockService<S: ValidatorSigner, B: BeaconBlockClient> {
     ///
     /// [`Self::new`] keeps 12 s. Production passes the resolved duration.
     slot_duration_ms: u64,
+    metrics: BlockServiceMetrics,
     #[cfg(test)]
     envelope_deadline_note: Mutex<Option<EnvelopeDeadlineNote>>,
     /// Runs after produce returns and before the fence is checked again.
@@ -137,6 +135,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         validator_store: Arc<ValidatorStore>,
         fork_schedule: Arc<ForkSchedule>,
         genesis_validators_root: Root,
+        metrics: BlockServiceMetrics,
     ) -> Self {
         Self::with_circuit_breaker(
             signer,
@@ -145,9 +144,28 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             fork_schedule,
             genesis_validators_root,
             Arc::new(CircuitBreakerState::new(0, 0)),
+            metrics,
         )
     }
 
+    /// [`Self::new`] on a registry of its own, for a test that reads no other registry.
+    ///
+    /// No scrape reaches that registry, so a library build does not have this
+    /// constructor. [`Self::metrics`] gives the handles.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(
+        signer: Arc<S>,
+        beacon: Arc<B>,
+        validator_store: Arc<ValidatorStore>,
+        fork_schedule: Arc<ForkSchedule>,
+        genesis_validators_root: Root,
+    ) -> Self {
+        let metrics = BlockServiceMetrics::register(&common_metrics::Registry::new())
+            .expect("a new registry holds no family");
+        Self::new(signer, beacon, validator_store, fork_schedule, genesis_validators_root, metrics)
+    }
+
+    /// The service reports on `metrics` only.
     pub fn with_circuit_breaker(
         signer: Arc<S>,
         beacon: Arc<B>,
@@ -155,6 +173,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         fork_schedule: Arc<ForkSchedule>,
         genesis_validators_root: Root,
         circuit_breaker: Arc<CircuitBreakerState>,
+        metrics: BlockServiceMetrics,
     ) -> Self {
         Self {
             signer,
@@ -166,6 +185,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             builder_config_provider: None,
             deadline_schedule: DeadlineSchedule::uniform(DeadlineBps::default()),
             slot_duration_ms: SLOT_DURATION_MS,
+            metrics,
             #[cfg(test)]
             envelope_deadline_note: Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
@@ -173,6 +193,11 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             #[cfg(any(test, feature = "test-utils"))]
             before_discard: Mutex::new(None),
         }
+    }
+
+    /// The handles this service reports on.
+    pub fn metrics(&self) -> &BlockServiceMetrics {
+        &self.metrics
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -790,10 +815,10 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                     BlockSelectionMode::BuilderOnly => CandidateShape::SelfBuild,
                     _ => CandidateShape::BuilderWin,
                 };
-                enforce_mode_shape(modes, shape)
+                enforce_mode_shape(&self.metrics, modes, shape)
                     .and(Err(BlockServiceError::Parse("shape constraint".to_string())))
             }
-            other => map_prepare_reject(other, slot, modes, response),
+            other => map_prepare_reject(&self.metrics, other, slot, modes, response),
         }
         .map_err(|err| {
             warn!(slot, error = %err, "BN block response rejected");
@@ -867,7 +892,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                 elapsed_ms,
                 deadline_ms, stage, "self-build envelope published after payload due"
             );
-            RVC_PROPOSALS_TOTAL.with_label_values(&[proposal_outcome::ENVELOPE_LATE]).inc();
+            self.metrics.proposals().with_label_values(&[proposal_outcome::ENVELOPE_LATE]).inc();
         }
         #[cfg(test)]
         if let Ok(mut slot) = self.envelope_deadline_note.lock() {
@@ -995,7 +1020,9 @@ fn rejected_before_publish(err: &BlockServiceError) -> bool {
 /// matches `expected` does not warn. The head of the ranked list is not
 /// counted when a later candidate is the one that prepares. `expected` is the
 /// fee on the produce duty.
+#[allow(clippy::too_many_arguments)]
 fn note_signed_fee_penalty(
+    metrics: &BlockServiceMetrics,
     bn_index: usize,
     response: &ProduceBlockResponse,
     expected: [u8; 20],
@@ -1024,22 +1051,11 @@ fn note_signed_fee_penalty(
         value_parse = %display_value_parse(response),
         "signing block with fee-recipient mismatch"
     );
-    inc_signed_fee_penalty();
+    metrics.fee_recipient_penalty.inc();
 }
 
 fn hex_root(bytes: &[u8; 32]) -> String {
     format!("0x{}", hex::encode(bytes))
-}
-
-fn inc_signed_fee_penalty() {
-    #[cfg(test)]
-    {
-        with_signed_fee_penalty_lock(|| RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.inc());
-    }
-    #[cfg(not(test))]
-    {
-        RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.inc();
-    }
 }
 
 /// Execution-payload fee recipient, when the signed block carries one.
@@ -1093,58 +1109,6 @@ fn hex_fee(bytes: &[u8; 20]) -> String {
     format!("0x{}", hex::encode(bytes))
 }
 
-#[cfg(test)]
-thread_local! {
-    static SIGNED_FEE_PENALTY_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-static SIGNED_FEE_PENALTY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-thread_local! {
-    static SHAPE_REJECTION_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-static SHAPE_REJECTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Serialize shape-rejection increments so a unit test can read an exact delta.
-#[cfg(test)]
-pub(crate) fn with_shape_rejection_lock<R>(body: impl FnOnce() -> R) -> R {
-    if SHAPE_REJECTION_HELD.with(std::cell::Cell::get) {
-        return body();
-    }
-    let _guard = SHAPE_REJECTION_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    SHAPE_REJECTION_HELD.with(|held| held.set(true));
-    struct ClearHold;
-    impl Drop for ClearHold {
-        fn drop(&mut self) {
-            SHAPE_REJECTION_HELD.with(|held| held.set(false));
-        }
-    }
-    let _clear = ClearHold;
-    body()
-}
-
-/// Serialize fee-penalty increments so a unit test can read an exact delta.
-#[cfg(test)]
-fn with_signed_fee_penalty_lock<R>(body: impl FnOnce() -> R) -> R {
-    if SIGNED_FEE_PENALTY_HELD.with(std::cell::Cell::get) {
-        return body();
-    }
-    let _guard = SIGNED_FEE_PENALTY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    SIGNED_FEE_PENALTY_HELD.with(|held| held.set(true));
-    struct ClearHold;
-    impl Drop for ClearHold {
-        fn drop(&mut self) {
-            SIGNED_FEE_PENALTY_HELD.with(|held| held.set(false));
-        }
-    }
-    let _clear = ClearHold;
-    body()
-}
-
 impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
     /// Decode and check one pre-Gloas candidate. Does not sign.
     fn prepare_v3(
@@ -1167,11 +1131,12 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         cross_check_consensus_version(&response.consensus_version, fork)?;
         let shape =
             if response.is_blinded { CandidateShape::Blinded } else { CandidateShape::Unblinded };
-        enforce_mode_shape(modes, shape)?;
+        enforce_mode_shape(&self.metrics, modes, shape)?;
         // JSON calls `check_preparable(` before the arm builds the header.
         // SSZ slot-checks inside `prepare_ssz` first, then calls it there.
         if !response.is_ssz {
             map_prepare_reject(
+                &self.metrics,
                 beacon::prepare_check::check_preparable(
                     response,
                     fork,
@@ -1183,11 +1148,11 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
             )?;
         }
         let (header, block_root, payload) = if response.is_ssz {
-            prepare_ssz(response, slot, validator, fork, modes)?
+            prepare_ssz(&self.metrics, response, slot, validator, fork, modes)?
         } else if response.is_blinded {
-            prepare_blinded(response, slot, validator, fork, modes)?
+            prepare_blinded(&self.metrics, response, slot, validator, fork, modes)?
         } else {
-            prepare_full(response, slot, validator, fork, modes)?
+            prepare_full(&self.metrics, response, slot, validator, fork, modes)?
         };
         Ok(PreparedProposal {
             header,
@@ -1231,6 +1196,7 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
         .map_err(|e| BlockServiceError::Signer(e.to_string()))?;
         if let Some(expected) = expected_fee {
             note_signed_fee_penalty(
+                &self.metrics,
                 bn_index,
                 response,
                 expected,
@@ -1282,7 +1248,8 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         )
                         .instrument(tracing::info_span!("beacon.publish_block"));
                     publish_until(publish, publish_deadline, builder_path).await?;
-                    crate::metrics::RVC_BLOB_SIDECARS_PUBLISHED_TOTAL
+                    self.metrics
+                        .blob_sidecars_published
                         .with_label_values(&[prepared.consensus_version.as_str()])
                         .inc();
                 }
@@ -1309,7 +1276,8 @@ impl<S: ValidatorSigner, B: BeaconBlockClient> BlockService<S, B> {
                         )
                         .instrument(tracing::info_span!("beacon.publish_block_contents"));
                     publish_until(publish, publish_deadline, builder_path).await?;
-                    crate::metrics::RVC_BLOB_SIDECARS_PUBLISHED_TOTAL
+                    self.metrics
+                        .blob_sidecars_published
                         .with_label_values(&[prepared.consensus_version.as_str()])
                         .inc();
                 }
@@ -1528,6 +1496,7 @@ fn record_produced_response(slot: Slot, response: &ProduceBlockResponse, slot_fo
 }
 
 fn prepare_ssz(
+    metrics: &BlockServiceMetrics,
     response: &ProduceBlockResponse,
     slot: Slot,
     validator: Option<&BlockResponseValidator>,
@@ -1551,6 +1520,7 @@ fn prepare_ssz(
     };
     validate_response_block(validator, slot, got_slot, proposer, parent)?;
     let prepared = map_prepare_reject(
+        metrics,
         beacon::prepare_check::check_preparable(
             response,
             fork,
@@ -1564,6 +1534,7 @@ fn prepare_ssz(
 }
 
 fn prepare_full(
+    metrics: &BlockServiceMetrics,
     response: &ProduceBlockResponse,
     slot: Slot,
     validator: Option<&BlockResponseValidator>,
@@ -1571,6 +1542,7 @@ fn prepare_full(
     modes: SelectionModes,
 ) -> Result<(BeaconBlockHeaderFields, Root, PreparedPayload), BlockServiceError> {
     let prepared = map_prepare_reject(
+        metrics,
         beacon::prepare_check::check_preparable(
             response,
             fork,
@@ -1593,6 +1565,7 @@ fn prepare_full(
 }
 
 fn prepare_blinded(
+    metrics: &BlockServiceMetrics,
     response: &ProduceBlockResponse,
     slot: Slot,
     validator: Option<&BlockResponseValidator>,
@@ -1600,6 +1573,7 @@ fn prepare_blinded(
     modes: SelectionModes,
 ) -> Result<(BeaconBlockHeaderFields, Root, PreparedPayload), BlockServiceError> {
     let prepared = map_prepare_reject(
+        metrics,
         beacon::prepare_check::check_preparable(
             response,
             fork,
@@ -1622,6 +1596,7 @@ fn prepare_blinded(
 }
 
 fn map_prepare_reject(
+    metrics: &BlockServiceMetrics,
     result: Result<Arc<beacon::prepare_check::Prepared>, beacon::PrepareReject>,
     slot: Slot,
     modes: SelectionModes,
@@ -1645,7 +1620,7 @@ fn map_prepare_reject(
             } else {
                 CandidateShape::Unblinded
             };
-            match enforce_mode_shape(modes, shape) {
+            match enforce_mode_shape(metrics, modes, shape) {
                 Err(err) => err,
                 Ok(()) => BlockServiceError::Parse(
                     "shape constraint rejected the blinded flag".to_string(),
@@ -1750,11 +1725,19 @@ fn validate_response_block(
 /// so a blinded response does not trip the breaker. The metric and the error
 /// name the effective and the configured mode.
 fn enforce_mode_shape(
+    metrics: &BlockServiceMetrics,
     modes: SelectionModes,
     shape: CandidateShape,
 ) -> Result<(), BlockServiceError> {
     check_mode_shape(modes, shape).map_err(|err| {
-        note_shape_rejection(modes, shape);
+        metrics
+            .block_shape_rejections
+            .with_label_values(&[
+                &modes.effective.to_string(),
+                &modes.configured.to_string(),
+                &shape.to_string(),
+            ])
+            .inc();
         if modes.effective == BlockSelectionMode::BuilderOnly {
             BlockServiceError::BuilderOnly(format!(
                 "response shape {shape} contradicts builder-only"
@@ -1763,26 +1746,6 @@ fn enforce_mode_shape(
             err
         }
     })
-}
-
-fn note_shape_rejection(modes: SelectionModes, shape: CandidateShape) {
-    let inc = || {
-        RVC_BLOCK_SHAPE_REJECTIONS_TOTAL
-            .with_label_values(&[
-                &modes.effective.to_string(),
-                &modes.configured.to_string(),
-                &shape.to_string(),
-            ])
-            .inc();
-    };
-    #[cfg(test)]
-    {
-        with_shape_rejection_lock(inc);
-    }
-    #[cfg(not(test))]
-    {
-        inc();
-    }
 }
 
 /// One pre-sign check for every produce arm that logs on its own.

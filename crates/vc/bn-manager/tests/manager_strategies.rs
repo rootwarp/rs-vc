@@ -18,9 +18,7 @@ use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use rvc_bn_manager::metrics::{
-    RVC_BN_CAPABILITY_STATE, RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL, RVC_PROPOSER_BN_LATENCY_MS,
-};
+use rvc_bn_manager::metrics::{RVC_BN_CAPABILITY_STATE, RVC_PROPOSER_BN_LATENCY_MS};
 use rvc_bn_manager::types::bn_capability;
 use rvc_bn_manager::{
     AttestationApi, AttestationData, BeaconError, BeaconNodeClient, BlockProducer, BnManager,
@@ -1454,7 +1452,6 @@ async fn produce_block_v3_for_duty_returns_a_mismatched_fee_for_signing() {
         .await;
 
     let manager = manager_with_block_budget(&[&bn.uri()], Duration::from_millis(400));
-    let before = RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get();
     let result = manager
         .produce_block_v3_for_duty(1, "0xrandao", None, None, deneb_fee_duty([0x11; 20]))
         .await;
@@ -1464,7 +1461,6 @@ async fn produce_block_v3_for_duty_returns_a_mismatched_fee_for_signing() {
         !logs_contain("signing block with fee-recipient mismatch"),
         "returning a mismatch must not log the signing penalty"
     );
-    assert_eq!(RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get(), before);
 }
 
 /// `fee_recipient_policy = "reject"` drops a readable mismatch.
@@ -1482,7 +1478,6 @@ async fn produce_block_v3_for_duty_rejects_a_mismatched_fee_when_configured() {
 
     let manager = manager_with_block_budget(&[&bn.uri()], Duration::from_millis(400))
         .with_fee_recipient_policy(FeeRecipientPolicy::Reject);
-    let before = RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get();
     let result = manager
         .produce_block_v3_for_duty(1, "0xrandao", None, None, deneb_fee_duty([0x11; 20]))
         .await;
@@ -1490,7 +1485,6 @@ async fn produce_block_v3_for_duty_rejects_a_mismatched_fee_when_configured() {
     assert!(logs_contain("best-of candidate rejected"));
     assert!(logs_contain("reason=fee") || logs_contain("reason=\"fee\""));
     assert!(!logs_contain("signing block with fee-recipient mismatch"));
-    assert_eq!(RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get(), before);
 }
 
 /// The production reject path logs the duty comparison, not only a test double.

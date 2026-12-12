@@ -2048,6 +2048,8 @@ struct StartupFeeRun {
     processed: watch::Receiver<Option<Slot>>,
     /// The index registry of `run`. A test can resolve validator 7 later.
     registry: crate::pubkey_index::SharedPubkeyIndexRegistry,
+    /// The metrics registry that the block service of `run` reports on.
+    block_metrics: metrics::Registry,
 }
 
 /// This helper requests shutdown. Then it waits until `run` and the runner
@@ -2146,7 +2148,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
     pubkey_map_inner.insert(local_pk, local_pk_public(&local_pk));
     let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
     let config = OrchestratorConfig::new([0xaau8; 32], schedule).with_timeouts(timeouts);
-    let deps = OrchestratorDeps::for_test(
+    let mut deps = OrchestratorDeps::for_test(
         Arc::clone(&clock),
         duty_tracker,
         signer,
@@ -2162,6 +2164,9 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
         deps.pubkey_index.write().insert(local_pk, index.to_string());
     }
     let registry = Arc::clone(&deps.pubkey_index);
+    let block_metrics = metrics::Registry::new();
+    deps.block_service_metrics =
+        block_service::BlockServiceMetrics::register(&block_metrics).expect("new registry");
     let (mut orchestrator, handle) = DutyOrchestrator::new(deps);
     let boundary = Arc::clone(&orchestrator.epoch_boundary);
     let processed = orchestrator.processed_slot_tx.subscribe();
@@ -2180,6 +2185,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
         boundary,
         processed,
         registry,
+        block_metrics,
     }
 }
 
@@ -2687,10 +2693,21 @@ struct HeldPrepareBoot {
     local_key: PublicKey,
     /// Each fee-recipient penalty WARN, as `message key=value ...`.
     penalty_warns: Vec<String>,
-    /// `RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL` before boot and after shutdown.
-    penalty_total: (u64, u64),
+    /// `rvc_produce_block_fee_recipient_penalty_total` after shutdown.
+    penalty_total: u64,
     /// The `prepare_beacon_proposer` POSTs that landed once the hold expired.
     prepares: Vec<Vec<beacon::ProposerPreparation>>,
+}
+
+fn penalty_total(registry: &metrics::Registry) -> u64 {
+    registry
+        .gather()
+        .iter()
+        .find(|family| family.name() == "rvc_produce_block_fee_recipient_penalty_total")
+        .expect("penalty family")
+        .get_metric()[0]
+        .get_counter()
+        .value_u64()
 }
 
 /// Boots at proposal slot 2 with the startup `prepare_beacon_proposer` held
@@ -2700,7 +2717,6 @@ struct HeldPrepareBoot {
 /// the hold is released. The slot clock is not moved, so the runner's
 /// prepare lands in the boot epoch.
 async fn boot_with_held_startup_prepare(default_fee: [u8; 20]) -> HeldPrepareBoot {
-    use block_service::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL as PENALTY_TOTAL;
     use bn_manager::MockMethod;
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -2710,7 +2726,6 @@ async fn boot_with_held_startup_prepare(default_fee: [u8; 20]) -> HeldPrepareBoo
     let capture = BoundaryCapture::default();
     let subscriber = tracing_subscriber::registry::Registry::default().with(capture.clone());
     let _default = tracing::subscriber::set_default(subscriber);
-    let penalty_before = PENALTY_TOTAL.get();
 
     let mock = retirement_beacon_base().with_method_delay(MockMethod::PrepareBeaconProposer, HOLD);
     let mut timeouts = fast_timeouts();
@@ -2757,6 +2772,7 @@ async fn boot_with_held_startup_prepare(default_fee: [u8; 20]) -> HeldPrepareBoo
         "the held prepare must land once the hold expires; virtual seconds moved: {moved_s}"
     );
     assert_eq!(started.clock.current_slot().ok(), Some(2), "fixture: the boot epoch is kept");
+    let block_metrics = started.block_metrics.clone();
     shutdown_startup_fee_run(started).await;
 
     let published_fees = published
@@ -2783,7 +2799,7 @@ async fn boot_with_held_startup_prepare(default_fee: [u8; 20]) -> HeldPrepareBoo
         header_signs,
         local_key,
         penalty_warns,
-        penalty_total: (penalty_before, PENALTY_TOTAL.get()),
+        penalty_total: penalty_total(&block_metrics),
         prepares,
     }
 }
@@ -2830,8 +2846,7 @@ async fn test_proposal_before_startup_prepare_is_signed_with_penalty_warn() {
     let warn = &boot.penalty_warns[0];
     assert!(warn.contains(&format!("fee_expected={local}")), "{warn}");
     assert!(warn.contains(&format!("fee_got={}", fee_hex(&BN_DEFAULT_FEE))), "{warn}");
-    let (before, after) = boot.penalty_total;
-    assert!(after > before, "the signed mismatch must be counted: {before} -> {after}");
+    assert_eq!(boot.penalty_total, 1, "the signed mismatch must be counted once");
     assert_eq!(boot.prepares.len(), 1, "the held startup prepare lands once");
     assert_eq!(boot.prepares[0][0].validator_index, "7");
     assert_eq!(boot.prepares[0][0].fee_recipient, local);

@@ -30,8 +30,7 @@
 
 use tracing::{error, info, warn};
 
-use block_service::metrics::{proposal_outcome, RVC_PROPOSALS_TOTAL};
-use block_service::BeaconBlockClient;
+use block_service::{proposal_outcome, BeaconBlockClient};
 use bn_manager::AttestationSubmitter;
 use eth_types::Slot;
 use metrics::definitions::{
@@ -45,49 +44,6 @@ use super::coordinator::DutyOrchestrator;
 use super::slot_context::SlotContext;
 use super::utils;
 
-fn inc_proposal_outcome(outcome: &str) {
-    #[cfg(test)]
-    if !proposal_counter_lock::enabled() {
-        return;
-    }
-    RVC_PROPOSALS_TOTAL.with_label_values(&[outcome]).inc();
-}
-
-/// Serializes proposal-outcome counter delta tests without blocking other callers.
-#[cfg(test)]
-mod proposal_counter_lock {
-    use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::OnceLock;
-
-    tokio::task_local! {
-        static HELD: ();
-    }
-
-    static DELTA_TESTS: AtomicUsize = AtomicUsize::new(0);
-
-    fn mutex() -> &'static tokio::sync::Mutex<()> {
-        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    pub fn enabled() -> bool {
-        if DELTA_TESTS.load(Ordering::SeqCst) == 0 {
-            true
-        } else {
-            HELD.try_with(|_| ()).is_ok()
-        }
-    }
-
-    pub async fn with_held<Fut: Future>(fut: Fut) -> Fut::Output {
-        DELTA_TESTS.fetch_add(1, Ordering::SeqCst);
-        let _guard = mutex().lock().await;
-        let out = HELD.scope((), fut).await;
-        DELTA_TESTS.fetch_sub(1, Ordering::SeqCst);
-        out
-    }
-}
-
 /// Sets the builder miss gauges from `breaker`.
 pub(crate) fn publish_circuit_breaker_metrics(breaker: &CircuitBreakerState) {
     RVC_BUILDER_CONSECUTIVE_MISSES.set(breaker.consecutive_misses() as i64);
@@ -100,6 +56,10 @@ where
     S: AttestationSubmitter + 'static,
     B: BeaconBlockClient + 'static,
 {
+    fn inc_proposal_outcome(&self, outcome: &str) {
+        self.block_service.metrics().proposals().with_label_values(&[outcome]).inc();
+    }
+
     #[tracing::instrument(name = "orchestrator.maybe_propose_block", level = "debug", skip_all, fields(slot = slot, epoch = epoch))]
     pub(crate) async fn maybe_propose_block(
         &self,
@@ -205,7 +165,7 @@ where
                         info!(slot, "Builder circuit breaker reset after successful proposal");
                     }
                 }
-                inc_proposal_outcome(proposal_outcome::SUCCESS);
+                self.inc_proposal_outcome(proposal_outcome::SUCCESS);
                 info!(
                     slot,
                     blinded = result.is_blinded,
@@ -232,7 +192,7 @@ where
                         warn!(slot, "Builder circuit breaker tripped");
                     }
                 }
-                inc_proposal_outcome(proposal_outcome::FAILED);
+                self.inc_proposal_outcome(proposal_outcome::FAILED);
                 error!(
                     slot,
                     epoch,
@@ -246,7 +206,7 @@ where
                 // `publish_until` did not arm that deadline. Do not record a
                 // miss: a slow produce or signer, or a publish with no time
                 // left, should not disable MEV for a full epoch (H-3).
-                inc_proposal_outcome(proposal_outcome::FAILED);
+                self.inc_proposal_outcome(proposal_outcome::FAILED);
                 error!(
                     slot,
                     epoch,

@@ -260,7 +260,7 @@ async fn measure_propose(
     let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
     let store = ValidatorStore::new([0u8; 20], 30_000_000);
     store.add_validator(ValidatorConfig::new(pk.to_bytes())).unwrap();
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer,
         beacon,
         Arc::new(store),

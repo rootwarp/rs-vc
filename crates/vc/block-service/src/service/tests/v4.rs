@@ -66,7 +66,7 @@ async fn test_gloas_epoch_calls_produce_block_v4() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
     let beacon = Arc::new(gloas_unblinded(slot));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -98,7 +98,7 @@ async fn propose_block_until_forwards_the_deadline_to_produce_v4() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
     let beacon = Arc::new(gloas_unblinded(slot).with_produce_error());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -136,7 +136,7 @@ async fn test_fulu_epoch_calls_produce_block_v3() {
     let mut block = test_block(slot);
     block.body = test_body_ssz_for_version("fulu");
     let beacon = Arc::new(MockBeaconClient::unblinded(block).with_consensus_version("fulu"));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -163,7 +163,7 @@ async fn test_fulu_slot_gloas_version_unblinded_json_drops_duty_before_hasher() 
     let beacon =
         Arc::new(MockBeaconClient::unblinded(test_block(slot)).with_consensus_version("gloas"));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -195,7 +195,7 @@ async fn test_fulu_slot_gloas_version_unblinded_ssz_drops_duty_before_hasher() {
     let slot = test_fulu_slot();
     let beacon = Arc::new(MockBeaconClient::ssz_with_version(slot, 42, false, "gloas"));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -228,7 +228,7 @@ async fn test_v4_consensus_version_mismatch_drops_duty_before_signer() {
     let beacon = MockBeaconClient::unblinded(test_block(slot)).with_consensus_version("fulu");
     let signer = MockSigner::new();
     let signer_arc = Arc::new(signer);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -274,6 +274,7 @@ async fn test_builder_only_circuit_breaker_fails_at_gloas() {
         Arc::new(test_fork_schedule_with_near_gloas()),
         [0xaa; 32],
         cb,
+        isolated_metrics(),
     );
 
     let err = service
@@ -296,7 +297,7 @@ async fn test_gloas_blinded_flag_drops_the_duty() {
     beacon.produce_response.as_mut().unwrap().is_blinded = true;
     let beacon = Arc::new(beacon);
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -321,7 +322,7 @@ async fn test_gloas_electra_body_fails_closed_without_signer() {
     let slot = test_gloas_slot();
     let beacon = MockBeaconClient::unblinded(test_block(slot)).with_consensus_version("gloas");
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -364,7 +365,7 @@ async fn test_gloas_header_uses_island_body_leaf() {
     );
 
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         Arc::new(gloas_unblinded(slot)),
         Arc::new(test_validator_store(&pubkey)),
@@ -385,7 +386,7 @@ async fn test_gloas_ssz_e2e_signs_with_island_body_leaf() {
     let slot = test_gloas_slot();
     let beacon = Arc::new(gloas_ssz_client(slot));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -408,7 +409,7 @@ async fn test_v4_builder_config_reuses_provider_auth_and_mode_boost() {
     let slot = test_gloas_slot();
     let beacon = Arc::new(gloas_unblinded(slot));
     let provided = sample_signed_builder_config();
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -440,7 +441,7 @@ async fn test_v4_builders_empty_without_provider_even_if_store_has_urls() {
     let store = test_validator_store(&pubkey);
     store.set_global_builders(vec!["https://relay.example".to_string()]).unwrap();
     let beacon = Arc::new(gloas_unblinded(slot));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(store),
@@ -495,7 +496,7 @@ async fn test_gloas_invalid_body_drops_duty_without_signer_or_publish() {
     block.body.truncate(block.body.len() / 2);
     let beacon = Arc::new(MockBeaconClient::unblinded(block).with_consensus_version("gloas"));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -565,7 +566,7 @@ async fn produce_v4_carries_the_parents_of_the_duty() {
     let pubkey = test_pubkey();
     let slot = test_gloas_slot();
     let beacon = Arc::new(gloas_unblinded(slot));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -590,7 +591,7 @@ async fn test_gloas_parent_mismatch_drops_duty_before_signer() {
     let slot = test_gloas_slot();
     let signer = Arc::new(MockSigner::new());
     let beacon = Arc::new(gloas_unblinded(slot));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(test_validator_store(&pubkey)),
@@ -621,7 +622,7 @@ async fn test_v4_post_sign_parse_is_logged_as_publication_failure() {
         MockBeaconClient::from_response(self_build_json_response(slot)).with_publish_parse_error(),
     );
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(test_validator_store(&pubkey)),

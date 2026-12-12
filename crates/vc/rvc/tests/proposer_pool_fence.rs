@@ -341,7 +341,7 @@ fn service_with_fee(
         main as Arc<dyn BeaconNodeClient>,
         proposer as Arc<dyn BeaconNodeClient>,
     ));
-    BlockService::new(signer, beacon, Arc::new(store), Arc::new(deneb_schedule()), [0xaa; 32])
+    BlockService::for_test(signer, beacon, Arc::new(store), Arc::new(deneb_schedule()), [0xaa; 32])
 }
 
 async fn produce_hits(server: &MockServer) -> usize {

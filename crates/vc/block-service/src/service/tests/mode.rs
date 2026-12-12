@@ -63,7 +63,13 @@ fn pre_gloas(
     _pubkey: &PublicKey,
     store: ValidatorStore,
 ) -> BlockService<MockSigner, MockBeaconClient> {
-    BlockService::new(signer, beacon, Arc::new(store), Arc::new(test_fork_schedule()), [0xaa; 32])
+    BlockService::for_test(
+        signer,
+        beacon,
+        Arc::new(store),
+        Arc::new(test_fork_schedule()),
+        [0xaa; 32],
+    )
 }
 
 pub(super) fn gloas(
@@ -81,6 +87,7 @@ pub(super) fn gloas(
         Arc::new(test_fork_schedule_with_near_gloas()),
         [0xaa; 32],
         breaker,
+        isolated_metrics(),
     );
     if let Some(config) = provider {
         service = service.with_builder_config_provider(Arc::new(FixedBuilderConfig(config)));
@@ -330,64 +337,53 @@ async fn test_mode_shape_out_of_order_signs_the_later_matching_parent() {
     assert_eq!(beacon.publish_blinded_full_calls.lock().expect("publish").len(), 1);
 }
 
-fn shape_rejections(mode: &str, shape: &str) -> u64 {
-    crate::metrics::RVC_BLOCK_SHAPE_REJECTIONS_TOTAL.with_label_values(&[mode, mode, shape]).get()
-}
-
 /// A lone wrong-slot blinded block stays a slot mismatch.
 /// A local block anywhere in the list keeps the final error `BuilderOnly`.
-#[test]
-fn test_mode_shape_builder_only_error_does_not_depend_on_order() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    with_shape_rejection_lock(|| {
-        rt.block_on(async {
-            let slot = 100;
-            let local = response_of(MockBeaconClient::unblinded(test_block(slot)));
-            let malformed = garbage(true);
-            let expected = "builder-only mode: response shape unblinded contradicts builder-only";
-            for (label, responses) in [
-                ("local then malformed", vec![local.clone(), malformed.clone()]),
-                ("malformed then local", vec![malformed, local]),
-            ] {
-                let beacon = Arc::new(
-                    MockBeaconClient::unblinded(test_block(1)).with_ranked_responses(responses),
-                );
-                let pubkey = test_pubkey();
-                let signer = Arc::new(MockSigner::new());
-                let service = pre_gloas(
-                    signer.clone(),
-                    beacon.clone(),
-                    &pubkey,
-                    test_validator_store(&pubkey),
-                );
-                let before = shape_rejections("builder-only", "unblinded");
-                let err = service
-                    .propose_block_with_mode(slot, &pubkey, BlockSelectionMode::BuilderOnly)
-                    .await
-                    .expect_err(label);
-                assert_unsigned(&signer, &beacon);
-                assert_eq!(err.to_string(), expected, "{label}");
-                assert!(matches!(err, BlockServiceError::BuilderOnly(_)), "{label}: {err:?}");
-                assert_eq!(shape_rejections("builder-only", "unblinded"), before + 1, "{label}");
-            }
+#[tokio::test]
+async fn test_mode_shape_builder_only_error_does_not_depend_on_order() {
+    let slot = 100;
+    let local = response_of(MockBeaconClient::unblinded(test_block(slot)));
+    let malformed = garbage(true);
+    let expected = "builder-only mode: response shape unblinded contradicts builder-only";
+    for (label, responses) in [
+        ("local then malformed", vec![local.clone(), malformed.clone()]),
+        ("malformed then local", vec![malformed, local]),
+    ] {
+        let beacon =
+            Arc::new(MockBeaconClient::unblinded(test_block(1)).with_ranked_responses(responses));
+        let pubkey = test_pubkey();
+        let signer = Arc::new(MockSigner::new());
+        let service =
+            pre_gloas(signer.clone(), beacon.clone(), &pubkey, test_validator_store(&pubkey));
+        let err = service
+            .propose_block_with_mode(slot, &pubkey, BlockSelectionMode::BuilderOnly)
+            .await
+            .expect_err(label);
+        assert_unsigned(&signer, &beacon);
+        assert_eq!(err.to_string(), expected, "{label}");
+        assert!(matches!(err, BlockServiceError::BuilderOnly(_)), "{label}: {err:?}");
+        let rejections = service
+            .metrics
+            .block_shape_rejections
+            .with_label_values(&["builder-only", "builder-only", "unblinded"])
+            .get();
+        assert_eq!(rejections, 1, "{label}");
+    }
 
-            let blinded = test_blinded_block(slot + 1);
-            let beacon = Arc::new(
-                MockBeaconClient::unblinded(test_block(1))
-                    .with_ranked_responses(vec![response_of(MockBeaconClient::blinded(blinded))]),
-            );
-            let pubkey = test_pubkey();
-            let signer = Arc::new(MockSigner::new());
-            let service =
-                pre_gloas(signer.clone(), beacon.clone(), &pubkey, test_validator_store(&pubkey));
-            let err = service
-                .propose_block_with_mode(slot, &pubkey, BlockSelectionMode::BuilderOnly)
-                .await
-                .expect_err("wrong slot");
-            assert_unsigned(&signer, &beacon);
-            assert!(matches!(err, BlockServiceError::SlotMismatch { requested: 100, got: 101 }));
-        });
-    });
+    let blinded = test_blinded_block(slot + 1);
+    let beacon = Arc::new(
+        MockBeaconClient::unblinded(test_block(1))
+            .with_ranked_responses(vec![response_of(MockBeaconClient::blinded(blinded))]),
+    );
+    let pubkey = test_pubkey();
+    let signer = Arc::new(MockSigner::new());
+    let service = pre_gloas(signer.clone(), beacon.clone(), &pubkey, test_validator_store(&pubkey));
+    let err = service
+        .propose_block_with_mode(slot, &pubkey, BlockSelectionMode::BuilderOnly)
+        .await
+        .expect_err("wrong slot");
+    assert_unsigned(&signer, &beacon);
+    assert!(matches!(err, BlockServiceError::SlotMismatch { requested: 100, got: 101 }));
 }
 
 /// A blinded flag on garbage JSON is rejected before parse. An allowed garbage body fails closed.

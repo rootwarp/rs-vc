@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use beacon::{BeaconClient, BeaconClientConfig};
+use block_service::{proposal_outcome, BeaconBlockClient};
 use bn_manager::Propagator;
 use crypto::{CompositeSigner, KeyManager, LocalSigner, SecretKey};
 use duty_tracker::DutyTracker;
@@ -541,8 +542,13 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
 
 // ── DSR-1.2: proposal outcome metrics ─────────────────────────────────────
 
-fn proposal_outcome_count(outcome: &str) -> u64 {
-    block_service::metrics::RVC_PROPOSALS_TOTAL.with_label_values(&[outcome]).get()
+/// The `(success, failed)` counts of `orchestrator`.
+fn proposal_outcomes<B: BeaconBlockClient>(
+    orchestrator: &DutyOrchestrator<MockSlotClock, MockSubmitter, B>,
+) -> (u64, u64) {
+    let proposals = orchestrator.block_service.metrics().proposals();
+    let count = |outcome: &str| proposals.with_label_values(&[outcome]).get();
+    (count(proposal_outcome::SUCCESS), count(proposal_outcome::FAILED))
 }
 
 /// Successful propose+publish must increment `rvc_proposals_total{outcome=success}`.
@@ -703,96 +709,77 @@ async fn test_successful_proposal_increments_success_outcome() {
         }
     }
 
-    super::proposal_counter_lock::with_held(async {
-        let mock_server = MockServer::start().await;
-        let slot = 100u64;
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let validator_index = 1u64;
+    let mock_server = MockServer::start().await;
+    let slot = 100u64;
+    let epoch = slot / SLOTS_PER_EPOCH;
+    let validator_index = 1u64;
 
-        let secret_key = SecretKey::generate();
-        let pubkey = secret_key.public_key();
-        let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
+    let secret_key = SecretKey::generate();
+    let pubkey = secret_key.public_key();
+    let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
 
-        Mock::given(method("GET"))
-            .and(path(format!("/eth/v1/validator/duties/proposer/{epoch}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "dependent_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                "execution_optimistic": false,
-                "data": [{
-                    "pubkey": pubkey_hex,
-                    "validator_index": validator_index.to_string(),
-                    "slot": slot.to_string()
-                }]
-            })))
-            .mount(&mock_server)
-            .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/eth/v1/validator/duties/proposer/{epoch}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "dependent_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "execution_optimistic": false,
+            "data": [{
+                "pubkey": pubkey_hex,
+                "validator_index": validator_index.to_string(),
+                "slot": slot.to_string()
+            }]
+        })))
+        .mount(&mock_server)
+        .await;
 
-        let beacon_config = BeaconClientConfig::new(mock_server.uri());
-        let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
-        beacon.hold_admission();
-        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
-        duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
+    let beacon_config = BeaconClientConfig::new(mock_server.uri());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
+    beacon.hold_admission();
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
+    duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
-        let published = Arc::new(AtomicBool::new(false));
-        let block_beacon = Arc::new(OkBlockBeacon {
-            validator_index,
-            published: published.clone(),
-        });
+    let published = Arc::new(AtomicBool::new(false));
+    let block_beacon = Arc::new(OkBlockBeacon { validator_index, published: published.clone() });
 
-        let mut key_manager = KeyManager::new();
-        key_manager.insert(secret_key);
-        let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
-        let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+    let mut key_manager = KeyManager::new();
+    key_manager.insert(secret_key);
+    let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
+    let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
+    let signer =
+        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
-        let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
-        validator_store
-            .add_validator(validator_store::ValidatorConfig::new(pubkey.to_bytes()))
-            .unwrap();
-        validator_store
-            .set_global_block_selection_mode(validator_store::BlockSelectionMode::ExecutionOnly);
+    let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
+    validator_store
+        .add_validator(validator_store::ValidatorConfig::new(pubkey.to_bytes()))
+        .unwrap();
+    validator_store
+        .set_global_block_selection_mode(validator_store::BlockSelectionMode::ExecutionOnly);
 
-        let mut pubkey_map_inner = HashMap::new();
-        pubkey_map_inner.insert(pubkey.to_bytes(), pubkey);
-        let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
+    let mut pubkey_map_inner = HashMap::new();
+    pubkey_map_inner.insert(pubkey.to_bytes(), pubkey);
+    let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
 
-        let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
-        clock.set_slot(slot);
+    let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
+    clock.set_slot(slot);
 
-        let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
-            clock,
-            duty_tracker,
-            signer,
-            Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
-            Arc::new(MockBeaconNodeClient::new()),
-            block_beacon,
-            None,
-            validator_store,
-            create_test_config(),
-            pubkey_map,
-        ));
+    let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
+        clock,
+        duty_tracker,
+        signer,
+        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(MockBeaconNodeClient::new()),
+        block_beacon,
+        None,
+        validator_store,
+        create_test_config(),
+        pubkey_map,
+    ));
 
-        let before_success =
-            proposal_outcome_count(block_service::metrics::proposal_outcome::SUCCESS);
-        let before_failed = proposal_outcome_count(block_service::metrics::proposal_outcome::FAILED);
+    let ctx = SlotContext::bare(slot, epoch);
+    orchestrator.maybe_propose_block(slot, epoch, &ctx, None).await;
 
-        let ctx = SlotContext::bare(slot, epoch);
-        orchestrator.maybe_propose_block(slot, epoch, &ctx, None).await;
-
-        assert!(published.load(Ordering::SeqCst), "success path must publish");
-        assert_eq!(
-            proposal_outcome_count(block_service::metrics::proposal_outcome::SUCCESS),
-            before_success + 1,
-            "rvc_proposals_total{{outcome=success}} must increment after a successful proposal"
-        );
-        assert_eq!(
-            proposal_outcome_count(block_service::metrics::proposal_outcome::FAILED),
-            before_failed,
-            "successful proposal must not increment failed"
-        );
-    })
-    .await;
+    assert!(published.load(Ordering::SeqCst), "success path must publish");
+    assert_eq!(proposal_outcomes(&orchestrator), (1, 0), "one success and no failure");
 }
 
 /// A BN produce error on the publish path must increment `outcome=failed`.
@@ -801,89 +788,73 @@ async fn test_failed_proposal_increments_failed_outcome() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    super::proposal_counter_lock::with_held(async {
-        let mock_server = MockServer::start().await;
-        let slot = 100u64;
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let validator_index = 1u64;
+    let mock_server = MockServer::start().await;
+    let slot = 100u64;
+    let epoch = slot / SLOTS_PER_EPOCH;
+    let validator_index = 1u64;
 
-        let secret_key = SecretKey::generate();
-        let pubkey = secret_key.public_key();
-        let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
+    let secret_key = SecretKey::generate();
+    let pubkey = secret_key.public_key();
+    let pubkey_hex = format!("0x{}", hex::encode(pubkey.to_bytes()));
 
-        Mock::given(method("GET"))
-            .and(path(format!("/eth/v1/validator/duties/proposer/{epoch}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "dependent_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
-                "execution_optimistic": false,
-                "data": [{
-                    "pubkey": pubkey_hex,
-                    "validator_index": validator_index.to_string(),
-                    "slot": slot.to_string()
-                }]
-            })))
-            .mount(&mock_server)
-            .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/eth/v1/validator/duties/proposer/{epoch}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "dependent_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "execution_optimistic": false,
+            "data": [{
+                "pubkey": pubkey_hex,
+                "validator_index": validator_index.to_string(),
+                "slot": slot.to_string()
+            }]
+        })))
+        .mount(&mock_server)
+        .await;
 
-        let beacon_config = BeaconClientConfig::new(mock_server.uri());
-        let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
-        beacon.hold_admission();
-        let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
-        duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
+    let beacon_config = BeaconClientConfig::new(mock_server.uri());
+    let beacon = Arc::new(BeaconClient::for_test(beacon_config).unwrap());
+    beacon.hold_admission();
+    let duty_tracker = Arc::new(DutyTracker::for_test(beacon.clone(), vec![pubkey_hex]));
+    duty_tracker.fetch_proposer_duties(epoch).await.unwrap();
 
-        let mut key_manager = KeyManager::new();
-        key_manager.insert(secret_key);
-        let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
-        let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let signer =
-            Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
+    let mut key_manager = KeyManager::new();
+    key_manager.insert(secret_key);
+    let composite = Arc::new(CompositeSigner::new(LocalSigner::new(key_manager)));
+    let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
+    let signer =
+        Arc::new(SignerService::new(composite, slashing_db).with_enablement(always_enabled()));
 
-        let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
-        validator_store
-            .add_validator(validator_store::ValidatorConfig::new(pubkey.to_bytes()))
-            .unwrap();
-        validator_store
-            .set_global_block_selection_mode(validator_store::BlockSelectionMode::ExecutionOnly);
+    let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
+    validator_store
+        .add_validator(validator_store::ValidatorConfig::new(pubkey.to_bytes()))
+        .unwrap();
+    validator_store
+        .set_global_block_selection_mode(validator_store::BlockSelectionMode::ExecutionOnly);
 
-        let mut pubkey_map_inner = HashMap::new();
-        pubkey_map_inner.insert(pubkey.to_bytes(), pubkey);
-        let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
+    let mut pubkey_map_inner = HashMap::new();
+    pubkey_map_inner.insert(pubkey.to_bytes(), pubkey);
+    let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
 
-        let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
-        clock.set_slot(slot);
+    let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
+    clock.set_slot(slot);
 
-        let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
-            clock,
-            duty_tracker,
-            signer,
-            Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
-            beacon,
-            create_mock_block_beacon(),
-            None,
-            validator_store,
-            create_test_config(),
-            pubkey_map,
-        ));
+    let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
+        clock,
+        duty_tracker,
+        signer,
+        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        beacon,
+        create_mock_block_beacon(),
+        None,
+        validator_store,
+        create_test_config(),
+        pubkey_map,
+    ));
 
-        let before_success =
-            proposal_outcome_count(block_service::metrics::proposal_outcome::SUCCESS);
-        let before_failed = proposal_outcome_count(block_service::metrics::proposal_outcome::FAILED);
+    let ctx = SlotContext::bare(slot, epoch);
+    orchestrator.maybe_propose_block(slot, epoch, &ctx, None).await;
 
-        let ctx = SlotContext::bare(slot, epoch);
-        orchestrator.maybe_propose_block(slot, epoch, &ctx, None).await;
-
-        assert_eq!(
-            proposal_outcome_count(block_service::metrics::proposal_outcome::FAILED),
-            before_failed + 1,
-            "rvc_proposals_total{{outcome=failed}} must increment after a failed proposal attempt"
-        );
-        assert_eq!(
-            proposal_outcome_count(block_service::metrics::proposal_outcome::SUCCESS),
-            before_success,
-            "failed proposal must not increment success"
-        );
-    })
-    .await;
+    assert_eq!(proposal_outcomes(&orchestrator), (0, 1), "one failure and no success");
 }
 
 /// One produce step, then the publish outcome for that step.

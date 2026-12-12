@@ -10,7 +10,9 @@ use tokio::sync::watch;
 use tracing::{debug, error, field, info, info_span, warn, Instrument};
 
 use async_trait::async_trait;
-use block_service::{BeaconBlockClient, BlockService, BuilderConfig, BuilderConfigProvider};
+use block_service::{
+    BeaconBlockClient, BlockService, BlockServiceMetrics, BuilderConfig, BuilderConfigProvider,
+};
 use bn_manager::{AttestationSubmitter, BeaconNodeClient, OperationTimeouts, Propagator};
 use builder::BuilderService;
 use crypto::PublicKey;
@@ -286,6 +288,8 @@ where
     /// Always supplied by the caller — never fabricated inside the constructor.
     pub key_gen_rx: watch::Receiver<u64>,
     pub circuit_breaker: Arc<CircuitBreakerState>,
+    /// The block service and the proposal outcomes report on these handles.
+    pub block_service_metrics: BlockServiceMetrics,
     /// Global attesting gate. When false, attestation duties are skipped.
     /// Independent of sync-committee processing (`sync_enabled`, H-7).
     pub attesting_enabled: Arc<AtomicBool>,
@@ -304,6 +308,7 @@ where
     /// Defaults:
     /// - `key_gen_rx`: a discarded channel (not paired with any adapter)
     /// - `circuit_breaker`: `CircuitBreakerState::new(0, 0)`
+    /// - `block_service_metrics`: handles on a new registry
     /// - `attesting_enabled`: `true`
     ///
     /// Override via struct-update syntax when a test needs a real
@@ -344,6 +349,8 @@ where
             pubkey_index: crate::pubkey_index::PubkeyIndexRegistry::shared(),
             key_gen_rx,
             circuit_breaker: Arc::new(CircuitBreakerState::new(0, 0)),
+            block_service_metrics: BlockServiceMetrics::register(&metrics::Registry::new())
+                .expect("a new registry holds no family"),
             attesting_enabled: Arc::new(AtomicBool::new(true)),
             head_gate,
         }
@@ -494,6 +501,7 @@ where
             pubkey_index,
             key_gen_rx,
             circuit_breaker,
+            block_service_metrics,
             attesting_enabled,
             head_gate,
         } = deps;
@@ -507,6 +515,7 @@ where
             config.fork_schedule.clone(),
             config.genesis_validators_root,
             circuit_breaker.clone(),
+            block_service_metrics,
         )
         .with_deadline_schedule(config.deadline_schedule)
         .with_slot_duration_ms(clock.slot_duration().as_millis() as u64);

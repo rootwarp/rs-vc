@@ -374,6 +374,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             pubkey_index,
             key_gen_rx,
             circuit_breaker,
+            block_service_metrics: crate::metrics::BLOCK_SERVICE_METRICS.clone(),
             attesting_enabled: attesting_enabled.clone(),
             head_gate,
         });

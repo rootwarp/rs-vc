@@ -156,7 +156,7 @@ async fn test_self_build_publishes_block_and_envelope_through_second_bn() {
     let pubkey = SecretKey::generate().public_key();
     let store = ValidatorStore::new([0u8; 20], 30_000_000);
     store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).unwrap();
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(StubValidatorSigner::new()),
         beacon,
         Arc::new(store),

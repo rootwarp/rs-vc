@@ -153,7 +153,7 @@ async fn top_level_graffiti_reaches_a_produced_block() {
     let (_dir, store) = build_store(Some("block-graf"), &fee_recipient_toml(""));
     let (client, published) = echoing_beacon();
     let beacon: Arc<dyn BeaconNodeClient> = Arc::new(client);
-    let service = block_service::BlockService::new(
+    let service = block_service::BlockService::for_test(
         Arc::new(StubValidatorSigner::new()),
         Arc::new(BeaconBlockAdapter::new(beacon)),
         store,

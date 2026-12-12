@@ -118,7 +118,7 @@ async fn test_propose_block_unblinded() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -149,7 +149,7 @@ async fn propose_block_until_forwards_the_deadline_to_produce_v3() {
     let pubkey = test_pubkey();
     let slot = 100;
     let beacon = Arc::new(MockBeaconClient::unblinded(test_block(slot)).with_produce_error());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -196,7 +196,7 @@ async fn test_two_candidates_one_signature_one_publish() {
     let signer = Arc::new(MockSigner::new());
     let fork = test_fork_schedule();
     let gvr: Root = [0xaa; 32];
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -233,7 +233,7 @@ async fn test_propose_block_publish_truncates_block_root() {
     let beacon = Arc::new(MockBeaconClient::unblinded(block));
     let fork = test_fork_schedule();
     let gvr: Root = [0xaa; 32];
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon,
         Arc::new(test_validator_store(&pubkey)),
@@ -263,7 +263,7 @@ async fn test_propose_block_blinded() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -301,7 +301,7 @@ async fn test_propose_block_gloas_slot_deneb_version_mismatch_drops_duty() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -343,7 +343,7 @@ async fn test_propose_block_blinded_gloas_version_returns_typed_error_without_si
     let signer = MockSigner::new();
 
     let signer_arc = Arc::new(signer);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -444,7 +444,7 @@ async fn test_propose_block_uses_validator_preferences() {
     let beacon = MockBeaconClient::unblinded(block);
 
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         Arc::new(beacon),
         Arc::new(store),
@@ -475,7 +475,7 @@ async fn test_propose_block_routes_blinded_to_blinded_endpoint() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(signer),
         beacon_arc.clone(),
         Arc::new(store),
@@ -502,7 +502,7 @@ async fn test_propose_block_routes_unblinded_to_unblinded_endpoint() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(signer),
         beacon_arc.clone(),
         Arc::new(store),
@@ -529,7 +529,7 @@ async fn test_blinded_block_signing_failure_prevents_publish() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(signer),
         beacon_arc.clone(),
         Arc::new(store),
@@ -553,7 +553,7 @@ async fn test_blinded_block_publish_failure() {
     let block = test_blinded_block(slot);
     let beacon = MockBeaconClient::blinded(block).with_publish_error();
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -586,7 +586,7 @@ async fn test_blinded_and_unblinded_same_slot_have_different_block_roots() {
     let signer = MockSigner::new();
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),
@@ -601,7 +601,7 @@ async fn test_blinded_and_unblinded_same_slot_have_different_block_roots() {
     let signer2 = MockSigner::new();
     let signer2_arc = Arc::new(signer2);
     let store2 = test_validator_store(&pubkey);
-    let service2 = BlockService::new(
+    let service2 = BlockService::for_test(
         signer2_arc.clone(),
         Arc::new(beacon2),
         Arc::new(store2),
@@ -674,7 +674,7 @@ async fn test_propose_block_calls_randao_with_correct_epoch() {
 
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),
@@ -709,7 +709,7 @@ async fn test_propose_block_at_slot_zero() {
     let beacon = MockBeaconClient::unblinded(block);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -745,7 +745,7 @@ async fn test_propose_block_at_epoch_boundary() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -776,7 +776,7 @@ async fn test_propose_block_at_slot_zero_ssz() {
     let beacon = MockBeaconClient::ssz_with_version(slot, 1, false, "deneb");
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -948,7 +948,7 @@ async fn test_blinded_and_unblinded_roots_differ_through_production_logic() {
     let signer = MockSigner::new();
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon_unblinded),
         Arc::new(store),
@@ -1036,7 +1036,7 @@ async fn test_propose_block_proposer_index_mismatch_drops_duty() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1077,7 +1077,7 @@ async fn test_propose_block_parent_root_mismatch_drops_duty() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1124,7 +1124,7 @@ async fn test_propose_block_rejects_a_wrong_ancestor_parent() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1172,7 +1172,7 @@ async fn test_propose_block_accepts_the_previous_slot_parent() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1214,7 +1214,7 @@ async fn propose_with_parent(
     block.parent_root = block_parent;
     let beacon = Arc::new(MockBeaconClient::unblinded(block));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -1328,7 +1328,7 @@ async fn test_propose_block_correct_proposer_no_parent_root_succeeds() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1361,7 +1361,7 @@ async fn test_propose_block_blinded_proposer_mismatch_drops_duty() {
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(store),
@@ -1537,7 +1537,7 @@ async fn commitment_count_mismatch_still_warns_only() {
 
     let signer = Arc::new(MockSigner::new());
     let beacon = Arc::new(MockBeaconClient::from_response(response));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(test_validator_store(&pubkey)),
@@ -1597,7 +1597,7 @@ fn contents_harness(response: ProduceBlockResponse, pubkey: &PublicKey) -> Conte
     let version = response.consensus_version.clone();
     let signer = Arc::new(MockSigner::new());
     let beacon = Arc::new(MockBeaconClient::from_response(response));
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(pubkey)),
@@ -1768,7 +1768,7 @@ fn ranked_service(
         MockBeaconClient::unblinded(test_block(1)).with_ranked_blocks(blocks),
     ));
     let signer = Arc::new(signer);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -1950,47 +1950,49 @@ fn json_fee_response(fee: &str, blinded: bool) -> ProduceBlockResponse {
 fn signed_fee_penalty_counts_only_a_readable_mismatch() {
     let wrong = "0x2222222222222222222222222222222222222222";
     let matching = "0x0000000000000000000000000000000000000000";
-    with_signed_fee_penalty_lock(|| {
-        let before = crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get();
-        note_signed_fee_penalty(
-            3,
-            &json_fee_response(wrong, false),
-            [0u8; 20],
-            100,
-            42,
-            &[0x11; 32],
-            "deneb",
-        );
-        assert_eq!(crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get(), before + 1);
-        note_signed_fee_penalty(
-            3,
-            &json_fee_response(matching, false),
-            [0u8; 20],
-            100,
-            42,
-            &[0x11; 32],
-            "deneb",
-        );
-        note_signed_fee_penalty(
-            3,
-            &json_fee_response(wrong, true),
-            [0u8; 20],
-            100,
-            42,
-            &[0x11; 32],
-            "deneb",
-        );
-        note_signed_fee_penalty(
-            3,
-            &json_fee_response("0xzz", false),
-            [0u8; 20],
-            100,
-            42,
-            &[0x11; 32],
-            "deneb",
-        );
-        assert_eq!(crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get(), before + 1);
-    });
+    let metrics = isolated_metrics();
+    note_signed_fee_penalty(
+        &metrics,
+        3,
+        &json_fee_response(wrong, false),
+        [0u8; 20],
+        100,
+        42,
+        &[0x11; 32],
+        "deneb",
+    );
+    assert_eq!(metrics.fee_recipient_penalty.get(), 1);
+    note_signed_fee_penalty(
+        &metrics,
+        3,
+        &json_fee_response(matching, false),
+        [0u8; 20],
+        100,
+        42,
+        &[0x11; 32],
+        "deneb",
+    );
+    note_signed_fee_penalty(
+        &metrics,
+        3,
+        &json_fee_response(wrong, true),
+        [0u8; 20],
+        100,
+        42,
+        &[0x11; 32],
+        "deneb",
+    );
+    note_signed_fee_penalty(
+        &metrics,
+        3,
+        &json_fee_response("0xzz", false),
+        [0u8; 20],
+        100,
+        42,
+        &[0x11; 32],
+        "deneb",
+    );
+    assert_eq!(metrics.fee_recipient_penalty.get(), 1);
 }
 
 /// The fee-matching head fails prepare. The wrong-fee candidate is signed,
@@ -2002,7 +2004,6 @@ async fn test_ranked_skipped_fee_match_signs_the_mismatch() {
     let expected: Root = [0x11; 32];
     let matching = block_with_fee(slot, [0x33; 32], [0x41; 32], [0u8; 20]);
     let wrong = block_with_fee(slot, expected, [0x44; 32], [0x22; 20]);
-    let before = crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get();
     let (service, signer, _beacon, pubkey) =
         ranked_service(vec![matching, wrong], MockSigner::new(), |client| client);
     let result = service
@@ -2022,8 +2023,9 @@ async fn test_ranked_skipped_fee_match_signs_the_mismatch() {
     assert!(logs_contain("signing block with fee-recipient mismatch"));
     assert!(logs_contain("0x2222222222222222222222222222222222222222"));
     assert!(logs_contain("fee_expected=0x0000000000000000000000000000000000000000"));
-    assert!(
-        crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get() > before,
+    assert_eq!(
+        service.metrics.fee_recipient_penalty.get(),
+        1,
         "signing the mismatch must increment the penalty counter"
     );
 }
@@ -2059,7 +2061,7 @@ async fn assert_pre_gloas_flag_off_is_local(mode: BlockSelectionMode) {
     let signer = Arc::new(MockSigner::new());
     let store = store_with_builder_flag(&pubkey, false);
     store.set_global_block_selection_mode(mode);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::clone(&signer),
         Arc::clone(&beacon),
         Arc::new(store),
@@ -2097,7 +2099,7 @@ async fn builder_only_with_the_flag_off_fails_closed_at_the_walk() {
     let slot = 100;
     let local = Arc::new(MockBeaconClient::unblinded(test_block(slot)));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::clone(&signer),
         Arc::clone(&local),
         Arc::new(store_with_builder_flag(&pubkey, false)),
@@ -2114,7 +2116,7 @@ async fn builder_only_with_the_flag_off_fails_closed_at_the_walk() {
 
     let blinded = Arc::new(MockBeaconClient::blinded(test_blinded_block(slot)));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::clone(&signer),
         Arc::clone(&blinded),
         Arc::new(store_with_builder_flag(&pubkey, false)),
@@ -2162,7 +2164,7 @@ async fn fresh_block_duty_with_no_admitted_node_signs_no_randao() {
     let mut beacon = MockBeaconClient::unblinded(test_block(slot));
     beacon.refuse_admission = true;
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -2188,7 +2190,7 @@ async fn fresh_block_duty_with_a_fence_moved_at_duty_start_is_a_revocation_not_a
     let beacon = MockBeaconClient::unblinded(test_block(slot));
     beacon.revocation.fetch_add(1, Ordering::Release);
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -2213,7 +2215,7 @@ async fn block_candidate_captured_before_revocation_is_not_signed() {
     let beacon = MockBeaconClient::unblinded(test_block(slot));
     let revocation = Arc::clone(&beacon.revocation);
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -2230,31 +2232,13 @@ async fn block_candidate_captured_before_revocation_is_not_signed() {
     assert!(signer.block_calls.lock().unwrap().is_empty());
 }
 
-/// Holds the fee-penalty lock across a current-thread proposal so the delta
-/// is not a race with another test's increment.
-fn assert_penalty_delta(delta: u64, body: impl std::future::Future<Output = ()>) {
-    with_signed_fee_penalty_lock(|| {
-        let before = crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("penalty runtime");
-        runtime.block_on(body);
-        assert_eq!(
-            crate::metrics::RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get(),
-            before + delta,
-            "fee penalty delta"
-        );
-    });
-}
-
 fn service_for(
     _pubkey: &PublicKey,
     signer: MockSigner,
     beacon: MockBeaconClient,
     store: Arc<validator_store::ValidatorStore>,
 ) -> BlockService<MockSigner, MockBeaconClient> {
-    BlockService::new(
+    BlockService::for_test(
         Arc::new(signer),
         Arc::new(beacon),
         store,
@@ -2265,87 +2249,85 @@ fn service_for(
 
 /// A signer refusal is not a signed mismatch. The counter stays put and the
 /// warning is not emitted.
-#[test]
+#[tokio::test]
 #[tracing_test::traced_test]
-fn signer_refusal_does_not_count_a_fee_penalty() {
-    assert_penalty_delta(0, async {
-        let pubkey = test_pubkey();
-        let slot = 100;
-        let parent = [0x11u8; 32];
-        let block = block_with_fee(slot, parent, [0x44; 32], [0x22; 20]);
-        let beacon = MockBeaconClient::unblinded(block);
-        let service = service_for(
+async fn signer_refusal_does_not_count_a_fee_penalty() {
+    let pubkey = test_pubkey();
+    let slot = 100;
+    let parent = [0x11u8; 32];
+    let block = block_with_fee(slot, parent, [0x44; 32], [0x22; 20]);
+    let beacon = MockBeaconClient::unblinded(block);
+    let service = service_for(
+        &pubkey,
+        MockSigner::new().with_block_error(),
+        beacon,
+        Arc::new(test_validator_store(&pubkey)),
+    );
+    let err = service
+        .propose_block(
+            slot,
             &pubkey,
-            MockSigner::new().with_block_error(),
-            beacon,
-            Arc::new(test_validator_store(&pubkey)),
-        );
-        let err = service
-            .propose_block(
-                slot,
-                &pubkey,
-                42,
-                Some(ExpectedParents { root: parent, parent: None, closed: false }),
-            )
-            .await
-            .expect_err("the signer refuses");
-        assert!(matches!(err, BlockServiceError::Signer(_)), "{err:?}");
-        assert!(
-            !logs_contain("signing block with fee-recipient mismatch"),
-            "a refused signature must not warn"
-        );
-    });
+            42,
+            Some(ExpectedParents { root: parent, parent: None, closed: false }),
+        )
+        .await
+        .expect_err("the signer refuses");
+    assert!(matches!(err, BlockServiceError::Signer(_)), "{err:?}");
+    assert!(
+        !logs_contain("signing block with fee-recipient mismatch"),
+        "a refused signature must not warn"
+    );
+    assert_eq!(service.metrics.fee_recipient_penalty.get(), 0, "fee penalty count");
 }
 
 /// The duty fee is the one captured before produce. A store update after
 /// produce does not erase the mismatch.
-#[test]
+#[tokio::test]
 #[tracing_test::traced_test]
-fn penalty_compares_against_the_duty_fee_recipient() {
-    assert_penalty_delta(1, async {
-        let pubkey = test_pubkey();
-        let slot = 100;
-        let parent = [0x11u8; 32];
-        let block_fee = [0x22u8; 20];
-        let block = block_with_fee(slot, parent, [0x44; 32], block_fee);
-        let beacon = Arc::new(MockBeaconClient::unblinded(block));
-        let signer = Arc::new(MockSigner::new());
-        let store = Arc::new(test_validator_store(&pubkey));
-        let hook_store = Arc::clone(&store);
-        let service = BlockService::new(
-            signer.clone(),
-            beacon.clone(),
-            store,
-            Arc::new(test_fork_schedule()),
-            [0xaa; 32],
-        );
-        service.set_after_produce(move || {
-            hook_store
-                .apply_default_update(validator_store::DefaultUpdate {
-                    fee_recipient: Some(block_fee),
-                    ..validator_store::DefaultUpdate::default()
-                })
-                .expect("fee update");
-        });
-        let result = service
-            .propose_block(
-                slot,
-                &pubkey,
-                42,
-                Some(ExpectedParents { root: parent, parent: None, closed: false }),
-            )
-            .await;
-        assert!(result.is_ok(), "the mismatch is still signed: {result:?}");
-        assert_eq!(signer.header_calls.lock().unwrap().len(), 1);
-        assert_eq!(beacon.publish_full_calls.lock().unwrap().len(), 1);
-        assert!(logs_contain("signing block with fee-recipient mismatch"));
-        assert!(logs_contain("fee_expected=0x0000000000000000000000000000000000000000"));
-        assert!(logs_contain("fee_got=0x2222222222222222222222222222222222222222"));
-        assert!(logs_contain("proposer=42"));
-        assert!(logs_contain(&format!("parent=0x{}", hex::encode(parent))));
-        assert!(logs_contain("fork=deneb") || logs_contain("fork=\"deneb\""));
-        assert!(logs_contain("exec="));
+async fn penalty_compares_against_the_duty_fee_recipient() {
+    let pubkey = test_pubkey();
+    let slot = 100;
+    let parent = [0x11u8; 32];
+    let block_fee = [0x22u8; 20];
+    let block = block_with_fee(slot, parent, [0x44; 32], block_fee);
+    let beacon = Arc::new(MockBeaconClient::unblinded(block));
+    let signer = Arc::new(MockSigner::new());
+    let store = Arc::new(test_validator_store(&pubkey));
+    let hook_store = Arc::clone(&store);
+    let service = BlockService::for_test(
+        signer.clone(),
+        beacon.clone(),
+        store,
+        Arc::new(test_fork_schedule()),
+        [0xaa; 32],
+    );
+    service.set_after_produce(move || {
+        hook_store
+            .apply_default_update(validator_store::DefaultUpdate {
+                fee_recipient: Some(block_fee),
+                ..validator_store::DefaultUpdate::default()
+            })
+            .expect("fee update");
     });
+    let result = service
+        .propose_block(
+            slot,
+            &pubkey,
+            42,
+            Some(ExpectedParents { root: parent, parent: None, closed: false }),
+        )
+        .await;
+    assert!(result.is_ok(), "the mismatch is still signed: {result:?}");
+    assert_eq!(signer.header_calls.lock().unwrap().len(), 1);
+    assert_eq!(beacon.publish_full_calls.lock().unwrap().len(), 1);
+    assert!(logs_contain("signing block with fee-recipient mismatch"));
+    assert!(logs_contain("fee_expected=0x0000000000000000000000000000000000000000"));
+    assert!(logs_contain("fee_got=0x2222222222222222222222222222222222222222"));
+    assert!(logs_contain("proposer=42"));
+    assert!(logs_contain(&format!("parent=0x{}", hex::encode(parent))));
+    assert!(logs_contain("fork=deneb") || logs_contain("fork=\"deneb\""));
+    assert!(logs_contain("exec="));
+    assert_eq!(service.metrics.fee_recipient_penalty.get(), 1, "fee penalty count");
 }
 
 /// The re-org parent and the duty fee are the values `produce_block_v3_ranked_by` sees.
@@ -2359,7 +2341,7 @@ async fn test_propose_block_forwards_reorg_parent_into_produce_duty() {
     block.parent_root = header;
     let beacon = Arc::new(MockBeaconClient::unblinded(block));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer,
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -2426,7 +2408,7 @@ async fn test_propose_block_ssz_blinded_accepts_reorg_parent() {
     let pubkey = test_pubkey();
     let beacon = Arc::new(MockBeaconClient::from_response(response));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -2498,7 +2480,7 @@ async fn test_higher_value_unpreparable_candidate_is_skipped_by_the_walk() {
             .with_ranked_responses(vec![broken, ranked_response(good, "1")]),
     );
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),

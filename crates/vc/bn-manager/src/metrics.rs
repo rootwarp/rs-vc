@@ -214,18 +214,6 @@ pub static RVC_BN_PRODUCE_FALLBACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|
     )
 });
 
-/// Blocks signed even though the readable fee recipient did not match.
-///
-/// Incremented once for the candidate that is signed, not for a higher-ranked
-/// candidate that was skipped before signing. A [`crate::FeeRecipientPolicy::Reject`]
-/// drop is not counted here. Block proposal records the increment.
-pub static RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    define_int_counter(
-        "rvc_produce_block_fee_recipient_penalty_total",
-        "Blocks signed despite a readable fee-recipient mismatch",
-    )
-});
-
 /// Broadcast attempts that waited because the beacon node was already at
 /// [`crate::MAX_INFLIGHT_PER_BN`].
 ///
@@ -302,7 +290,6 @@ pub fn init() {
     LazyLock::force(&RVC_BN_PRODUCE_FALLBACK_TOTAL);
     LazyLock::force(&RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL);
     LazyLock::force(&RVC_BN_BROADCAST_OVERFLOW_DRAINS);
-    LazyLock::force(&RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL);
     LazyLock::force(&RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL);
     LazyLock::force(&RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL);
     LazyLock::force(&RVC_BN_IDENTITY_UNVERIFIED_PASSES);
@@ -353,7 +340,7 @@ pub(crate) fn gather_health_tier_series() -> Vec<(String, i64)> {
 mod tests {
     use super::{
         endpoint_label, is_proposer_block_production_op, observe_proposer_bn_latency,
-        RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL, RVC_PROPOSER_BN_LATENCY_MS,
+        RVC_PROPOSER_BN_LATENCY_MS,
     };
     use std::time::Duration;
 
@@ -445,12 +432,5 @@ mod tests {
             after > before,
             "observe must bump histogram count; before={before}, after={after}"
         );
-    }
-
-    #[test]
-    fn penalized_fee_counter_increments_once_per_win() {
-        let before = RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get();
-        RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.inc();
-        assert_eq!(RVC_PRODUCE_FEE_RECIPIENT_PENALTY_TOTAL.get(), before + 1);
     }
 }

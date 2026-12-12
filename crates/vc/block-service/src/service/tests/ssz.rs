@@ -48,7 +48,7 @@ async fn test_propose_block_ssz_calls_publish_block_ssz() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -77,7 +77,7 @@ async fn test_propose_block_ssz_blinded_passes_is_blinded_flag() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -110,7 +110,7 @@ async fn test_propose_block_ssz_slot_mismatch_is_slot_mismatch_on_every_arm() {
         let beacon = MockBeaconClient::ssz_with_version(got_slot, 42, blinded, version);
         let signer = Arc::new(MockSigner::new());
         let beacon_arc = Arc::new(beacon);
-        let service = BlockService::new(
+        let service = BlockService::for_test(
             signer.clone(),
             beacon_arc.clone(),
             Arc::new(test_validator_store(&pubkey)),
@@ -138,7 +138,7 @@ async fn test_propose_block_ssz_slot_mismatch_is_slot_mismatch_on_every_arm() {
         let matching = MockBeaconClient::ssz_with_version(requested_slot, 42, blinded, version);
         let signer_ok = Arc::new(MockSigner::new());
         let beacon_ok = Arc::new(matching);
-        let service_ok = BlockService::new(
+        let service_ok = BlockService::for_test(
             signer_ok.clone(),
             beacon_ok.clone(),
             Arc::new(test_validator_store(&pubkey)),
@@ -210,7 +210,7 @@ async fn test_propose_block_ssz_block_root_uses_tree_hash() {
 
     let signer_arc = Arc::new(signer);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         Arc::new(beacon),
         Arc::new(store),
@@ -283,7 +283,7 @@ async fn test_propose_block_ssz_pre_deneb_uses_beacon_block_format() {
     // full proposals are unsupported, so this is Parse and nothing is signed.
     let beacon = Arc::new(MockBeaconClient::ssz_with_version(slot, 42, false, "capella"));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -327,7 +327,7 @@ async fn deneb_ssz_full_body_under_fulu_header_signs_nothing() {
             candidate_memo: beacon::CandidateMemo::arc(),
         }));
         let signer = Arc::new(MockSigner::new());
-        let service = BlockService::new(
+        let service = BlockService::for_test(
             signer.clone(),
             beacon.clone(),
             Arc::new(test_validator_store(&pubkey)),
@@ -359,7 +359,7 @@ async fn test_propose_block_ssz_electra_unblinded_uses_block_contents() {
     let slot = 100;
     let beacon = MockBeaconClient::ssz_with_version(slot, 42, false, "electra");
     let signer = MockSigner::new();
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(signer),
         Arc::new(beacon),
         Arc::new(test_validator_store(&pubkey)),
@@ -401,7 +401,7 @@ async fn test_propose_block_ssz_gloas_slot_deneb_version_mismatch_drops_duty() {
 
     let signer_arc = Arc::new(signer);
     let beacon_arc = Arc::new(beacon);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer_arc.clone(),
         beacon_arc.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -485,7 +485,7 @@ async fn test_ssz_published_payload_contains_signature() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -525,7 +525,7 @@ async fn test_ssz_published_payload_is_signed_beacon_block() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -548,7 +548,7 @@ async fn test_ssz_blinded_block_also_includes_signature() {
 
     let beacon_arc = Arc::new(beacon);
     let store = test_validator_store(&pubkey);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon_arc.clone(),
         Arc::new(store),
@@ -752,7 +752,7 @@ fn service_for(
     fork: ForkSchedule,
 ) -> (BlockService<MockSigner, MockBeaconClient>, Arc<MockBeaconClient>) {
     let beacon = Arc::new(beacon);
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         Arc::new(MockSigner::new()),
         beacon.clone(),
         Arc::new(test_validator_store(pubkey)),
@@ -829,6 +829,8 @@ async fn sidecars_reach_publish_block_ssz() {
         let message = &published[signed_off + 100..proofs_off];
         assert_eq!(message, bn_block, "{version} sidecars are outside the block region");
         assert!(proofs_off == signed_off + 100 + bn_block.len(), "{version}");
+        let counted = service.metrics.blob_sidecars_published.with_label_values(&[version]).get();
+        assert_eq!(counted, 1, "{version} counter");
     }
 }
 
@@ -968,7 +970,7 @@ async fn corrupt_blobs_offset_fails_before_the_header_is_signed() {
         candidate_memo: beacon::CandidateMemo::arc(),
     }));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),
@@ -1025,7 +1027,7 @@ async fn ssz_blinded_deneb_body_under_electra_header_signs_nothing() {
         let beacon =
             Arc::new(MockBeaconClient::from_response(blinded_ssz_response(ssz.clone(), version)));
         let signer = Arc::new(MockSigner::new());
-        let service = BlockService::new(
+        let service = BlockService::for_test(
             signer.clone(),
             beacon.clone(),
             Arc::new(test_validator_store(&pubkey)),
@@ -1059,7 +1061,7 @@ async fn ssz_blinded_electra_block_signs_the_external_block_root() {
     let pubkey = test_pubkey();
     let beacon = Arc::new(MockBeaconClient::from_response(blinded_ssz_response(ssz, "electra")));
     let signer = Arc::new(MockSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon.clone(),
         Arc::new(test_validator_store(&pubkey)),

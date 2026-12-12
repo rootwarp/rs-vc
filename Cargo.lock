@@ -6114,11 +6114,11 @@ version = "0.9.0"
 dependencies = [
  "async-trait",
  "beacon",
+ "common-metrics",
  "hex",
  "repo-root",
  "rvc-crypto",
  "rvc-eth-types",
- "rvc-metrics",
  "rvc-observability",
  "rvc-signer",
  "rvc-slashing",

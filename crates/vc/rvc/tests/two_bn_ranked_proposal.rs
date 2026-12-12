@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use beacon::HEADER_ETH_CONSENSUS_BLOCK_VALUE;
-use block_service::{BlockService, BlockServiceError, ExpectedParents};
+use block_service::{BlockService, BlockServiceError, BlockServiceMetrics, ExpectedParents};
 use bn_manager::{BnManager, BnManagerConfig};
 use crypto::{PublicKey, SecretKey, Signature};
 use eth_types::{
@@ -365,7 +365,7 @@ async fn test_higher_value_stale_parent_is_dropped_before_the_walk() {
     validator.builder_proposals = true;
     store.add_validator(validator).unwrap();
     let signer = Arc::new(CountingSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(store),
@@ -421,7 +421,7 @@ fn builder_only_service(
     store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).expect("validator");
     store.set_global_block_selection_mode(BlockSelectionMode::BuilderOnly);
     let signer = Arc::new(CountingSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(store),
@@ -566,6 +566,7 @@ async fn test_tripped_breaker_blinded_block_fails_at_collection() {
             Arc::new(deneb_schedule()),
             [0xaa; 32],
             breaker,
+            BlockServiceMetrics::register(&metrics::Registry::new()).expect("new registry"),
         );
 
         let err = service
@@ -631,7 +632,7 @@ async fn test_reorg_parent_block_is_signed_through_bn_manager() {
     validator.builder_proposals = true;
     store.add_validator(validator).unwrap();
     let signer = Arc::new(CountingSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(store),
@@ -703,7 +704,7 @@ async fn test_higher_value_unpreparable_body_is_not_signed() {
     validator.builder_proposals = true;
     store.add_validator(validator).unwrap();
     let signer = Arc::new(CountingSigner::new());
-    let service = BlockService::new(
+    let service = BlockService::for_test(
         signer.clone(),
         beacon,
         Arc::new(store),

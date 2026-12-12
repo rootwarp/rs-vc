@@ -399,7 +399,7 @@ Follow-up 6 says `Part of #1658`.
    Split a crate whose diff reaches 1,800 lines.
    `crates/vc/rvc` and `crates/vc/bn-manager` are the crates that may need that split.
    #1658 tracks this work.
-   `crates/vc/duty-tracker`, `crates/vc/beacon`, and `crates/vc/slashing` are done, and `crates/vc/duty-tracker` sets the pattern.
+   `crates/vc/duty-tracker`, `crates/vc/beacon`, `crates/vc/slashing`, and `crates/vc/block-service` are done, and `crates/vc/duty-tracker` sets the pattern.
    The crate has a `<Crate>Metrics` struct of handles, and `register(&Registry)` builds it.
    The constructors of the crate take that struct.
    Until `crates/vc/rvc` owns its registry, one static in `crates/vc/rvc/src/metrics.rs` registers the struct on `REGISTRY`, and `init` forces it.
@@ -407,6 +407,7 @@ Follow-up 6 says `Part of #1658`.
    `BeaconMetrics` is the one declaration of `rvc_bn_capability_state`.
    Its static is in `crates/vc/bn-manager/src/metrics.rs`, because the manager builds the pool clients and writes the same family.
    The static of `crates/vc/slashing` is in `crates/vc/signer/src/metrics.rs`, because `crates/vc/rvc`, `crates/vc/signer-server`, and `bin/rvc` each open a slashing database and each depend on that crate.
+   `BlockServiceMetrics` is the one declaration of `rvc_produce_block_fee_recipient_penalty_total`, because `crates/vc/bn-manager` never incremented its copy.
 
 A later pull request may point a beacon-node crate at the shared encoder.
 That pull request is optional.

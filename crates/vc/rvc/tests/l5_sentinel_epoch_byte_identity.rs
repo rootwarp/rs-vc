@@ -377,8 +377,13 @@ async fn test_l5_sentinel_epoch_v3_production_path() {
     let pubkey = SecretKey::generate().public_key();
     let store = ValidatorStore::new([0u8; 20], 30_000_000);
     store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).unwrap();
-    let service =
-        BlockService::new(signer.clone(), beacon.clone(), Arc::new(store), schedule.clone(), GVR);
+    let service = BlockService::for_test(
+        signer.clone(),
+        beacon.clone(),
+        Arc::new(store),
+        schedule.clone(),
+        GVR,
+    );
 
     let result = service.propose_block(slot, &pubkey, 42, None).await;
     assert!(result.is_ok(), "Fulu V3 produce must succeed: {result:?}");

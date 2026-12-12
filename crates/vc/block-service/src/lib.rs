@@ -4,7 +4,7 @@
 //! and block publication through the beacon node API.
 
 mod error;
-pub mod metrics;
+mod metrics;
 mod service;
 mod traits;
 mod types;
@@ -12,6 +12,7 @@ mod validation;
 
 pub use beacon::{BuilderConfig, ProduceBlockResponse, RankedBlock, WireBody};
 pub use error::BlockServiceError;
+pub use metrics::{proposal_outcome, BlockServiceMetrics};
 pub use service::{BlockProposalResult, BlockService};
 pub use traits::{BeaconBlockClient, BuilderConfigProvider, ProduceDuty, ShapeConstraint};
 pub use types::{BlockSelectionMode, CandidateShape, ProposalDeadlines};

@@ -39,7 +39,7 @@ fn pre_gloas_service(
     client: MockBeaconClient,
     pubkey: &PublicKey,
 ) -> BlockService<MockSigner, MockBeaconClient> {
-    BlockService::new(
+    BlockService::for_test(
         Arc::new(MockSigner::new()),
         Arc::new(client),
         Arc::new(max_profit_store(pubkey)),
@@ -70,7 +70,7 @@ async fn test_blinded_publish_counts_only_a_beacon_node_error_as_a_builder_miss(
         let client = MockBeaconClient::blinded(test_blinded_block(slot))
             .with_publish_failure(publish_err.clone());
         let signer = Arc::new(MockSigner::new());
-        let service = BlockService::new(
+        let service = BlockService::for_test(
             Arc::clone(&signer),
             Arc::new(client),
             Arc::new(test_validator_store(&pubkey)),

@@ -217,6 +217,31 @@ async fn test_registration_reaches_bn_in_restart_epoch_and_every_epoch_after() {
     .await;
 }
 
+/// The scrape serves `metrics::REGISTRY`, so the orchestrator that the public
+/// bootstrap builds must count its proposals there. The beacon node gives the
+/// boot key one proposer duty and has no produce route, so the proposal fails.
+/// Nextest runs each test in its own process, so the count is of this boot.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn test_booted_orchestrator_counts_proposals_on_the_served_registry() {
+    let boot = boot_at_slot(10, BootOpts { proposer_slot: Some(12), ..BootOpts::default() }).await;
+    let ledger = boot.recorders.ledger.clone();
+    watched(&ledger, async move {
+        boot.step_to(13, 0).await;
+        let families = metrics::REGISTRY.gather();
+        let served: Vec<_> =
+            families.iter().filter(|family| family.name() == "rvc_proposals_total").collect();
+        assert_eq!(served.len(), 1, "The served registry must hold the family once.");
+        let outcomes: BTreeMap<&str, u64> = served[0]
+            .get_metric()
+            .iter()
+            .map(|sample| (sample.get_label()[0].value(), sample.get_counter().value_u64()))
+            .collect();
+        assert_eq!(outcomes, BTreeMap::from([("envelope_late", 0), ("failed", 1), ("success", 0)]));
+        boot.shut_down().await;
+    })
+    .await;
+}
+
 /// Maps each registration entry's `message.pubkey` to its `signature`.
 fn signatures_by_key(entries: &[Value]) -> BTreeMap<String, Value> {
     entries
@@ -543,6 +568,8 @@ struct BootOpts {
     /// The boot key has a sync-committee duty in each period, and the
     /// beacon node accepts the sync-committee subscriptions.
     sync_duties: bool,
+    /// The boot key has a proposer duty at this slot of epoch 0.
+    proposer_slot: Option<u64>,
 }
 
 /// This is one `run_with_slot_clock` process with a wiremock beacon node.
@@ -584,6 +611,18 @@ async fn boot_at_slot(start_slot: u64, opts: BootOpts) -> Boot {
     mount_beacon_node(&server, &pubkey).await;
     if opts.sync_duties {
         mount_sync_duties(&server, &pubkey).await;
+    }
+    if let Some(slot) = opts.proposer_slot {
+        Mock::given(method("GET"))
+            .and(path("/eth/v1/validator/duties/proposer/0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "dependent_root": root("22"),
+                "execution_optimistic": false,
+                "data": [{ "pubkey": pubkey, "validator_index": INDEX, "slot": slot.to_string() }]
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
     }
     let mut config = Config {
         beacon_url: server.uri(),
