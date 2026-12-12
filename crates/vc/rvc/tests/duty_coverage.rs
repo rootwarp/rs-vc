@@ -585,6 +585,7 @@ impl Harness {
             Some(is_denied),
             Duration::from_secs(3600),
             CancellationToken::new(),
+            secret_provider::SecretProviderMetrics::for_test(),
         );
         let mut new_keys = refresh.refresh().await;
         assert_eq!(
@@ -1040,6 +1041,7 @@ async fn local_keystore_denylist_behaviour_is_unchanged_after_the_reorder() {
         Some(is_denied),
         Duration::from_secs(3600),
         CancellationToken::new(),
+        secret_provider::SecretProviderMetrics::for_test(),
     );
     let new_keys = refresh.refresh().await;
     let new_pks: Vec<[u8; 48]> = new_keys.iter().map(|sk| sk.public_key().to_bytes()).collect();

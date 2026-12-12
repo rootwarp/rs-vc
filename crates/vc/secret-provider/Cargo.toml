@@ -12,15 +12,15 @@ workspace = true
 [features]
 default = []
 gcp-secret = ["dep:google-cloud-secretmanager-v1", "dep:google-cloud-gax", "dep:bytes"]
+# Test seams: `MockSecretProvider` and the `for_test` constructors. Not a production feature.
 test-utils = []
 
 [dependencies]
 async-trait.workspace = true
+common-metrics.workspace = true
 crypto.workspace = true
 observability.workspace = true
 eth-types.workspace = true
-lazy_static.workspace = true
-metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

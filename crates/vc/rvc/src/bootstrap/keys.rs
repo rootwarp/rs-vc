@@ -6,7 +6,7 @@
 //! without spawning the binary.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crypto::{CompositeSigner, KeyManager, LocalSigner, PublicKey};
 use grpc_signer::{GrpcRemoteSigner, GrpcRemoteSignerConfig};
@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 use super::BootstrapError;
 use crate::config::{log_url, Config, ConfigError, ServiceBuilder};
 use crate::deletion_denylist::DeletionDenylist;
+use crate::metrics::SECRET_PROVIDER_METRICS;
 use crate::orchestrator::PubkeyMap;
 use crate::web3signer_keys::parse_listed_pubkey;
 
@@ -86,9 +87,9 @@ pub async fn load_signing_keys(
         }
     };
 
-    // Initialize secret provider metrics eagerly so they appear in /metrics
-    // output before any provider call.
-    secret_provider::metrics::init_secret_provider_metrics();
+    // Register the secret provider metrics before any provider call, also when
+    // no provider is configured.
+    LazyLock::force(&SECRET_PROVIDER_METRICS);
 
     // Load keys from cloud secret providers (if configured), consulting denylist.
     let secret_providers: Vec<Arc<dyn SecretProvider>> =
@@ -106,8 +107,11 @@ async fn add_remote_keys(
 ) -> Result<LoadedKeys, BootstrapError> {
     let validator_count = key_manager.len();
     if !secret_providers.is_empty() {
-        let ksm = secret_provider::KeySourceManager::from_arc(secret_providers.clone())
-            .with_strict(config.secret_provider.strict);
+        let ksm = secret_provider::KeySourceManager::from_arc(
+            secret_providers.clone(),
+            SECRET_PROVIDER_METRICS.clone(),
+        )
+        .with_strict(config.secret_provider.strict);
         let summary = ksm
             .load_all_except(&mut key_manager, Some(denylist_snapshot))
             .await
@@ -665,32 +669,47 @@ mod tests {
 
         let _ = load_signing_keys(&config, &denylist).await.expect("load");
 
-        // Phase calls init_secret_provider_metrics() before any provider load.
-        // Touch each family so Prometheus materializes series for gather().
-        secret_provider::metrics::RVC_SECRET_PROVIDER_KEYS_LOADED
-            .with_label_values(&["rf5_05_probe"])
-            .set(0.0);
-        secret_provider::metrics::RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["rf5_05_probe", "provider"])
-            .inc();
-        secret_provider::metrics::RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["rf5_05_probe"])
-            .observe(0.0);
+        // A family without a sample is not gathered, so ask the registry for the name.
+        let duplicate = secret_provider::SecretProviderMetrics::register(&metrics::REGISTRY)
+            .expect_err("the boot registered the families");
+        assert!(duplicate.to_string().contains("rvc_secret_provider_keys_loaded"), "{duplicate}");
+    }
 
-        let gathered = metrics::REGISTRY.gather();
-        let names: Vec<&str> = gathered.iter().map(|m| m.name()).collect();
-        assert!(
-            names.contains(&"rvc_secret_provider_keys_loaded"),
-            "secret-provider series missing after load_signing_keys: {names:?}"
-        );
-        assert!(
-            names.contains(&"rvc_secret_provider_errors_total"),
-            "errors_total missing: {names:?}"
-        );
-        assert!(
-            names.contains(&"rvc_secret_provider_load_duration_seconds"),
-            "load_duration missing: {names:?}"
-        );
+    /// The scrape serves `metrics::REGISTRY`, so the boot load must report there.
+    /// Each boot in one process shares the one registration.
+    #[tokio::test]
+    async fn test_secret_provider_boot_reports_on_the_served_registry() {
+        const SOURCE: &str = "served-boot";
+        let dir = TempDir::new().unwrap();
+        let config = base_config(dir.path().join("keys"), write_password_file(&dir));
+
+        for keys in [1u8, 2] {
+            let entry = |n: u8| {
+                (
+                    secret_provider::SecretKeyEntry { id: format!("key-{n}"), pubkey_hex: None },
+                    Ok(secret_provider::KeyMaterial::raw_key(&[n; 32])),
+                )
+            };
+            let provider = secret_provider::MockSecretProvider {
+                name: SOURCE.into(),
+                keys: (1..=keys).map(entry).collect(),
+                list_error: None,
+            };
+            add_remote_keys(
+                &config,
+                &ServiceBuilder::new(config.clone()),
+                KeyManager::new(),
+                vec![Arc::new(provider)],
+                &HashSet::new(),
+            )
+            .await
+            .expect("load the provider keys");
+
+            let served = metrics::REGISTRY.encode().expect("encode");
+            let sample =
+                format!("rvc_secret_provider_keys_loaded{{source=\"{SOURCE}\"}} {keys}.0\n");
+            assert!(served.contains(&sample), "{sample} is not in {served}");
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use crate::key_source_manager::{
     fetch_provider_keys, record_list_keys_failure, DecryptLimiter, KeysLoadedUpdate,
     DEFAULT_DECRYPT_CONCURRENCY, DEFAULT_FETCH_CONCURRENCY, DEFAULT_KEY_FETCH_TIMEOUT,
 };
-use crate::metrics::RVC_SECRET_PROVIDER_KEYS_LOADED;
+use crate::metrics::SecretProviderMetrics;
 use crate::SecretKeyEntry;
 use crate::SecretProvider;
 use crypto::{Keypair, SecretKey};
@@ -52,16 +52,32 @@ pub struct RefreshService {
     /// Conversions for this service. Not shared with [`crate::KeySourceManager`].
     decrypt_limiter: DecryptLimiter,
     cancel_token: CancellationToken,
+    metrics: SecretProviderMetrics,
 }
 
 impl RefreshService {
+    /// Reports on the families of `metrics`. The [`crate::KeySourceManager`] of the
+    /// boot gets a clone of the same handles, because a refresh adds to its total.
     pub fn new(
         providers: Vec<Arc<dyn SecretProvider>>,
         known_pubkeys: HashSet<[u8; 48]>,
         interval: Duration,
         cancel_token: CancellationToken,
+        metrics: SecretProviderMetrics,
     ) -> Self {
-        Self::with_denylist(providers, known_pubkeys, None, interval, cancel_token)
+        Self::with_denylist(providers, known_pubkeys, None, interval, cancel_token, metrics)
+    }
+
+    /// [`Self::new`] on a registry of its own, for a test that reads no served metric.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(
+        providers: Vec<Arc<dyn SecretProvider>>,
+        known_pubkeys: HashSet<[u8; 48]>,
+        interval: Duration,
+        cancel_token: CancellationToken,
+    ) -> Self {
+        let metrics = SecretProviderMetrics::for_test();
+        Self::new(providers, known_pubkeys, interval, cancel_token, metrics)
     }
 
     /// Like `new`, but never re-discovers pubkeys for which `is_denied` returns true.
@@ -71,6 +87,7 @@ impl RefreshService {
         is_denied: Option<DenylistCheck>,
         interval: Duration,
         cancel_token: CancellationToken,
+        metrics: SecretProviderMetrics,
     ) -> Self {
         Self {
             providers,
@@ -82,6 +99,7 @@ impl RefreshService {
             fetch_concurrency: DEFAULT_FETCH_CONCURRENCY,
             decrypt_limiter: DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY),
             cancel_token,
+            metrics,
         }
     }
 
@@ -108,7 +126,7 @@ impl RefreshService {
     ///
     /// The ids, pubkeys and keys that each provider's fetch gives are staged.
     /// They are marked known and logged only when the last provider ends. Each
-    /// returned key is then counted in `RVC_SECRET_PROVIDER_KEYS_LOADED`: the
+    /// returned key is then counted in `rvc_secret_provider_keys_loaded`: the
     /// caller holds it. A drop of this future drops the
     /// stage, and each staged key zeroizes, so the next call fetches those ids
     /// again and checks them against the denylist and the listing of that call.
@@ -121,7 +139,7 @@ impl RefreshService {
             .await
             .into_iter()
             .map(|(source, keypair)| {
-                count_loaded(&source);
+                count_loaded(&self.metrics, &source);
                 keypair.into_secret_key()
             })
             .collect()
@@ -150,7 +168,7 @@ impl RefreshService {
                         error = %e,
                         "Failed to list keys during refresh"
                     );
-                    record_list_keys_failure(&provider_name, &e, timer);
+                    record_list_keys_failure(&self.metrics, &provider_name, &e, timer);
                     continue;
                 }
             };
@@ -193,6 +211,7 @@ impl RefreshService {
                 // Never .set the source-level gauge from a refresh delta.
                 KeysLoadedUpdate::LeaveUnchanged,
                 &self.decrypt_limiter,
+                &self.metrics,
             )
             .await;
 
@@ -263,7 +282,7 @@ impl RefreshService {
 
     /// Apply the stage of a refresh that has ended: cache its ids, mark its
     /// pubkeys known, log each key, and return the keys with their provider name.
-    /// The caller counts a key in `RVC_SECRET_PROVIDER_KEYS_LOADED`.
+    /// The caller counts a key in `rvc_secret_provider_keys_loaded`.
     fn commit(&mut self, staged: Staged) -> Vec<(String, Keypair)> {
         self.known_ids.extend(staged.ids);
         let mut keys = Vec::with_capacity(staged.keys.len());
@@ -293,7 +312,7 @@ impl RefreshService {
     }
 
     /// `on_new_key` returns `true` when the key was kept. Only a kept key adds
-    /// to `RVC_SECRET_PROVIDER_KEYS_LOADED`. `false` drops it from
+    /// to `rvc_secret_provider_keys_loaded`. `false` drops it from
     /// `known_pubkeys` and from every `known_ids` entry that maps to it, so the
     /// next refresh offers it again.
     ///
@@ -331,7 +350,7 @@ impl RefreshService {
                 let kept = !cancel_token.is_cancelled()
                     && offer_key(&on_new_key, keypair.into_secret_key()).await;
                 if kept {
-                    count_loaded(&source);
+                    count_loaded(&self.metrics, &source);
                 } else {
                     self.forget_rejected_pubkey(&pubkey);
                 }
@@ -402,8 +421,8 @@ fn listed_pubkey(entry: &SecretKeyEntry) -> Option<[u8; 48]> {
 }
 
 /// Add one key of `source` to the source total that boot set. Never overwrite it.
-fn count_loaded(source: &str) {
-    RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[source]).inc();
+fn count_loaded(metrics: &SecretProviderMetrics, source: &str) {
+    metrics.keys_loaded.with_label_values(&[source]).inc();
 }
 
 /// Call `on_new_key` on the blocking pool and return its answer.
@@ -473,8 +492,12 @@ mod tests {
         known.insert(sk1.public_key().to_bytes());
 
         let cancel = CancellationToken::new();
-        let mut service =
-            RefreshService::new(vec![Arc::new(provider)], known, Duration::from_secs(60), cancel);
+        let mut service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            known,
+            Duration::from_secs(60),
+            cancel,
+        );
 
         let new_keys = service.refresh().await;
         assert_eq!(new_keys.len(), 1);
@@ -495,8 +518,12 @@ mod tests {
         known.insert(sk1.public_key().to_bytes());
 
         let cancel = CancellationToken::new();
-        let mut service =
-            RefreshService::new(vec![Arc::new(provider)], known, Duration::from_secs(60), cancel);
+        let mut service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            known,
+            Duration::from_secs(60),
+            cancel,
+        );
 
         let new_keys = service.refresh().await;
         assert_eq!(new_keys.len(), 0);
@@ -522,8 +549,12 @@ mod tests {
         known.insert(pk);
 
         let cancel = CancellationToken::new();
-        let mut service =
-            RefreshService::new(vec![Arc::new(provider)], known, Duration::from_secs(60), cancel);
+        let mut service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            known,
+            Duration::from_secs(60),
+            cancel,
+        );
 
         let new_keys = service.refresh().await;
         assert!(
@@ -544,7 +575,7 @@ mod tests {
         };
 
         let cancel = CancellationToken::new();
-        let mut service = RefreshService::new(
+        let mut service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(60),
@@ -571,7 +602,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
 
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(3600), // very long interval
@@ -604,7 +635,7 @@ mod tests {
     async fn test_refresh_with_no_providers() {
         let cancel = CancellationToken::new();
         let mut service =
-            RefreshService::new(vec![], HashSet::new(), Duration::from_secs(60), cancel);
+            RefreshService::for_test(vec![], HashSet::new(), Duration::from_secs(60), cancel);
 
         let new_keys = service.refresh().await;
         assert!(new_keys.is_empty());
@@ -627,7 +658,7 @@ mod tests {
         };
 
         let cancel = CancellationToken::new();
-        let mut service = RefreshService::new(
+        let mut service = RefreshService::for_test(
             vec![Arc::new(failing_provider), Arc::new(good_provider)],
             HashSet::new(),
             Duration::from_secs(60),
@@ -652,7 +683,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
 
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_millis(10), // very short interval for test
@@ -693,7 +724,7 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_millis(20),
@@ -729,7 +760,7 @@ mod tests {
             keys: vec![make_raw_key_entry("key-1", &SecretKey::generate())],
             list_error: None,
         };
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(30),
@@ -764,8 +795,12 @@ mod tests {
         known.insert(sk2.public_key().to_bytes());
 
         let cancel = CancellationToken::new();
-        let mut service =
-            RefreshService::new(vec![Arc::new(provider)], known, Duration::from_secs(60), cancel);
+        let mut service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            known,
+            Duration::from_secs(60),
+            cancel,
+        );
 
         let new_keys = service.refresh().await;
         assert_eq!(new_keys.len(), 0);
@@ -813,7 +848,7 @@ mod tests {
         };
 
         let cancel = CancellationToken::new();
-        let mut service = RefreshService::new(
+        let mut service = RefreshService::for_test(
             vec![Arc::new(slow_provider)],
             HashSet::new(),
             Duration::from_secs(300),
@@ -827,15 +862,10 @@ mod tests {
 
     // ── RF4-14: refresh metrics + post-fetch denylist ─────────────────────
 
-    /// Refresh must emit the three RVC_SECRET_PROVIDER_* metric families.
+    /// Refresh must emit the three `rvc_secret_provider_*` metric families.
     /// KEYS_LOADED is incremented by newly admitted keys (never overwritten with a cycle delta).
     #[tokio::test]
     async fn test_refresh_emits_secret_provider_metrics() {
-        use crate::metrics::{
-            RVC_SECRET_PROVIDER_ERRORS_TOTAL, RVC_SECRET_PROVIDER_KEYS_LOADED,
-            RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS,
-        };
-
         let sk_ok = SecretKey::generate();
         let provider = MockSecretProvider {
             name: "refresh-metrics".to_string(),
@@ -849,53 +879,34 @@ mod tests {
             list_error: None,
         };
 
-        // Simulate boot having already set the source total.
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["refresh-metrics"]).set(5.0);
-        let before_err = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["refresh-metrics", "provider"])
-            .get();
-        let before_dur = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["refresh-metrics"])
-            .get_sample_count();
-
         let cancel = CancellationToken::new();
-        let mut service = RefreshService::new(
+        let mut service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(60),
             cancel,
         );
+        let metrics = service.metrics.clone();
+        // Simulate boot having already set the source total.
+        metrics.keys_loaded.with_label_values(&["refresh-metrics"]).set(5.0);
         let new_keys = service.refresh().await;
         assert_eq!(new_keys.len(), 1);
 
-        let loaded = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["refresh-metrics"]).get();
+        let loaded = metrics.keys_loaded.with_label_values(&["refresh-metrics"]).get();
         assert_eq!(
             loaded, 6.0,
             "KEYS_LOADED must add newly admitted keys onto the boot total, not replace it"
         );
-
-        let after_err = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["refresh-metrics", "provider"])
-            .get();
-        assert_eq!(after_err, before_err + 1, "ERRORS_TOTAL must move on fetch failure");
-
-        let after_dur = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["refresh-metrics"])
-            .get_sample_count();
-        assert_eq!(
-            after_dur,
-            before_dur + 1,
-            "LOAD_DURATION_SECONDS must observe once per provider with work"
-        );
+        let errors = metrics.errors.with_label_values(&["refresh-metrics", "provider"]).get();
+        assert_eq!(errors, 1, "ERRORS_TOTAL must move on fetch failure");
+        let observed =
+            metrics.load_duration.with_label_values(&["refresh-metrics"]).get_sample_count();
+        assert_eq!(observed, 1, "LOAD_DURATION_SECONDS must observe once per provider with work");
     }
 
     /// Idle refresh (all keys known via pubkey_hex) must not wipe boot KEYS_LOADED.
     #[tokio::test]
     async fn test_refresh_idle_does_not_wipe_keys_loaded_gauge() {
-        use crate::metrics::{
-            RVC_SECRET_PROVIDER_KEYS_LOADED, RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS,
-        };
-
         let sk = SecretKey::generate();
         let pk = sk.public_key().to_bytes();
         let provider = MockSecretProvider {
@@ -904,30 +915,25 @@ mod tests {
             list_error: None,
         };
 
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["refresh-gauge-preserve"]).set(3.0);
-        let before_dur = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["refresh-gauge-preserve"])
-            .get_sample_count();
-
         let mut known = HashSet::new();
         known.insert(pk);
         let cancel = CancellationToken::new();
-        let mut service =
-            RefreshService::new(vec![Arc::new(provider)], known, Duration::from_secs(60), cancel);
+        let mut service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            known,
+            Duration::from_secs(60),
+            cancel,
+        );
+        let metrics = service.metrics.clone();
+        metrics.keys_loaded.with_label_values(&["refresh-gauge-preserve"]).set(3.0);
         let new_keys = service.refresh().await;
         assert!(new_keys.is_empty());
 
-        let loaded =
-            RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["refresh-gauge-preserve"]).get();
+        let loaded = metrics.keys_loaded.with_label_values(&["refresh-gauge-preserve"]).get();
         assert_eq!(loaded, 3.0, "idle refresh must leave boot KEYS_LOADED untouched");
-
-        let after_dur = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["refresh-gauge-preserve"])
-            .get_sample_count();
-        assert_eq!(
-            after_dur, before_dur,
-            "idle refresh with empty to_fetch must not observe load duration"
-        );
+        let observed =
+            metrics.load_duration.with_label_values(&["refresh-gauge-preserve"]).get_sample_count();
+        assert_eq!(observed, 0, "idle refresh with empty to_fetch must not observe load duration");
     }
 
     /// Post-fetch denylist: listed pubkey_hex absent, but fetched material is denylisted.
@@ -952,6 +958,7 @@ mod tests {
             Some(deny),
             Duration::from_secs(60),
             cancel,
+            SecretProviderMetrics::for_test(),
         );
 
         let new_keys = service.refresh().await;
@@ -1007,7 +1014,7 @@ mod tests {
         };
 
         let cancel = CancellationToken::new();
-        let mut service = RefreshService::new(
+        let mut service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(60),
@@ -1081,6 +1088,7 @@ mod tests {
             deny,
             Duration::from_secs(60),
             CancellationToken::new(),
+            SecretProviderMetrics::for_test(),
         )
     }
 
@@ -1213,7 +1221,7 @@ mod tests {
         let cancel_task = cancel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let service =
-            RefreshService::new(vec![Arc::new(provider)], HashSet::new(), interval, cancel);
+            RefreshService::for_test(vec![Arc::new(provider)], HashSet::new(), interval, cancel);
 
         let handle = tokio::spawn(async move {
             let rejected_once = AtomicBool::new(false);
@@ -2420,7 +2428,7 @@ mod tests {
             list_error: None,
         };
         let cancel = CancellationToken::new();
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(1),
@@ -2460,7 +2468,7 @@ mod tests {
             list_error: None,
         };
         let cancel = CancellationToken::new();
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_millis(1),
@@ -2559,6 +2567,7 @@ mod tests {
             deny,
             Duration::from_secs(1),
             cancel.clone(),
+            SecretProviderMetrics::for_test(),
         );
         let offered = Arc::new(Mutex::new(Vec::new()));
         let mut run = spawn_run(service, Arc::clone(&offered));
@@ -2640,12 +2649,12 @@ mod tests {
             keys: vec![make_raw_key_entry("earlier-id", &sk)],
             list_error: None,
         };
-        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
-        gauge.set(3.0);
 
         let mut service = cancel_during_the_later_provider(Arc::new(earlier), None).await;
-        assert_eq!(gauge.get(), 3.0, "a cancelled refresh adds nothing to KEYS_LOADED");
+        let gauge = service.metrics.keys_loaded.with_label_values(&[SOURCE]);
+        assert_eq!(gauge.get(), 0.0, "a cancelled refresh adds nothing to KEYS_LOADED");
 
+        gauge.set(3.0);
         assert_eq!(service.refresh().await.len(), 1);
         assert_eq!(gauge.get(), 4.0, "a refresh that ends adds its key");
     }
@@ -2660,7 +2669,7 @@ mod tests {
             list_error: None,
         };
         let cancel = CancellationToken::new();
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(1),
@@ -2699,11 +2708,15 @@ mod tests {
             keys: vec![make_raw_key_entry("rejected-id", &sk)],
             list_error: None,
         };
-        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
-        gauge.set(3.0);
         let cancel = CancellationToken::new();
-        let service =
-            RefreshService::new(vec![Arc::new(provider)], HashSet::new(), interval, cancel.clone());
+        let service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            interval,
+            cancel.clone(),
+        );
+        let gauge = service.metrics.keys_loaded.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let run = tokio::spawn(service.run(move |got| {
             tx.try_send(pubkey_of(&got)).expect("offer channel accepts the key");
@@ -2732,15 +2745,15 @@ mod tests {
             ],
             list_error: None,
         };
-        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
-        gauge.set(3.0);
         let cancel = CancellationToken::new();
-        let service = RefreshService::new(
+        let service = RefreshService::for_test(
             vec![Arc::new(provider)],
             HashSet::new(),
             Duration::from_secs(1),
             cancel.clone(),
         );
+        let gauge = service.metrics.keys_loaded.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
         let offers = Arc::new(AtomicUsize::new(0));
         let record = Arc::clone(&offers);
         let mut run = tokio::spawn(service.run(move |_| {
@@ -2767,11 +2780,15 @@ mod tests {
             keys: vec![make_raw_key_entry("retried-id", &sk)],
             list_error: None,
         };
-        let gauge = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&[SOURCE]);
-        gauge.set(3.0);
         let cancel = CancellationToken::new();
-        let service =
-            RefreshService::new(vec![Arc::new(provider)], HashSet::new(), interval, cancel.clone());
+        let service = RefreshService::for_test(
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            interval,
+            cancel.clone(),
+        );
+        let gauge = service.metrics.keys_loaded.with_label_values(&[SOURCE]);
+        gauge.set(3.0);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let run = tokio::spawn(async move {
             let rejected_once = AtomicBool::new(false);

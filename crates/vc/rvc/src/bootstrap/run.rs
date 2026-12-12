@@ -1157,6 +1157,7 @@ pub(crate) fn spawn_secret_provider_refresh(
             Some(is_denied),
             std::time::Duration::from_secs(refresh_interval),
             executor.token(),
+            crate::metrics::SECRET_PROVIDER_METRICS.clone(),
         );
         // detached: secret_provider::RefreshService::run; its loop body is out of scope.
         executor.spawn("secret_provider_refresh", ShutdownTier::Background, async move {
@@ -4237,6 +4238,42 @@ mod tests {
                 .await;
         // Keep TempDir alive for full test body (F1).
         drop(dir);
+    }
+
+    /// The scrape serves `metrics::REGISTRY`, so the refresh must report there.
+    #[tokio::test(start_paused = true)]
+    async fn secret_provider_refresh_reports_on_the_served_registry() {
+        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let config = Config {
+            secret_provider: crate::config::SecretProviderConfig {
+                refresh_interval: Some(60),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let provider = secret_provider::MockSecretProvider {
+            name: "served-refresh".into(),
+            keys: vec![],
+            list_error: Some(secret_provider::SecretProviderError::Auth("forbidden".into())),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (admissions, denylist, _) = test_admissions(&dir);
+        assert!(spawn_secret_provider_refresh(
+            &config,
+            vec![Arc::new(provider)],
+            HashSet::new(),
+            denylist,
+            admissions,
+            &executor,
+        ));
+        // One interval, and not a second one.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+
+        let served = metrics::REGISTRY.encode().expect("encode");
+        let sample = "rvc_secret_provider_errors_total\
+                      {source=\"served-refresh\",error_type=\"auth\"} 1\n";
+        assert!(served.contains(sample), "{sample} is not in {served}");
+        let _ = executor.shutdown(TierBudget::default()).await;
     }
 
     #[tokio::test]

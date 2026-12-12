@@ -629,7 +629,10 @@ mod tests {
             let provider = fake_gcp_provider(stub, PROJECT, PREFIX);
             let (events, _guard) = capture_events();
             let mut km = KeyManager::new();
-            KeySourceManager::new(vec![Box::new(provider)]).load_all(&mut km).await.expect("load");
+            KeySourceManager::for_test(vec![Box::new(provider)])
+                .load_all(&mut km)
+                .await
+                .expect("load");
             assert_eq!(warnings(&events, "lists no key"), expected, "{id}");
         }
     }
@@ -677,7 +680,7 @@ mod tests {
             ],
         );
         let provider = fake_gcp_provider(stub, PROJECT, PREFIX);
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.expect("load");
 
@@ -740,7 +743,7 @@ mod tests {
         assert!(entries[0].pubkey_hex.is_none());
         assert_eq!(state.filters.lock().expect("filter log").as_slice(), ["name:\"\""]);
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.expect("empty prefix still loads");
         assert!(km.contains(&pk));
@@ -774,7 +777,7 @@ mod tests {
         assert!(first[0].pubkey_hex.is_none());
         assert!(second[0].pubkey_hex.is_none());
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.expect("opaque id still loads");
         assert!(km.contains(&pk));
@@ -950,7 +953,7 @@ mod tests {
         assert_eq!(ids, vec![id_a.as_str(), id_d.as_str()]);
         assert_eq!(state.page_tokens.lock().expect("page tokens").as_slice(), ["", "more"]);
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.expect("load pages");
         assert!(km.contains(&pk_a));
@@ -980,7 +983,7 @@ mod tests {
         assert!(entries[0].pubkey_hex.is_none());
         assert_eq!(warnings(&events, "suffix is not a pubkey"), 1);
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.expect("load exact prefix id");
         assert!(km.contains(&pk));
@@ -1019,7 +1022,7 @@ mod tests {
 
         let mut denylist = HashSet::new();
         denylist.insert(pk_denied);
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let (events, _guard) = capture_events();
         let summary = ksm.load_all_except(&mut km, Some(&denylist)).await.expect("load");

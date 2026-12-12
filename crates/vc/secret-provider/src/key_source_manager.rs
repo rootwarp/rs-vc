@@ -8,10 +8,7 @@ use observability::logging::TruncatedPubkey;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{info, info_span, warn, Instrument};
 
-use crate::metrics::{
-    classify_error, RVC_SECRET_PROVIDER_ERRORS_TOTAL, RVC_SECRET_PROVIDER_KEYS_LOADED,
-    RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS,
-};
+use crate::metrics::{classify_error, SecretProviderMetrics};
 use crate::{
     KeyMaterial, LoadSummary, ProviderSummary, SecretKeyEntry, SecretProvider, SecretProviderError,
 };
@@ -114,7 +111,7 @@ impl DecryptLimiter {
     }
 }
 
-/// How `fetch_provider_keys` updates `RVC_SECRET_PROVIDER_KEYS_LOADED`.
+/// How `fetch_provider_keys` updates `rvc_secret_provider_keys_loaded`.
 ///
 /// Boot sets an absolute per-source total. Refresh must **not** overwrite that
 /// gauge with a per-cycle delta (often 0 when all keys are already known), or
@@ -124,7 +121,7 @@ pub enum KeysLoadedUpdate {
     /// Set the gauge to this call's successfully loaded count (boot full load).
     SetAbsolute,
     /// Leave the gauge untouched in the pipeline. Callers that admit new keys
-    /// (refresh) should [`metrics::Gauge::add`] only the newly admitted count.
+    /// (refresh) should [`common_metrics::Gauge::add`] only the newly admitted count.
     LeaveUnchanged,
 }
 
@@ -164,9 +161,15 @@ enum FetchOutcome {
 pub type SkipPubkey = Arc<dyn Fn(&[u8; 48]) -> bool + Send + Sync>;
 
 /// Record a `list_keys` failure on the shared metric families (boot + refresh).
-pub fn record_list_keys_failure(provider_name: &str, err: &SecretProviderError, started: Instant) {
-    RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&[provider_name, classify_error(err)]).inc();
-    RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
+pub fn record_list_keys_failure(
+    metrics: &SecretProviderMetrics,
+    provider_name: &str,
+    err: &SecretProviderError,
+    started: Instant,
+) {
+    metrics.errors.with_label_values(&[provider_name, classify_error(err)]).inc();
+    metrics
+        .load_duration
         .with_label_values(&[provider_name])
         .observe(started.elapsed().as_secs_f64());
 }
@@ -195,6 +198,7 @@ pub(crate) async fn fetch_provider_keys(
     load_started: Instant,
     keys_loaded_update: KeysLoadedUpdate,
     decrypt_limiter: &DecryptLimiter,
+    metrics: &SecretProviderMetrics,
 ) -> ProviderFetchResult {
     let provider_name = provider.name().to_string();
     let mut loaded = 0usize;
@@ -270,7 +274,7 @@ pub(crate) async fn fetch_provider_keys(
         let (entry_id, outcome) = match join_result {
             Ok(pair) => pair,
             Err(err) => {
-                record_task_failure(&provider_name, &err, &mut skipped, &mut errors);
+                record_task_failure(metrics, &provider_name, &err, &mut skipped, &mut errors);
                 continue;
             }
         };
@@ -307,14 +311,15 @@ pub(crate) async fn fetch_provider_keys(
                     error = %e,
                     "Key fetch failure"
                 );
-                RVC_SECRET_PROVIDER_ERRORS_TOTAL
+                metrics
+                    .errors
                     .with_label_values(&[provider_name.as_str(), classify_error(&e)])
                     .inc();
                 skipped += 1;
                 errors.push(format!("{}: {}", entry_id, e));
             }
             FetchOutcome::TaskPanic(err) => {
-                record_task_failure(&provider_name, &err, &mut skipped, &mut errors);
+                record_task_failure(metrics, &provider_name, &err, &mut skipped, &mut errors);
             }
             FetchOutcome::Error(e) => {
                 tracing::Span::current().in_scope(|| {
@@ -325,7 +330,8 @@ pub(crate) async fn fetch_provider_keys(
                         "Failed to fetch key"
                     );
                 });
-                RVC_SECRET_PROVIDER_ERRORS_TOTAL
+                metrics
+                    .errors
                     .with_label_values(&[provider_name.as_str(), classify_error(&e)])
                     .inc();
                 skipped += 1;
@@ -338,9 +344,7 @@ pub(crate) async fn fetch_provider_keys(
                     timeout_secs = timeout.as_secs(),
                     "Timed out fetching key from secret provider"
                 );
-                RVC_SECRET_PROVIDER_ERRORS_TOTAL
-                    .with_label_values(&[provider_name.as_str(), "timeout"])
-                    .inc();
+                metrics.errors.with_label_values(&[provider_name.as_str(), "timeout"]).inc();
                 skipped += 1;
                 errors.push(format!("{}: fetch timed out after {}s", entry_id, timeout.as_secs()));
             }
@@ -349,13 +353,12 @@ pub(crate) async fn fetch_provider_keys(
 
     match keys_loaded_update {
         KeysLoadedUpdate::SetAbsolute => {
-            RVC_SECRET_PROVIDER_KEYS_LOADED
-                .with_label_values(&[provider_name.as_str()])
-                .set(loaded as f64);
+            metrics.keys_loaded.with_label_values(&[provider_name.as_str()]).set(loaded as f64);
         }
         KeysLoadedUpdate::LeaveUnchanged => {}
     }
-    RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
+    metrics
+        .load_duration
         .with_label_values(&[provider_name.as_str()])
         .observe(load_started.elapsed().as_secs_f64());
 
@@ -368,6 +371,7 @@ pub(crate) async fn fetch_provider_keys(
 /// The log and `errors` get the kind and the task id. The text of `err` can
 /// contain the panic payload, thus it is not used.
 fn record_task_failure(
+    metrics: &SecretProviderMetrics,
     provider_name: &str,
     err: &tokio::task::JoinError,
     skipped: &mut usize,
@@ -385,7 +389,7 @@ fn record_task_failure(
         kind,
         "Secret-provider task did not finish, skipping"
     );
-    RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&[provider_name, error_type]).inc();
+    metrics.errors.with_label_values(&[provider_name, error_type]).inc();
     *skipped += 1;
     errors.push(format!("task {task_id} {kind}"));
 }
@@ -453,27 +457,34 @@ pub struct KeySourceManager {
     fetch_concurrency: usize,
     /// Conversions for this manager. Not shared with [`crate::RefreshService`].
     decrypt_limiter: DecryptLimiter,
+    metrics: SecretProviderMetrics,
 }
 
 impl KeySourceManager {
-    pub fn new(providers: Vec<Box<dyn SecretProvider>>) -> Self {
-        Self {
-            providers: providers.into_iter().map(Arc::from).collect(),
-            strict: false,
-            fetch_timeout: DEFAULT_KEY_FETCH_TIMEOUT,
-            fetch_concurrency: DEFAULT_FETCH_CONCURRENCY,
-            decrypt_limiter: DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY),
-        }
+    /// Reports on the families of `metrics`.
+    pub fn new(providers: Vec<Box<dyn SecretProvider>>, metrics: SecretProviderMetrics) -> Self {
+        Self::from_arc(providers.into_iter().map(Arc::from).collect(), metrics)
     }
 
-    pub fn from_arc(providers: Vec<Arc<dyn SecretProvider>>) -> Self {
+    /// [`Self::new`] for providers that the caller shares.
+    pub fn from_arc(
+        providers: Vec<Arc<dyn SecretProvider>>,
+        metrics: SecretProviderMetrics,
+    ) -> Self {
         Self {
             providers,
             strict: false,
             fetch_timeout: DEFAULT_KEY_FETCH_TIMEOUT,
             fetch_concurrency: DEFAULT_FETCH_CONCURRENCY,
             decrypt_limiter: DecryptLimiter::new(DEFAULT_DECRYPT_CONCURRENCY),
+            metrics,
         }
+    }
+
+    /// [`Self::new`] on a registry of its own, for a test that reads no served metric.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(providers: Vec<Box<dyn SecretProvider>>) -> Self {
+        Self::new(providers, SecretProviderMetrics::for_test())
     }
 
     /// Fail-fast when any provider's `list_keys` fails (SEC-9 / M-9 strict mode).
@@ -562,7 +573,7 @@ impl KeySourceManager {
                     entries
                 }
                 Err(err) => {
-                    record_list_keys_failure(&provider_name, &err, timer);
+                    record_list_keys_failure(&self.metrics, &provider_name, &err, timer);
                     if self.strict {
                         return Err(err);
                     }
@@ -598,6 +609,7 @@ impl KeySourceManager {
                 timer,
                 KeysLoadedUpdate::SetAbsolute,
                 &self.decrypt_limiter,
+                &self.metrics,
             )
             .await;
 
@@ -867,7 +879,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider1), Box::new(provider2)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider1), Box::new(provider2)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("should succeed");
 
@@ -893,7 +905,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("should succeed");
 
@@ -907,7 +919,7 @@ mod tests {
         let provider =
             MockSecretProvider { name: "empty".to_string(), keys: vec![], list_error: None };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("should succeed");
 
@@ -926,7 +938,7 @@ mod tests {
             list_error: Some(SecretProviderError::Auth("forbidden".into())),
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let result = ksm.load_all(&mut km).await;
 
@@ -949,7 +961,7 @@ mod tests {
             list_error: Some(SecretProviderError::Provider("network down".into())),
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(failing), Box::new(healthy)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(failing), Box::new(healthy)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("healthy provider should save the load");
 
@@ -979,8 +991,8 @@ mod tests {
         };
 
         // Failing provider first so strict mode aborts before healthy is reached.
-        let ksm =
-            KeySourceManager::new(vec![Box::new(failing), Box::new(healthy)]).with_strict(true);
+        let ksm = KeySourceManager::for_test(vec![Box::new(failing), Box::new(healthy)])
+            .with_strict(true);
         let mut km = KeyManager::new();
         let result = ksm.load_all(&mut km).await;
 
@@ -1001,7 +1013,7 @@ mod tests {
             list_error: Some(SecretProviderError::Provider("b down".into())),
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(a), Box::new(b)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(a), Box::new(b)]);
         let mut km = KeyManager::new();
         let result = ksm.load_all(&mut km).await;
 
@@ -1027,7 +1039,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("should succeed");
 
@@ -1047,7 +1059,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
 
         let spans = Arc::new(Mutex::new(Vec::new()));
@@ -1075,7 +1087,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
 
         let spans = Arc::new(Mutex::new(Vec::new()));
@@ -1103,7 +1115,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
 
         let spans = Arc::new(Mutex::new(Vec::new()));
@@ -1137,7 +1149,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(p1), Box::new(p2)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(p1), Box::new(p2)]);
         let mut km = KeyManager::new();
 
         let fields = Arc::new(Mutex::new(Vec::new()));
@@ -1170,7 +1182,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
 
         let fields = Arc::new(Mutex::new(Vec::new()));
@@ -1200,7 +1212,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
 
         let fields = Arc::new(Mutex::new(Vec::new()));
@@ -1230,7 +1242,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
 
         let fields = Arc::new(Mutex::new(Vec::new()));
@@ -1253,8 +1265,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_keys_loaded_after_successful_load() {
-        use crate::metrics::RVC_SECRET_PROVIDER_KEYS_LOADED;
-
         let sk1 = SecretKey::generate();
         let sk2 = SecretKey::generate();
         let provider = MockSecretProvider {
@@ -1263,19 +1273,16 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.unwrap();
 
-        let value =
-            RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["metrics-test-loaded"]).get();
+        let value = ksm.metrics.keys_loaded.with_label_values(&["metrics-test-loaded"]).get();
         assert_eq!(value, 2.0, "Expected 2 keys loaded for metrics-test-loaded");
     }
 
     #[tokio::test]
     async fn test_metrics_errors_total_after_fetch_failure() {
-        use crate::metrics::RVC_SECRET_PROVIDER_ERRORS_TOTAL;
-
         let sk = SecretKey::generate();
         let provider = MockSecretProvider {
             name: "metrics-test-err".to_string(),
@@ -1289,24 +1296,16 @@ mod tests {
             list_error: None,
         };
 
-        let before = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-test-err", "provider"])
-            .get();
-
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.unwrap();
 
-        let after = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-test-err", "provider"])
-            .get();
-        assert_eq!(after, before + 1, "Expected error counter to increment by 1");
+        let errors = ksm.metrics.errors.with_label_values(&["metrics-test-err", "provider"]).get();
+        assert_eq!(errors, 1, "Expected error counter to increment by 1");
     }
 
     #[tokio::test]
     async fn test_metrics_load_duration_recorded() {
-        use crate::metrics::RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS;
-
         let sk = SecretKey::generate();
         let provider = MockSecretProvider {
             name: "metrics-test-dur".to_string(),
@@ -1314,98 +1313,48 @@ mod tests {
             list_error: None,
         };
 
-        let before = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["metrics-test-dur"])
-            .get_sample_count();
-
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.unwrap();
 
-        let after = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["metrics-test-dur"])
-            .get_sample_count();
-        assert_eq!(after, before + 1, "Expected one duration observation");
+        let observed =
+            ksm.metrics.load_duration.with_label_values(&["metrics-test-dur"]).get_sample_count();
+        assert_eq!(observed, 1, "Expected one duration observation");
     }
 
     #[tokio::test]
     async fn test_metrics_errors_total_on_list_keys_failure() {
-        use crate::metrics::{
-            RVC_SECRET_PROVIDER_ERRORS_TOTAL, RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS,
-        };
-
         let provider = MockSecretProvider {
             name: "metrics-list-fail".to_string(),
             keys: vec![],
             list_error: Some(SecretProviderError::Auth("forbidden".into())),
         };
 
-        let before_err = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-list-fail", "auth"])
-            .get();
-        let before_dur = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["metrics-list-fail"])
-            .get_sample_count();
-
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let result = ksm.load_all(&mut km).await;
 
         assert!(result.is_err());
-        let after_err = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-list-fail", "auth"])
-            .get();
-        assert_eq!(
-            after_err,
-            before_err + 1,
-            "Expected errors_total to increment on list_keys failure"
-        );
-        let after_dur = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["metrics-list-fail"])
-            .get_sample_count();
-        assert_eq!(
-            after_dur,
-            before_dur + 1,
-            "Expected duration to be recorded on list_keys failure"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_metrics_errors_total_on_task_panic() {
-        use crate::metrics::RVC_SECRET_PROVIDER_ERRORS_TOTAL;
-
-        let before = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-panic-test", "task_panic"])
-            .get();
-
-        // We can't easily cause a JoinSet panic in a unit test with MockSecretProvider,
-        // so we verify the metric label exists and is usable. The actual code path
-        // is verified by inspecting the implementation.
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-panic-test", "task_panic"])
-            .inc();
-        let after = RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["metrics-panic-test", "task_panic"])
-            .get();
-        assert_eq!(after, before + 1, "task_panic error_type label should be valid");
+        let errors = ksm.metrics.errors.with_label_values(&["metrics-list-fail", "auth"]).get();
+        assert_eq!(errors, 1, "Expected errors_total to increment on list_keys failure");
+        let observed =
+            ksm.metrics.load_duration.with_label_values(&["metrics-list-fail"]).get_sample_count();
+        assert_eq!(observed, 1, "Expected duration to be recorded on list_keys failure");
     }
 
     #[tokio::test]
     async fn test_metrics_keys_loaded_zero_for_empty_provider() {
-        use crate::metrics::RVC_SECRET_PROVIDER_KEYS_LOADED;
-
         let provider = MockSecretProvider {
             name: "metrics-test-empty".to_string(),
             keys: vec![],
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         ksm.load_all(&mut km).await.unwrap();
 
-        let value =
-            RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["metrics-test-empty"]).get();
+        let value = ksm.metrics.keys_loaded.with_label_values(&["metrics-test-empty"]).get();
         assert_eq!(value, 0.0, "Expected 0 keys loaded for empty provider");
     }
 
@@ -1428,7 +1377,7 @@ mod tests {
         };
 
         // First load: both keys present (no denylist)
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("initial load");
         assert_eq!(summary.per_provider[0].loaded, 2);
@@ -1449,7 +1398,7 @@ mod tests {
             ],
             list_error: None,
         };
-        let ksm2 = KeySourceManager::new(vec![Box::new(provider2)]);
+        let ksm2 = KeySourceManager::for_test(vec![Box::new(provider2)]);
         let mut km2 = KeyManager::new();
         let summary2 =
             ksm2.load_all_except(&mut km2, Some(&denylist)).await.expect("reload with denylist");
@@ -1474,7 +1423,7 @@ mod tests {
         let mut denylist = HashSet::new();
         denylist.insert(other); // unrelated deleted key
 
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let mut km = KeyManager::new();
         let summary = ksm.load_all_except(&mut km, Some(&denylist)).await.unwrap();
         assert_eq!(summary.per_provider[0].loaded, 1);
@@ -1566,7 +1515,7 @@ mod tests {
             list_error: None,
         };
 
-        let ksm = KeySourceManager::new(vec![Box::new(hung), Box::new(healthy)])
+        let ksm = KeySourceManager::for_test(vec![Box::new(hung), Box::new(healthy)])
             .with_fetch_timeout(Duration::from_secs(5));
         let mut km = KeyManager::new();
 
@@ -1592,10 +1541,8 @@ mod tests {
             hung_summary.errors
         );
 
-        let errors = crate::metrics::RVC_SECRET_PROVIDER_ERRORS_TOTAL
-            .with_label_values(&["hung-boot", "timeout"])
-            .get();
-        assert!(errors >= 1, "timeout must increment RVC_SECRET_PROVIDER_ERRORS_TOTAL");
+        let errors = ksm.metrics.errors.with_label_values(&["hung-boot", "timeout"]).get();
+        assert_eq!(errors, 1, "timeout must increment rvc_secret_provider_errors_total");
     }
 
     /// Denylisted pubkey_hex must skip before any `fetch_key` is issued.
@@ -1623,7 +1570,8 @@ mod tests {
         let mut denylist = HashSet::new();
         denylist.insert(pk_denied);
 
-        let ksm = KeySourceManager::from_arc(vec![Arc::new(provider)]);
+        let ksm =
+            KeySourceManager::from_arc(vec![Arc::new(provider)], SecretProviderMetrics::for_test());
         let mut km = KeyManager::new();
         let summary = ksm.load_all_except(&mut km, Some(&denylist)).await.unwrap();
 
@@ -1684,7 +1632,7 @@ mod tests {
         let mut denylist = HashSet::new();
         denylist.insert(pk_denied);
 
-        let ksm = KeySourceManager::new(vec![Box::new(boot_provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(boot_provider)]);
         let mut km = KeyManager::new();
         let boot_summary = ksm.load_all_except(&mut km, Some(&denylist)).await.unwrap();
         let boot = &boot_summary.per_provider[0];
@@ -1697,6 +1645,7 @@ mod tests {
             Some(deny),
             Duration::from_secs(60),
             cancel,
+            SecretProviderMetrics::for_test(),
         );
         let refresh_keys = refresh.refresh().await;
 
@@ -1800,7 +1749,7 @@ mod tests {
         name: &str,
         keys: Vec<(SecretKeyEntry, Result<KeyMaterial, SecretProviderError>)>,
     ) -> KeySourceManager {
-        KeySourceManager::new(vec![Box::new(MockSecretProvider {
+        KeySourceManager::for_test(vec![Box::new(MockSecretProvider {
             name: name.to_string(),
             keys,
             list_error: None,
@@ -1922,7 +1871,7 @@ mod tests {
             )],
             list_error: None,
         };
-        let ksm = KeySourceManager::new(vec![Box::new(provider)])
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)])
             .with_decrypt_probe(Arc::new(ThreadProbe { ids: Arc::clone(&ids) }));
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("load");
@@ -2087,7 +2036,7 @@ mod tests {
             )],
             list_error: None,
         };
-        let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
         let before = ksm.decrypt_limiter.inner.available_permits();
         let mut km = KeyManager::new();
         let summary = ksm.load_all(&mut km).await.expect("decrypt error is skipped");
@@ -2112,13 +2061,12 @@ mod tests {
         let ksm = cap_manager("decrypt-panic", vec![make_raw_key_entry("panic-key", &sk)])
             .with_decrypt_probe(Arc::new(PanicProbe));
         let mut km = KeyManager::new();
-        let before = errors_total("decrypt-panic", "task_panic");
         let summary = ksm.load_all(&mut km).await.expect("blocking panic stays off the runtime");
         assert_eq!(summary.per_provider[0].loaded, 0);
         assert_eq!(summary.per_provider[0].skipped, 1);
         assert_eq!(summary.per_provider[0].errors.len(), 1);
         assert!(summary.per_provider[0].errors[0].ends_with(" panicked"));
-        assert_eq!(errors_total("decrypt-panic", "task_panic"), before + 1);
+        assert_eq!(errors_total(&ksm.metrics, "decrypt-panic", "task_panic"), 1);
         assert!(km.is_empty());
         assert!(!km.contains(&sk.public_key().to_bytes()));
         assert_eq!(ksm.decrypt_limiter.inner.available_permits(), DEFAULT_DECRYPT_CONCURRENCY);
@@ -2185,8 +2133,8 @@ mod tests {
         (events, guard)
     }
 
-    fn errors_total(source: &str, error_type: &str) -> u64 {
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&[source, error_type]).get()
+    fn errors_total(metrics: &SecretProviderMetrics, source: &str, error_type: &str) -> u64 {
+        metrics.errors.with_label_values(&[source, error_type]).get()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2199,12 +2147,13 @@ mod tests {
         let mut skipped = 0;
         let mut errors = Vec::new();
 
-        record_task_failure(source, &err, &mut skipped, &mut errors);
+        let metrics = SecretProviderMetrics::for_test();
+        record_task_failure(&metrics, source, &err, &mut skipped, &mut errors);
 
         assert_eq!(skipped, 1);
         assert_eq!(errors, [format!("task {} panicked", err.id())]);
-        assert_eq!(errors_total(source, "task_panic"), 1);
-        assert_eq!(errors_total(source, "task_cancelled"), 0);
+        assert_eq!(errors_total(&metrics, source, "task_panic"), 1);
+        assert_eq!(errors_total(&metrics, source, "task_cancelled"), 0);
         let events = events.lock();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].level, tracing::Level::WARN);
@@ -2227,12 +2176,13 @@ mod tests {
         let mut skipped = 0;
         let mut errors = Vec::new();
 
-        record_task_failure(source, &err, &mut skipped, &mut errors);
+        let metrics = SecretProviderMetrics::for_test();
+        record_task_failure(&metrics, source, &err, &mut skipped, &mut errors);
 
         assert_eq!(skipped, 1);
         assert_eq!(errors, [format!("task {} cancelled", err.id())]);
-        assert_eq!(errors_total(source, "task_cancelled"), 1);
-        assert_eq!(errors_total(source, "task_panic"), 0);
+        assert_eq!(errors_total(&metrics, source, "task_cancelled"), 1);
+        assert_eq!(errors_total(&metrics, source, "task_panic"), 0);
         assert_eq!(events.lock()[0].field("kind"), Some("cancelled"));
     }
 
@@ -2335,7 +2285,7 @@ mod tests {
             )],
             list_error: None,
         };
-        let ksm = KeySourceManager::new(vec![Box::new(provider)])
+        let ksm = KeySourceManager::for_test(vec![Box::new(provider)])
             .with_decrypt_probe(Arc::new(ThreadProbe { ids: Arc::clone(&ids) }));
         let mut km = KeyManager::new();
 
@@ -2500,7 +2450,7 @@ mod tests {
             keys: vec![make_raw_key_entry("only", &sk)],
             list_error: None,
         });
-        let mut service = crate::RefreshService::new(
+        let mut service = crate::RefreshService::for_test(
             vec![provider],
             HashSet::new(),
             Duration::from_secs(60),

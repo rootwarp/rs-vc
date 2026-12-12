@@ -2,10 +2,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common_metrics::Registry;
 use crypto::{CompositeSigner, KeyManager, LocalSigner, SecretKey, Signer as _};
 use rvc_secret_provider::{
     KeyMaterial, KeySourceManager, MockSecretProvider, RefreshService, SecretKeyEntry,
-    SecretProviderError,
+    SecretProviderError, SecretProviderMetrics,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +30,7 @@ async fn test_mock_provider_keys_visible_in_key_manager_and_signable() {
         list_error: None,
     };
 
-    let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+    let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
     let mut km = KeyManager::new();
     let summary = ksm.load_all(&mut km).await.expect("load_all should succeed");
 
@@ -60,7 +61,7 @@ async fn test_mixed_filesystem_and_cloud_keys_coexist() {
         list_error: None,
     };
 
-    let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+    let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
     let summary = ksm.load_all(&mut km).await.expect("load_all should succeed");
 
     assert_eq!(summary.per_provider[0].loaded, 1);
@@ -93,7 +94,7 @@ async fn test_partial_failures_load_successful_keys_skip_failed() {
         list_error: None,
     };
 
-    let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+    let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
     let mut km = KeyManager::new();
     let summary =
         ksm.load_all(&mut km).await.expect("load_all should succeed despite partial failure");
@@ -139,7 +140,8 @@ async fn test_refresh_discovers_new_key_available_via_composite_signer() {
     known.insert(initial_pubkey);
 
     let cancel = CancellationToken::new();
-    let mut service = RefreshService::new(vec![provider], known, Duration::from_secs(60), cancel);
+    let mut service =
+        RefreshService::for_test(vec![provider], known, Duration::from_secs(60), cancel);
 
     // Run one refresh cycle
     let new_keys = service.refresh().await;
@@ -160,49 +162,61 @@ async fn test_refresh_discovers_new_key_available_via_composite_signer() {
     assert!(sig2.is_ok(), "newly discovered key should be signable via CompositeSigner");
 }
 
+/// Two processes in one test binary: each registry sees only the boot and the
+/// refresh that got its handles, and the refresh adds to the total of its boot.
 #[tokio::test]
-async fn test_metrics_populated_after_load_all() {
-    use rvc_secret_provider::metrics::{
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL, RVC_SECRET_PROVIDER_KEYS_LOADED,
-        RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS,
+async fn boot_and_refresh_report_only_on_the_registry_they_were_given() {
+    let provider = || {
+        Arc::new(MockSecretProvider {
+            name: "shared-name".to_string(),
+            keys: vec![
+                make_raw_key_entry("k1", &SecretKey::generate()),
+                make_raw_key_entry("k2", &SecretKey::generate()),
+                (
+                    SecretKeyEntry { id: "bad-key".to_string(), pubkey_hex: None },
+                    Err(SecretProviderError::Provider("simulated failure".into())),
+                ),
+            ],
+            list_error: None,
+        })
     };
+    let (registry, other) = (Registry::new(), Registry::new());
+    let metrics = SecretProviderMetrics::register(&registry).expect("register");
+    let other_metrics = SecretProviderMetrics::register(&other).expect("register on the other");
 
-    let sk1 = SecretKey::generate();
-    let sk2 = SecretKey::generate();
+    let boot = KeySourceManager::from_arc(vec![provider()], metrics.clone());
+    boot.load_all(&mut KeyManager::new()).await.expect("boot load");
+    assert_samples(&registry, Some([2.0, 1.0, 1.0]));
+    assert_samples(&other, None);
 
-    let provider = MockSecretProvider {
-        name: "integ-metrics".to_string(),
-        keys: vec![
-            make_raw_key_entry("k1", &sk1),
-            make_raw_key_entry("k2", &sk2),
-            (
-                SecretKeyEntry { id: "bad-key".to_string(), pubkey_hex: None },
-                Err(SecretProviderError::Provider("simulated failure".into())),
-            ),
-        ],
-        list_error: None,
-    };
+    let cancel = CancellationToken::new();
+    let interval = Duration::from_secs(60);
+    let mut refresh =
+        RefreshService::new(vec![provider()], HashSet::new(), interval, cancel.clone(), metrics);
+    assert_eq!(refresh.refresh().await.len(), 2);
+    assert_samples(&registry, Some([4.0, 2.0, 2.0]));
+    assert_samples(&other, None);
 
-    let ksm = KeySourceManager::new(vec![Box::new(provider)]);
-    let mut km = KeyManager::new();
-    ksm.load_all(&mut km).await.unwrap();
+    let mut other_refresh =
+        RefreshService::new(vec![provider()], HashSet::new(), interval, cancel, other_metrics);
+    assert_eq!(other_refresh.refresh().await.len(), 2);
+    assert_samples(&registry, Some([4.0, 2.0, 2.0]));
+    assert_samples(&other, Some([2.0, 1.0, 1.0]));
+}
 
-    // Gauge: 2 keys loaded for "integ-metrics" source
-    let keys_loaded = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["integ-metrics"]).get();
-    assert_eq!(keys_loaded, 2.0, "Expected 2 keys loaded");
-
-    // Counter: 1 error for "integ-metrics" source, type "provider"
-    let errors =
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["integ-metrics", "provider"]).get();
-    assert!(errors >= 1, "Expected at least 1 error, got {}", errors);
-
-    // Histogram: at least 1 observation for "integ-metrics" source
-    let duration_count = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-        .with_label_values(&["integ-metrics"])
-        .get_sample_count();
-    assert!(
-        duration_count >= 1,
-        "Expected at least 1 duration observation, got {}",
-        duration_count
-    );
+/// Keys loaded, `provider` errors, and load-duration observations of the source
+/// `shared-name`. `None` when the registry has no sample.
+fn assert_samples(registry: &Registry, expected: Option<[f64; 3]>) {
+    let text = registry.encode().expect("encode");
+    let samples = [
+        "rvc_secret_provider_keys_loaded{source=\"shared-name\"} ",
+        "rvc_secret_provider_errors_total{source=\"shared-name\",error_type=\"provider\"} ",
+        "rvc_secret_provider_load_duration_seconds_count{source=\"shared-name\"} ",
+    ]
+    .map(|series| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(series))
+            .map(|value| value.parse::<f64>().expect("sample value"))
+    });
+    assert_eq!(samples, expected.map_or([None; 3], |values| values.map(Some)), "{text}");
 }

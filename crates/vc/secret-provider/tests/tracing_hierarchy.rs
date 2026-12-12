@@ -49,7 +49,7 @@ async fn test_tracing_span_hierarchy_load_all_list_keys_fetch_key() {
         list_error: None,
     };
 
-    let ksm = KeySourceManager::new(vec![Box::new(provider)]);
+    let ksm = KeySourceManager::for_test(vec![Box::new(provider)]);
     let mut km = KeyManager::new();
 
     let spans = Arc::new(Mutex::new(Vec::new()));

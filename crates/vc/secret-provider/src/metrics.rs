@@ -1,60 +1,88 @@
-use lazy_static::lazy_static;
-use metrics::{GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts, REGISTRY};
+//! Secret-provider metric families, registered on the registry of the caller.
 
-lazy_static! {
-    /// Gauge for the number of keys loaded per secret provider source.
+use common_metrics::{
+    GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, MetricsError, Opts, Registry,
+};
+
+/// Handles to the secret-provider families of one [`Registry`].
+///
+/// The crate holds no process-global metric state. The owner of a registry
+/// calls [`Self::register`] once and gives the handles to each
+/// [`KeySourceManager`](crate::KeySourceManager) and
+/// [`RefreshService`](crate::RefreshService) that reports there. A clone shares
+/// the same families.
+///
+/// ```
+/// use common_metrics::Registry;
+/// use rvc_secret_provider::SecretProviderMetrics;
+///
+/// let registry = Registry::new();
+/// let metrics = SecretProviderMetrics::register(&registry)?;
+/// assert!(SecretProviderMetrics::register(&registry).is_err(), "one registration per registry");
+/// # drop(metrics);
+/// # Ok::<(), common_metrics::MetricsError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct SecretProviderMetrics {
+    /// Keys loaded per secret provider source.
+    ///
     /// Boot sets the count of keys that it loaded. The refresh task adds one for
     /// each new key that its `on_new_key` callback keeps. A key that the callback
     /// rejects, or that a shutdown leaves not offered, adds nothing.
-    /// Labels: source (e.g., "gcp", "local")
-    pub static ref RVC_SECRET_PROVIDER_KEYS_LOADED: GaugeVec = {
-        let opts = Opts::new(
-            "rvc_secret_provider_keys_loaded",
-            "Number of keys loaded per secret provider source"
-        );
-        let gauge = GaugeVec::new(opts, &["source"])
-            .expect("Failed to create rvc_secret_provider_keys_loaded metric");
-        REGISTRY.register(Box::new(gauge.clone()))
-            .expect("Failed to register rvc_secret_provider_keys_loaded metric");
-        gauge
-    };
-
-    /// Counter for errors encountered during secret provider operations.
-    /// Labels: source, error_type
-    pub static ref RVC_SECRET_PROVIDER_ERRORS_TOTAL: IntCounterVec = {
-        let opts = Opts::new(
-            "rvc_secret_provider_errors_total",
-            "Total number of errors during secret provider operations"
-        );
-        let counter = IntCounterVec::new(opts, &["source", "error_type"])
-            .expect("Failed to create rvc_secret_provider_errors_total metric");
-        REGISTRY.register(Box::new(counter.clone()))
-            .expect("Failed to register rvc_secret_provider_errors_total metric");
-        counter
-    };
-
-    /// Histogram for the duration of secret provider load operations.
-    /// Labels: source
-    pub static ref RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS: HistogramVec = {
-        let opts = HistogramOpts::new(
-            "rvc_secret_provider_load_duration_seconds",
-            "Duration of secret provider load operations in seconds"
-        ).buckets(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0]);
-        let histogram = HistogramVec::new(opts, &["source"])
-            .expect("Failed to create rvc_secret_provider_load_duration_seconds metric");
-        REGISTRY.register(Box::new(histogram.clone()))
-            .expect("Failed to register rvc_secret_provider_load_duration_seconds metric");
-        histogram
-    };
+    /// Label `source` is the provider name (for example `gcp`).
+    pub(crate) keys_loaded: GaugeVec,
+    /// Errors of secret provider operations. Labels: `source`, `error_type`.
+    pub(crate) errors: IntCounterVec,
+    /// Duration of secret provider load operations. Label: `source`.
+    pub(crate) load_duration: HistogramVec,
 }
 
-pub fn init_secret_provider_metrics() {
-    lazy_static::initialize(&RVC_SECRET_PROVIDER_KEYS_LOADED);
-    lazy_static::initialize(&RVC_SECRET_PROVIDER_ERRORS_TOTAL);
-    lazy_static::initialize(&RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS);
+impl SecretProviderMetrics {
+    /// Registers the secret-provider families on `registry`.
+    ///
+    /// # Errors
+    /// [`MetricsError::DuplicateMetric`] when `registry` already holds one of
+    /// the families. Clone the first handles to share them.
+    pub fn register(registry: &Registry) -> Result<Self, MetricsError> {
+        let keys_loaded = GaugeVec::new(
+            Opts::new(
+                "rvc_secret_provider_keys_loaded",
+                "Number of keys loaded per secret provider source",
+            ),
+            &["source"],
+        )?;
+        registry.register(keys_loaded.clone())?;
+        let errors = IntCounterVec::new(
+            Opts::new(
+                "rvc_secret_provider_errors_total",
+                "Total number of errors during secret provider operations",
+            ),
+            &["source", "error_type"],
+        )?;
+        registry.register(errors.clone())?;
+        let load_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "rvc_secret_provider_load_duration_seconds",
+                "Duration of secret provider load operations in seconds",
+            )
+            .buckets(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0]),
+            &["source"],
+        )?;
+        registry.register(load_duration.clone())?;
+        Ok(Self { keys_loaded, errors, load_duration })
+    }
+
+    /// [`Self::register`] on a registry of its own, for a test.
+    ///
+    /// No scrape reaches that registry, so a library build does not have this
+    /// constructor.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test() -> Self {
+        Self::register(&Registry::new()).expect("a new registry holds no family")
+    }
 }
 
-pub fn classify_error(err: &crate::SecretProviderError) -> &'static str {
+pub(crate) fn classify_error(err: &crate::SecretProviderError) -> &'static str {
     match err {
         crate::SecretProviderError::Auth(_) => "auth",
         crate::SecretProviderError::NotFound(_) => "not_found",
@@ -69,64 +97,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_keys_loaded_gauge_set_and_get() {
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["gcp"]).set(5.0);
-        let value = RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["gcp"]).get();
-        assert_eq!(value, 5.0);
-    }
+    fn register_exposes_the_pinned_names_help_labels_and_buckets() {
+        let registry = Registry::new();
+        let metrics = SecretProviderMetrics::register(&registry).expect("register");
+        metrics.keys_loaded.with_label_values(&["gcp"]).set(3.0);
+        metrics.errors.with_label_values(&["gcp", "auth"]).inc();
+        metrics.load_duration.with_label_values(&["gcp"]).observe(0.25);
 
-    #[test]
-    fn test_errors_total_counter_increments() {
-        let before = RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["local", "auth"]).get();
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["local", "auth"]).inc();
-        let after = RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["local", "auth"]).get();
-        assert_eq!(after, before + 1);
-    }
-
-    #[test]
-    fn test_load_duration_histogram_observes() {
-        let before = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["gcp"])
-            .get_sample_count();
-        RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS.with_label_values(&["gcp"]).observe(0.5);
-        let after = RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["gcp"])
-            .get_sample_count();
-        assert_eq!(after, before + 1);
-    }
-
-    #[test]
-    fn test_init_secret_provider_metrics_does_not_panic() {
-        init_secret_provider_metrics();
-    }
-
-    #[test]
-    fn test_metrics_registered_with_registry() {
-        init_secret_provider_metrics();
-        // Trigger metric creation by accessing them
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["registry_test"]).set(1.0);
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["registry_test", "provider"]).inc();
-        RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS
-            .with_label_values(&["registry_test"])
-            .observe(0.1);
-
-        let gathered = REGISTRY.gather();
-        let names: Vec<&str> = gathered.iter().map(|m| m.name()).collect();
-        assert!(
-            names.contains(&"rvc_secret_provider_keys_loaded"),
-            "keys_loaded not in registry: {:?}",
-            names
+        assert_eq!(
+            registry.encode().expect("encode"),
+            r#"# HELP rvc_secret_provider_keys_loaded Number of keys loaded per secret provider source.
+# TYPE rvc_secret_provider_keys_loaded gauge
+rvc_secret_provider_keys_loaded{source="gcp"} 3.0
+# HELP rvc_secret_provider_errors Total number of errors during secret provider operations.
+# TYPE rvc_secret_provider_errors counter
+rvc_secret_provider_errors_total{source="gcp",error_type="auth"} 1
+# HELP rvc_secret_provider_load_duration_seconds Duration of secret provider load operations in seconds.
+# TYPE rvc_secret_provider_load_duration_seconds histogram
+rvc_secret_provider_load_duration_seconds_sum{source="gcp"} 0.25
+rvc_secret_provider_load_duration_seconds_count{source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="0.01",source="gcp"} 0
+rvc_secret_provider_load_duration_seconds_bucket{le="0.05",source="gcp"} 0
+rvc_secret_provider_load_duration_seconds_bucket{le="0.1",source="gcp"} 0
+rvc_secret_provider_load_duration_seconds_bucket{le="0.25",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="0.5",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="1.0",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="2.5",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="5.0",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="10.0",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="30.0",source="gcp"} 1
+rvc_secret_provider_load_duration_seconds_bucket{le="+Inf",source="gcp"} 1
+# EOF
+"#
         );
-        assert!(
-            names.contains(&"rvc_secret_provider_errors_total"),
-            "errors_total not in registry: {:?}",
-            names
-        );
-        assert!(
-            names.contains(&"rvc_secret_provider_load_duration_seconds"),
-            "load_duration not in registry: {:?}",
-            names
-        );
+    }
+
+    #[test]
+    fn register_rejects_a_second_registration_on_one_registry() {
+        let registry = Registry::new();
+        SecretProviderMetrics::register(&registry).expect("first registration");
+        assert!(matches!(
+            SecretProviderMetrics::register(&registry),
+            Err(MetricsError::DuplicateMetric { name }) if name == "rvc_secret_provider_keys_loaded"
+        ));
     }
 
     #[test]
@@ -145,44 +158,5 @@ mod tests {
             }),
             "decryption_failed"
         );
-    }
-
-    #[test]
-    fn test_different_sources_independent() {
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_a"]).set(10.0);
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_b"]).set(20.0);
-        assert_eq!(RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_a"]).get(), 10.0);
-        assert_eq!(RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["src_b"]).get(), 20.0);
-    }
-
-    #[test]
-    fn test_openmetrics_encoding_keeps_names_and_labels() {
-        init_secret_provider_metrics();
-        RVC_SECRET_PROVIDER_KEYS_LOADED.with_label_values(&["om_test"]).set(3.0);
-        RVC_SECRET_PROVIDER_ERRORS_TOTAL.with_label_values(&["om_test", "auth"]).inc();
-        RVC_SECRET_PROVIDER_LOAD_DURATION_SECONDS.with_label_values(&["om_test"]).observe(0.25);
-
-        let encoded = REGISTRY.encode().expect("encode OpenMetrics text");
-        assert!(encoded.contains("# TYPE rvc_secret_provider_keys_loaded gauge\n"), "{encoded}");
-        assert!(
-            encoded.contains("rvc_secret_provider_keys_loaded{source=\"om_test\"} 3.0\n"),
-            "{encoded}"
-        );
-        assert!(encoded.contains("# TYPE rvc_secret_provider_errors counter\n"), "{encoded}");
-        assert!(
-            encoded.contains(
-                "rvc_secret_provider_errors_total{source=\"om_test\",error_type=\"auth\"} 1\n"
-            ),
-            "{encoded}"
-        );
-        assert!(
-            encoded.contains("# TYPE rvc_secret_provider_load_duration_seconds histogram\n"),
-            "{encoded}"
-        );
-        assert!(
-            encoded.contains("rvc_secret_provider_load_duration_seconds_count{source=\"om_test\"}"),
-            "{encoded}"
-        );
-        assert!(encoded.ends_with("# EOF\n"), "{encoded}");
     }
 }
