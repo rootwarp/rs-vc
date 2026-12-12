@@ -315,7 +315,7 @@ fn produce_template(bytes: Vec<u8>) -> ResponseTemplate {
 fn manager(uri: String) -> Arc<BnManager> {
     let mut config = BnManagerConfig::new(vec![uri]);
     config.broadcast_topics.blocks = false;
-    Arc::new(BnManager::new(config).expect("manager"))
+    Arc::new(BnManager::for_test(config).expect("manager"))
 }
 
 fn service(

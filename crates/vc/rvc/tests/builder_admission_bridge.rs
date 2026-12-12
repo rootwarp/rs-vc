@@ -139,8 +139,9 @@ impl Bridge {
     async fn start(keys: usize, revoke_after: Kind) -> Self {
         let nodes = [accepting_node().await, accepting_node().await];
         let urls = nodes.iter().map(MockServer::uri).collect();
-        let manager =
-            Arc::new(BnManager::new(BnManagerConfig::new(urls)).expect("The manager must start."));
+        let manager = Arc::new(
+            BnManager::for_test(BnManagerConfig::new(urls)).expect("The manager must start."),
+        );
         let store = Arc::new(ValidatorStore::new([0xee; 20], 30_000_000));
         let mut key_manager = KeyManager::new();
         let mut pubkeys = Vec::new();

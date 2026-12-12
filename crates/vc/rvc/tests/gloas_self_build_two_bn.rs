@@ -150,7 +150,7 @@ async fn test_self_build_publishes_block_and_envelope_through_second_bn() {
         .mount(&publisher)
         .await;
 
-    let manager = BnManager::new(BnManagerConfig::new(vec![producer.uri(), publisher.uri()]))
+    let manager = BnManager::for_test(BnManagerConfig::new(vec![producer.uri(), publisher.uri()]))
         .expect("BnManager");
     let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
     let pubkey = SecretKey::generate().public_key();

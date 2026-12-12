@@ -2097,7 +2097,7 @@ mod tests {
         assert!(service.validator_store.is_signing_enabled(&pk_bytes), "the key is enabled");
         assert_eq!(service.duty_tracker.get_duties_for_slot(33).await.len(), 1, "duty cached");
 
-        let manager = bn_manager::BnManager::new(bn_manager::BnManagerConfig::new(vec![
+        let manager = bn_manager::BnManager::for_test(bn_manager::BnManagerConfig::new(vec![
             "http://127.0.0.1:9".to_string(),
         ]))
         .expect("bn manager");
@@ -2550,7 +2550,7 @@ mod tests {
         let mut f = ManyKeys::new(4, make_config(), Vec::new()).await;
         let config = bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]);
         let manager = Arc::new(
-            bn_manager::BnManager::new(config).expect("The beacon node manager must start."),
+            bn_manager::BnManager::for_test(config).expect("The beacon node manager must start."),
         );
         assert!(
             BeaconNodeClient::duty_fence(manager.as_ref()).is_ok(),
@@ -3005,7 +3005,7 @@ mod tests {
         let mut real = ManyKeys::new(4, make_config(), Vec::new()).await;
         let config = bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]);
         let manager = Arc::new(
-            bn_manager::BnManager::new(config).expect("The beacon node manager must start."),
+            bn_manager::BnManager::for_test(config).expect("The beacon node manager must start."),
         );
         for _ in 0..3 {
             real.remote.on_sign(|| {});
@@ -3349,7 +3349,7 @@ mod tests {
         let mut real = ManyKeys::new(1, make_config(), Vec::new()).await;
         let config = bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]);
         let manager = Arc::new(
-            bn_manager::BnManager::new(config).expect("The beacon node manager must start."),
+            bn_manager::BnManager::for_test(config).expect("The beacon node manager must start."),
         );
         assert!(
             BeaconNodeClient::duty_fence(manager.as_ref()).is_ok(),

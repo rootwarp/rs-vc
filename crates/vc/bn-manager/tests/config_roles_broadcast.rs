@@ -32,7 +32,7 @@ fn bn_manager_constructed_with_custom_topics() {
         sync_committee: false,
         subscriptions: false,
     };
-    let manager = BnManager::new(config);
+    let manager = BnManager::for_test(config);
     assert!(manager.is_ok());
 }
 

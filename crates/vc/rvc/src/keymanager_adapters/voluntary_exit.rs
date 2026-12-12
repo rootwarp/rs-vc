@@ -321,7 +321,7 @@ mod tests {
     }
 
     fn pool(endpoints: Vec<String>) -> Arc<dyn BeaconNodeClient> {
-        Arc::new(BnManager::new(BnManagerConfig::new(endpoints)).expect("bn manager"))
+        Arc::new(BnManager::for_test(BnManagerConfig::new(endpoints)).expect("bn manager"))
     }
 
     /// Config names only `beacon_nodes`. The single-endpoint URL is empty, so a

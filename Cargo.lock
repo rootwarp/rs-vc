@@ -6142,6 +6142,7 @@ dependencies = [
  "async-trait",
  "beacon",
  "beacon-api-types",
+ "common-metrics",
  "futures",
  "hex",
  "reqwest 0.12.28",

@@ -82,6 +82,7 @@ use crate::manager::{
     await_attempt, error_outcome, log_partial_failure_endpoints, record_outcomes, BoxFut,
     TrackerOutcome,
 };
+use crate::metrics::BnManagerMetrics;
 
 /// Detached drains that may record health at once.
 ///
@@ -622,7 +623,7 @@ pub(crate) async fn all_bounded<T: Send + 'static>(
 /// The predicates are owned so the detached drain can log a late hard reject
 /// after this round has returned.
 type AcceptFn<T> = std::sync::Arc<dyn Fn(&T) -> bool + Send + Sync>;
-type RejectFn<T> = std::sync::Arc<dyn Fn(usize, &str, &T) + Send + Sync>;
+type RejectFn<T> = std::sync::Arc<dyn Fn(&BnManagerMetrics, usize, &str, &T) + Send + Sync>;
 
 pub(crate) struct BestFilter<T> {
     /// Hard checks. `false` is dropped and passed to [`Self::on_reject`].
@@ -712,7 +713,7 @@ pub(crate) async fn best_of<T: Send + 'static>(
             queue_health_sample(health, op_name, done.index, outcome);
         }
         log_best_failure(op_name, done);
-        log_hard_reject(filter, done);
+        log_hard_reject(health.metrics(), filter, done);
     }
     if !pending.is_empty() {
         detach_best_drain(op_name, pending, health, pool, filter.clone());
@@ -758,10 +759,10 @@ fn log_best_failure<T>(op_name: &str, done: &Done<T>) {
     );
 }
 
-fn log_hard_reject<T>(filter: &BestFilter<T>, done: &Done<T>) {
+fn log_hard_reject<T>(metrics: &BnManagerMetrics, filter: &BestFilter<T>, done: &Done<T>) {
     let Ok(value) = &done.result else { return };
     if !(filter.accept)(value) {
-        (filter.on_reject)(done.index, done.endpoint.as_str(), value);
+        (filter.on_reject)(metrics, done.index, done.endpoint.as_str(), value);
     }
 }
 
@@ -921,7 +922,7 @@ async fn drain_best_of<T: Send>(
 ) {
     while let Some(done) = next_open(&mut pending).await {
         log_best_failure(&op_name, &done);
-        log_hard_reject(&filter, &done);
+        log_hard_reject(health.metrics(), &filter, &done);
         let Some(outcome) = tracker_outcome(&op_name, &done, &filter) else {
             continue;
         };
@@ -1739,10 +1740,10 @@ pub async fn testing_broadcast_partial_then_slow(
         Box<dyn Future<Output = Result<beacon::SubmitAttestationResult, BeaconError>> + Send>,
     >,
 ) -> Result<(String, beacon::SubmitAttestationResult), BeaconError> {
-    let health = crate::health::new_shared_health_trackers(&[
-        "http://fast-partial.example:9".to_string(),
-        "http://slow-full.example:9".to_string(),
-    ]);
+    let health = crate::health::new_shared_health_trackers(
+        &["http://fast-partial.example:9".to_string(), "http://slow-full.example:9".to_string()],
+        Arc::new(BnManagerMetrics::for_test()),
+    );
     let pool = DrainPool::new(HEALTH_SAMPLE_CAP);
     first_ok_with(
         "submit_attestation",
@@ -1781,11 +1782,14 @@ pub async fn testing_broadcast_improving_partial_then_slow(
         Box<dyn Future<Output = Result<beacon::SubmitAttestationResult, BeaconError>> + Send>,
     >,
 ) -> Result<(String, beacon::SubmitAttestationResult), BeaconError> {
-    let health = crate::health::new_shared_health_trackers(&[
-        "http://many-failures.example:9".to_string(),
-        "http://fewer-failures.example:9".to_string(),
-        "http://hanging.example:9".to_string(),
-    ]);
+    let health = crate::health::new_shared_health_trackers(
+        &[
+            "http://many-failures.example:9".to_string(),
+            "http://fewer-failures.example:9".to_string(),
+            "http://hanging.example:9".to_string(),
+        ],
+        Arc::new(BnManagerMetrics::for_test()),
+    );
     let pool = DrainPool::new(HEALTH_SAMPLE_CAP);
     first_ok_with(
         "submit_attestation",
@@ -1845,7 +1849,7 @@ mod tests {
 
     fn health_for(n: usize) -> SharedHealthTrackers {
         let endpoints: Vec<String> = (0..n).map(|i| format!("http://bn{i}")).collect();
-        new_shared_health_trackers(&endpoints)
+        new_shared_health_trackers(&endpoints, Arc::new(BnManagerMetrics::for_test()))
     }
 
     fn health() -> SharedHealthTrackers {
@@ -1938,7 +1942,7 @@ mod tests {
                 &BestFilter {
                     accept: std::sync::Arc::new(|_: &()| true),
                     in_hand: std::sync::Arc::new(|_: &()| true),
-                    on_reject: std::sync::Arc::new(|_: usize, _: &str, _: &()| {}),
+                    on_reject: std::sync::Arc::new(|_, _, _, _: &()| {}),
                     reject_label: std::sync::Arc::new(|_| "rejected"),
                 },
             ),
@@ -1969,7 +1973,7 @@ mod tests {
         let filter = BestFilter {
             accept: std::sync::Arc::new(|value: &u32| *value != 2),
             in_hand: std::sync::Arc::new(|value: &u32| *value == 1),
-            on_reject: std::sync::Arc::new(move |_index, _endpoint, value: &u32| {
+            on_reject: std::sync::Arc::new(move |_metrics, _index, _endpoint, value: &u32| {
                 record.lock().expect("reject log").push(*value);
             }),
             reject_label: std::sync::Arc::new(|_| "rejected"),
@@ -2025,7 +2029,7 @@ mod tests {
         let filter = BestFilter {
             accept: std::sync::Arc::new(|value: &u32| *value != 9),
             in_hand: std::sync::Arc::new(|_: &u32| true),
-            on_reject: std::sync::Arc::new(|_index, _endpoint, _value: &u32| {}),
+            on_reject: std::sync::Arc::new(|_, _, _, _: &u32| {}),
             reject_label: std::sync::Arc::new(|_| "rejected"),
         };
         let health = health_for(2);
@@ -2076,7 +2080,7 @@ mod tests {
         BestFilter {
             accept: std::sync::Arc::new(accept),
             in_hand: std::sync::Arc::new(in_hand),
-            on_reject: std::sync::Arc::new(|_, _, _| {}),
+            on_reject: std::sync::Arc::new(|_, _, _, _| {}),
             reject_label: std::sync::Arc::new(
                 |value: &u32| if *value == 7 { "parent" } else { "slot" },
             ),

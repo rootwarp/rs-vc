@@ -1154,10 +1154,10 @@ mod tests {
     #[tokio::test]
     async fn admit_proposer_pool_revokes_when_the_main_identity_is_missing() {
         let endpoint = "http://127.0.0.1:9".to_string();
-        let main =
-            BnManager::new(bn_manager::BnManagerConfig::new(vec![endpoint.clone()])).expect("main");
-        let proposer =
-            BnManager::new(bn_manager::BnManagerConfig::new(vec![endpoint])).expect("proposer");
+        let main = BnManager::for_test(bn_manager::BnManagerConfig::new(vec![endpoint.clone()]))
+            .expect("main");
+        let proposer = BnManager::for_test(bn_manager::BnManagerConfig::new(vec![endpoint]))
+            .expect("proposer");
         assert!(BeaconNodeClient::duty_fence(&proposer).is_ok(), "a new manager starts admitted");
         let admitted = admit_proposer_pool(&main, &proposer).await;
         assert_eq!(admitted, 0);

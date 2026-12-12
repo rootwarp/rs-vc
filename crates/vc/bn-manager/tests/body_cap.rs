@@ -1,6 +1,6 @@
 /// Review fix: BnManager must propagate `max_body_bytes` to each BeaconClient.
 ///
-/// Before the fix, `BnManager::new()` built each per-BN `BeaconClient` without
+/// Before the fix, `BnManager::for_test()` built each per-BN `BeaconClient` without
 /// `.with_max_body_bytes()`, making `--beacon-max-body-bytes` dead config for
 /// most validator traffic.
 use std::time::Duration;
@@ -68,7 +68,7 @@ async fn test_bn_manager_applies_cap_to_clients() {
 
     let config = BnManagerConfig::new(vec![format!("http://127.0.0.1:{port}")])
         .with_max_body_bytes(32 * 1024); // 32 KiB cap
-    let manager = BnManager::new(config).expect("manager creation should succeed");
+    let manager = BnManager::for_test(config).expect("manager creation should succeed");
 
     let result = manager.get_genesis().await;
     server.abort();

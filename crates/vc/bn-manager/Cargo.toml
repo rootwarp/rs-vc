@@ -14,16 +14,17 @@ workspace = true
 
 [features]
 default = []
-# Exposes MockBeaconNodeClient for cross-crate tests. Do not enable on
-# production binary dependency lines.
+# Exposes MockBeaconNodeClient and `BnManager::for_test` for cross-crate tests.
+# Do not enable on production binary dependency lines.
 test-utils = []
 
 [dependencies]
 beacon = { workspace = true }
 beacon-api-types = { workspace = true }
+common-metrics = { workspace = true }
+metrics = { workspace = true }
 observability = { workspace = true }
 eth-types = { workspace = true }
-metrics = { workspace = true }
 async-trait = { workspace = true }
 futures.workspace = true
 # SSE framing is in-tree (`sse::frame`). Do not depend on reqwest-eventsource:

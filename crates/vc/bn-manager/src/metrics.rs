@@ -1,12 +1,13 @@
-//! Beacon-node-manager Prometheus families (ARCH-6h).
+//! Beacon-node-manager metric families, registered on the registry of the caller.
 
 use std::sync::LazyLock;
 
 use beacon::BeaconMetrics;
-use metrics::{
-    define_gauge_vec, define_histogram_vec, define_int_counter, define_int_counter_vec,
-    define_int_gauge_vec, GaugeVec, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec,
+use common_metrics::{
+    GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, MetricsError,
+    Opts, Registry,
 };
+use metrics::{define_int_counter, define_int_counter_vec, define_int_gauge_vec};
 
 /// `pool` label for the main beacon-node manager.
 pub const METRIC_POOL_MAIN: &str = "main";
@@ -42,104 +43,6 @@ pub static RVC_ATTESTATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
-/// Gauge for proposer BN pool health score.
-/// Labels: endpoint
-pub static RVC_PROPOSER_BN_HEALTH_SCORE: LazyLock<GaugeVec> = LazyLock::new(|| {
-    define_gauge_vec(
-        "rvc_proposer_bn_health_score",
-        "Health score of proposer beacon nodes",
-        &["endpoint"],
-        &[("pool", "proposer")],
-    )
-});
-
-/// Histogram for proposer BN latency in milliseconds.
-/// Labels: endpoint
-pub static RVC_PROPOSER_BN_LATENCY_MS: LazyLock<HistogramVec> = LazyLock::new(|| {
-    define_histogram_vec(
-        "rvc_proposer_bn_latency_ms",
-        "Latency of proposer beacon node requests in milliseconds",
-        &["endpoint"],
-        &[5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0],
-        &[("pool", "proposer")],
-    )
-});
-
-/// Op names whose successful BN attempts feed [`RVC_PROPOSER_BN_LATENCY_MS`].
-///
-/// Limited to block-production produce/publish RPCs (DSR-2.3 / FR-P1-5).
-pub(crate) fn is_proposer_block_production_op(op_name: &str) -> bool {
-    matches!(
-        op_name,
-        "produce_block_v3"
-            | "produce_block_v4"
-            | "publish_block"
-            | "publish_block_contents"
-            | "publish_blinded_block"
-            | "publish_block_ssz"
-            | "publish_execution_payload_envelope"
-    )
-}
-
-/// Record elapsed duration for a successful proposer BN RPC used in block production.
-pub(crate) fn observe_proposer_bn_latency(endpoint: &str, latency: std::time::Duration) {
-    let endpoint_label = endpoint_label(endpoint);
-    let ms = latency.as_secs_f64() * 1000.0;
-    RVC_PROPOSER_BN_LATENCY_MS.with_label_values(&[endpoint_label.as_str()]).observe(ms);
-}
-
-/// Beacon-client handles on the process-global registry.
-///
-/// A registry accepts the families once, and one process builds a client for
-/// each beacon node, thus the clients share these handles. #1658 removes this
-/// static when the owner of the manager passes a registry.
-pub static BEACON_METRICS: LazyLock<BeaconMetrics> = LazyLock::new(|| {
-    BeaconMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the beacon-client metrics: {e}"))
-});
-
-/// Per-BN per-capability serving state (1=capable, 0=incapable).
-///
-/// Labels: endpoint, capability. `beacon` declares the family, and this is the
-/// handle of [`BEACON_METRICS`]: the manager and its clients write one family.
-pub static RVC_BN_CAPABILITY_STATE: LazyLock<IntGaugeVec> =
-    LazyLock::new(|| BEACON_METRICS.bn_capability_state().clone());
-
-/// Doppelganger liveness answers whose not-live entries did not count.
-///
-/// One increment for each answer to the merged doppelganger liveness query
-/// that has a not-live entry and is not a witness: the sync sample read
-/// after the answer is not in the Synced tier, or the admission of the node
-/// moved before the merge. Labelled by [`endpoint_label`]. A live entry in
-/// the same answer still counts. An index that no witness answered stays
-/// unobserved for that epoch, and the doppelganger window stays open.
-pub static RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(
-    || {
-        define_int_counter_vec(
-            "rvc_doppelganger_not_live_unwitnessed_total",
-            "Doppelganger liveness answers with a not-live entry that did not count, because the beacon node was not a synced witness or its admission moved before the merge. Label endpoint is the redacted beacon endpoint. A live entry in the same answer still counts",
-            &["endpoint"],
-        )
-    },
-);
-
-/// Doppelganger liveness results dropped because the node was revoked in flight.
-///
-/// One increment for each attempt of the merged doppelganger liveness query
-/// whose result the pool replaced with `RevokedInFlight`: the admission of
-/// the node moved while the request was in flight. The pool does not read
-/// the dropped result, thus a live answer is also dropped. Labelled by
-/// [`endpoint_label`]. `docs/decisions/doppelganger-revoked-live-answer.md`
-/// records why.
-pub static RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL: LazyLock<IntCounterVec> =
-    LazyLock::new(|| {
-        define_int_counter_vec(
-            "rvc_doppelganger_liveness_revoked_in_flight_total",
-            "Doppelganger liveness results dropped because the admission of the beacon node moved while the request was in flight. The result is not read, thus a live answer is also dropped. Label endpoint is the redacted beacon endpoint",
-            &["endpoint"],
-        )
-    });
-
 /// Health samples not applied because a success was skipped while the
 /// health-sample cap was full, or because the recorder queue did not accept
 /// the sample.
@@ -172,23 +75,6 @@ pub static RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL: LazyLock<IntCounter> = Laz
     )
 });
 
-/// Produce candidates dropped before they are returned.
-///
-/// One increment per hard reject on best-of, its drain, and the unsynced
-/// fallback, and per fallback body that passes `accept` and misses the
-/// primary parent. A fee-only penalty is not counted. Health does not move.
-/// Label `reason` is `fork`, `unreadable`, `slot`, `proposer`, `parent`,
-/// `fee`, `shape`, or `fallback_parent`.
-pub static RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(
-    || {
-        define_int_counter_vec(
-            "rvc_bn_produce_candidates_rejected_total",
-            "Produce candidates dropped before return. A fee-only penalty is not counted. Health does not move. Label reason is fork, unreadable, slot, proposer, parent, fee, shape, or fallback_parent. fallback_parent passed the hard checks and missed the primary parent on fallback",
-            &["reason"],
-        )
-    },
-);
-
 /// Best-of produce rounds that returned at the soft deadline.
 ///
 /// One increment when a block is in hand at the soft deadline, or when the
@@ -200,18 +86,6 @@ pub static RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL: LazyLock<IntCounter> = La
             "rvc_bn_produce_soft_deadline_returns_total",
             "Best-of produce rounds that returned because a block was in hand at the soft deadline, or because the first in-hand block arrived after it. A round that finishes every attempt before the soft deadline is not counted",
         )
-});
-
-/// Unsynced proposal fallback rounds that started an attempt.
-///
-/// One increment when the synced round left nothing in hand and the fallback
-/// starts its first attempt. No candidate above the floor does not count. A
-/// deadline that is already closed before that attempt does not count.
-pub static RVC_BN_PRODUCE_FALLBACK_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    define_int_counter(
-        "rvc_bn_produce_fallback_total",
-        "Unsynced proposal fallback rounds that started an attempt. A round with no candidate above the health floor is not counted. A deadline already closed before the first attempt is not counted",
-    )
 });
 
 /// Broadcast attempts that waited because the beacon node was already at
@@ -246,77 +120,209 @@ pub static RVC_BN_BROADCAST_OVERFLOW_DRAINS: LazyLock<IntGaugeVec> = LazyLock::n
     )
 });
 
-/// Consecutive admission re-check passes that gave no identity evidence.
+/// Handles to the beacon-node-manager families of one [`Registry`].
 ///
-/// Labels: `endpoint` ([`endpoint_label`]) and `pool` (`main` or
-/// `proposer`). A re-check pass whose spec or genesis read fails, times out,
-/// or does not parse adds one. A pass or a reconnect probe that matches, or
-/// that finds a mismatch, sets it to zero. The third pass revokes an admitted
-/// node ([`RVC_BN_TRANSIENT_REVOCATIONS_TOTAL`]).
-pub static RVC_BN_IDENTITY_UNVERIFIED_PASSES: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    define_int_gauge_vec(
-        "rvc_bn_identity_unverified_passes",
-        "Consecutive admission re-check passes of the beacon node with no chain identity evidence. Zero after a pass or a reconnect probe that verified the identity. The third pass revokes an admitted node",
-        &["endpoint", "pool"],
-    )
-});
-
-/// Beacon nodes that the re-check revoked after
-/// consecutive passes with no identity evidence (SEC-005).
+/// The owner of a registry calls [`Self::register`] once and gives the handles to
+/// each [`BnManager`](crate::BnManager) that reports there. A clone shares the
+/// same series. The help text of a family says what it counts. Each `endpoint`
+/// label is an [`endpoint_label`].
 ///
-/// One increment when a node that is admitted is revoked because its spec
-/// and genesis reads gave no evidence (a timeout, an HTTP error, or a value
-/// that does not parse) for 3 consecutive re-check passes. Labels: `endpoint`
-/// ([`endpoint_label`]) and `pool` (`main` or `proposer`). A matching
-/// re-check admits the node again.
-pub static RVC_BN_TRANSIENT_REVOCATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_bn_transient_revocations_total",
-        "Beacon nodes revoked after consecutive identity re-check passes with no evidence (timeout, HTTP error, or unparsable value). Labels endpoint (redacted) and pool. A matching re-check admits the node again",
-        &["endpoint", "pool"],
-    )
-});
-
-pub fn init() {
-    LazyLock::force(&RVC_ATTESTATIONS_TOTAL);
-    LazyLock::force(&RVC_PROPOSER_BN_HEALTH_SCORE);
-    LazyLock::force(&RVC_PROPOSER_BN_LATENCY_MS);
-    LazyLock::force(&BEACON_METRICS);
-    LazyLock::force(&RVC_BN_CAPABILITY_STATE);
-    LazyLock::force(&RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL);
-    LazyLock::force(&RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL);
-    LazyLock::force(&RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL);
-    LazyLock::force(&RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL);
-    LazyLock::force(&RVC_BN_PRODUCE_FALLBACK_TOTAL);
-    LazyLock::force(&RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL);
-    LazyLock::force(&RVC_BN_BROADCAST_OVERFLOW_DRAINS);
-    LazyLock::force(&RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL);
-    LazyLock::force(&RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL);
-    LazyLock::force(&RVC_BN_IDENTITY_UNVERIFIED_PASSES);
-    LazyLock::force(&RVC_BN_TRANSIENT_REVOCATIONS_TOTAL);
+/// The families of `fan_out`, `sync_status` and `submit` are not here yet. Until
+/// #1658 moves them, they stay on the process-global registry.
+///
+/// ```
+/// use common_metrics::Registry;
+/// use rvc_bn_manager::BnManagerMetrics;
+///
+/// let registry = Registry::new();
+/// let metrics = BnManagerMetrics::register(&registry)?;
+/// assert!(BnManagerMetrics::register(&registry).is_err(), "one registration per registry");
+/// # drop(metrics);
+/// # Ok::<(), common_metrics::MetricsError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct BnManagerMetrics {
+    beacon: BeaconMetrics,
+    proposer_bn_health_score: GaugeVec,
+    /// Fed by the operations of [`is_proposer_block_production_op`].
+    pub(crate) proposer_bn_latency_ms: HistogramVec,
+    /// One increment for each answer. A node is not a witness when the sync sample
+    /// read after its answer is not in the Synced tier. An index that no witness
+    /// answered stays unobserved for that epoch, and the doppelganger window stays
+    /// open.
+    pub(crate) doppelganger_not_live_unwitnessed: IntCounterVec,
+    /// One increment for each attempt whose result the pool replaced with
+    /// `RevokedInFlight`. `docs/decisions/doppelganger-revoked-live-answer.md`
+    /// records why a live answer is also dropped.
+    pub(crate) doppelganger_liveness_revoked_in_flight: IntCounterVec,
+    /// One increment per hard reject on best-of, its drain, and the unsynced
+    /// fallback, and per fallback body that passes `accept` and misses the
+    /// primary parent.
+    pub(crate) produce_candidates_rejected: IntCounterVec,
+    pub(crate) produce_fallback: IntCounter,
+    /// A pass whose spec or genesis read fails, times out, or does not parse adds
+    /// one. A match or a mismatch sets it to zero.
+    pub(crate) identity_unverified_passes: IntGaugeVec,
+    /// SEC-005: one increment when the re-check revokes an admitted node.
+    pub(crate) transient_revocations: IntCounterVec,
+    /// The registry of the handles, for a test that gathers series.
+    #[cfg(test)]
+    pub(crate) registry: Registry,
 }
 
+impl BnManagerMetrics {
+    /// Registers the beacon-node-manager families and the [`BeaconMetrics`] of
+    /// the pool clients on `registry`.
+    ///
+    /// # Errors
+    /// [`MetricsError::DuplicateMetric`] when `registry` already holds one of
+    /// the families. Clone the first handles to share them.
+    pub fn register(registry: &Registry) -> Result<Self, MetricsError> {
+        let counter = |opts: Opts| {
+            let family = IntCounter::with_opts(opts)?;
+            registry.register(family.clone())?;
+            Ok::<_, MetricsError>(family)
+        };
+        let counter_vec = |opts: Opts, labels: &[&str]| {
+            let family = IntCounterVec::new(opts, labels)?;
+            registry.register(family.clone())?;
+            Ok::<_, MetricsError>(family)
+        };
+        let gauge_vec = |opts: Opts, labels: &[&str]| {
+            let family = IntGaugeVec::new(opts, labels)?;
+            registry.register(family.clone())?;
+            Ok::<_, MetricsError>(family)
+        };
+        let proposer_bn_health_score = GaugeVec::new(
+            Opts::new("rvc_proposer_bn_health_score", "Health score of proposer beacon nodes")
+                .const_label("pool", METRIC_POOL_PROPOSER),
+            &["endpoint"],
+        )?;
+        registry.register(proposer_bn_health_score.clone())?;
+        let proposer_bn_latency_ms = HistogramVec::new(
+            HistogramOpts::new(
+                "rvc_proposer_bn_latency_ms",
+                "Latency of proposer beacon node requests in milliseconds",
+            )
+            .buckets(vec![5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0])
+            .const_label("pool", METRIC_POOL_PROPOSER),
+            &["endpoint"],
+        )?;
+        registry.register(proposer_bn_latency_ms.clone())?;
+        Ok(Self {
+            beacon: BeaconMetrics::register(registry)?,
+            proposer_bn_health_score,
+            proposer_bn_latency_ms,
+            doppelganger_not_live_unwitnessed: counter_vec(
+                Opts::new(
+                    "rvc_doppelganger_not_live_unwitnessed_total",
+                    "Doppelganger liveness answers with a not-live entry that did not count, because the beacon node was not a synced witness or its admission moved before the merge. Label endpoint is the redacted beacon endpoint. A live entry in the same answer still counts",
+                ),
+                &["endpoint"],
+            )?,
+            doppelganger_liveness_revoked_in_flight: counter_vec(
+                Opts::new(
+                    "rvc_doppelganger_liveness_revoked_in_flight_total",
+                    "Doppelganger liveness results dropped because the admission of the beacon node moved while the request was in flight. The result is not read, thus a live answer is also dropped. Label endpoint is the redacted beacon endpoint",
+                ),
+                &["endpoint"],
+            )?,
+            produce_candidates_rejected: counter_vec(
+                Opts::new(
+                    "rvc_bn_produce_candidates_rejected_total",
+                    "Produce candidates dropped before return. A fee-only penalty is not counted. Health does not move. Label reason is fork, unreadable, slot, proposer, parent, fee, shape, or fallback_parent. fallback_parent passed the hard checks and missed the primary parent on fallback",
+                ),
+                &["reason"],
+            )?,
+            produce_fallback: counter(Opts::new(
+                "rvc_bn_produce_fallback_total",
+                "Unsynced proposal fallback rounds that started an attempt. A round with no candidate above the health floor is not counted. A deadline already closed before the first attempt is not counted",
+            ))?,
+            identity_unverified_passes: gauge_vec(
+                Opts::new(
+                    "rvc_bn_identity_unverified_passes",
+                    "Consecutive admission re-check passes of the beacon node with no chain identity evidence. Zero after a pass or a reconnect probe that verified the identity. The third pass revokes an admitted node",
+                ),
+                &["endpoint", "pool"],
+            )?,
+            transient_revocations: counter_vec(
+                Opts::new(
+                    "rvc_bn_transient_revocations_total",
+                    "Beacon nodes revoked after consecutive identity re-check passes with no evidence (timeout, HTTP error, or unparsable value). Labels endpoint (redacted) and pool. A matching re-check admits the node again",
+                ),
+                &["endpoint", "pool"],
+            )?,
+            #[cfg(test)]
+            registry: registry.clone(),
+        })
+    }
+
+    /// [`Self::register`] on a registry of its own, for a test. No scrape
+    /// reaches that registry, so a library build does not have this.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn for_test() -> Self {
+        Self::register(&Registry::new()).expect("a new registry holds no family")
+    }
+
+    /// Handles of the pool clients. A beacon client outside the pools that
+    /// reports on the same registry takes a clone of these.
+    pub fn beacon_metrics(&self) -> &BeaconMetrics {
+        &self.beacon
+    }
+
+    /// `rvc_proposer_bn_health_score`. No code in this workspace writes it yet.
+    pub fn proposer_bn_health_score(&self) -> &GaugeVec {
+        &self.proposer_bn_health_score
+    }
+
+    /// Record the duration of a successful proposer BN RPC used in block production.
+    pub(crate) fn observe_proposer_bn_latency(&self, endpoint: &str, latency: std::time::Duration) {
+        self.proposer_bn_latency_ms
+            .with_label_values(&[endpoint_label(endpoint).as_str()])
+            .observe(latency.as_secs_f64() * 1000.0);
+    }
+}
+
+/// Op names whose successful BN attempts feed `rvc_proposer_bn_latency_ms`.
+///
+/// Limited to block-production produce/publish RPCs (DSR-2.3 / FR-P1-5).
+pub(crate) fn is_proposer_block_production_op(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "produce_block_v3"
+            | "produce_block_v4"
+            | "publish_block"
+            | "publish_block_contents"
+            | "publish_blinded_block"
+            | "publish_block_ssz"
+            | "publish_execution_payload_envelope"
+    )
+}
+
+/// `(endpoint, other label, value)` of each child of the gauge family `name`.
 #[cfg(test)]
-pub(crate) fn gather_capability_state_series() -> Vec<(String, String)> {
-    let gathered = metrics::REGISTRY.gather();
-    let Some(mf) = gathered.iter().find(|m| m.name() == "rvc_bn_capability_state") else {
-        return Vec::new();
-    };
-    mf.get_metric()
-        .iter()
-        .filter_map(|metric| {
-            let mut endpoint = None;
-            let mut capability = None;
-            for label in metric.get_label() {
-                match label.name() {
-                    "endpoint" => endpoint = Some(label.value().to_string()),
-                    "capability" => capability = Some(label.value().to_string()),
-                    _ => {}
-                }
-            }
-            Some((endpoint?, capability?))
+pub(crate) fn gauge_series(metrics: &BnManagerMetrics, name: &str) -> Vec<(String, String, i64)> {
+    let gathered = metrics.registry.gather();
+    let children = gathered.iter().filter(|family| family.name() == name);
+    children
+        .flat_map(|family| family.get_metric())
+        .map(|child| {
+            let [endpoint, other] = child.get_label() else { panic!("{name} has two labels") };
+            assert_eq!(endpoint.name(), "endpoint");
+            let value = child.get_gauge().get_value() as i64;
+            (endpoint.value().to_string(), other.value().to_string(), value)
         })
         .collect()
+}
+
+/// Boot registration of the families that are not in [`BnManagerMetrics`] yet.
+pub fn init() {
+    LazyLock::force(&RVC_ATTESTATIONS_TOTAL);
+    LazyLock::force(&RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL);
+    LazyLock::force(&RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL);
+    LazyLock::force(&RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL);
+    LazyLock::force(&RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL);
+    LazyLock::force(&RVC_BN_BROADCAST_OVERFLOW_DRAINS);
 }
 
 #[cfg(test)]
@@ -338,37 +344,48 @@ pub(crate) fn gather_health_tier_series() -> Vec<(String, i64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        endpoint_label, is_proposer_block_production_op, observe_proposer_bn_latency,
-        RVC_PROPOSER_BN_LATENCY_MS,
-    };
-    use std::time::Duration;
+    use super::*;
+
+    /// Pins the name, the type and the labels of each family on the registry of
+    /// the caller. A family with no sample is not on the scrape.
+    #[test]
+    fn register_declares_every_family_on_the_given_registry() {
+        let registry = Registry::new();
+        let metrics = BnManagerMetrics::register(&registry).expect("register");
+        metrics.beacon_metrics().bn_capability_state().with_label_values(&["e", "c"]).set(1);
+        metrics.proposer_bn_health_score().with_label_values(&["e"]).set(0.5);
+        metrics.doppelganger_not_live_unwitnessed.with_label_values(&["e"]).inc();
+        metrics.doppelganger_liveness_revoked_in_flight.with_label_values(&["e"]).inc();
+        metrics.produce_candidates_rejected.with_label_values(&["slot"]).inc();
+        metrics.produce_fallback.inc();
+        metrics.identity_unverified_passes.with_label_values(&["e", "main"]).set(2);
+        metrics.transient_revocations.with_label_values(&["e", "main"]).inc();
+
+        let scrape = registry.encode().expect("encode");
+        for (kind, sample) in [
+            ("gauge", r#"rvc_bn_capability_state{endpoint="e",capability="c"} 1"#),
+            ("gauge", r#"rvc_proposer_bn_health_score{pool="proposer",endpoint="e"} 0.5"#),
+            ("counter", r#"rvc_doppelganger_not_live_unwitnessed_total{endpoint="e"} 1"#),
+            ("counter", r#"rvc_doppelganger_liveness_revoked_in_flight_total{endpoint="e"} 1"#),
+            ("counter", r#"rvc_bn_produce_candidates_rejected_total{reason="slot"} 1"#),
+            ("counter", "rvc_bn_produce_fallback_total 1"),
+            ("gauge", r#"rvc_bn_identity_unverified_passes{endpoint="e",pool="main"} 2"#),
+            ("counter", r#"rvc_bn_transient_revocations_total{endpoint="e",pool="main"} 1"#),
+        ] {
+            let name = sample.split(['{', ' ']).next().expect("name").trim_end_matches("_total");
+            assert!(scrape.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {scrape}");
+            assert!(scrape.contains(&format!("\n{sample}\n")), "{sample}: {scrape}");
+        }
+        assert!(matches!(
+            BnManagerMetrics::register(&registry),
+            Err(MetricsError::DuplicateMetric { .. })
+        ));
+    }
 
     #[test]
     fn init_twice_does_not_panic() {
         super::init();
         super::init();
-    }
-
-    /// `init` registers the two doppelganger liveness counters at boot. A
-    /// conflicting descriptor then fails at boot, not at the first dropped
-    /// answer. The registry refuses a second family with the same name only
-    /// when the first is already registered.
-    #[test]
-    fn init_registers_the_doppelganger_liveness_counters() {
-        super::init();
-        for name in [
-            "rvc_doppelganger_not_live_unwitnessed_total",
-            "rvc_doppelganger_liveness_revoked_in_flight_total",
-        ] {
-            let probe =
-                metrics::IntCounterVec::new(metrics::Opts::new(name, "probe"), &["endpoint"])
-                    .expect("probe counter");
-            assert!(
-                metrics::REGISTRY.register(Box::new(probe)).is_err(),
-                "init must register {name}"
-            );
-        }
     }
 
     /// Each family of this file is forced in `init`, so a new family cannot
@@ -383,7 +400,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("pub static "))
             .filter_map(|rest| rest.split(':').next())
             .collect();
-        assert!(families.len() >= 14, "the scan finds the families: {families:?}");
+        assert!(families.len() >= 6, "the scan finds the families: {families:?}");
         let missing: Vec<&&str> = families
             .iter()
             .filter(|name| !body.contains(&format!("LazyLock::force(&{name});")))
@@ -419,18 +436,19 @@ mod tests {
 
     #[test]
     fn test_observe_proposer_bn_latency_increments_histogram_count() {
+        let metrics = BnManagerMetrics::for_test();
         let endpoint = "http://127.0.0.1:18552";
-        let label = endpoint_label(endpoint);
-        let before =
-            RVC_PROPOSER_BN_LATENCY_MS.with_label_values(&[label.as_str()]).get_sample_count();
 
-        observe_proposer_bn_latency(endpoint, Duration::from_millis(12));
+        metrics.observe_proposer_bn_latency(endpoint, std::time::Duration::from_millis(12));
 
-        let after =
-            RVC_PROPOSER_BN_LATENCY_MS.with_label_values(&[label.as_str()]).get_sample_count();
-        assert!(
-            after > before,
-            "observe must bump histogram count; before={before}, after={after}"
-        );
+        let scrape = metrics.registry.encode().expect("encode");
+        let labels = |le: &str| format!(r#"{{pool="proposer",{le}endpoint="{endpoint}"}}"#);
+        for sample in [
+            format!("rvc_proposer_bn_latency_ms_bucket{} 0\n", labels(r#"le="10.0","#)),
+            format!("rvc_proposer_bn_latency_ms_bucket{} 1\n", labels(r#"le="25.0","#)),
+            format!("rvc_proposer_bn_latency_ms_sum{} 12.0\n", labels("")),
+        ] {
+            assert!(scrape.contains(&sample), "{sample}{scrape}");
+        }
     }
 }

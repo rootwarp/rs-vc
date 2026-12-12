@@ -86,7 +86,9 @@ mod tests {
             let clock = MockSlotClock::new(1_606_824_023, Duration::from_secs(12), 32);
             clock.set_slot(SLOT);
             Self {
-                manager: Arc::new(BnManager::new(BnManagerConfig::new(nodes)).expect("manager")),
+                manager: Arc::new(
+                    BnManager::for_test(BnManagerConfig::new(nodes)).expect("manager"),
+                ),
                 keys: PubkeyMap::default(),
                 slashing_db: Arc::new(SlashingDb::open_in_memory().expect("slashing DB")),
                 clock: Arc::new(clock),

@@ -3,6 +3,7 @@
 use std::sync::LazyLock;
 
 use block_service::BlockServiceMetrics;
+use bn_manager::BnManagerMetrics;
 use duty_tracker::DutyTrackerMetrics;
 use metrics::{
     define_gauge, define_histogram_vec, define_int_counter, define_int_counter_vec,
@@ -11,7 +12,7 @@ use metrics::{
 };
 use secret_provider::SecretProviderMetrics;
 
-pub use bn_manager::metrics::{BEACON_METRICS, RVC_ATTESTATIONS_TOTAL};
+pub use bn_manager::metrics::RVC_ATTESTATIONS_TOTAL;
 pub use metrics::definitions::{
     attestation_status, attestation_trigger_source, orchestrator_result,
     payload_attestation_skip_reason, pre_proposal_cold_fetch, slot_context_parent_fallback,
@@ -46,6 +47,16 @@ pub(crate) static BLOCK_SERVICE_METRICS: LazyLock<BlockServiceMetrics> = LazyLoc
 pub(crate) static SECRET_PROVIDER_METRICS: LazyLock<SecretProviderMetrics> = LazyLock::new(|| {
     SecretProviderMetrics::register(&metrics::REGISTRY)
         .unwrap_or_else(|e| panic!("Failed to register the secret-provider metrics: {e}"))
+});
+
+/// Beacon-node-manager handles on the process-global registry.
+///
+/// A registry accepts the families once, and one process builds a main pool, a
+/// proposer pool and the beacon clients of the exit commands, thus they share
+/// these handles. #1658 removes this static when rvc gets a registry of its own.
+pub static BN_MANAGER_METRICS: LazyLock<BnManagerMetrics> = LazyLock::new(|| {
+    BnManagerMetrics::register(&metrics::REGISTRY)
+        .unwrap_or_else(|e| panic!("Failed to register the beacon-node-manager metrics: {e}"))
 });
 
 /// Counter for slots processed by the orchestrator.
@@ -305,6 +316,7 @@ pub fn init() {
     LazyLock::force(&DUTY_TRACKER_METRICS);
     LazyLock::force(&SECRET_PROVIDER_METRICS);
     bn_manager::metrics::init();
+    LazyLock::force(&BN_MANAGER_METRICS);
     LazyLock::force(&BLOCK_SERVICE_METRICS);
     LazyLock::force(&RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL);
     LazyLock::force(&RVC_ORCHESTRATOR_MISSED_SLOTS_TOTAL);
@@ -366,7 +378,7 @@ mod tests {
             .await;
         let client = beacon::BeaconClient::new(
             beacon::BeaconClientConfig::new(node.uri()),
-            super::BEACON_METRICS.clone(),
+            super::BN_MANAGER_METRICS.beacon_metrics().clone(),
         )
         .expect("beacon client");
         let root = format!("0x{}", "ab".repeat(32));

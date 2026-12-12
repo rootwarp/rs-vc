@@ -76,7 +76,7 @@ impl<S: tracing::Subscriber> Layer<S> for Lines {
 fn manager(server: &MockServer) -> BnManager {
     let endpoint =
         |node: &str| format!("{}/s3path-{node}/?token=s3query-{node}#s3frag-{node}", server.uri());
-    BnManager::new(BnManagerConfig::new(vec![endpoint("a"), endpoint("b")]))
+    BnManager::for_test(BnManagerConfig::new(vec![endpoint("a"), endpoint("b")]))
         .expect("The manager must start.")
 }
 
@@ -162,7 +162,8 @@ async fn broadcast_logs_show_no_secret_part_of_an_endpoint() {
 fn an_invalid_scheme_error_shows_no_secret_part_of_the_endpoint() {
     let endpoint = "ftp://bn.example/s3path-a?token=s3query-a#s3frag-a".to_string();
 
-    let err = BnManager::new(BnManagerConfig::new(vec![endpoint])).err().expect("ftp must fail.");
+    let err =
+        BnManager::for_test(BnManagerConfig::new(vec![endpoint])).err().expect("ftp must fail.");
 
     let text = format!("{err} {err:?}");
     assert!(text.contains("ftp://bn.example/"), "{text}");

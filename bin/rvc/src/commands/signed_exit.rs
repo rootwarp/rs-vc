@@ -266,8 +266,9 @@ async fn build_signed_exit_at(
 
     // 3. One genesis read. The same response feeds the default epoch.
     let beacon_config = BeaconClientConfig::new(&args.beacon_url);
-    let beacon_client = BeaconClient::new(beacon_config, rvc::metrics::BEACON_METRICS.clone())
-        .context("Failed to create beacon client")?;
+    let beacon_client =
+        BeaconClient::new(beacon_config, rvc::metrics::BN_MANAGER_METRICS.beacon_metrics().clone())
+            .context("Failed to create beacon client")?;
     let genesis =
         beacon_client.get_genesis().await.context("Failed to get genesis info from beacon node")?;
     let beacon_root = &genesis.data.genesis_validators_root;

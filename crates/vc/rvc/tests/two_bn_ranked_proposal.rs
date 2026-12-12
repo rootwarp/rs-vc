@@ -357,7 +357,7 @@ async fn test_higher_value_stale_parent_is_dropped_before_the_walk() {
 
     let mut config = BnManagerConfig::new(vec![bn_a.uri(), bn_b.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = BnManager::new(config).expect("BnManager");
+    let manager = BnManager::for_test(config).expect("BnManager");
     let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
     let pubkey = SecretKey::generate().public_key();
     let store = ValidatorStore::new([0u8; 20], 30_000_000);
@@ -413,7 +413,7 @@ fn builder_only_service(
 ) -> (BlockService<CountingSigner, BeaconBlockAdapter>, Arc<CountingSigner>, PublicKey) {
     let mut config = BnManagerConfig::new(endpoints);
     config.broadcast_topics.blocks = false;
-    let manager = BnManager::new(config).expect("BnManager");
+    let manager = BnManager::for_test(config).expect("BnManager");
     let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
     let pubkey = SecretKey::generate().public_key();
     let fee = eth_types::external_vector_deneb_body().execution_payload.fee_recipient;
@@ -547,7 +547,7 @@ async fn test_tripped_breaker_blinded_block_fails_at_collection() {
 
         let mut config = BnManagerConfig::new(vec![bn.uri()]);
         config.broadcast_topics.blocks = false;
-        let manager = BnManager::new(config).expect("BnManager");
+        let manager = BnManager::for_test(config).expect("BnManager");
         let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
         let pubkey = SecretKey::generate().public_key();
         let fee = eth_types::external_vector_deneb_body().execution_payload.fee_recipient;
@@ -624,7 +624,7 @@ async fn test_reorg_parent_block_is_signed_through_bn_manager() {
 
     let mut config = BnManagerConfig::new(vec![bn_stale.uri(), bn_reorg.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = BnManager::new(config).expect("BnManager");
+    let manager = BnManager::for_test(config).expect("BnManager");
     let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
     let pubkey = SecretKey::generate().public_key();
     let store = ValidatorStore::new([0u8; 20], 30_000_000);
@@ -696,7 +696,7 @@ async fn test_higher_value_unpreparable_body_is_not_signed() {
 
     let mut config = BnManagerConfig::new(vec![bn_bad.uri(), bn_good.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = BnManager::new(config).expect("BnManager");
+    let manager = BnManager::for_test(config).expect("BnManager");
     let beacon = Arc::new(BeaconBlockAdapter::new(Arc::new(manager)));
     let pubkey = SecretKey::generate().public_key();
     let store = ValidatorStore::new([0u8; 20], 30_000_000);

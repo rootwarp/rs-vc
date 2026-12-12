@@ -83,7 +83,7 @@ async fn contents_publish_through_the_production_adapter_uses_the_bn_pool() {
 
     let mut config = BnManagerConfig::new(vec![primary.uri(), secondary.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = Arc::new(BnManager::new(config).expect("BnManager"));
+    let manager = Arc::new(BnManager::for_test(config).expect("BnManager"));
     let beacon = Arc::new(BeaconBlockAdapter::new(manager.clone()));
     // Fixture payload fee recipient is 0x66…66. The store default is what
     // `propose_block` sends as the expected fee for an unknown pubkey.
@@ -186,7 +186,7 @@ async fn blinded_electra_json_publishes_once_and_skips_the_full_block_endpoint()
 
     let mut config = BnManagerConfig::new(vec![bn.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = Arc::new(BnManager::new(config).expect("BnManager"));
+    let manager = Arc::new(BnManager::for_test(config).expect("BnManager"));
     let beacon = Arc::new(BeaconBlockAdapter::new(manager.clone()));
     let store = ValidatorStore::new([0x66; 20], 30_000_000);
     store.set_global_block_selection_mode(BlockSelectionMode::BuilderOnly);
@@ -368,7 +368,7 @@ async fn blinded_electra_json_wire_carries_the_signed_header_and_signature() {
 
     let mut config = BnManagerConfig::new(vec![bn.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = Arc::new(BnManager::new(config).expect("BnManager"));
+    let manager = Arc::new(BnManager::for_test(config).expect("BnManager"));
     let beacon = Arc::new(BeaconBlockAdapter::new(manager));
     let store = ValidatorStore::new([0x66; 20], 30_000_000);
     store.set_global_block_selection_mode(BlockSelectionMode::BuilderOnly);

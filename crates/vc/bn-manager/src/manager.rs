@@ -45,6 +45,7 @@ use crate::broadcast::BroadcastResult;
 use crate::fan_out::{self, acquire_inflight_permit, BnAttempt};
 use crate::header_quorum::{wrong_requested_slot, CheckedHeader, HeaderTally};
 use crate::health::{new_shared_health_trackers, BnHealthTracker, SharedHealthTrackers};
+use crate::metrics::BnManagerMetrics;
 use crate::sse::{self, SseConfig, SseEvent};
 use crate::sync_status::{
     check_all_sync_statuses_publishing, new_shared_sync_statuses, start_sync_monitor_publishing,
@@ -225,7 +226,7 @@ fn note_attempt_error(op_name: &str, stored: &mut Option<BeaconError>, err: Beac
     }
 }
 
-fn publish_capability(endpoint: &str, capability: &str, capable: bool) {
+fn publish_capability(metrics: &BnManagerMetrics, endpoint: &str, capability: &str, capable: bool) {
     #[cfg(not(test))]
     debug_assert!(
         bn_capability::ALL.contains(&capability),
@@ -235,7 +236,9 @@ fn publish_capability(endpoint: &str, capability: &str, capable: bool) {
         return;
     }
     let endpoint_label = crate::metrics::endpoint_label(endpoint);
-    crate::metrics::RVC_BN_CAPABILITY_STATE
+    metrics
+        .beacon_metrics()
+        .bn_capability_state()
         .with_label_values(&[endpoint_label.as_str(), capability])
         .set(i64::from(capable));
 }
@@ -564,6 +567,7 @@ pub struct BnManager {
     halt_when_empty: AtomicBool,
     /// `pool` label on `rvc_bn_admitted` and `rvc_bn_health_tier`.
     metric_pool: &'static str,
+    metrics: Arc<BnManagerMetrics>,
     /// Arms [`Self::before_liveness_merge`] for one liveness merge.
     #[cfg(test)]
     regrant_before_liveness_merge: AtomicBool,
@@ -617,32 +621,33 @@ pub(crate) async fn record_outcomes(
     if !outcomes.iter().any(|(_, outcome)| outcome.changes_health()) {
         return;
     }
+    let metrics = health_trackers.metrics();
     let observe_latency = crate::metrics::is_proposer_block_production_op(op_name);
     let mut trackers = health_trackers.write().await;
     for &(idx, outcome) in outcomes {
         match outcome {
             TrackerOutcome::Success(latency) => {
                 if observe_latency {
-                    crate::metrics::observe_proposer_bn_latency(trackers[idx].endpoint(), latency);
+                    metrics.observe_proposer_bn_latency(trackers[idx].endpoint(), latency);
                 }
                 trackers[idx].record_success(latency);
                 trackers[idx].mark_capable(op_name);
                 if op_name == bn_capability::PRODUCE_BLOCK_V4 {
                     let endpoint = trackers[idx].endpoint().to_string();
                     trackers[idx].mark_capable(bn_capability::FORK_RECOGNISED);
-                    publish_capability(&endpoint, bn_capability::PRODUCE_BLOCK_V4, true);
-                    publish_capability(&endpoint, bn_capability::FORK_RECOGNISED, true);
+                    publish_capability(metrics, &endpoint, bn_capability::PRODUCE_BLOCK_V4, true);
+                    publish_capability(metrics, &endpoint, bn_capability::FORK_RECOGNISED, true);
                 }
             }
             TrackerOutcome::Rejected => {}
             TrackerOutcome::Error => trackers[idx].record_error(),
-            TrackerOutcome::Unsupported => mark_op_incapable(&mut trackers[idx], op_name),
+            TrackerOutcome::Unsupported => mark_op_incapable(metrics, &mut trackers[idx], op_name),
             TrackerOutcome::UnrecognisedFork => {
                 trackers[idx].record_error();
-                mark_op_incapable(&mut trackers[idx], op_name);
+                mark_op_incapable(metrics, &mut trackers[idx], op_name);
                 trackers[idx].mark_incapable(bn_capability::FORK_RECOGNISED);
                 let endpoint = trackers[idx].endpoint().to_string();
-                publish_capability(&endpoint, bn_capability::FORK_RECOGNISED, false);
+                publish_capability(metrics, &endpoint, bn_capability::FORK_RECOGNISED, false);
             }
         }
     }
@@ -650,10 +655,10 @@ pub(crate) async fn record_outcomes(
 
 /// Mark the node incapable of `op_name`. Only `produce_block_v4` has a
 /// capability gauge, so only that operation publishes `0`.
-fn mark_op_incapable(tracker: &mut BnHealthTracker, op_name: &str) {
+fn mark_op_incapable(metrics: &BnManagerMetrics, tracker: &mut BnHealthTracker, op_name: &str) {
     tracker.mark_incapable(op_name);
     if op_name == bn_capability::PRODUCE_BLOCK_V4 {
-        publish_capability(tracker.endpoint(), bn_capability::PRODUCE_BLOCK_V4, false);
+        publish_capability(metrics, tracker.endpoint(), bn_capability::PRODUCE_BLOCK_V4, false);
     }
 }
 
@@ -685,7 +690,7 @@ pub(crate) fn log_partial_failure_endpoints(
 
 type Pred<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
 type Rank<T> = Arc<dyn Fn(&T) -> RankKey + Send + Sync>;
-type RejectFn<T> = Arc<dyn Fn(usize, &str, &T) + Send + Sync>;
+type RejectFn<T> = Arc<dyn Fn(&BnManagerMetrics, usize, &str, &T) + Send + Sync>;
 type ChosenFn<T> = Arc<dyn Fn(usize, &T) + Send + Sync>;
 
 /// Ranking predicate, pre-rank filter, and whether fallback may run.
@@ -840,8 +845,10 @@ impl BnManager {
     ///
     /// Validates that the endpoints list is non-empty and that all endpoints
     /// have valid URL schemes (http:// or https://). Creates a `BeaconClient`
-    /// for each endpoint with the configured per-BN timeout.
-    pub fn new(config: BnManagerConfig) -> Result<Self, BnManagerError> {
+    /// for each endpoint with the configured per-BN timeout. The manager
+    /// and its clients report on `metrics`.
+    pub fn new(config: BnManagerConfig, metrics: BnManagerMetrics) -> Result<Self, BnManagerError> {
+        let metrics = Arc::new(metrics);
         if config.endpoints.is_empty() {
             return Err(BnManagerError::NoEndpoints);
         }
@@ -886,7 +893,7 @@ impl BnManager {
                 .with_timeout(config.timeout)
                 .with_max_retries(0)
                 .with_max_body_bytes(config.max_body_bytes);
-            let client = BeaconClient::new(client_config, crate::metrics::BEACON_METRICS.clone())?;
+            let client = BeaconClient::new(client_config, metrics.beacon_metrics().clone())?;
             clients.push(client);
         }
 
@@ -906,11 +913,11 @@ impl BnManager {
         let tier_thresholds = config.tier_thresholds.clone();
         let sync_statuses = new_shared_sync_statuses(clients.len());
         let endpoints: Vec<String> = clients.iter().map(|c| c.endpoint().to_string()).collect();
-        let health_trackers = new_shared_health_trackers(&endpoints);
+        let health_trackers = new_shared_health_trackers(&endpoints, Arc::clone(&metrics));
         let inflight = fan_out::InflightGate::for_endpoints(endpoints.iter().map(String::as_str));
         for ep in &endpoints {
             for capability in bn_capability::ALL {
-                publish_capability(ep, capability, true);
+                publish_capability(&metrics, ep, capability, true);
             }
         }
         let admitted = Arc::new((0..clients.len()).map(|_| AtomicBool::new(true)).collect());
@@ -944,6 +951,7 @@ impl BnManager {
             recheck_evidence,
             halt_when_empty: AtomicBool::new(true),
             metric_pool: crate::metrics::METRIC_POOL_MAIN,
+            metrics,
             #[cfg(test)]
             regrant_before_liveness_merge: AtomicBool::new(false),
             #[cfg(test)]
@@ -959,6 +967,19 @@ impl BnManager {
             #[cfg(test)]
             prober_counts: Arc::default(),
         })
+    }
+
+    /// [`Self::new`] on a registry of its own. [`Self::metrics`] gives the
+    /// handles to a test that reads a series.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(config: BnManagerConfig) -> Result<Self, BnManagerError> {
+        Self::new(config, BnManagerMetrics::for_test())
+    }
+
+    /// The handles that this manager reports on.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn metrics(&self) -> &BnManagerMetrics {
+        &self.metrics
     }
 
     /// Override [`FeeRecipientPolicy`]. Tests and the config builder use this
@@ -1370,6 +1391,7 @@ impl BnManager {
             tier_thresholds: self.tier_thresholds.clone(),
             halt_when_empty: self.halt_when_empty.load(Ordering::Acquire),
             metric_pool: self.metric_pool,
+            metrics: Arc::clone(&self.metrics),
             #[cfg(test)]
             prober_counts: Arc::clone(&self.prober_counts),
         }
@@ -2257,7 +2279,7 @@ impl BnManager {
             if next == indices.len() && std::mem::take(&mut fallback_left) {
                 let fallback = self.fallback_indices(op_name, role, &indices).await;
                 if !fallback.is_empty() {
-                    crate::metrics::RVC_BN_PRODUCE_FALLBACK_TOTAL.inc();
+                    self.metrics.produce_fallback.inc();
                 }
                 indices.extend(fallback);
                 if held.is_empty() {
@@ -2310,7 +2332,7 @@ impl BnManager {
 
             match self.unless_revoked(stamp, result) {
                 Ok(value) if !accept(&value) => {
-                    (select.on_reject)(i, client.endpoint(), &value);
+                    (select.on_reject)(&self.metrics, i, client.endpoint(), &value);
                     rejections.push((i, (select.reject_label)(&value)));
                     record_outcomes(
                         &self.health_trackers,
@@ -2439,7 +2461,7 @@ impl BnManager {
     {
         let accept: Pred<T> = Arc::new(|_: &T| true);
         let op_label = op_name.to_owned();
-        let on_reject: RejectFn<T> = Arc::new(move |index, endpoint, _: &T| {
+        let on_reject: RejectFn<T> = Arc::new(move |_, index, endpoint, _: &T| {
             warn!(
                 op = %op_label,
                 bn_index = index,
@@ -2717,7 +2739,7 @@ impl BnManager {
                 continue;
             }
             if !started {
-                crate::metrics::RVC_BN_PRODUCE_FALLBACK_TOTAL.inc();
+                self.metrics.produce_fallback.inc();
                 started = true;
             }
             stamps.insert(i, stamp);
@@ -2734,7 +2756,7 @@ impl BnManager {
                     }
                     let elapsed = start.elapsed();
                     if !(select.fallback_accept)(&result) {
-                        (select.on_reject)(i, client.endpoint(), &result);
+                        (select.on_reject)(&self.metrics, i, client.endpoint(), &result);
                         rejections.push((i, (select.reject_label)(&result)));
                         fan_out::queue_health_sample(
                             &self.health_trackers,
@@ -3305,11 +3327,12 @@ fn produce_best_select(
     let rank: Rank<ProduceBlockResponse> =
         Arc::new(move |block| candidate_rank(block, rank_checks.as_ref()));
     let reject_checks = checks;
-    let on_reject: RejectFn<ProduceBlockResponse> = Arc::new(move |index, endpoint, block| {
-        if let Some(checks) = reject_checks.as_ref() {
-            log_produce_rejection(index, endpoint, block, checks, policy);
-        }
-    });
+    let on_reject: RejectFn<ProduceBlockResponse> =
+        Arc::new(move |metrics, index, endpoint, block| {
+            if let Some(checks) = reject_checks.as_ref() {
+                log_produce_rejection(metrics, index, endpoint, block, checks, policy);
+            }
+        });
     let on_chosen: ChosenFn<ProduceBlockResponse> = Arc::new(|_, _| {});
     let label_checks = checks;
     let reject_label: fan_out::LabelFn<ProduceBlockResponse> =
@@ -3700,6 +3723,7 @@ fn observe_duty(block: &ProduceBlockResponse) -> ObservedDuty {
 }
 
 fn log_produce_rejection(
+    metrics: &BnManagerMetrics,
     index: usize,
     endpoint: &str,
     block: &ProduceBlockResponse,
@@ -3709,7 +3733,7 @@ fn log_produce_rejection(
     let observed = observe_duty(block);
     let hard = hard_reject_reason(block, checks, policy);
     let reason = hard.map(hard_reject_label).unwrap_or("fallback_parent");
-    crate::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL.with_label_values(&[reason]).inc();
+    metrics.produce_candidates_rejected.with_label_values(&[reason]).inc();
     let op = if checks.consensus_version >= ForkName::Gloas {
         "produce_block_v4"
     } else {
@@ -4000,12 +4024,14 @@ struct LivenessAttempt {
 /// answer from a node revoked in flight is dropped too
 /// (`docs/decisions/doppelganger-revoked-live-answer.md`).
 fn merge_liveness_broadcast(
+    metrics: &BnManagerMetrics,
     mut broadcast: BroadcastResult<LivenessAttempt>,
     admitted_at_merge: impl Fn(usize) -> bool,
 ) -> Result<ValidatorLivenessResponse, BeaconError> {
     for outcome in &broadcast.outcomes {
         if matches!(outcome.result, Err(BeaconError::RevokedInFlight)) {
-            crate::metrics::RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL
+            metrics
+                .doppelganger_liveness_revoked_in_flight
                 .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
                 .inc();
         }
@@ -4021,7 +4047,8 @@ fn merge_liveness_broadcast(
             return true;
         }
         if attempt.response.data.iter().any(|entry| !entry.is_live) {
-            crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
+            metrics
+                .doppelganger_not_live_unwitnessed
                 .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
                 .inc();
         }
@@ -4047,7 +4074,8 @@ fn merge_liveness_broadcast(
         };
         let witness = attempt.synced_witness;
         if !witness && attempt.response.data.iter().any(|entry| !entry.is_live) {
-            crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
+            metrics
+                .doppelganger_not_live_unwitnessed
                 .with_label_values(&[crate::metrics::endpoint_label(&outcome.endpoint).as_str()])
                 .inc();
         }
@@ -4692,6 +4720,7 @@ struct AdmissionWatch {
     tier_thresholds: TierThresholds,
     halt_when_empty: bool,
     metric_pool: &'static str,
+    metrics: Arc<BnManagerMetrics>,
     #[cfg(test)]
     prober_counts: Arc<ProberCounts>,
 }
@@ -4713,7 +4742,8 @@ impl AdmissionWatch {
                 passes, "beacon node identity re-check had no evidence; admission unchanged"
             );
         } else if self.revoke(index) {
-            crate::metrics::RVC_BN_TRANSIENT_REVOCATIONS_TOTAL
+            self.metrics
+                .transient_revocations
                 .with_label_values(&[
                     crate::metrics::endpoint_label(client.endpoint()).as_str(),
                     self.metric_pool,
@@ -4777,7 +4807,8 @@ impl AdmissionWatch {
     fn record_evidence(&self, index: usize, client: &BeaconClient, verified: bool) -> u32 {
         let passes = if verified { 0 } else { self.evidence().note_transient(index) };
         let endpoint = crate::metrics::endpoint_label(client.endpoint());
-        crate::metrics::RVC_BN_IDENTITY_UNVERIFIED_PASSES
+        self.metrics
+            .identity_unverified_passes
             .with_label_values(&[endpoint.as_str(), self.metric_pool])
             .set(i64::from(passes));
         passes
@@ -6299,7 +6330,7 @@ impl LivenessApi for BnManager {
         #[cfg(test)]
         self.before_liveness_merge();
         Self::log_partial_failure("post_validator_liveness_merged", &broadcast);
-        merge_liveness_broadcast(broadcast, |index| {
+        merge_liveness_broadcast(&self.metrics, broadcast, |index| {
             stamps.get(index).is_some_and(|stamp| self.stamp_holds(*stamp))
         })
     }
@@ -6725,7 +6756,10 @@ mod tests {
         accept: impl Fn(&ProduceBlockResponse) -> bool + Send + Sync + 'static,
         in_hand: impl Fn(&ProduceBlockResponse) -> bool + Send + Sync + 'static,
         rank: impl Fn(&ProduceBlockResponse) -> RankKey + Send + Sync + 'static,
-        on_reject: impl Fn(usize, &str, &ProduceBlockResponse) + Send + Sync + 'static,
+        on_reject: impl Fn(&BnManagerMetrics, usize, &str, &ProduceBlockResponse)
+            + Send
+            + Sync
+            + 'static,
         allow_fallback: bool,
     ) -> BestSelect<ProduceBlockResponse> {
         let accept: Pred<ProduceBlockResponse> = Arc::new(accept);
@@ -7018,59 +7052,59 @@ mod tests {
     #[test]
     fn test_new_with_single_endpoint() {
         let config = BnManagerConfig::new(vec!["http://localhost:5052".to_string()]);
-        let manager = BnManager::new(config);
+        let manager = BnManager::for_test(config);
         assert!(manager.is_ok());
     }
 
     #[test]
     fn test_new_with_https_endpoint() {
         let config = BnManagerConfig::new(vec!["https://beacon.example.com".to_string()]);
-        let manager = BnManager::new(config);
+        let manager = BnManager::for_test(config);
         assert!(manager.is_ok());
     }
 
     #[test]
     fn test_new_with_empty_endpoints() {
         let config = BnManagerConfig::new(vec![]);
-        let err = BnManager::new(config).err().expect("should fail");
+        let err = BnManager::for_test(config).err().expect("should fail");
         assert!(matches!(err, BnManagerError::NoEndpoints));
     }
 
     #[test]
     fn test_new_with_invalid_scheme() {
         let config = BnManagerConfig::new(vec!["ftp://localhost:5052".to_string()]);
-        let err = BnManager::new(config).err().expect("should fail");
+        let err = BnManager::for_test(config).err().expect("should fail");
         assert!(matches!(err, BnManagerError::InvalidEndpoint(_)));
     }
 
     #[test]
     fn test_new_with_no_scheme() {
         let config = BnManagerConfig::new(vec!["localhost:5052".to_string()]);
-        let result = BnManager::new(config);
+        let result = BnManager::for_test(config);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_new_rejects_scheme_only_url() {
         let config = BnManagerConfig::new(vec!["http://".to_string()]);
-        let err = BnManager::new(config).err().expect("should fail");
+        let err = BnManager::for_test(config).err().expect("should fail");
         assert!(matches!(err, BnManagerError::InvalidEndpoint(_)));
     }
 
     #[test]
     fn test_new_rejects_url_with_credentials() {
         let config = BnManagerConfig::new(vec!["http://user:pass@localhost:5052".to_string()]);
-        let err = BnManager::new(config).err().expect("should fail");
+        let err = BnManager::for_test(config).err().expect("should fail");
         assert!(matches!(err, BnManagerError::InvalidEndpoint(_)));
     }
 
     #[test]
     fn test_new_accepts_valid_urls() {
         let config = BnManagerConfig::new(vec!["http://localhost:5052".to_string()]);
-        assert!(BnManager::new(config).is_ok());
+        assert!(BnManager::for_test(config).is_ok());
 
         let config = BnManagerConfig::new(vec!["https://beacon.example.com".to_string()]);
-        assert!(BnManager::new(config).is_ok());
+        assert!(BnManager::for_test(config).is_ok());
     }
 
     #[test]
@@ -7079,7 +7113,7 @@ mod tests {
             "http://first:5052".to_string(),
             "http://second:5052".to_string(),
         ]);
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert_eq!(manager.primary_endpoint(), "http://first:5052");
     }
 
@@ -7087,14 +7121,14 @@ mod tests {
     fn test_new_respects_timeout() {
         let mut config = BnManagerConfig::new(vec!["http://localhost:5052".to_string()]);
         config.timeout = Duration::from_secs(10);
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert_eq!(manager.clients[0].timeout(), Duration::from_secs(10));
     }
 
     #[test]
     fn test_new_with_trailing_slash() {
         let config = BnManagerConfig::new(vec!["http://localhost:5052/".to_string()]);
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert_eq!(manager.primary_endpoint(), "http://localhost:5052");
     }
 
@@ -7105,7 +7139,7 @@ mod tests {
             "http://bn2:5052".to_string(),
             "http://bn3:5052".to_string(),
         ]);
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert_eq!(manager.clients.len(), 3);
         assert_eq!(manager.clients[0].endpoint(), "http://bn1:5052");
         assert_eq!(manager.clients[1].endpoint(), "http://bn2:5052");
@@ -7118,7 +7152,7 @@ mod tests {
             "http://good:5052".to_string(),
             "ftp://bad:5052".to_string(),
         ]);
-        let err = BnManager::new(config).err().expect("should fail");
+        let err = BnManager::for_test(config).err().expect("should fail");
         assert!(matches!(err, BnManagerError::InvalidEndpoint(_)));
     }
 
@@ -7129,7 +7163,7 @@ mod tests {
             "http://bn2:5052".to_string(),
         ]);
         config.timeout = Duration::from_secs(15);
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert_eq!(manager.clients[0].timeout(), Duration::from_secs(15));
         assert_eq!(manager.clients[1].timeout(), Duration::from_secs(15));
     }
@@ -7139,7 +7173,7 @@ mod tests {
     #[test]
     fn test_bn_manager_as_arc_dyn() {
         let config = BnManagerConfig::new(vec!["http://localhost:5052".to_string()]);
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         let _dyn_client: Arc<dyn BeaconNodeClient> = Arc::new(manager);
     }
 
@@ -7169,7 +7203,7 @@ mod tests {
         let config = BnManagerConfig::new(
             endpoints.iter().map(|endpoint| format!("http://{endpoint}")).collect(),
         );
-        BnManager::new(config).unwrap()
+        BnManager::for_test(config).unwrap()
     }
 
     async fn set_sync(manager: &BnManager, index: usize, status: BnSyncStatus, distance: u64) {
@@ -7495,7 +7529,7 @@ mod tests {
     }
 
     fn fallback_on() -> BestSelect<ProduceBlockResponse> {
-        testing_select(|_| true, |_| true, block_value_rank, |_, _, _| {}, true)
+        testing_select(|_| true, |_| true, block_value_rank, |_, _, _, _| {}, true)
     }
 
     async fn two_bn_pool() -> BnManager {
@@ -7827,7 +7861,7 @@ mod tests {
         );
         let (fallback, fallback_hits) =
             paused_produce_server(200, block, Duration::from_millis(300)).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![synced, fallback]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![synced, fallback]))
             .expect("manager")
             .with_operation_timeouts(OperationTimeouts {
                 block_production: Duration::from_secs(5),
@@ -7949,7 +7983,7 @@ mod tests {
             "deneb",
         )
         .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![synced]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![synced]))
             .expect("manager")
             .with_operation_timeouts(OperationTimeouts {
                 block_production: Duration::from_secs(5),
@@ -8017,7 +8051,7 @@ mod tests {
             "deneb",
         )
         .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![synced, held, hang]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![synced, held, hang]))
             .expect("manager")
             .with_operation_timeouts(OperationTimeouts {
                 block_production: Duration::from_secs(5),
@@ -8393,7 +8427,7 @@ mod tests {
                     move |block| passes_sign(block, &checks),
                     move |block| passes_sign(block, &checks),
                     block_value_rank,
-                    |_, _, _| {},
+                    |_, _, _, _| {},
                     false,
                 ),
             )
@@ -8462,7 +8496,7 @@ mod tests {
                     move |block| passes_sign(block, &checks),
                     move |block| passes_sign(block, &checks),
                     block_value_rank,
-                    |_, _, _| {},
+                    |_, _, _, _| {},
                     false,
                 ),
             )
@@ -8529,7 +8563,7 @@ mod tests {
                         }
                     })
                 },
-                testing_select(|_| true, |_| true, block_value_rank, |_, _, _| {}, true),
+                testing_select(|_| true, |_| true, block_value_rank, |_, _, _, _| {}, true),
             )
             .await
             .expect("small-lag proposal block");
@@ -8572,7 +8606,7 @@ mod tests {
                         }
                     })
                 },
-                testing_select(|_| true, |_| true, block_value_rank, |_, _, _| {}, false),
+                testing_select(|_| true, |_| true, block_value_rank, |_, _, _, _| {}, false),
             )
             .await;
         assert!(result.is_err(), "fallback without a parent must not return a block: {result:?}");
@@ -9197,7 +9231,7 @@ mod tests {
             accept: Arc::new(|_| true),
             in_hand: Arc::new(|_| true),
             fallback_accept: Arc::new(|_| true),
-            on_reject: Arc::new(|_, _, _| {}),
+            on_reject: Arc::new(|_, _, _, _| {}),
             reject_label: Arc::new(|_| "rejected"),
             on_chosen: Arc::new(|_, _| {}),
             allow_fallback: false,
@@ -9211,7 +9245,7 @@ mod tests {
             accept: Arc::new(|value| *value != 0),
             in_hand: Arc::new(|value| value % 2 == 0),
             fallback_accept: Arc::new(|_| true),
-            on_reject: Arc::new(|_, _, _| {}),
+            on_reject: Arc::new(|_, _, _, _| {}),
             reject_label: Arc::new(|_| "parent"),
             on_chosen: Arc::new(|_, _| {}),
             allow_fallback: false,
@@ -9294,6 +9328,8 @@ mod tests {
             set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
             let got = failover_with(&manager, &select, vec![first, Some(Ok(2))]).await;
             assert_eq!(got.as_ref().ok().copied(), expected, "{first:?}: {got:?}");
+            let rounds = u64::from(expected.is_some());
+            assert_eq!(manager.metrics.produce_fallback.get(), rounds, "{first:?}");
         }
         let manager = manager_with_endpoints(&["synced", "lagging"]);
         set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
@@ -9756,10 +9792,6 @@ mod tests {
         );
     }
 
-    fn reject_total(reason: &str) -> u64 {
-        crate::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL.with_label_values(&[reason]).get()
-    }
-
     /// Fallback keeps the primary parent and drops the re-org parent.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn fallback_accepts_only_the_primary_parent() {
@@ -9781,7 +9813,6 @@ mod tests {
         let reorg_only = manager_with_endpoints(&["synced", "fallback-reorg"]);
         set_sync(&reorg_only, 0, BnSyncStatus::Synced, 0).await;
         set_sync(&reorg_only, 1, BnSyncStatus::Syncing, 9).await;
-        let parent_before = reject_total("fallback_parent");
         let rejected = reorg_only
             .query_best_filtered(
                 "produce_block_v3",
@@ -9802,7 +9833,12 @@ mod tests {
             )
             .await;
         assert!(rejected.is_err(), "fallback must not return the reorg parent: {rejected:?}");
-        assert!(reject_total("fallback_parent") > parent_before, "reorg fallback label");
+        let rejected = &reorg_only.metrics.produce_candidates_rejected;
+        assert_eq!(
+            rejected.with_label_values(&["fallback_parent"]).get(),
+            1,
+            "reorg fallback label"
+        );
 
         let primary_fallback = manager_with_endpoints(&["synced", "fallback-primary"]);
         set_sync(&primary_fallback, 0, BnSyncStatus::Synced, 0).await;
@@ -9926,7 +9962,6 @@ mod tests {
         set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
         set_sync(&manager, 1, BnSyncStatus::Syncing, 9).await;
         let applied = fan_out::health_samples_applied();
-        let fallback_before = crate::metrics::RVC_BN_PRODUCE_FALLBACK_TOTAL.get();
         let err = manager
             .query_best_filtered(
                 "produce_block_v3",
@@ -9955,10 +9990,7 @@ mod tests {
         assert_eq!(scores[0].error_rate, 1.0, "the synced transport error is an error");
         assert!(scores[1].latency.is_none(), "the rejected fallback is not a success: {scores:?}");
         assert_eq!(scores[1].error_rate, 0.0, "the rejected fallback is not an error");
-        assert!(
-            crate::metrics::RVC_BN_PRODUCE_FALLBACK_TOTAL.get() > fallback_before,
-            "the fallback attempt is counted"
-        );
+        assert_eq!(manager.metrics.produce_fallback.get(), 1, "the fallback attempt is counted");
     }
 
     /// A readable wrong fee on the fallback is not a reject and stays a success.
@@ -10201,8 +10233,9 @@ mod tests {
                     move |block| passes_sign(block, &checks),
                     move |block| passes_sign(block, &checks),
                     block_value_rank,
-                    move |index, endpoint, block| {
+                    move |metrics, index, endpoint, block| {
                         log_produce_rejection(
+                            metrics,
                             index,
                             endpoint,
                             block,
@@ -10379,7 +10412,7 @@ mod tests {
                 .expect(1)
                 .mount(&bn)
                 .await;
-            let manager = BnManager::new(BnManagerConfig::new(vec![bn.uri()]))
+            let manager = BnManager::for_test(BnManagerConfig::new(vec![bn.uri()]))
                 .expect("manager")
                 .with_operation_timeouts(OperationTimeouts {
                     block_production: Duration::from_secs(5),
@@ -10820,19 +10853,22 @@ mod tests {
     #[test]
     fn test_capability_labels_are_code_derived() {
         let endpoint = "http://cap-hygiene.example:5052";
-        let _mgr = BnManager::new(BnManagerConfig::new(vec![endpoint.to_string()]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![endpoint.to_string()]))
             .expect("valid endpoint");
 
-        let series = crate::metrics::gather_capability_state_series();
+        let series = crate::metrics::gauge_series(&manager.metrics, "rvc_bn_capability_state");
         assert!(!series.is_empty(), "rvc_bn_capability_state must emit at least one series");
-        for (_ep, cap) in &series {
+        for (_ep, cap, _) in &series {
             assert!(
                 bn_capability::ALL.contains(&cap.as_str()),
                 "emitted capability {cap:?} is not a member of bn_capability::ALL"
             );
         }
-        let caps_for_ep: Vec<&str> =
-            series.iter().filter(|(ep, _)| ep == endpoint).map(|(_, cap)| cap.as_str()).collect();
+        let caps_for_ep: Vec<&str> = series
+            .iter()
+            .filter(|(ep, ..)| ep == endpoint)
+            .map(|(_, cap, _)| cap.as_str())
+            .collect();
         for expected in bn_capability::ALL {
             assert!(
                 caps_for_ep.contains(expected),
@@ -10841,63 +10877,63 @@ mod tests {
         }
     }
 
-    /// The scrape serves `metrics::REGISTRY`, so the clients of a pool must
-    /// report there, on the family that the manager writes. Each pool in one
-    /// process shares the one registration.
+    /// The clients of a pool report on the registry that the manager got, on the
+    /// family that the manager writes. Pools share one registration, and a pool
+    /// on a different registry adds nothing.
     #[tokio::test]
-    async fn pool_clients_report_capability_on_the_served_family() {
+    async fn pool_clients_report_capability_on_the_registry_of_the_manager() {
         use wiremock::matchers::any;
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let root = format!("0x{}", "ab".repeat(32));
+        let shared = BnManagerMetrics::for_test();
+        let separate = BnManager::for_test(BnManagerConfig::new(vec!["http://b:1".into()]));
         for _pool in 0..2 {
             let node = MockServer::start().await;
             Mock::given(any()).respond_with(ResponseTemplate::new(405)).mount(&node).await;
-            let manager = BnManager::new(BnManagerConfig::new(vec![node.uri()])).expect("manager");
+            let config = BnManagerConfig::new(vec![node.uri()]);
+            let manager = BnManager::new(config, shared.clone()).expect("manager");
             let refused = manager.clients[0]
                 .get_aggregate_attestation(100, &root, Some(0), ForkName::Electra)
                 .await;
             assert!(refused.is_err(), "v2 and v1 both answer 405");
 
-            let families = metrics::REGISTRY.gather();
-            let served: Vec<_> =
-                families.iter().filter(|f| f.name() == "rvc_bn_capability_state").collect();
-            assert_eq!(served.len(), 1, "one family for the manager and its clients");
             let label = crate::metrics::endpoint_label(&node.uri());
-            let mut states: Vec<(&str, f64)> = served[0]
-                .get_metric()
+            let served = crate::metrics::gauge_series(&shared, "rvc_bn_capability_state");
+            let mut states: Vec<(&str, i64)> = served
                 .iter()
-                .filter(|m| m.get_label().iter().any(|l| l.value() == label))
-                .map(|m| {
-                    let capability = m.get_label().iter().find(|l| l.name() == "capability");
-                    (capability.expect("capability label").value(), m.get_gauge().get_value())
-                })
+                .filter(|(endpoint, ..)| *endpoint == label)
+                .map(|(_, capability, value)| (capability.as_str(), *value))
                 .collect();
             states.sort_by_key(|(capability, _)| *capability);
             assert_eq!(
                 states,
                 [
-                    ("aggregate_attestation_v2", 0.0),
-                    (bn_capability::FORK_RECOGNISED, 1.0),
-                    (bn_capability::PRODUCE_BLOCK_V4, 1.0),
+                    ("aggregate_attestation_v2", 0),
+                    (bn_capability::FORK_RECOGNISED, 1),
+                    (bn_capability::PRODUCE_BLOCK_V4, 1),
                 ]
             );
         }
+        let separate = separate.expect("separate pool");
+        let series = crate::metrics::gauge_series(&separate.metrics, "rvc_bn_capability_state");
+        assert!(series.iter().all(|(endpoint, ..)| endpoint == "http://b:1"), "{series:?}");
     }
 
     #[test]
     fn test_endpoint_label_carries_no_credentials() {
         let raw = "http://user:s3cretpw@cap-redact.example:5052/eth/v4/validator/blocks?token=abc";
         let expected = "http://cap-redact.example:5052";
-        publish_capability(raw, bn_capability::PRODUCE_BLOCK_V4, true);
-        publish_capability(raw, bn_capability::FORK_RECOGNISED, true);
+        let metrics = BnManagerMetrics::for_test();
+        publish_capability(&metrics, raw, bn_capability::PRODUCE_BLOCK_V4, true);
+        publish_capability(&metrics, raw, bn_capability::FORK_RECOGNISED, true);
 
-        let series = crate::metrics::gather_capability_state_series();
-        let ours: Vec<&(String, String)> = series
+        let series = crate::metrics::gauge_series(&metrics, "rvc_bn_capability_state");
+        let ours: Vec<_> = series
             .iter()
-            .filter(|(ep, _)| ep.contains("cap-redact.example") || ep.contains("s3cretpw"))
+            .filter(|(ep, ..)| ep.contains("cap-redact.example") || ep.contains("s3cretpw"))
             .collect();
         assert!(!ours.is_empty(), "credentialed URL must emit a series; got {series:?}");
-        for (ep, cap) in &ours {
+        for (ep, cap, _) in &ours {
             assert_eq!(ep, expected, "endpoint must be scheme://host:port without userinfo");
             assert!(
                 bn_capability::ALL.contains(&cap.as_str()),
@@ -10905,11 +10941,11 @@ mod tests {
             );
         }
         assert!(
-            ours.iter().any(|(_, cap)| cap == bn_capability::PRODUCE_BLOCK_V4),
+            ours.iter().any(|(_, cap, _)| cap == bn_capability::PRODUCE_BLOCK_V4),
             "produce_block_v4 must be labelled with the redacted endpoint"
         );
         assert!(
-            !series.iter().any(|(ep, _)| ep.as_str() == raw),
+            !series.iter().any(|(ep, ..)| ep.as_str() == raw),
             "raw userinfo URL must not be a label"
         );
     }
@@ -10920,7 +10956,7 @@ mod tests {
         let host = "http://one-host.example:5052";
         let pool = |endpoints: &[&str]| {
             let endpoints = endpoints.iter().map(|path| format!("{host}{path}")).collect();
-            let manager = BnManager::new(BnManagerConfig::new(endpoints)).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(endpoints)).unwrap();
             let label = |c: &BeaconClient| crate::metrics::endpoint_label(c.endpoint());
             manager.clients.iter().map(label).collect::<Vec<_>>()
         };
@@ -10934,10 +10970,11 @@ mod tests {
     fn test_unknown_capability_is_not_emitted() {
         let endpoint = "http://cap-unknown.example:5052";
         let request_derived = "/eth/v4/validator/blocks";
-        publish_capability(endpoint, request_derived, false);
-        let series = crate::metrics::gather_capability_state_series();
+        let metrics = BnManagerMetrics::for_test();
+        publish_capability(&metrics, endpoint, request_derived, false);
+        let series = crate::metrics::gauge_series(&metrics, "rvc_bn_capability_state");
         assert!(
-            series.iter().all(|(_, cap)| cap != request_derived),
+            series.iter().all(|(_, cap, _)| cap != request_derived),
             "request-derived capability must not be emitted; got {series:?}"
         );
     }
@@ -10973,7 +11010,10 @@ mod tests {
     /// One node with one success and one error in its health window.
     /// The error rate is 0.5. A new success makes it 1/3, a new error 2/3.
     async fn half_failed_node() -> SharedHealthTrackers {
-        let trackers = new_shared_health_trackers(&["http://bn-1061:5052".to_string()]);
+        let trackers = new_shared_health_trackers(
+            &["http://bn-1061:5052".to_string()],
+            Arc::new(BnManagerMetrics::for_test()),
+        );
         {
             let mut guard = trackers.write().await;
             guard[0].record_success(Duration::from_millis(10));
@@ -11121,7 +11161,7 @@ mod tests {
         since_genesis: Duration,
     ) -> BnManager {
         let uris = nodes.iter().map(|node| node.uri()).collect();
-        let manager = BnManager::new(BnManagerConfig::new(uris)).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(uris)).unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let mut fork_schedule = crate::mock::mainnet_fork_schedule();
         fork_schedule.gloas_fork_epoch = 2;
@@ -11256,10 +11296,10 @@ mod tests {
     #[tokio::test]
     async fn all_incapable_reprobe_keeps_an_unhealthy_node_after_the_healthy_one() {
         let op = bn_capability::PRODUCE_BLOCK_V4;
-        let trackers = new_shared_health_trackers(&[
-            "http://bn-a:5052".to_string(),
-            "http://bn-b:5052".to_string(),
-        ]);
+        let trackers = new_shared_health_trackers(
+            &["http://bn-a:5052".to_string(), "http://bn-b:5052".to_string()],
+            Arc::new(BnManagerMetrics::for_test()),
+        );
         let gap = BeaconError::ApiError { status: 404, message: "Not Found".to_string() };
         let refused = BeaconError::HttpError("connection refused".to_string());
         record_outcomes(
@@ -11395,7 +11435,8 @@ mod tests {
             .mount(&bn2)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn1.uri(), bn2.uri()])).unwrap();
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![bn1.uri(), bn2.uri()])).unwrap();
         let result = manager.get_genesis().await.expect("400 must fail over to BN-2");
         assert_eq!(result.data.genesis_time, "1606824999");
         assert_eq!(bn1.received_requests().await.unwrap().len(), 1);
@@ -11430,7 +11471,8 @@ mod tests {
             .mount(&bn2)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn1.uri(), bn2.uri()])).unwrap();
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![bn1.uri(), bn2.uri()])).unwrap();
         let data = manager
             .get_payload_attestation_data(7)
             .await
@@ -11454,9 +11496,11 @@ mod tests {
                 .mount(server)
                 .await;
         }
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![only_empty[0].uri(), only_empty[1].uri()]))
-                .unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![
+            only_empty[0].uri(),
+            only_empty[1].uri(),
+        ]))
+        .unwrap();
         let result = manager.get_payload_attestation_data(7).await.expect("all-204 is Ok(None)");
         assert!(result.is_none());
     }
@@ -11510,7 +11554,7 @@ mod tests {
 
         let body = r#"{"data":{"genesis_time":"1606824023","genesis_validators_root":"0xabc","genesis_fork_version":"0x00000000"}}"#;
         let (bn, bn_hits) = paused_produce_server(200, body.to_string(), Duration::ZERO).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn])).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![bn])).unwrap();
         let past = tokio::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
 
         let start = tokio::time::Instant::now();
@@ -11649,7 +11693,7 @@ mod tests {
         );
         let (primary, primary_hits) = paused_produce_server(200, body.clone(), hang).await;
         let (secondary, secondary_hits) = paused_produce_server(200, body, secondary_delay).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![primary, secondary]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![primary, secondary]))
             .unwrap()
             .with_operation_timeouts(OperationTimeouts {
                 attestation_fetch: budget,
@@ -11711,7 +11755,7 @@ mod tests {
         let (primary, primary_hits) = paused_produce_server(200, primary_body, hang).await;
         let (secondary, secondary_hits) =
             paused_produce_server(200, secondary_body, secondary_delay).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![primary, secondary]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![primary, secondary]))
             .unwrap()
             .with_operation_timeouts(OperationTimeouts {
                 attestation_fetch: budget,
@@ -11761,7 +11805,7 @@ mod tests {
 
         let body = r#"{"data":{"genesis_time":"1606824023","genesis_validators_root":"0xabc","genesis_fork_version":"0x00000000"}}"#;
         let (bn, bn_hits) = paused_produce_server(200, body.to_string(), hang).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn])).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![bn])).unwrap();
         let hits = [&*bn_hits];
 
         let start = tokio::time::Instant::now();
@@ -11850,10 +11894,12 @@ mod tests {
         let body = r#"{"data":{"beacon_block_root":"0x11","slot":"7","payload_present":true,"blob_data_available":false}}"#;
         let (bn1, bn1_hits) = paused_produce_server(500, "down".to_string(), Duration::ZERO).await;
         let (bn2, bn2_hits) = paused_produce_server(200, body.to_string(), hang).await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![bn1, bn2])).unwrap().with_operation_timeouts(
-                OperationTimeouts { attestation_fetch: budget, ..OperationTimeouts::default() },
-            );
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![bn1, bn2]))
+            .unwrap()
+            .with_operation_timeouts(OperationTimeouts {
+                attestation_fetch: budget,
+                ..OperationTimeouts::default()
+            });
         let start = tokio::time::Instant::now();
         let call = manager.get_payload_attestation_data(7);
         tokio::pin!(call);
@@ -11927,7 +11973,7 @@ mod tests {
     }
 
     fn attester_manager(endpoints: Vec<String>, budget: Duration) -> BnManager {
-        BnManager::new(BnManagerConfig::new(endpoints)).unwrap().with_operation_timeouts(
+        BnManager::for_test(BnManagerConfig::new(endpoints)).unwrap().with_operation_timeouts(
             OperationTimeouts { duty_fetch: budget, ..OperationTimeouts::default() },
         )
     }
@@ -12335,7 +12381,7 @@ mod tests {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.blocks = true;
-        let manager = BnManager::new(config).expect("BnManager");
+        let manager = BnManager::for_test(config).expect("BnManager");
         manager
             .publish_block_contents(&sample_block_contents(), "electra", None)
             .await
@@ -12374,11 +12420,9 @@ mod tests {
         let (bn, hits) = paused_produce_server(200, "{}".to_string(), hang).await;
         let mut config = BnManagerConfig::new(vec![bn]);
         config.broadcast_topics.blocks = false;
-        let manager =
-            BnManager::new(config).expect("BnManager").with_operation_timeouts(OperationTimeouts {
-                block_publication: budget,
-                ..OperationTimeouts::default()
-            });
+        let manager = BnManager::for_test(config).expect("BnManager").with_operation_timeouts(
+            OperationTimeouts { block_publication: budget, ..OperationTimeouts::default() },
+        );
         (manager, hits)
     }
 
@@ -12519,10 +12563,12 @@ mod tests {
         let manager_with = |broadcast: bool| {
             let mut config = BnManagerConfig::new(vec![bn.uri()]);
             config.broadcast_topics.blocks = broadcast;
-            BnManager::new(config).expect("BnManager").with_operation_timeouts(OperationTimeouts {
-                block_publication: Duration::from_millis(300),
-                ..OperationTimeouts::default()
-            })
+            BnManager::for_test(config).expect("BnManager").with_operation_timeouts(
+                OperationTimeouts {
+                    block_publication: Duration::from_millis(300),
+                    ..OperationTimeouts::default()
+                },
+            )
         };
         let block = SignedBeaconBlock {
             message: eth_types::external_vector_deneb_block(),
@@ -12615,7 +12661,7 @@ mod tests {
             )
             .mount(&bn)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn.uri()]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![bn.uri()]))
             .expect("BnManager")
             .with_operation_timeouts(timeouts);
         set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
@@ -12644,7 +12690,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         tokio::time::pause();
         let (bn, hits) = paused_produce_server(200, "{}".to_string(), Duration::from_secs(2)).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![bn]))
             .expect("BnManager")
             .with_operation_timeouts(huge_pool_timeouts());
         set_sync(&manager, 0, BnSyncStatus::Synced, 0).await;
@@ -12804,7 +12850,7 @@ mod tests {
         use wiremock::MockServer;
         let live = MockServer::start().await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![
             "http://127.0.0.1:1".to_string(),
             live.uri(),
         ]))
@@ -12818,8 +12864,9 @@ mod tests {
 
     #[tokio::test]
     async fn agreed_spec_fails_when_no_bn_responds() {
-        let manager = BnManager::new(BnManagerConfig::new(vec!["http://127.0.0.1:1".to_string()]))
-            .expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec!["http://127.0.0.1:1".to_string()]))
+                .expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -12832,7 +12879,7 @@ mod tests {
         use wiremock::MockServer;
         let live = MockServer::start().await;
         mount_spec_and_genesis(&live, "6000", "1606824023").await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![
             "http://127.0.0.1:1".to_string(),
             live.uri(),
         ]))
@@ -12851,8 +12898,8 @@ mod tests {
         let second = MockServer::start().await;
         mount_spec_and_genesis(&first, "12000", "1606824023").await;
         mount_spec_and_genesis(&second, "6000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+            .expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -12863,7 +12910,7 @@ mod tests {
     fn manager_with_timeout(endpoints: Vec<String>, timeout: Duration) -> BnManager {
         let mut config = BnManagerConfig::new(endpoints);
         config.timeout = timeout;
-        BnManager::new(config).expect("manager")
+        BnManager::for_test(config).expect("manager")
     }
 
     async fn mount_spec(server: &wiremock::MockServer, slot_ms: &str) {
@@ -12964,7 +13011,8 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, sync_body).await;
         mount_liveness_body(&server, liveness_body).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         manager.check_sync_status().await;
         manager
             .post_validator_liveness_merged(1, &["1".to_string()])
@@ -13085,13 +13133,13 @@ mod tests {
     async fn merged_liveness_ignores_not_live_when_the_fresh_sample_lags() {
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, SYNCED_SAMPLE).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         manager.check_sync_status().await;
         assert_eq!(manager.sync_statuses().read().await[0].status, BnSyncStatus::Synced);
         server.reset().await;
         mount_sync_body(&server, LAGGING_SAMPLE).await;
         mount_liveness_body(&server, NOT_LIVE_ONE).await;
-        let unwitnessed_before = not_live_unwitnessed(&server.uri());
         let response = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
             .await
@@ -13101,7 +13149,7 @@ mod tests {
             "a stale cached Synced sample must not witness: {response:?}"
         );
         assert_eq!(
-            not_live_unwitnessed(&server.uri()) - unwitnessed_before,
+            not_live_unwitnessed(&manager.metrics, &server.uri()),
             1,
             "the dropped not-live answer is counted for its endpoint"
         );
@@ -13114,7 +13162,8 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, SYNCED_SAMPLE).await;
         mount_liveness_body(&server, NOT_LIVE_ONE).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         assert_eq!(manager.sync_statuses().read().await[0].status, BnSyncStatus::Unknown);
         let response = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
@@ -13137,7 +13186,8 @@ mod tests {
     async fn merged_liveness_needs_a_readable_fresh_sample_to_count_not_live() {
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, SYNCED_SAMPLE).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         manager.check_sync_status().await;
         server.reset().await;
         mount_status(&server, "/eth/v1/node/syncing", 500).await;
@@ -13165,7 +13215,8 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, SYNCED_SAMPLE).await;
         mount_liveness_body(&server, NOT_LIVE_ONE).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         manager.regrant_before_liveness_merge.store(true, Ordering::SeqCst);
         let response = manager.post_validator_liveness_merged(1, &["1".to_string()]).await;
         assert!(
@@ -13187,7 +13238,8 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_sync_body(&server, SYNCED_SAMPLE).await;
         mount_liveness_body(&server, r#"{"data":[{"index":"1","is_live":true}]}"#).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         manager.regrant_before_liveness_merge.store(true, Ordering::SeqCst);
         let response = manager.post_validator_liveness_merged(1, &["1".to_string()]).await;
         assert!(
@@ -13213,7 +13265,7 @@ mod tests {
         mount_liveness_body(&all_role, NOT_LIVE_ONE).await;
         let mut config = BnManagerConfig::new(vec![attestation_only.uri(), all_role.uri()]);
         config.roles = vec![HashSet::from([BnRole::Attestation]), HashSet::from([BnRole::All])];
-        let manager = BnManager::new(config).expect("manager");
+        let manager = BnManager::for_test(config).expect("manager");
         let response = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
             .await
@@ -13246,7 +13298,8 @@ mod tests {
             .expect(0)
             .mount(&server)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         let response = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
             .await
@@ -13275,7 +13328,7 @@ mod tests {
         }
         let mut config = BnManagerConfig::new(servers.iter().map(|s| s.uri()).collect());
         config.roles = vec![HashSet::from([BnRole::Attestation]); servers.len()];
-        let manager = BnManager::new(config).expect("manager");
+        let manager = BnManager::for_test(config).expect("manager");
         let heads = manager.admitted_heads().await.expect("every node answered");
         assert_eq!(
             heads,
@@ -13298,7 +13351,8 @@ mod tests {
             r#"{"data":{"head_slot":"14","sync_distance":"nope","is_syncing":false,"is_optimistic":false,"el_offline":false}}"#,
         )
         .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         let err = manager.admitted_heads().await.expect_err("the body does not decode");
         assert!(err.to_string().contains("nope"), "{err}");
     }
@@ -13331,6 +13385,7 @@ mod tests {
     #[test]
     fn merge_liveness_takes_the_witness_from_its_own_outcome_not_the_url() {
         let merged = merge_liveness_broadcast(
+            &BnManagerMetrics::for_test(),
             BroadcastResult {
                 outcomes: vec![
                     liveness_outcome(0, "http://same", &[("1", false)], false),
@@ -13352,6 +13407,7 @@ mod tests {
     #[test]
     fn merge_liveness_checks_the_admission_of_each_client_index_at_the_merge() {
         let merged = merge_liveness_broadcast(
+            &BnManagerMetrics::for_test(),
             BroadcastResult {
                 outcomes: vec![
                     liveness_outcome(0, "http://a", &[("1", false)], true),
@@ -13378,6 +13434,7 @@ mod tests {
     #[test]
     fn merge_liveness_with_only_revoked_answers_is_revoked_in_flight() {
         let merged = merge_liveness_broadcast(
+            &BnManagerMetrics::for_test(),
             BroadcastResult {
                 outcomes: vec![liveness_outcome(0, "http://a", &[("1", true)], false)],
             },
@@ -13389,14 +13446,16 @@ mod tests {
         );
     }
 
-    fn not_live_unwitnessed(endpoint: &str) -> u64 {
-        crate::metrics::RVC_DOPPELGANGER_NOT_LIVE_UNWITNESSED_TOTAL
+    fn not_live_unwitnessed(metrics: &BnManagerMetrics, endpoint: &str) -> u64 {
+        metrics
+            .doppelganger_not_live_unwitnessed
             .with_label_values(&[crate::metrics::endpoint_label(endpoint).as_str()])
             .get()
     }
 
-    fn liveness_revoked_in_flight(endpoint: &str) -> u64 {
-        crate::metrics::RVC_DOPPELGANGER_LIVENESS_REVOKED_IN_FLIGHT_TOTAL
+    fn liveness_revoked_in_flight(metrics: &BnManagerMetrics, endpoint: &str) -> u64 {
+        metrics
+            .doppelganger_liveness_revoked_in_flight
             .with_label_values(&[crate::metrics::endpoint_label(endpoint).as_str()])
             .get()
     }
@@ -13428,8 +13487,9 @@ mod tests {
         let witness = "http://user:secret@unwitnessed-witness.test:5052/token";
         let all_live = "http://user:secret@unwitnessed-all-live.test:5052/token";
         let endpoints = [unsynced, moved, witness, all_live];
-        let before = endpoints.map(not_live_unwitnessed);
+        let metrics = BnManagerMetrics::for_test();
         merge_liveness_broadcast(
+            &metrics,
             BroadcastResult {
                 outcomes: vec![
                     liveness_outcome(
@@ -13446,9 +13506,8 @@ mod tests {
             |index| index != 1,
         )
         .expect("every node answered");
-        let added: Vec<u64> =
-            endpoints.iter().zip(before).map(|(e, b)| not_live_unwitnessed(e) - b).collect();
-        assert_eq!(added, vec![1, 1, 0, 0], "unsynced, moved, witness, all live");
+        let added = endpoints.map(|endpoint| not_live_unwitnessed(&metrics, endpoint));
+        assert_eq!(added, [1, 1, 0, 0], "unsynced, moved, witness, all live");
     }
 
     /// Each result that the pool dropped as `RevokedInFlight` adds one to the
@@ -13463,8 +13522,9 @@ mod tests {
         let revoked_beside = "http://user:secret@revoked-beside-answer.test:5052/token";
         let answered = "http://user:secret@revoked-answered.test:5052/token";
         let endpoints = [revoked_alone, failed, revoked_beside, answered];
-        let before = endpoints.map(liveness_revoked_in_flight);
+        let metrics = BnManagerMetrics::for_test();
         let err = merge_liveness_broadcast(
+            &metrics,
             BroadcastResult {
                 outcomes: vec![
                     failed_outcome(0, revoked_alone, BeaconError::RevokedInFlight),
@@ -13476,6 +13536,7 @@ mod tests {
         .expect_err("no node answered");
         assert!(matches!(err, BeaconError::Timeout | BeaconError::RevokedInFlight), "{err}");
         merge_liveness_broadcast(
+            &metrics,
             BroadcastResult {
                 outcomes: vec![
                     failed_outcome(0, revoked_beside, BeaconError::RevokedInFlight),
@@ -13485,9 +13546,8 @@ mod tests {
             |_| true,
         )
         .expect("one node answered");
-        let added: Vec<u64> =
-            endpoints.iter().zip(before).map(|(e, b)| liveness_revoked_in_flight(e) - b).collect();
-        assert_eq!(added, vec![1, 0, 1, 0], "alone, other error, beside an answer, answered");
+        let added = endpoints.map(|endpoint| liveness_revoked_in_flight(&metrics, endpoint));
+        assert_eq!(added, [1, 0, 1, 0], "alone, other error, beside an answer, answered");
     }
 
     #[test]
@@ -13584,8 +13644,8 @@ mod tests {
         let live = MockServer::start().await;
         mount_status(&skipped, "/eth/v1/config/spec", 503).await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![skipped.uri(), live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![skipped.uri(), live.uri()]))
+            .expect("manager");
         manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -13611,7 +13671,7 @@ mod tests {
         use wiremock::MockServer;
         let live = MockServer::start().await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![live.uri()])).expect("manager");
         manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await.expect("boot");
         let identity = manager.agreed_chain_identity().await.expect("identity");
         assert_eq!(identity.fork_schedule, crate::mock::mainnet_fork_schedule());
@@ -13626,8 +13686,8 @@ mod tests {
         mount_identity(&first, &identity_spec("12000", "32"), &genesis).await;
         mount_identity(&second, &identity_spec_with_fork("FULU_FORK_EPOCH", "411393"), &genesis)
             .await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+            .expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -13657,8 +13717,8 @@ mod tests {
         let genesis = identity_genesis("1606824023", "0xabc", "0x00000000");
         mount_identity(&first, first_spec, &genesis).await;
         mount_identity(&second, second_spec, &genesis).await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+            .expect("manager");
         let booted = manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await;
         (manager, booted)
     }
@@ -13801,8 +13861,9 @@ mod tests {
             &genesis,
         )
         .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![unverified.uri(), verified.uri()]))
-            .expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![unverified.uri(), verified.uri()]))
+                .expect("manager");
 
         let booted = manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await;
 
@@ -13823,8 +13884,8 @@ mod tests {
         mount_status(&skipped, "/eth/v1/config/spec", 503).await;
         mount_identity(&live, &identity_spec_with_deposit("1", MAINNET_DEPOSIT_ADDRESS), &genesis)
             .await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![skipped.uri(), live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![skipped.uri(), live.uri()]))
+            .expect("manager");
         manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -13862,7 +13923,7 @@ mod tests {
             &genesis,
         )
         .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![matching.uri(), other.uri()]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![matching.uri(), other.uri()]))
             .expect("manager");
         let admitted = manager
             .admit_against_identity(ChainIdentity {
@@ -13897,8 +13958,8 @@ mod tests {
         data.insert("SLOT_DURATION_MS".to_string(), serde_json::json!("12000"));
         data.insert("SLOTS_PER_EPOCH".to_string(), serde_json::json!("32"));
         mount_identity(&second, &serde_json::json!({ "data": data }).to_string(), &genesis).await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+            .expect("manager");
         manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -13970,7 +14031,7 @@ mod tests {
             &identity_genesis("1606824023", "0xabc", "0x00000000"),
         )
         .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![live.uri()])).expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -13994,8 +14055,8 @@ mod tests {
         let live = MockServer::start().await;
         mount_status(&skipped, "/eth/v1/config/spec", 503).await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![skipped.uri(), live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![skipped.uri(), live.uri()]))
+            .expect("manager");
         manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14037,8 +14098,8 @@ mod tests {
         let live = MockServer::start().await;
         mount_status(&skipped, "/eth/v1/config/spec", 503).await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![skipped.uri(), live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![skipped.uri(), live.uri()]))
+            .expect("manager");
         manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14101,7 +14162,7 @@ mod tests {
             let live = MockServer::start().await;
             mount_status(&down, "/eth/v1/config/spec", status).await;
             mount_spec_and_genesis(&live, "12000", "1606824023").await;
-            let manager = BnManager::new(BnManagerConfig::new(vec![down.uri(), live.uri()]))
+            let manager = BnManager::for_test(BnManagerConfig::new(vec![down.uri(), live.uri()]))
                 .expect("manager");
             let agreed = manager
                 .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
@@ -14119,8 +14180,8 @@ mod tests {
         let live = MockServer::start().await;
         mount_status(&down, "/eth/v1/config/spec", 500).await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![down.uri(), live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![down.uri(), live.uri()]))
+            .expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14135,8 +14196,8 @@ mod tests {
         let live = MockServer::start().await;
         mount_status(&down, "/eth/v1/config/spec", 503).await;
         mount_spec_and_genesis(&live, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![down.uri(), live.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![down.uri(), live.uri()]))
+            .expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::All, "0xabc")
             .await
@@ -14163,8 +14224,8 @@ mod tests {
         let wrong = MockServer::start().await;
         mount_genesis_root(&good, "1606824023", "0xabc").await;
         mount_genesis_root(&wrong, "1606824023", "0xdef").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![good.uri(), wrong.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![good.uri(), wrong.uri()]))
+            .expect("manager");
         manager.confirm_genesis_validators_root("0xabc").await.expect("the good node matches");
         assert!(manager.is_admitted(0));
         assert!(!manager.is_admitted(1), "a later wrong root must not stay admitted");
@@ -14175,7 +14236,8 @@ mod tests {
         use wiremock::MockServer;
         let wrong = MockServer::start().await;
         mount_genesis_root(&wrong, "1606824023", &format!("0x{}TAIL", "d".repeat(400))).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![wrong.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![wrong.uri()])).expect("manager");
         let err = manager.confirm_genesis_validators_root("0xabc").await.expect_err("no match");
         let BeaconError::GenesisValidatorsRootMismatch { root } = err else { panic!("{err:?}") };
         assert!(root.starts_with("0xddd"), "{root}");
@@ -14202,7 +14264,8 @@ mod tests {
         mount_spec(&server, "12000").await;
         mount_genesis_root(&server, "1606824023", "0xdef").await;
         mount_liveness(&server, 200).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         let err = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14222,8 +14285,8 @@ mod tests {
         mount_spec(&wrong, "6000").await;
         mount_genesis_root(&wrong, "1", "0xdef").await;
         mount_spec_and_genesis(&good, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![wrong.uri(), good.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![wrong.uri(), good.uri()]))
+            .expect("manager");
         let agreed = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14241,8 +14304,8 @@ mod tests {
         mount_spec(&wrong, "6000").await;
         mount_genesis_root(&wrong, "999", "0xdef").await;
         mount_spec_and_genesis(&good, "12000", "1606824023").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![wrong.uri(), good.uri()])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![wrong.uri(), good.uri()]))
+            .expect("manager");
         let agreed = manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14266,9 +14329,12 @@ mod tests {
             mount_synced(wrong).await;
             mount_liveness(wrong, 200).await;
         }
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![good.uri(), wrong_a.uri(), wrong_b.uri()]))
-                .expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![
+            good.uri(),
+            wrong_a.uri(),
+            wrong_b.uri(),
+        ]))
+        .expect("manager");
         manager
             .agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc")
             .await
@@ -14394,9 +14460,11 @@ mod tests {
         let routes = || vec![("/eth/v1/node/syncing", 200, SYNCED_SAMPLE.to_string())];
         let mut answered = GatedNode::start(routes(), true).await;
         let mut pending = GatedNode::start(routes(), false).await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![answered.url.clone(), pending.url.clone()]))
-                .expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![
+            answered.url.clone(),
+            pending.url.clone(),
+        ]))
+        .expect("manager");
         let mut past_fence = manager.attempts_past_fence.subscribe();
         let (heads, ()) = tokio::join!(manager.admitted_heads(), async {
             answered.until_requests(1).await;
@@ -14422,9 +14490,11 @@ mod tests {
         let mut answered = GatedNode::start(vec![(path, 200, String::new())], true).await;
         let rejection = r#"{"code":400,"message":"rejected"}"#.to_string();
         let mut pending = GatedNode::start(vec![(path, 400, rejection)], false).await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![answered.url.clone(), pending.url.clone()]))
-                .expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![
+            answered.url.clone(),
+            pending.url.clone(),
+        ]))
+        .expect("manager");
         let mut past_fence = manager.attempts_past_fence.subscribe();
         let (result, ()) = tokio::join!(manager.submit_builder_preferences(&[]), async {
             answered.until_requests(1).await;
@@ -14491,8 +14561,8 @@ mod tests {
 
         let (skipped_url, skipped_hits, skipped_server) = sse_head_server("1").await;
         let (live_url, live_hits, live_server) = sse_head_server("2").await;
-        let manager =
-            BnManager::new(BnManagerConfig::new(vec![skipped_url, live_url])).expect("manager");
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![skipped_url, live_url]))
+            .expect("manager");
         manager.mark_unadmitted(0);
         let events = Arc::new(Mutex::new(Vec::new()));
         let events_cb = Arc::clone(&events);
@@ -14593,7 +14663,7 @@ mod tests {
         for server in servers {
             mount_identity(server, &spec, &genesis).await;
         }
-        let manager = BnManager::new(BnManagerConfig::new(
+        let manager = BnManager::for_test(BnManagerConfig::new(
             servers.iter().map(|server| server.uri()).collect(),
         ))
         .expect("manager");
@@ -14718,8 +14788,9 @@ mod tests {
         .await;
         let other = wiremock::MockServer::start().await;
         mount_identity(&other, &spec, &genesis).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![held.url.clone(), other.uri()]))
-            .expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![held.url.clone(), other.uri()]))
+                .expect("manager");
         let mut boot =
             std::pin::pin!(manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc"));
         let mut booted = false;
@@ -14762,8 +14833,9 @@ mod tests {
         .await;
         let other = wiremock::MockServer::start().await;
         mount_identity(&other, &spec, &identity_genesis("1606824023", "0xdef", "0x00000000")).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![held.url.clone(), other.uri()]))
-            .expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![held.url.clone(), other.uri()]))
+                .expect("manager");
         assert!(manager.is_admitted(0) && manager.is_admitted(1), "precondition");
         let identity = ChainIdentity {
             slot_duration_ms: 12_000,
@@ -14794,8 +14866,9 @@ mod tests {
     async fn same_endpoint_in_two_pools_keeps_separate_admission_series() {
         let server = wiremock::MockServer::start().await;
         mount_synced(&server).await;
-        let main_pool = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("main");
-        let proposer_pool = BnManager::new(BnManagerConfig::new(vec![server.uri()]))
+        let main_pool =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("main");
+        let proposer_pool = BnManager::for_test(BnManagerConfig::new(vec![server.uri()]))
             .expect("proposer")
             .with_metric_pool(crate::metrics::METRIC_POOL_PROPOSER);
         main_pool.check_sync_status().await;
@@ -14854,12 +14927,12 @@ mod tests {
         assert!(matches!(liveness, BeaconError::NoAdmittedNode), "{liveness}");
     }
 
-    fn unverified_passes(server: &wiremock::MockServer) -> Option<i64> {
+    fn unverified_passes(manager: &BnManager, server: &wiremock::MockServer) -> Option<i64> {
         let endpoint = crate::metrics::endpoint_label(&server.uri());
-        gauge_series_for("rvc_bn_identity_unverified_passes", &endpoint)
+        crate::metrics::gauge_series(&manager.metrics, "rvc_bn_identity_unverified_passes")
             .into_iter()
-            .find(|(pool, _)| pool == crate::metrics::METRIC_POOL_MAIN)
-            .map(|(_, value)| value)
+            .find(|(found, pool, _)| *found == endpoint && pool == crate::metrics::METRIC_POOL_MAIN)
+            .map(|(_, _, value)| value)
     }
 
     async fn mount_unavailable_spec(server: &wiremock::MockServer) {
@@ -14877,13 +14950,17 @@ mod tests {
         mount_unavailable_spec(&server).await;
         for pass in 1..=TRANSIENT_RECHECK_REVOKE_PASSES + 1 {
             manager.check_sync_status().await;
-            assert_eq!(unverified_passes(&server), Some(i64::from(pass)));
+            assert_eq!(unverified_passes(&manager, &server), Some(i64::from(pass)));
         }
         assert!(!manager.is_admitted(0), "the pass at the limit revoked the node");
 
         swap_identity(&server, "12000", "0xabc", "0x00000000").await;
         manager.check_sync_status().await;
-        assert_eq!(unverified_passes(&server), Some(0), "a verified pass resets the gauge");
+        assert_eq!(
+            unverified_passes(&manager, &server),
+            Some(0),
+            "a verified pass resets the gauge"
+        );
         assert!(manager.is_admitted(0));
     }
 
@@ -15051,7 +15128,7 @@ mod tests {
         );
         assert!(manager.is_admitted(0), "no evidence does not revoke");
         assert!(!busy(header_reaches_node(&manager, &server)).await, "no evidence keeps it out");
-        assert_eq!(unverified_passes(&server), Some(0), "a probe is not a re-check pass");
+        assert_eq!(unverified_passes(&manager, &server), Some(0), "a probe is not a re-check pass");
         assert!(!logs_contain("re-check had no evidence"), "a probe is not a re-check pass");
 
         busy(swap_identity(&server, "12000", "0xabc", "0x00000000")).await;
@@ -15088,7 +15165,7 @@ mod tests {
         )
         .await;
         let manager =
-            BnManager::new(BnManagerConfig::new(vec![held.url.clone()])).expect("manager");
+            BnManager::for_test(BnManagerConfig::new(vec![held.url.clone()])).expect("manager");
         busy(manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc"))
             .await
             .expect("boot");
@@ -15318,7 +15395,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let main = boot_matching(std::slice::from_ref(&server)).await;
         let identity = main.agreed_chain_identity().await.expect("identity");
-        let proposer = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("pool");
+        let proposer = BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("pool");
         proposer.clients[0].note_link_lost();
         assert_eq!(proposer.admit_against_identity(identity).await, 1);
         assert!(header_reaches_node(&proposer, &server).await, "the boot read is evidence");
@@ -15331,11 +15408,11 @@ mod tests {
         let manager = boot_matching(std::slice::from_ref(&server)).await;
         mount_unavailable_spec(&server).await;
         manager.check_sync_status().await;
-        assert_eq!(unverified_passes(&server), Some(1));
+        assert_eq!(unverified_passes(&manager, &server), Some(1));
         swap_identity(&server, "12000", "0xdef", "0x00000000").await;
         manager.check_sync_status().await;
         assert!(!manager.is_admitted(0));
-        assert_eq!(unverified_passes(&server), Some(0));
+        assert_eq!(unverified_passes(&manager, &server), Some(0));
     }
 
     async fn mount_transient_spec(server: &wiremock::MockServer, spec: wiremock::ResponseTemplate) {
@@ -15372,7 +15449,7 @@ mod tests {
             &identity_genesis("1606824023", "0xabc", "0x00000000"),
         )
         .await;
-        let manager = BnManager::new(config).expect("manager");
+        let manager = BnManager::for_test(config).expect("manager");
         manager.agreed_spec_and_genesis(SpecAgreement::Responding, "0xabc").await.expect("boot");
         manager
     }
@@ -15414,26 +15491,27 @@ mod tests {
         let manager = transient_boot(&server).await;
         let label = crate::metrics::endpoint_label(&server.uri());
         let revocations = || {
-            crate::metrics::RVC_BN_TRANSIENT_REVOCATIONS_TOTAL
+            manager
+                .metrics
+                .transient_revocations
                 .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_MAIN])
                 .get()
         };
-        let before = revocations();
         mount_transient_spec(&server, unavailable_spec()).await;
         for pass in 1..TRANSIENT_RECHECK_REVOKE_PASSES {
             manager.check_sync_status().await;
             assert!(manager.is_admitted(0), "pass {pass} is below the limit");
         }
-        assert_eq!(revocations(), before);
+        assert_eq!(revocations(), 0);
         manager.check_sync_status().await;
         assert!(!manager.is_admitted(0), "the pass at the limit revokes");
-        assert_eq!(revocations(), before + 1);
+        assert_eq!(revocations(), 1);
         assert!(logs_contain("no evidence for consecutive passes; node revoked"));
         assert!(logs_contain("no admitted beacon node; duties halted"));
 
         manager.check_sync_status().await;
         assert!(!manager.is_admitted(0), "a further pass with no evidence keeps it revoked");
-        assert_eq!(revocations(), before + 1, "a node already revoked is not counted again");
+        assert_eq!(revocations(), 1, "a node already revoked is not counted again");
 
         swap_identity(&server, "12000", "0xabc", "0x00000000").await;
         manager.check_sync_status().await;
@@ -15448,20 +15526,21 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         let main = boot_matching(std::slice::from_ref(&server)).await;
         let identity = main.agreed_chain_identity().await.expect("identity");
-        let proposer = BnManager::new(BnManagerConfig::new(vec![server.uri()]))
+        let proposer = BnManager::for_test(BnManagerConfig::new(vec![server.uri()]))
             .expect("proposer")
             .with_metric_pool(crate::metrics::METRIC_POOL_PROPOSER);
         assert_eq!(proposer.admit_against_identity(identity).await, 1);
         let label = crate::metrics::endpoint_label(&server.uri());
-        let counter = crate::metrics::RVC_BN_TRANSIENT_REVOCATIONS_TOTAL
+        let counter = proposer
+            .metrics
+            .transient_revocations
             .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_PROPOSER]);
-        let before = counter.get();
         mount_transient_spec(&server, unavailable_spec()).await;
         for _ in 0..TRANSIENT_RECHECK_REVOKE_PASSES {
             proposer.check_sync_status().await;
         }
         assert!(!proposer.is_admitted(0));
-        assert_eq!(counter.get(), before + 1);
+        assert_eq!(counter.get(), 1);
     }
 
     #[tokio::test]
@@ -15570,7 +15649,7 @@ mod tests {
             if upgraded_first { (&upgraded, &not_upgraded) } else { (&not_upgraded, &upgraded) };
         mount_identity(&servers[0], first, &genesis).await;
         mount_identity(&servers[1], second, &genesis).await;
-        let manager = BnManager::new(BnManagerConfig::new(
+        let manager = BnManager::for_test(BnManagerConfig::new(
             servers.iter().map(|server| server.uri()).collect(),
         ))
         .expect("manager");
@@ -15827,8 +15906,9 @@ mod tests {
 
     #[tokio::test]
     async fn accept_local_fork_schedule_needs_a_chain_identity() {
-        let manager = BnManager::new(BnManagerConfig::new(vec!["http://127.0.0.1:1".to_string()]))
-            .expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec!["http://127.0.0.1:1".to_string()]))
+                .expect("manager");
         assert!(!manager.accept_local_fork_schedule(local_gloas_at(FUTURE_GLOAS_EPOCH)).await);
         assert!(manager.agreed_chain_identity().await.is_none());
     }
@@ -15853,7 +15933,7 @@ mod tests {
         let proposer_node = wiremock::MockServer::start().await;
         mount_gloas(&proposer_node, &FUTURE_GLOAS_EPOCH.to_string(), "0x07000000").await;
         let proposer =
-            BnManager::new(BnManagerConfig::new(vec![proposer_node.uri()])).expect("proposer");
+            BnManager::for_test(BnManagerConfig::new(vec![proposer_node.uri()])).expect("proposer");
         let identity = main.agreed_chain_identity().await.expect("identity");
         assert_eq!(proposer.admit_against_identity(identity).await, 1);
     }
@@ -15991,7 +16071,8 @@ mod tests {
             .respond_with(HoldLive { entered: Arc::clone(&entered), pair: Arc::clone(&pair) })
             .mount(&server)
             .await;
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(vec![server.uri()])).unwrap());
+        let manager =
+            Arc::new(BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).unwrap());
         let revoker = Arc::clone(&manager);
         let release = Arc::clone(&pair);
         tokio::spawn(async move {
@@ -16001,14 +16082,13 @@ mod tests {
             *lock.lock().unwrap_or_else(|err| err.into_inner()) = true;
             cv.notify_one();
         });
-        let revoked_before = liveness_revoked_in_flight(&server.uri());
         let err = manager
             .post_validator_liveness_merged(1, &["1".to_string()])
             .await
             .expect_err("a revoked in-flight liveness body is not an observed epoch");
         assert!(matches!(err, BeaconError::RevokedInFlight), "{err}");
         assert_eq!(
-            liveness_revoked_in_flight(&server.uri()) - revoked_before,
+            liveness_revoked_in_flight(&manager.metrics, &server.uri()),
             1,
             "the dropped live answer is counted for its endpoint"
         );
@@ -16018,7 +16098,8 @@ mod tests {
     async fn query_first_drops_a_late_response_from_a_node_revoked_in_flight() {
         use tokio::sync::Notify;
         let server = wiremock::MockServer::start().await;
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(vec![server.uri()])).unwrap());
+        let manager =
+            Arc::new(BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).unwrap());
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let entered_op = Arc::clone(&entered);
@@ -16052,7 +16133,7 @@ mod tests {
         let second = wiremock::MockServer::start().await;
         let first_uri = first.uri();
         let manager = Arc::new(
-            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).unwrap(),
+            BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()])).unwrap(),
         );
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -16078,7 +16159,7 @@ mod tests {
             accept: Arc::new(|_: &u32| true),
             fallback_accept: Arc::new(|_: &u32| false),
             in_hand: Arc::new(|_: &u32| false),
-            on_reject: Arc::new(|_: usize, _: &str, _: &u32| {}),
+            on_reject: Arc::new(|_, _, _, _: &u32| {}),
             reject_label: Arc::new(|_| "rejected"),
             on_chosen: Arc::new(|_: usize, _: &u32| {}),
             allow_fallback: false,
@@ -16233,7 +16314,7 @@ mod tests {
             let server = MockServer::start().await;
             mount_identity(&server, &spec, &genesis).await;
             let manager =
-                BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+                BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
             let count = manager.admit_against_identity(identity.clone()).await;
             assert_eq!(manager.is_admitted(0), admitted, "{label}");
             assert_eq!(count, usize::from(admitted), "{label}");
@@ -16250,7 +16331,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
             .mount(&server)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("manager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("manager");
         let count = manager.admit_against_identity(identity).await;
         assert!(!manager.is_admitted(0), "a boot read with no identity evidence stays out");
         assert_eq!(count, 0);
@@ -16399,7 +16481,7 @@ mod tests {
         }
         let endpoints: Vec<String> = servers.iter().map(|server| server.uri()).collect();
         for strategy in [Strategy::First, Strategy::PreferSome, Strategy::Failover] {
-            let manager = BnManager::new(BnManagerConfig::new(endpoints.clone())).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(endpoints.clone())).unwrap();
             let result = run_strategy(&manager, strategy, &timeouts, "get_genesis").await;
             assert_chosen(result, chosen, &format!("{strategy:?} {replies:?}"));
         }
@@ -16438,7 +16520,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(404).set_body_string("missing"))
             .mount(&server)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).unwrap();
         manager.revoke_admission(0);
         let timeouts = std::collections::HashSet::new();
         for strategy in [Strategy::First, Strategy::PreferSome, Strategy::Failover] {
@@ -16453,7 +16535,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(GENESIS_OK))
             .mount(&server)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).unwrap();
         let past = tokio::time::Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         let err = manager
             .query_first_inner("get_genesis", BnRole::All, HealthTier::SmallLag, Some(past), &|c| {
@@ -16514,7 +16596,8 @@ mod tests {
             .await;
 
         let manager =
-            BnManager::new(BnManagerConfig::new(vec![primary.uri(), secondary.uri()])).unwrap();
+            BnManager::for_test(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
+                .unwrap();
         let timeouts = std::collections::HashSet::new();
         let first = run_strategy(&manager, Strategy::First, &timeouts, "get_genesis").await;
         assert_chosen(first, Chosen::Status(500), "first round keeps the 500");
@@ -16570,7 +16653,7 @@ mod tests {
             servers.push(server);
         }
         let endpoints: Vec<String> = servers.iter().map(|server| server.uri()).collect();
-        let manager = BnManager::new(BnManagerConfig::new(endpoints)).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(endpoints)).unwrap();
         let result = run_strategy(&manager, strategy, &timeouts, op_name).await;
         match (result, expect) {
             (Err(BeaconError::NoEligibleBn { .. }), ErrKind::NoEligible) => {}
@@ -16624,7 +16707,7 @@ mod tests {
         }
 
         for gap in [405, 501] {
-            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
             let pool = &manager;
             let err = manager
                 .query_failover_inner(
@@ -16675,7 +16758,7 @@ mod tests {
     /// and the round is that parse error, not `NoEligibleBn` (M13).
     #[tokio::test]
     async fn query_failover_off_v4_returns_an_unrecognised_fork_after_a_404() {
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let err = manager
             .query_failover_inner(
                 "get_genesis",
@@ -16705,7 +16788,7 @@ mod tests {
     #[tokio::test]
     async fn query_first_is_not_a_404_round_when_a_node_is_revoked_before_its_attempt() {
         for revoked in [":9", ":8"] {
-            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
             let pool = &manager;
             let err = manager
                 .query_first_inner("get_genesis", BnRole::All, HealthTier::SmallLag, None, &|c| {
@@ -16730,7 +16813,7 @@ mod tests {
         let limit = Duration::from_millis(100);
         assert!(limit < ATTEMPT_TIMEOUT_FLOOR, "the first attempt must get the whole limit");
         for (status, expect_status) in [(500, Some(500)), (404, None)] {
-            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
             let deadline = tokio::time::Instant::now() + limit;
             let err = manager
                 .query_first_inner(
@@ -16765,7 +16848,7 @@ mod tests {
     async fn query_failover_returns_operation_timeout_when_the_budget_ends_after_a_500() {
         let budget = Duration::from_millis(100);
         assert!(budget < ATTEMPT_TIMEOUT_FLOOR, "the first attempt must get the whole budget");
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let end = tokio::time::Instant::now() + budget;
         let err = manager
             .query_failover_inner(
@@ -16810,7 +16893,7 @@ mod tests {
         mount_payload(&missing, 404).await;
         mount_payload(&empty, 204).await;
         let manager =
-            BnManager::new(BnManagerConfig::new(vec![missing.uri(), empty.uri()])).unwrap();
+            BnManager::for_test(BnManagerConfig::new(vec![missing.uri(), empty.uri()])).unwrap();
         let result = manager
             .query_first_prefer_some_inner(
                 "get_payload_attestation_data",
@@ -16827,7 +16910,8 @@ mod tests {
         let empty = MockServer::start().await;
         mount_payload(&down, 500).await;
         mount_payload(&empty, 204).await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![down.uri(), empty.uri()])).unwrap();
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![down.uri(), empty.uri()])).unwrap();
         let result = manager
             .query_first_prefer_some_inner(
                 "get_payload_attestation_data",
@@ -16845,7 +16929,7 @@ mod tests {
             "http://127.0.0.1:8".to_string(),
             "http://127.0.0.1:7".to_string(),
         ];
-        let manager = BnManager::new(BnManagerConfig::new(urls.to_vec())).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(urls.to_vec())).unwrap();
         let err = manager
             .query_first_prefer_some_inner(
                 "get_payload_attestation_data",
@@ -16872,7 +16956,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
 
-        let manager = BnManager::new(BnManagerConfig::new(urls.to_vec())).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(urls.to_vec())).unwrap();
         let result = manager
             .query_first_prefer_some_inner(
                 "get_payload_attestation_data",
@@ -16944,7 +17028,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_quorum_stops_at_the_time_limit_without_a_health_error() {
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let honest = quorum_header(99, 1);
         let answers = Arc::new(move |port: char| (port == '9').then_some(Ok(honest)));
         let start = tokio::time::Instant::now();
@@ -16954,7 +17038,7 @@ mod tests {
         let rates = error_rates(&manager).await;
         assert_eq!(rates, vec![0.0, 0.0], "a slow node is not a health error");
 
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(3))).unwrap();
         let answers = Arc::new(|port: char| {
             (port != '7').then(|| Err(BeaconError::ApiError { status: 404, message: "x".into() }))
         });
@@ -16962,7 +17046,7 @@ mod tests {
         assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
 
         let urls: Vec<String> = ["9", "8", "6"].map(|p| format!("http://127.0.0.1:{p}")).to_vec();
-        let manager = BnManager::new(BnManagerConfig::new(urls)).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(urls)).unwrap();
         let late = quorum_header(99, 1);
         let answers = Arc::new(move |port: char| {
             Some(if port == '6' {
@@ -16974,11 +17058,11 @@ mod tests {
         let err = header_quorum_of(&manager, "99", answers).await.expect_err("a late block");
         assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
 
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let err = header_quorum_of(&manager, "99", Arc::new(|_| None)).await.unwrap_err();
         assert!(matches!(err, BeaconError::OperationTimeout { .. }), "{err:?}");
 
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(1))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(1))).unwrap();
         let past = tokio::time::Instant::now();
         let err = manager
             .query_header_quorum("99", 100, past, &|_| {
@@ -17007,7 +17091,7 @@ mod tests {
             || BeaconError::ParseError("execution_optimistic header is unchecked".into()),
         ];
         for failure in failures {
-            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(3))).unwrap();
             let answers = Arc::new(move |port: char| {
                 Some(if port == '7' { Err(failure()) } else { not_found_reply() })
             });
@@ -17024,18 +17108,18 @@ mod tests {
             Some(if port == '9' { Ok(late) } else { not_found_reply() })
         });
         for nodes in [3, 2] {
-            let manager = BnManager::new(BnManagerConfig::new(quorum_urls(nodes))).unwrap();
+            let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(nodes))).unwrap();
             let result = header_quorum_of(&manager, "99", Arc::clone(&answers)).await.unwrap();
             assert_eq!(result, crate::CheckedHeader::Unconfirmed);
             assert_eq!(health_of(&manager).await, vec![(0.0, None); nodes], "{nodes} nodes");
         }
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let result =
             header_quorum_of(&manager, "99", Arc::new(|_| Some(not_found_reply()))).await.unwrap();
         assert_eq!(result, crate::CheckedHeader::NotFound);
         assert_eq!(health_of(&manager).await, vec![(0.0, None); 2], "a 404 is not a success");
 
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(3))).unwrap();
         let answers = Arc::new(move |port: char| {
             Some(if port == '9' { not_found_reply() } else { Ok(late) })
         });
@@ -17048,7 +17132,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_quorum_marks_an_outvoted_node_and_a_wrong_slot_header() {
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(3))).unwrap();
         let honest = quorum_header(99, 1);
         let answers = Arc::new(move |port: char| {
             Some(Ok(if port == '9' { quorum_header(99, 2) } else { honest }))
@@ -17059,7 +17143,7 @@ mod tests {
         assert!(rates[0] > 0.0, "an outvoted node gets a health error: {rates:?}");
         assert_eq!(&rates[1..], &[0.0, 0.0]);
 
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let answers = Arc::new(move |port: char| {
             Some(Ok(if port == '9' { quorum_header(90, 2) } else { honest }))
         });
@@ -17072,7 +17156,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_quorum_returns_when_two_nodes_agree_while_the_first_hangs() {
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(3))).unwrap();
         let honest = quorum_header(99, 1);
         let answers = Arc::new(move |port: char| (port != '9').then_some(Ok(honest)));
         let result =
@@ -17084,7 +17168,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_quorum_does_not_let_one_node_decide_when_two_are_asked() {
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap();
         let answers = Arc::new(|port: char| {
             Some(Ok(if port == '9' { quorum_header(99, 2) } else { quorum_header(99, 1) }))
         });
@@ -17105,7 +17189,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_quorum_with_one_node_keeps_its_answer() {
-        let manager = BnManager::new(BnManagerConfig::new(quorum_urls(1))).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(quorum_urls(1))).unwrap();
         let wrong = quorum_header(90, 3);
         let answers = Arc::new(move |_| Some(Ok(wrong)));
         let result = header_quorum_of(&manager, "99", answers).await.unwrap();
@@ -17114,7 +17198,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn header_quorum_drops_the_vote_of_a_node_revoked_in_flight() {
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap());
+        let manager = Arc::new(BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap());
         let honest = quorum_header(99, 1);
         let revoker = Arc::clone(&manager);
         let answers = Arc::new(move |port: char| {
@@ -17130,7 +17214,7 @@ mod tests {
     /// Nodes `:9` and `:8` return 404. Node `:7` never answers, and it is revoked.
     #[tokio::test(start_paused = true)]
     async fn header_quorum_ignores_a_silent_node_that_is_revoked() {
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(3))).unwrap());
+        let manager = Arc::new(BnManager::for_test(BnManagerConfig::new(quorum_urls(3))).unwrap());
         let revoker = Arc::clone(&manager);
         let answers = Arc::new(move |port: char| {
             if port == '7' {
@@ -17161,7 +17245,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_first_does_not_count_a_404_from_a_node_revoked_in_flight() {
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap());
+        let manager = Arc::new(BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap());
         let op = revoked_404_op::<u64>(Arc::clone(&manager));
         let err = manager
             .query_first_inner("get_block_header", BnRole::All, HealthTier::Unsynced, None, &op)
@@ -17169,7 +17253,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BeaconError::RevokedInFlight), "{err:?}");
 
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap());
+        let manager = Arc::new(BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap());
         let prefer_some = revoked_404_op::<Option<u64>>(Arc::clone(&manager));
         let err = manager
             .query_first_prefer_some_inner(
@@ -17183,7 +17267,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BeaconError::RevokedInFlight), "{err:?}");
 
-        let manager = Arc::new(BnManager::new(BnManagerConfig::new(quorum_urls(2))).unwrap());
+        let manager = Arc::new(BnManager::for_test(BnManagerConfig::new(quorum_urls(2))).unwrap());
         let op = revoked_404_op::<u64>(Arc::clone(&manager));
         let err = manager
             .query_failover_inner(
@@ -17219,7 +17303,8 @@ mod tests {
                 .await;
         }
         let manager =
-            BnManager::new(BnManagerConfig::new(vec![optimistic.uri(), verified.uri()])).unwrap();
+            BnManager::for_test(BnManagerConfig::new(vec![optimistic.uri(), verified.uri()]))
+                .unwrap();
         let root = manager.get_block_root("40").await.expect("the verified node answers");
         assert_eq!(root.data.root, format!("0x{}", "bb".repeat(32)));
         assert_eq!(root.execution_optimistic, Some(false));
@@ -17232,7 +17317,7 @@ mod tests {
             ["http://bn.example", "http://bn.example:80"],
             ["https://bn.example/api/", "https://BN.example:443/api"],
         ] {
-            let err = BnManager::new(BnManagerConfig::new(pair.map(String::from).to_vec()))
+            let err = BnManager::for_test(BnManagerConfig::new(pair.map(String::from).to_vec()))
                 .err()
                 .unwrap_or_else(|| panic!("{pair:?} names one node two times"));
             match err {
@@ -17247,7 +17332,7 @@ mod tests {
             ["http://bn.example:5052", "https://bn.example:5052"],
             ["http://bn.example/a", "http://bn.example/b"],
         ] {
-            BnManager::new(BnManagerConfig::new(pair.map(String::from).to_vec()))
+            BnManager::for_test(BnManagerConfig::new(pair.map(String::from).to_vec()))
                 .unwrap_or_else(|err| panic!("{pair:?} are two nodes: {err}"));
         }
     }
@@ -17338,7 +17423,7 @@ mod tests {
         let mut config = BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string(), node_b.uri()]);
         config.roles = vec![HashSet::from([BnRole::Proposal]), HashSet::from([BnRole::Submission])];
         let manager =
-            Arc::new(BnManager::new(config).expect("The beacon node manager must start."));
+            Arc::new(BnManager::for_test(config).expect("The beacon node manager must start."));
         let watch = BeaconNodeClient::revocation_watch(manager.as_ref());
 
         let subscriptions = [committee_subscription()];
@@ -17423,7 +17508,7 @@ mod tests {
         let mut config = BnManagerConfig::new(nodes.iter().map(MockServer::uri).collect());
         config.broadcast_topics.subscriptions = false;
         let manager =
-            Arc::new(BnManager::new(config).expect("The beacon node manager must start."));
+            Arc::new(BnManager::for_test(config).expect("The beacon node manager must start."));
         assert!(cell.set(Arc::clone(&manager)).is_ok(), "The mock nodes must get the manager.");
         let watch = BeaconNodeClient::revocation_watch(manager.as_ref());
 
@@ -17497,7 +17582,7 @@ mod tests {
         ];
         config.broadcast_topics.subscriptions = false;
         let manager =
-            Arc::new(BnManager::new(config).expect("The beacon node manager must start."));
+            Arc::new(BnManager::for_test(config).expect("The beacon node manager must start."));
         assert!(cell.set(Arc::clone(&manager)).is_ok(), "The mock nodes must get the manager.");
         let watch = BeaconNodeClient::revocation_watch(manager.as_ref());
         let subscriptions = [committee_subscription()];
@@ -17560,7 +17645,7 @@ mod tests {
             HashSet::from([BnRole::Aggregation]),
         ];
         let manager =
-            Arc::new(BnManager::new(config).expect("The beacon node manager must start."));
+            Arc::new(BnManager::for_test(config).expect("The beacon node manager must start."));
         let watch = BeaconNodeClient::revocation_watch(manager.as_ref());
 
         let held = HeldPermits::take(&manager, BnRole::Proposal).await;
@@ -17611,7 +17696,7 @@ mod tests {
                 .await;
         }
         let config = BnManagerConfig::new(vec![node_a.uri(), node_b.uri()]);
-        let manager = BnManager::new(config).expect("The beacon node manager must start.");
+        let manager = BnManager::for_test(config).expect("The beacon node manager must start.");
         let watch = BeaconNodeClient::revocation_watch(&manager);
         let subscriptions = [committee_subscription()];
         let limit = 2 * fan_out::MAX_INFLIGHT_PER_BN;
@@ -17656,7 +17741,7 @@ mod tests {
                 .await;
         }
         let config = BnManagerConfig::new(nodes.iter().map(MockServer::uri).collect());
-        let manager = BnManager::new(config).expect("The beacon node manager must start.");
+        let manager = BnManager::for_test(config).expect("The beacon node manager must start.");
         let watch = BeaconNodeClient::revocation_watch(&manager);
 
         let sent = manager
@@ -17704,7 +17789,7 @@ mod tests {
             config.roles = vec![send.clone(), send, HashSet::from([BnRole::Aggregation])];
             config.broadcast_topics.subscriptions = broadcast;
             let preparation = Duration::from_millis(200);
-            let manager = BnManager::new(config)
+            let manager = BnManager::for_test(config)
                 .expect("The beacon node manager must start.")
                 .with_operation_timeouts(OperationTimeouts { preparation, ..Default::default() });
             let watch = BeaconNodeClient::revocation_watch(&manager);
@@ -17772,7 +17857,7 @@ mod tests {
         let aggregation = HashSet::from([BnRole::Aggregation]);
         config.roles = vec![HashSet::from([BnRole::All]), aggregation.clone(), aggregation];
         config.broadcast_topics.subscriptions = false;
-        let manager = BnManager::new(config).expect("The beacon node manager must start.");
+        let manager = BnManager::for_test(config).expect("The beacon node manager must start.");
         let permits = Arc::clone(&manager.subscription_attempts);
         let subs = [committee_subscription()];
         let posts = || async {
@@ -17838,7 +17923,7 @@ mod tests {
         for broadcast in [true, false] {
             let mut config = BnManagerConfig::new(vec![node.uri()]);
             config.broadcast_topics.subscriptions = broadcast;
-            let manager = BnManager::new(config).expect("The beacon node manager must start.");
+            let manager = BnManager::for_test(config).expect("The beacon node manager must start.");
             manager.regrant_after_selection.store(true, Ordering::SeqCst);
             let (subs, watch) = ([committee_subscription()], DutyFence::open());
             let outcome = manager.submit_beacon_committee_subscriptions_fenced(&subs, &watch).await;
@@ -17874,7 +17959,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string(SYNCED_SAMPLE))
             .mount(&node)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![node.uri()]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![node.uri()]))
             .expect("The manager must start.");
         let selected = manager.role_matching_indices(BnRole::Attestation);
         assert_eq!(selected, [0], "The admitted node must be selected.");
@@ -17905,7 +17990,7 @@ mod tests {
     fn duty_fence_now_reads_the_generation_before_the_admitted_bits() {
         for nodes in [1usize, 2] {
             let urls = (0..nodes).map(|port| format!("http://127.0.0.1:{}", 1 + port)).collect();
-            let manager = BnManager::new(BnManagerConfig::new(urls)).expect("manager");
+            let manager = BnManager::for_test(BnManagerConfig::new(urls)).expect("manager");
             manager.revoke_between_fence_samples.store(true, Ordering::SeqCst);
 
             let fence = BeaconNodeClient::duty_fence(&manager);

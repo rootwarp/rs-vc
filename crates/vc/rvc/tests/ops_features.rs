@@ -21,7 +21,7 @@ mod proposer_nodes {
 
         let endpoints = config.proposer_nodes.clone();
         let bn_config = BnManagerConfig::new(endpoints);
-        let manager = BnManager::new(bn_config);
+        let manager = BnManager::for_test(bn_config);
         assert!(manager.is_ok(), "proposer BnManager should be created from config");
     }
 
@@ -784,8 +784,8 @@ mod composition {
         let main_config = BnManagerConfig::new(config.effective_beacon_nodes());
         let proposer_config = BnManagerConfig::new(proposer_endpoints);
 
-        assert!(BnManager::new(main_config).is_ok());
-        assert!(BnManager::new(proposer_config).is_ok());
+        assert!(BnManager::for_test(main_config).is_ok());
+        assert!(BnManager::for_test(proposer_config).is_ok());
     }
 
     #[tokio::test]

@@ -681,7 +681,7 @@ async fn test_detached_broadcast_to_slow_bn_finishes_before_shutdown() {
             ..OperationTimeouts::default()
         };
         let manager = Arc::new(
-            bn_manager::BnManager::new(bn_manager::BnManagerConfig::new(vec![fast, slow]))
+            bn_manager::BnManager::for_test(bn_manager::BnManagerConfig::new(vec![fast, slow]))
                 .expect("manager")
                 .with_operation_timeouts(timeouts),
         );

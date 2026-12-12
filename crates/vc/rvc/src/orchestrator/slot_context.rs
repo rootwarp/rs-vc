@@ -1480,7 +1480,7 @@ mod tests {
     }
 
     fn manager_for(endpoints: Vec<String>) -> bn_manager::BnManager {
-        bn_manager::BnManager::new(bn_manager::BnManagerConfig::new(endpoints)).unwrap()
+        bn_manager::BnManager::for_test(bn_manager::BnManagerConfig::new(endpoints)).unwrap()
     }
 
     async fn header_paths(server: &wiremock::MockServer) -> Vec<String> {

@@ -81,7 +81,8 @@ async fn attester_duties_cached_from_before_a_revocation_are_not_served() {
     let first = attester_bn(FIRST_ROOT, SLOT, &pubkey_hex).await;
     let second = attester_bn(SECOND_ROOT, SECOND_SLOT, &pubkey_hex).await;
     let bn_manager = Arc::new(
-        BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager"),
+        BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+            .expect("manager"),
     );
     let tracker = production_tracker(&bn_manager, pubkey);
 
@@ -145,7 +146,8 @@ impl ProposerBns {
         let first = proposer_bn(FIRST_ROOT, SLOT, &pubkey_hex).await;
         let second = proposer_bn(SECOND_ROOT, SECOND_SLOT, &pubkey_hex).await;
         let bn_manager = Arc::new(
-            BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager"),
+            BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+                .expect("manager"),
         );
         let tracker = production_tracker(&bn_manager, pubkey);
         Self { first, second, bn_manager, tracker }
@@ -280,7 +282,8 @@ async fn ptc_and_sync_duties_cached_before_a_revocation_are_not_served() {
     let first = ptc_and_sync_bn(FIRST_ROOT, &pubkey_hex).await;
     let second = ptc_and_sync_bn(SECOND_ROOT, &pubkey_hex).await;
     let bn_manager = Arc::new(
-        BnManager::new(BnManagerConfig::new(vec![first.uri(), second.uri()])).expect("manager"),
+        BnManager::for_test(BnManagerConfig::new(vec![first.uri(), second.uri()]))
+            .expect("manager"),
     );
     let tracker = production_tracker(&bn_manager, pubkey);
 

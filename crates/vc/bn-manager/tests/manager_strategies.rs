@@ -18,27 +18,32 @@ use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use rvc_bn_manager::metrics::{RVC_BN_CAPABILITY_STATE, RVC_PROPOSER_BN_LATENCY_MS};
 use rvc_bn_manager::types::bn_capability;
 use rvc_bn_manager::{
     AttestationApi, AttestationData, BeaconError, BeaconNodeClient, BlockProducer, BnManager,
-    BnManagerConfig, BnRole, BnSyncDetail, BnSyncStatus, BuilderConfig, Checkpoint, DutiesProvider,
-    FeeRecipientPolicy, LivenessApi, NodeStatusApi, OperationTimeouts, PayloadAttestationApi,
-    ProduceDuty, Propagator, ShapeConstraint, SignedBeaconBlock, SignedBlindedBeaconBlock,
-    SingleAttestation, SubmitAttestationResult, SyncCommitteeApi, SyncCommitteeSubscription,
-    VersionedAttestation, VersionedSignedAggregateAndProof,
+    BnManagerConfig, BnManagerMetrics, BnRole, BnSyncDetail, BnSyncStatus, BuilderConfig,
+    Checkpoint, DutiesProvider, FeeRecipientPolicy, LivenessApi, NodeStatusApi, OperationTimeouts,
+    PayloadAttestationApi, ProduceDuty, Propagator, ShapeConstraint, SignedBeaconBlock,
+    SignedBlindedBeaconBlock, SingleAttestation, SubmitAttestationResult, SyncCommitteeApi,
+    SyncCommitteeSubscription, VersionedAttestation, VersionedSignedAggregateAndProof,
 };
 
 // -- Helper --
 
 fn make_manager(endpoint: &str) -> BnManager {
     let config = BnManagerConfig::new(vec![endpoint.to_string()]);
-    BnManager::new(config).unwrap()
+    BnManager::for_test(config).unwrap()
 }
 
 fn make_multi_manager(endpoints: &[&str]) -> BnManager {
     let config = BnManagerConfig::new(endpoints.iter().map(|e| e.to_string()).collect());
-    BnManager::new(config).unwrap()
+    BnManager::for_test(config).unwrap()
+}
+
+/// A manager whose metrics a test reads from `registry`.
+fn manager_on(registry: &common_metrics::Registry, endpoints: &[&str]) -> BnManager {
+    let config = BnManagerConfig::new(endpoints.iter().map(|e| e.to_string()).collect());
+    BnManager::new(config, BnManagerMetrics::register(registry).expect("register")).unwrap()
 }
 
 /// A peer's publish can arrive on the drain after the call returns.
@@ -1250,7 +1255,7 @@ fn produce_block_v3_ok(value: &str) -> ResponseTemplate {
 
 fn manager_with_block_budget(endpoints: &[&str], budget: Duration) -> BnManager {
     let config = BnManagerConfig::new(endpoints.iter().map(|e| e.to_string()).collect());
-    BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         block_production: budget,
         ..OperationTimeouts::default()
     })
@@ -1537,16 +1542,12 @@ async fn all_rejected_round_names_the_reject_reasons() {
         .mount(&proposer_bn)
         .await;
 
-    let manager = manager_with_block_budget(
-        &[&slot_bn.uri(), &proposer_bn.uri()],
-        Duration::from_millis(400),
-    );
-    let slot_before = rvc_bn_manager::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL
-        .with_label_values(&["slot"])
-        .get();
-    let proposer_before = rvc_bn_manager::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL
-        .with_label_values(&["proposer"])
-        .get();
+    let registry = common_metrics::Registry::new();
+    let manager = manager_on(&registry, &[&slot_bn.uri(), &proposer_bn.uri()])
+        .with_operation_timeouts(OperationTimeouts {
+            block_production: Duration::from_millis(400),
+            ..OperationTimeouts::default()
+        });
     let err = manager
         .produce_block_v3_for_duty(1, "0xrandao", None, None, deneb_fee_duty([0x11; 20]))
         .await
@@ -1555,14 +1556,11 @@ async fn all_rejected_round_names_the_reject_reasons() {
         err.to_string(),
         "produce_block_v3: all candidates rejected: bn 0 slot, bn 1 proposer"
     );
-    let slot_after = rvc_bn_manager::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL
-        .with_label_values(&["slot"])
-        .get();
-    let proposer_after = rvc_bn_manager::metrics::RVC_BN_PRODUCE_CANDIDATES_REJECTED_TOTAL
-        .with_label_values(&["proposer"])
-        .get();
-    assert!(slot_after > slot_before, "slot rejects are counted");
-    assert!(proposer_after > proposer_before, "proposer rejects are counted");
+    let scrape = registry.encode().expect("encode");
+    for reason in ["slot", "proposer"] {
+        let sample = format!("rvc_bn_produce_candidates_rejected_total{{reason=\"{reason}\"}} 1\n");
+        assert!(scrape.contains(&sample), "{reason} rejects are counted: {scrape}");
+    }
 }
 
 /// A higher-value candidate with the wrong fee recipient ranks below a
@@ -2155,7 +2153,7 @@ async fn test_produce_block_v4_timeout_failsover_within_block_production_budget(
         .await;
 
     let config = BnManagerConfig::new(vec![primary.uri(), secondary.uri()]);
-    let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    let manager = BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         block_production: budget,
         ..OperationTimeouts::default()
     });
@@ -2243,7 +2241,7 @@ async fn test_produce_block_v4_4xx_does_not_failover() {
         );
         let ep = trackers[0].endpoint().to_string();
         assert_eq!(
-            capability_state(&ep, bn_capability::PRODUCE_BLOCK_V4),
+            capability_state(&manager, &ep, bn_capability::PRODUCE_BLOCK_V4),
             1,
             "400 must not publish capability 0"
         );
@@ -2372,7 +2370,7 @@ async fn test_produce_block_v4_429_does_not_sleep_into_timeout_failover() {
         .await;
 
     let config = BnManagerConfig::new(vec![primary.uri(), secondary.uri()]);
-    let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    let manager = BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         block_production: budget,
         ..OperationTimeouts::default()
     });
@@ -2421,8 +2419,9 @@ async fn test_produce_block_v4_tries_higher_health_score_first() {
     assert_eq!(low.received_requests().await.unwrap().len(), 0);
 }
 
-fn capability_state(endpoint: &str, capability: &str) -> i64 {
-    RVC_BN_CAPABILITY_STATE.with_label_values(&[endpoint, capability]).get()
+fn capability_state(manager: &BnManager, endpoint: &str, capability: &str) -> i64 {
+    let family = manager.metrics().beacon_metrics().bn_capability_state();
+    family.with_label_values(&[endpoint, capability]).get()
 }
 
 async fn v3_request_count(bn: &MockServer) -> usize {
@@ -2456,7 +2455,7 @@ async fn test_produce_block_v4_404_excludes_bn_from_next_selection() {
     let manager = make_multi_manager(&[&missing.uri(), &ok.uri()]);
     let missing_ep = manager.health_trackers().read().await[0].endpoint().to_string();
     assert_eq!(
-        capability_state(&missing_ep, bn_capability::PRODUCE_BLOCK_V4),
+        capability_state(&manager, &missing_ep, bn_capability::PRODUCE_BLOCK_V4),
         1,
         "gauge starts capable so a later 0 is a real transition"
     );
@@ -2478,7 +2477,7 @@ async fn test_produce_block_v4_404_excludes_bn_from_next_selection() {
         assert!(!trackers[0].is_capable(bn_capability::PRODUCE_BLOCK_V4));
     }
     assert_eq!(
-        capability_state(&missing_ep, bn_capability::PRODUCE_BLOCK_V4),
+        capability_state(&manager, &missing_ep, bn_capability::PRODUCE_BLOCK_V4),
         0,
         "404 must publish capability 0 after a 1→0 transition"
     );
@@ -2512,7 +2511,7 @@ async fn v4_status_excludes_from_next_selection(status: u16) {
 
     let manager = make_multi_manager(&[&missing.uri(), &ok.uri()]);
     let missing_ep = manager.health_trackers().read().await[0].endpoint().to_string();
-    assert_eq!(capability_state(&missing_ep, bn_capability::PRODUCE_BLOCK_V4), 1);
+    assert_eq!(capability_state(&manager, &missing_ep, bn_capability::PRODUCE_BLOCK_V4), 1);
 
     let first =
         manager.produce_block_v4(slot, "0xrandao", None, &BuilderConfig::default()).await.unwrap();
@@ -2528,7 +2527,7 @@ async fn v4_status_excludes_from_next_selection(status: u16) {
         assert!(trackers[0].is_healthy());
     }
     assert_eq!(
-        capability_state(&missing_ep, bn_capability::PRODUCE_BLOCK_V4),
+        capability_state(&manager, &missing_ep, bn_capability::PRODUCE_BLOCK_V4),
         0,
         "{status} must publish capability 0"
     );
@@ -2703,7 +2702,7 @@ async fn test_produce_block_v4_200_clears_capability_and_is_selectable() {
             "a subsequent 200 must clear the sticky capability flag"
         );
     }
-    assert_eq!(capability_state(&endpoint, bn_capability::PRODUCE_BLOCK_V4), 1);
+    assert_eq!(capability_state(&manager, &endpoint, bn_capability::PRODUCE_BLOCK_V4), 1);
 
     let still = manager
         .produce_block_v4(slot_ok, "0xrandao", None, &BuilderConfig::default())
@@ -2963,7 +2962,7 @@ async fn test_optional_post_server_and_transport_errors_enter_the_health_window(
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
             .mount(&slow)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![slow.uri()]))
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![slow.uri()]))
             .unwrap()
             .with_operation_timeouts(OperationTimeouts {
                 preparation: Duration::from_millis(100),
@@ -3014,7 +3013,7 @@ async fn test_produce_block_v4_gap_publishes_zero_without_a_health_error() {
             assert!(!trackers[0].is_capable(bn_capability::PRODUCE_BLOCK_V4), "{status}");
         }
         assert_eq!(
-            capability_state(&endpoint, bn_capability::PRODUCE_BLOCK_V4),
+            capability_state(&manager, &endpoint, bn_capability::PRODUCE_BLOCK_V4),
             0,
             "{status}: the v4 gap must publish capability 0"
         );
@@ -3027,7 +3026,11 @@ async fn test_produce_block_v4_gap_publishes_zero_without_a_health_error() {
         assert!(
             manager.health_trackers().read().await[0].is_capable(bn_capability::PRODUCE_BLOCK_V4)
         );
-        assert_eq!(capability_state(&endpoint, bn_capability::PRODUCE_BLOCK_V4), 1, "{status}");
+        assert_eq!(
+            capability_state(&manager, &endpoint, bn_capability::PRODUCE_BLOCK_V4),
+            1,
+            "{status}"
+        );
     }
 }
 
@@ -3336,7 +3339,7 @@ async fn test_submit_sync_committee_subscriptions_query_first_when_broadcast_off
 
     let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
     config.broadcast_topics.subscriptions = false;
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
     let result =
         manager.submit_sync_committee_subscriptions(&[sync_committee_subscription()]).await;
     assert!(matches!(result, Ok(())), "{result:?}");
@@ -3377,7 +3380,7 @@ async fn test_submit_sync_committee_subscriptions_uses_the_submission_role() {
         ]),
         role_set(BnRole::Submission),
     ];
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
     let result =
         manager.submit_sync_committee_subscriptions(&[sync_committee_subscription()]).await;
     assert!(
@@ -4403,7 +4406,7 @@ async fn test_operation_timeout_fires_on_slow_bn() {
         .await;
 
     let config = BnManagerConfig::new(vec![server.uri()]);
-    let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    let manager = BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         attestation_fetch: Duration::from_millis(100),
         ..OperationTimeouts::default()
     });
@@ -4465,7 +4468,7 @@ async fn test_operation_timeout_on_block_production() {
         .await;
 
     let config = BnManagerConfig::new(vec![server.uri()]);
-    let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    let manager = BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         block_production: Duration::from_millis(100),
         ..OperationTimeouts::default()
     });
@@ -4494,7 +4497,7 @@ async fn test_operation_timeout_on_duty_fetch() {
         .await;
 
     let config = BnManagerConfig::new(vec![server.uri()]);
-    let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    let manager = BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         duty_fetch: Duration::from_millis(100),
         ..OperationTimeouts::default()
     });
@@ -4914,7 +4917,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.sync_committee = true;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_sync_committee_messages(&[]).await.is_ok());
         poll_received(&bn1, "POST", "/eth/v1/beacon/pool/sync_committees", 1).await;
         poll_received(&bn2, "POST", "/eth/v1/beacon/pool/sync_committees", 1).await;
@@ -4936,7 +4939,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .await;
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.sync_committee = false;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_sync_committee_messages(&[]).await.is_ok());
     }
 
@@ -4954,7 +4957,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.subscriptions = true;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_beacon_committee_subscriptions(&[]).await.is_ok());
         poll_received(&bn1, "POST", "/eth/v1/validator/beacon_committee_subscriptions", 1).await;
         poll_received(&bn2, "POST", "/eth/v1/validator/beacon_committee_subscriptions", 1).await;
@@ -4976,7 +4979,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .await;
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.subscriptions = false;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_beacon_committee_subscriptions(&[]).await.is_ok());
     }
 
@@ -4995,7 +4998,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.attestations = true;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_attestation(&empty_atts).await.is_ok());
         poll_received(&bn1, "POST", "/eth/v2/beacon/pool/attestations", 1).await;
         poll_received(&bn2, "POST", "/eth/v2/beacon/pool/attestations", 1).await;
@@ -5017,7 +5020,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .await;
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.attestations = false;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_attestation(&empty_atts).await.is_ok());
     }
 
@@ -5035,7 +5038,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.attestations = true;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_payload_attestations(&[]).await.is_ok());
         poll_received(&bn1, "POST", "/eth/v1/beacon/pool/payload_attestations", 1).await;
         poll_received(&bn2, "POST", "/eth/v1/beacon/pool/payload_attestations", 1).await;
@@ -5057,7 +5060,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .await;
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.attestations = false;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.submit_payload_attestations(&[]).await.is_ok());
     }
 
@@ -5072,7 +5075,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .expect(1)
             .mount(&bn)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![bn.uri()])).unwrap();
+        let manager = BnManager::for_test(BnManagerConfig::new(vec![bn.uri()])).unwrap();
         assert!(manager.publish_block(&signed, "deneb", None).await.is_ok());
         let requests = bn.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
@@ -5098,7 +5101,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.blocks = true;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.publish_block(&signed, "deneb", None).await.is_ok());
         poll_received(&bn1, "POST", "/eth/v2/beacon/blocks", 1).await;
         poll_received(&bn2, "POST", "/eth/v2/beacon/blocks", 1).await;
@@ -5120,7 +5123,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .await;
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.blocks = false;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.publish_block(&signed, "deneb", None).await.is_ok());
     }
 
@@ -5140,7 +5143,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
         }
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.blocks = true;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         let body_before = blinded.message.body.clone();
         assert!(manager.publish_blinded_block(&blinded, "deneb").await.is_ok());
         assert_eq!(blinded.message.body, body_before);
@@ -5172,7 +5175,7 @@ async fn test_submit_helper_respects_each_broadcast_topic_flag() {
             .await;
         let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
         config.broadcast_topics.blocks = false;
-        let manager = BnManager::new(config).unwrap();
+        let manager = BnManager::for_test(config).unwrap();
         assert!(manager.publish_blinded_block(&blinded, "deneb").await.is_ok());
     }
 }
@@ -5188,7 +5191,7 @@ async fn publish_blinded_block_rejects_unsupported_forks_and_invalid_ssz_before_
         .await;
     let mut config = BnManagerConfig::new(vec![bn.uri()]);
     config.broadcast_topics.blocks = true;
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
     let signed = sample_signed_blinded_block();
 
     for version in ["phase0", "altair", "bellatrix", "capella", "DENEB", ""] {
@@ -5243,7 +5246,7 @@ async fn concurrent_blinded_publishes_keep_each_body() {
         .await;
     let mut config = BnManagerConfig::new(vec![bn.uri()]);
     config.broadcast_topics.blocks = false;
-    let manager = Arc::new(BnManager::new(config).unwrap());
+    let manager = Arc::new(BnManager::for_test(config).unwrap());
     let deneb = sample_signed_blinded_block();
     let electra = SignedBlindedBeaconBlock {
         message: eth_types::external_vector_electra_blinded_block(),
@@ -5321,7 +5324,7 @@ async fn submit_attestation_attributed_prefers_a_later_complete_success() {
 
     let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
     config.broadcast_topics.attestations = true;
-    let manager = Arc::new(BnManager::new(config).unwrap());
+    let manager = Arc::new(BnManager::for_test(config).unwrap());
     let attestation = VersionedAttestation::Electra(vec![SingleAttestation {
         committee_index: 0,
         attester_index: 7,
@@ -5382,7 +5385,7 @@ async fn submit_attestation_attributed_names_the_query_first_bn() {
 
     let mut config = BnManagerConfig::new(vec![bn1.uri(), bn2.uri()]);
     config.broadcast_topics.attestations = false;
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
     let (reported_by, result) = manager
         .submit_attestation_attributed(&VersionedAttestation::Electra(vec![]))
         .await
@@ -5498,7 +5501,7 @@ async fn test_broadcast_reaches_only_the_matching_role() {
     let mut config = BnManagerConfig::new(vec![attestation_bn.uri(), block_bn.uri(), all_bn.uri()]);
     config.roles =
         vec![role_set(BnRole::Attestation), role_set(BnRole::Proposal), role_set(BnRole::All)];
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
 
     let empty = VersionedAttestation::Electra(vec![]);
     let (result, tried) = with_broadcast_tried(manager.submit_attestation(&empty)).await;
@@ -5562,7 +5565,7 @@ async fn test_broadcast_falls_back_to_all_role_when_no_bn_matches() {
 
     let mut config = BnManagerConfig::new(vec![proposal_bn.uri(), all_bn.uri()]);
     config.roles = vec![role_set(BnRole::Proposal), role_set(BnRole::All)];
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
 
     let empty = VersionedAttestation::Electra(vec![]);
     let (result, tried) = with_broadcast_tried(manager.submit_attestation(&empty)).await;
@@ -5576,7 +5579,7 @@ async fn test_broadcast_falls_back_to_all_role_when_no_bn_matches() {
     mount_attestation_publish(&only_b, 0).await;
     let mut config = BnManagerConfig::new(vec![only_a.uri(), only_b.uri()]);
     config.roles = vec![role_set(BnRole::Proposal), role_set(BnRole::SyncCommittee)];
-    let manager = BnManager::new(config).unwrap();
+    let manager = BnManager::for_test(config).unwrap();
     let (result, tried) = with_broadcast_tried(manager.submit_attestation(&empty)).await;
     match result {
         Err(BeaconError::NoEligibleBn { operation, role }) => {
@@ -5624,15 +5627,14 @@ async fn test_broadcast_is_not_health_score_filtered() {
 // DSR-2.3: rvc_proposer_bn_latency_ms observes proposer BN RPCs
 // ===================================================================
 
-fn proposer_bn_latency_count(endpoint: &str) -> u64 {
-    RVC_PROPOSER_BN_LATENCY_MS.with_label_values(&[endpoint]).get_sample_count()
-}
-
-fn proposer_bn_latency_family_has_samples() -> bool {
-    metrics::REGISTRY.gather().iter().any(|mf| {
-        mf.name() == "rvc_proposer_bn_latency_ms"
-            && mf.get_metric().iter().any(|m| m.get_histogram().get_sample_count() > 0)
-    })
+/// Samples of `rvc_proposer_bn_latency_ms` for `endpoint` on a scrape of `registry`.
+fn proposer_bn_latency_count(registry: &common_metrics::Registry, endpoint: &str) -> u64 {
+    let families = registry.gather();
+    let family = families.iter().find(|family| family.name() == "rvc_proposer_bn_latency_ms");
+    let mut samples = family.into_iter().flat_map(|family| family.get_metric());
+    samples
+        .find(|sample| sample.get_label().iter().any(|label| label.value() == endpoint))
+        .map_or(0, |sample| sample.get_histogram().get_sample_count())
 }
 
 /// DSR-2.3 / #382: exercising `produce_block_v3` must bump
@@ -5657,32 +5659,20 @@ async fn test_produce_block_v3_observes_proposer_bn_latency_ms() {
         .await;
 
     let endpoint = server.uri();
-    let manager = make_manager(&endpoint);
-
-    let count_before = proposer_bn_latency_count(&endpoint);
+    let registry = common_metrics::Registry::new();
+    let manager = manager_on(&registry, &[&endpoint]);
 
     manager.produce_block_v3(1, "0xrandao", None, None).await.expect("produce_block_v3");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let count_after = loop {
-        let count_after = proposer_bn_latency_count(&endpoint);
-        if count_after > count_before {
-            break count_after;
-        }
+    while proposer_bn_latency_count(&registry, &endpoint) == 0 {
         assert!(
             std::time::Instant::now() < deadline,
-            "produce_block_v3 must observe rvc_proposer_bn_latency_ms; before={count_before}, after={count_after}"
+            "produce_block_v3 must observe rvc_proposer_bn_latency_ms"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    assert!(
-        count_after > count_before,
-        "produce_block_v3 must observe rvc_proposer_bn_latency_ms; before={count_before}, after={count_after}"
-    );
-    assert!(
-        proposer_bn_latency_family_has_samples(),
-        "rvc_proposer_bn_latency_ms must expose histogram samples on gather (not HELP/TYPE-only)"
-    );
+    }
+    assert_eq!(proposer_bn_latency_count(&registry, &endpoint), 1);
 }
 
 /// Non-proposer RPCs must not pollute the proposer BN latency histogram.
@@ -5697,14 +5687,14 @@ async fn test_get_genesis_does_not_observe_proposer_bn_latency_ms() {
         .await;
 
     let endpoint = server.uri();
-    let manager = make_manager(&endpoint);
-    let count_before = proposer_bn_latency_count(&endpoint);
+    let registry = common_metrics::Registry::new();
+    let manager = manager_on(&registry, &[&endpoint]);
 
     manager.get_genesis().await.expect("get_genesis");
 
     assert_eq!(
-        proposer_bn_latency_count(&endpoint),
-        count_before,
+        proposer_bn_latency_count(&registry, &endpoint),
+        0,
         "non-proposer BN RPCs must not observe rvc_proposer_bn_latency_ms"
     );
 }

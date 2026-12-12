@@ -9,6 +9,8 @@ use observability::logging::RedactedUrl;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::{debug, info, warn};
 
+use crate::metrics::BnManagerMetrics;
+
 /// Default EMA smoothing factor (alpha). Higher = more weight on recent samples.
 const DEFAULT_EMA_ALPHA: f64 = 0.3;
 
@@ -225,11 +227,14 @@ impl BnHealthTracker {
 /// Shared health trackers for all BNs.
 ///
 /// Write-lock acquisitions are counted so selection strategies can assert
-/// batched updates (one write per selection round) under test.
+/// batched updates (one write per selection round) under test. The trackers
+/// carry the metrics of their pool, so a detached drain and the shared health
+/// recorder report on the registry of the pool that sent the request.
 #[derive(Clone, Debug)]
 pub struct SharedHealthTrackers {
     inner: Arc<RwLock<Vec<BnHealthTracker>>>,
     write_lock_count: Arc<AtomicUsize>,
+    metrics: Arc<BnManagerMetrics>,
 }
 
 impl SharedHealthTrackers {
@@ -240,6 +245,10 @@ impl SharedHealthTrackers {
     pub async fn write(&self) -> RwLockWriteGuard<'_, Vec<BnHealthTracker>> {
         self.write_lock_count.fetch_add(1, Ordering::Relaxed);
         self.inner.write().await
+    }
+
+    pub(crate) fn metrics(&self) -> &Arc<BnManagerMetrics> {
+        &self.metrics
     }
 
     /// Number of write-lock acquisitions since creation or the last reset.
@@ -253,7 +262,10 @@ impl SharedHealthTrackers {
     }
 }
 
-pub fn new_shared_health_trackers(endpoints: &[String]) -> SharedHealthTrackers {
+pub fn new_shared_health_trackers(
+    endpoints: &[String],
+    metrics: Arc<BnManagerMetrics>,
+) -> SharedHealthTrackers {
     let trackers = endpoints
         .iter()
         .enumerate()
@@ -265,6 +277,7 @@ pub fn new_shared_health_trackers(endpoints: &[String]) -> SharedHealthTrackers 
     SharedHealthTrackers {
         inner: Arc::new(RwLock::new(trackers)),
         write_lock_count: Arc::new(AtomicUsize::new(0)),
+        metrics,
     }
 }
 
@@ -536,7 +549,8 @@ mod tests {
     #[tokio::test]
     async fn test_shared_health_trackers_creation() {
         let endpoints = vec!["http://bn1:5052".to_string(), "http://bn2:5052".to_string()];
-        let trackers = new_shared_health_trackers(&endpoints);
+        let trackers =
+            new_shared_health_trackers(&endpoints, Arc::new(BnManagerMetrics::for_test()));
         let guard = trackers.read().await;
         assert_eq!(guard.len(), 2);
         assert_eq!(guard[0].endpoint(), "http://bn1:5052");
@@ -546,7 +560,8 @@ mod tests {
     #[tokio::test]
     async fn test_shared_health_trackers_record() {
         let endpoints = vec!["http://bn1:5052".to_string()];
-        let trackers = new_shared_health_trackers(&endpoints);
+        let trackers =
+            new_shared_health_trackers(&endpoints, Arc::new(BnManagerMetrics::for_test()));
         {
             let mut guard = trackers.write().await;
             guard[0].record_success(Duration::from_millis(100));

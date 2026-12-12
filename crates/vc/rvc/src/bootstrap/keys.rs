@@ -447,7 +447,7 @@ mod tests {
         // A node that was not polled yet counts as live.
         let nodes = bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:1".into()]);
         let health = crate::bootstrap::health::LiveHealth {
-            bn_manager: Arc::new(bn_manager::BnManager::new(nodes).unwrap()),
+            bn_manager: Arc::new(bn_manager::BnManager::for_test(nodes).unwrap()),
             pubkey_map: Arc::clone(&keys.pubkey_map),
             slashing_db: Arc::downgrade(&slashing_db),
             slot_clock: Arc::new(timing::MockSlotClock::new(

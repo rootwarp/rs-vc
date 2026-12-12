@@ -530,8 +530,9 @@ mod tests {
             .mount(&secondary)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
-            .expect("proposer BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
+                .expect("proposer BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
 
         let produced = adapter
@@ -560,7 +561,8 @@ mod tests {
             )
             .mount(&node)
             .await;
-        let manager = BnManager::new(BnManagerConfig::new(vec![node.uri()])).expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![node.uri()])).expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
         let open = ProduceDuty {
             expected_proposer_index: 42,
@@ -597,7 +599,7 @@ mod tests {
             .await;
 
         let main_mgr =
-            BnManager::new(BnManagerConfig::new(vec![main.uri()])).expect("main BnManager");
+            BnManager::for_test(BnManagerConfig::new(vec![main.uri()])).expect("main BnManager");
         // Mirrors main.rs: no proposer pool → wrap the main pool.
         let adapter = BeaconBlockAdapter::new(Arc::new(main_mgr));
 
@@ -700,7 +702,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
 
         let produced = adapter
@@ -726,7 +729,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
         adapter
             .publish_block(&sample_signed_block(), "deneb", Some(builder))
@@ -754,7 +758,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
         adapter.publish_block(&sample_signed_block(), "deneb", None).await.expect("publish_block");
 
@@ -781,7 +786,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
         adapter
             .publish_block_ssz(&ssz_bytes, "deneb", false, Some(builder))
@@ -810,7 +816,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
         adapter
             .publish_block_ssz(&ssz_bytes, "deneb", false, None)
@@ -861,8 +868,9 @@ mod tests {
             .mount(&primary)
             .await;
 
-        let manager = BnManager::new(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
-            .expect("BnManager");
+        let manager =
+            BnManager::for_test(BnManagerConfig::new(vec![primary.uri(), secondary.uri()]))
+                .expect("BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
         adapter
             .publish_execution_payload_envelope(&envelope, &blobs, &proofs, "gloas", None)
@@ -921,9 +929,9 @@ mod tests {
             .await;
 
         let main_mgr =
-            BnManager::new(BnManagerConfig::new(vec![main.uri()])).expect("main BnManager");
-        let proposer_mgr =
-            BnManager::new(BnManagerConfig::new(vec![proposer.uri()])).expect("proposer BnManager");
+            BnManager::for_test(BnManagerConfig::new(vec![main.uri()])).expect("main BnManager");
+        let proposer_mgr = BnManager::for_test(BnManagerConfig::new(vec![proposer.uri()]))
+            .expect("proposer BnManager");
         let adapter = BeaconBlockAdapter::with_proposer(Arc::new(main_mgr), Arc::new(proposer_mgr));
 
         let produced = adapter
@@ -955,7 +963,7 @@ mod tests {
             .await;
 
         let manager =
-            BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("ssz BnManager");
+            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("ssz BnManager");
         let adapter = BeaconBlockAdapter::new(Arc::new(manager));
 
         let produced = adapter
@@ -1010,7 +1018,7 @@ mod tests {
 
         let mut config = BnManagerConfig::new(vec![primary.uri(), secondary.uri()]);
         config.broadcast_topics.blocks = false;
-        let manager = Arc::new(BnManager::new(config).expect("BnManager"));
+        let manager = Arc::new(BnManager::for_test(config).expect("BnManager"));
         let adapter = BeaconBlockAdapter::new(manager.clone());
 
         adapter

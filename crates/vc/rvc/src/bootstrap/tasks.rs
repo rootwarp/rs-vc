@@ -903,8 +903,10 @@ mod tests {
 
     fn test_bn_manager() -> Arc<BnManager> {
         Arc::new(
-            BnManager::new(bn_manager::BnManagerConfig::new(vec!["http://127.0.0.1:9".into()]))
-                .expect("test BnManager"),
+            BnManager::for_test(bn_manager::BnManagerConfig::new(
+                vec!["http://127.0.0.1:9".into()],
+            ))
+            .expect("test BnManager"),
         )
     }
 
@@ -1044,7 +1046,7 @@ mod tests {
         });
 
         let bn = Arc::new(
-            BnManager::new(bn_manager::BnManagerConfig::new(vec![format!(
+            BnManager::for_test(bn_manager::BnManagerConfig::new(vec![format!(
                 "http://127.0.0.1:{port}"
             )]))
             .expect("test BnManager"),
@@ -1174,7 +1176,7 @@ mod tests {
             .await;
 
         let bn_manager = Arc::new(
-            BnManager::new(bn_manager::BnManagerConfig::new(vec![server.uri()]))
+            BnManager::for_test(bn_manager::BnManagerConfig::new(vec![server.uri()]))
                 .expect("test BnManager"),
         );
         {
@@ -1315,7 +1317,7 @@ mod tests {
             .await;
 
         let manager = Arc::new(
-            BnManager::new(bn_manager::BnManagerConfig::new(vec![server.uri()]))
+            BnManager::for_test(bn_manager::BnManagerConfig::new(vec![server.uri()]))
                 .expect("proposer manager"),
         );
         let admitted = manager
@@ -1396,7 +1398,7 @@ mod tests {
             .mount(&server)
             .await;
         let manager = Arc::new(
-            BnManager::new(bn_manager::BnManagerConfig::new(vec![server.uri()]))
+            BnManager::for_test(bn_manager::BnManagerConfig::new(vec![server.uri()]))
                 .expect("proposer manager"),
         );
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new());

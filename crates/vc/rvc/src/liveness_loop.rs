@@ -2096,7 +2096,7 @@ mod tests {
         use bn_manager::{BeaconNodeClient, BnManager, BnManagerConfig};
 
         let manager = Arc::new(
-            BnManager::new(BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]))
+            BnManager::for_test(BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]))
                 .expect("one-node pool"),
         );
         let generation = manager.revocation_watch().generation().expect("a tracked generation");
@@ -2194,7 +2194,7 @@ mod tests {
         use bn_manager::{BeaconNodeClient, BnManager, BnManagerConfig};
 
         let manager = Arc::new(
-            BnManager::new(BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]))
+            BnManager::for_test(BnManagerConfig::new(vec!["http://127.0.0.1:9".to_string()]))
                 .expect("one-node pool"),
         );
         let generation = manager.revocation_watch().generation().expect("a tracked generation");

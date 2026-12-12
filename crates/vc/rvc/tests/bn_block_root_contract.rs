@@ -93,7 +93,7 @@ async fn test_bn_returns_404_for_slot_qualified_id_with_no_block() {
     let head = client.get_block_root("head").await.expect("head must 200");
     assert_eq!(head.data.root, HEAD_BLOCK_HEX);
 
-    let manager = BnManager::new(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
+    let manager = BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("BnManager");
     let dyn_client: &dyn BeaconNodeClient = &manager;
 
     assert_missing_slot_is_api_404(

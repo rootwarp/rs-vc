@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tracing::{error, info, warn};
 
+use crate::metrics::BN_MANAGER_METRICS;
 use crate::orchestrator::dispatch::DispatchLimits;
 use crate::orchestrator::{OrchestratorConfig, PubkeyMap};
 use crate::quiesce::{QuiesceRegistry, QuiescingEnablement, TrackedKeys};
@@ -610,7 +611,7 @@ impl ServiceBuilder {
             .with_max_retries(3)
             .with_max_body_bytes(self.config.beacon_max_body_bytes);
 
-        let client = BeaconClient::new(beacon_config, bn_manager::metrics::BEACON_METRICS.clone())?;
+        let client = BeaconClient::new(beacon_config, BN_MANAGER_METRICS.beacon_metrics().clone())?;
         info!(
             url = %log_url(&self.config.beacon_url),
             max_body_bytes = self.config.beacon_max_body_bytes,
@@ -659,7 +660,7 @@ impl ServiceBuilder {
         let endpoints = self.config.effective_beacon_nodes();
         let config = self.pool_bn_manager_config(endpoints.clone());
         let broadcast_topics = config.broadcast_topics.clone();
-        let manager = BnManager::new(config)
+        let manager = BnManager::new(config, BN_MANAGER_METRICS.clone())
             .map_err(|e| {
                 ConfigError::InvalidBeaconUrl(format!("failed to create BnManager: {}", e))
             })?
@@ -691,7 +692,7 @@ impl ServiceBuilder {
         }
         let endpoints = self.config.proposer_nodes.clone();
         let config = self.pool_bn_manager_config(endpoints.clone());
-        let manager = BnManager::new(config)
+        let manager = BnManager::new(config, BN_MANAGER_METRICS.clone())
             .map_err(|e| {
                 ConfigError::InvalidBeaconUrl(format!("failed to create proposer BnManager: {}", e))
             })?
@@ -2759,6 +2760,26 @@ mod tests {
         let builder = ServiceBuilder::new(config);
         let result = builder.build_bn_manager();
         assert!(result.is_ok());
+    }
+
+    /// The scrape serves `metrics::REGISTRY`, so both pools must report there. A
+    /// manager gives each of its nodes a capability sample when it is built.
+    #[test]
+    fn both_pools_report_on_the_served_registry() {
+        let config = Config {
+            beacon_nodes: vec!["http://served-main.example:5052".to_string()],
+            proposer_nodes: vec!["http://served-proposer.example:5052".to_string()],
+            ..create_minimal_config()
+        };
+        let builder = ServiceBuilder::new(config);
+        builder.build_bn_manager().expect("main pool");
+        builder.build_proposer_bn_manager().expect("proposer pool").expect("configured");
+
+        let scrape = metrics::REGISTRY.encode().expect("encode");
+        for endpoint in ["http://served-main.example:5052", "http://served-proposer.example:5052"] {
+            let sample = format!("rvc_bn_capability_state{{endpoint=\"{endpoint}\"");
+            assert!(scrape.contains(&sample), "{endpoint} is not on the scrape: {scrape}");
+        }
     }
 
     /// H-12: main + proposer pool construction must forward `beacon_max_body_bytes`

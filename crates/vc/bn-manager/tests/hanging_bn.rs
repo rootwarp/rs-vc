@@ -219,7 +219,7 @@ fn fleet_manager(endpoints: Vec<String>, budget: Duration, broadcast: bool) -> B
             subscriptions: false,
         }
     };
-    BnManager::new(config).unwrap().with_operation_timeouts(timeouts)
+    BnManager::for_test(config).unwrap().with_operation_timeouts(timeouts)
 }
 
 #[tokio::test]
@@ -461,7 +461,7 @@ async fn submit_attestation_returns_ok_before_budget_when_peer_hangs() {
     let bn_b = paused_stub(200, "[]", hang).await;
     let mut config = BnManagerConfig::new(vec![bn_a.uri.clone(), bn_b.uri.clone()]);
     config.broadcast_topics.attestations = true;
-    let manager = BnManager::new(config).unwrap().with_operation_timeouts(OperationTimeouts {
+    let manager = BnManager::for_test(config).unwrap().with_operation_timeouts(OperationTimeouts {
         attestation_submit: budget,
         ..OperationTimeouts::default()
     });
