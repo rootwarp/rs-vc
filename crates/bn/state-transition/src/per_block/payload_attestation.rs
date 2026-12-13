@@ -23,6 +23,10 @@ use ssz_types::VariableList;
 /// `process_payload_attestation` (G L2488-2499, New in Gloas) without the BLS check: the
 /// asserts on the parent block root and the previous slot, then the structural checks of
 /// `is_valid_indexed_payload_attestation` on the indexed form. The state does not change.
+///
+/// The caller must verify the aggregate signature, with
+/// [`crate::signatures::payload_attestation_signature_set`] or
+/// [`crate::signatures::verify_payload_attestation_signature`].
 pub fn process_payload_attestation<E: Preset>(
     state: &BeaconState<E>,
     payload_attestation: &PayloadAttestation<E>,
@@ -122,6 +126,12 @@ pub fn check_indexed_payload_attestation<E: Preset>(
 /// A structural failure is an error without a backend call. A rejected signature is
 /// [`StfError::InvalidPayloadAttestationSignature`], and a backend without a verdict is
 /// [`StfError::SignatureBackend`].
+///
+/// A caller that takes the indices from the wire (`PayloadAttestationMessage.validator_index`)
+/// must first check that each one is in the PTC ([`get_ptc`]) of `data.slot`, as
+/// `on_payload_attestation_message` does (G L1156-1164). Without that check, an index past the
+/// registry gives [`StfError::ListIndexOutOfRange`], which does not prove the message invalid
+/// (IGNORE), where the p2p spec has a REJECT.
 pub fn is_valid_indexed_payload_attestation<E: Preset>(
     state: &BeaconState<E>,
     indexed: &IndexedPayloadAttestation<E>,

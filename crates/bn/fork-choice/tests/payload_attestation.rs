@@ -11,8 +11,8 @@
 //! the PTC of slot 9 in the later states.
 
 use consensus_types::gloas::{
-    BeaconBlock, BeaconState, Checkpoint, PayloadAttestationData, PayloadAttestationMessage,
-    SignedBeaconBlock,
+    BeaconBlock, BeaconState, Checkpoint, PayloadAttestation, PayloadAttestationData,
+    PayloadAttestationMessage, SignedBeaconBlock,
 };
 use consensus_types::primitives::{BLSSignature, Root, Slot, ValidatorIndex};
 use consensus_types::signing::{
@@ -25,6 +25,7 @@ use fork_choice::{
     store_target_checkpoint_state, Error, ForkChoiceNode, PayloadAttestationError, PayloadStatus,
     SignatureVerifier, StateProvider, Store,
 };
+use ssz::BitVector;
 use state_transition::accessors::get_domain;
 use state_transition::caches::get_ptc;
 use state_transition::testing::{genesis_state, signed_block};
@@ -240,6 +241,19 @@ fn message(
     }
 }
 
+/// A payload attestation for `root` at slot 1 with the PTC positions `bits` set.
+fn aggregate(root: Root, bits: &[usize], present: bool, available: bool) -> PayloadAttestation<E> {
+    let mut aggregation_bits = BitVector::new();
+    for &bit in bits {
+        aggregation_bits.set(bit, true).unwrap();
+    }
+    PayloadAttestation {
+        aggregation_bits,
+        data: message(0, root, 1, present, available).data,
+        signature: SIG,
+    }
+}
+
 /// `PTC_SIZE` votes: `value` at `positions`, and no vote at the others.
 fn votes(positions: &[usize], value: bool) -> Vec<Option<bool>> {
     (0..PTC_SIZE)
@@ -437,6 +451,69 @@ fn a_message_from_a_block_skips_the_current_slot_and_the_signature() {
         votes_of(&c.store, c.root),
         (votes(&[1], false), votes(&[1], true))
     );
+}
+
+/// The aggregates of a block give its parent the votes of the messages that the same validators
+/// send on the wire. Validator 30 is at the positions 2 and 5: one of its bits is enough for
+/// the votes of both positions, as one message is.
+#[test]
+fn from_block_equals_gossip() {
+    let mut ptc = DISTINCT;
+    ptc[2] = 30;
+    ptc[5] = 30;
+    // (the set bits, the validators that send a message, the positions with a vote).
+    type Case<'a> = (&'a [usize], &'a [ValidatorIndex], &'a [usize]);
+    let cases: [Case; 4] = [
+        (&[0, 3, 9], &[10, 13, 19], &[0, 3, 9]),
+        (&[0, 2, 9], &[10, 30, 19], &[0, 2, 5, 9]),
+        (&[5], &[30], &[2, 5]),
+        (&[2, 5, 9], &[30, 19], &[2, 5, 9]),
+    ];
+    // A second aggregate with other data, for the last two positions.
+    let (last_bits, last_validators) = ([14, 15], [24, 25]);
+    for (bits, validators, positions) in cases {
+        for (present, available) in [(true, false), (false, true)] {
+            let c = chain_with_ptc(ptc);
+
+            let mut gossip = c.store.clone();
+            let first = validators.iter().map(|v| (*v, present, available));
+            let last = last_validators.iter().map(|v| (*v, !present, !available));
+            for (validator, present, available) in first.chain(last) {
+                let m = message(validator, c.root, 1, present, available);
+                on_payload_attestation_message(&mut gossip, &accept(), &m, false).unwrap();
+            }
+
+            let mut block = c.store.clone();
+            tick(&mut block, 2);
+            let mut q = child(&c.p.message, 2, 2);
+            for attestation in [
+                aggregate(c.root, bits, present, available),
+                aggregate(c.root, &last_bits, !present, !available),
+            ] {
+                let attestations = &mut q.message.body.payload_attestations;
+                attestations.push(attestation).unwrap();
+            }
+            on_block(&mut block, &Provider, &q).unwrap();
+
+            let case = format!("bits {bits:?}, present {present}, available {available}");
+            assert_eq!(
+                votes_of(&block, c.root),
+                votes_of(&gossip, c.root),
+                "{case}"
+            );
+            // The two paths share code, so the votes are also compared with the expected ones.
+            let want = |value| {
+                let mut want = votes(positions, value);
+                want[14..].fill(Some(!value));
+                want
+            };
+            assert_eq!(
+                votes_of(&block, c.root),
+                (want(present), want(available)),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[test]
