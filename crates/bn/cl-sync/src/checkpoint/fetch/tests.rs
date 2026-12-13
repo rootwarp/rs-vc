@@ -18,7 +18,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tree_hash::TreeHash;
 
-const SLOT: u64 = 100;
+mod ws;
+
+/// The first slot of mainnet-preset epoch 5: an anchor at a non-empty boundary.
+const SLOT: u64 = 160;
+/// An operator checkpoint for the runs that stop before they compare it.
+const WS: WsCheckpoint = WsCheckpoint {
+    root: Root::repeat_byte(0x11),
+    epoch: 5,
+};
 const FINALITY: &str = "/eth/v1/beacon/states/finalized/finality_checkpoints";
 
 /// What one fixture node knows.
@@ -26,8 +34,10 @@ const FINALITY: &str = "/eth/v1/beacon/states/finalized/finality_checkpoints";
 struct Node {
     finalized_epoch: u64,
     finalized_root: Root,
-    /// Header replies, by root.
+    /// Header replies, by root; each is served under its own slot too.
     headers: Vec<(Root, Value)>,
+    /// More header replies, by the slot asked for.
+    headers_at: Vec<(u64, Value)>,
     block: Option<(Root, Bytes)>,
     state: Option<(Root, Reply)>,
 }
@@ -78,6 +88,7 @@ impl Node {
             finalized_epoch: epoch,
             finalized_root: a.root,
             headers: vec![(a.root, header_json(&a.block, a.root, true))],
+            headers_at: vec![],
             block: Some((a.root, Bytes::from(a.block.as_ssz_bytes()))),
             state: Some((
                 a.state_root,
@@ -114,6 +125,19 @@ impl Node {
                 format!("/eth/v1/beacon/headers/{}", root_hex(root)),
                 Reply::Json(header.to_string()),
             );
+            let slot = header["data"]["header"]["message"]["slot"]
+                .as_str()
+                .unwrap();
+            routes.insert(
+                format!("/eth/v1/beacon/headers/{slot}"),
+                Reply::Json(header.to_string()),
+            );
+        }
+        for (slot, header) in &self.headers_at {
+            routes.insert(
+                format!("/eth/v1/beacon/headers/{slot}"),
+                Reply::Json(header.to_string()),
+            );
         }
         if let Some((root, body)) = &self.block {
             routes.insert(
@@ -142,6 +166,8 @@ struct Net {
     out: PathBuf,
     /// B's base path (empty for none).
     b_prefix: String,
+    /// The operator's checkpoint: what A reports as finalized, unless a test sets another.
+    ws: WsCheckpoint,
 }
 
 impl Net {
@@ -161,6 +187,10 @@ impl Net {
         extra: &str,
         b_prefix: &str,
     ) -> Self {
+        let ws = WsCheckpoint {
+            root: a.finalized_root,
+            epoch: a.finalized_epoch,
+        };
         let a = Server::start(a.routes()).await;
         let b_routes = b
             .routes()
@@ -194,6 +224,7 @@ impl Net {
             config,
             out,
             b_prefix: b_prefix.to_owned(),
+            ws,
         }
     }
 
@@ -208,11 +239,11 @@ impl Net {
     }
 
     async fn run(&self) -> Result<Anchor, AnchorError> {
-        run_with::<Mainnet>(&self.config, &self.out, false, &RealFs, &apart()).await
+        self.run_with(&RealFs).await
     }
 
     async fn run_with(&self, fs: &dyn PublishFs) -> Result<Anchor, AnchorError> {
-        run_with::<Mainnet>(&self.config, &self.out, false, fs, &apart()).await
+        run_with::<Mainnet>(&self.config, &self.out, self.ws, false, fs, &apart()).await
     }
 
     /// Nothing published: no anchor, block or state in `out/`.
@@ -297,7 +328,7 @@ async fn happy_path() {
     assert_eq!(anchor.state_root, root_hex(&a0.state_root));
     assert_eq!(
         (anchor.slot, anchor.epoch, anchor.finalized_epoch),
-        (SLOT, 3, 5)
+        (SLOT, 5, 5)
     );
     assert_eq!(anchor.fork, "gloas");
     assert!(anchor.fetched_at.ends_with('Z'));
@@ -436,11 +467,12 @@ async fn providers_disagree_aborts() {
 async fn providers_disagree_on_the_header_aborts() {
     let a0 = anchor0();
     let mut other = a0.block.clone();
-    other.message.slot += 1;
+    other.message.state_root = Root::repeat_byte(0x44);
     let mut b = Node::honest(&a0, 5);
     b.headers = vec![(a0.root, header_json(&other, a0.root, true))];
     let net = Net::start(Node::honest(&a0, 5), b).await;
     let err = net.run().await.unwrap_err();
+    assert!(err.to_string().contains("state_root"), "{err}");
     net.assert_aborted(&err, "providers_disagree");
 }
 
@@ -499,23 +531,38 @@ async fn non_canonical_header_aborts() {
     net.assert_aborted(&err, "not_canonical");
 }
 
+/// The error of a `--check` against `net`.
+async fn check_error(net: &Net) -> AnchorError {
+    let config = Config::from_provider_urls(&net.provider_urls(), true).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let log = RunLog::in_memory(false);
+    check_logged::<Mainnet>(&config, scratch.path(), log, &apart())
+        .await
+        .0
+        .unwrap_err()
+}
+
 #[tokio::test]
 async fn a_header_for_another_root_aborts() {
     let a0 = anchor0();
     let mut a = Node::honest(&a0, 5);
     a.headers = vec![(a0.root, header_json(&a0.block, Root::repeat_byte(1), true))];
     let net = Net::start(a, Node::honest(&a0, 5)).await;
+    // A fetch asks for the checkpoint slot's header: B names another block there. A check asks
+    // by root: the answer is not about it.
     let err = net.run().await.unwrap_err();
-    net.assert_aborted(&err, "bad_response");
+    net.assert_aborted(&err, "providers_disagree");
+    assert_eq!(check_error(&net).await.name(), "bad_response");
 }
 
 #[tokio::test]
 async fn a_header_after_the_finalized_epoch_aborts() {
-    // Slot 100 is in epoch 3; a checkpoint at epoch 3 starts at slot 96.
+    // Slot 160 is in epoch 5; a checkpoint at epoch 3 starts at slot 96.
     let a0 = anchor0();
     let net = Net::start(Node::honest(&a0, 3), Node::honest(&a0, 3)).await;
     let err = net.run().await.unwrap_err();
     net.assert_aborted(&err, "bad_response");
+    assert_eq!(check_error(&net).await.name(), "bad_response");
 }
 
 #[tokio::test]
@@ -548,7 +595,7 @@ async fn a_state_that_is_not_post_block_aborts() {
     // An epoch-boundary state (advanced past the block's slot) under the right state root.
     let a0 = anchor0();
     let mut advanced = post_state(&a0.block.message);
-    advanced.slot = 128;
+    advanced.slot = SLOT + 32;
     let mut b = Node::honest(&a0, 5);
     b.state = Some((
         a0.state_root,
@@ -689,6 +736,17 @@ fn every_error_has_a_distinct_name_and_a_non_zero_exit() {
             content_length: None,
         },
         AnchorError::ProvidersDisagree(s()),
+        AnchorError::WsRootMismatch {
+            provider: s(),
+            epoch: 1,
+            expected: Root::ZERO,
+            got: Root::ZERO,
+        },
+        AnchorError::WsNotFinalized {
+            provider: s(),
+            epoch: 1,
+            finalized: 0,
+        },
         AnchorError::NotCanonical {
             provider: s(),
             root: Root::ZERO,
@@ -946,7 +1004,7 @@ async fn a_userinfo_secret_never_reaches_the_run_log_or_the_error() {
     )
     .unwrap();
     let out = dir.path().join("out");
-    let err = run::<Mainnet>(&config, &out, false).await.unwrap_err();
+    let err = run::<Mainnet>(&config, &out, WS, false).await.unwrap_err();
     assert_eq!(err.name(), "config");
     assert!(!err.to_string().contains("hunter2") && !format!("{err:?}").contains("hunter2"));
     let log = std::fs::read_to_string(out.join(RUN_LOG_FILE)).unwrap();
@@ -1285,6 +1343,7 @@ fn honest_minimal(epoch: u64) -> Node {
         finalized_epoch: epoch,
         finalized_root: root,
         headers: vec![(root, header_json(&block, root, true))],
+        headers_at: vec![],
         block: Some((root, Bytes::from(block.as_ssz_bytes()))),
         state: Some((
             state.tree_hash_root(),
@@ -1300,8 +1359,8 @@ fn honest_minimal(epoch: u64) -> Node {
 /// preset its block does not decode, and the check fails.
 #[test]
 fn a_minimal_anchor_needs_the_minimal_preset() {
-    // Slot 100 is in minimal epoch 12: finalized at 13, the anchor is its epoch's last block.
-    let net = CheckNet::start(honest_minimal(13), honest_minimal(13));
+    // Slot 160 is the first slot of minimal epoch 20.
+    let net = CheckNet::start(honest_minimal(20), honest_minimal(20));
     let urls = net.net.provider_urls();
     let (code, left) = check_cli_with(&urls, &["--preset", "minimal"]);
     assert_eq!(code, 0);
@@ -1468,9 +1527,16 @@ async fn providers_resolving_to_a_common_address_are_refused_before_any_request(
         (vec!["::ffff:127.0.0.1"], "127.0.0.1"),
     ] {
         let answer = answer.iter().map(|a| a.parse().unwrap()).collect();
-        let err = run_with::<Mainnet>(&net.config, &net.out, false, &RealFs, &resolver(Ok(answer)))
-            .await
-            .unwrap_err();
+        let err = run_with::<Mainnet>(
+            &net.config,
+            &net.out,
+            net.ws,
+            false,
+            &RealFs,
+            &resolver(Ok(answer)),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, AnchorError::SameAddress { addr, .. } if addr.to_string() == shared),
             "{err:?}"
@@ -1497,9 +1563,16 @@ async fn a_provider_that_does_not_resolve_is_unreachable() {
     let a0 = anchor0();
     let net = Net::start(Node::honest(&a0, 5), Node::honest(&a0, 5)).await;
     for answer in [Err(std::io::Error::other("NXDOMAIN")), Ok(vec![])] {
-        let err = run_with::<Mainnet>(&net.config, &net.out, false, &RealFs, &resolver(answer))
-            .await
-            .unwrap_err();
+        let err = run_with::<Mainnet>(
+            &net.config,
+            &net.out,
+            net.ws,
+            false,
+            &RealFs,
+            &resolver(answer),
+        )
+        .await
+        .unwrap_err();
         net.assert_aborted(&err, "transport");
         assert_eq!(err.exit_code(), 3);
     }
@@ -1574,7 +1647,7 @@ async fn the_fetch_dials_exactly_the_addresses_the_independence_check_saw() {
         later: std::net::Ipv4Addr::LOCALHOST.into(),
         lookups: AtomicUsize::new(0),
     };
-    let anchor = run_with::<Mainnet>(&net.config, &net.out, false, &RealFs, &resolver)
+    let anchor = run_with::<Mainnet>(&net.config, &net.out, net.ws, false, &RealFs, &resolver)
         .await
         .unwrap();
     assert_eq!(anchor.block_root, root_hex(&a0.root));

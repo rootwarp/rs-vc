@@ -2,20 +2,23 @@
 //! it runs and see its exit code.
 //!
 //! ```text
-//! anchor-fetch [--config FILE] [--out DIR] [--quiet]
+//! anchor-fetch --ws-checkpoint BLOCK_ROOT:EPOCH [--config FILE] [--out DIR] [--quiet]
 //! anchor-fetch --check (--providers A,B [--allow-insecure-http] | --config FILE)
 //!              [--preset mainnet|minimal] [--scratch DIR] [--quiet]
 //! anchor-fetch check-log RUN_LOG
 //! anchor-fetch --help
 //! ```
 //!
-//! The first form is [`fetch::run`]; `--check` is [`fetch::check`], which writes nothing and
+//! The first form is [`fetch::run`]: it takes the anchor at the operator's weak-subjectivity
+//! checkpoint, and without a well-formed one it is a usage error (64), before any file or
+//! request. `--check` is [`fetch::check`], which writes nothing and
 //! is what a probe unit runs as `ExecStartPre=`. Both use the mainnet preset (Sepolia, Hoodi
 //! and mainnet all use it). `--check --preset minimal` decodes with the minimal preset instead:
 //! the Kurtosis devnet's (`testing/kurtosis`), whose probe units add it in a devnet-only
 //! drop-in.
 
 use crate::checkpoint::config::Config;
+use crate::checkpoint::ws::WsCheckpoint;
 use crate::checkpoint::{fetch, runlog};
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use std::future::Future;
@@ -25,20 +28,27 @@ use std::path::PathBuf;
 pub const EXIT_USAGE: u8 = 64;
 
 const USAGE: &str = "\
-usage: anchor-fetch [--config FILE] [--out DIR] [--quiet]
+usage: anchor-fetch --ws-checkpoint BLOCK_ROOT:EPOCH [--config FILE] [--out DIR] [--quiet]
        anchor-fetch --check (--providers A,B [--allow-insecure-http] | --config FILE) [--preset mainnet|minimal] [--scratch DIR] [--quiet]
        anchor-fetch check-log RUN_LOG";
 
 const HELP: &str = "\
-Fetch a checkpoint anchor that two providers run by different operators agree on.
+Fetch the checkpoint anchor you name, if two providers run by different operators confirm it.
 
 Options:
+  --ws-checkpoint BLOCK_ROOT:EPOCH
+                         required for a fetch: the weak-subjectivity checkpoint you trust, 0x
+                         and 64 hex digits, a colon and the epoch in decimal. Take it from a
+                         source other than the two providers. Both must have finalized EPOCH
+                         and have BLOCK_ROOT as its checkpoint block: the block at the epoch's
+                         first slot, or the last one before it
   --config FILE          provider config (default anchor-fetch.toml)
   --out DIR              output directory (default .; created 0700 if missing)
   --quiet                do not echo the run log to stderr
-  --check                run every check, write nothing (no --out); exit 0 only if both
+  --check                run the provider checks, write nothing (no --out); exit 0 only if both
                          providers report the same finalized checkpoint and agree on the
-                         block root, the header state_root and the state root
+                         block root, the header state_root and the state root. It compares the
+                         providers only, so it takes no --ws-checkpoint
   --providers A,B        with --check: the two provider URLs instead of --config; one host,
                          one domain (same last two DNS labels) or one resolved address
                          behind both is refused
@@ -95,6 +105,7 @@ enum Command {
     Fetch {
         config: PathBuf,
         out: PathBuf,
+        ws: WsCheckpoint,
         echo: bool,
     },
     Check {
@@ -111,6 +122,7 @@ enum Command {
 struct Flags {
     config: Option<PathBuf>,
     out: Option<PathBuf>,
+    ws: Option<WsCheckpoint>,
     providers: Option<String>,
     scratch: Option<PathBuf>,
     preset: Option<Preset>,
@@ -158,6 +170,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
         match arg.as_str() {
             "--config" => f.config = Some(value(&mut it, "--config needs a FILE")?.into()),
             "--out" => f.out = Some(value(&mut it, "--out needs a DIR")?.into()),
+            "--ws-checkpoint" => {
+                let text = value(&mut it, "--ws-checkpoint needs BLOCK_ROOT:EPOCH")?;
+                let ws = text.parse();
+                f.ws = Some(ws.map_err(|e| format!("--ws-checkpoint {text:?}: {e}"))?);
+            }
             "--providers" => f.providers = Some(value(&mut it, "--providers needs A,B")?.into()),
             "--scratch" => f.scratch = Some(value(&mut it, "--scratch needs a DIR")?.into()),
             "--preset" => {
@@ -185,14 +202,24 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 return Err(format!("{flag} needs --check"));
             }
         }
+        let ws = f.ws.ok_or(
+            "a fetch needs --ws-checkpoint BLOCK_ROOT:EPOCH, the weak-subjectivity checkpoint \
+             you trust; the providers only confirm it",
+        )?;
         return Ok(Command::Fetch {
             config: f.config.unwrap_or_else(|| "anchor-fetch.toml".into()),
             out: f.out.unwrap_or_else(|| ".".into()),
+            ws,
             echo,
         });
     }
     if f.out.is_some() {
         return Err("--check writes nothing: --out is not allowed".into());
+    }
+    if f.ws.is_some() {
+        return Err(
+            "--check compares the two providers only: --ws-checkpoint is not allowed".into(),
+        );
     }
     let providers = match (f.providers, f.config) {
         (Some(_), Some(_)) => return Err("--providers and --config exclude each other".into()),
@@ -244,8 +271,13 @@ pub(crate) fn main_with(args: &[String], resolver: &dyn fetch::Resolve) -> u8 {
                 1
             }
         },
-        Command::Fetch { config, out, echo } => {
-            let run = fetch::run_with::<Mainnet>(&config, &out, echo, &fetch::RealFs, resolver);
+        Command::Fetch {
+            config,
+            out,
+            ws,
+            echo,
+        } => {
+            let run = fetch::run_with::<Mainnet>(&config, &out, ws, echo, &fetch::RealFs, resolver);
             match block_on(run) {
                 Ok(Ok(anchor)) => {
                     println!(
@@ -380,6 +412,9 @@ fn block_on<F: Future>(future: F) -> Result<F::Output, u8> {
 mod tests {
     use super::*;
 
+    /// The example of `phase0/weak-subjectivity.md`.
+    const WS: &str = "0x8584188b86a9296932785cc2827b925f9deebacce6d72ad8d53171fa046b43d9:9544";
+
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|a| (*a).to_owned()).collect()
     }
@@ -433,12 +468,20 @@ mod tests {
     #[test]
     fn parses_a_fetch_with_its_defaults() {
         assert_eq!(
-            parse(&[]).unwrap(),
+            parse(&args(&["--ws-checkpoint", WS])).unwrap(),
             Command::Fetch {
                 config: "anchor-fetch.toml".into(),
                 out: ".".into(),
+                ws: WS.parse().unwrap(),
                 echo: true
             }
+        );
+        let err = parse(&[]).unwrap_err();
+        assert!(err.contains("--ws-checkpoint"), "{err}");
+        let err = parse(&args(&["--ws-checkpoint", "0x11:5"])).unwrap_err();
+        assert!(
+            err.contains("--ws-checkpoint") && err.contains("BLOCK_ROOT:EPOCH"),
+            "{err}"
         );
     }
 
@@ -465,6 +508,7 @@ mod tests {
             &["--check", "--config", "f", "--preset", "--quiet"],
             &["--check", "--config", "f", "--preset", "gnosis"],
             &["--out"],
+            &["--check", "--config", "f", "--ws-checkpoint", WS],
         ] {
             assert!(parse(&args(list)).is_err(), "{list:?}");
             assert_eq!(main(&args(list)), EXIT_USAGE, "{list:?}");

@@ -1,7 +1,8 @@
-//! `anchor-fetch`: fetch a checkpoint anchor that two providers agree on, or only check it.
+//! `anchor-fetch`: fetch the operator's checkpoint anchor if two providers confirm it, or only
+//! check that the two providers agree.
 //!
 //! ```text
-//! anchor-fetch [--config anchor-fetch.toml] [--out DIR] [--quiet]
+//! anchor-fetch --ws-checkpoint BLOCK_ROOT:EPOCH [--config anchor-fetch.toml] [--out DIR] [--quiet]
 //! anchor-fetch --check (--providers A,B [--allow-insecure-http] | --config FILE)
 //!              [--preset mainnet|minimal] [--scratch DIR] [--quiet]
 //! anchor-fetch check-log RUN_LOG
@@ -9,7 +10,10 @@
 //! ```
 //!
 //! The first form runs [`cl_sync::checkpoint::fetch::run`] with the mainnet preset (Sepolia,
-//! Hoodi and mainnet all use it): on success `DIR/anchor.json` (printed to stdout),
+//! Hoodi and mainnet all use it). `--ws-checkpoint` is required: the weak-subjectivity
+//! checkpoint the operator trusts, from a source other than the two providers. A missing or
+//! malformed one is a usage error (64) before any file or request. `anchor.json` records it
+//! with both providers and the root pair each reported. On success `DIR/anchor.json` (printed to stdout),
 //! `DIR/block.ssz` and `DIR/state.ssz` exist; on any abort the error's name and message go to
 //! stderr, no `anchor.json` is written, and the exit code is non-zero (1 check failed, 2
 //! config or output refused, 3 provider unreachable, 4 local I/O). Every run appends to
@@ -19,7 +23,8 @@
 //! the effective uid and not writable by group or other, or the run exits 2 (`unsafe_path`).
 //! Provider URLs appear only as `scheme://host:port` (plus `/…` for a base path).
 //!
-//! `--check` runs [`cl_sync::checkpoint::fetch::check`]: every check of a fetch, and nothing
+//! `--check` runs [`cl_sync::checkpoint::fetch::check`]: the provider checks of a fetch on the
+//! finalized checkpoint both report, with no `--ws-checkpoint`, and nothing
 //! written (no `--out`, no anchor, block, state or run log; the bodies are held in a private
 //! directory under `--scratch`, removed before exit, also on SIGTERM/SIGINT, which exit
 //! 143/130). It exits 0 only if both providers report the same finalized checkpoint, agree on

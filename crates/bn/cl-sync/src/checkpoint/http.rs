@@ -590,6 +590,64 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// `left` chunks of `chunk` bytes, counting the bytes handed out.
+    struct Counted {
+        chunk: usize,
+        left: usize,
+        read: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Body for Counted {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            if self.left == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            self.left -= 1;
+            self.read
+                .fetch_add(self.chunk as u64, std::sync::atomic::Ordering::SeqCst);
+            let data = Bytes::from(vec![0; self.chunk]);
+            std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data))))
+        }
+    }
+
+    #[tokio::test]
+    async fn oversize_stops_streaming() {
+        // A body of four times the cap, with no Content-Length to refuse it by. The second
+        // cap is not a whole number of chunks.
+        const CHUNK: u64 = 64 << 10;
+        for cap in [1u64 << 20, (1 << 20) + 1] {
+            let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let body = Counted {
+                chunk: CHUNK as usize,
+                left: (4 * cap / CHUNK) as usize,
+                read: Arc::clone(&read),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let out = Dir::open_out(dir.path()).unwrap();
+            let p = provider("127.0.0.1:1".parse().unwrap(), Scheme::Http);
+            let err = stream_to_file(body, &out, "x.ssz", cap, &p, "/ssz")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AnchorError::BodyTooLarge { limit, content_length: None, .. } if limit == cap),
+                "{err:?}"
+            );
+            let read = read.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                read > cap && read <= cap + CHUNK,
+                "read {read} bytes under a cap of {cap}"
+            );
+            let written = std::fs::metadata(dir.path().join("x.ssz")).unwrap().len();
+            assert!(written <= cap, "wrote {written} bytes under a cap of {cap}");
+        }
+    }
+
     #[tokio::test]
     async fn download_refuses_a_non_ssz_content_type_and_bad_status() {
         let s = Server::start(HashMap::from([

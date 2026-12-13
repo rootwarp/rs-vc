@@ -17,6 +17,9 @@
 //! url = "https://b.example/beacon"
 //! ```
 //!
+//! The operator's weak-subjectivity checkpoint is not a config key: it changes with each fetch,
+//! so `anchor-fetch` takes it as `--ws-checkpoint`.
+//!
 //! Exactly two providers. Their names, operators and hosts must all differ (compared
 //! case-insensitively): one operator, or one host behind two names, is one source of truth,
 //! not two. Host names that end in the same two DNS labels (`a.example.com`,

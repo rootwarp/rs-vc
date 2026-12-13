@@ -8,11 +8,19 @@ use std::process::{Command, Output};
 #[path = "../src/checkpoint/refused.rs"]
 mod refused;
 
+/// An operator checkpoint: the example of `phase0/weak-subjectivity.md`.
+const WS: &str = "0x8584188b86a9296932785cc2827b925f9deebacce6d72ad8d53171fa046b43d9:9544";
+
 fn anchor_fetch(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_anchor-fetch"))
         .args(args)
         .output()
         .unwrap()
+}
+
+/// A fetch with [`WS`] as the operator's checkpoint.
+fn fetch(args: &[&str]) -> Output {
+    anchor_fetch(&[&["--ws-checkpoint", WS], args].concat())
 }
 
 fn write_config(dir: &Path, op_a: &str, op_b: &str) -> String {
@@ -33,7 +41,7 @@ fn same_operator_exits_non_zero_names_the_error_and_writes_no_anchor() {
     let dir = tempfile::tempdir().unwrap();
     let config = write_config(dir.path(), "Op", "op");
     let out = dir.path().join("out");
-    let o = anchor_fetch(&[
+    let o = fetch(&[
         "--config",
         &config,
         "--out",
@@ -82,6 +90,8 @@ fn check_log_accepts_a_log_naming_both_providers() {
 
 #[test]
 fn usage_errors_exit_64() {
+    // A fetch writes to its working directory by default; a usage error must not.
+    let dir = tempfile::tempdir().unwrap();
     for args in [
         &["--bogus"][..],
         &["--config"],
@@ -98,10 +108,21 @@ fn usage_errors_exit_64() {
         &["--check"],
         &["--providers", "--help", "--check"],
         &["--check", "--help"],
+        &["--config", "x"],
+        &["--config", "x", "--ws-checkpoint", "0x11:5"],
     ] {
-        let o = anchor_fetch(args);
+        let o = Command::new(env!("CARGO_BIN_EXE_anchor-fetch"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(o.status.code(), Some(64), "{args:?}");
         assert!(String::from_utf8_lossy(&o.stderr).contains("usage:"));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "{args:?} wrote a file"
+        );
     }
 }
 
@@ -110,7 +131,7 @@ fn a_missing_config_is_a_local_io_error() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     let missing = dir.path().join("missing.toml");
-    let o = anchor_fetch(&[
+    let o = fetch(&[
         "--config",
         missing.to_str().unwrap(),
         "--out",
@@ -132,7 +153,7 @@ fn a_userinfo_secret_never_reaches_stderr_or_the_run_log() {
     )
     .unwrap();
     let out = dir.path().join("out");
-    let o = anchor_fetch(&[
+    let o = fetch(&[
         "--config",
         config.to_str().unwrap(),
         "--out",
@@ -168,7 +189,7 @@ fn an_unsafe_out_dir_exits_2_without_writing_into_it() {
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let o = anchor_fetch(&["--config", &config, "--out", out.to_str().unwrap()]);
+    let o = fetch(&["--config", &config, "--out", out.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(stderr.contains("aborted: unsafe_path"), "{stderr}");
@@ -185,7 +206,7 @@ fn an_out_dir_symlink_with_a_trailing_slash_or_dot_exits_2() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     for suffix in ["/", "//", "/."] {
         let out = format!("{}{suffix}", link.display());
-        let o = anchor_fetch(&["--config", &config, "--out", &out, "--quiet"]);
+        let o = fetch(&["--config", &config, "--out", &out, "--quiet"]);
         assert_eq!(o.status.code(), Some(2), "{suffix}");
         let stderr = String::from_utf8_lossy(&o.stderr);
         assert!(
@@ -256,7 +277,12 @@ fn check_against_an_unreachable_provider_exits_3_and_never_prints_a_url_path() {
 fn help_documents_the_check() {
     let o = anchor_fetch(&["--help"]);
     let help = String::from_utf8_lossy(&o.stdout);
-    for needle in ["--check", "--providers A,B", "write nothing"] {
+    for needle in [
+        "--check",
+        "--providers A,B",
+        "write nothing",
+        "--ws-checkpoint BLOCK_ROOT:EPOCH",
+    ] {
         assert!(help.contains(needle), "{needle}: {help}");
     }
 }

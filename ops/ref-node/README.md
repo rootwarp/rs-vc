@@ -300,9 +300,10 @@ command (see above).
    **Anchor hook:** cl-sync's `anchor-fetch` will get `--providers A,B --check`, which fetches
    the finalized state and block from both providers and compares the block root, the state
    root and the header's `state_root`. Once it lands, run it with the two provider URLs before
-   the start (the `TODO` in `preflight.sh` marks the place) and feed its verified state and
-   block to Lighthouse's checkpoint flags; until then the header comparison above is the
-   cross-check.
+   the start (the `TODO` in `preflight.sh` marks the place); until then the header comparison
+   above is the cross-check. The check writes no file. A verified state and block for
+   Lighthouse's checkpoint flags need a fetch without `--check`, which requires
+   `--ws-checkpoint BLOCK_ROOT:EPOCH`, the checkpoint that you trust.
 5. **Start:** the `start:` line `preflight.sh` printed, `sudo docker compose -p <network>-ref
    --env-file <.env> -f <compose.yaml> up -d` (Sepolia: `-p sepolia-ref --env-file .env -f
    compose.yaml`; Hoodi: `-p hoodi-ref --env-file .env.hoodi -f compose.yaml`).

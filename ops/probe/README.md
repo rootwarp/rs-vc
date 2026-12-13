@@ -314,6 +314,10 @@ pass the gate). It writes nothing: the bodies stay in a private directory under 
 query is refused. Arguments are visible in the process list, so use provider URLs that carry
 no key.
 
+The check compares the two providers only. It takes no operator checkpoint and gives no anchor
+to sync from. A fetch (`anchor-fetch` without `--check`) does give one, and it requires
+`--ws-checkpoint BLOCK_ROOT:EPOCH`, the weak-subjectivity checkpoint that the operator trusts.
+
 `TimeoutStartSec=70min` covers the check's worst case with anchor-fetch's defaults (four JSON
 requests at 30 s, two bodies at 30 s + 1800 s: 3780 s). A failed start is retried after
 `RestartSec=5min`, at most `StartLimitBurst=3` times in `StartLimitIntervalSec=6h`, then the

@@ -327,8 +327,9 @@ done
 # state and block from both and compares the block root, the state root and the header's
 # state_root), run it here as well, before the start:
 #   anchor-fetch --providers "<provider 1>,<provider 2>" --check
-# and feed its verified state and block to Lighthouse's checkpoint flags. Mind that a key in a
-# provider URL would then be on anchor-fetch's command line.
+# Mind that a key in a provider URL would then be on anchor-fetch's command line. A verified state
+# and block for Lighthouse's checkpoint flags need a fetch without --check, which requires
+# --ws-checkpoint BLOCK_ROOT:EPOCH from the operator.
 if ((${#urls[@]} == 2)); then
   if ((specs_ok == 0)); then
     echo "anchor: not compared (a provider failed a check above)"

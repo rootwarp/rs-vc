@@ -1,17 +1,23 @@
-//! Resolve, fetch and check a checkpoint anchor from two providers.
+//! Fetch and check the operator's checkpoint anchor from two providers.
 //!
-//! The rule: take one finalized block root that two providers run by different operators
-//! agree on, then fetch the block and the state by root, or abort. Equality is the fork-choice
-//! anchor condition `anchor_block.state_root == hash_tree_root(anchor_state)`.
+//! The rule: the operator names the anchor, as a weak-subjectivity checkpoint
+//! ([`WsCheckpoint`], `block_root:epoch`). Two providers run by different operators must both
+//! confirm it, then the block and the state are fetched by root, or the run aborts. The
+//! providers are a consistency check: they never supply or replace the operator's root.
+//! Equality is the fork-choice anchor condition
+//! `anchor_block.state_root == hash_tree_root(anchor_state)`.
 //!
 //! 0. **Independence.** Both providers' hosts are resolved once; a common address (one
 //!    machine behind two names) is refused ([`AnchorError::SameAddress`]) before any request,
 //!    and every request then dials exactly those addresses (TLS and `Host` keep the name).
-//! 1. **Resolve.** `GET /eth/v1/beacon/states/finalized/finality_checkpoints` on both. The
-//!    candidate is the root of the lower finalized epoch (equal epochs with different roots:
-//!    [`AnchorError::ProvidersDisagree`]). Both providers must return the same canonical
-//!    `GET /eth/v1/beacon/headers/{root}`. Every later request is by root, so a `finalized`
-//!    alias that moves during the run cannot mix two anchors.
+//! 1. **Resolve.** `GET /eth/v1/beacon/states/finalized/finality_checkpoints` on both (equal
+//!    epochs with different roots: [`AnchorError::ProvidersDisagree`]). Each must have
+//!    finalized the operator's epoch `E` ([`AnchorError::WsNotFinalized`]). Then each is asked
+//!    for its own checkpoint block of `E`: `GET /eth/v1/beacon/headers/{slot}` at the first
+//!    slot of `E`, and one slot back for each 404 (an empty slot), one epoch at most. The slot
+//!    is finalized, so the answer cannot move during the run. The two headers must be canonical
+//!    and equal, and their root must be the operator's ([`AnchorError::WsRootMismatch`]). Every
+//!    later request is by root.
 //! 2. **Fetch.** The block from A (`/eth/v2/beacon/blocks/{root}`) and the state from B
 //!    (`/eth/v2/debug/beacon/states/{state_root}`), both SSZ with `Eth-Consensus-Version:
 //!    gloas`, so no single provider supplies both. Bodies stream into `<out>/quarantine/` under
@@ -21,6 +27,14 @@
 //!    post-block state (its slot is the block's and its `latest_block_header` is the block's
 //!    with a zero `state_root`, not an epoch-boundary state); `hash_tree_root(state) ==
 //!    state_root`, after `apply_updates()` on every milhouse field.
+//!
+//!    **The operator's epoch.** The spec asserts that the canonical block at epoch `E` has the
+//!    operator's root (`phase0/weak-subjectivity.md`, sync procedure, step 2). Step 1 checks
+//!    exactly that, at each provider, so a right root with a wrong epoch is refused. The block
+//!    and the state are then bound to that header's slot. Their own epoch can be lower than
+//!    `E`: the state is the block's post-state, not one advanced to the first slot of `E`. So
+//!    the two asserts of `is_within_weak_subjectivity_period` do not apply to it as it is; they
+//!    need `process_slots`, and the install checks them.
 //! 4. **Write.** The run log must name both providers ([`runlog::verify`]); then `publish`
 //!    hard-links `block.ssz` and `state.ssz` out of quarantine and `anchor.json` from a new,
 //!    uniquely named, fsynced temp file, none of them replacing an existing file, and fsyncs
@@ -47,19 +61,22 @@
 //! rollback of a failed publish fails too: then the error and the `abort` line's `left` list
 //! name every file that may remain, and the operator deletes them.
 //!
-//! [`check`] runs steps 1 to 3 and the run-log check, and writes nothing: no output
-//! directory, run log file or anchor. Its bodies stream into a fresh private scratch directory
+//! [`check`] compares the two providers only. It takes no operator checkpoint and gives no
+//! anchor: its candidate is the finalized checkpoint that both report, with the header asked
+//! for by root. It runs the rest of steps 0 to 3 and the run-log check, and writes nothing: no
+//! output directory, run log file or anchor. Its bodies stream into a fresh private scratch directory
 //! that is removed before it returns, and its run log stays in memory (echoed to stderr). It
 //! is the probe units' `ExecStartPre=` gate (`anchor-fetch --check`).
 //!
 //! The SSZ is decoded with the Gloas shape, the fork this fetcher requests; a response that
 //! names another fork in `Eth-Consensus-Version` is refused ([`AnchorError::WrongFork`]).
 
-use crate::checkpoint::api::{Checkpoint, FinalityResponse, HeaderResponse};
+use crate::checkpoint::api::{Checkpoint, FinalityResponse, HeaderData, HeaderResponse};
 use crate::checkpoint::config::{Config, Provider};
 use crate::checkpoint::http::{Client, Download};
 use crate::checkpoint::outdir::{Dir, UnsafeReason};
 use crate::checkpoint::runlog::{self, RunLog, RunLogError};
+use crate::checkpoint::ws::WsCheckpoint;
 use consensus_types::common::BeaconBlockHeader;
 use consensus_types::primitives::Root;
 use consensus_types::{forked, gloas, EthSpec, ForkName};
@@ -171,6 +188,28 @@ pub enum AnchorError {
     /// The providers do not agree on the finalized root or its header.
     #[error("providers disagree: {0}")]
     ProvidersDisagree(String),
+    /// The providers' checkpoint block is not the operator's: one of them is wrong, or the
+    /// operator's root or epoch is.
+    #[error(
+        "{provider}: the checkpoint block of epoch {epoch} is {got}, the operator's \
+         weak-subjectivity checkpoint says {expected}"
+    )]
+    WsRootMismatch {
+        provider: String,
+        epoch: u64,
+        expected: Root,
+        got: Root,
+    },
+    /// A provider has not finalized the operator's checkpoint epoch, so it cannot confirm it.
+    #[error(
+        "{provider}: finalized epoch {finalized} is before epoch {epoch} of the operator's \
+         weak-subjectivity checkpoint"
+    )]
+    WsNotFinalized {
+        provider: String,
+        epoch: u64,
+        finalized: u64,
+    },
     /// A provider reports the candidate block as not canonical.
     #[error("{provider}: block {root} is not canonical")]
     NotCanonical { provider: String, root: Root },
@@ -241,6 +280,8 @@ impl AnchorError {
             AnchorError::BadResponse { .. } => "bad_response",
             AnchorError::BodyTooLarge { .. } => "body_too_large",
             AnchorError::ProvidersDisagree(_) => "providers_disagree",
+            AnchorError::WsRootMismatch { .. } => "ws_root_mismatch",
+            AnchorError::WsNotFinalized { .. } => "ws_not_finalized",
             AnchorError::NotCanonical { .. } => "not_canonical",
             AnchorError::WrongFork { .. } => "wrong_fork",
             AnchorError::Decode { .. } => "decode",
@@ -286,6 +327,8 @@ impl AnchorError {
             AnchorError::BadResponse { .. }
             | AnchorError::BodyTooLarge { .. }
             | AnchorError::ProvidersDisagree(_)
+            | AnchorError::WsRootMismatch { .. }
+            | AnchorError::WsNotFinalized { .. }
             | AnchorError::NotCanonical { .. }
             | AnchorError::WrongFork { .. }
             | AnchorError::Decode { .. }
@@ -298,14 +341,19 @@ impl AnchorError {
     }
 }
 
-/// A provider, as recorded in `anchor.json`.
+/// A provider, as recorded in `anchor.json`, with the root pair it reported.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderRecord {
     /// `a` (block) or `b` (state).
     pub role: String,
     pub name: String,
     pub operator: String,
+    /// `scheme://host:port`, plus `/…` for a base path: never the path, which may hold a key.
     pub url: String,
+    /// The block root of this provider's own header, `0x` hex.
+    pub block_root: String,
+    /// The `state_root` of this provider's own header, `0x` hex.
+    pub state_root: String,
 }
 
 /// A downloaded body, as recorded in `anchor.json`.
@@ -324,13 +372,16 @@ pub struct FileRecord {
 /// `anchor.json`: the checked anchor, for checkpoint sync to start from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Anchor {
-    /// The anchor block root, `0x` hex.
+    /// The operator's weak-subjectivity checkpoint, as given: `block_root:epoch`.
+    pub ws_checkpoint: String,
+    /// The anchor block root, `0x` hex: the operator's, and both providers'.
     pub block_root: String,
     /// The block's (and post-block state's) slot.
     pub slot: u64,
-    /// `compute_epoch_at_slot(slot)`, the fork-choice anchor epoch.
+    /// `compute_epoch_at_slot(slot)`, the fork-choice anchor epoch. Lower than the epoch of
+    /// `ws_checkpoint` when that epoch's first slot is empty.
     pub epoch: u64,
-    /// The finalized checkpoint epoch the root was taken from (the lower of the two).
+    /// The operator's checkpoint epoch, which both providers have finalized.
     pub finalized_epoch: u64,
     /// `block.message.state_root == hash_tree_root(state)`, `0x` hex.
     pub state_root: String,
@@ -344,15 +395,15 @@ pub struct Anchor {
     pub fetched_at: String,
 }
 
-/// What `anchor-fetch --check` found both providers agree on: every check of [`run`] passed,
-/// and nothing was written.
+/// What `anchor-fetch --check` found both providers agree on. It is no anchor: no operator
+/// checkpoint confirms it, and nothing was written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agreement {
     /// The agreed block root, `0x` hex.
     pub block_root: String,
     /// The block's (and post-block state's) slot.
     pub slot: u64,
-    /// The finalized checkpoint epoch the root was taken from (the lower of the two).
+    /// The finalized checkpoint epoch the root was taken from.
     pub finalized_epoch: u64,
     /// `block.message.state_root == hash_tree_root(state)` == both headers' `state_root`.
     pub state_root: String,
@@ -369,7 +420,7 @@ pub fn root_hex(root: &Root) -> String {
     format!("0x{}", alloy_primitives::hex::encode(root))
 }
 
-/// Runs one fetch: reads `config_path`, writes into `out_dir` (created mode 0700 if missing),
+/// Runs one fetch of the operator's checkpoint `ws`: reads `config_path`, writes into `out_dir` (created mode 0700 if missing),
 /// appends to its run log (echoed to stderr with `echo`). On success `anchor.json` exists and
 /// is returned; on any error the error is the run log's last line and this run published
 /// nothing, unless the publish's rollback failed
@@ -382,15 +433,17 @@ pub fn root_hex(root: &Root) -> String {
 pub async fn run<E: EthSpec>(
     config_path: &Path,
     out_dir: &Path,
+    ws: WsCheckpoint,
     echo: bool,
 ) -> Result<Anchor, AnchorError> {
-    run_with::<E>(config_path, out_dir, echo, &RealFs, &SystemResolver).await
+    run_with::<E>(config_path, out_dir, ws, echo, &RealFs, &SystemResolver).await
 }
 
 /// [`run`] with the publish step's file operations from `fs`.
 pub(crate) async fn run_with<E: EthSpec>(
     config_path: &Path,
     out_dir: &Path,
+    ws: WsCheckpoint,
     echo: bool,
     fs: &dyn PublishFs,
     resolver: &dyn Resolve,
@@ -405,23 +458,24 @@ pub(crate) async fn run_with<E: EthSpec>(
             "version": env!("CARGO_PKG_VERSION"),
             "config": config_path.display().to_string(),
             "out_dir": out_dir.display().to_string(),
+            "ws_checkpoint": ws.to_string(),
         }),
     )?;
     let mut fetch = Fetch {
-        mode: Mode::Fetch,
+        mode: Mode::Fetch(ws),
         log,
         out,
         quarantine: None,
     };
-    let result = fetch.run::<E>(config_path, fs, resolver).await;
+    let result = fetch.run::<E>(config_path, ws, fs, resolver).await;
     fetch.discard_quarantine();
     result.map_err(|e| abort(&mut fetch.log, e))
 }
 
-/// Runs every check of [`run`] against the providers of `config` and writes nothing: no
-/// output directory, no `anchor.json`, block, state or run log. Unlike [`run`], both
-/// providers must report the same finalized checkpoint (one ahead of the other is refused,
-/// not resolved to the lower one). The bodies stream into a new private directory (mode
+/// Runs the provider checks of [`run`] against the providers of `config` and writes nothing:
+/// no output directory, no `anchor.json`, block, state or run log. Unlike [`run`], it has no
+/// operator checkpoint: both providers must report the same finalized checkpoint (one ahead of
+/// the other is refused), and that is what it checks. The bodies stream into a new private directory (mode
 /// 0700) under `scratch_parent`, removed before this returns, pass or fail, and when the
 /// returned future is dropped (a cancelled check). The run log is kept in memory and, with `echo`, written to stderr; it names both
 /// providers by their redacted URL. `Ok` only if both providers agree on the finalized root
@@ -636,14 +690,16 @@ struct Agreed {
 struct Resolved {
     root: Root,
     finalized_epoch: u64,
+    /// Both providers with the root pair each reported, A then B.
+    providers: Vec<ProviderRecord>,
     header: BeaconBlockHeader,
 }
 
 /// What a run does with an agreed anchor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// [`run`]: publish it. One provider may be ahead: the lower checkpoint is taken.
-    Fetch,
+    /// [`run`]: publish it, if it is the operator's checkpoint.
+    Fetch(WsCheckpoint),
     /// [`check`]: only report it. Both providers must report the same finalized checkpoint.
     Check,
 }
@@ -800,10 +856,7 @@ impl Fetch {
             finalized_epoch: resolved.finalized_epoch,
             state_root: root_hex(&resolved.header.state_root),
             fork: FORK.as_str().into(),
-            providers: vec![
-                provider_record("a", &config.a),
-                provider_record("b", &config.b),
-            ],
+            providers: resolved.providers,
             checked_at: runlog::rfc3339_utc(SystemTime::now()),
         })
     }
@@ -811,6 +864,7 @@ impl Fetch {
     async fn run<E: EthSpec>(
         &mut self,
         config_path: &Path,
+        ws: WsCheckpoint,
         fs: &dyn PublishFs,
         resolver: &dyn Resolve,
     ) -> Result<Anchor, AnchorError> {
@@ -838,6 +892,7 @@ impl Fetch {
             provider: p.name.clone(),
         };
         let anchor = Anchor {
+            ws_checkpoint: ws.to_string(),
             block_root: root_hex(&resolved.root),
             slot: resolved.header.slot,
             epoch: E::epoch_at_slot(resolved.header.slot),
@@ -846,10 +901,7 @@ impl Fetch {
             fork: FORK.as_str().into(),
             block: file(BLOCK_FILE, &block, &config.a),
             state: file(STATE_FILE, &state, &config.b),
-            providers: vec![
-                provider_record("a", &config.a),
-                provider_record("b", &config.b),
-            ],
+            providers: resolved.providers,
             fetched_at: runlog::rfc3339_utc(SystemTime::now()),
         };
         let text = serde_json::to_vec_pretty(&anchor).map_err(|e| AnchorError::Io {
@@ -885,6 +937,7 @@ impl Fetch {
             }
             finalized.push(cp);
         }
+        let common = common_checkpoint(finalized[0], finalized[1])?;
         if self.mode == Mode::Check && finalized[0].epoch != finalized[1].epoch {
             return Err(AnchorError::ProvidersDisagree(format!(
                 "{} is finalized at epoch {} and {} at epoch {}; a check needs both at the same \
@@ -892,44 +945,24 @@ impl Fetch {
                 config.a.name, finalized[0].epoch, config.b.name, finalized[1].epoch
             )));
         }
-        let candidate = candidate(finalized[0], finalized[1])?;
+        let candidate = match self.mode {
+            Mode::Fetch(WsCheckpoint { root, epoch }) => Checkpoint { epoch, root },
+            Mode::Check => common,
+        };
         self.event(
             "candidate",
             json!({"root": root_hex(&candidate.root), "finalized_epoch": candidate.epoch}),
         )?;
-
-        let path = format!("/eth/v1/beacon/headers/{}", root_hex(&candidate.root));
-        let mut headers = Vec::with_capacity(2);
-        for p in [&config.a, &config.b] {
-            let h: HeaderResponse = client.get_json(p, &path).await?;
-            let m = h.data.header.message;
-            self.event(
-                "header",
-                json!({
-                    "provider": p.name, "root": root_hex(&h.data.root),
-                    "canonical": h.data.canonical, "slot": m.slot,
-                    "parent_root": root_hex(&m.parent_root),
-                    "state_root": root_hex(&m.state_root),
-                }),
-            )?;
-            if h.data.root != candidate.root {
-                return Err(bad_response(
-                    p,
-                    &path,
-                    &format!("header for {}", root_hex(&h.data.root)),
-                ));
+        let [a, b] = match self.mode {
+            Mode::Fetch(ws) => self.ws_headers::<E>(client, config, ws, &finalized).await?,
+            Mode::Check => {
+                self.finalized_headers::<E>(client, config, candidate)
+                    .await?
             }
-            if !h.data.canonical {
-                return Err(AnchorError::NotCanonical {
-                    provider: p.name.clone(),
-                    root: candidate.root,
-                });
-            }
-            headers.push(m);
-        }
+        };
         let (header, other) = (
-            BeaconBlockHeader::from(headers[0]),
-            BeaconBlockHeader::from(headers[1]),
+            BeaconBlockHeader::from(a.header.message),
+            BeaconBlockHeader::from(b.header.message),
         );
         if let Some(field) = differing_field(&header, &other) {
             return Err(AnchorError::ProvidersDisagree(format!(
@@ -940,22 +973,157 @@ impl Fetch {
             )));
         }
         self.check("headers_agree", true)?;
-        // The checkpoint block is the last one at or before the epoch's first slot.
-        if header.slot > E::start_slot_at_epoch(candidate.epoch) {
-            return Err(bad_response(
-                &config.a,
-                &path,
-                &format!(
-                    "header slot {} is after the start of finalized epoch {}",
-                    header.slot, candidate.epoch
-                ),
-            ));
-        }
         Ok(Resolved {
             root: candidate.root,
             finalized_epoch: candidate.epoch,
+            providers: vec![
+                provider_record("a", &config.a, &a),
+                provider_record("b", &config.b, &b),
+            ],
             header,
         })
+    }
+
+    /// Both providers' headers of the operator's checkpoint, A then B. Each provider must have
+    /// finalized its epoch, and must by itself name the operator's root as the checkpoint
+    /// block of that epoch.
+    async fn ws_headers<E: EthSpec>(
+        &mut self,
+        client: &Client,
+        config: &Config,
+        ws: WsCheckpoint,
+        finalized: &[Checkpoint],
+    ) -> Result<[HeaderData; 2], AnchorError> {
+        let mismatch = |p: &Provider, got: Root| AnchorError::WsRootMismatch {
+            provider: p.name.clone(),
+            epoch: ws.epoch,
+            expected: ws.root,
+            got,
+        };
+        for (p, cp) in [&config.a, &config.b].into_iter().zip(finalized) {
+            if cp.epoch < ws.epoch {
+                return Err(AnchorError::WsNotFinalized {
+                    provider: p.name.clone(),
+                    epoch: ws.epoch,
+                    finalized: cp.epoch,
+                });
+            }
+            if cp.epoch == ws.epoch && cp.root != ws.root {
+                return Err(mismatch(p, cp.root));
+            }
+        }
+        let a = self
+            .checkpoint_header::<E>(client, &config.a, ws.epoch)
+            .await?;
+        let b = self
+            .checkpoint_header::<E>(client, &config.b, ws.epoch)
+            .await?;
+        if a.root != b.root {
+            return Err(AnchorError::ProvidersDisagree(format!(
+                "the checkpoint block of epoch {} is {} at {} and {} at {}",
+                ws.epoch,
+                root_hex(&a.root),
+                config.a.name,
+                root_hex(&b.root),
+                config.b.name
+            )));
+        }
+        self.check("ws_checkpoint", a.root == ws.root)?;
+        if a.root != ws.root {
+            return Err(mismatch(&config.a, a.root));
+        }
+        Ok([a, b])
+    }
+
+    /// The header of `p`'s checkpoint block of the finalized `epoch`: the canonical block at
+    /// the epoch's first slot, or the last one before it. An empty slot answers 404; the search
+    /// goes back one epoch at most. `p` is asked by slot, so its root is its own answer, not
+    /// an echo of the operator's.
+    async fn checkpoint_header<E: EthSpec>(
+        &mut self,
+        client: &Client,
+        p: &Provider,
+        epoch: u64,
+    ) -> Result<HeaderData, AnchorError> {
+        let boundary = E::start_slot_at_epoch(epoch);
+        let first = boundary.saturating_sub(E::slots_per_epoch() - 1);
+        for slot in (first..=boundary).rev() {
+            let path = header_path(slot);
+            let header = match self.header(client, p, &path).await {
+                Err(AnchorError::HttpStatus { status: 404, .. }) => {
+                    self.event("empty_slot", json!({"provider": p.name, "slot": slot}))?;
+                    continue;
+                }
+                other => other?,
+            };
+            let got = header.header.message.slot;
+            if got != slot {
+                return Err(bad_response(p, &path, &format!("header of slot {got}")));
+            }
+            return canonical(p, header);
+        }
+        Err(bad_response(
+            p,
+            &header_path(boundary),
+            &format!("no block at slots {first}..={boundary}"),
+        ))
+    }
+
+    /// Both providers' headers of their common finalized checkpoint `cp`, A then B.
+    async fn finalized_headers<E: EthSpec>(
+        &mut self,
+        client: &Client,
+        config: &Config,
+        cp: Checkpoint,
+    ) -> Result<[HeaderData; 2], AnchorError> {
+        let a = self.finalized_header::<E>(client, &config.a, cp).await?;
+        let b = self.finalized_header::<E>(client, &config.b, cp).await?;
+        Ok([a, b])
+    }
+
+    async fn finalized_header<E: EthSpec>(
+        &mut self,
+        client: &Client,
+        p: &Provider,
+        cp: Checkpoint,
+    ) -> Result<HeaderData, AnchorError> {
+        let path = header_path(root_hex(&cp.root));
+        let header = self.header(client, p, &path).await?;
+        if header.root != cp.root {
+            let reason = format!("header for {}", root_hex(&header.root));
+            return Err(bad_response(p, &path, &reason));
+        }
+        // The checkpoint block is the last one at or before the epoch's first slot.
+        let slot = header.header.message.slot;
+        if slot > E::start_slot_at_epoch(cp.epoch) {
+            let reason = format!(
+                "header slot {slot} is after the start of finalized epoch {}",
+                cp.epoch
+            );
+            return Err(bad_response(p, &path, &reason));
+        }
+        canonical(p, header)
+    }
+
+    /// GETs one header and logs it.
+    async fn header(
+        &mut self,
+        client: &Client,
+        p: &Provider,
+        path: &str,
+    ) -> Result<HeaderData, AnchorError> {
+        let h = client.get_json::<HeaderResponse>(p, path).await?.data;
+        let m = h.header.message;
+        self.event(
+            "header",
+            json!({
+                "provider": p.name, "root": root_hex(&h.root),
+                "canonical": h.canonical, "slot": m.slot,
+                "parent_root": root_hex(&m.parent_root),
+                "state_root": root_hex(&m.state_root),
+            }),
+        )?;
+        Ok(h)
     }
 
     /// Downloads `path` from `provider` into quarantine as `file` (a response naming another
@@ -1091,13 +1259,30 @@ impl Fetch {
 }
 
 /// A provider as recorded in `anchor.json` and an [`Agreement`], its URL redacted.
-fn provider_record(role: &str, p: &Provider) -> ProviderRecord {
+fn provider_record(role: &str, p: &Provider, header: &HeaderData) -> ProviderRecord {
     ProviderRecord {
         role: role.into(),
         name: p.name.clone(),
         operator: p.operator.clone(),
         url: p.redacted_url(),
+        block_root: root_hex(&header.root),
+        state_root: root_hex(&header.header.message.state_root),
     }
+}
+
+fn header_path(block_id: impl std::fmt::Display) -> String {
+    format!("/eth/v1/beacon/headers/{block_id}")
+}
+
+/// `header`, unless `p` reports its block as not canonical.
+fn canonical(p: &Provider, header: HeaderData) -> Result<HeaderData, AnchorError> {
+    if header.canonical {
+        return Ok(header);
+    }
+    Err(AnchorError::NotCanonical {
+        provider: p.name.clone(),
+        root: header.root,
+    })
 }
 
 /// Why `state` is not `block`'s post-block state, if it is not: `process_block_header` leaves
@@ -1131,8 +1316,8 @@ fn decode(what: &'static str, reason: impl std::fmt::Display) -> AnchorError {
     }
 }
 
-/// The candidate: the root of the lower finalized epoch. Equal epochs must have equal roots.
-fn candidate(a: Checkpoint, b: Checkpoint) -> Result<Checkpoint, AnchorError> {
+/// The lower of two finalized checkpoints. Equal epochs must have equal roots.
+fn common_checkpoint(a: Checkpoint, b: Checkpoint) -> Result<Checkpoint, AnchorError> {
     if a.epoch == b.epoch && a.root != b.root {
         return Err(AnchorError::ProvidersDisagree(format!(
             "finalized epoch {} has roots {} and {}",
