@@ -1,4 +1,5 @@
-//! The gossip seeds (`gossip_transform`, `message_id`): `[topic length][topic][data]`.
+//! The gossip seeds (`gossip_transform`, `message_id`, `prefilter_beacon_block`):
+//! `[topic length][topic][data]`.
 //!
 //! Valid messages on every topic kind (the testkit blocks under each digest of the Sepolia
 //! schedule and, for `gossip_transform`, the vector blocks on the Gloas `beacon_block`; a message
@@ -11,7 +12,7 @@
 //! topic, and data that is no snappy block at all (the invalid-snappy message-id).
 
 use super::{Seed, VectorBlock, OVER_4GIB, VECTOR_PREFIX};
-use crate::gossip::{gossip_digests, topic_caps};
+use crate::gossip::{gossip_digests, gossip_first_slot, topic_caps};
 use crate::{message_input, E};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use p2p_wire::gossip::{GossipKind, GossipTopic};
@@ -41,8 +42,8 @@ fn topic(digest: [u8; 4], kind: GossipKind) -> String {
     GossipTopic::new(digest, kind).to_string()
 }
 
-/// Every gossip seed: the shared ones for both targets, the vector blocks for
-/// `gossip_transform` only.
+/// Every gossip seed: the shared ones for `gossip_transform` and `message_id`, the vector blocks
+/// for `gossip_transform` only, and the ones of `prefilter_beacon_block`.
 pub fn all(seeds: &mut Vec<Seed>, vector_blocks: &[VectorBlock]) {
     let shared = messages();
     for target in ["gossip_transform", "message_id"] {
@@ -55,6 +56,12 @@ pub fn all(seeds: &mut Vec<Seed>, vector_blocks: &[VectorBlock]) {
             });
         }
     }
+    seeds.extend(prefilter_seeds().into_iter().map(|(name, bytes)| Seed {
+        target: "prefilter_beacon_block",
+        slow: false,
+        name,
+        bytes,
+    }));
     let block = topic(digest(3), GossipKind::BeaconBlock);
     for vector in vector_blocks {
         seeds.push(Seed {
@@ -64,6 +71,62 @@ pub fn all(seeds: &mut Vec<Seed>, vector_blocks: &[VectorBlock]) {
             bytes: message_input(&block, &compress(&vector.ssz)),
         });
     }
+}
+
+/// The `prefilter_beacon_block` seeds: a block at the first slot of each digest, then one message
+/// for each check that can refuse it. Each other target has its blocks at slots before Fulu.
+fn prefilter_seeds() -> Vec<(String, Vec<u8>)> {
+    let gloas = topic(digest(3), GossipKind::BeaconBlock);
+    let first = gossip_first_slot(3);
+    let block = |slot| testkit::gloas_block::<E>(slot).as_ssz_bytes();
+    let fulu = |slot| testkit::fulu_block::<E>(slot).as_ssz_bytes();
+    let mut out: Vec<(String, Vec<u8>)> = (0..4)
+        .map(|n| {
+            let slot = gossip_first_slot(n);
+            let ssz = if n == 3 { block(slot) } else { fulu(slot) };
+            let text = topic(digest(n), GossipKind::BeaconBlock);
+            (
+                format!("valid-digest-{n}"),
+                message_input(&text, &compress(&ssz)),
+            )
+        })
+        .collect();
+    let valid = block(first);
+    let cap = topic_caps().cap(GossipKind::BeaconBlock) as u64;
+    for (name, text, data) in [
+        (
+            "topic-unknown-name",
+            "/eth2/669e6c11/voluntary_exit/ssz_snappy".to_owned(),
+            compress(&valid),
+        ),
+        (
+            "bid",
+            topic(digest(3), GossipKind::ExecutionPayloadBid),
+            compress(&valid),
+        ),
+        ("declares-over-cap", gloas.clone(), declaring(cap + 1)),
+        ("not-snappy", gloas.clone(), vec![0xff, 0x00, 0x01]),
+        (
+            "slot-before-the-digest",
+            gloas.clone(),
+            compress(&block(first - 1)),
+        ),
+        (
+            "slot-past-the-clock",
+            gloas.clone(),
+            compress(&block(u64::MAX)),
+        ),
+        ("no-slot", gloas.clone(), compress(&valid[..107])),
+        (
+            "truncated-block",
+            gloas.clone(),
+            compress(&valid[..valid.len() - 1]),
+        ),
+        ("fulu-block-at-a-gloas-slot", gloas, compress(&fulu(first))),
+    ] {
+        out.push((name.to_owned(), message_input(&text, &data)));
+    }
+    out
 }
 
 /// The `n`th digest of the Sepolia schedule: 0 Fulu, 1 and 2 its BPO digests, 3 Gloas.

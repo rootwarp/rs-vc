@@ -4853,6 +4853,7 @@ dependencies = [
  "ethereum_ssz_derive",
  "network-config",
  "p2p-wire",
+ "proptest",
  "sha2 0.10.9",
  "snap",
  "ssz_types",

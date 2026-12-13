@@ -29,6 +29,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 p2p-wire = { path = ".", features = ["testkit"] }
+# tests/prefilter.rs::prefilter_never_returns_accept.
+proptest = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The package names are ethereum_ssz and ethereum_ssz_derive. The Rust library names are ssz and ssz_derive.

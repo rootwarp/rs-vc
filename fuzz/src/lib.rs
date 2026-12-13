@@ -28,7 +28,8 @@
 //!
 //! The other targets: [`rpc_chunk`] (one chunk or request payload of any protocol, and the
 //! incremental scanners), [`gossip_transform`] and [`message_id`] (the gossip transform, the Gloas
-//! block decode and the message-id), [`enr_fields`] (a node record's `eth2`, `cgc` and `nfd`),
+//! block decode and the message-id), [`prefilter_beacon_block`] (the gossip prefilter: size, snappy,
+//! digest, slot and block decode), [`enr_fields`] (a node record's `eth2`, `cgc` and `nfd`),
 //! the column targets of gate 2a, [`data_column_sidecar`], [`columns_by_range_req`] and
 //! [`columns_by_root_req`] (the `columns` module: the Gloas sidecar over gossip and req/resp on
 //! the Sepolia blob schedule's caps, and the two column requests with their admission check and
@@ -59,7 +60,8 @@ pub use contract::{
     OP_RAW_RANGE, OP_RAW_ROOT, OP_ROOT, SLOT_AFTER, UNKNOWN_ROOT, WRONG_SUBNET,
 };
 pub use gossip::{
-    gossip_digests, gossip_transform, message_id, message_input, split_message, topic_caps,
+    gossip_digests, gossip_first_slot, gossip_prefilter, gossip_transform, message_id,
+    message_input, prefilter_beacon_block, split_message, topic_caps,
 };
 pub use record::{
     enr_fields, signed_record, structured_input, structured_record, RecordSpec, RecordValue,
@@ -85,8 +87,9 @@ pub type E = Mainnet;
 
 /// Every target, by name: the four of the m2a gate (`fuzz/run-m2a-gate.sh`), the four
 /// `fuzz/run-gate1.sh` adds to its three control targets, then the three of gate 2a
-/// (`fuzz/run-gate2a.sh`) and the one of gate 2b (`fuzz/run-gate2b.sh`).
-pub const TARGETS: [&str; 12] = [
+/// (`fuzz/run-gate2a.sh`) and the one of gate 2b (`fuzz/run-gate2b.sh`). No gate runs the last
+/// one, `prefilter_beacon_block`, yet.
+pub const TARGETS: [&str; 13] = [
     "status_v2",
     "metadata_v3",
     "ping_goodbye",
@@ -99,6 +102,7 @@ pub const TARGETS: [&str; 12] = [
     "columns_by_range_req",
     "columns_by_root_req",
     "column_contract",
+    "prefilter_beacon_block",
 ];
 
 /// `ping_goodbye`: a first byte with this bit set selects a `Goodbye` request (the body a
@@ -132,6 +136,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "columns_by_range_req" => columns_by_range_req(data),
         "columns_by_root_req" => columns_by_root_req(data),
         "column_contract" => column_contract(data),
+        "prefilter_beacon_block" => prefilter_beacon_block(data),
         _ => return false,
     }
     true

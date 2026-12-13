@@ -5,14 +5,16 @@ use cl_discv5::enr::{parse_enr_fields, EnrFields, FieldError};
 use cl_p2p::rpc::codec::{read_response_chunks, ReadError, MAX_RESPONSE_BYTES};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
-use ethswarm_fuzz::{contexts, gossip_digests, split_message, structured_record, topic_caps, E};
+use ethswarm_fuzz::{
+    contexts, gossip_digests, gossip_prefilter, split_message, structured_record, topic_caps, E,
+};
 use futures::executor::block_on;
 use futures::io::Cursor;
 use network_config::{ChainConfig, Network};
 use p2p_wire::enr::{EnrFieldError, ForkFields};
 use p2p_wire::gossip::{
-    compute_message_id, message_id_of_decompressed, GossipKind, GossipTopic, SnappyTransform,
-    TopicError, TransformError,
+    compute_message_id, message_id_of_decompressed, Decoded, GossipKind, GossipTopic, PreIgnore,
+    PreReject, PreVerdict, SnappyTransform, TopicError, TransformError,
 };
 use p2p_wire::rpc::codec::{
     decode_request, decode_response_chunk, CodecError, MAX_EMPTY_FRAMES, MAX_FRAME_BODY_LEN,
@@ -629,6 +631,63 @@ fn gossip_seeds() {
             got("aggregate-at-cap").unwrap().len(),
             caps.cap(GossipKind::BeaconAggregateAndProof)
         );
+    }
+}
+
+/// Each seed stops at the check it is named for, at the last millisecond of the clock. The valid
+/// blocks pass in the shape of their fork, one under each digest.
+#[test]
+fn prefilter_beacon_block_seeds() {
+    let got = |name: &str| {
+        let bytes = seed("prefilter_beacon_block", name);
+        let (topic, data) = split_message(&bytes).unwrap_or_else(|| panic!("{name}"));
+        gossip_prefilter().prefilter(topic, data, u64::MAX)
+    };
+    for (n, (_, fork, _)) in gossip_digests().iter().enumerate() {
+        let Decoded::BeaconBlock(block) = got(&format!("valid-digest-{n}")).unwrap();
+        assert_eq!(block.fork_name(), *fork, "digest {n}");
+    }
+    let refused: [(&str, fn(&PreVerdict) -> bool); 9] = [
+        ("topic-unknown-name", |v| {
+            matches!(v, PreVerdict::Ignore(PreIgnore::Topic(_)))
+        }),
+        ("bid", |v| {
+            matches!(v, PreVerdict::Ignore(PreIgnore::NoDecoder(_)))
+        }),
+        ("declares-over-cap", |v| {
+            let PreVerdict::Reject(PreReject::Data(e)) = v else {
+                return false;
+            };
+            matches!(e, TransformError::DeclaredTooLarge { .. })
+        }),
+        ("not-snappy", |v| {
+            let PreVerdict::Reject(PreReject::Data(e)) = v else {
+                return false;
+            };
+            matches!(e, TransformError::Snappy(_))
+        }),
+        ("slot-before-the-digest", |v| {
+            matches!(v, PreVerdict::Ignore(PreIgnore::OtherDigest { .. }))
+        }),
+        ("slot-past-the-clock", |v| {
+            matches!(
+                v,
+                PreVerdict::Ignore(PreIgnore::FutureSlot { slot: u64::MAX })
+            )
+        }),
+        ("no-slot", |v| {
+            matches!(v, PreVerdict::Reject(PreReject::Payload(_)))
+        }),
+        ("truncated-block", |v| {
+            matches!(v, PreVerdict::Reject(PreReject::Payload(_)))
+        }),
+        ("fulu-block-at-a-gloas-slot", |v| {
+            matches!(v, PreVerdict::Reject(PreReject::Payload(_)))
+        }),
+    ];
+    for (name, expect) in refused {
+        let verdict = got(name).expect_err(name);
+        assert!(expect(&verdict), "{name}: {verdict:?}");
     }
 }
 

@@ -169,6 +169,16 @@ impl<E: EthSpec> SignedBeaconBlock<E> {
         }
     }
 
+    /// The slot of a block's SSZ, read without decoding the rest. Both forks have it at the
+    /// same offset. The bytes may still not be a block.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are too short to hold a slot.
+    pub fn peek_slot(bytes: &[u8]) -> Result<Slot, DecodeError> {
+        peek_slot(bytes, BLOCK_SLOT_OFFSET)
+    }
+
     /// Decodes with the fork of the block's own slot.
     pub fn from_ssz_bytes_by_slot(
         bytes: &[u8],

@@ -152,6 +152,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "prefilter_beacon_block"
+path = "fuzz_targets/prefilter_beacon_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "message_id"
 path = "fuzz_targets/message_id.rs"
 test = false

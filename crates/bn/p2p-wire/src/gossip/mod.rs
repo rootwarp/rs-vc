@@ -7,14 +7,18 @@
 //! - [`transform`]: the snappy block decompression of a message's `data`, bounded by the topic's
 //!   SSZ cap ([`TopicCaps`]) before anything is decompressed.
 //! - [`message_id`]: the Altair `message-id`.
+//! - [`prefilter`]: the checks of a message that need no chain state, with the bounded block
+//!   decode.
 //!
 //! `cl-p2p` adapts these to gossipsub (its `DataTransform` and `message_id_fn`).
 
 pub mod message_id;
+pub mod prefilter;
 pub mod topic;
 pub mod transform;
 
 pub use message_id::{compute_message_id, message_id_of_decompressed, MessageId};
+pub use prefilter::{Decoded, PreIgnore, PreReject, PreVerdict, Prefilter};
 pub use topic::{GossipKind, GossipTopic, TopicError};
 pub use transform::{SnappyTransform, TopicCaps, TransformError};
 

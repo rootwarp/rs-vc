@@ -1,6 +1,7 @@
-//! `gossip_transform` and `message_id`: a gossip message as the probe's gossipsub receives it.
+//! `gossip_transform`, `message_id` and `prefilter_beacon_block`: a gossip message as the probe's
+//! gossipsub receives it.
 //!
-//! Both read the input as [`split_message`] does: a topic-length byte, that many bytes of topic
+//! Each reads the input as [`split_message`] does: a topic-length byte, that many bytes of topic
 //! (UTF-8, as gossipsub's protobuf `string` field is; other bytes never reach the transform, so
 //! the input is skipped) and the message `data`.
 //!
@@ -19,6 +20,12 @@
 //! - `message_id` holds `compute_message_id` to the spec's rule, written out here on its own, and
 //!   to the id gossipsub's `message_id_fn` (`cl_p2p::gossip::config::message_id`) gives the
 //!   message the transform accepted.
+//! - `prefilter_beacon_block` runs `Prefilter::prefilter` (`p2p_wire::gossip`) at the last
+//!   millisecond of the clock, where only a slot past the clock is a future slot, and holds the
+//!   result to the snappy transform and to the block decode: a size or snappy REJECT is the error
+//!   of the transform, a payload REJECT is a message that does not decode at the fork of its
+//!   digest, and a block that passes re-encodes to the decompressed bytes under the digest of its
+//!   own epoch. That block passes from 500 ms before its slot, and not one millisecond earlier.
 //!
 //! The caps are the probe's: `TopicCaps::from_config` of the mainnet preset on the pinned
 //! Sepolia config (computed once; no network-config code runs on the input), so each digest is
@@ -30,13 +37,15 @@ use cl_p2p::gossip::config::{message_id as gossipsub_message_id, seen_ttl};
 use cl_p2p::gossip::{GossipConfig, WireTransform};
 use consensus_types::caps::{NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE};
 use consensus_types::codec::{decode_for, Object};
-use consensus_types::ForkName;
+use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::{EthSpec, ForkName};
 use libp2p::gossipsub::{DataTransform, RawMessage, TopicHash};
-use network_config::digest::digest_schedule;
+use network_config::digest::{digest_schedule, DigestInputs};
 use network_config::{ChainConfig, Network};
 use p2p_wire::gossip::message_id::MESSAGE_ID_LEN;
 use p2p_wire::gossip::{
-    compute_message_id, GossipKind, GossipTopic, MessageId, SnappyTransform, TopicCaps,
+    compute_message_id, Decoded, GossipKind, GossipTopic, MessageId, PreIgnore, PreReject,
+    PreVerdict, Prefilter, SnappyTransform, TopicCaps,
 };
 use p2p_wire::rpc::codec::max_compressed_len;
 use p2p_wire::rpc::messages::ForkDigest;
@@ -57,19 +66,25 @@ struct Gossip {
     whitelist: cl_p2p::gossip::TopicSet,
     wire: WireTransform,
     snappy: SnappyTransform,
+    prefilter: Prefilter<E>,
+    /// The Sepolia schedule, by epoch.
+    schedule: Vec<DigestInputs>,
+    genesis_time_ms: u128,
+    slot_duration_ms: u128,
 }
 
 fn gossip() -> &'static Gossip {
     static GOSSIP: OnceLock<Gossip> = OnceLock::new();
     GOSSIP.get_or_init(|| {
         let config = ChainConfig::load(Network::Sepolia).expect("the pinned Sepolia config");
-        let gvr = Network::Sepolia
+        let genesis = Network::Sepolia
             .genesis()
-            .expect("the pinned Sepolia genesis")
-            .genesis_validators_root;
+            .expect("the pinned Sepolia genesis");
+        let gvr = genesis.genesis_validators_root;
         let network = NetworkCaps::from_config(&config);
         let caps = TopicCaps::from_config::<E>(&config, &gvr);
-        let digests: Vec<(ForkDigest, ForkName, u64)> = digest_schedule(&config, &gvr)
+        let schedule = digest_schedule(&config, &gvr);
+        let digests: Vec<(ForkDigest, ForkName, u64)> = schedule
             .iter()
             .map(|i| (i.fork_digest, i.fork, i.blob_parameters.max_blobs_per_block))
             .collect();
@@ -93,6 +108,10 @@ fn gossip() -> &'static Gossip {
                 .expect("within MAX_TOPICS"),
             wire: profile.transform(&subscribed),
             snappy: SnappyTransform::new(caps),
+            prefilter: Prefilter::new(&config, &genesis),
+            schedule,
+            genesis_time_ms: u128::from(genesis.genesis_time) * 1000,
+            slot_duration_ms: u128::from(config.slot_duration_ms()),
         }
     })
 }
@@ -106,6 +125,16 @@ pub fn topic_caps() -> TopicCaps {
 /// in force at it. The gossip targets subscribe `beacon_block` under each.
 pub fn gossip_digests() -> &'static [(ForkDigest, ForkName, u64)] {
     &gossip().digests
+}
+
+/// The first slot of the `n`th digest of [`gossip_digests`].
+pub fn gossip_first_slot(n: usize) -> u64 {
+    gossip().schedule[n].epoch * E::slots_per_epoch()
+}
+
+/// The prefilter of the pinned Sepolia config, with the mainnet preset.
+pub fn gossip_prefilter() -> &'static Prefilter<E> {
+    &gossip().prefilter
 }
 
 /// The input of the gossip targets: `topic`'s length (at most 255 bytes), `topic`, then `data`.
@@ -221,6 +250,79 @@ fn block(fork: ForkName, network: &NetworkCaps, ssz: &[u8]) {
         Ok(other) => panic!("a SignedBeaconBlock decode returned {:?}", other.kind()),
         Err(_) => {}
     }
+}
+
+/// `prefilter_beacon_block`: see the module docs.
+pub fn prefilter_beacon_block(input: &[u8]) {
+    let Some((topic, data)) = split_message(input) else {
+        return;
+    };
+    let g = gossip();
+    let inner = g.snappy.inbound(topic, data);
+    // No arm for an ACCEPT: that variant does not compile here.
+    let slot = match g.prefilter.prefilter(topic, data, u64::MAX) {
+        Ok(Decoded::BeaconBlock(block)) => {
+            assert!(
+                inner.ok() == Some(block.as_ssz_bytes()),
+                "the block re-encodes to other bytes"
+            );
+            block.slot()
+        }
+        Err(PreVerdict::Reject(PreReject::Data(e))) => {
+            assert_eq!(inner, Err(e), "REJECT of data the transform accepts");
+            return;
+        }
+        Err(PreVerdict::Reject(PreReject::Payload(_))) => {
+            let ssz = inner.expect("a payload is decompressed data");
+            let digest = GossipTopic::parse(topic)
+                .expect("a served topic")
+                .fork_digest;
+            let (_, fork, _) = g
+                .digests
+                .iter()
+                .find(|(d, _, _)| *d == digest)
+                .expect("a scheduled digest");
+            assert!(
+                SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&ssz, *fork).is_err(),
+                "REJECT of a block that decodes"
+            );
+            return;
+        }
+        Err(PreVerdict::Ignore(PreIgnore::FutureSlot { slot })) => {
+            assert!(
+                start_ms(slot) > u128::from(u64::MAX) + DISPARITY_MS,
+                "slot {slot} is not past the clock"
+            );
+            return;
+        }
+        Err(PreVerdict::Ignore(_)) => return,
+    };
+    let epoch = slot / E::slots_per_epoch();
+    let at = g.schedule.partition_point(|inputs| inputs.epoch <= epoch);
+    let parsed = GossipTopic::parse(topic).expect("a served topic");
+    assert_eq!(
+        parsed.fork_digest,
+        g.schedule[at - 1].fork_digest,
+        "a block at slot {slot} passed under another digest"
+    );
+    let edge = u64::try_from(start_ms(slot) - DISPARITY_MS).unwrap_or(u64::MAX);
+    assert!(
+        g.prefilter.prefilter(topic, data, edge).is_ok(),
+        "slot {slot} is a future slot at {edge}"
+    );
+    assert_eq!(
+        g.prefilter.prefilter(topic, data, edge - 1),
+        Err(PreVerdict::Ignore(PreIgnore::FutureSlot { slot })),
+        "slot {slot} is no future slot at {edge} - 1"
+    );
+}
+
+/// `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (`phase0/p2p-interface.md`).
+const DISPARITY_MS: u128 = 500;
+
+/// The Unix milliseconds at the start of `slot`.
+fn start_ms(slot: u64) -> u128 {
+    gossip().genesis_time_ms + u128::from(slot) * gossip().slot_duration_ms
 }
 
 /// `MESSAGE_DOMAIN_VALID_SNAPPY` (`phase0` constants).
