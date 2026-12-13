@@ -110,7 +110,7 @@ fn shuffling_case(root: &Path) {
 /// The Gloas trees of the state-transition runners, of the fork-choice runner and of the
 /// networking runner that a minimal or mainnet set must hold, each with a handler that its
 /// runner knows. The networking runner needs each gossip handler that it runs.
-const M3_TREES: [(&str, &str); 9] = [
+const M3_TREES: [(&str, &str); 10] = [
     ("sanity", "blocks"),
     ("epoch_processing", "justification_and_finalization"),
     ("operations", "attestation"),
@@ -118,6 +118,7 @@ const M3_TREES: [(&str, &str); 9] = [
     ("rewards", "basic"),
     ("random", "random"),
     ("fork_choice", "on_block"),
+    ("networking", "gossip_beacon_block"),
     ("networking", "gossip_execution_payload_envelope"),
     ("networking", "gossip_payload_attestation_message"),
 ];
@@ -222,7 +223,7 @@ fn coverage_passes_on_a_fully_read_tree() {
     );
     assert_eq!(placeholders.len(), M3_TREES.len());
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (8, 19));
+    assert_eq!((covered.read, covered.total), (8, 20));
 }
 
 #[test]
@@ -749,7 +750,7 @@ fn fork_choice_case_runs_through_the_suite_and_every_file_is_read() {
     );
     run_all(&suite);
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (13, 24));
+    assert_eq!((covered.read, covered.total), (13, 25));
 }
 
 #[test]

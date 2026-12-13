@@ -593,6 +593,10 @@ impl StoreView<E> for NoPostStates<'_> {
     fn time_ms(&self) -> u64 {
         self.0.time_ms()
     }
+
+    fn is_payload_verified(&self, root: Root) -> bool {
+        StoreView::is_payload_verified(self.0, root)
+    }
 }
 
 #[test]
@@ -1442,6 +1446,10 @@ impl StoreView<E> for ManyBlocks<'_> {
 
     fn time_ms(&self) -> u64 {
         self.genesis_time_ms()
+    }
+
+    fn is_payload_verified(&self, _: Root) -> bool {
+        false
     }
 }
 

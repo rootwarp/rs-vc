@@ -114,7 +114,7 @@ mod tests {
         ));
         assert!(!supported("heze", "minimal", "get_custody_groups"));
         assert!(!supported("fulu", "minimal", "gossip_beacon_block"));
-        assert!(!supported("gloas", "minimal", "gossip_beacon_block"));
+        assert!(!supported("gloas", "minimal", "gossip_voluntary_exit"));
         for handler in gossip::RUNNABLE {
             assert!(supported("gloas", "minimal", handler), "{handler}");
             assert!(!supported("fulu", "minimal", handler), "{handler}");

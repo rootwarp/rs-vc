@@ -1,12 +1,13 @@
 //! Gloas gossip validation (`specs/gloas/p2p-interface.md` at consensus-specs v1.7.0-beta.4)
 //! as pure functions of a [`Seen`] set and the fork-choice store.
 //!
+//! - [`beacon_block`]: the `beacon_block` topic, [`validate_beacon_block_gossip`] (L565-669).
 //! - [`execution_payload`]: the `execution_payload` topic,
 //!   [`validate_execution_payload_envelope_gossip`] (L811-885).
 //! - [`payload_attestation`]: the `payload_attestation_message` topic,
 //!   [`validate_payload_attestation_message_gossip`] (L891-954).
 //! - [`seen`]: the spec's `Seen` (L188-219), for the topics of this crate, with bounds by slot
-//!   on the envelope keys and payloads and on the payload attestation keys.
+//!   on the envelope keys and payloads, on the payload attestation keys and on the block keys.
 //! - [`verdict`]: the [`Verdict`] of a message, and why it is IGNORE or REJECT.
 //!
 //! The crate does no I/O and links no BLS library. A validation function runs each check that
@@ -20,11 +21,15 @@
 //!
 //! No gossip dispatch calls this crate yet.
 
+pub mod beacon_block;
 pub mod execution_payload;
 pub mod payload_attestation;
 pub mod seen;
 pub mod verdict;
 
+pub use beacon_block::{
+    lookahead_proposer, validate_beacon_block_gossip, verify_block_limits, BodyOperationCounts,
+};
 pub use execution_payload::{
     validate_execution_payload_envelope_gossip, verify_execution_requests_limits,
     verify_withdrawals_limit, RequestCounts,
@@ -33,15 +38,16 @@ pub use payload_attestation::{
     is_current_slot, oldest_current_slot, validate_payload_attestation_message_gossip,
     MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
+pub use seen::MAX_BEACON_BLOCK_SEEN_KEYS;
 pub use seen::{
     Seen, SeenKey, SeenPayload, MAX_EXECUTION_PAYLOAD_ENVELOPES_PER_SLOT,
     MAX_EXECUTION_PAYLOAD_ENVELOPE_SEEN_SLOTS, MAX_PAYLOAD_ATTESTATION_HEADS_PER_SLOT,
     MAX_PAYLOAD_ATTESTATION_SEEN_SLOTS,
 };
-pub use verdict::{IgnoreReason, RejectReason, RequestKind, Verdict};
+pub use verdict::{IgnoreReason, OperationKind, RejectReason, RequestKind, Verdict};
 
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
-use consensus_types::primitives::Root;
+use consensus_types::primitives::{Root, Slot, ValidatorIndex};
 use fork_choice::Store;
 use state_transition::Preset;
 use std::num::NonZeroU64;
@@ -88,6 +94,20 @@ pub trait StoreView<E: Preset> {
     /// only for the bound of [`Seen`] ([`oldest_current_slot`]), and the spec's function reads
     /// no clock. A time that decreases does not lower the floor of [`Seen`].
     fn time_ms(&self) -> u64;
+
+    /// `is_payload_verified(store, root)` (`gloas/fork-choice.md` L314-320): the store has
+    /// verified the execution payload envelope of block `root`.
+    fn is_payload_verified(&self, root: Root) -> bool;
+
+    /// The proposer of `slot` on the chain of block `root`, whose slot is before `slot`:
+    /// `get_beacon_proposer_index` on the post-state of the block after `process_slots` to
+    /// `slot`. `None` if the store cannot give it.
+    ///
+    /// This default reads [`lookahead_proposer`], so it ends with the epoch after the one of the
+    /// block. A caller that advances states, with its own bounds, can give a view that does more.
+    fn expected_proposer(&self, root: Root, slot: Slot) -> Option<ValidatorIndex> {
+        lookahead_proposer(self.block_state(root)?, slot)
+    }
 }
 
 impl<E: Preset> StoreView<E> for Store<E> {
@@ -119,5 +139,9 @@ impl<E: Preset> StoreView<E> for Store<E> {
 
     fn time_ms(&self) -> u64 {
         Store::time_ms(self)
+    }
+
+    fn is_payload_verified(&self, root: Root) -> bool {
+        fork_choice::is_payload_verified(self, root)
     }
 }

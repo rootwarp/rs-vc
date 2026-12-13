@@ -2,6 +2,7 @@
 //! gossip topics of `crates/gossip-validation`, in the format of
 //! `tests/formats/networking/gossip_validation.md` at v1.7.0-beta.4:
 //!
+//! - `gossip_beacon_block` (topic `beacon_block`): `validate_beacon_block_gossip`.
 //! - `gossip_execution_payload_envelope` (topic `execution_payload`):
 //!   `validate_execution_payload_envelope_gossip`.
 //! - `gossip_payload_attestation_message` (topic `payload_attestation_message`):
@@ -38,9 +39,10 @@
 //! An envelope whose payload withdrawals or execution request lists are longer than the bounds
 //! of consensus-types does not decode. Decoded with the unbounded lists of the spec, it has the
 //! verdict of `verify_execution_requests_limits` or of the withdrawal limit: REJECT. The format
-//! lets a client check the conditions in any order, and the vectors fail only that condition.
+//! lets a client check the conditions in any order, and the vectors fail only that condition. A
+//! block past a limit of `verify_block_body_operation_limits` is the same.
 
-use crate::bls_backend::{backend_for, bls_setting, Bls, StateKeys};
+use crate::bls_backend::{backend_for, blob_schedule, bls_setting, Bls, StateKeys};
 use crate::config::ForkEpoch;
 use crate::coverage::Reads;
 use crate::fixture;
@@ -51,31 +53,36 @@ use crate::fork_choice::{
 use crate::operations::SpecExecutionRequests;
 use crate::plan::Case;
 use consensus_types::gloas::{
-    BeaconBlock, BeaconBlockBody, BeaconState, BlockAccessList, Checkpoint, Eth1Data,
-    ExecutionRequests, PayloadAttestationMessage, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SyncAggregate, Transaction, Withdrawal,
+    Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconState, BlockAccessList,
+    Checkpoint, Deposit, Eth1Data, ExecutionRequests, PayloadAttestation,
+    PayloadAttestationMessage, ProposerSlashing, SignedBLSToExecutionChange, SignedBeaconBlock,
+    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
+    Transaction, Withdrawal,
 };
 use consensus_types::primitives::{
-    BLSSignature, BuilderIndex, Bytes32, Epoch, ExecutionAddress, Hash32, Root, U256,
+    BLSSignature, BuilderIndex, Bytes32, Epoch, ExecutionAddress, Hash32, Root, Slot,
+    ValidatorIndex, U256,
 };
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use fork_choice::{get_forkchoice_store, on_execution_payload_envelope, on_tick, Store};
 use gossip_validation::{
-    validate_execution_payload_envelope_gossip, validate_payload_attestation_message_gossip,
-    verify_execution_requests_limits, verify_withdrawals_limit, RejectReason, RequestCounts, Seen,
-    StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
+    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip,
+    validate_payload_attestation_message_gossip, verify_block_limits,
+    verify_execution_requests_limits, verify_withdrawals_limit, BodyOperationCounts, RejectReason,
+    RequestCounts, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use ssz::{BitVector, Decode};
 use ssz_types::typenum::U0;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
-use state_transition::{state_root, Preset};
+use state_transition::{state_root, BlobSchedule, Preset};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use tree_hash::TreeHash;
 use yaml_rust2::Yaml;
 
 /// The Gloas gossip handler directories that this runner runs.
-pub const RUNNABLE: [&str; 2] = [
+pub const RUNNABLE: [&str; 3] = [
+    "gossip_beacon_block",
     "gossip_execution_payload_envelope",
     "gossip_payload_attestation_message",
 ];
@@ -83,11 +90,10 @@ pub const RUNNABLE: [&str; 2] = [
 /// The Gloas gossip handler directories of v1.7.0-beta.4 that this runner does not run, and
 /// that `testing/skip.toml` must skip: `crates/gossip-validation` has no validation of their
 /// topics.
-pub const NOT_RUN: [&str; 13] = [
+pub const NOT_RUN: [&str; 12] = [
     "gossip_attester_slashing",
     "gossip_beacon_aggregate_and_proof",
     "gossip_beacon_attestation",
-    "gossip_beacon_block",
     "gossip_bls_to_execution_change",
     "gossip_data_column_sidecar",
     "gossip_execution_payload_bid",
@@ -183,11 +189,16 @@ impl<E: Preset> StoreView<E> for GossipStore<E> {
     fn time_ms(&self) -> u64 {
         self.store.time_ms()
     }
+
+    fn is_payload_verified(&self, root: Root) -> bool {
+        StoreView::is_payload_verified(&self.store, root)
+    }
 }
 
 /// The topic of a runnable handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Topic {
+    BeaconBlock,
     ExecutionPayload,
     PayloadAttestationMessage,
 }
@@ -195,6 +206,7 @@ enum Topic {
 impl Topic {
     fn of(handler: &str) -> Result<Self, String> {
         match handler {
+            "gossip_beacon_block" => Ok(Self::BeaconBlock),
             "gossip_execution_payload_envelope" => Ok(Self::ExecutionPayload),
             "gossip_payload_attestation_message" => Ok(Self::PayloadAttestationMessage),
             other => Err(format!("no gossip runner for handler {other}")),
@@ -204,6 +216,7 @@ impl Topic {
     /// The `topic` of `meta.yaml`.
     fn name(self) -> &'static str {
         match self {
+            Self::BeaconBlock => "beacon_block",
             Self::ExecutionPayload => "execution_payload",
             Self::PayloadAttestationMessage => "payload_attestation_message",
         }
@@ -218,6 +231,8 @@ struct Setup<E: Preset> {
     bls: Bls,
     /// `GLOAS_FORK_EPOCH` of the `config.yaml`, else `fork.epoch` of the anchor state.
     gloas_fork_epoch: Epoch,
+    /// `get_blob_parameters(epoch).max_blobs_per_block`.
+    blob_schedule: Box<dyn BlobSchedule>,
     messages: Vec<Yaml>,
 }
 
@@ -283,8 +298,36 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
         topic,
         bls,
         gloas_fork_epoch,
+        blob_schedule: case_blob_schedule(reads, case)?,
         messages: messages.to_vec(),
     })
+}
+
+/// `get_blob_parameters(epoch).max_blobs_per_block` (`fulu/beacon-chain.md` L293-300) of the
+/// `BLOB_SCHEDULE` and the `MAX_BLOBS_PER_BLOCK_ELECTRA` of the `config.yaml` of `case`. A case
+/// with no `BLOB_SCHEDULE` entry has the schedule of its preset.
+fn case_blob_schedule(reads: &Reads, case: &Case) -> Result<Box<dyn BlobSchedule>, String> {
+    let preset = blob_schedule(&case.key.preset)?;
+    let config = match case.file("config.yaml") {
+        Some(path) => fixture::load(reads, path)?,
+        None => Yaml::BadValue,
+    };
+    let Some(entries) = config["BLOB_SCHEDULE"].as_vec().filter(|e| !e.is_empty()) else {
+        return Ok(Box::new(|epoch| preset.max_blobs_per_block(epoch)));
+    };
+    let value = |yaml: &Yaml, key: &str| {
+        unsigned(&yaml[key]).ok_or_else(|| format!("config.yaml: {key} {:?}", yaml[key]))
+    };
+    let first = value(&config, "MAX_BLOBS_PER_BLOCK_ELECTRA")?;
+    let mut schedule = entries
+        .iter()
+        .map(|entry| Ok((value(entry, "EPOCH")?, value(entry, "MAX_BLOBS_PER_BLOCK")?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    schedule.sort_unstable();
+    Ok(Box::new(move |epoch| {
+        let entry = schedule.iter().rev().find(|(from, _)| *from <= epoch);
+        entry.map_or(first, |(_, limit)| *limit)
+    }))
 }
 
 /// `Err` naming the first key of the mapping `map` that is not in `known`.
@@ -527,6 +570,7 @@ fn validate<E: Preset>(
     let name = fixture::field(entry, "message")?;
     let store = &setup.store;
     let verdict = match (setup.topic, time) {
+        (Topic::BeaconBlock, Some(time)) => block_verdict(reads, case, setup, seen, name, time)?,
         (Topic::ExecutionPayload, None) => envelope_verdict(reads, case, setup, seen, name)?,
         (Topic::PayloadAttestationMessage, Some(time)) => {
             let message: PayloadAttestationMessage = object(reads, case, name)?;
@@ -544,7 +588,9 @@ fn validate<E: Preset>(
         (Topic::ExecutionPayload, Some(_)) => {
             return Err("current_time_ms: the execution_payload topic takes no time".into())
         }
-        (Topic::PayloadAttestationMessage, None) => return Err("missing `current_time_ms`".into()),
+        (Topic::BeaconBlock | Topic::PayloadAttestationMessage, None) => {
+            return Err("missing `current_time_ms`".into())
+        }
     };
     let got = match verdict {
         Verdict::Accept => "valid",
@@ -557,6 +603,37 @@ fn validate<E: Preset>(
     } else {
         Err(format!("got {verdict:?}, but the vector expects {want}"))
     }
+}
+
+/// The verdict of the block of the file `name` at `time`, after `Seen::resolve` for a pending
+/// verdict.
+fn block_verdict<E: Preset>(
+    reads: &Reads,
+    case: &Case,
+    setup: &Setup<E>,
+    seen: &mut Seen,
+    name: &Yaml,
+    time: u64,
+) -> Result<Verdict, String> {
+    let signed: SignedBeaconBlock<E> = match object(reads, case, name) {
+        Ok(signed) => signed,
+        Err(e) => {
+            let spec = object(reads, case, name).map_err(|_| e.clone())?;
+            return block_past_limits::<E>(spec).map(Verdict::Reject).ok_or(e);
+        }
+    };
+    let (store, blobs) = (&setup.store, &*setup.blob_schedule);
+    Ok(
+        match validate_beacon_block_gossip(seen, store, &signed, time, blobs) {
+            Verdict::Pending { bls_sets, seen_key } => {
+                let state = store.head_state().ok_or("the store has no head state")?;
+                let keys = StateKeys::new(state);
+                let signatures = backend_for(setup.bls, &keys).verify_signature_sets(&bls_sets);
+                seen.resolve(seen_key, signatures)
+            }
+            verdict => verdict,
+        },
+    )
 }
 
 /// The verdict of the envelope of the file `name`, after `Seen::resolve` for a pending verdict.
@@ -604,16 +681,71 @@ fn envelope_verdict<E: Preset>(
 /// payload past its limit. `None` if the bytes do not decode so either, or if no limit fails.
 fn past_limits<E: Preset>(bytes: &[u8]) -> Option<RejectReason> {
     let spec = SpecSignedEnvelope::<E>::from_ssz_bytes(bytes).ok()?;
-    let requests = &spec.message.execution_requests;
-    let counts = RequestCounts {
+    let counts = request_counts(&spec.message.execution_requests);
+    verify_execution_requests_limits::<E>(&counts)
+        .and_then(|()| verify_withdrawals_limit::<E>(spec.message.payload.withdrawals.len()))
+        .err()
+}
+
+fn request_counts(requests: &SpecExecutionRequests) -> RequestCounts {
+    RequestCounts {
         withdrawals: requests.withdrawals.len(),
         consolidations: requests.consolidations.len(),
         builder_deposits: requests.builder_deposits.len(),
         builder_exits: requests.builder_exits.len(),
+    }
+}
+
+/// [`past_limits`] of a block: an operation list or a request list past its limit.
+fn block_past_limits<E: Preset>(spec: SpecSignedBlock<E>) -> Option<RejectReason> {
+    let body = spec.message.body;
+    let counts = BodyOperationCounts {
+        proposer_slashings: body.proposer_slashings.len(),
+        attester_slashings: body.attester_slashings.len(),
+        attestations: body.attestations.len(),
+        deposits: body.deposits.len(),
+        voluntary_exits: body.voluntary_exits.len(),
+        bls_to_execution_changes: body.bls_to_execution_changes.len(),
+        payload_attestations: body.payload_attestations.len(),
     };
-    verify_execution_requests_limits::<E>(&counts)
-        .and_then(|()| verify_withdrawals_limit::<E>(spec.message.payload.withdrawals.len()))
-        .err()
+    verify_block_limits::<E>(&counts, &request_counts(&body.parent_execution_requests)).err()
+}
+
+/// `SignedBeaconBlock` with the unbounded operation and request lists of the spec
+/// (`gloas/beacon-chain.md` L840-860).
+#[derive(ssz_derive::Decode)]
+#[cfg_attr(test, derive(ssz_derive::Encode))]
+struct SpecSignedBlock<E: EthSpec> {
+    message: SpecBlock<E>,
+    _signature: BLSSignature,
+}
+
+#[derive(ssz_derive::Decode)]
+#[cfg_attr(test, derive(ssz_derive::Encode))]
+struct SpecBlock<E: EthSpec> {
+    _slot: Slot,
+    _proposer_index: ValidatorIndex,
+    _parent_root: Root,
+    _state_root: Root,
+    body: SpecBlockBody<E>,
+}
+
+#[derive(ssz_derive::Decode)]
+#[cfg_attr(test, derive(ssz_derive::Encode))]
+struct SpecBlockBody<E: EthSpec> {
+    _randao_reveal: BLSSignature,
+    _eth1_data: Eth1Data,
+    _graffiti: Bytes32,
+    proposer_slashings: ProgressiveVariableList<ProposerSlashing, U0>,
+    attester_slashings: ProgressiveVariableList<AttesterSlashing<E>, U0>,
+    attestations: ProgressiveVariableList<Attestation<E>, U0>,
+    deposits: ProgressiveVariableList<Deposit, U0>,
+    voluntary_exits: ProgressiveVariableList<SignedVoluntaryExit, U0>,
+    _sync_aggregate: SyncAggregate<E>,
+    bls_to_execution_changes: ProgressiveVariableList<SignedBLSToExecutionChange, U0>,
+    _signed_execution_payload_bid: SignedExecutionPayloadBid<E>,
+    payload_attestations: ProgressiveVariableList<PayloadAttestation<E>, U0>,
+    parent_execution_requests: SpecExecutionRequests,
 }
 
 /// `SignedExecutionPayloadEnvelope` with the unbounded lists of the spec: [`SpecPayload`] and
@@ -674,7 +806,7 @@ mod tests {
     use consensus_types::gloas::{
         ExecutionPayload, ExecutionPayloadEnvelope, PayloadAttestationData, WithdrawalRequest,
     };
-    use consensus_types::primitives::{BLSPubkey, Slot, ValidatorIndex};
+    use consensus_types::primitives::BLSPubkey;
     use consensus_types::signing::{
         compute_signing_root, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
         DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO,
@@ -698,6 +830,7 @@ mod tests {
     type E = Minimal;
 
     const GENESIS_TIME: u64 = 1_606_824_000;
+    const BLOCK: &str = "gossip_beacon_block";
     const ENVELOPE: &str = "gossip_execution_payload_envelope";
     const PTC: &str = "gossip_payload_attestation_message";
 
@@ -1003,6 +1136,72 @@ mod tests {
         meta
     }
 
+    /// The `meta.yaml` of a block case on the anchor with the messages `(name, expected)`, each
+    /// in slot 1.
+    fn block_meta(messages: &[(&str, &str)]) -> String {
+        let anchor = name_of(&world().anchor);
+        let time = time_at(1) + 100;
+        let mut meta = format!("topic: beacon_block\nblocks:\n- {{block: {anchor}}}\nmessages:\n");
+        for (name, expected) in messages {
+            meta +=
+                &format!("- {{current_time_ms: {time}, message: {name}, expected: {expected}}}\n");
+        }
+        meta
+    }
+
+    #[test]
+    fn a_valid_block_accepts_and_its_copy_ignores_and_a_bad_signature_rejects() {
+        let mut case = CaseDir::new();
+        let mut bad = world().block.clone();
+        bad.signature = world().anchor.signature;
+        let bad = case.object("block", &bad);
+        let good = name_of(&world().block);
+        let meta = block_meta(&[(&bad, "reject"), (&good, "valid"), (&good, "ignore")]);
+        assert_eq!(case.run(BLOCK, &meta), Ok(()));
+        let meta = meta.replace(&format!("current_time_ms: {}, ", time_at(1) + 100), "");
+        let err = case.run(BLOCK, &meta).unwrap_err();
+        assert!(err.contains("current_time_ms"), "{err}");
+    }
+
+    /// The `BLOB_SCHEDULE` of the case replaces the one of the preset, whose limit is 9.
+    #[test]
+    fn a_block_case_takes_the_blob_schedule_of_its_config() {
+        let mut block = world().block.clone();
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![[0xc0; 48]; 10].try_into().unwrap();
+        let domain = get_domain(&world().state, DOMAIN_BEACON_PROPOSER, Some(0));
+        block.signature = sign(compute_signing_root(&block.message, domain));
+        let mut case = CaseDir::new();
+        let name = case.object("block", &block);
+        case.config("0", &[]);
+        let path = case.dir.path().join("config.yaml");
+        let config = std::fs::read_to_string(path).unwrap();
+        for (schedule, expected) in [
+            ("[]", "reject"),
+            ("[{EPOCH: 1, MAX_BLOBS_PER_BLOCK: 10}]", "reject"),
+            ("[{EPOCH: 0, MAX_BLOBS_PER_BLOCK: 10}]", "valid"),
+        ] {
+            let text =
+                format!("{config}MAX_BLOBS_PER_BLOCK_ELECTRA: 9\nBLOB_SCHEDULE: {schedule}\n");
+            case.put("config.yaml", text.as_bytes());
+            let meta = block_meta(&[(&name, expected)]);
+            assert_eq!(case.run(BLOCK, &meta), Ok(()), "{schedule}");
+        }
+    }
+
+    /// The types bound the deposits at 16, so a block with 17 does not decode.
+    #[test]
+    fn a_block_past_a_type_bound_rejects_on_the_spec_limit() {
+        let mut spec = SpecSignedBlock::<E>::from_ssz_bytes(&world().block.as_ssz_bytes()).unwrap();
+        let deposit = Deposit::from_ssz_bytes(&[0; 33 * 32 + 184]).unwrap();
+        spec.message.body.deposits = vec![deposit; 17].try_into().unwrap();
+        let bytes = spec.as_ssz_bytes();
+        assert!(SignedBeaconBlock::<E>::from_ssz_bytes(&bytes).is_err());
+        let mut case = CaseDir::new();
+        let name = case.bytes("block", Root::repeat_byte(0x97), &bytes);
+        assert_eq!(case.run(BLOCK, &block_meta(&[(&name, "reject")])), Ok(()));
+    }
+
     #[test]
     fn handler_selection_classifies_each_gloas_gossip_handler() {
         for handler in RUNNABLE {
@@ -1023,10 +1222,10 @@ mod tests {
         );
         let err = run(
             &Reads::default(),
-            &CaseDir::new().case("minimal", "gossip_beacon_block"),
+            &CaseDir::new().case("minimal", "gossip_voluntary_exit"),
         )
         .unwrap_err();
-        assert!(err.contains("gossip_beacon_block"), "{err}");
+        assert!(err.contains("gossip_voluntary_exit"), "{err}");
         let err = run(&Reads::default(), &CaseDir::new().case("general", ENVELOPE)).unwrap_err();
         assert!(err.contains("general"), "{err}");
     }

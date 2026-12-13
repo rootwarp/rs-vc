@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the execution_payload and payload_attestation_message topics. No I/O and no BLS: a signature leaves as a signature set."
+description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_block, execution_payload and payload_attestation_message topics. No I/O and no BLS: a signature leaves as a signature set."
 
 [lints]
 workspace = true
@@ -19,6 +19,8 @@ ssz_types.workspace = true
 tree_hash.workspace = true
 
 [dev-dependencies]
+# A finalized checkpoint and a verified payload (dev-only: scripts/check-fork-choice-testing.sh).
+fork-choice = { workspace = true, features = ["testing"] }
 # Test states, blocks and builders (dev-only: scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
 ethereum_ssz.workspace = true

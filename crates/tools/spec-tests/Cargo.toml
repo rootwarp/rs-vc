@@ -15,7 +15,8 @@ consensus-types = { workspace = true }
 state-transition = { workspace = true }
 # The fork_choice runner. Without its `testing` feature: the runner uses no test seam.
 fork-choice = { workspace = true }
-# The gossip runner: the Gloas `execution_payload` and `payload_attestation_message` topics.
+# The gossip runner: the Gloas `beacon_block`, `execution_payload` and
+# `payload_attestation_message` topics.
 gossip-validation = { workspace = true }
 network-config = { workspace = true }
 crypto-kzg = { workspace = true }

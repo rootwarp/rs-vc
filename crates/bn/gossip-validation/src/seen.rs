@@ -7,8 +7,9 @@
 //!
 //! # Bounds
 //!
-//! The spec does not prune `Seen`, so its sets grow for as long as the node runs. Here two
-//! parts of `Seen` have bounds by slot:
+//! The spec does not prune `Seen`, so its sets grow for as long as the node runs. Here the
+//! block keys have the bounds of [`crate::beacon_block`], and two parts of `Seen` have bounds by
+//! slot:
 //!
 //! - the envelope keys (`seen.execution_payload_envelopes`), with the payloads of their
 //!   envelopes (`seen.execution_payloads`), by `payload.slot_number`;
@@ -67,11 +68,11 @@
 //! [`oldest_current_slot`]: crate::oldest_current_slot
 
 use crate::payload_attestation::oldest_current_slot;
-use crate::verdict::{IgnoreReason, RejectReason, Verdict};
+use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
 use crate::StoreView;
 use consensus_types::primitives::{BuilderIndex, Hash32, Root, Slot, ValidatorIndex};
 use state_transition::{BackendError, Preset};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The most slots of envelope keys that [`Seen`] keeps. A new slot past the limit removes the
 /// oldest slot with its payloads, and the floor moves past that slot.
@@ -91,6 +92,10 @@ pub const MAX_PAYLOAD_ATTESTATION_SEEN_SLOTS: usize = 8;
 /// A new validator past the limit is IGNORE ([`IgnoreReason::PayloadAttestationSlotFull`]), and
 /// the slot keeps each validator that it has.
 pub const MAX_PAYLOAD_ATTESTATION_HEADS_PER_SLOT: usize = 4;
+
+/// The most block keys that [`Seen`] keeps \[est\]: more than two days of mainnet slots with
+/// no finality. Past it, the oldest slot goes, and the floor moves past that slot.
+pub const MAX_BEACON_BLOCK_SEEN_KEYS: usize = 16_384;
 
 /// The keys of the fully valid gossip messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,6 +117,11 @@ pub struct Seen {
     /// The validators of the last slot before the floor, as the prune that moved the floor
     /// found them. The next move of the floor replaces them.
     pruned_payload_attestations: Option<(Slot, HashSet<ValidatorIndex>)>,
+    /// `seen.proposer_slots`, the keys of the blocks.
+    proposer_slots: BTreeSet<(Slot, ValidatorIndex)>,
+    /// The oldest slot of the block keys: the floor. It only increases, and the keys of the
+    /// slots before it are removed.
+    min_beacon_block_slot: Slot,
 }
 
 /// The envelope keys of one slot, and the payloads of their envelopes.
@@ -165,6 +175,16 @@ enum Key {
         /// The most validators that a slot keeps.
         max_per_slot: usize,
     },
+    /// The key of a block, `proposer_slot_key`.
+    BeaconBlock {
+        slot: Slot,
+        proposer_index: ValidatorIndex,
+        /// The finalized slot at the time of the check: the keys up to it are removed.
+        finalized_slot: Slot,
+        /// The result of the checks that the spec has after the signature. An `Err` is the
+        /// verdict of a block with a valid signature, and the key is not added.
+        after_signature: Result<(), Failure>,
+    },
 }
 
 impl SeenKey {
@@ -207,9 +227,50 @@ impl SeenKey {
             max_per_slot,
         })
     }
+
+    /// The key of a block. `finalized_slot` is the finalized slot of the check, and
+    /// `after_signature` the result of the checks that the spec has after the signature.
+    pub(crate) fn beacon_block(
+        slot: Slot,
+        proposer_index: ValidatorIndex,
+        finalized_slot: Slot,
+        after_signature: Result<(), Failure>,
+    ) -> Self {
+        Self(Key::BeaconBlock {
+            slot,
+            proposer_index,
+            finalized_slot,
+            after_signature,
+        })
+    }
 }
 
 impl Seen {
+    /// `(slot, proposer_index) in seen.proposer_slots`.
+    pub fn has_beacon_block(&self, slot: Slot, proposer_index: ValidatorIndex) -> bool {
+        self.proposer_slots.contains(&(slot, proposer_index))
+    }
+
+    /// The number of block keys.
+    pub fn beacon_block_count(&self) -> usize {
+        self.proposer_slots.len()
+    }
+
+    /// The floor of the block keys: the oldest slot that `Seen` can keep. A block of an earlier
+    /// slot is IGNORE. It does not decrease.
+    pub fn min_beacon_block_slot(&self) -> Slot {
+        self.min_beacon_block_slot
+    }
+
+    /// Removes the block keys of each slot before `min_slot`, and makes `min_slot` the floor. A
+    /// `min_slot` at or before the floor changes nothing.
+    fn prune_beacon_blocks_before(&mut self, min_slot: Slot) {
+        if min_slot > self.min_beacon_block_slot {
+            self.min_beacon_block_slot = min_slot;
+            self.proposer_slots = self.proposer_slots.split_off(&(min_slot, 0));
+        }
+    }
+
     /// `(block_root, builder_index) in seen.execution_payload_envelopes`, in each kept slot.
     pub fn has_execution_payload_envelope(
         &self,
@@ -390,7 +451,9 @@ impl Seen {
     ///
     /// - `Ok(true)`: the message is fully valid. `Seen` gets `seen_key`, and the verdict is
     ///   ACCEPT. If another copy got the key first, the verdict is IGNORE and `Seen` does not
-    ///   change, so only one copy of a message is ACCEPT.
+    ///   change, so only one copy of a message is ACCEPT. A block that failed a check that the
+    ///   spec has after the signature gets the verdict of that check here, and `Seen` does not
+    ///   change.
     /// - `Ok(false)`: REJECT, and `Seen` does not change.
     /// - `Err`: no verdict. IGNORE, and `Seen` does not change.
     ///
@@ -413,7 +476,8 @@ impl Seen {
     }
 
     /// Adds the key of a fully valid message ("Mark this envelope as seen and store its
-    /// payload", L881-883; "Mark this payload_attestation as seen", L952-953). Only
+    /// payload", L881-883; "Mark this payload_attestation as seen", L952-953; "Mark this block
+    /// as seen", L668-669). Only
     /// [`Seen::resolve`] calls it, after a valid signature.
     fn commit(&mut self, SeenKey(key): SeenKey) -> Verdict {
         match key {
@@ -517,6 +581,35 @@ impl Seen {
                 }
                 Verdict::Accept
             }
+            Key::BeaconBlock {
+                slot,
+                proposer_index,
+                finalized_slot,
+                after_signature,
+            } => {
+                if let Err(failure) = after_signature {
+                    return failure.into();
+                }
+                self.prune_beacon_blocks_before(finalized_slot.saturating_add(1));
+                // The slot went before the floor after the check. Another copy of the block can
+                // have accepted before that.
+                let floor = self.min_beacon_block_slot;
+                if slot < floor {
+                    return Verdict::Ignore(IgnoreReason::BeforeSeenFloor { slot, floor });
+                }
+                if !self.proposer_slots.insert((slot, proposer_index)) {
+                    return Verdict::Ignore(IgnoreReason::BeaconBlockAlreadySeen {
+                        slot,
+                        proposer_index,
+                    });
+                }
+                // One key came in, so the removal of one slot is enough.
+                if self.proposer_slots.len() > MAX_BEACON_BLOCK_SEEN_KEYS {
+                    let oldest = self.proposer_slots.first().map_or(slot, |key| key.0);
+                    self.prune_beacon_blocks_before(oldest.saturating_add(1));
+                }
+                Verdict::Accept
+            }
         }
     }
 }
@@ -539,4 +632,29 @@ fn split_before<V>(slots: &mut BTreeMap<Slot, V>, min_slot: Slot) -> Option<(Slo
     removed
         .pop_last()
         .filter(|(slot, _)| slot.checked_add(1) == Some(min_slot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key count has a bound with no finality. The oldest slot goes, and a block of it is
+    /// not ACCEPT again.
+    #[test]
+    fn the_block_keys_have_a_bound_without_finality() {
+        let key = |slot| SeenKey::beacon_block(slot, 5, 0, Ok(()));
+        let mut seen = Seen::default();
+        let last = MAX_BEACON_BLOCK_SEEN_KEYS as u64;
+        for slot in 1..=last {
+            assert_eq!(seen.resolve(key(slot), Ok(true)), Verdict::Accept);
+        }
+        assert!(seen.has_beacon_block(1, 5));
+        assert_eq!(seen.resolve(key(last + 1), Ok(true)), Verdict::Accept);
+        assert_eq!(seen.beacon_block_count(), MAX_BEACON_BLOCK_SEEN_KEYS);
+        assert!(!seen.has_beacon_block(1, 5) && seen.has_beacon_block(2, 5));
+        assert_eq!(
+            seen.resolve(key(1), Ok(true)),
+            Verdict::Ignore(IgnoreReason::BeforeSeenFloor { slot: 1, floor: 2 })
+        );
+    }
 }

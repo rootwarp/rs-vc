@@ -53,7 +53,7 @@ use state_transition::Preset;
 use tree_hash::TreeHash;
 
 /// The lengths of the request lists that `verify_execution_requests_limits` bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestCounts {
     /// `len(execution_requests.withdrawals)`.
     pub withdrawals: usize,

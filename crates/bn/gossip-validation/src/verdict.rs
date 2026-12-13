@@ -26,6 +26,34 @@ pub enum Verdict {
     },
 }
 
+/// Why a message is not valid: IGNORE or REJECT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Ignore(IgnoreReason),
+    Reject(RejectReason),
+}
+
+impl From<IgnoreReason> for Failure {
+    fn from(reason: IgnoreReason) -> Self {
+        Self::Ignore(reason)
+    }
+}
+
+impl From<RejectReason> for Failure {
+    fn from(reason: RejectReason) -> Self {
+        Self::Reject(reason)
+    }
+}
+
+impl From<Failure> for Verdict {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Ignore(reason) => Self::Ignore(reason),
+            Failure::Reject(reason) => Self::Reject(reason),
+        }
+    }
+}
+
 /// Why a message is IGNORE.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IgnoreReason {
@@ -98,6 +126,68 @@ pub enum IgnoreReason {
         /// `data.slot`.
         slot: Slot,
     },
+    /// A valid block of this slot from this proposer is already seen.
+    BeaconBlockAlreadySeen {
+        /// `block.slot`.
+        slot: Slot,
+        /// `block.proposer_index`.
+        proposer_index: ValidatorIndex,
+    },
+    /// The block is from a future slot, with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`. It MAY wait until
+    /// its slot.
+    FutureSlot(Slot),
+    /// The block is from the finalized slot or an earlier slot.
+    NotAfterFinalizedSlot {
+        /// `block.slot`.
+        slot: Slot,
+        /// `compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)`.
+        finalized_slot: Slot,
+    },
+    /// The slot of the block is before the floor of the block keys of `Seen`
+    /// ([`crate::Seen::min_beacon_block_slot`]), so `Seen` cannot tell a duplicate. Not a spec
+    /// check, and not a proof against the block.
+    BeforeSeenFloor {
+        /// `block.slot`.
+        slot: Slot,
+        /// The oldest slot whose keys `Seen` keeps.
+        floor: Slot,
+    },
+    /// The parent of the block is not seen. The block MAY wait until the parent arrives.
+    UnknownParent(Root),
+    /// The block builds on the payload of this parent, and that payload is not verified. The
+    /// block MAY wait until it is.
+    ParentPayloadNotVerified(Root),
+    /// The store does not have this ancestor of the block, so it cannot tell whether the block
+    /// descends from the finalized block: a fault of the store, not a proof against the block.
+    UnknownAncestor(Root),
+    /// The store cannot give the proposer of the slot on the chain of the parent
+    /// ([`crate::StoreView::expected_proposer`]): not a proof against the block. A block gets
+    /// this verdict only after its signature is valid.
+    NoExpectedProposer {
+        /// `block.parent_root`.
+        parent_root: Root,
+        /// `block.slot`.
+        slot: Slot,
+    },
+}
+
+/// A kind of operation that `verify_block_body_operation_limits` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationKind {
+    /// `MAX_PROPOSER_SLASHINGS`.
+    ProposerSlashing,
+    /// `MAX_ATTESTER_SLASHINGS_ELECTRA`.
+    AttesterSlashing,
+    /// `MAX_ATTESTATIONS_ELECTRA`.
+    Attestation,
+    /// No deposit is valid.
+    Deposit,
+    /// `MAX_VOLUNTARY_EXITS`.
+    VoluntaryExit,
+    /// `MAX_BLS_TO_EXECUTION_CHANGES`.
+    BlsToExecutionChange,
+    /// `MAX_PAYLOAD_ATTESTATIONS`.
+    PayloadAttestation,
 }
 
 /// A kind of execution request that `verify_execution_requests_limits` bounds.
@@ -179,5 +269,59 @@ pub enum RejectReason {
         validator_index: ValidatorIndex,
         /// `data.slot`.
         slot: Slot,
+    },
+    /// A count of operations of the block body is past its limit.
+    TooManyOperations {
+        /// The kind of operation.
+        kind: OperationKind,
+        /// The number of operations of that kind.
+        count: usize,
+        /// The limit of that kind.
+        limit: usize,
+    },
+    /// The parent of the block is seen but did not pass validation.
+    ParentNotValid(Root),
+    /// The block is not from a higher slot than its parent.
+    NotAfterParent {
+        /// `block.slot`.
+        block: Slot,
+        /// The slot of the parent.
+        parent: Slot,
+    },
+    /// The finalized block is not an ancestor of the block.
+    NotFinalizedDescendant {
+        /// `store.finalized_checkpoint.root`.
+        finalized: Root,
+        /// The checkpoint block of the finalized epoch on the chain of the block.
+        checkpoint_block: Root,
+    },
+    /// The bid has more blob commitments than the limit of the epoch of the block.
+    TooManyBlobCommitments {
+        /// `len(bid.blob_kzg_commitments)`.
+        count: usize,
+        /// `get_blob_parameters(epoch).max_blobs_per_block`.
+        limit: u64,
+    },
+    /// The parent block root of the bid is not the parent root of the block.
+    BidParentRootMismatch {
+        /// `bid.parent_block_root`.
+        bid: Root,
+        /// `block.parent_root`.
+        block: Root,
+    },
+    /// The block is not from the proposer of its slot on the chain of its parent.
+    UnexpectedProposer {
+        /// `block.proposer_index`.
+        block: ValidatorIndex,
+        /// The proposer of the slot.
+        expected: ValidatorIndex,
+    },
+    /// The payload of the parent is not there for the block, and the bid does not build on the
+    /// execution head of the parent.
+    BidParentHashMismatch {
+        /// `bid.parent_block_hash`.
+        bid: Hash32,
+        /// `parent_state.latest_block_hash`.
+        expected: Hash32,
     },
 }
