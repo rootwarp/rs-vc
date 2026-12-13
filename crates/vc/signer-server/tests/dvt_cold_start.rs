@@ -4,15 +4,17 @@
 #![allow(unsafe_code)]
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bls12_381_plus::{ff::Field, Scalar};
 use signer_server::backend::dvt::{DvtSigner, PartialSignDuty, PeerRequester};
 use signer_server::commands::split_key::{execute, SplitKeyArgs};
 use signer_server::config::{Backend, DvtAllowedDuties, HttpTlsMode, ResolvedConfig};
+use signer_server::dvt::bridge::scalar_to_blst_sk;
 use signer_server::dvt::peer_client::{GrpcPeerRequester, PeerConnectInfo};
-use signer_server::dvt::types::{load_shares, ShareInfo};
+use signer_server::dvt::types::{load_shares, ShareInfo, ShareMetadata};
 use signer_server::metrics::SignerMetrics;
 use signer_server::proto::signer_v2::peer_signer_service_server::{
     PeerSignerService, PeerSignerServiceServer,
@@ -156,31 +158,90 @@ struct Cluster {
     secret_key: crypto::SecretKey,
 }
 
+fn share_dir(tmp: &TempDir, index: u64) -> PathBuf {
+    tmp.path().join("shares").join(format!("share-{index}"))
+}
+
+/// The nodes decrypt their shares one after another on the test thread, inside the bound
+/// of `wait_serving`. In a debug build under CPU load, the production KDF exceeds it.
+fn encrypt_with_cheap_kdf(secret_key: &crypto::SecretKey) -> crypto::Keystore {
+    let kdf = crypto::EncryptionKdf::scrypt_cheap_for_tests();
+    crypto::Keystore::encrypt(secret_key, SHARE_PASSWORD.as_bytes(), "", kdf)
+        .expect("encrypt share")
+}
+
+/// Writes the files of `split-key` for a new key, without its production KDF.
+fn write_cheap_shares(tmp: &TempDir) -> crypto::SecretKey {
+    let key = |scalar: Scalar| {
+        let sk = scalar_to_blst_sk(&scalar).expect("scalar is not zero");
+        crypto::SecretKey::from_bytes(&sk.to_bytes()).expect("secret key")
+    };
+    let (secret, slope) = (Scalar::random(rand::rngs::OsRng), Scalar::random(rand::rngs::OsRng));
+    let secret_key = key(secret);
+    for index in 1..=3 {
+        let mut keystore = encrypt_with_cheap_kdf(&key(secret + slope * Scalar::from(index)));
+        keystore.description = Some("shamir-share".to_string());
+        keystore.pubkey = Some(hex::encode(secret_key.public_key().to_bytes()));
+        let meta = ShareMetadata { threshold: 2, total: 3, index };
+        let dir = share_dir(tmp, index);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keystore.json"), keystore.to_json().unwrap()).unwrap();
+        std::fs::write(dir.join("share-meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
+    }
+    secret_key
+}
+
+/// Replaces only the `crypto` section of a keystore that `split-key` wrote.
+fn reencrypt_with_cheap_kdf(path: &Path) {
+    let mut keystore = crypto::Keystore::from_file(path).expect("read share");
+    let secret_key = keystore.decrypt(SHARE_PASSWORD.as_bytes()).expect("decrypt share");
+    keystore.crypto = encrypt_with_cheap_kdf(&secret_key).crypto.clone();
+    std::fs::write(path, keystore.to_json().unwrap()).unwrap();
+}
+
 /// Three nodes with threshold 2, each with its own slashing database.
 async fn start_cluster() -> Cluster {
     start_cluster_with(Default::default()).await
 }
 
 async fn start_cluster_with(allowed_duties: [DvtAllowedDuties; 3]) -> Cluster {
-    allow_insecure();
+    let tmp = TempDir::new().unwrap();
+    let secret_key = write_cheap_shares(&tmp);
+    start_nodes(tmp, secret_key, allowed_duties).await
+}
+
+/// Like [`start_cluster`], with the shares that `split-key` wrote.
+async fn start_cluster_from_split_key() -> Cluster {
     let tmp = TempDir::new().unwrap();
     let src = tmp.path().join("src-keys");
     std::fs::create_dir(&src).unwrap();
     let fixture = crypto::test_utils::create_test_keystore(&src, "src-pw", None);
-    let shares_root = tmp.path().join("shares");
     execute(SplitKeyArgs {
         keystore: fixture.path.clone(),
         password: Zeroizing::new("src-pw".to_string()),
         threshold: 2,
         shares: 3,
-        output_dir: shares_root.clone(),
+        output_dir: tmp.path().join("shares"),
         output_password: Zeroizing::new(SHARE_PASSWORD.to_string()),
     })
     .expect("split key");
+    std::thread::scope(|scope| {
+        for index in 1..=3 {
+            let path = share_dir(&tmp, index).join("keystore.json");
+            scope.spawn(move || reencrypt_with_cheap_kdf(&path));
+        }
+    });
+    start_nodes(tmp, fixture.secret_key, Default::default()).await
+}
 
+async fn start_nodes(
+    tmp: TempDir,
+    secret_key: crypto::SecretKey,
+    allowed_duties: [DvtAllowedDuties; 3],
+) -> Cluster {
+    allow_insecure();
     let password = Zeroizing::new(SHARE_PASSWORD.to_string());
-    let share_dirs: Vec<PathBuf> =
-        (1..=3).map(|i| shares_root.join(format!("share-{i}"))).collect();
+    let share_dirs: Vec<PathBuf> = (1..=3).map(|i| share_dir(&tmp, i)).collect();
     let loaded: Vec<_> = share_dirs
         .iter()
         .map(|dir| {
@@ -189,7 +250,8 @@ async fn start_cluster_with(allowed_duties: [DvtAllowedDuties; 3]) -> Cluster {
             shares.pop().unwrap()
         })
         .collect();
-    assert!(loaded.iter().all(|s| s.aggregate_pubkey == fixture.pubkey()));
+    let aggregate_pubkey = secret_key.public_key().to_bytes();
+    assert!(loaded.iter().all(|s| s.aggregate_pubkey == aggregate_pubkey));
     assert_eq!(loaded[0].threshold, 2);
 
     let password_file = tmp.path().join("password.txt");
@@ -237,7 +299,7 @@ async fn start_cluster_with(allowed_duties: [DvtAllowedDuties; 3]) -> Cluster {
     for node in &mut nodes {
         wait_serving(node).await;
     }
-    Cluster { _tmp: tmp, nodes, listens, loaded, secret_key: fixture.secret_key }
+    Cluster { _tmp: tmp, nodes, listens, loaded, secret_key }
 }
 
 impl Cluster {
@@ -277,7 +339,7 @@ async fn join_stopped(handle: JoinHandle<Result<(), ServerError>>) {
 
 #[tokio::test]
 async fn three_nodes_threshold_two_start_from_cold_and_sign() {
-    let mut cluster = start_cluster().await;
+    let mut cluster = start_cluster_from_split_key().await;
     let fork_version = [0x01, 0x00, 0x00, 0x00];
     let gvr = [0x11; 32];
     let beacon_block_root = [0xAB; 32];
