@@ -27,6 +27,7 @@
 //! - no [`PayloadImportGate`] is set: IGNORE. [`ChainCore::from_anchor`] sets none, so a core
 //!   that misses [`ChainCore::with_payload_gate`] commits nothing
 //!   ([`PermitAll`](crate::import::block::PermitAll) is an explicit opt-in);
+//! - no [`ImportStore`] is set ([`ChainCore::with_import_store`]): IGNORE;
 //! - the block slot is more than [`MAX_FUTURE_SLOTS`] ahead of the slot of the wall clock
 //!   ([`ChainCore::with_clock`], the system clock if not set), or after the current slot of the
 //!   fork choice store at that clock (`on_tick` never goes back), which `on_block` refuses, or
@@ -107,11 +108,14 @@
 //! Then it runs [`import_block`] on the pre-state: the pre-state of the parent, or the advanced
 //! state. The core sends the signature sets to cl-verify through a [`BlsVerifier`], on the
 //! Tokio runtime of the caller, with the deadline of the import: the proposer set in a first
-//! VerifyBls call, the block sets in a later one during the transition. The deposit sets of
-//! a walk go in calls between them. Each VerifyBls call of one import gets the same deadline,
+//! VerifyBls call, the block sets in a later one during the transition. The deposit sets
+//! go to the [`DepositVerifier`] between them, before the walk and the transition
+//! ([`deposits`]). Each call of one import gets the same deadline,
 //! and no verdict by then is IGNORE. The core commits only on a VALID verdict, a post-state
-//! root equal to `block.state_root`, a gate that permits the payload and a fork choice store
-//! that takes the block: it makes the parent pre-state the most recently used (a parent
+//! root equal to `block.state_root`, a gate that permits the payload, a fork choice store
+//! that takes the block, and a disk that keeps the block and its record
+//! ([`crate::import`] has the order, and what a crash or an error between two steps leaves. An
+//! import that fork choice has and the disk has not halts the core). It makes the parent pre-state the most recently used (a parent
 //! pre-state that the store served stays out of the LRU), keeps the post-state as a pre-state,
 //! and drops the kept walk states of each block whose pre-state is not in the LRU. There is no
 //! prune of pre-states at finality yet; when one comes, it must also drop the kept walk states
@@ -333,7 +337,7 @@
 //! the block, and neither ticks the store.
 
 use super::advance::{
-    advance, block_proposer, walk_slots, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
+    advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
 };
 use super::envelope::{record, EnvelopeHooks};
 use super::seen::Refused;
@@ -348,7 +352,9 @@ use crate::import::block::{
     check_proposer_signature, check_proposer_signature_in, import_block, process_empty_slots,
     schedule_proposer_domain, NotImported, PayloadImportGate,
 };
+use crate::import::store::ImportStore;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
+use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use consensus_types::gloas::{
     BeaconState, Checkpoint, ExecutionPayloadBid, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
@@ -818,6 +824,12 @@ pub struct ChainCore<E: Preset> {
     engine_timeout: Duration,
     /// `None` until [`Self::with_payload_gate`]: no block commits without a gate.
     gate: Option<Box<dyn PayloadImportGate>>,
+    /// `None` until [`Self::with_import_store`]: no block commits without it.
+    imports: Option<ImportStore>,
+    /// An import reached fork choice and not the disk: the core halts (see [`crate::import`]).
+    import_lost: bool,
+    /// The deposit verdicts of the imports.
+    deposits: DepositVerdicts,
     /// `None` until [`Self::with_data_availability`]: no envelope imports without it.
     data: Option<Box<dyn DataAvailabilityCheck + Send>>,
     /// `None` until [`Self::with_engine`]: no envelope imports without it.
@@ -891,6 +903,9 @@ impl<E: Preset> ChainCore<E> {
             verify_timeout: DEFAULT_VERIFY_TIMEOUT,
             engine_timeout: DEFAULT_ENGINE_TIMEOUT,
             gate: None,
+            imports: None,
+            import_lost: false,
+            deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
             data: None,
             engine: None,
             calls: HashMap::new(),
@@ -916,6 +931,22 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_payload_gate(mut self, gate: impl PayloadImportGate + 'static) -> Self {
         self.gate = Some(Box::new(gate));
+        self
+    }
+
+    /// The same core that keeps each imported block in `store` (see [`crate::import`]).
+    #[must_use]
+    pub fn with_import_store(mut self, store: ImportStore) -> Self {
+        self.imports = Some(store);
+        self
+    }
+
+    /// The same core that gets the deposit verdicts of each import from `verifier`. Without one,
+    /// a block that needs the verdict of a well-formed deposit is IGNORE
+    /// ([`deposits`]).
+    #[must_use]
+    pub fn with_deposit_verifier(mut self, verifier: Arc<dyn DepositVerifier>) -> Self {
+        self.deposits.set_verifier(verifier);
         self
     }
 
@@ -1188,8 +1219,8 @@ impl<E: Preset> ChainCore<E> {
             Err("the chain core was busy until the deadline")
         } else if reply.is_closed() {
             Err(CALLER_GONE)
-        } else if self.statuses.el_contradiction() {
-            Err(EL_CONTRADICTION)
+        } else if let Some(why) = self.halted() {
+            Err(why)
         } else {
             Ok(match work {
                 GossipWork::Check(block) => {
@@ -1296,8 +1327,8 @@ impl<E: Preset> ChainCore<E> {
     fn apply(&mut self, root: Root, call: &Call<E>, verdict: &ElVerdict) -> Outcome {
         // No verdict counts after the latch: not VALID, SYNCING or ACCEPTED, not INVALID, and
         // not a timeout. Nothing is recorded.
-        if self.statuses.el_contradiction() {
-            return Outcome::Ignored(EL_CONTRADICTION.into());
+        if let Some(why) = self.halted() {
+            return Outcome::Ignored(why.into());
         }
         let import = record(&mut self.statuses, call.hash, call.parent, verdict);
         // The answer that set it is refused too. Else a payload this verdict made `Invalid`
@@ -1355,8 +1386,8 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) -> Outcome {
         let deadline = self.deadline(runtime);
-        if self.statuses.el_contradiction() {
-            return Outcome::Ignored(EL_CONTRADICTION.into());
+        if let Some(why) = self.halted() {
+            return Outcome::Ignored(why.into());
         }
         let bid = &block.message.body.signed_execution_payload_bid.message;
         for hash in [bid.block_hash, bid.parent_block_hash] {
@@ -1367,6 +1398,9 @@ impl<E: Preset> ChainCore<E> {
         let Some(gate) = self.gate.as_deref() else {
             return Outcome::Ignored("no payload gate is set".into());
         };
+        if self.imports.is_none() {
+            return Outcome::Ignored(NO_IMPORT_STORE.into());
+        }
         let slot = block.message.slot;
         if let Err(why) = self.check_slot(slot) {
             return Outcome::Ignored(why);
@@ -1441,6 +1475,7 @@ impl<E: Preset> ChainCore<E> {
             return ignored();
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
+        let version = self.config.genesis_fork_version();
         let advanced;
         let pre = if near {
             // The slot loop can add a validator, but not an active one: its activation waits
@@ -1468,6 +1503,8 @@ impl<E: Preset> ChainCore<E> {
                 *waits = Some(block_root);
                 return ignored();
             }
+            let sets = deposits::prefetch(parent_state, block, version);
+            self.deposits.fetch(sets, runtime, deadline);
             parent_state
         } else {
             // A block far after its parent: the checks before the walk cost no `process_slots`.
@@ -1544,9 +1581,13 @@ impl<E: Preset> ChainCore<E> {
                     None
                 }
             };
-            let config = &self.config;
+            // From the start of the walk, so that its cap bounds the deposits too.
+            let start = walk_start(&self.advanced, parent, parent_state, slot);
+            let sets = deposits::prefetch(start, block, version);
+            self.deposits.fetch(sets, runtime, deadline);
+            let (config, deposits) = (&self.config, &self.deposits);
             let walk = |state: &mut BeaconState<E>, to: Slot| {
-                process_empty_slots(state, to, parent_state, config, &verdict)
+                process_empty_slots(state, to, parent_state, config, &verdict, deposits)
             };
             let walked = advance(&mut self.advanced, parent, parent_state, slot, &stop, &walk);
             advanced = match walked {
@@ -1595,7 +1636,12 @@ impl<E: Preset> ChainCore<E> {
             }
             &advanced
         };
-        let imported = import_block(pre, block, &self.config, &verdict, gate);
+        // The wait for the deposit verdicts can be long, and a caller that stopped waiting costs
+        // no later VerifyBls call.
+        if reply.is_closed() {
+            return Outcome::Ignored(CALLER_GONE.into());
+        }
+        let imported = import_block(pre, block, &self.config, &verdict, &self.deposits, gate);
         // The same for the VerifyBls call of the block sets, before any change of the core: no
         // commit and no kept refusal.
         if reply.is_closed() {
@@ -1609,6 +1655,20 @@ impl<E: Preset> ChainCore<E> {
                     // follow it. Nothing after a latch (`refresh`).
                     self.refresh();
                     return Outcome::Ignored(why);
+                }
+                // Then the disk, before the core, the EL or the caller counts the block as
+                // imported. Fork choice has no undo, so a failure here halts the core.
+                if let Err(why) = self.keep(block, imported.block_root) {
+                    tracing::error!(
+                        %why,
+                        slot,
+                        block = %imported.block_root,
+                        "{IMPORT_LOST}. Check the disk of the data directory (free space, I/O \
+                         errors), then restart cl-chain: a restart is safe, each import that was \
+                         acknowledged is on disk"
+                    );
+                    self.import_lost = true;
+                    return Outcome::Ignored(format!("{IMPORT_LOST}: {why}"));
                 }
                 self.snapshots.promote(&parent);
                 self.snapshots.insert(imported.block_root, imported.post);
@@ -1641,8 +1701,8 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) -> Result<Start<E>, Outcome> {
         let deadline = self.deadline(runtime);
-        if self.statuses.el_contradiction() {
-            return Err(Outcome::Ignored(EL_CONTRADICTION.into()));
+        if let Some(why) = self.halted() {
+            return Err(Outcome::Ignored(why.into()));
         }
         let root = signed.message.beacon_block_root;
         // An optimistic payload too: its envelope sent again does not check it again. The store
@@ -1715,6 +1775,14 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
+    /// Writes `block` and its import record to disk. `Err` says why one of them is not there.
+    fn keep(&mut self, block: &SignedBeaconBlock<E>, block_root: Root) -> Result<(), String> {
+        let imports = self.imports.as_mut().ok_or(NO_IMPORT_STORE)?;
+        imports
+            .write_block(block, block_root)
+            .map_err(|e| e.to_string())
+    }
+
     /// Fork choice of `block`, which passed each check of the core, with its post-state `post`:
     /// `on_tick` with the wall clock, then `on_block` (see [Fork choice](#fork-choice)). `Err`
     /// is why the import is IGNORE: a refusal of the store, or the EL contradiction if either
@@ -1730,6 +1798,7 @@ impl<E: Preset> ChainCore<E> {
             post: Some(post),
             config: &self.config,
             verdict,
+            deposits: &self.deposits,
         };
         keep_justified_state(&mut self.store, &provider);
         let justified = self.store.justified_checkpoint().clone();
@@ -1767,7 +1836,7 @@ impl<E: Preset> ChainCore<E> {
     /// Nothing, no tick either, while the EL contradiction is set, and no new head and no
     /// forkchoiceUpdated while the tick or `get_head` fails.
     fn refresh(&mut self) {
-        if self.statuses.el_contradiction() {
+        if self.halted().is_some() {
             return;
         }
         let justified = self.store.justified_checkpoint().clone();
@@ -1777,13 +1846,14 @@ impl<E: Preset> ChainCore<E> {
         }
         if *self.store.justified_checkpoint() != justified {
             // The epoch boundaries of `process_slots` need a verdict only for a deposit of a key
-            // that is not in the registry, which no VerifyBls call can give. Without that state
-            // `get_head` fails, the head stays, and the next block import tries again.
+            // that is not in the registry. The import of a later block fetched it. If it is
+            // missing, `get_head` fails, the head stays, and the next block import tries again.
             let verdict = |_: Vec<BlsSet>| BlsOutcome::NoVerdict("no VerifyBls call".into());
             let provider = Provider {
                 post: None,
                 config: &self.config,
                 verdict: &verdict,
+                deposits: &self.deposits,
             };
             keep_justified_state(&mut self.store, &provider);
         }
@@ -1887,6 +1957,18 @@ impl<E: Preset> ChainCore<E> {
         false
     }
 
+    /// Why the core imports nothing any more, if it halted: the EL contradicted itself, or an
+    /// import reached fork choice and not the disk.
+    fn halted(&self) -> Option<&'static str> {
+        if self.statuses.el_contradiction() {
+            Some(EL_CONTRADICTION)
+        } else if self.import_lost {
+            Some(IMPORT_LOST)
+        } else {
+            None
+        }
+    }
+
     /// The deadline of the VerifyBls calls of an import that starts now: the verify timeout, or
     /// the next slot start of the wall clock if that comes first, so that the core is free for
     /// the next slot. On the clock of the timers of `runtime`. A timeout past the range of
@@ -1924,11 +2006,11 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// `true` if the limit of this turn, or of an earlier one (`before`), stopped a tick and the store
-    /// is still before the slot of the wall clock: it ticks on in a later turn. Never after the EL
-    /// contradiction, as the store does not tick then.
+    /// is still before the slot of the wall clock: it ticks on in a later turn. Never once the core
+    /// halted, as the store does not tick then.
     fn is_behind(&self, before: bool) -> bool {
         (before || self.store.time_ms() >= self.tick_limit)
-            && !self.statuses.el_contradiction()
+            && self.halted().is_none()
             && self.has_new_slot()
     }
 
@@ -1970,6 +2052,7 @@ struct Provider<'a, E: Preset> {
     post: Option<&'a BeaconState<E>>,
     config: &'a ChainConfig,
     verdict: &'a dyn Fn(Vec<BlsSet>) -> BlsOutcome,
+    deposits: &'a DepositVerdicts,
 }
 
 impl<E: Preset> StateProvider<E> for Provider<'_, E> {
@@ -1987,7 +2070,7 @@ impl<E: Preset> StateProvider<E> for Provider<'_, E> {
 
     fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
         let keys = state.clone();
-        process_empty_slots(state, slot, &keys, self.config, self.verdict)
+        process_empty_slots(state, slot, &keys, self.config, self.verdict, self.deposits)
             .map_err(|e| StfError::SignatureBackend(BackendError(e)))
     }
 }
@@ -2302,6 +2385,12 @@ const NO_VERDICT_IN_TIME: &str = "no verdict by the deadline";
 
 /// The IGNORE reason of each import once the EL contradicted itself.
 const EL_CONTRADICTION: &str = "the EL contradicted itself: no import until manual intervention";
+
+/// The IGNORE reason of each import without [`ChainCore::with_import_store`].
+const NO_IMPORT_STORE: &str = "no import store is set";
+
+/// The IGNORE reason of each item after an import that is in fork choice and not on disk.
+const IMPORT_LOST: &str = "an import did not reach the disk: no import until a restart";
 
 /// The IGNORE reason of an import whose caller dropped the receiver of the answer.
 const CALLER_GONE: &str = "the caller stopped waiting for the answer";

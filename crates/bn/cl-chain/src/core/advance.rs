@@ -18,7 +18,7 @@
 //!   proposer did not sign costs no `process_slots`;
 //! - before the walk, and before each epoch boundary, the walk checks the deadline of the
 //!   import, and that the caller of the import still waits for the answer. The deposit
-//!   verdicts of an epoch boundary go to cl-verify with that deadline.
+//!   verdicts of all its epoch boundaries went to cl-verify before the walk.
 //!
 //! At the last slot of each epoch that it reaches, the walk keeps a copy of its state in
 //! [`Advanced`], by the root of the parent and the epoch after that slot. A walk that stops
@@ -246,9 +246,22 @@ impl AdvanceBudget {
     }
 }
 
+/// The best start of a walk from `pre`, the pre-state of block `parent`, to a block at `slot`: the
+/// latest state that `advanced` keeps for `parent` before the block, else `pre`. The order of use
+/// does not change.
+pub(crate) fn walk_start<'a, E: Preset>(
+    advanced: &'a Advanced<BeaconState<E>>,
+    parent: Root,
+    pre: &'a BeaconState<E>,
+    slot: Slot,
+) -> &'a BeaconState<E> {
+    advanced
+        .latest_at(&parent, slot / E::slots_per_epoch())
+        .map_or(pre, |at| &advanced.entries[at].1)
+}
+
 /// The slots between the best start of a walk from `pre`, the pre-state of block `parent`, and
-/// a block at `slot`: the latest state that `advanced` keeps for `parent` before the block,
-/// else `pre`. The order of use does not change. `Err` (why, for the log) if that is more than
+/// a block at `slot` ([`walk_start`]). `Err` (why, for the log) if that is more than
 /// [`MAX_ADVANCE_EPOCHS`] epochs of slots: IGNORE, with no walk.
 pub(crate) fn walk_slots<E: Preset>(
     advanced: &Advanced<BeaconState<E>>,
@@ -256,11 +269,8 @@ pub(crate) fn walk_slots<E: Preset>(
     pre: &BeaconState<E>,
     slot: Slot,
 ) -> Result<u64, String> {
-    let epoch_slots = E::slots_per_epoch();
-    let start = advanced
-        .latest_at(&parent, slot / epoch_slots)
-        .map_or(pre.slot, |at| advanced.entries[at].1.slot);
-    let cap = MAX_ADVANCE_EPOCHS.saturating_mul(epoch_slots);
+    let start = walk_start(advanced, parent, pre, slot).slot;
+    let cap = MAX_ADVANCE_EPOCHS.saturating_mul(E::slots_per_epoch());
     let gap = slot.saturating_sub(start);
     if gap > cap {
         return Err(format!(

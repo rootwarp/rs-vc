@@ -8,6 +8,7 @@
 use cl_chain::core::{queue, ChainCore, Head, Outcome};
 use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::import::block::PermitAll;
+use cl_chain::import::store::ImportStore;
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use consensus_types::gloas::{
     BeaconState, ExecutionPayload, ExecutionPayloadEnvelope, SignedBeaconBlock,
@@ -199,6 +200,7 @@ pub fn anchored() -> Fixture {
     let core = ChainCore::from_anchor(state, block, pinned.config.clone())
         .expect("the anchor must install")
         .with_verify_timeout(VERIFY_TIMEOUT)
+        .with_import_store(ImportStore::memory_only())
         .with_clock(slot_start_clock(genesis_ms, slot_ms));
     assert_eq!(core.head(), anchor, "the head must be the anchor");
     Fixture {

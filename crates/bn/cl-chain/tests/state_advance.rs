@@ -39,6 +39,7 @@ use cl_chain::core::{
 };
 use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::import::block::PermitAll;
+use cl_chain::import::store::ImportStore;
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use consensus_types::common::{PendingDeposit, Validator};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
@@ -1724,6 +1725,7 @@ fn anchor_with(edit: impl FnOnce(&mut State)) -> Fixture {
         .expect("the anchor must install")
         .with_verify_timeout(VERIFY_TIMEOUT)
         .with_payload_gate(PermitAll)
+        .with_import_store(ImportStore::memory_only())
         // The slot 1 block builds on the FULL payload of the anchor (see `support`).
         .with_payload_verified(anchor.block_root);
     let mut child = export_block(1);
@@ -1743,9 +1745,15 @@ fn anchor_with(edit: impl FnOnce(&mut State)) -> Fixture {
 }
 
 /// The fixture with a pending deposit of a new key in the anchor state. The first epoch
-/// boundary after the anchor applies it. verify.v1 has no signer for a key that is not in the
-/// registry, so the core has no verdict for that deposit.
+/// boundary after the anchor applies it. The key and the signature are well formed, and the core
+/// has no deposit verifier, so it has no verdict for that deposit.
 fn deposit_fixture() -> Fixture {
+    // The G1 generator.
+    let new_key = hex::decode(
+        "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
+         6c55e83ff97a1aeffb3af00adb22c6bb",
+    );
+    let new_key: BLSPubkey = new_key.unwrap().try_into().unwrap();
     anchor_with(|state| {
         assert!(state.pending_deposits.is_empty());
         let mut credentials = [0u8; 32];
@@ -1753,10 +1761,10 @@ fn deposit_fixture() -> Fixture {
         state
             .pending_deposits
             .push(PendingDeposit {
-                pubkey: [0x42; 48],
+                pubkey: new_key,
                 withdrawal_credentials: Bytes32::from(credentials),
                 amount: 1_000_000_000,
-                signature: [0x24; 96],
+                signature: export_block(1).signature,
                 slot: 0,
             })
             .unwrap();

@@ -12,10 +12,13 @@
 //! Each signer goes to cl-verify as a verify.v1 `Signer` of `VERIFY_ORIGIN_IMPORT`: a validator
 //! by its index with its key inline, a builder through [`builder_signer`] with the key of the
 //! state. cl-chain runs no PubkeyFeed client yet, so cl-verify holds no validator key, and the
-//! verify.v1 inline bound (`max(acked, sent)`, both 0) puts each validator key inline. A key
-//! without a registry index (a BLS-to-execution change, a deposit) has no verify.v1 signer:
-//! such a set is no verdict. The same holds for a deposit signature in the slot loop or in the
-//! parent payload, as its verdict is not prefetched yet.
+//! verify.v1 inline bound (`max(acked, sent)`, both 0) puts each validator key inline. A
+//! BLS-to-execution change has a key without a registry index, which has no verify.v1 signer:
+//! such a set is no verdict.
+//!
+//! The verdict of a deposit signature, in the slot loop or in the parent payload, comes from the
+//! [`DepositVerdicts`] that the caller fetched before. The transition sends no request for it, and
+//! a missing one is no verdict.
 //!
 //! The keys come from the pre-state. A validator never changes its key, and the slot loop adds
 //! no validator that a valid block signs with (a new validator is not active yet). A builder
@@ -34,7 +37,7 @@
 //!
 //! The pre-state is the post-state of the parent, or that state after [`process_empty_slots`]
 //! to a slot before the block: the walk of the chain core toward a block far after its parent.
-//! The walk sends its deposit verdicts through the same backend.
+//! The walk reads the same deposit verdicts.
 //!
 //! Before it returns the post-state, the import asks a [`PayloadImportGate`] about the payload
 //! bid of the block. A refusal is IGNORE. The chain core has no gate until one is set, and
@@ -42,6 +45,7 @@
 //! the EL's verdicts that it recorded (see [`crate::core::actor`]).
 
 use crate::verify::client::BlsOutcome;
+use crate::verify::deposits::DepositVerdicts;
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{BLSPubkey, Domain, Epoch, Hash32, Root, Slot};
@@ -104,16 +108,18 @@ pub enum NotImported {
 
 /// Imports `block` on `pre`, the post-state of its parent or that state after
 /// [`process_empty_slots`] (see the module docs). `verdict` gives one cl-verify verdict for a
-/// batch of sets, or none. `gate` can refuse the payload bid of the block (IGNORE).
+/// batch of sets, or none, and `deposits` the verdict of each deposit signature. `gate` can refuse
+/// the payload bid of the block (IGNORE).
 pub fn import_block<E: Preset>(
     pre: &BeaconState<E>,
     block: &SignedBeaconBlock<E>,
     config: &ChainConfig,
     verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
+    deposits: &DepositVerdicts,
     gate: &dyn PayloadImportGate,
 ) -> Result<Imported<E>, NotImported> {
     let mut post = pre.clone();
-    let applied = with_bls(pre, config, verdict, |bls| {
+    let applied = with_bls(pre, config, verdict, deposits, |bls| {
         state_transition(&mut post, block, true, bls)
     })
     .map_err(NotImported::Ignored)?;
@@ -231,38 +237,43 @@ pub(crate) fn verify_sets<E: Preset>(
 
 /// Runs `process_slots(state, slot)` over the empty slots after the post-state of a parent:
 /// the walk of the chain core toward a block far after that parent. `keys` gives the keys of
-/// the signers. At each epoch boundary, the deposit verdicts that the boundary needs go to
-/// cl-verify through `verdict`, one call for each deposit. verify.v1 has no signer for a key
-/// that is not in the registry, so such a deposit has no verdict yet. No error of the walk is
-/// a proof about a block: each is `Err`, why for the log (IGNORE).
+/// the signers. Each epoch boundary reads the deposit verdicts that it needs from `deposits`. No
+/// error of the walk is a proof about a block: each is `Err`, why for the log (IGNORE).
 pub fn process_empty_slots<E: Preset>(
     state: &mut BeaconState<E>,
     slot: Slot,
     keys: &BeaconState<E>,
     config: &ChainConfig,
     verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
+    deposits: &DepositVerdicts,
 ) -> Result<(), String> {
-    with_bls(keys, config, verdict, |bls| process_slots(state, slot, bls))?
-        .map_err(|e| format!("the empty slots before the block: {e}"))
+    with_bls(keys, config, verdict, deposits, |bls| {
+        process_slots(state, slot, bls)
+    })?
+    .map_err(|e| format!("the empty slots before the block: {e}"))
 }
 
 /// Runs `f` with the BLS context of an import on the network of `config`: each batch of sets
-/// goes to cl-verify through `verdict`, with the keys of `keys`. `Err` if the network config
-/// lacks a value of the context.
+/// goes to cl-verify through `verdict`, with the keys of `keys`, and a deposit set is read from
+/// `deposits`. `Err` if the network config lacks a value of the context.
 fn with_bls<E: Preset, R>(
     keys: &BeaconState<E>,
     config: &ChainConfig,
     verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
+    deposits: &DepositVerdicts,
     f: impl FnOnce(&BlsContext) -> R,
 ) -> Result<R, String> {
     let capella_fork_version = config
         .capella_fork_version()
         .map_err(|e| format!("network config: {e}"))?;
     let schedule = |epoch: Epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
-    let backend = ClVerify {
-        keys,
-        builders: BuilderFeed::new(),
-        verdict,
+    let backend = Prefetched {
+        sets: ClVerify {
+            keys,
+            builders: BuilderFeed::new(),
+            verdict,
+        },
+        deposits,
     };
     Ok(f(&BlsContext {
         backend: &backend,
@@ -335,6 +346,24 @@ impl<E: Preset> SignatureBackend for ClVerify<'_, E> {
             BlsOutcome::Invalid => Ok(false),
             BlsOutcome::NoVerdict(why) => Err(BackendError(why)),
         }
+    }
+}
+
+/// The signature backend of a transition: a deposit set, which comes alone, from the prefetched
+/// verdicts, and each other batch from cl-verify.
+struct Prefetched<'a, E: Preset> {
+    sets: ClVerify<'a, E>,
+    deposits: &'a DepositVerdicts,
+}
+
+impl<E: Preset> SignatureBackend for Prefetched<'_, E> {
+    fn verify_signature_sets(&self, sets: &[SignatureSet]) -> Result<bool, BackendError> {
+        if let [set] = sets {
+            if matches!(set.signers(), [SignerRef::Inline(_)]) {
+                return self.deposits.verdict(set);
+            }
+        }
+        self.sets.verify_signature_sets(sets)
     }
 }
 
