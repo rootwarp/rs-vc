@@ -21,9 +21,10 @@ use consensus_types::signing::{
 use consensus_types::Minimal;
 use fork_choice::testing::mark_payload_verified;
 use fork_choice::{
-    get_forkchoice_store, get_head, on_block, on_payload_attestation_message, on_tick,
-    store_target_checkpoint_state, Error, ForkChoiceNode, PayloadAttestationError, PayloadStatus,
-    SignatureVerifier, StateProvider, Store,
+    get_filtered_node_tree, get_forkchoice_store, get_head, get_node_children, is_payload_verified,
+    on_block, on_payload_attestation_message, on_tick, store_target_checkpoint_state, Error,
+    ForkChoiceNode, PayloadAttestationError, PayloadStatus, SignatureVerifier, StateProvider,
+    Store,
 };
 use ssz::BitVector;
 use state_transition::accessors::get_domain;
@@ -610,6 +611,83 @@ fn votes_past_the_thresholds_make_the_full_payload_win_the_tiebreak() {
             Ok(want),
             "timely {timely}, available {available}"
         );
+    }
+}
+
+/// PTC votes do not stand for the local data check of `on_execution_payload_envelope`. With a
+/// vote for the payload and its data at every position, a block whose payload is not verified
+/// has only its EMPTY node. The verified cases have the same blocks: there the votes make FULL the head,
+/// and without them it is not.
+#[test]
+fn ptc_votes_do_not_mark_available() {
+    let every_position: Vec<usize> = (0..PTC_SIZE).collect();
+    // (votes from the wire, votes from a block, payload verified, FULL wins).
+    for (on_wire, in_block, verified, full_wins) in [
+        (true, false, false, false),
+        (false, true, false, false),
+        (true, false, true, true),
+        (false, true, true, true),
+        (false, false, true, false),
+    ] {
+        let case = format!("wire {on_wire}, block {in_block}, verified {verified}");
+        let mut c = chain();
+        if verified {
+            mark_payload_verified(&mut c.store, c.root);
+        }
+        if on_wire {
+            for validator in DISTINCT {
+                let m = message(validator, c.root, 1, true, true);
+                on_payload_attestation_message(&mut c.store, &accept(), &m, false).unwrap();
+            }
+        }
+        // `q` at slot 2 builds on the EMPTY node of `p` and gets the boost. Without a boosted
+        // child on EMPTY, a verified payload wins the tiebreak with no votes.
+        tick(&mut c.store, 2);
+        let mut q = child(&c.p.message, 2, 2);
+        if in_block {
+            let attestations = &mut q.message.body.payload_attestations;
+            attestations
+                .push(aggregate(c.root, &every_position, true, true))
+                .unwrap();
+        }
+        on_block(&mut c.store, &Provider, &q).unwrap();
+
+        let voted: &[usize] = if on_wire || in_block {
+            &every_position
+        } else {
+            &[]
+        };
+        let want = votes(voted, true);
+        assert_eq!(votes_of(&c.store, c.root), (want.clone(), want), "{case}");
+
+        let node = |root, payload_status| ForkChoiceNode {
+            root,
+            payload_status,
+        };
+        let empty = node(c.root, PayloadStatus::Empty);
+        let full = node(c.root, PayloadStatus::Full);
+        let children = if verified {
+            vec![empty, full]
+        } else {
+            vec![empty]
+        };
+        assert_eq!(
+            get_node_children(&c.store, &node(c.root, PayloadStatus::Pending)),
+            Ok(children),
+            "{case}"
+        );
+        let tree = get_filtered_node_tree(&c.store).unwrap();
+        assert!(tree.contains(&empty), "{case}");
+        assert_eq!(tree.contains(&full), verified, "{case}");
+
+        let head = if full_wins {
+            full
+        } else {
+            node(q.message.tree_hash_root(), PayloadStatus::Empty)
+        };
+        assert_eq!(get_head(&c.store), Ok(head), "{case}");
+        // `store.payloads` has the root only where the test put it.
+        assert_eq!(is_payload_verified(&c.store, c.root), verified, "{case}");
     }
 }
 
