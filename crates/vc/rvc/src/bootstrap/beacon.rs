@@ -14,6 +14,7 @@ use tracing::{error, info, warn};
 
 use super::BootstrapError;
 use crate::config::{Config, ServiceBuilder};
+use crate::metrics::ProcessMetrics;
 use crate::startup;
 
 /// Handles produced by [`connect_beacon`].
@@ -52,10 +53,11 @@ pub struct BeaconHandles {
 /// Log lines and order match the former inline `run_validator` Steps 3–5.
 pub async fn connect_beacon(
     config: &Config,
+    metrics: &Arc<ProcessMetrics>,
     timeouts: OperationTimeouts,
     slashing_db: &SlashingDb,
 ) -> Result<BeaconHandles, BootstrapError> {
-    let builder = ServiceBuilder::new(config.clone());
+    let builder = ServiceBuilder::new(config.clone(), Arc::clone(metrics));
 
     // Step 3: Create beacon client and BnManager
     let beacon_client = match builder.build_beacon() {
@@ -145,6 +147,15 @@ mod tests {
     use tempfile::TempDir;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// [`super::connect_beacon`] with handles of its own.
+    async fn connect_beacon(
+        config: &Config,
+        timeouts: OperationTimeouts,
+        slashing_db: &SlashingDb,
+    ) -> Result<BeaconHandles, BootstrapError> {
+        super::connect_beacon(config, &ProcessMetrics::for_test(), timeouts, slashing_db).await
+    }
 
     const MAINNET_GVR: &str = "0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95";
 

@@ -1,7 +1,7 @@
 //! Metric families of the validator-client process (ARCH-6h), registered on the
 //! registry of the caller.
 
-use std::sync::LazyLock;
+use std::sync::Arc;
 
 use block_service::BlockServiceMetrics;
 use bn_manager::BnManagerMetrics;
@@ -22,66 +22,64 @@ pub use metrics::definitions::{
     sync_committee_skip_phase, sync_committee_skip_reason, task_exit_outcome,
 };
 
-/// Duty-tracker handles on the process-global registry.
+/// The registry of one validator-client process, with the handles of each crate
+/// that rvc composes.
 ///
-/// A registry accepts the families once, and one process can build more than
-/// one tracker, thus the trackers share these handles. #1658 removes this
-/// static when rvc gets a registry of its own.
-pub(crate) static DUTY_TRACKER_METRICS: LazyLock<DutyTrackerMetrics> = LazyLock::new(|| {
-    DutyTrackerMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the duty-tracker metrics: {e}"))
-});
+/// A binary builds it once at startup and gives it to each component. The
+/// metrics server serves [`Self::registry`], so a scrape holds each family
+/// here. Two instances share no series.
+///
+/// ```
+/// use common_metrics::Registry;
+/// use rvc::metrics::ProcessMetrics;
+///
+/// let registry = Registry::new();
+/// let metrics = ProcessMetrics::register(&registry)?;
+/// metrics.rvc.slot_replay_skipped.inc();
+/// assert!(registry.encode()?.contains("rvc_slot_replay_skipped_total 1\n"));
+/// assert!(ProcessMetrics::register(&registry).is_err(), "one registration per registry");
+/// # Ok::<(), common_metrics::MetricsError>(())
+/// ```
+pub struct ProcessMetrics {
+    /// The registry that holds each family below.
+    pub registry: Registry,
+    pub block_service: BlockServiceMetrics,
+    pub bn_manager: BnManagerMetrics,
+    pub duty_tracker: DutyTrackerMetrics,
+    pub rvc: RvcMetrics,
+    pub secret_provider: SecretProviderMetrics,
+    pub signer: SignerMetrics,
+    pub slashing: SlashingMetrics,
+}
 
-/// Block-proposal handles on the process-global registry.
-///
-/// A registry accepts the families once, and one process can build more than
-/// one orchestrator, thus the orchestrators share these handles. #1658 removes
-/// this static when rvc gets a registry of its own.
-pub(crate) static BLOCK_SERVICE_METRICS: LazyLock<BlockServiceMetrics> = LazyLock::new(|| {
-    BlockServiceMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the block-proposal metrics: {e}"))
-});
+impl ProcessMetrics {
+    /// Registers the families of each crate on `registry`.
+    ///
+    /// The result is in an `Arc`, because boot moves it between futures and the
+    /// handles inline are large.
+    ///
+    /// # Errors
+    /// Returns an error when `registry` already has one of the families.
+    pub fn register(registry: &Registry) -> Result<Arc<Self>, MetricsError> {
+        Ok(Arc::new(Self {
+            registry: registry.clone(),
+            block_service: BlockServiceMetrics::register(registry)?,
+            bn_manager: BnManagerMetrics::register(registry)?,
+            duty_tracker: DutyTrackerMetrics::register(registry)?,
+            rvc: RvcMetrics::register(registry)?,
+            secret_provider: SecretProviderMetrics::register(registry)?,
+            signer: SignerMetrics::register(registry)?,
+            slashing: SlashingMetrics::register(registry)?,
+        }))
+    }
 
-/// Secret-provider handles on the process-global registry.
-///
-/// The boot load and the refresh share these handles, because a refresh adds to
-/// the total that its boot set. #1658 removes this static when rvc gets a
-/// registry of its own.
-pub(crate) static SECRET_PROVIDER_METRICS: LazyLock<SecretProviderMetrics> = LazyLock::new(|| {
-    SecretProviderMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the secret-provider metrics: {e}"))
-});
-
-/// Beacon-node-manager handles on the process-global registry.
-///
-/// A registry accepts the families once, and one process builds a main pool, a
-/// proposer pool, a propagator and the beacon clients of the exit commands, thus
-/// they share these handles. #1658 removes this static when rvc gets a registry
-/// of its own.
-pub static BN_MANAGER_METRICS: LazyLock<BnManagerMetrics> = LazyLock::new(|| {
-    BnManagerMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the beacon-node-manager metrics: {e}"))
-});
-
-/// Signer handles on the process-global registry.
-///
-/// The validator client and the exit commands of `bin/rvc` share these handles,
-/// because a registry accepts the families once. #1658 removes this static when
-/// rvc gets a registry of its own.
-pub static SIGNER_METRICS: LazyLock<SignerMetrics> = LazyLock::new(|| {
-    SignerMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the signer metrics: {e}"))
-});
-
-/// Slashing-protection handles on the process-global registry.
-///
-/// One process can open more than one database, thus each production database of
-/// rvc and of `bin/rvc` shares these handles. #1658 removes this static when rvc
-/// gets a registry of its own.
-pub static SLASHING_METRICS: LazyLock<SlashingMetrics> = LazyLock::new(|| {
-    SlashingMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the slashing metrics: {e}"))
-});
+    /// Handles on a registry of their own, for a test.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn for_test() -> Arc<Self> {
+        Self::register(&Registry::new()).expect("a new registry holds no family")
+    }
+}
 
 /// Buckets (ms) of [`RvcMetrics::slot_phase_offset_ms`] and of the deprecated
 /// [`RvcMetrics::slot_phase_block_start_offset_ms`].
@@ -96,16 +94,6 @@ pub mod ptc_duty_outcome {
     pub const SKIPPED_NO_DATA: &str = "skipped_no_data";
     pub const DROPPED: &str = "dropped";
 }
-
-/// Handles of rvc on the process-global registry.
-///
-/// A registry accepts the families once, and one process can boot more than
-/// once, thus the boots share these handles. #1658 removes this static when
-/// rvc gets a registry of its own.
-pub static RVC_METRICS: LazyLock<RvcMetrics> = LazyLock::new(|| {
-    RvcMetrics::register(&metrics::REGISTRY)
-        .unwrap_or_else(|e| panic!("Failed to register the rvc metrics: {e}"))
-});
 
 /// `sign_type` label values for [`RvcMetrics::signer_capability`].
 pub mod signer_sign_type {
@@ -557,17 +545,6 @@ impl RvcMetrics {
     }
 }
 
-/// Force-register the families of rvc and of the other owners rvc composes.
-pub fn init() {
-    LazyLock::force(&SLASHING_METRICS);
-    LazyLock::force(&SIGNER_METRICS);
-    LazyLock::force(&DUTY_TRACKER_METRICS);
-    LazyLock::force(&SECRET_PROVIDER_METRICS);
-    LazyLock::force(&BN_MANAGER_METRICS);
-    LazyLock::force(&BLOCK_SERVICE_METRICS);
-    LazyLock::force(&RVC_METRICS);
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -576,7 +553,7 @@ mod tests {
     use metrics::{strip_counter_total_suffix, MetricType};
     use signer::metrics::slashing_result;
 
-    use super::{MetricsError, Registry, RvcMetrics};
+    use super::{MetricsError, ProcessMetrics, Registry, RvcMetrics};
 
     /// Name, type, label names and help of each family, in name order.
     const FAMILIES: &str = r#"
@@ -706,13 +683,13 @@ rvc_validators_slashed_total 0
     }
 
     /// The served text keeps the sample names, and `# TYPE` names the base of a
-    /// counter. It covers each family that has a sample after `init`.
+    /// counter. It covers each family that has a sample after the registration.
     #[test]
     fn openmetrics_encoding_keeps_the_sample_names_and_the_base_type_names() {
-        super::init();
-        let encoded = metrics::REGISTRY.encode().expect("encode");
+        let registry = ProcessMetrics::for_test().registry.clone();
+        let encoded = registry.encode().expect("encode");
         assert!(encoded.ends_with("# EOF\n"), "The text must end with # EOF.");
-        for family in metrics::REGISTRY.gather() {
+        for family in registry.gather() {
             let name = family.name();
             let (base, kind, sample) = match family.metric_type() {
                 MetricType::Counter => {
@@ -780,65 +757,69 @@ rvc_validators_slashed_total 0
     }
 
     #[test]
-    fn init_twice_does_not_panic() {
-        super::init();
-        super::init();
+    fn a_second_process_registration_on_one_registry_is_an_error() {
+        let registry = Registry::new();
+        ProcessMetrics::register(&registry).expect("new registry");
+        let Err(error) = ProcessMetrics::register(&registry) else {
+            panic!("the registry already holds the families");
+        };
+        assert!(matches!(error, MetricsError::DuplicateMetric { .. }), "{error}");
     }
 
-    /// Each crate that writes to the global registry registers its families in
-    /// this process. A conflict panics in `register_metric` or in a static that
-    /// registers handles. `beacon` writes a sample when a node refuses the v2
-    /// aggregate call.
-    /// `signer-server` is not here, because it has its own registry.
+    /// Two validator clients in one process: each scrape shows only the series
+    /// of its own registry.
     #[tokio::test]
-    async fn every_crate_registers_its_metrics_in_one_process() {
-        super::init();
+    async fn two_processes_serve_separate_registries() {
+        struct NotReady;
+        impl metrics::HealthSource for NotReady {
+            async fn health(&self) -> metrics::HealthStatus {
+                metrics::HealthStatus::default()
+            }
+        }
+        async fn scrape(process: &ProcessMetrics) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let url = format!("http://{}/metrics", listener.local_addr().expect("address"));
+            let server = metrics::serve_metrics_on(listener, process.registry.clone(), NotReady);
+            let server = tokio::spawn(server);
+            let body = reqwest::get(url).await.expect("scrape").text().await.expect("body");
+            server.abort();
+            body
+        }
 
-        let node = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::any())
-            .respond_with(wiremock::ResponseTemplate::new(405))
-            .mount(&node)
-            .await;
-        let client = beacon::BeaconClient::new(
-            beacon::BeaconClientConfig::new(node.uri()),
-            super::BN_MANAGER_METRICS.beacon_metrics().clone(),
-        )
-        .expect("beacon client");
-        let root = format!("0x{}", "ab".repeat(32));
-        let _ = client
-            .get_aggregate_attestation(100, &root, Some(0), eth_types::ForkName::Electra)
-            .await;
+        let (first, second) = (ProcessMetrics::for_test(), ProcessMetrics::for_test());
+        first.rvc.slot_replay_skipped.inc();
+        second.rvc.slot_replay_skipped.inc_by(5);
+        second.signer.rejections.with_label_values(&["only", "second", "process"]).inc();
 
-        let families = metrics::REGISTRY.gather();
-        assert!(
-            families.iter().any(|family| family.name() == "rvc_bn_capability_state"),
-            "The beacon client must write rvc_bn_capability_state."
-        );
+        let (first, second) = (scrape(&first).await, scrape(&second).await);
+        assert!(first.contains("rvc_slot_replay_skipped_total 1\n"), "{first}");
+        assert!(second.contains("rvc_slot_replay_skipped_total 5\n"), "{second}");
+        let rejection = "rvc_signer_rejections_total{reason=\"only\"";
+        assert!(!first.contains(rejection) && second.contains(rejection), "{first}\n{second}");
     }
 
-    /// DSR-2.4 / #383: S5A rare-event families must expose numeric samples at init
+    /// DSR-2.4 / #383: S5A rare-event families must expose numeric samples at startup
     /// (zeros OK) — HELP/TYPE-only is insufficient for scrape presence.
     #[test]
-    fn init_force_registers_s5a_zero_children_with_samples() {
-        super::init();
-        let gathered = metrics::REGISTRY.gather();
+    fn register_creates_the_s5a_zero_children_with_samples() {
+        let gathered = ProcessMetrics::for_test().registry.gather();
 
         let missed = gathered
             .iter()
             .find(|m| m.name() == "rvc_orchestrator_missed_slots_total")
-            .expect("rvc_orchestrator_missed_slots_total must be gatherable after init");
+            .expect("rvc_orchestrator_missed_slots_total must be gatherable after registration");
         assert!(
             !missed.get_metric().is_empty(),
-            "missed_slots must expose a numeric sample at init, got HELP/TYPE-only"
+            "missed_slots must expose a numeric sample at registration, got HELP/TYPE-only"
         );
 
         let exits = gathered
             .iter()
             .find(|m| m.name() == "rvc_task_exits_total")
-            .expect("rvc_task_exits_total must be gatherable after init");
+            .expect("rvc_task_exits_total must be gatherable after registration");
         assert!(
             !exits.get_metric().is_empty(),
-            "task_exits must expose numeric samples at init, got HELP/TYPE-only"
+            "task_exits must expose numeric samples at registration, got HELP/TYPE-only"
         );
         let outcomes: BTreeSet<&str> = exits
             .get_metric()
@@ -854,23 +835,23 @@ rvc_validators_slashed_total 0
         for expected in task_exit_outcome::ALL {
             assert!(
                 outcomes.contains(expected),
-                "task_exits outcome={expected} must be force-registered at init, got {outcomes:?}"
+                "task_exits outcome={expected} must be force-registered at registration, got {outcomes:?}"
             );
         }
 
         let health = gathered
             .iter()
             .find(|m| m.name() == "rvc_bn_health_tier")
-            .expect("rvc_bn_health_tier must be gatherable after init");
+            .expect("rvc_bn_health_tier must be gatherable after registration");
         assert!(
             !health.get_metric().is_empty(),
-            "bn_health_tier must expose a numeric sample at init, got HELP/TYPE-only"
+            "bn_health_tier must expose a numeric sample at registration, got HELP/TYPE-only"
         );
 
         let slashing = gathered
             .iter()
             .find(|m| m.name() == "rvc_slashing_protection_checks_total")
-            .expect("rvc_slashing_protection_checks_total must be gatherable after init");
+            .expect("rvc_slashing_protection_checks_total must be gatherable after registration");
         let results: BTreeSet<&str> = slashing
             .get_metric()
             .iter()
@@ -884,21 +865,19 @@ rvc_validators_slashed_total 0
             .collect();
         assert!(
             results.contains(slashing_result::BLOCKED),
-            "slashing blocked child must be force-registered at init, got {results:?}"
+            "slashing blocked child must be force-registered at registration, got {results:?}"
         );
     }
 
-    /// W4-D3e: `init` registers `rvc_doppelganger_detection_durable` with a
+    /// W4-D3e: the registration creates `rvc_doppelganger_detection_durable` with a
     /// sample, so a scrape shows the gauge before the liveness loop starts.
-    /// Under nextest, no other test of this process reads the gauge first.
     #[test]
-    fn init_registers_the_durability_gauge_with_a_sample() {
-        super::init();
-        let gathered = metrics::REGISTRY.gather();
+    fn register_creates_the_durability_gauge_with_a_sample() {
+        let gathered = ProcessMetrics::for_test().registry.gather();
         assert!(
             gathered.iter().any(|family| family.name() == "rvc_doppelganger_detection_durable"
                 && !family.get_metric().is_empty()),
-            "init must register rvc_doppelganger_detection_durable with a sample."
+            "The registration must create rvc_doppelganger_detection_durable with a sample."
         );
     }
 }

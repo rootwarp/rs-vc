@@ -59,7 +59,7 @@ mod proposer_nodes {
             proposer_nodes: vec!["http://proposer:5052".to_string()],
             ..Config::default()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_proposer_bn_manager();
         assert!(result.is_ok());
         assert!(result.unwrap().is_some(), "should return Some when proposer_nodes is set");
@@ -70,7 +70,7 @@ mod proposer_nodes {
         use rvc::config::ServiceBuilder;
 
         let config = Config::default();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_proposer_bn_manager();
         assert!(result.is_ok());
         assert!(result.unwrap().is_none(), "should return None when proposer_nodes is empty");

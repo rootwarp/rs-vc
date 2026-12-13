@@ -537,7 +537,7 @@ mod tests {
             allow_fresh_db: true,
             ..Default::default()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let beacon_client: Arc<BeaconClient> = builder.build_beacon().expect("beacon client");
         let bn_manager: Arc<BnManager> = builder
             .build_bn_manager_with_timeouts(OperationTimeouts::default())
@@ -751,9 +751,16 @@ mod tests {
         let metrics = RvcMetrics::for_test();
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new(), &metrics);
 
-        let handles = wire_signing_enablement(&config, &keys, &beacon, slashing_db, &executor)
-            .await
-            .expect("doppelganger-off bootstrap");
+        let handles = wire_signing_enablement(
+            &config,
+            &crate::metrics::ProcessMetrics::for_test(),
+            &keys,
+            &beacon,
+            slashing_db,
+            &executor,
+        )
+        .await
+        .expect("doppelganger-off bootstrap");
         assert!(handles.liveness_task.is_none(), "doppelganger off must not spawn liveness");
 
         let bytes = pk.to_bytes();

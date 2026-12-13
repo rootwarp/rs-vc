@@ -1,8 +1,8 @@
 //! `rvc_dvt_peer_ready{peer}` — 0 after lazy connect, 1 after the first successful RPC.
 //!
 //! `peer` is the configured address. Each [`crate::metrics::SignerMetrics`]
-//! registers the family on its own registry (`:9101`), not the validator-client
-//! `REGISTRY`.
+//! registers the family on its own registry (`:9101`), not the registry of
+//! the validator client.
 
 use common_metrics::{IntGaugeVec, MetricsError, Opts, Registry};
 

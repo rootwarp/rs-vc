@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::sync::LazyLock;
 use std::time::Instant;
 
 #[cfg(feature = "dvt")]
@@ -58,26 +57,29 @@ pub mod grpc_sign_type {
     ];
 }
 
-/// The slashing and gate families of this process. `:9101` does not serve them:
-/// `rvc_signer_rejections_total` is also a family of [`SignerMetrics::registry`],
-/// and one scrape must not hold a name twice.
-static UNSERVED: LazyLock<Registry> = LazyLock::new(Registry::new);
-
-/// Slashing-protection handles of this process, on [`UNSERVED`].
+/// Handles of the slashing database and of the production `SigningGate`.
 ///
-/// A registry accepts the families once, thus each database that a process opens
-/// shares these handles. #1658 removes this static when the server owns them.
-pub(crate) static SLASHING_METRICS: LazyLock<SlashingMetrics> = LazyLock::new(|| {
-    SlashingMetrics::register(&UNSERVED)
-        .unwrap_or_else(|e| panic!("Failed to register the slashing metrics: {e}"))
-});
+/// `:9101` does not serve them: `rvc_signer_rejections_total` is also a family
+/// of [`SignerMetrics::registry`], and one scrape must not hold a name twice.
+pub(crate) struct UnservedMetrics {
+    pub(crate) slashing: SlashingMetrics,
+    pub(crate) gate: signer::SignerMetrics,
+}
 
-/// Handles of the production `SigningGate`, on [`UNSERVED`]. #1658 removes this
-/// static when the server owns them.
-pub(crate) static GATE_METRICS: LazyLock<signer::SignerMetrics> = LazyLock::new(|| {
-    signer::SignerMetrics::register(&UNSERVED)
-        .unwrap_or_else(|e| panic!("Failed to register the signing gate metrics: {e}"))
-});
+impl UnservedMetrics {
+    /// Registers the families on a private registry, which only the handles
+    /// keep. The server calls this once at startup.
+    ///
+    /// # Errors
+    /// Returns an error when two of the families have one name.
+    pub(crate) fn new() -> Result<Self, MetricsError> {
+        let registry = Registry::new();
+        Ok(Self {
+            slashing: SlashingMetrics::register(&registry)?,
+            gate: signer::SignerMetrics::register(&registry)?,
+        })
+    }
+}
 
 /// Gate handles on a registry of their own, for a test.
 ///
@@ -118,7 +120,7 @@ pub struct SignerMetrics {
     pub http_sign_duration_seconds: HistogramVec,
     /// Fail-closed type/version rejections (issue 8.4). Same family name as
     /// `rejections` of [`signer::SignerMetrics`]; this handle is registered on
-    /// the process-local `:9101` registry (not on the one of `GATE_METRICS`).
+    /// the process-local `:9101` registry (not on the one of `UnservedMetrics`).
     pub rejections_total: IntCounterVec,
     #[cfg(feature = "dvt")]
     pub dvt: DvtMetrics,
@@ -719,6 +721,24 @@ mod tests {
         assert!(names.contains(&"rvc_signer_http_sign_total"));
         assert!(names.contains(&"rvc_signer_http_sign_duration_seconds"));
         assert!(names.contains(&"rvc_signer_rejections_total"));
+    }
+
+    /// Two servers in one process share no series, and the gate family that has
+    /// the name of a `:9101` family stays out of the scrape.
+    #[test]
+    fn test_unserved_metrics_are_isolated_and_not_on_the_served_registry() {
+        let labels = ["unsupported_version", "beacon_block", "unknown"];
+        let served = SignerMetrics::new();
+        let first = UnservedMetrics::new().expect("first server");
+        let second = UnservedMetrics::new().expect("second server");
+        first.gate.rejections.with_label_values(&labels).inc();
+
+        assert_eq!(first.gate.rejections.with_label_values(&labels).get(), 1);
+        assert_eq!(second.gate.rejections.with_label_values(&labels).get(), 0);
+        let scrape = encoded(&served);
+        assert!(!scrape.contains("rvc_signer_rejections_total{"), "{scrape}");
+        signer::SignerMetrics::register(&served.registry)
+            .expect_err(":9101 already holds rvc_signer_rejections_total");
     }
 
     #[test]

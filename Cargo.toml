@@ -152,7 +152,6 @@ opentelemetry-otlp = { version = "0.31", default-features = false, features = ["
 # Metrics
 # The only metrics library (docs/decisions/metrics-library.md). libp2p-gossipsub needs it.
 prometheus-client = "0.25.1"
-lazy_static = "1.5"
 
 # Serde utils
 ethereum_serde_utils = "0.8"

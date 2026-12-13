@@ -721,7 +721,8 @@ fn mixed_duplicate_table_header_escapes_controls() {
 
 fn boot_validators(contents: &str) -> (NamedTempFile, ConfigError) {
     let file = write_toml(contents);
-    let err = match ServiceBuilder::new(Config::default()).build_validator_store(Some(file.path()))
+    let err = match ServiceBuilder::for_test(Config::default())
+        .build_validator_store(Some(file.path()))
     {
         Err(err) => err,
         Ok(_) => panic!("validators file must fail"),

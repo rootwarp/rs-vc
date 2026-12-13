@@ -342,7 +342,7 @@ mod tests {
         assert!(config.beacon_url.is_empty(), "no single-endpoint URL");
         assert_eq!(config.effective_beacon_nodes(), vec![pooled.uri()]);
 
-        let manager = crate::config::ServiceBuilder::new(config)
+        let manager = crate::config::ServiceBuilder::for_test(config)
             .build_bn_manager()
             .expect("pool from beacon_nodes");
         let adapter = adapter_for(manager, sk);

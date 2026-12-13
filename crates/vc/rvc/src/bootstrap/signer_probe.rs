@@ -434,19 +434,17 @@ mod tests {
     use crate::bootstrap::load_signing_keys;
     use crate::config::Config;
     use crate::deletion_denylist::DeletionDenylist;
-    use std::sync::OnceLock;
+    use crate::metrics::ProcessMetrics;
+    use std::sync::Arc;
     use tempfile::TempDir;
-    use tokio::sync::{Mutex, MutexGuard};
     use wiremock::matchers::{body_string_contains, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    async fn probe_metric_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().await
-    }
-
-    fn capability(sign_type: &str) -> i64 {
-        crate::metrics::RVC_METRICS.signer_capability.with_label_values(&[sign_type]).get()
+    /// Handles of one test, and a reader of their capability gauge.
+    fn probe_metrics() -> (Arc<ProcessMetrics>, impl Fn(&str) -> i64) {
+        let metrics = ProcessMetrics::for_test();
+        let gauge = metrics.rvc.signer_capability.clone();
+        (metrics, move |sign_type: &str| gauge.with_label_values(&[sign_type]).get())
     }
 
     fn write_password_file(dir: &TempDir) -> std::path::PathBuf {
@@ -571,7 +569,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_reports_missing_ptc_type() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let cases: &[(&str, u16)] = &[
             (signer_sign_type::PAYLOAD_ATTESTATION, 400),
             (signer_sign_type::PROPOSER_PREFERENCES, 400),
@@ -604,7 +602,7 @@ mod tests {
 
             let (config, dir) = empty_keystore_config(server.uri(), Some(600_000));
             let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-            let loaded = load_signing_keys(&config, &denylist)
+            let loaded = load_signing_keys(&config, &metrics, &denylist)
                 .await
                 .expect("startup still succeeds when the signer rejects a Gloas type");
             assert!(loaded.grpc_signer.is_none());
@@ -631,13 +629,13 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_timeout_is_unknown_unsupported() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
 
         let (_reserved, addr) = crate::test_net::closed_port();
         let transport_url = format!("http://{addr}");
         let (config, dir) = empty_keystore_config(transport_url.clone(), Some(600_000));
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist)
+        load_signing_keys(&config, &metrics, &denylist)
             .await
             .expect("startup still succeeds on probe transport error");
         assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 0);
@@ -654,9 +652,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
             .mount(&server)
             .await;
-        let metrics = &crate::metrics::RVC_METRICS;
         let budget = Duration::from_millis(50);
-        probe_signer_url(&server.uri(), Some(600_000), [0; 4], budget, false, metrics).await;
+        probe_signer_url(&server.uri(), Some(600_000), [0; 4], budget, false, &metrics.rvc).await;
         assert_eq!(
             capability(signer_sign_type::PAYLOAD_ATTESTATION),
             0,
@@ -679,12 +676,12 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_dummy_404_empty_keys_is_unknown() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let server = mock_sign_status(404).await;
         mock_public_keys(&server, &[]).await;
         let (config, dir) = empty_keystore_config(server.uri(), Some(600_000));
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
         assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 0);
         assert_eq!(capability(signer_sign_type::PROPOSER_PREFERENCES), 0);
         assert_eq!(capability(signer_sign_type::BUILDER_REQUEST_AUTH), 0);
@@ -696,7 +693,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_loaded_key_confirms_support() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let pk = loaded_pubkey_hex();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -717,7 +714,7 @@ mod tests {
         let (mut config, dir) = empty_keystore_config(server.uri(), Some(600_000));
         config.doppelganger_detection = false;
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
         assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 1);
         assert_eq!(capability(signer_sign_type::PROPOSER_PREFERENCES), 1);
         assert_eq!(capability(signer_sign_type::BUILDER_REQUEST_AUTH), 1);
@@ -730,7 +727,7 @@ mod tests {
     /// types get a 400. The loaded key then confirms `not_found`.
     #[tokio::test]
     async fn test_capability_probe_uses_the_loaded_key_after_one_not_found_type() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         for not_found in
             [signer_sign_type::PAYLOAD_ATTESTATION, signer_sign_type::PROPOSER_PREFERENCES]
         {
@@ -757,7 +754,7 @@ mod tests {
             let (mut config, dir) = empty_keystore_config(server.uri(), Some(600_000));
             config.doppelganger_detection = false;
             let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-            load_signing_keys(&config, &denylist).await.expect("Startup must succeed.");
+            load_signing_keys(&config, &metrics, &denylist).await.expect("Startup must succeed.");
             assert_eq!(
                 capability(not_found),
                 1,
@@ -773,7 +770,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_signs_with_no_loaded_key_while_detection_is_on() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let pk = loaded_pubkey_hex();
         let loaded_sign_path = format!("/api/v1/eth2/sign/{pk}");
         let server = MockServer::start().await;
@@ -795,7 +792,7 @@ mod tests {
         let (mut config, dir) = empty_keystore_config(server.uri(), Some(600_000));
         config.doppelganger_detection = true;
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("Startup must succeed.");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("Startup must succeed.");
 
         let requests = server.received_requests().await.expect("The mock must record requests.");
         let loaded_signs = requests
@@ -825,7 +822,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_loaded_key_rejects_type() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let pk = loaded_pubkey_hex();
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -849,7 +846,7 @@ mod tests {
         let (mut config, dir) = empty_keystore_config(server.uri(), Some(600_000));
         config.doppelganger_detection = false;
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
         assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 0);
         assert_eq!(capability(signer_sign_type::PROPOSER_PREFERENCES), 0);
         assert_eq!(capability(signer_sign_type::BUILDER_REQUEST_AUTH), 0);
@@ -863,11 +860,11 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_http_500_logs_status_as_unknown() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let server = mock_sign_status(500).await;
         let (config, dir) = empty_keystore_config(server.uri(), Some(600_000));
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
         assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 0);
         assert_eq!(capability(signer_sign_type::PROPOSER_PREFERENCES), 0);
         assert_eq!(capability(signer_sign_type::BUILDER_REQUEST_AUTH), 0);
@@ -878,12 +875,14 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_sentinel_gloas_warns_not_errors() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         for epoch in [None, Some(u64::MAX)] {
             let server = mock_sign_status(400).await;
             let (config, dir) = empty_keystore_config(server.uri(), epoch);
             let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-            load_signing_keys(&config, &denylist).await.expect("pre-Gloas startup still succeeds");
+            load_signing_keys(&config, &metrics, &denylist)
+                .await
+                .expect("pre-Gloas startup still succeeds");
             assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 0);
             assert_eq!(capability(signer_sign_type::PROPOSER_PREFERENCES), 0);
             assert_eq!(capability(signer_sign_type::BUILDER_REQUEST_AUTH), 0);
@@ -900,11 +899,11 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_epoch_zero_logs_error() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let server = mock_sign_status(400).await;
         let (config, dir) = empty_keystore_config(server.uri(), Some(0));
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
         assert_eq!(capability(signer_sign_type::PAYLOAD_ATTESTATION), 0);
         assert!(logs_contain("ERROR"), "gloas_fork_epoch Some(0) is scheduled and must error");
         assert!(logs_contain(signer_sign_type::PAYLOAD_ATTESTATION));
@@ -916,12 +915,12 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_preset_gloas_logs_error() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, _) = probe_metrics();
         let server = mock_sign_status(400).await;
         let (mut config, dir) = empty_keystore_config(server.uri(), None);
         config.network = crate::config::Network::Hoodi;
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
         assert!(logs_contain("ERROR"), "the Hoodi preset schedules Gloas");
         assert!(logs_contain("gloas_fork_epoch=143616"));
     }
@@ -929,7 +928,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_capability_probe_builder_request_auth_uses_configured_genesis() {
-        let _lock = probe_metric_lock().await;
+        let (metrics, capability) = probe_metrics();
         let holesky = eth_types::NetworkPreset::holesky().genesis_fork_version;
         let mainnet = [0u8; 4];
         let auth = probe_auth_fixture();
@@ -961,7 +960,7 @@ mod tests {
         let (mut config, dir) = empty_keystore_config(server.uri(), Some(600_000));
         config.network = crate::config::Network::Holesky;
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        load_signing_keys(&config, &denylist).await.expect("startup still succeeds");
+        load_signing_keys(&config, &metrics, &denylist).await.expect("startup still succeeds");
 
         let requests = server.received_requests().await.expect("mock received requests");
         let auth_bodies: Vec<serde_json::Value> = requests

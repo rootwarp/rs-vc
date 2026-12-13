@@ -194,6 +194,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use rvc::metrics::ProcessMetrics;
+use rvc_metrics::{IntGauge, Registry};
+
 /// Constructor prefixes whose first string argument is a Prometheus family name.
 const NAME_CTORS: &[&str] = &[
     "Opts::new(",
@@ -202,15 +205,6 @@ const NAME_CTORS: &[&str] = &[
     "IntGauge::new(",
     "Counter::new(",
     "Gauge::new(",
-    "define_int_counter(",
-    "define_int_counter_vec(",
-    "define_int_gauge(",
-    "define_int_gauge_vec(",
-    "define_gauge(",
-    "define_gauge_vec(",
-    "define_histogram_vec(",
-    "define_int_counter_with_const_labels(",
-    "register_metric(",
 ];
 
 /// Files that declare the pinned families. Owner crates are added as metrics move.
@@ -416,12 +410,37 @@ fn metric_name_set_is_unchanged() {
     );
 }
 
+/// Names that a registration of [`ProcessMetrics`] does not hold:
+/// `rvc-signer` serves this one on its own registry (`signer-server`, `dvt`).
+const NOT_ON_THE_VC_REGISTRY: &[&str] = &["rvc_dvt_peer_ready"];
+
+/// The source scan above does not prove a registration. Here the families of
+/// one validator-client process are on a real registry: each pinned name is
+/// taken, and each family with a sample is encoded under its pinned name.
 #[test]
-fn defining_a_metric_twice_returns_the_first_handle() {
-    let first = rvc_metrics::define_int_counter("double_reg_guard_test", "idempotent helper");
-    let second = rvc_metrics::define_int_counter("double_reg_guard_test", "idempotent helper");
-    first.inc();
-    assert_eq!(second.get(), first.get());
+fn pinned_names_are_registered_and_encoded_by_one_process() {
+    let registry = Registry::new();
+    let _metrics = ProcessMetrics::register(&registry).expect("new registry");
+
+    let encoded = registry.encode().expect("encode");
+    let families = registry.gather();
+    assert!(!families.is_empty(), "A new process must serve its zero samples.");
+    for family in &families {
+        let (name, base) = (family.name(), family.openmetrics_name());
+        assert!(EXPECTED_METRIC_NAMES.contains(&name), "{name} is served and not pinned");
+        assert!(encoded.contains(&format!("# TYPE {base} ")), "{base} has no # TYPE line");
+        assert!(encoded.lines().any(|line| line.starts_with(name)), "{name} has no sample");
+    }
+    // A family without a child is not in the text, so ask the registry for the name.
+    let free: Vec<&str> = EXPECTED_METRIC_NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            let probe = IntGauge::new(*name, "probe").expect("valid name");
+            registry.register(probe).is_ok()
+        })
+        .collect();
+    assert_eq!(free, NOT_ON_THE_VC_REGISTRY, "pinned names that no component registers");
 }
 
 #[test]

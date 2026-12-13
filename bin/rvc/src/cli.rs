@@ -2,8 +2,11 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
+use common_metrics::Registry;
 use rvc::config::{Config, StartArgs};
+use rvc::metrics::ProcessMetrics;
 use tracing::{error, info, warn};
 
 use crate::commands;
@@ -214,6 +217,11 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         let _ = CryptoProvider::install_default(default_provider());
     }
 
+    // The registry of this process: each command reports on these handles, and
+    // `start` serves them.
+    let metrics = ProcessMetrics::register(&Registry::new())
+        .context("Failed to register the metrics of the process")?;
+
     match cli.command {
         Commands::Start(args) => {
             let args = *args;
@@ -291,7 +299,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             let shutdown_token = tokio_util::sync::CancellationToken::new();
             // ARCH-2h: keep shutdown_rx so panicking tasks trigger process drain.
             let (executor, shutdown_rx) =
-                rvc::bootstrap::TaskExecutor::new(shutdown_token, &rvc::metrics::RVC_METRICS);
+                rvc::bootstrap::TaskExecutor::new(shutdown_token, &metrics.rvc);
             spawn_log_reload_handler(
                 logging_guards.reload_handle.clone(),
                 reload_args,
@@ -306,6 +314,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                     strict_slashing_semantics,
                     timeouts,
                 },
+                metrics,
                 executor,
                 shutdown_rx,
             )
@@ -347,7 +356,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                 genesis_validators_root,
             };
 
-            commands::voluntary_exit::execute(args).await?;
+            commands::voluntary_exit::execute(args, &metrics).await?;
         }
         Commands::PrepareExit {
             pubkey,
@@ -375,14 +384,14 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                 genesis_validators_root,
             };
 
-            commands::prepare_exit::execute(args).await?;
+            commands::prepare_exit::execute(args, &metrics).await?;
         }
         Commands::SubmitExit { file, beacon_url, log_level } => {
             init_logging(&log_level, telemetry::LogFormat::resolve(None), None, None);
 
             let args = commands::submit_exit::SubmitExitArgs { file, beacon_url };
 
-            commands::submit_exit::execute(args).await?;
+            commands::submit_exit::execute(args, &metrics).await?;
         }
         Commands::Doppelganger { command } => match command {
             DoppelgangerCommands::ClearDetection { datadir, slashing_db_path, confirm } => {
@@ -397,11 +406,8 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Commands::Slashing { command } => match command {
             SlashingCommands::Prune { slashing_db_path, dry_run, yes, log_level } => {
                 init_logging(&log_level, telemetry::LogFormat::resolve(None), None, None);
-                commands::slashing::execute_prune(commands::slashing::PruneArgs {
-                    slashing_db_path,
-                    dry_run,
-                    yes,
-                })?;
+                let args = commands::slashing::PruneArgs { slashing_db_path, dry_run, yes };
+                commands::slashing::execute_prune(args, &metrics.slashing)?;
             }
         },
     }

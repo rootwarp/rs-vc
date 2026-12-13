@@ -6084,6 +6084,7 @@ dependencies = [
  "anyhow",
  "beacon",
  "clap",
+ "common-metrics",
  "hex",
  "libc",
  "reqwest 0.12.28",
@@ -6384,8 +6385,8 @@ version = "0.9.0"
 dependencies = [
  "axum",
  "common-metrics",
- "lazy_static",
  "repo-root",
+ "rvc",
  "serde",
  "tokio",
  "tower",

@@ -13,6 +13,7 @@ use tracing::{error, info, warn};
 use super::BootstrapError;
 use crate::config::{Config, ServiceBuilder};
 use crate::deletion_denylist::DeletionDenylist;
+use crate::metrics::ProcessMetrics;
 use crate::startup;
 
 /// Exclusive keystore-dir file lock held for the process lifetime.
@@ -39,10 +40,11 @@ pub struct SlashingDbHandles {
 /// Log lines and order match the former inline `run_validator` Steps 1–2d.
 pub fn open_slashing_db(
     config: &Config,
+    metrics: &Arc<ProcessMetrics>,
     strict_permissions: bool,
     strict_slashing_semantics: bool,
 ) -> Result<SlashingDbHandles, BootstrapError> {
-    let builder = ServiceBuilder::new(config.clone());
+    let builder = ServiceBuilder::new(config.clone(), Arc::clone(metrics));
 
     // Step 1: Open slashing DB
     let db = match builder.build_slashing_db() {
@@ -147,7 +149,7 @@ mod tests {
         assert!(!db_path.exists());
 
         let config = config_with_paths(&keystore, &db_path);
-        match open_slashing_db(&config, false, false) {
+        match open_slashing_db(&config, &ProcessMetrics::for_test(), false, false) {
             Err(BootstrapError::Config(_)) => {}
             Ok(_) => panic!("must refuse missing DB"),
             Err(e) => panic!("expected Config error for missing DB, got: {e}"),
@@ -164,7 +166,7 @@ mod tests {
         std::fs::write(&db_path, b"not a sqlite database!!!!").unwrap();
 
         let config = config_with_paths(&keystore, &db_path);
-        match open_slashing_db(&config, false, false) {
+        match open_slashing_db(&config, &ProcessMetrics::for_test(), false, false) {
             Err(BootstrapError::Config(_)) => {}
             Ok(_) => panic!("corrupt header must fail"),
             Err(e) => panic!("expected Config error for corrupt header, got: {e}"),
@@ -190,7 +192,7 @@ mod tests {
         .expect("marker");
 
         let config = config_with_paths(&keystore, &db_path);
-        match open_slashing_db(&config, false, false) {
+        match open_slashing_db(&config, &ProcessMetrics::for_test(), false, false) {
             Err(BootstrapError::DoppelgangerDetected) => {}
             Ok(_) => panic!("a marker present at the lock must refuse start"),
             Err(other) => panic!("expected doppelganger exit, got {other}"),
@@ -198,7 +200,7 @@ mod tests {
 
         let mut unlocked = config_with_paths(&keystore, &db_path);
         unlocked.disable_keystore_locking = true;
-        match open_slashing_db(&unlocked, false, false) {
+        match open_slashing_db(&unlocked, &ProcessMetrics::for_test(), false, false) {
             Err(BootstrapError::DoppelgangerDetected) => {}
             Ok(_) => panic!("a marker must refuse start even when locking is off"),
             Err(other) => panic!("expected doppelganger exit, got {other}"),
@@ -221,7 +223,7 @@ mod tests {
         .expect("fallback");
 
         let config = config_with_paths(&keystore, &db_path);
-        match open_slashing_db(&config, false, false) {
+        match open_slashing_db(&config, &ProcessMetrics::for_test(), false, false) {
             Err(BootstrapError::DoppelgangerDetected) => {}
             Ok(_) => panic!("a fallback marker must refuse start"),
             Err(other) => panic!("expected doppelganger exit, got {other}"),
@@ -248,7 +250,7 @@ mod tests {
 
         let mut config = config_with_paths(&keystore, &db_path);
         config.disable_keystore_locking = true;
-        let handles = open_slashing_db(&config, true, false)
+        let handles = open_slashing_db(&config, &ProcessMetrics::for_test(), true, false)
             .expect("strict path must run; open re-chmods to 0o600");
 
         // Same check the phase calls: after re-chmoding the held file to 0o644,
@@ -273,10 +275,11 @@ mod tests {
 
         let config = config_with_paths(&keystore, &db_path);
 
-        let first = open_slashing_db(&config, false, false).expect("first open must acquire lock");
+        let first = open_slashing_db(&config, &ProcessMetrics::for_test(), false, false)
+            .expect("first open must acquire lock");
         assert!(first.keystore_lock.is_some(), "lock must be held");
 
-        let second = open_slashing_db(&config, false, false);
+        let second = open_slashing_db(&config, &ProcessMetrics::for_test(), false, false);
         match second {
             Err(BootstrapError::Startup(StartupError::KeystoreLocked(_))) => {}
             Ok(_) => panic!("second open must report lock contention"),
@@ -284,7 +287,8 @@ mod tests {
         }
 
         drop(first);
-        let third = open_slashing_db(&config, false, false).expect("lock released after drop");
+        let third = open_slashing_db(&config, &ProcessMetrics::for_test(), false, false)
+            .expect("lock released after drop");
         assert!(third.keystore_lock.is_some());
     }
 
@@ -307,14 +311,14 @@ mod tests {
         let mut config = config_with_paths(&keystore, &db_path);
         config.disable_keystore_locking = true;
 
-        let handles = open_slashing_db(&config, false, false).expect("open with denylist");
+        let handles = open_slashing_db(&config, &ProcessMetrics::for_test(), false, false)
+            .expect("open with denylist");
         assert!(handles.denylist.contains(&pk));
         assert_eq!(handles.denylist.len(), 1);
         assert!(handles.keystore_lock.is_none());
     }
 
-    /// The scrape serves `metrics::REGISTRY`, so the database must report there.
-    /// Each boot in one process shares the one registration.
+    /// The scrape serves `ProcessMetrics::registry`, so the database must report there.
     #[test]
     fn test_open_slashing_db_reports_on_the_served_registry() {
         let dir = rvc_test_support::real_tempdir().unwrap();
@@ -323,8 +327,9 @@ mod tests {
         let db_path = dir.path().join("slashing.db");
         seed_valid_db(&db_path);
         let config = config_with_paths(&keystore, &db_path);
+        let metrics = ProcessMetrics::for_test();
         let served = || {
-            let families = metrics::REGISTRY.gather();
+            let families = metrics.registry.gather();
             let batches = families
                 .iter()
                 .find(|family| family.name() == "rvc_slashing_group_commit_batch_size");
@@ -333,7 +338,7 @@ mod tests {
 
         for boot in 1..=2 {
             let before = served();
-            let handles = open_slashing_db(&config, false, false).expect("open");
+            let handles = open_slashing_db(&config, &metrics, false, false).expect("open");
             let pubkey = format!("0x{}", "ab".repeat(48));
             handles.db.reserve_block(&pubkey, boot, None, &[0x22; 32]).expect("reserve");
             assert!(served() > before, "boot {boot}: the reserve must reach the served registry");
@@ -351,7 +356,8 @@ mod tests {
         let mut config = config_with_paths(&keystore, &db_path);
         config.disable_keystore_locking = true;
 
-        let handles = open_slashing_db(&config, false, true).expect("open with strict semantics");
+        let handles = open_slashing_db(&config, &ProcessMetrics::for_test(), false, true)
+            .expect("open with strict semantics");
         assert!(handles.db.check_integrity().is_ok());
     }
 
@@ -367,7 +373,8 @@ mod tests {
         config.disable_keystore_locking = true;
         config.fork_schedule.gloas_fork_epoch = Some(100);
 
-        let handles = open_slashing_db(&config, false, false).expect("open");
+        let handles =
+            open_slashing_db(&config, &ProcessMetrics::for_test(), false, false).expect("open");
         let gvr = [0u8; 32];
         handles
             .db
@@ -393,7 +400,8 @@ mod tests {
         config.disable_keystore_locking = true;
         config.network = crate::config::Network::Sepolia;
 
-        let handles = open_slashing_db(&config, false, false).expect("open");
+        let handles =
+            open_slashing_db(&config, &ProcessMetrics::for_test(), false, false).expect("open");
         let gvr = [0u8; 32];
         for target in [353_023, 353_024] {
             handles
@@ -423,7 +431,7 @@ mod tests {
         let mut config = config_with_paths(&keystore, &db_path);
         config.disable_keystore_locking = true;
 
-        let handles = open_slashing_db(&config, false, false).unwrap();
+        let handles = open_slashing_db(&config, &ProcessMetrics::for_test(), false, false).unwrap();
         let ctx = BootstrapCtx::from_slashing_handles(handles);
         assert!(ctx.keystore_lock.is_none());
         assert!(ctx.deletion_denylist.is_empty());

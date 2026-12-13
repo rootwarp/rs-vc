@@ -186,6 +186,7 @@ impl Harness {
         let beacon = beacon_handles(&config).await;
         let handles = build_services(
             &config,
+            &rvc::metrics::ProcessMetrics::for_test(),
             &loaded,
             &enablement_handles,
             &beacon,
@@ -749,7 +750,7 @@ async fn mount_bn(server: &MockServer, state: Arc<BnState>) {
 }
 
 async fn beacon_handles(config: &Config) -> BeaconHandles {
-    let sb = ServiceBuilder::new(config.clone());
+    let sb = ServiceBuilder::for_test(config.clone());
     let beacon_client = sb.build_beacon().expect("beacon client");
     let bn_manager =
         sb.build_bn_manager_with_timeouts(bn_manager::OperationTimeouts::default()).expect("bn");
@@ -1097,8 +1098,9 @@ async fn grpc_connect_failure_logs_no_retry_promise() {
     let password = write_password_file(dir.path());
     let denylist = DeletionDenylist::load(dir.path()).expect("denylist");
     let config = grpc_config(&ks, &password, &format!("http://{addr}"));
-    let loaded =
-        load_signing_keys(&config, &denylist).await.expect("gRPC connect failure is non-fatal");
+    let loaded = load_signing_keys(&config, &rvc::metrics::ProcessMetrics::for_test(), &denylist)
+        .await
+        .expect("gRPC connect failure is non-fatal");
     assert!(loaded.grpc_signer.is_none());
     assert!(loaded.pubkey_map.read().is_empty());
     let text = logs.lock().expect("logs").clone();
@@ -1248,7 +1250,9 @@ async fn load_with_grpc(
     denylist: &DeletionDenylist,
 ) -> LoadedKeys {
     let config = grpc_config(keystore_path, password_file, url);
-    load_signing_keys(&config, denylist).await.expect("load_signing_keys")
+    load_signing_keys(&config, &rvc::metrics::ProcessMetrics::for_test(), denylist)
+        .await
+        .expect("load_signing_keys")
 }
 
 struct LogCapture {

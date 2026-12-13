@@ -20,6 +20,7 @@ use crate::bootstrap::executor::{ShutdownTier, TaskExecutor};
 use crate::config::{redact_url, Config};
 use crate::deletion_denylist::DeletionDenylist;
 use crate::key_admission::KeyAdmissionService;
+use crate::metrics::RvcMetrics;
 use crate::orchestrator::PubkeyMap;
 use crate::quiesce::{QuiesceRegistry, SigningQuiesceAdapter};
 use crate::web3signer_keys::Web3SignerKeys;
@@ -68,6 +69,8 @@ pub struct KeymanagerApiDeps {
     /// Keys loaded from the Web3Signer of `keymanager.remote_signer_url`, at
     /// boot and by the refresh. The API lists them as read-only.
     pub web3signer_keys: Arc<Web3SignerKeys>,
+    /// Holder of `rvc_attesting_enabled` and of the quiesce histogram.
+    pub metrics: RvcMetrics,
 }
 
 /// Which doppelganger monitor was selected when assembling the keymanager API.
@@ -299,12 +302,8 @@ pub fn build_keymanager_api(
         )));
 
     let signing_quiesce = Arc::new(
-        SigningQuiesceAdapter::new(
-            Arc::clone(&deps.quiesce_registry),
-            deps.signer,
-            &crate::metrics::RVC_METRICS,
-        )
-        .with_keystore_membership(tracked_keys, membership),
+        SigningQuiesceAdapter::new(Arc::clone(&deps.quiesce_registry), deps.signer, &deps.metrics)
+            .with_keystore_membership(tracked_keys, membership),
     );
     #[cfg(test)]
     let adapter_tracked_keys = AdapterTrackedKeys {
@@ -328,7 +327,7 @@ pub fn build_keymanager_api(
             config_manager: config_mgr,
             exit_manager: exit_mgr,
             signing_quiesce: Some(signing_quiesce),
-            attesting_enabled_gauge: crate::metrics::RVC_METRICS.attesting_enabled.clone(),
+            attesting_enabled_gauge: deps.metrics.attesting_enabled,
         },
         keymanager_api::KeymanagerSettings {
             token,

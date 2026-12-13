@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bn_manager::{BeaconNodeClient, OperationTimeouts};
 use observability::logging::TruncatedPubkey;
-use secret_provider::SecretProvider;
+use secret_provider::{SecretProvider, SecretProviderMetrics};
 use timing::SlotClock;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -33,7 +33,7 @@ use crate::index_resolver::{spawn_index_resolver, IndexResolverDeps};
 use crate::key_admission::{AdmissionSource, KeyAdmissionService};
 use crate::keymanager_adapters::{spawn_keymanager_api, KeymanagerApiDeps};
 use crate::liveness_loop::spawn_liveness_loop;
-use crate::metrics::{RvcMetrics, RVC_METRICS};
+use crate::metrics::{ProcessMetrics, RvcMetrics};
 use crate::orchestrator::OrchestratorHandle;
 use crate::startup;
 use crate::web3signer_keys::{spawn_web3signer_key_refresh, Web3SignerKeys};
@@ -50,6 +50,8 @@ pub struct RunOptions {
 
 /// Compose all bootstrap phases and run until shutdown.
 ///
+/// `metrics` holds the registry that the metrics server serves, and the handles
+/// of each component.
 /// `executor` is the process [`TaskExecutor`] (shared with the binary for the
 /// SIGHUP log-reload task). Cancel propagates via `executor.token()` to every
 /// cooperative background task. `shutdown_rx` is the single `ShutdownReason`
@@ -69,10 +71,11 @@ pub struct RunOptions {
 pub async fn run(
     config: Config,
     options: RunOptions,
+    metrics: Arc<ProcessMetrics>,
     executor: TaskExecutor,
     shutdown_rx: mpsc::Receiver<ShutdownReason>,
 ) -> Result<(), BootstrapError> {
-    run_with_clock(config, options, executor, shutdown_rx, |system| system).await
+    run_with_clock(config, options, metrics, executor, shutdown_rx, |system| system).await
 }
 
 /// [`run`] with `clock` in place of the system slot clock.
@@ -87,11 +90,12 @@ pub async fn run(
 pub async fn run_with_slot_clock<C: SlotClock + 'static>(
     config: Config,
     options: RunOptions,
+    metrics: Arc<ProcessMetrics>,
     executor: TaskExecutor,
     shutdown_rx: mpsc::Receiver<ShutdownReason>,
     clock: Arc<C>,
 ) -> Result<(), BootstrapError> {
-    run_with_clock(config, options, executor, shutdown_rx, |_system| clock).await
+    run_with_clock(config, options, metrics, executor, shutdown_rx, |_system| clock).await
 }
 
 /// The body of [`run`]. `pick_clock` maps the system slot clock from
@@ -99,6 +103,7 @@ pub async fn run_with_slot_clock<C: SlotClock + 'static>(
 async fn run_with_clock<C: SlotClock + 'static>(
     config: Config,
     options: RunOptions,
+    metrics: Arc<ProcessMetrics>,
     executor: TaskExecutor,
     shutdown_rx: mpsc::Receiver<ShutdownReason>,
     pick_clock: impl FnOnce(Arc<timing::SystemSlotClock>) -> Arc<C>,
@@ -144,8 +149,12 @@ async fn run_with_clock<C: SlotClock + 'static>(
     // No drain is required on an error: no task is spawned yet. Synchronous main
     // maps named BootstrapError codes (14 for a held keystore lock) after the
     // runtime is dropped (ARCH-2i / NFR-3).
-    let slashing_handles =
-        open_slashing_db(&config, options.strict_permissions, options.strict_slashing_semantics)?;
+    let slashing_handles = open_slashing_db(
+        &config,
+        &metrics,
+        options.strict_permissions,
+        options.strict_slashing_semantics,
+    )?;
     let slashing_db = slashing_handles.db;
     let keystore_lock_guard = slashing_handles.keystore_lock;
     let deletion_denylist = slashing_handles.denylist;
@@ -163,7 +172,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
 
     // Steps 3–5: beacon client, BnManager, GVR, genesis gate, reachability.
     let beacon_handles =
-        connect_beacon(&config, options.timeouts.clone(), slashing_db.as_ref()).await?;
+        connect_beacon(&config, &metrics, options.timeouts.clone(), slashing_db.as_ref()).await?;
 
     // RR1-08: bind metrics and, when enabled, keymanager before keystore
     // decryption. A port clash is ListenerBind (exit 15) and returns here,
@@ -171,12 +180,13 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let listeners = bind_required_listeners(&config).await?;
 
     // Keystore-dir + secret providers + CompositeSigner + optional gRPC remote.
-    let loaded_keys = load_signing_keys(&config, &deletion_denylist).await?;
+    let loaded_keys = load_signing_keys(&config, &metrics, &deletion_denylist).await?;
 
     // Step 6: SEC-2b/2c enablement. The liveness loop is built here and
     // spawned after the last fallible step (P1-7 registered on executor).
     let enablement = wire_signing_enablement(
         &config,
+        &metrics,
         &loaded_keys,
         &beacon_handles,
         Arc::clone(&slashing_db),
@@ -188,6 +198,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let block_publication = options.timeouts.block_publication;
     let services = build_services(
         &config,
+        &metrics,
         &loaded_keys,
         &enablement,
         &beacon_handles,
@@ -255,7 +266,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             key_gen_tx: key_gen_tx.clone(),
             key_gen_rx: key_gen_rx.clone(),
             epoch_clock: Arc::clone(&epoch_clock),
-            metrics: RVC_METRICS.clone(),
+            metrics: metrics.rvc.clone(),
         },
         &executor,
     );
@@ -284,6 +295,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
         local_pubkeys,
         Arc::clone(&deletion_denylist),
         Arc::clone(&admissions),
+        metrics.secret_provider.clone(),
         &executor,
     );
 
@@ -323,6 +335,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             slot_clock: Arc::clone(&slot_clock) as Arc<dyn timing::SlotClock>,
             tracked_keys,
             web3signer_keys,
+            metrics: metrics.rvc.clone(),
         },
         listeners.keymanager,
         &executor,
@@ -345,8 +358,8 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let validator_count = pubkey_map.read().len();
     let bn_count = config.effective_beacon_nodes().len();
     // ARCH-3l/3i: register bn.sse (Background) and hand the gate to the slot loop.
-    let head_gate = spawn_sse_subscriber(Some(Arc::clone(&bn_manager)), &executor)
-        .unwrap_or_else(|| crate::orchestrator::HeadEventGate::pair(&RVC_METRICS).1);
+    let head_gate = spawn_sse_subscriber(Some(Arc::clone(&bn_manager)), &metrics.rvc, &executor)
+        .unwrap_or_else(|| crate::orchestrator::HeadEventGate::pair(&metrics.rvc).1);
     // DSR-2.1 / FR-P1-3: register bn.sync_monitor (Background).
     let sync_check = bn_manager::sync_check_interval_for(
         slot_clock.slot_duration(),
@@ -376,8 +389,8 @@ async fn run_with_clock<C: SlotClock + 'static>(
             pubkey_index,
             key_gen_rx,
             circuit_breaker,
-            block_service_metrics: crate::metrics::BLOCK_SERVICE_METRICS.clone(),
-            metrics: RVC_METRICS.clone(),
+            block_service_metrics: metrics.block_service.clone(),
+            metrics: metrics.rvc.clone(),
             attesting_enabled: attesting_enabled.clone(),
             head_gate,
         });
@@ -391,7 +404,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             slashed_action,
             &executor,
             slot_duration_ms,
-            &RVC_METRICS,
+            &metrics.rvc,
         );
         if slashed_action != crate::slashing_monitor::SlashedAction::None {
             info!(action = %slashed_action, "Slashing monitor started");
@@ -401,6 +414,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
     // P1-2/P1-3/P1-4: metrics + monitoring + proposer-config on executor.
     let background_started = spawn_background_tasks(
         &config,
+        &metrics,
         listeners.metrics,
         health,
         &executor,
@@ -457,7 +471,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
         forward_window_machine,
         &config,
         &epoch_clock,
-        &RVC_METRICS,
+        &metrics.rvc,
     );
     if let Some(task) = liveness_task {
         spawn_liveness_loop(task, &executor);
@@ -1157,6 +1171,7 @@ pub(crate) fn spawn_secret_provider_refresh(
     local_pubkeys: HashSet<[u8; 48]>,
     denylist: Arc<DeletionDenylist>,
     admissions: Arc<KeyAdmissionService>,
+    metrics: SecretProviderMetrics,
     executor: &TaskExecutor,
 ) -> bool {
     let refresh_interval = config.secret_provider.refresh_interval.unwrap_or(0);
@@ -1170,7 +1185,7 @@ pub(crate) fn spawn_secret_provider_refresh(
             Some(is_denied),
             std::time::Duration::from_secs(refresh_interval),
             executor.token(),
-            crate::metrics::SECRET_PROVIDER_METRICS.clone(),
+            metrics,
         );
         // detached: secret_provider::RefreshService::run; its loop body is out of scope.
         executor.spawn("secret_provider_refresh", ShutdownTier::Background, async move {
@@ -1779,6 +1794,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: bn_manager::OperationTimeouts::default(),
             },
+            ProcessMetrics::for_test(),
             executor,
             rx,
         )
@@ -1813,7 +1829,9 @@ mod tests {
             strict_slashing_semantics: false,
             timeouts: bn_manager::OperationTimeouts::default(),
         };
-        run(config, options, executor, rx).await.expect_err("Boot must return an error.")
+        run(config, options, ProcessMetrics::for_test(), executor, rx)
+            .await
+            .expect_err("Boot must return an error.")
     }
 
     /// A directory is at the owned fallback path of `a.sqlite`, so the
@@ -1995,6 +2013,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: bn_manager::OperationTimeouts::default(),
             },
+            ProcessMetrics::for_test(),
             executor,
             rx,
         )
@@ -2022,6 +2041,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: bn_manager::OperationTimeouts::default(),
             },
+            ProcessMetrics::for_test(),
             executor,
             rx,
         )
@@ -2057,6 +2077,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: bn_manager::OperationTimeouts::default(),
             },
+            ProcessMetrics::for_test(),
             executor,
             rx,
         )
@@ -2075,7 +2096,9 @@ mod tests {
             strict_slashing_semantics: false,
             timeouts: OperationTimeouts::default(),
         };
-        run(config, options, executor, rx).await.expect_err("Boot must return an error.")
+        run(config, options, ProcessMetrics::for_test(), executor, rx)
+            .await
+            .expect_err("Boot must return an error.")
     }
 
     /// Return a record of `RECORD_LEN` bytes with the state `detected`.
@@ -2806,6 +2829,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: bn_manager::OperationTimeouts::default(),
             },
+            ProcessMetrics::for_test(),
             executor,
             rx,
         )
@@ -2886,7 +2910,7 @@ mod tests {
         };
 
         let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
-        let err = run(config, options, executor, rx)
+        let err = run(config, options, ProcessMetrics::for_test(), executor, rx)
             .await
             .expect_err("lock contention must return Err, not hard-exit the process");
         assert!(err.is_keystore_locked(), "expected keystore-locked BootstrapError, got: {err}");
@@ -3410,7 +3434,7 @@ mod tests {
         let close = rest.find("\n}\n").expect("run must end with a closing brace line.");
         assert_eq!(
             squash(&rest[open + 1..close]),
-            "run_with_clock(config, options, executor, shutdown_rx, |system| system).await",
+            "run_with_clock(config, options, metrics, executor, shutdown_rx, |system| system).await",
             "The body of run must be one run_with_clock call with the identity clock picker."
         );
         let entry = prod
@@ -3493,7 +3517,7 @@ mod tests {
             strict_slashing_semantics: false,
             timeouts: OperationTimeouts::default(),
         };
-        run(config, options, executor, rx)
+        run(config, options, ProcessMetrics::for_test(), executor, rx)
             .await
             .expect_err("The boot must stop, because the test has no slashing database.")
     }
@@ -3549,7 +3573,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: OperationTimeouts::default(),
             };
-            let err = run(config, options, executor, rx)
+            let err = run(config, options, ProcessMetrics::for_test(), executor, rx)
                 .await
                 .expect_err("The invalid genesis validators root must stop the boot.");
             assert!(
@@ -4243,6 +4267,7 @@ mod tests {
             HashSet::new(),
             denylist,
             admissions,
+            ProcessMetrics::for_test().secret_provider.clone(),
             &executor,
         );
         assert!(started, "refresh must spawn when interval > 0 and providers present");
@@ -4254,7 +4279,7 @@ mod tests {
         drop(dir);
     }
 
-    /// The scrape serves `metrics::REGISTRY`, so the refresh must report there.
+    /// The scrape serves `ProcessMetrics::registry`, so the refresh must report there.
     #[tokio::test(start_paused = true)]
     async fn secret_provider_refresh_reports_on_the_served_registry() {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
@@ -4270,6 +4295,7 @@ mod tests {
             keys: vec![],
             list_error: Some(secret_provider::SecretProviderError::Auth("forbidden".into())),
         };
+        let metrics = ProcessMetrics::for_test();
         let dir = tempfile::tempdir().unwrap();
         let (admissions, denylist, _) = test_admissions(&dir);
         assert!(spawn_secret_provider_refresh(
@@ -4278,12 +4304,13 @@ mod tests {
             HashSet::new(),
             denylist,
             admissions,
+            metrics.secret_provider.clone(),
             &executor,
         ));
         // One interval, and not a second one.
         tokio::time::sleep(Duration::from_secs(90)).await;
 
-        let served = metrics::REGISTRY.encode().expect("encode");
+        let served = metrics.registry.encode().expect("encode");
         let sample = "rvc_secret_provider_errors_total\
                       {source=\"served-refresh\",error_type=\"auth\"} 1\n";
         assert!(served.contains(sample), "{sample} is not in {served}");
@@ -4309,6 +4336,7 @@ mod tests {
             HashSet::new(),
             denylist,
             admissions,
+            ProcessMetrics::for_test().secret_provider.clone(),
             &executor,
         );
         assert!(!started, "refresh_interval = 0 must not spawn");
@@ -4334,6 +4362,7 @@ mod tests {
             HashSet::new(),
             denylist,
             admissions,
+            ProcessMetrics::for_test().secret_provider.clone(),
             &executor,
         );
         assert!(!started, "empty providers must not spawn");

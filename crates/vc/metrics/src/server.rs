@@ -18,7 +18,7 @@ use axum::{
 use serde::Serialize;
 use tokio::net::TcpListener;
 
-use crate::{OPENMETRICS_CONTENT_TYPE, REGISTRY};
+use crate::{Registry, OPENMETRICS_CONTENT_TYPE};
 
 /// Health status of the validator client.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -61,16 +61,19 @@ pub trait HealthSource: Send + Sync + 'static {
 }
 
 /// Creates an axum Router with the `/metrics`, `/health`, `/livez` and `/readyz` endpoints.
-fn create_metrics_router_with_health<H: HealthSource>(source: H) -> Router {
+///
+/// `/metrics` encodes `registry`, and no other registry.
+fn create_metrics_router_with_health<H: HealthSource>(registry: Registry, source: H) -> Router {
     Router::new()
-        .route("/metrics", get(metrics_handler))
+        .route("/metrics", get(move || metrics_handler(registry.clone())))
         .route("/health", get(health_handler::<H>))
         .route("/livez", get(livez_handler))
         .route("/readyz", get(readyz_handler::<H>))
         .with_state(Arc::new(source))
 }
 
-/// Serves the metrics and health endpoints on a caller-supplied listener.
+/// Serves the families of `registry` and the health of `source` on a
+/// caller-supplied listener. A clone of a [`Registry`] is the same registry.
 ///
 /// Does not bind. A serve failure is returned as [`std::io::Error`].
 ///
@@ -78,9 +81,10 @@ fn create_metrics_router_with_health<H: HealthSource>(source: H) -> Router {
 /// Returns an error if the server stops serving.
 pub async fn serve_metrics_on(
     listener: TcpListener,
+    registry: Registry,
     source: impl HealthSource,
 ) -> Result<(), std::io::Error> {
-    let router = create_metrics_router_with_health(source);
+    let router = create_metrics_router_with_health(registry, source);
     let bound = listener.local_addr()?;
     tracing::info!("Metrics server with health endpoint listening on {}", bound);
     axum::serve(listener, router)
@@ -88,8 +92,8 @@ pub async fn serve_metrics_on(
         .inspect_err(|e| tracing::error!(error = %e, "metrics server stopped serving"))
 }
 
-async fn metrics_handler() -> impl IntoResponse {
-    match REGISTRY.encode() {
+async fn metrics_handler(registry: Registry) -> impl IntoResponse {
+    match registry.encode() {
         Ok(body) => {
             (StatusCode::OK, [(header::CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)], body.into_bytes())
         }
@@ -163,9 +167,16 @@ mod tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
+    /// Registers a counter on `registry` and increments it once.
+    fn add_counter(registry: &Registry, name: &str) {
+        let counter = crate::IntCounter::new(name, "A test counter.").expect("counter");
+        registry.register(counter.clone()).expect("new family");
+        counter.inc();
+    }
+
     #[tokio::test]
     async fn test_metrics_endpoint_returns_openmetrics_format() {
-        let router = create_metrics_router_with_health(StubHealth::default());
+        let router = create_metrics_router_with_health(Registry::new(), StubHealth::default());
 
         let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
 
@@ -188,13 +199,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_registered_metrics_appear_in_output() {
-        let counter = crate::define_int_counter(
-            "test_server_counter_total",
-            "A test counter for server tests",
-        );
-        counter.inc();
-
-        let router = create_metrics_router_with_health(StubHealth::default());
+        let registry = Registry::new();
+        let router = create_metrics_router_with_health(registry.clone(), StubHealth::default());
+        // The scrape reads the registry on each request, not at router build.
+        add_counter(&registry, "test_server_counter_total");
         let (_, body_str) = get_text(&router, "/metrics").await;
 
         assert!(
@@ -261,7 +269,7 @@ mod tests {
     #[tokio::test]
     async fn readyz_asks_the_source_on_each_request() {
         let source = StubHealth(Arc::new(Mutex::new(status(0))));
-        let router = create_metrics_router_with_health(source.clone());
+        let router = create_metrics_router_with_health(Registry::new(), source.clone());
         assert_eq!(
             get_text(&router, "/readyz").await,
             (StatusCode::SERVICE_UNAVAILABLE, "not ready".to_string())
@@ -274,7 +282,7 @@ mod tests {
     #[tokio::test]
     async fn health_gives_the_json_fields_of_the_source_on_each_request() {
         let source = StubHealth(Arc::new(Mutex::new(status(0))));
-        let router = create_metrics_router_with_health(source.clone());
+        let router = create_metrics_router_with_health(Registry::new(), source.clone());
         let not_ready = r#"{"healthy":false,"beacon_connected":true,"validators_loaded":0,"slashing_db_initialized":true,"current_slot":42}"#;
         assert_eq!(
             get_text(&router, "/health").await,
@@ -288,13 +296,13 @@ mod tests {
 
     #[tokio::test]
     async fn livez_is_ok_when_the_source_is_not_ready() {
-        let router = create_metrics_router_with_health(StubHealth::default());
+        let router = create_metrics_router_with_health(Registry::new(), StubHealth::default());
         assert_eq!(get_text(&router, "/livez").await, (StatusCode::OK, "ok".to_string()));
     }
 
     #[tokio::test]
     async fn test_metrics_with_health_router_has_metrics() {
-        let router = create_metrics_router_with_health(StubHealth::default());
+        let router = create_metrics_router_with_health(Registry::new(), StubHealth::default());
         assert_eq!(get_text(&router, "/metrics").await.0, StatusCode::OK);
     }
 
@@ -307,7 +315,8 @@ mod tests {
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_metrics_on(listener, StubHealth::default()));
+        let server =
+            tokio::spawn(serve_metrics_on(listener, Registry::new(), StubHealth::default()));
 
         let mut stream = None;
         for _ in 0..50 {

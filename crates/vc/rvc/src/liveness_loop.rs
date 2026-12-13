@@ -6658,7 +6658,13 @@ mod tests {
         let _log = log.capture();
         let token = CancellationToken::new();
         let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
-        let run = tokio::spawn(crate::bootstrap::run(config, options, executor, shutdown_rx));
+        let run = tokio::spawn(crate::bootstrap::run(
+            config,
+            options,
+            crate::metrics::ProcessMetrics::for_test(),
+            executor,
+            shutdown_rx,
+        ));
         let drain_lines = || {
             log.path_lines().iter().filter(|line| line.contains("context=shutdown drain")).count()
         };
@@ -7152,6 +7158,7 @@ mod tests {
             HashSet::new(),
             Arc::clone(&stores.denylist),
             Arc::clone(&stores.admissions),
+            crate::metrics::ProcessMetrics::for_test().secret_provider.clone(),
             &executor,
         );
         assert!(started, "The test must register the refresh task.");
@@ -7334,7 +7341,14 @@ mod tests {
             let server = wiremock::MockServer::start().await;
             let config = live_boot_config(&root, &server).await;
             let (executor, shutdown_rx) = TaskExecutor::for_test(CancellationToken::new());
-            crate::bootstrap::run(config, live_boot_options(), executor, shutdown_rx).await
+            crate::bootstrap::run(
+                config,
+                live_boot_options(),
+                crate::metrics::ProcessMetrics::for_test(),
+                executor,
+                shutdown_rx,
+            )
+            .await
         });
         std::io::stdin().read_line(&mut String::new()).expect("The child must read the line.");
         std::process::exit(res.err().map_or(0, |err| err.named_exit_code().unwrap_or(1)));
@@ -7644,6 +7658,7 @@ mod tests {
                 strict_slashing_semantics: false,
                 timeouts: bn_manager::OperationTimeouts::default(),
             },
+            crate::metrics::ProcessMetrics::for_test(),
             boot_executor,
             boot_rx,
         )

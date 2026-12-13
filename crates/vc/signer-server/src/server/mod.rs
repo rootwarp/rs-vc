@@ -373,6 +373,8 @@ async fn run_inner(
 
     // Set up Prometheus metrics early so DVT backend can use them
     let signer_metrics = Arc::new(metrics::SignerMetrics::new());
+    let unserved_metrics = metrics::UnservedMetrics::new()
+        .map_err(|e| ServerError::config(format!("failed to register the gate metrics: {e}")))?;
 
     // Build the signing backend and optional share-map for the PeerSignerService.
     // The PeerSignerService is constructed later (after the slashing DB is opened),
@@ -483,7 +485,7 @@ async fn run_inner(
     children.metrics = Some(metrics_handle);
     info!(address = %metrics_bound_addr, "Prometheus metrics server listening");
 
-    let slashing_db_opt = open_slashing_db(&resolved)?;
+    let slashing_db_opt = open_slashing_db(&resolved, &unserved_metrics.slashing)?;
 
     // Build the v2 service implementation (RF2-17: v1 proto surface is gone).
     // Hoist (ADR-003, FR-26): build the ONE shared `SigningGate` at the
@@ -494,7 +496,7 @@ async fn run_inner(
         Arc::new(service::SignerServiceImpl::build_gate(
             Arc::clone(&signing_backend),
             Arc::clone(db),
-            metrics::GATE_METRICS.clone(),
+            unserved_metrics.gate.clone(),
         ))
     });
 

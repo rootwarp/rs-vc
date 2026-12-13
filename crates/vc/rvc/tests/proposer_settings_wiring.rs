@@ -38,7 +38,7 @@ block_selection_mode = "builder-only"
 
 fn store_from(config: Config, validators: &str) -> std::sync::Arc<ValidatorStore> {
     let (_dir, path) = validators_file(validators);
-    ServiceBuilder::new(config).build_validator_store(Some(&path)).expect("validator store")
+    ServiceBuilder::for_test(config).build_validator_store(Some(&path)).expect("validator store")
 }
 
 fn assert_plain_and_override(
@@ -150,7 +150,7 @@ fn zero_fee_recipient_does_not_publish_a_store() {
     let mut args = StartArgs::default();
     args.builder.block_selection_mode = Some(BlockSelectionMode::ExecutionOnly);
     let config = Config::load(None, args).expect("cli load");
-    let result = ServiceBuilder::new(config).build_validator_store(None);
+    let result = ServiceBuilder::for_test(config).build_validator_store(None);
     assert!(matches!(result, Err(ConfigError::ZeroFeeRecipient)));
 }
 
@@ -164,7 +164,7 @@ fn malformed_builder_url_does_not_publish_a_store() {
         "https://user:s3cr3t-pw@relay.example:99999".to_string(),
     ];
     let (_dir, path) = validators_file(&two_validators());
-    let result = ServiceBuilder::new(config).build_validator_store(Some(&path));
+    let result = ServiceBuilder::for_test(config).build_validator_store(Some(&path));
     let Err(err) = result else {
         panic!("malformed builder url must not publish a store");
     };
@@ -188,7 +188,7 @@ fn proposer_pool_reports_a_six_second_block_production_budget() {
         block_production_timeout: Some(6),
         ..Config::default()
     };
-    let manager = ServiceBuilder::new(config)
+    let manager = ServiceBuilder::for_test(config)
         .build_proposer_bn_manager()
         .expect("proposer pool")
         .expect("proposer_nodes is set");
@@ -212,7 +212,7 @@ fn proposer_pool_applies_each_configured_timeout() {
         duty_fetch_timeout: Some(9),
         ..Config::default()
     };
-    let budgets = ServiceBuilder::new(config)
+    let budgets = ServiceBuilder::for_test(config)
         .build_proposer_bn_manager()
         .expect("proposer pool")
         .expect("proposer_nodes is set")
@@ -233,7 +233,7 @@ fn proposer_pool_applies_each_configured_timeout() {
 fn proposer_pool_without_timeout_knobs_uses_the_builtin_budgets() {
     let config =
         Config { proposer_nodes: vec!["http://127.0.0.1:1".to_string()], ..Config::default() };
-    let budgets = ServiceBuilder::new(config)
+    let budgets = ServiceBuilder::for_test(config)
         .build_proposer_bn_manager()
         .expect("proposer pool")
         .expect("proposer_nodes is set")
@@ -256,7 +256,7 @@ fn empty_proposer_nodes_builds_no_pool() {
         block_production_timeout: Some(6),
         ..Config::default()
     };
-    let built = ServiceBuilder::new(config).build_proposer_bn_manager().expect("empty list");
+    let built = ServiceBuilder::for_test(config).build_proposer_bn_manager().expect("empty list");
     assert!(built.is_none());
 }
 
@@ -276,7 +276,7 @@ fn operation_timeouts_clamp_without_validate() {
     assert_eq!(budgets.aggregate_fetch, Duration::from_secs(60));
     assert_eq!(budgets.aggregate_submit, Duration::from_secs(60));
     assert_eq!(budgets.duty_fetch, Duration::from_secs(60));
-    let stored = ServiceBuilder::new(config)
+    let stored = ServiceBuilder::for_test(config)
         .build_proposer_bn_manager()
         .expect("pool")
         .expect("nodes")
@@ -314,7 +314,7 @@ fn proposer_pool_rejects_a_non_http_url() {
         block_production_timeout: Some(6),
         ..Config::default()
     };
-    let result = ServiceBuilder::new(config).build_proposer_bn_manager();
+    let result = ServiceBuilder::for_test(config).build_proposer_bn_manager();
     let Err(err) = result else {
         panic!("a non-http proposer url must not build a manager");
     };
@@ -331,7 +331,7 @@ fn proposer_budget_and_global_mode_do_not_consult_a_fork_schedule() {
     let mut config = Config::load(None, args).expect("load");
     config.proposer_nodes = vec!["http://127.0.0.1:1".to_string()];
     config.block_production_timeout = Some(6);
-    let manager = ServiceBuilder::new(config.clone())
+    let manager = ServiceBuilder::for_test(config.clone())
         .build_proposer_bn_manager()
         .expect("pool")
         .expect("nodes");

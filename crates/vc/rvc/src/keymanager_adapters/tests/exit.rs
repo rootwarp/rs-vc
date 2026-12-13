@@ -39,8 +39,10 @@ fn exit_signer_counting(
         inner: Arc::clone(&composite) as Arc<dyn Signer>,
         calls: Arc::clone(&calls),
     });
-    let (signer, _registry) = crate::config::ServiceBuilder::new(crate::config::Config::default())
-        .build_signer(composite, slashing_db, enablement);
+    let (signer, _registry) = crate::config::ServiceBuilder::for_test(
+        crate::config::Config::default(),
+    )
+    .build_signer(composite, slashing_db, enablement);
     let signer = match Arc::try_unwrap(signer) {
         Ok(signer) => signer,
         Err(_) => panic!("the test owns the only SignerService"),

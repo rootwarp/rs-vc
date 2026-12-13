@@ -114,7 +114,11 @@ mod tests {
             let listener =
                 tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
             let url = format!("http://{}/readyz", listener.local_addr().expect("address"));
-            tokio::spawn(metrics::serve_metrics_on(listener, self.health()));
+            tokio::spawn(metrics::serve_metrics_on(
+                listener,
+                metrics::Registry::new(),
+                self.health(),
+            ));
             url
         }
 

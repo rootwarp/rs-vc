@@ -5220,9 +5220,15 @@ mod tests {
             strict_slashing_semantics: false,
             timeouts: bn_manager::OperationTimeouts::default(),
         };
-        crate::bootstrap::run(config, options, executor, rx)
-            .await
-            .expect_err("The boot must stop, because the test has no slashing database.")
+        crate::bootstrap::run(
+            config,
+            options,
+            crate::metrics::ProcessMetrics::for_test(),
+            executor,
+            rx,
+        )
+        .await
+        .expect_err("The boot must stop, because the test has no slashing database.")
     }
 
     /// The first record write panics after 64 bytes, as a crash in the first

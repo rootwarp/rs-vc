@@ -82,6 +82,7 @@ fn spawn_test_deps(
         },
         tracked_keys: Arc::new(crate::quiesce::TrackedKeys::new()),
         web3signer_keys: Default::default(),
+        metrics: crate::metrics::RvcMetrics::for_test(),
     }
 }
 

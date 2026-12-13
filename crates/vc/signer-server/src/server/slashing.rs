@@ -21,8 +21,11 @@ use crate::slashing;
 /// - SEC-3 fail-closed on missing path without `--init-slashing-db`;
 /// - always-reject on 0-byte / corrupt header;
 /// - TOCTOU re-check if the path vanished mid-startup.
+///
+/// The database reports on `metrics`.
 pub(crate) fn open_slashing_db(
     resolved: &ResolvedConfig,
+    metrics: &::slashing::SlashingMetrics,
 ) -> Result<Option<Arc<::slashing::SlashingDb>>, ServerError> {
     // ── Slashing protection gate (OQ-A4 binding decision) ────────────────────
     //
@@ -86,17 +89,16 @@ pub(crate) fn open_slashing_db(
                 );
             }
 
-            let (db, created_fresh) = ::slashing::SlashingDb::open_with_create_info(
-                db_path,
-                crate::metrics::SLASHING_METRICS.clone(),
-            )
-            .map_err(|e| {
-                ServerError::slashing_db(format!(
-                    "failed to open slashing DB at {}: {}",
-                    db_path.display(),
-                    e
-                ))
-            })?;
+            let (db, created_fresh) =
+                ::slashing::SlashingDb::open_with_create_info(db_path, metrics.clone()).map_err(
+                    |e| {
+                        ServerError::slashing_db(format!(
+                            "failed to open slashing DB at {}: {}",
+                            db_path.display(),
+                            e
+                        ))
+                    },
+                )?;
             // TOCTOU close: refuse accidental create if path vanished mid-startup.
             if created_fresh && !resolved.init_slashing_db {
                 drop(db);
@@ -177,8 +179,19 @@ fn testnet_of_db(
 mod tests {
     use super::*;
     use crate::config::{Backend, HttpTlsMode, ResolvedConfig};
+    use crate::metrics::UnservedMetrics;
     use crate::server::env_lock;
     use tempfile::TempDir;
+
+    /// [`super::open_slashing_db`] with handles of its own.
+    fn open_slashing_db(
+        resolved: &ResolvedConfig,
+    ) -> Result<Option<Arc<::slashing::SlashingDb>>, ServerError> {
+        super::open_slashing_db(
+            resolved,
+            &UnservedMetrics::new().expect("one set of families").slashing,
+        )
+    }
 
     fn base_resolved(tmp: &TempDir) -> ResolvedConfig {
         let keystore_dir = tmp.path().join("keystores");
@@ -362,14 +375,12 @@ mod tests {
         let mut resolved = base_resolved(&tmp);
         resolved.init_slashing_db = true;
 
-        let db = open_slashing_db(&resolved)
+        let metrics = UnservedMetrics::new().expect("one set of families").slashing;
+        let db = super::open_slashing_db(&resolved, &metrics)
             .expect("init should create fresh DB")
             .expect("protection required");
-        // The registry refuses a second registration, so the handles are shared.
-        let batches = &crate::metrics::SLASHING_METRICS.group_commit_batch_size;
-        let before = batches.get_sample_count();
         db.reserve_block(&"ab".repeat(48), 1, None, &[0x22; 32]).expect("reserve");
-        assert!(batches.get_sample_count() > before);
+        assert_eq!(metrics.group_commit_batch_size.get_sample_count(), 1);
         assert!(resolved.data_dir.as_ref().unwrap().join("signer-slashing.db").exists());
 
         match prev {

@@ -12,11 +12,12 @@ workspace = true
 [dependencies]
 axum.workspace = true
 common-metrics.workspace = true
-lazy_static.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 repo-root.workspace = true
+# The name gate registers the families of one process (`ProcessMetrics`).
+rvc.workspace = true
 tower.workspace = true

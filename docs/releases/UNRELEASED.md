@@ -547,8 +547,9 @@ This is part 1 of #670.
 - The new counter `rvc_signer_attestation_signs_total` counts attestation signs. `status="success"` counts each signed attestation. `status="blocked"` counts each sign that slashing protection refused, or that failed on a slashing database error.
 - The signer no longer writes `rvc_attestations_total`. In that family, `success` and `failed` now count beacon node outcomes only, and `skipped` counts missed slots. If an alert uses `rvc_attestations_total{status="failed"}` to find blocked signs, change it to `rvc_signer_attestation_signs_total{status="blocked"}`.
 - `rvc_attestations_total{status="success"}` drops about 50% against older devnet runs. The signer no longer adds a second count for the same attestation. The K4 row of `scripts/devnet_report.py` reads this value, so K4 also drops about 50%. The number of attestations does not change.
-- rvc now panics when two parts of the code register the same metric name with a different help text or different labels. The message shows both descriptions. Before this change, the second registration used the first description, with no error.
-- The `rvc-metrics` crate has a smaller public API. Use the `define_*` functions and `serve_metrics_on`. These items are gone from the API:
+- rvc now stops at startup when two parts of the code register the same metric name. The message shows the name. Before this change, the second registration used the first description, with no error.
+- The `rvc-metrics` crate has a smaller public API. Register a metric on a `Registry`, and give that registry to `serve_metrics_on`. The process has no global registry (#1658). These items are gone from the API:
+  - The global registry, `register_metric`, and the functions that declared a metric on it.
   - The `register_counter`, `register_gauge` and `register_histogram` functions and macros, and the `register_*_with` functions.
   - `create_metrics_router`, `create_metrics_router_with_health`, `serve_metrics` and `serve_metrics_with_health`.
   - The `Counter` re-export.
@@ -637,7 +638,7 @@ This is part 2 of #670, and it completes #670.
 - A beacon node is live when its health score is above the limit and the last sync check did not find it unreachable.
 - The sync check runs one time per epoch. When all beacon nodes stop, `/readyz` can take up to one epoch (about 6.4 minutes on mainnet) to fail. When a beacon node starts again, `/readyz` can take the same time to pass.
 - The `/health` JSON now gives `current_slot`. Before genesis, the JSON does not have this field. The other fields and `/livez` do not change.
-- In the `rvc-metrics` crate, `serve_metrics_on` now takes a `HealthSource`. `new_health_status` and `SharedHealthStatus` are gone.
+- In the `rvc-metrics` crate, `serve_metrics_on` now takes a `Registry` and a `HealthSource`. `new_health_status` and `SharedHealthStatus` are gone.
 
 ## Remote signing: `rvc-signer` signs for only one chain
 

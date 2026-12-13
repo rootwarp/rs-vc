@@ -55,6 +55,7 @@ async fn test_every_background_task_is_registered_by_name() {
         tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("pre-bind metrics");
     spawn_background_tasks(
         &config,
+        &rvc::metrics::ProcessMetrics::for_test(),
         metrics_listener,
         NotReady,
         &executor,
@@ -100,8 +101,7 @@ async fn test_panicking_background_task_triggers_reasoned_shutdown() {
 }
 
 /// `SlashedAction::None` registers nothing (P1-8). Gauge honesty is pinned in
-/// `slashing_monitor` unit tests (process-global metrics are racy across parallel
-/// integration tests that share the `slashing_monitor` label).
+/// `slashing_monitor` unit tests.
 #[tokio::test]
 async fn test_disabled_slashing_monitor_registers_no_task() {
     let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());

@@ -14,7 +14,7 @@ Library convergence is complete.
 Follow-ups 1 to 5 are done, and no manifest and no `Cargo.lock` entry names `prometheus`.
 `prometheus-client` is the only metrics library.
 `crates/tools/architecture-tests/tests/metrics_library.rs` fails if `prometheus` returns.
-Follow-up 6, the registry of each validator-client process, is in #1658.
+Follow-up 6 (#1658) is done too: each validator-client process owns its registry, and no global registry exists.
 The text below describes the tree at the measured commits, before the convergence.
 
 `crates/bn/cl-node` arrived in `d7f58fc8`.
@@ -370,7 +370,7 @@ The migration exception does not apply.
 These pull requests are a refactor, and they do not use a `Migrated-From` trailer.
 The lead accepted this record on 2026-12-12.
 Follow-ups 1 to 4 say `Part of #1405`, and follow-up 5 closes it.
-Follow-up 6 says `Part of #1658`.
+Follow-up 6 says `Part of #1658`, and its last pull request closes #1658.
 
 1. Add the crate under `crates/common/`.
    It owns the registry newtype, the OpenMetrics encoder, the content type, the `with_label_values` handles, and the counter-name strip of one trailing `_total`.
@@ -398,24 +398,24 @@ Follow-up 6 says `Part of #1658`.
 6. Replace the process-global registry with a registry argument, one validator crate per pull request, in the order listed under option (b).
    Split a crate whose diff reaches 1,800 lines.
    `crates/vc/rvc` and `crates/vc/bn-manager` are the crates that may need that split.
-   #1658 tracks this work.
-   `crates/vc/duty-tracker`, `crates/vc/beacon`, `crates/vc/slashing`, `crates/vc/block-service`, `crates/vc/secret-provider`, and `crates/vc/bn-manager` are done, and `crates/vc/duty-tracker` sets the pattern.
+   #1658 tracked this work, and it is complete for each crate in that list.
    The crate has a `<Crate>Metrics` struct of handles, and `register(&Registry)` builds it.
    The constructors of the crate take that struct.
-   Until `crates/vc/rvc` owns its registry, one static in `crates/vc/rvc/src/metrics.rs` registers the struct on `REGISTRY`, and `init` forces it.
+   `ProcessMetrics` in `crates/vc/rvc/src/metrics.rs` registers the struct of each crate once, on one `Registry`.
+   `bin/rvc` builds it at startup, and gives it to `run`, or to the exit and slashing commands.
+   `serve_metrics_on` takes the registry that it serves.
    A unit test registers on a `Registry::new()` of its own.
    `BeaconMetrics` is the one declaration of `rvc_bn_capability_state`.
    `BnManagerMetrics` registers it and holds the handles, because the manager builds the pool clients and writes the same family.
-   The static of the two is `BN_MANAGER_METRICS` in `crates/vc/rvc/src/metrics.rs`, and `bin/rvc` takes the handles of its exit clients from it.
+   `bin/rvc` takes the handles of its exit clients from the same struct.
    `BnManagerMetrics` also declares `rvc_bn_health_tier` and `rvc_bn_admitted`, which `crates/vc/metrics/src/definitions.rs` declared before.
-   The static of `crates/vc/slashing` is in `crates/vc/signer/src/metrics.rs`, because `crates/vc/rvc`, `crates/vc/signer-server`, and `bin/rvc` each open a slashing database and each depend on that crate.
+   `crates/vc/signer-server` registers the slashing and gate families on a private registry that `:9101` does not serve, because `rvc_signer_rejections_total` is also a family of the `:9101` registry.
    `BlockServiceMetrics` is the one declaration of `rvc_produce_block_fee_recipient_penalty_total`, because `crates/vc/bn-manager` never incremented its copy.
    `KeySourceManager` and `RefreshService` of `crates/vc/secret-provider` each take the struct, and `crates/vc/rvc` gives the two the same handles.
-   `crates/vc/rvc` is in progress.
    `RvcMetrics` in `crates/vc/rvc/src/metrics.rs` declares each family of that crate, and the families that `crates/vc/metrics/src/definitions.rs` declared before.
    That file now holds label vocabularies only, and `init_metrics` is gone.
    `TaskExecutor::new` takes `&RvcMetrics`, and `KeymanagerDeps` takes the `rvc_attesting_enabled` gauge.
-   The last pull request removes the statics, `REGISTRY`, and the `define_*` functions.
+   The last pull request removed the statics, the global registry, and the functions that declared a family on it.
 
 A later pull request may point a beacon-node crate at the shared encoder.
 That pull request is optional.
@@ -433,7 +433,7 @@ Operator documents that quote a `# TYPE` line or the content type change with th
 
 `prometheus` left the workspace with follow-up 5.
 `prometheus-client` stays.
-The process-global validator registry stays until the per-crate pull requests in follow-up 6 (#1658) replace it.
+Follow-up 6 (#1658) replaced the process-global validator registry with one registry for each process.
 
 What a metric measures does not change.
 A family that is defined and not scraped today stays unscraped.

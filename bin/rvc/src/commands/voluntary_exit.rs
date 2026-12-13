@@ -1,5 +1,7 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use rvc::metrics::ProcessMetrics;
 use tracing::info;
 
 use super::signed_exit::{build_signed_exit, BuiltSignedExit, ExitCommonArgs};
@@ -16,7 +18,7 @@ pub struct VoluntaryExitArgs {
     pub genesis_validators_root: Option<String>,
 }
 
-pub async fn execute(args: VoluntaryExitArgs) -> anyhow::Result<()> {
+pub async fn execute(args: VoluntaryExitArgs, metrics: &Arc<ProcessMetrics>) -> anyhow::Result<()> {
     let VoluntaryExitArgs {
         pubkey,
         epoch,
@@ -30,17 +32,20 @@ pub async fn execute(args: VoluntaryExitArgs) -> anyhow::Result<()> {
     } = args;
 
     let BuiltSignedExit { signed_exit, validator_index, epoch, beacon_client, .. } =
-        build_signed_exit(ExitCommonArgs {
-            pubkey,
-            epoch,
-            beacon_url,
-            keystore_path,
-            password_file,
-            slashing_db_path,
-            network,
-            genesis_validators_root,
-            confirm: Some(confirm),
-        })
+        build_signed_exit(
+            metrics,
+            ExitCommonArgs {
+                pubkey,
+                epoch,
+                beacon_url,
+                keystore_path,
+                password_file,
+                slashing_db_path,
+                network,
+                genesis_validators_root,
+                confirm: Some(confirm),
+            },
+        )
         .await?;
 
     beacon_client

@@ -1434,7 +1434,7 @@ async fn imported_keystore_loads_on_boot_and_is_listed() {
         password_file: Some(password_file),
         ..Default::default()
     };
-    let loaded = crate::config::ServiceBuilder::new(config)
+    let loaded = crate::config::ServiceBuilder::for_test(config)
         .build_key_manager_owned_filtered(None)
         .expect("boot loads the persisted import password");
     assert!(loaded.contains(&pk), "boot must load the imported key");
@@ -1863,7 +1863,7 @@ fn delete_denylists_even_when_secret_removal_fails() {
                 keystore_path: keystore_dir.path().to_path_buf(),
                 ..Default::default()
             };
-            let booted = crate::config::ServiceBuilder::new(config)
+            let booted = crate::config::ServiceBuilder::for_test(config)
                 .build_key_manager_owned_filtered(Some(&denylist.snapshot()))
                 .unwrap_or_else(|e| panic!("{case}: boot: {e}"));
             assert!(!booted.contains(&pk), "{case}: restart must skip the denylisted secret");
@@ -1932,7 +1932,7 @@ fn boot_during_import_sees_the_secret_before_the_keystore() {
     let booted = std::thread::spawn(move || {
         boot_go_rx.recv().expect("import reached the secret");
         let config = crate::config::Config { keystore_path: boot_dir, ..Default::default() };
-        let loaded = crate::config::ServiceBuilder::new(config)
+        let loaded = crate::config::ServiceBuilder::for_test(config)
             .build_key_manager()
             .expect("boot during import");
         boot_done_tx.send(()).expect("import is waiting");
@@ -1949,8 +1949,9 @@ fn boot_during_import_sees_the_secret_before_the_keystore() {
         keystore_path: keystore_dir.path().to_path_buf(),
         ..Default::default()
     };
-    let after =
-        crate::config::ServiceBuilder::new(config).build_key_manager().expect("boot after import");
+    let after = crate::config::ServiceBuilder::for_test(config)
+        .build_key_manager()
+        .expect("boot after import");
     assert!(after.contains(&pk));
 }
 
@@ -2864,8 +2865,13 @@ fn delete_with_an_absent_keystore_path_fsyncs_every_directory_the_denylist_creat
         disable_keystore_locking: true,
         ..Default::default()
     };
-    let handles = crate::bootstrap::open_slashing_db(&config, false, false)
-        .expect("boot continues without a keystore directory");
+    let handles = crate::bootstrap::open_slashing_db(
+        &config,
+        &crate::metrics::ProcessMetrics::for_test(),
+        false,
+        false,
+    )
+    .expect("boot continues without a keystore directory");
     assert!(!absent.exists());
 
     let composite = create_empty_composite_signer();
@@ -2952,7 +2958,7 @@ fn reimport_after_a_crash_between_secret_and_keystore_succeeds() {
             keystore_path: crash.path().to_path_buf(),
             ..Default::default()
         };
-        crate::config::ServiceBuilder::new(config).build_key_manager()
+        crate::config::ServiceBuilder::for_test(config).build_key_manager()
     };
     let booted = boot().expect("a secret with no keystore warns");
     assert!(!booted.contains(&pk));
@@ -3301,8 +3307,13 @@ async fn restart<const N: usize>(
         ..Default::default()
     };
     let denylist = reloaded_denylist(keystore_dir);
-    let loaded = crate::bootstrap::load_signing_keys(&config, &denylist).await?;
-    let builder = crate::config::ServiceBuilder::new(config);
+    let loaded = crate::bootstrap::load_signing_keys(
+        &config,
+        &crate::metrics::ProcessMetrics::for_test(),
+        &denylist,
+    )
+    .await?;
+    let builder = crate::config::ServiceBuilder::for_test(config);
     let store = builder.build_validator_store(Some(validators)).expect("validators file");
     builder.register_loaded_validators(&store, &loaded.pubkey_map);
     let map = loaded.pubkey_map.read();

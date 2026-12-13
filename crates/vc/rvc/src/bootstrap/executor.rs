@@ -168,7 +168,7 @@ pub struct TaskExecutor {
     /// Written by every monitor; read by unit tests (ARCH-2f will also drive metrics).
     exits: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
     /// Bumps after a monitor records an exit. Tests wait on this instead of the
-    /// process-global running gauge. The counter is always updated: a
+    /// running gauge. The counter is always updated: a
     /// `#[cfg(test)]` above the production `tokio::spawn` sites would hide
     /// those sites from the raw-spawn scan.
     finished: tokio::sync::watch::Sender<u64>,

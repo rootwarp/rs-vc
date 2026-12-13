@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use beacon::{BeaconClient, BeaconClientConfig};
 use eth_types::SignedVoluntaryExit;
+use rvc::metrics::ProcessMetrics;
 use tracing::info;
 
 // ---------------------------------------------------------------------------
@@ -49,7 +50,7 @@ pub struct SubmitExitArgs {
     pub beacon_url: String,
 }
 
-pub async fn execute(args: SubmitExitArgs) -> anyhow::Result<()> {
+pub async fn execute(args: SubmitExitArgs, metrics: &ProcessMetrics) -> anyhow::Result<()> {
     let signed_exit = read_exit_from_file(&args.file)
         .map_err(|e| anyhow::anyhow!("Failed to read exit file: {}", e))?;
 
@@ -62,7 +63,7 @@ pub async fn execute(args: SubmitExitArgs) -> anyhow::Result<()> {
 
     let beacon_config = BeaconClientConfig::new(&args.beacon_url);
     let beacon_client =
-        BeaconClient::new(beacon_config, rvc::metrics::BN_MANAGER_METRICS.beacon_metrics().clone())
+        BeaconClient::new(beacon_config, metrics.bn_manager.beacon_metrics().clone())
             .context("Failed to create beacon client")?;
 
     beacon_client

@@ -23,6 +23,7 @@ use super::keys::LoadedKeys;
 use super::BootstrapError;
 use crate::beacon_adapter::BeaconBlockAdapter;
 use crate::config::{log_url, log_urls, Config, ServiceBuilder};
+use crate::metrics::ProcessMetrics;
 use crate::orchestrator::OrchestratorConfig;
 use crate::quiesce::QuiesceRegistry;
 use crate::startup::{self, StartupError};
@@ -138,13 +139,14 @@ async fn admit_proposer_pool(main: &BnManager, proposer: &BnManager) -> usize {
 /// - Attesting toggle is one `Arc<AtomicBool>` for orchestrator and keymanager.
 pub async fn build_services(
     config: &Config,
+    metrics: &Arc<ProcessMetrics>,
     keys: &LoadedKeys,
     enablement: &EnablementHandles,
     beacon: &BeaconHandles,
     slashing_db: Arc<SlashingDb>,
     timeouts: OperationTimeouts,
 ) -> Result<ServiceHandles, BootstrapError> {
-    let builder = ServiceBuilder::new(config.clone());
+    let builder = ServiceBuilder::new(config.clone(), Arc::clone(metrics));
 
     let (signer, quiesce_registry) = builder.build_signer(
         Arc::clone(&keys.composite_signer),
@@ -234,7 +236,7 @@ pub async fn build_services(
         DutyTracker::new_with_source(
             Arc::clone(&beacon.bn_manager) as Arc<dyn DutiesProvider>,
             index_source,
-            crate::metrics::DUTY_TRACKER_METRICS.clone(),
+            metrics.duty_tracker.clone(),
         )
         .with_fork_schedule(fork_schedule.as_ref().clone()),
     );
@@ -302,11 +304,7 @@ pub async fn build_services(
 
     // Step 7b2: Create attesting_enabled toggle (shared with orchestrator + API)
     let attesting_enabled = Arc::new(AtomicBool::new(!config.disable_attesting));
-    crate::metrics::RVC_METRICS.attesting_enabled.set(if config.disable_attesting {
-        0.0
-    } else {
-        1.0
-    });
+    metrics.rvc.attesting_enabled.set(if config.disable_attesting { 0.0 } else { 1.0 });
     if config.disable_attesting {
         warn!("Attestation duties disabled at startup (--disable-attesting)");
     }
@@ -486,7 +484,7 @@ mod tests {
             allow_fresh_db: true,
             ..Default::default()
         };
-        let sb = ServiceBuilder::new(config);
+        let sb = ServiceBuilder::for_test(config);
         let beacon_client: Arc<BeaconClient> = sb.build_beacon().expect("beacon client");
         let bn_manager =
             sb.build_bn_manager_with_timeouts(OperationTimeouts::default()).expect("bn manager");
@@ -531,9 +529,19 @@ mod tests {
         keys: &LoadedKeys,
         beacon: &BeaconHandles,
     ) -> Result<ServiceHandles, BootstrapError> {
+        run_phase_on(&ProcessMetrics::for_test(), config, keys, beacon).await
+    }
+
+    async fn run_phase_on(
+        metrics: &Arc<ProcessMetrics>,
+        config: &Config,
+        keys: &LoadedKeys,
+        beacon: &BeaconHandles,
+    ) -> Result<ServiceHandles, BootstrapError> {
         let enablement = enablement_handles(Arc::clone(&keys.pubkey_map));
         build_services(
             config,
+            metrics,
             keys,
             &enablement,
             beacon,
@@ -557,7 +565,7 @@ mod tests {
 
         // Before phase: untracked keys are fail-closed.
         {
-            let store = ServiceBuilder::new(config.clone())
+            let store = ServiceBuilder::for_test(config.clone())
                 .build_validator_store(config.validators_config.as_deref())
                 .unwrap();
             for pk in &pks {
@@ -582,8 +590,8 @@ mod tests {
         }
     }
 
-    /// The scrape serves `metrics::REGISTRY`, so the tracker must report there.
-    /// Each boot in one process shares the one registration.
+    /// The scrape serves `ProcessMetrics::registry`, so the tracker must report
+    /// there.
     #[tokio::test]
     async fn test_build_services_duty_tracker_reports_on_the_served_registry() {
         let dir = TempDir::new().unwrap();
@@ -601,16 +609,18 @@ mod tests {
         let beacon = agreed_beacon_handles(&server).await;
         let keys = loaded_keys(pubkey_map_with(&[]));
 
+        let metrics = ProcessMetrics::for_test();
         for boot in 1..=2 {
-            let handles = run_phase(&config, &keys, &beacon).await.expect("phase succeeds");
+            let handles =
+                run_phase_on(&metrics, &config, &keys, &beacon).await.expect("phase succeeds");
             handles.duty_tracker.fetch_duties_for_epoch(1).await.expect("attester duties");
 
-            let families = metrics::REGISTRY.gather();
+            let families = metrics.registry.gather();
             let fetched = families
                 .iter()
                 .find(|family| family.name() == "rvc_duties_fetched_total")
                 .map(|family| family.get_metric()[0].get_counter().value_u64());
-            assert!(fetched >= Some(boot), "boot {boot}: served count {fetched:?}");
+            assert_eq!(fetched, Some(boot), "boot {boot}: served count {fetched:?}");
         }
     }
 

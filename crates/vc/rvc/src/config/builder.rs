@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tracing::{error, info, warn};
 
-use crate::metrics::{BN_MANAGER_METRICS, SIGNER_METRICS, SLASHING_METRICS};
+use crate::metrics::ProcessMetrics;
 use crate::orchestrator::dispatch::DispatchLimits;
 use crate::orchestrator::{OrchestratorConfig, PubkeyMap};
 use crate::quiesce::{QuiesceRegistry, QuiescingEnablement, TrackedKeys};
@@ -224,6 +224,8 @@ fn remove_accidental_fresh_db(path: &std::path::Path) {
 /// Builder for constructing services from configuration.
 pub struct ServiceBuilder {
     config: Config,
+    /// Handles that each built service reports on.
+    pub(crate) metrics: Arc<ProcessMetrics>,
     /// The first store that [`Self::build_validator_store`] builds. The signer
     /// of [`Self::build_signer`] reads its `enabled` flag (the store gate).
     signer_store: Arc<OnceLock<Arc<ValidatorStore>>>,
@@ -545,8 +547,18 @@ fn open_doppelganger_holds(
 }
 
 impl ServiceBuilder {
-    pub fn new(config: Config) -> Self {
-        Self { config, signer_store: Arc::new(OnceLock::new()) }
+    /// A builder whose services report on `metrics`.
+    ///
+    /// Each builder of one process gets the same handles, so one scrape shows
+    /// all of its services.
+    pub fn new(config: Config, metrics: Arc<ProcessMetrics>) -> Self {
+        Self { config, metrics, signer_store: Arc::new(OnceLock::new()) }
+    }
+
+    /// [`Self::new`] with handles on a registry of its own, for a test.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(config: Config) -> Self {
+        Self::new(config, ProcessMetrics::for_test())
     }
 
     pub fn log_effective_config(&self) {
@@ -611,7 +623,8 @@ impl ServiceBuilder {
             .with_max_retries(3)
             .with_max_body_bytes(self.config.beacon_max_body_bytes);
 
-        let client = BeaconClient::new(beacon_config, BN_MANAGER_METRICS.beacon_metrics().clone())?;
+        let client =
+            BeaconClient::new(beacon_config, self.metrics.bn_manager.beacon_metrics().clone())?;
         info!(
             url = %log_url(&self.config.beacon_url),
             max_body_bytes = self.config.beacon_max_body_bytes,
@@ -660,7 +673,7 @@ impl ServiceBuilder {
         let endpoints = self.config.effective_beacon_nodes();
         let config = self.pool_bn_manager_config(endpoints.clone());
         let broadcast_topics = config.broadcast_topics.clone();
-        let manager = BnManager::new(config, BN_MANAGER_METRICS.clone())
+        let manager = BnManager::new(config, self.metrics.bn_manager.clone())
             .map_err(|e| {
                 ConfigError::InvalidBeaconUrl(format!("failed to create BnManager: {}", e))
             })?
@@ -692,7 +705,7 @@ impl ServiceBuilder {
         }
         let endpoints = self.config.proposer_nodes.clone();
         let config = self.pool_bn_manager_config(endpoints.clone());
-        let manager = BnManager::new(config, BN_MANAGER_METRICS.clone())
+        let manager = BnManager::new(config, self.metrics.bn_manager.clone())
             .map_err(|e| {
                 ConfigError::InvalidBeaconUrl(format!("failed to create proposer BnManager: {}", e))
             })?
@@ -815,8 +828,9 @@ impl ServiceBuilder {
             );
         }
 
-        let (db, created_fresh) = SlashingDb::open_with_create_info(path, SLASHING_METRICS.clone())
-            .map_err(|e| {
+        let metrics = self.metrics.slashing.clone();
+        let (db, created_fresh) =
+            SlashingDb::open_with_create_info(path, metrics).map_err(|e| {
                 // Surface corrupt/empty as the dedicated config error for clearer
                 // operator guidance; other slashing errors pass through unchanged.
                 match e {
@@ -883,7 +897,7 @@ impl ServiceBuilder {
         let enablement: Arc<dyn SigningEnablement> =
             Arc::new(QuiescingEnablement::new(enablement, Arc::clone(&registry)));
         let store = Arc::clone(&self.signer_store);
-        let signer = SignerService::new(composite_signer, slashing_db, SIGNER_METRICS.clone())
+        let signer = SignerService::new(composite_signer, slashing_db, self.metrics.signer.clone())
             .with_enablement(enablement)
             .with_store_gate(Arc::new(move |pubkey: &[u8; 48], duty: SigningDuty| {
                 store.get().is_none_or(|store| store_allows(store, pubkey, duty))
@@ -1048,7 +1062,7 @@ impl ServiceBuilder {
         &self,
         submitter: Arc<S>,
     ) -> Arc<Propagator<S>> {
-        let propagator = Propagator::new(submitter, BN_MANAGER_METRICS.clone());
+        let propagator = Propagator::new(submitter, self.metrics.bn_manager.clone());
         info!("Created propagator service");
         Arc::new(propagator)
     }
@@ -1566,13 +1580,13 @@ mod tests {
     #[test]
     fn test_service_builder_new() {
         let config = create_minimal_config();
-        let _builder = ServiceBuilder::new(config);
+        let _builder = ServiceBuilder::for_test(config);
     }
 
     #[test]
     fn test_build_beacon() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_beacon();
         assert!(result.is_ok());
     }
@@ -1586,7 +1600,7 @@ mod tests {
             proposer_nodes: vec!["http://bn2:5052/BNSECRET/?apikey=BNSECRET".to_string()],
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         builder.log_effective_config();
         builder.build_beacon().expect("beacon client");
         builder.build_bn_manager().expect("main BnManager");
@@ -1606,7 +1620,7 @@ mod tests {
                 proposer_nodes: vec![format!("http://proxy:5052{proposer}")],
                 ..create_minimal_config()
             };
-            ServiceBuilder::new(config).build_bn_manager().expect("main BnManager");
+            ServiceBuilder::for_test(config).build_bn_manager().expect("main BnManager");
         };
         build("/bn-a#geth", "/bn-b#reth");
         build("/bn-a", "/bn-a/");
@@ -1627,7 +1641,7 @@ mod tests {
             beacon_nodes: vec!["http://bob:BN/SECRET@bn1:5052".to_string()],
             ..create_minimal_config()
         };
-        ServiceBuilder::new(config).log_effective_config();
+        ServiceBuilder::for_test(config).log_effective_config();
         assert!(logs_contain("http://***"));
         assert!(!logs_contain("SECRET"));
     }
@@ -1642,7 +1656,7 @@ mod tests {
 
         let config = Config { slashing_db_path: db_path.clone(), ..create_minimal_config() };
 
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_slashing_db();
 
         assert!(result.is_ok());
@@ -1656,7 +1670,7 @@ mod tests {
             ..create_minimal_config()
         };
 
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_slashing_db();
 
         assert!(matches!(result, Err(ConfigError::SlashingDbPathInvalid(_))));
@@ -1676,7 +1690,7 @@ mod tests {
             allow_fresh_db: false,
             ..create_minimal_config()
         };
-        let result = ServiceBuilder::new(config).build_slashing_db();
+        let result = ServiceBuilder::for_test(config).build_slashing_db();
 
         match result {
             Err(ConfigError::SlashingDbMissing(_)) => {}
@@ -1698,7 +1712,7 @@ mod tests {
             allow_fresh_db: true,
             ..create_minimal_config()
         };
-        let result = ServiceBuilder::new(config).build_slashing_db();
+        let result = ServiceBuilder::for_test(config).build_slashing_db();
 
         if let Err(e) = result {
             panic!("opt-in fresh create must succeed: {e}");
@@ -1721,7 +1735,7 @@ mod tests {
                 allow_fresh_db,
                 ..create_minimal_config()
             };
-            let result = ServiceBuilder::new(config).build_slashing_db();
+            let result = ServiceBuilder::for_test(config).build_slashing_db();
             match result {
                 Err(ConfigError::SlashingDbCorrupt(_)) => {}
                 Ok(_) => panic!("0-byte DB must abort (allow_fresh_db={allow_fresh_db}), got Ok"),
@@ -1779,7 +1793,7 @@ mod tests {
                 allow_fresh_db,
                 ..create_minimal_config()
             };
-            let result = ServiceBuilder::new(config).build_slashing_db();
+            let result = ServiceBuilder::for_test(config).build_slashing_db();
             match result {
                 Err(ConfigError::SlashingDbCorrupt(_)) => {}
                 Ok(_) => panic!("corrupt header must abort (allow_fresh_db={allow_fresh_db})"),
@@ -1813,7 +1827,7 @@ mod tests {
             allow_fresh_db: true, // opt-in set, but DB already exists
             ..create_minimal_config()
         };
-        let db = ServiceBuilder::new(config).build_slashing_db().expect("open existing");
+        let db = ServiceBuilder::for_test(config).build_slashing_db().expect("open existing");
 
         let records = db.get_attestations("0xabcd").expect("read history");
         assert_eq!(records.len(), 1, "opt-in must not wipe existing history");
@@ -1827,7 +1841,7 @@ mod tests {
             ..create_minimal_config()
         };
 
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_key_manager();
 
         assert!(matches!(result, Err(ConfigError::KeystorePathNotFound(_))));
@@ -1896,7 +1910,7 @@ mod tests {
             password_file: Some(passwords),
             ..create_minimal_config()
         };
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager_owned_filtered(None)
             .expect("secret decrypts the keystore");
         assert!(loaded.contains(&pk));
@@ -1924,7 +1938,7 @@ mod tests {
             password_file: Some(passwords),
             ..create_minimal_config()
         };
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager_owned_filtered(None)
             .expect("the lowercase secret decrypts an uppercase pubkey field");
         assert!(loaded.contains(&pk));
@@ -1947,7 +1961,7 @@ mod tests {
             password_file: Some(passwords),
             ..create_minimal_config()
         };
-        let err = match ServiceBuilder::new(config).build_key_manager() {
+        let err = match ServiceBuilder::for_test(config).build_key_manager() {
             Err(err) => err,
             Ok(_) => panic!("a secret that does not decrypt must abort startup"),
         };
@@ -1977,7 +1991,7 @@ mod tests {
         .unwrap();
         write_import_secret(dir.path(), &pk, secret);
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        let err = match ServiceBuilder::new(config).build_key_manager() {
+        let err = match ServiceBuilder::for_test(config).build_key_manager() {
             Err(err) => err,
             Ok(_) => panic!("a corrupt keystore must not be an orphan warning"),
         };
@@ -2009,7 +2023,7 @@ mod tests {
             write_import_secret(dir.path(), &pk, secret);
             let config =
                 Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-            let err = match ServiceBuilder::new(config).build_key_manager() {
+            let err = match ServiceBuilder::for_test(config).build_key_manager() {
                 Err(err) => err,
                 Ok(_) => panic!("a malformed keystore must not be an orphan warning"),
             };
@@ -2045,7 +2059,7 @@ mod tests {
             std::fs::write(dir.path().join(name), &body).unwrap();
         }
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager()
             .expect("a non-canonical version field is not a corrupt keystore");
         assert!(loaded.contains(&pk), "a renamed keystore still loads");
@@ -2066,7 +2080,7 @@ mod tests {
         write_import_secret(dir.path(), &pk, password);
         std::fs::write(dir.path().join(format!("0x{}.json", hex::encode(pk))), b"").unwrap();
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager()
             .expect("a valid non-canonical keystore still loads");
         assert!(loaded.contains(&pk));
@@ -2093,7 +2107,7 @@ mod tests {
             write_import_secret(dir.path(), &pk, secret);
             let config =
                 Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-            let err = match ServiceBuilder::new(config).build_key_manager() {
+            let err = match ServiceBuilder::for_test(config).build_key_manager() {
                 Err(err) => err,
                 Ok(_) => panic!("{label} canonical keystore must not be an orphan warning"),
             };
@@ -2122,7 +2136,7 @@ mod tests {
         std::fs::write(dir.path().join(format!("0x{named_hex}.json")), json).unwrap();
         write_import_secret(dir.path(), &named, password);
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        let err = match ServiceBuilder::new(config).build_key_manager() {
+        let err = match ServiceBuilder::for_test(config).build_key_manager() {
             Err(err) => err,
             Ok(_) => panic!("a mismatched canonical name must not be an orphan warning"),
         };
@@ -2167,7 +2181,7 @@ mod tests {
         )
         .unwrap();
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager()
             .expect("deposit data and interchange must not abort boot");
         assert!(loaded.contains(&pk));
@@ -2194,8 +2208,9 @@ mod tests {
             password_file: Some(passwords),
             ..create_minimal_config()
         };
-        let loaded =
-            ServiceBuilder::new(config).build_key_manager().expect("an orphan secret is a warning");
+        let loaded = ServiceBuilder::for_test(config)
+            .build_key_manager()
+            .expect("an orphan secret is a warning");
         assert!(loaded.contains(&pk));
         assert!(logs_contain("import password secret has no keystore"));
         assert!(!logs_contain(orphan_pw));
@@ -2219,7 +2234,7 @@ mod tests {
         };
         let mut denylist = std::collections::HashSet::new();
         denylist.insert(pk);
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager_owned_filtered(Some(&denylist))
             .expect("denylisted keystore is skipped");
         assert!(!loaded.contains(&pk));
@@ -2292,7 +2307,8 @@ mod tests {
                 password_file: Some(passwords),
                 ..create_minimal_config()
             };
-            let err = match ServiceBuilder::new(config).build_key_manager_owned_filtered(None) {
+            let err = match ServiceBuilder::for_test(config).build_key_manager_owned_filtered(None)
+            {
                 Err(err) => err,
                 Ok(_) => panic!("{kind}: a corrupt import keystore must fail boot"),
             };
@@ -2314,7 +2330,7 @@ mod tests {
             *loaded = Err(crypto::KeyManagerError::Io(std::io::Error::other("injected")))
         });
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        match ServiceBuilder::new(config).build_key_manager_owned_filtered(None) {
+        match ServiceBuilder::for_test(config).build_key_manager_owned_filtered(None) {
             Err(ConfigError::KeyManagerError(crypto::KeyManagerError::Io(_))) => {}
             Err(other) => panic!("an orphan secret is not a startup error: {other}"),
             Ok(_) => panic!("the loader error is returned"),
@@ -2328,7 +2344,7 @@ mod tests {
     fn boot_fails_closed_when_a_keystore_changes_between_load_and_classification() {
         let changed = |case: &str, dir: &std::path::Path, bare: &str| {
             let config = Config { keystore_path: dir.to_path_buf(), ..create_minimal_config() };
-            match ServiceBuilder::new(config).build_key_manager_owned_filtered(None) {
+            match ServiceBuilder::for_test(config).build_key_manager_owned_filtered(None) {
                 Err(ConfigError::ImportSecret { path, reason }) => {
                     assert_eq!(reason, "keystore directory changed during boot", "{case}");
                     assert!(path.ends_with(format!("0x{bare}")), "{case}: {}", path.display());
@@ -2393,7 +2409,7 @@ mod tests {
             password_file: Some(passwords),
             ..create_minimal_config()
         };
-        let loaded = ServiceBuilder::new(config)
+        let loaded = ServiceBuilder::for_test(config)
             .build_key_manager_owned_filtered(None)
             .expect("a change to a keystore with no secret does not fail boot");
         assert!(loaded.contains(&kept));
@@ -2403,7 +2419,7 @@ mod tests {
     #[test]
     fn test_build_slot_clock() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_slot_clock(6_000);
 
         assert!(result.is_ok());
@@ -2424,14 +2440,14 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let clock = ServiceBuilder::new(config).build_slot_clock(12_000).unwrap();
+        let clock = ServiceBuilder::for_test(config).build_slot_clock(12_000).unwrap();
         assert_eq!(clock.deadlines().attestation, 2500);
         assert_eq!(clock.deadlines().aggregate, 4000);
     }
 
     #[test]
     fn test_build_slot_clock_rejects_zero_and_huge_duration() {
-        let builder = ServiceBuilder::new(create_minimal_config());
+        let builder = ServiceBuilder::for_test(create_minimal_config());
         for bad in [0, 86_400_000] {
             let err = match builder.build_slot_clock(bad) {
                 Ok(_) => panic!("out of range duration must fail"),
@@ -2451,7 +2467,7 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let err = match ServiceBuilder::new(config).build_slot_clock(12_000) {
+        let err = match ServiceBuilder::for_test(config).build_slot_clock(12_000) {
             Ok(_) => panic!("Gloas aggregate after payload attestation must fail"),
             Err(err) => err,
         };
@@ -2466,7 +2482,7 @@ mod tests {
             timing: TimingConfig { payload_due_bps: 0, ..Default::default() },
             ..create_minimal_config()
         };
-        let err = match ServiceBuilder::new(config).build_slot_clock(12_000) {
+        let err = match ServiceBuilder::for_test(config).build_slot_clock(12_000) {
             Ok(_) => panic!("zero payload bps must fail"),
             Err(err) => err,
         };
@@ -2480,7 +2496,7 @@ mod tests {
             ..create_minimal_config()
         };
 
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.parse_genesis_validators_root();
 
         assert!(result.is_ok());
@@ -2491,7 +2507,7 @@ mod tests {
     #[test]
     fn test_parse_genesis_validators_root_from_network() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.parse_genesis_validators_root();
 
         assert!(result.is_ok());
@@ -2506,7 +2522,7 @@ mod tests {
             config.effective_genesis_validators_root().unwrap(),
             NetworkPreset::mainnet().genesis_validators_root_hex()
         );
-        let root = ServiceBuilder::new(config).parse_genesis_validators_root().unwrap();
+        let root = ServiceBuilder::for_test(config).parse_genesis_validators_root().unwrap();
         assert_eq!(root, NetworkPreset::mainnet().genesis_validators_root);
     }
 
@@ -2514,7 +2530,7 @@ mod tests {
     #[test]
     fn test_build_pubkey_map_keys_are_compressed_bytes() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 2);
         let listed: Vec<_> = key_manager.list_public_keys();
         let map = pubkey_map.read();
@@ -2530,7 +2546,7 @@ mod tests {
     #[test]
     fn test_build_pubkey_map_empty() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let key_manager = KeyManager::new();
         let pubkey_map = builder.build_pubkey_map(&key_manager);
 
@@ -2540,7 +2556,7 @@ mod tests {
     #[test]
     fn test_build_signer() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
 
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
@@ -2550,22 +2566,22 @@ mod tests {
         assert!(signer.signer().public_keys().is_empty());
     }
 
-    /// A second boot in one process must not register the families again, and
-    /// each boot reports on the registry that rvc serves. The labels
-    /// belong to this test only, so the count is exact under `cargo test` too.
+    /// Two builders of one process must not register the families again, and
+    /// each one reports on the registry that rvc serves.
     #[test]
     fn each_build_signer_reports_on_the_served_registry() {
         let labels = ["two-boots", "two-boots", "two-boots"];
+        let metrics = ProcessMetrics::for_test();
         for _ in 0..2 {
             let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
             let db = Arc::new(SlashingDb::open_in_memory().unwrap());
             let open: Arc<dyn SigningEnablement> = Arc::new(DoppelgangerDisabledByOperator);
-            let builder = ServiceBuilder::new(create_minimal_config());
+            let builder = ServiceBuilder::new(create_minimal_config(), Arc::clone(&metrics));
             let (signer, _registry) = builder.build_signer(composite, db, open);
             signer.metrics().rejections.with_label_values(&labels).inc();
         }
 
-        let served = metrics::REGISTRY.encode().unwrap();
+        let served = metrics.registry.encode().unwrap();
         let sample = "rvc_signer_rejections_total{reason=\"two-boots\",sign_type=\"two-boots\",version=\"two-boots\"} 2\n";
         assert!(served.contains(sample), "{served}");
     }
@@ -2573,7 +2589,7 @@ mod tests {
     #[test]
     fn test_build_duty_tracker() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
 
         let beacon = builder.build_beacon().unwrap();
         let tracker = builder.build_duty_tracker(
@@ -2608,7 +2624,7 @@ mod tests {
     #[test]
     fn test_build_orchestrator_config() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
 
         let root = [0xaa; 32];
         let orch_config =
@@ -2641,7 +2657,7 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let orch_config =
             builder.build_orchestrator_config([0xaa; 32], sample_fork_schedule()).expect("timing");
         assert_eq!(orch_config.deadline_schedule.pre_gloas.attestation, 2500);
@@ -2654,7 +2670,7 @@ mod tests {
             timing: TimingConfig { payload_due_bps: 1234, ..Default::default() },
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let orch_config =
             builder.build_orchestrator_config([0xaa; 32], sample_fork_schedule()).expect("timing");
         assert_eq!(orch_config.deadline_schedule.gloas.payload, 1234);
@@ -2679,7 +2695,7 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let clock = builder.build_slot_clock(12_000).unwrap();
         let orch =
             builder.build_orchestrator_config([0xaa; 32], sample_fork_schedule()).expect("timing");
@@ -2698,7 +2714,7 @@ mod tests {
     fn test_aggregate_due_bps_gloas_toml_changes_offset_without_rebuild() {
         let root = [0xaau8; 32];
         let schedule = sample_fork_schedule();
-        let defaulted = ServiceBuilder::new(create_minimal_config())
+        let defaulted = ServiceBuilder::for_test(create_minimal_config())
             .build_orchestrator_config(root, schedule.clone())
             .expect("timing");
         assert_eq!(defaulted.deadline_schedule.gloas.aggregate, 5000);
@@ -2708,8 +2724,9 @@ mod tests {
             toml::from_str("aggregate_due_bps_gloas = 6667").expect("TOML-only override");
         let mut config = create_minimal_config();
         config.timing = timing;
-        let orch =
-            ServiceBuilder::new(config).build_orchestrator_config(root, schedule).expect("timing");
+        let orch = ServiceBuilder::for_test(config)
+            .build_orchestrator_config(root, schedule)
+            .expect("timing");
         assert_eq!(orch.deadline_schedule.gloas.aggregate, 6667);
         assert_eq!(timing::due_ms(orch.deadline_schedule.gloas.aggregate, 12_000), 8000);
         assert_eq!(orch.deadline_schedule.pre_gloas.aggregate, 6667);
@@ -2742,7 +2759,7 @@ mod tests {
                 < ForkName::Gloas
         );
 
-        let defaulted = ServiceBuilder::new(create_minimal_config())
+        let defaulted = ServiceBuilder::for_test(create_minimal_config())
             .build_orchestrator_config(root, fork_schedule.clone())
             .expect("timing");
         let default_deadline = defaulted.attestation_deadline_ms(gloas_slot, slot_duration_ms);
@@ -2752,7 +2769,7 @@ mod tests {
             toml::from_str("attestation_due_bps_gloas = 4000").expect("TOML-only override");
         let mut config = create_minimal_config();
         config.timing = timing;
-        let orch = ServiceBuilder::new(config)
+        let orch = ServiceBuilder::for_test(config)
             .build_orchestrator_config(root, fork_schedule)
             .expect("timing");
         let moved = orch.attestation_deadline_ms(gloas_slot, slot_duration_ms);
@@ -2765,7 +2782,7 @@ mod tests {
     #[test]
     fn test_build_bn_manager_single_node() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_bn_manager();
         assert!(result.is_ok());
     }
@@ -2776,12 +2793,12 @@ mod tests {
             beacon_nodes: vec!["http://bn1:5052".to_string(), "http://bn2:5052".to_string()],
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_bn_manager();
         assert!(result.is_ok());
     }
 
-    /// The scrape serves `metrics::REGISTRY`, so both pools must report there. A
+    /// The scrape serves `ProcessMetrics::registry`, so both pools must report there. A
     /// manager gives each of its nodes a capability sample when it is built.
     #[test]
     fn both_pools_report_on_the_served_registry() {
@@ -2790,11 +2807,11 @@ mod tests {
             proposer_nodes: vec!["http://served-proposer.example:5052".to_string()],
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         builder.build_bn_manager().expect("main pool");
         builder.build_proposer_bn_manager().expect("proposer pool").expect("configured");
 
-        let scrape = metrics::REGISTRY.encode().expect("encode");
+        let scrape = builder.metrics.registry.encode().expect("encode");
         for endpoint in ["http://served-main.example:5052", "http://served-proposer.example:5052"] {
             let sample = format!("rvc_bn_capability_state{{endpoint=\"{endpoint}\"");
             assert!(scrape.contains(&sample), "{endpoint} is not on the scrape: {scrape}");
@@ -2807,9 +2824,10 @@ mod tests {
         let submitter = bn_manager::MockBeaconNodeClient::new()
             .with_submit_attestation(|_| Ok(beacon::SubmitAttestationResult::Success));
         let submitter = Arc::new(submitter);
-        let propagator = ServiceBuilder::new(create_minimal_config()).build_propagator(submitter);
+        let builder = ServiceBuilder::for_test(create_minimal_config());
+        let propagator = builder.build_propagator(submitter);
         let accepted = || {
-            let scrape = metrics::REGISTRY.encode().expect("encode");
+            let scrape = builder.metrics.registry.encode().expect("encode");
             let sample = "rvc_attestations_total{status=\"success\"} ";
             let value = scrape.lines().find_map(|line| line.strip_prefix(sample));
             value.map_or(0, |value| value.parse::<u64>().expect("a count"))
@@ -2839,7 +2857,7 @@ mod tests {
     fn test_pool_bn_manager_config_forwards_body_cap() {
         let cap = 64 * 1024;
         let config = Config { beacon_max_body_bytes: cap, ..create_minimal_config() };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
 
         let main_cfg = builder.pool_bn_manager_config(vec!["http://main:5052".to_string()]);
         assert_eq!(main_cfg.max_body_bytes, cap);
@@ -2855,7 +2873,7 @@ mod tests {
             broadcast: vec![crate::config::BroadcastTopic::None],
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let expected = bn_manager::BroadcastTopics {
             attestations: false,
             blocks: false,
@@ -2877,7 +2895,7 @@ mod tests {
             fee_recipient_policy: bn_manager::FeeRecipientPolicy::Reject,
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
 
         let main_cfg = builder.pool_bn_manager_config(vec!["http://main:5052".to_string()]);
         assert_eq!(main_cfg.fee_recipient_policy, bn_manager::FeeRecipientPolicy::Reject);
@@ -2920,7 +2938,7 @@ mod tests {
             beacon_max_body_bytes: 32 * 1024,
             ..create_minimal_config()
         };
-        let manager = ServiceBuilder::new(config).build_bn_manager().expect("main BnManager");
+        let manager = ServiceBuilder::for_test(config).build_bn_manager().expect("main BnManager");
         let result = manager.get_genesis().await;
         server.abort();
 
@@ -2964,7 +2982,7 @@ mod tests {
             beacon_max_body_bytes: 32 * 1024,
             ..create_minimal_config()
         };
-        let manager = ServiceBuilder::new(config)
+        let manager = ServiceBuilder::for_test(config)
             .build_proposer_bn_manager()
             .expect("proposer BnManager ok")
             .expect("proposer pool Some");
@@ -3003,7 +3021,7 @@ mod tests {
         let server = wiremock::MockServer::start().await;
         mount_mainnet_identity(&server).await;
         let config = Config { beacon_url: server.uri(), ..create_minimal_config() };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let manager = builder.build_bn_manager().expect("main BnManager");
         manager
             .agreed_spec_and_genesis(bn_manager::SpecAgreement::Responding, "0xabc")
@@ -3057,7 +3075,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let builder = ServiceBuilder::new(Config {
+        let builder = ServiceBuilder::for_test(Config {
             beacon_url: server.uri(),
             network,
             genesis_time: Some(preset.genesis_time),
@@ -3204,7 +3222,7 @@ mod tests {
         let servers = [wiremock::MockServer::start().await, wiremock::MockServer::start().await];
         mount_hoodi_node(&servers[0], false, genesis_time).await;
         mount_hoodi_node(&servers[1], true, genesis_time).await;
-        let builder = ServiceBuilder::new(Config {
+        let builder = ServiceBuilder::for_test(Config {
             beacon_url: servers[0].uri(),
             beacon_nodes: servers.iter().map(|server| server.uri()).collect(),
             network: crate::config::Network::Custom,
@@ -3222,7 +3240,7 @@ mod tests {
     fn local_gloas_pair_is_the_preset_pair_or_the_table() {
         use crate::config::{ForkScheduleConfig, Network};
         let pair = |network, fork_schedule| {
-            ServiceBuilder::new(Config { network, fork_schedule, ..create_minimal_config() })
+            ServiceBuilder::for_test(Config { network, fork_schedule, ..create_minimal_config() })
                 .local_gloas_pair()
         };
         let table = ForkScheduleConfig {
@@ -3286,7 +3304,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_agreed_fork_schedule_without_identity_fails() {
-        let builder = ServiceBuilder::new(create_minimal_config());
+        let builder = ServiceBuilder::for_test(create_minimal_config());
         let manager = builder.build_bn_manager().expect("main BnManager");
         let err = builder.build_agreed_fork_schedule(&manager).await.expect_err("no identity");
         assert!(err.to_string().contains("chain identity is not established"), "{err}");
@@ -3295,7 +3313,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_secret_providers_empty() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_secret_providers().await;
         assert!(result.is_ok());
         assert!(result.unwrap().is_empty());
@@ -3315,7 +3333,7 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_secret_providers().await;
         // Without gcp-secret feature, should return an error
         #[cfg(not(feature = "gcp-secret"))]
@@ -3331,7 +3349,7 @@ mod tests {
     async fn test_build_secret_providers_unknown_provider() {
         let mut config = create_minimal_config();
         config.secret_provider.providers = vec!["unknown".to_string()];
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_secret_providers().await;
         assert!(result.is_err());
         let err = result.err().unwrap();
@@ -3341,7 +3359,7 @@ mod tests {
     #[test]
     fn test_build_builder_service() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
 
         let beacon = builder.build_beacon().unwrap();
         let composite = Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
@@ -3374,7 +3392,7 @@ mod tests {
         let sk = crypto::SecretKey::generate();
         let pubkey = sk.public_key();
         let (gvr, schedule) = ([0x5a; 32], ForkSchedule::unscheduled_gloas());
-        let builder = ServiceBuilder::new(create_minimal_config());
+        let builder = ServiceBuilder::for_test(create_minimal_config());
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let open: Arc<dyn SigningEnablement> = Arc::new(DoppelgangerDisabledByOperator);
         let (signer, _registry) = builder.build_signer(composite_with(vec![sk]), db, open);
@@ -3413,7 +3431,7 @@ mod tests {
         batch_size: usize,
         batch_delay_ms: u64,
     ) -> (Arc<BuilderService>, Arc<bn_manager::MockBeaconNodeClient>) {
-        let builder = ServiceBuilder::new(Config {
+        let builder = ServiceBuilder::for_test(Config {
             validator_registration_batch_size: batch_size,
             validator_registration_batch_delay: batch_delay_ms,
             ..create_minimal_config()
@@ -3497,7 +3515,7 @@ mod tests {
     #[test]
     fn test_log_effective_config_does_not_panic() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         builder.log_effective_config();
     }
 
@@ -3521,7 +3539,7 @@ mod tests {
             ..create_minimal_config()
         };
         // Must not panic; no warning expected for same-FS paths.
-        ServiceBuilder::new(config).warn_keystore_slashing_path_divergence();
+        ServiceBuilder::for_test(config).warn_keystore_slashing_path_divergence();
     }
 
     /// SEC-10: when both sides can be resolved, different device IDs report divergence.
@@ -3553,7 +3571,7 @@ mod tests {
     #[test]
     fn test_zero_fee_recipient_refused() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         // No config file → default fee recipient is [0u8; 20] → must fail
         let result = builder.build_validator_store(None);
         assert!(
@@ -3595,7 +3613,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        let err = match ServiceBuilder::new(create_minimal_config())
+        let err = match ServiceBuilder::for_test(create_minimal_config())
             .build_validator_store(Some(&config_path))
         {
             Err(err) => err,
@@ -3647,7 +3665,7 @@ mod tests {
             let temp_dir = TempDir::new().unwrap();
             let config_path = temp_dir.path().join("validators.toml");
             std::fs::write(&config_path, validators_with_fee_rows(&[(pubkey, fee)])).unwrap();
-            let result = ServiceBuilder::new(create_minimal_config())
+            let result = ServiceBuilder::for_test(create_minimal_config())
                 .build_validator_store(Some(&config_path));
             match (result, resolves_to) {
                 (Ok(store), Some(fee)) => {
@@ -3681,7 +3699,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = match ServiceBuilder::new(create_minimal_config())
+        let err = match ServiceBuilder::for_test(create_minimal_config())
             .build_validator_store(Some(&config_path))
         {
             Err(err) => err,
@@ -3765,7 +3783,7 @@ mod tests {
         let config_path = temp_dir.path().join("validators.toml");
         std::fs::write(&config_path, "").unwrap();
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_validator_store(Some(&config_path));
         assert!(
             matches!(result, Err(ConfigError::EmptyValidatorsConfig)),
@@ -3775,7 +3793,7 @@ mod tests {
 
         std::fs::write(&config_path, " \n\t").unwrap();
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_validator_store(Some(&config_path));
         assert!(
             matches!(result, Err(ConfigError::EmptyValidatorsConfig)),
@@ -3795,7 +3813,7 @@ mod tests {
         std::fs::write(&config_path, toml).unwrap();
 
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_validator_store(Some(&config_path));
         assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
         let store = result.unwrap();
@@ -3815,7 +3833,7 @@ mod tests {
         std::fs::write(&config_path, toml).unwrap();
 
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let result = builder.build_validator_store(Some(&config_path));
         assert!(result.is_ok(), "expected Ok, got: {:?}", result.err());
         let store = result.unwrap();
@@ -3839,8 +3857,9 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let store =
-            ServiceBuilder::new(config).build_validator_store(Some(&config_path)).expect("store");
+        let store = ServiceBuilder::for_test(config)
+            .build_validator_store(Some(&config_path))
+            .expect("store");
         let unknown = [0xffu8; 48];
         assert_eq!(store.builders(&unknown), vec!["https://relay.example".to_string()]);
         assert_eq!(store.min_bid(&unknown), 10_000_000);
@@ -3862,7 +3881,7 @@ mod tests {
             },
             ..create_minimal_config()
         };
-        let err = match ServiceBuilder::new(config).build_validator_store(Some(&config_path)) {
+        let err = match ServiceBuilder::for_test(config).build_validator_store(Some(&config_path)) {
             Err(e) => e,
             Ok(_) => panic!("malformed URL"),
         };
@@ -3906,7 +3925,7 @@ mod tests {
             .unwrap();
 
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let store = builder.build_validator_store(Some(&config_path)).unwrap();
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 3);
 
@@ -3942,7 +3961,7 @@ mod tests {
             .unwrap();
 
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let store = builder.build_validator_store(Some(&config_path)).unwrap();
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 1);
         let pk = key_manager.list_public_keys()[0].to_bytes();
@@ -3969,7 +3988,7 @@ mod tests {
     fn test_bin_rvc_constructs_forward_window_machine() {
         let config = create_minimal_config(); // doppelganger_detection defaults true
         assert!(config.doppelganger_detection);
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let gvr = [0x11u8; 32];
         let (_, pubkey_map) = loaded_key_manager(&builder, 1);
@@ -4000,7 +4019,7 @@ mod tests {
     #[test]
     fn test_registered_key_gate_closed_until_window_elapses() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let gvr = [0x22u8; 32];
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 1);
@@ -4035,7 +4054,7 @@ mod tests {
         )
         .expect("marker");
         let config = Config { keystore_path: dir.path().to_path_buf(), ..create_minimal_config() };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let (_, pubkey_map) = loaded_key_manager(&builder, 1);
         let pk = pubkey_map.read().values().next().unwrap().clone();
@@ -4050,7 +4069,7 @@ mod tests {
     #[test]
     fn test_epoch0_bypass_preserved() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let gvr = [0x33u8; 32];
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 1);
@@ -4069,7 +4088,7 @@ mod tests {
     #[test]
     fn test_epoch0_without_genesis_confirmation_stays_closed() {
         let config = create_minimal_config();
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 1);
         let pk = key_manager.list_public_keys()[0].clone();
@@ -4085,7 +4104,7 @@ mod tests {
     #[test]
     fn test_doppelganger_opt_out_uses_disabled_by_operator() {
         let config = Config { doppelganger_detection: false, ..create_minimal_config() };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
         let gvr = [0x44u8; 32];
         let (key_manager, pubkey_map) = loaded_key_manager(&builder, 1);
@@ -4169,7 +4188,7 @@ mod tests {
         assert_eq!(config.builder_limits.circuit_breaker_epoch_limit, 11);
 
         // Builder constructs and reads nested keymanager.enabled for feature logging.
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         builder.log_effective_config();
     }
 
@@ -4282,7 +4301,7 @@ mod tests {
         if validators {
             config.validators_config = Some(paths.validators.clone());
         }
-        ServiceBuilder::new(config)
+        ServiceBuilder::for_test(config)
     }
 
     fn write_validators(path: &std::path::Path, rows: &str) {
@@ -4419,7 +4438,7 @@ mod tests {
         ];
         for (body, reason) in bad_files {
             std::fs::write(&config_path, body).unwrap();
-            let err = match ServiceBuilder::new(create_minimal_config())
+            let err = match ServiceBuilder::for_test(create_minimal_config())
                 .build_validator_store(Some(&config_path))
             {
                 Err(err) => err,
@@ -5008,7 +5027,7 @@ mod tests {
         std::fs::write(&not_a_dir, "file").unwrap();
         let mut config = create_minimal_config();
         config.keystore_path = not_a_dir;
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_recent_attestation(&db, &pk, &gvr);
         let pubkey_map = map_of(std::slice::from_ref(&pk));

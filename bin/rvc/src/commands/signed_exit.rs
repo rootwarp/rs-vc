@@ -15,7 +15,7 @@ use crypto::KeyManager;
 use eth_types::canonical::gvr_hex::parse_gvr_hex;
 use eth_types::{SignedVoluntaryExit, VoluntaryExit, SLOTS_PER_EPOCH};
 use rvc::config::{Config, ServiceBuilder};
-use rvc::metrics::SIGNER_METRICS;
+use rvc::metrics::ProcessMetrics;
 use signer::{SignerService, ValidatorSigner};
 use tracing::{info, warn};
 
@@ -226,8 +226,12 @@ fn exit_root_source(
 ///
 /// Callers differ only in the final step: submit to the BN or write to a file.
 /// The clock is [`system_now_unix_secs`], and it is read only when `--epoch` is absent.
-pub async fn build_signed_exit(args: ExitCommonArgs) -> anyhow::Result<BuiltSignedExit> {
-    build_signed_exit_at(args, system_now_unix_secs).await
+/// The beacon client, the slashing database and the signer report on `metrics`.
+pub async fn build_signed_exit(
+    metrics: &Arc<ProcessMetrics>,
+    args: ExitCommonArgs,
+) -> anyhow::Result<BuiltSignedExit> {
+    build_signed_exit_at(metrics, args, system_now_unix_secs).await
 }
 
 /// [`build_signed_exit`] with an injected clock.
@@ -235,6 +239,7 @@ pub async fn build_signed_exit(args: ExitCommonArgs) -> anyhow::Result<BuiltSign
 /// `now` is called only in the no-`--epoch` branch. Private to this module:
 /// no flag, environment variable, or config value can replace the production clock.
 async fn build_signed_exit_at(
+    metrics: &Arc<ProcessMetrics>,
     args: ExitCommonArgs,
     now: fn() -> anyhow::Result<u64>,
 ) -> anyhow::Result<BuiltSignedExit> {
@@ -258,7 +263,7 @@ async fn build_signed_exit_at(
     config.network = network;
 
     let keystore_path = config.keystore_path.clone();
-    let builder = ServiceBuilder::new(config);
+    let builder = ServiceBuilder::new(config, Arc::clone(metrics));
 
     // 2. Local root. `--network custom` without a root fails here, before any BN request.
     let local_root = builder
@@ -268,7 +273,7 @@ async fn build_signed_exit_at(
     // 3. One genesis read. The same response feeds the default epoch.
     let beacon_config = BeaconClientConfig::new(&args.beacon_url);
     let beacon_client =
-        BeaconClient::new(beacon_config, rvc::metrics::BN_MANAGER_METRICS.beacon_metrics().clone())
+        BeaconClient::new(beacon_config, metrics.bn_manager.beacon_metrics().clone())
             .context("Failed to create beacon client")?;
     let genesis =
         beacon_client.get_genesis().await.context("Failed to get genesis info from beacon node")?;
@@ -374,7 +379,7 @@ async fn build_signed_exit_at(
     let composite_signer =
         Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(key_manager)));
     // Offline CLI: permit only this pubkey. Not the test-only always-enabled helper.
-    let signer = SignerService::new(composite_signer, slashing_db, SIGNER_METRICS.clone())
+    let signer = SignerService::new(composite_signer, slashing_db, metrics.signer.clone())
         .with_enablement(Arc::new(signer::OfflineExitEnablement::new(&pubkey)));
 
     let voluntary_exit = VoluntaryExit { epoch, validator_index };
@@ -404,6 +409,19 @@ mod mock_bn;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::build_signed_exit`] with handles of its own.
+    async fn build_signed_exit(args: ExitCommonArgs) -> anyhow::Result<BuiltSignedExit> {
+        super::build_signed_exit(&ProcessMetrics::for_test(), args).await
+    }
+
+    /// [`super::build_signed_exit_at`] with handles of its own.
+    async fn build_signed_exit_at(
+        args: ExitCommonArgs,
+        now: fn() -> anyhow::Result<u64>,
+    ) -> anyhow::Result<BuiltSignedExit> {
+        super::build_signed_exit_at(&ProcessMetrics::for_test(), args, now).await
+    }
 
     fn sample_pubkey_hex() -> String {
         "ab".repeat(48)
@@ -873,6 +891,7 @@ mod tests {
                 network: None,
                 genesis_validators_root: None,
             },
+            &ProcessMetrics::for_test(),
         )
         .await
         .map(drop)

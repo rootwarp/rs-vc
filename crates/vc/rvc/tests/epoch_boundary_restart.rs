@@ -57,6 +57,7 @@ use rvc::background_tasks::config_url::{
 use rvc::bootstrap::{run_with_slot_clock, BootstrapError, RunOptions, TaskExecutor};
 use rvc::config::{Config, Network};
 use rvc::keymanager_adapters::ValidatorManagerAdapter;
+use rvc::metrics::ProcessMetrics;
 use rvc::orchestrator::{
     DutyOrchestrator, OrchestratorConfig, OrchestratorDeps, OrchestratorError, OrchestratorHandle,
 };
@@ -217,17 +218,16 @@ async fn test_registration_reaches_bn_in_restart_epoch_and_every_epoch_after() {
     .await;
 }
 
-/// The scrape serves `metrics::REGISTRY`, so the orchestrator that the public
-/// bootstrap builds must count its proposals there. The beacon node gives the
-/// boot key one proposer duty and has no produce route, so the proposal fails.
-/// Nextest runs each test in its own process, so the count is of this boot.
+/// The scrape serves `ProcessMetrics::registry`, so the orchestrator that the
+/// public bootstrap builds must count its proposals there. The beacon node gives
+/// the boot key one proposer duty and has no produce route, so the proposal fails.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_booted_orchestrator_counts_proposals_on_the_served_registry() {
     let boot = boot_at_slot(10, BootOpts { proposer_slot: Some(12), ..BootOpts::default() }).await;
     let ledger = boot.recorders.ledger.clone();
     watched(&ledger, async move {
         boot.step_to(13, 0).await;
-        let families = metrics::REGISTRY.gather();
+        let families = boot.metrics.registry.gather();
         let served: Vec<_> =
             families.iter().filter(|family| family.name() == "rvc_proposals_total").collect();
         assert_eq!(served.len(), 1, "The served registry must hold the family once.");
@@ -528,16 +528,14 @@ async fn test_restart_sends_sync_subscriptions_in_the_restart_epoch() {
 
 /// W4-D2c fix1: the Keymanager step fails after boot spawns the index
 /// resolver. Boot must cancel the process token and join the resolver before
-/// it returns the error. Nextest runs each test in its own process, so the
-/// running-task gauge counts only the tasks of this boot.
+/// it returns the error.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn boot_error_after_the_first_spawn_stops_the_index_resolver() {
     let boot =
         boot_at_slot(10, BootOpts { missing_keymanager_token: true, ..BootOpts::default() }).await;
-    let Boot { run, token, recorders, .. } = boot;
+    let Boot { run, token, recorders, metrics, .. } = boot;
     watched(&recorders.ledger, async {
-        let running =
-            |task: &str| rvc::metrics::RVC_METRICS.tasks_running.with_label_values(&[task]).get();
+        let running = |task: &str| metrics.rvc.tasks_running.with_label_values(&[task]).get();
         let result = run.await.expect("The boot task must not panic.");
         let (resolvers, loops) = (running("index.resolve"), running("liveness_loop"));
         let cancelled = token.is_cancelled();
@@ -580,6 +578,7 @@ struct Boot {
     token: CancellationToken,
     run: JoinHandle<Result<(), BootstrapError>>,
     recorders: Recorders,
+    metrics: Arc<ProcessMetrics>,
     /// This is the start of the boot slot, in paused tokio time.
     origin: Instant,
     start_slot: u64,
@@ -654,11 +653,19 @@ async fn boot_at_slot(start_slot: u64, opts: BootOpts) -> Boot {
         timeouts: OperationTimeouts::default(),
     };
     let token = CancellationToken::new();
-    let (executor, shutdown_rx) = TaskExecutor::new(token.clone(), &rvc::metrics::RVC_METRICS);
+    let metrics = ProcessMetrics::for_test();
+    let (executor, shutdown_rx) = TaskExecutor::new(token.clone(), &metrics.rvc);
     let origin = Instant::now();
     let clock = Arc::new(PausedSlotClock { origin, start_slot });
-    let run = tokio::spawn(run_with_slot_clock(config, options, executor, shutdown_rx, clock));
-    Boot { server, token, run, recorders, origin, start_slot, pubkey, _dir: dir }
+    let run = tokio::spawn(run_with_slot_clock(
+        config,
+        options,
+        Arc::clone(&metrics),
+        executor,
+        shutdown_rx,
+        clock,
+    ));
+    Boot { server, token, run, recorders, metrics, origin, start_slot, pubkey, _dir: dir }
 }
 
 impl Boot {

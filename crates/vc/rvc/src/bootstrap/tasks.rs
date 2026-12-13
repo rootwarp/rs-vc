@@ -19,6 +19,7 @@ use validator_store::ValidatorStore;
 use super::executor::{ShutdownTier, TaskExecutor};
 use super::BootstrapError;
 use crate::config::{log_url, Config};
+use crate::metrics::{ProcessMetrics, RvcMetrics};
 use crate::orchestrator::head_events::HeadEventGate;
 use crate::orchestrator::PubkeyMap;
 
@@ -106,6 +107,7 @@ fn live_monitoring_counts(pubkey_map: &PubkeyMap, validator_store: &ValidatorSto
 /// each interval reports live totals (not a boot-time constant).
 pub fn spawn_background_tasks(
     config: &Config,
+    metrics: &ProcessMetrics,
     metrics_listener: tokio::net::TcpListener,
     health: impl HealthSource,
     executor: &TaskExecutor,
@@ -116,14 +118,12 @@ pub fn spawn_background_tasks(
     let metrics_port = config.metrics_port;
     check_metrics_bind_gate(metrics_address)?;
 
-    // Force-register families (including PTC zero-children) before the scrape listener.
-    crate::metrics::init();
-
     info!(addr = %metrics_address, port = metrics_port, "Starting metrics server");
+    let registry = metrics.registry.clone();
     // P1-2: Telemetry tier; no cooperative token (abort-drain).
     // detached: metrics server; serve loop is serve_metrics_on (no bind), out of P1-1 scope.
     executor.spawn("metrics_server", ShutdownTier::Telemetry, async move {
-        if let Err(e) = metrics::serve_metrics_on(metrics_listener, health).await {
+        if let Err(e) = metrics::serve_metrics_on(metrics_listener, registry, health).await {
             error!(error = %e, "Metrics server exited with error");
         }
     });
@@ -144,11 +144,12 @@ pub fn spawn_background_tasks(
             interval_secs = config.monitoring.interval,
             "Starting monitoring push task"
         );
+        let rvc_metrics = metrics.rvc.clone();
         executor.spawn("monitoring_push", ShutdownTier::Background, async move {
             crate::background_tasks::monitoring::start_monitoring_push(
                 monitoring_config,
                 monitoring_shutdown,
-                &crate::metrics::RVC_METRICS,
+                &rvc_metrics,
                 move || live_monitoring_counts(&pubkey_map, &store_for_monitoring),
             )
             .await;
@@ -174,11 +175,12 @@ pub fn spawn_background_tasks(
         // does not poison.
         let proposer_config_applier =
             Arc::new(Mutex::new(crate::background_tasks::config_url::ProposerConfigApplier::new()));
+        let rvc_metrics = metrics.rvc.clone();
         executor.spawn("proposer_config_refresh", ShutdownTier::Background, async move {
             crate::background_tasks::config_url::start_proposer_config_refresh(
                 settings,
                 config_refresh_shutdown,
-                &crate::metrics::RVC_METRICS,
+                &rvc_metrics,
                 move |fetched| {
                     // `start_proposer_config_refresh` runs this closure in
                     // `spawn_blocking`. `apply` waits on `save_lock`, which
@@ -226,6 +228,7 @@ pub fn spawn_background_tasks(
 /// the subscriber reconnects or fails over. Timer-based duties keep running.
 pub fn spawn_sse_subscriber(
     bn_manager: Option<Arc<BnManager>>,
+    metrics: &RvcMetrics,
     executor: &TaskExecutor,
 ) -> Option<HeadEventGate> {
     let Some(bn_manager) = bn_manager else {
@@ -233,7 +236,7 @@ pub fn spawn_sse_subscriber(
         return None;
     };
 
-    let (bridge, gate) = HeadEventGate::pair(&crate::metrics::RVC_METRICS);
+    let (bridge, gate) = HeadEventGate::pair(metrics);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     info!("Starting beacon-node SSE subscriber");
     let sse_handle = bn_manager.start_sse(bridge.into_callback(), shutdown_rx);
@@ -638,6 +641,7 @@ mod tests {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
+            &ProcessMetrics::for_test(),
             listener,
             AlwaysReady,
             &executor,
@@ -692,6 +696,7 @@ mod tests {
 
         spawn_background_tasks(
             &config,
+            &ProcessMetrics::for_test(),
             listener,
             AlwaysReady,
             &executor,
@@ -716,6 +721,7 @@ mod tests {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
+            &ProcessMetrics::for_test(),
             listener,
             AlwaysReady,
             &executor,
@@ -758,6 +764,7 @@ mod tests {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
+            &ProcessMetrics::for_test(),
             listener,
             AlwaysReady,
             &executor,
@@ -785,6 +792,7 @@ mod tests {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
+            &ProcessMetrics::for_test(),
             listener,
             AlwaysReady,
             &executor,
@@ -915,7 +923,8 @@ mod tests {
     #[tokio::test]
     async fn test_head_event_subscriber_is_started_at_bootstrap() {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
-        let gate = spawn_sse_subscriber(Some(test_bn_manager()), &executor);
+        let gate =
+            spawn_sse_subscriber(Some(test_bn_manager()), &RvcMetrics::for_test(), &executor);
         assert!(gate.is_some(), "configured SSE must return a HeadEventGate");
         let names = executor.registered_names();
         assert!(
@@ -942,7 +951,7 @@ mod tests {
     async fn test_sse_unconfigured_uses_register_opt() {
         let metrics = crate::metrics::RvcMetrics::for_test();
         let (executor, _rx) = TaskExecutor::new(CancellationToken::new(), &metrics);
-        let gate = spawn_sse_subscriber(None, &executor);
+        let gate = spawn_sse_subscriber(None, &RvcMetrics::for_test(), &executor);
         assert!(gate.is_none());
         assert!(
             !executor.registered_names().contains(&SSE_TASK_NAME),
@@ -963,7 +972,8 @@ mod tests {
     #[tokio::test]
     async fn test_sse_task_stops_on_cancellation_within_its_tier_budget() {
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
-        let _gate = spawn_sse_subscriber(Some(test_bn_manager()), &executor);
+        let _gate =
+            spawn_sse_subscriber(Some(test_bn_manager()), &RvcMetrics::for_test(), &executor);
 
         let budget = TierBudget::new([
             Duration::from_millis(50),
@@ -1052,7 +1062,7 @@ mod tests {
             .expect("test BnManager"),
         );
         let (executor, mut rx) = TaskExecutor::for_test(CancellationToken::new());
-        let _gate = spawn_sse_subscriber(Some(bn), &executor);
+        let _gate = spawn_sse_subscriber(Some(bn), &RvcMetrics::for_test(), &executor);
 
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticks_task = Arc::clone(&ticks);

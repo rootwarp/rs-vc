@@ -38,8 +38,7 @@ pub(crate) use tokio::sync::{Mutex, MutexGuard};
 
 /// Serializes the slot-loop tests of one process. Each orchestrator counts on
 /// its own `RvcMetrics`, so a test that only reads those handles does not need
-/// this lock. `head_events` takes it to read the process-global
-/// beacon-node-manager handles.
+/// this lock.
 pub(crate) async fn m2_metric_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(())).lock().await

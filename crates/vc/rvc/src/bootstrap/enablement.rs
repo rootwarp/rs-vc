@@ -21,6 +21,7 @@ use super::keys::LoadedKeys;
 use super::BootstrapError;
 use crate::config::{Config, ServiceBuilder};
 use crate::liveness_loop::{prepare_liveness_loop, LivenessLoopSpawn};
+use crate::metrics::ProcessMetrics;
 use crate::orchestrator::PubkeyMap;
 use crate::pubkey_index::{
     parse_pubkey_bytes, pubkey_bytes_to_0x, PubkeyIndexRegistry, SharedPubkeyIndexRegistry,
@@ -88,12 +89,13 @@ pub struct EnablementHandles {
 /// (ARCH-2a / VD-E1): it needs `validator_store` and `key_gen_tx` in scope.
 pub async fn wire_signing_enablement(
     config: &Config,
+    metrics: &Arc<ProcessMetrics>,
     keys: &LoadedKeys,
     beacon: &BeaconHandles,
     slashing_db: Arc<SlashingDb>,
     executor: &TaskExecutor,
 ) -> Result<EnablementHandles, BootstrapError> {
-    wire_signing_enablement_body(config, keys, beacon, slashing_db, executor, None).await
+    wire_signing_enablement_body(config, metrics, keys, beacon, slashing_db, executor, None).await
 }
 
 /// [`wire_signing_enablement`] with the boot epoch read from `boot_epoch`.
@@ -106,21 +108,22 @@ pub(crate) async fn wire_signing_enablement_with_boot_epoch(
     executor: &TaskExecutor,
     boot_epoch: Arc<dyn Fn() -> Epoch + Send + Sync>,
 ) -> Result<EnablementHandles, BootstrapError> {
-    wire_signing_enablement_body(config, keys, beacon, slashing_db, executor, Some(boot_epoch))
-        .await
+    let (metrics, read) = (ProcessMetrics::for_test(), Some(boot_epoch));
+    wire_signing_enablement_body(config, &metrics, keys, beacon, slashing_db, executor, read).await
 }
 
 /// Body of [`wire_signing_enablement`]. Production passes `None` for
 /// `boot_epoch` and reads [`MonotonicEpochClock::current_epoch`] on the shared clock.
 async fn wire_signing_enablement_body(
     config: &Config,
+    metrics: &Arc<ProcessMetrics>,
     keys: &LoadedKeys,
     beacon: &BeaconHandles,
     slashing_db: Arc<SlashingDb>,
     executor: &TaskExecutor,
     boot_epoch: Option<Arc<dyn Fn() -> Epoch + Send + Sync>>,
 ) -> Result<EnablementHandles, BootstrapError> {
-    let builder = ServiceBuilder::new(config.clone());
+    let builder = ServiceBuilder::new(config.clone(), Arc::clone(metrics));
     let doppelganger_enabled = config.doppelganger_detection;
 
     // Shared monotonic epoch clock (M-7) for boot register + keymanager import
@@ -252,7 +255,7 @@ async fn wire_signing_enablement_body(
                 },
                 Arc::clone(&tracked_keys),
             )),
-            &crate::metrics::RVC_METRICS,
+            &metrics.rvc,
         )
     } else {
         None
@@ -352,6 +355,18 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// [`super::wire_signing_enablement`] with handles of its own.
+    async fn wire_signing_enablement(
+        config: &Config,
+        keys: &LoadedKeys,
+        beacon: &BeaconHandles,
+        slashing_db: Arc<SlashingDb>,
+        executor: &TaskExecutor,
+    ) -> Result<EnablementHandles, BootstrapError> {
+        let metrics = ProcessMetrics::for_test();
+        super::wire_signing_enablement(config, &metrics, keys, beacon, slashing_db, executor).await
+    }
+
     const GVR: Root = [0x11u8; 32];
 
     fn empty_loaded_keys() -> LoadedKeys {
@@ -417,7 +432,7 @@ mod tests {
             allow_fresh_db: true,
             ..Default::default()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let beacon_client: Arc<BeaconClient> = builder.build_beacon().expect("beacon client");
         let bn_manager: Arc<BnManager> = builder
             .build_bn_manager_with_timeouts(OperationTimeouts::default())
@@ -611,7 +626,7 @@ mod tests {
             allow_fresh_db: true,
             ..Default::default()
         };
-        let builder = ServiceBuilder::new(config);
+        let builder = ServiceBuilder::for_test(config);
         let beacon_client = builder.build_beacon().expect("beacon client");
         let bn_manager = builder
             .build_bn_manager_with_timeouts(OperationTimeouts::default())
@@ -686,7 +701,7 @@ mod tests {
                 allow_fresh_db: true,
                 ..Default::default()
             };
-            let builder = ServiceBuilder::new(config);
+            let builder = ServiceBuilder::for_test(config);
             BeaconHandles {
                 beacon_client: builder.build_beacon().expect("beacon"),
                 bn_manager: builder
@@ -1030,7 +1045,9 @@ mod tests {
         unsafe {
             std::env::set_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR, "true");
         }
-        let keys = super::super::keys::load_signing_keys(&config, &denylist).await;
+        let keys =
+            super::super::keys::load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist)
+                .await;
         // SAFETY: restore env after the load.
         unsafe {
             std::env::remove_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR);
@@ -1270,7 +1287,7 @@ mod tests {
             beacon_nodes: vec![server.uri(), revoked.uri()],
             ..base_config(false)
         };
-        beacon.bn_manager = ServiceBuilder::new(pool)
+        beacon.bn_manager = ServiceBuilder::for_test(pool)
             .build_bn_manager_with_timeouts(OperationTimeouts::default())
             .expect("two-node pool");
         let pk = SecretKey::generate().public_key();
@@ -1740,7 +1757,9 @@ mod tests {
         config.disable_keystore_locking = true;
 
         let beacon =
-            connect_beacon(&config, OperationTimeouts::default(), &db).await.expect("connect");
+            connect_beacon(&config, &ProcessMetrics::for_test(), OperationTimeouts::default(), &db)
+                .await
+                .expect("connect");
         assert_eq!(beacon.slot_duration_ms, 6_000);
 
         let keys = empty_loaded_keys();

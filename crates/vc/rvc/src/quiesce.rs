@@ -432,8 +432,10 @@ async fn quiesced_pubkey_is_refused_by_the_gate_the_signer_rechecks() {
     let composite = Arc::new(crypto::CompositeSigner::new(crypto::LocalSigner::new(keys)));
     let db = open_db();
     let inner: Arc<dyn SigningEnablement> = Arc::new(doppelganger::DoppelgangerDisabledByOperator);
-    let (signer, registry) = crate::config::ServiceBuilder::new(crate::config::Config::default())
-        .build_signer(composite, Arc::clone(&db), inner);
+    let (signer, registry) = crate::config::ServiceBuilder::for_test(
+        crate::config::Config::default(),
+    )
+    .build_signer(composite, Arc::clone(&db), inner);
     assert!(!registry.contains(&bytes), "the outer check must see an open quiesce gate");
 
     // Hold the slashable lock so `sign_block` parks after the outer check and

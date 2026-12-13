@@ -44,8 +44,8 @@ Default bind is loopback `metrics_port = 8080` ([running-guide.md](running-guide
 `rvc-signer` exposes the same `rvc_signer_rejections_total` family on its own
 registry (default `127.0.0.1:9101`).
 
-Force-registration (`metrics::init` / `LazyLock::force`) makes some families
-visible at rest; empty `MetricVec` children still stay omitted until a labelled
+rvc registers each family on one registry at startup
+(`ProcessMetrics::register`), which makes some families visible at rest; empty `MetricVec` children still stay omitted until a labelled
 sample is observed. The per-family notes below say which is which.
 
 ---

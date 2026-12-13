@@ -43,7 +43,7 @@ The codebase is **well-architected** with strong security fundamentals — espec
 
 | # | Finding | Status |
 |---|---------|--------|
-| 10 | Global metrics registry | Still present. `lazy_static! { pub static ref REGISTRY }` in `metrics/lib.rs`. Low-priority; `register_*_with()` variants exist for testing. |
+| 10 | Global metrics registry | **Resolved** (#1658). The binary owns one registry and passes the handles. |
 | 13 | Mnemonic printed to stderr | By design. `--backup-file` option available. Stderr display is intentional for user workflow. |
 | 14 | `--insecure` flag on rvc-signer | Still present with explicit `WARN` log: "TLS disabled via --insecure flag. Do NOT use in production!" Required for development/testing. |
 
@@ -117,17 +117,7 @@ The voluntary exit adapter panics if system time is before 1970-01-01. While ext
 
 #### 5. Global Metrics Registry
 
-**File**: `crates/vc/metrics/src/lib.rs:14-20`
-
-```rust
-lazy_static! {
-    pub static ref REGISTRY: Registry = Registry::new();
-}
-```
-
-Makes isolated testing harder and prevents multi-instance metric collection.
-
-**Recommendation**: Pass `Registry` via dependency injection for new code. Leave the global as a compatibility shim.
+**Resolved** (#1658). `bin/rvc` owns one `Registry` and passes the handles to each component.
 
 ---
 

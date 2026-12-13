@@ -344,7 +344,7 @@ mod tests {
             ..Default::default()
         };
         let enablement: Arc<dyn SigningEnablement> = machine.clone();
-        let (signer, _registry) = crate::config::ServiceBuilder::new(config).build_signer(
+        let (signer, _registry) = crate::config::ServiceBuilder::for_test(config).build_signer(
             composite,
             db.clone(),
             enablement,

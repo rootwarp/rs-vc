@@ -6,7 +6,7 @@
 //! without spawning the binary.
 
 use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use crypto::{CompositeSigner, KeyManager, LocalSigner, PublicKey};
 use grpc_signer::{GrpcRemoteSigner, GrpcRemoteSignerConfig};
@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 use super::BootstrapError;
 use crate::config::{log_url, Config, ConfigError, ServiceBuilder};
 use crate::deletion_denylist::DeletionDenylist;
-use crate::metrics::{RVC_METRICS, SECRET_PROVIDER_METRICS};
+use crate::metrics::ProcessMetrics;
 use crate::orchestrator::PubkeyMap;
 use crate::web3signer_keys::parse_listed_pubkey;
 
@@ -68,9 +68,10 @@ pub struct LoadedKeys {
 /// TLS material that cannot be read is fatal.
 pub async fn load_signing_keys(
     config: &Config,
+    metrics: &Arc<ProcessMetrics>,
     denylist: &DeletionDenylist,
 ) -> Result<LoadedKeys, BootstrapError> {
-    let builder = ServiceBuilder::new(config.clone());
+    let builder = ServiceBuilder::new(config.clone(), Arc::clone(metrics));
     let denylist_snapshot = denylist.snapshot();
 
     // Keystore-dir load (non-fatal on failure: continue with empty manager).
@@ -86,10 +87,6 @@ pub async fn load_signing_keys(
             KeyManager::new()
         }
     };
-
-    // Register the secret provider metrics before any provider call, also when
-    // no provider is configured.
-    LazyLock::force(&SECRET_PROVIDER_METRICS);
 
     // Load keys from cloud secret providers (if configured), consulting denylist.
     let secret_providers: Vec<Arc<dyn SecretProvider>> =
@@ -109,7 +106,7 @@ async fn add_remote_keys(
     if !secret_providers.is_empty() {
         let ksm = secret_provider::KeySourceManager::from_arc(
             secret_providers.clone(),
-            SECRET_PROVIDER_METRICS.clone(),
+            builder.metrics.secret_provider.clone(),
         )
         .with_strict(config.secret_provider.strict);
         let summary = ksm
@@ -165,7 +162,7 @@ async fn add_remote_keys(
     let web3signer_keys =
         load_web3signer_keys(config, &composite_signer, &pubkey_map, denylist_snapshot).await;
 
-    super::signer_probe::probe_configured_remote_signer(config, &RVC_METRICS).await;
+    super::signer_probe::probe_configured_remote_signer(config, &builder.metrics.rvc).await;
 
     Ok(LoadedKeys {
         composite_signer,
@@ -458,7 +455,7 @@ mod tests {
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(metrics::serve_metrics_on(listener, health));
+        tokio::spawn(metrics::serve_metrics_on(listener, metrics::Registry::new(), health));
 
         let health = reqwest::get(format!("http://{addr}/health")).await.unwrap();
         let health_code = health.status().as_u16();
@@ -487,7 +484,7 @@ mod tests {
 
         let loaded = add_remote_keys(
             &config,
-            &ServiceBuilder::new(config.clone()),
+            &ServiceBuilder::for_test(config.clone()),
             KeyManager::new(),
             vec![Arc::new(provider)],
             &HashSet::new(),
@@ -509,7 +506,7 @@ mod tests {
         let config = base_config(ks_dir, password_file);
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
 
-        let loaded = load_signing_keys(&config, &denylist)
+        let loaded = load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist)
             .await
             .expect("empty keystore continues with zero validators");
 
@@ -544,7 +541,9 @@ mod tests {
         assert!(denylist.contains(&denied_pk));
 
         let config = base_config(ks_dir, password_file);
-        let loaded = load_signing_keys(&config, &denylist).await.expect("load keys");
+        let loaded = load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist)
+            .await
+            .expect("load keys");
 
         assert_eq!(loaded.validator_count, 1);
         assert!(loaded.local_pubkeys.contains(&kept_pk));
@@ -580,7 +579,7 @@ mod tests {
         write!(file, "{secret}").unwrap();
         let config = base_config(ks_dir, password_file);
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        let err = match load_signing_keys(&config, &denylist).await {
+        let err = match load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist).await {
             Err(err) => err,
             Ok(_) => panic!("a 0644 import secret aborts startup"),
         };
@@ -644,7 +643,11 @@ mod tests {
                     .enable_all()
                     .build()
                     .expect("runtime");
-                let loaded = runtime.block_on(load_signing_keys(&config, &denylist));
+                let loaded = runtime.block_on(load_signing_keys(
+                    &config,
+                    &ProcessMetrics::for_test(),
+                    &denylist,
+                ));
                 let _ = tx.send(loaded.map(|_| ()).map_err(|e| e.to_string()));
             });
             let msg = rx
@@ -658,31 +661,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_load_signing_keys_initializes_secret_provider_metrics_eagerly() {
-        let dir = TempDir::new().unwrap();
-        let ks_dir = dir.path().join("keys");
-        std::fs::create_dir_all(&ks_dir).unwrap();
-        let password_file = write_password_file(&dir);
-        let config = base_config(ks_dir, password_file);
-        let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-
-        let _ = load_signing_keys(&config, &denylist).await.expect("load");
-
-        // A family without a sample is not gathered, so ask the registry for the name.
-        let duplicate = secret_provider::SecretProviderMetrics::register(&metrics::REGISTRY)
-            .expect_err("the boot registered the families");
-        assert!(duplicate.to_string().contains("rvc_secret_provider_keys_loaded"), "{duplicate}");
-    }
-
-    /// The scrape serves `metrics::REGISTRY`, so the boot load must report there.
-    /// Each boot in one process shares the one registration.
+    /// The scrape serves `ProcessMetrics::registry`, so the boot load must
+    /// report there.
     #[tokio::test]
     async fn test_secret_provider_boot_reports_on_the_served_registry() {
         const SOURCE: &str = "served-boot";
         let dir = TempDir::new().unwrap();
         let config = base_config(dir.path().join("keys"), write_password_file(&dir));
 
+        let metrics = ProcessMetrics::for_test();
         for keys in [1u8, 2] {
             let entry = |n: u8| {
                 (
@@ -697,7 +684,7 @@ mod tests {
             };
             add_remote_keys(
                 &config,
-                &ServiceBuilder::new(config.clone()),
+                &ServiceBuilder::new(config.clone(), Arc::clone(&metrics)),
                 KeyManager::new(),
                 vec![Arc::new(provider)],
                 &HashSet::new(),
@@ -705,7 +692,7 @@ mod tests {
             .await
             .expect("load the provider keys");
 
-            let served = metrics::REGISTRY.encode().expect("encode");
+            let served = metrics.registry.encode().expect("encode");
             let sample =
                 format!("rvc_secret_provider_keys_loaded{{source=\"{SOURCE}\"}} {keys}.0\n");
             assert!(served.contains(&sample), "{sample} is not in {served}");
@@ -731,7 +718,7 @@ mod tests {
         }
 
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        let loaded = load_signing_keys(&config, &denylist)
+        let loaded = load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist)
             .await
             .expect("gRPC connect failure must be non-fatal");
 
@@ -895,8 +882,9 @@ mod tests {
         }
 
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
-        let loaded =
-            load_signing_keys(&config, &denylist).await.expect("connect to mock gRPC signer");
+        let loaded = load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist)
+            .await
+            .expect("connect to mock gRPC signer");
 
         assert!(loaded.grpc_signer.is_some());
         assert!(
@@ -948,7 +936,9 @@ mod tests {
         unsafe {
             std::env::set_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR, "true");
         }
-        let loaded = load_signing_keys(&config, denylist).await.expect("load keys");
+        let loaded = load_signing_keys(&config, &ProcessMetrics::for_test(), denylist)
+            .await
+            .expect("load keys");
         // SAFETY: restore env after the load.
         unsafe {
             std::env::remove_var(remote_signer_client::REMOTE_SIGNER_INSECURE_ENV_VAR);
@@ -1064,7 +1054,9 @@ mod tests {
         }
         let denylist = DeletionDenylist::empty_at(dir.path().join(".rvc.deleted_keys"));
 
-        let loaded = load_signing_keys(&config, &denylist).await.expect("load keys");
+        let loaded = load_signing_keys(&config, &ProcessMetrics::for_test(), &denylist)
+            .await
+            .expect("load keys");
 
         // SAFETY: restore env after the load.
         unsafe {

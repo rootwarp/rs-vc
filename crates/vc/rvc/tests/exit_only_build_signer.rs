@@ -97,8 +97,11 @@ fn built(signer: Arc<CompositeSigner>, enablement: Arc<dyn SigningEnablement>) -
     db.set_genesis_validators_root(&GVR).expect("pin gvr");
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::new(CallCounter { inner: signer.clone(), calls: Arc::clone(&calls) });
-    let (service, _registry) =
-        ServiceBuilder::new(Config::default()).build_signer(signer, Arc::clone(&db), enablement);
+    let (service, _registry) = ServiceBuilder::for_test(Config::default()).build_signer(
+        signer,
+        Arc::clone(&db),
+        enablement,
+    );
     let service = match Arc::try_unwrap(service) {
         Ok(service) => service,
         Err(_shared) => panic!("builder returns a unique signer"),

@@ -39,8 +39,9 @@ fn build_store_with(
     let mut config = Config { graffiti: graffiti.map(str::to_string), ..Config::default() };
     config.block_selection_mode = mode;
     config.builder.builders = builders;
-    let store =
-        ServiceBuilder::new(config).build_validator_store(Some(&path)).expect("validator store");
+    let store = ServiceBuilder::for_test(config)
+        .build_validator_store(Some(&path))
+        .expect("validator store");
     (dir, store)
 }
 
@@ -53,8 +54,9 @@ fn build_store(graffiti: Option<&str>, toml_body: &str) -> (TempDir, Arc<Validat
     let path = dir.path().join("validators.toml");
     std::fs::write(&path, toml_body).expect("write validators.toml");
     let config = Config { graffiti: graffiti.map(str::to_string), ..Config::default() };
-    let store =
-        ServiceBuilder::new(config).build_validator_store(Some(&path)).expect("validator store");
+    let store = ServiceBuilder::for_test(config)
+        .build_validator_store(Some(&path))
+        .expect("validator store");
     (dir, store)
 }
 

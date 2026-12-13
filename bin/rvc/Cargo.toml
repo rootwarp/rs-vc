@@ -20,6 +20,7 @@ gcp-secret = ["rvc/gcp-secret", "dep:rustls"]
 
 [dependencies]
 beacon.workspace = true
+common-metrics.workspace = true
 crypto.workspace = true
 eth-types.workspace = true
 hex.workspace = true

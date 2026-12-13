@@ -70,7 +70,7 @@ fn main() {
     let slot_duration_ms = config.network.slot_duration_ms();
     assert_eq!(slot_duration_ms, SLOT_DURATION_MS);
 
-    let orch = ServiceBuilder::new(config)
+    let orch = ServiceBuilder::for_test(config)
         .build_orchestrator_config([0u8; 32], fork_schedule)
         .expect("timing");
     let (fork, deadline_ms) = resolve_attestation_deadline(&orch, slot, slot_duration_ms);

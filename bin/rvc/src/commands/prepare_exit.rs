@@ -5,8 +5,10 @@
 //! be submitted via the `submit-exit` command or any Beacon API client.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eth_types::SignedVoluntaryExit;
+use rvc::metrics::ProcessMetrics;
 use tracing::info;
 
 use super::signed_exit::{build_signed_exit, BuiltSignedExit, ExitCommonArgs};
@@ -94,7 +96,7 @@ pub struct PrepareExitArgs {
     pub genesis_validators_root: Option<String>,
 }
 
-pub async fn execute(args: PrepareExitArgs) -> anyhow::Result<()> {
+pub async fn execute(args: PrepareExitArgs, metrics: &Arc<ProcessMetrics>) -> anyhow::Result<()> {
     let PrepareExitArgs {
         pubkey,
         epoch,
@@ -108,17 +110,20 @@ pub async fn execute(args: PrepareExitArgs) -> anyhow::Result<()> {
     } = args;
 
     let BuiltSignedExit { signed_exit, validator_index, pubkey_with_prefix, .. } =
-        build_signed_exit(ExitCommonArgs {
-            pubkey,
-            epoch,
-            beacon_url,
-            keystore_path,
-            password_file,
-            slashing_db_path,
-            network,
-            genesis_validators_root,
-            confirm: None,
-        })
+        build_signed_exit(
+            metrics,
+            ExitCommonArgs {
+                pubkey,
+                epoch,
+                beacon_url,
+                keystore_path,
+                password_file,
+                slashing_db_path,
+                network,
+                genesis_validators_root,
+                confirm: None,
+            },
+        )
         .await?;
 
     // Write to file instead of submitting.

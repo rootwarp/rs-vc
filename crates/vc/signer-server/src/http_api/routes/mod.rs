@@ -284,8 +284,8 @@ async fn sign_inner(
         match web3signer_wire::WireVersionError::from_serde_display(&e.to_string()) {
             Some(web3signer_wire::WireVersionError::Unknown(value)) => {
                 // 8.4: fail-closed unknown version. Increment the `:9101`
-                // SignerMetrics registry this process serves — not the VC
-                // global REGISTRY. Version label is bounded "unknown", never
+                // SignerMetrics registry this process serves — not the
+                // unserved gate handles. Version label is bounded "unknown", never
                 // the request token (`NOT_A_FORK`, …).
                 state.metrics.record_rejection(
                     signer::metrics::rejection_reason::UNSUPPORTED_VERSION,

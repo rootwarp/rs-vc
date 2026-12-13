@@ -3,8 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use rvc::metrics::SLASHING_METRICS;
-use slashing::{PruneStats, SlashingDb, SlashingError};
+use slashing::{PruneStats, SlashingDb, SlashingError, SlashingMetrics};
 
 /// Arguments for `rvc slashing prune`.
 pub struct PruneArgs {
@@ -20,8 +19,8 @@ pub struct PruneArgs {
 /// `crates/vc/rvc/src/config/builder.rs`: a prune (or any maintenance command) that
 /// silently creates an empty DB on a typo'd path is a slashing footgun of the
 /// same class as `--init-slashing-db` without opt-in.
-fn open_existing_slashing_db(path: &Path) -> anyhow::Result<SlashingDb> {
-    let (db, created_fresh) = SlashingDb::open_with_create_info(path, SLASHING_METRICS.clone())
+fn open_existing_slashing_db(path: &Path, metrics: &SlashingMetrics) -> anyhow::Result<SlashingDb> {
+    let (db, created_fresh) = SlashingDb::open_with_create_info(path, metrics.clone())
         .with_context(|| {
             format!("failed to open slashing protection database at {}", path.display())
         })?;
@@ -83,8 +82,8 @@ fn map_prune_error(err: SlashingError) -> anyhow::Error {
     }
 }
 
-/// Run `rvc slashing prune`.
-pub fn execute_prune(args: PruneArgs) -> anyhow::Result<()> {
+/// Run `rvc slashing prune`. The database counts the deleted rows on `metrics`.
+pub fn execute_prune(args: PruneArgs, metrics: &SlashingMetrics) -> anyhow::Result<()> {
     if !args.dry_run && !args.yes {
         bail!(
             "refusing to prune without confirmation: re-run with --yes to delete rows below \
@@ -92,7 +91,7 @@ pub fn execute_prune(args: PruneArgs) -> anyhow::Result<()> {
         );
     }
 
-    let db = open_existing_slashing_db(&args.slashing_db_path)?;
+    let db = open_existing_slashing_db(&args.slashing_db_path, metrics)?;
 
     if args.dry_run {
         let stats = db.count_below_watermarks().map_err(map_prune_error)?;
@@ -132,7 +131,7 @@ mod tests {
         let path = dir.path().join("missing.db");
         assert!(!path.exists());
 
-        let err = match open_existing_slashing_db(&path) {
+        let err = match open_existing_slashing_db(&path, &SlashingMetrics::for_test()) {
             Ok(_) => panic!("expected error for missing path"),
             Err(e) => e,
         };
@@ -156,7 +155,8 @@ mod tests {
         let path = dir.path().join("slashing.db");
         seeded_db_with_prunable_rows(&path);
 
-        let db = open_existing_slashing_db(&path).expect("open existing");
+        let db =
+            open_existing_slashing_db(&path, &SlashingMetrics::for_test()).expect("open existing");
         let stats = db.count_below_watermarks().expect("count");
         assert_eq!(stats.blocks_deleted, 2);
         assert_eq!(stats.attestations_deleted, 2);
@@ -172,9 +172,11 @@ mod tests {
         let path = dir.path().join("slashing.db");
         seeded_db_with_prunable_rows(&path);
 
-        let err =
-            execute_prune(PruneArgs { slashing_db_path: path.clone(), dry_run: false, yes: false })
-                .unwrap_err();
+        let err = execute_prune(
+            PruneArgs { slashing_db_path: path.clone(), dry_run: false, yes: false },
+            &SlashingMetrics::for_test(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("--yes") || err.to_string().contains("confirmation"));
 
         // Unchanged
@@ -188,27 +190,16 @@ mod tests {
         let path = dir.path().join("slashing.db");
         seeded_db_with_prunable_rows(&path);
 
-        let pruned = |kind| SLASHING_METRICS.db_prune.with_label_values(&[kind]).get();
-        let before_blocks = pruned(prune_type::BLOCK);
-        let before_atts = pruned(prune_type::ATTESTATION);
-
-        execute_prune(PruneArgs { slashing_db_path: path.clone(), dry_run: false, yes: true })
-            .expect("prune");
+        let metrics = SlashingMetrics::for_test();
+        let args = PruneArgs { slashing_db_path: path.clone(), dry_run: false, yes: true };
+        execute_prune(args, &metrics).expect("prune");
 
         let db = SlashingDb::open(&path).unwrap();
         assert_eq!(db.get_blocks("0x1234").unwrap().len(), 3);
         assert_eq!(db.get_attestations("0x1234").unwrap().len(), 3);
 
-        let after_blocks = pruned(prune_type::BLOCK);
-        let after_atts = pruned(prune_type::ATTESTATION);
-        assert!(
-            after_blocks >= before_blocks.saturating_add(2),
-            "block prune metric should increase: before={before_blocks} after={after_blocks}"
-        );
-        assert!(
-            after_atts >= before_atts.saturating_add(2),
-            "attestation prune metric should increase: before={before_atts} after={after_atts}"
-        );
+        let pruned = |kind| metrics.db_prune.with_label_values(&[kind]).get();
+        assert_eq!((pruned(prune_type::BLOCK), pruned(prune_type::ATTESTATION)), (2, 2));
     }
 
     #[test]
@@ -220,8 +211,11 @@ mod tests {
             db.seed_block("0x1234", 100, None, &TEST_GVR).unwrap();
         }
 
-        let err = execute_prune(PruneArgs { slashing_db_path: path, dry_run: true, yes: false })
-            .unwrap_err();
+        let err = execute_prune(
+            PruneArgs { slashing_db_path: path, dry_run: true, yes: false },
+            &SlashingMetrics::for_test(),
+        )
+        .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("no watermarks") || msg.contains("import"),
@@ -235,10 +229,13 @@ mod tests {
         let path = dir.path().join("slashing.db");
         seeded_db_with_prunable_rows(&path);
 
-        execute_prune(PruneArgs { slashing_db_path: path.clone(), dry_run: true, yes: false })
-            .expect("dry-run");
+        execute_prune(
+            PruneArgs { slashing_db_path: path.clone(), dry_run: true, yes: false },
+            &SlashingMetrics::for_test(),
+        )
+        .expect("dry-run");
 
-        let db = open_existing_slashing_db(&path).unwrap();
+        let db = open_existing_slashing_db(&path, &SlashingMetrics::for_test()).unwrap();
         assert_eq!(db.get_blocks("0x1234").unwrap().len(), 5);
         assert_eq!(db.get_attestations("0x1234").unwrap().len(), 5);
     }

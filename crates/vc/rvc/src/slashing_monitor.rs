@@ -400,9 +400,6 @@ mod tests {
     }
 
     /// ARCH-2g P1-8: disabled slashing monitor registers no task.
-    ///
-    /// The registry is the claim. `rvc_tasks_running` is process-global, so a
-    /// sibling test that spawns the same name can move the gauge.
     #[tokio::test]
     async fn test_disabled_slashing_monitor_registers_no_task() {
         use tokio_util::sync::CancellationToken;

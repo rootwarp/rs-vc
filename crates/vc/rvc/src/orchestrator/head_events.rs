@@ -150,8 +150,7 @@ mod tests {
     use std::future::Future;
     use std::time::Instant;
 
-    use crate::metrics::{attestation_status, BN_MANAGER_METRICS};
-    use crate::orchestrator::m2_metric_lock;
+    use crate::metrics::{attestation_status, ProcessMetrics};
     use tracing_test::traced_test;
 
     const ATT_TIMER: Duration = Duration::from_secs(4);
@@ -441,14 +440,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[traced_test]
     async fn test_no_error_log_or_failure_metric_on_drop_or_failover() {
-        let _guard = m2_metric_lock().await;
-        let failed_before = BN_MANAGER_METRICS
-            .attestations()
-            .with_label_values(&[attestation_status::FAILED])
-            .get();
-        let push_fail_before = crate::metrics::RVC_METRICS.monitoring_push_failures.get();
-
-        let (bridge, gate) = HeadEventGate::pair(&crate::metrics::RVC_METRICS);
+        let metrics = ProcessMetrics::for_test();
+        let (bridge, gate) = HeadEventGate::pair(&metrics.rvc);
         {
             let wait = gate.wait_for_head_or(7, ATT_TIMER);
             tokio::pin!(wait);
@@ -467,20 +460,21 @@ mod tests {
 
         assert!(!logs_contain("ERROR"), "C7: drop/failover must not error-log");
         assert_eq!(
-            BN_MANAGER_METRICS
+            metrics
+                .bn_manager
                 .attestations()
                 .with_label_values(&[attestation_status::FAILED])
                 .get(),
-            failed_before,
+            0,
             "C7: drop/failover must not increment attestation failures"
         );
         assert_eq!(
-            crate::metrics::RVC_METRICS.monitoring_push_failures.get(),
-            push_fail_before,
+            metrics.rvc.monitoring_push_failures.get(),
+            0,
             "C7: drop/failover must not increment a failure metric"
         );
 
-        let gathered = metrics::REGISTRY.gather();
+        let gathered = metrics.registry.gather();
         assert!(
             !gathered.iter().any(|m| {
                 let n = m.name();
