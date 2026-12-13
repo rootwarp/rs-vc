@@ -346,7 +346,7 @@ async fn run_capped_phase(slot: Slot, epoch: u64, shape: AggregateShape) {
         clock.clone(),
         duty_tracker.clone(),
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         beacon.clone(),
         create_mock_block_beacon(),
         None,

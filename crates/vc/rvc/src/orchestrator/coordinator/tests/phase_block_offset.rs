@@ -21,7 +21,7 @@ fn mock_beacon_deps(
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
     OrchestratorDeps::for_test(
         clock,
         duty_tracker,
@@ -134,7 +134,7 @@ async fn test_offset_reflects_pre_proposal_work() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -246,7 +246,7 @@ async fn phase_block_start_offset_reports_the_true_offset() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -335,7 +335,7 @@ async fn block_phase_still_records_deprecated_and_labelled_offset_families() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -391,7 +391,7 @@ async fn slot_phase_offset_ms_records_every_phase_label() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,

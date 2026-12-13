@@ -791,7 +791,7 @@ async fn build_aggregation_orchestrator_with_signer(
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = OrchestratorConfig::new([0xaa; 32], schedule);
     let mut pubkey_map_inner = HashMap::new();
@@ -898,7 +898,7 @@ async fn arm_operation_deadline_is_the_time_left_in_the_slot() {
         SignerService::for_test(composite, Arc::new(SlashingDb::open_in_memory().unwrap()))
             .with_enablement(always_enabled()),
     );
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
     let clock = Arc::new(MockSlotClock::new(0, Duration::from_secs(12), 32));
     let slot = 5u64;
     clock.set_slot_with_offset_ms(slot, 11_800);

@@ -845,8 +845,8 @@ impl BnManager {
     ///
     /// Validates that the endpoints list is non-empty and that all endpoints
     /// have valid URL schemes (http:// or https://). Creates a `BeaconClient`
-    /// for each endpoint with the configured per-BN timeout. The manager
-    /// and its clients report on `metrics`.
+    /// for each endpoint with the configured per-BN timeout. The manager, its
+    /// clients and its detached drains report on `metrics`.
     pub fn new(config: BnManagerConfig, metrics: BnManagerMetrics) -> Result<Self, BnManagerError> {
         let metrics = Arc::new(metrics);
         if config.endpoints.is_empty() {
@@ -1171,7 +1171,7 @@ impl BnManager {
             &self.clients,
             &self.sync_statuses,
             &self.tier_thresholds,
-            false,
+            None,
             self.metric_pool,
         )
         .await;
@@ -1223,7 +1223,7 @@ impl BnManager {
             shutdown,
             Some(after_poll),
             Some(between_polls),
-            false,
+            None,
             self.metric_pool,
         )
     }
@@ -5111,11 +5111,15 @@ fn publish_admission(
         return;
     };
     let endpoint = crate::metrics::endpoint_label(client.endpoint());
-    metrics::definitions::RVC_BN_ADMITTED
+    watch
+        .metrics
+        .bn_admitted
         .with_label_values(&[endpoint.as_str(), watch.metric_pool])
         .set(i64::from(admitted));
     if !admitted {
-        let _ = metrics::definitions::RVC_BN_HEALTH_TIER
+        let _ = watch
+            .metrics
+            .bn_health_tier
             .remove_label_values(&[endpoint.as_str(), watch.metric_pool]);
         return;
     }
@@ -5123,7 +5127,9 @@ fn publish_admission(
         info!(bn_index = index, endpoint = %RedactedUrl(client.endpoint()), "BN is synced");
     }
     let tier = detail.tier(&watch.tier_thresholds);
-    metrics::definitions::RVC_BN_HEALTH_TIER
+    watch
+        .metrics
+        .bn_health_tier
         .with_label_values(&[endpoint.as_str(), watch.metric_pool])
         .set(tier.as_metric_value());
 }
@@ -6091,6 +6097,7 @@ impl AttestationApi for BnManager {
             let (client, subscriptions) = (client.clone(), Arc::clone(&subscriptions));
             let permits = Arc::clone(&self.subscription_attempts);
             let node_permits = self.inflight.semaphore(client.endpoint()).filter(|_| broadcast);
+            let metrics = Arc::clone(&self.metrics);
             #[cfg(test)]
             let gauge = Arc::clone(&self.subscription_gauge);
             Box::pin(async move {
@@ -6101,9 +6108,10 @@ impl AttestationApi for BnManager {
                     #[cfg(test)]
                     let _live = LiveAttempt::new(&gauge);
                     let _node_permit = match &node_permits {
-                        Some(sem) => {
-                            Some(acquire_inflight_permit(OP, client.endpoint(), sem, None).await?)
-                        }
+                        Some(sem) => Some(
+                            acquire_inflight_permit(&metrics, OP, client.endpoint(), sem, None)
+                                .await?,
+                        ),
                         None => None,
                     };
                     client.submit_beacon_committee_subscriptions_gated(&subscriptions, &gate).await
@@ -14674,32 +14682,12 @@ mod tests {
         manager
     }
 
-    fn gauge_series_for(family_name: &str, endpoint: &str) -> Vec<(String, i64)> {
-        metrics::REGISTRY
-            .gather()
+    /// `(pool, value)` of each series that the manager has for `endpoint`.
+    fn gauge_series_for(manager: &BnManager, name: &str, endpoint: &str) -> Vec<(String, i64)> {
+        crate::metrics::gauge_series(&manager.metrics, name)
             .into_iter()
-            .find(|family| family.name() == family_name)
-            .map(|family| {
-                family
-                    .get_metric()
-                    .iter()
-                    .filter_map(|metric| {
-                        let mut found_endpoint = None;
-                        let mut pool = None;
-                        for label in metric.get_label() {
-                            match label.name() {
-                                "endpoint" => found_endpoint = Some(label.value().to_string()),
-                                "pool" => pool = Some(label.value().to_string()),
-                                _ => {}
-                            }
-                        }
-                        (found_endpoint? == endpoint).then(|| {
-                            (pool.unwrap_or_default(), metric.get_gauge().get_value() as i64)
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .filter_map(|(found, pool, value)| (found == endpoint).then_some((pool, value)))
+            .collect()
     }
 
     async fn path_hits(server: &wiremock::MockServer, route: &str) -> usize {
@@ -14866,9 +14854,10 @@ mod tests {
     async fn same_endpoint_in_two_pools_keeps_separate_admission_series() {
         let server = wiremock::MockServer::start().await;
         mount_synced(&server).await;
-        let main_pool =
-            BnManager::for_test(BnManagerConfig::new(vec![server.uri()])).expect("main");
-        let proposer_pool = BnManager::for_test(BnManagerConfig::new(vec![server.uri()]))
+        let metrics = BnManagerMetrics::for_test();
+        let config = BnManagerConfig::new(vec![server.uri()]);
+        let main_pool = BnManager::new(config.clone(), metrics.clone()).expect("main");
+        let proposer_pool = BnManager::new(config, metrics)
             .expect("proposer")
             .with_metric_pool(crate::metrics::METRIC_POOL_PROPOSER);
         main_pool.check_sync_status().await;
@@ -14876,7 +14865,7 @@ mod tests {
         proposer_pool.testing_revoke_admission(0);
         proposer_pool.check_sync_status().await;
         let endpoint = crate::metrics::endpoint_label(&server.uri());
-        let series = gauge_series_for("rvc_bn_admitted", &endpoint);
+        let series = gauge_series_for(&main_pool, "rvc_bn_admitted", &endpoint);
         let main_value = series
             .iter()
             .find(|(pool, _)| pool == crate::metrics::METRIC_POOL_MAIN)
@@ -14887,7 +14876,7 @@ mod tests {
             .map(|(_, value)| *value);
         assert_eq!(main_value, Some(1), "main pool stays admitted, got {series:?}");
         assert_eq!(proposer_value, Some(0), "proposer pool is revoked, got {series:?}");
-        let tiers = gauge_series_for("rvc_bn_health_tier", &endpoint);
+        let tiers = gauge_series_for(&main_pool, "rvc_bn_health_tier", &endpoint);
         let main_tier = tiers
             .iter()
             .find(|(pool, _)| pool == crate::metrics::METRIC_POOL_MAIN)
@@ -14912,7 +14901,9 @@ mod tests {
         assert!(!manager.is_admitted(0));
         let label = crate::metrics::endpoint_label(&server.uri());
         assert_eq!(
-            metrics::definitions::RVC_BN_ADMITTED
+            manager
+                .metrics
+                .bn_admitted
                 .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_MAIN])
                 .get(),
             0
@@ -14929,10 +14920,10 @@ mod tests {
 
     fn unverified_passes(manager: &BnManager, server: &wiremock::MockServer) -> Option<i64> {
         let endpoint = crate::metrics::endpoint_label(&server.uri());
-        crate::metrics::gauge_series(&manager.metrics, "rvc_bn_identity_unverified_passes")
+        gauge_series_for(manager, "rvc_bn_identity_unverified_passes", &endpoint)
             .into_iter()
-            .find(|(found, pool, _)| *found == endpoint && pool == crate::metrics::METRIC_POOL_MAIN)
-            .map(|(_, _, value)| value)
+            .find(|(pool, _)| pool == crate::metrics::METRIC_POOL_MAIN)
+            .map(|(_, value)| value)
     }
 
     async fn mount_unavailable_spec(server: &wiremock::MockServer) {
@@ -15089,7 +15080,9 @@ mod tests {
         let (manager, _monitor, _shutdown) = monitored(&server).await;
         let label = crate::metrics::endpoint_label(&server.uri());
         let admitted_gauge = || {
-            metrics::definitions::RVC_BN_ADMITTED
+            manager
+                .metrics
+                .bn_admitted
                 .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_MAIN])
                 .get()
         };
@@ -15985,15 +15978,7 @@ mod tests {
         assert_eq!(scores.len(), 1);
         assert!(!scores[0].admitted);
         let label = crate::metrics::endpoint_label(&server.uri());
-        let tier_present = metrics::REGISTRY.gather().into_iter().any(|family| {
-            family.name() == "rvc_bn_health_tier"
-                && family.get_metric().iter().any(|metric| {
-                    metric
-                        .get_label()
-                        .iter()
-                        .any(|item| item.name() == "endpoint" && item.value() == label)
-                })
-        });
+        let tier_present = !gauge_series_for(&manager, "rvc_bn_health_tier", &label).is_empty();
         assert!(!tier_present, "an unadmitted node does not publish a health tier");
     }
 
@@ -17445,8 +17430,7 @@ mod tests {
         let held = HeldPermits::take(&manager, BnRole::Submission).await;
 
         let label = crate::metrics::endpoint_label(manager.clients[1].endpoint());
-        let waits = crate::metrics::RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL
-            .with_label_values(&[label.as_str()]);
+        let waits = manager.metrics.broadcast_inflight_waits.with_label_values(&[label.as_str()]);
         let waits_before = waits.get();
         let mut chunk =
             manager.submit_beacon_committee_subscriptions_fenced(&subscriptions, &watch);

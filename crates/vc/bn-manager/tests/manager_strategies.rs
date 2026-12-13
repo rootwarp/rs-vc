@@ -5346,7 +5346,7 @@ async fn submit_attestation_attributed_prefers_a_later_complete_success() {
         },
         signature: "0x00".to_string(),
     }]);
-    let outcome = Propagator::new(Arc::clone(&manager))
+    let outcome = Propagator::for_test(Arc::clone(&manager))
         .propagate_indexed(&attestation)
         .await
         .expect("attributed submit");

@@ -37,7 +37,7 @@ async fn build_slashing_integration_orchestrator(
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let capturing_submitter = Arc::new(CapturingSubmitter::new());
-    let propagator = Arc::new(Propagator::new(capturing_submitter.clone()));
+    let propagator = Arc::new(Propagator::for_test(capturing_submitter.clone()));
 
     let config = create_test_config();
     let pubkey_bytes = pubkey.to_bytes();
@@ -209,7 +209,7 @@ async fn test_double_vote_rejected_through_full_pipeline() {
 /// and leaves `rvc_attestations_total{success}` and `{failed}` unchanged.
 #[tokio::test]
 async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcome() {
-    use crate::metrics::{attestation_status, RVC_ATTESTATIONS_TOTAL};
+    use crate::metrics::attestation_status;
     use signer::metrics::{refusal_reason, RVC_SIGNER_REFUSALS_TOTAL};
 
     let mock_server = wiremock::MockServer::start().await;
@@ -223,9 +223,10 @@ async fn test_refused_attestation_counts_one_signer_refusal_and_no_beacon_outcom
     mount_attestation_data_with_epochs(&mock_server, slot_2, 4, 6).await;
     orchestrator.duty_tracker.fetch_duties_for_epoch(slot_1 / SLOTS_PER_EPOCH).await.unwrap();
 
+    let attestations = orchestrator.attestation_service.outcomes().clone();
     let outcomes = || {
         [attestation_status::SUCCESS, attestation_status::FAILED]
-            .map(|status| RVC_ATTESTATIONS_TOTAL.with_label_values(&[status]).get())
+            .map(|status| attestations.with_label_values(&[status]).get())
     };
     let refused = || {
         RVC_SIGNER_REFUSALS_TOTAL

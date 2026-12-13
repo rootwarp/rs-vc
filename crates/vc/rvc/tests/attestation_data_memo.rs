@@ -222,7 +222,7 @@ fn wire(spec: Spec) -> Harness {
         clock,
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::clone(&mock))),
+        Arc::new(Propagator::for_test(Arc::clone(&mock))),
         beacon,
         Arc::new(NoopBlockBeacon),
         None,

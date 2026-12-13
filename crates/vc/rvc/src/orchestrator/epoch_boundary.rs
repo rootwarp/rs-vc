@@ -2631,7 +2631,7 @@ mod tests {
         let signer = Arc::new(
             SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()),
         );
-        let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+        let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
         DutyOrchestrator::new(OrchestratorDeps::for_test(
             clock,
             duty_tracker,

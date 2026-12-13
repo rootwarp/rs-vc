@@ -305,7 +305,7 @@ async fn test_ptc_duty_round_trip() {
         clock,
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(NoopSubmitter))),
+        Arc::new(Propagator::for_test(Arc::new(NoopSubmitter))),
         beacon,
         Arc::new(NoopBlockBeacon),
         None,

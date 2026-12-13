@@ -487,8 +487,8 @@ fn openmetrics_encoding_preserves_sample_names_and_base_type_names() {
     assert!(encoded.contains("rvc_validators_slashed_total 0\n"));
     assert!(encoded.contains("# TYPE rvc_task_exits counter\n"));
     assert!(encoded.contains("rvc_task_exits_total{"));
-    assert!(encoded.contains("# TYPE rvc_bn_health_tier gauge\n"));
-    assert!(encoded.contains("rvc_bn_health_tier{"));
+    assert!(encoded.contains("# TYPE rvc_attesting_enabled gauge\n"));
+    assert!(encoded.contains("rvc_attesting_enabled "));
 }
 
 #[test]

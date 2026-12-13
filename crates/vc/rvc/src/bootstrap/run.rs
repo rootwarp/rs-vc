@@ -1544,7 +1544,7 @@ mod tests {
             clock,
             Arc::new(duty_tracker::DutyTracker::for_test(mock.clone(), vec!["7".to_string()])),
             signer,
-            Arc::new(Propagator::new(Arc::clone(&mock))),
+            Arc::new(Propagator::for_test(Arc::clone(&mock))),
             Arc::clone(&beacon),
             Arc::new(BeaconBlockAdapter::new(beacon)),
             None,

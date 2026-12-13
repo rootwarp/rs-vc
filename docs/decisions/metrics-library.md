@@ -399,13 +399,15 @@ Follow-up 6 says `Part of #1658`.
    Split a crate whose diff reaches 1,800 lines.
    `crates/vc/rvc` and `crates/vc/bn-manager` are the crates that may need that split.
    #1658 tracks this work.
-   `crates/vc/duty-tracker`, `crates/vc/beacon`, `crates/vc/slashing`, and `crates/vc/block-service` are done, and `crates/vc/duty-tracker` sets the pattern.
+   `crates/vc/duty-tracker`, `crates/vc/beacon`, `crates/vc/slashing`, `crates/vc/block-service`, `crates/vc/secret-provider`, and `crates/vc/bn-manager` are done, and `crates/vc/duty-tracker` sets the pattern.
    The crate has a `<Crate>Metrics` struct of handles, and `register(&Registry)` builds it.
    The constructors of the crate take that struct.
    Until `crates/vc/rvc` owns its registry, one static in `crates/vc/rvc/src/metrics.rs` registers the struct on `REGISTRY`, and `init` forces it.
    A unit test registers on a `Registry::new()` of its own.
    `BeaconMetrics` is the one declaration of `rvc_bn_capability_state`.
-   Its static is in `crates/vc/bn-manager/src/metrics.rs`, because the manager builds the pool clients and writes the same family.
+   `BnManagerMetrics` registers it and holds the handles, because the manager builds the pool clients and writes the same family.
+   The static of the two is `BN_MANAGER_METRICS` in `crates/vc/rvc/src/metrics.rs`, and `bin/rvc` takes the handles of its exit clients from it.
+   `BnManagerMetrics` also declares `rvc_bn_health_tier` and `rvc_bn_admitted`, which `crates/vc/metrics/src/definitions.rs` declared before.
    The static of `crates/vc/slashing` is in `crates/vc/signer/src/metrics.rs`, because `crates/vc/rvc`, `crates/vc/signer-server`, and `bin/rvc` each open a slashing database and each depend on that crate.
    `BlockServiceMetrics` is the one declaration of `rvc_produce_block_fee_recipient_penalty_total`, because `crates/vc/bn-manager` never incremented its copy.
    `KeySourceManager` and `RefreshService` of `crates/vc/secret-provider` each take the struct, and `crates/vc/rvc` gives the two the same handles.

@@ -203,6 +203,11 @@ where
         }
     }
 
+    /// The outcome counter of the propagator. The orchestrator adds the missed slots.
+    pub(crate) fn outcomes(&self) -> &metrics::IntCounterVec {
+        self.propagator.metrics().attestations()
+    }
+
     /// Duties dropped because slot end arrived before they were dispatched.
     #[cfg(test)]
     pub(crate) fn slot_end_drops(&self) -> u64 {
@@ -1370,7 +1375,7 @@ mod dispatch_pipeline {
         let service = AttestationService::new(
             clock,
             Arc::clone(&signer),
-            Arc::new(Propagator::new(submitter)),
+            Arc::new(Propagator::for_test(submitter)),
             beacon.clone(),
             duty_tracker,
             pubkey_map,

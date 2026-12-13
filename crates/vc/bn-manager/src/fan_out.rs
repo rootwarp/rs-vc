@@ -71,6 +71,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use beacon::BeaconError;
+use common_metrics::IntGauge;
 use futures::stream::{FuturesUnordered, StreamExt};
 use observability::logging::RedactedUrl;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -516,6 +517,7 @@ struct Tracked<T> {
     /// finishes, or when this attempt is cancelled or panics, before the
     /// health sample is queued.
     lease: Arc<Mutex<AttemptLease>>,
+    metrics: Arc<BnManagerMetrics>,
 }
 
 fn is_complete_ok<T>(finished: &Finished<T>, policy: &PublishPolicy<T>) -> bool {
@@ -705,7 +707,7 @@ pub(crate) async fn best_of<T: Send + 'static>(
     let soft_return =
         wait_for_best(round_started, window.soft, &mut pending, &mut finished, filter).await;
     if soft_return {
-        crate::metrics::RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL.inc();
+        health.metrics().produce_soft_deadline_returns.inc();
     }
 
     for done in &finished {
@@ -927,7 +929,7 @@ async fn drain_best_of<T: Send>(
             continue;
         };
         if matches!(outcome, TrackerOutcome::Success(_)) && !record_success {
-            crate::metrics::RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL.inc();
+            health.metrics().best_of_drain_health_skipped.inc();
             continue;
         }
         // Queue only. Waiting on the health write lock here stops the next
@@ -1047,7 +1049,7 @@ fn attempt_fut<T: Send + 'static>(
         },
         attempt,
     ));
-    Tracked { endpoint, fut, lease }
+    Tracked { endpoint, fut, lease, metrics: Arc::clone(health.metrics()) }
 }
 
 /// After a partial acceptance, finish the other publishes off the caller.
@@ -1415,13 +1417,20 @@ pub(crate) async fn wait_for_broadcast_drains(deadline: Duration) {
 /// Counts one in-flight overflow publish for a redacted endpoint. Drop
 /// (completion, cancel, or panic) removes that count. The publish itself
 /// is not cancelled by the health-sample cap.
-struct OverflowGuard(String);
+struct OverflowGuard(IntGauge);
+
+impl OverflowGuard {
+    fn arm(metrics: &BnManagerMetrics, endpoint: &str) -> Self {
+        let label = crate::metrics::endpoint_label(endpoint);
+        let gauge = metrics.broadcast_overflow_drains.with_label_values(&[label.as_str()]);
+        gauge.inc();
+        Self(gauge)
+    }
+}
 
 impl Drop for OverflowGuard {
     fn drop(&mut self) {
-        crate::metrics::RVC_BN_BROADCAST_OVERFLOW_DRAINS
-            .with_label_values(&[self.0.as_str()])
-            .dec();
+        self.0.dec();
     }
 }
 
@@ -1445,9 +1454,8 @@ fn release_attempt_lease(lease: &Mutex<AttemptLease>) {
 }
 
 fn arm_overflow<T>(tracked: Tracked<T>) -> Tracked<T> {
-    let label = crate::metrics::endpoint_label(&tracked.endpoint);
-    crate::metrics::RVC_BN_BROADCAST_OVERFLOW_DRAINS.with_label_values(&[label.as_str()]).inc();
-    tracked.lease.lock().expect("overflow guard").overflow = Some(OverflowGuard(label));
+    let guard = OverflowGuard::arm(&tracked.metrics, &tracked.endpoint);
+    tracked.lease.lock().expect("overflow guard").overflow = Some(guard);
     tracked
 }
 
@@ -1455,6 +1463,7 @@ fn arm_overflow<T>(tracked: Tracked<T>) -> Tracked<T> {
 /// A full semaphore waits up to `budget` (`None` waits without a timeout).
 /// The HTTP future is not polled by this function.
 pub(crate) fn acquire_inflight_permit(
+    metrics: &BnManagerMetrics,
     op_name: &str,
     endpoint: &str,
     sem: &Arc<Semaphore>,
@@ -1463,6 +1472,7 @@ pub(crate) fn acquire_inflight_permit(
     let op_name = op_name.to_string();
     let endpoint = endpoint.to_string();
     let sem = Arc::clone(sem);
+    let waits = metrics.broadcast_inflight_waits.clone();
     async move {
         match Arc::clone(&sem).try_acquire_owned() {
             Ok(permit) => Ok(permit),
@@ -1471,9 +1481,7 @@ pub(crate) fn acquire_inflight_permit(
             }
             Err(TryAcquireError::NoPermits) => {
                 let label = crate::metrics::endpoint_label(&endpoint);
-                crate::metrics::RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL
-                    .with_label_values(&[label.as_str()])
-                    .inc();
+                waits.with_label_values(&[label.as_str()]).inc();
                 let acquire = Arc::clone(&sem).acquire_owned();
                 match budget {
                     None => acquire.await.map_err(|_| {
@@ -1568,14 +1576,10 @@ enum SkipFamily {
     BestOf,
 }
 
-fn note_queue_skip(family: SkipFamily) {
+fn note_queue_skip(metrics: &BnManagerMetrics, family: SkipFamily) {
     match family {
-        SkipFamily::Broadcast => {
-            crate::metrics::RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.inc();
-        }
-        SkipFamily::BestOf => {
-            crate::metrics::RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL.inc();
-        }
+        SkipFamily::Broadcast => metrics.broadcast_drain_health_skipped.inc(),
+        SkipFamily::BestOf => metrics.best_of_drain_health_skipped.inc(),
     }
 }
 
@@ -1592,9 +1596,10 @@ fn enqueue_health(
         note_health_applied();
         return;
     }
+    let metrics = Arc::clone(health.metrics());
     let sample = HealthSample { health, op_name, index, outcome };
     if tx.try_send(sample).is_err() {
-        note_queue_skip(family);
+        note_queue_skip(&metrics, family);
     }
 }
 
@@ -1612,7 +1617,15 @@ fn enqueue_health(
 async fn run_attempt<T: Send + 'static>(env: AttemptEnv, attempt: BnAttempt<T>) -> Finished<T> {
     if let Some(sem) = env.inflight.clone() {
         let waited = tokio::time::Instant::now();
-        match acquire_inflight_permit(&env.op_name, &attempt.endpoint, &sem, env.budget).await {
+        match acquire_inflight_permit(
+            env.health.metrics(),
+            &env.op_name,
+            &attempt.endpoint,
+            &sem,
+            env.budget,
+        )
+        .await
+        {
             Ok(permit) => {
                 env.lease.lock().expect("attempt lease").permit = Some(permit);
             }
@@ -1716,7 +1729,7 @@ async fn finish_accepted<T: Send>(env: AttemptEnv, attempt: BnAttempt<T>) -> Fin
     let success = matches!(tracker, TrackerOutcome::Success(_));
     if success && !env.record.load(Ordering::Acquire) {
         env.skipped.fetch_add(1, Ordering::Relaxed);
-        crate::metrics::RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.inc();
+        env.health.metrics().broadcast_drain_health_skipped.inc();
     } else {
         enqueue_health(
             &env.health_tx,
@@ -1845,7 +1858,6 @@ mod tests {
 
     use super::*;
     use crate::health::new_shared_health_trackers;
-    use crate::metrics::RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL;
 
     fn health_for(n: usize) -> SharedHealthTrackers {
         let endpoints: Vec<String> = (0..n).map(|i| format!("http://bn{i}")).collect();
@@ -2234,8 +2246,6 @@ mod tests {
     /// The best-of drain pool skip uses its own counter.
     #[tokio::test(flavor = "current_thread")]
     async fn best_of_drain_skip_uses_its_own_counter() {
-        let best_before = crate::metrics::RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL.get();
-        let broadcast_before = RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let health = health_for(2);
         let _round = best_of(
@@ -2264,22 +2274,14 @@ mod tests {
         .await
         .expect("round");
         let _ = tx.send(());
-        let best_after = loop {
-            let now = crate::metrics::RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL.get();
-            let broadcast_now = RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get();
-            if now > best_before || broadcast_now > broadcast_before {
-                break now;
-            }
+        let best = &health.metrics().best_of_drain_health_skipped;
+        let broadcast = &health.metrics().broadcast_drain_health_skipped;
+        while best.get() == 0 && broadcast.get() == 0 {
             tokio::task::yield_now().await;
-        };
-        let broadcast_after = RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get();
-        assert!(
-            best_after > best_before,
-            "best-of drain skip must move its own counter; before={best_before} after={best_after}"
-        );
+        }
         assert_eq!(
-            broadcast_after.saturating_sub(broadcast_before),
-            0,
+            (best.get(), broadcast.get()),
+            (1, 0),
             "the best-of skip must not move the broadcast counter"
         );
     }
@@ -2287,7 +2289,7 @@ mod tests {
     /// Returning with a block in hand at a zero soft deadline counts once.
     #[tokio::test(flavor = "current_thread")]
     async fn soft_deadline_return_is_counted() {
-        let before = crate::metrics::RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL.get();
+        let health = health_for(2);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let round = best_of(
             "produce_block_v3",
@@ -2308,18 +2310,14 @@ mod tests {
                 },
             ],
             BestWindow { soft: Some(Duration::ZERO), hard: Some(Duration::from_secs(5)) },
-            &health_for(2),
+            &health,
             &DrainPool::new(4),
             &u32_filter(|_| true, |_| true),
         )
         .await
         .expect("round");
         assert_eq!(round.values.len(), 1);
-        let after = crate::metrics::RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL.get();
-        assert!(
-            after > before,
-            "a soft-deadline return must be counted; before={before} after={after}"
-        );
+        assert_eq!(health.metrics().produce_soft_deadline_returns.get(), 1);
         let _ = tx.send(());
     }
 
@@ -2332,7 +2330,6 @@ mod tests {
         let (hold_tx, mut hold_rx) = tokio::sync::watch::channel(false);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_flag = Arc::clone(&finished);
-        let before = RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get();
         let attempts = vec![
             BnAttempt {
                 index: 0,
@@ -2371,10 +2368,10 @@ mod tests {
             "a full pool must log the skipped health sample"
         );
         let slow = crate::metrics::endpoint_label("http://overflow-skip.example:9");
+        let overflow_drains =
+            health.metrics().broadcast_overflow_drains.with_label_values(&[slow.as_str()]);
         assert_eq!(
-            crate::metrics::RVC_BN_BROADCAST_OVERFLOW_DRAINS
-                .with_label_values(&[slow.as_str()])
-                .get(),
+            overflow_drains.get(),
             1,
             "the in-flight overflow publish is labelled by the redacted endpoint"
         );
@@ -2402,8 +2399,9 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get() > before,
+        assert_eq!(
+            health.metrics().broadcast_drain_health_skipped.get(),
+            1,
             "the skipped success sample must increment the production counter"
         );
         let trackers = health.read().await;
@@ -2412,11 +2410,7 @@ mod tests {
             "a full pool must not record a success that finishes after the cap is full"
         );
         drop(trackers);
-        while crate::metrics::RVC_BN_BROADCAST_OVERFLOW_DRAINS
-            .with_label_values(&[slow.as_str()])
-            .get()
-            != 0
-        {
+        while overflow_drains.get() != 0 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the overflow gauge did not drop when that beacon node's publish finished"
@@ -3136,7 +3130,6 @@ mod tests {
             outcome: TrackerOutcome::Error,
         })
         .expect("the queue starts full");
-        let before = RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let health_for_attempt = health.clone();
         let task = tokio::spawn(async move {
@@ -3168,8 +3161,9 @@ mod tests {
             .expect("a full health queue must not block the error result past cancellation")
             .expect("the attempt sent its result before the sleep");
         assert!(finished.outcome.result.is_err(), "the beacon error is the attempt result");
-        assert!(
-            RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL.get() > before,
+        assert_eq!(
+            health.metrics().broadcast_drain_health_skipped.get(),
+            1,
             "a full health queue counts the drop"
         );
         assert_eq!(rx.len(), 1, "the prefilled sample stays queued");
@@ -3181,15 +3175,28 @@ mod tests {
         );
     }
 
-    fn arm_gauge(endpoint: &str) -> (String, Arc<Mutex<AttemptLease>>) {
-        let label = crate::metrics::endpoint_label(endpoint);
-        crate::metrics::RVC_BN_BROADCAST_OVERFLOW_DRAINS.with_label_values(&[label.as_str()]).inc();
-        let guard = OverflowGuard(label.clone());
-        (label, Arc::new(Mutex::new(AttemptLease { overflow: Some(guard), permit: None })))
+    /// The recorder queue is shared, so the round that loses a sample gives the
+    /// counter.
+    #[test]
+    fn a_full_health_queue_counts_the_drop_for_the_round_that_lost_it() {
+        let health = health_for(1);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let offer = |family| {
+            let op_name = "produce_block_v3".to_string();
+            enqueue_health(&tx, health.clone(), op_name, 0, TrackerOutcome::Error, family);
+            let metrics = health.metrics();
+            let broadcast = metrics.broadcast_drain_health_skipped.get();
+            (metrics.best_of_drain_health_skipped.get(), broadcast)
+        };
+        assert_eq!(offer(SkipFamily::BestOf), (0, 0), "the queue has room");
+        assert_eq!(offer(SkipFamily::BestOf), (1, 0));
+        assert_eq!(offer(SkipFamily::Broadcast), (1, 1));
     }
 
-    fn gauge_of(label: &str) -> i64 {
-        crate::metrics::RVC_BN_BROADCAST_OVERFLOW_DRAINS.with_label_values(&[label]).get()
+    fn arm_gauge(endpoint: &str) -> (IntGauge, Arc<Mutex<AttemptLease>>) {
+        let guard = OverflowGuard::arm(&BnManagerMetrics::for_test(), endpoint);
+        let gauge = guard.0.clone();
+        (gauge, Arc::new(Mutex::new(AttemptLease { overflow: Some(guard), permit: None })))
     }
 
     fn pending_attempt(lease: Arc<Mutex<AttemptLease>>, budget: Option<Duration>) -> AttemptEnv {
@@ -3207,8 +3214,8 @@ mod tests {
 
     #[tokio::test]
     async fn overflow_gauge_returns_to_zero_when_the_attempt_times_out() {
-        let (label, overflow) = arm_gauge("http://overflow-timeout.example:9");
-        assert_eq!(gauge_of(&label), 1);
+        let (gauge, overflow) = arm_gauge("http://overflow-timeout.example:9");
+        assert_eq!(gauge.get(), 1);
         let finished = run_attempt(
             pending_attempt(overflow, Some(Duration::from_millis(40))),
             BnAttempt {
@@ -3219,13 +3226,13 @@ mod tests {
         )
         .await;
         assert!(finished.outcome.result.is_err(), "the budget ends the attempt");
-        assert_eq!(gauge_of(&label), 0, "the gauge drops when the attempt times out");
+        assert_eq!(gauge.get(), 0, "the gauge drops when the attempt times out");
     }
 
     #[tokio::test]
     async fn overflow_gauge_returns_to_zero_when_the_attempt_is_cancelled() {
-        let (label, overflow) = arm_gauge("http://overflow-cancel.example:9");
-        assert_eq!(gauge_of(&label), 1);
+        let (gauge, overflow) = arm_gauge("http://overflow-cancel.example:9");
+        assert_eq!(gauge.get(), 1);
         let started = Arc::new(AtomicBool::new(false));
         let started_flag = Arc::clone(&started);
         let task = tokio::spawn(run_attempt(
@@ -3249,13 +3256,13 @@ mod tests {
             Err(join) => assert!(join.is_cancelled(), "the attempt must be cancelled"),
             Ok(_) => panic!("the attempt finished instead of being cancelled"),
         }
-        assert_eq!(gauge_of(&label), 0, "the gauge drops when the attempt is cancelled");
+        assert_eq!(gauge.get(), 0, "the gauge drops when the attempt is cancelled");
     }
 
     #[tokio::test]
     async fn overflow_gauge_returns_to_zero_when_the_attempt_panics() {
-        let (label, overflow) = arm_gauge("http://overflow-panic.example:9");
-        assert_eq!(gauge_of(&label), 1);
+        let (gauge, overflow) = arm_gauge("http://overflow-panic.example:9");
+        assert_eq!(gauge.get(), 1);
         let task = tokio::spawn(run_attempt(
             pending_attempt(overflow, None),
             BnAttempt {
@@ -3272,7 +3279,7 @@ mod tests {
             Err(join) => assert!(join.is_panic(), "the attempt must panic"),
             Ok(_) => panic!("the attempt finished instead of panicking"),
         }
-        assert_eq!(gauge_of(&label), 0, "the gauge drops when the attempt panics");
+        assert_eq!(gauge.get(), 0, "the gauge drops when the attempt panics");
     }
 
     fn gate_for(endpoints: &[(&str, usize)]) -> InflightGate {
@@ -3291,9 +3298,9 @@ mod tests {
         let endpoint_b = "http://bn-b.example:5052";
         let gate = gate_for(&[(endpoint_a, cap), (endpoint_b, cap)]);
         let label_b = crate::metrics::endpoint_label(endpoint_b);
-        let waits_before = crate::metrics::RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL
-            .with_label_values(&[label_b.as_str()])
-            .get();
+        let health = health_for(2);
+        let waits =
+            health.metrics().broadcast_inflight_waits.with_label_values(&[label_b.as_str()]);
 
         let inflight_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let peak_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3305,6 +3312,7 @@ mod tests {
 
         let mut joins = tokio::task::JoinSet::new();
         for _ in 0..waves {
+            let health = health.clone();
             let gate = gate.clone();
             let inflight_b = Arc::clone(&inflight_b);
             let peak_b = Arc::clone(&peak_b);
@@ -3341,7 +3349,6 @@ mod tests {
                         }),
                     },
                 ];
-                let health = health_for(2);
                 let pool = DrainPool::new(HEALTH_SAMPLE_CAP);
                 let (endpoint, _) = first_ok_bounded(
                     "submit_attestation",
@@ -3381,13 +3388,10 @@ mod tests {
         );
         assert_eq!(started_b.load(Ordering::SeqCst), cap, "only one cap of sends has started");
         assert_eq!(inflight_b.load(Ordering::SeqCst), cap);
-        let waits = crate::metrics::RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL
-            .with_label_values(&[label_b.as_str()])
-            .get()
-            - waits_before;
         assert!(
-            waits >= (waves - cap) as u64,
-            "the sends past the cap must wait for a permit, waited {waits}"
+            waits.get() >= (waves - cap) as u64,
+            "the sends past the cap must wait for a permit, waited {}",
+            waits.get()
         );
 
         release.store(true, Ordering::SeqCst);

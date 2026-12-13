@@ -1254,7 +1254,7 @@ async fn orchestrator_at_slot(slot: u64, opts: OrchestratorOpts) -> Orchestrated
         Arc::clone(&clock),
         Arc::new(DutyTracker::for_test(mock.clone(), indices.clone())),
         service,
-        Arc::new(Propagator::new(Arc::clone(&mock))),
+        Arc::new(Propagator::for_test(Arc::clone(&mock))),
         beacon,
         Arc::new(NoopBlockBeacon),
         Some(Arc::new(builder)),

@@ -371,7 +371,7 @@ async fn build_harness(pk: PublicKey, sk: SecretKey) -> Harness {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let block_beacon = Arc::new(BarrierBlockBeacon::new(VALIDATOR_INDEX));
-    let propagator = Arc::new(Propagator::new(Arc::new(NoopSubmitter)));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(NoopSubmitter)));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     validator_store.add_validator(ValidatorConfig::new(pk.to_bytes())).unwrap();

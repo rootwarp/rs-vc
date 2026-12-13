@@ -1,6 +1,6 @@
 /// Review fix: BnManager must propagate `max_body_bytes` to each BeaconClient.
 ///
-/// Before the fix, `BnManager::for_test()` built each per-BN `BeaconClient` without
+/// Before the fix, `BnManager::new()` built each per-BN `BeaconClient` without
 /// `.with_max_body_bytes()`, making `--beacon-max-body-bytes` dead config for
 /// most validator traffic.
 use std::time::Duration;

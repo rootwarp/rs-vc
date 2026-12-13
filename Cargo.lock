@@ -6148,7 +6148,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rvc-bn-manager",
  "rvc-eth-types",
- "rvc-metrics",
  "rvc-observability",
  "rvc-spec-vectors",
  "serde",

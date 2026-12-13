@@ -66,7 +66,7 @@ async fn test_orchestrator_skips_duty_during_doppelganger_window() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
-    let propagator = Arc::new(Propagator::new(submitter.clone()));
+    let propagator = Arc::new(Propagator::for_test(submitter.clone()));
     let config = create_test_config();
 
     // Map key is the duty's compressed bytes (0xdd…); value is a real BLS key.

@@ -42,7 +42,7 @@ async fn test_non_builder_timeout_does_not_trip_breaker() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     // ExecutionOnly → builder_boost_factor = 0 → not a builder attempt.
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
@@ -129,7 +129,7 @@ async fn test_builder_timeout_trips_breaker() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     // BuilderAlways → builder_boost_factor = u64::MAX → builder attempt.
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
@@ -220,7 +220,7 @@ async fn test_signer_error_does_not_trip_breaker() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     // D-3 fail-closed: register the loaded validator so the signing gate is

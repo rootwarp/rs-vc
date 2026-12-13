@@ -247,7 +247,7 @@ async fn run_round_trip(fork: ForkName, bn_index: &str) -> RoundTrip {
         clock,
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(submit_client))),
+        Arc::new(Propagator::for_test(Arc::new(submit_client))),
         beacon,
         Arc::new(NoopBlockBeacon),
         None,

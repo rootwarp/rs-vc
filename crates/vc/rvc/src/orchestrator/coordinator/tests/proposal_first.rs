@@ -323,7 +323,7 @@ async fn build_proposal_first(opts: ProposalFirstOpts) -> ProposalFirstParts {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let block_beacon = Arc::new(RecordingBlockBeacon::new(1, log.clone()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     validator_store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).unwrap();
@@ -609,7 +609,7 @@ async fn test_proposal_still_happens_when_duty_fetches_stall() {
     let block_beacon = Arc::new(RecordingBlockBeacon::new(1, log));
     let produce_calls = block_beacon.produce_calls.clone();
     let published = block_beacon.published.clone();
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     validator_store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).unwrap();

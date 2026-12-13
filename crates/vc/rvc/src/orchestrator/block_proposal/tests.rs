@@ -95,7 +95,7 @@ async fn test_maybe_propose_block_bad_proposer_index_drops_duty() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let mut pubkey_map_inner = HashMap::new();
@@ -202,7 +202,7 @@ async fn test_block_proposal_skipped_when_validator_disabled() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     // Validator store with this validator DISABLED (doppelganger window).
     let validator_store = Arc::new(ValidatorStore::new([0u8; 20], 0));
@@ -488,7 +488,7 @@ async fn test_proposal_passes_previous_slot_as_expected_parent() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     validator_store
@@ -766,7 +766,7 @@ async fn test_successful_proposal_increments_success_outcome() {
         clock,
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         Arc::new(MockBeaconNodeClient::new()),
         block_beacon,
         None,
@@ -842,7 +842,7 @@ async fn test_failed_proposal_increments_failed_outcome() {
         clock,
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         beacon,
         create_mock_block_beacon(),
         None,
@@ -1146,7 +1146,7 @@ async fn proposal_rig(limit: u32, steps: Vec<PublishStep>, slots: &[u64]) -> Pro
             Arc::clone(&clock),
             duty_tracker,
             signer,
-            Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+            Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
             Arc::new(MockBeaconNodeClient::new()),
             Arc::clone(&beacon),
             None,

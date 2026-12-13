@@ -24,7 +24,7 @@ fn test_duty_orchestrator_run_future_is_send() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -120,7 +120,7 @@ async fn test_orchestrator_handle_shutdown() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -236,7 +236,7 @@ async fn test_key_gen_notification_clears_duty_cache() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
     // Slot 100 = epoch 3; park near end of slot so phase waits are short.
@@ -318,7 +318,7 @@ async fn test_key_gen_notification_clears_only_once_until_next_notify() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
 
     let (mut orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps {
@@ -412,7 +412,7 @@ async fn test_orchestrator_no_duties_for_slot() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -452,7 +452,7 @@ async fn test_orchestrator_slot_missed() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -461,7 +461,7 @@ async fn test_orchestrator_slot_missed() {
         clock,
         duty_tracker,
         signer,
-        propagator,
+        Arc::clone(&propagator),
         beacon,
         create_mock_block_beacon(),
         None,
@@ -473,6 +473,11 @@ async fn test_orchestrator_slot_missed() {
     let result = orchestrator.process_slot(100).await;
 
     assert!(matches!(result, Err(OrchestratorError::SlotMissed { .. })));
+
+    let slot_end = tokio::time::Instant::now() + Duration::from_secs(12);
+    orchestrator.run_attestation_phase(100, &tracing::Span::none(), slot_end).await;
+    let outcomes = propagator.metrics().attestations();
+    assert_eq!(outcomes.with_label_values(&[attestation_status::SKIPPED]).get(), 1);
 }
 
 #[test]
@@ -596,7 +601,7 @@ async fn test_orchestrator_with_validator_keys() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let mut pubkey_map_inner = HashMap::new();
@@ -635,7 +640,7 @@ async fn test_find_pubkey_exact_match() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let secret_key = SecretKey::generate();
     let pubkey = secret_key.public_key();
@@ -678,7 +683,7 @@ async fn test_find_pubkey_case_insensitive() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let secret_key = SecretKey::generate();
     let pubkey = secret_key.public_key();
@@ -720,7 +725,7 @@ async fn test_find_pubkey_not_found() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -755,7 +760,7 @@ fn orchestrator_with_slot(
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         duty_tracker,

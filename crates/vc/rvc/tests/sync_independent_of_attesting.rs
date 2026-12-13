@@ -284,7 +284,7 @@ async fn build_integration_orchestrator(
     map.insert(pk_bytes, pk);
     let pubkey_map = Arc::new(parking_lot::RwLock::new(map));
 
-    let propagator = Arc::new(Propagator::new(Arc::new(NoopSubmitter)));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(NoopSubmitter)));
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     // D-3 fail-closed gate (Issue 2.11): the sync path skips any duty whose
     // validator is not signing-enabled in the store. The real VC registers loaded
@@ -642,7 +642,7 @@ async fn build_span_race_orchestrator(
             clock,
             duty_tracker,
             signer,
-            Arc::new(Propagator::new(Arc::new(NoopSubmitter))),
+            Arc::new(Propagator::for_test(Arc::new(NoopSubmitter))),
             beacon,
             Arc::new(NoopBlockBeacon),
             None,

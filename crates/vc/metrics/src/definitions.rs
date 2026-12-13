@@ -75,26 +75,6 @@ lazy_static! {
         )
     };
 
-    /// Gauge for per-BN health tier (1=Synced, 2=SmallLag, 3=LargeLag, 4=Unsynced).
-    /// Labels: endpoint, pool (`main` or `proposer`)
-    pub static ref RVC_BN_HEALTH_TIER: IntGaugeVec = {
-        define_int_gauge_vec(
-            "rvc_bn_health_tier",
-            "Health tier of each beacon node (1=synced, 2=small-lag, 3=large-lag, 4=unsynced)",
-            &["endpoint", "pool"],
-        )
-    };
-
-    /// 1 when the beacon node is admitted for duties, 0 when it is not.
-    /// Labels: endpoint, pool (`main` or `proposer`)
-    pub static ref RVC_BN_ADMITTED: IntGaugeVec = {
-        define_int_gauge_vec(
-            "rvc_bn_admitted",
-            "1 when the beacon node is admitted for duties, 0 when admission is revoked or not yet granted",
-            &["endpoint", "pool"],
-        )
-    };
-
     /// Compatibility handle for `rvc_signer_slashing_tx_hold_duration_ms`.
     ///
     /// The owning declaration is `signer::metrics`. This rust identifier is
@@ -219,8 +199,6 @@ pub fn init_metrics() {
     lazy_static::initialize(&RVC_BUILDER_EPOCH_MISSES);
     lazy_static::initialize(&RVC_MONITORING_PUSH_SUCCESS_TOTAL);
     lazy_static::initialize(&RVC_MONITORING_PUSH_FAILURES_TOTAL);
-    lazy_static::initialize(&RVC_BN_HEALTH_TIER);
-    lazy_static::initialize(&RVC_BN_ADMITTED);
     lazy_static::initialize(&RVC_TX_HOLD_DURATION_MS);
     lazy_static::initialize(&RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS);
     lazy_static::initialize(&RVC_SLOT_PHASE_OFFSET_MS);
@@ -231,10 +209,6 @@ pub fn init_metrics() {
     lazy_static::initialize(&RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL);
     lazy_static::initialize(&RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL);
     lazy_static::initialize(&RVC_SLOT_REPLAY_SKIPPED_TOTAL);
-    // DSR-2.4: the health-tier gauge keeps one placeholder child so a scrape
-    // before the first beacon node still has a numeric sample. `rvc_bn_admitted`
-    // does not: an `endpoint="unknown"` child would look like a real node.
-    let _ = RVC_BN_HEALTH_TIER.with_label_values(&[bn_health_tier::UNCONFIGURED_ENDPOINT, "main"]);
     for reason in slot_context_head_fallback::ALL {
         let _ = RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]);
     }
@@ -243,13 +217,6 @@ pub fn init_metrics() {
             let _ = RVC_TASK_EXITS_TOTAL.with_label_values(&[task, outcome]);
         }
     }
-}
-
-/// Attestation status label values.
-pub mod attestation_status {
-    pub const SUCCESS: &str = "success";
-    pub const FAILED: &str = "failed";
-    pub const SKIPPED: &str = "skipped";
 }
 
 /// Slashing protection result label values.
@@ -330,13 +297,6 @@ pub mod task_exit_tasks {
         "keymanager_api",
         "secret_provider_refresh",
     ];
-}
-
-/// Sentinel `endpoint` for [`RVC_BN_HEALTH_TIER`] force-register at init (DSR-2.4).
-///
-/// Real BN endpoints overwrite/add their own children from the sync poller.
-pub mod bn_health_tier {
-    pub const UNCONFIGURED_ENDPOINT: &str = "unknown";
 }
 
 /// `reason` label values for `rvc_slot_context_parent_fallback_total`.
@@ -430,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn init_force_registers_task_exits_and_bn_health_tier_samples() {
+    fn init_force_registers_task_exits_samples() {
         init_metrics();
         let gathered = REGISTRY.gather();
 
@@ -466,44 +426,6 @@ mod tests {
                 "task_exits task={expected} must be force-registered, got {tasks:?}"
             );
         }
-
-        let health = gathered
-            .iter()
-            .find(|m| m.name() == "rvc_bn_health_tier")
-            .expect("rvc_bn_health_tier must be gatherable after init");
-        assert!(
-            !health.get_metric().is_empty(),
-            "bn_health_tier must expose a numeric sample at init"
-        );
-        let endpoints: std::collections::BTreeSet<&str> = health
-            .get_metric()
-            .iter()
-            .filter_map(|metric| {
-                metric
-                    .get_label()
-                    .iter()
-                    .find(|label| label.name() == "endpoint")
-                    .map(|label| label.value())
-            })
-            .collect();
-        assert!(
-            endpoints.contains(bn_health_tier::UNCONFIGURED_ENDPOINT),
-            "bn_health_tier unknown endpoint must be force-registered, got {endpoints:?}"
-        );
-
-        let admitted = gathered.iter().find(|metric| metric.name() == "rvc_bn_admitted");
-        let unknown_admitted = admitted.is_some_and(|metric| {
-            metric.get_metric().iter().any(|sample| {
-                sample.get_label().iter().any(|label| {
-                    label.name() == "endpoint"
-                        && label.value() == bn_health_tier::UNCONFIGURED_ENDPOINT
-                })
-            })
-        });
-        assert!(
-            !unknown_admitted,
-            "rvc_bn_admitted must not publish an endpoint=unknown placeholder"
-        );
     }
 
     #[test]

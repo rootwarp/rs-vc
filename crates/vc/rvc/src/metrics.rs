@@ -12,11 +12,11 @@ use metrics::{
 };
 use secret_provider::SecretProviderMetrics;
 
-pub use bn_manager::metrics::RVC_ATTESTATIONS_TOTAL;
+pub use bn_manager::metrics::attestation_status;
 pub use metrics::definitions::{
-    attestation_status, attestation_trigger_source, orchestrator_result,
-    payload_attestation_skip_reason, pre_proposal_cold_fetch, slot_context_parent_fallback,
-    slot_phase_cache, sync_committee_skip_phase, sync_committee_skip_reason, task_exit_outcome,
+    attestation_trigger_source, orchestrator_result, payload_attestation_skip_reason,
+    pre_proposal_cold_fetch, slot_context_parent_fallback, slot_phase_cache,
+    sync_committee_skip_phase, sync_committee_skip_reason, task_exit_outcome,
 };
 
 /// Duty-tracker handles on the process-global registry.
@@ -52,8 +52,9 @@ pub(crate) static SECRET_PROVIDER_METRICS: LazyLock<SecretProviderMetrics> = Laz
 /// Beacon-node-manager handles on the process-global registry.
 ///
 /// A registry accepts the families once, and one process builds a main pool, a
-/// proposer pool and the beacon clients of the exit commands, thus they share
-/// these handles. #1658 removes this static when rvc gets a registry of its own.
+/// proposer pool, a propagator and the beacon clients of the exit commands, thus
+/// they share these handles. #1658 removes this static when rvc gets a registry
+/// of its own.
 pub static BN_MANAGER_METRICS: LazyLock<BnManagerMetrics> = LazyLock::new(|| {
     BnManagerMetrics::register(&metrics::REGISTRY)
         .unwrap_or_else(|e| panic!("Failed to register the beacon-node-manager metrics: {e}"))
@@ -315,7 +316,6 @@ pub fn init() {
     signer::metrics::init();
     LazyLock::force(&DUTY_TRACKER_METRICS);
     LazyLock::force(&SECRET_PROVIDER_METRICS);
-    bn_manager::metrics::init();
     LazyLock::force(&BN_MANAGER_METRICS);
     LazyLock::force(&BLOCK_SERVICE_METRICS);
     LazyLock::force(&RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL);

@@ -66,7 +66,7 @@ async fn test_prepare_proposers_sends_preparations() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
 
@@ -126,7 +126,7 @@ async fn test_prepare_proposers_no_validators_no_call() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -202,7 +202,7 @@ async fn test_prepare_proposers_failure_is_non_fatal() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let mut pubkey_map_inner = HashMap::new();
@@ -308,7 +308,7 @@ async fn test_submit_committee_subscriptions_sends_subscriptions() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     // Mock duty pubkey is 0xcc… with 98 hex digits (49 bytes) historically —
@@ -373,7 +373,7 @@ async fn test_submit_committee_subscriptions_no_duties_no_call() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -507,7 +507,7 @@ async fn subscription_orchestrator(
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
     let duty_pk_bytes = [0xddu8; 48];
@@ -588,7 +588,7 @@ async fn test_check_reorg_at_epoch_boundary_no_change() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
 
@@ -661,7 +661,7 @@ async fn test_check_reorg_at_epoch_boundary_uncached_fetches() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
 
@@ -745,7 +745,7 @@ async fn test_check_reorg_at_epoch_boundary_uncached_fetches_ptc_when_gloas_acti
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
 
@@ -803,7 +803,7 @@ async fn assert_reorg_check_cuts_each_call_at_duty_fetch(
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let (orchestrator, _handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -876,7 +876,7 @@ async fn test_check_reorg_at_epoch_boundary_survives_error() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
 
@@ -917,7 +917,7 @@ async fn test_check_reorg_at_epoch_boundary_survives_error_when_gloas_active() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
 
@@ -1017,7 +1017,7 @@ async fn test_prepare_proposers_index_lookups_are_linear_in_validators() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = create_test_config();
     let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
     let validator_store = Arc::new(ValidatorStore::new([0xffu8; 20], 30_000_000));
@@ -1241,7 +1241,7 @@ fn retirement_deps(
 
     let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = OrchestratorConfig::new([0xaau8; 32], schedule);
 
     let deps = OrchestratorDeps::for_test(
@@ -1510,7 +1510,7 @@ async fn test_proposer_root_change_rebroadcasts_preferences() {
     );
     let pubkey_map = Arc::new(parking_lot::RwLock::new(pubkey_map_inner));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let config = OrchestratorConfig::new([0xaau8; 32], schedule);
     let deps = OrchestratorDeps::for_test(
         clock,
@@ -2153,7 +2153,7 @@ async fn spawn_startup_runner_with<B: BeaconBlockClient + 'static>(
         Arc::clone(&clock),
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         beacon,
         Arc::new(blocks(Arc::clone(&log))),
         builder_service,
@@ -3546,7 +3546,7 @@ async fn drive_boundary_opts(
         Arc::clone(&clock),
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         beacon,
         create_mock_block_beacon(),
         builder_service,

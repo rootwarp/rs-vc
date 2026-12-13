@@ -20,7 +20,7 @@ fn wait_window_orchestrator(
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
@@ -155,7 +155,7 @@ fn observe_orchestrator(
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
     DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         duty_tracker,
@@ -387,7 +387,7 @@ async fn test_pre_gloas_epoch_does_not_call_ptc_endpoint() {
         clock,
         duty_tracker,
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         beacon,
         create_mock_block_beacon(),
         None,
@@ -576,7 +576,7 @@ async fn run_zero_window(start_slot: Slot, run_for: Duration) -> ZeroWindowRun {
         Arc::new(PausedSlotClock { origin: boot, start_slot }),
         Arc::new(DutyTracker::for_test(mock.clone(), vec![LOCAL_INDEX.to_string()])),
         signer,
-        Arc::new(Propagator::new(Arc::new(MockSubmitter::new()))),
+        Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new()))),
         mock.clone(),
         create_mock_block_beacon(),
         None,

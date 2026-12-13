@@ -13,9 +13,8 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 use beacon::{BeaconError, IndexedAttestationError, SubmitAttestationResult, VersionedAttestation};
-use metrics::definitions::attestation_status;
 
-use crate::metrics::RVC_ATTESTATIONS_TOTAL;
+use crate::metrics::{attestation_status, BnManagerMetrics};
 
 use crate::traits::{AttestationApi, BeaconNodeClient};
 
@@ -149,11 +148,26 @@ fn extract_attestation_context(attestations: &VersionedAttestation) -> (String, 
 /// Service responsible for propagating attestations to the beacon node.
 pub struct Propagator<S: AttestationSubmitter> {
     submitter: Arc<S>,
+    metrics: BnManagerMetrics,
 }
 
 impl<S: AttestationSubmitter> Propagator<S> {
-    pub fn new(submitter: Arc<S>) -> Self {
-        Self { submitter }
+    /// Counts the outcome of each submit response on `metrics`.
+    pub fn new(submitter: Arc<S>, metrics: BnManagerMetrics) -> Self {
+        Self { submitter, metrics }
+    }
+
+    /// [`Self::new`] on a registry of its own. [`Self::metrics`] gives the
+    /// handles to a test that reads a count.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(submitter: Arc<S>) -> Self {
+        Self::new(submitter, BnManagerMetrics::for_test())
+    }
+
+    /// The handles that this propagator reports on. The caller of the
+    /// propagator counts a missed slot there.
+    pub fn metrics(&self) -> &BnManagerMetrics {
+        &self.metrics
     }
 
     /// Propagates attestations to the beacon node.
@@ -228,7 +242,8 @@ impl<S: AttestationSubmitter> Propagator<S> {
                     target_epoch = %batch_target_epoch,
                     "Attestation submission successful"
                 );
-                RVC_ATTESTATIONS_TOTAL
+                self.metrics
+                    .attestations()
                     .with_label_values(&[attestation_status::SUCCESS])
                     .inc_by(total as u64);
 
@@ -251,7 +266,8 @@ impl<S: AttestationSubmitter> Propagator<S> {
                         target_epoch = %batch_target_epoch,
                         "Attestation submission successful"
                     );
-                    RVC_ATTESTATIONS_TOTAL
+                    self.metrics
+                        .attestations()
                         .with_label_values(&[attestation_status::SUCCESS])
                         .inc_by(total as u64);
                     return Ok(outcome);
@@ -266,10 +282,12 @@ impl<S: AttestationSubmitter> Propagator<S> {
                     );
                 }
 
-                RVC_ATTESTATIONS_TOTAL
+                self.metrics
+                    .attestations()
                     .with_label_values(&[attestation_status::SUCCESS])
                     .inc_by(success_count as u64);
-                RVC_ATTESTATIONS_TOTAL
+                self.metrics
+                    .attestations()
                     .with_label_values(&[attestation_status::FAILED])
                     .inc_by(failure_count as u64);
 
@@ -459,13 +477,13 @@ mod tests {
     #[tokio::test]
     async fn test_propagator_new() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let _propagator = Propagator::new(submitter);
+        let _propagator = Propagator::for_test(submitter);
     }
 
     #[tokio::test]
     async fn test_propagate_single_success() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::PreElectra(vec![create_test_legacy_attestation("1000", "1")]);
@@ -478,7 +496,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_batch_success() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations = VersionedAttestation::PreElectra(vec![
             create_test_legacy_attestation("1000", "1"),
@@ -497,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_empty() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations = VersionedAttestation::PreElectra(vec![]);
         let result = propagator.propagate(&attestations).await.unwrap();
@@ -517,7 +535,7 @@ mod tests {
                 message: "Invalid signature".to_string(),
             }],
         }));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations = VersionedAttestation::PreElectra(vec![
             create_test_legacy_attestation("1000", "1"),
@@ -540,11 +558,9 @@ mod tests {
     /// the batch, no attestation counts as accepted.
     #[tokio::test]
     async fn submit_counts_agree_with_the_batch() {
-        let count = |status: &str| RVC_ATTESTATIONS_TOTAL.with_label_values(&[status]).get();
         for (indices, accepted) in
             [(vec![1], 2), (vec![1, 1], 2), (vec![7], 0), (vec![0, 7, 8, 9], 0)]
         {
-            let before = [count(attestation_status::SUCCESS), count(attestation_status::FAILED)];
             let failures = indices
                 .iter()
                 .map(|&index| IndexedAttestationError { index, message: "bad".to_string() })
@@ -552,16 +568,16 @@ mod tests {
             let submitter =
                 MockSubmitter::new(SubmitAttestationResult::PartialFailure { failures });
             let batch = ["1", "2", "3"].map(|index| create_test_legacy_attestation("1000", index));
-            let outcome = Propagator::new(Arc::new(submitter))
+            let propagator = Propagator::for_test(Arc::new(submitter));
+            let outcome = propagator
                 .propagate_indexed(&VersionedAttestation::PreElectra(batch.into()))
                 .await
                 .unwrap();
             assert_eq!(outcome.success_count, accepted as usize, "{indices:?}");
-            let added = [
-                count(attestation_status::SUCCESS) - before[0],
-                count(attestation_status::FAILED) - before[1],
-            ];
-            assert_eq!(added, [accepted, 3 - accepted], "{indices:?}");
+            let counts = [attestation_status::SUCCESS, attestation_status::FAILED]
+                .map(|status| propagator.metrics().attestations().with_label_values(&[status]))
+                .map(|counter| counter.get());
+            assert_eq!(counts, [accepted, 3 - accepted], "{indices:?}");
         }
     }
 
@@ -573,7 +589,7 @@ mod tests {
                 IndexedAttestationError { index: 1, message: "Attestation too old".to_string() },
             ],
         }));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations = VersionedAttestation::PreElectra(vec![
             create_test_legacy_attestation("1000", "1"),
@@ -588,7 +604,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_beacon_error() {
         let submitter = Arc::new(MockSubmitter::with_error(BeaconError::Timeout));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::PreElectra(vec![create_test_legacy_attestation("1000", "1")]);
@@ -602,7 +618,7 @@ mod tests {
         let submitter = Arc::new(MockSubmitter::with_error(BeaconError::HttpError(
             "connection refused".to_string(),
         )));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::PreElectra(vec![create_test_legacy_attestation("1000", "1")]);
@@ -622,7 +638,7 @@ mod tests {
             status: 503,
             message: "Service unavailable".to_string(),
         }));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::PreElectra(vec![create_test_legacy_attestation("1000", "1")]);
@@ -674,7 +690,7 @@ mod tests {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::PartialFailure {
             failures: vec![],
         }));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::PreElectra(vec![create_test_legacy_attestation("1000", "1")]);
@@ -689,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_uses_submitter_correctly() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         assert_eq!(submitter.call_count(), 0);
 
@@ -737,7 +753,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_electra_variant() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::Electra(vec![create_test_single_attestation("1000", 0, 42)]);
@@ -774,7 +790,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_fulu_variant() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::Fulu(vec![create_test_single_attestation("2000000", 3, 99)]);
@@ -807,7 +823,7 @@ mod tests {
     #[tokio::test]
     async fn test_propagate_gloas_variant() {
         let submitter = Arc::new(MockSubmitter::new(SubmitAttestationResult::Success));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
 
         let attestations =
             VersionedAttestation::Gloas(vec![create_test_single_attestation("2000000", 3, 99)]);
@@ -870,7 +886,7 @@ mod tests {
                 }],
             },
         ));
-        let propagator = Propagator::new(submitter.clone());
+        let propagator = Propagator::for_test(submitter.clone());
         let attestations = VersionedAttestation::PreElectra(vec![
             create_test_legacy_attestation("1000", "0"),
             create_test_legacy_attestation("1000", "1"),
@@ -897,7 +913,7 @@ mod tests {
                 message: "invalid signature".to_string(),
             }],
         }));
-        let propagator = Propagator::new(submitter);
+        let propagator = Propagator::for_test(submitter);
         let attestations = VersionedAttestation::PreElectra(vec![
             create_test_legacy_attestation("1000", "0"),
             create_test_legacy_attestation("1000", "1"),

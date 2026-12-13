@@ -25,7 +25,7 @@ use metrics::definitions::{
 };
 
 use crate::metrics::{
-    attestation_status, pre_proposal_cold_fetch, RVC_ATTESTATIONS_TOTAL, RVC_FORK_CURRENT_ID,
+    attestation_status, pre_proposal_cold_fetch, RVC_FORK_CURRENT_ID,
     RVC_FORK_NEXT_ACTIVATION_EPOCH, RVC_PRE_PROPOSAL_COLD_FETCH_DURATION_SECONDS,
     RVC_PRE_PROPOSAL_COLD_FETCH_TOTAL,
 };
@@ -1330,7 +1330,8 @@ where
                 match &e {
                     OrchestratorError::SlotMissed { slot, current_slot } => {
                         warn!(slot = slot, current_slot = current_slot, "Missed slot");
-                        RVC_ATTESTATIONS_TOTAL
+                        self.attestation_service
+                            .outcomes()
                             .with_label_values(&[attestation_status::SKIPPED])
                             .inc();
                     }

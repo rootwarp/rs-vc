@@ -120,7 +120,7 @@ async fn build_fork_transition_orchestrator_with(
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let capturing_submitter = Arc::new(CapturingSubmitter::new());
-    let propagator = Arc::new(Propagator::new(capturing_submitter.clone()));
+    let propagator = Arc::new(Propagator::for_test(capturing_submitter.clone()));
 
     let config = OrchestratorConfig::new([0xaa; 32], schedule.clone());
     let pubkey_bytes = pubkey.to_bytes();
@@ -2213,7 +2213,7 @@ async fn build_proposal_boundary_orchestrator(
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let capturing_submitter = Arc::new(CapturingSubmitter::new());
-    let propagator = Arc::new(Propagator::new(capturing_submitter));
+    let propagator = Arc::new(Propagator::for_test(capturing_submitter));
 
     let config = create_test_config();
     let pubkey_bytes = pubkey.to_bytes();

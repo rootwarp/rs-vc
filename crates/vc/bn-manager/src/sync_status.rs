@@ -9,6 +9,7 @@ use observability::logging::RedactedUrl;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+use crate::metrics::BnManagerMetrics;
 use crate::types::{HealthTier, TierThresholds};
 
 /// Sync status of a single beacon node.
@@ -114,34 +115,32 @@ pub fn new_shared_sync_statuses(count: usize) -> SharedSyncStatuses {
     Arc::new(RwLock::new(vec![BnSyncDetail::unknown(); count]))
 }
 
-/// Polls the sync status of all beacon nodes in parallel and updates the shared state.
-///
-/// Also updates [`metrics::definitions::RVC_BN_HEALTH_TIER`] per endpoint from the
-/// polled detail (DSR-2.2). Tier values follow [`BnSyncDetail::tier`].
-#[cfg_attr(not(test), allow(dead_code))]
+/// [`check_all_sync_statuses_publishing`] for the main pool, on metrics of its
+/// own that it returns.
+#[cfg(test)]
 pub async fn check_all_sync_statuses(
     clients: &[BeaconClient],
     statuses: &SharedSyncStatuses,
     thresholds: &TierThresholds,
-) {
-    check_all_sync_statuses_publishing(
-        clients,
-        statuses,
-        thresholds,
-        true,
-        crate::metrics::METRIC_POOL_MAIN,
-    )
-    .await;
+) -> BnManagerMetrics {
+    let metrics = BnManagerMetrics::for_test();
+    let pool = crate::metrics::METRIC_POOL_MAIN;
+    check_all_sync_statuses_publishing(clients, statuses, thresholds, Some(&metrics), pool).await;
+    metrics
 }
 
-/// [`check_all_sync_statuses`]. `publish` writes the tier gauge and the synced log.
+/// Polls the sync status of all beacon nodes in parallel and updates the shared state.
+///
+/// With `publish`, also writes the synced log and `rvc_bn_health_tier` per
+/// endpoint from the polled detail (DSR-2.2). Tier values follow
+/// [`BnSyncDetail::tier`].
 ///
 /// The manager re-check publishes those itself so an unadmitted node is omitted.
 pub async fn check_all_sync_statuses_publishing(
     clients: &[BeaconClient],
     statuses: &SharedSyncStatuses,
     thresholds: &TierThresholds,
-    publish: bool,
+    publish: Option<&BnManagerMetrics>,
     pool: &str,
 ) {
     let futs: Vec<_> = clients
@@ -171,7 +170,7 @@ pub async fn check_all_sync_statuses_publishing(
         }
         match detail.status {
             BnSyncStatus::Synced => {
-                if publish {
+                if publish.is_some() {
                     info!(bn_index = i, endpoint = %RedactedUrl(&endpoint), "BN is synced");
                 }
             }
@@ -194,11 +193,12 @@ pub async fn check_all_sync_statuses_publishing(
             }
             BnSyncStatus::Unknown => {}
         }
-        if publish {
+        if let Some(metrics) = publish {
             let tier = detail.tier(thresholds);
             // Issue 8.3 label hygiene — never put userinfo/path/query on /metrics.
             let endpoint_label = crate::metrics::endpoint_label(&endpoint);
-            metrics::definitions::RVC_BN_HEALTH_TIER
+            metrics
+                .bn_health_tier
                 .with_label_values(&[endpoint_label.as_str(), pool])
                 .set(tier.as_metric_value());
         }
@@ -238,7 +238,7 @@ pub type BetweenSyncPolls =
 /// Starts a background task that periodically polls sync status of all BNs.
 ///
 /// The task runs until the shutdown signal fires. Each poll updates
-/// `rvc_bn_health_tier` via [`check_all_sync_statuses`]. `after_poll` runs
+/// `rvc_bn_health_tier` via [`check_all_sync_statuses_publishing`]. `after_poll` runs
 /// after the status write and does not change those statuses.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn start_sync_monitor(
@@ -248,6 +248,7 @@ pub fn start_sync_monitor(
     interval: Duration,
     shutdown: tokio::sync::watch::Receiver<bool>,
     after_poll: Option<AfterSyncPoll>,
+    metrics: BnManagerMetrics,
 ) -> tokio::task::JoinHandle<()> {
     start_sync_monitor_publishing(
         clients,
@@ -257,7 +258,7 @@ pub fn start_sync_monitor(
         shutdown,
         after_poll,
         None,
-        true,
+        Some(metrics),
         crate::metrics::METRIC_POOL_MAIN,
     )
 }
@@ -276,16 +277,22 @@ pub fn start_sync_monitor_publishing(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     after_poll: Option<AfterSyncPoll>,
     between_polls: Option<BetweenSyncPolls>,
-    publish: bool,
+    publish: Option<BnManagerMetrics>,
     pool: &'static str,
 ) -> tokio::task::JoinHandle<()> {
     // detached: sync monitor; bootstrap registers the JoinHandle.
     tokio::spawn(async move {
         loop {
-            // `publish` is the free-function path. `BnManager` passes false and
+            // `publish` is the free-function path. `BnManager` passes None and
             // writes `pool` from its own re-check.
-            check_all_sync_statuses_publishing(&clients, &statuses, &thresholds, publish, pool)
-                .await;
+            check_all_sync_statuses_publishing(
+                &clients,
+                &statuses,
+                &thresholds,
+                publish.as_ref(),
+                pool,
+            )
+            .await;
             if let Some(after_poll) = &after_poll {
                 after_poll().await;
             }
@@ -783,6 +790,7 @@ mod tests {
             Duration::from_millis(50),
             shutdown_rx,
             None,
+            BnManagerMetrics::for_test(),
         );
 
         // Wait a bit for at least one poll
@@ -821,6 +829,7 @@ mod tests {
             Duration::from_millis(50),
             shutdown_rx,
             None,
+            BnManagerMetrics::for_test(),
         );
 
         // Wait for initial poll
@@ -1061,9 +1070,10 @@ mod tests {
 
     // -- DSR-2.2: rvc_bn_health_tier updates from sync poller --
 
-    fn health_tier_gauge(endpoint: &str) -> i64 {
+    fn health_tier_gauge(metrics: &BnManagerMetrics, endpoint: &str) -> i64 {
         let label = crate::metrics::endpoint_label(endpoint);
-        metrics::definitions::RVC_BN_HEALTH_TIER
+        metrics
+            .bn_health_tier
             .with_label_values(&[label.as_str(), crate::metrics::METRIC_POOL_MAIN])
             .get()
     }
@@ -1082,10 +1092,11 @@ mod tests {
         let statuses = new_shared_sync_statuses(1);
         let endpoint = clients[0].endpoint().to_string();
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
+        let metrics =
+            check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
 
         assert_eq!(
-            health_tier_gauge(&endpoint),
+            health_tier_gauge(&metrics, &endpoint),
             HealthTier::Synced.as_metric_value(),
             "synced BN /eth/v1/node/syncing must set rvc_bn_health_tier=1"
         );
@@ -1105,10 +1116,11 @@ mod tests {
         let statuses = new_shared_sync_statuses(1);
         let endpoint = clients[0].endpoint().to_string();
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
+        let metrics =
+            check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
 
         assert_eq!(
-            health_tier_gauge(&endpoint),
+            health_tier_gauge(&metrics, &endpoint),
             HealthTier::Unsynced.as_metric_value(),
             "syncing BN (large sync_distance) must set rvc_bn_health_tier=4"
         );
@@ -1126,6 +1138,7 @@ mod tests {
             .await;
         let clients = vec![make_client(&server.uri())];
         let label = crate::metrics::endpoint_label(clients[0].endpoint());
+        let metrics = BnManagerMetrics::for_test();
         let polled = Arc::new(tokio::sync::Notify::new());
         let after_poll: AfterSyncPoll = {
             let polled = Arc::clone(&polled);
@@ -1144,18 +1157,15 @@ mod tests {
             shutdown_rx,
             Some(after_poll),
             None,
-            true,
+            Some(metrics.clone()),
             crate::metrics::METRIC_POOL_PROPOSER,
         );
         polled.notified().await;
         shutdown_tx.send(true).expect("monitor running");
         handle.await.expect("monitor stops");
 
-        let tier = |pool: &str| {
-            metrics::definitions::RVC_BN_HEALTH_TIER
-                .with_label_values(&[label.as_str(), pool])
-                .get()
-        };
+        let tier =
+            |pool: &str| metrics.bn_health_tier.with_label_values(&[label.as_str(), pool]).get();
         assert_eq!(
             tier(crate::metrics::METRIC_POOL_PROPOSER),
             HealthTier::Synced.as_metric_value()
@@ -1178,9 +1188,15 @@ mod tests {
         let clients = vec![make_client(&server.uri())];
         let statuses = new_shared_sync_statuses(1);
         let endpoint = clients[0].endpoint().to_string();
+        let (metrics, thresholds) = (BnManagerMetrics::for_test(), TierThresholds::default());
+        let pool = crate::metrics::METRIC_POOL_MAIN;
+        let poll = || {
+            let publish = Some(&metrics);
+            check_all_sync_statuses_publishing(&clients, &statuses, &thresholds, publish, pool)
+        };
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
-        assert_eq!(health_tier_gauge(&endpoint), HealthTier::Synced.as_metric_value());
+        poll().await;
+        assert_eq!(health_tier_gauge(&metrics, &endpoint), HealthTier::Synced.as_metric_value());
 
         // Second poll: unsynced / syncing
         Mock::given(method("GET"))
@@ -1189,9 +1205,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
+        poll().await;
         assert_eq!(
-            health_tier_gauge(&endpoint),
+            health_tier_gauge(&metrics, &endpoint),
             HealthTier::Unsynced.as_metric_value(),
             "gauge must transition synced→unsynced when BN syncing endpoint flips"
         );
@@ -1204,9 +1220,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
+        poll().await;
         assert_eq!(
-            health_tier_gauge(&endpoint),
+            health_tier_gauge(&metrics, &endpoint),
             HealthTier::Synced.as_metric_value(),
             "gauge must transition unsynced→synced when BN reports synced again"
         );
@@ -1233,29 +1249,30 @@ mod tests {
         let clients = vec![make_client(&credentialed)];
         let statuses = new_shared_sync_statuses(1);
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
+        let metrics =
+            check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
 
         assert_eq!(
-            health_tier_gauge(&expected),
+            health_tier_gauge(&metrics, &expected),
             HealthTier::Synced.as_metric_value(),
             "gauge must be keyed on the sanitized endpoint"
         );
 
-        let series = crate::metrics::gather_health_tier_series();
-        let ours: Vec<&(String, i64)> = series
+        let series = crate::metrics::gauge_series(&metrics, "rvc_bn_health_tier");
+        let ours: Vec<_> = series
             .iter()
-            .filter(|(ep, _)| ep.contains("s3cretpw") || ep == &expected || ep.contains("user:"))
+            .filter(|(ep, ..)| ep.contains("s3cretpw") || ep == &expected || ep.contains("user:"))
             .collect();
         assert!(!ours.is_empty(), "credentialed URL must emit a series; got {series:?}");
-        for (ep, _) in &ours {
+        for (ep, ..) in &ours {
             assert_eq!(ep, &expected, "endpoint must be scheme://host:port without userinfo");
         }
         assert!(
-            !series.iter().any(|(ep, _)| ep.contains("s3cretpw")),
+            !series.iter().any(|(ep, ..)| ep.contains("s3cretpw")),
             "raw userinfo must not appear in rvc_bn_health_tier labels; got {series:?}"
         );
         assert!(
-            !series.iter().any(|(ep, _)| ep.as_str() == credentialed),
+            !series.iter().any(|(ep, ..)| ep.as_str() == credentialed),
             "raw credentialed URL must not be a label"
         );
     }
@@ -1275,9 +1292,10 @@ mod tests {
         let statuses = new_shared_sync_statuses(1);
         let endpoint = clients[0].endpoint().to_string();
 
-        check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
+        let metrics =
+            check_all_sync_statuses(&clients, &statuses, &TierThresholds::default()).await;
 
-        let tier = health_tier_gauge(&endpoint);
+        let tier = health_tier_gauge(&metrics, &endpoint);
         assert_ne!(
             tier,
             HealthTier::Unsynced.as_metric_value(),

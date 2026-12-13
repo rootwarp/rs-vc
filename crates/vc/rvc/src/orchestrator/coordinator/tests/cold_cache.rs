@@ -291,7 +291,7 @@ where
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let block_beacon = Arc::new(RecordingBlockBeacon::new(1, log.clone()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     validator_store.add_validator(ValidatorConfig::new(pubkey.to_bytes())).unwrap();

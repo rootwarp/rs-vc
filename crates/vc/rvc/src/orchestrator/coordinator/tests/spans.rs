@@ -117,7 +117,7 @@ async fn test_slot_processing_creates_root_and_phase_spans() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
 
@@ -193,7 +193,7 @@ async fn test_epoch_boundary_creates_epoch_span() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
 
@@ -436,7 +436,7 @@ async fn test_phase_spans_are_children_of_slot_process() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
 
@@ -523,7 +523,7 @@ async fn test_epoch_boundary_span_is_a_root_span() {
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let config = create_test_config();
 
@@ -708,7 +708,7 @@ fn t15_orchestrator(
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
     DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         duty_tracker,
@@ -970,7 +970,7 @@ async fn attestation_span_time_into_slot_includes_a_late_wake() {
     let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
-    let propagator = Arc::new(Propagator::new(Arc::new(MockSubmitter::new())));
+    let propagator = Arc::new(Propagator::for_test(Arc::new(MockSubmitter::new())));
     let (mut orchestrator, handle) = DutyOrchestrator::new(OrchestratorDeps::for_test(
         clock,
         duty_tracker,

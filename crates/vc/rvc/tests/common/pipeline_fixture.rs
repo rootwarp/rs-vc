@@ -1293,7 +1293,8 @@ fn finish_fixture(
     } else {
         RecordingSubmitter::forwarding(Arc::clone(&beacon_client))
     });
-    let propagator = Arc::new(Propagator::new(Arc::clone(&submitter) as Arc<RecordingSubmitter>));
+    let propagator =
+        Arc::new(Propagator::for_test(Arc::clone(&submitter) as Arc<RecordingSubmitter>));
 
     let mut map = HashMap::new();
     if preload && validator_count == 1 {

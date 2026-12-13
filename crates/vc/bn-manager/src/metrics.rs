@@ -1,13 +1,10 @@
 //! Beacon-node-manager metric families, registered on the registry of the caller.
 
-use std::sync::LazyLock;
-
 use beacon::BeaconMetrics;
 use common_metrics::{
     GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec, MetricsError,
     Opts, Registry,
 };
-use metrics::{define_int_counter, define_int_counter_vec, define_int_gauge_vec};
 
 /// `pool` label for the main beacon-node manager.
 pub const METRIC_POOL_MAIN: &str = "main";
@@ -15,120 +12,28 @@ pub const METRIC_POOL_MAIN: &str = "main";
 /// `pool` label for the proposer beacon-node manager.
 pub const METRIC_POOL_PROPOSER: &str = "proposer";
 
+/// `endpoint` of the one `rvc_bn_health_tier` child that registration creates,
+/// so a scrape before the first sync poll has a numeric sample (DSR-2.4).
+const UNCONFIGURED_ENDPOINT: &str = "unknown";
+
 /// Shared by `rvc_bn_capability_state`, `rvc_bn_health_tier`, and
 /// `RejectedByBeaconNode.bn` (issue #598).
 pub use beacon::endpoint_label;
 
-/// Counter for attestation outcomes.
-///
-/// Labels: `status` (`success`, `failed`, `skipped`).
-///
-/// `success` and `failed` count beacon node outcomes only: one for each
-/// attestation that a beacon node accepted or rejected in a submit response.
-/// This crate is the only writer of the two. A failure before a submit response
-/// does **not** increment this series. Examples are a sign error, an
-/// attestation-data fetch error, a submit timeout and a transport error. Slot
-/// accounting shows those failures (`AttestationOutcome::Failed`, slot summary
-/// logs). The signer counts its signs in `rvc_signer_attestation_signs_total`,
-/// and each refused sign in `rvc_signer_refusals_total{duty="attestation"}`.
-///
-/// `skipped` counts missed slots. `DutyOrchestrator::run_attestation_phase`
-/// writes it.
-pub static RVC_ATTESTATIONS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_attestations_total",
-        "Attestation submit outcomes (success/failed cover BN submit responses; \
-         orchestrator sign/fetch/timeout failures are not counted here)",
-        &["status"],
-    )
-});
-
-/// Health samples not applied because a success was skipped while the
-/// health-sample cap was full, or because the recorder queue did not accept
-/// the sample.
-///
-/// The publish itself still runs. A full pool still records an error or a
-/// timeout when the queue has room. A full queue drops the sample, including
-/// an error or a timeout, and does not block the attempt. The cap limits
-/// health recording, not sends.
-pub static RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL: LazyLock<IntCounter> = LazyLock::new(
-    || {
-        define_int_counter(
-        "rvc_bn_broadcast_drain_health_skipped_total",
-        "Broadcast health samples not recorded because the health-sample cap skipped a success, or because the recorder queue was full for a broadcast sample. When the queue is full, an error or a timeout sample can be dropped, and that drop is counted. The enqueue does not block the publish. A full pool still records an error or a timeout when the queue has room. The publish still runs. Best-of and fallback skips are rvc_bn_best_of_drain_health_skipped_total",
-    )
-    },
-);
-
-/// Best-of and fallback health samples that were not recorded.
-///
-/// A success is skipped when the shared 16-permit drain pool is full. A
-/// sample that does not fit on the shared recorder queue is also counted
-/// here, including an error or a hard reject. Broadcast skips stay on
-/// [`RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL`]. The pool is shared, so
-/// a full broadcast drain can cause a best-of success to land on this
-/// counter. The enqueue does not block the round.
-pub static RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    define_int_counter(
-        "rvc_bn_best_of_drain_health_skipped_total",
-        "Best-of and fallback health samples not recorded because the shared drain pool skipped a success, or because the recorder queue was full. A hard reject is still offered to the queue. Broadcast skips stay on rvc_bn_broadcast_drain_health_skipped_total. The pool is shared. The enqueue does not block the round",
-    )
-});
-
-/// Best-of produce rounds that returned at the soft deadline.
-///
-/// One increment when a block is in hand at the soft deadline, or when the
-/// first in-hand block arrives after it. A round that finishes every attempt
-/// before the soft deadline is not counted. A round with no budget is not
-/// counted.
-pub static RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    define_int_counter(
-            "rvc_bn_produce_soft_deadline_returns_total",
-            "Best-of produce rounds that returned because a block was in hand at the soft deadline, or because the first in-hand block arrived after it. A round that finishes every attempt before the soft deadline is not counted",
-        )
-});
-
-/// Broadcast attempts that waited because the beacon node was already at
-/// [`crate::MAX_INFLIGHT_PER_BN`].
-///
-/// One increment per wait, labelled by [`endpoint_label`]. A free permit
-/// does not increment this. The send still runs once a permit is free, or
-/// the attempt times out at its budget without starting the HTTP call.
-/// The overflow gauge stays [`RVC_BN_BROADCAST_OVERFLOW_DRAINS`].
-pub static RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    define_int_counter_vec(
-        "rvc_bn_broadcast_inflight_waits_total",
-        "Broadcast attempts that waited for a per-beacon-node in-flight permit. Label endpoint is the redacted beacon endpoint. The cap is 2 times the default publish concurrency (4). A wait is not a skip. The HTTP call starts after a permit is acquired, or the attempt times out at its budget without starting",
-        &["endpoint"],
-    )
-});
-
-/// In-flight overflow publishes, one series per redacted beacon endpoint.
-///
-/// The 16-permit health-sample cap limits health recording, not sends. A
-/// publish past that cap still runs. The gauge drops when that HTTP call
-/// finishes, before the health sample is queued. The `endpoint` label is
-/// [`endpoint_label`] (`scheme://host:port`, userinfo and path stripped) so
-/// a slow beacon node's backlog is visible. Each publish ends at that
-/// attempt's budget, or at the beacon client's HTTP timeout when no budget
-/// is set. Sends are also capped by [`crate::MAX_INFLIGHT_PER_BN`].
-pub static RVC_BN_BROADCAST_OVERFLOW_DRAINS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    define_int_gauge_vec(
-        "rvc_bn_broadcast_overflow_drains",
-        "In-flight broadcast publishes past the health-sample cap, by redacted endpoint. The gauge drops when the HTTP call finishes, or when that attempt is cancelled or panics. The cap limits health recording, not sends. Each publish ends at the attempt budget, or at the HTTP client timeout when no budget is set",
-        &["endpoint"],
-    )
-});
+/// `status` label values for [`BnManagerMetrics::attestations`].
+pub mod attestation_status {
+    pub const SUCCESS: &str = "success";
+    pub const FAILED: &str = "failed";
+    pub const SKIPPED: &str = "skipped";
+}
 
 /// Handles to the beacon-node-manager families of one [`Registry`].
 ///
-/// The owner of a registry calls [`Self::register`] once and gives the handles to
-/// each [`BnManager`](crate::BnManager) that reports there. A clone shares the
-/// same series. The help text of a family says what it counts. Each `endpoint`
-/// label is an [`endpoint_label`].
-///
-/// The families of `fan_out`, `sync_status` and `submit` are not here yet. Until
-/// #1658 moves them, they stay on the process-global registry.
+/// The crate holds no process-global metric state. The owner of a registry
+/// calls [`Self::register`] once and gives the handles to each
+/// [`BnManager`](crate::BnManager) and [`Propagator`](crate::Propagator) that
+/// reports there. A clone shares the same series. The help text of a family
+/// says what it counts. Each `endpoint` label is an [`endpoint_label`].
 ///
 /// ```
 /// use common_metrics::Registry;
@@ -143,6 +48,10 @@ pub static RVC_BN_BROADCAST_OVERFLOW_DRAINS: LazyLock<IntGaugeVec> = LazyLock::n
 #[derive(Debug, Clone)]
 pub struct BnManagerMetrics {
     beacon: BeaconMetrics,
+    attestations: IntCounterVec,
+    /// Cleared when a node is revoked. `pool` is `main` or `proposer`.
+    pub(crate) bn_health_tier: IntGaugeVec,
+    pub(crate) bn_admitted: IntGaugeVec,
     proposer_bn_health_score: GaugeVec,
     /// Fed by the operations of [`is_proposer_block_production_op`].
     pub(crate) proposer_bn_latency_ms: HistogramVec,
@@ -155,11 +64,23 @@ pub struct BnManagerMetrics {
     /// `RevokedInFlight`. `docs/decisions/doppelganger-revoked-live-answer.md`
     /// records why a live answer is also dropped.
     pub(crate) doppelganger_liveness_revoked_in_flight: IntCounterVec,
+    /// The cap limits health recording, not sends.
+    pub(crate) broadcast_drain_health_skipped: IntCounter,
+    /// The drain pool is shared, so a full broadcast drain can cause a best-of
+    /// success to land on this counter.
+    pub(crate) best_of_drain_health_skipped: IntCounter,
     /// One increment per hard reject on best-of, its drain, and the unsynced
     /// fallback, and per fallback body that passes `accept` and misses the
     /// primary parent.
     pub(crate) produce_candidates_rejected: IntCounterVec,
+    /// A round with no budget is not counted.
+    pub(crate) produce_soft_deadline_returns: IntCounter,
     pub(crate) produce_fallback: IntCounter,
+    /// One increment per wait for one of the [`crate::MAX_INFLIGHT_PER_BN`]
+    /// permits. A free permit does not increment this.
+    pub(crate) broadcast_inflight_waits: IntCounterVec,
+    /// The gauge drops before the health sample is queued.
+    pub(crate) broadcast_overflow_drains: IntGaugeVec,
     /// A pass whose spec or genesis read fails, times out, or does not parse adds
     /// one. A match or a mismatch sets it to zero.
     pub(crate) identity_unverified_passes: IntGaugeVec,
@@ -178,6 +99,7 @@ impl BnManagerMetrics {
     /// [`MetricsError::DuplicateMetric`] when `registry` already holds one of
     /// the families. Clone the first handles to share them.
     pub fn register(registry: &Registry) -> Result<Self, MetricsError> {
+        let beacon = BeaconMetrics::register(registry)?;
         let counter = |opts: Opts| {
             let family = IntCounter::with_opts(opts)?;
             registry.register(family.clone())?;
@@ -193,6 +115,15 @@ impl BnManagerMetrics {
             registry.register(family.clone())?;
             Ok::<_, MetricsError>(family)
         };
+        let bn_health_tier = gauge_vec(
+            Opts::new(
+                "rvc_bn_health_tier",
+                "Health tier of each beacon node (1=synced, 2=small-lag, 3=large-lag, 4=unsynced)",
+            ),
+            &["endpoint", "pool"],
+        )?;
+        // `rvc_bn_admitted` gets no such child: it would look like a real node.
+        let _ = bn_health_tier.with_label_values(&[UNCONFIGURED_ENDPOINT, METRIC_POOL_MAIN]);
         let proposer_bn_health_score = GaugeVec::new(
             Opts::new("rvc_proposer_bn_health_score", "Health score of proposer beacon nodes")
                 .const_label("pool", METRIC_POOL_PROPOSER),
@@ -210,7 +141,22 @@ impl BnManagerMetrics {
         )?;
         registry.register(proposer_bn_latency_ms.clone())?;
         Ok(Self {
-            beacon: BeaconMetrics::register(registry)?,
+            beacon,
+            attestations: counter_vec(
+                Opts::new(
+                    "rvc_attestations_total",
+                    "Attestation submit outcomes (success/failed cover BN submit responses; orchestrator sign/fetch/timeout failures are not counted here)",
+                ),
+                &["status"],
+            )?,
+            bn_health_tier,
+            bn_admitted: gauge_vec(
+                Opts::new(
+                    "rvc_bn_admitted",
+                    "1 when the beacon node is admitted for duties, 0 when admission is revoked or not yet granted",
+                ),
+                &["endpoint", "pool"],
+            )?,
             proposer_bn_health_score,
             proposer_bn_latency_ms,
             doppelganger_not_live_unwitnessed: counter_vec(
@@ -227,6 +173,14 @@ impl BnManagerMetrics {
                 ),
                 &["endpoint"],
             )?,
+            broadcast_drain_health_skipped: counter(Opts::new(
+                "rvc_bn_broadcast_drain_health_skipped_total",
+                "Broadcast health samples not recorded because the health-sample cap skipped a success, or because the recorder queue was full for a broadcast sample. When the queue is full, an error or a timeout sample can be dropped, and that drop is counted. The enqueue does not block the publish. A full pool still records an error or a timeout when the queue has room. The publish still runs. Best-of and fallback skips are rvc_bn_best_of_drain_health_skipped_total",
+            ))?,
+            best_of_drain_health_skipped: counter(Opts::new(
+                "rvc_bn_best_of_drain_health_skipped_total",
+                "Best-of and fallback health samples not recorded because the shared drain pool skipped a success, or because the recorder queue was full. A hard reject is still offered to the queue. Broadcast skips stay on rvc_bn_broadcast_drain_health_skipped_total. The pool is shared. The enqueue does not block the round",
+            ))?,
             produce_candidates_rejected: counter_vec(
                 Opts::new(
                     "rvc_bn_produce_candidates_rejected_total",
@@ -234,10 +188,28 @@ impl BnManagerMetrics {
                 ),
                 &["reason"],
             )?,
+            produce_soft_deadline_returns: counter(Opts::new(
+                "rvc_bn_produce_soft_deadline_returns_total",
+                "Best-of produce rounds that returned because a block was in hand at the soft deadline, or because the first in-hand block arrived after it. A round that finishes every attempt before the soft deadline is not counted",
+            ))?,
             produce_fallback: counter(Opts::new(
                 "rvc_bn_produce_fallback_total",
                 "Unsynced proposal fallback rounds that started an attempt. A round with no candidate above the health floor is not counted. A deadline already closed before the first attempt is not counted",
             ))?,
+            broadcast_inflight_waits: counter_vec(
+                Opts::new(
+                    "rvc_bn_broadcast_inflight_waits_total",
+                    "Broadcast attempts that waited for a per-beacon-node in-flight permit. Label endpoint is the redacted beacon endpoint. The cap is 2 times the default publish concurrency (4). A wait is not a skip. The HTTP call starts after a permit is acquired, or the attempt times out at its budget without starting",
+                ),
+                &["endpoint"],
+            )?,
+            broadcast_overflow_drains: gauge_vec(
+                Opts::new(
+                    "rvc_bn_broadcast_overflow_drains",
+                    "In-flight broadcast publishes past the health-sample cap, by redacted endpoint. The gauge drops when the HTTP call finishes, or when that attempt is cancelled or panics. The cap limits health recording, not sends. Each publish ends at the attempt budget, or at the HTTP client timeout when no budget is set",
+                ),
+                &["endpoint"],
+            )?,
             identity_unverified_passes: gauge_vec(
                 Opts::new(
                     "rvc_bn_identity_unverified_passes",
@@ -268,6 +240,23 @@ impl BnManagerMetrics {
     /// reports on the same registry takes a clone of these.
     pub fn beacon_metrics(&self) -> &BeaconMetrics {
         &self.beacon
+    }
+
+    /// Attestation outcomes. Label `status` is an [`attestation_status`] value.
+    ///
+    /// `success` and `failed` count beacon node outcomes only: one for each
+    /// attestation that a beacon node accepted or rejected in a submit response.
+    /// [`Propagator`](crate::Propagator) is the only writer of the two. A failure
+    /// before a submit response does **not** increment this series. Examples are
+    /// a sign error, an attestation-data fetch error, a submit timeout and a
+    /// transport error. Slot accounting shows those failures
+    /// (`AttestationOutcome::Failed`, slot summary logs). The signer counts its
+    /// signs in `rvc_signer_attestation_signs_total`, and each refused sign in
+    /// `rvc_signer_refusals_total{duty="attestation"}`.
+    ///
+    /// `skipped` counts missed slots. The orchestrator of the propagator writes it.
+    pub fn attestations(&self) -> &IntCounterVec {
+        &self.attestations
     }
 
     /// `rvc_proposer_bn_health_score`. No code in this workspace writes it yet.
@@ -315,97 +304,162 @@ pub(crate) fn gauge_series(metrics: &BnManagerMetrics, name: &str) -> Vec<(Strin
         .collect()
 }
 
-/// Boot registration of the families that are not in [`BnManagerMetrics`] yet.
-pub fn init() {
-    LazyLock::force(&RVC_ATTESTATIONS_TOTAL);
-    LazyLock::force(&RVC_BN_BROADCAST_DRAIN_HEALTH_SKIPPED_TOTAL);
-    LazyLock::force(&RVC_BN_BEST_OF_DRAIN_HEALTH_SKIPPED_TOTAL);
-    LazyLock::force(&RVC_BN_PRODUCE_SOFT_DEADLINE_RETURNS_TOTAL);
-    LazyLock::force(&RVC_BN_BROADCAST_INFLIGHT_WAITS_TOTAL);
-    LazyLock::force(&RVC_BN_BROADCAST_OVERFLOW_DRAINS);
-}
-
-#[cfg(test)]
-pub(crate) fn gather_health_tier_series() -> Vec<(String, i64)> {
-    let gathered = metrics::REGISTRY.gather();
-    let Some(mf) = gathered.iter().find(|m| m.name() == "rvc_bn_health_tier") else {
-        return Vec::new();
-    };
-    mf.get_metric()
-        .iter()
-        .filter_map(|metric| {
-            let endpoint = metric.get_label().iter().find_map(|label| {
-                (label.name() == "endpoint").then(|| label.value().to_string())
-            })?;
-            Some((endpoint, metric.get_gauge().get_value() as i64))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Pins the name, the type and the labels of each family on the registry of
-    /// the caller. A family with no sample is not on the scrape.
+    /// Pins the name, the help, the type and the labels of each family on the
+    /// registry of the caller. A family with no sample is not on the scrape.
     #[test]
     fn register_declares_every_family_on_the_given_registry() {
         let registry = Registry::new();
         let metrics = BnManagerMetrics::register(&registry).expect("register");
+        assert!(gauge_series(&metrics, "rvc_bn_admitted").is_empty(), "no placeholder node");
+
         metrics.beacon_metrics().bn_capability_state().with_label_values(&["e", "c"]).set(1);
+        metrics.attestations().with_label_values(&[attestation_status::SKIPPED]).inc();
+        metrics.bn_admitted.with_label_values(&["e", METRIC_POOL_MAIN]).set(1);
         metrics.proposer_bn_health_score().with_label_values(&["e"]).set(0.5);
+        metrics.proposer_bn_latency_ms.with_label_values(&["e"]).observe(30.0);
         metrics.doppelganger_not_live_unwitnessed.with_label_values(&["e"]).inc();
         metrics.doppelganger_liveness_revoked_in_flight.with_label_values(&["e"]).inc();
+        metrics.broadcast_drain_health_skipped.inc();
+        metrics.best_of_drain_health_skipped.inc();
         metrics.produce_candidates_rejected.with_label_values(&["slot"]).inc();
+        metrics.produce_soft_deadline_returns.inc();
         metrics.produce_fallback.inc();
-        metrics.identity_unverified_passes.with_label_values(&["e", "main"]).set(2);
-        metrics.transient_revocations.with_label_values(&["e", "main"]).inc();
+        metrics.broadcast_inflight_waits.with_label_values(&["e"]).inc();
+        metrics.broadcast_overflow_drains.with_label_values(&["e"]).set(1);
+        metrics.identity_unverified_passes.with_label_values(&["e", METRIC_POOL_MAIN]).set(2);
+        metrics.transient_revocations.with_label_values(&["e", METRIC_POOL_MAIN]).inc();
 
         let scrape = registry.encode().expect("encode");
-        for (kind, sample) in [
-            ("gauge", r#"rvc_bn_capability_state{endpoint="e",capability="c"} 1"#),
-            ("gauge", r#"rvc_proposer_bn_health_score{pool="proposer",endpoint="e"} 0.5"#),
-            ("counter", r#"rvc_doppelganger_not_live_unwitnessed_total{endpoint="e"} 1"#),
-            ("counter", r#"rvc_doppelganger_liveness_revoked_in_flight_total{endpoint="e"} 1"#),
-            ("counter", r#"rvc_bn_produce_candidates_rejected_total{reason="slot"} 1"#),
-            ("counter", "rvc_bn_produce_fallback_total 1"),
-            ("gauge", r#"rvc_bn_identity_unverified_passes{endpoint="e",pool="main"} 2"#),
-            ("counter", r#"rvc_bn_transient_revocations_total{endpoint="e",pool="main"} 1"#),
-        ] {
+        let families = [
+            (
+                "gauge",
+                r#"rvc_bn_capability_state{endpoint="e",capability="c"} 1"#,
+                "Whether a beacon node can serve a capability (1=capable, 0=incapable)",
+            ),
+            (
+                "counter",
+                r#"rvc_attestations_total{status="skipped"} 1"#,
+                "Attestation submit outcomes (success/failed cover BN submit responses; orchestrator sign/fetch/timeout failures are not counted here)",
+            ),
+            (
+                "gauge",
+                r#"rvc_bn_health_tier{endpoint="unknown",pool="main"} 0"#,
+                "Health tier of each beacon node (1=synced, 2=small-lag, 3=large-lag, 4=unsynced)",
+            ),
+            (
+                "gauge",
+                r#"rvc_bn_admitted{endpoint="e",pool="main"} 1"#,
+                "1 when the beacon node is admitted for duties, 0 when admission is revoked or not yet granted",
+            ),
+            (
+                "gauge",
+                r#"rvc_proposer_bn_health_score{pool="proposer",endpoint="e"} 0.5"#,
+                "Health score of proposer beacon nodes",
+            ),
+            (
+                "counter",
+                r#"rvc_doppelganger_not_live_unwitnessed_total{endpoint="e"} 1"#,
+                "Doppelganger liveness answers with a not-live entry that did not count, because the beacon node was not a synced witness or its admission moved before the merge. Label endpoint is the redacted beacon endpoint. A live entry in the same answer still counts",
+            ),
+            (
+                "counter",
+                r#"rvc_doppelganger_liveness_revoked_in_flight_total{endpoint="e"} 1"#,
+                "Doppelganger liveness results dropped because the admission of the beacon node moved while the request was in flight. The result is not read, thus a live answer is also dropped. Label endpoint is the redacted beacon endpoint",
+            ),
+            (
+                "counter",
+                "rvc_bn_broadcast_drain_health_skipped_total 1",
+                "Broadcast health samples not recorded because the health-sample cap skipped a success, or because the recorder queue was full for a broadcast sample. When the queue is full, an error or a timeout sample can be dropped, and that drop is counted. The enqueue does not block the publish. A full pool still records an error or a timeout when the queue has room. The publish still runs. Best-of and fallback skips are rvc_bn_best_of_drain_health_skipped_total",
+            ),
+            (
+                "counter",
+                "rvc_bn_best_of_drain_health_skipped_total 1",
+                "Best-of and fallback health samples not recorded because the shared drain pool skipped a success, or because the recorder queue was full. A hard reject is still offered to the queue. Broadcast skips stay on rvc_bn_broadcast_drain_health_skipped_total. The pool is shared. The enqueue does not block the round",
+            ),
+            (
+                "counter",
+                r#"rvc_bn_produce_candidates_rejected_total{reason="slot"} 1"#,
+                "Produce candidates dropped before return. A fee-only penalty is not counted. Health does not move. Label reason is fork, unreadable, slot, proposer, parent, fee, shape, or fallback_parent. fallback_parent passed the hard checks and missed the primary parent on fallback",
+            ),
+            (
+                "counter",
+                "rvc_bn_produce_soft_deadline_returns_total 1",
+                "Best-of produce rounds that returned because a block was in hand at the soft deadline, or because the first in-hand block arrived after it. A round that finishes every attempt before the soft deadline is not counted",
+            ),
+            (
+                "counter",
+                "rvc_bn_produce_fallback_total 1",
+                "Unsynced proposal fallback rounds that started an attempt. A round with no candidate above the health floor is not counted. A deadline already closed before the first attempt is not counted",
+            ),
+            (
+                "counter",
+                r#"rvc_bn_broadcast_inflight_waits_total{endpoint="e"} 1"#,
+                "Broadcast attempts that waited for a per-beacon-node in-flight permit. Label endpoint is the redacted beacon endpoint. The cap is 2 times the default publish concurrency (4). A wait is not a skip. The HTTP call starts after a permit is acquired, or the attempt times out at its budget without starting",
+            ),
+            (
+                "gauge",
+                r#"rvc_bn_broadcast_overflow_drains{endpoint="e"} 1"#,
+                "In-flight broadcast publishes past the health-sample cap, by redacted endpoint. The gauge drops when the HTTP call finishes, or when that attempt is cancelled or panics. The cap limits health recording, not sends. Each publish ends at the attempt budget, or at the HTTP client timeout when no budget is set",
+            ),
+            (
+                "gauge",
+                r#"rvc_bn_identity_unverified_passes{endpoint="e",pool="main"} 2"#,
+                "Consecutive admission re-check passes of the beacon node with no chain identity evidence. Zero after a pass or a reconnect probe that verified the identity. The third pass revokes an admitted node",
+            ),
+            (
+                "counter",
+                r#"rvc_bn_transient_revocations_total{endpoint="e",pool="main"} 1"#,
+                "Beacon nodes revoked after consecutive identity re-check passes with no evidence (timeout, HTTP error, or unparsable value). Labels endpoint (redacted) and pool. A matching re-check admits the node again",
+            ),
+        ];
+        for (kind, sample, help) in families {
             let name = sample.split(['{', ' ']).next().expect("name").trim_end_matches("_total");
-            assert!(scrape.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {scrape}");
-            assert!(scrape.contains(&format!("\n{sample}\n")), "{sample}: {scrape}");
+            let text = format!("# HELP {name} {help}.\n# TYPE {name} {kind}\n{sample}\n");
+            assert!(scrape.contains(&text), "{text}{scrape}");
         }
+        let mut latency = String::from(
+            "# HELP rvc_proposer_bn_latency_ms Latency of proposer beacon node requests in milliseconds.\n\
+             # TYPE rvc_proposer_bn_latency_ms histogram\n\
+             rvc_proposer_bn_latency_ms_sum{pool=\"proposer\",endpoint=\"e\"} 30.0\n\
+             rvc_proposer_bn_latency_ms_count{pool=\"proposer\",endpoint=\"e\"} 1\n",
+        );
+        let bounds = [
+            ("5.0", 0),
+            ("10.0", 0),
+            ("25.0", 0),
+            ("50.0", 1),
+            ("100.0", 1),
+            ("250.0", 1),
+            ("500.0", 1),
+            ("1000.0", 1),
+            ("2500.0", 1),
+            ("+Inf", 1),
+        ];
+        for (le, count) in bounds {
+            latency += &format!(
+                "rvc_proposer_bn_latency_ms_bucket\
+                 {{pool=\"proposer\",le=\"{le}\",endpoint=\"e\"}} {count}\n"
+            );
+        }
+        assert!(scrape.contains(&latency), "{latency}{scrape}");
+        assert_eq!(scrape.matches("# TYPE ").count(), families.len() + 1, "{scrape}");
+    }
+
+    /// The beacon client families register first, so a registry that already
+    /// holds them gets none of the other families.
+    #[test]
+    fn register_adds_no_family_when_the_beacon_families_are_already_there() {
+        let registry = Registry::new();
+        BeaconMetrics::register(&registry).expect("first registration");
         assert!(matches!(
             BnManagerMetrics::register(&registry),
-            Err(MetricsError::DuplicateMetric { .. })
+            Err(MetricsError::DuplicateMetric { name }) if name == "rvc_bn_capability_state"
         ));
-    }
-
-    #[test]
-    fn init_twice_does_not_panic() {
-        super::init();
-        super::init();
-    }
-
-    /// Each family of this file is forced in `init`, so a new family cannot
-    /// skip the boot registration.
-    #[test]
-    fn init_forces_every_family_of_this_file() {
-        let src = include_str!("metrics.rs");
-        let body_start = src.find("pub fn init() {").expect("init");
-        let body = &src[body_start..body_start + src[body_start..].find("\n}\n").expect("end")];
-        let families: Vec<&str> = src
-            .lines()
-            .filter_map(|line| line.strip_prefix("pub static "))
-            .filter_map(|rest| rest.split(':').next())
-            .collect();
-        assert!(families.len() >= 6, "the scan finds the families: {families:?}");
-        let missing: Vec<&&str> = families
-            .iter()
-            .filter(|name| !body.contains(&format!("LazyLock::force(&{name});")))
-            .collect();
-        assert!(missing.is_empty(), "init does not force {missing:?}");
+        assert_eq!(registry.encode().expect("encode"), "# EOF\n");
     }
 
     #[test]

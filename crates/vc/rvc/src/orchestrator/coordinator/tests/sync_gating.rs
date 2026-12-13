@@ -31,7 +31,7 @@ async fn build_sync_test_orchestrator(
     let pubkey_map = Arc::new(parking_lot::RwLock::new(map));
 
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
 
     let validator_store = Arc::new(ValidatorStore::new([0xaau8; 20], 30_000_000));
     // D-3 fail-closed: register the loaded validator so the per-validator
@@ -77,7 +77,7 @@ fn test_sync_enabled_defaults_to_true() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
 
@@ -116,7 +116,7 @@ fn test_set_sync_enabled_toggles_flag() {
     let signer =
         Arc::new(SignerService::for_test(composite, slashing_db).with_enablement(always_enabled()));
     let submitter = Arc::new(MockSubmitter::new());
-    let propagator = Arc::new(Propagator::new(submitter));
+    let propagator = Arc::new(Propagator::for_test(submitter));
     let pubkey_map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
     let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, Duration::from_secs(12), 32));
 

@@ -152,7 +152,7 @@ mod tests {
     use metrics::definitions::RVC_MONITORING_PUSH_FAILURES_TOTAL;
 
     use crate::metrics::{
-        attestation_status, attestation_trigger_source, RVC_ATTESTATIONS_TOTAL,
+        attestation_status, attestation_trigger_source, BN_MANAGER_METRICS,
         RVC_ATTESTATION_TRIGGER_TOTAL,
     };
     use tokio::sync::MutexGuard;
@@ -458,8 +458,10 @@ mod tests {
     #[traced_test]
     async fn test_no_error_log_or_failure_metric_on_drop_or_failover() {
         let _guard = trigger_metric_lock().await;
-        let failed_before =
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).get();
+        let failed_before = BN_MANAGER_METRICS
+            .attestations()
+            .with_label_values(&[attestation_status::FAILED])
+            .get();
         let push_fail_before = RVC_MONITORING_PUSH_FAILURES_TOTAL.get();
 
         let (bridge, gate) = HeadEventGate::pair();
@@ -481,7 +483,10 @@ mod tests {
 
         assert!(!logs_contain("ERROR"), "C7: drop/failover must not error-log");
         assert_eq!(
-            RVC_ATTESTATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).get(),
+            BN_MANAGER_METRICS
+                .attestations()
+                .with_label_values(&[attestation_status::FAILED])
+                .get(),
             failed_before,
             "C7: drop/failover must not increment attestation failures"
         );

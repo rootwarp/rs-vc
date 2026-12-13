@@ -1049,7 +1049,7 @@ impl ServiceBuilder {
         &self,
         submitter: Arc<S>,
     ) -> Arc<Propagator<S>> {
-        let propagator = Propagator::new(submitter);
+        let propagator = Propagator::new(submitter, BN_MANAGER_METRICS.clone());
         info!("Created propagator service");
         Arc::new(propagator)
     }
@@ -2780,6 +2780,38 @@ mod tests {
             let sample = format!("rvc_bn_capability_state{{endpoint=\"{endpoint}\"");
             assert!(scrape.contains(&sample), "{endpoint} is not on the scrape: {scrape}");
         }
+    }
+
+    /// A propagator on other handles loses its outcomes: no scrape reads them.
+    #[tokio::test]
+    async fn the_propagator_reports_on_the_served_registry() {
+        let submitter = bn_manager::MockBeaconNodeClient::new()
+            .with_submit_attestation(|_| Ok(beacon::SubmitAttestationResult::Success));
+        let submitter = Arc::new(submitter);
+        let propagator = ServiceBuilder::new(create_minimal_config()).build_propagator(submitter);
+        let accepted = || {
+            let scrape = metrics::REGISTRY.encode().expect("encode");
+            let sample = "rvc_attestations_total{status=\"success\"} ";
+            let value = scrape.lines().find_map(|line| line.strip_prefix(sample));
+            value.map_or(0, |value| value.parse::<u64>().expect("a count"))
+        };
+        let before = accepted();
+        let checkpoint = beacon::Checkpoint { epoch: "1".into(), root: "0x00".into() };
+        let data = beacon::AttestationData {
+            slot: "32".into(),
+            index: "0".into(),
+            beacon_block_root: "0x00".into(),
+            source: checkpoint.clone(),
+            target: checkpoint,
+        };
+        let batch = beacon::VersionedAttestation::Electra(vec![beacon::SingleAttestation {
+            committee_index: 0,
+            attester_index: 1,
+            data,
+            signature: "0x00".into(),
+        }]);
+        propagator.propagate(&batch).await.expect("the mock accepts the batch");
+        assert!(accepted() > before, "the outcome is not on the scrape");
     }
 
     /// H-12: main + proposer pool construction must forward `beacon_max_body_bytes`
