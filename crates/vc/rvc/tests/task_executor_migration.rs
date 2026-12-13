@@ -31,7 +31,7 @@ fn empty_pubkey_map() -> rvc::orchestrator::PubkeyMap {
 /// Every background helper that is exercised here registers under a known name.
 #[tokio::test]
 async fn test_every_background_task_is_registered_by_name() {
-    let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+    let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
     let config = Config {
         metrics_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -69,6 +69,7 @@ async fn test_every_background_task_is_registered_by_name() {
         SlashedAction::DisableOnly,
         &executor,
         12_000,
+        &rvc::metrics::RvcMetrics::for_test(),
     );
 
     let names = executor.registered_names();
@@ -84,7 +85,7 @@ async fn test_every_background_task_is_registered_by_name() {
 /// A panicking Background-tier task produces [`ShutdownReason::Failure`] (ARCH-P1-4).
 #[tokio::test]
 async fn test_panicking_background_task_triggers_reasoned_shutdown() {
-    let (executor, mut rx) = TaskExecutor::new(CancellationToken::new());
+    let (executor, mut rx) = TaskExecutor::for_test(CancellationToken::new());
     executor.spawn("panic_probe", ShutdownTier::Background, async {
         panic!("injected panic for ARCH-2g");
     });
@@ -103,7 +104,7 @@ async fn test_panicking_background_task_triggers_reasoned_shutdown() {
 /// integration tests that share the `slashing_monitor` label).
 #[tokio::test]
 async fn test_disabled_slashing_monitor_registers_no_task() {
-    let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+    let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
     spawn_slashing_monitor(
         Arc::new(bn_manager::MockBeaconNodeClient::new()),
@@ -111,6 +112,7 @@ async fn test_disabled_slashing_monitor_registers_no_task() {
         SlashedAction::None,
         &executor,
         12_000,
+        &rvc::metrics::RvcMetrics::for_test(),
     );
 
     assert!(executor.registered_names().is_empty(), "disabled slashing must register no task");

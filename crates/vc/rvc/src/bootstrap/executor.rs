@@ -17,12 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use metrics::definitions::{task_exit_outcome, RVC_TASKS_RUNNING, RVC_TASK_EXITS_TOTAL};
+use metrics::definitions::task_exit_outcome;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
+
+use crate::metrics::RvcMetrics;
 
 /// Drain order. Lower tiers drain first; each tier is fully drained (or its
 /// budget expires) before the next begins.
@@ -176,17 +178,24 @@ pub struct TaskExecutor {
     /// here. The future is not started until that point. It is not an
     /// executor task, so it is not in the spawn census.
     after_orchestrator: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    /// Holder of `rvc_tasks_running` and `rvc_task_exits_total`. The `Arc`
+    /// keeps the executor small, because boot moves it by value.
+    metrics: Arc<RvcMetrics>,
 }
 
 impl TaskExecutor {
-    /// Build an executor bound to the process shutdown token.
+    /// Build an executor bound to the process shutdown token. It counts its
+    /// tasks on `metrics`.
     ///
     /// Returns the executor and the single `ShutdownReason` receiver, which the
     /// composition root selects on alongside `shutdown_signal()`.
     ///
     /// The reason channel is bounded (`mpsc::channel(8)`); monitors use `try_send`
     /// only so panic reporting can never block (C9 anchor 6).
-    pub fn new(token: CancellationToken) -> (Self, mpsc::Receiver<ShutdownReason>) {
+    pub fn new(
+        token: CancellationToken,
+        metrics: &RvcMetrics,
+    ) -> (Self, mpsc::Receiver<ShutdownReason>) {
         let (shutdown_tx, shutdown_rx) = mpsc::channel(8);
         let executor = Self {
             token,
@@ -196,8 +205,15 @@ impl TaskExecutor {
             exits: Arc::new(Mutex::new(Vec::new())),
             finished: tokio::sync::watch::channel(0).0,
             after_orchestrator: Mutex::new(None),
+            metrics: Arc::new(metrics.clone()),
         };
         (executor, shutdown_rx)
+    }
+
+    /// [`Self::new`] with handles on a registry of its own, for a test.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(token: CancellationToken) -> (Self, mpsc::Receiver<ShutdownReason>) {
+        Self::new(token, &RvcMetrics::for_test())
     }
 
     /// Run `fut` after the Orchestrator tier has drained and before Background.
@@ -279,7 +295,8 @@ impl TaskExecutor {
         let tx = self.shutdown_tx.clone();
         let exits = Arc::clone(&self.exits);
         let finished = self.finished.clone();
-        RVC_TASKS_RUNNING.with_label_values(&[name]).inc();
+        let metrics = Arc::clone(&self.metrics);
+        metrics.tasks_running.with_label_values(&[name]).inc();
         let monitor = tokio::spawn(async move {
             let outcome = match handle.await {
                 Ok(_) => task_exit_outcome::OK,
@@ -289,8 +306,8 @@ impl TaskExecutor {
                 }
                 Err(_) => task_exit_outcome::CANCELLED,
             };
-            RVC_TASKS_RUNNING.with_label_values(&[name]).dec();
-            RVC_TASK_EXITS_TOTAL.with_label_values(&[name, outcome]).inc();
+            metrics.tasks_running.with_label_values(&[name]).dec();
+            metrics.task_exits.with_label_values(&[name, outcome]).inc();
             exits.lock().push((name, outcome));
             finished.send_modify(|count| *count = count.saturating_add(1));
         });
@@ -334,7 +351,8 @@ impl TaskExecutor {
         let tx = self.shutdown_tx.clone();
         let exits = Arc::clone(&self.exits);
         let finished = self.finished.clone();
-        RVC_TASKS_RUNNING.with_label_values(&[name]).inc();
+        let metrics = Arc::clone(&self.metrics);
+        metrics.tasks_running.with_label_values(&[name]).inc();
         let monitor = tokio::spawn(async move {
             let outcome = match handle.await {
                 Ok(Ok(_)) => task_exit_outcome::OK,
@@ -349,8 +367,8 @@ impl TaskExecutor {
                 }
                 Err(_) => task_exit_outcome::CANCELLED,
             };
-            RVC_TASKS_RUNNING.with_label_values(&[name]).dec();
-            RVC_TASK_EXITS_TOTAL.with_label_values(&[name, outcome]).inc();
+            metrics.tasks_running.with_label_values(&[name]).dec();
+            metrics.task_exits.with_label_values(&[name, outcome]).inc();
             exits.lock().push((name, outcome));
             finished.send_modify(|count| *count = count.saturating_add(1));
         });
@@ -562,35 +580,26 @@ mod tests {
     use std::io;
     use std::time::Duration;
 
-    fn running_gauge(name: &str) -> i64 {
-        RVC_TASKS_RUNNING.with_label_values(&[name]).get()
+    fn running_gauge(metrics: &RvcMetrics, name: &str) -> i64 {
+        metrics.tasks_running.with_label_values(&[name]).get()
     }
 
-    fn exit_count(name: &str, outcome: &str) -> u64 {
-        RVC_TASK_EXITS_TOTAL.with_label_values(&[name, outcome]).get()
+    fn exit_count(metrics: &RvcMetrics, name: &str, outcome: &str) -> u64 {
+        metrics.task_exits.with_label_values(&[name, outcome]).get()
     }
 
-    fn running_series_exists(task: &str) -> bool {
-        metrics::REGISTRY
+    fn series_exists(registry: &common_metrics::Registry, family: &str, task: &str) -> bool {
+        registry
             .gather()
             .iter()
-            .filter(|mf| mf.name() == "rvc_tasks_running")
-            .flat_map(|mf| mf.get_metric())
-            .any(|m| m.get_label().iter().any(|l| l.name() == "task" && l.value() == task))
-    }
-
-    fn exits_series_exists(task: &str) -> bool {
-        metrics::REGISTRY
-            .gather()
-            .iter()
-            .filter(|mf| mf.name() == "rvc_task_exits_total")
+            .filter(|mf| mf.name() == family)
             .flat_map(|mf| mf.get_metric())
             .any(|m| m.get_label().iter().any(|l| l.name() == "task" && l.value() == task))
     }
 
     #[tokio::test]
     async fn test_panicking_task_reports_failure_reason() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
         exec.spawn("boom_task", ShutdownTier::Background, async {
             panic!("boom");
         });
@@ -606,7 +615,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_is_generic_over_handle_output() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let io_handle: JoinHandle<Result<(), io::Error>> =
             tokio::spawn(async { Ok::<(), io::Error>(()) });
@@ -634,7 +643,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_spawn_is_register_of_tokio_spawn() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         exec.spawn("spawned_a", ShutdownTier::Ingress, async {});
         exec.spawn("spawned_b", ShutdownTier::Orchestrator, async {});
@@ -652,7 +661,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_opt_none_registers_nothing() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         assert_eq!(exec.registry_len(), 0);
 
         exec.register_opt::<()>("disabled_feature", ShutdownTier::Background, None);
@@ -667,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_monitor_try_send_never_blocks_when_channel_full() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         // Leave the receiver unread so the capacity-8 channel fills.
 
         const FILL: [&str; 8] =
@@ -697,7 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_clean_exit_reports_ok_not_panic() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
 
         exec.spawn("clean_task", ShutdownTier::Background, async {
             // normal return
@@ -741,7 +750,7 @@ mod tests {
     #[tokio::test]
     async fn after_orchestrator_waiter_runs_before_background() {
         let token = CancellationToken::new();
-        let (executor, _rx) = TaskExecutor::new(token);
+        let (executor, _rx) = TaskExecutor::for_test(token);
         let order = Arc::new(Mutex::new(Vec::new()));
         let orch_order = Arc::clone(&order);
         executor.spawn("orch_before_drains", ShutdownTier::Orchestrator, async move {
@@ -803,7 +812,7 @@ mod tests {
     /// tier order so registration order ≠ drain order; abort-on-drop records sequence.
     #[tokio::test]
     async fn test_drain_order_is_ingress_before_orchestrator_before_telemetry() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let order = Arc::new(Mutex::new(Vec::new()));
 
         // Registration order deliberately reversed vs drain order.
@@ -841,7 +850,7 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_tier_budget_expiry_aborts_and_names_the_task() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         exec.spawn("stuck_forever", ShutdownTier::Background, async {
             std::future::pending::<()>().await;
         });
@@ -865,7 +874,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_total_budget_is_the_sum_not_the_max() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         for (name, tier) in [
             ("s_ingress", ShutdownTier::Ingress),
@@ -908,7 +917,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_cooperative_task_joins_well_inside_budget() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let token = exec.token();
         exec.spawn("cooperative", ShutdownTier::Orchestrator, async move {
             token.cancelled().await;
@@ -935,7 +944,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_running_gauge_returns_to_zero_after_drain() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
 
         // Three long-running tasks across tiers so the gauge is observable before drain.
         exec.spawn("gauge_drain_ingress", ShutdownTier::Ingress, async {
@@ -952,7 +962,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let names = ["gauge_drain_ingress", "gauge_drain_orch", "gauge_drain_telem"];
-        let sum: i64 = names.iter().map(|n| running_gauge(n)).sum();
+        let sum: i64 = names.iter().map(|n| running_gauge(&metrics, n)).sum();
         assert_eq!(sum, 3, "gauge must read 3 while tasks are registered and running");
 
         let outcome = exec.shutdown(TierBudget::default()).await;
@@ -965,12 +975,12 @@ mod tests {
 
         for n in names {
             assert_eq!(
-                running_gauge(n),
+                running_gauge(&metrics, n),
                 0,
                 "gauge for {n} must return to 0 after drain (abort path dec)"
             );
             assert!(
-                exit_count(n, task_exit_outcome::CANCELLED) >= 1,
+                exit_count(&metrics, n, task_exit_outcome::CANCELLED) >= 1,
                 "aborted task {n} must record outcome=cancelled"
             );
         }
@@ -978,7 +988,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_running_gauge_returns_to_zero_after_panic() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
 
         exec.spawn("gauge_panic_task", ShutdownTier::Background, async {
             panic!("boom for gauge");
@@ -988,16 +999,21 @@ mod tests {
             .await
             .expect("panicking task monitor must complete");
 
-        assert_eq!(running_gauge("gauge_panic_task"), 0, "panic path must dec rvc_tasks_running");
+        assert_eq!(
+            running_gauge(&metrics, "gauge_panic_task"),
+            0,
+            "panic path must dec rvc_tasks_running"
+        );
         let _ = rx.recv().await;
         let _ = exec.shutdown(TierBudget::default()).await;
     }
 
     #[tokio::test]
     async fn test_panic_exit_is_labelled_panic_not_ok() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
-        let before_panic = exit_count("panic_label_task", task_exit_outcome::PANIC);
-        let before_ok = exit_count("panic_label_task", task_exit_outcome::OK);
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
+        let before_panic = exit_count(&metrics, "panic_label_task", task_exit_outcome::PANIC);
+        let before_ok = exit_count(&metrics, "panic_label_task", task_exit_outcome::OK);
 
         exec.spawn("panic_label_task", ShutdownTier::Background, async {
             panic!("labelled panic");
@@ -1007,9 +1023,12 @@ mod tests {
             .await
             .expect("panic monitor must complete");
 
-        assert_eq!(exit_count("panic_label_task", task_exit_outcome::PANIC), before_panic + 1);
         assert_eq!(
-            exit_count("panic_label_task", task_exit_outcome::OK),
+            exit_count(&metrics, "panic_label_task", task_exit_outcome::PANIC),
+            before_panic + 1
+        );
+        assert_eq!(
+            exit_count(&metrics, "panic_label_task", task_exit_outcome::OK),
             before_ok,
             "panic must not be labelled ok"
         );
@@ -1025,19 +1044,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_abort_exit_is_labelled_cancelled() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
-        let before = exit_count("abort_label_task", task_exit_outcome::CANCELLED);
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
+        let before = exit_count(&metrics, "abort_label_task", task_exit_outcome::CANCELLED);
 
         exec.spawn("abort_label_task", ShutdownTier::Background, async {
             std::future::pending::<()>().await;
         });
         tokio::task::yield_now().await;
-        assert_eq!(running_gauge("abort_label_task"), 1);
+        assert_eq!(running_gauge(&metrics, "abort_label_task"), 1);
 
         let _ = exec.shutdown(TierBudget::default()).await;
 
-        assert_eq!(running_gauge("abort_label_task"), 0);
-        assert_eq!(exit_count("abort_label_task", task_exit_outcome::CANCELLED), before + 1);
+        assert_eq!(running_gauge(&metrics, "abort_label_task"), 0);
+        assert_eq!(
+            exit_count(&metrics, "abort_label_task", task_exit_outcome::CANCELLED),
+            before + 1
+        );
     }
 
     /// RR1-09: `spawn_result` returning `Ok(Err(e))` is outcome `error`, not `ok`.
@@ -1046,9 +1069,10 @@ mod tests {
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn spawn_result_task_returning_err_records_error_outcome() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
         const NAME: &str = "err_outcome_task";
-        let before_ok = exit_count(NAME, task_exit_outcome::OK);
+        let before_ok = exit_count(&metrics, NAME, task_exit_outcome::OK);
 
         exec.spawn_result(NAME, ShutdownTier::Orchestrator, async {
             Err::<(), _>("orchestrator blew up")
@@ -1059,12 +1083,12 @@ mod tests {
             .expect("error task monitor must complete");
 
         assert_eq!(
-            exit_count(NAME, task_exit_outcome::ERROR),
+            exit_count(&metrics, NAME, task_exit_outcome::ERROR),
             1,
             "Ok(Err) must increment rvc_task_exits_total{{outcome=\"error\"}}"
         );
         assert_eq!(
-            exit_count(NAME, task_exit_outcome::OK),
+            exit_count(&metrics, NAME, task_exit_outcome::OK),
             before_ok,
             "Ok(Err) must not be labelled ok"
         );
@@ -1075,7 +1099,7 @@ mod tests {
             .expect("timeout waiting for ShutdownReason")
             .expect("channel closed without reason");
         assert_eq!(reason, ShutdownReason::Failure(NAME));
-        assert_eq!(running_gauge(NAME), 0, "error path must dec rvc_tasks_running");
+        assert_eq!(running_gauge(&metrics, NAME), 0, "error path must dec rvc_tasks_running");
         assert!(
             logs_contain("orchestrator blew up"),
             "error log must include the Display of the returned error"
@@ -1092,7 +1116,8 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_result_ok_records_ok_and_sends_no_failure() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
         const NAME: &str = "ok_result_task";
 
         exec.spawn_result(NAME, ShutdownTier::Background, async { Ok::<(), String>(()) });
@@ -1101,8 +1126,8 @@ mod tests {
             .await
             .expect("ok result task should finish");
 
-        assert_eq!(exit_count(NAME, task_exit_outcome::OK), 1);
-        assert_eq!(exit_count(NAME, task_exit_outcome::ERROR), 0);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::OK), 1);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::ERROR), 0);
         assert_eq!(exec.recorded_outcomes(), vec![(NAME, task_exit_outcome::OK)]);
 
         let leftover = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await;
@@ -1116,7 +1141,8 @@ mod tests {
             panic!("spawn_result boom");
         }
 
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
         const NAME: &str = "panic_result_task";
 
         exec.spawn_result(NAME, ShutdownTier::Background, boom());
@@ -1125,9 +1151,9 @@ mod tests {
             .await
             .expect("panic result monitor must complete");
 
-        assert_eq!(exit_count(NAME, task_exit_outcome::PANIC), 1);
-        assert_eq!(exit_count(NAME, task_exit_outcome::OK), 0);
-        assert_eq!(exit_count(NAME, task_exit_outcome::ERROR), 0);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::PANIC), 1);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::OK), 0);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::ERROR), 0);
         assert_eq!(exec.recorded_outcomes(), vec![(NAME, task_exit_outcome::PANIC)]);
 
         let reason = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -1140,10 +1166,11 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_result_abort_records_cancelled() {
-        let (exec, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, mut rx) = TaskExecutor::for_test(CancellationToken::new());
+        let metrics = exec.metrics.clone();
         const NAME: &str = "abort_result_task";
-        let before_ok = exit_count(NAME, task_exit_outcome::OK);
-        let before_error = exit_count(NAME, task_exit_outcome::ERROR);
+        let before_ok = exit_count(&metrics, NAME, task_exit_outcome::OK);
+        let before_error = exit_count(&metrics, NAME, task_exit_outcome::ERROR);
 
         exec.spawn_result(NAME, ShutdownTier::Background, async {
             std::future::pending::<Result<(), String>>().await
@@ -1152,9 +1179,9 @@ mod tests {
 
         let outcome = exec.shutdown(TierBudget::default()).await;
 
-        assert_eq!(exit_count(NAME, task_exit_outcome::CANCELLED), 1);
-        assert_eq!(exit_count(NAME, task_exit_outcome::OK), before_ok);
-        assert_eq!(exit_count(NAME, task_exit_outcome::ERROR), before_error);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::CANCELLED), 1);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::OK), before_ok);
+        assert_eq!(exit_count(&metrics, NAME, task_exit_outcome::ERROR), before_error);
         assert!(
             outcome.joined.contains(&NAME) || outcome.aborted.contains(&NAME),
             "aborted result task must be drained: joined={:?} aborted={:?}",
@@ -1168,22 +1195,26 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_opt_none_creates_no_series() {
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let registry = common_metrics::Registry::new();
+        let metrics = RvcMetrics::register(&registry).expect("new registry");
+        let (exec, _rx) = TaskExecutor::new(CancellationToken::new(), &metrics);
+        let running_exists = || series_exists(&registry, "rvc_tasks_running", NAME);
+        let exits_exists = || series_exists(&registry, "rvc_task_exits_total", NAME);
         const NAME: &str = "arch2f_opt_none_disabled";
 
         // Ensure a clean slate for this unique label (other tests use different names).
-        assert!(!running_series_exists(NAME), "precondition: no running series for {NAME}");
-        assert!(!exits_series_exists(NAME), "precondition: no exits series for {NAME}");
+        assert!(!running_exists(), "precondition: no running series for {NAME}");
+        assert!(!exits_exists(), "precondition: no exits series for {NAME}");
 
         exec.register_opt::<()>(NAME, ShutdownTier::Background, None);
         assert_eq!(exec.registry_len(), 0);
 
         assert!(
-            !running_series_exists(NAME),
+            !running_exists(),
             "register_opt(None) must not create rvc_tasks_running{{task={NAME}}}"
         );
         assert!(
-            !exits_series_exists(NAME),
+            !exits_exists(),
             "register_opt(None) must not create rvc_task_exits_total series for {NAME}"
         );
 

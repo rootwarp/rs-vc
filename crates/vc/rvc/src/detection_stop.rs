@@ -235,7 +235,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn detection_during_shutdown_drain_refuses_later_admissions() {
         let token = tokio_util::sync::CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let task_token = executor.token();

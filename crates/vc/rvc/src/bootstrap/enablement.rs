@@ -252,6 +252,7 @@ async fn wire_signing_enablement_body(
                 },
                 Arc::clone(&tracked_keys),
             )),
+            &crate::metrics::RVC_METRICS,
         )
     } else {
         None
@@ -454,7 +455,7 @@ mod tests {
         let pk = sk.public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
@@ -485,7 +486,7 @@ mod tests {
         let pk = sk.public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(false), &keys, &beacon, slashing_db, &executor)
@@ -516,7 +517,7 @@ mod tests {
         let pk = sk.public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
@@ -545,7 +546,7 @@ mod tests {
         let pk = sk.public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
@@ -631,7 +632,7 @@ mod tests {
         let pk = sk.public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let handles =
             wire_signing_enablement(&base_config(true), &keys, beacon, slashing_db, &executor)
                 .await
@@ -764,7 +765,7 @@ mod tests {
         let (_late_server, late_beacon) = mock_beacon(late_genesis).await;
         let pk = SecretKey::generate().public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let late = wire_signing_enablement(
             &base_config(true),
             &keys,
@@ -787,7 +788,7 @@ mod tests {
         let (_server, beacon) = mock_beacon(genesis).await;
         let pk0 = SecretKey::generate().public_key();
         let keys0 = loaded_keys_with_pubkey(pk0.clone());
-        let (executor0, _rx0) = TaskExecutor::new(CancellationToken::new());
+        let (executor0, _rx0) = TaskExecutor::for_test(CancellationToken::new());
         let early = wire_signing_enablement(
             &base_config(true),
             &keys0,
@@ -812,7 +813,7 @@ mod tests {
         let pk = sk.public_key();
         let pk_hex = hex::encode(pk.to_bytes());
         let keys = loaded_keys_with_pubkey(pk.clone());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         // Without history: Pending (no safe-skip).
         {
@@ -864,7 +865,7 @@ mod tests {
         let keys = loaded_keys_with_pubkey(SecretKey::generate().public_key());
         let slashing_db =
             Arc::new(SlashingDb::open_in_memory().expect("The in-memory slashing DB must open."));
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
@@ -900,7 +901,7 @@ mod tests {
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db =
             Arc::new(SlashingDb::open_in_memory().expect("The in-memory slashing DB must open."));
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let root =
             rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keystore = root.path().join("keys");
@@ -967,7 +968,7 @@ mod tests {
         let sk = SecretKey::generate();
         let keys = loaded_keys_with_pubkey(sk.public_key());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
@@ -1037,7 +1038,7 @@ mod tests {
         let keys = keys.expect("load keys");
         assert!(keys.composite_signer.has_typed_remote(&pk.to_bytes()));
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles = wire_signing_enablement(&config, &keys, &beacon, slashing_db, &executor)
             .await
@@ -1055,7 +1056,7 @@ mod tests {
         let (_server, beacon) = mock_beacon(0).await;
         let keys = empty_loaded_keys();
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let handles =
             wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
@@ -1152,7 +1153,7 @@ mod tests {
 
         let (_server, beacon) = mock_beacon_validators_503().await;
         let keys = loaded_keys_with_pubkey(SecretKey::generate().public_key());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let warns = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = tracing_subscriber::registry().with(Warns(Arc::clone(&warns)));
         let guard = tracing::subscriber::set_default(capture);
@@ -1203,7 +1204,7 @@ mod tests {
             .mount(&server)
             .await;
         let keys = loaded_keys_with_pubkey(pk.clone());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let handles = wire_signing_enablement(
             &base_config(false),
             &keys,
@@ -1288,7 +1289,7 @@ mod tests {
             .await;
         let keys = loaded_keys_with_pubkey(pk.clone());
         let config = base_config(false);
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let revoke_during_fetch = async {
             arrived.recv().await.expect("the boot validators request arrives");
             beacon.bn_manager.testing_revoke_admission(1);
@@ -1324,6 +1325,7 @@ mod tests {
                 key_gen_tx,
                 key_gen_rx,
                 epoch_clock: Arc::clone(&handles.epoch_clock),
+                metrics: crate::metrics::RvcMetrics::for_test(),
             },
             executor.token(),
         );
@@ -1366,7 +1368,7 @@ mod tests {
         let pk = SecretKey::generate().public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let config = base_config(true);
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let boot = wire_signing_enablement_with_boot_epoch(
             &config,
             &keys,
@@ -1481,7 +1483,7 @@ mod tests {
         let (server, beacon) = mock_beacon(0).await;
         let pk = SecretKey::generate().public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let handles = wire_signing_enablement_with_boot_epoch(
             &base_config(true),
             &keys,
@@ -1527,7 +1529,7 @@ mod tests {
             beacon.genesis_confirmed = confirmed;
             let pk = SecretKey::generate().public_key();
             let keys = loaded_keys_with_pubkey(pk.clone());
-            let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+            let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
             let handles = wire_signing_enablement_with_boot_epoch(
                 &base_config(true),
                 &keys,
@@ -1559,7 +1561,7 @@ mod tests {
     async fn boot_warnings_follow_the_detection_setting() {
         let (_server, beacon) = mock_beacon(0).await;
         let keys = loaded_keys_with_pubkey(SecretKey::generate().public_key());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let db = || {
             Arc::new(SlashingDb::open_in_memory().expect("The in-memory slashing DB must open."))
         };
@@ -1631,7 +1633,7 @@ mod tests {
             } else {
                 loaded_keys_with_pubkey(pk)
             };
-            let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+            let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
             let handles = wire_signing_enablement(
                 &base_config(detection),
                 &keys,
@@ -1672,7 +1674,7 @@ mod tests {
     async fn boot_get_validators_err_with_doppelganger_on_fails_closed() {
         let (_server, beacon) = mock_beacon_validators_503().await;
         let keys = loaded_keys_with_pubkey(SecretKey::generate().public_key());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let result = wire_signing_enablement(
             &base_config(true),
             &keys,
@@ -1742,7 +1744,7 @@ mod tests {
         assert_eq!(beacon.slot_duration_ms, 6_000);
 
         let keys = empty_loaded_keys();
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let handles = wire_signing_enablement(
             &config,
             &keys,

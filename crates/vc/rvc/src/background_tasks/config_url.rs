@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
 use validator_store::{DefaultUpdate, ValidatorStore};
 
+use crate::metrics::RvcMetrics;
+
 /// One successful proposer-config fetch.
 ///
 /// `updates` is `None` when the document has no `proposer_config` object.
@@ -301,8 +303,8 @@ fn production_limits() -> FetchLimits {
 
 /// Success and failure counters for one refresh task.
 ///
-/// Production clones the process metrics. A test passes its own unregistered
-/// counters so exact counts do not share the process-global value.
+/// Production clones the handles of the process. A test passes its own
+/// unregistered counters.
 #[derive(Clone)]
 pub(crate) struct RefreshMeters {
     success: metrics::IntCounter,
@@ -311,10 +313,10 @@ pub(crate) struct RefreshMeters {
     cancel_apply_join: bool,
 }
 
-fn production_meters() -> RefreshMeters {
+fn production_meters(metrics: &RvcMetrics) -> RefreshMeters {
     RefreshMeters {
-        success: crate::metrics::RVC_PROPOSER_CONFIG_REFRESH_SUCCESS_TOTAL.clone(),
-        failure: crate::metrics::RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL.clone(),
+        success: metrics.proposer_config_refresh_success.clone(),
+        failure: metrics.proposer_config_refresh_failures.clone(),
         #[cfg(test)]
         cancel_apply_join: false,
     }
@@ -898,11 +900,12 @@ fn warn_ignored_entry(pubkey: &str, error: &impl std::fmt::Display) {
 pub async fn start_proposer_config_refresh<A>(
     settings: ProposerConfigUrlSettings,
     shutdown: CancellationToken,
+    metrics: &RvcMetrics,
     apply_fn: A,
 ) where
     A: Fn(FetchedProposerConfig) + Send + Sync + 'static,
 {
-    let meters = production_meters();
+    let meters = production_meters(metrics);
     let client = match proposer_config_client(settings.insecure) {
         Ok(client) => client,
         Err(e) => {
@@ -1381,7 +1384,7 @@ mod tests {
                     insecure: true,
                 },
                 shutdown_clone,
-                production_meters(),
+                private_meters(),
                 move || {
                     started_fetch.notify_one();
                     std::future::pending::<Result<FetchedProposerConfig, String>>()
@@ -2190,7 +2193,7 @@ mod tests {
                     insecure: true,
                 },
                 shutdown_task,
-                production_meters(),
+                private_meters(),
                 move || {
                     started_fetch.notify_one();
                     std::future::pending::<Result<FetchedProposerConfig, String>>()
@@ -2230,7 +2233,7 @@ mod tests {
                     insecure: true,
                 },
                 shutdown_task,
-                production_meters(),
+                private_meters(),
                 move || {
                     fetches_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     started_task.notify_one();
@@ -2285,6 +2288,7 @@ mod tests {
                     insecure: true,
                 },
                 shutdown_task,
+                &RvcMetrics::for_test(),
                 |_| {},
             )
             .await;
@@ -2402,19 +2406,7 @@ mod tests {
     }
 
     fn private_meters() -> RefreshMeters {
-        RefreshMeters {
-            success: metrics::IntCounter::with_opts(metrics::Opts::new(
-                "test_proposer_config_refresh_success",
-                "per-test proposer config refresh successes",
-            ))
-            .expect("success counter"),
-            failure: metrics::IntCounter::with_opts(metrics::Opts::new(
-                "test_proposer_config_refresh_failure",
-                "per-test proposer config refresh failures",
-            ))
-            .expect("failure counter"),
-            cancel_apply_join: false,
-        }
+        production_meters(&RvcMetrics::for_test())
     }
 
     fn install_test_rustls_provider() {
@@ -3102,7 +3094,7 @@ mod tests {
                                 insecure: true,
                             },
                             shutdown_refresh,
-                            production_meters(),
+                            private_meters(),
                             || async { Ok(empty_fetched()) },
                             move |_fetched| {
                                 apply_entered.notify_one();
@@ -3171,7 +3163,7 @@ mod tests {
                     insecure: true,
                 },
                 shutdown_task,
-                production_meters(),
+                private_meters(),
                 move || {
                     let n = fetches_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     stage_task.notify_one();
@@ -3779,7 +3771,7 @@ mod tests {
                     insecure: true,
                 },
                 shutdown_task,
-                production_meters(),
+                private_meters(),
                 move || {
                     let client = client.clone();
                     let url = url.clone();

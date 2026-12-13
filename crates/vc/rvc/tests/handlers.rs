@@ -294,6 +294,7 @@ async fn one_iteration(world: &World, n: u64) {
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: rvc::metrics::RvcMetrics::for_test().attesting_enabled,
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),

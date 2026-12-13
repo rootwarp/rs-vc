@@ -142,6 +142,8 @@ fn make_state() -> Arc<AppState> {
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),
@@ -334,4 +336,17 @@ async fn test_audit_entry_emitted() {
         "expected `requested=false` field (this test calls with enabled=false). \
          Captured (new only):\n{new_events}"
     );
+}
+
+/// Each accepted call writes the gauge that the caller of the server passed.
+#[tokio::test(start_paused = true)]
+async fn test_attesting_call_writes_the_passed_gauge() {
+    let state = make_state();
+    let app = make_router(Arc::clone(&state));
+    for (enabled, want) in [(true, 1.0), (false, 0.0)] {
+        let resp = app.clone().oneshot(attesting_request(enabled)).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(state.attesting_enabled_gauge.get(), want);
+        tokio::time::advance(Duration::from_secs(61)).await;
+    }
 }

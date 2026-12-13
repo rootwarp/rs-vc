@@ -122,6 +122,7 @@ async fn a_provider_refreshed_key_leaves_pending() {
         Arc::clone(&pubkey_index),
         Arc::clone(&epoch_clock),
         CancellationToken::new(),
+        rvc::metrics::RvcMetrics::for_test(),
     )
     .with_pubkey_map(Arc::clone(&pubkey_map))
     .with_slot_duration(Duration::from_millis(1));

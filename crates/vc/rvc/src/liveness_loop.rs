@@ -47,6 +47,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
 
 use crate::bootstrap::executor::{ShutdownHandle, ShutdownTier, TaskExecutor};
+use crate::metrics::RvcMetrics;
 use crate::orchestrator::PubkeyMap;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::pubkey_index::{parse_pubkey_bytes, pubkey_bytes_to_0x};
@@ -129,6 +130,8 @@ pub struct LivenessObservationLoop {
     /// sets the fallback when the slashing database is in a different
     /// directory. The shutdown drain uses the same persister.
     detection_persister: Option<Arc<crate::detection_marker::DetectionPersister>>,
+    /// Holder of the detection gauges and the failure counter.
+    metrics: RvcMetrics,
     /// Replaces the monotonic clock in tests. Production leaves this unset.
     #[cfg(any(test, feature = "test-utils"))]
     clock_seam: Option<Arc<ClockSeam>>,
@@ -198,6 +201,7 @@ impl LivenessObservationLoop {
         pubkey_index: SharedPubkeyIndexRegistry,
         epoch_clock: Arc<MonotonicEpochClock>,
         cancel: CancellationToken,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             machine,
@@ -214,6 +218,7 @@ impl LivenessObservationLoop {
             last_query_failure_warned: parking_lot::Mutex::new(None),
             exit_request: None,
             detection_persister: None,
+            metrics,
             #[cfg(any(test, feature = "test-utils"))]
             clock_seam: None,
         }
@@ -328,8 +333,8 @@ impl LivenessObservationLoop {
         );
 
         let mut shutdown_requested = false;
-        crate::metrics::RVC_DOPPELGANGER_DETECTION_LATCH.set(0);
-        crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.set(0);
+        self.metrics.doppelganger_detection_latch.set(0);
+        self.metrics.doppelganger_detection_durable.set(0);
 
         // detached: process-lifetime loop root; the tick is the exported span.
         let loop_span = tracing::debug_span!(parent: None, "liveness_loop");
@@ -371,7 +376,7 @@ impl LivenessObservationLoop {
                             "doppelganger detected; refusing new signatures and requesting shutdown"
                         );
                     }
-                    crate::metrics::RVC_DOPPELGANGER_DETECTION_LATCH.set(1);
+                    self.metrics.doppelganger_detection_latch.set(1);
                 }
                 if latched && !self.machine.detection_persisted() {
                     let detected_pubkeys = self.machine.detected_hexes();
@@ -436,12 +441,12 @@ impl LivenessObservationLoop {
     /// and no fallback. It logs one error and counts one failure. The machine
     /// gets the durable flag only from a durable report: a write and its fsync
     /// returned `Ok` on at least one path. Then the loop sets
-    /// [`crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE`] to 1. Otherwise
+    /// [`RvcMetrics::doppelganger_detection_durable`] to 1. Otherwise
     /// the loop stays up and latched, and the next tick writes again. Exit 12
     /// waits for the flag. A later read is not durability.
     async fn persist_detection_marker(&self, epoch: Epoch, pubkeys: &[String]) {
         let Some(persister) = &self.detection_persister else {
-            crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.inc();
+            self.metrics.doppelganger_marker_write_failures.inc();
             error!(
                 "doppelganger detected but no data directory is configured for the marker; \
                  staying up and refusing signatures until a marker can be written"
@@ -454,10 +459,10 @@ impl LivenessObservationLoop {
             pubkeys: pubkeys.to_vec(),
         };
         let report = persister.persist(&marker).await;
-        crate::detection_marker::log_persist_report(&report, "liveness loop");
+        crate::detection_marker::log_persist_report(&report, "liveness loop", &self.metrics);
         if report.durable() {
             self.machine.mark_detection_persisted();
-            crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.set(1);
+            self.metrics.doppelganger_detection_durable.set(1);
         }
     }
 
@@ -885,6 +890,7 @@ impl ClockSeam {
 /// exit 12. It removes the Safe import sidecars from their keystore
 /// directory. The loop gets the owned fallback marker only in these paths,
 /// with its keystore directory.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_liveness_loop(
     machine: Option<Arc<ForwardWindowMachine>>,
     beacon: Arc<dyn LivenessApi>,
@@ -894,14 +900,21 @@ pub fn prepare_liveness_loop(
     executor: &TaskExecutor,
     // Detection paths + shared DELETE/import lock for Safe sidecar cleanup.
     keystore: Option<(crate::detection_marker::DetectionPaths, Arc<TrackedKeys>)>,
+    metrics: &RvcMetrics,
 ) -> Option<LivenessLoopSpawn> {
     let machine = machine?;
     let pubkey_index_ret = Arc::clone(&pubkey_index);
     let cancel = executor.token();
     let exit_request: Arc<dyn ExitRequest> = Arc::new(executor.shutdown_handle());
-    let mut loop_task =
-        LivenessObservationLoop::new(machine, beacon, pubkey_index, epoch_clock, cancel)
-            .with_exit_request(exit_request);
+    let mut loop_task = LivenessObservationLoop::new(
+        machine,
+        beacon,
+        pubkey_index,
+        epoch_clock,
+        cancel,
+        metrics.clone(),
+    )
+    .with_exit_request(exit_request);
     if let Some(pm) = pubkey_map {
         loop_task = loop_task.with_pubkey_map(pm);
     }
@@ -1217,6 +1230,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_millis(1))
     }
@@ -1344,6 +1358,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_millis(1));
         loop_.drive_once_for_test(start + 1, CLOSED_EPOCH_SLOT).await;
@@ -1361,6 +1376,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_millis(1));
         loop_.drive_once_for_test(start + 3, CLOSED_EPOCH_SLOT).await;
@@ -1409,6 +1425,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_millis(1))
         .with_pubkey_map(pubkey_map)
@@ -1472,7 +1489,7 @@ mod tests {
         let reg = PubkeyIndexRegistry::shared();
         reg.write().insert(pk.to_bytes(), "1".to_string());
         let bn = Arc::new(all_not_live(&["1"]).0);
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let handle = prepare_liveness_loop(
             Some(Arc::clone(&m)),
             bn,
@@ -1486,6 +1503,7 @@ mod tests {
             )),
             &exec,
             None,
+            &RvcMetrics::for_test(),
         );
         spawn_liveness_loop(
             handle.expect("A machine and a registry with an index must give a built loop."),
@@ -1494,7 +1512,7 @@ mod tests {
         let _ = exec.shutdown(crate::bootstrap::executor::TierBudget::default()).await;
 
         let empty = PubkeyIndexRegistry::shared();
-        let (exec2, _rx2) = TaskExecutor::new(CancellationToken::new());
+        let (exec2, _rx2) = TaskExecutor::for_test(CancellationToken::new());
         let no_handle = prepare_liveness_loop(
             Some(machine()),
             Arc::new(all_not_live(&[]).0),
@@ -1503,13 +1521,14 @@ mod tests {
             Arc::new(MonotonicEpochClock::new(0, 12_000)),
             &exec2,
             None,
+            &RvcMetrics::for_test(),
         );
         spawn_liveness_loop(
             no_handle.expect("A machine with an empty registry must give a built loop."),
             &exec2,
         );
 
-        let (exec3, _rx3) = TaskExecutor::new(CancellationToken::new());
+        let (exec3, _rx3) = TaskExecutor::for_test(CancellationToken::new());
         let no_machine = prepare_liveness_loop(
             None,
             Arc::new(all_not_live(&["1"]).0),
@@ -1518,6 +1537,7 @@ mod tests {
             Arc::new(MonotonicEpochClock::new(0, 12_000)),
             &exec3,
             None,
+            &RvcMetrics::for_test(),
         );
         assert!(no_machine.is_none());
     }
@@ -1552,6 +1572,7 @@ mod tests {
             Arc::clone(&pubkey_index),
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         )
         .with_pubkey_map(pubkey_map)
         .with_slot_duration(Duration::from_millis(1));
@@ -1627,7 +1648,7 @@ mod tests {
         pm.insert(pk.to_bytes(), pk);
         let pubkey_map: PubkeyMap = Arc::new(parking_lot::RwLock::new(pm));
         let empty = PubkeyIndexRegistry::shared();
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let spawn = prepare_liveness_loop(
             Some(machine()),
             Arc::new(all_not_live(&[]).0),
@@ -1636,6 +1657,7 @@ mod tests {
             Arc::new(MonotonicEpochClock::new(0, 12_000)),
             &exec,
             None,
+            &RvcMetrics::for_test(),
         );
         spawn_liveness_loop(
             spawn.expect(
@@ -1694,6 +1716,7 @@ mod tests {
                 },
                 Arc::new(TrackedKeys::new()),
             )),
+            &RvcMetrics::for_test(),
         )
         .expect("`prepare_liveness_loop` must build the loop when a machine is available.");
         let persister = prepared.persister().expect("The built loop must have a persister.");
@@ -1709,7 +1732,7 @@ mod tests {
     async fn spawned_production_loop_sends_a_liveness_request_before_the_drain() {
         let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
         let (beacon, mut requests) = counted_liveness(false);
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_production_loop(&machine(), beacon, dir.path(), &executor);
 
         tokio::select! {
@@ -1750,7 +1773,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("The test must create a temporary directory.");
         let m = machine();
         let (beacon, mut requests) = counted_liveness(true);
-        let (executor, mut shutdown_rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, mut shutdown_rx) = TaskExecutor::for_test(CancellationToken::new());
         let persister = spawn_production_loop(&m, beacon, dir.path(), &executor);
 
         tokio::select! {
@@ -1844,6 +1867,7 @@ mod tests {
             PubkeyIndexRegistry::shared(),
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         );
         let statuses = loop_.drive_once_for_test(0, 0).await;
         assert!(statuses.is_empty());
@@ -1861,6 +1885,7 @@ mod tests {
                 slot_duration_ms,
             )),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         )
     }
 
@@ -2245,6 +2270,7 @@ mod tests {
                     0,
                     12_000,
                 )),
+                metrics: RvcMetrics::for_test(),
             },
             CancellationToken::new(),
         );
@@ -2525,6 +2551,7 @@ mod tests {
             Arc::clone(&registry),
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         );
         let closing = start + DEFAULT_MONITORING_EPOCHS + 1;
         for epoch in start + 1..closing {
@@ -2855,6 +2882,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             CancellationToken::new(),
+            RvcMetrics::for_test(),
         );
         loop_.drive_once_for_test(start, CLOSED_EPOCH_SLOT).await;
         loop_.drive_once_for_test(start, CLOSED_EPOCH_SLOT).await;
@@ -3247,6 +3275,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             cancel.clone(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_detection_marker_dir(dir.path().to_path_buf())
@@ -3324,6 +3353,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             cancel.clone(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_detection_marker_dir(dir.path().to_path_buf())
@@ -3400,6 +3430,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             cancel.clone(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_clock_seam(Arc::clone(&seam));
@@ -3475,6 +3506,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             cancel.clone(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_clock_seam(Arc::clone(&seam));
@@ -3755,17 +3787,23 @@ mod tests {
             Arc::new(SidecarAtExit { sidecar: sidecar.clone(), present: Default::default() });
         let cancel = CancellationToken::new();
         let bn = Arc::new(with_live(&[("1", false), ("2", true)]).0);
-        let loop_ =
-            LivenessObservationLoop::new(Arc::clone(&m), bn, reg, test_clock(), cancel.clone())
-                .with_slot_duration(Duration::from_secs(12))
-                .with_clock_seam(ClockSeam::new(13, CLOSED_EPOCH_SLOT))
-                .with_pubkey_map(pubkey_map)
-                .with_import_sidecar_dir(
-                    dir.path().to_path_buf(),
-                    Arc::new(crate::quiesce::TrackedKeys::new()),
-                )
-                .with_detection_marker_dir(dir.path().to_path_buf())
-                .with_exit_request(exit.clone() as Arc<dyn ExitRequest>);
+        let loop_ = LivenessObservationLoop::new(
+            Arc::clone(&m),
+            bn,
+            reg,
+            test_clock(),
+            cancel.clone(),
+            RvcMetrics::for_test(),
+        )
+        .with_slot_duration(Duration::from_secs(12))
+        .with_clock_seam(ClockSeam::new(13, CLOSED_EPOCH_SLOT))
+        .with_pubkey_map(pubkey_map)
+        .with_import_sidecar_dir(
+            dir.path().to_path_buf(),
+            Arc::new(crate::quiesce::TrackedKeys::new()),
+        )
+        .with_detection_marker_dir(dir.path().to_path_buf())
+        .with_exit_request(exit.clone() as Arc<dyn ExitRequest>);
         loop_.drive_once_for_test(11, CLOSED_EPOCH_SLOT).await;
         loop_.drive_once_for_test(12, CLOSED_EPOCH_SLOT).await;
         assert!(sidecar.exists(), "A Pending key must keep its sidecar.");
@@ -3820,7 +3858,8 @@ mod tests {
     /// the write fails, and set it to 1 after the durable write.
     #[tokio::test(start_paused = true)]
     async fn detection_does_not_exit_until_the_marker_write_succeeds() {
-        crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.set(1);
+        let metrics = RvcMetrics::for_test();
+        metrics.doppelganger_detection_durable.set(1);
         let dir = tempfile::tempdir().expect("temp");
         let not_a_dir = dir.path().join("file");
         std::fs::write(&not_a_dir, b"x").expect("file");
@@ -3838,6 +3877,7 @@ mod tests {
             reg,
             Arc::new(MonotonicEpochClock::with_start_time(0, std::time::Instant::now(), 0, 12_000)),
             cancel.clone(),
+            metrics.clone(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_detection_marker_dir(not_a_dir.clone())
@@ -3852,7 +3892,7 @@ mod tests {
         assert!(m.detected_latch(), "the latch stays set while the write is retried");
         assert!(!m.detection_persisted(), "a failed write must not set the durability flag");
         assert_eq!(
-            crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.get(),
+            metrics.doppelganger_detection_durable.get(),
             0,
             "The loop must set the durability gauge to 0 when it starts. A failed write must not \
              set it to 1."
@@ -3888,7 +3928,7 @@ mod tests {
             crate::detection_marker::MarkerInspect::Present(_)
         ));
         assert_eq!(
-            crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.get(),
+            metrics.doppelganger_detection_durable.get(),
             1,
             "The loop must set the durability gauge to 1 after the write and its fsync return Ok."
         );
@@ -3907,7 +3947,7 @@ mod tests {
         m.register(&pk, 0);
         let bn = Arc::new(with_live(&[("7", true)]).0);
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let handle = executor.shutdown_handle();
         let reg = PubkeyIndexRegistry::shared();
         reg.write().insert(pk.to_bytes(), "7".to_string());
@@ -3919,6 +3959,7 @@ mod tests {
             reg,
             Arc::clone(&clock),
             token.clone(),
+            RvcMetrics::for_test(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_detection_marker_dir(dir.path().to_path_buf())
@@ -3958,7 +3999,7 @@ mod tests {
         let fallback = rvc_test_support::real_tempdir().expect("temp");
         let missing = missing_marker_dir("sigterm");
         let (m, task, executor, shutdown_rx, token, clock) =
-            latched_loop_with_failing_marker(&missing).await;
+            latched_loop_with_failing_marker(&missing, &RvcMetrics::for_test()).await;
         assert!(
             !executor.doppelganger_exit_requested(),
             "a failed write must not have requested exit before the signal"
@@ -4001,7 +4042,7 @@ mod tests {
         let fallback = rvc_test_support::real_tempdir().expect("temp");
         let missing = missing_marker_dir("cancel");
         let (m, task, executor, shutdown_rx, token, clock) =
-            latched_loop_with_failing_marker(&missing).await;
+            latched_loop_with_failing_marker(&missing, &RvcMetrics::for_test()).await;
         token.cancel();
         let (_outcome, res) = crate::bootstrap::await_shutdown_and_drain_with_signal(
             drain_inputs(
@@ -4037,7 +4078,7 @@ mod tests {
         let _ = m.apply_liveness_tick(&[EpochLiveness { epoch: 0, samples: Some(samples) }], 0, 0);
         assert!(m.detected_latch());
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         executor.spawn("boom_task", ShutdownTier::Background, async {
             panic!("latched task failed");
         });
@@ -4066,15 +4107,15 @@ mod tests {
     /// A failed marker write increments this test's view of the counter by at least one.
     #[tokio::test(start_paused = true)]
     async fn failed_marker_write_increments_the_failure_counter() {
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
+        let metrics = RvcMetrics::for_test();
         let missing = missing_marker_dir("metric");
         let (_m, task, _executor, _shutdown_rx, token, _clock) =
-            latched_loop_with_failing_marker(&missing).await;
-        let after = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
+            latched_loop_with_failing_marker(&missing, &metrics).await;
+        let after = metrics.doppelganger_marker_write_failures.get();
         assert!(
-            after.saturating_sub(before) >= 1,
+            after >= 1,
             "rvc_doppelganger_marker_write_failures_total must grow on a failed write \
-             (before {before}, after {after})"
+             (after {after})"
         );
         token.cancel();
         tokio::time::advance(Duration::from_secs(12)).await;
@@ -4093,7 +4134,7 @@ mod tests {
         let m = latched_machine();
         let clock = test_clock();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let keystore = keys.path().to_path_buf();
         let fallback_path = fallback_in(fallback.path());
         let drain = tokio::spawn(async move {
@@ -4156,7 +4197,7 @@ mod tests {
         let fallback = crate::detection_marker::FallbackMarkerPath::for_config(&keys_a, &db_a)
             .expect("The test must find a fallback path beside the database.");
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let keystore = keys_a.clone();
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -4219,7 +4260,7 @@ mod tests {
         let m = latched_machine();
         let machine = Arc::clone(&m);
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = detection_shutdown(
             m,
             root.path().join("keys"),
@@ -4275,7 +4316,7 @@ mod tests {
         let _guard = marker_writes_fail(keys.path());
         let clock = test_clock();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = detection_shutdown(m, keys.path().to_path_buf(), None, clock);
         let persister = Arc::clone(&detection.persister);
         let drain = tokio::spawn(async move {
@@ -4313,7 +4354,7 @@ mod tests {
         let machine = Arc::clone(&m);
         let clock = test_clock();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = detection_shutdown(m, keys.path().to_path_buf(), None, clock);
         let persister = Arc::clone(&detection.persister);
         let drain = tokio::spawn(async move {
@@ -4373,14 +4414,14 @@ mod tests {
     /// failed path one time, so the counter increases by exactly 3.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn shutdown_retries_a_failed_marker_write_then_exits_12() {
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let keys = tempfile::tempdir().expect("keys");
         let guard = marker_writes_fail(keys.path());
         let m = latched_machine();
         let clock = test_clock();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = detection_shutdown(m, keys.path().to_path_buf(), None, clock);
+        let metrics = detection.metrics.clone();
         let persister = Arc::clone(&detection.persister);
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -4409,16 +4450,14 @@ mod tests {
             crate::detection_marker::inspect(keys.path()),
             crate::detection_marker::MarkerInspect::Present(_)
         ));
-        let after = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
+        let after = metrics.doppelganger_marker_write_failures.get();
         assert!(
-            after.saturating_sub(before) >= 1,
+            after >= 1,
             "The failed marker write of the drain must increment \
-             rvc_doppelganger_marker_write_failures_total. The value before the drain is \
-             {before}, and the value after the drain is {after}."
+             rvc_doppelganger_marker_write_failures_total. The value after the drain is {after}."
         );
         assert_eq!(
-            after.saturating_sub(before),
-            3,
+            after, 3,
             "The drain must count each failed path one time. The first round has two failed \
              paths: the missing record and the keystore marker. The second round has one failed \
              path: the missing record."
@@ -4438,7 +4477,8 @@ mod tests {
         crate::detection_marker::preallocate_detection_record(keys.path())
             .expect("The test must preallocate the record.");
         let guard = fsyncs_fail(keys.path());
-        let (m, task, executor, shutdown_rx, token, clock) = spawn_live_loop(keys.path());
+        let (m, task, executor, shutdown_rx, token, clock) =
+            spawn_live_loop(keys.path(), &RvcMetrics::for_test());
         poll_until_parked(&task).await;
         assert!(m.detected_latch(), "The loop must set the latch while each fsync fails.");
         assert!(
@@ -4493,18 +4533,18 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn drain_waits_while_both_writes_fail_then_exits_12_once_the_fallback_exists() {
         const FAILING_SECS: u64 = 3_600;
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let root =
             rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let db_dir = root.path().join("db");
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = detection_shutdown(
             latched_machine(),
             root.path().join("keys"),
             Some(fallback_in(&db_dir)),
             test_clock(),
         );
+        let metrics = detection.metrics.clone();
         let persister = Arc::clone(&detection.persister);
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -4517,9 +4557,7 @@ mod tests {
         wait_for_rounds(&persister, FAILING_SECS as usize + 1).await;
 
         assert!(!drain.is_finished(), "The drain must not finish while both writes fail.");
-        let failures = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL
-            .get()
-            .saturating_sub(before);
+        let failures = metrics.doppelganger_marker_write_failures.get();
         assert!(
             failures >= FAILING_SECS / 30,
             "The failure counter must increase by at least 120 during the hour. In \
@@ -4594,7 +4632,7 @@ mod tests {
         let keys = root.path().join("keys");
         let marker = crate::detection_marker::marker_path(&keys);
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         // The drain needs an epoch clock. `test_clock` reads
         // `std::time::Instant::now()` one time to make it. No assertion uses
         // that clock, and the test does not wait on the wall clock.
@@ -4646,17 +4684,17 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[tracing_test::traced_test]
     async fn repeated_signal_during_the_drain_retry_is_logged_and_does_not_exit() {
-        crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.set(0);
         let root = tempfile::tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
         let (signals, repeat_signals) = tokio::sync::mpsc::unbounded_channel();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         // The drain needs an epoch clock. `test_clock` reads
         // `std::time::Instant::now()` one time to make it. No assertion uses
         // that clock, and the test does not wait on the wall clock.
         let mut detection = detection_shutdown(latched_machine(), keys.clone(), None, test_clock());
         detection.repeat_signals = Some(repeat_signals);
+        let metrics = detection.metrics.clone();
         let persister = Arc::clone(&detection.persister);
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -4682,7 +4720,7 @@ mod tests {
                 warnings,
                 drain.is_finished(),
                 persister.rounds(),
-                crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.get(),
+                metrics.doppelganger_detection_durable.get(),
             ),
             (2, false, 1, 0),
             "Two signals in the first wait must give two \"{REPEATED}\" warnings. The drain must \
@@ -4705,7 +4743,7 @@ mod tests {
             "The keystore marker must be present after the drain."
         );
         assert_eq!(
-            crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.get(),
+            metrics.doppelganger_detection_durable.get(),
             1,
             "The drain must set the durability gauge to 1 after the keystore marker write and its \
              fsync return Ok."
@@ -4724,16 +4762,15 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[tracing_test::traced_test]
     async fn drain_sets_the_latch_and_durability_gauges() {
-        crate::metrics::RVC_DOPPELGANGER_DETECTION_LATCH.set(0);
-        crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.set(0);
         let keys = tempfile::tempdir().expect("The test must create the keystore directory.");
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         // The drain needs an epoch clock. `test_clock` reads
         // `std::time::Instant::now()` one time to make it. No assertion uses
         // that clock, and the test does not wait on the wall clock.
         let detection =
             detection_shutdown(latched_machine(), keys.path().to_path_buf(), None, test_clock());
+        let metrics = detection.metrics.clone();
 
         let (_outcome, res) = crate::bootstrap::await_shutdown_and_drain_with_signal(
             drain_inputs(executor, shutdown_rx, token, Some(detection)),
@@ -4754,8 +4791,8 @@ mod tests {
         );
         assert_eq!(
             (
-                crate::metrics::RVC_DOPPELGANGER_DETECTION_LATCH.get(),
-                crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.get(),
+                metrics.doppelganger_detection_latch.get(),
+                metrics.doppelganger_detection_durable.get(),
             ),
             (1, 1),
             "The drain must set the latch gauge and the durability gauge to 1."
@@ -4801,7 +4838,7 @@ mod tests {
             .expect_err("The record write must fail while a directory is at the record path.")
             .to_string();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         // The drain needs an epoch clock. `test_clock` reads
         // `std::time::Instant::now()` one time to make it. No assertion uses
         // that clock, and the test does not wait on the wall clock.
@@ -4854,7 +4891,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[tracing_test::traced_test]
     async fn drain_logs_each_failed_path_with_its_error() {
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let root =
             rvc_test_support::real_tempdir().expect("The test must create a temporary directory.");
         let keys = root.path().join("keys");
@@ -4887,13 +4923,14 @@ mod tests {
             "The test must give a different error to each path. The errors are {errors:?}."
         );
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         // The drain needs an epoch clock. `test_clock` reads
         // `std::time::Instant::now()` one time to make it. No assertion uses
         // that clock. The test moves only paused Tokio time, and the counter
         // check uses the increase from the value before the drain.
         let detection =
             detection_shutdown(latched_machine(), keys, Some(fallback.clone()), test_clock());
+        let metrics = detection.metrics.clone();
         let persister = Arc::clone(&detection.persister);
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -4904,9 +4941,7 @@ mod tests {
         });
         wait_for_rounds(&persister, 1).await;
 
-        let failures = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL
-            .get()
-            .saturating_sub(before);
+        let failures = metrics.doppelganger_marker_write_failures.get();
         let logged = RefCell::new(Vec::new());
         logs_assert(|lines| {
             logged.replace(lines.iter().map(ToString::to_string).collect());
@@ -5097,6 +5132,8 @@ mod tests {
         exits: Arc<E>,
         cancel: CancellationToken,
         task: tokio::task::JoinHandle<()>,
+        /// The handles of the loop.
+        metrics: RvcMetrics,
     }
 
     /// Spawn a liveness loop that gets a live answer for its one key. The
@@ -5130,6 +5167,7 @@ mod tests {
         reg.write().insert(pk.to_bytes(), "7".to_string());
         let exits = Arc::new(exit(&machine));
         let cancel = CancellationToken::new();
+        let metrics = RvcMetrics::for_test();
         // The constructor needs an epoch clock. `test_clock` reads
         // `std::time::Instant::now()` one time to make it. The loop reads its
         // epoch from the seam, so no assertion uses that clock.
@@ -5139,13 +5177,14 @@ mod tests {
             reg,
             test_clock(),
             cancel.clone(),
+            metrics.clone(),
         )
         .with_clock_seam(ClockSeam::new(LOOP_EPOCH, 0))
         .with_slot_duration(Duration::from_secs(12))
         .with_exit_request(Arc::clone(&exits) as Arc<dyn ExitRequest>);
         let task = tokio::spawn(configure(loop_).run());
         let marker_key = format!("0x{}", hex::encode(pk.to_bytes()));
-        DetectingLoop { machine, marker_key, exits, cancel, task }
+        DetectingLoop { machine, marker_key, exits, cancel, task, metrics }
     }
 
     /// Return the marker in `inspected`. Return `None` when `inspected` is
@@ -5257,7 +5296,6 @@ mod tests {
         .expect_err("The marker write must return the test error.")
         .to_string();
         let _unix = crate::detection_marker::arm_unix_secs(LOOP_UNIX_SECS);
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let paths = crate::detection_marker::DetectionPaths {
             keystore_dir: keys.path().to_path_buf(),
             fallback: None,
@@ -5265,9 +5303,7 @@ mod tests {
         let live = spawn_detecting_loop(Some(paths), |_| RecordingExit::default());
         poll_until_parked(&live.task).await;
 
-        let failures = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL
-            .get()
-            .saturating_sub(before);
+        let failures = live.metrics.doppelganger_marker_write_failures.get();
         // `logs_assert` keeps only the lines with the scope of this test. The
         // loop logs in its detached `liveness_loop.tick` span, so the test
         // reads all of the captured log. The marker path is in a new
@@ -5336,9 +5372,7 @@ mod tests {
 
         tokio::time::advance(Duration::from_secs(12)).await;
         poll_until_parked(&live.task).await;
-        let failures = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL
-            .get()
-            .saturating_sub(before);
+        let failures = live.metrics.doppelganger_marker_write_failures.get();
         assert_eq!(
             failures, 1,
             "After a durable report, the next tick must not write again. The counter increased \
@@ -5394,12 +5428,9 @@ mod tests {
     async fn failures_of_a_tick_with_no_durable_path(
         paths: Option<crate::detection_marker::DetectionPaths>,
     ) -> u64 {
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let live = spawn_detecting_loop(paths, |_| RecordingExit::default());
         poll_until_parked(&live.task).await;
-        let failures = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL
-            .get()
-            .saturating_sub(before);
+        let failures = live.metrics.doppelganger_marker_write_failures.get();
         assert!(
             !live.machine.detection_persisted(),
             "The loop must not set the durable flag, because no path is durable."
@@ -5596,13 +5627,10 @@ mod tests {
         let _unix = crate::detection_marker::arm_unix_secs(LOOP_UNIX_SECS);
         let log = ThreadLog::default();
         let _log = log.capture();
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let live = spawn_detecting_loop(Some(failing.paths), |_| RecordingExit::default());
         poll_until_parked(&live.task).await;
 
-        let failures = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL
-            .get()
-            .saturating_sub(before);
+        let failures = live.metrics.doppelganger_marker_write_failures.get();
         assert_eq!(
             log.path_lines(),
             failing.lines,
@@ -6064,12 +6092,13 @@ mod tests {
         let log = ThreadLog::default();
         let _log = log.capture();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = crate::bootstrap::DetectionShutdown {
             machine: Arc::clone(&hung.machine),
             persister: Arc::clone(&hung.persister),
             epoch_clock: test_clock(),
             repeat_signals: closed_signals(),
+            metrics: RvcMetrics::for_test(),
         };
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -6210,6 +6239,7 @@ mod tests {
             test_clock(),
             executor,
             Some((paths, tracked)),
+            &RvcMetrics::for_test(),
         );
         let config = crate::config::Config {
             keystore_path: keys.to_path_buf(),
@@ -6221,6 +6251,7 @@ mod tests {
             Some(Arc::clone(machine)),
             &config,
             &test_clock(),
+            &RvcMetrics::for_test(),
         );
         if let Some(prepared) = prepared {
             spawn_liveness_loop(prepared, executor);
@@ -6255,7 +6286,7 @@ mod tests {
         let _faults = dir_faults(&keys, faults);
         let machine = machine();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection =
             boot_wired_loop(&machine, &keys, None, Arc::new(TrackedKeys::new()), &executor);
         let persister = Arc::clone(&detection.persister);
@@ -6328,7 +6359,7 @@ mod tests {
         wait_until(|| gate.blocked() == 1).await;
         let machine = machine();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection =
             boot_wired_loop(&machine, &keys, Some(fallback_in(&db_dir)), tracked, &executor);
         let drain = tokio::spawn(async move {
@@ -6397,12 +6428,13 @@ mod tests {
         let log = ThreadLog::default();
         let _log = log.capture();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let detection = crate::bootstrap::DetectionShutdown {
             machine: Arc::clone(&hung.machine),
             persister: Arc::clone(&hung.persister),
             epoch_clock: test_clock(),
             repeat_signals: closed_signals(),
+            metrics: RvcMetrics::for_test(),
         };
         let drain = tokio::spawn(async move {
             crate::bootstrap::await_shutdown_and_drain_with_signal(
@@ -6625,7 +6657,7 @@ mod tests {
         let log = ThreadLog::default();
         let _log = log.capture();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let run = tokio::spawn(crate::bootstrap::run(config, options, executor, shutdown_rx));
         let drain_lines = || {
             log.path_lines().iter().filter(|line| line.contains("context=shutdown drain")).count()
@@ -6877,12 +6909,13 @@ mod tests {
             let _import = park_windowed_import(adapter, &holds);
             wait_until(|| holds.blocked() == 2).await;
             let token = CancellationToken::new();
-            let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+            let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
             let detection = crate::bootstrap::DetectionShutdown {
                 machine: Arc::clone(&hung.machine),
                 persister: Arc::clone(&hung.persister),
                 epoch_clock: test_clock(),
                 repeat_signals: closed_signals(),
+                metrics: RvcMetrics::for_test(),
             };
             let drain = crate::bootstrap::await_shutdown_and_drain_with_signal(
                 drain_inputs(executor, shutdown_rx, token, Some(detection)),
@@ -7104,7 +7137,7 @@ mod tests {
         }
         let _keystore_faults = marker_writes_fail(&keys);
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let config = crate::config::Config {
             secret_provider: crate::config::SecretProviderConfig {
                 refresh_interval: Some(1),
@@ -7300,7 +7333,7 @@ mod tests {
         let res = crate::startup::block_on_then_shutdown(runtime, async {
             let server = wiremock::MockServer::start().await;
             let config = live_boot_config(&root, &server).await;
-            let (executor, shutdown_rx) = TaskExecutor::new(CancellationToken::new());
+            let (executor, shutdown_rx) = TaskExecutor::for_test(CancellationToken::new());
             crate::bootstrap::run(config, live_boot_options(), executor, shutdown_rx).await
         });
         std::io::stdin().read_line(&mut String::new()).expect("The child must read the line.");
@@ -7400,7 +7433,7 @@ mod tests {
         assert!(!m.detected_latch());
         let clock = test_clock();
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let (_outcome, res) = crate::bootstrap::await_shutdown_and_drain_with_signal(
             drain_inputs(
                 executor,
@@ -7490,7 +7523,13 @@ mod tests {
         let paths = crate::detection_marker::DetectionPaths { keystore_dir, fallback };
         let persister = crate::detection_marker::DetectionPersister::new(paths);
         let repeat_signals = closed_signals();
-        crate::bootstrap::DetectionShutdown { machine, persister, epoch_clock, repeat_signals }
+        crate::bootstrap::DetectionShutdown {
+            machine,
+            persister,
+            epoch_clock,
+            repeat_signals,
+            metrics: RvcMetrics::for_test(),
+        }
     }
 
     /// A repeat-signal receiver whose sender is dropped. The drain gets no
@@ -7536,13 +7575,13 @@ mod tests {
 
     /// Spawn a liveness loop that gets a live answer for its key. The loop
     /// writes the record and the marker in `marker_dir`.
-    fn spawn_live_loop(marker_dir: &std::path::Path) -> LiveLoop {
+    fn spawn_live_loop(marker_dir: &std::path::Path, metrics: &RvcMetrics) -> LiveLoop {
         let m = machine();
         let pk = new_pk();
         m.register(&pk, 0);
         let bn = Arc::new(with_live(&[("7", true)]).0);
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let reg = PubkeyIndexRegistry::shared();
         reg.write().insert(pk.to_bytes(), "7".to_string());
         let clock =
@@ -7553,6 +7592,7 @@ mod tests {
             reg,
             Arc::clone(&clock),
             token.clone(),
+            metrics.clone(),
         )
         .with_slot_duration(Duration::from_secs(12))
         .with_detection_marker_dir(marker_dir.to_path_buf())
@@ -7561,8 +7601,11 @@ mod tests {
         (m, task, executor, shutdown_rx, token, clock)
     }
 
-    async fn latched_loop_with_failing_marker(missing: &std::path::Path) -> LiveLoop {
-        let (m, task, executor, shutdown_rx, token, clock) = spawn_live_loop(missing);
+    async fn latched_loop_with_failing_marker(
+        missing: &std::path::Path,
+        metrics: &RvcMetrics,
+    ) -> LiveLoop {
+        let (m, task, executor, shutdown_rx, token, clock) = spawn_live_loop(missing, metrics);
         let started = std::time::Instant::now();
         loop {
             if m.detected_latch() && !executor.doppelganger_exit_requested() {
@@ -7593,7 +7636,7 @@ mod tests {
             config.slashing_db_path = path;
         }
         let boot_token = CancellationToken::new();
-        let (boot_executor, boot_rx) = TaskExecutor::new(boot_token);
+        let (boot_executor, boot_rx) = TaskExecutor::for_test(boot_token);
         crate::bootstrap::run(
             config,
             crate::bootstrap::RunOptions {

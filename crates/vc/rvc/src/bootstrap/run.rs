@@ -33,6 +33,7 @@ use crate::index_resolver::{spawn_index_resolver, IndexResolverDeps};
 use crate::key_admission::{AdmissionSource, KeyAdmissionService};
 use crate::keymanager_adapters::{spawn_keymanager_api, KeymanagerApiDeps};
 use crate::liveness_loop::spawn_liveness_loop;
+use crate::metrics::{RvcMetrics, RVC_METRICS};
 use crate::orchestrator::OrchestratorHandle;
 use crate::startup;
 use crate::web3signer_keys::{spawn_web3signer_key_refresh, Web3SignerKeys};
@@ -254,6 +255,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             key_gen_tx: key_gen_tx.clone(),
             key_gen_rx: key_gen_rx.clone(),
             epoch_clock: Arc::clone(&epoch_clock),
+            metrics: RVC_METRICS.clone(),
         },
         &executor,
     );
@@ -343,10 +345,8 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let validator_count = pubkey_map.read().len();
     let bn_count = config.effective_beacon_nodes().len();
     // ARCH-3l/3i: register bn.sse (Background) and hand the gate to the slot loop.
-    let head_gate =
-        spawn_sse_subscriber(Some(Arc::clone(&bn_manager)), &executor).unwrap_or_else(|| {
-            crate::orchestrator::HeadEventGate::pair(&crate::metrics::RVC_METRICS).1
-        });
+    let head_gate = spawn_sse_subscriber(Some(Arc::clone(&bn_manager)), &executor)
+        .unwrap_or_else(|| crate::orchestrator::HeadEventGate::pair(&RVC_METRICS).1);
     // DSR-2.1 / FR-P1-3: register bn.sync_monitor (Background).
     let sync_check = bn_manager::sync_check_interval_for(
         slot_clock.slot_duration(),
@@ -377,7 +377,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             key_gen_rx,
             circuit_breaker,
             block_service_metrics: crate::metrics::BLOCK_SERVICE_METRICS.clone(),
-            metrics: crate::metrics::RVC_METRICS.clone(),
+            metrics: RVC_METRICS.clone(),
             attesting_enabled: attesting_enabled.clone(),
             head_gate,
         });
@@ -391,6 +391,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             slashed_action,
             &executor,
             slot_duration_ms,
+            &RVC_METRICS,
         );
         if slashed_action != crate::slashing_monitor::SlashedAction::None {
             info!(action = %slashed_action, "Slashing monitor started");
@@ -451,8 +452,13 @@ async fn run_with_clock<C: SlotClock + 'static>(
     };
     // The drain writes through the persister of the loop, so it starts no
     // second write on a path whose write of the loop still runs.
-    let detection =
-        drain_detection(liveness_task.as_ref(), forward_window_machine, &config, &epoch_clock);
+    let detection = drain_detection(
+        liveness_task.as_ref(),
+        forward_window_machine,
+        &config,
+        &epoch_clock,
+        &RVC_METRICS,
+    );
     if let Some(task) = liveness_task {
         spawn_liveness_loop(task, &executor);
     }
@@ -521,6 +527,8 @@ pub(crate) struct DetectionShutdown {
     /// repeated signal. A test gives the receiver of its own channel, so it
     /// installs no OS handler.
     pub(crate) repeat_signals: Option<mpsc::UnboundedReceiver<()>>,
+    /// Holder of the detection gauges and the failure counter.
+    pub(crate) metrics: RvcMetrics,
 }
 
 /// Keep the keystore lock until the process exits when the drain returns
@@ -548,6 +556,7 @@ pub(crate) fn drain_detection(
     machine: Option<Arc<doppelganger::ForwardWindowMachine>>,
     config: &Config,
     epoch_clock: &Arc<doppelganger::MonotonicEpochClock>,
+    metrics: &RvcMetrics,
 ) -> Option<DetectionShutdown> {
     let machine = machine?;
     let persister = liveness_task.and_then(|task| task.persister()).unwrap_or_else(|| {
@@ -564,6 +573,7 @@ pub(crate) fn drain_detection(
         persister,
         epoch_clock: Arc::clone(epoch_clock),
         repeat_signals: None,
+        metrics: metrics.clone(),
     })
 }
 
@@ -779,9 +789,9 @@ fn shell_word(path: &std::path::Path) -> Option<String> {
 /// fsync is not safe: Compose `restart: unless-stopped` starts the process
 /// again, and the detected key would get a fresh window.
 ///
-/// The drain sets [`crate::metrics::RVC_DOPPELGANGER_DETECTION_LATCH`] to 1
+/// The drain sets [`RvcMetrics::doppelganger_detection_latch`] to 1
 /// when it sees the latch, and
-/// [`crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE`] to 1 after a
+/// [`RvcMetrics::doppelganger_detection_durable`] to 1 after a
 /// durable round. The metrics server does not run during the drain, so the
 /// logs are the signal. Before the first wait, the drain logs one error with
 /// the configured paths. The first wait is [`MARKER_SHUTDOWN_RETRY`], and
@@ -792,7 +802,7 @@ async fn persist_latched_detection(detection: &mut DetectionShutdown) -> bool {
     if !detection.machine.detected_latch() {
         return false;
     }
-    crate::metrics::RVC_DOPPELGANGER_DETECTION_LATCH.set(1);
+    detection.metrics.doppelganger_detection_latch.set(1);
     let mut wait = MARKER_SHUTDOWN_RETRY;
     let mut signals = None;
     loop {
@@ -805,10 +815,10 @@ async fn persist_latched_detection(detection: &mut DetectionShutdown) -> bool {
             pubkeys: detection.machine.detected_hexes(),
         };
         let report = detection.persister.persist(&marker).await;
-        crate::detection_marker::log_persist_report(&report, "shutdown drain");
+        crate::detection_marker::log_persist_report(&report, "shutdown drain", &detection.metrics);
         if report.durable() {
             detection.machine.mark_detection_persisted();
-            crate::metrics::RVC_DOPPELGANGER_DETECTION_DURABLE.set(1);
+            detection.metrics.doppelganger_detection_durable.set(1);
             return true;
         }
         let signals = signals.get_or_insert_with(|| {
@@ -1218,7 +1228,7 @@ mod tests {
     #[tokio::test]
     async fn await_shutdown_and_drain_returns_err_on_task_failure() {
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         executor.spawn("boom_task", ShutdownTier::Background, async {
             panic!("registered task failed");
         });
@@ -1258,7 +1268,7 @@ mod tests {
     #[tokio::test]
     async fn await_shutdown_and_drain_returns_exit_16_on_spawn_result_error() {
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         executor.spawn_result("duty_orchestrator", ShutdownTier::Orchestrator, async {
             Err::<(), _>("orchestrator failed")
         });
@@ -1324,7 +1334,7 @@ mod tests {
     #[tokio::test]
     async fn await_shutdown_and_drain_returns_ok_on_signal() {
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         executor.spawn("drain_probe", ShutdownTier::Background, async {});
         let (outcome, res) = await_shutdown_and_drain_with_signal(
             probe_inputs(executor, shutdown_rx, token),
@@ -1338,7 +1348,7 @@ mod tests {
     #[tokio::test]
     async fn await_shutdown_and_drain_returns_ok_on_success_reason() {
         let token = CancellationToken::new();
-        let (executor, _executor_rx) = TaskExecutor::new(token.clone());
+        let (executor, _executor_rx) = TaskExecutor::for_test(token.clone());
         executor.spawn("drain_probe", ShutdownTier::Background, async {});
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(ShutdownReason::Success("operator stop")).expect("send success");
@@ -1354,7 +1364,7 @@ mod tests {
     #[tokio::test]
     async fn await_shutdown_and_drain_returns_ok_on_token_cancel() {
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         executor.spawn("drain_probe", ShutdownTier::Background, async {});
         token.cancel();
         let (outcome, res) = await_shutdown_and_drain_with_signal(
@@ -1448,7 +1458,7 @@ mod tests {
         );
 
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let probe_token = token.clone();
         executor.spawn("drain_probe", ShutdownTier::Background, async move {
             probe_token.cancelled().await;
@@ -1559,7 +1569,7 @@ mod tests {
         let (mut orchestrator, orchestrator_handle) = DutyOrchestrator::new(deps);
 
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let boundary = orchestrator.take_epoch_boundary_runner().expect("runner");
         executor.spawn("epoch.boundary.runner", ShutdownTier::Orchestrator, boundary.run());
         executor.spawn_result("duty_orchestrator", ShutdownTier::Orchestrator, async move {
@@ -1760,7 +1770,7 @@ mod tests {
             doppelganger_detection: false,
             ..Default::default()
         };
-        let (executor, rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
 
         let err = run(
             config,
@@ -1797,7 +1807,7 @@ mod tests {
             doppelganger_detection: false,
             ..Default::default()
         };
-        let (executor, rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
         let options = RunOptions {
             strict_permissions: false,
             strict_slashing_semantics: false,
@@ -1977,7 +1987,7 @@ mod tests {
             ..Default::default()
         };
         let token = CancellationToken::new();
-        let (executor, rx) = TaskExecutor::new(token);
+        let (executor, rx) = TaskExecutor::for_test(token);
         let err = run(
             config,
             RunOptions {
@@ -2004,7 +2014,7 @@ mod tests {
             ..Default::default()
         };
         let token = CancellationToken::new();
-        let (executor, rx) = TaskExecutor::new(token);
+        let (executor, rx) = TaskExecutor::for_test(token);
         let err = run(
             config,
             RunOptions {
@@ -2039,7 +2049,7 @@ mod tests {
             ..Default::default()
         };
         let token = CancellationToken::new();
-        let (executor, rx) = TaskExecutor::new(token);
+        let (executor, rx) = TaskExecutor::for_test(token);
         let err = run(
             config,
             RunOptions {
@@ -2059,7 +2069,7 @@ mod tests {
     /// Run boot with `config` and the default run options. Return the boot
     /// error.
     async fn boot_error(config: Config) -> BootstrapError {
-        let (executor, rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
         let options = RunOptions {
             strict_permissions: false,
             strict_slashing_semantics: false,
@@ -2788,7 +2798,7 @@ mod tests {
             ..Default::default()
         };
         let token = CancellationToken::new();
-        let (executor, rx) = TaskExecutor::new(token);
+        let (executor, rx) = TaskExecutor::for_test(token);
         run(
             config,
             RunOptions {
@@ -2807,7 +2817,7 @@ mod tests {
     #[tokio::test]
     async fn detection_during_drain_still_exits_12() {
         let token = CancellationToken::new();
-        let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+        let (executor, shutdown_rx) = TaskExecutor::for_test(token.clone());
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let task_token = executor.token();
         let entered_task = std::sync::Arc::clone(&entered);
@@ -2875,7 +2885,7 @@ mod tests {
             timeouts: OperationTimeouts::default(),
         };
 
-        let (executor, rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
         let err = run(config, options, executor, rx)
             .await
             .expect_err("lock contention must return Err, not hard-exit the process");
@@ -3477,7 +3487,7 @@ mod tests {
             doppelganger_detection: true,
             ..Default::default()
         };
-        let (executor, rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
         let options = RunOptions {
             strict_permissions: false,
             strict_slashing_semantics: false,
@@ -3533,7 +3543,7 @@ mod tests {
                 doppelganger_detection: detection,
                 ..Default::default()
             };
-            let (executor, rx) = TaskExecutor::new(CancellationToken::new());
+            let (executor, rx) = TaskExecutor::for_test(CancellationToken::new());
             let options = RunOptions {
                 strict_permissions: false,
                 strict_slashing_semantics: false,
@@ -3944,6 +3954,7 @@ mod tests {
             ..Default::default()
         };
         let clock = Arc::new(doppelganger::MonotonicEpochClock::new(0, 12_000));
+        let metrics = RvcMetrics::for_test();
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(
             slashing::SlashingDb::open_in_memory().expect("The in-memory database must open."),
         );
@@ -3952,7 +3963,7 @@ mod tests {
             doppelganger::DEFAULT_MONITORING_EPOCHS,
             [0; 32],
         ));
-        let own = drain_detection(None, Some(Arc::clone(&machine)), &config, &clock);
+        let own = drain_detection(None, Some(Arc::clone(&machine)), &config, &clock, &metrics);
         let config_paths = DetectionPaths {
             keystore_dir: config.keystore_path.clone(),
             fallback: FallbackMarkerPath::for_config(
@@ -3969,7 +3980,7 @@ mod tests {
              config. It must get no repeat-signal receiver, so the first wait installs a listener."
         );
         assert!(
-            drain_detection(None, None, &config, &clock).is_none(),
+            drain_detection(None, None, &config, &clock, &metrics).is_none(),
             "With no machine, the drain must get no detection state."
         );
     }
@@ -4214,7 +4225,7 @@ mod tests {
     /// (VD-E1 ordering — validator_store + key_gen must be constructible at the call site).
     #[tokio::test]
     async fn secret_provider_refresh_is_spawned_after_key_gen_channel_exists() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let config = Config {
             secret_provider: crate::config::SecretProviderConfig {
                 refresh_interval: Some(60),
@@ -4246,7 +4257,7 @@ mod tests {
     /// The scrape serves `metrics::REGISTRY`, so the refresh must report there.
     #[tokio::test(start_paused = true)]
     async fn secret_provider_refresh_reports_on_the_served_registry() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let config = Config {
             secret_provider: crate::config::SecretProviderConfig {
                 refresh_interval: Some(60),
@@ -4281,7 +4292,7 @@ mod tests {
 
     #[tokio::test]
     async fn secret_provider_refresh_not_spawned_when_interval_is_zero() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let config = Config {
             secret_provider: crate::config::SecretProviderConfig {
                 refresh_interval: Some(0),
@@ -4307,7 +4318,7 @@ mod tests {
 
     #[tokio::test]
     async fn secret_provider_refresh_not_spawned_when_no_providers() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let config = Config {
             secret_provider: crate::config::SecretProviderConfig {
                 refresh_interval: Some(60),

@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn, Instrument};
 
 use crate::config::log_url;
+use crate::metrics::RvcMetrics;
 
 /// beaconcha.in monitoring API v1 payload for the validator process.
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +137,7 @@ pub struct MonitoringConfig {
 pub async fn start_monitoring_push(
     config: MonitoringConfig,
     shutdown: CancellationToken,
+    metrics: &RvcMetrics,
     validator_count_fn: impl Fn() -> (u32, u32) + Send + 'static,
 ) {
     if !config.insecure && !config.endpoint.starts_with("https://") {
@@ -172,7 +174,7 @@ pub async fn start_monitoring_push(
                 _ = interval.tick() => {
                     let (total, active) = validator_count_fn();
                     let payload = collect_metrics(total, active);
-                    push_with_retry(&client, &config.endpoint, &payload).await;
+                    push_with_retry(&client, &config.endpoint, &payload, metrics).await;
                     false
                 }
             }
@@ -188,7 +190,12 @@ pub async fn start_monitoring_push(
 /// Total push attempts (first try + retries). Preserves the historical 3-attempt budget.
 const MAX_ATTEMPTS: u32 = 3;
 
-async fn push_with_retry(client: &reqwest::Client, endpoint: &str, payload: &MonitoringPayload) {
+async fn push_with_retry(
+    client: &reqwest::Client,
+    endpoint: &str,
+    payload: &MonitoringPayload,
+    metrics: &RvcMetrics,
+) {
     // Share beacon's backoff / Retry-After policy (F108). Attempt budget stays at
     // MAX_ATTEMPTS total (not `0..=max_retries`) so existing 4xx/5xx expectations hold.
     let policy = RetryPolicy::default();
@@ -198,7 +205,7 @@ async fn push_with_retry(client: &reqwest::Client, endpoint: &str, payload: &Mon
             Ok(response) => {
                 if response.status().is_success() {
                     debug!("Monitoring metrics pushed successfully");
-                    metrics::definitions::RVC_MONITORING_PUSH_SUCCESS_TOTAL.inc();
+                    metrics.monitoring_push_success.inc();
                     return;
                 }
 
@@ -224,7 +231,7 @@ async fn push_with_retry(client: &reqwest::Client, endpoint: &str, payload: &Mon
                 if status.is_client_error() {
                     // Other 4xx — not transient, don't retry
                     warn!(status = %status, "Monitoring push rejected (client error), not retrying");
-                    metrics::definitions::RVC_MONITORING_PUSH_FAILURES_TOTAL.inc();
+                    metrics.monitoring_push_failures.inc();
                     return;
                 }
 
@@ -251,7 +258,7 @@ async fn push_with_retry(client: &reqwest::Client, endpoint: &str, payload: &Mon
     }
 
     warn!("Monitoring push failed after {MAX_ATTEMPTS} attempts");
-    metrics::definitions::RVC_MONITORING_PUSH_FAILURES_TOTAL.inc();
+    metrics.monitoring_push_failures.inc();
 }
 
 #[cfg(test)]
@@ -263,7 +270,13 @@ mod tests {
     async fn transport_error_log_drops_the_endpoint_query() {
         let client = reqwest::Client::builder().no_proxy().build().expect("client");
         let payload = collect_metrics(0, 0);
-        push_with_retry(&client, "http://127.0.0.1:1/push?apikey=MONKEY", &payload).await;
+        push_with_retry(
+            &client,
+            "http://127.0.0.1:1/push?apikey=MONKEY",
+            &payload,
+            &RvcMetrics::for_test(),
+        )
+        .await;
         assert!(logs_contain("Monitoring push request failed"));
         assert!(!logs_contain("MONKEY"));
     }
@@ -276,7 +289,8 @@ mod tests {
             interval: Duration::from_secs(60),
             insecure: false,
         };
-        start_monitoring_push(config, CancellationToken::new(), || (0, 0)).await;
+        start_monitoring_push(config, CancellationToken::new(), &RvcMetrics::for_test(), || (0, 0))
+            .await;
         assert!(logs_contain("Monitoring endpoint requires HTTPS"));
         assert!(logs_contain("mon:9"));
         assert!(!logs_contain("MONSECRET"));
@@ -351,7 +365,7 @@ mod tests {
         shutdown.cancel(); // immediate shutdown
 
         // Should return immediately because HTTP is rejected without insecure
-        start_monitoring_push(config, shutdown, || (0, 0)).await;
+        start_monitoring_push(config, shutdown, &RvcMetrics::for_test(), || (0, 0)).await;
     }
 
     #[tokio::test]
@@ -370,7 +384,7 @@ mod tests {
         let client = reqwest::Client::new();
         let payload = collect_metrics(1, 1);
 
-        push_with_retry(&client, &mock_server.uri(), &payload).await;
+        push_with_retry(&client, &mock_server.uri(), &payload, &RvcMetrics::for_test()).await;
     }
 
     #[tokio::test]
@@ -389,7 +403,7 @@ mod tests {
         let client = reqwest::Client::new();
         let payload = collect_metrics(5, 3);
 
-        push_with_retry(&client, &mock_server.uri(), &payload).await;
+        push_with_retry(&client, &mock_server.uri(), &payload, &RvcMetrics::for_test()).await;
     }
 
     #[tokio::test]
@@ -409,7 +423,7 @@ mod tests {
         let client = reqwest::Client::new();
         let payload = collect_metrics(1, 1);
 
-        push_with_retry(&client, &mock_server.uri(), &payload).await;
+        push_with_retry(&client, &mock_server.uri(), &payload, &RvcMetrics::for_test()).await;
     }
 
     #[test]
@@ -456,7 +470,7 @@ mod tests {
 
         let client = reqwest::Client::new();
         let payload = collect_metrics(1, 1);
-        push_with_retry(&client, &mock_server.uri(), &payload).await;
+        push_with_retry(&client, &mock_server.uri(), &payload, &RvcMetrics::for_test()).await;
     }
 
     #[tokio::test]
@@ -481,7 +495,7 @@ mod tests {
         let shutdown_clone = shutdown.clone();
 
         let handle = tokio::spawn(async move {
-            start_monitoring_push(config, shutdown_clone, || (2, 1)).await;
+            start_monitoring_push(config, shutdown_clone, &RvcMetrics::for_test(), || (2, 1)).await;
         });
 
         // Let it run a couple of ticks

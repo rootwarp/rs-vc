@@ -1180,6 +1180,9 @@ async fn test_blinded_publish_failure_trips_breaker() {
     assert_eq!(rig.breaker.consecutive_misses(), 3);
     assert_eq!(rig.breaker.epoch_misses(), 3);
     assert!(rig.breaker.is_tripped());
+    let metrics = &rig.orchestrator.metrics;
+    assert_eq!(metrics.builder_circuit_breaker_trips.get(), 1);
+    assert_eq!(metrics.builder_consecutive_misses.get(), 3);
 }
 
 /// A local block after a blinded failure does not reset the miss count.

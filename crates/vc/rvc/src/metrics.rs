@@ -10,8 +10,7 @@ use common_metrics::{
     IntGaugeVec, Metric, MetricsError, Opts, Registry,
 };
 use duty_tracker::DutyTrackerMetrics;
-use metrics::definitions::slot_context_head_fallback;
-use metrics::{define_int_counter, define_int_gauge, define_int_gauge_vec};
+use metrics::definitions::{slot_context_head_fallback, task_exit_tasks};
 use secret_provider::SecretProviderMetrics;
 use signer::SignerMetrics;
 use slashing::SlashingMetrics;
@@ -98,7 +97,7 @@ pub mod ptc_duty_outcome {
     pub const DROPPED: &str = "dropped";
 }
 
-/// Orchestrator and keymanager handles on the process-global registry.
+/// Handles of rvc on the process-global registry.
 ///
 /// A registry accepts the families once, and one process can boot more than
 /// once, thus the boots share these handles. #1658 removes this static when
@@ -108,7 +107,15 @@ pub static RVC_METRICS: LazyLock<RvcMetrics> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("Failed to register the rvc metrics: {e}"))
 });
 
-/// Handles to the orchestrator and keymanager families of one [`Registry`].
+/// `sign_type` label values for [`RvcMetrics::signer_capability`].
+pub mod signer_sign_type {
+    pub const PAYLOAD_ATTESTATION: &str = "PAYLOAD_ATTESTATION";
+    pub const PROPOSER_PREFERENCES: &str = "PROPOSER_PREFERENCES";
+    pub const BUILDER_REQUEST_AUTH: &str = "BUILDER_REQUEST_AUTH";
+    pub const ALL: &[&str] = &[PAYLOAD_ATTESTATION, PROPOSER_PREFERENCES, BUILDER_REQUEST_AUTH];
+}
+
+/// Handles to the families that rvc declares, on one [`Registry`].
 ///
 /// The owner of a registry calls [`Self::register`] once and gives the handles
 /// to each component that reports there. A clone shares the same series.
@@ -188,6 +195,61 @@ pub struct RvcMetrics {
     /// Labels: `fork` (lowercase [`eth_types::ForkName`] name). The child is omitted
     /// when the next activation is the far-future sentinel (`u64::MAX`).
     pub fork_next_activation_epoch: IntGaugeVec,
+    /// Running tasks of the `TaskExecutor`. Label: `task`.
+    pub tasks_running: IntGaugeVec,
+    /// Task exits of the `TaskExecutor`. Labels: `task` and `outcome` (a
+    /// [`task_exit_outcome`] value). [`Self::register`] creates each child of
+    /// [`task_exit_tasks`] at 0 (DSR-2.4).
+    pub task_exits: IntCounterVec,
+    /// Attestation duties: 1 = enabled, 0 = disabled. Boot and the keymanager
+    /// API write it.
+    pub attesting_enabled: Gauge,
+    /// Slashed validators that the slashing monitor detected.
+    pub validators_slashed: IntCounter,
+    /// Builder circuit-breaker trips.
+    pub builder_circuit_breaker_trips: IntCounter,
+    /// Consecutive builder misses.
+    pub builder_consecutive_misses: IntGauge,
+    /// Builder misses in the current epoch.
+    pub builder_epoch_misses: IntGauge,
+    /// Monitoring pushes that succeeded.
+    pub monitoring_push_success: IntCounter,
+    /// Monitoring pushes that failed.
+    pub monitoring_push_failures: IntCounter,
+    /// Live size of the pubkey→index registry written by IndexResolver (ADR-R05).
+    pub duty_index_set_size: IntGauge,
+    /// Proposer config URL refreshes that succeeded.
+    pub proposer_config_refresh_success: IntCounter,
+    /// Proposer config URL refreshes that failed.
+    pub proposer_config_refresh_failures: IntCounter,
+    /// Remote-signer Gloas sign-type support (1=supported, 0=unsupported or unknown).
+    /// Label `sign_type` is a [`signer_sign_type`] value.
+    ///
+    /// Probe failures are recorded as 0; they must never be reported as supported.
+    pub signer_capability: IntGaugeVec,
+    /// 1 after this process stores the doppelganger detection latch. 0 before that.
+    /// The liveness loop sets 0 when it starts and 1 when it stores the latch. The
+    /// shutdown drain sets 1 when it sees the latch. The metrics server does not
+    /// run during the drain, so a scrape cannot read the value that the drain sets.
+    pub doppelganger_detection_latch: IntGauge,
+    /// 1 after a write of the doppelganger detection and its fsync returned `Ok`
+    /// in this process (a rename also needs the directory fsync). The liveness
+    /// loop sets 0 when it starts. The loop and the shutdown drain set 1 right
+    /// after they set the durable flag of the machine. The metrics server does
+    /// not run during the drain, so a scrape cannot read the value that the drain
+    /// sets. The drain logs are the signal then.
+    pub doppelganger_detection_durable: IntGauge,
+    /// Failed writes of a doppelganger detection. The running liveness loop and
+    /// the shutdown drain add 1 for each failed path of an attempt. The paths
+    /// are the record, the keystore marker and the fallback marker. One attempt
+    /// can add up to 3. A liveness loop with no keystore directory adds 1 for
+    /// each attempt. If the value increases, a write failed again. Do not stop
+    /// the process then: `SIGKILL` before the first durable record loses the
+    /// latch. Exit 12 still follows after a write of the in-place record or a
+    /// marker and its fsync returned `Ok` in this process. The metrics server does
+    /// not run during the drain, so a scrape cannot read the increments of the
+    /// drain. The drain logs are the signal then.
+    pub doppelganger_marker_write_failures: IntCounter,
 }
 
 fn registered<M: Metric + Clone>(registry: &Registry, metric: M) -> Result<M, MetricsError> {
@@ -205,6 +267,10 @@ impl RvcMetrics {
     pub fn register(registry: &Registry) -> Result<Self, MetricsError> {
         let counter_vec =
             |opts: Opts, labels: &[&str]| registered(registry, IntCounterVec::new(opts, labels)?);
+        let counter = |opts| registered(registry, IntCounter::with_opts(opts)?);
+        let gauge = |opts| registered(registry, IntGauge::with_opts(opts)?);
+        let gauge_vec =
+            |opts, labels: &[&str]| registered(registry, IntGaugeVec::new(opts, labels)?);
         let histogram_vec = |opts: HistogramOpts, labels: &[&str], buckets: &[f64]| {
             registered(registry, HistogramVec::new(opts.buckets(buckets.to_vec()), labels)?)
         };
@@ -382,6 +448,82 @@ impl RvcMetrics {
                     &["fork"],
                 )?,
             )?,
+            tasks_running: gauge_vec(
+                Opts::new(
+                    "rvc_tasks_running",
+                    "Number of currently running registered tasks",
+                ),
+                &["task"],
+            )?,
+            task_exits: counter_vec(
+                Opts::new(
+                    "rvc_task_exits_total",
+                    "Total number of registered task exits by outcome",
+                ),
+                &["task", "outcome"],
+            )?,
+            attesting_enabled: registered(
+                registry,
+                Gauge::with_opts(Opts::new(
+                    "rvc_attesting_enabled",
+                    "Whether attestation duties are enabled (1=enabled, 0=disabled)",
+                ))?,
+            )?,
+            validators_slashed: counter(Opts::new(
+                "rvc_validators_slashed_total",
+                "Total number of slashed validators detected",
+            ))?,
+            builder_circuit_breaker_trips: counter(Opts::new(
+                "rvc_builder_circuit_breaker_trips_total",
+                "Total number of times the builder circuit breaker has tripped",
+            ))?,
+            builder_consecutive_misses: gauge(Opts::new(
+                "rvc_builder_consecutive_misses",
+                "Current number of consecutive builder misses",
+            ))?,
+            builder_epoch_misses: gauge(Opts::new(
+                "rvc_builder_epoch_misses",
+                "Current number of builder misses in the current epoch",
+            ))?,
+            monitoring_push_success: counter(Opts::new(
+                "rvc_monitoring_push_success_total",
+                "Total number of successful monitoring metric pushes",
+            ))?,
+            monitoring_push_failures: counter(Opts::new(
+                "rvc_monitoring_push_failures_total",
+                "Total number of failed monitoring metric pushes",
+            ))?,
+            duty_index_set_size: gauge(Opts::new(
+                "rvc_duty_index_set_size",
+                "Number of validator pubkeys with a resolved beacon index",
+            ))?,
+            proposer_config_refresh_success: counter(Opts::new(
+                "rvc_proposer_config_refresh_success_total",
+                "Total number of successful proposer config URL refreshes",
+            ))?,
+            proposer_config_refresh_failures: counter(Opts::new(
+                "rvc_proposer_config_refresh_failures_total",
+                "Total number of failed proposer config URL refreshes",
+            ))?,
+            signer_capability: gauge_vec(
+                Opts::new(
+                    "rvc_signer_capability",
+                    "Whether the configured remote signer supports a Gloas sign type (1=supported, 0=unsupported or unknown)",
+                ),
+                &["sign_type"],
+            )?,
+            doppelganger_detection_latch: gauge(Opts::new(
+                "rvc_doppelganger_detection_latch",
+                "1 after the doppelganger detection latch is stored in this process",
+            ))?,
+            doppelganger_detection_durable: gauge(Opts::new(
+                "rvc_doppelganger_detection_durable",
+                "1 after a doppelganger detection write and its fsync returned Ok in this process",
+            ))?,
+            doppelganger_marker_write_failures: counter(Opts::new(
+                "rvc_doppelganger_marker_write_failures_total",
+                "Failed attempts to persist the doppelganger detection marker",
+            ))?,
         };
         metrics.create_zero_children();
         Ok(metrics)
@@ -407,110 +549,22 @@ impl RvcMetrics {
         }
         // DSR-2.4: the empty label set.
         let _ = self.orchestrator_missed_slots.with_label_values(&[] as &[&str]);
+        for task in task_exit_tasks::ALL {
+            for outcome in task_exit_outcome::ALL {
+                let _ = self.task_exits.with_label_values(&[task, outcome]);
+            }
+        }
     }
 }
 
-/// Live size of the pubkey→index registry written by IndexResolver (ADR-R05).
-pub static RVC_DUTY_INDEX_SET_SIZE: LazyLock<IntGauge> = LazyLock::new(|| {
-    define_int_gauge(
-        "rvc_duty_index_set_size",
-        "Number of validator pubkeys with a resolved beacon index",
-    )
-});
-
-/// Counter for proposer config URL refresh successes.
-pub static RVC_PROPOSER_CONFIG_REFRESH_SUCCESS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    define_int_counter(
-        "rvc_proposer_config_refresh_success_total",
-        "Total number of successful proposer config URL refreshes",
-    )
-});
-
-/// Counter for proposer config URL refresh failures.
-pub static RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    define_int_counter(
-        "rvc_proposer_config_refresh_failures_total",
-        "Total number of failed proposer config URL refreshes",
-    )
-});
-
-/// `sign_type` label values for [`RVC_SIGNER_CAPABILITY`].
-pub mod signer_sign_type {
-    pub const PAYLOAD_ATTESTATION: &str = "PAYLOAD_ATTESTATION";
-    pub const PROPOSER_PREFERENCES: &str = "PROPOSER_PREFERENCES";
-    pub const BUILDER_REQUEST_AUTH: &str = "BUILDER_REQUEST_AUTH";
-    pub const ALL: &[&str] = &[PAYLOAD_ATTESTATION, PROPOSER_PREFERENCES, BUILDER_REQUEST_AUTH];
-}
-
-/// Remote-signer Gloas sign-type support (1=supported, 0=unsupported or unknown).
-///
-/// Probe failures are recorded as 0; they must never be reported as supported.
-pub static RVC_SIGNER_CAPABILITY: LazyLock<IntGaugeVec> = LazyLock::new(|| {
-    define_int_gauge_vec(
-        "rvc_signer_capability",
-        "Whether the configured remote signer supports a Gloas sign type (1=supported, 0=unsupported or unknown)",
-        &["sign_type"],
-    )
-});
-
-/// 1 after this process stores the doppelganger detection latch. 0 before that.
-/// The liveness loop sets 0 when it starts and 1 when it stores the latch. The
-/// shutdown drain sets 1 when it sees the latch. The metrics server does not
-/// run during the drain, so a scrape cannot read the value that the drain sets.
-pub static RVC_DOPPELGANGER_DETECTION_LATCH: LazyLock<IntGauge> = LazyLock::new(|| {
-    define_int_gauge(
-        "rvc_doppelganger_detection_latch",
-        "1 after the doppelganger detection latch is stored in this process",
-    )
-});
-
-/// 1 after a write of the doppelganger detection and its fsync returned `Ok`
-/// in this process (a rename also needs the directory fsync). The liveness
-/// loop sets 0 when it starts. The loop and the shutdown drain set 1 right
-/// after they set the durable flag of the machine. The metrics server does
-/// not run during the drain, so a scrape cannot read the value that the drain
-/// sets. The drain logs are the signal then.
-pub static RVC_DOPPELGANGER_DETECTION_DURABLE: LazyLock<IntGauge> = LazyLock::new(|| {
-    define_int_gauge(
-        "rvc_doppelganger_detection_durable",
-        "1 after a doppelganger detection write and its fsync returned Ok in this process",
-    )
-});
-
-/// Failed writes of a doppelganger detection. The running liveness loop and
-/// the shutdown drain add 1 for each failed path of an attempt. The paths
-/// are the record, the keystore marker and the fallback marker. One attempt
-/// can add up to 3. A liveness loop with no keystore directory adds 1 for
-/// each attempt. If the value increases, a write failed again. Do not stop
-/// the process then: `SIGKILL` before the first durable record loses the
-/// latch. Exit 12 still follows after a write of the in-place record or a
-/// marker and its fsync returned `Ok` in this process. The metrics server does
-/// not run during the drain, so a scrape cannot read the increments of the
-/// drain. The drain logs are the signal then.
-pub static RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL: LazyLock<IntCounter> =
-    LazyLock::new(|| {
-        define_int_counter(
-            "rvc_doppelganger_marker_write_failures_total",
-            "Failed attempts to persist the doppelganger detection marker",
-        )
-    });
-
 /// Force-register the families of rvc and of the other owners rvc composes.
 pub fn init() {
-    metrics::definitions::init_metrics();
     LazyLock::force(&SLASHING_METRICS);
     LazyLock::force(&SIGNER_METRICS);
     LazyLock::force(&DUTY_TRACKER_METRICS);
     LazyLock::force(&SECRET_PROVIDER_METRICS);
     LazyLock::force(&BN_MANAGER_METRICS);
     LazyLock::force(&BLOCK_SERVICE_METRICS);
-    LazyLock::force(&RVC_DUTY_INDEX_SET_SIZE);
-    LazyLock::force(&RVC_PROPOSER_CONFIG_REFRESH_SUCCESS_TOTAL);
-    LazyLock::force(&RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL);
-    LazyLock::force(&RVC_SIGNER_CAPABILITY);
-    LazyLock::force(&RVC_DOPPELGANGER_DETECTION_LATCH);
-    LazyLock::force(&RVC_DOPPELGANGER_DETECTION_DURABLE);
-    LazyLock::force(&RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL);
     LazyLock::force(&RVC_METRICS);
 }
 
@@ -518,7 +572,8 @@ pub fn init() {
 mod tests {
     use std::collections::BTreeSet;
 
-    use metrics::definitions::task_exit_outcome;
+    use metrics::definitions::{task_exit_outcome, task_exit_tasks};
+    use metrics::{strip_counter_total_suffix, MetricType};
     use signer::metrics::slashing_result;
 
     use super::{MetricsError, Registry, RvcMetrics};
@@ -527,10 +582,20 @@ mod tests {
     const FAMILIES: &str = r#"
 rvc_aggregations_total Counter ["status"] Total number of attestation aggregation operations
 rvc_attestation_trigger_total Counter ["source"] Attestation phase-2 waits completed by source (timer or head event)
+rvc_attesting_enabled Gauge [] Whether attestation duties are enabled (1=enabled, 0=disabled)
+rvc_builder_circuit_breaker_trips_total Counter [] Total number of times the builder circuit breaker has tripped
+rvc_builder_consecutive_misses Gauge [] Current number of consecutive builder misses
+rvc_builder_epoch_misses Gauge [] Current number of builder misses in the current epoch
+rvc_doppelganger_detection_durable Gauge [] 1 after a doppelganger detection write and its fsync returned Ok in this process
+rvc_doppelganger_detection_latch Gauge [] 1 after the doppelganger detection latch is stored in this process
+rvc_doppelganger_marker_write_failures_total Counter [] Failed attempts to persist the doppelganger detection marker
+rvc_duty_index_set_size Gauge [] Number of validator pubkeys with a resolved beacon index
 rvc_duty_reorg_detected_total Counter ["duty_type"] Total number of duty reorg detections
 rvc_fork_current_id Gauge [] Numeric id of the fork resolved for the current epoch
 rvc_fork_next_activation_epoch Gauge ["fork"] Activation epoch of the next scheduled fork
 rvc_keymanager_quiesce_wait_ms Histogram [] Milliseconds spent draining in-flight signatures during keymanager signing quiesce
+rvc_monitoring_push_failures_total Counter [] Total number of failed monitoring metric pushes
+rvc_monitoring_push_success_total Counter [] Total number of successful monitoring metric pushes
 rvc_orchestrator_active_attestations Gauge [] Number of currently active attestation tasks
 rvc_orchestrator_missed_slots_total Counter [] Total number of missed attestation slots
 rvc_orchestrator_slot_processing_duration_seconds Histogram [] Duration of slot processing operations in seconds
@@ -538,8 +603,11 @@ rvc_orchestrator_slots_processed_total Counter ["result"] Total number of slots 
 rvc_payload_attestation_skipped_total Counter ["reason"] Total number of payload attestation duties skipped
 rvc_pre_proposal_cold_fetch_duration_seconds Histogram ["outcome"] Duration of pre-proposal cold-cache proposer-duty fetches in seconds
 rvc_pre_proposal_cold_fetch_total Counter ["outcome"] Total pre-proposal cold-cache proposer-duty fetches by outcome
+rvc_proposer_config_refresh_failures_total Counter [] Total number of failed proposer config URL refreshes
+rvc_proposer_config_refresh_success_total Counter [] Total number of successful proposer config URL refreshes
 rvc_ptc_attestations_total Counter ["status"] Total number of payload-attestation (PTC) pool submissions by status
 rvc_ptc_duties_total Counter ["outcome"] Total number of payload-attestation (PTC) duties by outcome
+rvc_signer_capability Gauge ["sign_type"] Whether the configured remote signer supports a Gloas sign type (1=supported, 0=unsupported or unknown)
 rvc_slot_context_head_fallback_total Counter ["reason"] Total number of slots whose sync committee duties use the parent root as the head root
 rvc_slot_context_parent_fallback_total Counter ["reason"] Total number of SlotContext parent_root fallbacks and unchecked parent lookups; one slot can count two reasons
 rvc_slot_phase_block_start_offset_ms Histogram ["cache"] Deprecated: use rvc_slot_phase_offset_ms{phase="block"}. Offset (ms) from slot start to entry of maybe_propose_block
@@ -548,9 +616,20 @@ rvc_slot_phase_offset_ms Histogram ["phase"] Offset (ms) from the true slot star
 rvc_slot_replay_skipped_total Counter [] Total number of slots skipped because the clock stepped back onto an already-processed slot
 rvc_sse_events_dropped_total Counter ["expected"] Head SSE events superseded by a later event on the latest-wins watch bridge
 rvc_sync_committee_skipped_total Counter ["phase", "reason"] Total number of sync committee duties skipped
+rvc_task_exits_total Counter ["task", "outcome"] Total number of registered task exits by outcome
+rvc_tasks_running Gauge ["task"] Number of currently running registered tasks
+rvc_validators_slashed_total Counter [] Total number of slashed validators detected
 "#;
+    /// The counter samples of a new registry, without the children of
+    /// `rvc_task_exits_total`.
     const ZERO_SAMPLES: &str = r#"
+rvc_builder_circuit_breaker_trips_total 0
+rvc_doppelganger_marker_write_failures_total 0
+rvc_monitoring_push_failures_total 0
+rvc_monitoring_push_success_total 0
 rvc_orchestrator_missed_slots_total 0
+rvc_proposer_config_refresh_failures_total 0
+rvc_proposer_config_refresh_success_total 0
 rvc_ptc_attestations_total{status="failed"} 0
 rvc_ptc_attestations_total{status="success"} 0
 rvc_ptc_duties_total{outcome="dropped"} 0
@@ -560,6 +639,7 @@ rvc_slot_context_head_fallback_total{reason="head_event"} 0
 rvc_slot_context_head_fallback_total{reason="no_head_event"} 0
 rvc_slot_replay_skipped_total 0
 rvc_sse_events_dropped_total{expected="true"} 0
+rvc_validators_slashed_total 0
 "#;
 
     /// A registry with at least one child in each family. A family without a
@@ -580,7 +660,9 @@ rvc_sse_events_dropped_total{expected="true"} 0
             let _ = family.with_label_values(&["x"]);
         }
         let _ = m.sync_committee_skipped.with_label_values(&["x", "y"]);
-        let _ = m.fork_next_activation_epoch.with_label_values(&["x"]);
+        for family in [&m.fork_next_activation_epoch, &m.tasks_running, &m.signer_capability] {
+            let _ = family.with_label_values(&["x"]);
+        }
         let _ = m.pre_proposal_cold_fetch_duration_seconds.with_label_values(&["x"]);
         let _ = m.slot_phase_block_start_offset_ms.with_label_values(&["x"]);
         let _ = m.slot_phase_offset_ms.with_label_values(&["x"]);
@@ -611,7 +693,51 @@ rvc_sse_events_dropped_total{expected="true"} 0
         let mut samples: Vec<_> =
             encoded.lines().filter(|l| !l.starts_with('#') && l.contains("_total")).collect();
         samples.sort_unstable();
-        assert_eq!(samples, ZERO_SAMPLES.trim().lines().collect::<Vec<_>>());
+        let mut want: Vec<String> = ZERO_SAMPLES.trim().lines().map(str::to_string).collect();
+        for task in task_exit_tasks::ALL {
+            for outcome in task_exit_outcome::ALL {
+                want.push(format!(
+                    "rvc_task_exits_total{{task=\"{task}\",outcome=\"{outcome}\"}} 0"
+                ));
+            }
+        }
+        want.sort_unstable();
+        assert_eq!(samples, want);
+    }
+
+    /// The served text keeps the sample names, and `# TYPE` names the base of a
+    /// counter. It covers each family that has a sample after `init`.
+    #[test]
+    fn openmetrics_encoding_keeps_the_sample_names_and_the_base_type_names() {
+        super::init();
+        let encoded = metrics::REGISTRY.encode().expect("encode");
+        assert!(encoded.ends_with("# EOF\n"), "The text must end with # EOF.");
+        for family in metrics::REGISTRY.gather() {
+            let name = family.name();
+            let (base, kind, sample) = match family.metric_type() {
+                MetricType::Counter => {
+                    (strip_counter_total_suffix(name), "counter", name.to_string())
+                }
+                MetricType::Gauge => (name, "gauge", name.to_string()),
+                MetricType::Histogram => (name, "histogram", format!("{name}_count")),
+            };
+            assert_eq!(family.openmetrics_name(), base);
+            assert!(encoded.contains(&format!("# TYPE {base} {kind}\n")), "{base} {kind}");
+            let has_sample = encoded.lines().any(|line| {
+                line.strip_prefix(sample.as_str()).is_some_and(|rest| rest.starts_with([' ', '{']))
+            });
+            assert!(has_sample, "The text must have a sample of {sample}.");
+        }
+        for want in [
+            "# TYPE rvc_validators_slashed counter\n",
+            "rvc_validators_slashed_total 0\n",
+            "# TYPE rvc_task_exits counter\n",
+            "rvc_task_exits_total{",
+            "# TYPE rvc_attesting_enabled gauge\n",
+            "rvc_attesting_enabled ",
+        ] {
+            assert!(encoded.contains(want), "The text must contain {want:?}.");
+        }
     }
 
     #[test]

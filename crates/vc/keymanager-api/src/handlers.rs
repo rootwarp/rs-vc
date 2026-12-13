@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use common_metrics::Gauge;
 use observability::logging::{RedactedUrl, TruncatedPubkey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub exit_manager: Option<Arc<dyn VoluntaryExitManager>>,
     pub allow_insecure_remote_signer: bool,
     pub attesting_enabled: Arc<AtomicBool>,
+    /// `rvc_attesting_enabled`: 1 while `attesting_enabled` is set, else 0.
+    pub attesting_enabled_gauge: Gauge,
     /// Last time `set_attesting_enabled` was accepted; used for rate limiting.
     pub last_set_attesting_enabled: Mutex<Option<tokio::time::Instant>>,
     /// ISSUE-4.7 / L-7: per-API-token rate limit on `import_keystores`.
@@ -1317,7 +1320,7 @@ pub async fn set_attesting_enabled(
         info!("Attestation duties re-enabled via API");
     }
 
-    metrics::definitions::RVC_ATTESTING_ENABLED.set(if current { 1.0 } else { 0.0 });
+    state.attesting_enabled_gauge.set(if current { 1.0 } else { 0.0 });
 
     Ok(Json(SetAttestingResponse { enabled: current }))
 }
@@ -1559,6 +1562,8 @@ mod tests {
             exit_manager: None,
             allow_insecure_remote_signer: false,
             attesting_enabled: Arc::new(AtomicBool::new(true)),
+            attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+                .expect("gauge"),
             last_set_attesting_enabled: Mutex::new(None),
             import_keystores_rate: Mutex::new(HashMap::new()),
             remote_key_limits: Default::default(),

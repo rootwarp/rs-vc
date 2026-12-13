@@ -2795,6 +2795,7 @@ mod tests {
             Arc::clone(&service.pubkey_map),
             Arc::clone(&service.validator_store),
             service.config.genesis_validators_root,
+            service.metrics.clone(),
         );
         let sizes = |from: usize| -> Vec<usize> {
             let mut sizes: Vec<usize> = posts.lock()[from..].iter().map(Vec::len).collect();

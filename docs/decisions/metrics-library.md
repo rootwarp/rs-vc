@@ -411,6 +411,11 @@ Follow-up 6 says `Part of #1658`.
    The static of `crates/vc/slashing` is in `crates/vc/signer/src/metrics.rs`, because `crates/vc/rvc`, `crates/vc/signer-server`, and `bin/rvc` each open a slashing database and each depend on that crate.
    `BlockServiceMetrics` is the one declaration of `rvc_produce_block_fee_recipient_penalty_total`, because `crates/vc/bn-manager` never incremented its copy.
    `KeySourceManager` and `RefreshService` of `crates/vc/secret-provider` each take the struct, and `crates/vc/rvc` gives the two the same handles.
+   `crates/vc/rvc` is in progress.
+   `RvcMetrics` in `crates/vc/rvc/src/metrics.rs` declares each family of that crate, and the families that `crates/vc/metrics/src/definitions.rs` declared before.
+   That file now holds label vocabularies only, and `init_metrics` is gone.
+   `TaskExecutor::new` takes `&RvcMetrics`, and `KeymanagerDeps` takes the `rvc_attesting_enabled` gauge.
+   The last pull request removes the statics, `REGISTRY`, and the `define_*` functions.
 
 A later pull request may point a beacon-node crate at the shared encoder.
 That pull request is optional.

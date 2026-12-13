@@ -1668,7 +1668,6 @@ async fn test_slot_zero_boundary_runs_under_epoch_span_and_rebroadcasts_on_root_
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn test_slot_zero_boundary_resets_the_deps_circuit_breaker() {
     use crate::orchestrator::block_proposal::publish_circuit_breaker_metrics;
-    use ::metrics::definitions::{RVC_BUILDER_CONSECUTIVE_MISSES, RVC_BUILDER_EPOCH_MISSES};
 
     let _metrics = m2_metric_lock().await;
     let gloas_epoch = 100u64;
@@ -1684,10 +1683,11 @@ async fn test_slot_zero_boundary_resets_the_deps_circuit_breaker() {
     for _ in 0..5 {
         breaker.record_miss();
     }
-    publish_circuit_breaker_metrics(&breaker);
+    let metrics = deps.metrics.clone();
+    publish_circuit_breaker_metrics(&metrics, &breaker);
     assert!(breaker.is_tripped());
-    assert_eq!(RVC_BUILDER_EPOCH_MISSES.get(), 5);
-    assert_eq!(RVC_BUILDER_CONSECUTIVE_MISSES.get(), 5);
+    assert_eq!(metrics.builder_epoch_misses.get(), 5);
+    assert_eq!(metrics.builder_consecutive_misses.get(), 5);
 
     let (mut orchestrator, handle) =
         DutyOrchestrator::new(OrchestratorDeps { circuit_breaker: Arc::clone(&breaker), ..deps });
@@ -1711,8 +1711,8 @@ async fn test_slot_zero_boundary_resets_the_deps_circuit_breaker() {
     );
     assert_eq!(breaker.epoch_misses(), 0);
     assert_eq!(breaker.consecutive_misses(), 0);
-    assert_eq!(RVC_BUILDER_EPOCH_MISSES.get(), 0);
-    assert_eq!(RVC_BUILDER_CONSECUTIVE_MISSES.get(), 0);
+    assert_eq!(metrics.builder_epoch_misses.get(), 0);
+    assert_eq!(metrics.builder_consecutive_misses.get(), 0);
 }
 
 /// Records `produce` so a startup test can see the first proposer duty.

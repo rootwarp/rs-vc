@@ -107,6 +107,7 @@ use super::duty_management::{
     DutyManagementService, PrepareOutcome, EPOCHS_PER_SYNC_COMMITTEE_PERIOD, PREFETCH_LOOKAHEAD,
 };
 use super::utils;
+use crate::metrics::RvcMetrics;
 use crate::pubkey_index::RegistryFreshness;
 
 /// Executor task name. The runner's loop span has the same name.
@@ -501,6 +502,8 @@ pub(crate) struct EpochBoundaryRunner {
     /// cleared when ReorgCheck re-opens the step, so a check cut in between
     /// leaves it to the next attempt, in this epoch or a later one.
     preferences_owed: AtomicBool,
+    /// Holder of the builder miss gauges.
+    metrics: RvcMetrics,
     progress: parking_lot::Mutex<Option<EpochProgress>>,
     /// The processed slots of the task that runs the passes.
     processed: parking_lot::Mutex<Option<watch::Receiver<Option<Slot>>>>,
@@ -518,6 +521,7 @@ impl EpochBoundaryRunner {
         pubkey_map: PubkeyMap,
         validator_store: Arc<ValidatorStore>,
         genesis_validators_root: Root,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             duty_management,
@@ -530,6 +534,7 @@ impl EpochBoundaryRunner {
             validator_store,
             genesis_validators_root,
             preferences_owed: AtomicBool::new(false),
+            metrics,
             progress: parking_lot::Mutex::new(None),
             processed: parking_lot::Mutex::new(None),
         }
@@ -669,7 +674,7 @@ impl EpochBoundaryRunner {
 
     fn breaker_reset(&self, epoch: u64) -> StepOutcome {
         self.circuit_breaker.reset_epoch(epoch);
-        publish_circuit_breaker_metrics(&self.circuit_breaker);
+        publish_circuit_breaker_metrics(&self.metrics, &self.circuit_breaker);
         info!(epoch, "Circuit breaker reset at epoch boundary");
         StepOutcome::Done
     }
@@ -1130,7 +1135,6 @@ mod tests {
     use builder::BuilderService;
     use crypto::{CompositeSigner, KeyManager, LocalSigner, SecretKey};
     use duty_tracker::DutyTracker;
-    use metrics::definitions::{RVC_BUILDER_CONSECUTIVE_MISSES, RVC_BUILDER_EPOCH_MISSES};
     use signer::{always_enabled, SignerService, ValidatorSigner};
     use slashing::SlashingDb;
     use timing::MockSlotClock;
@@ -1571,6 +1575,7 @@ mod tests {
             pubkey_map,
             Arc::clone(&validator_store),
             genesis_validators_root,
+            RvcMetrics::for_test(),
         ));
         let clock = Arc::new(MockSlotClock::new(TEST_GENESIS_TIME, SLOT, SLOTS_PER_EPOCH));
         Fixture {
@@ -1797,20 +1802,22 @@ mod tests {
     }
 
     /// Publishes, then checks the trip and both gauges at the consecutive limit.
-    fn assert_breaker_tripped(breaker: &CircuitBreakerState) {
-        publish_circuit_breaker_metrics(breaker);
+    fn assert_breaker_tripped(f: &Fixture) {
+        let (metrics, breaker) = (&f.runner.metrics, &f.breaker);
+        publish_circuit_breaker_metrics(metrics, breaker);
         assert!(breaker.is_tripped());
         let limit = i64::from(BREAKER_CONSECUTIVE_LIMIT);
-        assert_eq!(RVC_BUILDER_EPOCH_MISSES.get(), limit);
-        assert_eq!(RVC_BUILDER_CONSECUTIVE_MISSES.get(), limit);
+        assert_eq!(metrics.builder_epoch_misses.get(), limit);
+        assert_eq!(metrics.builder_consecutive_misses.get(), limit);
     }
 
-    fn assert_breaker_reset(breaker: &CircuitBreakerState, epoch: u64) {
+    fn assert_breaker_reset(f: &Fixture, epoch: u64) {
+        let (metrics, breaker) = (&f.runner.metrics, &f.breaker);
         assert!(!breaker.is_tripped(), "epoch {epoch} must clear the trip");
         assert_eq!(breaker.epoch_misses(), 0, "epoch {epoch}");
         assert_eq!(breaker.consecutive_misses(), 0, "epoch {epoch}");
-        assert_eq!(RVC_BUILDER_EPOCH_MISSES.get(), 0, "epoch {epoch} gauge");
-        assert_eq!(RVC_BUILDER_CONSECUTIVE_MISSES.get(), 0, "epoch {epoch} gauge");
+        assert_eq!(metrics.builder_epoch_misses.get(), 0, "epoch {epoch} gauge");
+        assert_eq!(metrics.builder_consecutive_misses.get(), 0, "epoch {epoch} gauge");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1820,10 +1827,10 @@ mod tests {
         for _ in 0..BREAKER_CONSECUTIVE_LIMIT {
             f.breaker.record_miss();
         }
-        assert_breaker_tripped(&f.breaker);
+        assert_breaker_tripped(&f);
 
         f.runner.run_pending(32).await;
-        assert_breaker_reset(&f.breaker, 1);
+        assert_breaker_reset(&f, 1);
 
         f.breaker.record_miss();
         f.runner.run_pending(33).await;
@@ -1832,10 +1839,10 @@ mod tests {
         for _ in 1..BREAKER_CONSECUTIVE_LIMIT {
             f.breaker.record_miss();
         }
-        assert_breaker_tripped(&f.breaker);
+        assert_breaker_tripped(&f);
 
         f.runner.run_pending(64).await;
-        assert_breaker_reset(&f.breaker, 2);
+        assert_breaker_reset(&f, 2);
     }
 
     /// A proposer root change seen by ReorgCheck re-opens the preferences
@@ -6812,6 +6819,7 @@ mod tests {
             pubkey_map,
             validator_store,
             genesis_validators_root,
+            RvcMetrics::for_test(),
         );
         ManyKeysRunner { runner, remote, posts }
     }

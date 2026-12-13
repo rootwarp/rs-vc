@@ -69,7 +69,7 @@ Broadcast drain bookkeeping (#639), separate from the six families above:
 | `rvc_bn_broadcast_inflight_waits_total` | #721 · `crates/vc/bn-manager/src/metrics.rs` | counter | `endpoint` (`scheme://host:port`, no userinfo/path) | One increment when a broadcast waits for a per-beacon-node permit. The cap is 4 (2 × the default publish concurrency of 2). A free permit does not increment this. The HTTP call starts after the permit is acquired, or the attempt times out at its budget without starting. |
 | `rvc_bn_broadcast_overflow_drains` | #639 · `crates/vc/bn-manager/src/metrics.rs` | gauge | `endpoint` (`scheme://host:port`, no userinfo/path) | In-flight publishes past the 16-permit health-sample cap, per redacted beacon endpoint, so a slow node's backlog is visible. The gauge drops when that HTTP call finishes, or when that attempt is cancelled or panics, before the health sample is queued. The cap limits health recording, not sends. Each publish still runs and ends at the attempt budget, or at the HTTP client timeout when no budget is set. Sends themselves are capped by `rvc_bn_broadcast_inflight_waits_total`'s permit. |
 
-`rvc_validators_slashed_total` (`crates/vc/metrics/src/definitions.rs`) is **not**
+`rvc_validators_slashed_total` (`crates/vc/rvc/src/metrics.rs`) is **not**
 one of the six. It is the paging-immediately slashing gate and is listed with
 the rules so it is not wired as `== 0`.
 

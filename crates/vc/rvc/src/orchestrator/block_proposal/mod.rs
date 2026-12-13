@@ -33,21 +33,18 @@ use tracing::{error, info, warn};
 use block_service::{proposal_outcome, BeaconBlockClient};
 use bn_manager::AttestationSubmitter;
 use eth_types::Slot;
-use metrics::definitions::{
-    RVC_BUILDER_CIRCUIT_BREAKER_TRIPS_TOTAL, RVC_BUILDER_CONSECUTIVE_MISSES,
-    RVC_BUILDER_EPOCH_MISSES,
-};
 use signer::CircuitBreakerState;
 use timing::SlotClock;
 
 use super::coordinator::DutyOrchestrator;
 use super::slot_context::SlotContext;
 use super::utils;
+use crate::metrics::RvcMetrics;
 
-/// Sets the builder miss gauges from `breaker`.
-pub(crate) fn publish_circuit_breaker_metrics(breaker: &CircuitBreakerState) {
-    RVC_BUILDER_CONSECUTIVE_MISSES.set(breaker.consecutive_misses() as i64);
-    RVC_BUILDER_EPOCH_MISSES.set(breaker.epoch_misses() as i64);
+/// Sets the builder miss gauges of `metrics` from `breaker`.
+pub(crate) fn publish_circuit_breaker_metrics(metrics: &RvcMetrics, breaker: &CircuitBreakerState) {
+    metrics.builder_consecutive_misses.set(breaker.consecutive_misses() as i64);
+    metrics.builder_epoch_misses.set(breaker.epoch_misses() as i64);
 }
 
 impl<C, S, B> DutyOrchestrator<C, S, B>
@@ -160,7 +157,7 @@ where
                 if result.builder_path {
                     let was_tripped = self.circuit_breaker.is_tripped();
                     self.circuit_breaker.record_success();
-                    publish_circuit_breaker_metrics(&self.circuit_breaker);
+                    publish_circuit_breaker_metrics(&self.metrics, &self.circuit_breaker);
                     if was_tripped && !self.circuit_breaker.is_tripped() {
                         info!(slot, "Builder circuit breaker reset after successful proposal");
                     }
@@ -186,9 +183,9 @@ where
                 if is_builder_failure {
                     let was_tripped = self.circuit_breaker.is_tripped();
                     self.circuit_breaker.record_miss();
-                    publish_circuit_breaker_metrics(&self.circuit_breaker);
+                    publish_circuit_breaker_metrics(&self.metrics, &self.circuit_breaker);
                     if !was_tripped && self.circuit_breaker.is_tripped() {
-                        RVC_BUILDER_CIRCUIT_BREAKER_TRIPS_TOTAL.inc();
+                        self.metrics.builder_circuit_breaker_trips.inc();
                         warn!(slot, "Builder circuit breaker tripped");
                     }
                 }

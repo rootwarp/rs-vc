@@ -201,6 +201,7 @@ fn server_with_monitor(
             config_manager: Arc::new(ValidatorConfigManagerAdapter::new(Arc::clone(store))),
             exit_manager: None,
             signing_quiesce: None,
+            attesting_enabled_gauge: crate::metrics::RvcMetrics::for_test().attesting_enabled,
         },
         keymanager_api::KeymanagerSettings {
             token: token().into(),

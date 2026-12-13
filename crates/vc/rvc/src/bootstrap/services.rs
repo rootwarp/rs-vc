@@ -302,7 +302,7 @@ pub async fn build_services(
 
     // Step 7b2: Create attesting_enabled toggle (shared with orchestrator + API)
     let attesting_enabled = Arc::new(AtomicBool::new(!config.disable_attesting));
-    metrics::definitions::RVC_ATTESTING_ENABLED.set(if config.disable_attesting {
+    crate::metrics::RVC_METRICS.attesting_enabled.set(if config.disable_attesting {
         0.0
     } else {
         1.0

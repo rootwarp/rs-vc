@@ -13,7 +13,7 @@ use rvc::background_tasks::config_url::{
 };
 use rvc::config::Config;
 use rvc::keymanager_adapters::ValidatorConfigManagerAdapter;
-use rvc::metrics::RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL;
+use rvc::metrics::RvcMetrics;
 use tokio_util::sync::CancellationToken;
 use validator_store::{ValidatorConfig, ValidatorConfigUpdate, ValidatorStore};
 use wiremock::matchers::method;
@@ -98,10 +98,15 @@ async fn run_one_refresh_tick(
     let shutdown = CancellationToken::new();
     let shutdown_clone = shutdown.clone();
     let handle = tokio::spawn(async move {
-        start_proposer_config_refresh(settings, shutdown_clone, move |fetched| {
-            let mut applier = applier.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            applier.apply(&store, fetched.updates, fetched.default_update);
-        })
+        start_proposer_config_refresh(
+            settings,
+            shutdown_clone,
+            &RvcMetrics::for_test(),
+            move |fetched| {
+                let mut applier = applier.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                applier.apply(&store, fetched.updates, fetched.default_update);
+            },
+        )
         .await;
     });
     tokio::time::timeout(
@@ -154,10 +159,15 @@ async fn a_rotated_fee_recipient_reaches_the_store() {
     let store_task = Arc::clone(&store);
     let applier = shared_applier();
     let handle = tokio::spawn(async move {
-        start_proposer_config_refresh(settings, shutdown_clone, move |fetched| {
-            let mut applier = applier.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            applier.apply(&store_task, fetched.updates, fetched.default_update);
-        })
+        start_proposer_config_refresh(
+            settings,
+            shutdown_clone,
+            &RvcMetrics::for_test(),
+            move |fetched| {
+                let mut applier = applier.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                applier.apply(&store_task, fetched.updates, fetched.default_update);
+            },
+        )
         .await;
     });
 
@@ -302,7 +312,8 @@ async fn an_http_401_leaves_all_previous_values_intact() {
         .await;
     Mock::given(method("GET")).respond_with(ResponseTemplate::new(401)).mount(&mock_server).await;
 
-    let failures_before = RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL.get();
+    let metrics = RvcMetrics::for_test();
+    let task_metrics = metrics.clone();
 
     let settings = ProposerConfigUrlSettings {
         url: mock_server.uri(),
@@ -315,7 +326,7 @@ async fn an_http_401_leaves_all_previous_values_intact() {
     let store_task = Arc::clone(&store);
     let applier = shared_applier();
     let handle = tokio::spawn(async move {
-        start_proposer_config_refresh(settings, shutdown_clone, move |fetched| {
+        start_proposer_config_refresh(settings, shutdown_clone, &task_metrics, move |fetched| {
             let mut applier = applier.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             applier.apply(&store_task, fetched.updates, fetched.default_update);
         })
@@ -325,7 +336,7 @@ async fn an_http_401_leaves_all_previous_values_intact() {
     // Wait until the failure metric has increased (401 path taken).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL.get() > failures_before {
+        if metrics.proposer_config_refresh_failures.get() > 0 {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -357,7 +368,7 @@ async fn an_http_401_leaves_all_previous_values_intact() {
     );
 
     assert!(
-        RVC_PROPOSER_CONFIG_REFRESH_FAILURES_TOTAL.get() > failures_before,
+        metrics.proposer_config_refresh_failures.get() > 0,
         "401 must increment the existing failure metric"
     );
 

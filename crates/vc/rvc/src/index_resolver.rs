@@ -18,7 +18,7 @@ use tracing::{debug, info, warn, Instrument};
 
 use crate::bootstrap::executor::{ShutdownTier, TaskExecutor};
 use crate::liveness_loop::merge_validator_indices;
-use crate::metrics::RVC_DUTY_INDEX_SET_SIZE;
+use crate::metrics::RvcMetrics;
 use crate::orchestrator::PubkeyMap;
 use crate::pubkey_index::{
     parse_pubkey_bytes, pubkey_bytes_to_0x, RegistryFreshness, SharedPubkeyIndexRegistry,
@@ -41,6 +41,8 @@ pub struct IndexResolverDeps {
     pub key_gen_rx: watch::Receiver<u64>,
     /// Slot length for the wakes, and the epoch for the per-pubkey backoff.
     pub epoch_clock: Arc<MonotonicEpochClock>,
+    /// Holder of the registry-size gauge.
+    pub metrics: RvcMetrics,
 }
 
 /// Outcome of one `IndexResolver::drive_once_for_test` pass.
@@ -107,6 +109,7 @@ pub struct IndexResolver {
     key_gen_tx: watch::Sender<u64>,
     key_gen_rx: watch::Receiver<u64>,
     epoch_clock: Arc<MonotonicEpochClock>,
+    metrics: RvcMetrics,
     cancel: CancellationToken,
     /// First epoch at which a pubkey missing from an `Ok` answer may be queried again.
     retry_at: HashMap<[u8; 48], u64>,
@@ -132,6 +135,7 @@ impl IndexResolver {
             key_gen_tx: deps.key_gen_tx,
             key_gen_rx: deps.key_gen_rx,
             epoch_clock: deps.epoch_clock,
+            metrics: deps.metrics,
             cancel,
             retry_at: HashMap::new(),
         }
@@ -328,7 +332,7 @@ impl IndexResolver {
     }
 
     fn publish_gauge(&self) {
-        RVC_DUTY_INDEX_SET_SIZE.set(self.registry.read().len() as i64);
+        self.metrics.duty_index_set_size.set(self.registry.read().len() as i64);
     }
 
     fn unresolved_pubkeys(&mut self, epoch: u64) -> Vec<[u8; 48]> {
@@ -591,6 +595,7 @@ mod tests {
                 key_gen_tx: key_gen_tx.clone(),
                 key_gen_rx: key_gen_rx.clone(),
                 epoch_clock: fixed_clock(),
+                metrics: RvcMetrics::for_test(),
             },
             CancellationToken::new(),
         );
@@ -726,6 +731,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(registry.read().index_of(&bytes), Some("12"));
         assert!(pass.len_after_write > pass.len_before);
+        assert_eq!(resolver.metrics.duty_index_set_size.get(), 1);
     }
 
     #[tokio::test]
@@ -742,7 +748,8 @@ mod tests {
         let pk = SecretKey::generate().public_key();
         let keys = loaded_keys_with_pubkey(pk.clone());
         let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let metrics = RvcMetrics::for_test();
+        let (executor, _rx) = TaskExecutor::new(CancellationToken::new(), &metrics);
 
         let handles = wire_signing_enablement(&config, &keys, &beacon, slashing_db, &executor)
             .await
@@ -764,6 +771,7 @@ mod tests {
                 key_gen_tx: key_gen_tx.clone(),
                 key_gen_rx,
                 epoch_clock: Arc::clone(&handles.epoch_clock),
+                metrics: RvcMetrics::for_test(),
             },
             &executor,
         );
@@ -773,7 +781,7 @@ mod tests {
             "resolver task must be registered when doppelganger is disabled; got {:?}",
             executor.registered_names()
         );
-        let running = metrics::definitions::RVC_TASKS_RUNNING.with_label_values(&[TASK_NAME]).get();
+        let running = metrics.tasks_running.with_label_values(&[TASK_NAME]).get();
         assert!(running >= 1, "index.resolve must appear in rvc_tasks_running, got {running}");
 
         key_gen_tx.send_modify(|gen| *gen += 1);
@@ -900,7 +908,7 @@ mod tests {
         }));
         let registry = PubkeyIndexRegistry::shared();
         let (key_gen_tx, key_gen_rx) = watch::channel(0u64);
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let start = tokio::time::Instant::now();
         spawn_index_resolver(
             IndexResolverDeps {
@@ -910,6 +918,7 @@ mod tests {
                 key_gen_tx,
                 key_gen_rx,
                 epoch_clock: fixed_clock(),
+                metrics: RvcMetrics::for_test(),
             },
             &executor,
         );
@@ -1095,7 +1104,7 @@ mod tests {
         let (resolver, registry, key_gen_tx, mut seen) =
             resolver_for(beacon, Arc::clone(&pubkey_map));
         seen.borrow_and_update();
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         executor.spawn(TASK_NAME, ShutdownTier::Background, async move {
             resolver.run().await;
         });
@@ -1294,6 +1303,7 @@ mod tests {
                     0,
                     slot_duration_ms,
                 )),
+                metrics: RvcMetrics::for_test(),
             },
             CancellationToken::new(),
         )
@@ -1555,7 +1565,7 @@ mod tests {
         let registry = PubkeyIndexRegistry::shared();
         let generation = track(&mock, &registry);
         let (key_gen_tx, key_gen_rx) = watch::channel(0u64);
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let start = tokio::time::Instant::now();
         spawn_index_resolver(
             IndexResolverDeps {
@@ -1565,6 +1575,7 @@ mod tests {
                 key_gen_tx,
                 key_gen_rx,
                 epoch_clock: fixed_clock(),
+                metrics: RvcMetrics::for_test(),
             },
             &executor,
         );

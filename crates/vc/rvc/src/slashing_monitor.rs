@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bn_manager::BeaconNodeClient;
-use metrics::definitions::RVC_VALIDATORS_SLASHED_TOTAL;
 use tracing::{debug, error, info, warn, Instrument};
 use validator_store::ValidatorStore;
 
 use crate::bootstrap::executor::{ShutdownTier, TaskExecutor};
+use crate::metrics::RvcMetrics;
 
 /// Re-export config-typed enum so callers keep a single definition.
 pub use crate::config::SlashedAction;
@@ -44,6 +44,7 @@ pub async fn check_slashed_validators(
     beacon: &dyn BeaconNodeClient,
     validator_store: &ValidatorStore,
     action: SlashedAction,
+    metrics: &RvcMetrics,
 ) -> SlashedOutcome {
     if action == SlashedAction::None {
         return SlashedOutcome::NoAction;
@@ -77,7 +78,7 @@ pub async fn check_slashed_validators(
                 "SLASHED VALIDATOR DETECTED"
             );
 
-            RVC_VALIDATORS_SLASHED_TOTAL.inc();
+            metrics.validators_slashed.inc();
 
             match action {
                 SlashedAction::DisableOnly => {
@@ -123,8 +124,10 @@ pub fn spawn(
     action: SlashedAction,
     executor: &TaskExecutor,
     slot_duration_ms: u64,
+    metrics: &RvcMetrics,
 ) {
-    spawn_with_interval(beacon, store, action, executor, epoch_check_interval(slot_duration_ms));
+    let interval = epoch_check_interval(slot_duration_ms);
+    spawn_with_interval(beacon, store, action, executor, interval, metrics);
 }
 
 fn spawn_with_interval(
@@ -133,6 +136,7 @@ fn spawn_with_interval(
     action: SlashedAction,
     executor: &TaskExecutor,
     interval: Duration,
+    metrics: &RvcMetrics,
 ) {
     // P1-8: disabled feature contributes zero registry entries / metric series.
     if action == SlashedAction::None {
@@ -140,6 +144,7 @@ fn spawn_with_interval(
         return;
     }
 
+    let metrics = metrics.clone();
     let shutdown_token = executor.token();
     // P1-9: Background tier; cooperative cancel via process token.
     executor.spawn("slashing_monitor", ShutdownTier::Background, async move {
@@ -158,7 +163,8 @@ fn spawn_with_interval(
                 }
 
                 let outcome =
-                    check_slashed_validators(beacon.as_ref(), store.as_ref(), action).await;
+                    check_slashed_validators(beacon.as_ref(), store.as_ref(), action, &metrics)
+                        .await;
 
                 if outcome == SlashedOutcome::ShutdownRequested {
                     info!("Slashing monitor requested process shutdown");
@@ -209,6 +215,15 @@ mod tests {
         }
     }
 
+    /// [`check_slashed_validators`] with handles on a registry of its own.
+    async fn check(
+        beacon: &MockBeaconNodeClient,
+        store: &ValidatorStore,
+        action: SlashedAction,
+    ) -> SlashedOutcome {
+        check_slashed_validators(beacon, store, action, &RvcMetrics::for_test()).await
+    }
+
     #[tokio::test]
     async fn test_slashed_validator_disables() {
         let pk = test_pubkey();
@@ -216,7 +231,7 @@ mod tests {
         let store = ValidatorStore::new([0u8; 20], 100);
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check_slashed_validators(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
 
         assert!(!store.list_enabled_pubkeys().contains(&pk));
         assert_eq!(outcome, SlashedOutcome::NoAction);
@@ -229,7 +244,7 @@ mod tests {
         let store = ValidatorStore::new([0u8; 20], 100);
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check_slashed_validators(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
 
         assert!(store.list_enabled_pubkeys().contains(&pk));
         assert_eq!(outcome, SlashedOutcome::NoAction);
@@ -242,7 +257,7 @@ mod tests {
         let store = ValidatorStore::new([0u8; 20], 100);
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check_slashed_validators(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
 
         assert!(store.list_enabled_pubkeys().contains(&pk));
         assert_eq!(outcome, SlashedOutcome::NoAction);
@@ -255,7 +270,7 @@ mod tests {
         let store = ValidatorStore::new([0u8; 20], 100);
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check_slashed_validators(&beacon, &store, SlashedAction::Shutdown).await;
+        let outcome = check(&beacon, &store, SlashedAction::Shutdown).await;
 
         assert_eq!(outcome, SlashedOutcome::ShutdownRequested);
     }
@@ -267,7 +282,7 @@ mod tests {
         let store = ValidatorStore::new([0u8; 20], 100);
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check_slashed_validators(&beacon, &store, SlashedAction::Shutdown).await;
+        let outcome = check(&beacon, &store, SlashedAction::Shutdown).await;
 
         assert_eq!(outcome, SlashedOutcome::NoAction);
         assert!(store.list_enabled_pubkeys().contains(&pk));
@@ -280,7 +295,7 @@ mod tests {
         let store = ValidatorStore::new([0u8; 20], 100);
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check_slashed_validators(&beacon, &store, SlashedAction::None).await;
+        let outcome = check(&beacon, &store, SlashedAction::None).await;
 
         assert!(store.list_enabled_pubkeys().contains(&pk));
         assert_eq!(outcome, SlashedOutcome::NoAction);
@@ -330,13 +345,14 @@ mod tests {
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
         let token = CancellationToken::new();
-        let (exec, _rx) = TaskExecutor::new(token.clone());
+        let (exec, _rx) = TaskExecutor::for_test(token.clone());
         spawn_with_interval(
             Arc::new(beacon),
             Arc::new(store),
             SlashedAction::Shutdown,
             &exec,
             Duration::from_millis(5),
+            &RvcMetrics::for_test(),
         );
 
         // Wait until the monitor cancels the token (or time out).
@@ -359,13 +375,14 @@ mod tests {
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
         let token = CancellationToken::new();
-        let (exec, _rx) = TaskExecutor::new(token.clone());
+        let (exec, _rx) = TaskExecutor::for_test(token.clone());
         spawn_with_interval(
             Arc::new(beacon),
             Arc::new(store),
             SlashedAction::DisableOnly,
             &exec,
             Duration::from_secs(3600),
+            &RvcMetrics::for_test(),
         );
 
         token.cancel();
@@ -390,7 +407,7 @@ mod tests {
     async fn test_disabled_slashing_monitor_registers_no_task() {
         use tokio_util::sync::CancellationToken;
 
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         spawn(
             Arc::new(mock_failing()),
@@ -398,6 +415,7 @@ mod tests {
             SlashedAction::None,
             &exec,
             12_000,
+            &RvcMetrics::for_test(),
         );
 
         assert!(exec.registered_names().is_empty(), "SlashedAction::None must register no task");
@@ -408,13 +426,14 @@ mod tests {
     async fn test_enabled_slashing_monitor_is_registered_by_name() {
         use tokio_util::sync::CancellationToken;
 
-        let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_with_interval(
             Arc::new(mock_failing()),
             Arc::new(ValidatorStore::new([0u8; 20], 100)),
             SlashedAction::DisableOnly,
             &exec,
             Duration::from_secs(3600),
+            &RvcMetrics::for_test(),
         );
         assert_eq!(exec.registered_names(), vec!["slashing_monitor"]);
         let _ = exec.shutdown(crate::bootstrap::executor::TierBudget::default()).await;

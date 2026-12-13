@@ -46,6 +46,7 @@ fn build_test_server() -> BuiltTestServer {
             config_manager: config_mgr,
             exit_manager: None,
             signing_quiesce: None,
+            attesting_enabled_gauge: crate::metrics::RvcMetrics::for_test().attesting_enabled,
         },
         keymanager_api::KeymanagerSettings {
             token: token.into(),
@@ -166,6 +167,7 @@ async fn test_keymanager_server_import_remote_key_lifecycle() {
             config_manager: config_mgr,
             exit_manager: None,
             signing_quiesce: None,
+            attesting_enabled_gauge: crate::metrics::RvcMetrics::for_test().attesting_enabled,
         },
         keymanager_api::KeymanagerSettings {
             token: token.clone().into(),

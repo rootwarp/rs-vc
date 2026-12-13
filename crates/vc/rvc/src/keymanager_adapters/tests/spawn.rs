@@ -117,7 +117,7 @@ fn test_spawn_keymanager_api_disabled_constructs_nothing() {
 
     // spawn path is also a no-op
     let deps = spawn_test_deps(dir.path(), None);
-    let (exec, _rx) = TaskExecutor::new(CancellationToken::new());
+    let (exec, _rx) = TaskExecutor::for_test(CancellationToken::new());
     let started = spawn_keymanager_api(&config, deps, None, &exec).expect("disabled spawn is Ok");
     assert!(!started, "disabled spawn must not start a task");
     assert!(exec.registered_names().is_empty());
@@ -380,7 +380,7 @@ async fn test_spawn_keymanager_api_returns_a_joinable_handle() {
     let config = spawn_test_config(&dir, true, &addr.to_string());
     let deps = spawn_test_deps(dir.path(), None);
     let token = CancellationToken::new();
-    let (exec, _rx) = TaskExecutor::new(token.clone());
+    let (exec, _rx) = TaskExecutor::for_test(token.clone());
     let started = spawn_keymanager_api(&config, deps, Some(listener), &exec).expect("spawn");
     assert!(started, "enabled must start keymanager_api");
     assert_eq!(exec.registered_names(), vec!["keymanager_api"]);

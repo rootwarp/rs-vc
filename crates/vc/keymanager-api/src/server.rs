@@ -41,6 +41,8 @@ pub struct KeymanagerDeps {
     /// direct `AppState` tests stay on export-then-delete. Production
     /// `build_keymanager_api` always passes the VC adapter.
     pub signing_quiesce: Option<Arc<dyn SigningQuiesce>>,
+    /// The gauge that `POST /rvc/v1/attesting` writes.
+    pub attesting_enabled_gauge: common_metrics::Gauge,
 }
 
 /// Transport and policy settings for a [`KeymanagerServer`].
@@ -111,6 +113,7 @@ impl KeymanagerServer {
                 exit_manager: deps.exit_manager,
                 allow_insecure_remote_signer: settings.allow_insecure_remote_signer,
                 attesting_enabled: settings.attesting_enabled,
+                attesting_enabled_gauge: deps.attesting_enabled_gauge,
                 last_set_attesting_enabled: std::sync::Mutex::new(None),
                 import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
                 remote_key_limits: Default::default(),
@@ -413,6 +416,8 @@ mod tests {
             config_manager: Arc::new(StubConfig),
             exit_manager: None,
             signing_quiesce: None,
+            attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+                .expect("gauge"),
         }
     }
 

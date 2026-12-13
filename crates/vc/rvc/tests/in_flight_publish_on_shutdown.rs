@@ -421,7 +421,7 @@ async fn run_executor_lifecycle(
     release: Arc<Notify>,
 ) -> rvc::bootstrap::executor::ShutdownOutcome {
     let token = CancellationToken::new();
-    let (executor, mut shutdown_rx) = TaskExecutor::new(token.clone());
+    let (executor, mut shutdown_rx) = TaskExecutor::for_test(token.clone());
 
     executor.spawn("duty_orchestrator", ShutdownTier::Orchestrator, async move {
         let _ = orchestrator.run().await;
@@ -500,7 +500,7 @@ async fn test_orchestrator_handle_shutdown_is_joined_within_budget() {
         parts.block_beacon.hold.store(false, Ordering::SeqCst);
 
         let token = CancellationToken::new();
-        let (executor, _rx) = TaskExecutor::new(token);
+        let (executor, _rx) = TaskExecutor::for_test(token);
         let mut orchestrator = parts.orchestrator;
         let handle = parts.handle;
 
@@ -541,7 +541,7 @@ async fn test_orchestrator_handle_shutdown_is_joined_within_budget() {
 async fn test_second_sigint_during_drain_does_not_bypass_tier_order() {
     let body = async {
         let token = CancellationToken::new();
-        let (executor, _rx) = TaskExecutor::new(token.clone());
+        let (executor, _rx) = TaskExecutor::for_test(token.clone());
         let order = Arc::new(Mutex::new(Vec::new()));
 
         for (name, tier) in [
@@ -688,7 +688,7 @@ async fn test_detached_broadcast_to_slow_bn_finishes_before_shutdown() {
 
         let block_publication = Duration::from_secs(3);
         let token = CancellationToken::new();
-        let (executor, _rx) = TaskExecutor::new(token);
+        let (executor, _rx) = TaskExecutor::for_test(token);
         let drains = Arc::clone(&manager);
         executor.set_after_orchestrator_waiter(async move {
             drains.wait_for_broadcast_drains(block_publication).await;

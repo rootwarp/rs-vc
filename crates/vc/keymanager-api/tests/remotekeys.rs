@@ -668,6 +668,8 @@ fn remote_state_with_dns(
         exit_manager: None,
         allow_insecure_remote_signer: true,
         attesting_enabled: app.attesting_enabled.clone(),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: RemoteKeyLimits { dns, ..RemoteKeyLimits::default() },

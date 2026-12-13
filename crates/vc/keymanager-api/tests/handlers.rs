@@ -233,6 +233,8 @@ fn state_for(
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),
@@ -460,6 +462,8 @@ async fn a_key_admitted_during_drain_is_not_deleted_or_exported() {
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),
@@ -558,6 +562,8 @@ fn state_with_slash(
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),
@@ -728,6 +734,8 @@ async fn delete_of_a_remote_only_key_is_an_error_and_touches_nothing() {
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),
@@ -864,6 +872,8 @@ fn disk_state(
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: Mutex::new(None),
         import_keystores_rate: Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),

@@ -625,6 +625,8 @@ impl TestApp {
             config_manager: self.config_manager.clone(),
             exit_manager: self.exit_manager.clone(),
             signing_quiesce: None,
+            attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+                .expect("gauge"),
         }
     }
 
@@ -666,6 +668,8 @@ impl TestApp {
             exit_manager: self.exit_manager.clone(),
             allow_insecure_remote_signer: self.allow_insecure_remote_signer,
             attesting_enabled: self.attesting_enabled.clone(),
+            attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+                .expect("gauge"),
             last_set_attesting_enabled: std::sync::Mutex::new(None),
             import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
             remote_key_limits: Default::default(),

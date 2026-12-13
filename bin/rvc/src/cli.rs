@@ -290,7 +290,8 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
 
             let shutdown_token = tokio_util::sync::CancellationToken::new();
             // ARCH-2h: keep shutdown_rx so panicking tasks trigger process drain.
-            let (executor, shutdown_rx) = rvc::bootstrap::TaskExecutor::new(shutdown_token);
+            let (executor, shutdown_rx) =
+                rvc::bootstrap::TaskExecutor::new(shutdown_token, &rvc::metrics::RVC_METRICS);
             spawn_log_reload_handler(
                 logging_guards.reload_handle.clone(),
                 reload_args,
@@ -396,7 +397,6 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Commands::Slashing { command } => match command {
             SlashingCommands::Prune { slashing_db_path, dry_run, yes, log_level } => {
                 init_logging(&log_level, telemetry::LogFormat::resolve(None), None, None);
-                metrics::definitions::init_metrics();
                 commands::slashing::execute_prune(commands::slashing::PruneArgs {
                     slashing_db_path,
                     dry_run,

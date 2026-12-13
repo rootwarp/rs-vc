@@ -148,6 +148,7 @@ pub fn spawn_background_tasks(
             crate::background_tasks::monitoring::start_monitoring_push(
                 monitoring_config,
                 monitoring_shutdown,
+                &crate::metrics::RVC_METRICS,
                 move || live_monitoring_counts(&pubkey_map, &store_for_monitoring),
             )
             .await;
@@ -177,6 +178,7 @@ pub fn spawn_background_tasks(
             crate::background_tasks::config_url::start_proposer_config_refresh(
                 settings,
                 config_refresh_shutdown,
+                &crate::metrics::RVC_METRICS,
                 move |fetched| {
                     // `start_proposer_config_refresh` runs this closure in
                     // `spawn_blocking`. `apply` waits on `save_lock`, which
@@ -633,7 +635,7 @@ mod tests {
         };
         let listener = prebound_metrics(&config).await;
         let port = listener.local_addr().expect("local_addr").port();
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
             listener,
@@ -686,7 +688,7 @@ mod tests {
             ..Config::default()
         };
         let listener = prebound_metrics(&config).await;
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
 
         spawn_background_tasks(
             &config,
@@ -711,7 +713,7 @@ mod tests {
             ..Config::default()
         };
         let listener = prebound_metrics(&config).await;
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
             listener,
@@ -753,7 +755,7 @@ mod tests {
             ..Config::default()
         };
         let listener = prebound_metrics(&config).await;
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
             listener,
@@ -780,7 +782,7 @@ mod tests {
             ..Config::default()
         };
         let listener = prebound_metrics(&config).await;
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_background_tasks(
             &config,
             listener,
@@ -912,7 +914,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_head_event_subscriber_is_started_at_bootstrap() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let gate = spawn_sse_subscriber(Some(test_bn_manager()), &executor);
         assert!(gate.is_some(), "configured SSE must return a HeadEventGate");
         let names = executor.registered_names();
@@ -938,10 +940,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_sse_unconfigured_uses_register_opt() {
-        use metrics::definitions::RVC_TASKS_RUNNING;
-
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
-        let before = RVC_TASKS_RUNNING.with_label_values(&[SSE_TASK_NAME]).get();
+        let metrics = crate::metrics::RvcMetrics::for_test();
+        let (executor, _rx) = TaskExecutor::new(CancellationToken::new(), &metrics);
         let gate = spawn_sse_subscriber(None, &executor);
         assert!(gate.is_none());
         assert!(
@@ -953,8 +953,8 @@ mod tests {
             "unconfigured SSE must not register {SSE_CANCEL_TASK_NAME}"
         );
         assert_eq!(
-            RVC_TASKS_RUNNING.with_label_values(&[SSE_TASK_NAME]).get(),
-            before,
+            metrics.tasks_running.with_label_values(&[SSE_TASK_NAME]).get(),
+            0,
             "register_opt(None) must not touch rvc_tasks_running{{task={SSE_TASK_NAME}}}"
         );
         let _ = executor.shutdown(TierBudget::default()).await;
@@ -962,7 +962,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sse_task_stops_on_cancellation_within_its_tier_budget() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let _gate = spawn_sse_subscriber(Some(test_bn_manager()), &executor);
 
         let budget = TierBudget::new([
@@ -992,7 +992,7 @@ mod tests {
     /// so a panic in that handle is `ShutdownReason::Failure("bn.sse")`.
     #[tokio::test]
     async fn test_registered_sse_handle_panic_surfaces_failure_reason() {
-        let (executor, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, mut rx) = TaskExecutor::for_test(CancellationToken::new());
         executor.register(
             SSE_TASK_NAME,
             ShutdownTier::Background,
@@ -1051,7 +1051,7 @@ mod tests {
             )]))
             .expect("test BnManager"),
         );
-        let (executor, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, mut rx) = TaskExecutor::for_test(CancellationToken::new());
         let _gate = spawn_sse_subscriber(Some(bn), &executor);
 
         let ticks = Arc::new(AtomicUsize::new(0));
@@ -1114,7 +1114,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_monitor_is_started_at_bootstrap() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_sync_monitor(Some(test_bn_manager()), &executor, Some(Duration::from_millis(50)));
         let names = executor.registered_names();
         assert!(
@@ -1139,10 +1139,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_monitor_unconfigured_uses_register_opt() {
-        use metrics::definitions::RVC_TASKS_RUNNING;
-
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
-        let before = RVC_TASKS_RUNNING.with_label_values(&[SYNC_MONITOR_TASK_NAME]).get();
+        let metrics = crate::metrics::RvcMetrics::for_test();
+        let (executor, _rx) = TaskExecutor::new(CancellationToken::new(), &metrics);
         spawn_sync_monitor(None, &executor, None);
         assert!(
             !executor.registered_names().contains(&SYNC_MONITOR_TASK_NAME),
@@ -1153,8 +1151,8 @@ mod tests {
             "unconfigured sync monitor must not register {SYNC_MONITOR_CANCEL_TASK_NAME}"
         );
         assert_eq!(
-            RVC_TASKS_RUNNING.with_label_values(&[SYNC_MONITOR_TASK_NAME]).get(),
-            before,
+            metrics.tasks_running.with_label_values(&[SYNC_MONITOR_TASK_NAME]).get(),
+            0,
             "register_opt(None) must not touch rvc_tasks_running{{task={SYNC_MONITOR_TASK_NAME}}}"
         );
         let _ = executor.shutdown(TierBudget::default()).await;
@@ -1184,7 +1182,7 @@ mod tests {
             assert_eq!(guard[0].status, BnSyncStatus::Unknown);
         }
 
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_sync_monitor(
             Some(Arc::clone(&bn_manager)),
             &executor,
@@ -1213,7 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_monitor_task_stops_on_cancellation_within_its_tier_budget() {
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_sync_monitor(Some(test_bn_manager()), &executor, Some(Duration::from_millis(50)));
 
         let budget = TierBudget::new([
@@ -1241,7 +1239,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registered_sync_monitor_handle_panic_surfaces_failure_reason() {
-        let (executor, mut rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, mut rx) = TaskExecutor::for_test(CancellationToken::new());
         executor.register(
             SYNC_MONITOR_TASK_NAME,
             ShutdownTier::Background,
@@ -1347,7 +1345,7 @@ mod tests {
             "the proposer node stays unadmitted until recheck"
         );
 
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let polled = manager.testing_sync_polled();
         spawn_proposer_sync_monitor(
             Some(Arc::clone(&manager)),
@@ -1401,7 +1399,7 @@ mod tests {
             BnManager::for_test(bn_manager::BnManagerConfig::new(vec![server.uri()]))
                 .expect("proposer manager"),
         );
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         spawn_proposer_sync_monitor(Some(manager), &executor, Some(Duration::from_secs(192)));
         assert!(
             executor.registered_names().contains(&PROPOSER_SYNC_MONITOR_TASK_NAME),

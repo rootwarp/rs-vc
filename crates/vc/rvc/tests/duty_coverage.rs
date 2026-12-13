@@ -238,6 +238,7 @@ impl Harness {
                 key_gen_tx,
                 key_gen_rx,
                 epoch_clock: Arc::clone(&epoch_clock),
+                metrics: rvc::metrics::RvcMetrics::for_test(),
             },
             CancellationToken::new(),
         );

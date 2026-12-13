@@ -255,6 +255,7 @@ mod broadcast_topics {
 
 mod monitoring {
     use rvc::background_tasks::monitoring::{collect_metrics, MonitoringConfig};
+    use rvc::metrics::RvcMetrics;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -306,10 +307,13 @@ mod monitoring {
         let shutdown = CancellationToken::new();
         let shutdown_clone = shutdown.clone();
 
+        let metrics = RvcMetrics::for_test();
+        let task_metrics = metrics.clone();
         let handle = tokio::spawn(async move {
             rvc::background_tasks::monitoring::start_monitoring_push(
                 config,
                 shutdown_clone,
+                &task_metrics,
                 || (3, 2),
             )
             .await;
@@ -318,6 +322,8 @@ mod monitoring {
         tokio::time::sleep(Duration::from_millis(150)).await;
         shutdown.cancel();
         handle.await.unwrap();
+        assert!(metrics.monitoring_push_success.get() >= 1);
+        assert_eq!(metrics.monitoring_push_failures.get(), 0);
     }
 
     #[tokio::test]
@@ -347,6 +353,7 @@ mod monitoring {
             rvc::background_tasks::monitoring::start_monitoring_push(
                 config,
                 shutdown_clone,
+                &RvcMetrics::for_test(),
                 || (1, 1),
             )
             .await;
@@ -381,10 +388,13 @@ mod monitoring {
         let shutdown = CancellationToken::new();
         let shutdown_clone = shutdown.clone();
 
+        let metrics = RvcMetrics::for_test();
+        let task_metrics = metrics.clone();
         let handle = tokio::spawn(async move {
             rvc::background_tasks::monitoring::start_monitoring_push(
                 config,
                 shutdown_clone,
+                &task_metrics,
                 || (1, 1),
             )
             .await;
@@ -397,6 +407,8 @@ mod monitoring {
 
         // 4xx should not trigger retries within a single push cycle
         // (only 1 request per tick, not 3 like 5xx would cause)
+        assert!(metrics.monitoring_push_failures.get() >= 1);
+        assert_eq!(metrics.monitoring_push_success.get(), 0);
     }
 
     #[tokio::test]
@@ -410,7 +422,13 @@ mod monitoring {
         shutdown.cancel();
 
         // Should return immediately because HTTP is rejected without insecure
-        rvc::background_tasks::monitoring::start_monitoring_push(config, shutdown, || (0, 0)).await;
+        rvc::background_tasks::monitoring::start_monitoring_push(
+            config,
+            shutdown,
+            &RvcMetrics::for_test(),
+            || (0, 0),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -437,6 +455,7 @@ mod monitoring {
             rvc::background_tasks::monitoring::start_monitoring_push(
                 config,
                 shutdown_clone,
+                &RvcMetrics::for_test(),
                 || (0, 0),
             )
             .await;
@@ -532,6 +551,7 @@ mod config_url {
     use rvc::background_tasks::config_url::{
         fetch_proposer_config, ProposerConfigUrlSettings, ValidatorConfigUpdate,
     };
+    use rvc::metrics::RvcMetrics;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -627,6 +647,7 @@ mod config_url {
             rvc::background_tasks::config_url::start_proposer_config_refresh(
                 settings,
                 shutdown_clone,
+                &RvcMetrics::for_test(),
                 move |fetched| {
                     received_clone.lock().unwrap().push(fetched.updates.expect("proposer_config"));
                 },
@@ -709,6 +730,7 @@ mod config_url {
             rvc::background_tasks::config_url::start_proposer_config_refresh(
                 settings,
                 shutdown_clone,
+                &RvcMetrics::for_test(),
                 |_| {},
             )
             .await;
@@ -758,6 +780,7 @@ mod composition {
     use bn_manager::{BnManager, BnManagerConfig};
     use rvc::background_tasks::monitoring::MonitoringConfig;
     use rvc::config::{BroadcastTopic, Config};
+    use rvc::metrics::RvcMetrics;
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -809,6 +832,7 @@ mod composition {
             rvc::background_tasks::monitoring::start_monitoring_push(
                 monitoring_config,
                 shutdown_mon,
+                &RvcMetrics::for_test(),
                 || (1, 1),
             )
             .await;
@@ -827,6 +851,7 @@ mod composition {
             rvc::background_tasks::config_url::start_proposer_config_refresh(
                 config_settings,
                 shutdown_cfg,
+                &RvcMetrics::for_test(),
                 move |_| {
                     *config_received_clone.lock().unwrap() = true;
                 },

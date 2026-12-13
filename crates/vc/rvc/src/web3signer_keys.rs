@@ -689,7 +689,7 @@ mod tests {
     #[tokio::test]
     async fn spawn_registers_the_refresh_only_when_the_url_is_set() {
         let h = Harness::new();
-        let (executor, _rx) = TaskExecutor::new(CancellationToken::new());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
         let mut config = Config::default();
         let spawn = |config: &Config| {
             spawn_web3signer_key_refresh(

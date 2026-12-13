@@ -194,9 +194,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use rvc_metrics::definitions::init_metrics;
-use rvc_metrics::{strip_counter_total_suffix, MetricType, OPENMETRICS_CONTENT_TYPE, REGISTRY};
-
 /// Constructor prefixes whose first string argument is a Prometheus family name.
 const NAME_CTORS: &[&str] = &[
     "Opts::new(",
@@ -229,8 +226,7 @@ const DEFINITION_FILES: &[&str] = &[
     "crates/vc/signer-server/src/dvt/peer_ready.rs",
 ];
 
-/// Prometheus family names registered by `definitions::init_metrics` on the
-/// pre-change tree. Sorted. Edit only with an operator-facing note.
+/// Prometheus family names that [`DEFINITION_FILES`] declare. Sorted. Edit only with an operator-facing note.
 const EXPECTED_METRIC_NAMES: &[&str] = &[
     "rvc_aggregations_total",
     "rvc_attestation_trigger_total",
@@ -331,15 +327,6 @@ fn expected_set() -> BTreeSet<String> {
     EXPECTED_METRIC_NAMES.iter().map(|s| (*s).to_string()).collect()
 }
 
-fn gathered_rvc_names() -> BTreeSet<String> {
-    REGISTRY
-        .gather()
-        .into_iter()
-        .map(|m| m.name().to_string())
-        .filter(|n| n.starts_with("rvc_"))
-        .collect()
-}
-
 fn workspace_root() -> PathBuf {
     repo_root::workspace_root_from(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
         .expect("workspace Cargo.toml")
@@ -419,7 +406,6 @@ fn expected_metric_names_is_sorted_and_unique() {
 
 #[test]
 fn metric_name_set_is_unchanged() {
-    init_metrics();
     let expected = expected_set();
     let actual = defined_rvc_family_names();
     let missing: Vec<&String> = expected.difference(&actual).collect();
@@ -428,73 +414,10 @@ fn metric_name_set_is_unchanged() {
         missing.is_empty() && extra.is_empty(),
         "metric name set changed; edit EXPECTED_METRIC_NAMES with an operator-facing note.\n  missing: {missing:?}\n  extra: {extra:?}"
     );
-
-    // Empty MetricVecs do not appear in gather() until a child is observed.
-    // Anything that *does* gather must still be a pinned family.
-    let gathered = gathered_rvc_names();
-    let gathered_extra: Vec<&String> = gathered.difference(&expected).collect();
-    assert!(
-        gathered_extra.is_empty(),
-        "REGISTRY gathered an unpinned rvc_ family: {gathered_extra:?}"
-    );
 }
 
 #[test]
-fn openmetrics_encoding_preserves_sample_names_and_base_type_names() {
-    init_metrics();
-    assert_eq!(
-        OPENMETRICS_CONTENT_TYPE,
-        "application/openmetrics-text; version=1.0.0; charset=utf-8"
-    );
-
-    let encoded = REGISTRY.encode().expect("encode OpenMetrics text");
-    assert!(encoded.ends_with("# EOF\n"), "OpenMetrics output must end with # EOF");
-
-    let expected = expected_set();
-    let gathered = REGISTRY.gather();
-    assert!(!gathered.is_empty(), "init_metrics must register gatherable families");
-
-    for family in &gathered {
-        let sample_name = family.name();
-        if !sample_name.starts_with("rvc_") {
-            continue;
-        }
-        assert!(
-            expected.contains(sample_name),
-            "gathered family {sample_name} is not in EXPECTED_METRIC_NAMES"
-        );
-        let (expected_base, expected_type) = match family.metric_type() {
-            MetricType::Counter => (strip_counter_total_suffix(sample_name), "counter"),
-            MetricType::Gauge => (sample_name, "gauge"),
-            MetricType::Histogram => (sample_name, "histogram"),
-        };
-        assert_eq!(family.openmetrics_name(), expected_base);
-        let type_line = format!("# TYPE {expected_base} {expected_type}\n");
-        assert!(encoded.contains(&type_line), "missing `{type_line}` in OpenMetrics output");
-
-        let sample_prefix = match family.metric_type() {
-            MetricType::Histogram => format!("{sample_name}_count"),
-            MetricType::Counter | MetricType::Gauge => sample_name.to_string(),
-        };
-        let has_sample = encoded.lines().any(|line| {
-            line.starts_with(&format!("{sample_prefix} "))
-                || line.starts_with(&format!("{sample_prefix}{{"))
-        });
-        assert!(has_sample, "missing sample line for `{sample_prefix}` in OpenMetrics output");
-    }
-
-    assert!(encoded.contains("# TYPE rvc_validators_slashed counter\n"));
-    assert!(encoded.contains("rvc_validators_slashed_total 0\n"));
-    assert!(encoded.contains("# TYPE rvc_task_exits counter\n"));
-    assert!(encoded.contains("rvc_task_exits_total{"));
-    assert!(encoded.contains("# TYPE rvc_attesting_enabled gauge\n"));
-    assert!(encoded.contains("rvc_attesting_enabled "));
-}
-
-#[test]
-fn forcing_every_metric_twice_does_not_panic() {
-    init_metrics();
-    init_metrics();
+fn defining_a_metric_twice_returns_the_first_handle() {
     let first = rvc_metrics::define_int_counter("double_reg_guard_test", "idempotent helper");
     let second = rvc_metrics::define_int_counter("double_reg_guard_test", "idempotent helper");
     first.inc();

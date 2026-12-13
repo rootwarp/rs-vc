@@ -590,6 +590,7 @@ where
             pubkey_map.clone(),
             validator_store.clone(),
             config.genesis_validators_root,
+            metrics.clone(),
         ));
         let (processed_slot_tx, processed_slots) = watch::channel(None);
         let epoch_boundary_task = EpochBoundaryTask::new(

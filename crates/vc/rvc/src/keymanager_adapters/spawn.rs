@@ -328,6 +328,7 @@ pub fn build_keymanager_api(
             config_manager: config_mgr,
             exit_manager: exit_mgr,
             signing_quiesce: Some(signing_quiesce),
+            attesting_enabled_gauge: crate::metrics::RVC_METRICS.attesting_enabled.clone(),
         },
         keymanager_api::KeymanagerSettings {
             token,

@@ -1288,6 +1288,7 @@ async fn disconnect_import_withholds_signing_without_on_import() {
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(AtomicBool::new(true)),
+        attesting_enabled_gauge: crate::metrics::RvcMetrics::for_test().attesting_enabled,
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),
@@ -1458,6 +1459,7 @@ async fn imported_keystore_loads_on_boot_and_is_listed() {
             config_manager: Arc::new(ValidatorConfigManagerAdapter::new(validator_store)),
             exit_manager: None,
             signing_quiesce: None,
+            attesting_enabled_gauge: crate::metrics::RvcMetrics::for_test().attesting_enabled,
         },
         keymanager_api::KeymanagerSettings {
             token: token.clone().into(),
@@ -1550,6 +1552,7 @@ fn import_rejects_a_bad_pubkey_field_and_writes_nothing() {
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(AtomicBool::new(true)),
+        attesting_enabled_gauge: crate::metrics::RvcMetrics::for_test().attesting_enabled,
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),

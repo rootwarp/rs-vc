@@ -26,7 +26,7 @@ use reqwest::StatusCode;
 use tracing::{error, warn};
 
 use crate::config::{log_url, Config};
-use crate::metrics::{signer_sign_type, RVC_SIGNER_CAPABILITY};
+use crate::metrics::{signer_sign_type, RvcMetrics};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -75,7 +75,7 @@ fn probe_auth_fixture() -> BuilderRequestAuth {
 
 /// Probe `PAYLOAD_ATTESTATION`, `PROPOSER_PREFERENCES`, and `BUILDER_REQUEST_AUTH`
 /// on the configured HTTP remote signer. No-op when no URL is set. Never fails startup.
-pub(super) async fn probe_configured_remote_signer(config: &Config) {
+pub(super) async fn probe_configured_remote_signer(config: &Config, metrics: &RvcMetrics) {
     let Some(url) = config.keymanager.remote_signer_url.as_deref() else {
         return;
     };
@@ -94,6 +94,7 @@ pub(super) async fn probe_configured_remote_signer(config: &Config) {
         genesis_fork_version,
         PROBE_TIMEOUT,
         !config.doppelganger_detection,
+        metrics,
     )
     .await;
 }
@@ -106,6 +107,7 @@ async fn probe_signer_url(
     genesis_fork_version: [u8; 4],
     timeout: Duration,
     sign_with_loaded_key: bool,
+    metrics: &RvcMetrics,
 ) {
     let gloas_scheduled = gloas_epoch_is_scheduled(gloas_fork_epoch);
     let client = match reqwest::Client::builder().timeout(timeout).build() {
@@ -114,6 +116,7 @@ async fn probe_signer_url(
             let err = err.to_string();
             for sign_type in signer_sign_type::ALL {
                 record_probe_result(
+                    metrics,
                     sign_type,
                     url,
                     ProbeResult { outcome: ProbeOutcome::Unknown, error: Some(err.clone()) },
@@ -166,6 +169,7 @@ async fn probe_signer_url(
         Ok(body) => Some(body),
         Err(err) => {
             record_probe_result(
+                metrics,
                 signer_sign_type::PAYLOAD_ATTESTATION,
                 url,
                 ProbeResult { outcome: ProbeOutcome::Unknown, error: Some(err.to_string()) },
@@ -179,6 +183,7 @@ async fn probe_signer_url(
         Ok(body) => Some(body),
         Err(err) => {
             record_probe_result(
+                metrics,
                 signer_sign_type::PROPOSER_PREFERENCES,
                 url,
                 ProbeResult { outcome: ProbeOutcome::Unknown, error: Some(err.to_string()) },
@@ -192,6 +197,7 @@ async fn probe_signer_url(
         Ok(body) => Some(body),
         Err(err) => {
             record_probe_result(
+                metrics,
                 signer_sign_type::BUILDER_REQUEST_AUTH,
                 url,
                 ProbeResult { outcome: ProbeOutcome::Unknown, error: Some(err.to_string()) },
@@ -237,6 +243,7 @@ async fn probe_signer_url(
     if let (Some(raw), Some(body)) = (ptc_raw, ptc_body.as_ref()) {
         let result = resolve_probe(&client, base, raw, body, loaded_key.as_ref()).await;
         record_probe_result(
+            metrics,
             signer_sign_type::PAYLOAD_ATTESTATION,
             url,
             result,
@@ -247,6 +254,7 @@ async fn probe_signer_url(
     if let (Some(raw), Some(body)) = (prefs_raw, prefs_body.as_ref()) {
         let result = resolve_probe(&client, base, raw, body, loaded_key.as_ref()).await;
         record_probe_result(
+            metrics,
             signer_sign_type::PROPOSER_PREFERENCES,
             url,
             result,
@@ -257,6 +265,7 @@ async fn probe_signer_url(
     if let (Some(raw), Some(body)) = (auth_raw, auth_body.as_ref()) {
         let result = resolve_probe(&client, base, raw, body, loaded_key.as_ref()).await;
         record_probe_result(
+            metrics,
             signer_sign_type::BUILDER_REQUEST_AUTH,
             url,
             result,
@@ -357,6 +366,7 @@ fn classify_final_status(status: StatusCode) -> ProbeResult {
 }
 
 fn record_probe_result(
+    metrics: &RvcMetrics,
     sign_type: &'static str,
     url: &str,
     result: ProbeResult,
@@ -364,7 +374,7 @@ fn record_probe_result(
     gloas_fork_epoch: Option<u64>,
 ) {
     let supported = result.outcome == ProbeOutcome::Supported;
-    RVC_SIGNER_CAPABILITY.with_label_values(&[sign_type]).set(i64::from(supported as u8));
+    metrics.signer_capability.with_label_values(&[sign_type]).set(i64::from(supported as u8));
     if supported {
         return;
     }
@@ -436,7 +446,7 @@ mod tests {
     }
 
     fn capability(sign_type: &str) -> i64 {
-        RVC_SIGNER_CAPABILITY.with_label_values(&[sign_type]).get()
+        crate::metrics::RVC_METRICS.signer_capability.with_label_values(&[sign_type]).get()
     }
 
     fn write_password_file(dir: &TempDir) -> std::path::PathBuf {
@@ -644,8 +654,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
             .mount(&server)
             .await;
-        probe_signer_url(&server.uri(), Some(600_000), [0; 4], Duration::from_millis(50), false)
-            .await;
+        let metrics = &crate::metrics::RVC_METRICS;
+        let budget = Duration::from_millis(50);
+        probe_signer_url(&server.uri(), Some(600_000), [0; 4], budget, false, metrics).await;
         assert_eq!(
             capability(signer_sign_type::PAYLOAD_ATTESTATION),
             0,

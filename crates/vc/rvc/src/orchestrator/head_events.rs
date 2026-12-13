@@ -150,8 +150,6 @@ mod tests {
     use std::future::Future;
     use std::time::Instant;
 
-    use metrics::definitions::RVC_MONITORING_PUSH_FAILURES_TOTAL;
-
     use crate::metrics::{attestation_status, BN_MANAGER_METRICS};
     use crate::orchestrator::m2_metric_lock;
     use tracing_test::traced_test;
@@ -448,7 +446,7 @@ mod tests {
             .attestations()
             .with_label_values(&[attestation_status::FAILED])
             .get();
-        let push_fail_before = RVC_MONITORING_PUSH_FAILURES_TOTAL.get();
+        let push_fail_before = crate::metrics::RVC_METRICS.monitoring_push_failures.get();
 
         let (bridge, gate) = HeadEventGate::pair(&crate::metrics::RVC_METRICS);
         {
@@ -477,7 +475,7 @@ mod tests {
             "C7: drop/failover must not increment attestation failures"
         );
         assert_eq!(
-            RVC_MONITORING_PUSH_FAILURES_TOTAL.get(),
+            crate::metrics::RVC_METRICS.monitoring_push_failures.get(),
             push_fail_before,
             "C7: drop/failover must not increment a failure metric"
         );

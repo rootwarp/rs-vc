@@ -300,6 +300,8 @@ fn make_state(
         exit_manager: None,
         allow_insecure_remote_signer: false,
         attesting_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        attesting_enabled_gauge: common_metrics::Gauge::new("attesting_enabled", "test")
+            .expect("gauge"),
         last_set_attesting_enabled: std::sync::Mutex::new(None),
         import_keystores_rate: std::sync::Mutex::new(std::collections::HashMap::new()),
         remote_key_limits: Default::default(),

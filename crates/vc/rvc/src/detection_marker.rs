@@ -51,6 +51,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use doppelganger::marker_file::MarkerFile;
 use serde::{Deserialize, Serialize};
 
+use crate::metrics::RvcMetrics;
+
 /// File name under the validator data directory.
 pub const MARKER_FILENAME: &str = ".rvc.doppelganger_detected";
 
@@ -1871,10 +1873,10 @@ impl DetectionPersister {
 
 /// Log each failed path of `report` at the error level with its `path`, its
 /// `error` and `context`, and count each failed path in
-/// [`crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL`].
-pub fn log_persist_report(report: &PersistReport, context: &str) {
+/// [`RvcMetrics::doppelganger_marker_write_failures`].
+pub fn log_persist_report(report: &PersistReport, context: &str, metrics: &RvcMetrics) {
     for (kind, path, error) in report.failures() {
-        crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.inc();
+        metrics.doppelganger_marker_write_failures.inc();
         tracing::error!(
             context,
             kind = ?kind,
@@ -5212,7 +5214,7 @@ mod tests {
             ..Default::default()
         };
         let (executor, rx) =
-            crate::bootstrap::TaskExecutor::new(tokio_util::sync::CancellationToken::new());
+            crate::bootstrap::TaskExecutor::for_test(tokio_util::sync::CancellationToken::new());
         let options = crate::bootstrap::RunOptions {
             strict_permissions: false,
             strict_slashing_semantics: false,
@@ -7012,7 +7014,7 @@ mod tests {
             "A panicked write must be an Io failure. The report is {panicked:?}."
         );
         assert!(!format!("{panicked:?}").contains("sentinel"), "{panicked:?}");
-        log_persist_report(&panicked, "test");
+        log_persist_report(&panicked, "test", &RvcMetrics::for_test());
         assert!(logs_contain("failed to persist the doppelganger detection"));
         assert!(!logs_contain("sentinel"), "The log must not have the panic payload.");
         let next = persister.persist(&marker).await;
@@ -7094,13 +7096,12 @@ mod tests {
             paths,
         };
         let log = EventLog::default();
-        let before = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
+        let metrics = RvcMetrics::for_test();
         {
             let subscriber = tracing_subscriber::registry().with(log.clone());
             let _log = tracing::subscriber::set_default(subscriber);
-            log_persist_report(&report, "test round");
+            log_persist_report(&report, "test round", &metrics);
         }
-        let after = crate::metrics::RVC_DOPPELGANGER_MARKER_WRITE_FAILURES_TOTAL.get();
         let lines = log.0.lock().expect("The test must read the log.").clone();
         assert_eq!(
             lines,
@@ -7112,6 +7113,10 @@ mod tests {
             )],
             "The log must have one error line with the path of the timed-out write."
         );
-        assert_eq!(after - before, 1, "The timed-out path must count one failure.");
+        assert_eq!(
+            metrics.doppelganger_marker_write_failures.get(),
+            1,
+            "The timed-out path must count one failure."
+        );
     }
 }

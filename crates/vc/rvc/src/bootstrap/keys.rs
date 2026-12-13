@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 use super::BootstrapError;
 use crate::config::{log_url, Config, ConfigError, ServiceBuilder};
 use crate::deletion_denylist::DeletionDenylist;
-use crate::metrics::SECRET_PROVIDER_METRICS;
+use crate::metrics::{RVC_METRICS, SECRET_PROVIDER_METRICS};
 use crate::orchestrator::PubkeyMap;
 use crate::web3signer_keys::parse_listed_pubkey;
 
@@ -165,7 +165,7 @@ async fn add_remote_keys(
     let web3signer_keys =
         load_web3signer_keys(config, &composite_signer, &pubkey_map, denylist_snapshot).await;
 
-    super::signer_probe::probe_configured_remote_signer(config).await;
+    super::signer_probe::probe_configured_remote_signer(config, &RVC_METRICS).await;
 
     Ok(LoadedKeys {
         composite_signer,

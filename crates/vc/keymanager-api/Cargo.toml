@@ -12,11 +12,11 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+common-metrics.workspace = true
 crypto.workspace = true
 observability.workspace = true
 eth-types.workspace = true
 hex.workspace = true
-metrics.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

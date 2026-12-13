@@ -537,7 +537,7 @@ async fn boot_error_after_the_first_spawn_stops_the_index_resolver() {
     let Boot { run, token, recorders, .. } = boot;
     watched(&recorders.ledger, async {
         let running =
-            |task: &str| metrics::definitions::RVC_TASKS_RUNNING.with_label_values(&[task]).get();
+            |task: &str| rvc::metrics::RVC_METRICS.tasks_running.with_label_values(&[task]).get();
         let result = run.await.expect("The boot task must not panic.");
         let (resolvers, loops) = (running("index.resolve"), running("liveness_loop"));
         let cancelled = token.is_cancelled();
@@ -654,7 +654,7 @@ async fn boot_at_slot(start_slot: u64, opts: BootOpts) -> Boot {
         timeouts: OperationTimeouts::default(),
     };
     let token = CancellationToken::new();
-    let (executor, shutdown_rx) = TaskExecutor::new(token.clone());
+    let (executor, shutdown_rx) = TaskExecutor::new(token.clone(), &rvc::metrics::RVC_METRICS);
     let origin = Instant::now();
     let clock = Arc::new(PausedSlotClock { origin, start_slot });
     let run = tokio::spawn(run_with_slot_clock(config, options, executor, shutdown_rx, clock));
