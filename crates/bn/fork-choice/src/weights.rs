@@ -250,7 +250,7 @@ fn weight<E: Preset>(
 /// It keeps the answer for each block that a walk passed, and a later walk stops at the first
 /// such block, as [`CheckpointBlocks`] does.
 #[derive(Default)]
-struct Invalidated(HashMap<Root, bool>);
+pub(crate) struct Invalidated(HashMap<Root, bool>);
 
 impl Invalidated {
     /// Whether `node` is on an invalidated FULL branch: a FULL node whose payload is not in
@@ -362,7 +362,7 @@ impl Boost {
 ///
 /// Not in the spec: a message whose supported node is on an invalidated FULL branch counts for
 /// no node ([`Invalidated`]). The message stays in `store.latest_messages`.
-fn get_attestation_score<E: Preset>(
+pub(crate) fn get_attestation_score<E: Preset>(
     store: &Store<E>,
     node: &ForkChoiceNode,
     state: &BeaconState<E>,
@@ -414,7 +414,7 @@ fn get_supported_node<E: Preset>(
 /// `calculate_committee_fraction` (P0 L300-307). `compute_proposer_score` and
 /// `get_proposer_score` (P0 L362-371) are this function with `PROPOSER_SCORE_BOOST` on the
 /// justified state.
-fn calculate_committee_fraction<E: Preset>(
+pub(crate) fn calculate_committee_fraction<E: Preset>(
     state: &BeaconState<E>,
     committee_percent: u64,
 ) -> Result<Gwei, Error> {
@@ -520,7 +520,7 @@ fn should_apply_proposer_boost<E: Preset>(store: &Store<E>) -> Result<bool, Erro
 
 /// `is_head_weak` (G L810-832). The equivocation term needs the committees of the head slot
 /// only when a validator equivocated; with none, the term is zero.
-fn is_head_weak<E: Preset>(store: &Store<E>, head_root: Root) -> Result<bool, Error> {
+pub(crate) fn is_head_weak<E: Preset>(store: &Store<E>, head_root: Root) -> Result<bool, Error> {
     let justified_state = store.justified_state()?;
     let reorg_threshold =
         calculate_committee_fraction(justified_state, REORG_HEAD_WEIGHT_THRESHOLD)?;

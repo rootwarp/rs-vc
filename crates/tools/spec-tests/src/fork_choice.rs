@@ -32,9 +32,11 @@
 //!   with the BLS backend of the block step.
 //! - `checks`: `head` (the slot, root and payload status of `get_head`), `time`,
 //!   `genesis_time`, `justified_checkpoint`, `finalized_checkpoint`, `proposer_boost_root`,
-//!   `viable_for_head_roots_and_weights`, `payload_timeliness_vote` and
-//!   `payload_data_availability_vote`. A `checks` step with no check fails, and so does a case
-//!   that runs no check.
+//!   `viable_for_head_roots_and_weights`, `payload_timeliness_vote`,
+//!   `payload_data_availability_vote` and `get_proposer_head` (the root of `get_proposer_head` for
+//!   the node of `get_head` and the current slot). A `checks` step with no check fails, and so
+//!   does a case that runs no check. No Gloas case of v1.7.0-beta.4 has the `get_proposer_head`
+//!   check: the pyspec makes these cases for Altair to Fulu only.
 //!
 //! Each other step, step key or check key fails the case. Thus a case that needs a handler
 //! or a check that is not here cannot pass because the runner does less.
@@ -45,9 +47,9 @@ use crate::coverage::Reads;
 use crate::fixture;
 use crate::plan::Case;
 use ::fork_choice::{
-    get_filtered_node_tree, get_forkchoice_store, get_head, get_node_children, get_weight,
-    milliseconds_to_seconds, on_attestation, on_attester_slashing, on_block,
-    on_execution_payload_envelope, on_payload_attestation_message, on_tick,
+    get_current_slot, get_filtered_node_tree, get_forkchoice_store, get_head, get_node_children,
+    get_proposer_head, get_weight, milliseconds_to_seconds, on_attestation, on_attester_slashing,
+    on_block, on_execution_payload_envelope, on_payload_attestation_message, on_tick,
     seconds_to_milliseconds, DataAvailability, DataAvailabilityCheck, Error, ExecutionEngine,
     ForkChoiceNode, NewPayloadRequestRef, PayloadImport, PayloadStatus, SignatureVerifier,
     StateProvider, Store,
@@ -532,6 +534,7 @@ fn check<E: Preset>(store: &Store<E>, key: &str, want: &Yaml) -> Result<(), Stri
         "payload_data_availability_vote" => {
             check_votes(want, |root| store.payload_data_availability_vote(root))
         }
+        "get_proposer_head" => check_proposer_head(store, want),
         other => return Err(format!("unsupported check `{other}`")),
     };
     result.map_err(|e| format!("{key}: {e}"))
@@ -565,6 +568,16 @@ fn check_head<E: Preset>(store: &Store<E>, want: &Yaml) -> Result<(), String> {
             "got (slot, root, payload_status) {got:?}, want {want:?}"
         ))
     }
+}
+
+/// `get_proposer_head`: the root of `get_proposer_head(store, get_head(store), slot)` for the
+/// current slot of the store. The format gives no slot and no payload status. The pyspec tests
+/// (`test_get_proposer_head.py`) tick the store to the slot of the proposal.
+fn check_proposer_head<E: Preset>(store: &Store<E>, want: &Yaml) -> Result<(), String> {
+    let head = get_head(store).map_err(|e| format!("get_head: {e}"))?;
+    let proposer_head =
+        get_proposer_head(store, &head, get_current_slot(store)).map_err(|e| e.to_string())?;
+    equal(proposer_head.root, want, root)
 }
 
 /// `viable_for_head_roots_and_weights` (`get_viable_for_head_checks` of the pyspec helpers):

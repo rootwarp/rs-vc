@@ -11,6 +11,7 @@
 //!   [`verify_execution_payload_envelope`].
 //! - [`payload_attestation`]: [`on_payload_attestation_message`], which also gives `on_block`
 //!   the votes of the payload attestations of a block.
+//! - [`proposer_head`]: [`get_proposer_head`], the node that a proposer builds on.
 //!
 //! The crate does no I/O and links no BLS library. The state transition of a block comes
 //! from the caller through a [`StateProvider`], and the BLS verdicts of an attestation, an
@@ -44,6 +45,7 @@ pub mod attestations;
 pub mod envelope;
 pub mod handlers;
 pub mod payload_attestation;
+pub mod proposer_head;
 pub mod store;
 pub mod weights;
 
@@ -58,6 +60,7 @@ pub use handlers::{
     StateProvider,
 };
 pub use payload_attestation::on_payload_attestation_message;
+pub use proposer_head::get_proposer_head;
 pub use store::{
     compute_slots_since_epoch_start, get_ancestor, get_checkpoint_block, get_current_slot,
     get_current_store_epoch, get_forkchoice_store, get_parent_payload_status,
@@ -85,17 +88,32 @@ pub const PAYLOAD_ATTESTATION_DUE_BPS: u64 = 7_500;
 pub const PROPOSER_SCORE_BOOST: u64 = 40;
 /// `REORG_HEAD_WEIGHT_THRESHOLD` (P0 L133, `configs/{minimal,mainnet}.yaml`, 20 in both).
 pub const REORG_HEAD_WEIGHT_THRESHOLD: u64 = 20;
+/// `REORG_PARENT_WEIGHT_THRESHOLD` (P0 L134, `configs/{minimal,mainnet}.yaml`, 160 in both).
+pub const REORG_PARENT_WEIGHT_THRESHOLD: u64 = 160;
+/// `REORG_MAX_EPOCHS_SINCE_FINALIZATION` (P0 L135, `configs/{minimal,mainnet}.yaml`, 2 in both).
+pub const REORG_MAX_EPOCHS_SINCE_FINALIZATION: Epoch = 2;
+/// `PROPOSER_REORG_CUTOFF_BPS` (P0 L145, `configs/{minimal,mainnet}.yaml`, 1667 in both).
+pub const PROPOSER_REORG_CUTOFF_BPS: u64 = 1_667;
 
 /// The config values that fork choice compiles in, by config key. They are equal in the
 /// minimal and the mainnet configs. A caller compares them with its network config at
 /// startup, as it does with `state_transition::preset::config_values`. `SLOT_DURATION_MS`
 /// differs between networks, so it is an argument of [`get_forkchoice_store`].
-pub fn config_values() -> [(&'static str, u64); 4] {
+pub fn config_values() -> [(&'static str, u64); 7] {
     [
         ("ATTESTATION_DUE_BPS_GLOAS", ATTESTATION_DUE_BPS_GLOAS),
         ("PAYLOAD_ATTESTATION_DUE_BPS", PAYLOAD_ATTESTATION_DUE_BPS),
         ("PROPOSER_SCORE_BOOST", PROPOSER_SCORE_BOOST),
         ("REORG_HEAD_WEIGHT_THRESHOLD", REORG_HEAD_WEIGHT_THRESHOLD),
+        (
+            "REORG_PARENT_WEIGHT_THRESHOLD",
+            REORG_PARENT_WEIGHT_THRESHOLD,
+        ),
+        (
+            "REORG_MAX_EPOCHS_SINCE_FINALIZATION",
+            REORG_MAX_EPOCHS_SINCE_FINALIZATION,
+        ),
+        ("PROPOSER_REORG_CUTOFF_BPS", PROPOSER_REORG_CUTOFF_BPS),
     ]
 }
 
@@ -203,6 +221,10 @@ pub enum Error {
     /// never a proof.
     #[error("no signature verdict: {0}")]
     NoSignatureVerdict(BackendError),
+    /// `get_proposer_head` asserts `store.proposer_boost_root != head_node.root`: the boost of
+    /// the head must have worn off, which a tick of the next slot does.
+    #[error("head {0} still has the proposer boost")]
+    HeadHasProposerBoost(Root),
 }
 
 /// The spec `assert` that a payload attestation message failed, in the order of

@@ -484,8 +484,8 @@ fn steps_and_checks_that_the_runner_does_not_have_fail_closed() {
             "extra",
         ),
         (
-            "- checks:\n    get_proposer_head: '0x00'\n".to_owned(),
-            "get_proposer_head",
+            "- checks:\n    unknown_check: '0x00'\n".to_owned(),
+            "unsupported check `unknown_check`",
         ),
         ("- tick: 1606824006\n  extra: 1\n".to_owned(), "extra"),
         (
@@ -552,6 +552,76 @@ fn a_case_must_run_at_least_one_check() {
             Err(err) => assert!(err.contains("check"), "{steps}: {err}"),
             Ok(()) => panic!("a case with no check passes: {steps}"),
         }
+    }
+}
+
+/// A `get_proposer_head` check of `root`.
+fn proposer_head_check(root: Root) -> String {
+    format!("- checks:\n    get_proposer_head: {}\n", hex_root(root))
+}
+
+#[test]
+fn a_get_proposer_head_check_must_give_the_proposer_head_of_the_current_slot() {
+    let (state, anchor_block) = anchor();
+    let anchor = anchor_block.tree_hash_root();
+    // Two blocks of slot 1 by one proposer, which differ in their bid. Neither has a vote, so the
+    // head is the one with the larger root.
+    let blocks = [block_on(&state, 1), block_and_post(&state, 1).0];
+    let proposers = blocks.each_ref().map(|b| b.message.proposer_index);
+    assert_eq!(proposers[0], proposers[1]);
+    let roots = blocks.each_ref().map(|b| b.message.tree_hash_root());
+    assert_ne!(roots[0], roots[1]);
+    let (head, other) = (roots[0].max(roots[1]), roots[0].min(roots[1]));
+    let import = |blocks: &[SignedBeaconBlock<E>]| -> String {
+        let names = blocks.iter().map(block_name);
+        names.map(|name| format!("- block: {name}\n")).collect()
+    };
+    for (imported, slot, want) in [
+        // The timely head of an honest proposer stays.
+        (&blocks[..1], 2, roots[0]),
+        // The proposer of the weak head of the slot before equivocated: the proposer of slot 2
+        // builds on the parent of the head, and the proposer of slot 3 does not.
+        (&blocks[..], 2, anchor),
+        (&blocks[..], 3, head),
+    ] {
+        for got in [anchor, head, other] {
+            let mut case = CaseDir::new(BLS_OFF);
+            for block in imported {
+                case.block(block);
+            }
+            case.steps(
+                &(format!("- tick: {}\n", time_at(1))
+                    + &import(imported)
+                    + &format!("- tick: {}\n", time_at(slot))
+                    + &proposer_head_check(got)),
+            );
+            match case.run_as("get_head") {
+                Ok(()) => assert_eq!(got, want, "slot {slot}: a wrong root passes"),
+                Err(err) => {
+                    assert_ne!(got, want, "slot {slot}: {err}");
+                    assert!(err.contains("get_proposer_head: got"), "{err}");
+                }
+            }
+        }
+    }
+
+    // A value that is not a root fails, and so does a call that the spec fails: in the slot of
+    // the block, the head still has the proposer boost.
+    let no_root = "- checks:\n    get_proposer_head: '0x00'\n".to_owned();
+    for (slot, check, needle) in [
+        (2, no_root, "get_proposer_head: cannot read"),
+        (1, proposer_head_check(roots[0]), "proposer boost"),
+    ] {
+        let mut case = CaseDir::new(BLS_OFF);
+        case.block(&blocks[0]);
+        case.steps(
+            &(format!("- tick: {}\n", time_at(1))
+                + &import(&blocks[..1])
+                + &format!("- tick: {}\n", time_at(slot))
+                + &check),
+        );
+        let err = case.run_as("get_head").unwrap_err();
+        assert!(err.contains(needle), "{needle}: {err}");
     }
 }
 

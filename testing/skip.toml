@@ -246,10 +246,11 @@ expires = "2027-07-01"
 # should_apply_proposer_boost, on_execution_payload_envelope, deposit_with_reorg,
 # on_payload_attestation_message, payload_timeliness and payload_data_availability) with tick,
 # block, attestation, attester_slashing, execution_payload and payload_attestation_message
-# steps and store checks (viable_for_head_roots_and_weights and the payload vote checks
-# included), and it fails closed on any other step or check. No entry skips a Gloas case. A
-# new case runs and fails until it gets an entry or a handler. Every Fulu case is skipped
-# whole, and heze cases fall to the heze entry.
+# steps and store checks (viable_for_head_roots_and_weights, the payload vote checks and
+# get_proposer_head included), and it fails closed on any other step or check. No Gloas case of
+# this release has a get_proposer_head check. No entry skips a Gloas case. A new case runs and
+# fails until it gets an entry or a handler. Every Fulu case is skipped whole, and heze cases
+# fall to the heze entry.
 
 [[skip]]
 source  = "consensus-specs"
