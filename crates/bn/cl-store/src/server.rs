@@ -924,16 +924,21 @@ mod tests {
     /// (20 ms by default), for up to its 9.5 s answer. The stream lives 10 s, past the call's
     /// 2 s (each step's read transaction still under it): 128 bodies read 50 ms apart (6.4 s)
     /// all arrive, and a reader that comes back past 10 s gets `DEADLINE_EXCEEDED` after what
-    /// was sent.
-    #[tokio::test(flavor = "multi_thread")]
+    /// was sent. The late reader takes the server's own stream: over the transport, tonic's
+    /// encoder packs as many ready bodies as fit in a chunk before the client sees the first,
+    /// so a count there is the chunk's, not the server's.
+    #[tokio::test(start_paused = true)]
     async fn blocks_by_head_paced_reader() {
+        use tokio_stream::{Stream, StreamExt as _};
         let store = Store::new();
         let blocks = chain(140);
         let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
         store.import(&all, stamp_of(1, &blocks[139], &blocks[99]));
         let (clock, ms) = manual();
         let server = server(&store).with_clock(clock);
-        let conn = Mode::InProcess.connect(Server::new(server.routes())).await;
+        let conn = Mode::InProcess
+            .connect(Server::new(server.clone().routes()))
+            .await;
         let mut raw = StoreServiceClient::new(conn.transport.clone());
         let link = fixture::v1_link();
         let request = || pb::GetBlocksByHeadRequest {
@@ -943,21 +948,21 @@ mod tests {
         };
         // Reads to the end: the bodies, and the status the stream ended with.
         async fn drain(
-            stream: &mut tonic::Streaming<pb::GetBlocksByHeadResponse>,
+            stream: &mut (impl Stream<Item = Result<pb::GetBlocksByHeadResponse, Status>> + Unpin),
             ms: &AtomicU64,
-            pause: impl Fn(usize) -> u64,
+            pause: u64,
         ) -> (usize, Option<Code>) {
             let mut bodies = 0;
             loop {
-                match stream.message().await {
-                    Ok(Some(m)) => match m.into_frame().expect("hello or body") {
+                match stream.next().await {
+                    Some(Ok(m)) => match m.into_frame().expect("hello or body") {
                         Frame::Hello(_) => continue,
                         Frame::Body(_) => bodies += 1,
                     },
-                    Ok(None) => return (bodies, None),
-                    Err(status) => return (bodies, Some(status.code())),
+                    None => return (bodies, None),
+                    Some(Err(status)) => return (bodies, Some(status.code())),
                 }
-                ms.fetch_add(pause(bodies), Ordering::SeqCst);
+                ms.fetch_add(pause, Ordering::SeqCst);
             }
         }
         let mut paced = raw
@@ -965,17 +970,28 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        let read = drain(&mut paced, &ms, |_| 50).await;
+        let read = drain(&mut paced, &ms, 50).await;
         assert_eq!(read, (128, None), "every body, read over 6.4 s");
 
-        let mut late = raw
-            .get_blocks_by_head(request())
+        let mut late = server
+            .get_blocks_by_head(Request::new(request()))
             .await
             .unwrap()
             .into_inner();
-        let (bodies, ended) = drain(&mut late, &ms, |n| if n == 3 { 11_000 } else { 0 }).await;
-        assert_eq!(ended, Some(Code::DeadlineExceeded));
-        assert!((3..=6).contains(&bodies), "what was sent first: {bodies}");
+        for _ in 0..4 {
+            let sent = late.next().await.expect("the hello and 3 bodies");
+            assert!(sent.is_ok(), "{sent:?}");
+        }
+        // Paused time moves only once the server waits on its full queue: one body queued, the
+        // next in hand. The step after those two is the first past 10 s.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        ms.fetch_add(11_000, Ordering::SeqCst);
+        let read = drain(&mut late, &ms, 0).await;
+        assert_eq!(
+            read,
+            (2, Some(Code::DeadlineExceeded)),
+            "what was sent first"
+        );
     }
 
     /// A clock that reads `t0` its first `reads` times, then an hour later: time passes once
