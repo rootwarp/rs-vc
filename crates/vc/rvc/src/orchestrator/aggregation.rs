@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, info_span, warn, Instrument, Span};
 
-use crate::metrics::{attestation_status, RVC_AGGREGATIONS_TOTAL};
+use crate::metrics::{attestation_status, RvcMetrics};
 use beacon::{VersionedAggregateAttestation, VersionedSignedAggregateAndProof};
 use bn_manager::AttestationApi;
 use crypto::{PublicKey, Signature};
@@ -41,6 +41,7 @@ pub(crate) struct AggregationService {
     selection_proofs: Arc<SelectionProofCache>,
     /// Aggregator duties not pulled onto the sign pipeline before slot end.
     slot_end_drops: SlotEndDropCounter,
+    metrics: RvcMetrics,
 }
 
 /// Signed aggregate produced for one aggregator duty (fork-discriminated).
@@ -278,6 +279,7 @@ fn committee_index_ok(bits: &[u8], committee_index: u64) -> Result<(), Aggregate
 }
 
 impl AggregationService {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         signer: Arc<dyn ValidatorSigner>,
         beacon: Arc<dyn AttestationApi>,
@@ -286,6 +288,7 @@ impl AggregationService {
         config: OrchestratorConfig,
         validator_store: Arc<ValidatorStore>,
         selection_proofs: Arc<SelectionProofCache>,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             signer,
@@ -296,6 +299,7 @@ impl AggregationService {
             validator_store,
             selection_proofs,
             slot_end_drops: SlotEndDropCounter::default(),
+            metrics,
         }
     }
 
@@ -309,7 +313,16 @@ impl AggregationService {
         config: OrchestratorConfig,
         validator_store: Arc<ValidatorStore>,
     ) -> Self {
-        Self::new(signer, beacon, duty_tracker, pubkey_map, config, validator_store, Arc::default())
+        Self::new(
+            signer,
+            beacon,
+            duty_tracker,
+            pubkey_map,
+            config,
+            validator_store,
+            Arc::default(),
+            RvcMetrics::for_test(),
+        )
     }
 
     /// Duties dropped because slot end arrived before they were dispatched.
@@ -646,7 +659,7 @@ impl AggregationService {
                     error = %e,
                     "Failed to get attestation data for aggregation"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             TimedOutcome::Timeout => {
@@ -655,7 +668,7 @@ impl AggregationService {
                     validator_index = %duty.validator_index,
                     "Attestation data fetch timed out for aggregation"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
         };
@@ -675,7 +688,7 @@ impl AggregationService {
                     error = %e,
                     "Failed to convert attestation data for aggregation"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
         };
@@ -707,7 +720,7 @@ impl AggregationService {
                     error = %e,
                     "Failed to get aggregate attestation"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             TimedOutcome::Timeout => {
@@ -716,7 +729,7 @@ impl AggregationService {
                     validator_index = %duty.validator_index,
                     "Aggregate attestation fetch timed out"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
         };
@@ -735,7 +748,7 @@ impl AggregationService {
                 mismatch = mismatch.as_str(),
                 "aggregate response does not match the request; not signing"
             );
-            note_aggregations_failed(1);
+            note_aggregations_failed(&self.metrics, 1);
             return None;
         }
 
@@ -752,7 +765,7 @@ impl AggregationService {
                         validator_index = %duty.validator_index,
                         "Expected Electra aggregate but got pre-Electra"
                     );
-                    note_aggregations_failed(1);
+                    note_aggregations_failed(&self.metrics, 1);
                     return None;
                 }
             };
@@ -802,7 +815,7 @@ impl AggregationService {
                         validator_index = %duty.validator_index,
                         "Expected pre-Electra aggregate but got Electra"
                     );
-                    note_aggregations_failed(1);
+                    note_aggregations_failed(&self.metrics, 1);
                     return None;
                 }
             };
@@ -848,7 +861,7 @@ impl AggregationService {
                 error = %e,
                 "Skipping aggregate with invalid aggregation bits"
             );
-            note_aggregations_failed(1);
+            note_aggregations_failed(&self.metrics, 1);
             return None;
         }
         let signature = match self
@@ -878,7 +891,7 @@ impl AggregationService {
                     validator_index = %validator_index,
                     "phase-2 signer permit wait cancelled before aggregate and proof"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             Err(ProofSkip::Revoked) => {
@@ -887,11 +900,11 @@ impl AggregationService {
                     validator_index = %validator_index,
                     "skipping aggregate: beacon node admission revoked before sign"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             Err(ProofSkip::Disabled) => {
-                skip_disabled_aggregate(slot, validator_index);
+                skip_disabled_aggregate(&self.metrics, slot, validator_index);
                 return None;
             }
             Err(ProofSkip::Failed(e)) => {
@@ -901,7 +914,7 @@ impl AggregationService {
                     error = %e,
                     "Failed to sign aggregate and proof"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
         };
@@ -928,7 +941,7 @@ impl AggregationService {
                 error = %e,
                 "Skipping aggregate with invalid aggregation bits"
             );
-            note_aggregations_failed(1);
+            note_aggregations_failed(&self.metrics, 1);
             return None;
         }
         let signature = match self
@@ -958,7 +971,7 @@ impl AggregationService {
                     validator_index = %validator_index,
                     "phase-2 signer permit wait cancelled before Electra aggregate and proof"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             Err(ProofSkip::Revoked) => {
@@ -967,11 +980,11 @@ impl AggregationService {
                     validator_index = %validator_index,
                     "skipping aggregate: beacon node admission revoked before sign"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             Err(ProofSkip::Disabled) => {
-                skip_disabled_aggregate(slot, validator_index);
+                skip_disabled_aggregate(&self.metrics, slot, validator_index);
                 return None;
             }
             Err(ProofSkip::Failed(e)) => {
@@ -981,7 +994,7 @@ impl AggregationService {
                     error = %e,
                     "Failed to sign Electra aggregate and proof"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
         };
@@ -1008,14 +1021,14 @@ impl AggregationService {
         let ssz = match encode_electra_aggregate_and_proof(&message) {
             Ok(ssz) => ssz,
             Err(e) => {
-                skip_gloas_aggregate(slot, validator_index, "encode", &e);
+                skip_gloas_aggregate(&self.metrics, slot, validator_index, "encode", &e);
                 return None;
             }
         };
         let object_root = match eth_types::gloas_aggregate_and_proof_root(&ssz) {
             Ok(root) => root,
             Err(e) => {
-                skip_gloas_aggregate(slot, validator_index, "island_root", &e);
+                skip_gloas_aggregate(&self.metrics, slot, validator_index, "island_root", &e);
                 return None;
             }
         };
@@ -1048,7 +1061,7 @@ impl AggregationService {
                     validator_index = %validator_index,
                     "phase-2 signer permit wait cancelled before Gloas aggregate and proof"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             Err(ProofSkip::Revoked) => {
@@ -1057,11 +1070,11 @@ impl AggregationService {
                     validator_index = %validator_index,
                     "skipping aggregate: beacon node admission revoked before sign"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
             Err(ProofSkip::Disabled) => {
-                skip_disabled_aggregate(slot, validator_index);
+                skip_disabled_aggregate(&self.metrics, slot, validator_index);
                 return None;
             }
             Err(ProofSkip::Failed(e)) => {
@@ -1071,7 +1084,7 @@ impl AggregationService {
                     error = %e,
                     "Failed to sign Gloas aggregate and proof"
                 );
-                note_aggregations_failed(1);
+                note_aggregations_failed(&self.metrics, 1);
                 return None;
             }
         };
@@ -1202,7 +1215,7 @@ impl AggregationService {
                 bounded_by_overhang,
                 self.config.timeouts.aggregate_submit,
             );
-            note_aggregations_failed(count as u64);
+            note_aggregations_failed(&self.metrics, count as u64);
             return;
         }
 
@@ -1224,7 +1237,8 @@ impl AggregationService {
                         info!(slot, count, "Submitted Gloas aggregate and proofs");
                     }
                 }
-                RVC_AGGREGATIONS_TOTAL
+                self.metrics
+                    .aggregations
                     .with_label_values(&[attestation_status::SUCCESS])
                     .inc_by(count as u64);
             }
@@ -1240,7 +1254,7 @@ impl AggregationService {
                         warn!(slot, error = %e, "Failed to submit Gloas aggregate and proofs");
                     }
                 }
-                note_aggregations_failed(count as u64);
+                note_aggregations_failed(&self.metrics, count as u64);
             }
             Err(_) => {
                 warn_aggregate_publish_stopped(
@@ -1249,7 +1263,7 @@ impl AggregationService {
                     bounded_by_overhang,
                     self.config.timeouts.aggregate_submit,
                 );
-                note_aggregations_failed(count as u64);
+                note_aggregations_failed(&self.metrics, count as u64);
             }
         }
     }
@@ -1322,23 +1336,24 @@ fn warn_aggregate_publish_stopped(
     }
 }
 
-fn note_aggregations_failed(by: u64) {
-    RVC_AGGREGATIONS_TOTAL.with_label_values(&[attestation_status::FAILED]).inc_by(by);
+fn note_aggregations_failed(metrics: &RvcMetrics, by: u64) {
+    metrics.aggregations.with_label_values(&[attestation_status::FAILED]).inc_by(by);
     #[cfg(any(test, feature = "test-utils"))]
     crate::test_metrics::add_agg_failed(by);
 }
 
 /// D-3 closed before an aggregate-and-proof sign. The selected duty counts as failed.
-fn skip_disabled_aggregate(slot: Slot, validator_index: &str) {
+fn skip_disabled_aggregate(metrics: &RvcMetrics, slot: Slot, validator_index: &str) {
     warn!(
         slot,
         validator_index = %validator_index,
         "skipping aggregate: validator was disabled before sign (D-3)"
     );
-    note_aggregations_failed(1);
+    note_aggregations_failed(metrics, 1);
 }
 
 fn skip_gloas_aggregate(
+    metrics: &RvcMetrics,
     slot: Slot,
     validator_index: &str,
     stage: &'static str,
@@ -1351,7 +1366,7 @@ fn skip_gloas_aggregate(
         error = %error,
         "Skipping Gloas aggregate"
     );
-    note_aggregations_failed(1);
+    note_aggregations_failed(metrics, 1);
 }
 
 fn encode_electra_aggregate_and_proof(
@@ -3611,23 +3626,13 @@ mod tests {
         assert_eq!(submits, 1, "a matching Electra aggregate is published once");
     }
 
-    /// The exported series rises by `by`. Other tests in this process can only
-    /// raise it, and by much less than 1,000 between the two reads, so the
-    /// bounds fail only on a lost or a doubled increment.
+    /// The exported series rises by `by`.
     #[test]
     fn note_aggregations_failed_increments_the_prometheus_failed_series() {
-        let series = || {
-            crate::metrics::RVC_AGGREGATIONS_TOTAL
-                .with_label_values(&[crate::metrics::attestation_status::FAILED])
-                .get()
-        };
-        let before = series();
-        super::note_aggregations_failed(1_000);
-        let added = series() - before;
-        assert!(
-            (1_000..2_000).contains(&added),
-            "rvc_aggregations_total{{status=failed}} rose by {added}"
-        );
+        let metrics = crate::metrics::RvcMetrics::for_test();
+        super::note_aggregations_failed(&metrics, 3);
+        let failed = metrics.aggregations.with_label_values(&["failed"]);
+        assert_eq!(failed.get(), 3, "rvc_aggregations_total{{status=failed}}");
     }
 
     // -----------------------------------------------------------------------
@@ -3737,6 +3742,7 @@ mod tests {
                 create_test_config(),
                 Arc::clone(&self.store),
                 Arc::clone(&self.cache),
+                crate::metrics::RvcMetrics::for_test(),
             ));
             CacheGuard { service, beacon, rec: Arc::clone(&self.rec), submits }
         }

@@ -5,10 +5,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, info_span, warn, Instrument};
 
-use crate::metrics::{
-    orchestrator_result, RVC_ORCHESTRATOR_ACTIVE_ATTESTATIONS, RVC_ORCHESTRATOR_MISSED_SLOTS_TOTAL,
-    RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL, RVC_ORCHESTRATOR_SLOT_PROCESSING_DURATION_SECONDS,
-};
+use crate::metrics::{orchestrator_result, RvcMetrics};
 use beacon::{
     AttestationData as BeaconAttestationData, LegacyAttestation, SingleAttestation,
     VersionedAttestation,
@@ -97,6 +94,7 @@ where
     validator_store: Arc<ValidatorStore>,
     /// Duties not pulled onto the sign pipeline before slot end.
     slot_end_drops: SlotEndDropCounter,
+    metrics: RvcMetrics,
 }
 
 /// Attestation data for one `process_slot` call.
@@ -189,6 +187,7 @@ where
         pubkey_map: PubkeyMap,
         config: OrchestratorConfig,
         validator_store: Arc<ValidatorStore>,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             clock,
@@ -200,6 +199,7 @@ where
             config,
             validator_store,
             slot_end_drops: SlotEndDropCounter::default(),
+            metrics,
         }
     }
 
@@ -239,7 +239,9 @@ where
         slot: Slot,
         slot_end: tokio::time::Instant,
     ) -> Result<Vec<AttestationResult>, OrchestratorError> {
-        let _timer = RVC_ORCHESTRATOR_SLOT_PROCESSING_DURATION_SECONDS
+        let _timer = self
+            .metrics
+            .orchestrator_slot_processing_duration_seconds
             .with_label_values(&[] as &[&str])
             .start_timer();
 
@@ -248,7 +250,7 @@ where
         let current_slot = self.clock.current_slot()?;
 
         if current_slot > slot {
-            RVC_ORCHESTRATOR_MISSED_SLOTS_TOTAL.with_label_values(&[] as &[&str]).inc();
+            self.metrics.orchestrator_missed_slots.with_label_values(&[] as &[&str]).inc();
             return Err(OrchestratorError::SlotMissed { slot, current_slot });
         }
 
@@ -272,7 +274,8 @@ where
 
         if duties.is_empty() {
             debug!(slot = slot, "No attestation duties for this slot");
-            RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL
+            self.metrics
+                .orchestrator_slots_processed
                 .with_label_values(&[orchestrator_result::NO_DUTIES])
                 .inc();
             return Err(OrchestratorError::NoDutiesForSlot { slot });
@@ -294,7 +297,7 @@ where
                 return Ok(Vec::new());
             }
         };
-        RVC_ORCHESTRATOR_ACTIVE_ATTESTATIONS.set(duties.len() as f64);
+        self.metrics.orchestrator_active_attestations.set(duties.len() as f64);
 
         let memo = self.load_attestation_data_memo(slot, &duties, slot_end).await;
 
@@ -314,7 +317,7 @@ where
             results.extend(wave_results);
         }
 
-        RVC_ORCHESTRATOR_ACTIVE_ATTESTATIONS.set(0.0);
+        self.metrics.orchestrator_active_attestations.set(0.0);
 
         let dropped = (duty_count as u64).saturating_sub(results.len() as u64);
         if dropped > 0 {
@@ -332,11 +335,13 @@ where
         let failure_count = results.len() - success_count;
 
         if failure_count > 0 || dropped > 0 {
-            RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL
+            self.metrics
+                .orchestrator_slots_processed
                 .with_label_values(&[orchestrator_result::FAILED])
                 .inc();
         } else {
-            RVC_ORCHESTRATOR_SLOTS_PROCESSED_TOTAL
+            self.metrics
+                .orchestrator_slots_processed
                 .with_label_values(&[orchestrator_result::SUCCESS])
                 .inc();
         }
@@ -1381,6 +1386,7 @@ mod dispatch_pipeline {
             pubkey_map,
             config,
             store,
+            crate::metrics::RvcMetrics::for_test(),
         );
         Fixture { service, beacon, signer, _db_dir: db_dir }
     }

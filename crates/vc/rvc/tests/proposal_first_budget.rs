@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
@@ -44,7 +44,8 @@ use eth_types::{
     ForkName, ForkSchedule, PayloadAttestationMessage, SignedBeaconBlock, SignedBlindedBeaconBlock,
     SignedBlockContentsJson, SignedProposerPreferences, SignedValidatorRegistration, Slot,
 };
-use metrics::definitions::{slot_phase_cache, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS};
+use metrics::definitions::slot_phase_cache;
+use rvc::metrics::RvcMetrics;
 use rvc::orchestrator::{
     DutyOrchestrator, OrchestratorConfig, OrchestratorDeps, OrchestratorHandle,
 };
@@ -861,6 +862,7 @@ async fn build_harness(opts: BuildOpts<'_>) -> HarnessParts {
         key_gen_rx,
         circuit_breaker: Arc::new(CircuitBreakerState::new(0, 0)),
         attesting_enabled: Arc::new(AtomicBool::new(false)),
+        metrics: METRICS.clone(),
         ..OrchestratorDeps::for_test(
             clock.clone(),
             duty_tracker,
@@ -898,12 +900,15 @@ where
     out
 }
 
+/// Handles of each orchestrator in this binary. The harness lock serializes them.
+static METRICS: LazyLock<RvcMetrics> = LazyLock::new(RvcMetrics::for_test);
+
 fn histogram_count(cache: &str) -> u64 {
-    RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]).get_sample_count()
+    METRICS.slot_phase_block_start_offset_ms.with_label_values(&[cache]).get_sample_count()
 }
 
 fn histogram_sum(cache: &str) -> f64 {
-    RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]).get_sample_sum()
+    METRICS.slot_phase_block_start_offset_ms.with_label_values(&[cache]).get_sample_sum()
 }
 
 fn total_offset_samples() -> u64 {

@@ -6000,6 +6000,7 @@ dependencies = [
  "axum",
  "beacon",
  "clap",
+ "common-metrics",
  "criterion",
  "ethereum_ssz",
  "fd-lock",

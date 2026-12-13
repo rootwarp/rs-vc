@@ -266,7 +266,11 @@ async fn one_iteration(world: &World, n: u64) {
     );
     signer.set_pre_reserve_barrier(Some(Arc::clone(&park) as Arc<dyn PreReserveBarrier>));
     let observing = Arc::new(ObservingQuiesce {
-        inner: SigningQuiesceAdapter::new(registry, Arc::clone(&signer)),
+        inner: SigningQuiesceAdapter::new(
+            registry,
+            Arc::clone(&signer),
+            &rvc::metrics::RvcMetrics::for_test(),
+        ),
         park: Arc::clone(&park),
         raced: Arc::clone(&world.raced),
         entered: AtomicBool::new(false),

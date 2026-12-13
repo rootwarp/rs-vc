@@ -36,10 +36,10 @@ pub(crate) use std::sync::{Arc, OnceLock};
 pub(crate) use std::time::Duration;
 pub(crate) use tokio::sync::{Mutex, MutexGuard};
 
-/// Process-wide M2 / slot-loop histogram counters; serialize tests that
-/// wait on or delta those samples (ARCH-7a + ARCH-3j C6). Slot loops also
-/// write the fork gauges and the attestation-trigger counter, so the
-/// `fork_resolution` and `head_events` readers take it too.
+/// Serializes the slot-loop tests of one process. Each orchestrator counts on
+/// its own `RvcMetrics`, so a test that only reads those handles does not need
+/// this lock. `head_events` takes it to read the process-global
+/// beacon-node-manager handles.
 pub(crate) async fn m2_metric_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(())).lock().await
@@ -1796,8 +1796,7 @@ fn rs_files_under_reads_every_subdirectory() {
 }
 
 /// Every coordinator test that drives `DutyOrchestrator::run` holds
-/// [`m2_metric_lock`] first, so the exact-delta readers in `cold_cache.rs`
-/// and `phase_block_offset.rs` never see a concurrent slot loop's sample.
+/// [`m2_metric_lock`] first, so no two slot loops run in one process.
 /// It reads every `.rs` file under `coordinator/tests`, subdirectories
 /// included, and fails on `include!` or a `path` attribute.
 #[test]

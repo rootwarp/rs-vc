@@ -237,6 +237,8 @@ async fn test_booted_orchestrator_counts_proposals_on_the_served_registry() {
             .map(|sample| (sample.get_label()[0].value(), sample.get_counter().value_u64()))
             .collect();
         assert_eq!(outcomes, BTreeMap::from([("envelope_late", 0), ("failed", 1), ("success", 0)]));
+        let phases = families.iter().find(|family| family.name() == "rvc_slot_phase_offset_ms");
+        assert!(phases.is_some(), "The served registry must hold the phase samples of the boot.");
         boot.shut_down().await;
     })
     .await;

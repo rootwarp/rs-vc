@@ -249,7 +249,11 @@ fn rig(extra: &[Pubkey]) -> Rig {
         inner: SlashingProtectionAdapter::new_in_free_window(Arc::clone(&db), GVR),
         calls: Arc::clone(&exports),
     });
-    let quiesce = Arc::new(SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer)));
+    let quiesce = Arc::new(SigningQuiesceAdapter::new(
+        Arc::clone(&registry),
+        Arc::clone(&signer),
+        &crate::metrics::RvcMetrics::for_test(),
+    ));
     let vm_dyn: Arc<dyn ValidatorManager> = vm;
     let state = Arc::new(AppState {
         keystore_manager: Arc::clone(&keys) as Arc<dyn KeystoreManager>,

@@ -18,7 +18,6 @@ use std::path::PathBuf;
 use common::pipeline_fixture::{
     make_beacon_attestation_data, pipeline_fixture, PipelineFixtureOpts, SLOTS_PER_EPOCH,
 };
-use rvc::metrics::RVC_ORCHESTRATOR_SLOT_PROCESSING_DURATION_SECONDS;
 
 const SLOT_SAMPLES: usize = 200;
 
@@ -103,7 +102,9 @@ async fn test_slot_processing_profile_reports_p99() {
         ..Default::default()
     });
 
-    let hist = RVC_ORCHESTRATOR_SLOT_PROCESSING_DURATION_SECONDS.with_label_values(&[] as &[&str]);
+    let metrics = fixture.orchestrator.metrics();
+    let hist =
+        metrics.orchestrator_slot_processing_duration_seconds.with_label_values(&[] as &[&str]);
     let mut prev_count = hist.get_sample_count();
     let mut prev_sum = hist.get_sample_sum();
     let mut samples = Vec::with_capacity(SLOT_SAMPLES);
@@ -137,7 +138,7 @@ async fn test_slot_processing_profile_reports_p99() {
     let count = samples.len() as u64;
     let json = format!(
         "{{\n  \"issue\": \"6.14\",\n  \"target\": \"rvc-orchestrator\",\n  \
-         \"target_reason\": \"signer-server load_profile does not populate RVC_ORCHESTRATOR_SLOT_PROCESSING_DURATION_SECONDS\",\n  \
+         \"target_reason\": \"signer-server load_profile does not populate rvc_orchestrator_slot_processing_duration_seconds\",\n  \
          \"harness\": \"crates/vc/rvc/tests/common/pipeline_fixture.rs\",\n  \
          \"keys\": 1,\n  \"slots\": {count},\n  \"successes\": {successes},\n  \"failures\": {failures},\n  \
          \"slot_processing_s\": {{ \"p50\": {sp50:.9}, \"p95\": {sp95:.9}, \"p99\": {sp99:.9}, \"max\": {smax:.9}, \"count\": {count}, \"sum\": {ssum:.9} }},\n  \

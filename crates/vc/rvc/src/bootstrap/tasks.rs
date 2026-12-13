@@ -231,7 +231,7 @@ pub fn spawn_sse_subscriber(
         return None;
     };
 
-    let (bridge, gate) = HeadEventGate::pair();
+    let (bridge, gate) = HeadEventGate::pair(&crate::metrics::RVC_METRICS);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     info!("Starting beacon-node SSE subscriber");
     let sse_handle = bn_manager.start_sse(bridge.into_callback(), shutdown_rx);

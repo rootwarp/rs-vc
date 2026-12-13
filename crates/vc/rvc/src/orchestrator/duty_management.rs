@@ -7,7 +7,7 @@ use futures::stream::{self, StreamExt};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
-use crate::metrics::RVC_DUTY_REORG_DETECTED_TOTAL;
+use crate::metrics::RvcMetrics;
 use beacon::{
     BeaconCommitteeSubscription, BeaconError, ProposerPreparation, SyncCommitteeSubscription,
 };
@@ -124,6 +124,7 @@ pub(crate) struct DutyManagementService {
     /// The accepted subscriptions of each epoch whose last pass did not
     /// complete. A retry sends only the other subscriptions (self-check S5).
     accepted_subscriptions: parking_lot::Mutex<AcceptedSubscriptions>,
+    metrics: RvcMetrics,
 }
 
 impl DutyManagementService {
@@ -137,6 +138,7 @@ impl DutyManagementService {
         pubkey_index: SharedPubkeyIndexRegistry,
         config: OrchestratorConfig,
         selection_proofs: Arc<SelectionProofCache>,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             signer,
@@ -149,6 +151,7 @@ impl DutyManagementService {
             prefetched_periods: RwLock::new(HashSet::new()),
             selection_proofs,
             accepted_subscriptions: parking_lot::Mutex::default(),
+            metrics,
         }
     }
 
@@ -390,7 +393,7 @@ impl DutyManagementService {
                         new_head = ?new_root,
                         "Reorg detected: attester duties refetched"
                     );
-                    RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["attester"]).inc();
+                    self.metrics.duty_reorg_detected.with_label_values(&["attester"]).inc();
                 }
                 TimedOutcome::Ok(true) => {
                     debug!(epoch, "Attester duties fetched (was uncached)");
@@ -434,7 +437,7 @@ impl DutyManagementService {
                         new_head = %new_root,
                         "Reorg detected: proposer duties refetched"
                     );
-                    RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["proposer"]).inc();
+                    self.metrics.duty_reorg_detected.with_label_values(&["proposer"]).inc();
                 }
                 TimedOutcome::Ok(Some(_)) => {
                     debug!(epoch, "Proposer duties fetched (was uncached)");
@@ -482,7 +485,7 @@ impl DutyManagementService {
                                 new_head = ?new_root,
                                 "Reorg detected: PTC duties refetched"
                             );
-                            RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["ptc"]).inc();
+                            self.metrics.duty_reorg_detected.with_label_values(&["ptc"]).inc();
                         }
                     }
                     TimedOutcome::Ok(true) => {
@@ -1169,6 +1172,7 @@ mod tests {
             crate::pubkey_index::PubkeyIndexRegistry::shared(),
             make_config(),
             Arc::default(),
+            RvcMetrics::for_test(),
         )
     }
 
@@ -1284,6 +1288,7 @@ mod tests {
             crate::pubkey_index::PubkeyIndexRegistry::shared(),
             make_config(),
             Arc::default(),
+            RvcMetrics::for_test(),
         );
 
         // First attempt at PERIOD-1: fails
@@ -1548,6 +1553,7 @@ mod tests {
             crate::pubkey_index::PubkeyIndexRegistry::shared(),
             make_config(),
             Arc::default(),
+            RvcMetrics::for_test(),
         );
 
         let single_pass = service.epoch_boundary_summary_counts(epoch).await;
@@ -1637,6 +1643,7 @@ mod tests {
             crate::pubkey_index::PubkeyIndexRegistry::shared(),
             config,
             Arc::default(),
+            RvcMetrics::for_test(),
         )
     }
 
@@ -1704,13 +1711,13 @@ mod tests {
             changed.load(Ordering::Acquire)
         }
 
+        fn reorgs(&self) -> u64 {
+            self.service.metrics.duty_reorg_detected.with_label_values(&["proposer"]).get()
+        }
+
         async fn cached_root(&self, epoch: u64) -> Option<String> {
             self.service.duty_tracker.get_cached_proposer_dependent_root(epoch).await
         }
-    }
-
-    fn proposer_reorgs() -> u64 {
-        RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["proposer"]).get()
     }
 
     /// Harper N1 / RSA N5 (#975 R1): a revocation after the proposer sample
@@ -1719,13 +1726,13 @@ mod tests {
     #[tokio::test]
     async fn a_revocation_refill_with_the_sampled_proposer_root_is_not_a_root_change() {
         let f = ProposerReorgFixture::seeded().await;
-        let reorgs = proposer_reorgs();
+        let reorgs = f.reorgs();
 
         let changed =
             f.check_with_revocations(&[(REORG_EPOCH, ProposerReorgPoint::AfterSample)]).await;
 
         assert!(!changed, "a same-root refill must not owe the preferences step a re-sign");
-        assert_eq!(proposer_reorgs() - reorgs, 0, "a same-root refill is not a reorg");
+        assert_eq!(f.reorgs() - reorgs, 0, "a same-root refill is not a reorg");
         assert_eq!(f.cached_root(REORG_EPOCH).await.as_deref(), Some(ROOT_A), "refilled");
     }
 
@@ -1736,7 +1743,7 @@ mod tests {
     #[tokio::test]
     async fn a_revocation_after_a_same_root_refill_is_not_a_root_change() {
         let f = ProposerReorgFixture::seeded().await;
-        let reorgs = proposer_reorgs();
+        let reorgs = f.reorgs();
 
         let changed = f
             .check_with_revocations(&[
@@ -1746,7 +1753,7 @@ mod tests {
             .await;
 
         assert!(!changed, "the refill had the sampled root");
-        assert_eq!(proposer_reorgs() - reorgs, 0, "a same-root refill is not a reorg");
+        assert_eq!(f.reorgs() - reorgs, 0, "a same-root refill is not a reorg");
         assert_eq!(f.cached_root(REORG_EPOCH).await, None, "the second revocation hides it");
     }
 
@@ -1755,13 +1762,13 @@ mod tests {
     async fn a_revocation_refill_with_a_new_proposer_root_is_a_root_change() {
         let f = ProposerReorgFixture::seeded().await;
         f.answer(REORG_EPOCH, ROOT_B);
-        let reorgs = proposer_reorgs();
+        let reorgs = f.reorgs();
 
         let changed =
             f.check_with_revocations(&[(REORG_EPOCH, ProposerReorgPoint::AfterSample)]).await;
 
         assert!(changed, "root B over the sampled root A owes the preferences step a re-sign");
-        assert_eq!(proposer_reorgs() - reorgs, 1);
+        assert_eq!(f.reorgs() - reorgs, 1);
         assert_eq!(f.cached_root(REORG_EPOCH).await.as_deref(), Some(ROOT_B));
     }
 
@@ -1772,13 +1779,13 @@ mod tests {
     async fn a_same_root_refill_keeps_the_root_change_of_the_epoch_before() {
         let f = ProposerReorgFixture::seeded().await;
         f.answer(REORG_EPOCH, ROOT_B);
-        let reorgs = proposer_reorgs();
+        let reorgs = f.reorgs();
 
         let changed =
             f.check_with_revocations(&[(REORG_EPOCH + 1, ProposerReorgPoint::AfterSample)]).await;
 
         assert!(changed, "the E+1 refill must not clear the change that E owes");
-        assert_eq!(proposer_reorgs() - reorgs, 1, "only E is a reorg");
+        assert_eq!(f.reorgs() - reorgs, 1, "only E is a reorg");
         assert_eq!(f.cached_root(REORG_EPOCH + 1).await.as_deref(), Some(ROOT_A), "refilled");
     }
 
@@ -1890,7 +1897,6 @@ mod tests {
     #[tracing_test::traced_test]
     async fn test_ptc_refill_after_a_revocation_is_not_a_reorg() {
         let gloas_epoch = 100u64;
-        let reorgs = || RVC_DUTY_REORG_DETECTED_TOTAL.with_label_values(&["ptc"]).get();
         for (case, seeded, revoked, refill_root, want) in [
             ("uncached", false, false, "0xroot_a", 0),
             ("revoked, same root", true, true, "0xroot_a", 0),
@@ -1915,6 +1921,7 @@ mod tests {
             let generation = mock.track_admission();
             let service =
                 build_service_with_mock(mock.clone(), make_config_with_gloas(gloas_epoch));
+            let reorgs = || service.metrics.duty_reorg_detected.with_label_values(&["ptc"]).get();
             if seeded {
                 service.duty_tracker.fetch_ptc_duties_for_epoch(gloas_epoch).await.expect(case);
             }
@@ -2085,6 +2092,7 @@ mod tests {
             crate::pubkey_index::PubkeyIndexRegistry::shared(),
             make_config(),
             Arc::default(),
+            RvcMetrics::for_test(),
         );
         (service, mock)
     }
@@ -2397,6 +2405,7 @@ mod tests {
                 crate::pubkey_index::PubkeyIndexRegistry::shared(),
                 config,
                 Arc::default(),
+                RvcMetrics::for_test(),
             );
             Self { service, mock, remote, keys, posts, admission }
         }

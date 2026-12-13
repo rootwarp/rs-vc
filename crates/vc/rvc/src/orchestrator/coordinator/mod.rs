@@ -20,15 +20,9 @@ use duty_tracker::DutyTracker;
 use eth_types::{ForkName, ForkSchedule, Root, Slot};
 use metrics::definitions::{
     slot_context_head_fallback, slot_phase_cache, slot_phase_late, slot_phase_offset,
-    RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS,
-    RVC_SLOT_PHASE_LATE_TOTAL, RVC_SLOT_PHASE_OFFSET_MS, RVC_SLOT_REPLAY_SKIPPED_TOTAL,
 };
 
-use crate::metrics::{
-    attestation_status, pre_proposal_cold_fetch, RVC_FORK_CURRENT_ID,
-    RVC_FORK_NEXT_ACTIVATION_EPOCH, RVC_PRE_PROPOSAL_COLD_FETCH_DURATION_SECONDS,
-    RVC_PRE_PROPOSAL_COLD_FETCH_TOTAL,
-};
+use crate::metrics::{attestation_status, pre_proposal_cold_fetch, RvcMetrics};
 use signer::{CircuitBreakerState, SignerService, ValidatorSigner};
 use timing::{due_ms, DeadlineBps, DeadlineSchedule, SlotClock, TimingError, SLOTS_PER_EPOCH};
 
@@ -290,6 +284,8 @@ where
     pub circuit_breaker: Arc<CircuitBreakerState>,
     /// The block service and the proposal outcomes report on these handles.
     pub block_service_metrics: BlockServiceMetrics,
+    /// The slot loop and the duty services report on these handles.
+    pub metrics: RvcMetrics,
     /// Global attesting gate. When false, attestation duties are skipped.
     /// Independent of sync-committee processing (`sync_enabled`, H-7).
     pub attesting_enabled: Arc<AtomicBool>,
@@ -308,7 +304,7 @@ where
     /// Defaults:
     /// - `key_gen_rx`: a discarded channel (not paired with any adapter)
     /// - `circuit_breaker`: `CircuitBreakerState::new(0, 0)`
-    /// - `block_service_metrics`: handles on a new registry
+    /// - `block_service_metrics` and `metrics`: handles on new registries
     /// - `attesting_enabled`: `true`
     ///
     /// Override via struct-update syntax when a test needs a real
@@ -334,7 +330,8 @@ where
         pubkey_map: PubkeyMap,
     ) -> Self {
         let (_key_gen_tx, key_gen_rx) = watch::channel(0u64);
-        let (_bridge, head_gate) = HeadEventGate::pair();
+        let metrics = RvcMetrics::for_test();
+        let (_bridge, head_gate) = HeadEventGate::pair(&metrics);
         Self {
             clock,
             duty_tracker,
@@ -351,6 +348,7 @@ where
             circuit_breaker: Arc::new(CircuitBreakerState::new(0, 0)),
             block_service_metrics: BlockServiceMetrics::register(&metrics::Registry::new())
                 .expect("a new registry holds no family"),
+            metrics,
             attesting_enabled: Arc::new(AtomicBool::new(true)),
             head_gate,
         }
@@ -415,6 +413,7 @@ where
     last_resolved_fork: Option<ForkName>,
     /// `fork` label currently attached to `rvc_fork_next_activation_epoch`.
     next_activation_fork: Option<ForkName>,
+    pub(crate) metrics: RvcMetrics,
 }
 
 /// One phase-2 capture per slot. The owner fetches; every other caller waits.
@@ -502,6 +501,7 @@ where
             key_gen_rx,
             circuit_breaker,
             block_service_metrics,
+            metrics,
             attesting_enabled,
             head_gate,
         } = deps;
@@ -534,6 +534,7 @@ where
             config.clone(),
             validator_store.clone(),
             Arc::clone(&selection_proofs),
+            metrics.clone(),
         );
 
         let sync_committee_service = SyncCommitteeService::new(
@@ -543,6 +544,7 @@ where
             pubkey_map.clone(),
             config.clone(),
             validator_store.clone(),
+            metrics.clone(),
         );
 
         let payload_attestation_service = PayloadAttestationService::new(
@@ -552,6 +554,7 @@ where
             pubkey_map.clone(),
             config.clone(),
             validator_store.clone(),
+            metrics.clone(),
         );
 
         let attestation_service = AttestationService::new(
@@ -563,6 +566,7 @@ where
             pubkey_map.clone(),
             config.clone(),
             validator_store.clone(),
+            metrics.clone(),
         );
 
         let duty_management = Arc::new(DutyManagementService::new(
@@ -574,6 +578,7 @@ where
             pubkey_index.clone(),
             config.clone(),
             Arc::clone(&selection_proofs),
+            metrics.clone(),
         ));
         let epoch_boundary = Arc::new(EpochBoundaryRunner::new(
             Arc::clone(&duty_management),
@@ -627,6 +632,7 @@ where
             head_gate,
             last_resolved_fork: None,
             next_activation_fork: None,
+            metrics,
         };
 
         let handle = OrchestratorHandle { shutdown_tx };
@@ -660,6 +666,12 @@ where
     pub async fn run(&mut self) -> Result<(), OrchestratorError> {
         info!("Starting duty orchestrator");
         self.run_slot_loop().await
+    }
+
+    /// The handles that this orchestrator reports on.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn metrics(&self) -> &RvcMetrics {
+        &self.metrics
     }
 
     /// The epoch boundary runner task, `Some` on the first call only.
@@ -703,7 +715,7 @@ where
                         last_processed_slot = last,
                         "skipping slot replay; clock is at or behind the last processed slot"
                     );
-                    RVC_SLOT_REPLAY_SKIPPED_TOTAL.inc();
+                    self.metrics.slot_replay_skipped.inc();
                     // Re-enter the wall-based wait. A bare `continue` spins
                     // while the clock stays behind.
                     let next_slot = last + 1;
@@ -751,6 +763,7 @@ where
                     current_slot,
                     current_epoch,
                     self.config.pre_proposal_deadline,
+                    &self.metrics,
                 )
                 .await
             })
@@ -767,6 +780,7 @@ where
                         current_slot,
                         current_epoch,
                         self.beacon.duty_fence(),
+                        &self.metrics,
                     )
                 }
             };
@@ -787,7 +801,7 @@ where
                 );
                 // Block fires at t=0: no bps wait, stamp at entry.
                 Self::record_time_into_slot(&phase_span, &anchor);
-                Self::record_phase_offset(slot_phase_offset::BLOCK, &anchor);
+                self.record_phase_offset(slot_phase_offset::BLOCK, &anchor);
                 self.maybe_propose_block(ctx.slot, ctx.epoch, &ctx, Some(proposal_deadline))
                     .instrument(phase_span)
                     .await;
@@ -934,8 +948,9 @@ where
                 }
             }
         };
-        RVC_PRE_PROPOSAL_COLD_FETCH_TOTAL.with_label_values(&[label]).inc();
-        RVC_PRE_PROPOSAL_COLD_FETCH_DURATION_SECONDS
+        self.metrics.pre_proposal_cold_fetch.with_label_values(&[label]).inc();
+        self.metrics
+            .pre_proposal_cold_fetch_duration_seconds
             .with_label_values(&[label])
             .observe(elapsed_secs);
         match outcome {
@@ -1043,7 +1058,7 @@ where
         } else {
             slot_phase_cache::WARM
         };
-        observe_block_start_offset(cache, offset_ms);
+        observe_block_start_offset(&self.metrics, cache, offset_ms);
         self.phase_block_cache_cold = false;
     }
 
@@ -1175,7 +1190,7 @@ where
                 slot = anchor.slot(),
                 "slot phase deadline already passed; firing immediately"
             );
-            RVC_SLOT_PHASE_LATE_TOTAL.with_label_values(&[phase]).inc();
+            self.metrics.slot_phase_late.with_label_values(&[phase]).inc();
             return if self.check_shutdown() {
                 WaitOutcome::Shutdown
             } else {
@@ -1288,7 +1303,7 @@ where
                 } else {
                     slot_context_head_fallback::NO_HEAD_EVENT
                 };
-                RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]).inc();
+                self.metrics.slot_context_head_fallback.with_label_values(&[reason]).inc();
             }
             if let Some(root) = fetched.or(guard.parent_root) {
                 guard.set_head(root);
@@ -1310,8 +1325,8 @@ where
     }
 
     /// Records `rvc_slot_phase_offset_ms{phase}` at the moment a phase fires.
-    fn record_phase_offset(phase: &'static str, anchor: &SlotAnchor) {
-        observe_phase_offset(phase, anchor.elapsed_ms() as f64);
+    fn record_phase_offset(&self, phase: &'static str, anchor: &SlotAnchor) {
+        observe_phase_offset(&self.metrics, phase, anchor.elapsed_ms() as f64);
     }
 
     async fn run_attestation_phase(
@@ -1407,9 +1422,9 @@ where
                 return WaitOutcome::Shutdown;
             }
             Self::record_time_into_slot(&att_phase_span, anchor);
-            Self::record_phase_offset(slot_phase_offset::ATTESTATION, anchor);
+            self.record_phase_offset(slot_phase_offset::ATTESTATION, anchor);
             Self::record_time_into_slot(&sync_phase_span, anchor);
-            Self::record_phase_offset(slot_phase_offset::SYNC_MESSAGE, anchor);
+            self.record_phase_offset(slot_phase_offset::SYNC_MESSAGE, anchor);
             self.warn_if_attestation_overrun(anchor, deadlines.attestation);
             let slot_end = anchor.slot_end();
             let head_deadline =
@@ -1444,7 +1459,7 @@ where
                     return WaitOutcome::Shutdown;
                 }
                 Self::record_time_into_slot(&att_phase_span, anchor);
-                Self::record_phase_offset(slot_phase_offset::ATTESTATION, anchor);
+                self.record_phase_offset(slot_phase_offset::ATTESTATION, anchor);
                 self.warn_if_attestation_overrun(anchor, deadlines.attestation);
                 self.run_attestation_phase(current_slot, &att_phase_span, anchor.slot_end()).await;
                 WaitOutcome::Continue
@@ -1465,7 +1480,7 @@ where
                     return WaitOutcome::Shutdown;
                 }
                 Self::record_time_into_slot(&sync_phase_span, anchor);
-                Self::record_phase_offset(slot_phase_offset::SYNC_MESSAGE, anchor);
+                self.record_phase_offset(slot_phase_offset::SYNC_MESSAGE, anchor);
                 let head_deadline = Self::head_fetch_deadline(
                     anchor.slot_end(),
                     self.config.timeouts.attestation_fetch,
@@ -1537,8 +1552,8 @@ where
                 return WaitOutcome::Shutdown;
             }
             Self::record_time_into_slot(&agg_phase_span, anchor);
-            Self::record_phase_offset(slot_phase_offset::CONTRIBUTION, anchor);
-            Self::record_phase_offset(slot_phase_offset::AGGREGATE, anchor);
+            self.record_phase_offset(slot_phase_offset::CONTRIBUTION, anchor);
+            self.record_phase_offset(slot_phase_offset::AGGREGATE, anchor);
             let slot_end = anchor.slot_end();
             let contribution_span = agg_phase_span.clone();
             tokio::join!(
@@ -1584,7 +1599,7 @@ where
                 ) {
                     return WaitOutcome::Shutdown;
                 }
-                Self::record_phase_offset(slot_phase_offset::CONTRIBUTION, anchor);
+                self.record_phase_offset(slot_phase_offset::CONTRIBUTION, anchor);
                 let slot_end = anchor.slot_end();
                 let head_deadline =
                     Self::contribution_head_deadline(slot_end, &self.config.timeouts);
@@ -1617,7 +1632,7 @@ where
                     return WaitOutcome::Shutdown;
                 }
                 Self::record_time_into_slot(&agg_phase_span, anchor);
-                Self::record_phase_offset(slot_phase_offset::AGGREGATE, anchor);
+                self.record_phase_offset(slot_phase_offset::AGGREGATE, anchor);
                 self.run_aggregation_phase(
                     current_slot,
                     current_epoch,
@@ -1736,7 +1751,7 @@ where
                 return WaitOutcome::Shutdown;
             }
             Self::record_time_into_slot(&ptc_phase_span, anchor);
-            Self::record_phase_offset(slot_phase_offset::PAYLOAD_ATTESTATION, anchor);
+            self.record_phase_offset(slot_phase_offset::PAYLOAD_ATTESTATION, anchor);
             self.payload_attestation_service
                 .maybe_produce_payload_attestations(current_slot, current_epoch, anchor.slot_end())
                 .instrument(ptc_phase_span)
@@ -1765,24 +1780,24 @@ where
 
     /// Updates fork-resolution gauges and logs one info line per fork change.
     fn record_fork_resolution(&mut self, epoch: u64, fork: ForkName) {
-        RVC_FORK_CURRENT_ID.set(i64::from(fork.id()));
+        self.metrics.fork_current_id.set(i64::from(fork.id()));
+        let next_epoch = &self.metrics.fork_next_activation_epoch;
 
         match self.config.fork_schedule.next_activation(epoch) {
             Some((name, activation)) => {
                 if let Some(prev) = self.next_activation_fork {
                     if prev != name {
-                        let _ =
-                            RVC_FORK_NEXT_ACTIVATION_EPOCH.remove_label_values(&[prev.as_ref()]);
+                        let _ = next_epoch.remove_label_values(&[prev.as_ref()]);
                     }
                 }
-                RVC_FORK_NEXT_ACTIVATION_EPOCH.with_label_values(&[name.as_ref()]).set(
+                next_epoch.with_label_values(&[name.as_ref()]).set(
                     i64::try_from(activation).expect("non-sentinel activation epoch fits i64"),
                 );
                 self.next_activation_fork = Some(name);
             }
             None => {
                 if let Some(prev) = self.next_activation_fork.take() {
-                    let _ = RVC_FORK_NEXT_ACTIVATION_EPOCH.remove_label_values(&[prev.as_ref()]);
+                    let _ = next_epoch.remove_label_values(&[prev.as_ref()]);
                 }
             }
         }
@@ -1825,8 +1840,8 @@ pub(crate) fn testing_set_phase_block_recorded(tx: Option<std::sync::mpsc::Sende
     *PHASE_BLOCK_RECORDED.lock().expect("phase recorded") = tx;
 }
 
-fn observe_block_start_offset(cache: &str, offset_ms: f64) {
-    RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]).observe(offset_ms);
+fn observe_block_start_offset(metrics: &RvcMetrics, cache: &str, offset_ms: f64) {
+    metrics.slot_phase_block_start_offset_ms.with_label_values(&[cache]).observe(offset_ms);
     #[cfg(any(test, feature = "test-utils"))]
     if cache == slot_phase_cache::COLD {
         crate::test_metrics::add_block_start_cold(offset_ms);
@@ -1835,8 +1850,8 @@ fn observe_block_start_offset(cache: &str, offset_ms: f64) {
     }
 }
 
-fn observe_phase_offset(phase: &'static str, elapsed_ms: f64) {
-    RVC_SLOT_PHASE_OFFSET_MS.with_label_values(&[phase]).observe(elapsed_ms);
+fn observe_phase_offset(metrics: &RvcMetrics, phase: &'static str, elapsed_ms: f64) {
+    metrics.slot_phase_offset_ms.with_label_values(&[phase]).observe(elapsed_ms);
     #[cfg(any(test, feature = "test-utils"))]
     if phase == slot_phase_offset::BLOCK {
         crate::test_metrics::add_phase_block(elapsed_ms);

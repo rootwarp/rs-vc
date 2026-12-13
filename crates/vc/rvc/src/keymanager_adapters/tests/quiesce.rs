@@ -313,8 +313,12 @@ fn build(opts: Build) -> Harness {
     };
 
     let quiesce = Arc::new(
-        SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer))
-            .with_keystore_membership(Arc::clone(&adapter.tracked_keys), composite),
+        SigningQuiesceAdapter::new(
+            Arc::clone(&registry),
+            Arc::clone(&signer),
+            &crate::metrics::RvcMetrics::for_test(),
+        )
+        .with_keystore_membership(Arc::clone(&adapter.tracked_keys), composite),
     );
 
     let window_monitor = machine.as_ref().map(|machine| {

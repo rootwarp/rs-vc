@@ -13,8 +13,11 @@ use async_trait::async_trait;
 use crypto::{CompositeSigner, PublicKey};
 use doppelganger::SigningEnablement;
 use keymanager_api::traits::{Pubkey, QuiesceError, SigningQuiesce};
+use metrics::Histogram;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use signer::SignerService;
+
+use crate::metrics::RvcMetrics;
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,6 +206,8 @@ pub struct SigningQuiesceAdapter {
     registry: Arc<QuiesceRegistry>,
     signer: Arc<SignerService>,
     tracked_keys: Arc<TrackedKeys>,
+    /// [`RvcMetrics::keymanager_quiesce_wait_ms`].
+    wait_ms: Histogram,
     /// `Some` — insert only while this composite still has the local key.
     /// `None` — insert unconditionally (no shared keystore membership).
     membership: Option<Arc<CompositeSigner>>,
@@ -214,11 +219,16 @@ pub struct SigningQuiesceAdapter {
 
 impl SigningQuiesceAdapter {
     #[must_use]
-    pub fn new(registry: Arc<QuiesceRegistry>, signer: Arc<SignerService>) -> Self {
+    pub fn new(
+        registry: Arc<QuiesceRegistry>,
+        signer: Arc<SignerService>,
+        metrics: &RvcMetrics,
+    ) -> Self {
         Self {
             registry,
             signer,
             tracked_keys: Arc::new(TrackedKeys::new()),
+            wait_ms: metrics.keymanager_quiesce_wait_ms.clone(),
             membership: None,
             #[cfg(test)]
             inserts: AtomicU64::new(0),
@@ -339,7 +349,7 @@ impl SigningQuiesce for SigningQuiesceAdapter {
         let waited = started.elapsed();
         // The sample is the wait itself. Timeout is reported by the `Err`, not
         // by omitting the observation.
-        crate::metrics::RVC_KEYMANAGER_QUIESCE_WAIT_MS.observe(waited.as_secs_f64() * 1000.0);
+        self.wait_ms.observe(waited.as_secs_f64() * 1000.0);
         if drained {
             Ok(())
         } else {
@@ -512,7 +522,8 @@ async fn drain_pubkey_returns_after_an_in_flight_signature_completes() {
 async fn drain_timeout_is_an_error_and_leaves_the_key_quiesced() {
     let signer = Arc::new(signer_for(Arc::new(doppelganger::DoppelgangerDisabledByOperator)));
     let registry = Arc::new(QuiesceRegistry::new());
-    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer));
+    let metrics = RvcMetrics::for_test();
+    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer), &metrics);
     let pk = [0xcdu8; 48];
 
     let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
@@ -529,7 +540,7 @@ async fn drain_timeout_is_an_error_and_leaves_the_key_quiesced() {
 
     holding_rx.await.expect("in-flight signature holds the lock");
 
-    let before = crate::metrics::RVC_KEYMANAGER_QUIESCE_WAIT_MS.get_sample_count();
+    let before = metrics.keymanager_quiesce_wait_ms.get_sample_count();
     let timeout = Duration::from_millis(25);
     let mut quiesce = std::pin::pin!(adapter.quiesce(&pk, timeout));
     tokio::select! {
@@ -548,7 +559,7 @@ async fn drain_timeout_is_an_error_and_leaves_the_key_quiesced() {
     );
     assert!(!inflight.is_finished(), "drain timeout must not cancel the in-flight signature");
     assert!(
-        crate::metrics::RVC_KEYMANAGER_QUIESCE_WAIT_MS.get_sample_count() > before,
+        metrics.keymanager_quiesce_wait_ms.get_sample_count() > before,
         "rvc_keymanager_quiesce_wait_ms must record the drain wait"
     );
 
@@ -556,14 +567,14 @@ async fn drain_timeout_is_an_error_and_leaves_the_key_quiesced() {
     inflight.await.expect("in-flight signature completes after release");
     assert!(completed.load(Ordering::Acquire));
 
-    let mid = crate::metrics::RVC_KEYMANAGER_QUIESCE_WAIT_MS.get_sample_count();
+    let mid = metrics.keymanager_quiesce_wait_ms.get_sample_count();
     adapter
         .quiesce(&pk, Duration::from_secs(5))
         .await
         .expect("drain succeeds once the in-flight signature has finished");
     assert!(registry.contains(&pk), "a finished drain does not remove the key");
     assert!(
-        crate::metrics::RVC_KEYMANAGER_QUIESCE_WAIT_MS.get_sample_count() > mid,
+        metrics.keymanager_quiesce_wait_ms.get_sample_count() > mid,
         "a finished drain must also record rvc_keymanager_quiesce_wait_ms"
     );
 }
@@ -616,7 +627,8 @@ async fn close_shuts_the_signer_gate_of_one_key_without_a_drain() {
     let registry = Arc::new(QuiesceRegistry::new());
     let gate = QuiescingEnablement::new(signer::always_enabled(), Arc::clone(&registry));
     let signer = Arc::new(signer_for(signer::always_enabled()));
-    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer));
+    let metrics = RvcMetrics::for_test();
+    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer), &metrics);
     let in_flight = signer.acquire_signing_lock_for_test(&closed.to_bytes()).await;
 
     adapter.close(&closed.to_bytes());
@@ -649,7 +661,8 @@ fn quiescing_enablement_forwards_voluntary_exit_only() {
 async fn drain_does_not_close_the_gate() {
     let signer = Arc::new(signer_for(Arc::new(doppelganger::DoppelgangerDisabledByOperator)));
     let registry = Arc::new(QuiesceRegistry::new());
-    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer));
+    let metrics = RvcMetrics::for_test();
+    let adapter = SigningQuiesceAdapter::new(Arc::clone(&registry), Arc::clone(&signer), &metrics);
     let pk = [0xceu8; 48];
 
     adapter.drain(&pk, Duration::from_secs(5)).await.expect("no signature holds the lock");

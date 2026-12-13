@@ -6,9 +6,7 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, info_span, warn, Instrument};
 
-use crate::metrics::{
-    sync_committee_skip_phase, sync_committee_skip_reason, RVC_SYNC_COMMITTEE_SKIPPED_TOTAL,
-};
+use crate::metrics::{sync_committee_skip_phase, sync_committee_skip_reason, RvcMetrics};
 use bn_manager::BeaconNodeClient;
 use crypto::PublicKey;
 use duty_tracker::DutyTracker;
@@ -55,6 +53,7 @@ pub(crate) struct SyncCommitteeService {
     /// is not a drop. This is a log field and a test accessor, not a
     /// Prometheus metric.
     slot_end_drops: SlotEndDropCounter,
+    metrics: RvcMetrics,
 }
 
 impl SyncCommitteeService {
@@ -65,6 +64,7 @@ impl SyncCommitteeService {
         pubkey_map: PubkeyMap,
         config: OrchestratorConfig,
         validator_store: Arc<ValidatorStore>,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             signer,
@@ -74,6 +74,7 @@ impl SyncCommitteeService {
             config,
             validator_store,
             slot_end_drops: SlotEndDropCounter::default(),
+            metrics,
         }
     }
 
@@ -93,7 +94,8 @@ impl SyncCommitteeService {
 
     fn skip_sync_revoked(&self, slot: Slot, phase: &'static str) {
         warn!(slot, "skipping sync committee duty: beacon node admission revoked");
-        RVC_SYNC_COMMITTEE_SKIPPED_TOTAL
+        self.metrics
+            .sync_committee_skipped
             .with_label_values(&[phase, sync_committee_skip_reason::BN_REVOKED])
             .inc();
     }
@@ -131,7 +133,8 @@ impl SyncCommitteeService {
                     slot,
                     "Skipping sync committee messages: head_root unavailable in slot context"
                 );
-                RVC_SYNC_COMMITTEE_SKIPPED_TOTAL
+                self.metrics
+                    .sync_committee_skipped
                     .with_label_values(&[
                         sync_committee_skip_phase::MESSAGES,
                         sync_committee_skip_reason::NO_HEAD_ROOT,
@@ -321,7 +324,8 @@ impl SyncCommitteeService {
                     slot,
                     "Skipping sync committee contributions: head_root unavailable in slot context"
                 );
-                RVC_SYNC_COMMITTEE_SKIPPED_TOTAL
+                self.metrics
+                    .sync_committee_skipped
                     .with_label_values(&[
                         sync_committee_skip_phase::CONTRIBUTIONS,
                         sync_committee_skip_reason::NO_HEAD_ROOT,
@@ -839,9 +843,6 @@ mod tests {
         },
     };
 
-    use crate::metrics::{
-        sync_committee_skip_phase, sync_committee_skip_reason, RVC_SYNC_COMMITTEE_SKIPPED_TOTAL,
-    };
     use async_trait::async_trait;
     use beacon::{DataResponse, ExecutionOptimisticResponse};
     use bn_manager::{BeaconNodeClient, MockBeaconNodeClient, MockMethod};
@@ -1080,6 +1081,7 @@ mod tests {
             pubkey_map,
             create_test_config(),
             validator_store,
+            RvcMetrics::for_test(),
         )
     }
 
@@ -1156,8 +1158,10 @@ mod tests {
         }
     }
 
-    fn skip_count(phase: &str) -> u64 {
-        RVC_SYNC_COMMITTEE_SKIPPED_TOTAL
+    fn skip_count(service: &SyncCommitteeService, phase: &str) -> u64 {
+        service
+            .metrics
+            .sync_committee_skipped
             .with_label_values(&[phase, sync_committee_skip_reason::NO_HEAD_ROOT])
             .get()
     }
@@ -1190,19 +1194,19 @@ mod tests {
             fence: beacon::DutyFence::open(),
         };
 
-        let before_messages = skip_count(sync_committee_skip_phase::MESSAGES);
-        let before_contributions = skip_count(sync_committee_skip_phase::CONTRIBUTIONS);
+        let before_messages = skip_count(&service, sync_committee_skip_phase::MESSAGES);
+        let before_contributions = skip_count(&service, sync_committee_skip_phase::CONTRIBUTIONS);
 
         service.maybe_produce_sync_messages(0, 0, &ctx, ample_slot_end()).await;
         service.maybe_produce_sync_contributions(0, 0, &ctx, ample_slot_end()).await;
 
         assert_eq!(
-            skip_count(sync_committee_skip_phase::MESSAGES),
+            skip_count(&service, sync_committee_skip_phase::MESSAGES),
             before_messages + 1,
             "messages skip must increment rvc_sync_committee_skipped_total{{phase=messages,reason=no_head_root}}"
         );
         assert_eq!(
-            skip_count(sync_committee_skip_phase::CONTRIBUTIONS),
+            skip_count(&service, sync_committee_skip_phase::CONTRIBUTIONS),
             before_contributions + 1,
             "contributions skip must increment rvc_sync_committee_skipped_total{{phase=contributions,reason=no_head_root}}"
         );
@@ -1471,6 +1475,7 @@ mod tests {
             pubkey_map,
             create_test_config(),
             store,
+            RvcMetrics::for_test(),
         );
 
         let ctx = SlotContext {
@@ -1585,6 +1590,7 @@ mod tests {
             pubkey_map,
             create_test_config(),
             store,
+            RvcMetrics::for_test(),
         );
 
         let ctx = SlotContext {
@@ -1689,6 +1695,7 @@ mod tests {
             pubkey_map,
             create_test_config(),
             store,
+            RvcMetrics::for_test(),
         );
 
         let ctx = SlotContext {
@@ -1954,6 +1961,7 @@ mod tests {
                 Arc::new(parking_lot::RwLock::new(map)),
                 create_test_config(),
                 store,
+                RvcMetrics::for_test(),
             );
             (service, submitted, db)
         });
@@ -2095,6 +2103,7 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(map)),
             config,
             store,
+            RvcMetrics::for_test(),
         )
     }
 
@@ -2830,6 +2839,7 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(map)),
             config,
             store,
+            RvcMetrics::for_test(),
         )
     }
 
@@ -3391,8 +3401,9 @@ mod tests {
         period_1.await.expect("The test must cache period 1.");
         let pubkey_map = Arc::new(parking_lot::RwLock::new(map));
         let config = create_test_config();
+        let m = RvcMetrics::for_test();
         let service =
-            SyncCommitteeService::new(signer, beacon, duty_tracker, pubkey_map, config, store);
+            SyncCommitteeService::new(signer, beacon, duty_tracker, pubkey_map, config, store, m);
         let ctx = SlotContext {
             slot: LAST_SLOT,
             epoch: LAST_SLOT / 32,

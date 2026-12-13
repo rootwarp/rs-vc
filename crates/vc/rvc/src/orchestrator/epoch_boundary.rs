@@ -1558,6 +1558,7 @@ mod tests {
             pubkey_index,
             config,
             Arc::clone(&selection_proofs),
+            crate::metrics::RvcMetrics::for_test(),
         ));
         let breaker = Arc::new(CircuitBreakerState::new(BREAKER_CONSECUTIVE_LIMIT, 5));
         let runner = Arc::new(EpochBoundaryRunner::new(
@@ -6799,6 +6800,7 @@ mod tests {
             PubkeyIndexRegistry::shared(),
             config,
             Arc::default(),
+            crate::metrics::RvcMetrics::for_test(),
         ));
         let runner = EpochBoundaryRunner::new(
             duty_management,

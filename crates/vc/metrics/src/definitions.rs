@@ -6,16 +6,9 @@
 use lazy_static::lazy_static;
 
 use crate::{
-    define_gauge, define_histogram_vec, define_int_counter, define_int_counter_vec,
-    define_int_counter_with_const_labels, define_int_gauge, define_int_gauge_vec, Gauge,
-    HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    define_gauge, define_int_counter, define_int_counter_vec, define_int_gauge,
+    define_int_gauge_vec, Gauge, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
 };
-
-/// Buckets (ms) shared by the deprecated phase-0 histogram and `rvc_slot_phase_offset_ms`.
-const SLOT_PHASE_OFFSET_BUCKETS_MS: &[f64] = &[
-    5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 12000.0, 20000.0,
-    30000.0, 60000.0,
-];
 
 lazy_static! {
     /// Gauge for attestation enabled state (1=enabled, 0=disabled).
@@ -74,48 +67,6 @@ lazy_static! {
         )
     };
 
-    /// Deprecated: use [`RVC_SLOT_PHASE_OFFSET_MS`] with `phase="block"`.
-    ///
-    /// Soft-deprecated (AQ-7 / #611). Still emitted so existing dashboards that
-    /// bind `rvc_slot_phase_block_start_offset_ms{cache}` keep working. Prefer
-    /// `rvc_slot_phase_offset_ms{phase="block"}` for new queries.
-    ///
-    /// Histogram for slot phase-0 start offset in milliseconds (M2).
-    pub static ref RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS: HistogramVec = {
-        define_histogram_vec(
-            "rvc_slot_phase_block_start_offset_ms",
-            "Deprecated: use rvc_slot_phase_offset_ms{phase=\"block\"}. Offset (ms) from slot start to entry of maybe_propose_block",
-            &["cache"],
-            SLOT_PHASE_OFFSET_BUCKETS_MS,
-            &[],
-        )
-    };
-
-    /// Offset (ms) from the true slot start when a slot phase fires.
-    ///
-    /// Label `phase` is one of {block, attestation, sync_message, aggregate,
-    /// contribution, payload_attestation}. Buckets match
-    /// [`RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS`].
-    pub static ref RVC_SLOT_PHASE_OFFSET_MS: HistogramVec = {
-        define_histogram_vec(
-            "rvc_slot_phase_offset_ms",
-            "Offset (ms) from the true slot start when a slot phase fires",
-            &["phase"],
-            SLOT_PHASE_OFFSET_BUCKETS_MS,
-            &[],
-        )
-    };
-
-    /// Phases that fired immediately because their absolute deadline had already passed.
-    /// Label: phase
-    pub static ref RVC_SLOT_PHASE_LATE_TOTAL: IntCounterVec = {
-        define_int_counter_vec(
-            "rvc_slot_phase_late_total",
-            "Total number of slot phases that fired immediately because their absolute deadline had already passed",
-            &["phase"],
-        )
-    };
-
     /// Gauge for currently running registered tasks (TaskExecutor).
     pub static ref RVC_TASKS_RUNNING: IntGaugeVec = {
         define_int_gauge_vec(
@@ -125,47 +76,12 @@ lazy_static! {
         )
     };
 
-    /// Head events superseded on the latest-wins watch bridge (C7).
-    pub static ref RVC_SSE_EVENTS_DROPPED_TOTAL: IntCounter = {
-        define_int_counter_with_const_labels(
-            "rvc_sse_events_dropped_total",
-            "Head SSE events superseded by a later event on the latest-wins watch bridge",
-            &[("expected", "true")],
-        )
-    };
-
     /// Counter for registered task exits by outcome (TaskExecutor).
     pub static ref RVC_TASK_EXITS_TOTAL: IntCounterVec = {
         define_int_counter_vec(
             "rvc_task_exits_total",
             "Total number of registered task exits by outcome",
             &["task", "outcome"],
-        )
-    };
-
-    /// Parent-root walk-back fallbacks and unchecked parent lookups at t=0 (ARCH-3d).
-    pub static ref RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL: IntCounterVec = {
-        define_int_counter_vec(
-            "rvc_slot_context_parent_fallback_total",
-            "Total number of SlotContext parent_root fallbacks and unchecked parent lookups; one slot can count two reasons",
-            &["reason"],
-        )
-    };
-
-    /// Slots whose phase-2 head root is the t=0 parent (#1107).
-    pub static ref RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL: IntCounterVec = {
-        define_int_counter_vec(
-            "rvc_slot_context_head_fallback_total",
-            "Total number of slots whose sync committee duties use the parent root as the head root",
-            &["reason"],
-        )
-    };
-
-    /// Slots skipped because the clock stepped back onto an already-processed slot.
-    pub static ref RVC_SLOT_REPLAY_SKIPPED_TOTAL: IntCounter = {
-        define_int_counter(
-            "rvc_slot_replay_skipped_total",
-            "Total number of slots skipped because the clock stepped back onto an already-processed slot",
         )
     };
 }
@@ -179,18 +95,8 @@ pub fn init_metrics() {
     lazy_static::initialize(&RVC_BUILDER_EPOCH_MISSES);
     lazy_static::initialize(&RVC_MONITORING_PUSH_SUCCESS_TOTAL);
     lazy_static::initialize(&RVC_MONITORING_PUSH_FAILURES_TOTAL);
-    lazy_static::initialize(&RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS);
-    lazy_static::initialize(&RVC_SLOT_PHASE_OFFSET_MS);
-    lazy_static::initialize(&RVC_SLOT_PHASE_LATE_TOTAL);
     lazy_static::initialize(&RVC_TASKS_RUNNING);
-    lazy_static::initialize(&RVC_SSE_EVENTS_DROPPED_TOTAL);
     lazy_static::initialize(&RVC_TASK_EXITS_TOTAL);
-    lazy_static::initialize(&RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL);
-    lazy_static::initialize(&RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL);
-    lazy_static::initialize(&RVC_SLOT_REPLAY_SKIPPED_TOTAL);
-    for reason in slot_context_head_fallback::ALL {
-        let _ = RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]);
-    }
     for task in task_exit_tasks::ALL {
         for outcome in task_exit_outcome::ALL {
             let _ = RVC_TASK_EXITS_TOTAL.with_label_values(&[task, outcome]);
@@ -335,16 +241,11 @@ mod tests {
     fn test_init_metrics_registers_cross_cutting() {
         init_metrics();
 
-        RVC_SSE_EVENTS_DROPPED_TOTAL.inc();
         RVC_VALIDATORS_SLASHED_TOTAL.inc();
 
         let metrics = REGISTRY.gather();
         let metric_names: Vec<&str> = metrics.iter().map(|m| m.name()).collect();
 
-        assert!(
-            metric_names.contains(&"rvc_sse_events_dropped_total"),
-            "rvc_sse_events_dropped_total should be registered"
-        );
         assert!(
             metric_names.contains(&"rvc_validators_slashed_total"),
             "rvc_validators_slashed_total should be registered"
@@ -395,91 +296,6 @@ mod tests {
         RVC_BUILDER_CIRCUIT_BREAKER_TRIPS_TOTAL.inc();
         let value = RVC_BUILDER_CIRCUIT_BREAKER_TRIPS_TOTAL.get();
         assert!(value >= 1, "Circuit breaker trips counter should be at least 1 after increment");
-    }
-
-    #[test]
-    fn slot_phase_offset_ms_is_registered_at_init() {
-        init_metrics();
-        for phase in slot_phase_offset::ALL {
-            let _ = RVC_SLOT_PHASE_OFFSET_MS.with_label_values(&[phase]).get_sample_count();
-        }
-        let gathered = REGISTRY.gather();
-        let metric = gathered
-            .iter()
-            .find(|m| m.name() == "rvc_slot_phase_offset_ms")
-            .expect("rvc_slot_phase_offset_ms must be registered at init");
-        let mut phases = std::collections::BTreeSet::new();
-        for sample in metric.get_metric() {
-            for label in sample.get_label() {
-                if label.name() == "phase" {
-                    phases.insert(label.value().to_string());
-                }
-            }
-            let bounds: Vec<f64> = sample
-                .get_histogram()
-                .get_bucket()
-                .iter()
-                .map(|bucket| bucket.upper_bound())
-                .filter(|bound| bound.is_finite())
-                .collect();
-            assert_eq!(
-                bounds.as_slice(),
-                SLOT_PHASE_OFFSET_BUCKETS_MS,
-                "phase offset buckets must match the deprecated block-start list"
-            );
-        }
-        let expected: std::collections::BTreeSet<String> =
-            slot_phase_offset::ALL.iter().map(|phase| (*phase).to_string()).collect();
-        assert_eq!(phases, expected, "all six phase labels must be recordable");
-    }
-
-    #[test]
-    fn slot_phase_block_start_offset_ms_help_marks_deprecation() {
-        init_metrics();
-        let _ = RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS
-            .with_label_values(&[slot_phase_cache::COLD])
-            .get_sample_count();
-        let gathered = REGISTRY.gather();
-        let metric = gathered
-            .iter()
-            .find(|m| m.name() == "rvc_slot_phase_block_start_offset_ms")
-            .expect("deprecated block-start family must still be registered");
-        let help = metric.help();
-        assert!(
-            help.to_ascii_lowercase().contains("deprecated"),
-            "HELP must mark the family deprecated, got {help:?}"
-        );
-        assert!(
-            help.contains("rvc_slot_phase_offset_ms") && help.contains("phase"),
-            "HELP must name the replacement family, got {help:?}"
-        );
-    }
-
-    #[test]
-    fn slot_replay_skipped_total_is_registered_at_init() {
-        init_metrics();
-        let gathered = REGISTRY.gather();
-        let metric = gathered
-            .iter()
-            .find(|m| m.name() == "rvc_slot_replay_skipped_total")
-            .expect("rvc_slot_replay_skipped_total must be registered at init so a scrape sees it");
-        assert_eq!(metric.get_metric().len(), 1, "unlabelled counter exposes one sample");
-        assert_eq!(
-            metric.get_metric()[0].get_counter().get_value(),
-            0.0,
-            "a scrape at init must see zero"
-        );
-    }
-
-    #[test]
-    fn test_slot_context_parent_fallback_total_increments() {
-        RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL
-            .with_label_values(&[slot_context_parent_fallback::WALK_BACK_EXHAUSTED])
-            .inc();
-        let value = RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL
-            .with_label_values(&[slot_context_parent_fallback::WALK_BACK_EXHAUSTED])
-            .get();
-        assert!(value >= 1, "Parent fallback counter should be at least 1 after increment");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Per-thread copies of samples that are also on process-global Prometheus series.
+//! Per-thread copies of samples that are also on Prometheus series.
 //!
 //! `cargo test` runs every test in one process. A `current_thread` test reads
 //! its own deltas from these cells. The Prometheus series is still updated.

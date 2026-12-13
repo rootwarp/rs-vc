@@ -299,8 +299,12 @@ pub fn build_keymanager_api(
         )));
 
     let signing_quiesce = Arc::new(
-        SigningQuiesceAdapter::new(Arc::clone(&deps.quiesce_registry), deps.signer)
-            .with_keystore_membership(tracked_keys, membership),
+        SigningQuiesceAdapter::new(
+            Arc::clone(&deps.quiesce_registry),
+            deps.signer,
+            &crate::metrics::RVC_METRICS,
+        )
+        .with_keystore_membership(tracked_keys, membership),
     );
     #[cfg(test)]
     let adapter_tracked_keys = AdapterTrackedKeys {

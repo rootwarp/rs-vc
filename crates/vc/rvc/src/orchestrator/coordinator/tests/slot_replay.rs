@@ -5,7 +5,6 @@
 //! counts it, and waits again instead of spinning.
 
 use super::*;
-use metrics::definitions::RVC_SLOT_REPLAY_SKIPPED_TOTAL;
 use std::collections::HashMap as SpanMap;
 use timing::DeadlineSchedule;
 use tracing::field::{Field, Visit};
@@ -94,10 +93,6 @@ fn replay_orchestrator(
 
 fn slot_start_ms(slot: Slot) -> u64 {
     TEST_GENESIS_TIME * 1000 + slot * SLOT_MS
-}
-
-fn replay_skipped() -> u64 {
-    RVC_SLOT_REPLAY_SKIPPED_TOTAL.get()
 }
 
 #[derive(Clone, Debug)]
@@ -249,7 +244,7 @@ async fn drive_backward_clock_step() -> BackwardObs {
     let subscriber = tracing_subscriber::registry::Registry::default().with(layer);
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    let before = replay_skipped();
+    let skipped = orchestrator.metrics.slot_replay_skipped.clone();
     let clock_step = clock.clone();
     let spans_step = spans.clone();
     let skips_at_wake = Arc::new(AtomicUsize::new(0));
@@ -279,7 +274,7 @@ async fn drive_backward_clock_step() -> BackwardObs {
             tokio::time::sleep(Duration::from_millis(SLOT_MS)).await;
             tokio::task::yield_now().await;
             skips_snap.store(
-                usize::try_from(replay_skipped() - before).unwrap_or(usize::MAX),
+                usize::try_from(skipped.get()).unwrap_or(usize::MAX),
                 Ordering::SeqCst,
             );
             phase_snap.store(phase0_for_slot(&spans_step.lock(), SLOT_S), Ordering::SeqCst);
@@ -293,7 +288,7 @@ async fn drive_backward_clock_step() -> BackwardObs {
     BackwardObs {
         phase0_for_s: phase_at_wake.load(Ordering::SeqCst),
         skips_at_wake: skips_at_wake.load(Ordering::SeqCst) as u64,
-        skips_after_bounded_advance: replay_skipped() - before,
+        skips_after_bounded_advance: skipped.get(),
         warns: recorded_warns,
     }
 }
@@ -364,7 +359,7 @@ async fn forward_32_slots_leave_slot_replay_skipped_at_zero() {
     let _guard_sub = tracing::subscriber::set_default(subscriber);
     let runner = tokio::spawn(orchestrator.take_epoch_boundary_runner().expect("runner").run());
 
-    let before = replay_skipped();
+    let skipped = orchestrator.metrics.slot_replay_skipped.clone();
     let clock_fwd = clock.clone();
     let spans_fwd = spans.clone();
 
@@ -408,6 +403,6 @@ async fn forward_32_slots_leave_slot_replay_skipped_at_zero() {
         assert_eq!(epoch_boundary_count(&spans), 2, "the boot epoch and the epoch boundary");
     }
     assert_eq!(phase0_slots, FORWARD_SLOTS as usize, "each forward slot runs phase 0 once");
-    assert_eq!(replay_skipped() - before, 0, "forward progress must not skip a replay");
+    assert_eq!(skipped.get(), 0, "forward progress must not skip a replay");
     runner.await.expect("runner task");
 }

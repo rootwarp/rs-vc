@@ -2,6 +2,7 @@
 //! Equal contribution and aggregate deadlines start together.
 
 use super::*;
+use crate::metrics::RvcMetrics;
 use beacon::{
     AttestationData, AttesterDuty, Checkpoint, DataResponse, DependentRootResponse,
     ExecutionOptimisticResponse,
@@ -11,7 +12,7 @@ use eth_types::{
     is_sync_committee_aggregator, ForkName, SyncAggregatorSelectionData, SyncCommitteeDuty,
     DOMAIN_SYNC_COMMITTEE_SELECTION_PROOF,
 };
-use metrics::definitions::{slot_context_head_fallback, RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL};
+use metrics::definitions::slot_context_head_fallback;
 use std::sync::Mutex as StdMutex;
 use timing::{DeadlineBps, DeadlineSchedule, SlotClock, TimingError};
 use validator_store::ValidatorConfig;
@@ -1096,12 +1097,12 @@ struct HeadEventRun {
     contributions: Vec<HeadPublish>,
     root_calls: usize,
     attestation_data_at: tokio::time::Instant,
-    /// New parent fallbacks of the head root: with a head event, and without one.
+    /// Parent fallbacks of the head root: with a head event, and without one.
     fallbacks: (u64, u64),
 }
 
-fn head_fallbacks() -> (u64, u64) {
-    let count = |reason| RVC_SLOT_CONTEXT_HEAD_FALLBACK_TOTAL.with_label_values(&[reason]).get();
+fn head_fallbacks(metrics: &RvcMetrics) -> (u64, u64) {
+    let count = |reason| metrics.slot_context_head_fallback.with_label_values(&[reason]).get();
     (
         count(slot_context_head_fallback::HEAD_EVENT),
         count(slot_context_head_fallback::NO_HEAD_EVENT),
@@ -1116,7 +1117,6 @@ async fn run_with_head_events(
     visible_after: Duration,
 ) -> HeadEventRun {
     let origin = tokio::time::Instant::now();
-    let fallbacks = head_fallbacks();
     let slot: Slot = 33;
     let deadlines = gloas_like_deadlines();
     let config = create_test_config()
@@ -1234,7 +1234,7 @@ async fn run_with_head_events(
         config,
         Arc::new(parking_lot::RwLock::new(map)),
     );
-    let (bridge, gate) = crate::orchestrator::HeadEventGate::pair();
+    let (bridge, gate) = crate::orchestrator::HeadEventGate::pair(&deps.metrics);
     deps.head_gate = gate;
     let publish = move |slot: Slot| {
         let root = |byte: u8| bn_manager::Hex32::try_from(hex_root(byte)).expect("32-byte root");
@@ -1277,10 +1277,7 @@ async fn run_with_head_events(
             .find(|s| s.method == MockMethod::GetAttestationData)
             .expect("attestation data")
             .at,
-        fallbacks: {
-            let after = head_fallbacks();
-            (after.0 - fallbacks.0, after.1 - fallbacks.1)
-        },
+        fallbacks: head_fallbacks(&orchestrator.metrics),
     }
 }
 

@@ -33,6 +33,7 @@ futures.workspace = true
 grpc-signer.workspace = true
 hex.workspace = true
 keymanager-api.workspace = true
+common-metrics.workspace = true
 metrics.workspace = true
 parking_lot.workspace = true
 secrecy.workspace = true

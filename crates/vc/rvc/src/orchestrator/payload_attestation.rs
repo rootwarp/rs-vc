@@ -7,8 +7,7 @@ use futures::stream::{self, StreamExt};
 use tracing::{debug, info, info_span, warn, Instrument};
 
 use crate::metrics::{
-    attestation_status, payload_attestation_skip_reason, ptc_duty_outcome,
-    RVC_PAYLOAD_ATTESTATION_SKIPPED_TOTAL, RVC_PTC_ATTESTATIONS_TOTAL, RVC_PTC_DUTIES_TOTAL,
+    attestation_status, payload_attestation_skip_reason, ptc_duty_outcome, RvcMetrics,
 };
 use bn_manager::BeaconNodeClient;
 use crypto::PublicKey;
@@ -31,6 +30,7 @@ pub(crate) struct PayloadAttestationService {
     validator_store: Arc<ValidatorStore>,
     /// PTC duties not pulled onto the sign pipeline before slot end.
     slot_end_drops: SlotEndDropCounter,
+    metrics: RvcMetrics,
 }
 
 impl PayloadAttestationService {
@@ -41,6 +41,7 @@ impl PayloadAttestationService {
         pubkey_map: PubkeyMap,
         config: OrchestratorConfig,
         validator_store: Arc<ValidatorStore>,
+        metrics: RvcMetrics,
     ) -> Self {
         Self {
             signer,
@@ -50,6 +51,7 @@ impl PayloadAttestationService {
             config,
             validator_store,
             slot_end_drops: SlotEndDropCounter::default(),
+            metrics,
         }
     }
 
@@ -147,10 +149,12 @@ impl PayloadAttestationService {
                 Ok(Ok(Some(resp))) => resp.data,
                 Ok(Ok(None)) => {
                     debug!(slot, "Skipping payload attestations: no data (HTTP 204)");
-                    RVC_PAYLOAD_ATTESTATION_SKIPPED_TOTAL
+                    self.metrics
+                        .payload_attestation_skipped
                         .with_label_values(&[payload_attestation_skip_reason::NO_DATA])
                         .inc();
                     inc_ptc_duty_by(
+                        &self.metrics,
                         ptc_duty_outcome::SKIPPED_NO_DATA,
                         matching_duties.len() as u64,
                     );
@@ -158,19 +162,27 @@ impl PayloadAttestationService {
                 }
                 Ok(Err(e)) => {
                     warn!(slot, error = %e, "Failed to get payload attestation data");
-                    inc_ptc_duty_by(ptc_duty_outcome::DROPPED, matching_duties.len() as u64);
+                    inc_ptc_duty_by(
+                        &self.metrics,
+                        ptc_duty_outcome::DROPPED,
+                        matching_duties.len() as u64,
+                    );
                     return;
                 }
                 Err(_) => {
                     warn!(slot, "Payload attestation data fetch exceeded the phase deadline");
-                    inc_ptc_duty_by(ptc_duty_outcome::DROPPED, matching_duties.len() as u64);
+                    inc_ptc_duty_by(
+                        &self.metrics,
+                        ptc_duty_outcome::DROPPED,
+                        matching_duties.len() as u64,
+                    );
                     return;
                 }
             };
 
         if data.slot != slot {
             warn!(slot, data_slot = data.slot, "Rejecting payload attestation data: slot mismatch");
-            inc_ptc_duty_by(ptc_duty_outcome::DROPPED, matching_duties.len() as u64);
+            inc_ptc_duty_by(&self.metrics, ptc_duty_outcome::DROPPED, matching_duties.len() as u64);
             return;
         }
 
@@ -188,7 +200,7 @@ impl PayloadAttestationService {
             .map(|(idx, (duty, pubkey))| (idx, duty, pubkey))
             .collect();
         let duty_count = pairs.len();
-        let outcomes = PtcDutyOutcomes::new(duty_count);
+        let outcomes = PtcDutyOutcomes::new(&self.metrics, duty_count);
         let concurrency = self.config.dispatch_limits.concurrency as usize;
         let publish_concurrency = self.config.dispatch_limits.publish_concurrency as usize;
         let phase_deadline = ptc_hard_deadline(slot_end, submit_timeout);
@@ -246,7 +258,7 @@ impl PayloadAttestationService {
 
     fn record_slot_end_drops(&self, slot: Slot, dropped: usize, duty_count: usize) {
         self.slot_end_drops.record(dropped as u64);
-        inc_ptc_duty_by(ptc_duty_outcome::DROPPED, dropped as u64);
+        inc_ptc_duty_by(&self.metrics, ptc_duty_outcome::DROPPED, dropped as u64);
         warn!(
             slot,
             dropped,
@@ -268,7 +280,7 @@ impl PayloadAttestationService {
         duty: TypedPtcDuty,
         pubkey: PublicKey,
         duty_idx: usize,
-        outcomes: &PtcDutyOutcomes,
+        outcomes: &PtcDutyOutcomes<'_>,
         fence: &beacon::DutyFence,
     ) -> (usize, Result<PayloadAttestationMessage, ()>) {
         let validator_index = duty.validator_index;
@@ -324,7 +336,7 @@ impl PayloadAttestationService {
         slot_end: tokio::time::Instant,
         phase_deadline: tokio::time::Instant,
         wave: Vec<(usize, Result<PayloadAttestationMessage, ()>)>,
-        outcomes: &PtcDutyOutcomes,
+        outcomes: &PtcDutyOutcomes<'_>,
     ) {
         let mut messages = Vec::new();
         let mut signed_indices = Vec::new();
@@ -474,13 +486,14 @@ enum PtcDutyPhase {
     Done,
 }
 
-struct PtcDutyOutcomes {
+struct PtcDutyOutcomes<'a> {
+    metrics: &'a RvcMetrics,
     phases: Mutex<Vec<PtcDutyPhase>>,
 }
 
-impl PtcDutyOutcomes {
-    fn new(n: usize) -> Self {
-        Self { phases: Mutex::new(vec![PtcDutyPhase::Pending; n]) }
+impl<'a> PtcDutyOutcomes<'a> {
+    fn new(metrics: &'a RvcMetrics, n: usize) -> Self {
+        Self { metrics, phases: Mutex::new(vec![PtcDutyPhase::Pending; n]) }
     }
 
     fn mark_signed(&self, idx: usize) {
@@ -490,7 +503,7 @@ impl PtcDutyOutcomes {
         }
         phases[idx] = PtcDutyPhase::Signed;
         drop(phases);
-        inc_ptc_duty(ptc_duty_outcome::SCHEDULED);
+        inc_ptc_duty(self.metrics, ptc_duty_outcome::SCHEDULED);
     }
 
     fn finalize_sign_failure(&self, idx: usize) {
@@ -500,7 +513,7 @@ impl PtcDutyOutcomes {
         }
         phases[idx] = PtcDutyPhase::Done;
         drop(phases);
-        inc_ptc_duty(ptc_duty_outcome::DROPPED);
+        inc_ptc_duty(self.metrics, ptc_duty_outcome::DROPPED);
     }
 
     fn finalize_publish_success(&self, indices: &[usize]) {
@@ -514,7 +527,7 @@ impl PtcDutyOutcomes {
         }
         drop(phases);
         if n > 0 {
-            inc_ptc_attestation_by(attestation_status::SUCCESS, n);
+            inc_ptc_attestation_by(self.metrics, attestation_status::SUCCESS, n);
         }
     }
 
@@ -529,8 +542,8 @@ impl PtcDutyOutcomes {
         }
         drop(phases);
         if n > 0 {
-            inc_ptc_attestation_by(attestation_status::FAILED, n);
-            inc_ptc_duty_by(ptc_duty_outcome::DROPPED, n);
+            inc_ptc_attestation_by(self.metrics, attestation_status::FAILED, n);
+            inc_ptc_duty_by(self.metrics, ptc_duty_outcome::DROPPED, n);
         }
     }
 
@@ -567,7 +580,7 @@ impl PtcDutyOutcomes {
 
         if pending > 0 {
             counter.record(pending as u64);
-            inc_ptc_duty_by(ptc_duty_outcome::DROPPED, pending as u64);
+            inc_ptc_duty_by(self.metrics, ptc_duty_outcome::DROPPED, pending as u64);
             match reason {
                 PtcPendingDropReason::SlotEnd => {
                     warn!(
@@ -591,35 +604,35 @@ impl PtcDutyOutcomes {
             }
         }
         if cut_off > 0 {
-            inc_ptc_attestation_by(attestation_status::FAILED, cut_off as u64);
-            inc_ptc_duty_by(ptc_duty_outcome::DROPPED, cut_off as u64);
+            inc_ptc_attestation_by(self.metrics, attestation_status::FAILED, cut_off as u64);
+            inc_ptc_duty_by(self.metrics, ptc_duty_outcome::DROPPED, cut_off as u64);
             warn!(slot, count = cut_off, "Payload attestation publish cut by the phase deadline");
         }
     }
 }
 
-fn inc_ptc_duty(outcome: &str) {
+fn inc_ptc_duty(metrics: &RvcMetrics, outcome: &str) {
     #[cfg(test)]
     if !ptc_counter_lock::enabled() {
         return;
     }
-    RVC_PTC_DUTIES_TOTAL.with_label_values(&[outcome]).inc();
+    metrics.ptc_duties.with_label_values(&[outcome]).inc();
 }
 
-fn inc_ptc_duty_by(outcome: &str, n: u64) {
+fn inc_ptc_duty_by(metrics: &RvcMetrics, outcome: &str, n: u64) {
     #[cfg(test)]
     if !ptc_counter_lock::enabled() {
         return;
     }
-    RVC_PTC_DUTIES_TOTAL.with_label_values(&[outcome]).inc_by(n);
+    metrics.ptc_duties.with_label_values(&[outcome]).inc_by(n);
 }
 
-fn inc_ptc_attestation_by(status: &str, n: u64) {
+fn inc_ptc_attestation_by(metrics: &RvcMetrics, status: &str, n: u64) {
     #[cfg(test)]
     if !ptc_counter_lock::enabled() {
         return;
     }
-    RVC_PTC_ATTESTATIONS_TOTAL.with_label_values(&[status]).inc_by(n);
+    metrics.ptc_attestations.with_label_values(&[status]).inc_by(n);
 }
 
 fn warn_ptc_publish_stopped(slot: Slot, bounded_by_overhang: bool, submit_timeout: Duration) {
@@ -681,10 +694,7 @@ mod tests {
         time::Duration,
     };
 
-    use crate::metrics::{
-        attestation_status, payload_attestation_skip_reason, ptc_duty_outcome,
-        RVC_PAYLOAD_ATTESTATION_SKIPPED_TOTAL, RVC_PTC_ATTESTATIONS_TOTAL, RVC_PTC_DUTIES_TOTAL,
-    };
+    use crate::metrics::{attestation_status, payload_attestation_skip_reason, ptc_duty_outcome};
     use crate::orchestrator::dispatch::DispatchLimits;
     use async_trait::async_trait;
     use beacon::PayloadAttestationDataResponse;
@@ -827,7 +837,15 @@ mod tests {
             duty_tracker.fetch_ptc_duties(0, &indices).await.unwrap();
         }
         let pubkey_map = Arc::new(parking_lot::RwLock::new(map));
-        PayloadAttestationService::new(signer, beacon, duty_tracker, pubkey_map, config, store)
+        PayloadAttestationService::new(
+            signer,
+            beacon,
+            duty_tracker,
+            pubkey_map,
+            config,
+            store,
+            RvcMetrics::for_test(),
+        )
     }
 
     /// BLS backend that records how many `sign` calls overlap.
@@ -870,18 +888,21 @@ mod tests {
         }
     }
 
-    fn skip_count() -> u64 {
-        RVC_PAYLOAD_ATTESTATION_SKIPPED_TOTAL
+    fn skip_count(service: &PayloadAttestationService) -> u64 {
+        service
+            .metrics
+            .payload_attestation_skipped
             .with_label_values(&[payload_attestation_skip_reason::NO_DATA])
             .get()
     }
 
-    fn ptc_duty_count(outcome: &str) -> u64 {
-        RVC_PTC_DUTIES_TOTAL.with_label_values(&[outcome]).get()
-    }
-
-    fn ptc_attestation_count(status: &str) -> u64 {
-        RVC_PTC_ATTESTATIONS_TOTAL.with_label_values(&[status]).get()
+    /// Readers of the duty outcomes and of the pool posts of `metrics`.
+    fn ptc_counts(metrics: &RvcMetrics) -> (impl Fn(&str) -> u64, impl Fn(&str) -> u64) {
+        let (duties, posts) = (metrics.ptc_duties.clone(), metrics.ptc_attestations.clone());
+        (
+            move |outcome: &str| duties.with_label_values(&[outcome]).get(),
+            move |status: &str| posts.with_label_values(&[status]).get(),
+        )
     }
 
     /// Payload data is fetched, then admission is revoked. The pre-sign fence
@@ -995,7 +1016,7 @@ mod tests {
             let beacon: Arc<dyn BeaconNodeClient> = mock.clone();
             let service = setup_service(beacon, vec![k], &[]).await;
 
-            let before = skip_count();
+            let before = skip_count(&service);
             service.maybe_produce_payload_attestations(0, 0, ample_slot_end()).await;
 
             assert_eq!(fetch_count.load(Ordering::SeqCst), 1, "204 path must still fetch once");
@@ -1004,7 +1025,7 @@ mod tests {
                 "204 must not submit payload attestations"
             );
             assert_eq!(
-                skip_count(),
+                skip_count(&service),
                 before + 1,
                 "204 must increment rvc_payload_attestation_skipped_total{{reason=no_data}}"
             );
@@ -1124,6 +1145,7 @@ mod tests {
     async fn test_ptc_success_increments_only_after_pool_post() {
         super::ptc_counter_lock::with_held(async {
             let k = test_key(10);
+            let metrics = RvcMetrics::for_test();
             let success_at_post = Arc::new(AtomicU64::new(0));
             let data = ptc_data(0);
             let mock = Arc::new(
@@ -1138,6 +1160,7 @@ mod tests {
                     })
                     .with_submit_payload_attestations({
                         let success_at_post = success_at_post.clone();
+                        let (_, ptc_attestation_count) = ptc_counts(&metrics);
                         move |msgs| {
                             assert_eq!(msgs.len(), 1, "success path posts one payload attestation");
                             success_at_post.store(
@@ -1149,7 +1172,9 @@ mod tests {
                     }),
             );
             let beacon: Arc<dyn BeaconNodeClient> = mock.clone();
-            let service = setup_service(beacon, vec![k], &[]).await;
+            let mut service = setup_service(beacon, vec![k], &[]).await;
+            service.metrics = metrics;
+            let (ptc_duty_count, ptc_attestation_count) = ptc_counts(&service.metrics);
 
             let before_success = ptc_attestation_count(attestation_status::SUCCESS);
             let before_failed = ptc_attestation_count(attestation_status::FAILED);
@@ -1204,6 +1229,7 @@ mod tests {
             let beacon: Arc<dyn BeaconNodeClient> = mock;
             let service = setup_service(beacon, vec![k], &[]).await;
 
+            let (ptc_duty_count, ptc_attestation_count) = ptc_counts(&service.metrics);
             let before_skipped = ptc_duty_count(ptc_duty_outcome::SKIPPED_NO_DATA);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
@@ -1250,6 +1276,7 @@ mod tests {
             let beacon: Arc<dyn BeaconNodeClient> = mock;
             let service = setup_service(beacon, vec![k], &[10]).await;
 
+            let (ptc_duty_count, ptc_attestation_count) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
             let before_skipped = ptc_duty_count(ptc_duty_outcome::SKIPPED_NO_DATA);
@@ -1291,6 +1318,7 @@ mod tests {
             let beacon: Arc<dyn BeaconNodeClient> = mock;
             let service = setup_service(beacon, vec![k], &[]).await;
 
+            let (ptc_duty_count, ptc_attestation_count) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
             let before_skipped = ptc_duty_count(ptc_duty_outcome::SKIPPED_NO_DATA);
@@ -1334,6 +1362,7 @@ mod tests {
             let beacon: Arc<dyn BeaconNodeClient> = mock;
             let service = setup_service(beacon, vec![k], &[]).await;
 
+            let (ptc_duty_count, ptc_attestation_count) = ptc_counts(&service.metrics);
             let before_failed = ptc_attestation_count(attestation_status::FAILED);
             let before_success = ptc_attestation_count(attestation_status::SUCCESS);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
@@ -1581,6 +1610,7 @@ mod tests {
             let mock = ptc_beacon(duties, Arc::clone(&submitted));
             let beacon: Arc<dyn BeaconNodeClient> = mock.clone();
             let service = setup_service(beacon, vec![key], &[]).await;
+            let (ptc_duty_count, _) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let slot_end = tokio::time::Instant::now();
             tokio::time::advance(Duration::from_millis(1)).await;
@@ -1926,6 +1956,7 @@ mod tests {
                 Arc::new(parking_lot::RwLock::new(map)),
                 create_test_config(),
                 store,
+                RvcMetrics::for_test(),
             );
             (service, submitted, db)
         });
@@ -2171,6 +2202,7 @@ mod tests {
                 Some(backend as Arc<dyn Signer>),
             )
             .await;
+            let (ptc_duty_count, _) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let started = tokio::time::Instant::now();
             let slot_end = started + Duration::from_millis(50);
@@ -2318,6 +2350,7 @@ mod tests {
             );
             let beacon: Arc<dyn BeaconNodeClient> = mock;
             let service = setup_service(beacon, vec![key], &[]).await;
+            let (ptc_duty_count, _) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
 
@@ -2399,6 +2432,7 @@ mod tests {
                 Some(backend as Arc<dyn Signer>),
             )
             .await;
+            let (ptc_duty_count, ptc_attestation_count) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
             let before_failed = ptc_attestation_count(attestation_status::FAILED);
@@ -2452,6 +2486,7 @@ mod tests {
                 ..OperationTimeouts::default()
             });
             let service = setup_service_cold_cache(mock, vec![key], config).await;
+            let (ptc_duty_count, _) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
             let started = tokio::time::Instant::now();
@@ -2503,6 +2538,7 @@ mod tests {
             });
             let beacon: Arc<dyn BeaconNodeClient> = mock;
             let service = setup_service_with(beacon, vec![key], &[], config, None).await;
+            let (ptc_duty_count, _) = ptc_counts(&service.metrics);
             let before_dropped = ptc_duty_count(ptc_duty_outcome::DROPPED);
             let before_scheduled = ptc_duty_count(ptc_duty_outcome::SCHEDULED);
             let started = tokio::time::Instant::now();

@@ -5,7 +5,7 @@
 //! wake). Phase 0 has no bps wait, so a late wake fires it immediately.
 
 use super::*;
-use metrics::definitions::{slot_phase_late, RVC_SLOT_PHASE_LATE_TOTAL};
+use metrics::definitions::slot_phase_late;
 use timing::{due_ms, DeadlineBps, DeadlineSchedule};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::SubscriberExt;
@@ -157,10 +157,6 @@ fn first_ms(fires: &[(String, u64)], name: &str) -> u64 {
     hits[0]
 }
 
-fn late_total(phase: &str) -> u64 {
-    RVC_SLOT_PHASE_LATE_TOTAL.with_label_values(&[phase]).get()
-}
-
 /// `DeadlineBps::default` stays the pre-Gloas 1/3 and 2/3 pair.
 #[test]
 fn deadline_bps_defaults_are_unchanged() {
@@ -190,11 +186,9 @@ async fn attestation_phase_fires_in_3999_4049_from_a_mid_second_start() {
     assert_eq!(due_ms(deadlines.aggregate, slot_ms), 8000);
     assert_eq!(due_ms(deadlines.sync_message, slot_ms), 120);
 
-    let before_sync = late_total(slot_phase_late::SYNC_MESSAGE);
-    let before_att = late_total(slot_phase_late::ATTESTATION);
-    let before_agg = late_total(slot_phase_late::AGGREGATE);
-
     let (mut orchestrator, handle) = mid_slot_orchestrator();
+    let late = orchestrator.metrics.slot_phase_late.clone();
+    let late_total = |phase: &str| late.with_label_values(&[phase]).get();
     let wake = tokio::time::Instant::now();
     let true_slot_start =
         wake.checked_sub(Duration::from_millis(OFFSET_MS)).expect("600ms fits in the paused clock");
@@ -257,17 +251,17 @@ async fn attestation_phase_fires_in_3999_4049_from_a_mid_second_start() {
     );
 
     assert_eq!(
-        late_total(slot_phase_late::SYNC_MESSAGE) - before_sync,
+        late_total(slot_phase_late::SYNC_MESSAGE),
         1,
         "rvc_slot_phase_late_total{{phase}} increments once"
     );
     assert_eq!(
-        late_total(slot_phase_late::ATTESTATION) - before_att,
+        late_total(slot_phase_late::ATTESTATION),
         0,
         "on-time attestation must not count as late"
     );
     assert_eq!(
-        late_total(slot_phase_late::AGGREGATE) - before_agg,
+        late_total(slot_phase_late::AGGREGATE),
         0,
         "on-time aggregate must not count as late"
     );

@@ -21,9 +21,9 @@ use beacon::{BeaconError, BlockHeaderSummary};
 use block_service::ExpectedParents;
 use bn_manager::{BeaconNodeClient, CheckedHeader};
 use eth_types::{Epoch, Root, Slot};
-use metrics::definitions::{slot_context_parent_fallback, RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL};
 
 use super::head_events::HeadEventGate;
+use crate::metrics::{slot_context_parent_fallback, RvcMetrics};
 
 /// Maximum slot-qualified parent attempts (`slot-1` … `slot-4`).
 const PARENT_WALKBACK_ATTEMPTS: u64 = 4;
@@ -99,10 +99,12 @@ impl SlotContext {
         slot: Slot,
         epoch: Epoch,
         pre_proposal_deadline: std::time::Duration,
+        metrics: &RvcMetrics,
     ) -> Self {
         let fence = beacon.duty_fence().unwrap_or_else(|_| beacon::DutyFence::closed());
         let step = parent_lookup_timeout(pre_proposal_deadline);
-        let (parent_root, expected_parents) = match walk_back_parent(beacon, slot, step).await {
+        let capture = walk_back_parent(beacon, slot, step, metrics).await;
+        let (parent_root, expected_parents) = match capture {
             ParentCapture::Header(header) => {
                 (Some(header.root), Some(expected_parents_for(slot, &header)))
             }
@@ -120,7 +122,7 @@ impl SlotContext {
         epoch: Epoch,
     ) -> Self {
         let deadline = super::coordinator::DEFAULT_PRE_PROPOSAL_DEADLINE;
-        Self::capture_parent_within(beacon, slot, epoch, deadline).await
+        Self::capture_parent_within(beacon, slot, epoch, deadline, &RvcMetrics::for_test()).await
     }
 
     /// Context for a slot whose t=0 capture passed the pre-proposal
@@ -130,8 +132,9 @@ impl SlotContext {
         slot: Slot,
         epoch: Epoch,
         fence: Result<beacon::DutyFence, BeaconError>,
+        metrics: &RvcMetrics,
     ) -> Self {
-        note_parent_fallback(slot_context_parent_fallback::CAPTURE_TIMEOUT);
+        note_parent_fallback(metrics, slot_context_parent_fallback::CAPTURE_TIMEOUT);
         let fence = fence_when_parent_capture_times_out(fence);
         Self { slot, epoch, parent_root: None, expected_parents: None, head_root: None, fence }
     }
@@ -165,7 +168,8 @@ impl SlotContext {
     pub(crate) async fn apply_phase2_head(&mut self, beacon: &dyn BeaconNodeClient) {
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(std::time::Duration::from_secs(60)).unwrap_or(now);
-        let fetched = fetch_head_root(beacon, self.slot, deadline, &HeadEventGate::pair().1).await;
+        let gate = HeadEventGate::pair(&RvcMetrics::for_test()).1;
+        let fetched = fetch_head_root(beacon, self.slot, deadline, &gate).await;
         if let Some(root) = fetched.or(self.parent_root) {
             self.set_head(root);
         }
@@ -244,15 +248,15 @@ fn expected_parents_for(proposal_slot: Slot, header: &BlockHeaderSummary) -> Exp
     ExpectedParents::open(header.root, at_previous.then_some(header.parent_root))
 }
 
-fn note_parent_fallback(reason: &'static str) {
-    RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL.with_label_values(&[reason]).inc();
+fn note_parent_fallback(metrics: &RvcMetrics, reason: &'static str) {
+    metrics.slot_context_parent_fallback.with_label_values(&[reason]).inc();
     #[cfg(any(test, feature = "test-utils"))]
     crate::test_metrics::add_parent_fallback(reason);
 }
 
 /// Turns the parent filter off for this slot and counts `reason`.
-fn unchecked(reason: &'static str) -> ParentCapture {
-    note_parent_fallback(reason);
+fn unchecked(metrics: &RvcMetrics, reason: &'static str) -> ParentCapture {
+    note_parent_fallback(metrics, reason);
     ParentCapture::Unchecked
 }
 
@@ -260,6 +264,7 @@ async fn walk_back_parent(
     beacon: &dyn BeaconNodeClient,
     slot: Slot,
     step: std::time::Duration,
+    metrics: &RvcMetrics,
 ) -> ParentCapture {
     let mut attempts = 0u32;
     for offset in 1..=PARENT_WALKBACK_ATTEMPTS {
@@ -267,18 +272,20 @@ async fn walk_back_parent(
             break;
         };
         attempts += 1;
-        if let Some(capture) = lookup_header(beacon, &parent_slot.to_string(), slot, step).await {
+        if let Some(capture) =
+            lookup_header(beacon, &parent_slot.to_string(), slot, step, metrics).await
+        {
             return capture;
         }
     }
 
     warn!(slot, attempts, "parent_root walk-back exhausted; falling back to head");
-    note_parent_fallback(slot_context_parent_fallback::WALK_BACK_EXHAUSTED);
-    match lookup_header(beacon, "head", slot, step).await {
+    note_parent_fallback(metrics, slot_context_parent_fallback::WALK_BACK_EXHAUSTED);
+    match lookup_header(beacon, "head", slot, step, metrics).await {
         Some(capture) => capture,
         None => {
             warn!(slot, "head header returned 404");
-            unchecked(slot_context_parent_fallback::UNCHECKED_ERROR)
+            unchecked(metrics, slot_context_parent_fallback::UNCHECKED_ERROR)
         }
     }
 }
@@ -294,6 +301,7 @@ async fn lookup_header(
     block_id: &str,
     slot: Slot,
     step: std::time::Duration,
+    metrics: &RvcMetrics,
 ) -> Option<ParentCapture> {
     let deadline = tokio::time::Instant::now() + step;
     match beacon.get_block_header_checked(block_id, slot, deadline).await {
@@ -310,7 +318,7 @@ async fn lookup_header(
         }
         Ok(CheckedHeader::Unconfirmed) => {
             warn!(slot, block_id, "beacon nodes did not agree on the block header");
-            Some(unchecked(slot_context_parent_fallback::UNCONFIRMED))
+            Some(unchecked(metrics, slot_context_parent_fallback::UNCONFIRMED))
         }
         Err(e) => {
             warn!(slot, error = %e, "Failed to fetch block header for slot context");
@@ -318,7 +326,7 @@ async fn lookup_header(
                 BeaconError::ParseError(_) => slot_context_parent_fallback::UNCHECKED_PARSE,
                 _ => slot_context_parent_fallback::UNCHECKED_ERROR,
             };
-            Some(unchecked(reason))
+            Some(unchecked(metrics, reason))
         }
     }
 }
@@ -708,6 +716,7 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(map)),
             create_test_config(),
             store,
+            RvcMetrics::for_test(),
         );
 
         service
@@ -941,7 +950,8 @@ mod tests {
     #[test]
     fn a_timed_out_capture_is_counted_and_keeps_a_closed_fence() {
         let before = unchecked_count(slot_context_parent_fallback::CAPTURE_TIMEOUT);
-        let ctx = SlotContext::capture_timed_out(100, 3, Err(beacon::BeaconError::NoAdmittedNode));
+        let fence = Err(beacon::BeaconError::NoAdmittedNode);
+        let ctx = SlotContext::capture_timed_out(100, 3, fence, &RvcMetrics::for_test());
         assert!(ctx.parent_root.is_none() && ctx.expected_parents.is_none());
         assert!(ctx.head_root.is_none());
         assert!(!ctx.fence.holds());
@@ -1305,9 +1315,8 @@ mod tests {
                 })
             }
         });
-        let fetched =
-            fetch_head_root(&beacon, slot, tokio::time::Instant::now(), &HeadEventGate::pair().1)
-                .await;
+        let heads = HeadEventGate::pair(&RvcMetrics::for_test()).1;
+        let fetched = fetch_head_root(&beacon, slot, tokio::time::Instant::now(), &heads).await;
         assert!(fetched.is_none());
         assert!(beacon.get_block_root_calls().is_empty());
         let mut ctx = ctx_with_parent(slot);
@@ -1403,7 +1412,8 @@ mod tests {
         let beacon = MockBeaconNodeClient::new()
             .with_slot_aware_block_root(41, &[], |_| format!("0x{}", "cd".repeat(32)));
         let deadline = tokio::time::Instant::now();
-        let fetched = fetch_head_root(&beacon, 40, deadline, &HeadEventGate::pair().1).await;
+        let heads = HeadEventGate::pair(&RvcMetrics::for_test()).1;
+        let fetched = fetch_head_root(&beacon, 40, deadline, &heads).await;
         assert!(fetched.is_none());
         assert!(beacon.get_block_root_calls().is_empty());
     }
@@ -1727,14 +1737,10 @@ mod tests {
         }
     }
 
-    /// The exported series rises by one per call, per reason. Other tests in
-    /// this process can only raise it, and by much less than 1,000 between
-    /// the two reads, so the bounds fail only on a lost or a doubled increment.
+    /// The exported series rises by one per call, per reason.
     #[test]
     fn note_parent_fallback_increments_the_prometheus_series() {
-        let series = |reason: &str| {
-            RVC_SLOT_CONTEXT_PARENT_FALLBACK_TOTAL.with_label_values(&[reason]).get()
-        };
+        let metrics = RvcMetrics::for_test();
         for reason in [
             slot_context_parent_fallback::WALK_BACK_EXHAUSTED,
             slot_context_parent_fallback::UNCHECKED_PARSE,
@@ -1742,15 +1748,9 @@ mod tests {
             slot_context_parent_fallback::UNCONFIRMED,
             slot_context_parent_fallback::CAPTURE_TIMEOUT,
         ] {
-            let before = series(reason);
-            for _ in 0..1_000 {
-                note_parent_fallback(reason);
-            }
-            let added = series(reason) - before;
-            assert!(
-                (1_000..2_000).contains(&added),
-                "parent fallback {{reason={reason}}} rose by {added}"
-            );
+            note_parent_fallback(&metrics, reason);
+            let count = metrics.slot_context_parent_fallback.with_label_values(&[reason]).get();
+            assert_eq!(count, 1, "parent fallback {{reason={reason}}}");
         }
     }
 
@@ -1760,7 +1760,7 @@ mod tests {
         let beacon = MockBeaconNodeClient::new()
             .with_method_delay(MockMethod::GetBlockRoot, Duration::from_millis(200))
             .with_slot_aware_block_root(40, &[], |_| hex_for_head());
-        let (bridge, heads) = HeadEventGate::pair();
+        let (bridge, heads) = HeadEventGate::pair(&RvcMetrics::for_test());
         let root = bn_manager::Hex32::try_from(hex_for_head()).expect("head root");
         bridge.publish(bn_manager::SseEvent::Head(bn_manager::HeadEvent {
             slot: bn_manager::Quoted(40),

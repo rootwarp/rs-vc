@@ -1,10 +1,7 @@
 //! ARCH-3j: bounded cold-cache pre-proposal proposer fetch (C6).
 
 use super::*;
-use crate::metrics::{
-    pre_proposal_cold_fetch, RVC_PRE_PROPOSAL_COLD_FETCH_DURATION_SECONDS,
-    RVC_PRE_PROPOSAL_COLD_FETCH_TOTAL,
-};
+use crate::metrics::{pre_proposal_cold_fetch, RvcMetrics};
 use beacon::{DependentRootResponse, ExecutionOptimisticResponse, ProposerDuty};
 use block_service::{BeaconBlockClient, BlockServiceError, BuilderConfig, ProduceBlockResponse};
 use bn_manager::MockBeaconNodeClient;
@@ -25,12 +22,14 @@ const PRODUCE_BLOCK: &str = "produceBlock";
 
 type CallLog = Arc<ParkingMutex<Vec<&'static str>>>;
 
-fn cold_fetch_count(outcome: &str) -> u64 {
-    RVC_PRE_PROPOSAL_COLD_FETCH_TOTAL.with_label_values(&[outcome]).get()
+fn cold_fetch_count(metrics: &RvcMetrics, outcome: &str) -> u64 {
+    metrics.pre_proposal_cold_fetch.with_label_values(&[outcome]).get()
 }
 
-fn cold_fetch_duration_count(outcome: &str) -> u64 {
-    RVC_PRE_PROPOSAL_COLD_FETCH_DURATION_SECONDS.with_label_values(&[outcome]).get_sample_count()
+fn cold_fetch_duration_count(metrics: &RvcMetrics) -> u64 {
+    use pre_proposal_cold_fetch::{HIT, MISS, TIMEOUT};
+    let durations = &metrics.pre_proposal_cold_fetch_duration_seconds;
+    [HIT, MISS, TIMEOUT].map(|o| durations.with_label_values(&[o]).get_sample_count()).iter().sum()
 }
 
 struct RecordingBlockBeacon {
@@ -424,7 +423,8 @@ async fn test_cold_cache_slot_still_proposes_when_a_duty_exists() {
     let mock_server = MockServer::start().await;
     let parts = build_http_parts(&mock_server, 65, Duration::from_millis(100)).await;
     let published = parts.block_beacon.published.clone();
-    let hit_before = cold_fetch_count(pre_proposal_cold_fetch::HIT);
+    let metrics = parts.orchestrator.metrics.clone();
+    let hit_before = cold_fetch_count(&metrics, pre_proposal_cold_fetch::HIT);
     let handle = parts.handle;
     let mut orchestrator = parts.orchestrator;
 
@@ -437,7 +437,7 @@ async fn test_cold_cache_slot_still_proposes_when_a_duty_exists() {
 
     assert!(proposed, "cold cache must fetch proposer duties and propose on the first slot pass");
     assert!(
-        cold_fetch_count(pre_proposal_cold_fetch::HIT) > hit_before,
+        cold_fetch_count(&metrics, pre_proposal_cold_fetch::HIT) > hit_before,
         "successful cold fetch that finds a duty must count outcome=hit"
     );
     assert!(
@@ -460,7 +460,8 @@ async fn test_slot_after_key_gen_bump_still_proposes() {
     let mut orchestrator = parts.orchestrator;
 
     orchestrator.apply_key_gen_cache_invalidation().await;
-    let hit_before = cold_fetch_count(pre_proposal_cold_fetch::HIT);
+    let metrics = orchestrator.metrics.clone();
+    let hit_before = cold_fetch_count(&metrics, pre_proposal_cold_fetch::HIT);
 
     let run = tokio::spawn(async move { orchestrator.run().await });
     assert!(
@@ -468,7 +469,7 @@ async fn test_slot_after_key_gen_bump_still_proposes() {
         "warm first slot must propose from the seeded cache"
     );
     assert_eq!(
-        cold_fetch_count(pre_proposal_cold_fetch::HIT),
+        cold_fetch_count(&metrics, pre_proposal_cold_fetch::HIT),
         hit_before,
         "warm first slot must not take the cold-fetch path"
     );
@@ -480,7 +481,7 @@ async fn test_slot_after_key_gen_bump_still_proposes() {
     let second = wait_until(
         || {
             published.load(Ordering::SeqCst) >= 2
-                && cold_fetch_count(pre_proposal_cold_fetch::HIT) > hit_before
+                && cold_fetch_count(&metrics, pre_proposal_cold_fetch::HIT) > hit_before
         },
         Duration::from_secs(3),
     )
@@ -493,7 +494,7 @@ async fn test_slot_after_key_gen_bump_still_proposes() {
         "the slot after a key_gen cache clear must cold-fetch and propose on that slot's first pass"
     );
     assert!(
-        cold_fetch_count(pre_proposal_cold_fetch::HIT) > hit_before,
+        cold_fetch_count(&metrics, pre_proposal_cold_fetch::HIT) > hit_before,
         "post-key_gen slot must count outcome=hit"
     );
 }
@@ -507,7 +508,8 @@ async fn test_cold_fetch_gives_up_at_the_bounded_deadline() {
     let mock_server = MockServer::start().await;
     let parts = build_http_parts(&mock_server, 65, Duration::from_secs(5)).await;
     let produce_calls = parts.block_beacon.produce_calls.clone();
-    let timeout_before = cold_fetch_count(pre_proposal_cold_fetch::TIMEOUT);
+    let metrics = parts.orchestrator.metrics.clone();
+    let timeout_before = cold_fetch_count(&metrics, pre_proposal_cold_fetch::TIMEOUT);
     let handle = parts.handle;
     let mut orchestrator = parts.orchestrator;
 
@@ -515,7 +517,7 @@ async fn test_cold_fetch_gives_up_at_the_bounded_deadline() {
     let run = tokio::spawn(async move { orchestrator.run().await });
     // Timeout counter is C6-only; do not wait on the process-wide M2 histogram.
     let reached = wait_until(
-        || cold_fetch_count(pre_proposal_cold_fetch::TIMEOUT) > timeout_before,
+        || cold_fetch_count(&metrics, pre_proposal_cold_fetch::TIMEOUT) > timeout_before,
         COLD_PROPOSER_FETCH_DEADLINE + Duration::from_millis(400),
     )
     .await;
@@ -534,7 +536,7 @@ async fn test_cold_fetch_gives_up_at_the_bounded_deadline() {
         "cold fetch must stay inside the aggregate pre-proposal budget"
     );
     assert!(
-        cold_fetch_count(pre_proposal_cold_fetch::TIMEOUT) > timeout_before,
+        cold_fetch_count(&metrics, pre_proposal_cold_fetch::TIMEOUT) > timeout_before,
         "timeout counter must increment when the 500 ms deadline fires"
     );
     assert_eq!(
@@ -557,9 +559,8 @@ async fn test_warm_cache_slot_issues_no_pre_proposal_duty_fetch() {
             .await;
     let log = parts.log.clone();
     let published = parts.block_beacon.published.clone();
-    let duration_before = cold_fetch_duration_count(pre_proposal_cold_fetch::HIT)
-        + cold_fetch_duration_count(pre_proposal_cold_fetch::MISS)
-        + cold_fetch_duration_count(pre_proposal_cold_fetch::TIMEOUT);
+    let metrics = parts.orchestrator.metrics.clone();
+    let duration_before = cold_fetch_duration_count(&metrics);
     let handle = parts.handle;
     let mut orchestrator = parts.orchestrator;
 
@@ -583,9 +584,7 @@ async fn test_warm_cache_slot_issues_no_pre_proposal_duty_fetch() {
         proposer_before_produce, 0,
         "warm slot must issue no pre-proposal proposer-duty fetch; order={recorded:?}"
     );
-    let duration_after = cold_fetch_duration_count(pre_proposal_cold_fetch::HIT)
-        + cold_fetch_duration_count(pre_proposal_cold_fetch::MISS)
-        + cold_fetch_duration_count(pre_proposal_cold_fetch::TIMEOUT);
+    let duration_after = cold_fetch_duration_count(&metrics);
     assert_eq!(
         duration_after, duration_before,
         "warm slot must not record a cold-fetch duration sample"

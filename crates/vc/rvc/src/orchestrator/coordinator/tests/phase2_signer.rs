@@ -367,8 +367,15 @@ async fn run_capped_phase(slot: Slot, epoch: u64, shape: AggregateShape) {
         config.clone(),
         store.clone(),
     );
-    orchestrator.sync_committee_service =
-        SyncCommitteeService::new(phase_signer, beacon, duty_tracker, pubkey_map, config, store);
+    orchestrator.sync_committee_service = SyncCommitteeService::new(
+        phase_signer,
+        beacon,
+        duty_tracker,
+        pubkey_map,
+        config,
+        store,
+        crate::metrics::RvcMetrics::for_test(),
+    );
 
     let mut ctx = SlotContext::bare(slot, epoch);
     ctx.set_head([0x11; 32]);

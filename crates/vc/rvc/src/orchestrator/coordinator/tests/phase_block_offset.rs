@@ -1,14 +1,8 @@
 //! ARCH-7a / M2: `rvc_slot_phase_block_start_offset_ms` histogram.
 
 use super::*;
-use metrics::definitions::{
-    slot_phase_cache, slot_phase_offset, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS,
-    RVC_SLOT_PHASE_OFFSET_MS,
-};
-
-fn phase_offset_count(phase: &str) -> u64 {
-    RVC_SLOT_PHASE_OFFSET_MS.with_label_values(&[phase]).get_sample_count()
-}
+use crate::metrics::RvcMetrics;
+use metrics::definitions::{slot_phase_cache, slot_phase_offset};
 
 /// Deps over a `MockBeaconNodeClient` with no duties, so `run()` makes no
 /// socket call and paused time ends each wait at once.
@@ -37,7 +31,7 @@ fn mock_beacon_deps(
 }
 
 /// `rvc_slot_phase_block_start_offset_ms` as (count, sum), per `cache` label:
-/// this thread's mirror and the process-global series.
+/// this thread's mirror and the series of one orchestrator.
 #[derive(Clone, Copy)]
 struct BlockStartOffsets {
     cold: (u64, f64),
@@ -47,9 +41,9 @@ struct BlockStartOffsets {
 }
 
 impl BlockStartOffsets {
-    fn now() -> Self {
+    fn now(metrics: &RvcMetrics) -> Self {
         let series = |cache: &str| {
-            let histogram = RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[cache]);
+            let histogram = metrics.slot_phase_block_start_offset_ms.with_label_values(&[cache]);
             (histogram.get_sample_count(), histogram.get_sample_sum())
         };
         Self {
@@ -60,10 +54,10 @@ impl BlockStartOffsets {
         }
     }
 
-    /// The samples added since `before`. The series must hold at least this
-    /// thread's samples: other tests in this process can only add to it.
-    fn added_since(before: Self) -> Self {
-        let now = Self::now();
+    /// The samples added since `before`. The series must hold the same samples
+    /// as the mirror.
+    fn added_since(metrics: &RvcMetrics, before: Self) -> Self {
+        let now = Self::now(metrics);
         let delta = |b: (u64, f64), a: (u64, f64)| (a.0 - b.0, a.1 - b.1);
         let added = Self {
             cold: delta(before.cold, now.cold),
@@ -74,10 +68,7 @@ impl BlockStartOffsets {
         for (label, mirror, series) in
             [("cold", added.cold, added.cold_series), ("warm", added.warm, added.warm_series)]
         {
-            assert!(
-                series.0 >= mirror.0 && series.1 >= mirror.1,
-                "cache={label}: the series added {series:?}, this thread {mirror:?}"
-            );
+            assert_eq!(series, mirror, "cache={label}: the series and the mirror");
         }
         added
     }
@@ -95,7 +86,8 @@ async fn test_slot_phase_block_start_offset_is_recorded_each_slot() {
     clock.advance_time(9);
 
     let (mut orchestrator, handle) = DutyOrchestrator::new(mock_beacon_deps(clock));
-    let before = BlockStartOffsets::now();
+    let metrics = orchestrator.metrics.clone();
+    let before = BlockStartOffsets::now(&metrics);
 
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -104,7 +96,7 @@ async fn test_slot_phase_block_start_offset_is_recorded_each_slot() {
 
     let _ = orchestrator.run().await;
 
-    let added = BlockStartOffsets::added_since(before);
+    let added = BlockStartOffsets::added_since(&metrics, before);
     assert_eq!(added.cold, (1, 9000.0), "the first slot after boot is one cache=cold sample");
     assert_eq!(added.warm, (0, 0.0), "the first slot after boot is not cache=warm");
 }
@@ -202,7 +194,8 @@ async fn test_offset_labels_cold_after_key_gen_invalidation() {
     // Drain the initial watch "changed" so only a real bump re-marks cold via key_gen.
     orchestrator.apply_key_gen_cache_invalidation().await;
     // Boot flag is still cold until the first offset sample; first slot → cold.
-    let before = BlockStartOffsets::now();
+    let metrics = orchestrator.metrics.clone();
+    let before = BlockStartOffsets::now(&metrics);
 
     let clock_adv = clock.clone();
     tokio::spawn(async move {
@@ -224,7 +217,7 @@ async fn test_offset_labels_cold_after_key_gen_invalidation() {
 
     let _ = orchestrator.run().await;
 
-    let added = BlockStartOffsets::added_since(before);
+    let added = BlockStartOffsets::added_since(&metrics, before);
     assert_eq!(added.cold, (2, 18_000.0), "the post-boot and post-key_gen slots are cache=cold");
     assert_eq!(added.warm, (1, 9_000.0), "the steady-state slot is cache=warm");
 }
@@ -409,8 +402,7 @@ async fn slot_phase_offset_ms_records_every_phase_label() {
         Arc::new(parking_lot::RwLock::new(HashMap::new())),
     ));
 
-    let before: Vec<u64> =
-        slot_phase_offset::ALL.iter().map(|phase| phase_offset_count(phase)).collect();
+    let offsets = orchestrator.metrics.slot_phase_offset_ms.clone();
 
     tokio::select! {
         biased;
@@ -425,8 +417,8 @@ async fn slot_phase_offset_ms_records_every_phase_label() {
         } => {}
     }
 
-    for (phase, before_count) in slot_phase_offset::ALL.iter().zip(before) {
-        let added = phase_offset_count(phase) - before_count;
+    for phase in slot_phase_offset::ALL {
+        let added = offsets.with_label_values(&[phase]).get_sample_count();
         assert!(added >= 1, "phase={phase} must be recorded when it fires, added {added}");
     }
 }

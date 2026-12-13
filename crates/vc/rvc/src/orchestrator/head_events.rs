@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use bn_manager::{HeadEvent, SseEvent};
 use eth_types::Slot;
-use metrics::definitions::RVC_SSE_EVENTS_DROPPED_TOTAL;
+use metrics::{IntCounter, IntCounterVec};
 
-use crate::metrics::{attestation_trigger_source, RVC_ATTESTATION_TRIGGER_TOTAL};
+use crate::metrics::{attestation_trigger_source, RvcMetrics};
 use tokio::sync::watch;
 
 /// Why [`HeadEventGate::wait_for_head_or`] returned: 1/3-slot timer or head event.
@@ -25,6 +25,8 @@ pub enum TriggerReason {
 /// Producer half of the SSE → orchestrator bridge. `publish` is the sync callback.
 pub struct HeadEventBridge {
     tx: watch::Sender<Option<HeadEvent>>,
+    /// [`RvcMetrics::sse_events_dropped`].
+    dropped: IntCounter,
 }
 
 impl HeadEventBridge {
@@ -37,7 +39,7 @@ impl HeadEventBridge {
         let previous = self.tx.send_replace(Some(head));
         // Latest-wins: a superseded head is a C7 drop, not a failure.
         if previous.is_some() {
-            record_expected_sse_drop();
+            self.dropped.inc();
         }
     }
 
@@ -52,13 +54,17 @@ impl HeadEventBridge {
 pub struct HeadEventGate {
     rx: watch::Receiver<Option<HeadEvent>>,
     entered: Arc<parking_lot::Mutex<Option<Slot>>>,
+    /// [`RvcMetrics::attestation_trigger`].
+    triggers: IntCounterVec,
 }
 
 impl HeadEventGate {
-    /// Build a connected bridge/gate pair.
-    pub fn pair() -> (HeadEventBridge, Self) {
+    /// Build a connected bridge/gate pair that reports on `metrics`.
+    pub fn pair(metrics: &RvcMetrics) -> (HeadEventBridge, Self) {
         let (tx, rx) = watch::channel(None);
-        (HeadEventBridge { tx }, Self { rx, entered: Arc::new(parking_lot::Mutex::new(None)) })
+        let bridge = HeadEventBridge { tx, dropped: metrics.sse_events_dropped.clone() };
+        let entered = Arc::new(parking_lot::Mutex::new(None));
+        (bridge, Self { rx, entered, triggers: metrics.attestation_trigger.clone() })
     }
 
     /// 1/3-slot timer or a matching head event, whichever first.
@@ -103,7 +109,7 @@ impl HeadEventGate {
         };
 
         self.mark_entered(slot);
-        record_trigger(reason);
+        record_trigger(&self.triggers, reason);
         reason
     }
 
@@ -130,17 +136,12 @@ fn event_matches(ev: &Option<HeadEvent>, slot: Slot) -> bool {
     ev.as_ref().is_some_and(|head| head.slot.get() == slot)
 }
 
-fn record_trigger(reason: TriggerReason) {
+fn record_trigger(triggers: &IntCounterVec, reason: TriggerReason) {
     let source = match reason {
         TriggerReason::Timer => attestation_trigger_source::TIMER,
         TriggerReason::HeadEvent => attestation_trigger_source::HEAD_EVENT,
     };
-    RVC_ATTESTATION_TRIGGER_TOTAL.with_label_values(&[source]).inc();
-}
-
-/// Increment `rvc_sse_events_dropped_total{expected="true"}`. Never an error path.
-pub fn record_expected_sse_drop() {
-    RVC_SSE_EVENTS_DROPPED_TOTAL.inc();
+    triggers.with_label_values(&[source]).inc();
 }
 
 #[cfg(test)]
@@ -151,23 +152,17 @@ mod tests {
 
     use metrics::definitions::RVC_MONITORING_PUSH_FAILURES_TOTAL;
 
-    use crate::metrics::{
-        attestation_status, attestation_trigger_source, BN_MANAGER_METRICS,
-        RVC_ATTESTATION_TRIGGER_TOTAL,
-    };
-    use tokio::sync::MutexGuard;
+    use crate::metrics::{attestation_status, BN_MANAGER_METRICS};
+    use crate::orchestrator::m2_metric_lock;
     use tracing_test::traced_test;
 
     const ATT_TIMER: Duration = Duration::from_secs(4);
 
-    /// Process-wide trigger vec; serialize every wait / delta assertion.
-    /// Slot-loop tests write it too, so this is their lock.
-    async fn trigger_metric_lock() -> MutexGuard<'static, ()> {
-        crate::orchestrator::coordinator::tests::m2_metric_lock().await
-    }
-
-    fn trigger_count(source: &str) -> u64 {
-        RVC_ATTESTATION_TRIGGER_TOTAL.with_label_values(&[source]).get()
+    /// A pair with handles of its own, and a reader of its trigger count.
+    fn counted_pair() -> (HeadEventBridge, HeadEventGate, impl Fn(&str) -> u64) {
+        let (bridge, gate) = HeadEventGate::pair(&RvcMetrics::for_test());
+        let triggers = gate.triggers.clone();
+        (bridge, gate, move |source: &str| triggers.with_label_values(&[source]).get())
     }
 
     async fn poll_pending<F>(fut: &mut std::pin::Pin<&mut F>)
@@ -210,7 +205,7 @@ mod tests {
 
     #[test]
     fn test_head_event_bridge_publishes_the_latest_event() {
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate) = HeadEventGate::pair(&RvcMetrics::for_test());
         let first = sample_head(10);
         let second = sample_head(11);
 
@@ -229,8 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_for_head_or_is_timer_only() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate) = HeadEventGate::pair(&RvcMetrics::for_test());
         bridge.publish(SseEvent::Head(sample_head(99)));
 
         let reason = tokio::time::timeout(
@@ -245,7 +239,7 @@ mod tests {
     #[test]
     #[traced_test]
     fn test_bridge_send_never_blocks_the_sse_callback() {
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate) = HeadEventGate::pair(&RvcMetrics::for_test());
         drop(gate);
 
         let start = Instant::now();
@@ -261,25 +255,23 @@ mod tests {
     #[test]
     #[traced_test]
     fn test_sse_drop_counter_is_labelled_expected() {
-        let before = RVC_SSE_EVENTS_DROPPED_TOTAL.get();
-        let (bridge, gate) = HeadEventGate::pair();
+        let registry = metrics::Registry::new();
+        let metrics = RvcMetrics::register(&registry).expect("new registry");
+        let (bridge, gate) = HeadEventGate::pair(&metrics);
 
         bridge.publish(SseEvent::Head(sample_head(1)));
-        assert_eq!(
-            RVC_SSE_EVENTS_DROPPED_TOTAL.get(),
-            before,
-            "first published head is not a drop"
-        );
+        assert_eq!(metrics.sse_events_dropped.get(), 0, "first published head is not a drop");
         bridge.publish(SseEvent::Head(sample_head(2)));
 
-        assert!(
-            RVC_SSE_EVENTS_DROPPED_TOTAL.get() > before,
+        assert_eq!(
+            metrics.sse_events_dropped.get(),
+            1,
             "latest-wins overwrite with a live gate is an expected-path drop"
         );
         assert_eq!(gate.latest().expect("live gate").slot.get(), 2);
         assert!(!logs_contain("ERROR"), "C7: drop must not error-log");
 
-        let gathered = metrics::REGISTRY.gather();
+        let gathered = registry.gather();
         let mf = gathered
             .iter()
             .find(|m| m.name() == "rvc_sse_events_dropped_total")
@@ -304,8 +296,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_early_head_event_triggers_the_attestation_sooner() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate, trigger_count) = counted_pair();
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
 
@@ -326,8 +317,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_dropping_every_head_event_still_attests_on_the_timer() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate, trigger_count) = counted_pair();
         drop(bridge);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
@@ -352,8 +342,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_early_head_event_does_not_produce_a_duplicate_attestation() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate, trigger_count) = counted_pair();
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
 
@@ -392,8 +381,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_head_event_for_another_slot_is_ignored() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate, trigger_count) = counted_pair();
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
 
         let wait = gate.wait_for_head_or(10, ATT_TIMER);
@@ -414,8 +402,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_pre_published_head_event_triggers_without_waiting() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, mut gate) = HeadEventGate::pair();
+        let (bridge, mut gate, trigger_count) = counted_pair();
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
 
@@ -431,8 +418,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn test_stale_head_then_matching_head_event_triggers() {
-        let _guard = trigger_metric_lock().await;
-        let (bridge, mut gate) = HeadEventGate::pair();
+        let (bridge, mut gate, trigger_count) = counted_pair();
         let before_head = trigger_count(attestation_trigger_source::HEAD_EVENT);
         let before_timer = trigger_count(attestation_trigger_source::TIMER);
 
@@ -457,14 +443,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[traced_test]
     async fn test_no_error_log_or_failure_metric_on_drop_or_failover() {
-        let _guard = trigger_metric_lock().await;
+        let _guard = m2_metric_lock().await;
         let failed_before = BN_MANAGER_METRICS
             .attestations()
             .with_label_values(&[attestation_status::FAILED])
             .get();
         let push_fail_before = RVC_MONITORING_PUSH_FAILURES_TOTAL.get();
 
-        let (bridge, gate) = HeadEventGate::pair();
+        let (bridge, gate) = HeadEventGate::pair(&crate::metrics::RVC_METRICS);
         {
             let wait = gate.wait_for_head_or(7, ATT_TIMER);
             tokio::pin!(wait);

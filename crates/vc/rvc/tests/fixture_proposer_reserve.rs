@@ -14,7 +14,7 @@ use block_service::{BeaconBlockClient, BlockServiceError, BuilderConfig};
 use common::pipeline_fixture::{
     pipeline_fixture, FixtureBlockProduction, PipelineFixture, PipelineFixtureOpts, SLOTS_PER_EPOCH,
 };
-use metrics::definitions::{slot_phase_cache, RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS};
+use metrics::definitions::slot_phase_cache;
 use signer::metrics::tx_hold_kind;
 use slashing::SignedBlock;
 use timing::SlotClock;
@@ -36,8 +36,10 @@ fn proposer_fixture(production: FixtureBlockProduction) -> PipelineFixture {
     )
 }
 
-fn cold_block_phase_offset() -> (u64, f64) {
-    let hist = RVC_SLOT_PHASE_BLOCK_START_OFFSET_MS.with_label_values(&[slot_phase_cache::COLD]);
+fn cold_block_phase_offset(fixture: &PipelineFixture) -> (u64, f64) {
+    let metrics = fixture.orchestrator.metrics();
+    let hist =
+        metrics.slot_phase_block_start_offset_ms.with_label_values(&[slot_phase_cache::COLD]);
     (hist.get_sample_count(), hist.get_sample_sum())
 }
 
@@ -91,7 +93,7 @@ async fn fixture_proposer_duty_produces_a_block_reserve() {
         "no block row before the proposal"
     );
 
-    let (offset_count_before, offset_sum_before) = cold_block_phase_offset();
+    let (offset_count_before, offset_sum_before) = cold_block_phase_offset(&fixture);
 
     let blocks = drive_proposal(&mut fixture).await;
 
@@ -122,7 +124,7 @@ async fn fixture_proposer_duty_produces_a_block_reserve() {
         "conn-hold interval must be a duration, got {hold_ms} ms"
     );
 
-    let (offset_count_after, offset_sum_after) = cold_block_phase_offset();
+    let (offset_count_after, offset_sum_after) = cold_block_phase_offset(&fixture);
     let offset_samples = offset_count_after - offset_count_before;
     assert_eq!(offset_samples, 1, "the cold block phase opened once");
     let offset_ms = (offset_sum_after - offset_sum_before) / offset_samples as f64;

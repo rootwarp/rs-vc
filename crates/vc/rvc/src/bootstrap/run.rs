@@ -343,8 +343,10 @@ async fn run_with_clock<C: SlotClock + 'static>(
     let validator_count = pubkey_map.read().len();
     let bn_count = config.effective_beacon_nodes().len();
     // ARCH-3l/3i: register bn.sse (Background) and hand the gate to the slot loop.
-    let head_gate = spawn_sse_subscriber(Some(Arc::clone(&bn_manager)), &executor)
-        .unwrap_or_else(|| crate::orchestrator::HeadEventGate::pair().1);
+    let head_gate =
+        spawn_sse_subscriber(Some(Arc::clone(&bn_manager)), &executor).unwrap_or_else(|| {
+            crate::orchestrator::HeadEventGate::pair(&crate::metrics::RVC_METRICS).1
+        });
     // DSR-2.1 / FR-P1-3: register bn.sync_monitor (Background).
     let sync_check = bn_manager::sync_check_interval_for(
         slot_clock.slot_duration(),
@@ -375,6 +377,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
             key_gen_rx,
             circuit_breaker,
             block_service_metrics: crate::metrics::BLOCK_SERVICE_METRICS.clone(),
+            metrics: crate::metrics::RVC_METRICS.clone(),
             attesting_enabled: attesting_enabled.clone(),
             head_gate,
         });
