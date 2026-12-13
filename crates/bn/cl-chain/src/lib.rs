@@ -34,6 +34,10 @@
 //! forkchoiceUpdated for its fork choice head, and imports and sends nothing once the EL
 //! contradicts itself. Nothing in the service runs it yet.
 //!
+//! [`gossip`] validates gossip messages for `GossipService/Validate`: the checks on the `Seen` set
+//! and the fork choice store of the chain core, then the signature through cl-verify. Only
+//! `beacon_block` has a validation. Nothing in the service mounts it yet.
+//!
 //! [`engine`] is cl-chain's side of `ethswarm.engine.v1`: the forkchoiceUpdated arguments and
 //! their ordered, latest-wins sender, and the newPayload client and the execution statuses that
 //! the chain core uses.
@@ -57,6 +61,7 @@ pub mod da;
 pub mod engine;
 pub mod events;
 pub mod finalized_index;
+pub mod gossip;
 pub mod import;
 pub mod persist;
 pub mod probe;

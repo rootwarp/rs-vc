@@ -540,8 +540,8 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
     // and ipc in bn, and to consensus-types in common.
     ("cl-sync", class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-sync", "checkpoint sync")),
     // Chain service. Edges to ethswarm-proto, ipc, cl-chain-columns, store-schema,
-    // state-transition, engine-api, fork-choice, and svc-runtime in bn, and to
-    // network-config, crypto-bls, and consensus-types in common.
+    // state-transition, engine-api, fork-choice, gossip-validation, and svc-runtime
+    // in bn, and to network-config, crypto-bls, and consensus-types in common.
     (
         "cl-chain",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-chain", "consensus chain service"),
@@ -2221,6 +2221,7 @@ mod unit_tests {
             "state-transition = { workspace = true }",
             "engine-api = { workspace = true }",
             "fork-choice = { workspace = true }",
+            "gossip-validation = { workspace = true }",
             "tree_hash = { workspace = true }",
             "ethereum_ssz = { workspace = true }",
             "hyper = { workspace = true, features = [\"client\", \"http1\"] }",

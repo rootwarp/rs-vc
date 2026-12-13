@@ -846,6 +846,7 @@ dependencies = [
  "ethereum_ssz",
  "ethswarm-proto",
  "fork-choice",
+ "gossip-validation",
  "hex",
  "http",
  "http-body-util",
@@ -2131,6 +2132,17 @@ dependencies = [
  "futures-core",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "gossip-validation"
+version = "0.9.0"
+dependencies = [
+ "consensus-types",
+ "fork-choice",
+ "ssz_types",
+ "state-transition",
+ "tree_hash",
 ]
 
 [[package]]

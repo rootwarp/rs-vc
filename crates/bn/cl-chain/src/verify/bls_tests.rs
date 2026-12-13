@@ -2,7 +2,7 @@
 //! of an answer, and the stream of a call without an answer.
 
 use super::*;
-use crate::testing::{Stub, StubVerify};
+use crate::testing::{ClVerify, Stub, StubVerify};
 use ethswarm_proto::common::Error as WireError;
 use ethswarm_proto::verify::{
     bls_result, BlsResult, BlsSet, KeyNamespace, Signer, VerifyBlsResponseBody,
@@ -351,4 +351,40 @@ async fn a_call_cancelled_before_its_send_keeps_the_stream_of_another_call() {
         1,
         "only the first call sent a request"
     );
+}
+
+/// The generators of G1 and G2, compressed: a key and a signature that decode.
+const G1: &str = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
+                  6c55e83ff97a1aeffb3af00adb22c6bb";
+const G2: &str = "93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049\
+                  334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051\
+                  c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8";
+
+/// The origin on the wire, as the real cl-verify reads it: it checks a set with a key inline for an
+/// import, and ends the stream of a gossip client that sends one. A gossip signer that it has no key of is no
+/// verdict, never INVALID.
+#[tokio::test]
+async fn a_gossip_client_sends_the_gossip_origin() {
+    let served = ClVerify::start();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let one = |inline| {
+        let mut one = set(1, inline);
+        one.signature = hex::decode(G2).unwrap();
+        if inline {
+            one.signers[0].inline_pubkey = hex::decode(G1).unwrap();
+        }
+        vec![one]
+    };
+    let import = served.bls_client().await;
+    let outcome = import.verify_sets(one(true), deadline).await;
+    assert_eq!(outcome, BlsOutcome::Invalid, "the key did not sign");
+    let gossip = served.gossip_bls_client().await;
+    let unknown = gossip.verify_sets(one(false), deadline).await;
+    let inline = gossip.verify_sets(one(true), deadline).await;
+    for (outcome, why) in [(unknown, "UnknownIndex"), (inline, "stream ended")] {
+        assert!(
+            matches!(&outcome, BlsOutcome::NoVerdict(got) if got.contains(why)),
+            "{why}: {outcome:?}"
+        );
+    }
 }

@@ -8,12 +8,16 @@ use crate::probe::service::{chain_link, GossipServer, ProbeNetwork, Subscription
 use consensus_types::Minimal;
 use ethswarm_proto::common::{ErrorCode, Hello};
 use ipc::fence::{FencedRequest, Outstanding};
+use ipc::frame::OutFrame;
 use ipc::hello::Generation;
 use ipc::testkit::devnet::{DEVNET_CONFIG, DEVNET_GENESIS};
+use ipc::Link;
 use network_config::ChainConfig;
 use pb::gossip_service_client::GossipServiceClient;
 use std::sync::Mutex;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Status, Streaming};
 
 /// The fixture devnet: minimal preset, 8-slot epochs, its digest changes at epochs 1 and 2.
 fn devnet() -> ProbeNetwork {

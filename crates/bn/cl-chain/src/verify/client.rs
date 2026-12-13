@@ -146,7 +146,7 @@ pub trait KzgVerifier: Send + Sync {
     }
 }
 
-/// Checks the BLS signature sets of a block import, through cl-verify.
+/// Checks the BLS signature sets of a block import or of a gossip message, through cl-verify.
 pub trait BlsVerifier: Send + Sync {
     /// One verdict for all of `sets` by `deadline`, or none. The caller gives each call of one
     /// import the same `deadline`, so a later call does not get a new budget.
@@ -316,9 +316,11 @@ pub struct KzgClient {
     streams: Streams<Kzg>,
 }
 
-/// cl-chain's VerifyBls client for block import (see the module docs).
+/// cl-chain's VerifyBls client for block import, or for gossip (see the module docs).
 pub struct BlsClient {
     streams: Streams<Bls>,
+    /// The origin of each request.
+    origin: VerifyOrigin,
 }
 
 /// The stream of one method: its hello, its fencing and the open stream.
@@ -607,6 +609,18 @@ impl BlsClient {
     pub fn new(client: VerifyServiceClient<Channel>, hello: Hello) -> Self {
         Self {
             streams: Streams::new(client, OurHello::Fixed(hello)),
+            origin: VerifyOrigin::Import,
+        }
+    }
+
+    /// The same client for gossip validation: each request has `VERIFY_ORIGIN_GOSSIP`, and no
+    /// signer of it may carry a key inline. Gossip needs a client of its own, so that a late
+    /// gossip call closes no stream of an import.
+    #[must_use]
+    pub fn gossip(client: VerifyServiceClient<Channel>, hello: Hello) -> Self {
+        Self {
+            origin: VerifyOrigin::Gossip,
+            ..Self::new(client, hello)
         }
     }
 
@@ -627,7 +641,7 @@ impl BlsClient {
                 request_id: tag.request_id,
                 sets,
                 deadline_unix_ms: unix_ms,
-                origin: VerifyOrigin::Import as i32,
+                origin: self.origin as i32,
                 generation: tag.generation.get(),
             };
             let hashes = body.item_hashes();

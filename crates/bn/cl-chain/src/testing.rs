@@ -249,6 +249,14 @@ impl Served {
         BlsClient::new(VerifyServiceClient::new(channel), hello())
     }
 
+    /// A VerifyBls client of gossip to this server, with the fixed test hello.
+    pub async fn gossip_bls_client(&self) -> BlsClient {
+        let channel = ipc::uds::connect_path(&self.socket, my_uid())
+            .await
+            .unwrap();
+        BlsClient::gossip(VerifyServiceClient::new(channel), hello())
+    }
+
     /// VerifyKzg and VerifyBls streams opened so far.
     pub fn streams_opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)

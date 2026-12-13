@@ -319,7 +319,18 @@
 //! no newPayload call. The task of a call that started before can still send it, and each later
 //! verdict of a call still out is IGNORE: nothing changes.
 //!
-//! Gossip commit is a queue kind only: the core answers each item IGNORE and changes nothing.
+//! # Gossip
+//!
+//! The core holds the [`Seen`] set beside the fork choice store. A gossip `beacon_block`
+//! ([`crate::gossip::dispatch`]) takes two turns, and the core waits for no verdict of cl-verify
+//! between them:
+//!
+//! - the check: `validate_beacon_block_gossip` on `Seen` and the store. It changes nothing;
+//! - the commit, only for a block whose signature is VALID: the key of the block goes into `Seen`.
+//!
+//! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
+//! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. Neither imports
+//! the block, and neither ticks the store.
 
 use super::advance::{
     advance, block_proposer, walk_slots, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
@@ -351,6 +362,7 @@ use fork_choice::{
     prune_after_tick, store_target_checkpoint_state, DataAvailabilityCheck, EnvelopeError,
     PayloadImport, StateProvider, Store,
 };
+use gossip_validation::{validate_beacon_block_gossip, Seen, SeenKey, Verdict};
 use network_config::ChainConfig;
 use state_transition::accessors::get_domain;
 use state_transition::{state_root, BackendError, Preset, StfError};
@@ -505,6 +517,32 @@ pub enum AnchorError {
 /// The answer channel of an item.
 type Reply = oneshot::Sender<Served>;
 
+/// The answer of the core to a gossip item: the verdict, or why there is none (IGNORE).
+pub(crate) type GossipAnswer = Result<Verdict, &'static str>;
+
+/// A gossip item, and where its answer goes. Past `deadline`, the answer is IGNORE.
+struct GossipItem<E: Preset> {
+    work: GossipWork<E>,
+    deadline: Instant,
+    reply: oneshot::Sender<GossipAnswer>,
+}
+
+/// What a gossip item asks (see [Gossip](#gossip)).
+enum GossipWork<E: Preset> {
+    /// The checks of a block that need no BLS.
+    Check(Box<SignedBeaconBlock<E>>),
+    /// The key of a block whose signature is VALID.
+    Commit(SeenKey),
+}
+
+/// An item of the gossip queue.
+enum GossipQueued<E: Preset> {
+    Item(GossipItem<E>),
+    /// [`CoreSender::gossip`].
+    #[cfg(feature = "test-hooks")]
+    Empty(Reply),
+}
+
 /// A hook that the core thread runs in a walk over empty slots, with the slot of the walk state
 /// ([`ChainCore::with_walk_hook`]).
 #[cfg(feature = "test-hooks")]
@@ -544,14 +582,14 @@ struct EnvelopeItem<E: Preset> {
 pub struct CoreSender<E: Preset> {
     import: mpsc::Sender<ImportItem<E>>,
     envelope: mpsc::Sender<EnvelopeItem<E>>,
-    gossip: mpsc::Sender<Reply>,
+    gossip: mpsc::Sender<GossipQueued<E>>,
 }
 
 /// The receiving side of the queues of the core, for [`ChainCore::spawn`].
 pub struct CoreQueue<E: Preset> {
     import: mpsc::Receiver<ImportItem<E>>,
     envelope: mpsc::Receiver<EnvelopeItem<E>>,
-    gossip: mpsc::Receiver<Reply>,
+    gossip: mpsc::Receiver<GossipQueued<E>>,
 }
 
 /// The queues of the core, each with room for `capacity` items (at least 1).
@@ -605,17 +643,52 @@ impl<E: Preset> CoreSender<E> {
         })
     }
 
-    /// Queues a gossip commit item. Gossip commit is not implemented: the answer is IGNORE.
+    /// Queues the gossip checks of `block` that need no BLS (see [Gossip](#gossip)).
+    pub(crate) fn check_gossip_block(
+        &self,
+        block: SignedBeaconBlock<E>,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        self.submit_gossip(GossipWork::Check(Box::new(block)), deadline)
+    }
+
+    /// Queues the commit of `seen_key`, the key of a gossip message. The caller must have a VALID
+    /// verdict of cl-verify for each signature set of the message.
+    pub(crate) fn commit_seen(
+        &self,
+        seen_key: SeenKey,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        self.submit_gossip(GossipWork::Commit(seen_key), deadline)
+    }
+
+    fn submit_gossip(
+        &self,
+        work: GossipWork<E>,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        submit(&self.gossip, |reply| {
+            GossipQueued::Item(GossipItem {
+                work,
+                deadline,
+                reply,
+            })
+        })
+    }
+
+    /// Queues an item of the gossip queue that asks nothing: the answer is IGNORE. A test seam,
+    /// to see the turns of the core.
+    #[cfg(feature = "test-hooks")]
     pub fn gossip(&self) -> Result<oneshot::Receiver<Served>, SubmitError> {
-        submit(&self.gossip, |reply| reply)
+        submit(&self.gossip, GossipQueued::Empty)
     }
 }
 
 /// Puts the item that `item` makes for its reply channel into `queue`, without a wait.
-fn submit<T>(
+fn submit<T, A>(
     queue: &mpsc::Sender<T>,
-    item: impl FnOnce(Reply) -> T,
-) -> Result<oneshot::Receiver<Served>, SubmitError> {
+    item: impl FnOnce(oneshot::Sender<A>) -> T,
+) -> Result<oneshot::Receiver<A>, SubmitError> {
     let (reply, answer) = oneshot::channel();
     queue.try_send(item(reply)).map_err(|e| match e {
         TrySendError::Full(_) => SubmitError::Full,
@@ -628,7 +701,7 @@ fn submit<T>(
 enum Item<E: Preset> {
     Import(ImportItem<E>),
     Envelope(EnvelopeItem<E>),
-    Gossip(Reply),
+    Gossip(GossipQueued<E>),
 }
 
 /// What a turn of the core serves.
@@ -706,7 +779,7 @@ impl<E: Preset> CoreQueue<E> {
             biased;
             Some(item) = self.import.recv() => Some(Item::Import(item)),
             Some(item) = self.envelope.recv() => Some(Item::Envelope(item)),
-            Some(reply) = self.gossip.recv() => Some(Item::Gossip(reply)),
+            Some(item) = self.gossip.recv() => Some(Item::Gossip(item)),
             else => None,
         }
     }
@@ -726,6 +799,8 @@ pub struct ChainCore<E: Preset> {
     committed: HashSet<Root>,
     /// The kept refusals, by block root (see the module docs).
     refused: Refused<Outcome>,
+    /// The keys of the valid gossip messages (see [Gossip](#gossip)).
+    seen: Seen,
     /// The EL's verdicts on the payloads of the imported envelopes (see the module docs).
     statuses: ExecutionStatuses,
     head: Head,
@@ -805,6 +880,7 @@ impl<E: Preset> ChainCore<E> {
             budget: AdvanceBudget::new(),
             committed: HashSet::from([head.block_root]),
             refused: Refused::new(MAX_REFUSED_ROOTS),
+            seen: Seen::default(),
             statuses,
             head,
             finalized: store.finalized_checkpoint().clone(),
@@ -961,6 +1037,11 @@ impl<E: Preset> ChainCore<E> {
         self.refused.contains(block_root)
     }
 
+    /// The keys of the valid gossip messages (see [Gossip](#gossip)).
+    pub fn seen(&self) -> &Seen {
+        &self.seen
+    }
+
     /// `true` if the core committed block `block_root`, or it is the anchor.
     pub fn is_committed(&self, block_root: &Root) -> bool {
         self.committed.contains(block_root)
@@ -1048,8 +1129,12 @@ impl<E: Preset> ChainCore<E> {
                         Err(outcome) => answer(reply, turn, outcome),
                     }
                 }
-                Event::Item(Item::Gossip(reply)) => {
-                    answer(reply, turn, Outcome::Ignored("no gossip commit yet".into()));
+                Event::Item(Item::Gossip(GossipQueued::Item(item))) => {
+                    self.serve_gossip(item, runtime);
+                }
+                #[cfg(feature = "test-hooks")]
+                Event::Item(Item::Gossip(GossipQueued::Empty(reply))) => {
+                    answer(reply, turn, Outcome::Ignored("an empty gossip item".into()));
                 }
             }
             behind = self.is_behind(behind);
@@ -1085,6 +1170,39 @@ impl<E: Preset> ChainCore<E> {
         if let Some(item) = item {
             answer(item.reply, turn, outcome);
         }
+    }
+
+    /// Answers a gossip item (see [Gossip](#gossip)).
+    fn serve_gossip(&mut self, item: GossipItem<E>, runtime: &Handle) {
+        let GossipItem {
+            work,
+            deadline,
+            reply,
+        } = item;
+        // On the clock of the runtime, as the deadline.
+        let late = {
+            let _context = runtime.enter();
+            Instant::now() >= deadline
+        };
+        let answer = if late {
+            Err("the chain core was busy until the deadline")
+        } else if reply.is_closed() {
+            Err(CALLER_GONE)
+        } else if self.statuses.el_contradiction() {
+            Err(EL_CONTRADICTION)
+        } else {
+            Ok(match work {
+                GossipWork::Check(block) => {
+                    let now_ms = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+                    let config = &self.config;
+                    let blobs =
+                        |epoch: Epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
+                    validate_beacon_block_gossip(&self.seen, &self.store, &block, now_ms, &blobs)
+                }
+                GossipWork::Commit(seen_key) => self.seen.resolve(seen_key, Ok(true)),
+            })
+        };
+        let _ = reply.send(answer);
     }
 
     /// `true` if the block `block_root` can wait for the verdict of a newPayload call: one is out
@@ -2137,9 +2255,8 @@ fn system_clock() -> u128 {
         .map_or(0, |since| since.as_millis())
 }
 
-/// The verdict of `verifier` on `sets`, or none by `deadline`. The call runs on `runtime`; the
-/// core thread waits for it. A deadline that passed sends nothing, and a verdict that comes at
-/// or after the deadline is no verdict: a late VALID never commits.
+/// The verdict of `verifier` on `sets`, or none by `deadline` ([`verdict_by`]). The call runs on
+/// `runtime`; the core thread waits for it.
 fn verify<V: BlsVerifier + 'static>(
     runtime: &Handle,
     verifier: &Arc<V>,
@@ -2147,28 +2264,37 @@ fn verify<V: BlsVerifier + 'static>(
     deadline: Instant,
 ) -> BlsOutcome {
     let verifier = Arc::clone(verifier);
-    let call = runtime.spawn(async move {
-        if Instant::now() >= deadline {
-            return BlsOutcome::NoVerdict(format!("{NO_VERDICT_IN_TIME}: no time left"));
-        }
-        // The deadline of the verifier, not a second timer: it stops only a verifier that does
-        // not keep its deadline. `BlsClient` closes its stream when a call that sent its
-        // request is dropped, so this cannot leave a request in its window.
-        let outcome = tokio::time::timeout_at(deadline, verifier.verify_sets(sets, deadline))
-            .await
-            .unwrap_or_else(|_| BlsOutcome::NoVerdict(NO_VERDICT_IN_TIME.into()));
-        // `timeout_at` polls the call before its timer, so a verdict that is ready at the
-        // deadline gets through it.
-        match outcome {
-            BlsOutcome::Valid | BlsOutcome::Invalid if Instant::now() >= deadline => {
-                BlsOutcome::NoVerdict(format!("{NO_VERDICT_IN_TIME}: the verdict came at it"))
-            }
-            outcome => outcome,
-        }
-    });
+    let call = runtime.spawn(async move { verdict_by(&*verifier, sets, deadline).await });
     runtime
         .block_on(call)
         .unwrap_or_else(|e| BlsOutcome::NoVerdict(format!("the VerifyBls call failed: {e}")))
+}
+
+/// The verdict of `verifier` on `sets`, or none by `deadline`. A deadline that passed sends
+/// nothing, and a verdict that comes at or after the deadline is no verdict: a late VALID never
+/// commits.
+pub(crate) async fn verdict_by<V: BlsVerifier>(
+    verifier: &V,
+    sets: Vec<BlsSet>,
+    deadline: Instant,
+) -> BlsOutcome {
+    if Instant::now() >= deadline {
+        return BlsOutcome::NoVerdict(format!("{NO_VERDICT_IN_TIME}: no time left"));
+    }
+    // The deadline of the verifier, not a second timer: it stops only a verifier that does
+    // not keep its deadline. `BlsClient` closes its stream when a call that sent its
+    // request is dropped, so this cannot leave a request in its window.
+    let outcome = tokio::time::timeout_at(deadline, verifier.verify_sets(sets, deadline))
+        .await
+        .unwrap_or_else(|_| BlsOutcome::NoVerdict(NO_VERDICT_IN_TIME.into()));
+    // `timeout_at` polls the call before its timer, so a verdict that is ready at the
+    // deadline gets through it.
+    match outcome {
+        BlsOutcome::Valid | BlsOutcome::Invalid if Instant::now() >= deadline => {
+            BlsOutcome::NoVerdict(format!("{NO_VERDICT_IN_TIME}: the verdict came at it"))
+        }
+        outcome => outcome,
+    }
 }
 
 /// The no-verdict reason of a VerifyBls call without a verdict before its deadline.

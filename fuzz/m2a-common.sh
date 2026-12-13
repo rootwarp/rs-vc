@@ -89,6 +89,7 @@ M2A_KEY_PATHS=(
   crates/bn/engine-api
   crates/bn/ethswarm-proto
   crates/bn/fork-choice
+  crates/bn/gossip-validation
   crates/bn/ipc
   crates/common/network-config
   crates/bn/node-key

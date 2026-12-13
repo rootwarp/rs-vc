@@ -49,8 +49,8 @@
 //! `ci-checks` is in `crates/tools`. It has no workspace path dependency.
 //! `cl-chain` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`,
 //! `cl-chain-columns`, `store-schema`, `state-transition`, `engine-api`,
-//! `fork-choice`, and `svc-runtime` in `bn`, and on `network-config`,
-//! `crypto-bls`, and `consensus-types` in `common`. It dev-depends on itself,
+//! `fork-choice`, `gossip-validation`, and `svc-runtime` in `bn`, and on
+//! `network-config`, `crypto-bls`, and `consensus-types` in `common`. It dev-depends on itself,
 //! on `store-schema`, `cl-chain-columns`, `ipc`, `svc-runtime`, `cl-discv5`,
 //! `p2p-wire`, `cl-verify`, `crypto-kzg`, `fork-choice`, and `cl-engine` in
 //! `bn`, and on `testkit` in `tools`.
@@ -784,6 +784,7 @@ fn cl_chain_depends_on_bn_and_common_and_not_on_vc() {
         ("state-transition", Group::Bn, DepKind::Normal),
         ("engine-api", Group::Bn, DepKind::Normal),
         ("fork-choice", Group::Bn, DepKind::Normal),
+        ("gossip-validation", Group::Bn, DepKind::Normal),
         ("svc-runtime", Group::Bn, DepKind::Normal),
         ("store-schema", Group::Bn, DepKind::Dev),
         ("ipc", Group::Bn, DepKind::Dev),

@@ -37,6 +37,7 @@
 
 use crate::da::custody::{Advertise, Custody, EnrCgc, EnrError};
 use crate::events::{ChainEvents, EventsServer};
+use crate::gossip::server::{serve_stream, validate_place};
 use crate::persist::budget::{Budget, BudgetMetrics, DiskBudget};
 use crate::probe::{
     ApiError, BeaconApi, BlockApi, ColumnContract, ColumnIngest, ColumnMetrics, GossipColumn,
@@ -1308,20 +1309,12 @@ impl GossipService for GossipServer {
         let Some(columns) = self.columns.clone() else {
             return ipc::stub::bidi(&self.link, "validate", request);
         };
-        // Held by the stream's task until the stream ends.
-        let place = Arc::clone(&self.validators)
-            .try_acquire_owned()
-            .map_err(|_| {
-                Status::resource_exhausted(format!(
-                    "{MAX_VALIDATE_STREAMS} Validate streams are open already"
-                ))
-            })?;
-        let frames = validate::serve_stream(
+        let frames = serve_stream(
             self.link.clone(),
             columns,
             request.into_inner(),
             self.stop.clone(),
-            place,
+            validate_place(&self.validators)?,
         );
         Ok(Response::new(Box::pin(ReceiverStream::new(frames))))
     }

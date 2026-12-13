@@ -1123,6 +1123,7 @@ dependencies = [
  "ethereum_ssz",
  "ethswarm-proto",
  "fork-choice",
+ "gossip-validation",
  "hex",
  "http",
  "http-body-util",

@@ -64,6 +64,9 @@ engine-api = { workspace = true }
 # core: verify_execution_payload_envelope of an envelope import, and the data availability and
 # engine hooks it takes. Pure, no I/O and no BLS; it adds no crate to Cargo.lock.
 fork-choice = { workspace = true }
+# core, gossip: the gossip validation of each topic, and the `Seen` set. Pure, no I/O and no BLS; it
+# adds no crate to Cargo.lock.
+gossip-validation = { workspace = true }
 # probe::storage_contract: block roots of the reference node's blocks, the stored sidecar's SSZ.
 tree_hash = { workspace = true }
 ethereum_ssz = { workspace = true }

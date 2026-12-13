@@ -19,7 +19,8 @@
 //! A verifier that gives no verdict (timeout, overload, a service that is not available) makes
 //! the message IGNORE, never ACCEPT. REJECT is only for a proven spec violation.
 //!
-//! No gossip dispatch calls this crate yet.
+//! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`]. Nothing calls the other
+//! validations yet.
 
 pub mod beacon_block;
 pub mod execution_payload;
