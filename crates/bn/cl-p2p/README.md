@@ -379,7 +379,27 @@ What this crate bounds in the probe's gossipsub:
   data at most the topic's SSZ cap at its fork digest, RPCs at most `max_message_size()`.
 - **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0). The probe uses mesh push only.
 
+- **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
+  `retain_score`) if it is 0 or less, so that of every honest peer too. The application scores
+  are of at most 1,024 peers.
+
 gossipsub's other internal per-peer state is bounded only by upstream's own limits.
+
+### Peer score
+
+`peers::scoring` sets gossipsub v1.1's peer score. The thresholds come from
+`[p2p.score_thresholds]` and are checked when the config loads; the global parameters follow the
+slot and the epoch of the network. No topic has parameters yet, so a score moves only for:
+
+- **Many peers on one IP address**: past 40, the 8 inbound ones that the per-IP cap admits and our
+  32 dials (static peers come on top). Each peer of the address then loses 50 × surplus².
+- **GRAFTs within a PRUNE backoff**: past 836 counts, which decay to 1 % in an epoch.
+- **The application score**: `PeerPenalties`, for the peer manager. Nothing reports a penalty yet.
+  A response chunk withheld over a quota is not one, because a syncing peer meets that in normal use.
+
+gossipsub prunes a peer with any score below 0 from every mesh, whatever the thresholds are. An
+honest peer stays at exactly 0. `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh
+peers' scores at each heartbeat, one per topic, with the thresholds as bounds and no peer label.
 
 ## Deviations
 

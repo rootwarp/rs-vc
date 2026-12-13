@@ -18,7 +18,8 @@
 //! none; [`custody`] subscribes it to exactly the custody column subnets cl-chain names.
 //! [`enr_text`] reads one field of a textual node record.
 //! [`peers`] records what the probe learns of its peers: the Goodbye ledger
-//! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour.
+//! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour. It
+//! also sets how gossipsub scores them ([`peers::scoring`]).
 
 pub mod behaviour;
 pub mod custody;

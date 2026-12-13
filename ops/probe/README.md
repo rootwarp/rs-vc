@@ -254,7 +254,13 @@ discv5_uid = 992                        # the UID of ethswarm-discv5
 # answer_prefix_v4 = 24  answer_prefix_v6 = 48  chain_wait_ms = 30000
 # mode = "public"                       # public, devnet or local: as cl-discv5's mode
 # [p2p.goodbye_ledger]  goodbye3_threshold_pct = 2.0
+# [p2p.score_thresholds]                # gossipsub's peer score: these defaults
+# gossip = -4000.0  publish = -8000.0  graylist = -16000.0
+# accept_px = 100.0  opportunistic_graft = 5.0
 ```
+
+A `score_thresholds` value that is not finite is exit 2, and so is one out of its range or order:
+`gossip` below 0, `publish` at most `gossip`, `graylist` below `publish`, the other two at least 0.
 
 cl-discv5 and cl-p2p use the exit codes of cl-chain, with 1 also for a refused credential. The
 credential is checked before the config. cl-p2p exits 2 also for custody columns of another
@@ -463,9 +469,10 @@ reads it as data (`cl_p2p::gossip::TopicList`): every name goes through p2p-wire
 subscribes each name under every fork digest it follows (two at most, around a fork) and
 reports IGNORE for every message, so it forwards none. A gossipsub WARN `[Penalty] Peer attempted
 graft within backoff time, penalizing` now and then is expected: a reference CL that left or
-pruned a topic (with a PRUNE that sets a backoff) grafts it again within that backoff. The
-probe has no peer scoring, so the penalty is only the log line, and gossipsub refuses that GRAFT
-with a PRUNE. The probe itself prunes a peer only when a mesh holds more than `mesh_n_high` (12)
+pruned a topic (with a PRUNE that sets a backoff) grafts it again within that backoff. gossipsub
+refuses that GRAFT with a PRUNE and counts it. The count costs the peer no score up to 836, enough
+for a CL that restarts every minute and grafts every topic of a fork digest each time
+(`cl_p2p::peers::scoring::REGRAFT_TOLERANCE`). The probe itself prunes a peer only when a mesh holds more than `mesh_n_high` (12)
 peers or when it leaves a topic.
 
 The file records its bounds and byte budget, and cl-p2p's tests check them against it: 11

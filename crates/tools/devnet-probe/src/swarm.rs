@@ -4,6 +4,7 @@
 
 use super::devnet::Devnet;
 use cl_p2p::behaviour::SpecBehaviour;
+use cl_p2p::peers::scoring::ScoreThresholds;
 use cl_p2p::rpc::inbound::StatusSource;
 use consensus_types::das::CUSTODY_REQUIREMENT;
 use consensus_types::EthSpec;
@@ -39,6 +40,7 @@ pub fn probe_swarm<E: EthSpec>(
     let gossip = plan.gossip.map(|digest| Gossip {
         topics: vec![GossipTopic::new(digest, GossipKind::BeaconBlock)],
         tap: None,
+        thresholds: ScoreThresholds::default(),
     });
     let sources = Sources {
         status,

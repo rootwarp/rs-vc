@@ -709,7 +709,7 @@ fn tcp_transport(key: &Keypair) -> TransportResult {
 
 /// `MemoryTransport` + Noise + yamux: the test transport, upgraded like the TCP one.
 #[cfg(test)]
-fn memory_transport(key: &Keypair) -> TransportResult {
+pub(crate) fn memory_transport(key: &Keypair) -> TransportResult {
     use libp2p::core::{transport::MemoryTransport, upgrade::Version};
     use libp2p::Transport as _;
     Ok(MemoryTransport::default()

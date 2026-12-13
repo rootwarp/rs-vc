@@ -41,6 +41,9 @@ pub enum GossipError {
     /// gossipsub refused the privacy and validation pair.
     #[error("gossipsub: {0}")]
     Behaviour(&'static str),
+    /// gossipsub refused the parameters or the thresholds of the peer score.
+    #[error("gossipsub peer score: {0}")]
+    Scoring(String),
     /// A topic could not be subscribed.
     #[error("gossipsub subscribe: {0}")]
     Subscribe(#[from] SubscriptionError),

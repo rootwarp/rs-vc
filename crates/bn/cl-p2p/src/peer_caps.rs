@@ -49,12 +49,17 @@ pub struct PeerCapsConfig {
     pub max_established_incoming_per_ip: u32,
 }
 
+impl PeerCapsConfig {
+    /// The default caps.
+    pub const DEFAULT: Self = Self {
+        max_pending_incoming: 32,
+        max_established_incoming_per_ip: 8,
+    };
+}
+
 impl Default for PeerCapsConfig {
     fn default() -> Self {
-        Self {
-            max_pending_incoming: 32,
-            max_established_incoming_per_ip: 8,
-        }
+        Self::DEFAULT
     }
 }
 

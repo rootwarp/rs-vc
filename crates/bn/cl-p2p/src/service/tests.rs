@@ -125,6 +125,7 @@ async fn the_metric_names_the_reports_read() {
     let gossip = swarm::Gossip {
         topics: vec![GossipTopic::new(digest, GossipKind::BeaconBlock)],
         tap: None,
+        thresholds: crate::peers::scoring::ScoreThresholds::default(),
     };
     let _swarm = swarm::serving_swarm::<Minimal>(
         &config,
@@ -153,6 +154,58 @@ async fn the_metric_names_the_reports_read() {
         "{text}"
     );
     assert!(!text.contains("ethswarm_"), "{text}");
+}
+
+/// The peer score of the service's swarm: each static peer, which the connection caps do not
+/// hold, is room for one more peer on an IP address; thresholds in the wrong order are refused.
+#[tokio::test]
+async fn static_peers_make_room_on_an_ip() {
+    use crate::peers::scoring::{tests::connect, ScoreThresholds, MAX_PEERS_PER_IP};
+    let build = |thresholds| {
+        swarm::serving_swarm::<Minimal>(
+            &kurtosis_config(),
+            &DEVNET_GENESIS,
+            Keypair::generate_secp256k1(),
+            swarm::Sources {
+                status: Arc::new(SharedStatus::new(None)),
+                custody_group_count: CUSTODY_REQUIREMENT,
+                columns: None,
+                blocks: None,
+            },
+            swarm::SwarmPlan {
+                listen: Vec::new(),
+                idle: IDLE_CONNECTION_TIMEOUT,
+                bypass: vec![libp2p::PeerId::random(), libp2p::PeerId::random()],
+                muxer_observer: None,
+                ping_interval: crate::rpc::inbound::PING_INTERVAL,
+                gossip: None,
+                limits: RpcLimits::default(),
+            },
+            Some(swarm::Gossip {
+                topics: vec![GossipTopic::new([1; 4], GossipKind::BeaconBlock)],
+                tap: None,
+                thresholds,
+            }),
+            &mut Registry::default(),
+        )
+    };
+    let mut swarm = build(ScoreThresholds::default()).unwrap();
+    let gossip = swarm.behaviour_mut().gossipsub.as_mut().unwrap();
+    let mut last = 0.0;
+    for n in 0..=MAX_PEERS_PER_IP + 2 {
+        assert_eq!(last, 0.0, "{n} peers");
+        let peer = libp2p::PeerId::random();
+        connect(gossip, peer, n, "/ip4/203.0.113.7/tcp/9000", true);
+        last = gossip.gossipsub().peer_score(&peer).unwrap();
+    }
+    assert!(last < 0.0, "past the caps and the static peers");
+
+    let reversed = ScoreThresholds {
+        graylist: -1.0,
+        ..ScoreThresholds::default()
+    };
+    let why = build(reversed).err().unwrap();
+    assert!(why.starts_with("score_thresholds: graylist"), "{why}");
 }
 
 #[test]

@@ -28,10 +28,12 @@ use consensus_types::primitives::U256;
 use consensus_types::Minimal;
 use ethswarm_proto::discv5 as dpb;
 use ethswarm_proto::verify::KzgCellProof;
+use futures::StreamExt as _;
 use ipc::stub::StubStream;
 use ipc::testkit::devnet::{
     devnet_genesis_state, write_network_file, DEVNET_GENESIS, KURTOSIS_CONFIG,
 };
+use libp2p::{gossipsub, noise, tcp, yamux, Multiaddr, SwarmBuilder};
 use network_config::ChainConfig;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -251,7 +253,8 @@ impl Host {
              \"/ethswarm.p2p.v1.NetworkService/ListPeers\" = [\"cl-sync\"]\n\n\
              [p2p]\nlisten = [\"/ip4/127.0.0.1/tcp/0\"]\nchain_socket = \"{}\"\n\
              chain_uid = {uid}\ndiscv5_socket = \"{}\"\ndiscv5_uid = {uid}\n\
-             gossip_topics = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n",
+             gossip_topics = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n\n\
+             [p2p.score_thresholds]\ngossip = -51\npublish = -52\ngraylist = -53\n",
             net.display(),
             root.join("run").display(),
             chain_socket.display(),
@@ -426,6 +429,87 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
 /// cl-discv5's record advertises another custody group count than cl-chain's custody, which
 /// our MetaData carries: peers would read two counts. cl-p2p stops with exit 2, naming the key
 /// to set, and says Goodbye first.
+/// A gossipsub peer on `topic`, connected to `addr` and driven until dropped.
+fn gossip_peer(addr: &str, topic: &str) -> tokio::task::JoinHandle<()> {
+    let config = gossipsub::ConfigBuilder::default()
+        .validation_mode(gossipsub::ValidationMode::Anonymous)
+        .build()
+        .unwrap();
+    let mut behaviour: gossipsub::Behaviour =
+        gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Anonymous, config).unwrap();
+    behaviour
+        .subscribe(&gossipsub::IdentTopic::new(topic))
+        .unwrap();
+    let mut swarm = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|_| behaviour)
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(WAIT))
+        .build();
+    swarm.dial(addr.parse::<Multiaddr>().unwrap()).unwrap();
+    tokio::spawn(async move {
+        loop {
+            swarm.select_next_some().await;
+        }
+    })
+}
+
+/// #1549: the service's `/metrics` has the histogram of the peer scores once a peer is in a
+/// mesh, with the thresholds of the config file as bounds and the peer's score at 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_score_histogram_is_on_metrics() {
+    let host = Host::new();
+    let chain = host.chain(our_node_id());
+    let child = host.start();
+    let by = Instant::now() + WAIT;
+    let field = |log: &str, key: &str| {
+        let rest = &log[log.find(key)? + key.len()..];
+        Some(rest[..rest.find('"')?].to_owned())
+    };
+    let (addr, listening) = loop {
+        let log = child.log();
+        let listening = field(&log, r#""address":""#);
+        if let (Some(addr), Some(listening)) = (metrics_addr(&log), listening) {
+            break (addr, listening);
+        }
+        assert!(Instant::now() < by, "never ready:\n{log}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let metrics = scrape(&addr).await;
+    let topic = metrics
+        .split('"')
+        .find(|s| s.ends_with("/beacon_block/ssz_snappy"))
+        .expect("subscribed to beacon_block");
+    let peer = gossip_peer(&listening, topic);
+    let bucket = |metrics: &str, le: &str| {
+        metrics
+            .lines()
+            .filter(|l| l.starts_with("score_per_mesh_bucket{") && l.contains(topic))
+            .find(|l| l.contains(&format!("le=\"{le}\"")))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+    };
+    let metrics = loop {
+        let metrics = scrape(&addr).await;
+        if bucket(&metrics, "0.0").is_some() {
+            break metrics;
+        }
+        assert!(Instant::now() < by, "no score:\n{metrics}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for le in ["-53.0", "-52.0", "-51.0"] {
+        assert_eq!(bucket(&metrics, le), Some(0), "{le}:\n{metrics}");
+    }
+    assert!(bucket(&metrics, "0.0") > Some(0), "{metrics}");
+    peer.abort();
+    chain.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_of_another_cgc_is_refused() {
     let host = Host::new();

@@ -29,6 +29,7 @@
 //! [`GossipConfig::ethereum_profile`] takes `seen_ttl` from a network's [`ChainConfig`].
 
 use super::GossipError;
+use crate::peers::scoring::{self, Scoring};
 use consensus_types::EthSpec;
 use libp2p::gossipsub;
 use libp2p::gossipsub::{
@@ -234,10 +235,13 @@ pub struct GossipConfig {
     pub heartbeat_interval: Duration,
     /// The delay before the first heartbeat; [`HEARTBEAT_INITIAL_DELAY`].
     pub heartbeat_initial_delay: Duration,
+    /// The peer score: its global parameters and its thresholds.
+    pub scoring: Scoring,
 }
 
 impl GossipConfig {
-    /// Subscribes `topics`, holds messages to `caps`, and remembers ids for `seen_ttl`.
+    /// Subscribes `topics`, holds messages to `caps`, and remembers ids for `seen_ttl`. Peers
+    /// are scored on Mainnet's slot and epoch ([`Scoring::default`]).
     pub fn new(topics: Vec<GossipTopic>, caps: TopicCaps, seen_ttl: Duration) -> Self {
         Self {
             topics,
@@ -245,22 +249,27 @@ impl GossipConfig {
             seen_ttl,
             heartbeat_interval: HEARTBEAT_INTERVAL,
             heartbeat_initial_delay: HEARTBEAT_INITIAL_DELAY,
+            scoring: Scoring::default(),
         }
     }
 
     /// The Ethereum gossip profile of `chain` under the preset `E`: `topics` held to `caps`,
     /// and seen ids remembered for [`seen_ttl`] of the network's `SLOT_DURATION_MS` and `E`'s
-    /// `SLOTS_PER_EPOCH`. [`Self::gossipsub`] builds the gossipsub `Config` from it.
+    /// `SLOTS_PER_EPOCH`, which the peer score's decay follows too
+    /// ([`scoring::global_params`]). [`Self::gossipsub`] builds the gossipsub `Config` from it.
     pub fn ethereum_profile<E: EthSpec>(
         chain: &ChainConfig,
         topics: Vec<GossipTopic>,
         caps: TopicCaps,
     ) -> Self {
-        Self::new(
-            topics,
-            caps,
-            seen_ttl(chain.slot_duration_ms(), E::slots_per_epoch()),
-        )
+        let (slot_ms, per_epoch) = (chain.slot_duration_ms(), E::slots_per_epoch());
+        Self {
+            scoring: Scoring {
+                params: scoring::global_params(slot_ms, per_epoch),
+                ..Scoring::default()
+            },
+            ..Self::new(topics, caps, seen_ttl(slot_ms, per_epoch))
+        }
     }
 
     /// The gossipsub configuration: see the module docs.

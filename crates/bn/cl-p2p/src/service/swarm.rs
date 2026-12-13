@@ -7,6 +7,7 @@
 
 use crate::behaviour::SpecBehaviour;
 use crate::gossip::{CaptureTap, GossipConfig, IgnoreAll};
+use crate::peers::scoring::{self, ScoreThresholds};
 use crate::rpc::blocks::{BlockSource, ByRangeResponder, WindowStart};
 use crate::rpc::codec::Deadlines;
 use crate::rpc::columns::ColumnSource;
@@ -74,6 +75,8 @@ pub struct Gossip {
     pub topics: Vec<GossipTopic>,
     /// Every message, as gossipsub delivers it.
     pub tap: Option<CaptureTap>,
+    /// The thresholds of the peer score.
+    pub thresholds: ScoreThresholds,
 }
 
 /// The start slot of the block serve window (`network_config::window`, the Gloas formula from
@@ -161,11 +164,15 @@ pub fn serving_swarm<E: EthSpec>(
     match gossip {
         None => build_swarm(key, &cfg, control).map_err(|e| e.to_string()),
         Some(gossip) => {
-            let gossip_cfg = GossipConfig::ethereum_profile::<E>(
+            let mut gossip_cfg = GossipConfig::ethereum_profile::<E>(
                 config,
                 gossip.topics,
                 TopicCaps::from_config::<E>(config, gvr),
             );
+            gossip_cfg.scoring.thresholds = scoring::thresholds(&gossip.thresholds)
+                .map_err(|e| format!("score_thresholds: {e}"))?;
+            // The caps do not hold a bypassed peer, so each can be one more on an IP address.
+            gossip_cfg.scoring.params.ip_colocation_factor_threshold += cfg.bypass.len() as f64;
             let mut ignore_all =
                 IgnoreAll::new(&gossip_cfg, registry).map_err(|e| format!("gossipsub: {e}"))?;
             if let Some(tap) = gossip.tap {

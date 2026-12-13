@@ -219,7 +219,8 @@ impl IgnoreAll<ProbeGossipsub> {
     ///
     /// The metrics are gossipsub's own: among them `topic_msg_sent_counts` and
     /// `topic_msg_published`, which stay at zero for every topic, `mesh_peer_counts` (the
-    /// mesh degree per topic), and `ignored_messages_per_topic`, labelled only with our own
+    /// mesh degree per topic), `score_per_mesh` (the scores of the mesh peers at each heartbeat,
+    /// a histogram per topic), and `ignored_messages_per_topic`, labelled only with our own
     /// topics ([`super::config::metrics_config`]). prometheus-client writes a
     /// labelled family only once it has a series, so the two zero counters are absent from a
     /// scrape of the probe: absent reads 0.
@@ -230,6 +231,8 @@ impl IgnoreAll<ProbeGossipsub> {
     pub fn new(cfg: &GossipConfig, registry: &mut Registry) -> Result<Self, GossipError> {
         let topics = cfg.topic_set()?;
         let whitelist = cfg.whitelist()?;
+        let mut metrics = super::config::metrics_config();
+        metrics.score_buckets = cfg.scoring.buckets();
         let mut gossipsub = gossipsub::Behaviour::new_with_subscription_filter_and_transform(
             MessageAuthenticity::Anonymous,
             cfg.gossipsub()?,
@@ -237,7 +240,10 @@ impl IgnoreAll<ProbeGossipsub> {
             cfg.transform(&topics),
         )
         .map_err(GossipError::Behaviour)?
-        .with_metrics(registry, super::config::metrics_config());
+        .with_metrics(registry, metrics);
+        gossipsub
+            .with_peer_score(cfg.scoring.params.clone(), cfg.scoring.thresholds.clone())
+            .map_err(GossipError::Scoring)?;
         for topic in &cfg.topics {
             gossipsub.subscribe(&gossipsub::IdentTopic::new(topic.to_string()))?;
         }
@@ -281,6 +287,12 @@ impl IgnoreAll<ProbeGossipsub> {
             }
         }
         Ok(subscribed)
+    }
+
+    /// Sets the application score of `peer`; `false` if gossipsub does not know the peer.
+    /// [`crate::peers::scoring::PeerPenalties`] keeps the totals.
+    pub(crate) fn set_application_score(&mut self, peer: &PeerId, score: f64) -> bool {
+        self.inner.set_application_score(peer, score)
     }
 
     /// Retires the fork digest `digest`: unsubscribes every topic under it, and removes them

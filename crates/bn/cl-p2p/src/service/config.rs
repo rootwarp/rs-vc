@@ -19,6 +19,9 @@
 //!
 //! [p2p.goodbye_ledger]                                   # optional: GoodbyeLedgerConfig
 //! goodbye3_threshold_pct = 2.0
+//!
+//! [p2p.score_thresholds]                                 # optional: ScoreThresholds
+//! graylist = -16000.0
 //! ```
 //!
 //! - **`gossip_topics`** is read as the config file is: only if root owns it and its path, and
@@ -39,6 +42,7 @@
 use crate::gossip::TopicList;
 use crate::m2a_session::PinnedPeer;
 use crate::peers::manager::{GoodbyeLedger, GoodbyeLedgerConfig};
+use crate::peers::scoring::{self, ScoreThresholds};
 use crate::rpc::answer_bucket::AnswerPrefixes;
 use libp2p::Multiaddr;
 use p2p_wire::ip::NetworkMode;
@@ -94,6 +98,8 @@ struct P2pTable {
     mode: Option<String>,
     #[serde(default)]
     goodbye_ledger: GoodbyeLedgerConfig,
+    #[serde(default)]
+    score_thresholds: ScoreThresholds,
 }
 
 /// What cl-p2p runs with, from its `[p2p]` table, checked.
@@ -121,6 +127,8 @@ pub struct P2pSettings {
     pub chain_wait: Duration,
     /// The Goodbye ledger's configuration, checked.
     pub goodbye_ledger: GoodbyeLedgerConfig,
+    /// The thresholds of gossipsub's peer score, checked.
+    pub score_thresholds: ScoreThresholds,
     /// The IP rule of the candidates' addresses.
     pub mode: NetworkMode,
     /// cl-store's socket and the UID its server must run as; `None` serves no blocks.
@@ -245,6 +253,8 @@ impl P2pSettings {
         };
         GoodbyeLedger::new(raw.goodbye_ledger)
             .map_err(|e| key("goodbye_ledger", &e.to_string()))?;
+        scoring::thresholds(&raw.score_thresholds)
+            .map_err(|e| key("score_thresholds", &e.to_string()))?;
         let topics = read_topics(&topics_path, euid, accepted_owner)?;
         Ok(Self {
             listen,
@@ -258,6 +268,7 @@ impl P2pSettings {
             answer_prefixes,
             chain_wait,
             goodbye_ledger: raw.goodbye_ledger,
+            score_thresholds: raw.score_thresholds,
             mode,
             store,
         })
@@ -348,6 +359,7 @@ mod tests {
         assert_eq!(s.answer_prefixes, AnswerPrefixes::default());
         assert_eq!(s.chain_wait, DEFAULT_CHAIN_WAIT);
         assert_eq!(s.goodbye_ledger, GoodbyeLedgerConfig::default());
+        assert_eq!(s.score_thresholds, ScoreThresholds::default());
         assert_eq!(s.topics.kinds().len(), 11);
         assert_eq!(s.mode, NetworkMode::Public);
     }
@@ -364,7 +376,8 @@ mod tests {
                 "listen = [\"/ip4/127.0.0.1/tcp/0\"]\ntarget_peers = 3\n\
                  static_peers = [\"{peer}\"]\nanswer_prefix_v4 = 32\nanswer_prefix_v6 = 128\n\
                  chain_wait_ms = 500\nmode = \"local\"\n\
-                 [goodbye_ledger]\ngoodbye3_threshold_pct = 4.0\n"
+                 [goodbye_ledger]\ngoodbye3_threshold_pct = 4.0\n\
+                 [score_thresholds]\ngossip = -10.5\npublish = -20\ngraylist = -30\n"
             ),
             &t,
         )
@@ -380,6 +393,15 @@ mod tests {
         );
         assert_eq!(s.chain_wait, Duration::from_millis(500));
         assert_eq!(s.goodbye_ledger.goodbye3_threshold_pct, 4.0);
+        assert_eq!(
+            s.score_thresholds,
+            ScoreThresholds {
+                gossip: -10.5,
+                publish: -20.0,
+                graylist: -30.0,
+                ..ScoreThresholds::default()
+            }
+        );
         assert_eq!(s.mode, NetworkMode::Local);
         let devnet = settings("mode = \"devnet\"", &t).unwrap();
         assert_eq!(devnet.mode, NetworkMode::Devnet);
@@ -403,7 +425,7 @@ mod tests {
     #[test]
     fn bad_tables_are_refused() {
         let t = topics(TOPICS);
-        let cases: [(&str, &str); 12] = [
+        let cases: [(&str, &str); 16] = [
             ("listen = [\"nowhere\"]", "listen"),
             ("listen = []", "listen"),
             ("chain_socket = \"run/cl-chain.sock\"", "chain_socket"),
@@ -422,6 +444,10 @@ mod tests {
                 "[goodbye_ledger]\ngoodbye3_threshold_pct = 1.0",
                 "goodbye_ledger",
             ),
+            ("[score_thresholds]\ngossip = 1.0", "score_thresholds"),
+            ("[score_thresholds]\ngraylist = nan", "score_thresholds"),
+            ("[score_thresholds]\ngraylist = -1.0", "score_thresholds"),
+            ("[score_thresholds]\naccept_px = -1", "score_thresholds"),
         ];
         for (text, want) in cases {
             let err = settings(text, &t).unwrap_err();

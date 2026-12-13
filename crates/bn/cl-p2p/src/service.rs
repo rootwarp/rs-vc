@@ -537,6 +537,7 @@ pub async fn serve<E: EthSpec>(
     let gossip = swarm::Gossip {
         topics,
         tap: Some(tap.keeping(validate::is_column_topic)),
+        thresholds: settings.score_thresholds,
     };
     let genesis = network.genesis();
     let swarm = swarm::serving_swarm::<E>(

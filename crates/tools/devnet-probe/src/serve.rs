@@ -46,6 +46,7 @@ use cl_chain_columns::{ColumnReader, RangeBudget};
 use cl_p2p::behaviour::{SpecBehaviour, SpecBehaviourEvent};
 use cl_p2p::gossip::{CaptureReader, CaptureTap, Captured};
 use cl_p2p::m2a_session::PinnedPeer;
+use cl_p2p::peers::scoring::ScoreThresholds;
 use cl_p2p::rpc::answer_bucket::AnswerPrefixes;
 use cl_p2p::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_REFRESH};
 use cl_p2p::rpc::codec::{Deadlines, ReceivedChunk, RpcCodec, RpcRequest};
@@ -378,6 +379,7 @@ pub async fn p2p_swarm<E: EthSpec>(
     let gossip = Gossip {
         topics,
         tap: Some(tap),
+        thresholds: ScoreThresholds::default(),
     };
     let swarm = serving_swarm(devnet, key, sources, plan, Some(gossip))?;
     Ok(P2pSide {
