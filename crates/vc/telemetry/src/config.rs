@@ -28,6 +28,10 @@ impl fmt::Debug for ExporterKind {
 pub struct TelemetryConfig {
     /// OTLP collector endpoint URL.
     pub endpoint: String,
+    /// The endpoint as the operator gave it, if `endpoint` is a rewrite of it.
+    /// A rewrite can lose the `@` that shows where a password ends, so only this
+    /// text is safe to redact.
+    pub configured_endpoint: Option<String>,
     /// Which exporter backend to use.
     pub exporter: ExporterKind,
     /// Trace sampling rate (0.0 to 1.0).
@@ -49,7 +53,7 @@ pub struct TelemetryConfig {
 impl fmt::Debug for TelemetryConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TelemetryConfig")
-            .field("endpoint", &redact_endpoint(&self.endpoint))
+            .field("endpoint", &self.shown_endpoint())
             .field("exporter", &self.exporter)
             .field("sample_rate", &self.sample_rate)
             .field("network", &self.network)
@@ -61,6 +65,7 @@ impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             endpoint: "http://localhost:4318".to_string(),
+            configured_endpoint: None,
             exporter: ExporterKind::default(),
             sample_rate: 1.0,
             network: "mainnet".to_string(),
@@ -73,6 +78,11 @@ impl Default for TelemetryConfig {
 }
 
 impl TelemetryConfig {
+    /// The endpoint for a log line or an error. See [`redact_endpoint`].
+    pub fn shown_endpoint(&self) -> String {
+        redact_endpoint(self.configured_endpoint.as_ref().unwrap_or(&self.endpoint))
+    }
+
     /// Validate the configuration, returning an error for invalid values.
     pub fn validate(&self) -> Result<()> {
         if !self.sample_rate.is_finite() || !(0.0..=1.0).contains(&self.sample_rate) {
@@ -82,7 +92,7 @@ impl TelemetryConfig {
             && !self.endpoint.starts_with("http://")
             && !self.endpoint.starts_with("https://")
         {
-            bail!("endpoint must start with http:// or https://, got {:?}", self.endpoint);
+            bail!("endpoint must start with http:// or https://, got {}", self.shown_endpoint());
         }
         Ok(())
     }
@@ -96,19 +106,38 @@ impl TelemetryConfig {
     }
 }
 
-/// Redact credentials from an endpoint URL for safe logging.
+/// Only `scheme://host[:port]/` of an endpoint URL, or `<invalid endpoint>`.
 ///
-/// Replaces `user:pass@` in `scheme://user:pass@host` with `***@`.
-fn redact_endpoint(endpoint: &str) -> String {
-    let Some(scheme_end) = endpoint.find("://") else {
-        return endpoint.to_string();
+/// This is the contract of `rvc_observability::logging::RedactedUrl`. This
+/// crate has no dependency on another workspace crate, so it has a copy. The
+/// test `url_redaction` of `rvc-architecture-tests` runs one case table through
+/// both.
+#[doc(hidden)]
+pub fn redact_endpoint(endpoint: &str) -> String {
+    const INVALID: &str = "<invalid endpoint>";
+    let Some(url) = reqwest::Url::parse(endpoint).ok().filter(|_| has_clear_authority(endpoint))
+    else {
+        return INVALID.to_string();
     };
-    let after_scheme = &endpoint[scheme_end + 3..];
-    if let Some(at_pos) = after_scheme.find('@') {
-        format!("{}://***@{}", &endpoint[..scheme_end], &after_scheme[at_pos + 1..])
-    } else {
-        endpoint.to_string()
-    }
+    let Some(host) = url.host_str().filter(|host| !host.is_empty() && !host.contains('%')) else {
+        return INVALID.to_string();
+    };
+    let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+    format!("{}://{host}{port}/", url.scheme())
+}
+
+/// A copy of the function of the same name next to `RedactedUrl`.
+fn has_clear_authority(raw: &str) -> bool {
+    // The parser also removes these characters around a URL.
+    let raw = raw.trim_matches(|c: char| c <= ' ');
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let after_host = rest.find(['/', '\\', '?', '#']).map_or("", |end| &rest[end..]);
+    ["http", "https", "grpc"].iter().any(|shown| scheme.eq_ignore_ascii_case(shown))
+        && !rest.starts_with('/')
+        && !raw.contains(['\t', '\n', '\r'])
+        && after_host.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '@' | '%' | '\\'))
 }
 
 #[cfg(test)]
@@ -235,8 +264,8 @@ mod tests {
         };
         let debug = format!("{config:?}");
         assert!(!debug.contains("secret"));
-        assert!(!debug.contains("user:"));
-        assert!(debug.contains("***@collector:4318"));
+        assert!(!debug.contains("user"));
+        assert!(debug.contains("\"http://collector:4318/\""), "{debug}");
     }
 
     #[test]
@@ -247,18 +276,30 @@ mod tests {
     }
 
     #[test]
-    fn test_redact_endpoint_with_credentials() {
-        assert_eq!(redact_endpoint("http://user:pass@host:4318/path"), "http://***@host:4318/path");
+    fn test_validate_error_does_not_quote_the_endpoint() {
+        for endpoint in
+            ["s3user:s3pass@collector:4318/s3path", "ftp://s3user:s3pass@c/s3path?s3query"]
+        {
+            let config = TelemetryConfig { endpoint: endpoint.to_string(), ..Default::default() };
+            let text = config.validate().expect_err("not http or https").to_string();
+            assert!(text.contains("http:// or https://"), "{text}");
+            assert!(!text.contains("s3"), "{text}");
+        }
     }
 
+    /// The rewrite of `ensure_otlp_http_traces_path` removes the `34@collector`.
     #[test]
-    fn test_redact_endpoint_without_credentials() {
-        assert_eq!(redact_endpoint("http://localhost:4318"), "http://localhost:4318");
-    }
-
-    #[test]
-    fn test_redact_endpoint_no_scheme() {
-        assert_eq!(redact_endpoint("localhost:4318"), "localhost:4318");
+    fn test_a_rewritten_endpoint_shows_as_the_configured_one() {
+        let config = TelemetryConfig {
+            endpoint: "grpc://s3user:12/v1/traces".to_string(),
+            configured_endpoint: Some("grpc://s3user:12/34@collector/..".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(config.shown_endpoint(), "<invalid endpoint>");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3user"), "{debug}");
+        let error = config.validate().expect_err("not http or https").to_string();
+        assert!(!error.contains("s3user"), "{error}");
     }
 
     #[test]

@@ -1642,7 +1642,7 @@ mod tests {
             ..create_minimal_config()
         };
         ServiceBuilder::for_test(config).log_effective_config();
-        assert!(logs_contain("http://***"));
+        assert!(logs_contain("<invalid endpoint>"));
         assert!(!logs_contain("SECRET"));
     }
 

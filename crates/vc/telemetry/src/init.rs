@@ -88,11 +88,18 @@ fn build_provider(
 /// [`MAX_OTLP_RESPONSE_BODY_BYTES`](crate::otlp_http::MAX_OTLP_RESPONSE_BODY_BYTES)
 /// of a response body.
 fn otlp_exporter(endpoint: &str) -> Result<opentelemetry_otlp::SpanExporter> {
-    Ok(opentelemetry_otlp::SpanExporter::builder()
+    opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_endpoint(endpoint)
         .with_http_client(CappedBlockingClient::new(otlp_traces_timeout())?)
-        .build()?)
+        .build()
+        .map_err(|err| match err {
+            // The text of this error quotes the endpoint.
+            opentelemetry_otlp::ExporterBuildError::InvalidUri(_, reason) => {
+                anyhow::anyhow!("the OTLP endpoint is not a valid URI: {reason}")
+            }
+            err => err.into(),
+        })
 }
 
 /// Build an [`EnvFilter`](tracing_subscriber::EnvFilter) honoring the rs-vc
@@ -638,6 +645,19 @@ mod tests {
         // The exporter prints the client error with `Debug`.
         assert!(err.to_string().contains("TooLarge { limit: 65536 }"), "{err}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// `opentelemetry-otlp` quotes the endpoint when it is not a valid URI.
+    #[test]
+    fn init_error_of_an_invalid_uri_does_not_quote_the_endpoint() {
+        let endpoint = "http://s3user:s3pass@collector:4318/s3 path?token=s3query".to_string();
+        let config = TelemetryConfig { endpoint, ..Default::default() };
+
+        let err = init_tracing(&config).err().expect("A space is not valid in a URI.");
+
+        let text = format!("{err} {err:?}");
+        assert!(text.contains("the OTLP endpoint is not a valid URI"), "{text}");
+        assert!(!text.contains("s3"), "{text}");
     }
 
     #[test]

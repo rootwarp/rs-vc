@@ -836,10 +836,10 @@ impl BuilderService {
                 let failed: HashSet<u32> = result.failures().iter().map(|f| f.index).collect();
                 if !failed.is_empty() {
                     for f in result.failures() {
-                        let url = entries
-                            .get(f.index as usize)
-                            .map(|e| e.url.as_str())
-                            .unwrap_or("<missing>");
+                        let url = entries.get(f.index as usize).map_or_else(
+                            || "<missing>".into(),
+                            |e| RedactedUrl(&e.url).to_string(),
+                        );
                         warn!(
                             index = f.index,
                             url,
@@ -3397,6 +3397,36 @@ mod tests {
 
         assert!(logs_contain("failed to sign builder request auth"));
         assert!(logs_contain("url=https://a.example/ "));
+        assert!(!logs_contain("s3path"));
+        assert!(!logs_contain("s3query"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_rejected_builder_entry_log_shows_only_the_host_of_the_url() {
+        let pk = gen_pubkey_bytes();
+        let gloas_epoch = 10;
+        let store = store_with_builders(pk, &["https://a.example/s3path?token=s3query"]);
+        let bn = MockBn::new().with_indexed_failures(vec![bn_manager::IndexedFailure {
+            index: 0,
+            message: "builder rejected".into(),
+        }]);
+        let service = BuilderService::new(
+            Arc::new(MockSigner::new()),
+            Arc::new(bn),
+            Arc::new(store),
+            GENESIS_FORK,
+            gloas_at(gloas_epoch),
+        );
+        let proposal = upcoming_for(pk, gloas_epoch, 1);
+
+        service
+            .broadcast_builder_preferences(gloas_epoch, &[proposal])
+            .await
+            .expect_err("The beacon node must reject the entry.");
+
+        assert!(logs_contain("builder preference entry rejected"));
+        assert!(logs_contain("url=\"https://a.example/\""));
         assert!(!logs_contain("s3path"));
         assert!(!logs_contain("s3query"));
     }

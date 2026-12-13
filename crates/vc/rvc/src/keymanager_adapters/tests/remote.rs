@@ -83,6 +83,12 @@ fn test_remote_key_adapter_import_rejects_invalid_url_scheme() {
     let result = adapter.import_remote_key(pk, "ftp://evil.com".to_string());
     assert!(matches!(result, Err(ImportRemoteKeyError::InvalidUrl(_))));
 
+    // The scheme can be a secret, so the error does not show it.
+    for url in ["s3token:x@signer.example:9000", "s3token://signer.example"] {
+        let err = adapter.import_remote_key(pk, url.to_string()).expect_err("no http scheme");
+        assert!(!err.to_string().contains("s3token"), "{err}");
+    }
+
     // No scheme
     let result = adapter.import_remote_key(pk, "signer.example.com".to_string());
     assert!(matches!(result, Err(ImportRemoteKeyError::InvalidUrl(_))));

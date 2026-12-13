@@ -416,9 +416,9 @@ fn tracing_sample_rate_below_one_warns_after_subscriber_init() {
     );
 }
 
-/// TRC-1b: path-less OTLP endpoint is rewritten to `…/v1/traces` in the enable
-/// line, and the non-localhost `http://` warn fires only for dotted remotes
-/// (Compose host `jaeger` and loopback stay silent).
+/// TRC-1b: the non-localhost `http://` warn fires only for dotted remotes
+/// (Compose host `jaeger` and loopback stay silent). The `/v1/traces` append is
+/// not in the output (#669). `build_tracing_config` has unit tests for it.
 fn run_start_with_tracing_endpoint(endpoint: &str) -> String {
     let dir = TempDir::new().expect("temp dir");
     let slashing_path = dir.path().join("missing-slashing.db");
@@ -447,14 +447,14 @@ fn run_start_with_tracing_endpoint(endpoint: &str) -> String {
 }
 
 #[test]
-fn tracing_otlp_path_append_and_compose_host_http_warn() {
+fn tracing_otlp_enable_line_and_compose_host_http_warn() {
     const HTTP_WARN: &str = "tracing endpoint uses http:// with non-localhost host";
 
     // Path-less Compose host → `/v1/traces` appended; no http warn.
     let jaeger = run_start_with_tracing_endpoint("http://jaeger:4318");
     assert!(
-        jaeger.contains("http://jaeger:4318/v1/traces"),
-        "path-less jaeger endpoint must append /v1/traces.\n--- combined ---\n{jaeger}"
+        jaeger.contains("(endpoint: http://jaeger:4318/)"),
+        "the enable line must show the scheme, host and port.\n--- combined ---\n{jaeger}"
     );
     assert!(
         !jaeger.contains(HTTP_WARN),
@@ -465,8 +465,8 @@ fn tracing_otlp_path_append_and_compose_host_http_warn() {
     let loopback = format!("http://127.0.0.1:{}", free_port());
     let local = run_start_with_tracing_endpoint(&loopback);
     assert!(
-        local.contains(&format!("{loopback}/v1/traces")),
-        "path-less loopback must append /v1/traces.\n--- combined ---\n{local}"
+        local.contains(&format!("(endpoint: {loopback}/)")),
+        "the enable line must show the scheme, host and port.\n--- combined ---\n{local}"
     );
     assert!(
         !local.contains(HTTP_WARN),
@@ -476,8 +476,8 @@ fn tracing_otlp_path_append_and_compose_host_http_warn() {
     // Dotted remote → warn after subscriber init.
     let remote = run_start_with_tracing_endpoint("http://collector.example.invalid:9");
     assert!(
-        remote.contains("http://collector.example.invalid:9/v1/traces"),
-        "path-less remote must append /v1/traces.\n--- combined ---\n{remote}"
+        remote.contains("(endpoint: http://collector.example.invalid:9/)"),
+        "the enable line must show the scheme, host and port.\n--- combined ---\n{remote}"
     );
     assert!(
         remote.contains(HTTP_WARN),
@@ -512,6 +512,53 @@ fn spawn_metrics_server() -> std::net::SocketAddr {
         });
     });
     rx.recv_timeout(Duration::from_secs(5)).expect("metrics server address")
+}
+
+/// #669: the startup output never has the credentials, a path token or the
+/// query of the OTLP endpoint. An endpoint that the exporter refuses goes
+/// through the fallback warning, which must not quote it either.
+#[test]
+fn tracing_endpoint_secrets_are_not_in_the_startup_output() {
+    let port = free_port();
+    let shown = format!("(endpoint: http://127.0.0.1:{port}/");
+    let fallback = "Failed to initialize OpenTelemetry tracing";
+    let cases = [
+        (format!("http://s3user:s3pass@127.0.0.1:{port}/s3path?token=s3query"), &*shown, "enabled"),
+        (
+            format!("http://s3user:s3pass@127.0.0.1:{port}/s3 path?s3query"),
+            "<invalid endpoint>",
+            fallback,
+        ),
+        ("http://s3user:s3/pass@collector/s3path".into(), "<invalid endpoint>", "enabled"),
+        ("s3user:s3pass@collector:4318/s3path".into(), "<invalid endpoint>", fallback),
+        // Each of these gets `/v1/traces`. The `@` is lost in that rewrite.
+        ("http://s3user:12/34@collector/..".into(), "<invalid endpoint>", "enabled"),
+        ("http://s3user:12/34@collector/%2e%2e".into(), "<invalid endpoint>", "enabled"),
+        ("https:/s3path".into(), "<invalid endpoint>", "enabled"),
+        ("grpc://s3user:12/34@collector/..".into(), "<invalid endpoint>", fallback),
+        ("http://s3user.x:12/34@collector/..".into(), "<invalid endpoint>", "non-localhost host"),
+    ];
+    for (endpoint, shown, outcome) in cases {
+        let text = run_start_with_tracing_endpoint(&endpoint);
+        assert!(text.contains("OpenTelemetry tracing config"), "{endpoint}:\n{text}");
+        assert!(text.contains(shown), "{endpoint} must show {shown}:\n{text}");
+        assert!(text.contains(outcome), "{endpoint} must give {outcome}:\n{text}");
+        for secret in ["s3user", "s3pass", "s3path", "s3 path", "s3query", "s3/pass"] {
+            assert!(!text.contains(secret), "{endpoint} shows {secret}:\n{text}");
+        }
+    }
+}
+
+/// #669: the stderr of a failed probe never shows the URL.
+#[test]
+fn health_error_does_not_show_the_url() {
+    let refused = format!("http://s3user:s3pass@127.0.0.1:{}/s3path?s3query", free_port());
+    for url in [refused.as_str(), "http://s3user:s3pass@[::1"] {
+        let out = run_health(url);
+        assert_eq!(out.status.code(), Some(1), "{}", combined(&out));
+        assert!(combined(&out).contains("health probe"), "{}", combined(&out));
+        assert!(!combined(&out).contains("s3"), "{}", combined(&out));
+    }
 }
 
 fn run_health(url: &str) -> Output {

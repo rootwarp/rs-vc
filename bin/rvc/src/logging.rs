@@ -64,7 +64,8 @@ pub fn init_logging(
             // construction fails (RF5-15 / F20 / RF6-20).
             eprintln!(
                 "OpenTelemetry tracing config (endpoint: {}, sample_rate: {})",
-                config.endpoint, config.sample_rate
+                config.shown_endpoint(),
+                config.sample_rate
             );
             match telemetry::init_tracing(config) {
                 Ok((otel_layer, guard)) => {
@@ -78,7 +79,10 @@ pub fn init_logging(
                     let trace_id_layer = telemetry::TraceIdLayer::new();
                     trace_id_registrar = Some(trace_id_layer.clone());
                     boxed_layers.push(Box::new(trace_id_layer));
-                    eprintln!("OpenTelemetry tracing enabled (endpoint: {})", config.endpoint);
+                    eprintln!(
+                        "OpenTelemetry tracing enabled (endpoint: {})",
+                        config.shown_endpoint()
+                    );
                     Some(guard)
                 }
                 Err(e) => {
@@ -160,31 +164,14 @@ pub fn warn_if_sample_rate_below_one(sample_rate: f64) {
 /// service names (hosts without a `.`, e.g. `jaeger`). Real remotes with a
 /// dotted hostname still warn.
 ///
-/// The logged `endpoint` field is [`redact_tracing_endpoint_for_log`] — never the
-/// raw URL — so userinfo credentials cannot reach post-init sinks.
-pub fn warn_if_insecure_remote_tracing_endpoint(endpoint: &str) {
-    if should_warn_insecure_remote_http(endpoint) {
+/// The logged `endpoint` field is never the raw URL.
+pub fn warn_if_insecure_remote_tracing_endpoint(config: &telemetry::TelemetryConfig) {
+    if should_warn_insecure_remote_http(&config.endpoint) {
         warn!(
-            endpoint = %redact_tracing_endpoint_for_log(endpoint),
+            endpoint = %config.shown_endpoint(),
             "tracing endpoint uses http:// with non-localhost host; consider using https://"
         );
     }
-}
-
-/// Log-safe view of an OTLP endpoint: `scheme://host:port` only.
-///
-/// Strips userinfo, path, query, and fragment so credentials never reach sinks.
-/// Unparseable input is replaced (never echoed raw).
-fn redact_tracing_endpoint_for_log(endpoint: &str) -> String {
-    let Ok(mut url) = url::Url::parse(endpoint) else {
-        return "<unparseable>".to_string();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_path("");
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string().trim_end_matches('/').to_string()
 }
 
 /// Append `/v1/traces` when the OTLP HTTP endpoint path is empty or `/` (TRC-1b).
@@ -232,6 +219,7 @@ fn should_warn_insecure_remote_http(endpoint: &str) -> bool {
 pub fn build_tracing_config(config: &Config) -> Option<telemetry::TelemetryConfig> {
     // OTEL env precedence lives on TracingConfig (RF5-15); the binary only maps.
     let endpoint = config.tracing.resolve_endpoint()?;
+    let configured_endpoint = Some(endpoint.clone());
     let endpoint = ensure_otlp_http_traces_path(endpoint);
     let sample_rate = config.tracing.resolve_sample_rate();
 
@@ -251,6 +239,7 @@ pub fn build_tracing_config(config: &Config) -> Option<telemetry::TelemetryConfi
 
     Some(telemetry::TelemetryConfig {
         endpoint,
+        configured_endpoint,
         exporter,
         sample_rate,
         network: config.network.to_string(),
@@ -494,24 +483,15 @@ mod tests {
         }
     }
 
+    /// #669: the two startup messages on stderr show only the redacted endpoint.
     #[test]
-    fn test_redact_tracing_endpoint_for_log_strips_userinfo_and_path() {
-        let cases = [
-            (
-                "http://user:s3cret@collector.example.com:4318/v1/traces",
-                "http://collector.example.com:4318",
-            ),
-            ("http://user@collector.example.com:4318", "http://collector.example.com:4318"),
-            ("http://collector.example.com:4318/v1/traces", "http://collector.example.com:4318"),
-            ("http://127.0.0.1:4318", "http://127.0.0.1:4318"),
-            ("not a url", "<unparseable>"),
-        ];
-        for (input, expected) in cases {
-            let redacted = redact_tracing_endpoint_for_log(input);
-            assert_eq!(redacted, expected, "input={input}");
-            assert!(!redacted.contains("s3cret"), "must not leak password: {redacted}");
-            assert!(!redacted.contains("user:"), "must not leak userinfo: {redacted}");
-        }
+    fn init_logging_prints_only_the_shown_endpoint() {
+        let src = include_str!("logging.rs");
+        let start = src.find("pub fn init_logging(").expect("init_logging");
+        let end = src[start..].find("\npub fn ").expect("the next function");
+        let body = &src[start..start + end];
+        assert_eq!(body.matches("config.shown_endpoint()").count(), 2);
+        assert!(!body.contains("config.endpoint"), "a raw use of config.endpoint");
     }
 
     /// Warn path must log the redacted form — capture proves userinfo never reaches the sink.
@@ -526,9 +506,10 @@ mod tests {
             .with(filter);
 
         tracing::subscriber::with_default(subscriber, || {
-            warn_if_insecure_remote_tracing_endpoint(
-                "http://user:s3cret@collector.example.com:4318/v1/traces",
-            );
+            warn_if_insecure_remote_tracing_endpoint(&telemetry::TelemetryConfig {
+                endpoint: "http://user:s3cret@collector.example.com:4318/v1/traces".to_string(),
+                ..Default::default()
+            });
         });
 
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
@@ -537,7 +518,7 @@ mod tests {
             "warn must fire for dotted remote.\n--- captured ---\n{out}"
         );
         assert!(
-            out.contains("collector.example.com:4318"),
+            out.contains("endpoint=http://collector.example.com:4318/\n"),
             "redacted host:port must appear.\n--- captured ---\n{out}"
         );
         assert!(!out.contains("s3cret"), "password must not reach sink.\n--- captured ---\n{out}");

@@ -119,8 +119,7 @@ Standardize on the existing redaction primitives, **hard-forbid** raw secrets at
 | 32-byte root / signature / hash (`&[u8]`) | `crypto::logging::TruncatedRoot` + `%` | `0x{first10hex}...{last8hex}` |
 | URL / endpoint (`bn_url`) | `crypto::logging::RedactedUrl` + `%` (the workspace-wide mandate) | `scheme://host[:port]/`, or `<invalid endpoint>`; add `bn_index` to tell nodes on one host apart |
 
-> `telemetry`'s init-time endpoint redactor `redact_endpoint` renders `***@host` (no `:***`) and is
-> telemetry-internal; for the `bn_url` event field use `RedactedUrl`. **Caveat on `TruncatedPubkey`:**
+> `telemetry`'s init-time endpoint redactor `redact_endpoint` is a copy with the same output; for the `bn_url` event field use `RedactedUrl`. Give each of them the URL as the operator wrote it, not a URL that was parsed, joined or cut. **Caveat on `TruncatedPubkey`:**
 > it is best-effort — on malformed input it emits the value **un-truncated** (a double `0x` prefix
 > additionally logs a `warn`; non-ASCII or ≤18-hex inputs fall back silently), so it MUST only ever
 > receive canonical public-key hex, never secret material.

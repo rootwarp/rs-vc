@@ -6007,6 +6007,92 @@ async fn test_credentialed_endpoint_redacted_in_logs() {
     assert!(!logs_contain("secretpw"), "the password must never appear in any log line");
 }
 
+/// #669: a `#` in a password makes the user name the host. The text after the
+/// `#` is not in the request URL, so each field uses the configured endpoint.
+/// The layer reads new spans too: no log line has the fields of the
+/// `beacon.submit_attestations` span, but the OTLP exporter sends them.
+#[tokio::test]
+async fn test_endpoint_with_an_at_sign_after_the_host_is_not_in_logs_or_spans() {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
+
+    /// Each `name` or `message` with its fields, as `key=value` text.
+    #[derive(Clone, Default)]
+    struct Records(Arc<Mutex<Vec<String>>>);
+    struct Text(String);
+    impl Visit for Text {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {field}={value:?}"));
+        }
+    }
+    impl<S: tracing::Subscriber> Layer<S> for Records {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: Context<'_, S>,
+        ) {
+            let mut text = Text(attrs.metadata().name().to_string());
+            attrs.record(&mut text);
+            self.0.lock().unwrap().push(text.0);
+        }
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target().starts_with("beacon") {
+                let mut text = Text(String::new());
+                event.record(&mut text);
+                self.0.lock().unwrap().push(text.0);
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let config = BeaconClientConfig::new(format!("{}#34@bn.example", server.uri()))
+        .with_initial_backoff(Duration::from_millis(1))
+        .with_max_retries(1);
+    let client = new_beacon_client(config).unwrap();
+    let pubkeys = vec![format!("0x{:096x}", 1)];
+    let records = Records::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+
+    let failing = Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2)
+        .mount_as_scoped(&server)
+        .await;
+    client.get_validators(&pubkeys).await.expect_err("each attempt gives 503");
+    drop(failing);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(make_validators_response(1)))
+        .mount(&server)
+        .await;
+    client.get_validators(&pubkeys).await.expect("the request goes to the mock server");
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+    let attestations = VersionedAttestation::Electra(Vec::new());
+    client.submit_attestation(&attestations).await.expect("the mock server accepts the POST");
+
+    let records = records.0.lock().unwrap();
+    for (record, field) in [
+        ("beacon.http", "http.url"),
+        ("beacon.submit_attestations", "http.url"),
+        ("Retrying HTTP request", "endpoint"),
+        ("Retrying HTTP request", "bn_url"),
+        ("retries exhausted", "endpoint"),
+        ("HTTP response received", "endpoint"),
+        ("HTTP response received", "bn_url"),
+    ] {
+        let shown = format!(" {field}=<invalid endpoint>");
+        let mut found = records.iter().filter(|text| text.contains(record)).peekable();
+        assert!(found.peek().is_some(), "no {record}: {records:#?}");
+        assert!(found.all(|text| text.contains(&shown)), "{record} {field}: {records:#?}");
+    }
+    let host = server.uri().replace("http://", "");
+    assert!(!records.iter().any(|text| text.contains(&host)), "{records:#?}");
+}
+
 #[tokio::test]
 async fn test_get_validators_large_set_uses_post() {
     let server = MockServer::start().await;

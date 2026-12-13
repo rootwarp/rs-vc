@@ -254,3 +254,63 @@ fn test_health_exits_nonzero_when_nothing_listens() {
     assert!(!out.status.success(), "health with no listener must fail: {stderr}");
     assert!(stderr.contains("health probe"), "stderr: {stderr}");
 }
+
+/// #669: the stderr of a start never has the credentials, a path token or the
+/// query of the OTLP endpoint, also when the exporter refuses the endpoint.
+#[test]
+fn tracing_endpoint_secrets_are_not_in_the_startup_output() {
+    let fx = ServeFixture::new();
+    let port = free_port();
+    let shown = format!("(endpoint: http://127.0.0.1:{port}/");
+    let fallback = "Failed to initialize OpenTelemetry tracing";
+    let cases = [
+        (format!("http://s3user:s3pass@127.0.0.1:{port}/s3path?token=s3query"), &*shown, "enabled"),
+        (
+            format!("http://s3user:s3pass@127.0.0.1:{port}/s3 path?s3query"),
+            "<invalid endpoint>",
+            fallback,
+        ),
+        ("s3user:s3pass@collector:4318/s3path".into(), "<invalid endpoint>", fallback),
+        // Each of these gets `/v1/traces`. The `@` is lost in that rewrite.
+        ("http://s3user:12/34@collector/..".into(), "<invalid endpoint>", "enabled"),
+        ("http://s3user:12/34@collector/%2e%2e".into(), "<invalid endpoint>", "enabled"),
+        ("https:/s3path".into(), "<invalid endpoint>", "enabled"),
+        ("grpc://s3user:12/34@collector/..".into(), "<invalid endpoint>", fallback),
+    ];
+    for (endpoint, shown, outcome) in cases {
+        let output = run_bin(&[
+            "serve",
+            "--dry-run",
+            "--keystore-dir",
+            &fx.keystore_dir.to_string_lossy(),
+            "--password-file",
+            &fx.password_file.to_string_lossy(),
+            "--tracing-endpoint",
+            &endpoint,
+        ]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains("OpenTelemetry tracing config"), "{endpoint}:\n{text}");
+        assert!(text.contains(shown), "{endpoint} must show {shown}:\n{text}");
+        assert!(text.contains(outcome), "{endpoint} must give {outcome}:\n{text}");
+        for secret in ["s3user", "s3pass", "s3path", "s3 path", "s3query"] {
+            assert!(!text.contains(secret), "{endpoint} shows {secret}:\n{text}");
+        }
+    }
+}
+
+/// #669: the stderr of a failed probe never shows the URL.
+#[test]
+fn health_error_does_not_show_the_url() {
+    let refused = format!("http://s3user:s3pass@127.0.0.1:{}/s3path?s3query", free_port());
+    for url in [refused.as_str(), "http://s3user:s3pass@[::1"] {
+        let output = run_bin(&["health", "--url", url]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("health probe"), "{stderr}");
+        assert!(!stderr.contains("s3"), "{stderr}");
+    }
+}

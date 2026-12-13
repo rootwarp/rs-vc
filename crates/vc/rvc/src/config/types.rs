@@ -1002,7 +1002,7 @@ impl Config {
         if !self.beacon_url.starts_with("http://") && !self.beacon_url.starts_with("https://") {
             return Err(ConfigError::InvalidBeaconUrl(format!(
                 "beacon URL must start with http:// or https://: {}",
-                redact_url(&self.beacon_url)
+                log_url(&self.beacon_url)
             )));
         }
 
@@ -1015,7 +1015,7 @@ impl Config {
             if !node_url.starts_with("http://") && !node_url.starts_with("https://") {
                 return Err(ConfigError::InvalidBeaconUrl(format!(
                     "beacon_nodes entry must start with http:// or https://: {}",
-                    redact_url(node_url)
+                    log_url(node_url)
                 )));
             }
         }
@@ -1248,7 +1248,7 @@ impl Config {
             if !node_url.starts_with("http://") && !node_url.starts_with("https://") {
                 return Err(ConfigError::InvalidBeaconUrl(format!(
                     "proposer_nodes entry must start with http:// or https://: {}",
-                    redact_url(node_url)
+                    log_url(node_url)
                 )));
             }
         }
@@ -2370,7 +2370,11 @@ fn keystore_declaration(content: &str) -> Option<([u8; crypto::PUBLIC_KEY_BYTES_
     Some((pubkey, false))
 }
 
-/// Redacts credentials, the query, and the fragment from a URL for safe logging.
+/// Redacts credentials, the query, and the fragment from a URL, but keeps the path.
+///
+/// Only the Keymanager API uses it, for the `url` of `GET /eth/v1/remotekeys`:
+/// a client needs the path of a signer behind a path prefix. A path can hold a
+/// token, so a log line or an error uses [`log_url`].
 ///
 /// The function keeps text only for inputs on an allowlist. Every other input
 /// with a scheme becomes `<scheme>://***`, and every other input without a
@@ -2398,7 +2402,7 @@ fn keystore_declaration(content: &str) -> Option<([u8; crypto::PUBLIC_KEY_BYTES_
 ///
 /// A string without `://` is kept, without its query and fragment, only if
 /// it passes rule 1 and has no `@` and no `:`.
-pub fn redact_url(raw: &str) -> String {
+pub(crate) fn redact_url(raw: &str) -> String {
     let Some(scheme) = leading_scheme(raw) else {
         if raw.contains(['@', ':']) || !raw.chars().all(is_plain_url_char) {
             return REDACTED_URL.to_string();
@@ -2453,14 +2457,10 @@ fn is_plain_url_char(c: char) -> bool {
     c.is_ascii_graphic() && !matches!(c, '\\' | '%')
 }
 
-/// A URL for a log line: only `scheme://host[:port]/`.
-///
-/// [`redact_url`] goes first. It replaces a URL with an ambiguous userinfo, for
-/// example `https://alice:12/cd@host`, where the parser reads a part of the
-/// password as the port. [`RedactedUrl`] then removes the path, which can hold
-/// an API key.
+/// A URL for a log line or an error: only `scheme://host[:port]/`, or
+/// `<invalid endpoint>`. See [`RedactedUrl`].
 pub fn log_url(raw: &str) -> String {
-    RedactedUrl(&redact_url(raw)).to_string()
+    RedactedUrl(raw).to_string()
 }
 
 /// [`log_url`] for each URL of a list, for example a beacon-node pool.
@@ -4465,21 +4465,29 @@ log_level = "info"
     #[test]
     fn test_validate_beacon_url_errors_redact_the_url() {
         let cases = [
-            Config { beacon_url: "HTTPS://alice:SECRET@bn:5052".to_string(), ..Default::default() },
             Config {
-                beacon_nodes: vec!["ftp://alice:SECRET@bn1:5052".to_string()],
+                beacon_url: "HTTPS://alice:SECRET@bn:5052/KEY?token=x".to_string(),
                 ..Default::default()
             },
             Config {
-                proposer_nodes: vec!["ftp://alice:SECRET@pn1:5052".to_string()],
+                beacon_nodes: vec!["ftp://alice:SECRET@bn1:5052/KEY?token=x".to_string()],
+                ..Default::default()
+            },
+            Config {
+                proposer_nodes: vec!["ftp://alice:SECRET@pn1:5052/KEY?token=x".to_string()],
                 ..Default::default()
             },
         ];
         for config in cases {
             let msg = config.validate().expect_err("not http or https").to_string();
-            assert!(msg.contains("must start with http:// or https://"), "{msg}");
-            assert!(msg.contains("***"), "{msg}");
-            assert!(!msg.contains("SECRET"), "{msg}");
+            assert!(msg.contains("must start with http:// or https://: "), "{msg}");
+            assert!(
+                msg.contains("<invalid endpoint>") || msg.contains("https://bn:5052/"),
+                "{msg}"
+            );
+            for secret in ["ftp", "alice", "SECRET", "KEY", "token"] {
+                assert!(!msg.contains(secret), "{msg}");
+            }
         }
     }
 
@@ -4492,19 +4500,23 @@ log_level = "info"
                 assert!(!out.contains(secret), "{input:?} gave {out:?}");
             }
             assert_eq!(out, expected, "{input:?}");
+
+            let logged = log_url(input);
+            assert!(!logged.contains("SECRET"), "{input:?} logs {logged:?}");
+            for secret in secrets {
+                assert!(!logged.contains(secret), "{input:?} logs {logged:?}");
+            }
         }
     }
 
-    /// The log form has no path, and it keeps the [`redact_url`] guard for an
-    /// ambiguous userinfo.
     #[test]
     fn test_log_url_shows_only_the_scheme_host_and_port() {
         let cases = [
             ("https://alice:SECRET@bn:5052/KEY?token=x#f", "https://bn:5052/"),
-            ("https://bn.example/KEY", "https://bn.example/"),
-            ("https://alice:12/cd@host", "https://***/"),
+            ("https://:s3cret@bn.example/KEY?apikey=k", "https://bn.example/"),
+            ("https://alice:12/cd@host", "<invalid endpoint>"),
             ("alice:SECRET@host", "<invalid endpoint>"),
-            ("not-a-url", "<invalid endpoint>"),
+            ("not a url", "<invalid endpoint>"),
         ];
         for (input, expected) in cases {
             assert_eq!(log_url(input), expected, "{input:?}");
@@ -4569,9 +4581,13 @@ log_level = "info"
                                     let input = format!(
                                         "{scheme}{user}:{password}@{host}{path}{query}{fragment}"
                                     );
-                                    let out = redact_url(&input);
-                                    for secret in &secrets {
-                                        assert!(!out.contains(secret), "{input:?} gave {out:?}");
+                                    for out in [redact_url(&input), log_url(&input)] {
+                                        for secret in &secrets {
+                                            assert!(
+                                                !out.contains(secret),
+                                                "{input:?} gave {out:?}"
+                                            );
+                                        }
                                     }
                                     checked += 1;
                                 }

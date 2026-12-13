@@ -1,6 +1,6 @@
 //! Metric and log labels for beacon node endpoints.
 
-use url::Url;
+use observability::logging::RedactedUrl;
 
 /// `scheme://host:port` with userinfo, path and query stripped — dashboards key on
 /// host, not credentials or request path (issue 8.3 label hygiene).
@@ -10,27 +10,22 @@ use url::Url;
 /// the path is in the label, because a path can hold a token. The label ignores a
 /// name that [`has_valid_node_name`] rejects.
 ///
+/// The host is `unknown` if [`RedactedUrl`] does not show it, because it can be the
+/// user name of a URL with an unescaped password.
+///
 /// ```
 /// let label = beacon::endpoint_label("http://proxy:5052/s3cret#geth");
 /// assert_eq!(label, "http://proxy:5052#geth");
 /// ```
 pub fn endpoint_label(endpoint: &str) -> String {
-    match Url::parse(endpoint) {
-        Ok(mut url) if url.scheme() == "http" || url.scheme() == "https" => {
-            let name = match endpoint.split_once('#') {
-                Some((_, name)) if is_node_name(name) => format!("#{name}"),
-                _ => String::new(),
-            };
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.set_path("");
-            url.set_query(None);
-            url.set_fragment(None);
-            format!("{}{name}", url.as_str().trim_end_matches('/'))
-        }
-        // Unparseable (or non-http) input must not become a label — userinfo
-        // can sit in a raw string that `Url::parse` rejects.
-        _ => "unknown".to_string(),
+    let shown = RedactedUrl(endpoint).to_string();
+    let host = match shown.split_once("://") {
+        Some(("http" | "https", _)) => shown.trim_end_matches('/'),
+        _ => "unknown",
+    };
+    match endpoint.split_once('#') {
+        Some((_, name)) if is_node_name(name) => format!("{host}#{name}"),
+        _ => host.to_string(),
     }
 }
 
@@ -64,11 +59,32 @@ mod tests {
             assert!(has_valid_node_name(&endpoint), "{name}");
         }
         let too_long = "a".repeat(33);
-        for name in ["", "token=s3cret", "a,b", "a b", "a%20b", "é", "geth/", too_long.as_str()] {
+        let unclear = ["a b", "a%20b", "é"];
+        let names = ["", "token=s3cret", "a,b", "geth/", too_long.as_str()];
+        for name in names.into_iter().chain(unclear) {
             let endpoint = format!("{host}/bn-a#{name}");
-            assert_eq!(endpoint_label(&endpoint), host);
+            let expected = if unclear.contains(&name) { "unknown" } else { host };
+            assert_eq!(endpoint_label(&endpoint), expected);
             assert!(!has_valid_node_name(&endpoint), "{name}");
         }
         assert!(has_valid_node_name(host));
+    }
+
+    /// The parser reads the user name of these URLs as the host.
+    #[test]
+    fn a_user_name_is_not_a_part_of_the_label() {
+        for endpoint in [
+            "http://s3user:12/34@bn",
+            "http://s3user:12#34@bn",
+            "http://s3user:12/34@bn/..",
+            "http://s3user:12/34%40bn",
+        ] {
+            assert_eq!(endpoint_label(endpoint), "unknown", "{endpoint}");
+        }
+        assert_eq!(endpoint_label("http://proxy:5052/node@1#geth"), "unknown#geth");
+        assert_eq!(
+            endpoint_label("http://s3user:s3pass@bn:5052/s3path#geth"),
+            "http://bn:5052#geth"
+        );
     }
 }

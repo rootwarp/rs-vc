@@ -256,7 +256,8 @@ roll back with `--allow-unsupported-fork`. Reprobe, replace the BN, or take
 that node out of the pool. `endpoint` is `scheme://host:port` only (no
 credentials, no path). If nodes share one host and port, add a name to each URL:
 `http://proxy:5052/bn-a#geth` has the label `http://proxy:5052#geth`. A name has
-1 to 32 letters, digits, `-` or `_`. A persistent `1` with no `produce_block_v4`
+1 to 32 letters, digits, `-` or `_`. The host is `unknown` if the URL has an `@`, a
+`%` or a character that is not ASCII after the host. A persistent `1` with no `produce_block_v4`
 traffic is still the boot optimistic value.
 
 ### 6. Any increase in signer rejections

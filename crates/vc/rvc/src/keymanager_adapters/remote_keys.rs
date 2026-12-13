@@ -189,13 +189,9 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
         let parsed =
             url::Url::parse(&url).map_err(|e| ImportRemoteKeyError::InvalidUrl(e.to_string()))?;
 
-        match parsed.scheme() {
-            "http" | "https" => {}
-            scheme => {
-                return Err(ImportRemoteKeyError::InvalidUrl(format!(
-                    "must be http:// or https://, got: {scheme}://"
-                )));
-            }
+        // The scheme can be a user name or a secret, so the error does not show it.
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ImportRemoteKeyError::InvalidUrl("must be http:// or https://".into()));
         }
 
         if let Some(ref allowed) = self.allowed_hosts {

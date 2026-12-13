@@ -66,7 +66,7 @@ const DEFAULT_HEALTH_URL: &str = "http://127.0.0.1:9101/metrics";
 struct HealthArgs {
     /// URL to probe
     #[arg(long, default_value = DEFAULT_HEALTH_URL)]
-    url: url::Url,
+    url: String,
 }
 
 #[cfg(feature = "dvt")]
@@ -339,7 +339,7 @@ fn ensure_otlp_http_traces_path(endpoint: String) -> String {
         url.into()
     } else {
         // Pathful input is the exporter URL and is returned unchanged, userinfo
-        // included. Print it only through `redact_endpoint_userinfo_for_log`.
+        // included. Print only `TelemetryConfig::shown_endpoint`.
         endpoint
     }
 }
@@ -350,10 +350,12 @@ fn ensure_otlp_http_traces_path(endpoint: String) -> String {
 /// `bin/rvc`'s `build_tracing_config`.
 fn build_signer_tracing_config(flags: &SignerTracingFlags) -> Option<telemetry::TelemetryConfig> {
     let endpoint = flags.resolve_endpoint()?;
+    let configured_endpoint = Some(endpoint.clone());
     let endpoint = ensure_otlp_http_traces_path(endpoint);
     let sample_rate = flags.resolve_sample_rate();
     Some(telemetry::TelemetryConfig {
         endpoint,
+        configured_endpoint,
         sample_rate,
         service_name: flags
             .resolve_service_name()
@@ -377,47 +379,6 @@ fn warn_if_sample_rate_below_one(sample_rate: f64) {
         } else {
             warn!(sample_rate, "tracing sample_rate is below 1.0; most traces will be dropped");
         }
-    }
-}
-
-/// Log-only view of an OTLP endpoint.
-///
-/// Parses a separate [`url::Url`], clears the entire username and password
-/// (the parser's userinfo, which ends at the last `@` in the authority), then
-/// serializes. Scheme, host, port, path, query, and fragment stay, so
-/// `/v1/traces` remains visible. This value is never written back to
-/// [`telemetry::TelemetryConfig::endpoint`].
-///
-/// Input [`url::Url::parse`] rejects, and that still contains `@`, becomes the
-/// literal `<unparseable>` — the raw string is not echoed.
-fn redact_endpoint_userinfo_for_log(endpoint: &str) -> String {
-    let Ok(mut url) = url::Url::parse(endpoint) else {
-        return unparseable_or_raw(endpoint);
-    };
-    // OTLP endpoints are http(s). Any other scheme that still carries `@`
-    // (`user:s3cret@host` parses as scheme `user`) is not a loggable URL.
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return unparseable_or_raw(endpoint);
-    }
-    if url.username().is_empty() && url.password().is_none() {
-        // No authority userinfo. Keep the caller's string so a path `@` and
-        // other credential-free forms are not rewritten.
-        return endpoint.to_string();
-    }
-    // Drop password before username. An empty username removes userinfo.
-    let _ = url.set_password(None);
-    if url.set_username("").is_err() {
-        return "<unparseable>".to_string();
-    }
-    url.into()
-}
-
-/// `<unparseable>` when `raw` might still hold userinfo; otherwise `raw`.
-fn unparseable_or_raw(raw: &str) -> String {
-    if raw.contains('@') {
-        "<unparseable>".to_string()
-    } else {
-        raw.to_string()
     }
 }
 
@@ -478,7 +439,7 @@ fn init_logging(
             // config even if exporter construction fails (same as bin/rvc).
             eprintln!(
                 "OpenTelemetry tracing config (endpoint: {}, sample_rate: {})",
-                redact_endpoint_userinfo_for_log(&config.endpoint),
+                config.shown_endpoint(),
                 config.sample_rate
             );
             match telemetry::init_tracing(config) {
@@ -496,7 +457,7 @@ fn init_logging(
                     boxed_layers.push(Box::new(trace_id_layer));
                     eprintln!(
                         "OpenTelemetry tracing enabled (endpoint: {})",
-                        redact_endpoint_userinfo_for_log(&config.endpoint)
+                        config.shown_endpoint()
                     );
                     Some(guard)
                 }
@@ -931,12 +892,11 @@ mod tests {
             Ok(_) => panic!("expected Health"),
             Err(e) => panic!("health parses: {e}"),
         };
-        assert_eq!(health_url(&["rvc-signer", "health"]).as_str(), "http://127.0.0.1:9101/metrics");
+        assert_eq!(health_url(&["rvc-signer", "health"]), "http://127.0.0.1:9101/metrics");
         assert_eq!(
-            health_url(&["rvc-signer", "health", "--url", "http://10.0.0.3:9200/metrics"]).port(),
-            Some(9200)
+            health_url(&["rvc-signer", "health", "--url", "http://10.0.0.3:9200/metrics"]),
+            "http://10.0.0.3:9200/metrics"
         );
-        assert!(super::Cli::try_parse_from(["rvc-signer", "health", "--url", "nope"]).is_err());
         assert_eq!(super::DEFAULT_HEALTH_URL, "http://127.0.0.1:9101/metrics");
         assert_eq!(signer_server::config::DEFAULT_METRICS_ADDRESS, "127.0.0.1:9101");
     }
@@ -1216,9 +1176,12 @@ mod tests {
         let init_fn_end = src[init_fn..].find("\nfn spawn_log_reload_handler").expect("next fn");
         let init_body = &src[init_fn..init_fn + init_fn_end];
         assert_eq!(
-            init_body.matches("redact_endpoint_userinfo_for_log(&config.endpoint)").count(),
-            2,
-            "pre-init and enabled eprintln lines must redact endpoint userinfo"
+            [
+                init_body.matches("config.shown_endpoint()").count(),
+                init_body.matches("config.endpoint").count(),
+            ],
+            [2, 0],
+            "pre-init and enabled eprintln lines must redact the endpoint"
         );
 
         let parsed = super::Cli::try_parse_from([
@@ -1532,30 +1495,6 @@ mod tests {
                     "{}: TelemetryConfig service name",
                     row.label
                 );
-                let logged = super::redact_endpoint_userinfo_for_log(&config.endpoint);
-                assert!(
-                    !logged.contains("s3cret")
-                        && !logged.contains("user")
-                        && !logged.contains("pass"),
-                    "{}: eprintln leaked userinfo: {logged}",
-                    row.label
-                );
-                if config.endpoint.contains('@') {
-                    let authority = logged
-                        .split_once("://")
-                        .map(|(_, rest)| rest)
-                        .unwrap_or(logged.as_str())
-                        .split(['/', '?', '#'])
-                        .next()
-                        .unwrap_or("");
-                    assert!(
-                        !authority.contains('@') && logged.contains("/v1/traces"),
-                        "{}: log URL must drop authority userinfo and keep the traces path: {logged}",
-                        row.label
-                    );
-                } else {
-                    assert_eq!(logged, config.endpoint, "{}: credential-free endpoint", row.label);
-                }
                 let warned = capture_sample_rate_warn(config.sample_rate);
                 match row.expect_warn {
                     Some(needle) => {
@@ -1588,44 +1527,12 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            super::redact_endpoint_userinfo_for_log("http://user:s3cret@jaeger:4318/v1/traces"),
-            "http://jaeger:4318/v1/traces"
-        );
-        assert_eq!(
-            super::redact_endpoint_userinfo_for_log("http://jaeger:4318/v1/traces"),
-            "http://jaeger:4318/v1/traces"
-        );
-        assert_eq!(super::redact_endpoint_userinfo_for_log("user:s3cret@host"), "<unparseable>");
-        let unparseable = super::redact_endpoint_userinfo_for_log("user:pass@s3cret");
-        assert_eq!(unparseable, "<unparseable>");
-        assert!(
-            !unparseable.contains("user")
-                && !unparseable.contains("pass")
-                && !unparseable.contains("s3cret")
-                && !unparseable.contains('@')
-        );
-        assert_eq!(
-            super::redact_endpoint_userinfo_for_log("http://jaeger:4318/path@not-userinfo"),
-            "http://jaeger:4318/path@not-userinfo"
-        );
-
-        // Pathful branch returns the original string (exporter contract). The
-        // log URL is a second parse that drops userinfo at the last authority `@`.
-        let pathful = "http://user:s3cret@gateway:4318/otlp/v1/traces?q=1#frag";
-        assert_eq!(super::ensure_otlp_http_traces_path(pathful.to_string()), pathful);
-        assert_eq!(
-            super::redact_endpoint_userinfo_for_log(pathful),
-            "http://gateway:4318/otlp/v1/traces?q=1#frag"
-        );
-        let multi_at = "http://user:s3cret@pass@gateway:4318/otlp/v1/traces";
-        assert_eq!(super::ensure_otlp_http_traces_path(multi_at.to_string()), multi_at);
-        let multi_logged = super::redact_endpoint_userinfo_for_log(multi_at);
-        assert_eq!(multi_logged, "http://gateway:4318/otlp/v1/traces");
-        assert!(
-            !multi_logged.contains("user")
-                && !multi_logged.contains("pass")
-                && !multi_logged.contains("s3cret")
-        );
+        // Pathful branch returns the original string (exporter contract).
+        for pathful in [
+            "http://user:s3cret@gateway:4318/otlp/v1/traces?q=1#frag",
+            "http://user:s3cret@pass@gateway:4318/otlp/v1/traces",
+        ] {
+            assert_eq!(super::ensure_otlp_http_traces_path(pathful.to_string()), pathful);
+        }
     }
 }

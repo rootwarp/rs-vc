@@ -1035,3 +1035,26 @@ The validator client (`rvc`) `/metrics` endpoint now encodes OpenMetrics 1.0.0 t
 - `scripts/devnet_report.py` and `scripts/devnet_scorecard.py` parse both OpenMetrics 1.0.0 and Prometheus text 0.0.4.
 
 Prometheus scrapes and alerts that match sample names keep working without changes. Custom text scrapers that check `Content-Type` or parse `# TYPE <name>_total counter` must accept OpenMetrics 1.0.0.
+
+## Logs and errors: a URL shows only its scheme, host and port
+
+In a log line, in an error and on stderr, `rvc` and `rvc-signer` now show a URL as `scheme://host[:port]/`, or as `<invalid endpoint>` (#669). The user name, the password, the path, the query and the fragment do not show, because each can hold a secret. These texts change:
+
+- The startup lines `OpenTelemetry tracing config (endpoint: …)` and `OpenTelemetry tracing enabled (endpoint: …)`. `rvc` printed the full `--tracing-endpoint`, with its credentials. `rvc-signer` printed the path and the query. Both now print, for example, `http://jaeger:4318/` and not `http://jaeger:4318/v1/traces`. The exporter still sends to the full URL.
+- The startup warning `Failed to initialize OpenTelemetry tracing`. It quoted a refused `--tracing-endpoint`.
+- The `rvc` config errors for a beacon node or proposer node URL that does not start with `http://` or `https://`. They showed the path.
+- The errors of `rvc health` and `rvc-signer health`. They showed the path and the query of `--url`. A malformed `--url` now fails as a failed probe, with exit code 1. Before, it was a usage error with exit code 2 and the full value.
+- The warning `builder preference entry rejected`. It showed the full builder URL.
+- The error of `POST /eth/v1/remotekeys` for a URL that is not `https` or `http`. It showed the scheme, which is the user name in `user:password@host`. It is now `Unsupported URL scheme`.
+
+A URL shows as `<invalid endpoint>` if `rvc` cannot be sure that the host is not a part of the credentials. In `https://user:12/34@host`, for example, the parser reads `user` as the host. These URLs show as `<invalid endpoint>`, also if they work:
+
+- A URL with an `@`, a `%`, a `\`, a space or a character that is not ASCII after the host, for example `http://proxy:5052/node@1` and `http://proxy:5052/a%20b`.
+- A URL with a scheme other than `http`, `https` and `grpc`.
+- A URL without exactly two slashes after the scheme, for example `https:/host`.
+
+The requests to these URLs do not change. For such a beacon node URL, the host in the metric labels `endpoint` and `bn` is now `unknown`, because it could be a user name. A `#name` stays in the label, for example `unknown#geth`. To get the host back, remove these characters from the URL.
+
+`GET /eth/v1/remotekeys` does not change. Its `url` has no credentials and no query, but it keeps the path, because a client needs the path of a Web3Signer behind a path prefix. Do not put a token in the path of `--remote-signer-url`.
+
+Operator action: if a log rule or a script matches the path in one of these texts, change it to match the host and the port. If `rvc` ran with credentials in `--tracing-endpoint`, change them, because stderr has them.

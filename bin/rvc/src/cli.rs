@@ -149,7 +149,7 @@ pub enum Commands {
     Health {
         /// URL to probe
         #[arg(long, default_value = commands::health::DEFAULT_URL)]
-        url: url::Url,
+        url: String,
     },
 }
 
@@ -276,7 +276,7 @@ pub async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             // build_tracing_config — that path is silent).
             if let Some(ref tc) = tracing_config {
                 warn_if_sample_rate_below_one(tc.sample_rate);
-                warn_if_insecure_remote_tracing_endpoint(&tc.endpoint);
+                warn_if_insecure_remote_tracing_endpoint(tc);
             }
 
             info!(
@@ -1048,14 +1048,12 @@ metrics_port = 9090
     fn test_health_defaults_to_the_livez_route_on_the_metrics_port() {
         let cli = Cli::try_parse_from(["rvc", "health"]).expect("health parses");
         let Commands::Health { url } = cli.command else { panic!("expected Health") };
-        assert_eq!(url.as_str(), "http://127.0.0.1:8080/livez");
+        assert_eq!(url, "http://127.0.0.1:8080/livez");
 
         let cli = Cli::try_parse_from(["rvc", "health", "--url", "http://10.0.0.2:9000/health"])
             .expect("health --url parses");
         let Commands::Health { url } = cli.command else { panic!("expected Health") };
-        assert_eq!(url.path(), "/health");
-
-        assert!(Cli::try_parse_from(["rvc", "health", "--url", "not a url"]).is_err());
+        assert_eq!(url, "http://10.0.0.2:9000/health");
     }
 
     #[test]

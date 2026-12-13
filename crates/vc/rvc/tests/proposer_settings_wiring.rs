@@ -320,7 +320,7 @@ fn proposer_pool_rejects_a_non_http_url() {
     };
     assert_eq!(
         err.to_string(),
-        "invalid beacon URL: failed to create proposer BnManager: invalid endpoint: endpoint must use http or https scheme: ftp://127.0.0.1:1/"
+        "invalid beacon URL: failed to create proposer BnManager: invalid endpoint: endpoint must use http or https scheme: <invalid endpoint>"
     );
 }
 

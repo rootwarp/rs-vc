@@ -159,7 +159,7 @@ event — so you grep one of them and get the whole trace.
 | `pubkey` | Validator public key — **always truncated** `0x{first10}...{last8}`. |
 | `duty` | What kind of duty: `attestation` / `block` / `aggregate` / `sync_committee` / `sync_contribution` / `validator_registration` / `voluntary_exit`. |
 | `request_id` | UUID correlating one signing / API request end to end, **including the :9000 hop** (§4). |
-| `bn_url` | Beacon-node URL — **always redacted** (`***:***@host`, credentials stripped). |
+| `bn_url` | Beacon-node URL — **always redacted** to `scheme://host[:port]/`, or `<invalid endpoint>`. |
 | `head` | Attested head root — truncated `0x{first10hex}...{last8hex}`. |
 | `block_root` | Proposed block root — truncated, same form. |
 | `time_into_slot` | Nimbus-style timing signal (ms into the slot) on publish / slot-tick lines. |
@@ -171,8 +171,9 @@ event — so you grep one of them and get the whole trace.
   `crypto::logging::TruncatedPubkey`). The full key never appears.
 - **`bn_url` and any endpoint show only `scheme://host[:port]/`** (via
   `observability::logging::RedactedUrl`). The user name, the password, the path, the query
-  and the fragment never appear in a log line, and an endpoint that is not a URL with a host
-  shows as `<invalid endpoint>`. Search the logs by host and port. If nodes share one host,
+  and the fragment never appear in a log line. An endpoint that is not an `http`, `https` or
+  `grpc` URL with a host shows as `<invalid endpoint>`. So does a URL with an `@`, a `%` or a
+  character that is not ASCII after the host. Search the logs by host and port. If nodes share one host,
   use `bn_index`, the place of the node in the configured list, which starts at 0.
 - **Roots / signatures are truncated** to `0x{first10hex}...{last8hex}` (via
   `TruncatedRoot`); a full signing root or signature is never logged.

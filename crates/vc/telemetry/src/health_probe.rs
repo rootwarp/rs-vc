@@ -16,6 +16,7 @@ pub enum ProbeError {
     /// No complete response arrived within the time limit.
     Timeout(Duration),
     /// The request failed before a status arrived (for example, connection refused).
+    /// The error has no URL, because a URL can hold a credential.
     Request(reqwest::Error),
     /// The server answered with a status that is not 2xx.
     Status(reqwest::StatusCode),
@@ -52,12 +53,11 @@ impl std::error::Error for ProbeError {}
 /// # async fn demo() -> Result<(), rvc_telemetry::health_probe::ProbeError> {
 /// use rvc_telemetry::health_probe::{probe, DEFAULT_TIMEOUT};
 ///
-/// let url = reqwest::Url::parse("http://127.0.0.1:8080/livez").expect("static URL");
-/// probe(&url, DEFAULT_TIMEOUT).await?;
+/// probe("http://127.0.0.1:8080/livez", DEFAULT_TIMEOUT).await?;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn probe(url: &reqwest::Url, timeout: Duration) -> Result<(), ProbeError> {
+pub async fn probe(url: &str, timeout: Duration) -> Result<(), ProbeError> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(timeout)
@@ -65,11 +65,11 @@ pub async fn probe(url: &reqwest::Url, timeout: Duration) -> Result<(), ProbeErr
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(ProbeError::Request)?;
-    let response = client.get(url.clone()).send().await.map_err(|err| {
+    let response = client.get(url).send().await.map_err(|err| {
         if err.is_timeout() {
             ProbeError::Timeout(timeout)
         } else {
-            ProbeError::Request(err)
+            ProbeError::Request(err.without_url())
         }
     })?;
     let status = response.status();
@@ -118,8 +118,8 @@ mod tests {
         listener.local_addr().expect("local_addr")
     }
 
-    fn url(addr: SocketAddr, path: &str) -> reqwest::Url {
-        reqwest::Url::parse(&format!("http://{addr}{path}")).expect("url")
+    fn url(addr: SocketAddr, path: &str) -> String {
+        format!("http://{addr}{path}")
     }
 
     const SHORT: Duration = Duration::from_millis(300);
@@ -184,5 +184,17 @@ mod tests {
     fn test_default_timeout_fits_inside_the_docker_healthcheck_timeout() {
         assert!(DEFAULT_TIMEOUT <= Duration::from_secs(4), "{DEFAULT_TIMEOUT:?}");
         assert!(DEFAULT_TIMEOUT > Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn probe_error_does_not_show_the_url() {
+        let refused = format!("http://s3user:s3pass@{}/s3path?token=s3query", closed_port());
+        for url in [refused.as_str(), "http://s3user:s3pass@[::1", "s3user:s3pass@host", "s3token"]
+        {
+            let err = probe(url, SHORT).await.expect_err("The probe must fail.");
+            let text = format!("{err} {err:?}");
+            assert!(text.contains("health probe request failed: "), "{text}");
+            assert!(!text.contains("s3"), "{url}: {text}");
+        }
     }
 }

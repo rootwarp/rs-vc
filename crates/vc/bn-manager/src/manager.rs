@@ -6936,7 +6936,7 @@ mod tests {
 
     /// Gate 3 (high-risk redaction): the `bn.attempt` span's `bn_url` field MUST redact
     /// URL credentials. Capturing the span's creation attributes, a credentialed endpoint
-    /// renders via RedactedUrl with no `user:pass@` reaching the log.
+    /// renders via RedactedUrl with no `user:pass@`, path or query reaching the log.
     #[test]
     fn attempt_span_redacts_bn_url_credentials() {
         use std::sync::Mutex;
@@ -6970,18 +6970,18 @@ mod tests {
         let cap = Cap::default();
         let subscriber = tracing_subscriber::registry().with(cap.clone());
         tracing::subscriber::with_default(subscriber, || {
-            let _span = tracing::info_span!(
-                "bn.attempt",
-                bn_url = %RedactedUrl("http://user:pass@localhost:5052")
-            );
+            for url in [
+                "http://user:pass@localhost:5052",
+                "http://:s3pass@localhost:5052",
+                "http://localhost:5052/s3path",
+                "http://localhost:5052/?token=s3query",
+            ] {
+                let _span = tracing::info_span!("bn.attempt", bn_url = %RedactedUrl(url));
+            }
         });
 
         let captured = cap.0.lock().unwrap();
-        assert!(captured.contains("bn_url"), "bn_url field not captured: {captured}");
-        assert!(
-            !captured.contains("user:pass"),
-            "credentials leaked into the bn_url log field: {captured}"
-        );
+        assert_eq!(captured.as_str(), " bn_url=http://localhost:5052/".repeat(4));
     }
 
     // -- Construction tests --

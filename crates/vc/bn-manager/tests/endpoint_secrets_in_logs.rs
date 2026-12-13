@@ -166,6 +166,6 @@ fn an_invalid_scheme_error_shows_no_secret_part_of_the_endpoint() {
         BnManager::for_test(BnManagerConfig::new(vec![endpoint])).err().expect("ftp must fail.");
 
     let text = format!("{err} {err:?}");
-    assert!(text.contains("ftp://bn.example/"), "{text}");
+    assert!(text.contains("http or https scheme: <invalid endpoint>"), "{text}");
     assert!(SECRETS.iter().all(|secret| !text.contains(secret)), "{text}");
 }

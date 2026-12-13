@@ -17,8 +17,9 @@ pub enum UrlValidationError {
     InvalidUrl(String),
     #[error("HTTP not allowed without --allow-insecure-remote-signer flag")]
     HttpNotAllowed,
-    #[error("Unsupported URL scheme: {0}")]
-    UnsupportedScheme(String),
+    /// The text does not have the scheme, because it can be a user name or a secret.
+    #[error("Unsupported URL scheme")]
+    UnsupportedScheme,
     #[error("URL has no host")]
     NoHost,
     #[error("Private/reserved IP not allowed: {0}")]
@@ -60,9 +61,7 @@ pub fn validate_remote_signer_url(
         "http" => {
             return Err(UrlValidationError::HttpNotAllowed);
         }
-        scheme => {
-            return Err(UrlValidationError::UnsupportedScheme(scheme.to_string()));
-        }
+        _ => return Err(UrlValidationError::UnsupportedScheme),
     }
 
     match url.host() {
@@ -324,10 +323,16 @@ mod tests {
     fn test_file_scheme_rejected() {
         let result = validate_remote_signer_url("file:///etc/passwd", false);
         assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            UrlValidationError::UnsupportedScheme(ref s) if s == "file"
-        ));
+        assert!(matches!(result.unwrap_err(), UrlValidationError::UnsupportedScheme));
+    }
+
+    /// The scheme can be a user name or a secret, so no error shows it.
+    #[test]
+    fn test_the_error_does_not_show_the_scheme() {
+        for url in ["s3token:x@signer.example:9000", "s3token://signer.example"] {
+            let err = validate_remote_signer_url(url, true).expect_err("no http scheme");
+            assert!(!err.to_string().contains("s3token"), "{err}");
+        }
     }
 
     #[test]

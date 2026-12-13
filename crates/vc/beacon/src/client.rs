@@ -270,7 +270,7 @@ impl BeaconClient {
         if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
             return Err(BeaconError::InvalidUrl(format!(
                 "endpoint must start with http:// or https://: {}",
-                RedactedUrl(endpoint)
+                RedactedUrl(&config.endpoint)
             )));
         }
 
@@ -480,7 +480,7 @@ impl BeaconClient {
     /// Performs a GET request with retry logic.
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, BeaconError> {
         let url = self.resolve_url(path)?;
-        self.execute_with_retry("GET", &url, || async {
+        self.execute_with_retry("GET", || async {
             Self::traced(self.client.get(&url)).send().await
         })
         .await
@@ -502,7 +502,7 @@ impl BeaconClient {
                 "HTTP request body"
             );
         }
-        self.execute_with_retry("POST", &url, || async {
+        self.execute_with_retry("POST", || async {
             Self::traced(self.client.post(&url).json(body)).send().await
         })
         .await
@@ -724,7 +724,6 @@ impl BeaconClient {
         let response = self
             .execute_with_retry_raw(
                 "GET",
-                &url,
                 || async {
                     Self::traced(
                         self.client
@@ -784,7 +783,6 @@ impl BeaconClient {
                     let fallback_response = self
                         .execute_with_retry_raw(
                             "GET",
-                            &url,
                             || async {
                                 Self::traced(
                                     self.client
@@ -846,7 +844,6 @@ impl BeaconClient {
         let response = self
             .execute_with_retry_raw(
                 "POST",
-                &url,
                 || {
                     let body_bytes = body_bytes.clone();
                     let url = url.clone();
@@ -1116,7 +1113,6 @@ impl BeaconClient {
 
         self.execute_with_retry_raw(
             "POST",
-            &url,
             || {
                 let cv = cv.clone();
                 let body = body.clone();
@@ -1217,7 +1213,6 @@ impl BeaconClient {
 
         self.execute_with_retry_raw(
             "POST",
-            &url,
             || {
                 let cv = cv.clone();
                 let url = url.clone();
@@ -1292,7 +1287,6 @@ impl BeaconClient {
 
         self.execute_with_retry_raw(
             "GET",
-            &url,
             || async { Self::traced(self.client.get(&url)).send().await },
             move |response| async move {
                 let status = response.status();
@@ -1702,7 +1696,6 @@ impl BeaconClient {
 
         self.execute_with_retry_raw(
             "POST",
-            &url,
             || {
                 let body_bytes = body_bytes.clone();
                 let url = url.clone();
@@ -1910,7 +1903,7 @@ impl BeaconClient {
         let span = tracing::info_span!(
             "beacon.submit_attestations",
             http.method = "POST",
-            http.url = %RedactedUrl(&url),
+            http.url = %RedactedUrl(self.endpoint()),
             http.status_code = tracing::field::Empty,
         );
 
@@ -1929,7 +1922,6 @@ impl BeaconClient {
 
         self.execute_with_retry_raw(
             "POST",
-            &url,
             || {
                 let url = url.clone();
                 async move {
@@ -1998,7 +1990,6 @@ impl BeaconClient {
     async fn execute_with_retry<F, Fut, T>(
         &self,
         http_method: &str,
-        url: &str,
         request_fn: F,
     ) -> Result<T, BeaconError>
     where
@@ -2006,15 +1997,11 @@ impl BeaconClient {
         Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
         T: DeserializeOwned,
     {
-        let endpoint = url.split('?').next().unwrap_or(url).to_string();
         let method = http_method.to_string();
-        let url_owned = url.to_string();
         let max_body_bytes = self.config.max_body_bytes;
 
-        self.execute_with_retry_raw(http_method, url, request_fn, move |response| {
-            let endpoint = endpoint.clone();
+        self.execute_with_retry_raw(http_method, request_fn, move |response| {
             let method = method.clone();
-            let url_owned = url_owned.clone();
             async move {
                 let status = response.status();
                 if !status.is_success() {
@@ -2025,8 +2012,8 @@ impl BeaconClient {
                 let body = read_body_capped(response, max_body_bytes).await?;
                 debug!(
                     method = %method,
-                    endpoint = %RedactedUrl(&endpoint),
-                    bn_url = %RedactedUrl(&url_owned),
+                    endpoint = %RedactedUrl(self.endpoint()),
+                    bn_url = %RedactedUrl(self.endpoint()),
                     status_code = status.as_u16(),
                     response_size_bytes = body.len(),
                     "HTTP response received"
@@ -2073,7 +2060,6 @@ impl BeaconClient {
 
         self.execute_with_retry_gated(
             "POST",
-            &url,
             gate,
             || {
                 let pairs = header_pairs.clone();
@@ -2110,7 +2096,6 @@ impl BeaconClient {
     async fn execute_with_retry_raw<F, Fut, H, HFut, T>(
         &self,
         http_method: &str,
-        url: &str,
         request_fn: F,
         on_response: H,
     ) -> Result<T, BeaconError>
@@ -2120,7 +2105,7 @@ impl BeaconClient {
         H: Fn(reqwest::Response) -> HFut,
         HFut: std::future::Future<Output = Result<T, BeaconError>>,
     {
-        self.execute_with_retry_gated(http_method, url, None, request_fn, on_response).await
+        self.execute_with_retry_gated(http_method, None, request_fn, on_response).await
     }
 
     /// [`Self::execute_with_retry_raw`] that starts each HTTP attempt, also
@@ -2130,7 +2115,6 @@ impl BeaconClient {
     async fn execute_with_retry_gated<F, Fut, H, HFut, T>(
         &self,
         http_method: &str,
-        url: &str,
         gate: Option<&(dyn Fn() -> bool + Sync)>,
         request_fn: F,
         on_response: H,
@@ -2144,11 +2128,12 @@ impl BeaconClient {
         let span = tracing::info_span!(
             "beacon.http",
             http.method = %http_method,
-            http.url = %RedactedUrl(url),
+            http.url = %RedactedUrl(self.endpoint()),
             http.status_code = tracing::field::Empty,
         );
         let mut last_error = None;
-        let endpoint = url.split('?').next().unwrap_or(url);
+        // As configured: the request URL has lost the text after a `#`.
+        let endpoint = self.endpoint();
 
         let policy = self.retry_policy();
         for attempt in 0..=policy.max_retries {
@@ -2158,7 +2143,7 @@ impl BeaconClient {
                     endpoint = %RedactedUrl(endpoint),
                     attempt = attempt,
                     backoff_ms = backoff.as_millis() as u64,
-                    bn_url = %RedactedUrl(url),
+                    bn_url = %RedactedUrl(self.endpoint()),
                     "Retrying HTTP request"
                 );
                 tokio::time::sleep(backoff).await;
@@ -2244,7 +2229,7 @@ impl BeaconClient {
                         debug!(
                             method = http_method,
                             endpoint = %RedactedUrl(endpoint),
-                            bn_url = %RedactedUrl(url),
+                            bn_url = %RedactedUrl(self.endpoint()),
                             status_code = status.as_u16(),
                             latency_ms = latency_ms,
                             "HTTP response received"
@@ -2903,6 +2888,16 @@ mod tests {
         let config = BeaconClientConfig::new("ftp://localhost:5052");
         let result = BeaconClient::for_test(config);
         assert!(matches!(result, Err(BeaconError::InvalidUrl(_))));
+    }
+
+    /// `request_base` cuts the text at the `#` of this password.
+    #[test]
+    fn test_invalid_scheme_error_does_not_show_the_user() {
+        for scheme in ["HTTP", "ftp"] {
+            let config = BeaconClientConfig::new(format!("{scheme}://s3user:12#34@bn.example"));
+            let error = BeaconClient::for_test(config).err().expect("not http:// or https://");
+            assert!(!error.to_string().contains("s3user"), "{error}");
+        }
     }
 
     #[test]

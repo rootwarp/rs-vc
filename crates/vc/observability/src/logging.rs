@@ -38,8 +38,18 @@ impl std::fmt::Display for TruncatedPubkey<'_> {
 ///
 /// The user name, the password, the path, the query and the fragment can each
 /// hold a secret, so none of them is shown. An input that does not parse, or
-/// that has no host, shows as `<invalid endpoint>`. Two nodes behind one host
-/// have the same text: a log site that must tell them apart adds `bn_index`.
+/// that has no host, shows as `<invalid endpoint>`. So does an input with:
+///
+/// - a scheme other than `http`, `https` and `grpc`, because it can be a secret;
+/// - no host directly after the `://`;
+/// - an `@`, a `%`, a `\` or a character that is not visible ASCII after the
+///   host, because a password can end there that the parser reads as a port and
+///   a path;
+/// - a `%` in the host.
+///
+/// Give the text as the operator wrote it. A URL that was parsed, joined or cut
+/// can have lost the `@`. Two nodes behind one host have the same text: a log
+/// site that must tell them apart adds `bn_index`.
 ///
 /// ```
 /// use rvc_observability::logging::RedactedUrl;
@@ -52,9 +62,9 @@ pub struct RedactedUrl<'a>(pub &'a str);
 
 impl std::fmt::Display for RedactedUrl<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let parsed = url::Url::parse(self.0).ok();
+        let parsed = url::Url::parse(self.0).ok().filter(|_| has_clear_authority(self.0));
         let Some((url, host)) = parsed.as_ref().and_then(|url| {
-            let host = url.host_str().filter(|host| !host.is_empty())?;
+            let host = url.host_str().filter(|host| !host.is_empty() && !host.contains('%'))?;
             Some((url, host))
         }) else {
             return f.write_str("<invalid endpoint>");
@@ -65,6 +75,24 @@ impl std::fmt::Display for RedactedUrl<'_> {
         }
         f.write_str("/")
     }
+}
+
+/// Whether the parser can read only the host as the host of `raw`.
+///
+/// This reads the raw text, because the parser changes it: `..` removes a path
+/// segment together with its `@`, a tab or a newline disappears, and
+/// `https:/x` and `https:///x` get the host `x`.
+fn has_clear_authority(raw: &str) -> bool {
+    // The parser also removes these characters around a URL.
+    let raw = raw.trim_matches(|c: char| c <= ' ');
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let after_host = rest.find(['/', '\\', '?', '#']).map_or("", |end| &rest[end..]);
+    ["http", "https", "grpc"].iter().any(|shown| scheme.eq_ignore_ascii_case(shown))
+        && !rest.starts_with('/')
+        && !raw.contains(['\t', '\n', '\r'])
+        && after_host.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '@' | '%' | '\\'))
 }
 
 /// Displays a 32-byte root / signature / hash as `0x{first10hex}...{last8hex}`.
@@ -528,6 +556,17 @@ mod tests {
         for (input, secrets) in cases {
             assert_redacted(input, "<invalid endpoint>", secrets);
         }
+    }
+
+    /// A raw `/`, `?`, `#` or `\\` in a password ends the authority early. The
+    /// parser then reads the user name as the host.
+    #[test]
+    fn test_redacted_url_hides_an_ambiguous_userinfo() {
+        for delimiter in ['/', '?', '#', '\\'] {
+            let input = format!("https://s3user:12{delimiter}s3pass@bn.example");
+            assert_redacted(&input, "<invalid endpoint>", &["s3user", "12", "s3pass"]);
+        }
+        assert_redacted("grpc://s3token%40signer:9000", "<invalid endpoint>", &["s3token"]);
     }
 
     // --- TruncatedRoot tests ---
