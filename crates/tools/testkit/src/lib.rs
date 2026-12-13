@@ -23,6 +23,8 @@
 //!   `anchor-fetch` output directory, with `anchor.json` as its commit marker. Only tests load
 //!   an anchor this way, so a tool that links this crate without the feature does not link the
 //!   loader.
+//! - `checkpoint_server` (feature `checkpoint-server`): loopback checkpoint providers for tests,
+//!   honest or with one fault.
 //!
 //! The crate never links `cl-sync`: replay reads `anchor-fetch`'s output directory instead.
 
@@ -37,6 +39,9 @@ pub mod replay;
 /// Scriptable, JWT-authenticated loopback Engine API fixture (dev-dependencies only).
 #[cfg(feature = "mock-el")]
 pub mod mock_el;
+
+#[cfg(feature = "checkpoint-server")]
+pub mod checkpoint_server;
 
 /// Epoch-aligned checkpoint comparison and soak records.
 #[cfg(feature = "soak")]

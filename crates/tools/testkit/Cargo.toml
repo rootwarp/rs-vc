@@ -51,6 +51,11 @@ replay = ["dep:crypto-bls", "dep:state-transition"]
 # Scriptable loopback Engine API fixture; consumers opt in from dev-dependencies only.
 mock-el = ["dep:engine-api", "dep:hmac", "dep:sha2-hmac", "dep:base64", "hyper/server"]
 
+# Loopback checkpoint providers with one injected fault each (`checkpoint_server`); consumers opt in
+# from dev-dependencies only. It implies `test-support`, so scripts/check-testkit-features.sh also
+# refuses a service that links it. It runs the transition without BLS: no `crypto-bls`.
+checkpoint-server = ["test-support", "dep:state-transition"]
+
 # Offline-testable soak tooling and QueryService adapter. Does not link service crates.
 soak = ["dep:prometheus-client", "dep:ipc", "dep:ethswarm-proto", "dep:tonic", "dep:tokio-stream", "tokio/fs", "tokio/io-util", "tokio/io-std"]
 
@@ -70,7 +75,7 @@ network-config = { workspace = true }
 # In-process BLS for genesis replay (`crypto-bls` verify + aggregate), feature `replay` only.
 # Sign stays off this crate: scripts/check-bls-features.sh allows `test-vectors` on spec-tests only.
 crypto-bls = { workspace = true, optional = true, features = ["verify", "aggregate"] }
-# The pure Gloas transition, feature `replay` only. `testing` is a dev-dependency only.
+# The pure Gloas transition, features `replay` and `checkpoint-server` only. `testing` is a dev-dependency only.
 state-transition = { workspace = true, optional = true }
 # `max_compressed_len`, the gossip snappy bound.
 p2p-wire = { workspace = true }
@@ -99,7 +104,7 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true, optional = true }
 
 [dev-dependencies]
-testkit = { path = ".", features = ["test-support", "replay", "mock-el", "soak"] }
+testkit = { path = ".", features = ["test-support", "replay", "mock-el", "checkpoint-server", "soak"] }
 tempfile = { workspace = true }
 # The replay fixture chain (tests/support/chain.rs): real validator keys and the test inputs
 # (`genesis_state`, `bid_for_state`). `testing` is dev-only (scripts/check-stf-testing.sh).

@@ -49,6 +49,8 @@ getrandom = { workspace = true }
 ipc = { workspace = true, features = ["testkit"] }
 # Fixture beacon nodes: plain HTTP/1.1 on 127.0.0.1.
 hyper = { workspace = true, features = ["server", "http1"] }
+# tests/checkpoint_providers.rs: the real fetch against the fixture checkpoint providers.
+testkit = { workspace = true, features = ["checkpoint-server"] }
 ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true }
 milhouse = { workspace = true }
