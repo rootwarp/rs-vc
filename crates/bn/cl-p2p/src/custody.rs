@@ -1,20 +1,24 @@
-//! The custody column subnets: cl-chain's `WatchSubscriptions` body (`ethswarm.chain.v1`)
-//! names the node's custody columns and the fork digests to join them under, and
-//! [`subscribe`] joins exactly their `data_column_sidecar_{subnet_id}` topics on the ignore-all
-//! gossipsub ([`IgnoreAll::subscribe`]), which reports IGNORE for their messages like for every
-//! other topic.
+//! The subnets of the node: cl-chain's `WatchSubscriptions` body (`ethswarm.chain.v1`)
+//! names the node's custody columns, its attestation subnets and the fork digests to join them
+//! under, and [`subscribe`] joins exactly their `data_column_sidecar_{subnet_id}` and
+//! `beacon_attestation_{subnet_id}` topics on the ignore-all gossipsub
+//! ([`IgnoreAll::subscribe`]), which reports IGNORE for their messages like for every other
+//! topic. The attestation subnets are also what peers are told, in the MetaData
+//! ([`CustodySubscriptions::metadata`]) and in the ENR ([`CustodySubscriptions::attnets`]).
 //!
 //! The body is checked before anything is subscribed ([`CustodySubscriptions::from_chain`]): at
 //! most `NUMBER_OF_COLUMNS` columns, each below it and listed once, and at most
 //! [`MAX_FORK_DIGESTS`] distinct 4-byte digests. The subnet of a column is
-//! `compute_subnet_for_data_column_sidecar` (`fulu/p2p-interface.md`). The body's `attnets` and
-//! `syncnets` are not custody and are not read here.
+//! `compute_subnet_for_data_column_sidecar` (`fulu/p2p-interface.md`). The attestation subnets
+//! are each below `ATTESTATION_SUBNET_COUNT` and listed once; a cl-chain from before they were
+//! sent has none. The body's `syncnets` are not read here.
 
 use crate::gossip::{GossipError, IgnoreAll};
 use consensus_types::das::{compute_subnet_for_data_column_sidecar, NUMBER_OF_COLUMNS};
 use ethswarm_proto::chain as pb;
+use p2p_wire::gossip::topic::ATTESTATION_SUBNET_COUNT;
 use p2p_wire::gossip::{GossipKind, GossipTopic};
-use p2p_wire::rpc::messages::ForkDigest;
+use p2p_wire::rpc::messages::{ForkDigest, MetaDataV3};
 use std::collections::BTreeSet;
 
 /// Fork digests one body may name: the current one and each digest whose change comes within
@@ -36,6 +40,12 @@ pub enum CustodyError {
     /// A column listed twice.
     #[error("custody column {0} is listed twice")]
     DuplicateColumn(u64),
+    /// An attestation subnet not below `ATTESTATION_SUBNET_COUNT`.
+    #[error("attestation subnet {0} is not below {ATTESTATION_SUBNET_COUNT}")]
+    AttnetOutOfRange(u32),
+    /// An attestation subnet listed twice.
+    #[error("attestation subnet {0} is listed twice")]
+    DuplicateAttnet(u32),
     /// No fork digest: nothing to join the subnets under.
     #[error("no fork digest")]
     NoForkDigest,
@@ -50,10 +60,14 @@ pub enum CustodyError {
     DuplicateForkDigest,
 }
 
-/// The custody columns and fork digests of one checked `WatchSubscriptions` body.
+/// The custody columns, attestation subnets and fork digests of one checked `WatchSubscriptions`
+/// body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustodySubscriptions {
     columns: BTreeSet<u64>,
+    /// Bit `i` is subnet `i`.
+    attnets: u64,
+    metadata_seq: u64,
     fork_digests: Vec<ForkDigest>,
 }
 
@@ -82,6 +96,16 @@ impl CustodySubscriptions {
                 return Err(CustodyError::DuplicateColumn(column));
             }
         }
+        let mut attnets = 0u64;
+        for &subnet in &body.attnets {
+            if u64::from(subnet) >= ATTESTATION_SUBNET_COUNT {
+                return Err(CustodyError::AttnetOutOfRange(subnet));
+            }
+            if attnets >> subnet & 1 == 1 {
+                return Err(CustodyError::DuplicateAttnet(subnet));
+            }
+            attnets |= 1 << subnet;
+        }
         let mut fork_digests = Vec::with_capacity(body.fork_digests.len());
         for digest in &body.fork_digests {
             let digest: ForkDigest = digest
@@ -95,6 +119,8 @@ impl CustodySubscriptions {
         }
         Ok(Self {
             columns,
+            attnets,
+            metadata_seq: body.metadata_seq,
             fork_digests,
         })
     }
@@ -102,6 +128,33 @@ impl CustodySubscriptions {
     /// The custody columns, in increasing order.
     pub fn columns(&self) -> impl Iterator<Item = u64> + '_ {
         self.columns.iter().copied()
+    }
+
+    /// The attestation subnets that peers are told: bit `i` is subnet `i`.
+    pub fn attnets(&self) -> u64 {
+        self.attnets
+    }
+
+    /// Our MetaData: these attestation subnets and their `seq_number`, with
+    /// `custody_group_count`.
+    pub fn metadata(&self, custody_group_count: u64) -> MetaDataV3 {
+        let mut metadata = MetaDataV3 {
+            seq_number: self.metadata_seq,
+            attnets: Default::default(),
+            syncnets: Default::default(),
+            custody_group_count,
+        };
+        for subnet in self.attestation_subnets() {
+            metadata
+                .attnets
+                .set(subnet as usize, true)
+                .expect("64 subnets, 64 bits");
+        }
+        metadata
+    }
+
+    fn attestation_subnets(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..ATTESTATION_SUBNET_COUNT).filter(|subnet| self.attnets >> subnet & 1 == 1)
     }
 
     /// The fork digests to join the subnets under: the current one, and the next one ahead of
@@ -117,15 +170,27 @@ impl CustodySubscriptions {
             .collect()
     }
 
-    /// One `data_column_sidecar_{subnet_id}` topic per subnet and fork digest.
+    /// The topics of the node's subnets, without the fork digest: attestations, then columns.
+    pub fn kinds(&self) -> Vec<GossipKind> {
+        self.attestation_subnets()
+            .map(|subnet_id| GossipKind::BeaconAttestation { subnet_id })
+            .chain(
+                self.subnets()
+                    .into_iter()
+                    .map(|subnet_id| GossipKind::DataColumnSidecar { subnet_id }),
+            )
+            .collect()
+    }
+
+    /// One topic per subnet and fork digest.
     pub fn topics(&self) -> Vec<GossipTopic> {
-        let subnets = self.subnets();
+        let kinds = self.kinds();
         self.fork_digests
             .iter()
             .flat_map(|&digest| {
-                subnets.iter().map(move |&subnet_id| {
-                    GossipTopic::new(digest, GossipKind::DataColumnSidecar { subnet_id })
-                })
+                kinds
+                    .iter()
+                    .map(move |&kind| GossipTopic::new(digest, kind))
             })
             .collect()
     }
@@ -295,6 +360,70 @@ mod tests {
         assert_eq!(three.topics().len(), 3);
     }
 
+    /// The whole way of a rotation: cl-chain's stored subnets, its body, then our MetaData and the
+    /// `UpdateEnr` that sets the ENR of cl-discv5. After each step the ENR and the MetaData have
+    /// the same `attnets`, and each `seq` went up by one for a change and not at all without one.
+    #[test]
+    fn attnets_enr_equals_metadata() {
+        use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
+        use cl_discv5::enr::{build_local_enr, set_attnets, CombinedKey, EnrFields, LocalAddr};
+        use consensus_types::das::compute_subscribed_subnets;
+        use ipc::testkit::devnet::{devnet_config, DEVNET_GENESIS};
+        struct NoEnr;
+        impl EnrCgc for NoEnr {
+            fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
+                Ok(())
+            }
+        }
+        // It rotates at the epochs with (epoch + 0x9a) % 256 == 0: 102, 358, ...
+        let node = U256::from_be_bytes(NODE_ID);
+        let dir = tempfile::tempdir().unwrap();
+        let store = cl_chain_columns::ColumnWriter::open_seeded(dir.path()).unwrap();
+        let chain = Custody::open(store, NoEnr, node, Advertise::Custody, 0).unwrap();
+        let key = CombinedKey::generate_secp256k1();
+        let root = DEVNET_GENESIS.genesis_validators_root;
+        let fork = p2p_wire::enr::ForkFields::from_schedule(&devnet_config(), &root, 0).unwrap();
+        let addr = LocalAddr::new(std::net::Ipv4Addr::LOCALHOST);
+        let mut enr = build_local_enr(&key, &fork, 4, &addr).unwrap();
+        let enr_seq = enr.seq();
+
+        for (epoch, seq) in [(0, 1), (101, 1), (102, 2), (103, 2), (357, 2), (358, 3)] {
+            let subnets = compute_subscribed_subnets::<Mainnet>(node, epoch);
+            let bits = subnets.iter().fold(0, |bits, subnet| bits | 1 << subnet);
+            chain.set_attnets(bits).unwrap();
+            let subs = CustodySubscriptions::from_chain(&chain.subscriptions(&[DIGEST])).unwrap();
+            set_attnets(&mut enr, &key, subs.attnets()).unwrap();
+
+            let ours = subs.metadata(chain.cgc());
+            let told: Vec<u64> = (0..64)
+                .filter(|&i| ours.attnets.get(i as usize).unwrap())
+                .collect();
+            let mut want = subnets.to_vec();
+            want.sort_unstable();
+            assert_eq!(told, want, "epoch {epoch}");
+            let theirs = EnrFields::read(&enr).unwrap().attnets;
+            assert_eq!(
+                theirs.to_le_bytes().to_vec(),
+                ssz::Encode::as_ssz_bytes(&ours.attnets)
+            );
+            assert_eq!((ours.seq_number, enr.seq() - enr_seq), (seq, seq));
+        }
+    }
+
+    /// A cl-chain from before the attestation subnets: no subnet, and the MetaData we had.
+    #[test]
+    fn a_body_without_attnets_gives_the_metadata_of_before() {
+        let old = body(vec![3], vec![DIGEST.to_vec()]);
+        let subs = CustodySubscriptions::from_chain(&old).unwrap();
+        let metadata = subs.metadata(4);
+        assert_eq!((metadata.seq_number, metadata.custody_group_count), (0, 4));
+        assert!(metadata.attnets.is_zero());
+        assert_eq!(
+            subs.kinds(),
+            [GossipKind::DataColumnSidecar { subnet_id: 3 }]
+        );
+    }
+
     #[test]
     fn contract_breaking_bodies_are_refused() {
         let d = || vec![DIGEST.to_vec()];
@@ -321,6 +450,20 @@ mod tests {
                 CustodyError::DuplicateForkDigest,
             ),
             (body(vec![1], Vec::new()), CustodyError::NoForkDigest),
+            (
+                pb::WatchSubscriptionsResponseBody {
+                    attnets: vec![63, 64],
+                    ..body(vec![1], d())
+                },
+                CustodyError::AttnetOutOfRange(64),
+            ),
+            (
+                pb::WatchSubscriptionsResponseBody {
+                    attnets: vec![63, 0, 63],
+                    ..body(vec![1], d())
+                },
+                CustodyError::DuplicateAttnet(63),
+            ),
         ] {
             assert_eq!(CustodySubscriptions::from_chain(&b), Err(want));
         }

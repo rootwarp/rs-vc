@@ -3,10 +3,15 @@
 //!
 //! cl-chain's subscriptions body names the current fork digest first, then each digest whose
 //! change comes within its lead. The topics of a named digest are the topic list (under the
-//! first two digests of a body, as [`TopicList::topics`] gives them) and the custody column
-//! subnets.
+//! first two digests of a body, as [`TopicList::topics`] gives them), the attestation subnets
+//! and the custody column subnets.
 //!
 //! - **Subscribe**: the topics of each named digest, in the body's order.
+//! - **Leave**: a subnet that the body no longer names, after a rotation of the attestation
+//!   subnets or a change of the custody columns, leaves gossipsub under the named digests
+//!   ([`IgnoreAll::unsubscribe`]), once the new ones are subscribed. The topic list always stays.
+//!   The room that no named digest needs takes the other attestation subnets into the whitelist,
+//!   for the next rotation ([`IgnoreAll::expect_rotation`]).
 //! - **Retire**: a digest that the body no longer names stays subscribed for the grace (two
 //!   epochs, [`crate::service::DIGEST_GRACE_EPOCHS`]: `altair/p2p-interface.md`, "Transitioning
 //!   the gossip"), because messages of the old digest can arrive late. Then its topics leave
@@ -34,6 +39,8 @@ pub struct Followed {
     pub retired: Vec<ForkDigest>,
     /// The topics newly subscribed.
     pub subscribed: usize,
+    /// The topics of subnets that the body no longer names, unsubscribed.
+    pub unsubscribed: usize,
     /// The named digests whose topics did not fit: tried again at the next follow.
     pub deferred: Vec<ForkDigest>,
 }
@@ -42,7 +49,10 @@ impl Followed {
     /// Whether nothing changed and nothing waits.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.retired.is_empty() && self.subscribed == 0 && self.deferred.is_empty()
+        self.retired.is_empty()
+            && self.subscribed == 0
+            && self.unsubscribed == 0
+            && self.deferred.is_empty()
     }
 }
 
@@ -94,7 +104,7 @@ impl DigestTopics {
     }
 
     /// The topics of the digest at `index` in the body: the topic list under the first two,
-    /// and the custody column subnets under each.
+    /// and the attestation and custody column subnets under each.
     #[must_use]
     pub fn topics_under(&self, digest: ForkDigest, index: usize) -> Vec<GossipTopic> {
         let list: &[GossipKind] = if index < LIST_DIGESTS {
@@ -102,13 +112,8 @@ impl DigestTopics {
         } else {
             &[]
         };
-        let custody = self
-            .body
-            .subnets()
-            .into_iter()
-            .map(|subnet_id| GossipKind::DataColumnSidecar { subnet_id });
         let mut kinds: Vec<GossipKind> = list.to_vec();
-        for kind in custody {
+        for kind in self.body.kinds() {
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
@@ -121,7 +126,8 @@ impl DigestTopics {
     }
 
     /// Brings `gossip` to the body at `now`: retires the digests past their grace, then
-    /// subscribes the topics of each named digest, making room as the module docs say.
+    /// subscribes the topics of each named digest, making room as the module docs say, and leaves
+    /// its subnets that the body no longer names.
     ///
     /// # Errors
     ///
@@ -151,12 +157,13 @@ impl DigestTopics {
         for digest in expired {
             self.retire(gossip, digest, &mut followed);
         }
-        for (index, &digest) in named.iter().enumerate() {
+        'named: for (index, &digest) in named.iter().enumerate() {
             let topics = self.topics_under(digest, index);
             loop {
                 match gossip.subscribe(&topics) {
                     Ok(new) => {
                         followed.subscribed += new;
+                        followed.unsubscribed += self.leave(gossip, digest, &topics);
                         if !self.is_subscribed(digest) {
                             self.subscribed.push((digest, None));
                         }
@@ -168,7 +175,7 @@ impl DigestTopics {
                             None if index == 0 => return Err(e),
                             None => {
                                 followed.deferred.extend_from_slice(&named[index..]);
-                                return Ok(followed);
+                                break 'named;
                             }
                         }
                     }
@@ -176,7 +183,25 @@ impl DigestTopics {
                 }
             }
         }
+        // The room that is left, for the current digest first.
+        for (index, &digest) in named.iter().enumerate() {
+            if self.is_subscribed(digest) {
+                gossip.expect_rotation(&self.topics_under(digest, index));
+            }
+        }
         Ok(followed)
+    }
+
+    /// Unsubscribes the topics under `digest` that are neither in `wanted` nor in the topic list.
+    fn leave(&self, gossip: &mut IgnoreAll, digest: ForkDigest, wanted: &[GossipTopic]) -> usize {
+        let gone: Vec<GossipTopic> = gossip
+            .gossipsub()
+            .topics()
+            .filter_map(|topic| GossipTopic::parse(topic.as_str()).ok())
+            .filter(|topic| topic.fork_digest == digest)
+            .filter(|topic| !wanted.contains(topic) && !self.list.kinds().contains(&topic.kind))
+            .collect();
+        gossip.unsubscribe(&gone)
     }
 
     /// The digest to retire so the named digest at `index` fits: the oldest retiring one, else

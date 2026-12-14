@@ -1251,6 +1251,7 @@ dependencies = [
  "bytes",
  "cl-chain",
  "cl-chain-columns",
+ "cl-discv5",
  "cl-p2p",
  "cl-store",
  "consensus-types",

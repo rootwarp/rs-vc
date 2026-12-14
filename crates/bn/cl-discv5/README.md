@@ -2,8 +2,8 @@
 
 discv5 0.12.0 peer discovery with the `eth2`/`cgc`/`nfd` local record (`src/enr.rs`), and the
 `ethswarm.discv5.v1` service. `src/service.rs` is the discovery itself; its module docs are the
-detailed reference. `src/server.rs` serves `WatchPeers`, `GetLocalEnr` and `FindPeers` to
-cl-p2p (`UpdateEnr` is still a stub), and `src/process.rs` is the `cl-discv5` process that
+detailed reference. `src/server.rs` serves `WatchPeers`, `GetLocalEnr`, `FindPeers`
+and `UpdateEnr` (the attestation subnets only) to cl-p2p, and `src/process.rs` is the `cl-discv5` process that
 `ops/probe/ethswarm-discv5.service` runs.
 
 ## FindPeers

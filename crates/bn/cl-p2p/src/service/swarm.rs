@@ -57,8 +57,8 @@ pub struct SwarmPlan {
 pub struct Sources {
     /// Our Status.
     pub status: Arc<dyn StatusSource>,
-    /// The MetaData `custody_group_count` (`seq_number` 0, no attestation or sync subnets).
-    pub custody_group_count: u64,
+    /// Our MetaData. Its holder replaces it when the attestation subnets change.
+    pub metadata: Arc<SharedMetaData>,
     /// The custody columns' source; `None` answers every column request
     /// `3: ResourceUnavailable`.
     pub columns: Option<Arc<dyn ColumnSource>>,
@@ -68,6 +68,18 @@ pub struct Sources {
     /// answers every BlocksByRange request `3: ResourceUnavailable` and every BlocksByHead and
     /// BlocksByRoot request an empty success.
     pub blocks: Option<Arc<dyn BlockSource>>,
+}
+
+/// A MetaData of `seq_number` 0 without attestation and sync subnets: a swarm that no cl-chain
+/// gives subnets to.
+#[must_use]
+pub fn fixed_metadata(custody_group_count: u64) -> Arc<SharedMetaData> {
+    Arc::new(SharedMetaData::new(MetaDataV3 {
+        seq_number: 0,
+        attnets: Default::default(),
+        syncnets: Default::default(),
+        custody_group_count,
+    }))
 }
 
 /// The ignore-all gossipsub's topics, and the tap each message also goes to.
@@ -162,12 +174,7 @@ pub fn serving_swarm_in<E: EthSpec>(
     let mut control = Control::<E>::new(
         ControlConfig {
             status: Arc::clone(&sources.status),
-            metadata: Arc::new(SharedMetaData::new(MetaDataV3 {
-                seq_number: 0,
-                attnets: Default::default(),
-                syncnets: Default::default(),
-                custody_group_count: sources.custody_group_count,
-            })),
+            metadata: sources.metadata,
             contexts: Arc::new(crate::rpc::network_context_table(config, gvr)),
             deadlines: Deadlines::default(),
             limits: plan.limits,

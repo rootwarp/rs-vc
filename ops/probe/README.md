@@ -189,10 +189,11 @@ group = 992                             # the GID of ethswarm-discv5
 [callers]
 cl-p2p = 991                            # the UID of ethswarm-p2p
 
-[methods]                               # exactly these three, to cl-p2p only
+[methods]                               # exactly these four, to cl-p2p only
 "/ethswarm.discv5.v1.DiscoveryService/WatchPeers" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/FindPeers" = ["cl-p2p"]
+"/ethswarm.discv5.v1.DiscoveryService/UpdateEnr" = ["cl-p2p"]
 
 [discv5]
 mode = "public"                  # public, devnet or local: the routing table's IP rules
@@ -209,8 +210,11 @@ the custody columns of its own node key: cl-chain's `node_id` is then another ke
 each later subscriptions body to the same key and group count: a later mismatch is logged at
 ERROR and ends cl-p2p with 70, so systemd starts it again and the start checks once more. A
 bad peer service cannot stop cl-p2p for good. It subscribes the
-ignore-all gossipsub to the topics of `gossip_topics` and to the custody column subnets, under
-every fork digest that cl-chain names, and to the topics of a new digest ahead of its change.
+ignore-all gossipsub to the topics of `gossip_topics`, to the two attestation subnets of its node
+ID and to the custody column subnets, under every fork digest that cl-chain names, and to the
+topics of a new digest ahead of its change. The attestation subnets change once each 256 epochs.
+cl-p2p then puts the new ones in its MetaData, with the next `seq_number`, and gives them to
+cl-discv5 for the record (`UpdateEnr`).
 The topics of a digest that cl-chain no longer names leave two epochs after the change
 (`altair/p2p-interface.md`, "Transitioning the gossip"), so the topic set stays within its
 bound (418 topics) at every fork and BPO change. Its Status, its

@@ -4,9 +4,11 @@
 //!
 //! cl-chain is the real probe service (`cl_chain::probe::service::ProbeService`) in this test
 //! process, as the test user, its reference API refusing every connection (so our Status has
-//! no sample and nothing is dialled); its new store is stamped from a fixture anchor block. cl-discv5 is a fake ([`FakeDiscovery`]): `GetLocalEnr`
+//! no sample and nothing is dialled); its new store is stamped from a fixture anchor block. cl-discv5 is
+//! a fake ([`FakeDiscovery`]): `GetLocalEnr`
 //! answers a record with a chosen `cgc`, and `WatchPeers` sends its hello and fails, so cl-p2p
 //! tries again. Without it cl-p2p runs on and keeps trying.
+//! It takes our attestation subnets from `UpdateEnr`.
 //!
 //! - `cl-p2p` itself: an argument is a usage error (exit 64).
 //! - `cl-p2p-test` with cl-chain's custody of our key and cl-discv5's record of its group count:
@@ -23,13 +25,12 @@ use cl_chain::probe::service::{
 };
 use cl_chain::probe::BeaconApi;
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
-use consensus_types::das::CUSTODY_REQUIREMENT;
+use cl_p2p::testkit::FakeDiscovery;
+use consensus_types::das::{compute_subscribed_subnets, CUSTODY_REQUIREMENT};
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
-use ethswarm_proto::discv5 as dpb;
 use ethswarm_proto::verify::KzgCellProof;
 use futures::StreamExt as _;
-use ipc::stub::StubStream;
 use ipc::testkit::devnet::{
     devnet_genesis_state, write_network_file, DEVNET_GENESIS, KURTOSIS_CONFIG,
 };
@@ -42,7 +43,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use svc_runtime::owned::testkit::{config_root, write_read_only, Sealed};
-use tonic::{Request, Response, Status};
 
 const SECRET: [u8; 32] = [0x42; 32];
 const WAIT: Duration = Duration::from_secs(60);
@@ -88,54 +88,6 @@ fn our_node_id() -> U256 {
     let key = libp2p::identity::secp256k1::SecretKey::try_from_bytes(&mut secret).unwrap();
     let keypair = libp2p::identity::Keypair::from(libp2p::identity::secp256k1::Keypair::from(key));
     cl_p2p::service::node_id(&keypair).unwrap()
-}
-
-/// cl-discv5 as cl-p2p reads it: its record, with `cgc`, from `GetLocalEnr`, and a `WatchPeers`
-/// stream that sends its hello and fails. The other RPCs are stubs.
-struct FakeDiscovery {
-    link: ipc::Link,
-    /// The record of each `GetLocalEnr`, in turn; the last one again past them.
-    records: Vec<String>,
-    asked: std::sync::atomic::AtomicUsize,
-}
-
-#[tonic::async_trait]
-impl dpb::discovery_service_server::DiscoveryService for FakeDiscovery {
-    type WatchPeersStream = StubStream<dpb::WatchPeersResponse>;
-
-    async fn watch_peers(
-        &self,
-        request: Request<dpb::WatchPeersRequest>,
-    ) -> Result<Response<Self::WatchPeersStream>, Status> {
-        ipc::stub::server_stream(&self.link, "watch_peers", request.get_ref())
-    }
-
-    type FindPeersStream = StubStream<dpb::FindPeersResponse>;
-
-    async fn find_peers(
-        &self,
-        request: Request<dpb::FindPeersRequest>,
-    ) -> Result<Response<Self::FindPeersStream>, Status> {
-        ipc::stub::server_stream(&self.link, "find_peers", request.get_ref())
-    }
-
-    async fn update_enr(
-        &self,
-        _: Request<dpb::UpdateEnrRequest>,
-    ) -> Result<Response<dpb::UpdateEnrResponse>, Status> {
-        ipc::stub::unary(&self.link, "update_enr", &[])
-    }
-
-    async fn get_local_enr(
-        &self,
-        _: Request<dpb::GetLocalEnrRequest>,
-    ) -> Result<Response<dpb::GetLocalEnrResponse>, Status> {
-        let n = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let text = self.records[n.min(self.records.len() - 1)].clone();
-        Ok(Response::new(dpb::GetLocalEnrResponse {
-            enr: Some(dpb::Enr { text }),
-        }))
-    }
 }
 
 /// A child that is killed and reaped however the test ends; its stderr is read as it comes.
@@ -316,12 +268,12 @@ impl Host {
 impl Host {
     /// A fake cl-discv5 whose record advertises `cgc`, served on its socket until dropped.
     fn discv5(&self, cgc: u64) -> tokio::task::JoinHandle<()> {
-        self.discv5_records(&[cgc])
+        self.discv5_records(&[cgc]).1
     }
 
     /// A fake cl-discv5 whose record advertises `cgcs[n]` at its n-th `GetLocalEnr` (the last
     /// one past them), served on its socket until dropped.
-    fn discv5_records(&self, cgcs: &[u64]) -> tokio::task::JoinHandle<()> {
+    fn discv5_records(&self, cgcs: &[u64]) -> (FakeDiscovery, tokio::task::JoinHandle<()>) {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
         let net = ProbeNetwork::new("cl-discv5/test", config, DEVNET_GENESIS).unwrap();
         let records = cgcs
@@ -331,18 +283,10 @@ impl Host {
                 cl_p2p::testkit::record_text(&[(b"cgc", &cgc), (b"eth2", &[0; 16])])
             })
             .collect();
-        let fake = FakeDiscovery {
-            link: chain_link::<Minimal>(&net, system_ms()).unwrap(),
-            records,
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let listener = tokio::net::UnixListener::bind(&self.discv5_socket).unwrap();
-        let routes = tonic::service::Routes::new(
-            dpb::discovery_service_server::DiscoveryServiceServer::new(fake),
-        );
-        tokio::spawn(async move {
-            let _ = ipc::stub::serve_uds(listener, routes, std::future::pending()).await;
-        })
+        let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+        let fake = FakeDiscovery::new(link, records);
+        let serving = fake.serve(&self.discv5_socket);
+        (fake, serving)
     }
 }
 
@@ -371,7 +315,7 @@ async fn scrape(addr: &str) -> String {
 async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     let host = Host::new();
     let chain = host.chain(our_node_id());
-    let discv5 = host.discv5(CUSTODY_REQUIREMENT);
+    let (fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
     let mut child = host.start();
     let by = Instant::now() + WAIT;
     let addr = loop {
@@ -391,6 +335,14 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
         assert!(Instant::now() < by, "never watched:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // The attestation subnets of our key now, from cl-chain through our process to cl-discv5.
+    let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
+    let net = ProbeNetwork::new("cl-p2p/test", config, DEVNET_GENESIS).unwrap();
+    let epoch = net.epoch_at(system_ms()).unwrap();
+    let bits = compute_subscribed_subnets::<Minimal>(our_node_id(), epoch)
+        .iter()
+        .fold(0, |bits, subnet| bits | 1 << subnet);
+    fake.wait_for_attnets(bits).await;
     assert!(
         std::fs::symlink_metadata(&host.p2p_socket).is_ok(),
         "our socket"
@@ -537,7 +489,7 @@ async fn a_record_of_another_cgc_is_refused() {
 async fn a_record_whose_cgc_changes_after_the_start_restarts_the_unit() {
     let host = Host::new();
     let chain = host.chain(our_node_id());
-    let discv5 = host.discv5_records(&[CUSTODY_REQUIREMENT, CUSTODY_REQUIREMENT * 2]);
+    let (_, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT, CUSTODY_REQUIREMENT * 2]);
     let mut child = host.start();
     let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
         .await

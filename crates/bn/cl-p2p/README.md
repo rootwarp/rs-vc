@@ -64,8 +64,10 @@ multistream-select negotiation, among them the MUST-support
 - **MetaData**: one snapshot of `ControlConfig::metadata` (`rpc::inbound::MetaDataSource`, from
   cl-chain): the `seq_number` and the fields it numbers are read together, so an answer that
   waits for its rate-limit token never pairs a bumped `seq_number` with old fields, or the
-  reverse. No attestation or sync subnets, and `custody_group_count` equal to the ENR `cgc`
-  (cl-p2p does not link cl-discv5, so the owner sets both).
+  reverse. `attnets` are the subnets of the attestation backbone that cl-chain names
+  (`WatchSubscriptions`, with their `seq_number`). cl-p2p subscribes them, serves them here, and
+  gives the same value to the ENR through cl-discv5's `UpdateEnr` (`service::record`). No sync
+  subnets, and `custody_group_count` equal to the ENR `cgc`.
 - **Ping**: answered with our `seq_number`. A peer `seq_number` above that of the peer MetaData
   we hold, or any while we hold none, triggers one GetMetaData; no second one while it is open.
   A higher one announced while it is open is asked for once more as soon as it ends, if its
@@ -366,8 +368,9 @@ What this crate bounds in the probe's gossipsub:
   first RPC lists 128 column subnets alone) has its subscriptions ignored. The whitelist is
   the topics we subscribe and, from the start, all 128 `data_column_sidecar_{subnet_id}`
   subnets of each configured fork digest, so a custody subnet subscribed after peers announced
-  it still meshes with them without a reconnect. It stays within 418 topics: two digests'
-  configured topics plus their 2 × 128 column subnets are a subset of the two digests' topics.
+  it still meshes with them without a reconnect. The same for the 64 attestation subnets of a
+  fork digest with one, so the subnets of a rotation find their mesh. It stays within 418 topics: two digests'
+  configured topics plus their 2 × 128 column and 2 × 64 attestation subnets are a subset of the two digests' topics.
 - **Control-message size**: 46,898 bytes of subscriptions and control per RPC, derived from
   the two-fork topic set (418 entries for the longest topic string, 63 bytes) plus gossipsub's
   default 16 KiB for control.

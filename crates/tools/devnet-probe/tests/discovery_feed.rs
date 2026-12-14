@@ -73,6 +73,10 @@ impl PeerSource for Table {
         fork_id(&self.0[0]).unwrap().fork_digest
     }
 
+    fn set_attnets(&self, _: u64) -> Result<bool, ServiceError> {
+        unreachable!("no UpdateEnr in these tests")
+    }
+
     async fn find_matching(
         &self,
         query: SubnetQuery,

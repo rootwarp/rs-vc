@@ -235,6 +235,93 @@ fn a_later_named_digest_gives_way_to_an_earlier_one() {
     assert_eq!(digests.subscribed().collect::<Vec<_>>(), [a, b]);
 }
 
+/// Attestation subnets that rotate, and a column that leaves the custody set, at the same time as
+/// the fork digest. The digests that the body names have the new subnets only, the superseded one
+/// keeps its topics until its grace ends, and the topics of the list stay although the node
+/// rotates out of one.
+#[test]
+fn a_rotation_at_a_digest_change_replaces_the_subnets() {
+    let (a, b) = ([0xa; 4], [0xb; 4]);
+    let body = |attnets: [u32; 2], columns: &[u64], digests: &[ForkDigest]| {
+        body_of(&pb::WatchSubscriptionsResponseBody {
+            attnets: attnets.to_vec(),
+            custody_columns: columns.to_vec(),
+            fork_digests: digests.iter().map(|d| d.to_vec()).collect(),
+            ..Default::default()
+        })
+    };
+    let list = "topics = [\"beacon_block\", \"beacon_attestation_1\"]\n";
+    let mut digests = DigestTopics::new(
+        TopicList::parse(list).unwrap(),
+        EPOCH,
+        body([1, 2], &[7, 8], &[a, b]),
+    );
+    let cfg = GossipConfig::new(digests.start_topics(), caps(), Duration::from_secs(60));
+    let mut gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
+    let topics = |gossip: &IgnoreAll| -> BTreeSet<(ForkDigest, String)> {
+        let parse = |t: &libp2p::gossipsub::TopicHash| GossipTopic::parse(t.as_str()).unwrap();
+        let topics = gossip.gossipsub().topics().map(parse);
+        topics
+            .map(|t| (t.fork_digest, t.kind.to_string()))
+            .collect()
+    };
+    let under = |digest: ForkDigest, subnets: &[&str]| -> BTreeSet<(ForkDigest, String)> {
+        let list = ["beacon_block", "beacon_attestation_1"];
+        let names = list.iter().chain(subnets);
+        names.map(|name| (digest, (*name).to_owned())).collect()
+    };
+    let old = [
+        "beacon_attestation_2",
+        "data_column_sidecar_7",
+        "data_column_sidecar_8",
+    ];
+    let new = [
+        "beacon_attestation_40",
+        "beacon_attestation_41",
+        "data_column_sidecar_8",
+    ];
+    let t0 = Instant::now();
+    digests.follow(&mut gossip, t0).unwrap();
+    assert_eq!(topics(&gossip), &under(a, &old) | &under(b, &old));
+
+    digests.set_body(body([40, 41], &[8], &[b]));
+    let followed = digests.follow(&mut gossip, t0).unwrap();
+    assert_eq!((followed.subscribed, followed.unsubscribed), (2, 2));
+    assert_eq!(topics(&gossip), &under(a, &old) | &under(b, &new));
+    assert!(digests.follow(&mut gossip, t0).unwrap().is_empty());
+    let followed = digests.follow(&mut gossip, t0 + EPOCH).unwrap();
+    assert_eq!((followed.retired, followed.unsubscribed), (vec![a], 0));
+    assert_eq!(topics(&gossip), under(b, &new));
+}
+
+/// A supernode with two digests rotates through all 64 subnets: the whitelist has each subnet
+/// before its rotation, and stays within its bound.
+#[test]
+fn every_rotation_fits_the_topic_bound() {
+    let body = |first: u32| {
+        body_of(&pb::WatchSubscriptionsResponseBody {
+            attnets: vec![first % 64, (first + 1) % 64],
+            custody_columns: (0..128).collect(),
+            fork_digests: vec![vec![1; 4], vec![2; 4]],
+            ..Default::default()
+        })
+    };
+    let mut digests = DigestTopics::new(TopicList::parse(SHIPPED).unwrap(), EPOCH, body(0));
+    let cfg = GossipConfig::new(digests.start_topics(), caps(), Duration::from_secs(60));
+    let mut gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
+    for first in 0..64 {
+        digests.set_body(body(first));
+        let followed = digests.follow(&mut gossip, Instant::now()).unwrap();
+        assert!(followed.deferred.is_empty() && followed.retired.is_empty());
+        let attestations = gossip.gossipsub().topics();
+        let attestations = attestations.filter(|t| t.as_str().contains("/beacon_attestation_"));
+        // Two under each digest, and 0 and 1 of the list if they are others.
+        assert!((4..=8).contains(&attestations.count()), "{first}");
+        // All 64 and the 128 columns under each digest, and the 5 other topics of the list.
+        assert_eq!(gossip.whitelist_len(), 2 * (64 + 128 + 5), "{first}");
+    }
+}
+
 /// The topics of a superseded digest stay two epochs (`altair/p2p-interface.md`, "Transitioning
 /// the gossip": pre-fork topics SHOULD be unsubscribed two epochs after the fork), on a paused
 /// clock: still there one epoch after the change, gone two epochs after it.

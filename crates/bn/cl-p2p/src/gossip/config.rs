@@ -203,6 +203,12 @@ impl TopicSet {
         before - set.ours.len()
     }
 
+    /// Removes the topics for which `keep` is false.
+    pub(crate) fn retain(&self, keep: impl FnMut(&TopicHash) -> bool) {
+        let mut set = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        set.ours.retain(keep);
+    }
+
     /// Removes `topics` and remembers them ([`Self::has_left`]), past [`MAX_LEFT_TOPICS`] instead
     /// of the oldest; returns how many of them there were.
     pub fn leave(&self, topics: &[TopicHash]) -> usize {

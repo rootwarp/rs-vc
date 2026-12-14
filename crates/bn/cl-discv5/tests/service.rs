@@ -144,7 +144,8 @@ impl Host {
              [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-p2p = {uid}\n\n[methods]\n\
              \"/ethswarm.discv5.v1.DiscoveryService/WatchPeers\" = [\"cl-p2p\"]\n\
              \"/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr\" = [\"cl-p2p\"]\n\
-             \"/ethswarm.discv5.v1.DiscoveryService/FindPeers\" = [\"cl-p2p\"]\n\n\
+             \"/ethswarm.discv5.v1.DiscoveryService/FindPeers\" = [\"cl-p2p\"]\n\
+             \"/ethswarm.discv5.v1.DiscoveryService/UpdateEnr\" = [\"cl-p2p\"]\n\n\
              [discv5]\nmode = \"local\"\nlisten_ip = \"127.0.0.1\"\nudp_port = {}\n\
              enr_ip = \"127.0.0.1\"\ntcp_port = 9000\nlookup_interval_ms = 200\n",
             net.display(),
@@ -202,6 +203,16 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
         .unwrap()
         .text;
     assert!(enr.starts_with("enr:"), "{enr}");
+    // cl-p2p tells our attestation subnets: the running record takes them through the ACL.
+    let attnets = 0b11u64 << 30;
+    let request = pb::UpdateEnrRequest {
+        attnets: attnets.to_le_bytes().to_vec(),
+        ..Default::default()
+    };
+    let updated = client.update_enr(request).await.unwrap().into_inner();
+    let updated: cl_discv5::enr::Enr = updated.enr.unwrap().text.parse().unwrap();
+    let read = cl_discv5::enr::EnrFields::read(&updated).unwrap();
+    assert_eq!(read.attnets, attnets);
     let network = Arc::new(ipc::testkit::devnet::kurtosis_hello("test"));
     let link = ipc::Link::network(network, 1).unwrap();
     let mut found = client

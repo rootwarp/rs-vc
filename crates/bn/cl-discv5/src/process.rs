@@ -15,10 +15,11 @@
 //! [callers]
 //! cl-p2p = 991                            # the UID of ethswarm-p2p
 //!
-//! [methods]                               # exactly these three, to cl-p2p only
+//! [methods]                               # exactly these four, to cl-p2p only
 //! "/ethswarm.discv5.v1.DiscoveryService/WatchPeers" = ["cl-p2p"]
 //! "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr" = ["cl-p2p"]
 //! "/ethswarm.discv5.v1.DiscoveryService/FindPeers" = ["cl-p2p"]
+//! "/ethswarm.discv5.v1.DiscoveryService/UpdateEnr" = ["cl-p2p"]
 //!
 //! [discv5]
 //! mode = "public"                  # public, devnet or local: the routing table's IP rules
@@ -34,7 +35,8 @@
 //!
 //! - **Our record** carries the fork fields of the wall-clock epoch, and takes the new ones at
 //!   each fork or BPO digest change ([`Discovery::set_fork_fields`], checked every
-//!   [`FORK_CHECK`]). It logs its node ID and record at start: both are public.
+//!   [`FORK_CHECK`]). cl-p2p gives it the attestation subnets (`UpdateEnr`): none until the first
+//!   call after a start. It logs its node ID and record at start: both are public.
 //! - **Lookups** run every `lookup_interval_ms` towards a random node ID. Every record found,
 //!   and every record discv5 reports, goes to the watchers ([`PeerFeed`]). `FindPeers` runs
 //!   lookups of its own ([`crate::subnet_query`]), cached by the wall-clock slot (`genesis_time`
@@ -85,10 +87,11 @@ pub const BUILD: &str = concat!("cl-discv5/", env!("CARGO_PKG_VERSION"));
 pub const P2P_CALLER: &str = "cl-p2p";
 
 /// The methods cl-p2p calls, and only those.
-pub const DISCV5_METHODS: [&str; 3] = [
+pub const DISCV5_METHODS: [&str; 4] = [
     "/ethswarm.discv5.v1.DiscoveryService/WatchPeers",
     "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr",
     "/ethswarm.discv5.v1.DiscoveryService/FindPeers",
+    "/ethswarm.discv5.v1.DiscoveryService/UpdateEnr",
 ];
 
 /// A refused credential, or a start or run that a restart cannot fix.
@@ -710,23 +713,25 @@ mod tests {
         assert!(![1, 2, 64].contains(&EXIT_SOFTWARE));
     }
 
-    /// cl-p2p may call `FindPeers`, and nobody else may; a config whose ACL leaves it out is
-    /// refused.
+    /// cl-p2p may call `FindPeers` and `UpdateEnr`, and nobody else may; a config whose ACL leaves
+    /// one out is refused.
     #[test]
-    fn find_peers_is_in_the_acl() {
-        let find = "/ethswarm.discv5.v1.DiscoveryService/FindPeers";
+    fn each_method_is_in_the_acl() {
         let acl = discv5_acl(991).unwrap();
-        assert!(acl.allows(find, 991));
-        assert!(!acl.allows(find, 995));
-        assert!(acl.methods().any(|m| m == find));
-        let without: Vec<&str> = DISCV5_METHODS
-            .iter()
-            .copied()
-            .filter(|m| *m != find)
-            .collect();
-        assert!(parse(&text(&without, ""))
-            .unwrap_err()
-            .contains("method ACL"));
+        for method in ["FindPeers", "UpdateEnr"] {
+            let method = format!("/ethswarm.discv5.v1.DiscoveryService/{method}");
+            assert!(acl.allows(&method, 991));
+            assert!(!acl.allows(&method, 995));
+            assert!(acl.methods().any(|m| m == method));
+            let without: Vec<&str> = DISCV5_METHODS
+                .iter()
+                .copied()
+                .filter(|m| *m != method)
+                .collect();
+            assert!(parse(&text(&without, ""))
+                .unwrap_err()
+                .contains("method ACL"));
+        }
         assert!(parse(&text(&DISCV5_METHODS, "")).is_ok());
     }
 

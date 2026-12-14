@@ -358,6 +358,10 @@ impl PeerSource for Lookups {
         *self.digest.lock().unwrap()
     }
 
+    fn set_attnets(&self, _: u64) -> Result<bool, ServiceError> {
+        unreachable!("no UpdateEnr in these tests")
+    }
+
     /// Started when asked for, in a task of its own (discv5's service); the future only waits
     /// for its answer.
     fn find_matching(

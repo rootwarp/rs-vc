@@ -15,7 +15,9 @@ use crate::m2a_session::PinnedPeer;
 use crate::rpc::codec::Deadlines;
 use crate::rpc::inbound::{ControlConfig, SharedMetaData, SharedStatus};
 use crate::rpc::metrics::RpcMetrics;
+use ethswarm_proto::discv5 as dpb;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
+use ipc::stub::StubStream;
 use libp2p::identity::Keypair;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::SwarmEvent;
@@ -30,6 +32,7 @@ use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tonic::{Response, Status};
 
 /// A record made by an independent encoder (Python, not [`crate::enr_text`]): eth2 with digest
 /// 0x669e6c11 (the pinned Sepolia Gloas digest), next version 0x90000076, next epoch
@@ -693,6 +696,94 @@ fn refused(addr: std::net::SocketAddr) -> Result<std::net::SocketAddr, String> {
             "a dial to {addr} must be refused, it failed with: {e}"
         )),
         Ok(_) => Err(format!("a dial to {addr} must be refused, it connected")),
+    }
+}
+
+/// cl-discv5 as cl-p2p uses it: its record from `GetLocalEnr`, the subnets it takes from
+/// `UpdateEnr`, and a `WatchPeers` stream that sends its hello and fails. `FindPeers` is a stub.
+#[derive(Debug, Clone)]
+pub struct FakeDiscovery {
+    link: ipc::Link,
+    /// The record of each `GetLocalEnr`, in turn; the last one again past them.
+    records: Vec<String>,
+    asked: Arc<AtomicU32>,
+    /// The `attnets` of the last `UpdateEnr`.
+    attnets: tokio::sync::watch::Sender<Option<u64>>,
+}
+
+impl FakeDiscovery {
+    /// One that answers `records` in turn, and holds its streams to `link`.
+    pub fn new(link: ipc::Link, records: Vec<String>) -> Self {
+        Self {
+            link,
+            records,
+            asked: Arc::default(),
+            attnets: tokio::sync::watch::Sender::new(None),
+        }
+    }
+
+    /// Serves on `socket` until the task is aborted.
+    pub fn serve(&self, socket: &std::path::Path) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(socket).expect("a free socket path");
+        let server = dpb::discovery_service_server::DiscoveryServiceServer::new(self.clone());
+        let routes = tonic::service::Routes::new(server);
+        tokio::spawn(async move {
+            let _ = ipc::stub::serve_uds(listener, routes, std::future::pending()).await;
+        })
+    }
+
+    /// Waits until the last `UpdateEnr` had `attnets`.
+    ///
+    /// # Panics
+    ///
+    /// None came in 60 s.
+    pub async fn wait_for_attnets(&self, attnets: u64) {
+        let mut told = self.attnets.subscribe();
+        let told = told.wait_for(|told| *told == Some(attnets));
+        let waited = tokio::time::timeout(Duration::from_secs(60), told).await;
+        assert!(waited.is_ok(), "no UpdateEnr with {attnets:#x}");
+    }
+}
+
+#[tonic::async_trait]
+impl dpb::discovery_service_server::DiscoveryService for FakeDiscovery {
+    type WatchPeersStream = StubStream<dpb::WatchPeersResponse>;
+
+    async fn watch_peers(
+        &self,
+        request: tonic::Request<dpb::WatchPeersRequest>,
+    ) -> Result<Response<Self::WatchPeersStream>, Status> {
+        ipc::stub::server_stream(&self.link, "watch_peers", request.get_ref())
+    }
+
+    type FindPeersStream = StubStream<dpb::FindPeersResponse>;
+
+    async fn find_peers(
+        &self,
+        request: tonic::Request<dpb::FindPeersRequest>,
+    ) -> Result<Response<Self::FindPeersStream>, Status> {
+        ipc::stub::server_stream(&self.link, "find_peers", request.get_ref())
+    }
+
+    async fn update_enr(
+        &self,
+        request: tonic::Request<dpb::UpdateEnrRequest>,
+    ) -> Result<Response<dpb::UpdateEnrResponse>, Status> {
+        let attnets = p2p_wire::enr::decode_attnets(&request.get_ref().attnets)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.attnets.send_replace(Some(attnets));
+        Ok(Response::new(dpb::UpdateEnrResponse::default()))
+    }
+
+    async fn get_local_enr(
+        &self,
+        _: tonic::Request<dpb::GetLocalEnrRequest>,
+    ) -> Result<Response<dpb::GetLocalEnrResponse>, Status> {
+        let n = self.asked.fetch_add(1, Ordering::SeqCst) as usize;
+        let text = self.records[n.min(self.records.len() - 1)].clone();
+        Ok(Response::new(dpb::GetLocalEnrResponse {
+            enr: Some(dpb::Enr { text }),
+        }))
     }
 }
 

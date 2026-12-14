@@ -33,7 +33,8 @@ use libp2p::swarm::{
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::{Multiaddr, PeerId};
-use p2p_wire::gossip::GossipTopic;
+use p2p_wire::gossip::topic::ATTESTATION_SUBNET_COUNT;
+use p2p_wire::gossip::{GossipKind, GossipTopic};
 use p2p_wire::rpc::messages::ForkDigest;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
@@ -42,7 +43,8 @@ use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime};
 
 /// The probe's gossipsub: the bounded snappy transform, and peers' subscriptions held only for
-/// the whitelist (our topics and the column subnets of their fork digests).
+/// the whitelist (our topics, the column subnets of their fork digests, and while there is room
+/// the attestation subnets of the next rotations).
 pub type ProbeGossipsub =
     gossipsub::Behaviour<super::WireTransform, super::config::ProbeSubscriptionFilter>;
 
@@ -284,13 +286,19 @@ impl IgnoreAll<ProbeGossipsub> {
     /// # Errors
     ///
     /// [`GossipError::TooManyTopics`] if the whitelist would pass
-    /// [`super::config::MAX_TOPICS`]; nothing is subscribed then. [`GossipError::Subscribe`]
+    /// [`super::config::MAX_TOPICS`], also without the attestation subnets that it holds only for
+    /// a rotation ([`Self::expect_rotation`]); nothing is subscribed then. [`GossipError::Subscribe`]
     /// from gossipsub.
     pub fn subscribe(&mut self, topics: &[GossipTopic]) -> Result<usize, GossipError> {
         let hashes: Vec<TopicHash> = topics.iter().map(topic_hash).collect();
         // The subscribed set stays within the whitelist, so it cannot pass the bound once the
         // whitelist has taken the topics.
-        self.whitelist.extend(&hashes)?;
+        if self.whitelist.extend(&hashes).is_err() {
+            let ours = &self.topics;
+            self.whitelist
+                .retain(|topic| ours.contains(topic) || !is_attestation(topic));
+            self.whitelist.extend(&hashes)?;
+        }
         self.topics.extend(&hashes)?;
         let mut subscribed = 0;
         for topic in topics {
@@ -305,6 +313,25 @@ impl IgnoreAll<ProbeGossipsub> {
             }
         }
         Ok(subscribed)
+    }
+
+    /// Whitelists every attestation subnet under each fork digest for which `topics` has one, so
+    /// the next subnets of the backbone mesh on the connections that are open at the rotation.
+    /// It takes free room only: a digest for which there is none keeps its subscribed subnets
+    /// alone, and [`Self::subscribe`] takes the room back when it needs it. The peers then join
+    /// the mesh of a new subnet only once they announce it again.
+    pub fn expect_rotation(&mut self, topics: &[GossipTopic]) {
+        let attestation = |t: &&GossipTopic| matches!(t.kind, GossipKind::BeaconAttestation { .. });
+        let mut digests: Vec<_> = topics.iter().filter(attestation).collect();
+        digests.dedup_by_key(|topic| topic.fork_digest);
+        for GossipTopic { fork_digest, .. } in digests {
+            let subnets: Vec<TopicHash> = (0..ATTESTATION_SUBNET_COUNT)
+                .map(|subnet_id| GossipKind::BeaconAttestation { subnet_id })
+                .map(|kind| topic_hash(&GossipTopic::new(*fork_digest, kind)))
+                .collect();
+            // No room is not an error: see above.
+            let _ = self.whitelist.extend(&subnets);
+        }
     }
 
     /// Sets the application score of `peer`; `false` if gossipsub does not know the peer.
@@ -360,6 +387,11 @@ impl IgnoreAll<ProbeGossipsub> {
         }
         self.inner.unsubscribe(&ident)
     }
+}
+
+fn is_attestation(topic: &TopicHash) -> bool {
+    GossipTopic::parse(topic.as_str())
+        .is_ok_and(|topic| matches!(topic.kind, GossipKind::BeaconAttestation { .. }))
 }
 
 impl<G> IgnoreAll<G> {

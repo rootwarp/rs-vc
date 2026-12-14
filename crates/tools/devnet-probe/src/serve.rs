@@ -35,7 +35,7 @@
 
 use super::devnet::Devnet;
 use super::report::Check;
-use super::swarm::{serving_swarm, Gossip, Sources, SwarmPlan};
+use super::swarm::{fixed_metadata, serving_swarm, Gossip, Sources, SwarmPlan};
 #[cfg(test)]
 use cl_chain::probe::service::API_VERSION;
 use cl_chain::probe::service::{fetch_anchor, Anchor, ProbePlan, ProbeService};
@@ -358,7 +358,7 @@ pub async fn p2p_swarm<E: EthSpec>(
     let refresh = StatusTask(status.keep_current(DEFAULT_STATUS_REFRESH));
     let sources = Sources {
         status: Arc::new(status.clone()) as Arc<dyn StatusSource>,
-        custody_group_count,
+        metadata: fixed_metadata(custody_group_count),
         columns: Some(Arc::new(ChainColumns::new(
             channel,
             link,

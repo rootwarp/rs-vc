@@ -14,7 +14,7 @@ use p2p_wire::gossip::{GossipKind, GossipTopic};
 use prometheus_client::registry::Registry;
 use std::sync::Arc;
 
-pub use cl_p2p::service::swarm::{Gossip, Sources, SwarmPlan};
+pub use cl_p2p::service::swarm::{fixed_metadata, Gossip, Sources, SwarmPlan};
 
 #[cfg(test)]
 use cl_p2p::rpc::limits::RpcLimits;
@@ -44,7 +44,7 @@ pub fn probe_swarm<E: EthSpec>(
     });
     let sources = Sources {
         status,
-        custody_group_count: CUSTODY_REQUIREMENT,
+        metadata: fixed_metadata(CUSTODY_REQUIREMENT),
         // The devnet probe's checks store no columns.
         columns: None,
         blocks: None,

@@ -30,8 +30,8 @@ fn subscribed(list: &str) -> Vec<GossipKind> {
     all.into_iter().map(|topic| topic.kind).collect()
 }
 
-/// v1 does not subscribe `execution_payload_bid`: cl-p2p adds only the custody columns to its topic
-/// list, so it has the bid topic only if the list names it, as the list of the probe does.
+/// v1 does not subscribe `execution_payload_bid`: cl-p2p adds only the subnets of the node to its
+/// topic list, so it has the bid topic only if the list names it, as the list of the probe does.
 #[test]
 fn bid_topic_not_subscribed() {
     let kinds = subscribed("topics = [\"beacon_block\"]");

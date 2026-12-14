@@ -108,7 +108,7 @@ async fn the_metric_names_the_reports_read() {
     .unwrap();
     let sources = swarm::Sources {
         status: Arc::new(SharedStatus::new(None)),
-        custody_group_count: CUSTODY_REQUIREMENT,
+        metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
         columns: None,
         blocks: None,
     };
@@ -170,7 +170,7 @@ async fn static_peers_make_room_on_an_ip() {
             Keypair::generate_secp256k1(),
             swarm::Sources {
                 status: Arc::new(SharedStatus::new(None)),
-                custody_group_count: CUSTODY_REQUIREMENT,
+                metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
                 columns: None,
                 blocks: None,
             },
@@ -266,7 +266,7 @@ fn sepolia_owner(
         Keypair::generate_secp256k1(),
         swarm::Sources {
             status: Arc::clone(&status),
-            custody_group_count: CUSTODY_REQUIREMENT,
+            metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
             columns: None,
             blocks: None,
         },
@@ -284,6 +284,7 @@ fn sepolia_owner(
     )
     .unwrap();
     let (feed_tx, feed_rx) = mpsc::channel(64);
+    let first = CustodySubscriptions::from_chain(&body(Vec::new(), &[[1; 4]])).unwrap();
     let owner = Owner {
         swarm,
         peer_metrics: PeerMetrics::register(registry),
@@ -293,8 +294,10 @@ fn sepolia_owner(
         topics: digests::DigestTopics::new(
             crate::gossip::TopicList::parse("topics = [\"beacon_block\"]\n").unwrap(),
             Duration::from_secs(1),
-            CustodySubscriptions::from_chain(&body(Vec::new(), &[[1; 4]])).unwrap(),
+            first,
         ),
+        metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
+        attnets: watch::channel(0).0,
         node,
         groups: CUSTODY_REQUIREMENT,
     };
@@ -339,6 +342,50 @@ async fn a_later_body_of_another_key_stops_the_owner() {
             "names the later columns: {err}"
         );
     }
+}
+
+/// New attestation subnets in a body reach our MetaData with their `seq_number`, and the task that
+/// keeps our ENR gets the same ones. The same body again tells nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_with_new_attnets_changes_the_metadata_and_the_enr() {
+    use crate::rpc::inbound::MetaDataSource as _;
+    let id = node_id(&Keypair::generate_secp256k1()).unwrap();
+    let columns = custody_columns(id, CUSTODY_REQUIREMENT).unwrap();
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
+    let (owner, _feed) = sepolia_owner(status, id, &mut Registry::default());
+    let metadata = Arc::clone(&owner.metadata);
+    let mut enr = owner.attnets.subscribe();
+    let (subs, subs_rx) = mpsc::channel(1);
+    let (_candidates, candidates_rx) = mpsc::channel(1);
+    let (stop, stopped) = watch::channel(false);
+    let driving = tokio::spawn(owner.drive(candidates_rx, subs_rx, stopped));
+    let body = |attnets: [u32; 2], metadata_seq| {
+        let body = pb::WatchSubscriptionsResponseBody {
+            attnets: attnets.to_vec(),
+            metadata_seq,
+            ..body(columns.clone(), &[[1; 4]])
+        };
+        CustodySubscriptions::from_chain(&body).unwrap()
+    };
+    for (attnets, seq) in [([5, 6], 7), ([63, 0], 8)] {
+        subs.send(body(attnets, seq)).await.unwrap();
+        let changed = tokio::time::timeout(Duration::from_secs(30), enr.changed());
+        changed.await.expect("the ENR task was told").unwrap();
+        assert_eq!(*enr.borrow_and_update(), body(attnets, seq).attnets());
+        let ours = metadata.metadata();
+        assert_eq!(ours.seq_number, seq);
+        assert_eq!(ours.custody_group_count, CUSTODY_REQUIREMENT);
+        let set = |subnet: &u32| ours.attnets.get(*subnet as usize).unwrap();
+        assert!(attnets.iter().all(set) && ours.attnets.num_set_bits() == 2);
+    }
+    subs.send(body([63, 0], 8)).await.unwrap();
+    // The queue has one place: it is free once the owner took the body.
+    drop(subs.reserve().await.unwrap());
+    stop.send_replace(true);
+    driving.await.unwrap().unwrap();
+    // A new value would come before the error that the owner is gone.
+    assert!(enr.changed().await.is_err(), "told the same subnets again");
+    assert_eq!(metadata.metadata().seq_number, 8);
 }
 
 /// The owner loop dials a candidate once there is a Status, hands the peer's judged Status to

@@ -21,16 +21,19 @@ fn record(ip: Ipv4Addr, tcp: u16) -> Enr {
 
 /// [`record`] with `attnets` set to `attnets`, if any.
 fn on_subnets(ip: Ipv4Addr, tcp: u16, attnets: Option<u64>) -> Enr {
+    signed(&CombinedKey::generate_secp256k1(), ip, tcp, attnets)
+}
+
+fn signed(key: &CombinedKey, ip: Ipv4Addr, tcp: u16, attnets: Option<u64>) -> Enr {
     let addr = LocalAddr {
         ip,
         tcp_port: tcp,
         udp_port: 9000,
     };
-    let key = CombinedKey::generate_secp256k1();
-    let mut enr = build_local_enr(&key, &fork(), 4, &addr).unwrap();
+    let mut enr = build_local_enr(key, &fork(), 4, &addr).unwrap();
     if let Some(attnets) = attnets {
         let value = alloy_rlp::Bytes::from(attnets.to_le_bytes().to_vec());
-        enr.insert("attnets", &value, &key).unwrap();
+        enr.insert("attnets", &value, key).unwrap();
     }
     enr
 }
@@ -64,14 +67,20 @@ fn a_candidate_carries_what_cl_p2p_dials() {
 
 /// A fixed table and local record; a lookup finds the table, or fails while `fail` is set.
 struct Fixed {
-    local: Enr,
+    key: CombinedKey,
+    local: Mutex<Enr>,
     table: Mutex<Vec<Enr>>,
     fail: std::sync::atomic::AtomicBool,
 }
 
 impl PeerSource for Fixed {
     fn local_enr(&self) -> Enr {
-        self.local.clone()
+        self.local.lock().unwrap().clone()
+    }
+
+    fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
+        crate::enr::set_attnets(&mut self.local.lock().unwrap(), &self.key, attnets)
+            .map_err(|e| ServiceError::UpdateEnr(e.to_string()))
     }
 
     fn table_records(&self) -> Vec<Enr> {
@@ -103,8 +112,10 @@ impl PeerSource for Fixed {
 type Served = (DiscoveryServer<Fixed>, PeerFeed, watch::Sender<bool>, Link);
 
 fn server(table: Vec<Enr>) -> Served {
+    let key = CombinedKey::generate_secp256k1();
     serve(Fixed {
-        local: record(Ipv4Addr::new(10, 0, 0, 1), 9000),
+        local: Mutex::new(signed(&key, Ipv4Addr::new(10, 0, 0, 1), 9000, None)),
+        key,
         table: Mutex::new(table),
         fail: false.into(),
     })
@@ -168,6 +179,55 @@ async fn watch_peers_sends_the_table_then_the_feed() {
         tonic::Code::Unavailable
     );
     assert!(stream.next().await.is_none());
+}
+
+/// `UpdateEnr` sets the attestation subnets, once for each change, and answers with the record
+/// that `GetLocalEnr` gives. A request for more than that is refused and changes nothing.
+#[tokio::test]
+async fn update_enr_sets_the_attestation_subnets_only() {
+    let (server, _feed, _stop, _link) = server(Vec::new());
+    let update = async |request: pb::UpdateEnrRequest| -> Result<Enr, Status> {
+        let answer = server.update_enr(Request::new(request)).await?;
+        let text = answer.into_inner().enr.unwrap().text;
+        assert_eq!(text, server.source.local_enr().to_base64());
+        Ok(text.parse().unwrap())
+    };
+    let attnets = |bits: u64| pb::UpdateEnrRequest {
+        attnets: bits.to_le_bytes().to_vec(),
+        ..Default::default()
+    };
+    let before = server.source.local_enr();
+    for (bits, seq) in [(0b11 << 40, 1), (0b11 << 40, 1), (0b11 << 7, 2)] {
+        let enr = update(attnets(bits)).await.unwrap();
+        assert_eq!(enr.seq(), before.seq() + seq);
+        let read = EnrFields::read(&enr).unwrap();
+        assert_eq!(read.attnets, bits);
+        assert_eq!(read.cgc, Some(4));
+    }
+    let held = server.source.local_enr();
+    for refused in [
+        pb::UpdateEnrRequest::default(),
+        pb::UpdateEnrRequest {
+            attnets: vec![0; 7],
+            ..Default::default()
+        },
+        pb::UpdateEnrRequest {
+            cgc: 8,
+            ..attnets(1)
+        },
+        pb::UpdateEnrRequest {
+            eth2: vec![0; 16],
+            ..attnets(1)
+        },
+        pb::UpdateEnrRequest {
+            tcp_port: 9001,
+            ..attnets(1)
+        },
+    ] {
+        let err = update(refused.clone()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{refused:?}");
+    }
+    assert_eq!(server.source.local_enr(), held);
 }
 
 #[tokio::test]
@@ -326,7 +386,8 @@ async fn find_peers_refuses_bad_requests() {
 async fn find_peers_ends_unavailable_when_the_lookup_fails() {
     let on_0 = on_subnets(Ipv4Addr::new(10, 0, 0, 3), 9000, Some(1));
     let ((server, _feed, _stop, link), source) = serve(Fixed {
-        local: record(Ipv4Addr::new(10, 0, 0, 1), 9000),
+        key: CombinedKey::generate_secp256k1(),
+        local: Mutex::new(record(Ipv4Addr::new(10, 0, 0, 1), 9000)),
         table: Mutex::new(vec![on_0.clone()]),
         fail: true.into(),
     });

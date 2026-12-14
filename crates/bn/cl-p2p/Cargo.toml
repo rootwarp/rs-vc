@@ -128,6 +128,8 @@ proptest = { workspace = true }
 cl-chain = { workspace = true }
 # test-hooks: the tests' column stores open stamped (`ColumnWriter::open_seeded`).
 cl-chain-columns = { workspace = true, features = ["test-hooks"] }
+# custody::tests::attnets_enr_equals_metadata: the record that `UpdateEnr` changes.
+cl-discv5 = { workspace = true }
 # tests/byrange_serve.rs: the real cl-store and cl-chain servers over one env (#146).
 # test-hooks: cl-store reads through the writer's env (`Reader::over`), and the env is written
 # with blocks and a stamp (`env::test_writer`, `WriterEnv::raw_env`). Workspace crates, test-only

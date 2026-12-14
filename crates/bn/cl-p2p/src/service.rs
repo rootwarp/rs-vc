@@ -7,7 +7,7 @@
 //! - **cl-chain** (its socket, its server's UID checked): our Status from `GetStatus`
 //!   ([`ChainStatusSource`]), the column answers from `DataColumnsByRange`/`ByRoot`
 //!   ([`ChainColumns`]), the blocks above cl-store's finalized slot from `BlocksByRange`, and
-//!   the custody subnets from `WatchSubscriptions`. The start waits for
+//!   the custody and attestation subnets from `WatchSubscriptions`. The start waits for
 //!   cl-chain up to `chain_wait_ms`, and for its first subscriptions. Then it refuses a key whose
 //!   custody columns are not the ones cl-chain names ([`check_custody`]): cl-chain's `node_id`
 //!   is then another key's. Each later body is held to the same key and group count.
@@ -19,10 +19,12 @@
 //!   BlocksByRange request is `3: ResourceUnavailable` and every BlocksByHead one an empty
 //!   success.
 //! - **The swarm** ([`swarm::serving_swarm`]): the ignore-all gossipsub on the topic list
-//!   (`gossip_topics`) and the custody column subnets, under the fork digests that cl-chain's
+//!   (`gossip_topics`), the attestation subnets and the custody column subnets, under the fork digests that cl-chain's
 //!   subscriptions name ([`digests::DigestTopics`]): a superseded digest's topics leave two
 //!   epochs after its change ([`DIGEST_GRACE_EPOCHS`]), so the topic set stays within its bound
-//!   across every change. And the req/resp responders.
+//!   across every change. And the req/resp responders. New attestation subnets in a later body
+//!   are subscribed first, then they go into our MetaData, with the `seq_number` that cl-chain
+//!   gave them, and into our ENR ([`record::keep_attnets`]).
 //! - **cl-discv5** ([`peers::watch_peers`]): its record's `cgc` (`GetLocalEnr`) must be our
 //!   custody group count. The candidates it finds, their addresses held to the `mode`'s IP
 //!   rule, are dialled by the [`peers::Dialer`] up to `target_peers` of our own dials (inbound
@@ -57,6 +59,7 @@ pub mod config;
 pub mod digests;
 pub mod feed;
 pub mod peers;
+pub mod record;
 pub mod swarm;
 pub mod validate;
 
@@ -68,7 +71,7 @@ use crate::rpc::blocks_ipc::IpcBlocks;
 use crate::rpc::by_root::node_id_of;
 use crate::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_REFRESH};
 use crate::rpc::columns::ChainColumns;
-use crate::rpc::inbound::StatusSource;
+use crate::rpc::inbound::{MetaDataSource as _, SharedMetaData, StatusSource};
 use crate::rpc::limits::{RpcLimits, MAX_COLUMN_RESPONSE_BYTES};
 use crate::transport::PeerMetrics;
 use crate::P2pStub;
@@ -508,9 +511,11 @@ pub async fn serve<E: EthSpec>(
         topics = topics.len(),
         "custody columns are our key's"
     );
+    let metadata = Arc::new(SharedMetaData::new(first.metadata(groups)));
+    let (attnets, attnets_rx) = watch::channel(first.attnets());
     let sources = swarm::Sources {
         status: Arc::new(status.clone()) as Arc<dyn StatusSource>,
-        custody_group_count: groups,
+        metadata: Arc::clone(&metadata),
         columns: Some(Arc::new(ChainColumns::new(
             chain.clone(),
             link.clone(),
@@ -573,19 +578,21 @@ pub async fn serve<E: EthSpec>(
     ));
     let (fatal, mut faults) = mpsc::channel::<ServeError>(1);
     let (candidates_tx, candidates) = mpsc::channel(peers::MAX_CANDIDATES);
+    let discv5 = peers::Discv5Peer {
+        socket: settings.discv5_socket.clone(),
+        uid: settings.discv5_uid,
+        mode: settings.mode,
+        groups,
+    };
+    let telling_attnets = tokio::spawn(record::keep_attnets(
+        discv5.clone(),
+        record::TELL_EVERY,
+        attnets_rx,
+        stop.clone(),
+    ));
     let watching_peers = tokio::spawn(fail_on(
         fatal.clone(),
-        peers::watch_peers(
-            peers::Discv5Peer {
-                socket: settings.discv5_socket.clone(),
-                uid: settings.discv5_uid,
-                mode: settings.mode,
-                groups,
-            },
-            link.clone(),
-            candidates_tx,
-            stop.clone(),
-        ),
+        peers::watch_peers(discv5, link.clone(), candidates_tx, stop.clone()),
     ));
     let owner = Owner {
         swarm,
@@ -598,6 +605,8 @@ pub async fn serve<E: EthSpec>(
         feed: FeedSender::new(feed_tx, &mut hooks.unprefixed),
         status: Arc::new(status),
         topics: digest_topics,
+        metadata,
+        attnets,
         node,
         groups,
     };
@@ -627,6 +636,7 @@ pub async fn serve<E: EthSpec>(
             let _ = driving.await;
             let _ = feeding.await;
             let _ = watching_peers.await;
+            let _ = telling_attnets.await;
             let _ = watching_subs.await;
             let _ = handing_off.await;
         },
@@ -773,6 +783,10 @@ pub struct Owner<E: EthSpec> {
     status: Arc<dyn StatusSource>,
     /// The fork digests whose topics are subscribed.
     topics: digests::DigestTopics,
+    /// The MetaData that the swarm answers with.
+    metadata: Arc<SharedMetaData>,
+    /// The attestation subnets of [`Self::metadata`], for our ENR ([`record::keep_attnets`]).
+    attnets: watch::Sender<u64>,
     /// Our discv5 node ID: each subscriptions body must name its custody columns.
     node: U256,
     /// The custody group count of our MetaData: each body must name as many groups.
@@ -809,10 +823,11 @@ impl<E: EthSpec> Owner<E> {
                     if let Err(e) = self.check(&body) {
                         break Err(e);
                     }
-                    self.topics.set_body(body);
+                    self.topics.set_body(body.clone());
                     if let Err(e) = self.follow_digests() {
                         break Err(e);
                     }
+                    self.tell_attnets(&body);
                 }
                 _ = dials.tick() => {
                     self.feed.flush();
@@ -849,6 +864,22 @@ impl<E: EthSpec> Owner<E> {
             )));
         }
         Ok(())
+    }
+
+    /// Tells peers the attestation subnets of `body`, which are subscribed now: in the MetaData
+    /// that the swarm answers with, and in the ENR.
+    fn tell_attnets(&self, body: &CustodySubscriptions) {
+        let metadata = body.metadata(self.groups);
+        if self.metadata.metadata() == metadata {
+            return;
+        }
+        tracing::info!(
+            seq_number = metadata.seq_number,
+            attnets = %format_args!("{:#018x}", body.attnets()),
+            "our MetaData changed"
+        );
+        self.metadata.set(metadata);
+        self.attnets.send_replace(body.attnets());
     }
 
     fn on_event(&mut self, event: SwarmEvent<SpecBehaviourEvent<E>>) {
@@ -898,13 +929,14 @@ impl<E: EthSpec> Owner<E> {
             .topics
             .follow(gossip, tokio::time::Instant::now())
             .map_err(|e| ServeError::Software(format!("the gossip topics: {e}")))?;
-        if !followed.retired.is_empty() || followed.subscribed > 0 {
+        if !followed.retired.is_empty() || followed.subscribed + followed.unsubscribed > 0 {
             tracing::info!(
                 retired = ?followed.retired.iter().map(hex4).collect::<Vec<_>>(),
                 subscribed = followed.subscribed,
+                unsubscribed = followed.unsubscribed,
                 topics = gossip.subscribed_len(),
                 whitelist = gossip.whitelist_len(),
-                "the gossip topics follow the fork digests"
+                "the gossip topics follow cl-chain's subscriptions"
             );
         }
         if !followed.deferred.is_empty() {

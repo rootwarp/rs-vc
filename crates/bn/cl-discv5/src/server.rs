@@ -12,7 +12,10 @@
 //!   before any frame (`INVALID_ARGUMENT`; another fork digest `FAILED_PRECONDITION`); a failed
 //!   lookup ends the stream with `UNAVAILABLE`.
 //! - **`GetLocalEnr`**: the local record as it is now, in its `enr:` text form.
-//! - `UpdateEnr` is still a stub (contract checks, then `UNIMPLEMENTED`).
+//! - **`UpdateEnr`**: sets `attnets` of the local record, the attestation subnets that cl-p2p
+//!   has in its MetaData, and answers with the record. The same subnets again change nothing. A
+//!   request with another field set, or with `attnets` not of 8 bytes, is `INVALID_ARGUMENT` and
+//!   changes nothing: this process keeps the other fields itself.
 //!
 //! A candidate ([`candidate`]) carries the record, its libp2p peer ID ([`peer_id_text`]: the
 //! identity multihash of the protobuf-encoded secp256k1 key, base58btc, as libp2p prints it),
@@ -27,6 +30,7 @@ use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
 use ipc::Link;
+use p2p_wire::enr::decode_attnets;
 use p2p_wire::rpc::messages::ForkDigest;
 use pb::discovery_service_server::{DiscoveryService, DiscoveryServiceServer};
 use std::future::Future;
@@ -49,6 +53,12 @@ pub trait PeerSource: Send + Sync + 'static {
     fn table_records(&self) -> Vec<Enr>;
     /// Our fork digest now.
     fn fork_digest(&self) -> ForkDigest;
+    /// Sets the attestation subnets of the local record (bit `i` is subnet `i`); whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// The record refused them, and is as it was.
+    fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError>;
     /// A lookup for at most `max` records that pass the IP rules, have our exact `eth2` fork
     /// digest and that `query` matches.
     fn find_matching(
@@ -69,6 +79,10 @@ impl PeerSource for Discovery {
 
     fn fork_digest(&self) -> ForkDigest {
         Discovery::fork_digest(self)
+    }
+
+    fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
+        Discovery::set_attnets(self, attnets)
     }
 
     /// Towards a random node ID, as the periodic lookups.
@@ -258,6 +272,20 @@ fn deadline(metadata: &MetadataMap) -> Option<Instant> {
     Instant::now().checked_add(timeout)
 }
 
+/// The subnets of an `UpdateEnr` request (see the module docs).
+fn attnets_of(request: &pb::UpdateEnrRequest) -> Result<u64, Status> {
+    let only_attnets = pb::UpdateEnrRequest {
+        attnets: request.attnets.clone(),
+        ..Default::default()
+    };
+    if *request != only_attnets {
+        return Err(Status::invalid_argument(
+            "cl-discv5 takes attnets only: it keeps the other fields of its record itself",
+        ));
+    }
+    decode_attnets(&request.attnets).map_err(|e| Status::invalid_argument(e.to_string()))
+}
+
 /// Until `stop` turns true or its sender goes.
 async fn stopped(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
@@ -385,9 +413,24 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
 
     async fn update_enr(
         &self,
-        _: Request<pb::UpdateEnrRequest>,
+        request: Request<pb::UpdateEnrRequest>,
     ) -> Result<Response<pb::UpdateEnrResponse>, Status> {
-        ipc::stub::unary(&self.link, "update_enr", &[])
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let attnets = attnets_of(request.get_ref())?;
+        let changed = self
+            .source
+            .set_attnets(attnets)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let enr = self.source.local_enr();
+        if changed {
+            tracing::info!(attnets = %format_args!("{attnets:#018x}"), seq = enr.seq(), enr = %enr.to_base64(),
+                "our record has new attestation subnets");
+        }
+        Ok(Response::new(pb::UpdateEnrResponse {
+            enr: Some(pb::Enr {
+                text: enr.to_base64(),
+            }),
+        }))
     }
 
     async fn get_local_enr(

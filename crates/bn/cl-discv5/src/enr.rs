@@ -113,19 +113,54 @@ pub fn set_cgc(
     key: &CombinedKey,
     custody_group_count: u64,
 ) -> Result<bool, BuildError> {
+    set_value(enr, key, CGC_KEY, encode_cgc(custody_group_count))
+}
+
+/// Sets the local record's `attnets` to `attnets` (bit `i` is subnet `i`), with the rules of
+/// [`set_cgc`]. No subnet at all changes nothing in a record without the key
+/// (`attnets_change`).
+///
+/// # Errors
+///
+/// As [`set_cgc`].
+pub fn set_attnets(enr: &mut Enr, key: &CombinedKey, attnets: u64) -> Result<bool, BuildError> {
+    match attnets_change(enr, attnets) {
+        Some(value) => set_value(enr, key, ATTNETS_KEY, value.to_vec()),
+        None => Ok(false),
+    }
+}
+
+/// The `attnets` value that `enr` must take to advertise the subnets `attnets`; `None` if peers
+/// read them from it already. `phase0/p2p-interface.md`: the ENR MUST hold the `attnets` of the
+/// MetaData when they are not all zero, and MAY leave them out when they are.
+pub(crate) fn attnets_change(enr: &Enr, attnets: u64) -> Option<[u8; 8]> {
+    let wanted = attnets.to_le_bytes();
+    match value(enr, ATTNETS_KEY) {
+        Ok(Some(current)) if *current == wanted => None,
+        Ok(None) if attnets == 0 => None,
+        _ => Some(wanted),
+    }
+}
+
+fn set_value(
+    enr: &mut Enr,
+    key: &CombinedKey,
+    name: &'static str,
+    value: Vec<u8>,
+) -> Result<bool, BuildError> {
     use enr::EnrKey as _;
     if key.public() != enr.public_key() {
         return Err(BuildError::WrongKey);
     }
-    let value = Bytes::from(encode_cgc(custody_group_count));
-    if value_eq(enr, CGC_KEY, &value) {
+    let value = Bytes::from(value);
+    if value_eq(enr, name, &value) {
         return Ok(false);
     }
     // `insert` can fail after it has bumped `seq` and re-signed (a longer `seq` encoding past
     // 300 bytes), so the change is made on a copy and kept only once it succeeded.
     let mut updated = enr.clone();
     updated
-        .insert(CGC_KEY, &value, key)
+        .insert(name, &value, key)
         .map_err(|e| BuildError::Enr(e.to_string()))?;
     *enr = updated;
     Ok(true)

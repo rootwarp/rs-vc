@@ -64,12 +64,14 @@
 //!   of that address family, so a session's record can pass the IP rules while the session
 //!   comes from a loopback or private address.
 
-use crate::enr::{fork_id, value_eq, CombinedKey, Enr, FieldError, NodeId, DEFAULT_PORT};
+use crate::enr::{
+    attnets_change, fork_id, value_eq, CombinedKey, Enr, FieldError, NodeId, DEFAULT_PORT,
+};
 use crate::metrics::EvictionMetrics;
 use alloy_rlp::Bytes;
 use discv5::kbucket::{Entry, KBucketsTable, Key};
 use discv5::{ConfigBuilder, Discv5, Event, ListenConfig};
-use p2p_wire::enr::{encode_cgc, ForkFields, CGC_KEY, ETH2_KEY, NFD_KEY};
+use p2p_wire::enr::{encode_cgc, ForkFields, ATTNETS_KEY, CGC_KEY, ETH2_KEY, NFD_KEY};
 use p2p_wire::rpc::messages::ForkDigest;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
@@ -608,6 +610,19 @@ impl Discovery {
         }
         self.discv5
             .enr_insert(CGC_KEY, &value)
+            .map_err(|e| ServiceError::UpdateEnr(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Sets the local record's `attnets` (see [`crate::enr::set_attnets`]): one `seq` bump per
+    /// change, none when peers read the subnets from the record already. Returns whether the
+    /// record changed. `UpdateEnr` is the only caller.
+    pub fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
+        let Some(value) = attnets_change(&self.discv5.local_enr(), attnets) else {
+            return Ok(false);
+        };
+        self.discv5
+            .enr_insert(ATTNETS_KEY, &Bytes::from(value.to_vec()))
             .map_err(|e| ServiceError::UpdateEnr(e.to_string()))?;
         Ok(true)
     }
@@ -1812,6 +1827,29 @@ mod tests {
         assert_eq!(crate::enr::EnrFields::read(&enr).unwrap().cgc, Some(8));
         assert_eq!(node.set_cgc(8), Ok(false));
         assert_eq!(node.local_enr().seq(), seq + 1);
+    }
+
+    /// The running record takes new `attnets` with one seq bump, and only on a change; no subnet
+    /// is no change for a record without the key, but takes the subnets out of one that has them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_attnets_updates_the_running_record_once() {
+        let (node, _events) = node(&sepolia_fields(274_175)).await;
+        let seq = node.local_enr().seq();
+        for (attnets, changed, bumps) in [
+            (0, false, 0),
+            (0b11 << 62, true, 1),
+            (0b11 << 62, false, 1),
+            (1 << 63 | 1, true, 2),
+            (0, true, 3),
+            (0, false, 3),
+        ] {
+            assert_eq!(node.set_attnets(attnets), Ok(changed), "{attnets:#x}");
+            let enr = node.local_enr();
+            assert_eq!(enr.seq(), seq + bumps);
+            assert!(enr.verify());
+            let read = crate::enr::EnrFields::read(&enr).unwrap();
+            assert_eq!(read.attnets, attnets);
+        }
     }
 
     /// At a fork or BPO digest change the running record takes the new `eth2` and `nfd`, and
