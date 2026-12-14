@@ -137,8 +137,13 @@ impl FromEnvelopes for chain::ImportBatchRequestBody {
         Self {
             batch_id: index.to_be_bytes().to_vec(),
             blocks: envelopes,
+            request_id: index + 1,
             ..Default::default()
         }
+    }
+
+    fn with_generation(self, generation: u64) -> Self {
+        Self { generation, ..self }
     }
 }
 
@@ -146,6 +151,7 @@ impl FromEnvelopes for chain::ImportBatchResponseBody {
     fn from_envelopes(_: Vec<Envelope>, index: u64) -> Self {
         Self {
             batch_id: index.to_be_bytes().to_vec(),
+            request_id: index + 1,
             ..Default::default()
         }
     }
@@ -812,4 +818,25 @@ pub fn engine_forkchoice_updated_gated() -> Arc<dyn Probe> {
         false,
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The contract cases send these bodies to a server that checks the fence.
+    #[test]
+    fn import_batch_bodies_carry_the_request_id_and_the_generation() {
+        let steps = [Step::Body(Vec::new()), Step::Body(Vec::new())];
+        let tags: Vec<(u64, u64)> = stamped_messages::<chain::ImportBatchRequest>(&steps, 5)
+            .into_iter()
+            .map(|m| match m.into_frame() {
+                Some(Frame::Body(b)) => (b.request_id, b.generation),
+                _ => panic!("not a body"),
+            })
+            .collect();
+        assert_eq!(tags, [(1, 5), (2, 5)]);
+        let answer = chain::ImportBatchResponseBody::from_envelopes(Vec::new(), 1);
+        assert_eq!(answer.request_id, 2);
+    }
 }

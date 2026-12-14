@@ -36,6 +36,12 @@ message ImportBatchRequestBody {
   repeated ethswarm.common.v1.Envelope data_columns = 4;
   // Below the checkpoint anchor: verify by parent-root chain only.
   bool backfill = 5;
+  // Per-stream, strictly increasing from 1. Echoed in ImportBatchResponseBody.request_id and in its
+  // fence. It names the request on this stream; batch_id names the batch across streams.
+  uint64 request_id = 6;
+  // The server generation of this stream (common.v1 Hello.generation of cl-chain's hello). Any other
+  // value is ERROR_CODE_CONTRACT_VIOLATION. The request is one item, this whole body.
+  uint64 generation = 7;
 }
 
 message ImportBatchResponse {
@@ -47,15 +53,27 @@ message ImportBatchResponse {
   }
 }
 
+// Each ImportBatchRequestBody gets exactly one ImportBatchResponseBody.
 message ImportBatchResponseBody {
   // Max 32 bytes.
   bytes batch_id = 1;
+  // The blocks of the request that are imported, counted from its first one. On an error it is the
+  // index in `blocks` of the block that failed: the blocks before it stay imported. If it is the
+  // number of blocks on an error, each block is imported and a payload envelope failed.
   uint64 imported = 2;
   ethswarm.common.v1.Error error = 3;
-  // 32 bytes, empty on success.
+  // 32 bytes, empty on success. The root of the block that failed, or of the block whose payload
+  // envelope failed. Empty on an error too if that root is not known.
   bytes failed_root = 4;
-  // Credits granted for further batches (backpressure).
+  // Credits granted for further batches (backpressure). They come on the answer to a batch only, so
+  // a client sends its first batch on a stream without one.
   uint32 credits = 5;
+  // The request_id of the ImportBatchRequestBody answered.
+  uint64 request_id = 6;
+  // Required. request_id and generation of the request, index 0, item_hash = SHA-256 of the
+  // ImportBatchRequestBody's protobuf encoding. A missing or mismatched fence is
+  // ERROR_CODE_CONTRACT_VIOLATION; the response is dropped and no block of it counts as imported.
+  ethswarm.common.v1.Fence fence = 7;
 }
 
 message SyncStatus {
