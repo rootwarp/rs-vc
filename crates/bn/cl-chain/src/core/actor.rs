@@ -346,8 +346,13 @@
 //! accepted one reach fork choice once their slot is over, normally at the next slot start
 //! (`core/votes.rs`).
 //!
-//! The attestations of an imported block go the same way, in that import, and then its attester
-//! slashings.
+//! The vote of an accepted payload attestation message goes to `on_payload_attestation_message` in the
+//! turn of its commit, as the spec takes it only in its own slot. It has an effect on the head from the
+//! next slot on (`should_extend_payload`), so the tick of that slot start is its new head: no message
+//! costs a `get_head`. Both turns read the PTC from the `ptc_window` of a state, with no shuffle.
+//!
+//! The attestations of an imported block go the same way as an aggregate, in that import, and then its
+//! attester slashings.
 //!
 //! **Do not mount this core on a network of the size of Hoodi before issue #1620.** `get_head` reads
 //! each latest message for each node, and the core thread does nothing else meanwhile. One block
@@ -584,7 +589,7 @@ struct GossipItem<E: Preset> {
 enum GossipWork<E: Preset> {
     /// The checks of a block that need no BLS.
     Check(Box<SignedBeaconBlock<E>>),
-    /// The checks of an operation or an aggregate that need no BLS.
+    /// The checks of any other message that need no BLS.
     Operation(Operation<E>),
     /// The key of a message whose signatures are VALID, and what it does to fork choice.
     Commit(SeenKey, Option<Effect<E>>),
@@ -1358,10 +1363,7 @@ impl<E: Preset> ChainCore<E> {
                         seen, &view, &block, now_ms, &blobs,
                     ))
                 }
-                GossipWork::Operation(operation) => match config.capella_fork_version() {
-                    Ok(version) => Ok(operation.check(seen, &view, now_ms, version)),
-                    Err(_) => Err("the config has no CAPELLA_FORK_VERSION"),
-                },
+                GossipWork::Operation(operation) => operation.check(seen, &view, now_ms, config),
                 GossipWork::Commit(seen_key, effect) => {
                     let verdict = self.seen.resolve(seen_key, Ok(true));
                     if verdict == Verdict::Accept {
@@ -1376,6 +1378,7 @@ impl<E: Preset> ChainCore<E> {
         match accepted {
             Some(Effect::Slashing(slashing)) => slashing.apply(&mut self.store),
             Some(Effect::Vote(vote)) => self.votes.hold(*vote),
+            Some(Effect::PtcVote(vote)) => self.votes.apply_ptc(&vote, &mut self.store),
             None => {}
         }
     }

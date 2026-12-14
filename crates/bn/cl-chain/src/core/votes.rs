@@ -21,11 +21,15 @@
 //!
 //! Such a loss changes neither the gossip verdict nor the import.
 //!
+//! A payload attestation of gossip does not wait here: fork choice takes it only in its own slot
+//! ([`Votes::apply_ptc`]). [`Votes::dropped`] counts one that fork choice refuses.
+//!
 //! The attester slashings of an imported block go to fork choice in its import, after its votes
 //! ([`slash_in_block`]). Each weight leaves out the validators that they name, also for a vote that
 //! still waits.
 
 use super::committees::{shuffling, Committees, Shuffling};
+use super::gossip::ValidPtcVote;
 use consensus_types::gloas::{Attestation, BeaconState, Checkpoint, SignedBeaconBlock};
 use fork_choice::{
     get_current_slot, get_current_store_epoch, on_attestation_with, on_attester_slashing,
@@ -92,6 +96,13 @@ impl<E: Preset> Votes<E> {
     /// The number of votes that left without a place in fork choice.
     pub(super) fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Gives `vote` to fork choice now, as its slot must be the current one.
+    pub(super) fn apply_ptc(&mut self, vote: &ValidPtcVote, store: &mut Store<E>) {
+        if !vote.apply(store) {
+            self.dropped += 1;
+        }
     }
 
     /// The target of each vote whose slot is over, one time, with its state.

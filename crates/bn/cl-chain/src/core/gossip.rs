@@ -1,21 +1,26 @@
 //! What the gossip turns of the core need beside the actor ([`super::actor`]): the operations and
-//! the aggregates that they check ([`Operation`]), the store that they read ([`HeadView`]), and the effect of a valid
-//! attester slashing on fork choice ([`ValidSlashing`]).
+//! the votes that they check ([`Operation`]), the store that they read ([`HeadView`]), and the effect
+//! on fork choice of a valid attester slashing ([`ValidSlashing`]) and of a valid payload attestation
+//! ([`ValidPtcVote`]).
 
+use super::actor::GossipAnswer;
 use super::committees::{Committees, For};
 use super::votes::{Checked, ValidVote};
 use crate::engine::verdict::{ExecutionStatus, ExecutionStatuses};
 use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit};
 use consensus_types::gloas::{
-    AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, SignedAggregateAndProof,
+    AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, PayloadAttestationMessage,
+    SignedAggregateAndProof,
 };
-use consensus_types::primitives::{Epoch, Root, Version};
-use fork_choice::{on_attester_slashing, SignatureVerifier, Store};
+use consensus_types::primitives::{Epoch, Root};
+use consensus_types::ForkName;
+use fork_choice::{on_attester_slashing, on_payload_attestation_message, SignatureVerifier, Store};
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
-    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, PayloadValidationStatus,
-    Seen, StoreView, Verdict,
+    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
+    validate_voluntary_exit_gossip, PayloadValidationStatus, Seen, StoreView,
 };
+use network_config::ChainConfig;
 use state_transition::caches::CommitteeCache;
 use state_transition::{BackendError, Preset, SignatureSet};
 use std::cell::RefCell;
@@ -23,8 +28,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-/// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic, or an
-/// aggregate of the `beacon_aggregate_and_proof` topic.
+/// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic, an
+/// aggregate of the `beacon_aggregate_and_proof` topic, or a message of the
+/// `payload_attestation_message` topic.
 #[derive(Clone)]
 pub(crate) enum Operation<E: Preset> {
     VoluntaryExit(SignedVoluntaryExit),
@@ -33,12 +39,15 @@ pub(crate) enum Operation<E: Preset> {
     AttesterSlashing(Arc<AttesterSlashing<E>>),
     /// Its votes go to fork choice ([`ValidVote`]).
     Aggregate(Arc<SignedAggregateAndProof<E>>),
+    /// Its vote goes to fork choice ([`ValidPtcVote`]).
+    PayloadAttestation(Box<PayloadAttestationMessage>),
 }
 
 /// What an accepted message does to fork choice.
 pub(crate) enum Effect<E: Preset> {
     Slashing(ValidSlashing<E>),
     Vote(Box<ValidVote<E>>),
+    PtcVote(ValidPtcVote),
 }
 
 impl<E: Preset> Operation<E> {
@@ -52,21 +61,26 @@ impl<E: Preset> Operation<E> {
                 attestation: Arc::unwrap_or_clone(signed).message.aggregate,
                 checked: Checked::InGossip,
             }))),
+            Self::PayloadAttestation(message) => {
+                Some(Effect::PtcVote(ValidPtcVote { message, sets }))
+            }
             Self::VoluntaryExit(_) | Self::ProposerSlashing(_) => None,
         }
     }
 
-    /// The checks that need no BLS. It changes nothing.
+    /// The checks that need no BLS, on the network of `config`. It changes nothing.
     pub(super) fn check(
         &self,
         seen: &Seen,
         store: &HeadView<'_, E>,
         now_ms: u64,
-        capella_fork_version: Version,
-    ) -> Verdict {
-        match self {
+        config: &ChainConfig,
+    ) -> GossipAnswer {
+        Ok(match self {
             Self::VoluntaryExit(exit) => {
-                validate_voluntary_exit_gossip(seen, store, exit, now_ms, capella_fork_version)
+                let version = config.capella_fork_version();
+                let version = version.map_err(|_| "the config has no CAPELLA_FORK_VERSION")?;
+                validate_voluntary_exit_gossip(seen, store, exit, now_ms, version)
             }
             Self::ProposerSlashing(slashing) => {
                 validate_proposer_slashing_gossip(seen, store, slashing)
@@ -78,7 +92,12 @@ impl<E: Preset> Operation<E> {
                 let status = |root| store.payload_status(root);
                 validate_beacon_aggregate_and_proof_gossip(seen, store, signed, now_ms, &status)
             }
-        }
+            Self::PayloadAttestation(message) => {
+                let gloas = config.fork_schedule().fork_epoch(ForkName::Gloas);
+                let gloas = gloas.ok_or("the config has no GLOAS_FORK_EPOCH")?;
+                validate_payload_attestation_message_gossip(seen, store, message, now_ms, gloas)
+            }
+        })
     }
 }
 
@@ -176,10 +195,31 @@ impl<E: Preset> ValidSlashing<E> {
     }
 }
 
+/// A payload attestation message, and its signature set, which cl-verify found VALID.
+pub(crate) struct ValidPtcVote {
+    message: Box<PayloadAttestationMessage>,
+    sets: Vec<SignatureSet>,
+}
+
+impl ValidPtcVote {
+    /// `on_payload_attestation_message` from the wire: the vote at each PTC position of the validator.
+    /// `false` if fork choice refuses it, and then `store` does not change. This is no fault of the
+    /// message: gossip takes it until 500 ms after its slot, where fork choice wants the current slot.
+    /// Gossip also reads the PTC of the head state, and fork choice the one of the attested block.
+    pub(super) fn apply<E: Preset>(&self, store: &mut Store<E>) -> bool {
+        let checked = CheckedSets(&self.sets);
+        let applied = on_payload_attestation_message(store, &checked, &self.message, false);
+        if let Err(error) = &applied {
+            tracing::debug!(%error, "fork choice refused a payload attestation");
+        }
+        applied.is_ok()
+    }
+}
+
 /// The signature sets of one message that cl-verify found VALID, as the verdicts of fork choice: for
 /// the same signers, root and signature only. Another set has no verdict. cl-verify takes the key of
-/// a gossip signer from the finalized registry, so its index is the same key in the head state and in
-/// the justified state.
+/// a gossip signer from the finalized registry, so its index is the same key in the head state, in
+/// the justified state and in the state of an attested block.
 struct CheckedSets<'a>(&'a [SignatureSet]);
 
 impl<E: Preset> SignatureVerifier<E> for CheckedSets<'_> {

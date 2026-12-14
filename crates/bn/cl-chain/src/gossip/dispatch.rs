@@ -1,13 +1,14 @@
 //! The validation of gossip messages, by topic.
 //!
-//! `beacon_block`, `beacon_aggregate_and_proof`, `voluntary_exit`, `proposer_slashing` and
-//! `attester_slashing` have a validation. Each other topic is IGNORE, and its payload is not decoded. A validation goes like this:
+//! `beacon_block`, `beacon_aggregate_and_proof`, `payload_attestation_message`, `voluntary_exit`,
+//! `proposer_slashing` and `attester_slashing` have a validation. Each other topic is IGNORE, and its
+//! payload is not decoded. A validation goes like this:
 //!
 //! 1. The payload is decoded by the fork of the slot of its envelope, for which the contract layer
 //!    checked the fork digest. The slot in a block must be that slot: a block of another slot is
-//!    IGNORE and is never decoded. The slot of the votes of an aggregate must be that slot too, else
-//!    it is IGNORE. An operation has no block slot. The slots and epochs in it are
-//!    content, and can be of an earlier fork, so they never select the schema.
+//!    IGNORE and is never decoded. The slot of the votes of an aggregate and of a payload
+//!    attestation must be that slot too, else it is IGNORE. An operation has no block slot. The slots
+//!    and epochs in it are content, and can be of an earlier fork, so they never select the schema.
 //! 2. The chain core runs each check that needs no BLS, on its own thread: the function of the
 //!    topic in [`gossip_validation`].
 //! 3. The signatures go to cl-verify. The core does not wait for them, so a slow cl-verify holds no
@@ -17,8 +18,8 @@
 //! 4. After a VALID verdict only, the core adds the key of the message to `Seen`, and the message
 //!    is ACCEPT.
 //!
-//! A block is not imported, and no operation or aggregate goes to a pool: ACCEPT is the gossip verdict alone.
-//! Only an attester slashing and an aggregate have an effect, on fork choice
+//! A block is not imported, and no other message goes to a pool: ACCEPT is the gossip verdict alone.
+//! Only an attester slashing, an aggregate and a payload attestation have an effect, on fork choice
 //! ([`crate::core::actor`]).
 //!
 //! # The deadline
@@ -81,6 +82,11 @@ fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
             "gloas/beacon_aggregate_and_proof",
             PayloadType::SignedAggregateAndProof,
             ObjectKind::SignedAggregateAndProof,
+        ),
+        pb::Topic::PayloadAttestationMessage => (
+            "gloas/payload_attestation_message",
+            PayloadType::PayloadAttestationMessage,
+            ObjectKind::PayloadAttestationMessage,
         ),
         pb::Topic::VoluntaryExit => (
             "gloas/voluntary_exit",
@@ -259,7 +265,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     }
 }
 
-/// The operation or the aggregate of `envelope`, decoded by the fork of the slot of the envelope (see the module
+/// The [`Operation`] of `envelope`, decoded by the fork of the slot of the envelope (see the module
 /// docs).
 fn decode_operation<E: Preset>(
     kind: ObjectKind,
@@ -267,6 +273,15 @@ fn decode_operation<E: Preset>(
     schedule: &ForkSchedule,
 ) -> Result<Operation<E>, Refusal> {
     let fork = fork_at_slot::<E>(schedule, envelope.slot)?;
+    let of_envelope = |slot| {
+        if slot == envelope.slot {
+            return Ok(());
+        }
+        Err(ignore(format!(
+            "the slot {slot} of the votes is not the slot of its envelope, {}",
+            envelope.slot
+        )))
+    };
     match decode::<E>(kind, fork, &envelope.ssz)? {
         Object::SignedVoluntaryExit(exit) => Ok(Operation::VoluntaryExit(exit)),
         Object::ProposerSlashing(slashing) => Ok(Operation::ProposerSlashing(Box::new(slashing))),
@@ -274,14 +289,12 @@ fn decode_operation<E: Preset>(
             Ok(Operation::AttesterSlashing(Arc::new(slashing)))
         }
         Object::SignedAggregateAndProof(SignedAggregateAndProof::Gloas(signed)) => {
-            let slot = signed.message.aggregate.data.slot;
-            if slot != envelope.slot {
-                return Err(ignore(format!(
-                    "the slot {slot} of the votes is not the slot of its envelope, {}",
-                    envelope.slot
-                )));
-            }
+            of_envelope(signed.message.aggregate.data.slot)?;
             Ok(Operation::Aggregate(Arc::new(signed)))
+        }
+        Object::PayloadAttestationMessage(message) => {
+            of_envelope(message.data.slot)?;
+            Ok(Operation::PayloadAttestation(Box::new(message)))
         }
         _ => Err(ignore(format!("no validation for a {kind:?} of {fork}"))),
     }
@@ -554,6 +567,47 @@ mod tests {
             assert!(
                 matches!(decoded(slot, ssz.clone()), Err(Refusal::Ignore(_))),
                 "{slot}"
+            );
+        }
+    }
+
+    /// Gloas adds the payload attestation messages: one of an earlier slot has no shape. IGNORE.
+    #[test]
+    fn a_ptc_message_is_decoded_by_the_fork_of_its_envelope() {
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let schedule = config.fork_schedule();
+        let gloas = schedule.fork_epoch(consensus_types::ForkName::Gloas);
+        let gloas_slot = gloas.unwrap() * 32;
+        let decoded = |slot, envelope_slot| {
+            let message = gloas::PayloadAttestationMessage {
+                validator_index: 5,
+                data: gloas::PayloadAttestationData {
+                    beacon_block_root: Root::ZERO,
+                    slot,
+                    payload_present: true,
+                    blob_data_available: true,
+                },
+                signature: [1; 96],
+            };
+            let envelope = Envelope {
+                slot: envelope_slot,
+                ssz: message.as_ssz_bytes(),
+                ..Default::default()
+            };
+            let kind = ObjectKind::PayloadAttestationMessage;
+            decode_operation::<Mainnet>(kind, &envelope, schedule)
+        };
+        let taken = decoded(gloas_slot, gloas_slot);
+        assert!(matches!(taken, Ok(Operation::PayloadAttestation(_))));
+        for (slot, envelope_slot) in [
+            (gloas_slot - 1, gloas_slot - 1),
+            (gloas_slot - 1, gloas_slot),
+            (gloas_slot, gloas_slot - 1),
+        ] {
+            let refused = decoded(slot, envelope_slot);
+            assert!(
+                matches!(refused, Err(Refusal::Ignore(_))),
+                "{slot} {envelope_slot}"
             );
         }
     }

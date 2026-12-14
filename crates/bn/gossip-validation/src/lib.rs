@@ -27,7 +27,8 @@
 //! the message IGNORE, never ACCEPT. REJECT is only for a proven spec violation.
 //!
 //! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`],
-//! [`validate_beacon_aggregate_and_proof_gossip`] and the three functions of [`ops`]. Nothing calls the other validations yet.
+//! [`validate_beacon_aggregate_and_proof_gossip`], [`validate_payload_attestation_message_gossip`] and
+//! the three functions of [`ops`]. Nothing calls [`validate_execution_payload_envelope_gossip`] yet.
 
 pub mod aggregate_and_proof;
 pub mod beacon_block;

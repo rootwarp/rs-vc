@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block` and
-//! `beacon_aggregate_and_proof` topics and the three operation topics, with a fake cl-verify for the signatures. The block is the slot 1 block
-//! of the pinned export, on its genesis anchor. Each test settles the fences of its verdicts as
+//! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block`,
+//! `beacon_aggregate_and_proof` and `payload_attestation_message` topics and the three operation
+//! topics, with a fake cl-verify for the signatures. The block is the slot 1 block of the pinned
+//! export, on its genesis anchor. Each test settles the fences of its verdicts as
 //! cl-p2p does.
 
 #[allow(dead_code)]
@@ -20,7 +21,7 @@ use consensus_types::common::{
 };
 use consensus_types::gloas::{
     AggregateAndProof, Attestation, AttesterSlashing, BeaconState, IndexedAttestation,
-    SignedAggregateAndProof, SignedBeaconBlock,
+    PayloadAttestationData, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
 };
 use consensus_types::primitives::{Gwei, Root, ValidatorIndex};
 use consensus_types::{EthSpec, Minimal};
@@ -30,8 +31,8 @@ use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadSt
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
 use fork_choice::testing::{remove_checkpoint_state, set_latest_message};
 use fork_choice::{
-    get_head, get_weight, on_attestation, ForkChoiceNode, LatestMessage, SignatureVerifier,
-    StateProvider, Store,
+    get_head, get_weight, on_attestation, on_payload_attestation_message, ForkChoiceNode,
+    LatestMessage, SignatureVerifier, StateProvider, Store,
 };
 use gossip_validation::Seen;
 use ipc::fence::{FencedRequest, Outstanding};
@@ -45,9 +46,11 @@ use state_transition::{BackendError, SignatureSet, StfError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use support::{anchored, fixture, proposer_set, Answer, FakeVerify, Fixture, QUEUE};
+use support::{
+    anchored, fixture, proposer_set, Answer, FakeVerify, Fixture, PayloadVerified, QUEUE,
+};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Barrier, Notify};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, Streaming};
@@ -585,15 +588,21 @@ fn votes(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> AttesterSlashin
 /// minimal config), the first in which a genesis validator can exit.
 const AGED_SLOT: u64 = 64 * 8;
 
-/// The fixture on an anchor of [`AGED_SLOT`]: the genesis state with another slot.
+/// The fixture on an anchor of [`AGED_SLOT`].
 fn aged() -> Fixture {
+    anchor_at(AGED_SLOT, |_| ())
+}
+
+/// The fixture on an anchor of `slot`: the genesis state with that slot and `edit`.
+fn anchor_at(slot: u64, edit: impl FnOnce(&mut BeaconState<Minimal>)) -> Fixture {
     let f = fixture();
     let mut state = f.core.state(&f.anchor.block_root).unwrap().clone();
     let genesis_ms = u128::from(state.genesis_time) * 1_000;
     let slot_ms = u128::from(f.config.slot_duration_ms());
-    state.slot = AGED_SLOT;
+    state.slot = slot;
+    edit(&mut state);
     let mut block = f.block.clone();
-    block.message.slot = AGED_SLOT;
+    block.message.slot = slot;
     block.message.state_root = state_transition::state_root(&mut state).unwrap();
     let core = ChainCore::from_anchor(state, block, f.config.clone())
         .unwrap()
@@ -1060,4 +1069,268 @@ async fn a_late_aggregate_votes_at_once() {
         assert_eq!(core.fork_choice().latest_message(index), Some(&vote));
     }
     assert_eq!(core.dropped_votes(), 0);
+}
+
+/// The PTC of [`SLOT`] on [`ptc_anchor`]. Validator 12 has three positions.
+const PTC: [ValidatorIndex; 16] = [
+    10, 11, 12, 13, 14, 15, 16, 12, 18, 19, 20, 21, 22, 23, 24, 12,
+];
+
+/// An anchor at [`SLOT`] with the committee [`PTC`] and a verified payload, 4.5 s into its slot. The
+/// clock is stopped.
+fn ptc_anchor() -> Fixture {
+    let mut f = anchor_at(SLOT, |state| {
+        // `get_ptc`: the window starts with the previous epoch.
+        let at = usize::try_from(Minimal::slots_per_epoch() + SLOT).unwrap();
+        *state.ptc_window.get_mut(at).unwrap() = PTC.to_vec().try_into().unwrap();
+    });
+    let clock = support::clock_at(support::slot_start(&f, SLOT) + 4_500);
+    f.core = f
+        .core
+        .with_clock(clock)
+        .with_payload_verified(f.anchor.block_root);
+    f
+}
+
+/// A message of `validator` for the anchor of `f`: no blob data, and the payload if `present`.
+fn ptc_message(f: &Fixture, validator: ValidatorIndex, present: bool) -> PayloadAttestationMessage {
+    PayloadAttestationMessage {
+        validator_index: validator,
+        data: PayloadAttestationData {
+            beacon_block_root: f.anchor.block_root,
+            slot: SLOT,
+            payload_present: present,
+            blob_data_available: false,
+        },
+        signature: [7; 96],
+    }
+}
+
+/// `payload_timeliness_vote` and `payload_data_availability_vote` of the head block of `core`.
+fn ptc_votes(core: &ChainCore<Minimal>) -> [Vec<Option<bool>>; 2] {
+    let (store, root) = (core.fork_choice(), core.head().block_root);
+    [
+        store.payload_timeliness_vote(root).unwrap().to_vec(),
+        store.payload_data_availability_vote(root).unwrap().to_vec(),
+    ]
+}
+
+/// The votes of [`ptc_votes`] with `present` and no blob data at the positions of `validator`.
+fn votes_of(validator: ValidatorIndex, present: bool) -> [Vec<Option<bool>>; 2] {
+    [present, false].map(|vote| PTC.map(|one| (one == validator).then_some(vote)).to_vec())
+}
+
+const NO_VOTES: [Option<bool>; 16] = [None; 16];
+
+impl Served {
+    /// The message of `message`, received now.
+    fn ptc(&mut self, message: &PayloadAttestationMessage) -> pb::GossipMessage {
+        let topic = pb::Topic::PayloadAttestationMessage;
+        let kind = PayloadType::PayloadAttestationMessage;
+        self.message_of(topic, kind, message.data.slot, message.as_ssz_bytes())
+    }
+
+    async fn judge_ptc(&mut self, message: &PayloadAttestationMessage) -> (Verdict, String) {
+        let message = self.ptc(message);
+        self.judge(message).await
+    }
+}
+
+/// An accepted message votes in its own slot, at each position of its validator, as in the spec's
+/// `on_payload_attestation_message`. Its one VerifyBls call has the index of the signer only. The
+/// message does not move the head: that is the work of the next slot start.
+#[tokio::test(flavor = "multi_thread")]
+async fn ptc_message_reaches_fork_choice() {
+    let f = ptc_anchor();
+    let (anchor, message) = (f.anchor, ptc_message(&f, 12, true));
+    let mut spec = f.core.fork_choice().clone();
+    on_payload_attestation_message(&mut spec, &Spec, &message, false).unwrap();
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let accept = "gloas/payload_attestation_message: ACCEPT".to_owned();
+    assert_eq!(served.judge_ptc(&message).await, (Verdict::Accept, accept));
+    let calls = verify.calls();
+    let [set] = &calls.concat()[..] else {
+        panic!("one set, got {calls:?}");
+    };
+    let signer = Signer {
+        validator_index: 12,
+        namespace: KeyNamespace::Validator as i32,
+        ..Default::default()
+    };
+    assert_eq!(set.signers, vec![signer]);
+
+    let core = served.into_core().await;
+    assert!(core.seen().has_payload_attestation(SLOT, 12));
+    assert_eq!(ptc_votes(&core), votes_of(12, true));
+    let (store, root) = (core.fork_choice(), anchor.block_root);
+    assert_eq!(
+        store.payload_timeliness_vote(root),
+        spec.payload_timeliness_vote(root)
+    );
+    assert_eq!(
+        store.payload_data_availability_vote(root),
+        spec.payload_data_availability_vote(root)
+    );
+    assert_eq!(core.dropped_votes(), 0);
+    assert_eq!(core.head(), anchor);
+    let computed = get_head(store).unwrap();
+    assert_eq!(computed.payload_status, fork_choice::PayloadStatus::Full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_validator_outside_the_ptc_is_rejected() {
+    let f = ptc_anchor();
+    let message = ptc_message(&f, 17, true);
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let (verdict, why) = served.judge_ptc(&message).await;
+    assert_eq!(verdict, Verdict::Reject, "{why}");
+    assert!(why.contains("NotInPtc"), "{why}");
+    assert_eq!(verify.calls().len(), 0);
+    let core = served.into_core().await;
+    assert_eq!(core.seen(), &Seen::default());
+    assert_eq!(ptc_votes(&core), [NO_VOTES; 2]);
+}
+
+/// The second message of a validator in a slot does not change its vote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ptc_message_of_the_slot_is_ignored() {
+    let f = ptc_anchor();
+    let [first, second] = [true, false].map(|present| ptc_message(&f, 12, present));
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    assert_eq!(served.judge_ptc(&first).await.0, Verdict::Accept);
+    for copy in [&first, &second] {
+        let (verdict, why) = served.judge_ptc(copy).await;
+        assert_eq!(verdict, Verdict::Ignore, "{why}");
+        assert!(why.contains("PayloadAttestationAlreadySeen"), "{why}");
+    }
+    assert_eq!(verify.calls().len(), 1, "a copy costs no VerifyBls call");
+    let core = served.into_core().await;
+    assert_eq!(ptc_votes(&core), votes_of(12, true));
+}
+
+/// A cl-verify that answers VALID once two calls wait for it.
+struct Pair(Barrier);
+
+impl BlsVerifier for Pair {
+    async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+        self.0.wait().await;
+        BlsOutcome::Valid
+    }
+}
+
+/// Two messages of one validator are at cl-verify at the same time: one is ACCEPT, and only that one
+/// votes.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ptc_messages_at_once_give_one_vote() {
+    let f = ptc_anchor();
+    let both = [true, false];
+    let messages = both.map(|present| ptc_message(&f, 12, present));
+    let mut served = Served::new(f, Arc::new(Pair(Barrier::new(2)))).await;
+    let batch = messages.iter().map(|one| served.ptc(one)).collect();
+    served.send(batch).await;
+    let verdicts = served.verdicts().await.unwrap();
+    let accepted = verdicts.iter().position(|v| v.verdict() == Verdict::Accept);
+    let accepted = accepted.expect("one ACCEPT");
+    let other = &verdicts[1 - accepted];
+    assert_eq!(other.verdict(), Verdict::Ignore);
+    let why = &other.reason;
+    assert!(why.contains("PayloadAttestationAlreadySeen"), "{why}");
+    let core = served.into_core().await;
+    assert_eq!(ptc_votes(&core), votes_of(12, both[accepted]));
+}
+
+/// An INVALID signature is REJECT, and no verdict is IGNORE. Neither leaves a trace: the same core then
+/// takes a valid copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ptc_message_without_a_valid_signature_changes_nothing() {
+    for (answer, want, reason) in [
+        (Answer::Invalid, Verdict::Reject, "InvalidSignature"),
+        (Answer::Never, Verdict::Ignore, "no verdict by the deadline"),
+        (Answer::Late, Verdict::Ignore, "no verdict by the deadline"),
+    ] {
+        let f = ptc_anchor();
+        let message = ptc_message(&f, 12, true);
+        let (anchor, block, config) = (f.anchor, f.block.clone(), f.config.clone());
+        let mut served = Served::new(f, FakeVerify::new(answer)).await;
+        let (verdict, why) = served.judge_ptc(&message).await;
+        assert_eq!(verdict, want, "{why}");
+        assert!(why.contains(reason), "{why}");
+        let core = served.into_core().await;
+        assert_eq!(core.seen(), &Seen::default(), "{answer:?}");
+        assert_eq!(ptc_votes(&core), [NO_VOTES; 2], "{answer:?}");
+
+        let f = Fixture {
+            core,
+            anchor,
+            block,
+            config,
+        };
+        let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+        assert_eq!(served.judge_ptc(&message).await.0, Verdict::Accept);
+    }
+}
+
+/// The verdicts that need no signature check. REJECT is only for the two proofs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ptc_message_is_judged_before_its_signature() {
+    let f = ptc_anchor();
+    let message = ptc_message(&f, 12, true);
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let mut other_type = served.ptc(&message);
+    envelope(&mut other_type).payload_type = PayloadType::SignedBeaconBlock as i32;
+    let mut other_fork = served.ptc(&message);
+    envelope(&mut other_fork).fork_digest = vec![1; 4];
+    let mut other_slot = served.ptc(&message);
+    envelope(&mut other_slot).slot = SLOT + 1;
+    let mut waited = served.ptc(&message);
+    waited.received_unix_ms -= u64::try_from(TIMEOUT.as_millis()).unwrap();
+    let mut unknown_block = message.clone();
+    unknown_block.data.beacon_block_root = Root::repeat_byte(9);
+    let unknown_block = served.ptc(&unknown_block);
+    let mut no_ssz = served.ptc(&message);
+    envelope(&mut no_ssz).ssz.truncate(7);
+    let mut past_registry = message.clone();
+    past_registry.validator_index = u64::MAX;
+    let past_registry = served.ptc(&past_registry);
+    for (message, want, reason) in [
+        (other_type, Verdict::Ignore, "no payload of the topic"),
+        (other_fork, Verdict::Ignore, "dropped undecoded"),
+        (other_slot, Verdict::Ignore, "the slot of its envelope"),
+        (waited, Verdict::Ignore, "deadline"),
+        (unknown_block, Verdict::Ignore, "UnknownBlock"),
+        (no_ssz, Verdict::Reject, "REJECT ssz:"),
+        (past_registry, Verdict::Reject, "UnknownValidator"),
+    ] {
+        let (verdict, why) = served.judge(message).await;
+        assert_eq!(verdict, want, "{why}");
+        assert!(why.contains(reason), "{why}");
+    }
+    assert_eq!(verify.calls().len(), 0);
+    let core = served.into_core().await;
+    assert_eq!(core.seen(), &Seen::default());
+    assert_eq!(ptc_votes(&core), [NO_VOTES; 2]);
+}
+
+/// In the first 500 ms of the next slot, gossip still takes a message, and fork choice does not: the
+/// spec's `on_payload_attestation_message` wants the current slot. The verdict stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ptc_message_after_its_slot_is_accepted_without_a_vote() {
+    let mut f = ptc_anchor();
+    let slot_2 = support::slot_start(&f, SLOT + 1);
+    let tick = u64::try_from(slot_2).unwrap();
+    f.core = f
+        .core
+        .with_clock(support::clock_at(slot_2 + 400))
+        .with_fork_choice(|store| fork_choice::on_tick(store, tick).unwrap());
+    let message = ptc_message(&f, 12, true);
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    let (verdict, why) = served.judge_ptc(&message).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}");
+    let core = served.into_core().await;
+    assert_eq!(ptc_votes(&core), [NO_VOTES; 2]);
+    assert_eq!(core.dropped_votes(), 1);
 }
