@@ -36,8 +36,8 @@
 //!   `payload.slot_number` is not the slot of its block can be REJECT for the slot mismatch,
 //!   where the spec gives IGNORE as a duplicate. The mismatch is a proven violation.
 //! - `seen.execution_payloads` has only the payloads of the kept slots. The
-//!   `execution_payload_bid` topic, which is not in this crate yet, reads the payload of
-//!   `bid.parent_block_hash`, and the payload of a parent before the floor is not there.
+//!   `execution_payload_bid` topic reads the payload of `bid.parent_block_hash`, and the payload
+//!   of a parent before the floor is not there ([`crate::execution_payload_bid`]).
 //!
 //! IGNORE does not penalize the peer, and no envelope is ACCEPT that the spec does not accept.
 

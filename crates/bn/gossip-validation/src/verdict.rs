@@ -3,7 +3,8 @@
 
 use crate::seen::SeenKey;
 use consensus_types::primitives::{
-    BuilderIndex, ColumnIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
+    BuilderIndex, Bytes32, ColumnIndex, CommitteeIndex, Epoch, ExecutionAddress, Gwei, Hash32,
+    Root, Slot, ValidatorIndex,
 };
 use consensus_types::signing::SignatureSet;
 use state_transition::StfError;
@@ -123,8 +124,8 @@ pub enum IgnoreReason {
         /// `data.slot`.
         message: Slot,
     },
-    /// The store gives no post-state of its head: a fault of the store, not a proof against
-    /// the message.
+    /// The store gives no head, no post-state of it, or (for a bid) no PTC votes on its payload: a
+    /// fault of the store, not a proof against the message.
     NoHeadState,
     /// The head state has no PTC of the slot of the message (`get_ptc` fails, for example for
     /// a slot more than one epoch after the head state): not a proof against the message.
@@ -158,10 +159,11 @@ pub enum IgnoreReason {
         /// The oldest slot whose keys `Seen` keeps.
         floor: Slot,
     },
-    /// The parent of the block is not seen. The block MAY wait until the parent arrives.
+    /// The parent of the block or of the bid is not seen. The message MAY wait until it arrives.
     UnknownParent(Root),
-    /// The block builds on the payload of this parent, and that payload is not verified. The
-    /// block MAY wait until it is.
+    /// The block or the bid builds on the payload of this parent, and that payload is not verified,
+    /// or the view does not have its requests ([`crate::StoreView::execution_requests`]). The
+    /// message MAY wait until it is.
     ParentPayloadNotVerified(Root),
     /// The store does not have this ancestor of the block, so it cannot tell whether the block
     /// descends from the finalized block: a fault of the store, not a proof against the block.
@@ -236,6 +238,81 @@ pub enum IgnoreReason {
     },
     /// The KZG verifier gave no verdict.
     NoKzgVerdict,
+    /// A valid bid for this slot and parent from this builder is already seen.
+    BidAlreadySeen {
+        /// `bid.slot`.
+        slot: Slot,
+        /// `bid.builder_index`.
+        builder_index: BuilderIndex,
+    },
+    /// A valid bid for this slot and parent with at least this value is already seen.
+    BidNotHighest {
+        /// `bid.value`.
+        value: Gwei,
+        /// The highest value seen.
+        best: Gwei,
+    },
+    /// The slot of the bid is neither the current nor the next slot, with
+    /// `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, or it is before the floor of the bids of `Seen`
+    /// ([`crate::Seen::min_execution_payload_bid_slot`]).
+    NotCurrentOrNextSlot(Slot),
+    /// The parent of the bid is seen, and the store has no post-state of it. The bid MAY wait until
+    /// the parent is imported.
+    ParentNotImported(Root),
+    /// The slot of the bid is past the proposer lookahead of the post-state of its parent.
+    PastProposerLookahead(Slot),
+    /// The preferences of the proposer of this slot for this dependent root are not seen.
+    NoProposerPreferences {
+        /// `bid.slot`.
+        slot: Slot,
+        /// `get_shuffling_dependent_root(store, bid.parent_block_root, epoch)`.
+        dependent_root: Root,
+    },
+    /// The fee recipient of the bid is not the one that the proposer wants.
+    FeeRecipientMismatch {
+        /// `bid.fee_recipient`.
+        bid: ExecutionAddress,
+        /// `proposer_preferences.fee_recipient`.
+        preferred: ExecutionAddress,
+    },
+    /// `Seen` has no execution payload with this parent block hash.
+    UnknownParentPayload(Hash32),
+    /// The gas limit of the bid is not the step from the parent to the target of the proposer.
+    GasLimitMismatch {
+        /// The gas limit of the parent payload.
+        parent: u64,
+        /// `bid.gas_limit`.
+        bid: u64,
+        /// `proposer_preferences.target_gas_limit`.
+        target: u64,
+    },
+    /// The bid does not build on the head branch.
+    NotOnHeadBranch {
+        /// `bid.parent_block_root`.
+        parent_root: Root,
+        /// `bid.parent_block_hash`.
+        parent_hash: Hash32,
+    },
+    /// The view has no state for the slot of the bid ([`crate::StoreView::bid_state`]): not a proof
+    /// against the bid.
+    NoBidState {
+        /// `bid.parent_block_root`.
+        parent_root: Root,
+        /// `bid.slot`.
+        slot: Slot,
+    },
+    /// The balance of the builder does not cover the value of the bid.
+    BidNotCovered {
+        /// `bid.builder_index`.
+        builder_index: BuilderIndex,
+        /// `bid.value`.
+        value: Gwei,
+    },
+    /// The payload of the parent asks for the exit of this builder.
+    BuilderMayExit(BuilderIndex),
+    /// `Seen` keeps the most bids for this slot ([`crate::MAX_EXECUTION_PAYLOAD_BID_PARENTS`],
+    /// [`crate::MAX_EXECUTION_PAYLOAD_BID_BUILDERS`]). Not a proof against the bid.
+    ExecutionPayloadBidSlotFull(Slot),
 }
 
 /// A kind of operation that `verify_block_body_operation_limits` bounds.
@@ -348,9 +425,9 @@ pub enum RejectReason {
     },
     /// The parent of the block is seen but did not pass validation.
     ParentNotValid(Root),
-    /// The block is not from a higher slot than its parent.
+    /// The block or the bid is not for a higher slot than its parent.
     NotAfterParent {
-        /// `block.slot`.
+        /// `block.slot`, or `bid.slot`.
         block: Slot,
         /// The slot of the parent.
         parent: Slot,
@@ -362,7 +439,7 @@ pub enum RejectReason {
         /// The checkpoint block of the finalized epoch on the chain of the block.
         checkpoint_block: Root,
     },
-    /// The bid has more blob commitments than the limit of the epoch of the block.
+    /// The bid has more blob commitments than the limit of its epoch.
     TooManyBlobCommitments {
         /// `len(bid.blob_kzg_commitments)`.
         count: usize,
@@ -471,4 +548,26 @@ pub enum RejectReason {
     },
     /// A cell does not match its commitment and its proof.
     InvalidKzgProofs,
+    /// The execution payment of the bid is not zero.
+    ExecutionPayment(Gwei),
+    /// The block hash of the bid is its parent block hash.
+    BidBlockHashIsParent(Hash32),
+    /// The previous RANDAO of the bid is not the one of its parent.
+    PrevRandaoMismatch {
+        /// `bid.prev_randao`.
+        bid: Bytes32,
+        /// The RANDAO mix of the post-state of the parent.
+        expected: Bytes32,
+    },
+    /// The builder index is past the builder registry. This is so for each self-build bid.
+    BuilderOutOfRange(BuilderIndex),
+    /// The builder is not a payload builder.
+    NotPayloadBuilder {
+        /// `bid.builder_index`.
+        builder_index: BuilderIndex,
+        /// `builder.version`.
+        version: u8,
+    },
+    /// The builder is not active.
+    BuilderNotActive(BuilderIndex),
 }

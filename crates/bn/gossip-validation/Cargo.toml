@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_aggregate_and_proof, beacon_block, data_column_sidecar, execution_payload, payload_attestation_message, voluntary_exit, proposer_slashing and attester_slashing topics. No I/O, no BLS and no KZG: a signature leaves as a signature set, and the cells of a column as a KZG proof set."
+description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_aggregate_and_proof, beacon_block, data_column_sidecar, execution_payload, execution_payload_bid, payload_attestation_message, voluntary_exit, proposer_slashing and attester_slashing topics. No I/O, no BLS and no KZG: a signature leaves as a signature set, and the cells of a column as a KZG proof set."
 
 [lints]
 workspace = true

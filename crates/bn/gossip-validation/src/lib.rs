@@ -9,6 +9,8 @@
 //!   req/resp responses, [`validate_data_column_sidecar_response`].
 //! - [`execution_payload`]: the `execution_payload` topic,
 //!   [`validate_execution_payload_envelope_gossip`] (L811-885).
+//! - [`execution_payload_bid`]: the `execution_payload_bid` topic,
+//!   [`validate_execution_payload_bid_gossip`] (L951-1083). cl-p2p does not subscribe it in v1.
 //! - [`payload_attestation`]: the `payload_attestation_message` topic,
 //!   [`validate_payload_attestation_message_gossip`] (L891-954).
 //! - [`ops`]: the `voluntary_exit`, `proposer_slashing` and `attester_slashing` topics,
@@ -17,7 +19,7 @@
 //! - [`seen`]: the spec's `Seen` (L188-219), for the topics of this crate, with bounds by slot
 //!   on the envelope keys and payloads, on the payload attestation keys, on the block keys and on
 //!   the column keys, and with at most one entry for each validator in each set of [`ops`], and
-//!   with the aggregates of at most three epochs.
+//!   with the aggregates of at most three epochs and the bids of the current and the next slot.
 //! - [`verdict`]: the [`Verdict`] of a message, and why it is IGNORE or REJECT.
 //!
 //! The crate does no I/O and links no BLS library. A validation function runs each check that
@@ -32,13 +34,14 @@
 //!
 //! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`],
 //! [`validate_beacon_aggregate_and_proof_gossip`], [`validate_payload_attestation_message_gossip`] and
-//! the three functions of [`ops`]. Nothing calls [`validate_execution_payload_envelope_gossip`]
-//! and the two functions of [`data_column_sidecar`] yet.
+//! the three functions of [`ops`]. Nothing calls [`validate_execution_payload_envelope_gossip`],
+//! [`validate_execution_payload_bid_gossip`] and the two functions of [`data_column_sidecar`] yet.
 
 pub mod aggregate_and_proof;
 pub mod beacon_block;
 pub mod data_column_sidecar;
 pub mod execution_payload;
+pub mod execution_payload_bid;
 pub mod ops;
 pub mod payload_attestation;
 pub mod seen;
@@ -59,6 +62,7 @@ pub use execution_payload::{
     validate_execution_payload_envelope_gossip, verify_execution_requests_limits,
     verify_withdrawals_limit, RequestCounts,
 };
+pub use execution_payload_bid::{should_build_on_full, validate_execution_payload_bid_gossip};
 pub use ops::{
     validate_attester_slashing_gossip, validate_proposer_slashing_gossip,
     validate_voluntary_exit_gossip,
@@ -73,11 +77,15 @@ pub use seen::{
     MAX_PAYLOAD_ATTESTATION_SEEN_SLOTS,
 };
 pub use seen::{MAX_BEACON_BLOCK_SEEN_KEYS, MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS};
+pub use seen::{
+    MAX_EXECUTION_PAYLOAD_BID_BUILDERS, MAX_EXECUTION_PAYLOAD_BID_PARENTS,
+    MAX_EXECUTION_PAYLOAD_BID_SEEN_SLOTS,
+};
 pub use verdict::{Failure, IgnoreReason, OperationKind, RejectReason, RequestKind, Verdict};
 
-use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
+use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint, ExecutionRequests};
 use consensus_types::primitives::{Epoch, Root, Slot, ValidatorIndex};
-use fork_choice::Store;
+use fork_choice::{ForkChoiceNode, Store};
 use state_transition::caches::CommitteeCache;
 use state_transition::Preset;
 use std::num::NonZeroU64;
@@ -157,6 +165,40 @@ pub trait StoreView<E: Preset> {
     fn committees(&self, _state: &BeaconState<E>, _epoch: Epoch) -> Option<Arc<CommitteeCache>> {
         None
     }
+
+    /// `get_head(store)`, with the payload status of the head. `None` if the view does not give it,
+    /// as this default: each bid is then IGNORE. A view that serves unsigned messages must keep the
+    /// head, and not run `get_head` here.
+    fn head(&self) -> Option<ForkChoiceNode> {
+        None
+    }
+
+    /// `store.payload_timeliness_vote[root]`, by PTC position. `None` as for [`Self::head`].
+    fn payload_timeliness_vote(&self, _root: Root) -> Option<&[Option<bool>]> {
+        None
+    }
+
+    /// `store.payload_data_availability_vote[root]`, by PTC position. `None` as for [`Self::head`].
+    fn payload_data_availability_vote(&self, _root: Root) -> Option<&[Option<bool>]> {
+        None
+    }
+
+    /// `store.payloads[root].execution_requests`: the requests of the verified payload of block
+    /// `root`. `None` if the view does not have them, as this default: a bid on that payload is
+    /// then IGNORE.
+    fn execution_requests(&self, _root: Root) -> Option<&ExecutionRequests<E>> {
+        None
+    }
+
+    /// A state that gives a bid of `slot` on block `root` the same as the post-state of the block
+    /// after `process_slots` to `slot` ([`execution_payload_bid`]). `None` if the view has none: the
+    /// bid is then IGNORE. A view must not compute a state here: the bid has no checked signature.
+    ///
+    /// This default gives the post-state for a slot of its own epoch.
+    fn bid_state(&self, root: Root, slot: Slot) -> Option<&BeaconState<E>> {
+        self.block_state(root)
+            .filter(|state| E::epoch_at_slot(state.slot) == E::epoch_at_slot(slot))
+    }
 }
 
 impl<E: Preset> StoreView<E> for Store<E> {
@@ -202,5 +244,27 @@ impl<E: Preset> StoreView<E> for Store<E> {
     /// The store keeps no committees: this shuffles on each call.
     fn committees(&self, state: &BeaconState<E>, epoch: Epoch) -> Option<Arc<CommitteeCache>> {
         CommitteeCache::new(state, epoch).ok().map(Arc::new)
+    }
+
+    /// The store keeps no head: this runs `get_head` on each call.
+    fn head(&self) -> Option<ForkChoiceNode> {
+        fork_choice::get_head(self).ok()
+    }
+
+    fn payload_timeliness_vote(&self, root: Root) -> Option<&[Option<bool>]> {
+        Store::payload_timeliness_vote(self, root)
+    }
+
+    fn payload_data_availability_vote(&self, root: Root) -> Option<&[Option<bool>]> {
+        Store::payload_data_availability_vote(self, root)
+    }
+
+    /// For a slot of a later epoch than the block: `store.checkpoint_states` of that epoch and the
+    /// block, if the store has it.
+    fn bid_state(&self, root: Root, slot: Slot) -> Option<&BeaconState<E>> {
+        let epoch = E::epoch_at_slot(slot);
+        StoreView::block_state(self, root)
+            .filter(|state| E::epoch_at_slot(state.slot) == epoch)
+            .or_else(|| self.checkpoint_state(&Checkpoint { epoch, root }))
     }
 }

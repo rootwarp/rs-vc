@@ -30,6 +30,16 @@
 //! [`MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS`]: past it, the oldest slot goes, and the floor moves past
 //! that slot.
 //!
+//! The bids ([`crate::execution_payload_bid`]) are kept by slot, parent and builder. A valid bid
+//! first removes each slot before the oldest current one at its check, and the floor
+//! ([`Seen::min_execution_payload_bid_slot`]) does not decrease. A bid is for the current or the
+//! next slot, so `Seen` keeps at most three slots with a normal clock, and never more than
+//! [`MAX_EXECUTION_PAYLOAD_BID_SEEN_SLOTS`]. A slot has at most
+//! [`MAX_EXECUTION_PAYLOAD_BID_PARENTS`] parents, each of them on the head branch at its time, and a
+//! parent at most [`MAX_EXECUTION_PAYLOAD_BID_BUILDERS`] builders of 8 bytes. An entry needs the
+//! valid signature of an active builder and a value above each earlier one. At a limit a bid of a
+//! new builder or parent is IGNORE, and each entry stays.
+//!
 //! The block keys have the bounds of [`crate::beacon_block`], and two parts of `Seen` have bounds by
 //! slot:
 //!
@@ -94,7 +104,7 @@ use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
 use crate::StoreView;
 use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::primitives::{
-    BuilderIndex, ColumnIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
+    BuilderIndex, ColumnIndex, CommitteeIndex, Epoch, Gwei, Hash32, Root, Slot, ValidatorIndex,
 };
 use ssz::ProgressiveBitList;
 use state_transition::{BackendError, Preset};
@@ -126,6 +136,18 @@ pub const MAX_BEACON_BLOCK_SEEN_KEYS: usize = 16_384;
 /// The most blocks whose column keys [`Seen`] keeps \[est\]: more than two days of mainnet slots
 /// with no finality. Past it, the oldest slot goes, and the floor moves past that slot.
 pub const MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS: usize = 16_384;
+
+/// The most slots of bids that [`Seen`] keeps. A new slot past the limit removes the oldest slot,
+/// and the floor moves past that slot.
+pub const MAX_EXECUTION_PAYLOAD_BID_SEEN_SLOTS: usize = 8;
+
+/// The most parents (block hash and block root) of a slot whose bids [`Seen`] keeps \[est\]. One
+/// head gives at most three: its own payload, and the payload and the block before it.
+pub const MAX_EXECUTION_PAYLOAD_BID_PARENTS: usize = 16;
+
+/// The most builders whose bids [`Seen`] keeps for one slot and parent \[est\]. To fill it, a party
+/// needs this number of active builders, each with more than `MIN_DEPOSIT_AMOUNT` (1 ETH).
+pub const MAX_EXECUTION_PAYLOAD_BID_BUILDERS: usize = 16_384;
 
 /// The keys of the fully valid gossip messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -168,6 +190,23 @@ pub struct Seen {
     /// The oldest slot of `data_column_sidecars`: the floor. It only increases, and the blocks of
     /// the slots before it are removed.
     min_data_column_sidecar_slot: Slot,
+    /// `seen.execution_payload_bids` and `seen.best_execution_payload_bid`, by slot and parent.
+    execution_payload_bids: BTreeMap<Slot, HashMap<BidParent, ParentBids>>,
+    /// The oldest slot of `execution_payload_bids`: the floor. It only increases, and the slots
+    /// before it are removed.
+    min_execution_payload_bid_slot: Slot,
+}
+
+/// `(bid.parent_block_hash, bid.parent_block_root)`.
+pub(crate) type BidParent = (Hash32, Root);
+
+/// The bids for one slot and parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParentBids {
+    /// The builders of `seen.execution_payload_bids`.
+    builders: HashSet<BuilderIndex>,
+    /// `seen.best_execution_payload_bid`. It only increases.
+    best: Gwei,
 }
 
 /// The column keys of one block.
@@ -284,6 +323,16 @@ enum Key {
         /// removed.
         prune_before: Slot,
     },
+    /// The key of a bid, `bid_key`, with its value.
+    ExecutionPayloadBid {
+        slot: Slot,
+        parent: BidParent,
+        builder_index: BuilderIndex,
+        value: Gwei,
+        /// The oldest slot that is current at the time of the check: the slots before it are
+        /// removed.
+        prune_before: Slot,
+    },
 }
 
 /// The keys of an aggregate, `aggregator_epoch_key` and `aggregate_cache_key`, with its bits.
@@ -394,9 +443,88 @@ impl SeenKey {
             prune_before,
         })
     }
+
+    /// The key of a bid of `value` for `slot` on `parent` from `builder_index`, checked when
+    /// `prune_before` was the oldest current slot.
+    pub(crate) fn execution_payload_bid(
+        slot: Slot,
+        parent: BidParent,
+        builder_index: BuilderIndex,
+        value: Gwei,
+        prune_before: Slot,
+    ) -> Self {
+        Self(Key::ExecutionPayloadBid {
+            slot,
+            parent,
+            builder_index,
+            value,
+            prune_before,
+        })
+    }
 }
 
 impl Seen {
+    /// `seen.best_execution_payload_bid[(slot, parent_block_hash, parent_block_root)]`.
+    pub fn best_execution_payload_bid(
+        &self,
+        slot: Slot,
+        parent_block_hash: Hash32,
+        parent_block_root: Root,
+    ) -> Option<Gwei> {
+        let parents = self.execution_payload_bids.get(&slot)?;
+        let kept = parents.get(&(parent_block_hash, parent_block_root))?;
+        Some(kept.best)
+    }
+
+    /// The number of keys of `seen.execution_payload_bids`, in all slots.
+    pub fn execution_payload_bid_count(&self) -> usize {
+        let parents = self.execution_payload_bids.values();
+        parents
+            .flat_map(HashMap::values)
+            .map(|kept| kept.builders.len())
+            .sum()
+    }
+
+    /// The floor of the bids: the oldest slot that `Seen` can keep. A bid of an earlier slot is
+    /// IGNORE. It does not decrease.
+    pub fn min_execution_payload_bid_slot(&self) -> Slot {
+        self.min_execution_payload_bid_slot
+    }
+
+    /// The two seen checks of a bid, in spec order (`gloas/p2p-interface.md` L968-977).
+    pub(crate) fn check_execution_payload_bid(
+        &self,
+        slot: Slot,
+        parent: BidParent,
+        builder_index: BuilderIndex,
+        value: Gwei,
+    ) -> Result<(), IgnoreReason> {
+        let parents = self.execution_payload_bids.get(&slot);
+        let Some(kept) = parents.and_then(|parents| parents.get(&parent)) else {
+            return Ok(());
+        };
+        if kept.builders.contains(&builder_index) {
+            return Err(IgnoreReason::BidAlreadySeen {
+                slot,
+                builder_index,
+            });
+        }
+        let best = kept.best;
+        if value <= best {
+            return Err(IgnoreReason::BidNotHighest { value, best });
+        }
+        Ok(())
+    }
+
+    /// Removes the bids of each slot before `min_slot`, and makes `min_slot` the floor. A `min_slot`
+    /// at or before the floor changes nothing.
+    fn prune_execution_payload_bids_before(&mut self, min_slot: Slot) {
+        if min_slot > self.min_execution_payload_bid_slot {
+            self.min_execution_payload_bid_slot = min_slot;
+            self.execution_payload_bids = self.execution_payload_bids.split_off(&min_slot);
+        }
+    }
+
     /// `(epoch, aggregator_index) in seen.aggregator_epochs`.
     pub fn has_aggregator(&self, epoch: Epoch, aggregator_index: ValidatorIndex) -> bool {
         let kept = self.aggregates.get(&epoch);
@@ -740,8 +868,8 @@ impl Seen {
 
     /// Adds the key of a fully valid message ("Mark this envelope as seen and store its
     /// payload", L881-883; "Mark this payload_attestation as seen", L952-953; "Mark this block
-    /// as seen", L668-669; "Mark this data column sidecar as seen", L1348-1349; and the last step
-    /// of each function of [`crate::ops`]). Only [`Seen::resolve`] calls it, after a valid
+    /// as seen", L668-669; "Mark this data column sidecar as seen", L1348-1349; "Mark this bid as
+    /// seen", L1081-1083; and the last step of each function of [`crate::ops`]). Only [`Seen::resolve`] calls it, after a valid
     /// signature or valid KZG proofs.
     fn commit(&mut self, SeenKey(key): SeenKey) -> Verdict {
         match key {
@@ -956,6 +1084,45 @@ impl Seen {
                 }
                 Verdict::Accept
             }
+            Key::ExecutionPayloadBid {
+                slot,
+                parent,
+                builder_index,
+                value,
+                prune_before,
+            } => {
+                self.prune_execution_payload_bids_before(prune_before);
+                // The slot went before the floor after the check.
+                if slot < self.min_execution_payload_bid_slot {
+                    return Verdict::Ignore(IgnoreReason::NotCurrentOrNextSlot(slot));
+                }
+                // Another bid can have accepted after the check.
+                let seen = self.check_execution_payload_bid(slot, parent, builder_index, value);
+                if let Err(reason) = seen {
+                    return Verdict::Ignore(reason);
+                }
+                let parents = self.execution_payload_bids.entry(slot).or_default();
+                let full = match parents.get(&parent) {
+                    Some(kept) => kept.builders.len() >= MAX_EXECUTION_PAYLOAD_BID_BUILDERS,
+                    None => parents.len() >= MAX_EXECUTION_PAYLOAD_BID_PARENTS,
+                };
+                if full {
+                    return Verdict::Ignore(IgnoreReason::ExecutionPayloadBidSlotFull(slot));
+                }
+                let kept = parents.entry(parent).or_insert_with(|| ParentBids {
+                    builders: HashSet::new(),
+                    best: value,
+                });
+                kept.builders.insert(builder_index);
+                kept.best = value;
+                while let Some(oldest) = oldest_past_the_limit(
+                    &self.execution_payload_bids,
+                    MAX_EXECUTION_PAYLOAD_BID_SEEN_SLOTS,
+                ) {
+                    self.prune_execution_payload_bids_before(oldest + 1);
+                }
+                Verdict::Accept
+            }
         }
     }
 }
@@ -1025,6 +1192,50 @@ mod tests {
         assert_eq!(
             seen.resolve(key(1), Ok(true)),
             Verdict::Ignore(IgnoreReason::BeforeSeenFloor { slot: 1, floor: 2 })
+        );
+    }
+
+    /// A slot keeps a limited number of builders for a parent, and of parents. At a limit a new one
+    /// is IGNORE, and each entry stays.
+    #[test]
+    fn the_bids_of_a_slot_have_a_bound() {
+        let hash = |i: usize| Root::from(consensus_types::primitives::U256::from(i as u64));
+        let key = |slot, parent, builder: usize| {
+            let builder = builder as u64;
+            SeenKey::execution_payload_bid(slot, (hash(parent), Root::ZERO), builder, builder, 5)
+        };
+        let full = Verdict::Ignore(IgnoreReason::ExecutionPayloadBidSlotFull(5));
+        let mut seen = Seen::default();
+        for builder in 0..MAX_EXECUTION_PAYLOAD_BID_BUILDERS {
+            assert_eq!(seen.resolve(key(5, 0, builder), Ok(true)), Verdict::Accept);
+        }
+        for parent in 1..MAX_EXECUTION_PAYLOAD_BID_PARENTS {
+            assert_eq!(seen.resolve(key(5, parent, 0), Ok(true)), Verdict::Accept);
+        }
+        let before = seen.clone();
+        let late = MAX_EXECUTION_PAYLOAD_BID_BUILDERS;
+        assert_eq!(seen.resolve(key(5, 0, late), Ok(true)), full);
+        let late = MAX_EXECUTION_PAYLOAD_BID_PARENTS;
+        assert_eq!(seen.resolve(key(5, late, 0), Ok(true)), full);
+        assert_eq!(seen, before);
+        // Another slot has its own limits.
+        assert_eq!(seen.resolve(key(6, late, 0), Ok(true)), Verdict::Accept);
+    }
+
+    /// The slots have a bound without a prune. A bid of a removed slot is not ACCEPT again.
+    #[test]
+    fn the_bid_slots_have_a_bound() {
+        let key = |slot| SeenKey::execution_payload_bid(slot, (Root::ZERO, Root::ZERO), 1, 1, 0);
+        let mut seen = Seen::default();
+        let last = MAX_EXECUTION_PAYLOAD_BID_SEEN_SLOTS as u64 + 1;
+        for slot in 1..=last {
+            assert_eq!(seen.resolve(key(slot), Ok(true)), Verdict::Accept);
+        }
+        assert_eq!(seen.execution_payload_bid_count() as u64, last - 1);
+        assert_eq!(seen.min_execution_payload_bid_slot(), 2);
+        assert_eq!(
+            seen.resolve(key(1), Ok(true)),
+            Verdict::Ignore(IgnoreReason::NotCurrentOrNextSlot(1))
         );
     }
 
