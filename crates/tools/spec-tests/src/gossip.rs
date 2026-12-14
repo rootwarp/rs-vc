@@ -7,6 +7,8 @@
 //! - `gossip_beacon_block` (topic `beacon_block`): `validate_beacon_block_gossip`.
 //! - `gossip_data_column_sidecar` (topic `data_column_sidecar`):
 //!   `validate_data_column_sidecar_gossip`.
+//! - `gossip_execution_payload_bid` (topic `execution_payload_bid`):
+//!   `validate_execution_payload_bid_gossip`.
 //! - `gossip_execution_payload_envelope` (topic `execution_payload`):
 //!   `validate_execution_payload_envelope_gossip`.
 //! - `gossip_payload_attestation_message` (topic `payload_attestation_message`):
@@ -55,6 +57,18 @@
 //! verdict of `verify_execution_requests_limits` or of the withdrawal limit: REJECT. The format
 //! lets a client check the conditions in any order, and the vectors fail only that condition. A
 //! block past a limit of `verify_block_body_operation_limits` is the same.
+//!
+//! # The bid cases
+//!
+//! Their `messages` have three topics, and the prefix of the file name gives the topic of each. An
+//! envelope goes through its validation, which adds its payload to `Seen`. **The proposer
+//! preferences are not validated:** no function has that topic. The runner takes them as
+//! `seen.proposer_preferences`, and fails if the case does not expect `valid`. So these cases prove
+//! nothing about the `proposer_preferences` topic.
+//!
+//! Before each bid the runner advances the post-state of its parent to the slot of the bid, with
+//! `finalized_checkpoint` as its finalized checkpoint: the format puts it also in "any state-based
+//! finalized checkpoint view". The keys of the signature are of that state.
 
 use crate::bls_backend::{
     backend_for, blob_schedule, bls_context, bls_setting, capella_fork_version, Bls, StateKeys,
@@ -72,9 +86,10 @@ use crate::plan::Case;
 use consensus_types::gloas::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconState, BlockAccessList,
     Checkpoint, DataColumnSidecar, Deposit, Eth1Data, ExecutionRequests, PayloadAttestation,
-    PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof,
+    PayloadAttestationMessage, ProposerPreferences, ProposerSlashing, SignedAggregateAndProof,
     SignedBLSToExecutionChange, SignedBeaconBlock, SignedExecutionPayloadBid,
-    SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate, Transaction, Withdrawal,
+    SignedExecutionPayloadEnvelope, SignedProposerPreferences, SignedVoluntaryExit, SyncAggregate,
+    Transaction, Withdrawal,
 };
 use consensus_types::primitives::{
     BLSSignature, BuilderIndex, Bytes32, Epoch, ExecutionAddress, Hash32, Root, Slot,
@@ -89,11 +104,11 @@ use fork_choice::{
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
     validate_beacon_block_gossip, validate_data_column_sidecar_gossip,
-    validate_execution_payload_envelope_gossip, validate_payload_attestation_message_gossip,
-    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, verify_block_limits,
-    verify_execution_requests_limits, verify_withdrawals_limit, BodyOperationCounts, KzgProofSet,
-    PayloadValidationStatus, RejectReason, RequestCounts, Seen, StoreView, Verdict,
-    MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
+    validate_execution_payload_bid_gossip, validate_execution_payload_envelope_gossip,
+    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
+    validate_voluntary_exit_gossip, verify_block_limits, verify_execution_requests_limits,
+    verify_withdrawals_limit, BodyOperationCounts, KzgProofSet, PayloadValidationStatus,
+    RejectReason, RequestCounts, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use ssz::{BitVector, Decode};
 use ssz_types::typenum::U0;
@@ -109,11 +124,12 @@ use tree_hash::TreeHash;
 use yaml_rust2::Yaml;
 
 /// The Gloas gossip handler directories that this runner runs.
-pub const RUNNABLE: [&str; 8] = [
+pub const RUNNABLE: [&str; 9] = [
     "gossip_attester_slashing",
     "gossip_beacon_aggregate_and_proof",
     "gossip_beacon_block",
     "gossip_data_column_sidecar",
+    "gossip_execution_payload_bid",
     "gossip_execution_payload_envelope",
     "gossip_payload_attestation_message",
     "gossip_proposer_slashing",
@@ -123,10 +139,9 @@ pub const RUNNABLE: [&str; 8] = [
 /// The Gloas gossip handler directories of v1.7.0-beta.4 that this runner does not run, and
 /// that `testing/skip.toml` must skip: `crates/bn/gossip-validation` has no validation of their
 /// topics.
-pub const NOT_RUN: [&str; 7] = [
+pub const NOT_RUN: [&str; 6] = [
     "gossip_beacon_attestation",
     "gossip_bls_to_execution_change",
-    "gossip_execution_payload_bid",
     "gossip_partial_data_column_sidecar",
     "gossip_proposer_preferences",
     "gossip_sync_committee_contribution_and_proof",
@@ -187,6 +202,10 @@ pub struct GossipStore<E: Preset> {
     pub finalized_override: Option<Checkpoint>,
     /// `block_payload_statuses`: the `payload_status` of each entry of `blocks` that has one.
     pub payload_statuses: HashMap<Root, PayloadValidationStatus>,
+    /// `execution_requests` of the `payload` of each entry of `blocks` that has one.
+    pub requests: HashMap<Root, ExecutionRequests<E>>,
+    /// The state of each bid, by its parent block and its slot.
+    pub bid_states: HashMap<(Root, Slot), BeaconState<E>>,
 }
 
 impl<E: Preset> StoreView<E> for GossipStore<E> {
@@ -231,6 +250,26 @@ impl<E: Preset> StoreView<E> for GossipStore<E> {
     fn committees(&self, state: &BeaconState<E>, epoch: Epoch) -> Option<Arc<CommitteeCache>> {
         self.store.committees(state, epoch)
     }
+
+    fn head(&self) -> Option<fork_choice::ForkChoiceNode> {
+        StoreView::head(&self.store)
+    }
+
+    fn payload_timeliness_vote(&self, root: Root) -> Option<&[Option<bool>]> {
+        StoreView::payload_timeliness_vote(&self.store, root)
+    }
+
+    fn payload_data_availability_vote(&self, root: Root) -> Option<&[Option<bool>]> {
+        StoreView::payload_data_availability_vote(&self.store, root)
+    }
+
+    fn execution_requests(&self, root: Root) -> Option<&ExecutionRequests<E>> {
+        self.requests.get(&root)
+    }
+
+    fn bid_state(&self, root: Root, slot: Slot) -> Option<&BeaconState<E>> {
+        self.bid_states.get(&(root, slot))
+    }
 }
 
 /// The topic of a runnable handler.
@@ -240,6 +279,7 @@ enum Topic {
     BeaconBlock,
     DataColumnSidecar,
     ExecutionPayload,
+    ExecutionPayloadBid,
     PayloadAttestationMessage,
     VoluntaryExit,
     ProposerSlashing,
@@ -253,6 +293,7 @@ impl Topic {
             "gossip_beacon_block" => Ok(Self::BeaconBlock),
             "gossip_data_column_sidecar" => Ok(Self::DataColumnSidecar),
             "gossip_execution_payload_envelope" => Ok(Self::ExecutionPayload),
+            "gossip_execution_payload_bid" => Ok(Self::ExecutionPayloadBid),
             "gossip_payload_attestation_message" => Ok(Self::PayloadAttestationMessage),
             "gossip_voluntary_exit" => Ok(Self::VoluntaryExit),
             "gossip_proposer_slashing" => Ok(Self::ProposerSlashing),
@@ -268,6 +309,7 @@ impl Topic {
             Self::BeaconBlock => "beacon_block",
             Self::DataColumnSidecar => "data_column_sidecar",
             Self::ExecutionPayload => "execution_payload",
+            Self::ExecutionPayloadBid => "execution_payload_bid",
             Self::PayloadAttestationMessage => "payload_attestation_message",
             Self::VoluntaryExit => "voluntary_exit",
             Self::ProposerSlashing => "proposer_slashing",
@@ -287,6 +329,8 @@ struct Setup<E: Preset> {
     /// `get_blob_parameters(epoch).max_blobs_per_block`.
     blob_schedule: Box<dyn BlobSchedule>,
     messages: Vec<Yaml>,
+    /// `seen.proposer_preferences`, by `proposal_slot` and `dependent_root`.
+    preferences: HashMap<(Slot, Root), ProposerPreferences>,
 }
 
 /// The keys of `meta.yaml` that the runner reads. `description` and `bls_setting` are the meta
@@ -365,6 +409,7 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
         gloas_fork_epoch,
         blob_schedule,
         messages: messages.to_vec(),
+        preferences: HashMap::new(),
     })
 }
 
@@ -478,6 +523,8 @@ fn build_store<E: Preset>(
         unimported: HashMap::new(),
         finalized_override: None,
         payload_statuses: HashMap::new(),
+        requests: HashMap::new(),
+        bid_states: HashMap::new(),
     };
     for (i, entry) in entries.iter().enumerate() {
         add_block(reads, case, &mut gossip, provider, entry, i > 0)
@@ -575,6 +622,9 @@ fn add_block<E: Preset>(
         }
         on_execution_payload_envelope(fc, &provider.transition, &envelope)
             .map_err(|e| format!("on_execution_payload_envelope refused the payload: {e}"))?;
+        store
+            .requests
+            .insert(root, envelope.message.execution_requests);
     }
     Ok(())
 }
@@ -696,8 +746,27 @@ fn validate<E: Preset>(
         return Err(format!("subnet_id: the {topic} topic takes no subnet"));
     }
     let name = fixture::field(entry, "message")?;
+    let file = name.as_str().unwrap_or_default();
+    let topic = match setup.topic {
+        Topic::ExecutionPayloadBid if file.starts_with("proposer_preferences_") => {
+            if want != "valid" || time.is_none() {
+                return Err("the proposer preferences need a time and `expected: valid`".into());
+            }
+            let preferences = object::<SignedProposerPreferences>(reads, case, name)?.message;
+            let key = (preferences.proposal_slot, preferences.dependent_root);
+            setup.preferences.insert(key, preferences);
+            return Ok(());
+        }
+        Topic::ExecutionPayloadBid if file.starts_with("execution_payload_envelope_") => {
+            Topic::ExecutionPayload
+        }
+        Topic::ExecutionPayloadBid if !file.starts_with("execution_payload_bid_") => {
+            return Err(format!("no topic of a bid case has the message {name:?}"));
+        }
+        topic => topic,
+    };
     let store = &setup.store;
-    let verdict = match (setup.topic, time) {
+    let verdict = match (topic, time) {
         (Topic::AggregateAndProof, Some(time)) => {
             aggregate_verdict(reads, case, setup, seen, name, time)?
         }
@@ -714,6 +783,9 @@ fn validate<E: Preset>(
             }
         }
         (Topic::ExecutionPayload, None) => envelope_verdict(reads, case, setup, seen, name)?,
+        (Topic::ExecutionPayloadBid, Some(time)) => {
+            bid_verdict(reads, case, setup, seen, name, time)?
+        }
         (Topic::PayloadAttestationMessage, Some(time)) => {
             let message: PayloadAttestationMessage = object(reads, case, name)?;
             let epoch = setup.gloas_fork_epoch;
@@ -748,6 +820,7 @@ fn validate<E: Preset>(
             Topic::AggregateAndProof
             | Topic::BeaconBlock
             | Topic::DataColumnSidecar
+            | Topic::ExecutionPayloadBid
             | Topic::PayloadAttestationMessage
             | Topic::VoluntaryExit,
             None,
@@ -827,6 +900,46 @@ fn keep_target_state<E: Preset>(
     let provider = Transition::new(&case.key.preset, setup.bls);
     store_target_checkpoint_state(&mut store.store, &provider, target)
         .map_err(|e| format!("store_target_checkpoint_state: {e}"))
+}
+
+/// The verdict of the bid of the file `name` at `time`, after `Seen::resolve` for a pending verdict
+/// (see the module docs).
+fn bid_verdict<E: Preset>(
+    reads: &Reads,
+    case: &Case,
+    setup: &mut Setup<E>,
+    seen: &mut Seen,
+    name: &Yaml,
+    time: u64,
+) -> Result<Verdict, String> {
+    let signed: SignedExecutionPayloadBid<E> = object(reads, case, name)?;
+    let bid = &signed.message;
+    let root = bid.parent_block_root;
+    let post = setup.store.block_state(root).cloned();
+    if let Some(mut state) = post.filter(|state| state.slot < bid.slot) {
+        if let Some(checkpoint) = &setup.store.finalized_override {
+            state.finalized_checkpoint = checkpoint.clone();
+        }
+        let transition = Transition::new(&case.key.preset, setup.bls);
+        transition
+            .process_slots(&mut state, bid.slot)
+            .map_err(|e| format!("process_slots: {e}"))?;
+        setup.store.bid_states.insert((root, bid.slot), state);
+    }
+    let store = &setup.store;
+    let verdict = validate_execution_payload_bid_gossip(
+        seen,
+        store,
+        &signed,
+        time,
+        &*setup.blob_schedule,
+        &|slot, root| setup.preferences.get(&(slot, root)).cloned(),
+    );
+    resolve_with_keys_of(setup.bls, seen, verdict, || {
+        store
+            .bid_state(root, bid.slot)
+            .ok_or("the store has no state of the bid")
+    })
 }
 
 /// The verdict of the block of the file `name` at `time`, after `Seen::resolve` for a pending
@@ -1081,6 +1194,7 @@ mod tests {
     const PTC: &str = "gossip_payload_attestation_message";
     const AGGREGATE: &str = "gossip_beacon_aggregate_and_proof";
     const COLUMN: &str = "gossip_data_column_sidecar";
+    const BID: &str = "gossip_execution_payload_bid";
 
     /// The compressed point at infinity of G1: the commitment to the blob of zeros, and the proof of
     /// each of its cells.
@@ -1616,6 +1730,70 @@ mod tests {
         let mut case = CaseDir::new();
         let name = case.bytes("block", Root::repeat_byte(0x97), &bytes);
         assert_eq!(case.run(BLOCK, &block_meta(&[(&name, "reject")])), Ok(()));
+    }
+
+    /// A bid case on the payload of the block of slot 1: the names of its preferences, its envelope
+    /// and its bid for slot 2. The registry has no builder, so the bid is REJECT, by a check after
+    /// each one that reads the preferences, the payload, the head or the parent.
+    fn bid_case() -> (CaseDir, [String; 3]) {
+        let mut at_slot = world().post.clone();
+        process_slots(&mut at_slot, 2, &no_bls()).unwrap();
+        let mut bid = bid_for_state(&at_slot, 0, 1);
+        bid.message.parent_block_hash = at_slot.latest_execution_payload_bid.block_hash;
+        bid.message.block_hash = Root::repeat_byte(0xcc);
+        let preferences = SignedProposerPreferences {
+            message: ProposerPreferences {
+                dependent_root: world().anchor.message.tree_hash_root(),
+                proposal_slot: 2,
+                validator_index: 0,
+                fee_recipient: bid.message.fee_recipient,
+                target_gas_limit: bid.message.gas_limit,
+            },
+            signature: [0; 96],
+        };
+        let mut case = CaseDir::new();
+        let names = [
+            case.object("proposer_preferences", &preferences),
+            case.object("execution_payload_envelope", &envelope()),
+            case.object("execution_payload_bid", &bid),
+        ];
+        (case, names)
+    }
+
+    #[test]
+    fn a_bid_case_takes_its_preferences_and_the_payload_of_its_envelope() {
+        let (mut case, [preferences, envelope, bid]) = bid_case();
+        let head = format!(
+            "topic: execution_payload_bid\n{}messages:\n",
+            blocks(&format!(", payload: {envelope}"))
+        );
+        let time = format!("current_time_ms: {}, ", time_at(1) + 100);
+        let preferences = format!("- {{{time}message: {preferences}, expected: valid}}\n");
+        let payload = format!("- {{message: {envelope}, expected: valid}}\n");
+        let bid = |want| format!("- {{{time}message: {bid}, expected: {want}}}\n");
+        let meta = format!("{head}{preferences}{payload}{}", bid("reject"));
+        assert_eq!(case.run(BID, &meta), Ok(()));
+        for (messages, needle) in [
+            (
+                preferences.clone() + &payload + &bid("valid"),
+                "BuilderOutOfRange",
+            ),
+            (payload.clone() + &bid("valid"), "NoProposerPreferences"),
+            (preferences.clone() + &bid("valid"), "UnknownParentPayload"),
+            (preferences.replace("valid", "ignore"), "`expected: valid`"),
+            (preferences.replace(&time, ""), "need a time"),
+            (
+                bid("reject").replace(&time, ""),
+                "missing `current_time_ms`",
+            ),
+            (
+                preferences.replace("proposer_", "other_"),
+                "no topic of a bid case",
+            ),
+        ] {
+            let err = case.run(BID, &format!("{head}{messages}")).unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
     }
 
     #[test]
