@@ -118,10 +118,11 @@ pub enum BootstrapError {
         /// Its value.
         got: String,
     },
-    /// The state was advanced through empty slots, so its root is not `block.state_root`.
+    /// The state was advanced through empty slots, so its root is not `block.state_root`. One state
+    /// and one block do not prove such a state.
     #[error(
-        "the state is at slot {state} and its block at slot {block}: a state that was advanced \
-         through empty slots is not supported yet (#1520)"
+        "the state is at slot {state} and its block at slot {block}: it must be the post-state of \
+         the block, not one that was advanced through empty slots"
     )]
     AdvancedState {
         /// The slot of the state.
@@ -130,7 +131,7 @@ pub enum BootstrapError {
         block: u64,
     },
     /// The state is older than its block. The finalized epoch of fork choice comes from the state, and
-    /// the one on disk from the block.
+    /// the checkpoint on disk from the block.
     #[error("the state is at slot {state}, before its block at slot {block}")]
     EarlierState {
         /// The slot of the state.
@@ -145,6 +146,18 @@ pub enum BootstrapError {
         block: Root,
         /// The root that cl-chain computed.
         computed: Root,
+    },
+    /// The state, advanced to its checkpoint, names another block there than the anchor.
+    #[error(
+        "the checkpoint block of epoch {epoch} is {got} by the state, and the anchor is {anchor}"
+    )]
+    OtherCheckpoint {
+        /// The epoch of the checkpoint.
+        epoch: u64,
+        /// `get_block_root` of the advanced state.
+        got: Root,
+        /// The root of the block.
+        anchor: Root,
     },
     /// The payload envelope is of another block.
     #[error("the payload envelope is of block {got}, and the anchor is {anchor}")]
@@ -190,6 +203,7 @@ impl BootstrapError {
             | Self::AdvancedState { .. }
             | Self::EarlierState { .. }
             | Self::RootMismatch { .. }
+            | Self::OtherCheckpoint { .. }
             | Self::OtherPayload { .. }
             | Self::OtherPayloadSlot { .. }
             | Self::OtherAnchor { .. } => ErrorCode::Invalid,

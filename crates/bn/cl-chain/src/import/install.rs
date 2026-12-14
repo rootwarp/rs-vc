@@ -6,37 +6,60 @@
 //!    cl-sync can ask again after a lost answer. Another one is refused: the operator removes the
 //!    datadir to change the anchor.
 //! 3. **The state.** It must be of this network (genesis, and each field of `fork`) and at the slot of
-//!    the block. An older state is refused. A state that was advanced through empty slots is refused
-//!    until #1520.
+//!    the block. An older state is refused, and so is one that was advanced through empty slots (see
+//!    below).
 //! 4. **The payload envelope**, if there is one. It must be of the block and at its slot. It is kept with the anchor
 //!    and it is not applied: fork choice starts with no verified payload, as `get_forkchoice_store`
 //!    says (#1513 does the rest).
 //! 5. **The core** ([`ChainCore::from_anchor`]), which computes the root of the state again. It must be
 //!    `block.state_root`.
-//! 6. **The deposit verdicts** of the pending deposits, for [`MAX_PREFETCH_EPOCHS`] epochs and in
+//! 6. **The checkpoint** (`check_checkpoint`), on a copy of the state that is then dropped.
+//! 7. **The deposit verdicts** of the pending deposits, for [`MAX_PREFETCH_EPOCHS`] epochs and in
 //!    [`PREFETCH_TIMEOUT`]. A missing verdict does not stop the install: the import that needs it asks
 //!    again.
-//! 7. **The write** (`write`), and then the core starts, and the key feeds of the anchor ([`KeyFeeds`]).
+//! 8. **The write** (`write`), and then the core starts, and the key feeds of the anchor ([`KeyFeeds`]).
 //!    cl-verify can be away: the install does not wait for them.
 //!
-//! Before step 7 nothing is written. The order of the write is the block and the stamp in MDBX, then
+//! Before step 8 nothing is written. The order of the write is the block and the stamp in MDBX, then
 //! the base in the durable file set: the chain has an anchor once `CURRENT` names it. If the second
 //! part fails, the next bootstrap can be any anchor that is not older. #1521 proves this for a crash at
 //! each step.
+//!
+//! # An empty boundary slot
+//!
+//! The checkpoint of epoch `E` is the last block at or before the first slot of `E`. If that slot is
+//! empty, the block is older, and the state of the checkpoint is its post-state advanced through the
+//! empty slots. The anchor is the post-state in both cases: `get_forkchoice_store` asserts
+//! `anchor_block.state_root == hash_tree_root(anchor_state)`, and an advanced state has another root.
+//! One state and one block do not prove an advanced state either: its `latest_block_header` names the
+//! block, and nothing else of it is proven. So cl-sync sends the post-state, and cl-chain advances a
+//! copy of it.
+//!
+//! That copy goes to the slot after the boundary, as `get_block_root` needs, and must name the anchor
+//! as the checkpoint block of `E` (`is_within_weak_subjectivity_period` in
+//! `phase0/weak-subjectivity.md`). cl-sync checks the age of the anchor, as it has the epoch of the
+//! operator and the clock.
+//!
+//! The walk has at most `SLOTS_PER_EPOCH` slots. With an empty boundary it has one epoch transition,
+//! which needs the verdicts of at most [`MAX_PENDING_DEPOSITS_PER_EPOCH`] pending deposits. Without
+//! one of them the anchor is not judged, and it can come again.
 
 use crate::core::{AnchorError, ChainCore};
+use crate::import::block::process_empty_slots;
 use crate::import::bootstrap::{BootstrapError, InstallAnchor};
 use crate::import::store::{ImportStore, StoreError};
 use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, Loaded};
-use crate::verify::deposits::{DepositVerifier, MAX_DEPOSIT_VERDICTS};
+use crate::verify::client::BlsOutcome;
+use crate::verify::deposits::{DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::key_feeds::KeyFeeds;
 use consensus_types::forked;
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
-use consensus_types::primitives::{Root, Slot};
+use consensus_types::primitives::{Epoch, Root, Slot};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Checkpoint as WireCheckpoint, Envelope};
 use network_config::{ChainConfig, ForkName, Genesis};
 use ssz::Decode;
+use state_transition::accessors::get_block_root;
 use state_transition::per_epoch::pending_deposit_signature_sets;
 use state_transition::preset::{GENESIS_EPOCH, MAX_PENDING_DEPOSITS_PER_EPOCH};
 use state_transition::{Preset, StfError};
@@ -57,7 +80,8 @@ use tree_hash::TreeHash;
 /// longer (`PENDING_DEPOSITS_LIMIT` is 2^27). Each import asks for the rest when it needs them.
 pub const MAX_PREFETCH_EPOCHS: u64 = MAX_DEPOSIT_VERDICTS as u64 / MAX_PENDING_DEPOSITS_PER_EPOCH;
 
-/// The time for all deposit verdicts of one install \[est\]: at most 32 calls to cl-verify, of
+/// The time for all deposit verdicts of one install \[est\], and before it the same time for those of
+/// the check of an empty boundary: at most 32 calls to cl-verify, of
 /// [`MAX_BLS_SETS`](crate::verify::client::MAX_BLS_SETS) sets each. A debug build of cl-verify took
 /// 7 to 12 s for them on a busy laptop.
 pub const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -219,11 +243,12 @@ impl<E: Preset> Installer<E> {
         Ok(state)
     }
 
-    /// The core on the anchor, with the deposit verdicts that came in time.
+    /// The core on the anchor of root `root`, with the deposit verdicts that came in time.
     fn core(
         &self,
         state: BeaconState<E>,
         block: SignedBeaconBlock<E>,
+        root: Root,
     ) -> Result<ChainCore<E>, BootstrapError> {
         let parts = &self.parts;
         let slot = state
@@ -239,8 +264,39 @@ impl<E: Preset> Installer<E> {
                 e => unavailable(&e),
             })?
             .with_deposit_verifier(Arc::clone(&parts.deposits));
+        let state = core
+            .state(&root)
+            .ok_or_else(|| unavailable(&"the core has no state of the anchor"))?;
+        self.check_checkpoint(state, root)?;
         core.prefetch_deposits(sets, &parts.runtime, Instant::now() + self.prefetch_timeout);
         Ok(core)
+    }
+
+    /// `state`, the post-state of the block `root`, leads to that block at the boundary slot of its
+    /// checkpoint (see the module docs). It runs on a copy of `state`.
+    fn check_checkpoint(&self, state: &BeaconState<E>, root: Root) -> Result<(), BootstrapError> {
+        let parts = &self.parts;
+        let epoch = checkpoint_epoch::<E>(state.slot);
+        // Fork choice has the time of this slot in milliseconds, so the sum is far from 2^64.
+        let after = E::start_slot_at_epoch(epoch) + 1;
+        let version = parts.config.genesis_fork_version();
+        let mut deposits = DepositVerdicts::new(MAX_DEPOSIT_VERDICTS);
+        deposits.set_verifier(Arc::clone(&parts.deposits));
+        deposits.fetch(
+            pending_deposit_signature_sets(state, after, version),
+            &parts.runtime,
+            Instant::now() + self.prefetch_timeout,
+        );
+        let no_block = |_| BlsOutcome::NoVerdict("an empty slot has no other signature".into());
+        let mut copy = state.clone();
+        process_empty_slots(&mut copy, after, state, &parts.config, &no_block, &deposits)
+            .map_err(|e| unavailable(&format!("the checkpoint of epoch {epoch}: {e}")))?;
+        let got = get_block_root(&copy, epoch).map_err(|e| unavailable(&e))?;
+        if got == root {
+            return Ok(());
+        }
+        let anchor = root;
+        Err(BootstrapError::OtherCheckpoint { epoch, got, anchor })
     }
 
     /// Writes the anchor: this is the only function of the install that writes (#1521).
@@ -301,13 +357,16 @@ impl<E: Preset> InstallAnchor for Installer<E> {
         if let Some(wire) = &anchor.payload_envelope {
             check_payload::<E>(wire, root, block.message.slot)?;
         }
+        let slot = block.message.slot;
+        // The one of the operator. Fork choice starts with the epoch of the state, as
+        // `get_forkchoice_store` says: one less if the boundary slot is empty.
         let checkpoint = Checkpoint {
             root: root.0,
-            epoch: E::epoch_at_slot(block.message.slot),
+            epoch: checkpoint_epoch::<E>(slot),
         };
         // The finalized state of a new chain is the one of its anchor.
         let finalized = state.clone();
-        let core = self.core(state, block)?;
+        let core = self.core(state, block, root)?;
         let bytes = BaseFiles {
             block: &block_wire.ssz,
             state: &state_wire.ssz,
@@ -328,10 +387,17 @@ impl<E: Preset> InstallAnchor for Installer<E> {
         *chain = Chain::Anchored(root);
         self.parts
             .feeds
-            .start(&self.parts.runtime, finalized, checkpoint.epoch);
+            .start(&self.parts.runtime, finalized, E::epoch_at_slot(slot));
         tracing::info!(%root, slot = status.anchor_slot, "the anchor is installed");
         Ok(status)
     }
+}
+
+/// The epoch whose checkpoint block is a block at `slot`: the first one that starts there or later.
+/// cl-sync looks for the checkpoint block of an epoch less than one epoch back
+/// (`checkpoint::fetch`), so a block is the checkpoint block of no other epoch.
+fn checkpoint_epoch<E: Preset>(slot: Slot) -> Epoch {
+    slot.div_ceil(E::slots_per_epoch())
 }
 
 /// The payload envelope is of the block `root` and at its `slot`, so it is of Gloas too. The rest of
@@ -389,4 +455,20 @@ fn ssz_error(what: &'static str, why: &impl std::fmt::Debug) -> BootstrapError {
 
 fn unavailable(why: &impl Display) -> BootstrapError {
     BootstrapError::Unavailable(why.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use consensus_types::{EthSpec, Minimal};
+
+    /// The walk of the check is never longer than one epoch.
+    #[test]
+    fn the_checkpoint_is_less_than_one_epoch_after_its_block() {
+        for (slot, epoch) in [(0, 0), (1, 1), (8, 1), (9, 2), (15, 2), (16, 2), (17, 3)] {
+            assert_eq!(checkpoint_epoch::<Minimal>(slot), epoch, "slot {slot}");
+            let walk = Minimal::start_slot_at_epoch(epoch) + 1 - slot;
+            assert!((1..=8).contains(&walk), "slot {slot}: {walk} slots");
+        }
+    }
 }

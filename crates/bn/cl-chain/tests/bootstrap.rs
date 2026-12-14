@@ -1069,7 +1069,12 @@ async fn a_refused_anchor_installs_nothing() {
             ErrorCode::Invalid,
             "fork.epoch",
         ),
-        ("advanced", advanced.request(), ErrorCode::Invalid, "#1520"),
+        (
+            "advanced",
+            advanced.request(),
+            ErrorCode::Invalid,
+            "the post-state of the block",
+        ),
         (
             "earlier",
             earlier.request(),
@@ -1176,6 +1181,7 @@ async fn the_fork_of_the_state_is_the_one_of_the_schedule() {
     ] {
         let mut anchor = Anchor::new(|state| {
             state.slot = epoch * 8;
+            state.latest_block_header.slot = state.slot;
             state.fork.previous_version = previous;
             state.fork.current_version = current;
             state.fork.epoch = at;

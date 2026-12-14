@@ -57,8 +57,8 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::{Body, Bytes, StdError};
 
 /// How often the anchor goes to cl-chain at most \[est\]. With the waits between them, the last one
-/// starts at least 91 s after the first: an install that lost its client is done by then.
-pub const ATTEMPTS: u32 = 8;
+/// starts at least 211 s after the first: an install that lost its client is done by then.
+pub const ATTEMPTS: u32 = 12;
 
 /// The wait before the second attempt \[est\].
 pub const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -70,9 +70,10 @@ pub const MAX_RETRY: Duration = Duration::from_secs(30);
 /// so, and this is for a cl-chain that does not.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(150);
 
-/// The time from the last byte to the answer \[est\]: the hash of the state, up to 30 s for the deposit
-/// verdicts, and the write.
-pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// The time from the last byte to the answer \[est\]: the hash of the state, two times up to 30 s for
+/// deposit verdicts, and the write. If the boundary slot of the checkpoint is empty, there is an epoch
+/// transition too: 33 to 49 s for a state of Hoodi (2026-12-14, #1559).
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// The longest `anchor.json`. A real one has about 1 kB.
 const MAX_RECORD_BYTES: u64 = 1 << 20;
@@ -337,14 +338,13 @@ impl AnchorDir {
         })
     }
 
-    /// `status`, if it is one of a chain with this anchor. The chain can be past it. If it is not, the
-    /// anchor is the head.
+    /// `status`, if it is one of a chain with this anchor. It describes the chain as the anchor left it
+    /// (`import.proto`), also if the chain is past it by now. So the anchor is the head.
     fn check_status(&self, status: pb::SyncStatus) -> Result<pb::SyncStatus, HandOverError> {
         let slot = self.record.slot;
         let head = format!("0x{}", alloy_primitives::hex::encode(&status.head_root));
-        let past = status.head_slot > slot;
-        let at = status.head_slot == slot && head == self.record.block_root;
-        if status.anchor_slot == slot && (past || at) {
+        if (status.anchor_slot, status.head_slot) == (slot, slot) && head == self.record.block_root
+        {
             return Ok(status);
         }
         Err(HandOverError::OtherAnchor {

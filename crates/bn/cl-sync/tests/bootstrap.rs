@@ -158,15 +158,24 @@ impl DepositVerifier for AllValid {
     }
 }
 
-/// The whole way: the fetch from two providers, the hand-over, and the real install.
+/// The whole way: the fetch from two providers, the hand-over, and the real install. With an empty
+/// boundary slot the providers also serve the state that was advanced to it, and the anchor is the
+/// block before it with its post-state.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetched_anchor_starts_the_core() {
+    use checkpoint_server::Mode::{EmptyBoundary, Match, NonEmptyBoundary};
+    for (mode, slot) in [(Match, 16), (NonEmptyBoundary, 16), (EmptyBoundary, 15)] {
+        starts_the_core(mode, slot).await;
+    }
+}
+
+async fn starts_the_core(honest: checkpoint_server::Mode, slot: u64) {
     let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let out = dir.path().join("out");
-    let honest = checkpoint_server::Mode::Match;
     let anchor = support::fetch_at([honest; 3], support::GENESIS, CLOCK, &out)
         .await
         .unwrap();
+    assert_eq!((anchor.slot, anchor.finalized_epoch), (slot, 2));
 
     let config = pinned_export().unwrap().config;
     let net = ProbeNetwork::new("cl-sync/test", config.clone(), support::GENESIS).unwrap();
@@ -202,6 +211,9 @@ async fn a_fetched_anchor_starts_the_core() {
         assert_eq!(format!("{root:#x}"), anchor.block_root, "{time}");
     }
     assert_eq!(cores.try_iter().count(), 1, "one core");
+    let base = FileSet::open(data.path()).unwrap().1.base.unwrap();
+    let fetched = std::fs::read(out.join(STATE_FILE)).unwrap();
+    assert!(base.state == fetched, "{honest:?}: the state as it came");
 }
 
 /// `anchor.json` is the commit marker of a fetch, and it names the bytes of both files.
@@ -453,7 +465,7 @@ async fn an_early_answer_ends_the_sending() {
 
 #[tokio::test(start_paused = true)]
 async fn an_answer_that_does_not_fit_is_no_success() {
-    let cases: [(&str, Edit, bool); 6] = [
+    let cases: [(&str, Edit, bool); 7] = [
         ("no fence", |b| b.fence = None, false),
         (
             "the fence of another start",
@@ -475,6 +487,18 @@ async fn an_answer_that_does_not_fit_is_no_success() {
             "another block at the anchor slot",
             |b| {
                 b.result = Some(Answer::Status(pb::SyncStatus {
+                    head_root: vec![1; 32],
+                    ..status()
+                }));
+            },
+            true,
+        ),
+        // The answer describes the chain as the anchor left it, so no other block is the head.
+        (
+            "a head after the anchor",
+            |b| {
+                b.result = Some(Answer::Status(pb::SyncStatus {
+                    head_slot: SLOT + 1,
                     head_root: vec![1; 32],
                     ..status()
                 }));
@@ -505,20 +529,4 @@ async fn an_answer_that_does_not_fit_is_no_success() {
         }
         assert_eq!(acts.lock().unwrap().len(), 1, "{what}: one attempt");
     }
-}
-
-/// The chain went on after the install that gave no answer.
-#[tokio::test]
-async fn a_chain_past_its_anchor_has_it() {
-    let (server, _) = Script::start([Act::Answer(|b| {
-        b.result = Some(Answer::Status(pb::SyncStatus {
-            head_slot: SLOT + 3,
-            head_root: vec![1; 32],
-            ..status()
-        }));
-    })])
-    .await;
-    let dir = anchor_dir(b"state".to_vec());
-    let got = hand_over(server.transport.clone(), &v1_link(), dir.path()).await;
-    assert_eq!(got.unwrap().head_slot, SLOT + 3);
 }
