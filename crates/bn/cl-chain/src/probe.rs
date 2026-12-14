@@ -1062,6 +1062,7 @@ mod tests {
                 cgc_set_slot: 100,
                 metadata_seq: 0,
                 advertised_cgc: 4,
+                attnets: 0,
             })
             .unwrap();
         assert_eq!(provider.status(now).unwrap().earliest_available_slot, 100);

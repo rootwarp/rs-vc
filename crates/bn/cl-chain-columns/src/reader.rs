@@ -11,9 +11,9 @@ use crate::{
     error::{Error, Result},
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
-        BLOCK_PREFIX_LEN, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, CONTIGUOUS_FROM_KEY,
-        FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE,
-        RETAINED_FROM_KEY, ROOTS_TABLE,
+        ATTNETS_KEY, BLOCK_PREFIX_LEN, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
+        CONTIGUOUS_FROM_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, LINKS_TABLE,
+        METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
     },
 };
 
@@ -30,6 +30,9 @@ pub struct CustodyRecord {
     pub metadata_seq: u64,
     /// The custody group count peers are told (ENR `cgc`, MetaData `custody_group_count`).
     pub advertised_cgc: u64,
+    /// The attestation subnets peers are told (`attnets` of the ENR and the MetaData): bit `i`
+    /// is subnet `i`.
+    pub attnets: u64,
 }
 
 /// One stored column read by [`ColumnReader::columns_in_range`].
@@ -327,6 +330,7 @@ impl Snapshot<'_> {
             cgc_set_slot: value(CGC_SET_SLOT_KEY)?,
             metadata_seq: value(METADATA_SEQ_KEY)?,
             advertised_cgc: value(ADVERTISED_CGC_KEY)?,
+            attnets: value(ATTNETS_KEY)?,
         }))
     }
 

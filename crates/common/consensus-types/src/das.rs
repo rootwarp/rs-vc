@@ -7,12 +7,16 @@
 //!   a column.
 //! - [`custody_columns`]: the columns of every custody group of a node, the set the node keeps
 //!   and subscribes to.
+//! - [`compute_subscribed_subnets`]: the attestation subnets of the backbone that a node
+//!   subscribes to at an epoch (`phase0/p2p-interface.md`, "Attestation subnet subscription").
 //!
 //! The spec functions `assert` their inputs; here an out-of-range input is a [`DasError`]. A
 //! discv5 node id (32 bytes) is the big-endian encoding of the spec's `NodeID` (`uint256`):
 //! pass `U256::from_be_bytes(node_id.raw())`.
 
-use crate::primitives::{ColumnIndex, U256};
+use crate::preset::EthSpec;
+use crate::primitives::{ColumnIndex, Epoch, U256};
+use crate::shuffling::compute_shuffled_index;
 use sha2::{Digest, Sha256};
 
 /// `CustodyIndex` (`fulu/das-core.md`).
@@ -29,6 +33,23 @@ pub const NUMBER_OF_CUSTODY_GROUPS: u64 = 128;
 pub const CUSTODY_REQUIREMENT: u64 = 4;
 /// `DATA_COLUMN_SIDECAR_SUBNET_COUNT` (`fulu` config).
 pub const DATA_COLUMN_SIDECAR_SUBNET_COUNT: u64 = 128;
+
+/// `ATTESTATION_SUBNET_COUNT` (`phase0/p2p-interface.md` "Configuration", the same on every
+/// network).
+pub const ATTESTATION_SUBNET_COUNT: u64 = 64;
+/// `SUBNETS_PER_NODE` (the same table): the attestation subnets a node stays subscribed to.
+pub const SUBNETS_PER_NODE: u64 = 2;
+/// `EPOCHS_PER_SUBNET_SUBSCRIPTION` (the same table): how long it stays on them. Each node
+/// changes at epochs of its own, see [`compute_subscribed_subnet`].
+pub const EPOCHS_PER_SUBNET_SUBSCRIPTION: Epoch = 256;
+/// `ATTESTATION_SUBNET_EXTRA_BITS` (the same table).
+const ATTESTATION_SUBNET_EXTRA_BITS: u32 = 0;
+/// `NODE_ID_BITS` (`phase0/p2p-interface.md` "Constants").
+const NODE_ID_BITS: u32 = 256;
+/// `compute_attestation_subnet_prefix_bits()`: `ceillog2(ATTESTATION_SUBNET_COUNT) +
+/// ATTESTATION_SUBNET_EXTRA_BITS`.
+const ATTESTATION_SUBNET_PREFIX_BITS: u32 =
+    ATTESTATION_SUBNET_COUNT.next_power_of_two().trailing_zeros() + ATTESTATION_SUBNET_EXTRA_BITS;
 
 /// An input the spec function would `assert` on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -121,10 +142,51 @@ pub fn custody_columns(
     Ok(columns)
 }
 
+/// `compute_subscribed_subnet(node_id, epoch, index)` (`phase0/p2p-interface.md`).
+///
+/// The first bits of the node ID choose the subnet through a shuffle that changes when
+/// `epoch + node_id % EPOCHS_PER_SUBNET_SUBSCRIPTION` starts a new period. So the nodes of the
+/// network do not all rotate at one epoch.
+#[must_use]
+pub fn compute_subscribed_subnet<E: EthSpec>(node_id: U256, epoch: Epoch, index: u64) -> u64 {
+    let node_id_prefix = node_id >> (NODE_ID_BITS - ATTESTATION_SUBNET_PREFIX_BITS) as usize;
+    let node_offset = node_id % U256::from(EPOCHS_PER_SUBNET_SUBSCRIPTION);
+    let period = epoch.saturating_add(node_offset.to::<u64>()) / EPOCHS_PER_SUBNET_SUBSCRIPTION;
+    let permutation_seed: [u8; 32] = Sha256::digest(period.to_le_bytes()).into();
+    let permutated_prefix = compute_shuffled_index(
+        node_id_prefix.to::<u64>(),
+        1 << ATTESTATION_SUBNET_PREFIX_BITS,
+        &permutation_seed,
+        E::SHUFFLE_ROUND_COUNT,
+    )
+    .expect("the prefix has ATTESTATION_SUBNET_PREFIX_BITS bits");
+    (permutated_prefix + index) % ATTESTATION_SUBNET_COUNT
+}
+
+/// `compute_subscribed_subnets(node_id, epoch)` (`phase0/p2p-interface.md`): the attestation
+/// subnets of the node at `epoch`, never the same one twice.
+///
+/// ```
+/// use consensus_types::{das::compute_subscribed_subnets, primitives::U256, Mainnet};
+///
+/// // A node whose offset is 255 changes at epoch 1, and then each 256 epochs.
+/// let node = U256::from(255);
+/// let at = |epoch| compute_subscribed_subnets::<Mainnet>(node, epoch);
+/// assert_ne!(at(0), at(1));
+/// assert_eq!(at(1), at(256));
+/// ```
+#[must_use]
+pub fn compute_subscribed_subnets<E: EthSpec>(
+    node_id: U256,
+    epoch: Epoch,
+) -> [u64; SUBNETS_PER_NODE as usize] {
+    std::array::from_fn(|index| compute_subscribed_subnet::<E>(node_id, epoch, index as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EthSpec, Mainnet, Minimal};
+    use crate::{Mainnet, Minimal};
     use typenum::Unsigned;
 
     fn id(decimal: &str) -> U256 {
@@ -180,6 +242,39 @@ mod tests {
     fn custody_columns_are_the_columns_of_the_groups() {
         assert_eq!(custody_columns(U256::MAX, 4), Ok(vec![1, 47, 87, 102]));
         assert_eq!(custody_columns(U256::MAX, 129), Err(DasError::CustodyGroupCount(129)));
+    }
+
+    /// Made by `scripts/gen_subscribed_subnets.py` from pyspec: node IDs with and without high
+    /// bits, at epoch 0 and at both sides of their rotations, for each preset.
+    const SUBSCRIBED_SUBNETS: &str = include_str!("../tests/fixtures/subscribed_subnets.txt");
+
+    #[test]
+    fn subscribed_subnets_match_spec() {
+        let mut rows = 0;
+        for line in SUBSCRIBED_SUBNETS.lines().filter(|l| !l.starts_with('#')) {
+            let [preset, node, epoch, first, second] =
+                line.split(' ').collect::<Vec<_>>().try_into().unwrap_or_else(|_| panic!("{line}"));
+            let node: U256 = node.parse().unwrap();
+            let epoch = epoch.parse().unwrap();
+            let got = match preset {
+                "minimal" => compute_subscribed_subnets::<Minimal>(node, epoch),
+                "mainnet" => compute_subscribed_subnets::<Mainnet>(node, epoch),
+                _ => panic!("{line}"),
+            };
+            let want: [u64; 2] = [first.parse().unwrap(), second.parse().unwrap()];
+            assert_eq!(got, want, "{line}");
+            rows += 1;
+        }
+        assert_eq!(rows, 228);
+    }
+
+    /// An epoch that the spec cannot add the offset to (its `Uint64` raises) keeps the subnets
+    /// of the last period.
+    #[test]
+    fn the_last_epoch_does_not_overflow() {
+        let node = U256::MAX;
+        let last = compute_subscribed_subnets::<Minimal>(node, u64::MAX);
+        assert_eq!(last, compute_subscribed_subnets::<Minimal>(node, u64::MAX - 255));
     }
 
     #[test]

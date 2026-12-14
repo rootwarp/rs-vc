@@ -23,6 +23,7 @@ pub mod fulu;
 pub mod gloas;
 pub mod preset;
 pub mod primitives;
+pub mod shuffling;
 pub mod signing;
 
 pub use network_config::{ForkName, ForkSchedule};

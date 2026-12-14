@@ -9,10 +9,9 @@ use prometheus_client::registry::Registry;
 
 fn body(columns: Vec<u64>, digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
     pb::WatchSubscriptionsResponseBody {
-        attnets: Vec::new(),
-        syncnets: Vec::new(),
         custody_columns: columns,
         fork_digests: digests.iter().map(|d| d.to_vec()).collect(),
+        ..Default::default()
     }
 }
 

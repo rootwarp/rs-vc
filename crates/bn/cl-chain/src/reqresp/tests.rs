@@ -505,6 +505,7 @@ fn an_unmigrated_pending_link_is_never_answered_as_empty() {
                 cgc_set_slot: 0,
                 metadata_seq: 1,
                 advertised_cgc: 4,
+                attnets: 0,
             })
             .unwrap();
         put_root(&writer, 10, root(10), BlockLink::Start, &CUSTODY);

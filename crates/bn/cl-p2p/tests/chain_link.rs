@@ -78,10 +78,9 @@ impl GossipService for FakeChain {
 
 fn body(columns: Vec<u64>) -> pb::WatchSubscriptionsResponseBody {
     pb::WatchSubscriptionsResponseBody {
-        attnets: Vec::new(),
-        syncnets: Vec::new(),
         custody_columns: columns,
         fork_digests: vec![vec![1, 2, 3, 4]],
+        ..Default::default()
     }
 }
 

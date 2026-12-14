@@ -64,10 +64,14 @@ message FindPeersResponseBody {
   PeerCandidate candidate = 1;
 }
 
+// cl-discv5 takes attnets only. It follows its own config and clock for the rest of its record, so
+// a request with another field set is INVALID_ARGUMENT and changes nothing.
 message UpdateEnrRequest {
   // ENRForkID SSZ, 16 bytes ("eth2" field).
   bytes eth2 = 1;
-  // 8 bytes.
+  // Required. Bitvector[ATTESTATION_SUBNET_COUNT=64], 8 bytes: the attnets of our MetaData. The ENR
+  // seq increases by 1 if the record holds another value, and not at all if it holds this one. All
+  // zeros is no change for a record without attnets.
   bytes attnets = 2;
   // 1 byte.
   bytes syncnets = 3;

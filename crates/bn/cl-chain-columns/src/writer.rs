@@ -20,9 +20,9 @@ use crate::{
     error::{Error, Result},
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
-        CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, CONTIGUOUS_FROM_KEY, FINALIZED_SLOT_KEY,
-        FIRST_STORED_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY,
-        ROOTS_TABLE,
+        ATTNETS_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, CONTIGUOUS_FROM_KEY,
+        FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE,
+        RETAINED_FROM_KEY, ROOTS_TABLE,
     },
     reader::{
         meta_u64, retained_from, scan_block, stored_link, stored_slot, ColumnReader, CustodyRecord,
@@ -768,6 +768,7 @@ impl ColumnWriter {
                 (CGC_SET_SLOT_KEY, record.cgc_set_slot),
                 (METADATA_SEQ_KEY, record.metadata_seq),
                 (ADVERTISED_CGC_KEY, record.advertised_cgc),
+                (ATTNETS_KEY, record.attnets),
             ] {
                 txn.put(&meta, key, value.to_be_bytes(), WriteFlags::UPSERT)?;
             }
@@ -2401,7 +2402,7 @@ mod tests {
     }
 
     fn custody(cgc: u64, cgc_set_slot: u64, metadata_seq: u64) -> CustodyRecord {
-        CustodyRecord { cgc, cgc_set_slot, metadata_seq, advertised_cgc: cgc }
+        CustodyRecord { cgc, cgc_set_slot, metadata_seq, advertised_cgc: cgc, attnets: 3 << 62 }
     }
 
     #[test]
@@ -2413,7 +2414,7 @@ mod tests {
             let before = writer.rw_txns_committed();
             writer.set_custody(&custody(4, 10, 1)).unwrap();
             writer.set_custody(&custody(8, 20, 2)).unwrap();
-            // One write transaction each: the four values move together.
+            // One write transaction each: the values move together.
             assert_eq!(writer.rw_txns_committed() - before, 2);
             assert_eq!(writer.reader().custody().unwrap(), Some(custody(8, 20, 2)));
         }
@@ -2462,8 +2463,25 @@ mod tests {
         writer.set_cgc(4).unwrap();
         assert_eq!(
             writer.reader().custody().unwrap(),
-            Some(CustodyRecord { cgc: 4, cgc_set_slot: 0, metadata_seq: 0, advertised_cgc: 0 })
+            Some(CustodyRecord { cgc: 4, ..CustodyRecord::default() })
         );
+    }
+
+    /// A record written before [`ATTNETS_KEY`] existed has the other four rows. It reads with no
+    /// attestation subnet and its own values, and the next record adds the row.
+    #[test]
+    fn a_record_from_before_the_attnets_reads_without_subnets() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody(&custody(4, 10, 7)).unwrap();
+        let txn = writer.reader.db.raw().begin_rw_txn().unwrap();
+        let meta = txn.open_table(Some(META_TABLE)).unwrap();
+        assert!(txn.del(&meta, ATTNETS_KEY, None).unwrap());
+        txn.commit().unwrap();
+        let old = CustodyRecord { attnets: 0, ..custody(4, 10, 7) };
+        assert_eq!(writer.reader().custody().unwrap(), Some(old));
+        writer.set_custody(&custody(4, 10, 8)).unwrap();
+        assert_eq!(writer.reader().custody().unwrap(), Some(custody(4, 10, 8)));
     }
 
     #[test]

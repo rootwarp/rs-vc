@@ -206,10 +206,9 @@ fn a_later_named_digest_gives_way_to_an_earlier_one() {
     let (a, b, c) = ([0xa; 4], [0xb; 4], [0xc; 4]);
     let body = |digests: &[ForkDigest]| {
         body_of(&pb::WatchSubscriptionsResponseBody {
-            attnets: Vec::new(),
-            syncnets: Vec::new(),
             custody_columns: (0..128).collect(),
             fork_digests: digests.iter().map(|d| d.to_vec()).collect(),
+            ..Default::default()
         })
     };
     let list = TopicList::parse(&big_list()).unwrap();

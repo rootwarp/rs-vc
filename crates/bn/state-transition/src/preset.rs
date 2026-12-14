@@ -141,8 +141,6 @@ pub fn config_values<P: Preset>() -> [(&'static str, u64); 10] {
 /// The churn and builder constants are config values. Each preset takes the value of the
 /// config of the same name, which is also the config of its spec vectors.
 pub trait Preset: EthSpec {
-    /// `SHUFFLE_ROUND_COUNT`.
-    const SHUFFLE_ROUND_COUNT: u8;
     /// `TARGET_COMMITTEE_SIZE`.
     const TARGET_COMMITTEE_SIZE: u64;
     /// `MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP` (`presets/{minimal,mainnet}/capella.yaml`).
@@ -169,7 +167,6 @@ pub trait Preset: EthSpec {
 }
 
 impl Preset for Minimal {
-    const SHUFFLE_ROUND_COUNT: u8 = 10;
     const TARGET_COMMITTEE_SIZE: u64 = 4;
     const MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP: u64 = 16;
     const MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: u64 = 2;
@@ -184,7 +181,6 @@ impl Preset for Minimal {
 }
 
 impl Preset for Mainnet {
-    const SHUFFLE_ROUND_COUNT: u8 = 90;
     const TARGET_COMMITTEE_SIZE: u64 = 128;
     const MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP: u64 = 16_384;
     const MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: u64 = 8;

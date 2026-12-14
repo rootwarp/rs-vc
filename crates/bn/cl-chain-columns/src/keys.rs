@@ -9,7 +9,7 @@
 //! | [`COLUMNS_TABLE`]  | `slot (u64 BE) ‖ block_root (32) ‖ column_index (u64 BE)`, 48 bytes | SSZ `DataColumnSidecar` |
 //! | [`ROOTS_TABLE`]    | `block_root (32)`                                     | `slot (u64 BE)`             |
 //! | [`LINKS_TABLE`]    | `block_root (32)`                                     | [`BlockLink`]: `kind (1) ‖ root (32)`, and for kind 3 `‖ slot (u64 BE)` |
-//! | [`META_TABLE`]     | ASCII name: [`CGC_KEY`], [`CGC_SET_SLOT_KEY`], [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`FINALIZED_SLOT_KEY`], [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`], [`CONTIGUOUS_FROM_KEY`] | `u64 BE` |
+//! | [`META_TABLE`]     | ASCII name: [`CGC_KEY`], [`CGC_SET_SLOT_KEY`], [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`ATTNETS_KEY`], [`FINALIZED_SLOT_KEY`], [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`], [`CONTIGUOUS_FROM_KEY`] | `u64 BE` |
 //!
 //! Big-endian slot first makes MDBX's lexicographic key order equal slot order, so finality
 //! pruning is one cursor walk from the first key up to the finalized slot. All columns of a block
@@ -27,7 +27,7 @@ pub const ROOTS_TABLE: &str = store_schema::tables::COLUMN_ROOTS;
 /// it on its chain.
 pub const LINKS_TABLE: &str = store_schema::tables::COLUMN_LINKS;
 /// Small scalar values for this env: the custody record ([`CGC_KEY`], [`CGC_SET_SLOT_KEY`],
-/// [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`]), [`FINALIZED_SLOT_KEY`],
+/// [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`ATTNETS_KEY`]), [`FINALIZED_SLOT_KEY`],
 /// [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`] and [`CONTIGUOUS_FROM_KEY`].
 pub const META_TABLE: &str = store_schema::tables::META;
 /// The column store's tables, in creation order. The env holds store-schema's other tables too
@@ -46,6 +46,10 @@ pub const METADATA_SEQ_KEY: &[u8] = b"metadata_seq";
 /// [`META_TABLE`] key of the custody group count the node advertises (ENR `cgc`, MetaData
 /// `custody_group_count`); 0 while it withholds its custody from peers.
 pub const ADVERTISED_CGC_KEY: &[u8] = b"advertised_cgc";
+/// [`META_TABLE`] key of the attestation subnets in the node's MetaData and ENR (`attnets`): bit
+/// `i` is subnet `i`. It is stored with [`METADATA_SEQ_KEY`], so a restart sees if they changed.
+/// An env written before this key existed has none, which reads as 0: no subnet.
+pub const ATTNETS_KEY: &[u8] = b"attnets";
 /// [`META_TABLE`] key of the finalized-slot watermark: the highest slot finality has covered.
 /// Every block stored at or below it and at or above [`CONTIGUOUS_FROM_KEY`] is on the
 /// finalized chain: finality removed the others, or raised the contiguous-from slot past a block

@@ -9,30 +9,18 @@ use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Bytes32, CommitteeIndex, Epoch, Root, Slot, ValidatorIndex};
 use std::collections::{BTreeSet, HashMap};
 
-/// `compute_shuffled_index` (P0 L1240-1245), as the per-index swap-or-not loop. The spec
-/// text at the pin defines it through `compute_shuffled_permutation`; both give the same
-/// value, and this one is the reference oracle of [`compute_shuffled_permutation`].
+/// `compute_shuffled_index` (P0 L1240-1245, [`consensus_types::shuffling`]), as the per-index
+/// swap-or-not loop. The spec text at the pin defines it through `compute_shuffled_permutation`;
+/// both give the same value, and this one is the reference oracle of
+/// [`compute_shuffled_permutation`].
 pub fn compute_shuffled_index(
     index: u64,
     index_count: u64,
     seed: &[u8; 32],
     rounds: u8,
 ) -> Result<u64, StfError> {
-    if index >= index_count {
-        return Err(StfError::ShuffleIndexOutOfRange { index, index_count });
-    }
-    let mut index = index;
-    for current_round in 0..rounds {
-        let round = [current_round];
-        let pivot = pivot(seed, &round, index_count);
-        let flip = (pivot + index_count - index) % index_count;
-        let position = index.max(flip);
-        let source = hash(&[seed, &round, &((position / 256) as u32).to_le_bytes()]);
-        if bit_at(&source, position) {
-            index = flip;
-        }
-    }
-    Ok(index)
+    consensus_types::shuffling::compute_shuffled_index(index, index_count, seed, rounds)
+        .ok_or(StfError::ShuffleIndexOutOfRange { index, index_count })
 }
 
 /// The pivot of each round of [`compute_shuffled_index`] for one seed and one count. Half of its

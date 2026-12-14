@@ -21,7 +21,7 @@ pub const TOPIC_PREFIX: &str = "eth2";
 /// The only gossip encoding: SSZ, then snappy block compression.
 pub const ENCODING_SSZ_SNAPPY: &str = "ssz_snappy";
 /// `ATTESTATION_SUBNET_COUNT` (`phase0` config): the `beacon_attestation_{subnet_id}` subnets.
-pub const ATTESTATION_SUBNET_COUNT: u64 = 64;
+pub const ATTESTATION_SUBNET_COUNT: u64 = consensus_types::das::ATTESTATION_SUBNET_COUNT;
 /// `DATA_COLUMN_SIDECAR_SUBNET_COUNT` (`fulu` config): the `data_column_sidecar_{subnet_id}`
 /// subnets.
 pub const DATA_COLUMN_SIDECAR_SUBNET_COUNT: u64 = 128;

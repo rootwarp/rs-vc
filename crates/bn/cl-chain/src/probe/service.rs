@@ -35,7 +35,7 @@
 //! `cl-chain` binary through `svc_runtime::run_with`, `devnet-probe serve` on a socket of its
 //! own), behind [`chain_acl`].
 
-use crate::da::custody::{Advertise, Custody, EnrCgc, EnrError};
+use crate::da::custody::{subnets_of, Advertise, Custody, EnrCgc, EnrError};
 use crate::events::{ChainEvents, EventsServer};
 use crate::gossip::server::{serve_stream, validate_place};
 use crate::persist::budget::{Budget, BudgetMetrics, DiskBudget};
@@ -52,6 +52,7 @@ use crate::verify::client::{KzgClient, KzgVerifier};
 use crate::{finalized_index, ChainStub};
 use cl_chain_columns::{ColumnReader, ColumnWriter, WriterOptions};
 use consensus_types::caps::NetworkCaps;
+use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::primitives::U256;
 use consensus_types::{forked, EthSpec, ForkSchedule};
 use ethswarm_proto::chain as pb;
@@ -487,7 +488,7 @@ impl EnrCgc for NoEnr {
 pub struct ProbePlan<V> {
     /// The link both ends of the socket hold ([`chain_link`]).
     pub link: Link,
-    /// Our node ID: the custody columns.
+    /// Our node ID: the custody columns and the attestation subnets.
     pub node_id: U256,
     /// The column store's directory. It must exist ([`open_store_dir`]).
     pub columns_dir: PathBuf,
@@ -719,6 +720,8 @@ pub struct ProbeService<E: EthSpec, V> {
     columns: Arc<ColumnServer>,
     status: Arc<StatusProvider<BeaconApi>>,
     custody: Vec<u64>,
+    /// The node ID of the custody columns and of the attestation subnets.
+    node_id: U256,
     cgc: u64,
     caps: NetworkCaps,
     net: ProbeNetwork,
@@ -831,6 +834,7 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
             columns,
             status,
             custody: columns_of,
+            node_id: plan.node_id,
             cgc,
             caps: NetworkCaps::from_config(net.config()),
             net: net.clone(),
@@ -894,13 +898,23 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
         EventsServer::new(self.link.clone(), bus).stopping(self.stop.subscribe())
     }
 
-    /// `GossipService`: the custody subscriptions on the wall clock and the column hand-off
+    /// The custody columns and the attestation subnets of our node ID, as
+    /// `GossipService/WatchSubscriptions` gives them.
+    #[must_use]
+    pub fn subscriptions(&self) -> Subscriptions {
+        Subscriptions::new(&self.net, self.custody.clone()).with_backbone(Arc::new(StoreBackbone {
+            ingest: Arc::downgrade(&self.ingest),
+            node_id: self.node_id,
+        }))
+    }
+
+    /// `GossipService`: [`Self::subscriptions`] on the wall clock and the column hand-off
     /// to the store, its streams ended by [`Self::stream_stop`].
     #[must_use]
     pub fn gossip_server(&self) -> GossipServer {
         GossipServer::new(
             self.link.clone(),
-            Subscriptions::new(&self.net, self.custody.clone()),
+            self.subscriptions(),
             Arc::new(system_ms),
             self.stop.subscribe(),
         )
@@ -1088,11 +1102,78 @@ impl StreamStop {
     }
 }
 
-/// What `WatchSubscriptions` tells cl-p2p: our custody columns, under the fork digest of the
-/// wall clock and, from [`SUBSCRIBE_AHEAD`] epochs before a digest change, the next digest too.
+/// How long a `WatchSubscriptions` stream waits at most before it reads the wall clock again
+/// \[est\], as cl-discv5's `FORK_CHECK`. The timers of the runtime can stand still while the host
+/// sleeps, so a wait to the next epoch start can end an epoch late.
+pub const CLOCK_CHECK: Duration = Duration::from_secs(6);
+
+/// The attestation subnets that peers are told, and the MetaData `seq_number` that goes with
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attnets {
+    /// Bit `i` is subnet `i`.
+    pub bits: u64,
+    /// The MetaData `seq_number`.
+    pub metadata_seq: u64,
+}
+
+/// The attestation backbone of the node (`phase0/p2p-interface.md`, "Attestation subnet
+/// subscription").
+pub trait Backbone: std::fmt::Debug + Send + Sync + 'static {
+    /// Our subnets at `epoch`, stored before they are given; `None` once the service has
+    /// stopped. It can block on the store.
+    fn at(&self, epoch: Epoch) -> Option<Attnets>;
+}
+
+/// The [`Backbone`] of a [`ProbeService`]: the subnets of its node ID, kept in its custody
+/// record. It holds the store weakly, as [`StoreHandOff`] does.
+struct StoreBackbone<E: EthSpec, V> {
+    ingest: Weak<Ingest<E, V>>,
+    node_id: U256,
+}
+
+impl<E: EthSpec, V> std::fmt::Debug for StoreBackbone<E, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreBackbone").finish_non_exhaustive()
+    }
+}
+
+impl<E: EthSpec, V: KzgVerifier + 'static> Backbone for StoreBackbone<E, V> {
+    fn at(&self, epoch: Epoch) -> Option<Attnets> {
+        let ingest = self.ingest.upgrade()?;
+        let custody = ingest.custody();
+        let before = custody.record();
+        let bits = compute_subscribed_subnets::<E>(self.node_id, epoch)
+            .iter()
+            .fold(0, |bits, subnet| bits | 1 << subnet);
+        let record = custody.set_attnets(bits).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, epoch, "the new attestation subnets are not stored: the old ones stay");
+            before
+        });
+        if record != before {
+            tracing::info!(
+                epoch,
+                attnets = ?subnets_of(record.attnets),
+                before = ?subnets_of(before.attnets),
+                metadata_seq = record.metadata_seq,
+                "the attestation subnets changed"
+            );
+        }
+        Some(Attnets {
+            bits: record.attnets,
+            metadata_seq: record.metadata_seq,
+        })
+    }
+}
+
+/// What `WatchSubscriptions` tells cl-p2p: our custody columns and the subnets of the attestation
+/// backbone, under the fork digest of the wall clock and, from [`SUBSCRIBE_AHEAD`] epochs before a
+/// digest change, the next digest too.
 #[derive(Debug, Clone)]
 pub struct Subscriptions {
     columns: Vec<u64>,
+    /// None: no attestation subnets.
+    backbone: Option<Arc<dyn Backbone>>,
     net: ProbeNetwork,
     /// Every digest change of the schedule: its first epoch and its digest, ascending.
     changes: Vec<(Epoch, [u8; 4])>,
@@ -1108,12 +1189,21 @@ impl Subscriptions {
             .collect();
         Self {
             columns,
+            backbone: None,
             net: net.clone(),
             changes,
         }
     }
 
-    /// The body at `now_ms`; `None` before genesis or Fulu.
+    /// The same subscriptions with the attestation subnets of `backbone`.
+    #[must_use]
+    pub fn with_backbone(mut self, backbone: Arc<dyn Backbone>) -> Self {
+        self.backbone = Some(backbone);
+        self
+    }
+
+    /// The body at `now_ms`; `None` before genesis or Fulu, and once the backbone's service has
+    /// stopped. It can block on the store ([`Backbone::at`]).
     #[must_use]
     pub fn body_at(&self, now_ms: u128) -> Option<pb::WatchSubscriptionsResponseBody> {
         let epoch = self.net.epoch_at(now_ms).ok()?;
@@ -1127,8 +1217,13 @@ impl Subscriptions {
                 fork_digests.push(digest);
             }
         }
+        let backbone = match &self.backbone {
+            Some(backbone) => Some(backbone.at(epoch)?),
+            None => None,
+        };
         Some(pb::WatchSubscriptionsResponseBody {
-            attnets: Vec::new(),
+            attnets: backbone.map_or_else(Vec::new, |b| subnets_of(b.bits)),
+            metadata_seq: backbone.map_or(0, |b| b.metadata_seq),
             syncnets: Vec::new(),
             custody_columns: self.columns.clone(),
             fork_digests,
@@ -1156,9 +1251,9 @@ pub type WallMs = ipc::hello::Clock;
 /// the rest are stubs (contract checks, then `UNIMPLEMENTED`).
 ///
 /// A `WatchSubscriptions` stream sends our hello, then the body, then a new body each time it
-/// changes (checked at each epoch start of the wall clock `clock`). It ends with `UNAVAILABLE`
-/// when `stop` turns true or its sender is dropped (the service stops), and ends when the
-/// client goes. A `Validate` stream ends the same way.
+/// changes (checked at each epoch start of the wall clock `clock`, and each [`CLOCK_CHECK`]). It
+/// ends with `UNAVAILABLE` when `stop` turns true or its sender is dropped (the service stops),
+/// and ends when the client goes. A `Validate` stream ends the same way.
 #[derive(Clone)]
 pub struct GossipServer {
     link: Link,
@@ -1278,7 +1373,10 @@ impl GossipService for GossipServer {
                     return;
                 }
                 let now = clock();
-                if let Some(body) = subscriptions.body_at(now) {
+                // Off the runtime's workers: new attestation subnets are stored first.
+                let read = Arc::clone(&subscriptions);
+                let body = tokio::task::spawn_blocking(move || read.body_at(now)).await;
+                if let Ok(Some(body)) = body {
                     if sent.as_ref() != Some(&body) {
                         let frame = pb::WatchSubscriptionsResponse::body(body.clone());
                         if tx.send(Ok(frame)).await.is_err() {
@@ -1288,7 +1386,7 @@ impl GossipService for GossipServer {
                     }
                 }
                 tokio::select! {
-                    () = tokio::time::sleep(subscriptions.wait_from(now)) => {}
+                    () = tokio::time::sleep(subscriptions.wait_from(now).min(CLOCK_CHECK)) => {}
                     changed = stop.changed() => if changed.is_err() {
                         let _ = tx.send(Err(stopping())).await;
                         return;

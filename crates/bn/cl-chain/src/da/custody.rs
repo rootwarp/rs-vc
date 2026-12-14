@@ -12,6 +12,9 @@
 //! - **MetaData and ENR.** A change of the advertised count bumps the MetaData `seq_number`
 //!   once ([`Custody::metadata`]) and sets the ENR `cgc` once through [`EnrCgc`] (cl-discv5
 //!   re-signs the record, one `seq` bump).
+//! - **The attestation backbone.** The record also has the attestation subnets that peers are
+//!   told (`attnets`). [`Custody::set_attnets`] stores new ones together with the next
+//!   `seq_number`, so the pair survives a restart.
 //! - **Subscriptions.** [`Custody::subscriptions`] is the `WatchSubscriptions` body that tells
 //!   cl-p2p which column subnets to join: the columns of exactly the node's custody groups
 //!   (`get_custody_groups`, `compute_columns_for_custody_group`).
@@ -30,10 +33,8 @@ use cl_chain_columns::{ColumnWriter, CustodyRecord};
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::{ColumnIndex, Slot, U256};
 use ethswarm_proto::chain as pb;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// `ATTESTATION_SUBNET_COUNT` / 8: the bytes of MetaData `attnets`.
-const ATTNETS_BYTES: usize = 8;
 /// `SYNC_COMMITTEE_SUBNET_COUNT` (4) in whole bytes: MetaData `syncnets`.
 const SYNCNETS_BYTES: usize = 1;
 
@@ -124,7 +125,8 @@ pub struct Custody<S, E> {
     enr: E,
     node_id: U256,
     advertise: Advertise,
-    record: CustodyRecord,
+    /// What is stored. The lock is held while the store writes, so each change is one step.
+    record: Mutex<CustodyRecord>,
 }
 
 impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
@@ -169,7 +171,7 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
             enr,
             node_id,
             advertise,
-            record,
+            record: Mutex::new(record),
         };
         custody.publish_enr()?;
         Ok(custody)
@@ -191,7 +193,8 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
         if cgc > NUMBER_OF_CUSTODY_GROUPS {
             return Err(CustodyError::OutOfRange(cgc));
         }
-        let stored = self.record.cgc;
+        let record = self.record();
+        let stored = record.cgc;
         if cgc < stored {
             return Err(CustodyError::Decrease {
                 stored,
@@ -202,15 +205,16 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
             return Ok(false);
         }
         let advertised_cgc = self.advertise.of(cgc);
-        let advertised_changed = advertised_cgc != self.record.advertised_cgc;
+        let advertised_changed = advertised_cgc != record.advertised_cgc;
         let next = CustodyRecord {
             cgc,
             cgc_set_slot: slot,
-            metadata_seq: self.record.metadata_seq + u64::from(advertised_changed),
+            metadata_seq: record.metadata_seq + u64::from(advertised_changed),
             advertised_cgc,
+            ..record
         };
         self.store.save(&next)?;
-        self.record = next;
+        *self.lock() = next;
         if advertised_changed {
             self.publish_enr()?;
         }
@@ -223,33 +227,64 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     ///
     /// [`CustodyError::Enr`].
     pub fn publish_enr(&mut self) -> Result<(), CustodyError> {
-        Ok(self.enr.set_cgc(self.record.advertised_cgc)?)
+        let advertised = self.advertised_cgc();
+        Ok(self.enr.set_cgc(advertised)?)
+    }
+}
+
+impl<S: CustodyStore, E> Custody<S, E> {
+    /// Tells peers the attestation subnets `attnets` (bit `i` is subnet `i`) from now on. Returns
+    /// the record that is in effect: new subnets come with the next MetaData `seq_number`, and
+    /// the same ones again change nothing. The new record is stored before it takes effect.
+    ///
+    /// cl-p2p sets the ENR `attnets`, from the same body that gives it the MetaData.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Store`] with nothing changed.
+    pub fn set_attnets(&self, attnets: u64) -> Result<CustodyRecord, CustodyError> {
+        let mut record = self.lock();
+        if record.attnets != attnets {
+            let next = CustodyRecord {
+                attnets,
+                metadata_seq: record.metadata_seq + 1,
+                ..*record
+            };
+            self.store.save(&next)?;
+            *record = next;
+        }
+        Ok(*record)
     }
 }
 
 impl<S, E> Custody<S, E> {
+    fn lock(&self) -> MutexGuard<'_, CustodyRecord> {
+        // A record is replaced whole, so a panic elsewhere leaves a good one.
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The custody group count: what the node custodies and subscribes to.
     #[must_use]
     pub fn cgc(&self) -> u64 {
-        self.record.cgc
+        self.record().cgc
     }
 
     /// The count peers are told (ENR `cgc`, MetaData `custody_group_count`).
     #[must_use]
     pub fn advertised_cgc(&self) -> u64 {
-        self.record.advertised_cgc
+        self.record().advertised_cgc
     }
 
     /// The slot the count was last raised at.
     #[must_use]
     pub fn cgc_set_slot(&self) -> Slot {
-        self.record.cgc_set_slot
+        self.record().cgc_set_slot
     }
 
     /// The stored record.
     #[must_use]
     pub fn record(&self) -> CustodyRecord {
-        self.record
+        *self.lock()
     }
 
     /// The local ENR handle.
@@ -260,40 +295,53 @@ impl<S, E> Custody<S, E> {
     /// `get_custody_groups(node_id, cgc)`.
     #[must_use]
     pub fn custody_groups(&self) -> Vec<u64> {
-        das::get_custody_groups(self.node_id, self.record.cgc)
+        das::get_custody_groups(self.node_id, self.cgc())
             .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
     }
 
     /// The columns of every custody group, sorted.
     #[must_use]
     pub fn custody_columns(&self) -> Vec<ColumnIndex> {
-        das::custody_columns(self.node_id, self.record.cgc)
+        das::custody_columns(self.node_id, self.cgc())
             .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
     }
 
-    /// Our MetaData v3 (`ReqRespService/GetMetadata`): no attestation or sync subnets, and the
-    /// advertised custody group count.
+    /// Our MetaData v3 (`ReqRespService/GetMetadata`): the attestation subnets of the backbone,
+    /// no sync subnets, and the advertised custody group count.
     #[must_use]
     pub fn metadata(&self) -> pb::GetMetadataResponse {
+        let record = self.record();
         pb::GetMetadataResponse {
-            seq_number: self.record.metadata_seq,
-            attnets: vec![0; ATTNETS_BYTES],
+            seq_number: record.metadata_seq,
+            // SSZ: bit `i` is bit `i % 8` of byte `i / 8`.
+            attnets: record.attnets.to_le_bytes().to_vec(),
             syncnets: vec![0; SYNCNETS_BYTES],
-            custody_group_count: self.record.advertised_cgc,
+            custody_group_count: record.advertised_cgc,
         }
     }
 
-    /// The `WatchSubscriptions` body for cl-p2p: the custody columns under each of
-    /// `fork_digests` (the current digest, and the next one ahead of a fork or BPO boundary).
+    /// The `WatchSubscriptions` body for cl-p2p: the attestation subnets and the custody columns
+    /// under each of `fork_digests` (the current digest, and the next one ahead of a fork or BPO
+    /// boundary).
     #[must_use]
     pub fn subscriptions(&self, fork_digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
+        let record = self.record();
         pb::WatchSubscriptionsResponseBody {
-            attnets: Vec::new(),
+            attnets: subnets_of(record.attnets),
+            metadata_seq: record.metadata_seq,
             syncnets: Vec::new(),
             custody_columns: self.custody_columns(),
             fork_digests: fork_digests.iter().map(|d| d.to_vec()).collect(),
         }
     }
+}
+
+/// The subnets whose bit is set in `attnets`, ascending.
+#[must_use]
+pub fn subnets_of(attnets: u64) -> Vec<u32> {
+    (0..u64::BITS)
+        .filter(|subnet| attnets >> subnet & 1 == 1)
+        .collect()
 }
 
 #[cfg(test)]
@@ -551,6 +599,57 @@ mod tests {
         let err =
             Custody::open(failing, FlakyEnr::default(), NODE, Advertise::Custody, 1).unwrap_err();
         assert!(matches!(err, CustodyError::Store(_)), "{err:?}");
+    }
+
+    /// New subnets take one `seq_number` each time and the same ones take none, across restarts
+    /// too. The count and the subnets keep each other's values.
+    #[test]
+    fn attnets_bump_the_seq_once_per_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut custody = open(&dir, Advertise::Custody);
+        let told = |custody: &Custody<ColumnWriter, LocalEnr>| {
+            let metadata = custody.metadata();
+            (metadata.attnets, metadata.seq_number)
+        };
+        assert_eq!(told(&custody), (vec![0; 8], 0));
+        let (first, second) = (1 << 63 | 1, 0b11 << 8);
+        for _ in 0..2 {
+            let record = custody.set_attnets(first).unwrap();
+            assert_eq!((record.attnets, record.metadata_seq), (first, 1));
+        }
+        assert_eq!(told(&custody), (vec![1, 0, 0, 0, 0, 0, 0, 0x80], 1));
+        assert!(custody.set_cgc(8, 200).unwrap());
+        assert_eq!(told(&custody), (vec![1, 0, 0, 0, 0, 0, 0, 0x80], 2));
+        drop(custody);
+
+        // The same period goes on after the restart, then the node rotates.
+        let custody = open(&dir, Advertise::Custody);
+        assert_eq!(custody.set_attnets(first).unwrap().metadata_seq, 2);
+        assert_eq!(custody.set_attnets(second).unwrap().metadata_seq, 3);
+        assert_eq!(custody.cgc(), 8);
+        let body = custody.subscriptions(&[[1; 4]]);
+        assert_eq!((body.attnets, body.metadata_seq), (vec![8, 9], 3));
+        drop(custody);
+
+        // A rotation while the node was down.
+        let custody = open(&dir, Advertise::Custody);
+        assert_eq!(custody.set_attnets(first).unwrap().metadata_seq, 4);
+    }
+
+    /// Subnets that the store did not take are not told.
+    #[test]
+    fn attnets_that_are_not_stored_are_not_told() {
+        let store = FlakyStore::default();
+        let custody =
+            Custody::open(store, FlakyEnr::default(), NODE, Advertise::Custody, 1).unwrap();
+        let before = custody.set_attnets(0b11).unwrap();
+        *custody.store.fail_save.borrow_mut() = true;
+        let err = custody.set_attnets(0b110).unwrap_err();
+        assert!(matches!(err, CustodyError::Store(_)), "{err:?}");
+        assert_eq!(custody.record(), before);
+        *custody.store.fail_save.borrow_mut() = false;
+        let after = custody.set_attnets(0b110).unwrap();
+        assert_eq!(after.metadata_seq, before.metadata_seq + 1);
     }
 
     #[test]

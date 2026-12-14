@@ -22,6 +22,8 @@ macro_rules! eth_spec {
             /// bounds", L76; `presets/<name>/gloas.yaml`). Gloas aggregation bits have no type
             /// bound, so this spec constant is the aggregate's cap.
             const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: u64;
+            /// `SHUFFLE_ROUND_COUNT` (`presets/<name>/phase0.yaml`).
+            const SHUFFLE_ROUND_COUNT: u8;
             $(
                 $(#[$doc])*
                 type $name: Unsigned + Copy + Clone + Debug + Default + PartialEq + Eq + Send
@@ -135,10 +137,11 @@ pub type DepositProofLength = ssz_types::typenum::U33;
 pub type JustificationBitsLength = U4;
 
 macro_rules! impl_preset {
-    ($spec:ident, $name:literal, $agg:literal { $($assoc:ident = $val:ty),* $(,)? }) => {
+    ($spec:ident, $name:literal, $agg:literal, $rounds:literal { $($assoc:ident = $val:ty),* $(,)? }) => {
         impl EthSpec for $spec {
             const NAME: &'static str = $name;
             const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: u64 = $agg;
+            const SHUFFLE_ROUND_COUNT: u8 = $rounds;
             $(type $assoc = $val;)*
         }
     };
@@ -152,7 +155,7 @@ pub struct Minimal;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Mainnet;
 
-impl_preset!(Minimal, "minimal", 1462 {
+impl_preset!(Minimal, "minimal", 1462, 10 {
     SlotsPerEpoch = U8,
     SlotsPerHistoricalRoot = U64,
     HistoricalRootsLimit = U16777216,
@@ -195,7 +198,7 @@ impl_preset!(Minimal, "minimal", 1462 {
     KzgCommitmentsInclusionProofDepth = U4,
 });
 
-impl_preset!(Mainnet, "mainnet", 16829 {
+impl_preset!(Mainnet, "mainnet", 16829, 90 {
     SlotsPerEpoch = U32,
     SlotsPerHistoricalRoot = U8192,
     HistoricalRootsLimit = U16777216,

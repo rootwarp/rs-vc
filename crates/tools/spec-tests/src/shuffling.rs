@@ -8,8 +8,8 @@
 
 use crate::coverage::Reads;
 use crate::fixture::{self, field};
+use consensus_types::EthSpec;
 use state_transition::caches::{compute_shuffled_index, compute_shuffled_permutation};
-use state_transition::Preset;
 use std::path::Path;
 use yaml_rust2::Yaml;
 

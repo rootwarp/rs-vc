@@ -183,10 +183,9 @@ mod tests {
 
     fn body(columns: Vec<u64>, digests: Vec<Vec<u8>>) -> pb::WatchSubscriptionsResponseBody {
         pb::WatchSubscriptionsResponseBody {
-            attnets: vec![],
-            syncnets: vec![],
             custody_columns: columns,
             fork_digests: digests,
+            ..Default::default()
         }
     }
 
