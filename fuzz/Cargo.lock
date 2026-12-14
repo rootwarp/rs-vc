@@ -2140,6 +2140,8 @@ name = "gossip-validation"
 version = "0.9.0"
 dependencies = [
  "consensus-types",
+ "ethereum_hashing",
+ "ethereum_ssz",
  "fork-choice",
  "ssz_types",
  "state-transition",

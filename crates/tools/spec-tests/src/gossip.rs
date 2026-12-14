@@ -2,6 +2,8 @@
 //! gossip topics of `crates/gossip-validation`, in the format of
 //! `tests/formats/networking/gossip_validation.md` at v1.7.0-beta.4:
 //!
+//! - `gossip_beacon_aggregate_and_proof` (topic `beacon_aggregate_and_proof`):
+//!   `validate_beacon_aggregate_and_proof_gossip`.
 //! - `gossip_beacon_block` (topic `beacon_block`): `validate_beacon_block_gossip`.
 //! - `gossip_execution_payload_envelope` (topic `execution_payload`):
 //!   `validate_execution_payload_envelope_gossip`.
@@ -33,8 +35,13 @@
 //!    `valid` is ACCEPT, `ignore` IGNORE, `reject` REJECT. The format makes `reason`
 //!    informational, so the runner does not compare it.
 //!
+//! An aggregate reads the state of its target. If the store gives none, because the target is more
+//! than one epoch after its block, the runner keeps `store.checkpoint_states[target]` first, as
+//! `on_attestation` does. An aggregate also reads the `payload_status` of the `blocks` entries.
+//!
 //! Each input that the runner does not give fails the case: an unknown key of `meta.yaml`, of a
-//! `blocks` or `messages` entry or of `finalized_checkpoint`, `payload_status`, a non-empty
+//! `blocks` or `messages` entry or of `finalized_checkpoint`, `payload_status` for a topic that
+//! does not read it, a non-empty
 //! `seen_partial_data_column_headers`, `subnet_id`, `column_index` and `group_id`, and
 //! `current_time_ms` for an envelope or a slashing, whose validation takes no time. Thus a case that needs
 //! more than the runner does cannot pass.
@@ -60,35 +67,42 @@ use crate::plan::Case;
 use consensus_types::gloas::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconState, BlockAccessList,
     Checkpoint, Deposit, Eth1Data, ExecutionRequests, PayloadAttestation,
-    PayloadAttestationMessage, ProposerSlashing, SignedBLSToExecutionChange, SignedBeaconBlock,
-    SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate,
-    Transaction, Withdrawal,
+    PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof,
+    SignedBLSToExecutionChange, SignedBeaconBlock, SignedExecutionPayloadBid,
+    SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate, Transaction, Withdrawal,
 };
 use consensus_types::primitives::{
     BLSSignature, BuilderIndex, Bytes32, Epoch, ExecutionAddress, Hash32, Root, Slot,
     ValidatorIndex, U256,
 };
 use consensus_types::{EthSpec, Mainnet, Minimal};
-use fork_choice::{get_forkchoice_store, on_execution_payload_envelope, on_tick, Store};
+use fork_choice::{
+    get_forkchoice_store, on_execution_payload_envelope, on_tick, store_target_checkpoint_state,
+    Store,
+};
 use gossip_validation::{
-    validate_attester_slashing_gossip, validate_beacon_block_gossip,
-    validate_execution_payload_envelope_gossip, validate_payload_attestation_message_gossip,
-    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, verify_block_limits,
-    verify_execution_requests_limits, verify_withdrawals_limit, BodyOperationCounts, RejectReason,
+    validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
+    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip,
+    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
+    validate_voluntary_exit_gossip, verify_block_limits, verify_execution_requests_limits,
+    verify_withdrawals_limit, BodyOperationCounts, PayloadValidationStatus, RejectReason,
     RequestCounts, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use ssz::{BitVector, Decode};
 use ssz_types::typenum::U0;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+use state_transition::caches::CommitteeCache;
 use state_transition::{state_root, BlobSchedule, Preset};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use tree_hash::TreeHash;
 use yaml_rust2::Yaml;
 
 /// The Gloas gossip handler directories that this runner runs.
-pub const RUNNABLE: [&str; 6] = [
+pub const RUNNABLE: [&str; 7] = [
     "gossip_attester_slashing",
+    "gossip_beacon_aggregate_and_proof",
     "gossip_beacon_block",
     "gossip_execution_payload_envelope",
     "gossip_payload_attestation_message",
@@ -99,8 +113,7 @@ pub const RUNNABLE: [&str; 6] = [
 /// The Gloas gossip handler directories of v1.7.0-beta.4 that this runner does not run, and
 /// that `testing/skip.toml` must skip: `crates/gossip-validation` has no validation of their
 /// topics.
-pub const NOT_RUN: [&str; 9] = [
-    "gossip_beacon_aggregate_and_proof",
+pub const NOT_RUN: [&str; 8] = [
     "gossip_beacon_attestation",
     "gossip_bls_to_execution_change",
     "gossip_data_column_sidecar",
@@ -144,10 +157,10 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
 }
 
 fn run_case<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result<(), String> {
-    let setup = setup::<E>(reads, case, slot_duration_ms)?;
+    let mut setup = setup::<E>(reads, case, slot_duration_ms)?;
     let mut seen = Seen::default();
-    for (i, message) in setup.messages.iter().enumerate() {
-        validate(reads, case, &setup, &mut seen, message)
+    for (i, message) in std::mem::take(&mut setup.messages).iter().enumerate() {
+        validate(reads, case, &mut setup, &mut seen, message)
             .map_err(|e| format!("messages[{i}]: {e}"))?;
     }
     Ok(())
@@ -163,6 +176,8 @@ pub struct GossipStore<E: Preset> {
     pub unimported: HashMap<Root, BeaconBlock<E>>,
     /// `finalized_checkpoint` of `meta.yaml`, in place of the finalized checkpoint of the store.
     pub finalized_override: Option<Checkpoint>,
+    /// `block_payload_statuses`: the `payload_status` of each entry of `blocks` that has one.
+    pub payload_statuses: HashMap<Root, PayloadValidationStatus>,
 }
 
 impl<E: Preset> StoreView<E> for GossipStore<E> {
@@ -199,11 +214,20 @@ impl<E: Preset> StoreView<E> for GossipStore<E> {
     fn is_payload_verified(&self, root: Root) -> bool {
         StoreView::is_payload_verified(&self.store, root)
     }
+
+    fn target_state(&self, target: &Checkpoint) -> Option<&BeaconState<E>> {
+        StoreView::target_state(&self.store, target)
+    }
+
+    fn committees(&self, state: &BeaconState<E>, epoch: Epoch) -> Option<Arc<CommitteeCache>> {
+        self.store.committees(state, epoch)
+    }
 }
 
 /// The topic of a runnable handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Topic {
+    AggregateAndProof,
     BeaconBlock,
     ExecutionPayload,
     PayloadAttestationMessage,
@@ -215,6 +239,7 @@ enum Topic {
 impl Topic {
     fn of(handler: &str) -> Result<Self, String> {
         match handler {
+            "gossip_beacon_aggregate_and_proof" => Ok(Self::AggregateAndProof),
             "gossip_beacon_block" => Ok(Self::BeaconBlock),
             "gossip_execution_payload_envelope" => Ok(Self::ExecutionPayload),
             "gossip_payload_attestation_message" => Ok(Self::PayloadAttestationMessage),
@@ -228,6 +253,7 @@ impl Topic {
     /// The `topic` of `meta.yaml`.
     fn name(self) -> &'static str {
         match self {
+            Self::AggregateAndProof => "beacon_aggregate_and_proof",
             Self::BeaconBlock => "beacon_block",
             Self::ExecutionPayload => "execution_payload",
             Self::PayloadAttestationMessage => "payload_attestation_message",
@@ -302,6 +328,12 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
         &meta["blocks"],
         slot_duration,
     )?;
+    if topic != Topic::AggregateAndProof && !store.payload_statuses.is_empty() {
+        let topic = topic.name();
+        return Err(format!(
+            "payload_status: the {topic} topic does not read it"
+        ));
+    }
     store.finalized_override = finalized_checkpoint::<E>(reads, case, &meta)?;
     let messages =
         fixture::list(fixture::field(&meta, "messages")?).map_err(|e| format!("messages: {e}"))?;
@@ -390,6 +422,7 @@ fn build_store<E: Preset>(
         store,
         unimported: HashMap::new(),
         finalized_override: None,
+        payload_statuses: HashMap::new(),
     };
     for (i, entry) in entries.iter().enumerate() {
         add_block(reads, case, &mut gossip, provider, entry, i > 0)
@@ -406,6 +439,8 @@ struct BlockEntry<'y> {
     unimported: bool,
     /// The name of the envelope file of the block.
     payload: Option<&'y Yaml>,
+    /// The verdict of the execution layer on the payload.
+    payload_status: Option<PayloadValidationStatus>,
 }
 
 impl<'y> BlockEntry<'y> {
@@ -414,9 +449,13 @@ impl<'y> BlockEntry<'y> {
             entry,
             &["block", "failed", "pending", "payload", "payload_status"],
         )?;
-        if !entry["payload_status"].is_badvalue() {
-            return Err("payload_status is not supported: the runner has no payload status".into());
-        }
+        let payload_status = match (&entry["payload_status"], entry["payload_status"].as_str()) {
+            (Yaml::BadValue, _) => None,
+            (_, Some("VALID")) => Some(PayloadValidationStatus::Valid),
+            (_, Some("NOT_VALIDATED")) => Some(PayloadValidationStatus::NotValidated),
+            (_, Some("INVALIDATED")) => Some(PayloadValidationStatus::Invalidated),
+            (other, _) => return Err(format!("payload_status: unknown status {other:?}")),
+        };
         let flag = |key: &str| match &entry[key] {
             Yaml::BadValue => Ok(false),
             value => fixture::boolean(value).map_err(|e| format!("{key}: {e}")),
@@ -430,6 +469,7 @@ impl<'y> BlockEntry<'y> {
             block: fixture::field(entry, "block")?,
             unimported: failed || pending,
             payload,
+            payload_status,
         })
     }
 }
@@ -447,6 +487,9 @@ fn add_block<E: Preset>(
 ) -> Result<(), String> {
     let signed: SignedBeaconBlock<E> = object(reads, case, entry.block)?;
     let root = signed.message.tree_hash_root();
+    if let Some(status) = entry.payload_status {
+        store.payload_statuses.insert(root, status);
+    }
     if entry.unimported {
         store.unimported.insert(root, signed.message);
         return Ok(());
@@ -562,7 +605,7 @@ const MESSAGE_KEYS: [&str; 4] = ["current_time_ms", "message", "expected", "reas
 fn validate<E: Preset>(
     reads: &Reads,
     case: &Case,
-    setup: &Setup<E>,
+    setup: &mut Setup<E>,
     seen: &mut Seen,
     entry: &Yaml,
 ) -> Result<(), String> {
@@ -585,6 +628,9 @@ fn validate<E: Preset>(
     let name = fixture::field(entry, "message")?;
     let store = &setup.store;
     let verdict = match (setup.topic, time) {
+        (Topic::AggregateAndProof, Some(time)) => {
+            aggregate_verdict(reads, case, setup, seen, name, time)?
+        }
         (Topic::BeaconBlock, Some(time)) => block_verdict(reads, case, setup, seen, name, time)?,
         (Topic::ExecutionPayload, None) => envelope_verdict(reads, case, setup, seen, name)?,
         (Topic::PayloadAttestationMessage, Some(time)) => {
@@ -617,9 +663,13 @@ fn validate<E: Preset>(
             let topic = topic.name();
             return Err(format!("current_time_ms: the {topic} topic takes no time"));
         }
-        (Topic::BeaconBlock | Topic::PayloadAttestationMessage | Topic::VoluntaryExit, None) => {
-            return Err("missing `current_time_ms`".into())
-        }
+        (
+            Topic::AggregateAndProof
+            | Topic::BeaconBlock
+            | Topic::PayloadAttestationMessage
+            | Topic::VoluntaryExit,
+            None,
+        ) => return Err("missing `current_time_ms`".into()),
     };
     let got = match verdict {
         Verdict::Accept => "valid",
@@ -632,6 +682,47 @@ fn validate<E: Preset>(
     } else {
         Err(format!("got {verdict:?}, but the vector expects {want}"))
     }
+}
+
+/// The verdict of the aggregate of the file `name` at `time`, after `Seen::resolve` for a pending
+/// verdict.
+fn aggregate_verdict<E: Preset>(
+    reads: &Reads,
+    case: &Case,
+    setup: &mut Setup<E>,
+    seen: &mut Seen,
+    name: &Yaml,
+    time: u64,
+) -> Result<Verdict, String> {
+    let message: SignedAggregateAndProof<E> = object(reads, case, name)?;
+    let data = &message.message.aggregate.data;
+    // Another target epoch is REJECT before anything reads the state.
+    if E::epoch_at_slot(data.slot) == data.target.epoch {
+        keep_target_state(case, setup, &data.target)?;
+    }
+    let store = &setup.store;
+    let status = |root| {
+        let status = store.payload_statuses.get(&root).copied();
+        status.unwrap_or(PayloadValidationStatus::NotValidated)
+    };
+    let verdict = validate_beacon_aggregate_and_proof_gossip(seen, store, &message, time, &status);
+    resolve_with_head_keys(setup, seen, verdict)
+}
+
+/// Keeps the state of `target` in the store of `setup`, if its block has a post-state that does not
+/// serve the target epoch (see the module docs).
+fn keep_target_state<E: Preset>(
+    case: &Case,
+    setup: &mut Setup<E>,
+    target: &Checkpoint,
+) -> Result<(), String> {
+    let store = &mut setup.store;
+    if store.target_state(target).is_some() || store.block_state(target.root).is_none() {
+        return Ok(());
+    }
+    let provider = Transition::new(&case.key.preset, setup.bls);
+    store_target_checkpoint_state(&mut store.store, &provider, target)
+        .map_err(|e| format!("store_target_checkpoint_state: {e}"))
 }
 
 /// The verdict of the block of the file `name` at `time`, after `Seen::resolve` for a pending
@@ -1844,7 +1935,11 @@ mod tests {
             (valid.replace("topic: execution_payload\n", ""), "topic"),
             (
                 envelope_meta(&blocks(", payload_status: VALID"), &[(&envelope, "valid")]),
-                "payload_status",
+                "payload_status: the execution_payload topic does not read it",
+            ),
+            (
+                envelope_meta(&blocks(", payload_status: SYNCING"), &[(&envelope, "valid")]),
+                "payload_status: unknown status",
             ),
             (envelope_meta(&blocks(", bar: 1"), &[(&envelope, "valid")]), "`bar`"),
             (envelope_meta(&blocks(", failed: 1"), &[(&envelope, "valid")]), "failed"),

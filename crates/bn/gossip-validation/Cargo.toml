@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_block, execution_payload, payload_attestation_message, voluntary_exit, proposer_slashing and attester_slashing topics. No I/O and no BLS: a signature leaves as a signature set."
+description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_aggregate_and_proof, beacon_block, execution_payload, payload_attestation_message, voluntary_exit, proposer_slashing and attester_slashing topics. No I/O and no BLS: a signature leaves as a signature set."
 
 [lints]
 workspace = true
@@ -15,6 +15,10 @@ consensus-types = { workspace = true }
 fork-choice = { workspace = true }
 # get_domain, builder_key_version and the signature-set types. No blst.
 state-transition = { workspace = true }
+# sha256 of `is_aggregator`.
+ethereum_hashing = { workspace = true }
+# The aggregation bits that `Seen` keeps.
+ethereum_ssz.workspace = true
 ssz_types.workspace = true
 tree_hash.workspace = true
 
@@ -23,4 +27,7 @@ tree_hash.workspace = true
 fork-choice = { workspace = true, features = ["testing"] }
 # Test states, blocks and builders (dev-only: scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
-ethereum_ssz.workspace = true
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ignored = ["ethereum_ssz"]

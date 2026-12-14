@@ -138,7 +138,7 @@ pub fn lookahead_proposer<E: Preset>(state: &BeaconState<E>, slot: Slot) -> Opti
 
 /// `is_future_slot` (`phase0/p2p-interface.md` L362-372). The times are in 128 bits, so no value
 /// can overflow.
-fn is_future_slot<E, S>(store: &S, slot: Slot, current_time_ms: u64) -> bool
+pub(crate) fn is_future_slot<E, S>(store: &S, slot: Slot, current_time_ms: u64) -> bool
 where
     E: Preset,
     S: StoreView<E> + ?Sized,
@@ -343,7 +343,7 @@ where
 /// The walk stops at the block `finalized` also if its slot is after `finalized_slot`. That is
 /// the anchor of a checkpoint sync, and the store has no block below it, as in
 /// [`fork_choice::get_ancestor`].
-fn checkpoint_block<E, S>(
+pub(crate) fn checkpoint_block<E, S>(
     store: &S,
     mut root: Root,
     finalized: Root,

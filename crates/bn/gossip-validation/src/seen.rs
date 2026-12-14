@@ -13,6 +13,15 @@
 //! Nothing prunes them: without its index, a late copy of a slashing that is already in the chain
 //! is REJECT, and the peer that sends it can be honest.
 //!
+//! The aggregates ([`crate::aggregate_and_proof`]) are kept by target epoch. A valid one first
+//! removes each epoch before the previous one at its time, and the floor
+//! ([`Seen::min_aggregate_epoch`]) does not decrease. So `Seen` keeps at most three epochs: the
+//! previous one, the current one, and the next one within the clock disparity. In an epoch each
+//! ACCEPT is of another aggregator, a member of the one committee that it signs for, and adds at
+//! most one list of at most `MAX_VALIDATORS_PER_COMMITTEE` bits (256 bytes). The selection proof is
+//! a signature that a validator cannot choose, and it selects about 16 members of a committee
+//! (each one, if the committee is below 32). That is about 32,768 for a mainnet epoch.
+//!
 //! The block keys have the bounds of [`crate::beacon_block`], and two parts of `Seen` have bounds by
 //! slot:
 //!
@@ -75,7 +84,10 @@
 use crate::payload_attestation::oldest_current_slot;
 use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
 use crate::StoreView;
-use consensus_types::primitives::{BuilderIndex, Hash32, Root, Slot, ValidatorIndex};
+use consensus_types::primitives::{
+    BuilderIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
+};
+use ssz::ProgressiveBitList;
 use state_transition::{BackendError, Preset};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -133,6 +145,27 @@ pub struct Seen {
     proposer_slashing_indices: HashSet<ValidatorIndex>,
     /// `seen.attester_slashing_indices`.
     attester_slashing_indices: HashSet<ValidatorIndex>,
+    /// `seen.aggregator_epochs` and `seen.aggregate_data_roots`, by target epoch.
+    aggregates: BTreeMap<Epoch, EpochAggregates>,
+    /// The oldest target epoch of `aggregates`: the floor. It only increases, and the epochs
+    /// before it are removed.
+    min_aggregate_epoch: Epoch,
+}
+
+/// The keys of the aggregates of one target epoch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EpochAggregates {
+    /// `seen.aggregator_epochs` of the epoch.
+    aggregators: HashSet<ValidatorIndex>,
+    /// `seen.aggregate_data_roots` of the data of the epoch, by data root and committee. No list
+    /// of bits has each bit of another one of its key.
+    bits: HashMap<(Root, CommitteeIndex), Vec<ProgressiveBitList>>,
+}
+
+/// `prior` is a non-strict superset of `bits` (`is_non_strict_superset`,
+/// `phase0/p2p-interface.md` L437-453). Bits of another length are not of the same committee.
+fn has_each_bit(prior: &ProgressiveBitList, bits: &ProgressiveBitList) -> bool {
+    prior.len() == bits.len() && bits.is_subset(prior)
 }
 
 /// The envelope keys of one slot, and the payloads of their envelopes.
@@ -202,6 +235,24 @@ enum Key {
     ProposerSlashing(ValidatorIndex),
     /// The validators that are in both attestations of an attester slashing.
     AttesterSlashing(Vec<ValidatorIndex>),
+    /// The two keys of an aggregate.
+    Aggregate(Box<AggregateKey>),
+}
+
+/// The keys of an aggregate, `aggregator_epoch_key` and `aggregate_cache_key`, with its bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AggregateKey {
+    /// The target epoch.
+    pub(crate) epoch: Epoch,
+    pub(crate) aggregator_index: ValidatorIndex,
+    /// The data root and the committee.
+    pub(crate) data: (Root, CommitteeIndex),
+    pub(crate) bits: ProgressiveBitList,
+    /// The oldest epoch that a message can have at the time of the check: the epochs before it are
+    /// removed.
+    pub(crate) prune_before: Epoch,
+    /// The result of the checks that the spec has after the signatures, as for a block.
+    pub(crate) after_signatures: Result<(), Failure>,
 }
 
 impl SeenKey {
@@ -276,9 +327,65 @@ impl SeenKey {
     pub(crate) fn attester_slashing(slashable_indices: Vec<ValidatorIndex>) -> Self {
         Self(Key::AttesterSlashing(slashable_indices))
     }
+
+    pub(crate) fn aggregate(key: AggregateKey) -> Self {
+        Self(Key::Aggregate(Box::new(key)))
+    }
 }
 
 impl Seen {
+    /// `(epoch, aggregator_index) in seen.aggregator_epochs`.
+    pub fn has_aggregator(&self, epoch: Epoch, aggregator_index: ValidatorIndex) -> bool {
+        let kept = self.aggregates.get(&epoch);
+        kept.is_some_and(|kept| kept.aggregators.contains(&aggregator_index))
+    }
+
+    /// The number of aggregator keys, and the number of bit lists of their aggregates, in all
+    /// epochs.
+    pub fn aggregate_counts(&self) -> (usize, usize) {
+        self.aggregates
+            .values()
+            .fold((0, 0), |(aggregators, bits), kept| {
+                let lists: usize = kept.bits.values().map(Vec::len).sum();
+                (aggregators + kept.aggregators.len(), bits + lists)
+            })
+    }
+
+    /// The floor of the aggregates: the oldest target epoch that `Seen` can keep. An aggregate of
+    /// an earlier epoch is IGNORE. It does not decrease.
+    pub fn min_aggregate_epoch(&self) -> Epoch {
+        self.min_aggregate_epoch
+    }
+
+    /// The two seen checks of an aggregate, in spec order (`gloas/p2p-interface.md` L708-721):
+    /// no kept aggregate of `data` has each of `bits`, and `aggregator_index` has none in `epoch`.
+    pub(crate) fn check_aggregate(
+        &self,
+        epoch: Epoch,
+        aggregator_index: ValidatorIndex,
+        data: (Root, CommitteeIndex),
+        bits: &ProgressiveBitList,
+    ) -> Result<(), IgnoreReason> {
+        let kept = self.aggregates.get(&epoch);
+        let mut priors = kept
+            .and_then(|kept| kept.bits.get(&data))
+            .into_iter()
+            .flatten();
+        if priors.any(|prior| has_each_bit(prior, bits)) {
+            return Err(IgnoreReason::AggregateAlreadySeen {
+                data_root: data.0,
+                committee_index: data.1,
+            });
+        }
+        if self.has_aggregator(epoch, aggregator_index) {
+            return Err(IgnoreReason::AggregatorAlreadySeen {
+                epoch,
+                aggregator_index,
+            });
+        }
+        Ok(())
+    }
+
     /// `validator_index in seen.voluntary_exit_indices`.
     pub fn has_voluntary_exit(&self, validator_index: ValidatorIndex) -> bool {
         self.voluntary_exit_indices.contains(&validator_index)
@@ -689,6 +796,37 @@ impl Seen {
                     return Verdict::Ignore(IgnoreReason::AttesterSlashingAlreadySeen);
                 }
                 self.attester_slashing_indices.extend(indices);
+                Verdict::Accept
+            }
+            Key::Aggregate(key) => {
+                let AggregateKey {
+                    epoch,
+                    aggregator_index,
+                    data,
+                    bits,
+                    prune_before,
+                    after_signatures,
+                } = *key;
+                if let Err(failure) = after_signatures {
+                    return failure.into();
+                }
+                if prune_before > self.min_aggregate_epoch {
+                    self.min_aggregate_epoch = prune_before;
+                    self.aggregates = self.aggregates.split_off(&prune_before);
+                }
+                // The epoch went before the floor after the check. Another copy can have accepted
+                // before that.
+                if epoch < self.min_aggregate_epoch {
+                    return Verdict::Ignore(IgnoreReason::NotCurrentOrPreviousEpoch(epoch));
+                }
+                if let Err(reason) = self.check_aggregate(epoch, aggregator_index, data, &bits) {
+                    return Verdict::Ignore(reason);
+                }
+                let kept = self.aggregates.entry(epoch).or_default();
+                kept.aggregators.insert(aggregator_index);
+                let lists = kept.bits.entry(data).or_default();
+                lists.retain(|prior| !has_each_bit(&bits, prior));
+                lists.push(bits);
                 Verdict::Accept
             }
         }

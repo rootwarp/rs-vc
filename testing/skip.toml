@@ -267,10 +267,10 @@ expires = "2027-07-01"
 # Networking gossip validation and fast confirmation. The networking custody handlers
 # (get_custody_groups, compute_columns_for_custody_group) run, and so do the Gloas gossip
 # handlers of crates/tools/spec-tests/src/gossip.rs RUNNABLE (gossip_attester_slashing,
-# gossip_beacon_block, gossip_execution_payload_envelope, gossip_payload_attestation_message,
-# gossip_proposer_slashing, gossip_voluntary_exit): no entry may reach them. Each other Gloas
-# gossip handler (gossip.rs NOT_RUN) has its own entry, so a new Gloas handler fails setup until
-# gossip.rs classifies it. No plan item names the other topics yet.
+# gossip_beacon_aggregate_and_proof, gossip_beacon_block, gossip_execution_payload_envelope,
+# gossip_payload_attestation_message, gossip_proposer_slashing, gossip_voluntary_exit): no entry
+# may reach them. Each other Gloas gossip handler (gossip.rs NOT_RUN) has its own entry, so a new
+# Gloas handler fails setup until gossip.rs classifies it. No plan item names the other topics yet.
 
 [[skip]]
 source  = "consensus-specs"
@@ -290,17 +290,6 @@ preset  = "*"
 runner  = "networking"
 handler = "gossip_*"
 reason  = "No Fulu gossip validation: crates/gossip-validation has only the Gloas execution_payload and payload_attestation_message topics, and the gossip runner takes only Gloas"
-owner   = "rust-developer"
-issue   = "none"
-expires = "2027-07-01"
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "*"
-runner  = "networking"
-handler = "gossip_beacon_aggregate_and_proof"
-reason  = "No gossip validation of the Gloas `beacon_aggregate_and_proof` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
 owner   = "rust-developer"
 issue   = "none"
 expires = "2027-07-01"

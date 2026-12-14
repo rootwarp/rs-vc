@@ -2,7 +2,9 @@
 //! pending its signature check.
 
 use crate::seen::SeenKey;
-use consensus_types::primitives::{BuilderIndex, Epoch, Hash32, Root, Slot, ValidatorIndex};
+use consensus_types::primitives::{
+    BuilderIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
+};
 use consensus_types::signing::SignatureSet;
 use state_transition::StfError;
 
@@ -181,9 +183,47 @@ pub enum IgnoreReason {
     /// Each validator that is in both attestations of the attester slashing is already seen in a
     /// valid one, or no validator is in both.
     AttesterSlashingAlreadySeen,
-    /// A check of an operation failed in a way that proves nothing against it
+    /// A check of an operation or of an aggregate failed in a way that proves nothing against it
     /// ([`StfError::proves_invalid`]).
     NotChecked(StfError),
+    /// A valid aggregate of this data and committee with each of these bits is already seen.
+    AggregateAlreadySeen {
+        /// `hash_tree_root(aggregate.data)`.
+        data_root: Root,
+        /// The one committee of `aggregate.committee_bits`.
+        committee_index: CommitteeIndex,
+    },
+    /// A valid aggregate of this target epoch from this aggregator is already seen.
+    AggregatorAlreadySeen {
+        /// `aggregate.data.target.epoch`.
+        epoch: Epoch,
+        /// `aggregator_index`.
+        aggregator_index: ValidatorIndex,
+    },
+    /// The epoch of the aggregate is neither the current nor the previous one, with
+    /// `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, or it is before the floor of the aggregates of `Seen`
+    /// ([`crate::Seen::min_aggregate_epoch`]).
+    NotCurrentOrPreviousEpoch(Epoch),
+    /// The store gives no state with the committees of this target
+    /// ([`crate::StoreView::target_state`]): not a proof against the aggregate.
+    NoTargetState {
+        /// `data.target.epoch`.
+        epoch: Epoch,
+        /// `data.target.root`.
+        root: Root,
+    },
+    /// The finalized block is not an ancestor of the block of the vote.
+    FinalizedNotAncestor {
+        /// `store.finalized_checkpoint.root`.
+        finalized: Root,
+        /// The checkpoint block of the finalized epoch on the chain of the block.
+        checkpoint_block: Root,
+    },
+    /// The vote is for the payload of this block, which is not verified. The vote MAY wait until
+    /// it is.
+    PayloadNotVerified(Root),
+    /// The vote is for the payload of this block, on which the execution layer has no verdict.
+    PayloadOptimistic(Root),
 }
 
 /// A kind of operation that `verify_block_body_operation_limits` bounds.
@@ -342,4 +382,47 @@ pub enum RejectReason {
     /// The voluntary exit or the slashing fails this check of the state transition on the head
     /// state.
     InvalidOperation(StfError),
+    /// `data.index` of the aggregate is neither 0 nor 1.
+    AggregateDataIndex(u64),
+    /// The committee bits of the aggregate name this number of committees, not one.
+    NotOneCommittee(usize),
+    /// The slot of the aggregate has no such committee.
+    CommitteeOutOfRange {
+        /// The committee of `aggregate.committee_bits`.
+        index: CommitteeIndex,
+        /// `get_committee_count_per_slot` of the target epoch.
+        count: u64,
+    },
+    /// The target epoch is not the epoch of the slot of the aggregate.
+    TargetEpochMismatch {
+        /// `data.target.epoch`.
+        target: Epoch,
+        /// `data.slot`.
+        slot: Slot,
+    },
+    /// The number of aggregation bits is not the size of the committee.
+    AggregationBitsLength {
+        /// `len(aggregation_bits)`.
+        bits: usize,
+        /// `len(committee)`.
+        committee: usize,
+    },
+    /// No aggregation bit is set.
+    NoParticipants,
+    /// The selection proof does not select the validator as an aggregator.
+    NotAggregator(ValidatorIndex),
+    /// The aggregator is not a member of the committee.
+    NotInCommittee(ValidatorIndex),
+    /// The target block is not the checkpoint block of the target epoch on the chain of the block
+    /// of the vote.
+    TargetNotAncestor {
+        /// `data.target.root`.
+        target: Root,
+        /// `get_checkpoint_block(store, data.beacon_block_root, data.target.epoch)`.
+        checkpoint_block: Root,
+    },
+    /// The vote is for the payload of a block of its own slot (`data.index` is 1).
+    SameSlotPayloadVote(Root),
+    /// The vote is for the payload of this block, and the execution layer found it invalid.
+    PayloadInvalid(Root),
 }
