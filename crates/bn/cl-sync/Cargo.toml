@@ -59,3 +59,8 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true }
 milhouse = { workspace = true }
 tempfile = { workspace = true }
+# tests/bootstrap.rs: the hand-over to the real BootstrapStream server and install of cl-chain.
+cl-chain = { workspace = true }
+store-schema = { workspace = true }
+# tests/bootstrap.rs waits in paused time. `test-util` is not in `full`.
+tokio = { workspace = true, features = ["test-util"] }

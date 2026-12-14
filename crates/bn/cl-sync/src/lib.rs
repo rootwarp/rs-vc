@@ -1,6 +1,6 @@
 //! `cl-sync`: serves `ethswarm.sync.v1`, checkpoint, range and backfill sync.
 //!
-//! This is a stub. Every RPC runs the `ipc` contract layer first (hello negotiation, frame
+//! The service is a stub. Every RPC runs the `ipc` contract layer first (hello negotiation, frame
 //! discipline, `seq`, envelope type and digest checks) and then answers `UNIMPLEMENTED`, so the
 //! service already holds its peers to the wire contract. `tests/contract.rs` runs the contract
 //! suite against it, in process and over a Unix socket.
@@ -8,6 +8,8 @@
 //! [`checkpoint`] is the checkpoint-sync anchor fetcher behind the `anchor-fetch` binary: one
 //! finalized root agreed by two providers of different operators, the block and state fetched
 //! by root, and every root checked before `anchor.json` is written.
+//!
+//! [`bootstrap`] hands that anchor to cl-chain. No binary calls it yet.
 
 use ethswarm_proto::sync as pb;
 use ipc::Link;
@@ -52,4 +54,5 @@ ipc::stub_service!(SyncStub => SyncService {
     ],
 });
 
+pub mod bootstrap;
 pub mod checkpoint;
