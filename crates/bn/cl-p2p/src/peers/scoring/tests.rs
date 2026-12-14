@@ -6,27 +6,48 @@
 
 use super::*;
 use crate::behaviour::ConnectionCaps;
-use crate::gossip::config::{message_id, GossipConfig, WireTransform};
-use crate::gossip::{GossipError, IgnoreAllEvent};
+use crate::gossip::config::{message_id, topic_hash, GossipConfig, WireTransform};
+use crate::gossip::{GossipError, IgnoreAllEvent, TopicList, TopicSet};
+use crate::service::digests::{tests as devnet, DigestTopics};
+use cl_chain::probe::service::Subscriptions;
 use consensus_types::caps::NetworkCaps;
-use consensus_types::Mainnet;
+use consensus_types::das::{custody_columns, CUSTODY_REQUIREMENT};
+use consensus_types::primitives::U256;
+use consensus_types::{EthSpec, Mainnet, Minimal};
 use futures::future::select_all;
 use futures::{FutureExt as _, StreamExt as _};
+use ipc::testkit::devnet::DEVNET_SLOT_MS;
 use libp2p::core::transport::PortUse;
 use libp2p::core::{ConnectedPoint, Endpoint};
-use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity, MessageId};
+use libp2p::gossipsub::{self, IdentTopic, MessageAuthenticity, MessageId, TopicScoreParams};
 use libp2p::identity::Keypair;
 use libp2p::swarm::behaviour::{ConnectionClosed, ConnectionEstablished};
 use libp2p::swarm::{ConnectionId, FromSwarm, NetworkBehaviour, SwarmEvent};
 use libp2p::{Multiaddr, Swarm, SwarmBuilder};
+use network_config::{ChainConfig, Network};
 use p2p_wire::gossip::{GossipKind, GossipTopic, SnappyTransform, TopicCaps};
+use p2p_wire::ip::NetworkMode;
+use p2p_wire::rpc::messages::ForkDigest;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
+use std::time::Duration;
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const WAIT: Duration = Duration::from_secs(30);
 /// The shortest decay interval gossipsub accepts, in milliseconds.
 const FAST_SLOT_MS: u64 = 1_000;
+
+/// The topics with a score.
+const KINDS: [GossipKind; 4] = [
+    GossipKind::BeaconBlock,
+    GossipKind::ExecutionPayload,
+    GossipKind::PayloadAttestationMessage,
+    GossipKind::BeaconAggregateAndProof,
+];
+/// gossipsub's counter of messages that failed its own checks or our transform.
+const INVALID: &str = "invalid_messages_per_topic_total";
+/// The peer of [`Net::with_liar`] whose messages are all invalid.
+const LIAR: usize = 2;
 
 type Peer = Swarm<gossipsub::Behaviour<WireTransform>>;
 
@@ -34,12 +55,33 @@ fn topic() -> GossipTopic {
     GossipTopic::new([0xab, 0xcd, 0x00, 0x49], GossipKind::BeaconBlock)
 }
 
+fn ident_of(topic: &GossipTopic) -> IdentTopic {
+    IdentTopic::new(topic.to_string())
+}
+
 fn ident() -> IdentTopic {
-    IdentTopic::new(topic().to_string())
+    ident_of(&topic())
+}
+
+/// The topics of `KINDS` under `digest`.
+fn core(digest: ForkDigest) -> Vec<GossipTopic> {
+    KINDS.map(|kind| GossipTopic::new(digest, kind)).to_vec()
 }
 
 fn caps() -> TopicCaps {
     TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_blob_schedule(21, &[]))
+}
+
+/// The configuration of a node on the topics of `KINDS` under `digest`, scored as on a network of
+/// the minimal preset with slots of one second.
+fn scored_config(digest: ForkDigest) -> GossipConfig {
+    let per_epoch = Minimal::slots_per_epoch();
+    let mut cfg = fast_config(per_epoch, &ScoreThresholds::default());
+    cfg.topics = core(digest);
+    cfg.scoring = cfg
+        .scoring
+        .with_topics(TopicParams::core::<Minimal>(FAST_SLOT_MS));
+    cfg
 }
 
 /// The gossip configuration of a node with `slots_per_epoch` slots of one second.
@@ -62,23 +104,29 @@ fn swarm<B: NetworkBehaviour>(key: Keypair, behaviour: B) -> Swarm<B> {
         .build()
 }
 
-/// A forwarding gossipsub peer on the topic.
-fn peer(key: Keypair) -> Peer {
+/// A forwarding gossipsub peer on the topics `joined`, which can decode `topics`. One that `signs` names itself in each message it
+/// publishes, which StrictNoSign makes an invalid message.
+fn peer(key: Keypair, topics: &TopicSet, joined: &[GossipTopic], signs: bool) -> Peer {
+    let (mode, author) = if signs {
+        let author = MessageAuthenticity::Signed(key.clone());
+        (gossipsub::ValidationMode::None, author)
+    } else {
+        let mode = gossipsub::ValidationMode::Anonymous;
+        (mode, MessageAuthenticity::Anonymous)
+    };
     let config = gossipsub::ConfigBuilder::default()
-        .validation_mode(gossipsub::ValidationMode::Anonymous)
+        .validation_mode(mode)
         .message_id_fn(message_id)
         .heartbeat_interval(HEARTBEAT)
         .heartbeat_initial_delay(HEARTBEAT)
         .build()
         .unwrap();
-    let transform = WireTransform::new(
-        SnappyTransform::new(caps()),
-        [ident().hash()].into_iter().collect(),
-    );
+    let transform = WireTransform::shared(SnappyTransform::new(caps()), topics.clone());
     let mut behaviour =
-        gossipsub::Behaviour::new_with_transform(MessageAuthenticity::Anonymous, config, transform)
-            .unwrap();
-    behaviour.subscribe(&ident()).unwrap();
+        gossipsub::Behaviour::new_with_transform(author, config, transform).unwrap();
+    for topic in joined {
+        behaviour.subscribe(&ident_of(topic)).unwrap();
+    }
     swarm(key, behaviour)
 }
 
@@ -88,13 +136,25 @@ struct Net {
     addr: Multiaddr,
     keys: Vec<Keypair>,
     peers: Vec<Peer>,
+    /// The topics of the peers at the start, and all they can decode.
+    topics: Vec<GossipTopic>,
+    known: TopicSet,
     registry: Registry,
     ignored: Vec<(PeerId, MessageId)>,
 }
 
 impl Net {
-    /// The four nodes, every peer connected to ours and in its mesh.
+    /// The four nodes, every peer connected to ours and in its mesh of each topic of `cfg`.
     async fn meshed(cfg: &GossipConfig) -> Self {
+        Self::start(cfg, None).await
+    }
+
+    /// [`Self::meshed`], with a peer ([`LIAR`]) whose messages are all invalid.
+    async fn with_liar(cfg: &GossipConfig) -> Self {
+        Self::start(cfg, Some(LIAR)).await
+    }
+
+    async fn start(cfg: &GossipConfig, liar: Option<usize>) -> Self {
         let mut registry = Registry::default();
         let gossip = IgnoreAll::new(cfg, &mut registry).unwrap();
         let mut node = swarm(Keypair::generate_secp256k1(), gossip);
@@ -105,30 +165,55 @@ impl Net {
             }
         };
         let keys: Vec<_> = (0..3).map(|_| Keypair::generate_secp256k1()).collect();
-        let peers = keys.iter().cloned().map(peer).collect();
+        let known = cfg.topic_set().unwrap();
+        let signs = |i| liar == Some(i);
+        let peers = (0..3)
+            .map(|i| peer(keys[i].clone(), &known, &cfg.topics, signs(i)))
+            .collect();
         let mut net = Self {
             node,
             addr,
             keys,
             peers,
+            topics: cfg.topics.clone(),
+            known,
             registry,
             ignored: Vec::new(),
         };
         for i in 0..3 {
             net.peers[i].dial(net.addr.clone()).unwrap();
         }
-        net.until("three mesh peers", |net| net.mesh().len() == 3)
-            .await;
+        net.settled(&cfg.topics).await;
+        net
+    }
+
+    /// Every peer joins `topics` too.
+    async fn join(&mut self, topics: &[GossipTopic]) {
+        let hashes: Vec<_> = topics.iter().map(topic_hash).collect();
+        self.known.extend(&hashes).unwrap();
+        for peer in &mut self.peers {
+            for topic in topics {
+                peer.behaviour_mut().subscribe(&ident_of(topic)).unwrap();
+            }
+        }
+        self.settled(topics).await;
+    }
+
+    /// Waits until every peer is in our mesh of each of `topics` and can publish on it.
+    async fn settled(&mut self, topics: &[GossipTopic]) {
+        self.until("three mesh peers", |net| {
+            topics.iter().all(|t| net.mesh_of(t).len() == 3)
+        })
+        .await;
         // A peer can be in our mesh before it has read our subscription, and cannot publish then.
-        let hash = ident().hash();
-        net.until("subscription at every peer", |net| {
+        let hashes: Vec<_> = topics.iter().map(topic_hash).collect();
+        self.until("subscription at every peer", |net| {
             net.peers.iter().all(|p| {
                 let mut known = p.behaviour().all_peers();
-                known.any(|(_, topics)| topics.contains(&&hash))
+                known.any(|(_, topics)| hashes.iter().all(|hash| topics.contains(&hash)))
             })
         })
         .await;
-        net
     }
 
     /// Drives every swarm until `done`.
@@ -164,8 +249,18 @@ impl Net {
     }
 
     fn mesh(&self) -> Vec<PeerId> {
+        self.mesh_of(&topic())
+    }
+
+    fn mesh_of(&self, topic: &GossipTopic) -> Vec<PeerId> {
         let gossipsub = self.node.behaviour().gossipsub();
-        gossipsub.mesh_peers(&ident().hash()).copied().collect()
+        gossipsub.mesh_peers(&topic_hash(topic)).copied().collect()
+    }
+
+    /// The parameters gossipsub has for `topic`.
+    fn params_of(&self, topic: &GossipTopic) -> Option<&TopicScoreParams> {
+        let gossipsub = self.node.behaviour().gossipsub();
+        gossipsub.get_topic_params(&ident_of(topic))
     }
 
     fn score(&self, i: usize) -> f64 {
@@ -178,8 +273,21 @@ impl Net {
     }
 
     fn publish(&mut self, i: usize, data: &[u8]) -> MessageId {
+        self.publish_on(i, &topic(), data)
+    }
+
+    fn publish_on(&mut self, i: usize, topic: &GossipTopic, data: &[u8]) -> MessageId {
         let gossipsub = self.peers[i].behaviour_mut();
-        gossipsub.publish(ident(), data.to_vec()).unwrap()
+        gossipsub.publish(ident_of(topic), data.to_vec()).unwrap()
+    }
+
+    /// Peer `i` sends `beacon_block` data under `digest` that our node counts as invalid.
+    async fn publish_invalid(&mut self, digest: ForkDigest, i: usize) {
+        let before = self.metric(INVALID);
+        let block = GossipTopic::new(digest, GossipKind::BeaconBlock);
+        self.publish_on(i, &block, b"block");
+        self.until("invalid message", |net| net.metric(INVALID) > before)
+            .await;
     }
 
     fn scrape(&self) -> String {
@@ -222,7 +330,7 @@ fn params_build() {
         let params = build(slot_ms, per_epoch).unwrap();
         assert_eq!(params.decay_interval, Duration::from_millis(interval_ms));
         assert_eq!(params.decay_to_zero, 0.01);
-        assert!(params.topics.is_empty(), "topic parameters are #1604's");
+        assert!(params.topics.is_empty(), "each topic has its own");
     }
     let params = build(12_000, 32).unwrap();
     assert_eq!(params.retain_score, Duration::from_secs(384));
@@ -428,7 +536,7 @@ impl Net {
     async fn restart(&mut self, i: usize) {
         let id = self.id(i);
         // Dropped: the connection closes.
-        self.peers[i] = peer(self.keys[i].clone());
+        self.peers[i] = peer(self.keys[i].clone(), &self.known, &self.topics, false);
         self.until("disconnect", |net| !net.node.is_connected(&id))
             .await;
         self.peers[i].dial(self.addr.clone()).unwrap();
@@ -538,7 +646,8 @@ fn peers_behind_one_ip() {
     let caps = ConnectionCaps::default();
     let inbound = caps.max_established_incoming_per_ip as usize;
     let dials = MAX_TARGET_PEERS;
-    assert_eq!(MAX_PEERS_PER_IP, inbound + dials);
+    let max = max_peers_per_ip(NetworkMode::Devnet);
+    assert_eq!(max, inbound + dials);
 
     let cfg = fast_config(4, &ScoreThresholds::default());
     let mut gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
@@ -557,7 +666,7 @@ fn peers_behind_one_ip() {
         }));
     }
     let score = |gossip: &IgnoreAll, peer: &PeerId| gossip.gossipsub().peer_score(peer).unwrap();
-    for n in 100..100 + MAX_PEERS_PER_IP {
+    for n in 100..100 + max {
         let peer = PeerId::random();
         connect(&mut gossip, peer, n, &addr(n), n < 100 + inbound);
         peers.push(peer);
@@ -576,7 +685,271 @@ fn peers_behind_one_ip() {
         true,
     );
     peers.push(PeerId::random());
-    connect(&mut gossip, peers[MAX_PEERS_PER_IP], 501, &addr(501), true);
-    assert!(peers.iter().all(|p| score(&gossip, p) == -TOPIC_SCORE_CAP));
+    connect(&mut gossip, peers[max], 501, &addr(501), true);
+    for peer in &peers {
+        let colocated = score(&gossip, peer);
+        assert!(colocated + TOPIC_SCORE_CAP < 0.0, "{colocated}");
+    }
     assert_eq!(score(&gossip, &elsewhere), 0.0);
+}
+
+/// What `params` give a peer at most, and what its first invalid message costs.
+fn best_and_worst(params: &TopicScoreParams) -> (f64, f64) {
+    let mesh = params.time_in_mesh_cap * params.time_in_mesh_weight;
+    let first = params.first_message_deliveries_cap * params.first_message_deliveries_weight;
+    let invalid = params.invalid_message_deliveries_weight;
+    (
+        params.topic_weight * (mesh + first),
+        params.topic_weight * invalid,
+    )
+}
+
+/// On each preset the four core topics have parameters, derived from the preset's rates, and
+/// `with_peer_score` takes them; no other topic has any. One invalid message costs more than all
+/// topics of every live digest can give, and nothing else costs a peer anything.
+#[test]
+fn core_topics_have_params() {
+    fn built<E: EthSpec>() -> Vec<TopicScoreParams> {
+        let chain = ChainConfig::load(Network::Sepolia).unwrap();
+        let digest = [7; 4];
+        let mut topics = core(digest);
+        let unscored = [
+            GossipKind::ExecutionPayloadBid,
+            GossipKind::BeaconAttestation { subnet_id: 0 },
+            GossipKind::DataColumnSidecar { subnet_id: 0 },
+        ]
+        .map(|kind| GossipTopic::new(digest, kind));
+        topics.extend(unscored);
+        let cfg = GossipConfig::ethereum_profile::<E>(&chain, topics, caps());
+        let gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
+        let params = |t: &GossipTopic| gossip.gossipsub().get_topic_params(&ident_of(t));
+        for topic in &unscored {
+            assert!(params(topic).is_none(), "{topic}");
+        }
+        core(digest)
+            .iter()
+            .map(|t| params(t).unwrap_or_else(|| panic!("{t}: none")).clone())
+            .collect()
+    }
+    // Messages in a slot: one block, one envelope, PTC_SIZE, and MAX_COMMITTEES_PER_SLOT times
+    // 16 aggregators.
+    for (params, rates, epoch) in [
+        (built::<Mainnet>(), [1.0, 1.0, 512.0, 1_024.0], 32),
+        (built::<Minimal>(), [1.0, 1.0, 16.0, 64.0], 8),
+    ] {
+        let mut best = 0.0;
+        for (p, rate) in params.iter().zip(rates) {
+            // Twice a mesh peer's share of the first deliveries, D = 8.
+            let decay = 0.01_f64.powf(1.0 / epoch as f64);
+            let share = rate / 8.0 / (1.0 - decay);
+            let cap = p.first_message_deliveries_cap;
+            assert!((cap / (2.0 * share) - 1.0).abs() < 1e-9, "{rate}: {cap}");
+            assert_eq!(p.time_in_mesh_quantum, Duration::from_secs(12));
+            assert_eq!(
+                p.mesh_message_deliveries_activation,
+                Duration::from_secs(12 * epoch)
+            );
+            assert!(p.mesh_message_deliveries_threshold > 0.0);
+            assert_eq!(p.mesh_message_deliveries_weight, 0.0);
+            assert_eq!(p.mesh_failure_penalty_weight, 0.0);
+            best += best_and_worst(p).0;
+        }
+        for p in &params {
+            let (_, invalid) = best_and_worst(p);
+            assert!(invalid + MAX_LIVE_DIGESTS as f64 * best < 0.0, "{invalid}");
+        }
+        // A peer that stays in one mesh for an epoch is past the threshold below which the mesh
+        // takes other peers.
+        let settled = params[0].topic_weight * 10.0;
+        assert!(settled >= ScoreThresholds::default().opportunistic_graft);
+    }
+}
+
+/// Parameters that gossipsub's `set_topic_params` would take without a check are refused when
+/// the behaviour is built, a NaN that its `validate` lets pass too.
+#[test]
+fn bad_topic_params_are_refused() {
+    let clock = Clock::new(12_000, 32);
+    let good = topic_params(&clock, 1.0, 0.5);
+    let build = |params: TopicScoreParams| {
+        let mut cfg = fast_config(8, &ScoreThresholds::default());
+        // Not a topic of the start: it would come with a later subscription.
+        cfg.scoring.topics = TopicParams(vec![(GossipKind::ExecutionPayload, params)]);
+        IgnoreAll::new(&cfg, &mut Registry::default()).map(|_| ())
+    };
+    build(good.clone()).unwrap();
+    for bad in [
+        topic_params(&clock, 0.0, 0.5),
+        topic_params(&clock, f64::NAN, 0.5),
+        topic_params(&clock, 1.0, f64::INFINITY),
+        topic_params(&clock, 1.0, -0.5),
+        TopicScoreParams {
+            mesh_message_deliveries_threshold: f64::NAN,
+            ..good.clone()
+        },
+        TopicScoreParams {
+            invalid_message_deliveries_decay: 1.0,
+            ..good.clone()
+        },
+    ] {
+        let shown = format!("{bad:?}");
+        let refused = build(bad);
+        assert!(
+            matches!(&refused, Err(GossipError::Scoring(why)) if why.contains("execution_payload")),
+            "{shown}: {refused:?}"
+        );
+    }
+}
+
+/// Blocks whose author is named break StrictNoSign: the first one puts the peer below 0, though
+/// it earned a score before, and the next heartbeat takes it out of every mesh. The others keep
+/// their score and their place.
+#[tokio::test]
+async fn invalid_block_penalised() {
+    let digest = [1; 4];
+    let mut net = Net::with_liar(&scored_config(digest)).await;
+    net.until("a score for the time in the mesh", |net| {
+        net.scores().iter().all(|s| *s > 0.0)
+    })
+    .await;
+    net.publish_invalid(digest, LIAR).await;
+    assert!(net.score(LIAR) < 0.0, "{:?}", net.scores());
+    net.heartbeats(1).await;
+    let liar = net.id(LIAR);
+    for topic in core(digest) {
+        let mesh = net.mesh_of(&topic);
+        assert!(!mesh.contains(&liar), "{topic}");
+        assert_eq!(mesh.len(), 2, "{topic}");
+    }
+    assert!(net.score(0) > 0.0 && net.score(1) > 0.0);
+}
+
+/// Each message at its expected rate, from every peer of the mesh, for one epoch, with an empty
+/// slot in it; then nothing, until the mesh delivery counters of every topic are active. Our node
+/// reports all of it IGNORE. No peer is below 0 in any slot, and the meshes stay whole.
+#[tokio::test]
+async fn honest_rate_neutral() {
+    let digest = [1; 4];
+    let cfg = scored_config(digest);
+    let mut net = Net::meshed(&cfg).await;
+    let topics = core(digest);
+    let rates = [1, 1, 16, 64];
+    let epoch = Minimal::slots_per_epoch();
+    let activation = topics
+        .iter()
+        .map(|t| {
+            net.params_of(t)
+                .expect("scored")
+                .mesh_message_deliveries_activation
+        })
+        .max()
+        .unwrap();
+    assert_eq!(activation, Duration::from_millis(epoch * FAST_SLOT_MS));
+    // Ten heartbeats are a slot; the last slots are past the activation and one decay more.
+    for slot in 0..epoch + 3 {
+        let mut sent = Vec::new();
+        for (topic, rate) in topics.iter().zip(rates) {
+            let silent = slot == 3 || slot >= epoch;
+            for n in 0..if silent { 0 } else { rate } {
+                let data = format!("{slot} {n} {}", topic.kind);
+                for i in 0..3 {
+                    sent.push(net.publish_on(i, topic, data.as_bytes()));
+                }
+            }
+        }
+        net.until("the messages of the slot", |net| {
+            let ignored: HashSet<_> = net.ignored.iter().map(|(_, id)| id).collect();
+            sent.iter().all(|id| ignored.contains(id))
+        })
+        .await;
+        net.heartbeats(10).await;
+        let scores = net.scores();
+        assert!(scores.iter().all(|s| *s >= 0.0), "slot {slot}: {scores:?}");
+        for topic in &topics {
+            assert_eq!(net.mesh_of(topic).len(), 3, "slot {slot}: {topic}");
+        }
+    }
+    assert_eq!(net.metric(INVALID), 0);
+}
+
+/// cl-chain's subscriptions of a devnet with a fork (epoch 2) and BPO changes (1, 4, 5, 8),
+/// followed by [`DigestTopics::follow`] on a connected node. At every epoch each subscribed
+/// digest has the parameters of its core topics, so an invalid block costs a peer its score right
+/// after the fork; a retired digest has none that count, so a message that was on its way when
+/// the digest retired costs its honest peer nothing, though gossipsub counts it as invalid.
+#[tokio::test]
+async fn digest_change_reregisters() {
+    let net_config = devnet::network();
+    let columns = custody_columns(U256::from(7u64), CUSTODY_REQUIREMENT).unwrap();
+    let subs = Subscriptions::new(&net_config, columns);
+    let body_at = |epoch| {
+        let at = net_config.epoch_start_ms(epoch) + 1;
+        devnet::body_of(&subs.body_at(at).unwrap())
+    };
+    let digest_at = |epoch| net_config.digest_at(epoch).unwrap();
+    let names = KINDS.map(|kind| format!("\"{kind}\"")).join(", ");
+    let list = TopicList::parse(&format!("topics = [{names}]")).unwrap();
+    let grace = crate::service::digest_grace(DEVNET_SLOT_MS, 8);
+    let mut digests = DigestTopics::new(list, grace, body_at(1));
+    let mut cfg = scored_config([0; 4]);
+    let start = digests.start_topics();
+    let (before, fork) = (digest_at(1), digest_at(2));
+    cfg.topics = core(before);
+    let mut net = Net::with_liar(&cfg).await;
+    // The peers have no columns, so the columns of the start come by the follow.
+    assert!(core(before).iter().all(|t| start.contains(t)));
+
+    let t0 = tokio::time::Instant::now();
+    let mut ever = HashSet::new();
+    let mut all_retired = HashSet::new();
+    for epoch in 1..=9u32 {
+        digests.set_body(body_at(u64::from(epoch)));
+        let now = t0 + Duration::from_millis(DEVNET_SLOT_MS * 8) * epoch;
+        let gossip = net.node.behaviour_mut();
+        let retired = digests.follow(gossip, now).unwrap().retired;
+        // A digest named third has only its columns.
+        let topics: HashSet<_> = net.node.behaviour().gossipsub().topics().collect();
+        let listed = |d: &ForkDigest| core(*d).iter().all(|t| topics.contains(&topic_hash(t)));
+        let live: Vec<ForkDigest> = digests.subscribed().filter(listed).collect();
+        assert!(live.contains(&digest_at(epoch.into())), "epoch {epoch}");
+        assert!(live.len() <= MAX_LIVE_DIGESTS, "epoch {epoch}: {live:?}");
+        for topic in live.iter().flat_map(|d| core(*d)) {
+            let score = net.params_of(&topic).map(best_and_worst);
+            assert!(
+                score.is_some_and(|(best, invalid)| best > 0.0 && invalid < 0.0),
+                "epoch {epoch}: {topic}: {score:?}"
+            );
+        }
+        ever.extend(live);
+        all_retired.extend(retired.iter().copied());
+        for topic in all_retired.iter().flat_map(|d| core(*d)) {
+            let params = net.params_of(&topic);
+            let cost = params.map(best_and_worst);
+            assert!(
+                cost.is_none_or(|(best, invalid)| best == 0.0 && invalid == 0.0),
+                "epoch {epoch}: {topic} is retired: {params:?}"
+            );
+        }
+        if epoch == 2 {
+            // The fork: the peers join its topics, and the liar sends a block.
+            net.join(&core(fork)).await;
+            net.publish_invalid(fork, LIAR).await;
+            assert!(net.score(LIAR) < 0.0, "{:?}", net.scores());
+        }
+        if retired.contains(&before) {
+            assert_eq!(epoch, 4, "two epochs after the fork");
+            // The peer has not read that we left the topic.
+            net.publish_invalid(before, 0).await;
+            assert!(net.score(0) >= 0.0, "{:?}", net.scores());
+        }
+    }
+    assert!(all_retired.contains(&before) && all_retired.contains(&fork));
+    assert!(ever.len() >= 5, "five digests in turn: {ever:?}");
+
+    // A digest can come back: a decay interval later its late message is forgotten.
+    net.heartbeats(20).await;
+    let gossip = net.node.behaviour_mut();
+    gossip.subscribe(&core(before)).unwrap();
+    let (_, invalid) = best_and_worst(net.params_of(&core(before)[0]).unwrap());
+    assert!(invalid < 0.0 && net.score(0) >= 0.0, "{:?}", net.scores());
 }

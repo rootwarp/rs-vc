@@ -540,13 +540,13 @@ pub async fn serve<E: EthSpec>(
         thresholds: settings.score_thresholds,
     };
     let genesis = network.genesis();
-    let swarm = swarm::serving_swarm::<E>(
+    let swarm = swarm::serving_swarm_in::<E>(
         network.config(),
         &genesis,
         key,
         sources,
         plan,
-        Some(gossip),
+        Some((gossip, settings.mode)),
         &mut hooks.unprefixed,
     )
     .map_err(ServeError::Failed)?;
@@ -591,7 +591,11 @@ pub async fn serve<E: EthSpec>(
     let owner = Owner {
         swarm,
         peer_metrics,
-        dialer: peers::Dialer::new(settings.target_peers, settings.static_peers.clone()),
+        dialer: peers::Dialer::new(
+            settings.target_peers,
+            settings.static_peers.clone(),
+            settings.mode,
+        ),
         feed: FeedSender::new(feed_tx, &mut hooks.unprefixed),
         status: Arc::new(status),
         topics: digest_topics,

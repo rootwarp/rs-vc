@@ -25,6 +25,7 @@ use network_config::digest::current_epoch;
 use network_config::window::block_serve_window;
 use network_config::{ChainConfig, Genesis};
 use p2p_wire::gossip::{GossipTopic, TopicCaps};
+use p2p_wire::ip::NetworkMode;
 use p2p_wire::rpc::messages::{ForkDigest, MetaDataV3};
 use prometheus_client::registry::Registry;
 use std::sync::Arc;
@@ -109,6 +110,9 @@ fn window_start<E: EthSpec>(config: &ChainConfig, genesis: &Genesis) -> WindowSt
 /// which the owner of the swarm keeps: [`crate::transport::PeerMetrics`]) go to `registry`:
 /// the transport's, req/resp's (`p2p_goodbye_*`) and gossipsub's own (`topic_msg_*`).
 ///
+/// The peer score counts as on a devnet, where every dial can go to one IP address
+/// ([`scoring::max_peers_per_ip`]); [`serving_swarm_in`] takes the mode.
+///
 /// Must be called within a tokio runtime.
 ///
 /// # Errors
@@ -122,6 +126,25 @@ pub fn serving_swarm<E: EthSpec>(
     sources: Sources,
     plan: SwarmPlan,
     gossip: Option<Gossip>,
+    registry: &mut Registry,
+) -> Result<Swarm<SpecBehaviour<E>>, String> {
+    let gossip = gossip.map(|g| (g, NetworkMode::Devnet));
+    serving_swarm_in(config, genesis, key, sources, plan, gossip, registry)
+}
+
+/// [`serving_swarm`] for a network of the mode that comes with `gossip`. It must be the mode of
+/// the [`super::peers::Dialer`], whose limit the peer score relies on.
+///
+/// # Errors
+///
+/// As [`serving_swarm`].
+pub fn serving_swarm_in<E: EthSpec>(
+    config: &ChainConfig,
+    genesis: &Genesis,
+    key: Keypair,
+    sources: Sources,
+    plan: SwarmPlan,
+    gossip: Option<(Gossip, NetworkMode)>,
     registry: &mut Registry,
 ) -> Result<Swarm<SpecBehaviour<E>>, String> {
     let gvr = &genesis.genesis_validators_root;
@@ -163,7 +186,7 @@ pub fn serving_swarm<E: EthSpec>(
     }
     match gossip {
         None => build_swarm(key, &cfg, control).map_err(|e| e.to_string()),
-        Some(gossip) => {
+        Some((gossip, mode)) => {
             let mut gossip_cfg = GossipConfig::ethereum_profile::<E>(
                 config,
                 gossip.topics,
@@ -172,7 +195,8 @@ pub fn serving_swarm<E: EthSpec>(
             gossip_cfg.scoring.thresholds = scoring::thresholds(&gossip.thresholds)
                 .map_err(|e| format!("score_thresholds: {e}"))?;
             // The caps do not hold a bypassed peer, so each can be one more on an IP address.
-            gossip_cfg.scoring.params.ip_colocation_factor_threshold += cfg.bypass.len() as f64;
+            gossip_cfg.scoring.params.ip_colocation_factor_threshold =
+                (scoring::max_peers_per_ip(mode) + cfg.bypass.len()) as f64;
             let mut ignore_all =
                 IgnoreAll::new(&gossip_cfg, registry).map_err(|e| format!("gossipsub: {e}"))?;
             if let Some(tap) = gossip.tap {

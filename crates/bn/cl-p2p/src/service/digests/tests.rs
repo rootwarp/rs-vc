@@ -22,7 +22,7 @@ const EPOCH: Duration = Duration::from_millis(DEVNET_SLOT_MS * 8);
 
 /// The fixture devnet with digest changes at epochs 1 (BPO), 2 (Gloas), 4 and 5 (two BPOs one
 /// epoch apart, so a body names three digests) and 8 (BPO).
-fn network() -> ProbeNetwork {
+pub(crate) fn network() -> ProbeNetwork {
     let from = "BLOB_SCHEDULE:\n  - EPOCH: 1\n    MAX_BLOBS_PER_BLOCK: 12\n";
     let to = format!(
         "{from}  - EPOCH: 4\n    MAX_BLOBS_PER_BLOCK: 15\n  - EPOCH: 5\n    \
@@ -128,7 +128,7 @@ impl Run {
     }
 }
 
-fn body_of(body: &pb::WatchSubscriptionsResponseBody) -> CustodySubscriptions {
+pub(crate) fn body_of(body: &pb::WatchSubscriptionsResponseBody) -> CustodySubscriptions {
     CustodySubscriptions::from_chain(body).unwrap()
 }
 

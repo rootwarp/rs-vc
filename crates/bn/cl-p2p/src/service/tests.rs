@@ -156,13 +156,16 @@ async fn the_metric_names_the_reports_read() {
     assert!(!text.contains("ethswarm_"), "{text}");
 }
 
-/// The peer score of the service's swarm: each static peer, which the connection caps do not
-/// hold, is room for one more peer on an IP address; thresholds in the wrong order are refused.
+/// The peer score of the service's swarm: an IP address has room for the peers that the caps of the
+/// mode admit, 8 inbound and the dials to one subnet or to one devnet host, and for each static
+/// peer, which no cap holds; one more costs a peer its score. Thresholds in the wrong order are
+/// refused.
 #[tokio::test]
 async fn static_peers_make_room_on_an_ip() {
-    use crate::peers::scoring::{tests::connect, ScoreThresholds, MAX_PEERS_PER_IP};
-    let build = |thresholds| {
-        swarm::serving_swarm::<Minimal>(
+    use crate::peers::scoring::{tests::connect, ScoreThresholds};
+    use p2p_wire::ip::NetworkMode;
+    let build = |thresholds, mode| {
+        swarm::serving_swarm_in::<Minimal>(
             &kurtosis_config(),
             &DEVNET_GENESIS,
             Keypair::generate_secp256k1(),
@@ -181,30 +184,37 @@ async fn static_peers_make_room_on_an_ip() {
                 gossip: None,
                 limits: RpcLimits::default(),
             },
-            Some(swarm::Gossip {
-                topics: vec![GossipTopic::new([1; 4], GossipKind::BeaconBlock)],
-                tap: None,
-                thresholds,
-            }),
+            Some((
+                swarm::Gossip {
+                    topics: vec![GossipTopic::new([1; 4], GossipKind::BeaconBlock)],
+                    tap: None,
+                    thresholds,
+                },
+                mode,
+            )),
             &mut Registry::default(),
         )
     };
-    let mut swarm = build(ScoreThresholds::default()).unwrap();
-    let gossip = swarm.behaviour_mut().gossipsub.as_mut().unwrap();
-    let mut last = 0.0;
-    for n in 0..=MAX_PEERS_PER_IP + 2 {
-        assert_eq!(last, 0.0, "{n} peers");
-        let peer = libp2p::PeerId::random();
-        connect(gossip, peer, n, "/ip4/203.0.113.7/tcp/9000", true);
-        last = gossip.gossipsub().peer_score(&peer).unwrap();
+    for (mode, most) in [
+        (NetworkMode::Public, 8 + 2 + 2),
+        (NetworkMode::Devnet, 8 + 32 + 2),
+        (NetworkMode::Local, 8 + 32 + 2),
+    ] {
+        let mut swarm = build(ScoreThresholds::default(), mode).unwrap();
+        let gossip = swarm.behaviour_mut().gossipsub.as_mut().unwrap();
+        for n in 1..=most + 1 {
+            let peer = libp2p::PeerId::random();
+            connect(gossip, peer, n, "/ip4/203.0.113.7/tcp/9000", true);
+            let score = gossip.gossipsub().peer_score(&peer).unwrap();
+            assert_eq!(score < 0.0, n > most, "{mode:?}, {n} peers: {score}");
+        }
     }
-    assert!(last < 0.0, "past the caps and the static peers");
 
     let reversed = ScoreThresholds {
         graylist: -1.0,
         ..ScoreThresholds::default()
     };
-    let why = build(reversed).err().unwrap();
+    let why = build(reversed, NetworkMode::Public).err().unwrap();
     assert!(why.starts_with("score_thresholds: graylist"), "{why}");
 }
 
@@ -278,7 +288,7 @@ fn sepolia_owner(
     let owner = Owner {
         swarm,
         peer_metrics: PeerMetrics::register(registry),
-        dialer: peers::Dialer::new(1, Vec::new()),
+        dialer: peers::Dialer::new(1, Vec::new(), p2p_wire::ip::NetworkMode::Public),
         feed: FeedSender::new(feed_tx, registry),
         status,
         topics: digests::DigestTopics::new(

@@ -208,4 +208,4 @@ impl DigestTopics {
 const _: () = assert!(2 * TOPICS_PER_FORK_DIGEST <= MAX_TOPICS);
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -20,12 +20,24 @@
 //!   dialling. Inbound peers do not count: they have their own slots in the connection caps,
 //!   and a peer that connects to us must not stop the dials of the peers we chose. A peer
 //!   connected either way is not dialled. The static peers come first and are dialled again
-//!   after each disconnect; the candidates follow, newest first. A peer is dialled again at
-//!   most once per [`REDIAL_AFTER`]. It remembers at most [`MAX_CANDIDATES`] candidates, the
-//!   oldest dropped first.
+//!   after each disconnect; the candidates follow, newest first. A record that comes again
+//!   keeps its place. A peer is dialled again at most once per [`REDIAL_AFTER`]. It remembers at
+//!   most [`MAX_CANDIDATES`] candidates, the oldest dropped first.
+//! - **Subnets**: anyone can make records, with any address in them. So that those of one host
+//!   cannot take our dials, or send them to somebody else's port, the candidates of one IPv4 /24
+//!   or IPv6 /48 ([`AnswerPrefixes`], the blocks of the column answers) hold at most
+//!   [`MAX_DIALS_PER_SUBNET`] dial slots and [`MAX_CANDIDATES_PER_SUBNET`] places. A slot is held
+//!   while the dial or its connection lasts, and for [`REDIAL_AFTER`] from the dial even when it
+//!   failed at once. A candidate counts in the subnet of each of its addresses, because libp2p
+//!   dials them at the same time.
+//!   The limit holds on a public network only. The `mode` of the config decides that, not the
+//!   address: the peers of a devnet can share one host, public address included, and on a public
+//!   network the IP rule lets no private address through. The static peers are the operator's
+//!   choice: they are neither limited nor counted.
 
 use crate::enr_text::{custody_group_count, EnrError};
 use crate::m2a_session::PinnedPeer;
+use crate::rpc::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use crate::service::backoff::Backoff;
 use crate::service::ServeError;
 use ethswarm_proto::discv5 as pb;
@@ -44,6 +56,14 @@ use tokio::time::Instant;
 
 /// The candidates the dialer remembers at most \[est\]: a few lookups' worth.
 pub const MAX_CANDIDATES: usize = 1024;
+
+/// The candidates of one subnet the dialer remembers at most on a public network \[est\]: it
+/// takes 128 subnets to fill [`MAX_CANDIDATES`]. The newest ones stay.
+pub const MAX_CANDIDATES_PER_SUBNET: usize = 8;
+
+/// The dial slots that candidates of one subnet hold at most on a public network \[est\]: it
+/// takes 16 subnets to fill the 32 slots. The column answers have the same limit.
+pub const MAX_DIALS_PER_SUBNET: usize = 2;
 
 /// How long the dialer waits before it dials a peer again \[est\].
 pub const REDIAL_AFTER: Duration = Duration::from_secs(60);
@@ -96,12 +116,30 @@ fn tcp_ip(addr: &Multiaddr) -> Option<IpAddr> {
     }
 }
 
+/// A remembered candidate.
+#[derive(Debug)]
+struct Known {
+    addrs: Vec<Multiaddr>,
+    /// The subnets it counts in.
+    subnets: Vec<AnswerBucket>,
+}
+
+/// The last dial of a peer.
+#[derive(Debug)]
+struct Slot {
+    dialled: Instant,
+    /// The subnets whose slot it holds.
+    subnets: Vec<AnswerBucket>,
+}
+
 /// Which peers to dial (see the module docs).
 #[derive(Debug)]
 pub struct Dialer {
     target: usize,
     statics: Vec<PinnedPeer>,
-    candidates: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Whether subnets are counted: on a public network.
+    per_subnet: bool,
+    candidates: HashMap<PeerId, Known>,
     /// Candidates, oldest first.
     order: VecDeque<PeerId>,
     /// Peers connected either way.
@@ -109,44 +147,76 @@ pub struct Dialer {
     /// Peers connected through a dial of ours: what counts toward the target.
     outbound: HashSet<PeerId>,
     dialling: HashSet<PeerId>,
-    last_dial: HashMap<PeerId, Instant>,
+    /// The peers dialled within [`REDIAL_AFTER`], and those that our dials hold.
+    slots: HashMap<PeerId, Slot>,
 }
 
 impl Dialer {
     /// A dialer that keeps `target` peers of its dials connected or dialling, `statics` always.
+    /// Subnets are limited if `mode` is public.
     #[must_use]
-    pub fn new(target: usize, statics: Vec<PinnedPeer>) -> Self {
+    pub fn new(target: usize, statics: Vec<PinnedPeer>, mode: NetworkMode) -> Self {
         Self {
             target,
             statics,
+            per_subnet: mode == NetworkMode::Public,
             candidates: HashMap::new(),
             order: VecDeque::new(),
             connected: HashSet::new(),
             outbound: HashSet::new(),
             dialling: HashSet::new(),
-            last_dial: HashMap::new(),
+            slots: HashMap::new(),
         }
     }
 
-    /// Remembers `candidate`, newest; the oldest goes past [`MAX_CANDIDATES`].
+    /// The subnets that a peer at `addrs` counts in, each once.
+    fn subnets(&self, addrs: &[Multiaddr]) -> Vec<AnswerBucket> {
+        let mut subnets = Vec::new();
+        if self.per_subnet {
+            for subnet in addrs.iter().filter_map(|a| AnswerPrefixes::default().of(a)) {
+                if !subnets.contains(&subnet) {
+                    subnets.push(subnet);
+                }
+            }
+        }
+        subnets
+    }
+
+    /// Remembers `candidate`, newest, or at its old place with its new addresses if it is known.
+    /// The oldest candidate of a subnet past [`MAX_CANDIDATES_PER_SUBNET`] goes, and the oldest of
+    /// all past [`MAX_CANDIDATES`].
     pub fn add(&mut self, candidate: Candidate) {
-        if self.statics.iter().any(|s| s.peer_id == candidate.peer) {
+        let Candidate { peer, addrs } = candidate;
+        if self.statics.iter().any(|s| s.peer_id == peer) {
             return;
         }
-        if self
-            .candidates
-            .insert(candidate.peer, candidate.addrs)
-            .is_some()
-        {
-            self.order.retain(|p| *p != candidate.peer);
+        let subnets = self.subnets(&addrs);
+        for subnet in &subnets {
+            let others: Vec<PeerId> = self
+                .order
+                .iter()
+                .filter(|p| **p != peer && self.candidates[*p].subnets.contains(subnet))
+                .copied()
+                .collect();
+            let over = (others.len() + 1).saturating_sub(MAX_CANDIDATES_PER_SUBNET);
+            for old in &others[..over] {
+                self.forget(old);
+            }
         }
-        self.order.push_back(candidate.peer);
+        let known = Known { addrs, subnets };
+        if self.candidates.insert(peer, known).is_none() {
+            self.order.push_back(peer);
+        }
         while self.order.len() > MAX_CANDIDATES {
             if let Some(old) = self.order.pop_front() {
                 self.candidates.remove(&old);
-                self.last_dial.remove(&old);
             }
         }
+    }
+
+    fn forget(&mut self, peer: &PeerId) {
+        self.candidates.remove(peer);
+        self.order.retain(|p| p != peer);
     }
 
     /// `peer` connected, through a dial of ours if `outbound`. An inbound connection does not
@@ -184,32 +254,46 @@ impl Dialer {
 
     /// The peers to dial at `now`: the static peers not connected, then candidates, newest
     /// first, until `target` of our dials are connected or dialling; none dialled within
-    /// [`REDIAL_AFTER`]. Each one returned counts as dialling until it connects or fails.
+    /// [`REDIAL_AFTER`], and none of a subnet whose slots are all held. Each one returned counts
+    /// as dialling until it connects or fails.
     pub fn due(&mut self, now: Instant) -> Vec<(PeerId, Vec<Multiaddr>)> {
+        let (outbound, dialling) = (&self.outbound, &self.dialling);
+        self.slots.retain(|peer, slot| {
+            outbound.contains(peer) || dialling.contains(peer) || now < slot.dialled + REDIAL_AFTER
+        });
+        let mut held: HashMap<AnswerBucket, usize> = HashMap::new();
+        for subnet in self.slots.values().flat_map(|s| &s.subnets) {
+            *held.entry(*subnet).or_default() += 1;
+        }
         let mut out = Vec::new();
-        let rested = |last: Option<&Instant>| last.is_none_or(|t| now >= *t + REDIAL_AFTER);
-        let statics: Vec<(PeerId, Vec<Multiaddr>)> = self
+        let statics = self
             .statics
             .iter()
-            .map(|s| (s.peer_id, vec![s.addr.clone()]))
-            .collect();
-        let newest: Vec<PeerId> = self.order.iter().rev().copied().collect();
-        let candidates = newest
-            .into_iter()
-            .filter_map(|p| self.candidates.get(&p).map(|a| (p, a.clone())));
-        for (peer, addrs) in statics.into_iter().chain(candidates) {
-            let is_static = self.statics.iter().any(|s| s.peer_id == peer);
+            .map(|s| (s.peer_id, vec![s.addr.clone()], Vec::new()));
+        let candidates = self.order.iter().rev().map(|peer| {
+            let known = &self.candidates[peer];
+            (*peer, known.addrs.clone(), known.subnets.clone())
+        });
+        for (n, (peer, addrs, subnets)) in statics.chain(candidates).enumerate() {
+            let is_static = n < self.statics.len();
             if !is_static && self.outbound.len() + self.dialling.len() >= self.target {
                 break;
             }
+            // A slot that is left is a dial within REDIAL_AFTER, or one that still lasts.
             if self.connected.contains(&peer)
-                || self.dialling.contains(&peer)
-                || !rested(self.last_dial.get(&peer))
+                || self.slots.contains_key(&peer)
+                || subnets
+                    .iter()
+                    .any(|s| held.get(s).is_some_and(|n| *n >= MAX_DIALS_PER_SUBNET))
             {
                 continue;
             }
+            for subnet in &subnets {
+                *held.entry(*subnet).or_default() += 1;
+            }
             self.dialling.insert(peer);
-            self.last_dial.insert(peer, now);
+            let dialled = now;
+            self.slots.insert(peer, Slot { dialled, subnets });
             out.push((peer, addrs));
         }
         out
@@ -545,7 +629,7 @@ mod tests {
 
     #[test]
     fn the_dialer_keeps_the_target_newest_first() {
-        let mut d = Dialer::new(2, Vec::new());
+        let mut d = Dialer::new(2, Vec::new(), NetworkMode::Devnet);
         let (a, b, c) = (candidate(1), candidate(2), candidate(3));
         for x in [&a, &b, &c] {
             d.add(x.clone());
@@ -577,7 +661,7 @@ mod tests {
     /// chose. A peer connected inbound is not dialled again.
     #[test]
     fn inbound_peers_do_not_stop_the_dials() {
-        let mut d = Dialer::new(2, Vec::new());
+        let mut d = Dialer::new(2, Vec::new(), NetworkMode::Devnet);
         let (a, b) = (candidate(1), candidate(2));
         d.add(a.clone());
         d.add(b.clone());
@@ -612,7 +696,7 @@ mod tests {
             peer_id: peer(),
             addr: "/ip4/10.0.0.9/tcp/9000".parse().unwrap(),
         };
-        let mut d = Dialer::new(1, vec![s.clone()]);
+        let mut d = Dialer::new(1, vec![s.clone()], NetworkMode::Devnet);
         d.add(candidate(1));
         let x = candidate(2);
         d.connected(x.peer, true);
@@ -634,7 +718,7 @@ mod tests {
 
     #[test]
     fn the_dialer_remembers_a_bounded_set() {
-        let mut d = Dialer::new(1, Vec::new());
+        let mut d = Dialer::new(1, Vec::new(), NetworkMode::Devnet);
         let first = candidate(1);
         d.add(first.clone());
         for _ in 0..MAX_CANDIDATES {
@@ -642,11 +726,156 @@ mod tests {
         }
         assert_eq!(d.candidates.len(), MAX_CANDIDATES);
         assert!(!d.candidates.contains_key(&first.peer));
-        // A candidate seen again moves to the newest place.
-        let again = candidate(3);
-        d.add(again.clone());
-        d.add(candidate(4));
-        d.add(again.clone());
-        assert_eq!(d.order.back(), Some(&again.peer));
+    }
+
+    fn at(addrs: &[&str]) -> Candidate {
+        Candidate {
+            peer: peer(),
+            addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+        }
+    }
+
+    fn due(d: &mut Dialer, now: Instant) -> Vec<PeerId> {
+        d.due(now).into_iter().map(|(peer, _)| peer).collect()
+    }
+
+    /// A record that comes again does not move to the newest place, so a peer cannot keep itself
+    /// first; its new addresses are the ones dialled.
+    #[test]
+    fn a_record_that_comes_again_keeps_its_place() {
+        for mode in [NetworkMode::Public, NetworkMode::Devnet] {
+            let mut d = Dialer::new(2, Vec::new(), mode);
+            let old = at(&["/ip4/8.8.1.1/tcp/9000"]);
+            let new = at(&["/ip4/8.8.2.1/tcp/9000"]);
+            d.add(old.clone());
+            d.add(new.clone());
+            let moved: Multiaddr = "/ip4/8.8.3.1/tcp/9000".parse().unwrap();
+            d.add(Candidate {
+                addrs: vec![moved.clone()],
+                ..old.clone()
+            });
+            assert_eq!(
+                d.due(Instant::now()),
+                [(new.peer, new.addrs), (old.peer, vec![moved])],
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// Newer records of one /24 or /48, each with a peer ID of its own, get two dials in
+    /// [`REDIAL_AFTER`], also when they fail at once, and the peers elsewhere get the other dial
+    /// slots. A connection holds its slot for as long as it lasts.
+    #[test]
+    fn a_subnet_takes_two_dial_slots() {
+        for (subnet, elsewhere) in [
+            ("/ip4/8.8.8", "/ip4/8.8.9.1/tcp/9000"),
+            ("/ip6/::ffff:8.8.8", "/ip4/8.8.9.1/tcp/9000"),
+            ("/ip6/2001:4860:1", "/ip6/2001:4860:2::1/tcp/9000"),
+        ] {
+            let sybil = |n: usize| match subnet {
+                "/ip6/2001:4860:1" => at(&[&format!("{subnet}:{n}::1/tcp/9000")]),
+                _ => at(&[&format!("{subnet}.{n}/tcp/9000")]),
+            };
+            let mut d = Dialer::new(8, Vec::new(), NetworkMode::Public);
+            let honest = at(&[elsewhere]);
+            d.add(honest.clone());
+            for n in 1..=20 {
+                d.add(sybil(n));
+            }
+            let now = Instant::now();
+            let first = due(&mut d, now);
+            assert_eq!(first.len(), MAX_DIALS_PER_SUBNET + 1, "{subnet}");
+            assert_eq!(first.last(), Some(&honest.peer), "{subnet}");
+            let failed = &first[..MAX_DIALS_PER_SUBNET];
+            for (n, peer) in failed.iter().enumerate() {
+                d.failed(peer);
+                d.add(sybil(21 + n));
+            }
+            let almost = now + REDIAL_AFTER - Duration::from_millis(1);
+            assert!(
+                due(&mut d, almost).is_empty(),
+                "{subnet}: failed dials count"
+            );
+            let later = now + REDIAL_AFTER;
+            let second = due(&mut d, later);
+            assert_eq!(second.len(), MAX_DIALS_PER_SUBNET, "{subnet}");
+            d.connected(second[0], true);
+            d.connected(second[1], true);
+            let much_later = later + REDIAL_AFTER * 10;
+            assert!(due(&mut d, much_later).is_empty(), "{subnet}: connected");
+            d.disconnected(&second[0]);
+            assert_eq!(due(&mut d, much_later).len(), 1, "{subnet}");
+        }
+    }
+
+    /// Every address of a record counts, because a dial tries them all: records with one address
+    /// of their own and one of a victim get two dials to the victim.
+    #[test]
+    fn each_address_of_a_record_counts() {
+        let mut d = Dialer::new(32, Vec::new(), NetworkMode::Public);
+        for n in 1..=20 {
+            let own = format!("/ip4/9.9.{n}.1/tcp/9000");
+            d.add(at(&[&own, "/ip4/8.8.8.8/tcp/22"]));
+        }
+        assert_eq!(due(&mut d, Instant::now()).len(), MAX_DIALS_PER_SUBNET);
+    }
+
+    /// The records of one subnet take the places of each other, not those of other peers.
+    #[test]
+    fn the_candidates_of_a_subnet_are_bounded() {
+        let mut d = Dialer::new(8, Vec::new(), NetworkMode::Public);
+        let honest = at(&["/ip4/8.8.9.1/tcp/9000"]);
+        d.add(honest.clone());
+        let sybils: Vec<_> = (0..2 * MAX_CANDIDATES)
+            .map(|n| at(&[&format!("/ip4/8.8.8.{}/tcp/9000", n % 256)]))
+            .collect();
+        for sybil in &sybils {
+            d.add(sybil.clone());
+        }
+        assert!(d.candidates.contains_key(&honest.peer));
+        assert_eq!(d.candidates.len(), 1 + MAX_CANDIDATES_PER_SUBNET);
+        assert_eq!(d.order.len(), d.candidates.len());
+        // The newest ones stay.
+        for sybil in &sybils[sybils.len() - MAX_CANDIDATES_PER_SUBNET..] {
+            assert!(d.candidates.contains_key(&sybil.peer));
+        }
+    }
+
+    /// Outside a public network the peers can share one address or one private range, so nothing
+    /// is counted: a whole target's worth is dialled at once.
+    #[test]
+    fn a_devnet_has_no_subnet_limit() {
+        for mode in [NetworkMode::Devnet, NetworkMode::Local] {
+            for shared in [true, false] {
+                let mut d = Dialer::new(32, Vec::new(), mode);
+                for n in 1..=32 {
+                    let addr = if shared {
+                        format!("/ip4/127.0.0.1/tcp/{}", 9000 + n)
+                    } else {
+                        format!("/ip4/172.16.0.{n}/tcp/9000")
+                    };
+                    d.add(at(&[&addr]));
+                }
+                let dialled = due(&mut d, Instant::now()).len();
+                assert_eq!(dialled, 32, "{mode:?}, one address: {shared}");
+            }
+        }
+    }
+
+    /// Static peers are dialled whatever their subnet holds, and take none of its slots.
+    #[test]
+    fn static_peers_are_outside_the_subnet_limit() {
+        let statics: Vec<PinnedPeer> = (1..=4)
+            .map(|n| PinnedPeer {
+                peer_id: peer(),
+                addr: format!("/ip4/8.8.8.{n}/tcp/9000").parse().unwrap(),
+            })
+            .collect();
+        let mut d = Dialer::new(32, statics, NetworkMode::Public);
+        for n in 10..20 {
+            d.add(at(&[&format!("/ip4/8.8.8.{n}/tcp/9000")]));
+        }
+        let dialled = due(&mut d, Instant::now()).len();
+        assert_eq!(dialled, 4 + MAX_DIALS_PER_SUBNET);
     }
 }

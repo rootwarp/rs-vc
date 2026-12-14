@@ -47,6 +47,9 @@ ethswarm-proto = { workspace = true }
 ipc = { workspace = true }
 p2p-wire = { workspace = true }
 consensus-types = { workspace = true }
+# `Unsigned`, to read the preset's lengths (`EthSpec::PtcSize`), which consensus-types does not
+# re-export. Already in the tree through consensus-types.
+typenum = { workspace = true }
 # `hash_tree_root` of the blocks the session fetches: consensus-types derives `TreeHash` but does
 # not re-export the trait. Already in the tree through consensus-types, at the pinned rev.
 tree_hash = { workspace = true }

@@ -21,6 +21,7 @@
 
 use super::config::{digest_of, topic_hash};
 use super::{GossipConfig, GossipError, TopicSet};
+use crate::peers::scoring::{retired_params, TopicParams};
 use libp2p::core::transport::PortUse;
 use libp2p::core::Endpoint;
 use libp2p::gossipsub::{
@@ -209,6 +210,8 @@ pub struct IgnoreAll<G = ProbeGossipsub> {
     topics: TopicSet,
     /// The whitelist gossipsub's subscription filter reads: a superset of `topics`.
     whitelist: TopicSet,
+    /// The score parameters of each scored topic, checked.
+    topic_params: TopicParams,
     tap: Option<CaptureTap>,
     ignored: u64,
 }
@@ -241,8 +244,16 @@ impl IgnoreAll<ProbeGossipsub> {
         )
         .map_err(GossipError::Behaviour)?
         .with_metrics(registry, metrics);
+        let topic_params = cfg.scoring.topics.clone();
+        topic_params.check().map_err(GossipError::Scoring)?;
+        let mut params = cfg.scoring.params.clone();
+        for topic in &cfg.topics {
+            if let Some(scored) = topic_params.get(topic.kind) {
+                params.topics.insert(topic_hash(topic), scored.clone());
+            }
+        }
         gossipsub
-            .with_peer_score(cfg.scoring.params.clone(), cfg.scoring.thresholds.clone())
+            .with_peer_score(params, cfg.scoring.thresholds.clone())
             .map_err(GossipError::Scoring)?;
         for topic in &cfg.topics {
             gossipsub.subscribe(&gossipsub::IdentTopic::new(topic.to_string()))?;
@@ -250,6 +261,7 @@ impl IgnoreAll<ProbeGossipsub> {
         let mut ignore_all = Self::with_inner(gossipsub);
         ignore_all.topics = topics;
         ignore_all.whitelist = whitelist;
+        ignore_all.topic_params = topic_params;
         Ok(ignore_all)
     }
 
@@ -266,6 +278,9 @@ impl IgnoreAll<ProbeGossipsub> {
     /// subnet under another fork digest) has its peers' subscriptions kept only from here on:
     /// a peer that announced it earlier joins the mesh only once it reconnects.
     ///
+    /// A scored topic ([`TopicParams`]) gets its parameters first, because gossipsub does not
+    /// count the time in the mesh of a peer that it GRAFTs before.
+    ///
     /// # Errors
     ///
     /// [`GossipError::TooManyTopics`] if the whitelist would pass
@@ -279,10 +294,13 @@ impl IgnoreAll<ProbeGossipsub> {
         self.topics.extend(&hashes)?;
         let mut subscribed = 0;
         for topic in topics {
-            if self
-                .inner
-                .subscribe(&gossipsub::IdentTopic::new(topic.to_string()))?
-            {
+            let ident = gossipsub::IdentTopic::new(topic.to_string());
+            if let Some(params) = self.topic_params.get(topic.kind) {
+                self.inner
+                    .set_topic_params(ident.clone(), params.clone())
+                    .map_err(|e| GossipError::Scoring(e.to_owned()))?;
+            }
+            if self.inner.subscribe(&ident)? {
                 subscribed += 1;
             }
         }
@@ -300,6 +318,12 @@ impl IgnoreAll<ProbeGossipsub> {
     /// the room takes the topics of later digests. Returns how many topics were unsubscribed.
     /// gossipsub tells our peers and leaves the meshes; the transform refuses the topics' late
     /// messages before decompression, as for any topic we do not subscribe.
+    ///
+    /// gossipsub counts such a late message as invalid, so a scored topic gets parameters that
+    /// cost nothing (`retired_params`). They stay: gossipsub can replace the parameters of a
+    /// topic but not remove them. So gossipsub holds those of four topics, and a counter of each
+    /// for each peer it knows, for every digest that the process has followed: one for each fork
+    /// and BPO of the schedule.
     pub fn retire_digest(&mut self, digest: ForkDigest) -> usize {
         let ours: Vec<TopicHash> = self
             .inner
@@ -309,11 +333,13 @@ impl IgnoreAll<ProbeGossipsub> {
             .collect();
         let mut unsubscribed = 0;
         for topic in &ours {
-            if self
-                .inner
-                .unsubscribe(&gossipsub::IdentTopic::new(topic.as_str()))
-            {
+            let ident = gossipsub::IdentTopic::new(topic.as_str());
+            if self.inner.unsubscribe(&ident) {
                 unsubscribed += 1;
+            }
+            if self.inner.get_topic_params(&ident).is_some() {
+                // It fails only without a peer score, and then the topic has no parameters.
+                let _ = self.inner.set_topic_params(ident, retired_params());
             }
         }
         self.topics.remove_digest(digest);
@@ -330,6 +356,7 @@ impl<G> IgnoreAll<G> {
             inner,
             topics: TopicSet::default(),
             whitelist: TopicSet::default(),
+            topic_params: TopicParams::default(),
             tap: None,
             ignored: 0,
         }

@@ -371,7 +371,9 @@ What this crate bounds in the probe's gossipsub:
 - **Control-message size**: 46,898 bytes of subscriptions and control per RPC, derived from
   the two-fork topic set (418 entries for the longest topic string, 63 bytes) plus gossipsub's
   default 16 KiB for control.
-- **Metric labels**: our topics only (`max_never_subscribed_topics` 0).
+- **Metric labels**: our topics only (`max_never_subscribed_topics` 0), 418 in one run.
+  gossipsub never forgets a topic, so past 418 the topics of a new fork digest have no metrics: a
+  supernode with 135 topics a digest gets there at its fourth digest.
 - **Topics decoded**: the transform decodes and caches only subscribed topics; a message on
   any other topic (another kind, or ours under another fork digest) is refused before its data
   is decompressed.
@@ -380,8 +382,9 @@ What this crate bounds in the probe's gossipsub:
 - **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0). The probe uses mesh push only.
 
 - **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
-  `retain_score`) if it is 0 or less, so that of every honest peer too. The application scores
-  are of at most 1,024 peers.
+  `retain_score`) if it is 0 or less. The application scores are of at most 1,024 peers. The
+  parameters of four topics, and a counter of each for every peer, stay for each fork digest that
+  the process has followed, because gossipsub cannot remove them.
 
 gossipsub's other internal per-peer state is bounded only by upstream's own limits.
 
@@ -389,17 +392,48 @@ gossipsub's other internal per-peer state is bounded only by upstream's own limi
 
 `peers::scoring` sets gossipsub v1.1's peer score. The thresholds come from
 `[p2p.score_thresholds]` and are checked when the config loads; the global parameters follow the
-slot and the epoch of the network. No topic has parameters yet, so a score moves only for:
+slot and the epoch of the network. gossipsub prunes a peer with any score below 0 from every mesh,
+whatever the thresholds are, so no part of the score goes below 0 for an honest peer.
 
-- **Many peers on one IP address**: past 40, the 8 inbound ones that the per-IP cap admits and our
-  32 dials (static peers come on top). Each peer of the address then loses 50 × surplus².
+Four topics have parameters (`TopicParams::core`): `beacon_block`, `execution_payload`,
+`payload_attestation_message` and `beacon_aggregate_and_proof`. Each one gives a peer:
+
+- **Up to 5 points** for an epoch in the mesh.
+- **Up to 20 points** for first deliveries, at twice its share of the expected rate. gossipsub
+  counts only the messages that we ACCEPT, so this is 0 while we report IGNORE.
+- **Nothing for a missing message.** The mesh delivery penalties have weight 0. With IGNORE no
+  delivery counts, so they would take every honest peer below 0. They need ACCEPT (#1555) and
+  thresholds from measured rates (#1550).
+- **−500 × n²** for n invalid messages, which is more than all topics can give. They are
+  forgotten in an epoch.
+
+The rates are the consensus-specs constants \[est\], because no capture of a network is in the
+repository: one block, one envelope, `PTC_SIZE` PTC messages and `MAX_COMMITTEES_PER_SLOT` × 16
+aggregates in a slot. A new fork digest gets the parameters when its topics are subscribed. A
+retired one gets parameters that cost nothing, because gossipsub counts a late message for it as
+invalid.
+
+What else moves a score:
+
+- **Many peers on one IP address**: past what the caps admit, 8 inbound and our dials. Those are 2
+  on a public network (below) and 32 elsewhere; static peers come on top. Each peer of the address
+  then loses 100 × surplus². This is a backstop for the caps, not a lower limit.
 - **GRAFTs within a PRUNE backoff**: past 836 counts, which decay to 1 % in an epoch.
 - **The application score**: `PeerPenalties`, for the peer manager. Nothing reports a penalty yet.
   A response chunk withheld over a quota is not one, because a syncing peer meets that in normal use.
 
-gossipsub prunes a peer with any score below 0 from every mesh, whatever the thresholds are. An
-honest peer stays at exactly 0. `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh
-peers' scores at each heartbeat, one per topic, with the thresholds as bounds and no peer label.
+`score_per_mesh{hash}` on `/metrics` is the histogram of the mesh peers' scores at each heartbeat,
+one per topic, with the thresholds as bounds and no peer label.
+
+### Dials
+
+On a public network (`mode = "public"`) the candidates of one IPv4 /24 or IPv6 /48 hold at most 2
+dial slots and 8 of the 1,024 candidate places \[est\], so that records of one host cannot take our
+dials or send them to another host's port. A slot is held while the dial or its connection lasts,
+and for 60 s from the dial even when it failed. Each address of a record counts. A record that comes
+again keeps its place in the list. Static peers are neither limited nor counted.
+
+With `mode = "devnet"` or `"local"` there is no such limit, because all peers can share one address.
 
 ## Deviations
 

@@ -29,7 +29,7 @@
 //! [`GossipConfig::ethereum_profile`] takes `seen_ttl` from a network's [`ChainConfig`].
 
 use super::GossipError;
-use crate::peers::scoring::{self, Scoring};
+use crate::peers::scoring::{self, Scoring, TopicParams};
 use consensus_types::EthSpec;
 use libp2p::gossipsub;
 use libp2p::gossipsub::{
@@ -106,9 +106,14 @@ pub const MAX_CONTROL_MESSAGE_SIZE: usize =
     MAX_SUBSCRIPTIONS_PER_REQUEST * MAX_SUBSCRIPTION_ENTRY_LEN + CONTROL_ALLOWANCE;
 
 /// gossipsub's metrics with labels for our own topics only (`max_never_subscribed_topics`
-/// 0): only our topics get metric labels.
+/// 0), for as many as we can subscribe: its default of 300 is below [`MAX_TOPICS`].
+///
+/// gossipsub never forgets a topic that had a label, one of a retired fork digest neither. So the
+/// bound is on the topics of the whole run: past it, the topics of a new digest have no metrics.
+/// The probe's 11 to 15 topics a digest reach it after 27 digests, a supernode's 135 in the fourth.
 pub fn metrics_config() -> MetricsConfig {
     MetricsConfig {
+        max_topics: MAX_TOPICS,
         max_never_subscribed_topics: 0,
         ..MetricsConfig::default()
     }
@@ -241,7 +246,7 @@ pub struct GossipConfig {
 
 impl GossipConfig {
     /// Subscribes `topics`, holds messages to `caps`, and remembers ids for `seen_ttl`. Peers
-    /// are scored on Mainnet's slot and epoch ([`Scoring::default`]).
+    /// are scored on Mainnet's slot and epoch, and on no topic ([`Scoring::default`]).
     pub fn new(topics: Vec<GossipTopic>, caps: TopicCaps, seen_ttl: Duration) -> Self {
         Self {
             topics,
@@ -255,8 +260,8 @@ impl GossipConfig {
 
     /// The Ethereum gossip profile of `chain` under the preset `E`: `topics` held to `caps`,
     /// and seen ids remembered for [`seen_ttl`] of the network's `SLOT_DURATION_MS` and `E`'s
-    /// `SLOTS_PER_EPOCH`, which the peer score's decay follows too
-    /// ([`scoring::global_params`]). [`Self::gossipsub`] builds the gossipsub `Config` from it.
+    /// `SLOTS_PER_EPOCH`, which the peer score follows too ([`scoring::global_params`],
+    /// [`TopicParams::core`]). [`Self::gossipsub`] builds the gossipsub `Config` from it.
     pub fn ethereum_profile<E: EthSpec>(
         chain: &ChainConfig,
         topics: Vec<GossipTopic>,
@@ -266,6 +271,7 @@ impl GossipConfig {
         Self {
             scoring: Scoring {
                 params: scoring::global_params(slot_ms, per_epoch),
+                topics: TopicParams::core::<E>(slot_ms),
                 ..Scoring::default()
             },
             ..Self::new(topics, caps, seen_ttl(slot_ms, per_epoch))
@@ -502,6 +508,28 @@ mod tests {
             c.message_id(&m),
             MessageId::new(&message_id_of_decompressed(BLOCK, b"hello"))
         );
+    }
+
+    /// Every topic of a full set has its own metrics.
+    #[test]
+    fn every_topic_has_metrics() {
+        let topics = |digest: u8| {
+            let columns = (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
+                .map(|subnet_id| GossipKind::DataColumnSidecar { subnet_id });
+            let attestations = (0..64).map(|subnet_id| GossipKind::BeaconAttestation { subnet_id });
+            columns
+                .chain(attestations)
+                .map(move |kind| GossipTopic::new([digest; 4], kind))
+        };
+        let topics: Vec<_> = topics(1).chain(topics(2)).collect();
+        assert!(topics.len() > 300 && topics.len() <= MAX_TOPICS);
+        let mut registry = prometheus_client::registry::Registry::default();
+        let cfg = GossipConfig::new(topics.clone(), config().caps, seen_ttl(12_000, 32));
+        let _gossip = super::super::IgnoreAll::new(&cfg, &mut registry).unwrap();
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        let subscribed = text.matches("topic_subscription_status{").count();
+        assert_eq!(subscribed, topics.len());
     }
 
     /// The phase0 gossipsub parameters, read back from the built `Config` of the Ethereum
