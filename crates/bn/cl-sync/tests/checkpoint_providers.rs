@@ -2,31 +2,13 @@
 //! give an anchor, and each fault that the fetch checks today gives its own error.
 
 use cl_sync::checkpoint::fetch::{self, Anchor, AnchorError, BLOCK_FILE, STATE_FILE};
-use consensus_types::Minimal;
-use std::net::Ipv6Addr;
 use std::path::Path;
-use testkit::checkpoint_server::{CheckpointServer, Mode};
+use testkit::checkpoint_server::{Mode, CLOCK};
 
-/// Fetches the checkpoint of `operator` from `a` (the block) and `b` (the state) into `out`. B is
-/// on ::1: the fetch refuses two providers on one address.
+mod support;
+
 async fn fetch(operator: Mode, a: Mode, b: Mode, out: &Path) -> Result<Anchor, AnchorError> {
-    let operator = CheckpointServer::start(operator).await.unwrap();
-    let a = CheckpointServer::start(a).await.unwrap();
-    let b = CheckpointServer::start_on(Ipv6Addr::LOCALHOST.into(), b)
-        .await
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("anchor-fetch.toml");
-    let text = format!(
-        "allow_insecure_http = true\n\
-         [[provider]]\nname = \"a\"\noperator = \"A\"\nurl = \"{}\"\n\
-         [[provider]]\nname = \"b\"\noperator = \"B\"\nurl = \"{}\"\n",
-        a.url(),
-        b.url()
-    );
-    std::fs::write(&config, text).unwrap();
-    let ws = operator.anchor().ws_checkpoint().parse().unwrap();
-    fetch::run::<Minimal>(&config, out, ws, false).await
+    support::fetch_at([operator, a, b], support::GENESIS, CLOCK, out).await
 }
 
 #[tokio::test]

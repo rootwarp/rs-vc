@@ -20,6 +20,10 @@ ipc = { workspace = true }
 tonic = { workspace = true }
 # Checkpoint anchor fetcher (`checkpoint::fetch`): Gloas block and state, decoded and hashed.
 consensus-types = { workspace = true }
+# Bootstrap refusals (`checkpoint::checks`): the network's pinned config, genesis and fork digest,
+# and the Gloas churn limits of the weak-subjectivity period.
+network-config = { workspace = true }
+state-transition = { workspace = true }
 tree_hash = { workspace = true }
 alloy-primitives = { workspace = true }
 # The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,

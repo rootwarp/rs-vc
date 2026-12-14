@@ -2,7 +2,7 @@
 //! it runs and see its exit code.
 //!
 //! ```text
-//! anchor-fetch --ws-checkpoint BLOCK_ROOT:EPOCH [--config FILE] [--out DIR] [--quiet]
+//! anchor-fetch --network NAME --ws-checkpoint BLOCK_ROOT:EPOCH [--config FILE] [--out DIR] [--quiet]
 //! anchor-fetch --check (--providers A,B [--allow-insecure-http] | --config FILE)
 //!              [--preset mainnet|minimal] [--scratch DIR] [--quiet]
 //! anchor-fetch check-log RUN_LOG
@@ -10,25 +10,28 @@
 //! ```
 //!
 //! The first form is [`fetch::run`]: it takes the anchor at the operator's weak-subjectivity
-//! checkpoint, and without a well-formed one it is a usage error (64), before any file or
-//! request. `--check` is [`fetch::check`], which writes nothing and
+//! checkpoint on the network `--network`, and without both, well-formed, it is a usage error
+//! (64), before any file or request. `--check` is [`fetch::check`], which writes nothing and
 //! is what a probe unit runs as `ExecStartPre=`. Both use the mainnet preset (Sepolia, Hoodi
 //! and mainnet all use it). `--check --preset minimal` decodes with the minimal preset instead:
 //! the Kurtosis devnet's (`testing/kurtosis`), whose probe units add it in a devnet-only
 //! drop-in.
 
+use crate::checkpoint::checks::Chain;
 use crate::checkpoint::config::Config;
 use crate::checkpoint::ws::WsCheckpoint;
 use crate::checkpoint::{fetch, runlog};
 use consensus_types::{EthSpec, Mainnet, Minimal};
+use network_config::{ChainConfig, Network};
 use std::future::Future;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// Usage errors.
 pub const EXIT_USAGE: u8 = 64;
 
 const USAGE: &str = "\
-usage: anchor-fetch --ws-checkpoint BLOCK_ROOT:EPOCH [--config FILE] [--out DIR] [--quiet]
+usage: anchor-fetch --network NAME --ws-checkpoint BLOCK_ROOT:EPOCH [--config FILE] [--out DIR] [--quiet]
        anchor-fetch --check (--providers A,B [--allow-insecure-http] | --config FILE) [--preset mainnet|minimal] [--scratch DIR] [--quiet]
        anchor-fetch check-log RUN_LOG";
 
@@ -36,6 +39,10 @@ const HELP: &str = "\
 Fetch the checkpoint anchor you name, if two providers run by different operators confirm it.
 
 Options:
+  --network NAME         required for a fetch: hoodi or sepolia (mainnet and holesky are known
+                         too, but have no Gloas fork yet, so each anchor is refused). The anchor
+                         must have this network's genesis and fork digest, and be within its
+                         weak-subjectivity period by the clock of this host
   --ws-checkpoint BLOCK_ROOT:EPOCH
                          required for a fetch: the weak-subjectivity checkpoint you trust, 0x
                          and 64 hex digits, a colon and the epoch in decimal. Take it from a
@@ -48,7 +55,7 @@ Options:
   --check                run the provider checks, write nothing (no --out); exit 0 only if both
                          providers report the same finalized checkpoint and agree on the
                          block root, the header state_root and the state root. It compares the
-                         providers only, so it takes no --ws-checkpoint
+                         providers only, so it takes no --network and no --ws-checkpoint
   --providers A,B        with --check: the two provider URLs instead of --config; one host,
                          one domain (same last two DNS labels) or one resolved address
                          behind both is refused
@@ -71,6 +78,9 @@ DIR and DIR/quarantine must not be symlinks, must be owned by you and not writab
 other (else exit 2, unsafe_path). If a failed publish cannot be rolled back (exit 4,
 publish_rollback_incomplete), the error and the run log's abort line list the files left
 behind: delete them by hand.
+
+An anchor is refused with one of these reason codes, on stderr and in the run log's abort line,
+and exit 1: stale, future_anchor, wrong_network, wrong_fork_digest, provider_mismatch, oversize.
 
 Exit codes: 0 anchor written (or, with --check, agreed), 1 check failed, 2 config or output
 refused, 3 provider unreachable, 4 local I/O, 64 usage (--help is honoured only alone),
@@ -105,6 +115,7 @@ enum Command {
     Fetch {
         config: PathBuf,
         out: PathBuf,
+        network: Network,
         ws: WsCheckpoint,
         echo: bool,
     },
@@ -123,6 +134,7 @@ struct Flags {
     config: Option<PathBuf>,
     out: Option<PathBuf>,
     ws: Option<WsCheckpoint>,
+    network: Option<Network>,
     providers: Option<String>,
     scratch: Option<PathBuf>,
     preset: Option<Preset>,
@@ -175,6 +187,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 let ws = text.parse();
                 f.ws = Some(ws.map_err(|e| format!("--ws-checkpoint {text:?}: {e}"))?);
             }
+            "--network" => {
+                let name = value(&mut it, "--network needs a NAME")?;
+                let network = name.parse();
+                f.network = Some(network.map_err(|e| format!("--network: {e}"))?);
+            }
             "--providers" => f.providers = Some(value(&mut it, "--providers needs A,B")?.into()),
             "--scratch" => f.scratch = Some(value(&mut it, "--scratch needs a DIR")?.into()),
             "--preset" => {
@@ -206,9 +223,13 @@ fn parse(args: &[String]) -> Result<Command, String> {
             "a fetch needs --ws-checkpoint BLOCK_ROOT:EPOCH, the weak-subjectivity checkpoint \
              you trust; the providers only confirm it",
         )?;
+        let network = f
+            .network
+            .ok_or("a fetch needs --network NAME, the network that the anchor must be of")?;
         return Ok(Command::Fetch {
             config: f.config.unwrap_or_else(|| "anchor-fetch.toml".into()),
             out: f.out.unwrap_or_else(|| ".".into()),
+            network,
             ws,
             echo,
         });
@@ -220,6 +241,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
         return Err(
             "--check compares the two providers only: --ws-checkpoint is not allowed".into(),
         );
+    }
+    if f.network.is_some() {
+        return Err("--check compares the two providers only: --network is not allowed".into());
     }
     let providers = match (f.providers, f.config) {
         (Some(_), Some(_)) => return Err("--providers and --config exclude each other".into()),
@@ -244,11 +268,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
 
 /// Runs `anchor-fetch` with `args` (without the program name) and returns its exit code.
 pub fn main(args: &[String]) -> u8 {
-    main_with(args, &fetch::SystemResolver)
+    main_with(args, &fetch::SystemResolver, &SystemTime::now)
 }
 
-/// [`main`] with the provider host names resolved by `resolver`.
-pub(crate) fn main_with(args: &[String], resolver: &dyn fetch::Resolve) -> u8 {
+/// [`main`] with the provider host names resolved by `resolver` and the time told by `clock`.
+pub(crate) fn main_with(
+    args: &[String],
+    resolver: &dyn fetch::Resolve,
+    clock: &(dyn Fn() -> SystemTime + Sync),
+) -> u8 {
     let command = match parse(args) {
         Ok(c) => c,
         Err(e) => {
@@ -274,10 +302,35 @@ pub(crate) fn main_with(args: &[String], resolver: &dyn fetch::Resolve) -> u8 {
         Command::Fetch {
             config,
             out,
+            network,
             ws,
             echo,
         } => {
-            let run = fetch::run_with::<Mainnet>(&config, &out, ws, echo, &fetch::RealFs, resolver);
+            let (chain_config, genesis) = match (ChainConfig::load(network), network.genesis()) {
+                (Ok(config), Some(genesis)) => (config, genesis),
+                (Ok(_), None) => {
+                    eprintln!("anchor-fetch: the genesis of {network} is not pinned");
+                    return 2;
+                }
+                (Err(e), _) => {
+                    eprintln!("anchor-fetch: {network}: {e}");
+                    return 2;
+                }
+            };
+            let chain = Chain {
+                config: &chain_config,
+                genesis,
+                clock,
+            };
+            let run = fetch::run_with::<Mainnet>(
+                &config,
+                &out,
+                ws,
+                &chain,
+                echo,
+                &fetch::RealFs,
+                resolver,
+            );
             match block_on(run) {
                 Ok(Ok(anchor)) => {
                     println!(
@@ -391,6 +444,13 @@ async fn until_signalled<F: Future>(future: F) -> Result<F::Output, Interrupted>
 /// Prints an abort and returns its exit code.
 fn aborted(e: &fetch::AnchorError) -> u8 {
     eprintln!("anchor-fetch: aborted: {}: {e}", e.name());
+    if let Some(reason) = e.refusal() {
+        eprintln!(
+            "anchor-fetch: refused ({}): {}",
+            reason.code(),
+            reason.operator_text()
+        );
+    }
     e.exit_code()
 }
 
@@ -468,16 +528,19 @@ mod tests {
     #[test]
     fn parses_a_fetch_with_its_defaults() {
         assert_eq!(
-            parse(&args(&["--ws-checkpoint", WS])).unwrap(),
+            parse(&args(&["--ws-checkpoint", WS, "--network", "hoodi"])).unwrap(),
             Command::Fetch {
                 config: "anchor-fetch.toml".into(),
                 out: ".".into(),
+                network: Network::Hoodi,
                 ws: WS.parse().unwrap(),
                 echo: true
             }
         );
         let err = parse(&[]).unwrap_err();
         assert!(err.contains("--ws-checkpoint"), "{err}");
+        let err = parse(&args(&["--ws-checkpoint", WS])).unwrap_err();
+        assert!(err.contains("--network NAME"), "{err}");
         let err = parse(&args(&["--ws-checkpoint", "0x11:5"])).unwrap_err();
         assert!(
             err.contains("--ws-checkpoint") && err.contains("BLOCK_ROOT:EPOCH"),
@@ -509,6 +572,10 @@ mod tests {
             &["--check", "--config", "f", "--preset", "gnosis"],
             &["--out"],
             &["--check", "--config", "f", "--ws-checkpoint", WS],
+            &["--check", "--config", "f", "--network", "hoodi"],
+            &["--ws-checkpoint", WS],
+            &["--ws-checkpoint", WS, "--network"],
+            &["--ws-checkpoint", WS, "--network", "goerli"],
         ] {
             assert!(parse(&args(list)).is_err(), "{list:?}");
             assert_eq!(main(&args(list)), EXIT_USAGE, "{list:?}");

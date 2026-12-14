@@ -18,9 +18,9 @@ fn anchor_fetch(args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// A fetch with [`WS`] as the operator's checkpoint.
+/// A fetch with [`WS`] as the operator's checkpoint on Hoodi.
 fn fetch(args: &[&str]) -> Output {
-    anchor_fetch(&[&["--ws-checkpoint", WS], args].concat())
+    anchor_fetch(&[&["--network", "hoodi", "--ws-checkpoint", WS], args].concat())
 }
 
 fn write_config(dir: &Path, op_a: &str, op_b: &str) -> String {
@@ -110,6 +110,7 @@ fn usage_errors_exit_64() {
         &["--check", "--help"],
         &["--config", "x"],
         &["--config", "x", "--ws-checkpoint", "0x11:5"],
+        &["--config", "x", "--ws-checkpoint", WS],
     ] {
         let o = Command::new(env!("CARGO_BIN_EXE_anchor-fetch"))
             .current_dir(dir.path())
@@ -282,6 +283,7 @@ fn help_documents_the_check() {
         "--providers A,B",
         "write nothing",
         "--ws-checkpoint BLOCK_ROOT:EPOCH",
+        "--network NAME",
     ] {
         assert!(help.contains(needle), "{needle}: {help}");
     }

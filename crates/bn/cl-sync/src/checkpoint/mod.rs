@@ -6,6 +6,7 @@
 //! `anchor_block.state_root == hash_tree_root(anchor_state)`).
 //!
 //! - [`cli`]: the `anchor-fetch` command line, fetch and `--check`.
+//! - [`checks`]: the refusals of a bootstrap: network, fork digest, weak-subjectivity period.
 //! - [`config`]: `anchor-fetch.toml`, two providers as `{name, operator, url}`.
 //! - [`http`]: the hyper 1 + rustls client and the byte-capped quarantine download.
 //! - [`outdir`]: the output directory and its quarantine, checked and held by descriptor.
@@ -14,6 +15,7 @@
 //! - [`fetch`]: resolve, fetch, check, and write `anchor.json` (or, as [`fetch::check`], write
 //!   nothing).
 
+pub mod checks;
 pub mod cli;
 pub mod config;
 pub mod fetch;

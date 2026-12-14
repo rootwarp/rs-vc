@@ -100,8 +100,8 @@ pub(super) fn stale_genesis(epochs_past: u64) -> Option<u64> {
 }
 
 impl Devnet {
-    /// Runs each block of the export from its genesis state. The transition checks each
-    /// `state_root`, so the two states are the ones the blocks commit to.
+    /// Runs each block of the export from its genesis state. The transition checks no signature and
+    /// no `state_root`, so this compares each root: the two states are the ones the blocks commit to.
     fn run() -> Result<Self, String> {
         let pinned = pinned_export()?;
         let genesis = AnchorFiles::genesis(&pinned.export)?.state_ssz;
@@ -115,6 +115,13 @@ impl Devnet {
                 state_transition(&mut state, &block, false, bls)
                     .map_err(|e| format!("slot {}: {e}", entry.slot))
             })?;
+            let (got, want) = (root(&mut state)?, block.message.state_root);
+            if got != want {
+                return Err(format!(
+                    "slot {}: state root {got:#x}, not {want:#x}",
+                    entry.slot
+                ));
+            }
             before = last.replace((block, state.clone()));
         }
         let (Some(before), Some(at)) = (before, last) else {

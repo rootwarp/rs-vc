@@ -263,39 +263,88 @@ async fn a_state_over_the_default_cap_is_refused_before_it_is_read() {
     net.assert_aborted(&err, "body_too_large");
 }
 
-/// Without a well-formed operator checkpoint the command line stops a fetch before it makes a
-/// request or the output directory; with one, the same fetch passes.
+/// An anchor at the first slot of Sepolia's first Gloas epoch, and the clock at that slot.
+fn sepolia_anchor() -> (Anchor0, WsCheckpoint, SystemTime) {
+    const GLOAS_FORK_EPOCH: u64 = 353_024;
+    let genesis = network_config::Network::Sepolia.genesis().unwrap();
+    let slot = GLOAS_FORK_EPOCH * 32;
+    let (mut block, mut state) = anchor::<Mainnet>(slot);
+    state.genesis_time = genesis.genesis_time;
+    state.genesis_validators_root = genesis.genesis_validators_root.into();
+    state.fork.current_version = [0x90, 0, 0, 0x76];
+    block.message.state_root = state.tree_hash_root();
+    let anchor = Anchor0 {
+        root: block.message.tree_hash_root(),
+        state_root: block.message.state_root,
+        block,
+        state,
+    };
+    let ws = ws(anchor.root, GLOAS_FORK_EPOCH);
+    let start = std::time::Duration::from_secs(genesis.genesis_time + slot * 12);
+    (anchor, ws, SystemTime::UNIX_EPOCH + start)
+}
+
+/// Without a network and a well-formed operator checkpoint the command line stops a fetch before
+/// it makes a request or the output directory. With them, the anchor must be of that network.
 #[test]
-fn a_fetch_needs_a_well_formed_ws_checkpoint_before_any_request() {
-    let a0 = anchor0();
-    let fixture = CheckNet::start(Node::honest(&a0, 5), Node::honest(&a0, 5));
+fn a_fetch_needs_a_network_and_a_well_formed_ws_checkpoint_before_any_request() {
+    let (a0, ws, now) = sepolia_anchor();
+    let node = Node::honest(&a0, ws.epoch);
+    let fixture = CheckNet::start(node.clone(), node);
     let net = &fixture.net;
-    let fetch = |extra: &[&str]| {
+    let fetch = |extra: &[&str], now: SystemTime| {
         let (config, out) = (net.config.to_str().unwrap(), net.out.to_str().unwrap());
         let args: Vec<String> = ["--config", config, "--out", out, "--quiet"]
             .iter()
             .chain(extra)
             .map(|a| (*a).to_owned())
             .collect();
-        crate::checkpoint::cli::main_with(&args, &apart())
+        crate::checkpoint::cli::main_with(&args, &apart(), &move || now)
     };
     let root = root_hex(&a0.root);
+    let checkpoint = ws.to_string();
     for extra in [
-        &[][..],
-        &["--ws-checkpoint"],
-        &["--ws-checkpoint", ""],
-        &["--ws-checkpoint", &root],
-        &["--ws-checkpoint", &format!("5:{root}")],
-        &["--ws-checkpoint", &format!("{root}:five")],
+        &["--network", "sepolia"][..],
+        &["--network", "sepolia", "--ws-checkpoint"],
+        &["--network", "sepolia", "--ws-checkpoint", ""],
+        &["--network", "sepolia", "--ws-checkpoint", &root],
+        &[
+            "--network",
+            "sepolia",
+            "--ws-checkpoint",
+            &format!("5:{root}"),
+        ],
+        &[
+            "--network",
+            "sepolia",
+            "--ws-checkpoint",
+            &format!("{root}:five"),
+        ],
+        &["--ws-checkpoint", &checkpoint],
+        &["--ws-checkpoint", &checkpoint, "--network", "devnet"],
     ] {
         assert_eq!(
-            fetch(extra),
+            fetch(extra, now),
             crate::checkpoint::cli::EXIT_USAGE,
             "{extra:?}"
         );
         assert!(net.a.paths().is_empty() && net.b.paths().is_empty());
         assert!(!net.out.exists(), "{extra:?} made the output directory");
     }
-    assert_eq!(fetch(&["--ws-checkpoint", &format!("{root}:5")]), 0);
+    let day = std::time::Duration::from_secs(86_400);
+    for (network, now, refusal) in [
+        ("hoodi", now, "wrong_network"),
+        ("sepolia", now - day, "future_anchor"),
+        ("sepolia", now + 30 * day, "stale"),
+    ] {
+        let args = ["--network", network, "--ws-checkpoint", &checkpoint];
+        assert_eq!(fetch(&args, now), 1, "{refusal}");
+        net.assert_nothing_published();
+        let log = net.run_log();
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last["refusal"], refusal);
+    }
+    let args = ["--network", "sepolia", "--ws-checkpoint", &checkpoint];
+    assert_eq!(fetch(&args, now), 0);
     assert!(net.out.join(ANCHOR_FILE).exists());
 }

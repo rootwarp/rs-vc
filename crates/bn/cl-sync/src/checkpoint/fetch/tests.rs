@@ -4,7 +4,7 @@ use super::*;
 use crate::checkpoint::outdir::{Dir, UnsafeReason};
 use crate::checkpoint::runlog;
 use crate::checkpoint::testkit::gloas_fixture::{anchor, post_state};
-use crate::checkpoint::testkit::{Reply, Server};
+use crate::checkpoint::testkit::{fixture_chain, Reply, Server};
 use bytes::Bytes;
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::Root;
@@ -243,7 +243,16 @@ impl Net {
     }
 
     async fn run_with(&self, fs: &dyn PublishFs) -> Result<Anchor, AnchorError> {
-        run_with::<Mainnet>(&self.config, &self.out, self.ws, false, fs, &apart()).await
+        run_with::<Mainnet>(
+            &self.config,
+            &self.out,
+            self.ws,
+            &fixture_chain(),
+            false,
+            fs,
+            &apart(),
+        )
+        .await
     }
 
     /// Nothing published: no anchor, block or state in `out/`.
@@ -1004,7 +1013,9 @@ async fn a_userinfo_secret_never_reaches_the_run_log_or_the_error() {
     )
     .unwrap();
     let out = dir.path().join("out");
-    let err = run::<Mainnet>(&config, &out, WS, false).await.unwrap_err();
+    let err = run::<Mainnet>(&config, &out, WS, &fixture_chain(), false)
+        .await
+        .unwrap_err();
     assert_eq!(err.name(), "config");
     assert!(!err.to_string().contains("hunter2") && !format!("{err:?}").contains("hunter2"));
     let log = std::fs::read_to_string(out.join(RUN_LOG_FILE)).unwrap();
@@ -1287,7 +1298,7 @@ fn check_cli_with(urls: &str, extra: &[&str]) -> (u8, Vec<String>) {
     .chain(extra)
     .map(|a| (*a).to_owned())
     .collect();
-    let code = crate::checkpoint::cli::main_with(&args, &apart());
+    let code = crate::checkpoint::cli::main_with(&args, &apart(), &SystemTime::now);
     let left = std::fs::read_dir(scratch.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -1531,6 +1542,7 @@ async fn providers_resolving_to_a_common_address_are_refused_before_any_request(
             &net.config,
             &net.out,
             net.ws,
+            &fixture_chain(),
             false,
             &RealFs,
             &resolver(Ok(answer)),
@@ -1567,6 +1579,7 @@ async fn a_provider_that_does_not_resolve_is_unreachable() {
             &net.config,
             &net.out,
             net.ws,
+            &fixture_chain(),
             false,
             &RealFs,
             &resolver(answer),
@@ -1647,9 +1660,17 @@ async fn the_fetch_dials_exactly_the_addresses_the_independence_check_saw() {
         later: std::net::Ipv4Addr::LOCALHOST.into(),
         lookups: AtomicUsize::new(0),
     };
-    let anchor = run_with::<Mainnet>(&net.config, &net.out, net.ws, false, &RealFs, &resolver)
-        .await
-        .unwrap();
+    let anchor = run_with::<Mainnet>(
+        &net.config,
+        &net.out,
+        net.ws,
+        &fixture_chain(),
+        false,
+        &RealFs,
+        &resolver,
+    )
+    .await
+    .unwrap();
     assert_eq!(anchor.block_root, root_hex(&a0.root));
     assert_eq!(
         resolver.lookups.load(Ordering::SeqCst),

@@ -35,7 +35,11 @@
 //!    `E`: the state is the block's post-state, not one advanced to the first slot of `E`. So
 //!    the two asserts of `is_within_weak_subjectivity_period` do not apply to it as it is; they
 //!    need `process_slots`, and the install checks them.
-//! 4. **Write.** The run log must name both providers ([`runlog::verify`]); then `publish`
+//! 4. **Refuse.** The proven state must be of the operator's network, have its fork digest, and
+//!    be within its weak-subjectivity period by the operator's clock ([`checks`]). This is the
+//!    last check, and no file is published before it. [`AnchorError::refusal`] gives the
+//!    [`RefusalReason`] of these and of the mismatch and size refusals of the steps before.
+//! 5. **Write.** The run log must name both providers ([`runlog::verify`]); then `publish`
 //!    hard-links `block.ssz` and `state.ssz` out of quarantine and `anchor.json` from a new,
 //!    uniquely named, fsynced temp file, none of them replacing an existing file, and fsyncs
 //!    the directory. A failed step removes what was published; if that cleanup fails too, the
@@ -63,7 +67,8 @@
 //!
 //! [`check`] compares the two providers only. It takes no operator checkpoint and gives no
 //! anchor: its candidate is the finalized checkpoint that both report, with the header asked
-//! for by root. It runs the rest of steps 0 to 3 and the run-log check, and writes nothing: no
+//! for by root. It has no network, so it does not run step 4. It runs the rest of steps 0 to 3 and
+//! the run-log check, and writes nothing: no
 //! output directory, run log file or anchor. Its bodies stream into a fresh private scratch directory
 //! that is removed before it returns, and its run log stays in memory (echoed to stderr). It
 //! is the probe units' `ExecStartPre=` gate (`anchor-fetch --check`).
@@ -72,6 +77,7 @@
 //! names another fork in `Eth-Consensus-Version` is refused ([`AnchorError::WrongFork`]).
 
 use crate::checkpoint::api::{Checkpoint, FinalityResponse, HeaderData, HeaderResponse};
+use crate::checkpoint::checks::{self, Chain, RefusalReason};
 use crate::checkpoint::config::{Config, Provider};
 use crate::checkpoint::http::{Client, Download};
 use crate::checkpoint::outdir::{Dir, UnsafeReason};
@@ -83,6 +89,7 @@ use consensus_types::{forked, gloas, EthSpec, ForkName};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use state_transition::Preset;
 use std::future::Future;
 use std::io::{self, Write};
 use std::net::IpAddr;
@@ -239,6 +246,43 @@ pub enum AnchorError {
     /// `hash_tree_root(state)` is not the agreed `state_root`.
     #[error("state root mismatch: hash_tree_root(state) is {got}, expected {expected}")]
     StateRootMismatch { expected: Root, got: Root },
+    /// The anchor is past its weak-subjectivity period ([`checks::ws_period`]).
+    #[error(
+        "stale anchor: the clock is in epoch {current_epoch}, the weak-subjectivity period of the \
+         anchor ended with epoch {} (state epoch {state_epoch} + {ws_period})",
+        state_epoch.saturating_add(*ws_period)
+    )]
+    Stale {
+        current_epoch: u64,
+        state_epoch: u64,
+        ws_period: u64,
+    },
+    /// The anchor is later than the clock, so its age is unknown. `current_epoch` is `None`
+    /// before the network's genesis.
+    #[error(
+        "anchor from the future: the checkpoint is of epoch {epoch}, the clock is {}",
+        current_epoch.map_or("before genesis".to_owned(), |e| format!("in epoch {e}"))
+    )]
+    FutureAnchor {
+        epoch: u64,
+        current_epoch: Option<u64>,
+    },
+    /// The state is of another network than the operator's.
+    #[error("wrong network: the state's {field} is {got}, {network} has {expected}")]
+    WrongNetwork {
+        network: String,
+        field: &'static str,
+        expected: String,
+        got: String,
+    },
+    /// The state's fork, and so its fork digest, is not the network's at the anchor's epoch.
+    #[error("wrong fork digest at epoch {epoch}: the state has {got}, {network} has {expected}")]
+    WrongForkDigest {
+        network: String,
+        epoch: u64,
+        expected: String,
+        got: String,
+    },
     /// A run log does not name both providers.
     #[error("run log: {0}")]
     RunLog(#[from] RunLogError),
@@ -290,6 +334,10 @@ impl AnchorError {
             AnchorError::HeaderBlockMismatch { .. } => "header_block_mismatch",
             AnchorError::StateNotPostBlock { .. } => "state_not_post_block",
             AnchorError::StateRootMismatch { .. } => "state_root_mismatch",
+            AnchorError::Stale { .. } => "stale",
+            AnchorError::FutureAnchor { .. } => "future_anchor",
+            AnchorError::WrongNetwork { .. } => "wrong_network",
+            AnchorError::WrongForkDigest { .. } => "wrong_fork_digest",
             AnchorError::RunLog(_) => "run_log",
             AnchorError::Io { .. } => "io",
             AnchorError::PublishRolledBackIncompletely { .. } => "publish_rollback_incomplete",
@@ -336,7 +384,31 @@ impl AnchorError {
             | AnchorError::HeaderStateRootMismatch { .. }
             | AnchorError::HeaderBlockMismatch { .. }
             | AnchorError::StateNotPostBlock { .. }
-            | AnchorError::StateRootMismatch { .. } => 1,
+            | AnchorError::StateRootMismatch { .. }
+            | AnchorError::Stale { .. }
+            | AnchorError::FutureAnchor { .. }
+            | AnchorError::WrongNetwork { .. }
+            | AnchorError::WrongForkDigest { .. } => 1,
+        }
+    }
+
+    /// The reason code if this is a refusal of the anchor itself; `None` for every other abort
+    /// (config, transport, local I/O, a malformed response). A refusal exits 1.
+    pub fn refusal(&self) -> Option<RefusalReason> {
+        match self {
+            AnchorError::Stale { .. } => Some(RefusalReason::Stale),
+            AnchorError::FutureAnchor { .. } => Some(RefusalReason::FutureAnchor),
+            AnchorError::WrongNetwork { .. } => Some(RefusalReason::WrongNetwork),
+            AnchorError::WrongForkDigest { .. } => Some(RefusalReason::WrongForkDigest),
+            AnchorError::ProvidersDisagree(_)
+            | AnchorError::WsRootMismatch { .. }
+            | AnchorError::BlockRootMismatch { .. }
+            | AnchorError::HeaderStateRootMismatch { .. }
+            | AnchorError::HeaderBlockMismatch { .. }
+            | AnchorError::StateNotPostBlock { .. }
+            | AnchorError::StateRootMismatch { .. } => Some(RefusalReason::ProviderMismatch),
+            AnchorError::BodyTooLarge { .. } => Some(RefusalReason::Oversize),
+            _ => None,
         }
     }
 }
@@ -420,30 +492,45 @@ pub fn root_hex(root: &Root) -> String {
     format!("0x{}", alloy_primitives::hex::encode(root))
 }
 
-/// Runs one fetch of the operator's checkpoint `ws`: reads `config_path`, writes into `out_dir` (created mode 0700 if missing),
-/// appends to its run log (echoed to stderr with `echo`). On success `anchor.json` exists and
+/// Runs one fetch of the operator's checkpoint `ws` on `chain`: reads `config_path`, writes into
+/// `out_dir` (created mode 0700 if missing), appends to its run log (echoed to stderr with `echo`). On success `anchor.json` exists and
 /// is returned; on any error the error is the run log's last line and this run published
 /// nothing, unless the publish's rollback failed
 /// ([`AnchorError::PublishRolledBackIncompletely`] lists what may remain).
+///
+/// After a refusal ([`AnchorError::refusal`]) `out_dir` holds the run log, the unlocked lock file
+/// and an empty `quarantine/`: the bodies stream into quarantine before the decision and are
+/// deleted with it.
 ///
 /// An unsafe `out_dir` (a symlink, another user's, or group/other-writable) or `run.log` is
 /// refused with [`AnchorError::UnsafePath`] before anything is written. The run holds an
 /// exclusive `flock` on `<out>/.lock` throughout; a second run into the same directory fails
 /// at once with [`AnchorError::OutDirBusy`] and leaves the run log alone.
-pub async fn run<E: EthSpec>(
+pub async fn run<E: Preset>(
     config_path: &Path,
     out_dir: &Path,
     ws: WsCheckpoint,
+    chain: &Chain<'_>,
     echo: bool,
 ) -> Result<Anchor, AnchorError> {
-    run_with::<E>(config_path, out_dir, ws, echo, &RealFs, &SystemResolver).await
+    run_with::<E>(
+        config_path,
+        out_dir,
+        ws,
+        chain,
+        echo,
+        &RealFs,
+        &SystemResolver,
+    )
+    .await
 }
 
 /// [`run`] with the publish step's file operations from `fs`.
-pub(crate) async fn run_with<E: EthSpec>(
+pub(crate) async fn run_with<E: Preset>(
     config_path: &Path,
     out_dir: &Path,
     ws: WsCheckpoint,
+    chain: &Chain<'_>,
     echo: bool,
     fs: &dyn PublishFs,
     resolver: &dyn Resolve,
@@ -459,6 +546,7 @@ pub(crate) async fn run_with<E: EthSpec>(
             "config": config_path.display().to_string(),
             "out_dir": out_dir.display().to_string(),
             "ws_checkpoint": ws.to_string(),
+            "network": chain.config.config_name(),
         }),
     )?;
     let mut fetch = Fetch {
@@ -467,7 +555,7 @@ pub(crate) async fn run_with<E: EthSpec>(
         out,
         quarantine: None,
     };
-    let result = fetch.run::<E>(config_path, ws, fs, resolver).await;
+    let result = fetch.run::<E>(config_path, ws, chain, fs, resolver).await;
     fetch.discard_quarantine();
     result.map_err(|e| abort(&mut fetch.log, e))
 }
@@ -551,6 +639,10 @@ pub(crate) async fn check_logged<E: EthSpec>(
 /// wrong) and returns it.
 fn abort(log: &mut RunLog, e: AnchorError) -> AnchorError {
     let mut fields = json!({"error": e.name(), "message": e.to_string()});
+    if let Some(reason) = e.refusal() {
+        fields["refusal"] = json!(reason.code());
+        fields["operator_text"] = json!(reason.operator_text());
+    }
     let left = e.left_behind();
     if !left.is_empty() {
         let left: Vec<_> = left.iter().map(|p| p.display().to_string()).collect();
@@ -678,12 +770,14 @@ struct Quarantine {
 }
 
 /// Everything both providers agreed on, every check passed.
-struct Agreed {
+struct Agreed<E: EthSpec> {
     resolved: Resolved,
     /// The block's body in quarantine, from A.
     block: Download,
     /// The state's body in quarantine, from B.
     state: Download,
+    /// The decoded state.
+    anchor_state: Box<gloas::BeaconState<E>>,
 }
 
 /// The agreed candidate after resolution.
@@ -769,7 +863,7 @@ impl Fetch {
         &mut self,
         config: &Config,
         resolver: &dyn Resolve,
-    ) -> Result<Agreed, AnchorError> {
+    ) -> Result<Agreed<E>, AnchorError> {
         let pins = self.addresses_apart(config, resolver).await?;
         if config.allow_insecure_http {
             self.event("insecure_http_allowed", json!({}))?;
@@ -779,7 +873,7 @@ impl Fetch {
 
         let resolved = self.resolve::<E>(&client, config).await?;
         let (block, block_download) = self.fetch_block::<E>(&client, config, &resolved).await?;
-        let state = self
+        let (anchor_state, state) = self
             .fetch_state::<E>(&client, config, &resolved, &block)
             .await?;
 
@@ -789,6 +883,7 @@ impl Fetch {
             resolved,
             block: block_download,
             state,
+            anchor_state,
         })
     }
 
@@ -861,10 +956,11 @@ impl Fetch {
         })
     }
 
-    async fn run<E: EthSpec>(
+    async fn run<E: Preset>(
         &mut self,
         config_path: &Path,
         ws: WsCheckpoint,
+        chain: &Chain<'_>,
         fs: &dyn PublishFs,
         resolver: &dyn Resolve,
     ) -> Result<Anchor, AnchorError> {
@@ -883,7 +979,10 @@ impl Fetch {
             resolved,
             block,
             state,
+            anchor_state,
         } = self.agree::<E>(&config, resolver).await?;
+        self.refuse_unfit(chain, ws, &anchor_state)?;
+        drop(anchor_state);
 
         let file = |file: &str, d: &Download, p: &Provider| FileRecord {
             file: file.into(),
@@ -913,6 +1012,32 @@ impl Fetch {
         self.event("anchor", serde_json::to_value(&anchor).unwrap_or_default())?;
         publish(fs, self.run_dir()?, &self.out, &text)?;
         Ok(anchor)
+    }
+
+    /// The bootstrap checks of the proven anchor `state`, the last ones before the publish: its
+    /// network, its fork digest and its age ([`checks`]).
+    fn refuse_unfit<E: Preset>(
+        &mut self,
+        chain: &Chain<'_>,
+        ws: WsCheckpoint,
+        state: &gloas::BeaconState<E>,
+    ) -> Result<(), AnchorError> {
+        let network = checks::network(chain, state);
+        self.check("network", network.is_ok())?;
+        network?;
+        let digest = checks::fork_digest(chain, state);
+        self.check("fork_digest", digest.is_ok())?;
+        digest?;
+        let fresh = checks::freshness(chain, ws.epoch, state);
+        self.check("weak_subjectivity_period", fresh.is_ok())?;
+        let fresh = fresh?;
+        self.event(
+            "fresh",
+            json!({
+                "current_epoch": fresh.current_epoch, "state_epoch": fresh.state_epoch,
+                "ws_period": fresh.ws_period,
+            }),
+        )
     }
 
     async fn resolve<E: EthSpec>(
@@ -1225,7 +1350,7 @@ impl Fetch {
         config: &Config,
         resolved: &Resolved,
         block: &gloas::SignedBeaconBlock<E>,
-    ) -> Result<Download, AnchorError> {
+    ) -> Result<(Box<gloas::BeaconState<E>>, Download), AnchorError> {
         let state_root = resolved.header.state_root;
         let path = format!("/eth/v2/debug/beacon/states/{}", root_hex(&state_root));
         let (d, bytes) = self
@@ -1254,7 +1379,7 @@ impl Fetch {
                 got,
             });
         }
-        Ok(d)
+        Ok((state, d))
     }
 }
 

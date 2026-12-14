@@ -1,17 +1,21 @@
 //! Fixture beacon nodes for the anchor-fetch tests: plain HTTP/1.1 on 127.0.0.1, one canned
 //! reply per path, every request recorded.
 
+use crate::checkpoint::checks::Chain;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, StatusCode};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use network_config::{ChainConfig, Genesis};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 /// One chunk of the endless body.
@@ -175,6 +179,30 @@ fn respond(reply: Option<Reply>) -> Response<TestBody> {
             .body(TestBody::Endless),
     }
     .unwrap()
+}
+
+/// The chain of [`gloas_fixture`]: each root, version and time is zero. Its clock is at the start
+/// of epoch 10.
+pub(crate) fn fixture_chain() -> Chain<'static> {
+    static CONFIG: OnceLock<ChainConfig> = OnceLock::new();
+    let config = CONFIG.get_or_init(|| {
+        let yaml = "PRESET_BASE: 'mainnet'\nCONFIG_NAME: 'fixture'\n\
+            GENESIS_FORK_VERSION: 0x00000000\nELECTRA_FORK_EPOCH: 0\n\
+            FULU_FORK_VERSION: 0x00000000\nFULU_FORK_EPOCH: 0\n\
+            GLOAS_FORK_VERSION: 0x00000000\nGLOAS_FORK_EPOCH: 0\n\
+            SLOT_DURATION_MS: 12000\nMAX_PAYLOAD_SIZE: 10485760\n\
+            MAX_BLOBS_PER_BLOCK_ELECTRA: 9\nBLOB_SCHEDULE:\n\
+            \x20\x20- EPOCH: 8\n\x20\x20\x20\x20MAX_BLOBS_PER_BLOCK: 12\n";
+        ChainConfig::from_yaml(yaml.as_bytes(), &Sha256::digest(yaml).into()).unwrap()
+    });
+    Chain {
+        config,
+        genesis: Genesis {
+            genesis_time: 0,
+            genesis_validators_root: [0; 32],
+        },
+        clock: &|| UNIX_EPOCH + Duration::from_secs(10 * 384),
+    }
 }
 
 /// Gloas fixtures built in code (no spec vectors): an all-zero mainnet-preset state and block,

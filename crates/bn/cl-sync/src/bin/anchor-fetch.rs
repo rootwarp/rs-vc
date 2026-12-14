@@ -2,7 +2,8 @@
 //! check that the two providers agree.
 //!
 //! ```text
-//! anchor-fetch --ws-checkpoint BLOCK_ROOT:EPOCH [--config anchor-fetch.toml] [--out DIR] [--quiet]
+//! anchor-fetch --network NAME --ws-checkpoint BLOCK_ROOT:EPOCH [--config anchor-fetch.toml]
+//!              [--out DIR] [--quiet]
 //! anchor-fetch --check (--providers A,B [--allow-insecure-http] | --config FILE)
 //!              [--preset mainnet|minimal] [--scratch DIR] [--quiet]
 //! anchor-fetch check-log RUN_LOG
@@ -12,7 +13,10 @@
 //! The first form runs [`cl_sync::checkpoint::fetch::run`] with the mainnet preset (Sepolia,
 //! Hoodi and mainnet all use it). `--ws-checkpoint` is required: the weak-subjectivity
 //! checkpoint the operator trusts, from a source other than the two providers. A missing or
-//! malformed one is a usage error (64) before any file or request. `anchor.json` records it
+//! malformed one is a usage error (64) before any file or request. So is a missing `--network`
+//! (mainnet, hoodi, holesky or sepolia): the anchor must be of that network, have its fork digest
+//! and be within its weak-subjectivity period, or it is refused with a reason code and exit 1
+//! ([`cl_sync::checkpoint::checks`]). `anchor.json` records the checkpoint
 //! with both providers and the root pair each reported. On success `DIR/anchor.json` (printed to stdout),
 //! `DIR/block.ssz` and `DIR/state.ssz` exist; on any abort the error's name and message go to
 //! stderr, no `anchor.json` is written, and the exit code is non-zero (1 check failed, 2
