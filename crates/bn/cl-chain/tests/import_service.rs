@@ -15,6 +15,8 @@ mod support;
 
 use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome};
 
+use cl_chain::da::fetch::{FetchResult, Fetcher, Inputs};
+use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::import::block::PermitAll;
@@ -24,8 +26,9 @@ use cl_chain::persist::durable::{
     AppendFault, ElStatus, FileSet, ImportRecord, PayloadStatus as Recorded, Step,
 };
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
-use cl_chain::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier, KzgOutcome, KzgVerifier, UnixClock};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
+use cl_chain_columns::ColumnWriter;
 use consensus_types::common::PendingDeposit;
 use consensus_types::gloas::{
     BeaconState, BuilderDepositRequest, Checkpoint, ExecutionRequests, SignedBeaconBlock,
@@ -41,7 +44,7 @@ use el::{
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope as Wire, ErrorCode, PayloadType};
 use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadStatusKind};
-use ethswarm_proto::verify::BlsSet;
+use ethswarm_proto::verify::{BlsSet, KzgCellProof};
 use fork_choice::testing::{
     remove_checkpoint_state, set_finalized_checkpoint, set_justified_checkpoint,
 };
@@ -64,6 +67,7 @@ use state_transition::{
     state_root, state_transition, AggregationError, BackendError, BlsContext, PubkeyAggregator,
     SignatureBackend, SignatureSet,
 };
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -853,6 +857,16 @@ impl Batches {
         config: ChainConfig,
         verify: Arc<V>,
     ) -> Self {
+        Self::on(core, config, verify, |server| server).await
+    }
+
+    /// [`Self::new`] on the server that `serve` makes of it.
+    async fn on<V: BlsVerifier + 'static>(
+        core: Core,
+        config: ChainConfig,
+        verify: Arc<V>,
+        serve: impl FnOnce(ImportServer<Minimal>) -> ImportServer<Minimal>,
+    ) -> Self {
         let state = core.state(&core.head().block_root).unwrap();
         let genesis = Genesis {
             genesis_time: state.genesis_time,
@@ -863,7 +877,7 @@ impl Batches {
         let (sender, items) = queue::<Minimal>(QUEUE);
         let writer = core.spawn(items, verify, Handle::current()).unwrap();
         let (stop, stopped) = watch::channel(false);
-        let server = ImportServer::new(link.clone(), sender.clone(), stopped);
+        let server = serve(ImportServer::new(link.clone(), sender.clone(), stopped));
         let routes = tonic::service::Routes::new(server.into_service());
         let server = Mode::InProcess.connect(Server::new(routes)).await;
         let (tx, frames) = mpsc::channel(8);
@@ -1006,6 +1020,59 @@ fn devnet(dir: &Path) -> (Vec<Block>, Core, ChainConfig, Arc<WriterEnv>) {
     let store = store_with_anchor(&env, files, &export_block(0), &f.config);
     let core = f.core.with_clock(clock.clock()).with_import_store(store);
     (blocks, core, f.config, env)
+}
+
+/// No peer has a column, and cl-verify is never asked.
+struct NoColumns;
+
+impl ColumnSource for NoColumns {
+    async fn by_root(&self, _: Root, _: BTreeSet<u64>, _: Vec<String>, _: Duration) -> Fetched {
+        Fetched::default()
+    }
+}
+
+impl KzgVerifier for NoColumns {
+    async fn verify_cells(&self, _: Vec<KzgCellProof>, _: Duration) -> KzgOutcome {
+        panic!("no column came")
+    }
+}
+
+/// #1514: the column fetch hears of each block that the core has, and of no refused one. The
+/// blocks of the export have no blobs, so each one is complete at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_imported_block_is_told_to_the_column_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut blocks, core, config, _env) = devnet(dir.path());
+    blocks.truncate(3);
+    blocks[2].message.state_root = Root::repeat_byte(0x66);
+    let roots: Vec<Root> = blocks.iter().map(|b| b.message.tree_hash_root()).collect();
+    let columns = tempfile::tempdir().unwrap();
+    let inputs = Inputs {
+        custody: watch::channel(BTreeSet::from([1])).1,
+        head: watch::channel(None).1,
+        finalized: watch::channel(0).1,
+    };
+    let fetch = Fetcher::<Minimal, _, _>::new(
+        Arc::new(NoColumns),
+        Arc::new(NoColumns),
+        Arc::new(ColumnWriter::open_seeded(columns.path()).unwrap()),
+        inputs,
+        Arc::new(|_| Duration::ZERO),
+    )
+    .spawn();
+
+    let verify = FakeVerify::new(Answer::Valid);
+    let serve = |server: ImportServer<Minimal>| server.with_column_fetch(fetch.clone());
+    let mut batches = Batches::on(core, config, verify, serve).await;
+    let body = batches.blocks(&blocks);
+    assert_eq!(result(&batches.import(body).await).0, 2);
+    batches.into_core().await;
+
+    let mut results = fetch.results();
+    let both = results.wait_for(|results| results.len() == 2);
+    let results = both.await.unwrap().clone();
+    let want = roots[..2].iter().map(|root| (*root, FetchResult::Complete));
+    assert_eq!(results, want.collect());
 }
 
 /// The blocks that `dir` has a record of, in order.

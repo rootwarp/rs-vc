@@ -56,6 +56,7 @@
 //! [`ImportServer::with_anchor_install`] ([`crate::import::bootstrap`]).
 
 use crate::core::{CoreSender, Outcome, Served, SubmitError};
+use crate::da::fetch::{ColumnFetch, CommittedBlock};
 use crate::gossip::server::{stopped, stopping};
 use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
 use consensus_types::caps::ObjectKind;
@@ -118,7 +119,11 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn new(link: Link, core: CoreSender<E>, stop: watch::Receiver<bool>) -> Self {
         Self {
-            importer: Importer { link, core },
+            importer: Importer {
+                link,
+                core,
+                columns: None,
+            },
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
             bootstrap: None,
@@ -130,6 +135,14 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_anchor_install(mut self, install: Arc<dyn InstallAnchor>) -> Self {
         self.bootstrap = Some(BootstrapServer::new(self.importer.link.clone(), install));
+        self
+    }
+
+    /// The same server that tells `columns` of each block the core has, so it fetches the custody
+    /// columns of the block. No import waits for it.
+    #[must_use]
+    pub fn with_column_fetch(mut self, columns: ColumnFetch) -> Self {
+        self.importer.columns = Some(columns);
         self
     }
 
@@ -226,6 +239,8 @@ fn no_verdict(why: impl Into<String>) -> Failure {
 struct Importer<E: Preset> {
     link: Link,
     core: CoreSender<E>,
+    /// `None` until [`ImportServer::with_column_fetch`].
+    columns: Option<ColumnFetch>,
 }
 
 impl<E: Preset> Clone for Importer<E> {
@@ -233,6 +248,7 @@ impl<E: Preset> Clone for Importer<E> {
         Self {
             link: self.link.clone(),
             core: self.core.clone(),
+            columns: self.columns.clone(),
         }
     }
 }
@@ -357,7 +373,13 @@ impl<E: Preset> Importer<E> {
     ) -> Result<(), Failure> {
         let block = self.block(wire, dropped)?;
         let root = block.message.tree_hash_root();
-        core_answer(self.core.import(block), root).await
+        let columns = self.columns.as_ref();
+        let told = columns.map(|columns| (columns, CommittedBlock::new(root, &block)));
+        core_answer(self.core.import(block), root).await?;
+        if let Some((columns, block)) = told {
+            columns.committed(block);
+        }
+        Ok(())
     }
 
     /// Sends each of `payloads` to the core, one at a time, and waits for its answer. Decoded one
