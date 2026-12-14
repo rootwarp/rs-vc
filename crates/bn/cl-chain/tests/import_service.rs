@@ -8,28 +8,52 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
+#[path = "support/el.rs"]
+mod el;
+#[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{queue, ChainCore, Head, Outcome};
+use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome};
+
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::import::block::PermitAll;
+use cl_chain::import::service::{ImportServer, MAX_BATCH_BLOCKS};
 use cl_chain::import::store::{ImportStore, StoreError};
 use cl_chain::persist::durable::{
     AppendFault, ElStatus, FileSet, ImportRecord, PayloadStatus as Recorded, Step,
 };
+use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use consensus_types::common::PendingDeposit;
 use consensus_types::gloas::{
     BeaconState, BuilderDepositRequest, Checkpoint, ExecutionRequests, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope,
 };
 use consensus_types::primitives::{BLSPubkey, BLSSignature, Bytes32, Root};
 use consensus_types::Minimal;
 use crypto_bls::{Error as BlsError, PublicKey, Signature};
+use el::{
+    block_item, commit_all, empty_child, envelope, full_child, full_child_at, hash, invalid_on,
+    payload_block, ready, step, Data, El, Item,
+};
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{Envelope as Wire, ErrorCode, PayloadType};
+use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadStatusKind};
 use ethswarm_proto::verify::BlsSet;
-use fork_choice::testing::{remove_checkpoint_state, set_justified_checkpoint};
-use network_config::ChainConfig;
+use fork_choice::testing::{
+    remove_checkpoint_state, set_finalized_checkpoint, set_justified_checkpoint,
+};
+use fork_choice::DataAvailability;
+use ipc::fence::{FencedRequest, Outstanding};
+use ipc::frame::OutFrame;
+use ipc::hello::Generation;
+use ipc::testkit::{Connection, Mode, Server};
+use ipc::{ContractError, Link};
+use network_config::{ChainConfig, Genesis};
+use pb::import_failed_item::Item as Failed;
+use pb::import_service_client::ImportServiceClient;
 use ssz::Encode;
 use ssz_types::ProgressiveVariableList;
 use state_transition::caches::proposer::get_beacon_proposer_index;
@@ -41,20 +65,25 @@ use state_transition::{
     SignatureBackend, SignatureSet,
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
 use store_schema::stamp::Stamp;
 use store_schema::txn::{self, Update};
 use support::{
-    anchored, envelope_of, export_block, import_with, slot_start, slot_start_clock, Answer,
-    FakeVerify, Fixture, PayloadVerified, SetClock, QUEUE, VERIFY_TIMEOUT,
+    anchored, envelope_of, export_block, fixture, import_with, slot_start, slot_start_clock,
+    Answer, FakeVerify, Fixture, PayloadVerified, SetClock, QUEUE, VERIFY_TIMEOUT,
 };
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Status;
 use tree_hash::TreeHash;
 
 type Block = SignedBeaconBlock<Minimal>;
@@ -515,18 +544,24 @@ async fn a_bad_deposit_key_or_signature_is_skipped_with_no_request() {
     }
 }
 
-/// Keeps the forkchoiceUpdated arguments of the core.
+/// Keeps the forkchoiceUpdated arguments of the core and its halt, and gives it `answer` once.
 #[derive(Clone, Default)]
-struct Sink(Arc<Mutex<Vec<ForkchoiceArgs>>>);
+struct Sink {
+    sent: Arc<Mutex<Vec<ForkchoiceArgs>>>,
+    halted: Arc<AtomicBool>,
+    answer: Arc<Mutex<Option<FcuOutcome>>>,
+}
 
 impl ForkchoiceSink for Sink {
     fn send(&self, args: ForkchoiceArgs) {
-        self.0.lock().unwrap().push(args);
+        self.sent.lock().unwrap().push(args);
     }
     fn take_outcome(&self) -> Option<FcuOutcome> {
-        None
+        self.answer.lock().unwrap().take()
     }
-    fn halt(&self) {}
+    fn halt(&self) {
+        self.halted.store(true, Ordering::SeqCst);
+    }
 }
 
 /// #1581: when the frame of the record is written, the `blocks` row is committed, the import has
@@ -551,7 +586,7 @@ async fn the_record_comes_after_the_blocks_commit_and_before_the_answer() {
                 seen.lock().unwrap().push((
                     stored(&env, root),
                     reply.lock().unwrap().try_recv().unwrap_err(),
-                    sink.0.lock().unwrap().len(),
+                    sink.sent.lock().unwrap().len(),
                 ));
             }
             false
@@ -679,6 +714,58 @@ async fn a_stopped_import_halts_the_core_and_imports_after_a_restart() {
     }
 }
 
+/// #1581: a lost import stops the EL side too. The sink halts, so no call that waits in it goes
+/// out. An answer of the EL that comes later, and a later finality of the store, change nothing
+/// in the table of the EL's verdicts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_import_halts_the_sink_and_the_el_verdicts_stay() {
+    let el = El::start().await;
+    let f = fixture();
+    let (parent, post) = payload_block(&f, 0x31, 1);
+    let (child, _) = full_child(&f, &parent, &post, 0x32);
+    let dir = tempfile::tempdir().unwrap();
+    let (files, _) = FileSet::open(dir.path()).unwrap();
+    let env = open_env(dir.path());
+    let commits = AtomicUsize::new(0);
+    let store = store_with_anchor(&env, files, &export_block(0), &f.config)
+        .with_before_commit(move || commits.fetch_add(1, Ordering::SeqCst) == 1);
+    let sink = Sink::default();
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = ready(f.core, &el)
+        .with_import_store(store)
+        .with_forkchoice_sink(sink.clone(), [0; 16]);
+    let core = commit_all(core, &[&parent], &verify).await;
+    let (outcome, core) = step(core, envelope(&f.config, &parent, &post), &verify).await;
+    let block_root = parent.message.tree_hash_root();
+    assert_eq!(outcome, Outcome::PayloadVerified { block_root });
+    assert!(!sink.halted.load(Ordering::SeqCst));
+
+    let (outcome, core) = step(core, block_item(&child), &verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(sink.halted.load(Ordering::SeqCst), "the sink must halt");
+
+    let finalized = Checkpoint {
+        epoch: 1,
+        root: child.message.tree_hash_root(),
+    };
+    let core = core.with_fork_choice(|store| set_finalized_checkpoint(store, finalized));
+    *sink.answer.lock().unwrap() = Some(FcuOutcome {
+        seq: 1,
+        args: *sink.sent.lock().unwrap().last().unwrap(),
+        response: ForkchoiceUpdatedResponse {
+            status: Some(PayloadStatus {
+                status: PayloadStatusKind::InvalidBlockHash as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    });
+    let before = format!("{:?}", core.execution_statuses());
+    let (_, core) = step(core, Item::Gossip, &verify).await;
+    assert_eq!(format!("{:?}", core.execution_statuses()), before);
+    assert!(sink.answer.lock().unwrap().is_some(), "no answer is taken");
+}
+
 /// A core that nobody gave an import store commits nothing, and an env with no anchor is no
 /// import store.
 #[tokio::test]
@@ -744,4 +831,647 @@ async fn a_devnet_epoch_is_stored_and_recorded_in_order() {
     let (_, loaded) = FileSet::open(dir.path()).unwrap();
     let records: Vec<_> = blocks[1..].iter().map(record_of).collect();
     assert_eq!(loaded.imports, records);
+}
+
+/// A stream of import batches to an `ImportServer` over a core.
+struct Batches {
+    link: Link,
+    tx: mpsc::Sender<pb::ImportBatchRequest>,
+    rx: tonic::Streaming<pb::ImportBatchResponse>,
+    out: Outstanding,
+    seq: u64,
+    credits: u32,
+    core: CoreSender<Minimal>,
+    writer: JoinHandle<Core>,
+    stop: watch::Sender<bool>,
+    _server: Connection,
+}
+
+impl Batches {
+    async fn new<V: BlsVerifier + 'static>(
+        core: Core,
+        config: ChainConfig,
+        verify: Arc<V>,
+    ) -> Self {
+        let state = core.state(&core.head().block_root).unwrap();
+        let genesis = Genesis {
+            genesis_time: state.genesis_time,
+            genesis_validators_root: *state.genesis_validators_root,
+        };
+        let net = ProbeNetwork::new("cl-chain/test", config, genesis).unwrap();
+        let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+        let (sender, items) = queue::<Minimal>(QUEUE);
+        let writer = core.spawn(items, verify, Handle::current()).unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let server = ImportServer::new(link.clone(), sender.clone(), stopped);
+        let routes = tonic::service::Routes::new(server.into_service());
+        let server = Mode::InProcess.connect(Server::new(routes)).await;
+        let (tx, frames) = mpsc::channel(8);
+        let hello = pb::ImportBatchRequest::hello(link.local());
+        tx.send(hello).await.unwrap();
+        let mut rx = ImportServiceClient::new(server.transport.clone())
+            .import_batch(ReceiverStream::new(frames))
+            .await
+            .unwrap()
+            .into_inner();
+        let hello = match rx.message().await.unwrap().unwrap().frame {
+            Some(pb::import_batch_response::Frame::Hello(hello)) => hello,
+            other => panic!("a hello, got {other:?}"),
+        };
+        Self {
+            link,
+            tx,
+            rx,
+            out: Outstanding::new(Generation::from_hello(&hello).unwrap(), 4),
+            seq: 0,
+            credits: 1,
+            core: sender,
+            writer,
+            stop,
+            _server: server,
+        }
+    }
+
+    fn wire(&mut self, payload_type: PayloadType, slot: u64, ssz: Vec<u8>) -> Wire {
+        self.seq += 1;
+        Wire {
+            fork_digest: self.link.fork_digest_at_slot(slot).unwrap().to_vec(),
+            slot,
+            ssz,
+            payload_type: payload_type as i32,
+            seq: self.seq,
+            ..Default::default()
+        }
+    }
+
+    fn blocks(&mut self, blocks: &[Block]) -> pb::ImportBatchRequestBody {
+        let wire = |b: &Block| {
+            let ssz = b.as_ssz_bytes();
+            self.wire(PayloadType::SignedBeaconBlock, b.message.slot, ssz)
+        };
+        pb::ImportBatchRequestBody {
+            batch_id: vec![7; 32],
+            blocks: blocks.iter().map(wire).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn with_envelope(
+        &mut self,
+        mut body: pb::ImportBatchRequestBody,
+        envelope: &SignedExecutionPayloadEnvelope<Minimal>,
+    ) -> pb::ImportBatchRequestBody {
+        let slot = envelope.message.payload.slot_number;
+        let kind = PayloadType::SignedExecutionPayloadEnvelope;
+        let wire = self.wire(kind, slot, envelope.as_ssz_bytes());
+        body.payload_envelopes.push(wire);
+        body
+    }
+
+    async fn next(&mut self) -> Result<pb::ImportBatchResponseBody, Status> {
+        match self.rx.message().await?.expect("a frame").frame {
+            Some(pb::import_batch_response::Frame::Body(body)) => Ok(body),
+            other => panic!("an answer, got {other:?}"),
+        }
+    }
+
+    /// Sends `body` and gives its answer, which must have its fence and its batch ID. The credits
+    /// follow the rule of `import.proto`, so a batch is never stuck without one.
+    async fn import(&mut self, body: pb::ImportBatchRequestBody) -> pb::ImportBatchResponseBody {
+        let (_, request) = self
+            .out
+            .issue(|tag| {
+                let body = pb::ImportBatchRequestBody {
+                    request_id: tag.request_id,
+                    generation: tag.generation.get(),
+                    ..body
+                };
+                let hashes = body.item_hashes();
+                (body, hashes)
+            })
+            .unwrap();
+        let batch_id = request.batch_id.clone();
+        self.credits = self.credits.checked_sub(1).expect("a credit");
+        let frame = pb::ImportBatchRequest::body(request);
+        self.tx.send(frame).await.unwrap();
+        let answer = self.next().await.unwrap();
+        self.out.settle_body(&answer).expect("a fenced answer");
+        assert_eq!(answer.batch_id, batch_id);
+        self.credits += answer.credits;
+        answer
+    }
+
+    /// Sends `body` as it is. The stream must fail with a contract violation.
+    async fn refused(mut self, body: pb::ImportBatchRequestBody) {
+        self.tx
+            .send(pb::ImportBatchRequest::body(body))
+            .await
+            .unwrap();
+        let status = self.next().await.unwrap_err();
+        let error = ContractError::from_status(&status);
+        assert_eq!(error.code(), ErrorCode::ContractViolation, "{status:?}");
+    }
+
+    async fn into_core(self) -> Core {
+        let writer = self.writer;
+        drop((self.core, self.tx, self.rx, self.stop, self._server));
+        tokio::task::spawn_blocking(move || writer.join().unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+/// How many blocks the core has, and the error: its code, the failed root and the failed item.
+type Answered = (u64, Option<(ErrorCode, Vec<u8>, Option<Failed>)>);
+
+fn result(answer: &pb::ImportBatchResponseBody) -> Answered {
+    let item = answer.failed_item.as_ref().map(|failed| failed.item);
+    let Some(error) = &answer.error else {
+        assert_eq!((&answer.failed_root, item), (&vec![], None));
+        return (answer.imported, None);
+    };
+    let item = item.expect("an error has a failed item");
+    let failed = (error.code(), answer.failed_root.clone(), item);
+    (answer.imported, Some(failed))
+}
+
+/// The blocks of the devnet export after genesis, and a core on its genesis at slot 16 that
+/// keeps its imports in `dir`.
+fn devnet(dir: &Path) -> (Vec<Block>, Core, ChainConfig, Arc<WriterEnv>) {
+    let blocks: Vec<Block> = (1..=16).filter(|s| *s != 3).map(export_block).collect();
+    let f = fixture();
+    let clock = SetClock::at(slot_start(&f, 16));
+    let (files, _) = FileSet::open(dir).unwrap();
+    let env = open_env(dir);
+    let store = store_with_anchor(&env, files, &export_block(0), &f.config);
+    let core = f.core.with_clock(clock.clock()).with_import_store(store);
+    (blocks, core, f.config, env)
+}
+
+/// The blocks that `dir` has a record of, in order.
+fn recorded(dir: &Path) -> Vec<[u8; 32]> {
+    let (_, loaded) = FileSet::open(dir).unwrap();
+    loaded.imports.iter().map(|record| record.root).collect()
+}
+
+/// #1581: the first block that fails stops the batch. The answer has its index and its root, the
+/// blocks before it stay committed, and the one after it is not imported. The same batch without
+/// the fault then imports to its end: a block that is already committed counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_stops_at_first_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (blocks, core, config, _env) = devnet(dir.path());
+    let good = &blocks[..4];
+    let mut bad = good.to_vec();
+    bad[2].message.state_root = Root::repeat_byte(0x66);
+    let roots: Vec<Root> = good.iter().map(|b| b.message.tree_hash_root()).collect();
+    let bad_root = bad[2].message.tree_hash_root();
+
+    let mut batches = Batches::new(core, config, FakeVerify::new(Answer::Valid)).await;
+    let body = batches.blocks(&bad);
+    let answer = batches.import(body).await;
+    let failed = (
+        ErrorCode::Invalid,
+        bad_root.to_vec(),
+        Some(Failed::Block(2)),
+    );
+    assert_eq!(result(&answer), (2, Some(failed)));
+
+    let body = batches.blocks(good);
+    let answer = batches.import(body).await;
+    assert_eq!(result(&answer), (4, None));
+    let core = batches.into_core().await;
+    assert_eq!(core.head().block_root, roots[3]);
+    assert!(!core.is_committed(&bad_root));
+    drop(core);
+    let want: Vec<[u8; 32]> = roots.iter().map(|root| root.0).collect();
+    assert_eq!(recorded(dir.path()), want, "one record for each block");
+}
+
+/// The 15 blocks of the pinned minimal devnet export after genesis in one batch. It is a devnet,
+/// not the Sepolia segment of #1581.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_devnet_epoch_imports_through_the_import_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let (blocks, core, config, env) = devnet(dir.path());
+    let mut batches = Batches::new(core, config, FakeVerify::new(Answer::Valid)).await;
+    let body = batches.blocks(&blocks);
+    let answer = batches.import(body).await;
+    assert_eq!(result(&answer), (15, None), "{:?}", answer.error);
+    let core = batches.into_core().await;
+    let last = blocks.last().unwrap();
+    assert_eq!(core.head().block_root, last.message.tree_hash_root());
+    assert_eq!(core.head().state_root, last.message.state_root);
+    drop(core);
+    for block in &blocks {
+        let root = block.message.tree_hash_root();
+        assert_eq!(stored(&env, root), Some(block.as_ssz_bytes()));
+    }
+    assert_eq!(recorded(dir.path()).len(), 15);
+}
+
+/// A core where the payload `0x31` of the first block can verify, that block with its envelope,
+/// and a child on the FULL and one on the EMPTY node of it.
+async fn payloads(
+    el: &El,
+    data: DataAvailability,
+) -> (
+    Batches,
+    Block,
+    SignedExecutionPayloadEnvelope<Minimal>,
+    [Block; 2],
+) {
+    let f = fixture();
+    let (parent, post) = payload_block(&f, 0x31, 1);
+    let (full, _) = full_child(&f, &parent, &post, 0x32);
+    let (empty, _) = empty_child(&f.config, &parent, &post, 2, 0x33);
+    let envelope = envelope_of(&parent, &post, &f.config);
+    let core = ready(f.core, el).with_data_availability(Data(data));
+    let batches = Batches::new(core, f.config, FakeVerify::new(Answer::Valid)).await;
+    (batches, parent, envelope, [full, empty])
+}
+
+/// The envelope of a block goes to the core before the next block: a block on the FULL payload
+/// imports. The same batch again imports nothing twice, and has no error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_child_finds_the_payload_of_its_parent_verified() {
+    let el = El::start().await;
+    let (mut batches, parent, envelope, [full, _]) =
+        payloads(&el, DataAvailability::Available).await;
+    for _ in 0..2 {
+        let body = batches.blocks(&[parent.clone(), full.clone()]);
+        let body = batches.with_envelope(body, &envelope);
+        let answer = batches.import(body).await;
+        assert_eq!(result(&answer), (2, None), "{:?}", answer.error);
+        assert_eq!(el.new_payloads().len(), 1);
+    }
+    let core = batches.into_core().await;
+    assert_eq!(core.head().block_root, full.message.tree_hash_root());
+}
+
+/// A payload whose data is not there does not stop the chain: a block on the EMPTY node of its
+/// block imports. The answer still names the block of that envelope, with no proof against a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_that_fails_stops_no_block_and_is_reported() {
+    let el = El::start().await;
+    let (mut batches, parent, envelope, [_, empty]) =
+        payloads(&el, DataAvailability::Unavailable).await;
+    let body = batches.blocks(&[parent.clone(), empty.clone()]);
+    let body = batches.with_envelope(body, &envelope);
+    let answer = batches.import(body).await;
+    let failed = parent.message.tree_hash_root().to_vec();
+    let item = Some(Failed::PayloadEnvelope(0));
+    let want = (2, Some((ErrorCode::ResourceUnavailable, failed, item)));
+    assert_eq!(result(&answer), want, "{:?}", answer.error);
+    let core = batches.into_core().await;
+    assert_eq!(core.head().block_root, empty.message.tree_hash_root());
+}
+
+/// A block on the FULL payload of its parent gets no verdict if the envelope of the parent failed:
+/// the answer has the envelope, which is the cause, and the block to go on from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_that_stops_its_full_child_is_the_failed_item() {
+    let el = El::start().await;
+    let (mut batches, parent, envelope, [full, _]) =
+        payloads(&el, DataAvailability::Available).await;
+    let root = parent.message.tree_hash_root().to_vec();
+    let mut invalid = envelope.clone();
+    invalid.message.payload.gas_limit += 1;
+    let item = Some(Failed::PayloadEnvelope(0));
+
+    let body = batches.blocks(&[parent.clone(), full.clone()]);
+    let body = batches.with_envelope(body, &invalid);
+    let answer = batches.import(body).await;
+    let failed = (ErrorCode::Invalid, root, item);
+    assert_eq!(result(&answer), (1, Some(failed)), "{:?}", answer.error);
+
+    let body = batches.blocks(std::slice::from_ref(&full));
+    let mut body = batches.with_envelope(body, &envelope);
+    body.payload_envelopes[0].ssz.truncate(100);
+    let answer = batches.import(body).await;
+    let failed = (ErrorCode::SszDecode, vec![], item);
+    assert_eq!(result(&answer), (0, Some(failed)), "{:?}", answer.error);
+
+    let body = batches.blocks(std::slice::from_ref(&full));
+    let body = batches.with_envelope(body, &envelope);
+    let answer = batches.import(body).await;
+    assert_eq!(result(&answer), (1, None), "{:?}", answer.error);
+}
+
+/// The block `p` of slot 1, the block `empty` of slot 2 on its EMPTY node, and the block `full` of
+/// slot 3 on its FULL node. `ep` and `ee` are the envelopes of `p` and `empty`, and `bad` is `ep`
+/// with another gas limit, a proven violation.
+struct Fork {
+    p: Block,
+    empty: Block,
+    full: Block,
+    ep: SignedExecutionPayloadEnvelope<Minimal>,
+    ee: SignedExecutionPayloadEnvelope<Minimal>,
+    bad: SignedExecutionPayloadEnvelope<Minimal>,
+    post: el::State,
+}
+
+impl Fork {
+    fn new() -> (Self, Core, ChainConfig) {
+        let f = fixture();
+        let (p, post) = payload_block(&f, 0x31, 1);
+        let (empty, empty_post) = empty_child(&f.config, &p, &post, 2, 0x33);
+        let (full, _) = full_child_at(&f.config, &p, &post, 3, 0x34);
+        let ep = envelope_of(&p, &post, &f.config);
+        let ee = envelope_of(&empty, &empty_post, &f.config);
+        let mut bad = ep.clone();
+        bad.message.payload.gas_limit += 1;
+        let fork = Self {
+            p,
+            empty,
+            full,
+            ep,
+            ee,
+            bad,
+            post,
+        };
+        (fork, f.core, f.config)
+    }
+}
+
+/// A block on the FULL payload of `p` fails as the envelope of `p` failed. The answer has that
+/// envelope, wherever it is in the list and whatever other envelopes failed: ones of an unknown
+/// fork block, of a block in between, and a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_failed_item_is_the_envelope_of_the_parent() {
+    type Pick = fn(&Fork) -> Vec<SignedExecutionPayloadEnvelope<Minimal>>;
+    let cases: [(&str, bool, Pick, u32); 6] = [
+        (
+            "then a fork",
+            false,
+            |f| vec![f.bad.clone(), f.ee.clone()],
+            0,
+        ),
+        (
+            "out of order",
+            false,
+            |f| vec![f.ee.clone(), f.bad.clone()],
+            1,
+        ),
+        (
+            "twice, then a fork",
+            false,
+            |f| vec![f.bad.clone(), f.bad.clone(), f.ee.clone()],
+            0,
+        ),
+        ("a block in between", true, |f| vec![f.bad.clone()], 0),
+        (
+            "a block in between that fails too",
+            true,
+            |f| {
+                let mut other = f.ee.clone();
+                other.message.payload.gas_limit += 1;
+                vec![f.bad.clone(), other]
+            },
+            0,
+        ),
+        (
+            "a block in between, out of order",
+            true,
+            |f| vec![f.ee.clone(), f.bad.clone()],
+            1,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, between, pick, at) in cases {
+        let el = El::start().await;
+        let (fork, core, config) = Fork::new();
+        let verify = FakeVerify::new(Answer::Valid);
+        let mut batches = Batches::new(ready(core, &el), config, verify).await;
+        let mut blocks = vec![fork.p.clone(), fork.full.clone()];
+        if between {
+            blocks.insert(1, fork.empty.clone());
+        }
+        let imported = blocks.len() as u64 - 1;
+        let mut body = batches.blocks(&blocks);
+        for envelope in pick(&fork) {
+            body = batches.with_envelope(body, &envelope);
+        }
+        let answer = batches.import(body).await;
+        let root = fork.p.message.tree_hash_root().to_vec();
+        let failed = (ErrorCode::Invalid, root, Some(Failed::PayloadEnvelope(at)));
+        let want = (imported, Some(failed));
+        if result(&answer) != want {
+            wrong.push((name, answer.imported, answer.failed_item, answer.error));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same if the EL finds the payload INVALID, and if the envelope does not decode: that one has
+/// no root, and is found by the slot of its wire envelope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_envelope_of_the_parent_is_found_by_its_payload_or_its_slot() {
+    let mut wrong = Vec::new();
+    for decodes in [true, false] {
+        let el = El::start().await;
+        let (fork, core, config) = Fork::new();
+        el.answer(hash(0x31), invalid_on(&fork.post));
+        let verify = FakeVerify::new(Answer::Valid);
+        let mut batches = Batches::new(ready(core, &el), config, verify).await;
+        let body = batches.blocks(&[fork.p.clone(), fork.full.clone()]);
+        let body = batches.with_envelope(body, &fork.ep);
+        let mut body = batches.with_envelope(body, &fork.ee);
+        let (code, root) = if decodes {
+            (ErrorCode::Invalid, fork.p.message.tree_hash_root().to_vec())
+        } else {
+            body.payload_envelopes[0].ssz.truncate(100);
+            (ErrorCode::SszDecode, vec![])
+        };
+        let answer = batches.import(body).await;
+        let failed = (code, root, Some(Failed::PayloadEnvelope(0)));
+        if result(&answer) != (1, Some(failed)) {
+            wrong.push((decodes, answer.imported, answer.failed_item, answer.error));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A block that fails for another reason than the payload of its parent is the failed item, also
+/// after a failed envelope: no verdict of cl-verify, and an import that did not reach the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_that_fails_on_its_own_is_the_failed_item() {
+    let mut wrong = Vec::new();
+    for lost in [false, true] {
+        let el = El::start().await;
+        let (fork, core, config) = Fork::new();
+        let dir = tempfile::tempdir().unwrap();
+        let (files, _) = FileSet::open(dir.path()).unwrap();
+        let env = open_env(dir.path());
+        let commits = AtomicUsize::new(0);
+        let store = store_with_anchor(&env, files, &export_block(0), &config)
+            .with_before_commit(move || lost && commits.fetch_add(1, Ordering::SeqCst) == 1);
+        let core = ready(core.with_import_store(store), &el)
+            .with_data_availability(Data(DataAvailability::Unavailable));
+        // The block of slot 1 takes two calls, and its envelope none.
+        let third = if lost { Answer::Valid } else { Answer::Never };
+        let verify = FakeVerify::answers(vec![Answer::Valid, Answer::Valid, third]);
+        let mut batches = Batches::new(core, config, verify).await;
+        let body = batches.blocks(&[fork.p.clone(), fork.empty.clone()]);
+        let body = batches.with_envelope(body, &fork.ep);
+        let answer = batches.import(body).await;
+        let root = fork.empty.message.tree_hash_root().to_vec();
+        let failed = (ErrorCode::ResourceUnavailable, root, Some(Failed::Block(1)));
+        if result(&answer) != (1, Some(failed)) {
+            wrong.push((lost, answer.imported, answer.failed_item, answer.error));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A batch of envelopes only: `imported` is the number of blocks, 0, with an error and without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_of_envelopes_only_names_the_one_that_failed() {
+    let el = El::start().await;
+    let (mut batches, parent, envelope, _) = payloads(&el, DataAvailability::Available).await;
+    let root = parent.message.tree_hash_root().to_vec();
+    let body = batches.with_envelope(Default::default(), &envelope);
+    let answer = batches.import(body).await;
+    let item = Some(Failed::PayloadEnvelope(0));
+    let failed = (ErrorCode::NotFound, root, item);
+    assert_eq!(result(&answer), (0, Some(failed)), "{:?}", answer.error);
+
+    let body = batches.blocks(&[parent]);
+    assert_eq!(result(&batches.import(body).await), (1, None));
+    for _ in 0..2 {
+        let body = batches.with_envelope(Default::default(), &envelope);
+        assert_eq!(result(&batches.import(body).await), (0, None));
+    }
+}
+
+/// Only a proven violation has a code that blames a peer. Nothing here is imported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_proven_violation_blames_a_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (blocks, core, config, _env) = devnet(dir.path());
+    let mut batches = Batches::new(core, config, FakeVerify::new(Answer::Never)).await;
+    let first = &blocks[..1];
+    let root = first[0].message.tree_hash_root().to_vec();
+    let orphan = &blocks[1..2];
+    let orphan_root = orphan[0].message.tree_hash_root().to_vec();
+    let unavailable = ErrorCode::ResourceUnavailable;
+
+    let mut cases = Vec::new();
+    cases.push(("no verdict", batches.blocks(first), unavailable, root));
+    let body = batches.blocks(orphan);
+    cases.push(("an unknown parent", body, ErrorCode::NotFound, orphan_root));
+    let mut body = batches.blocks(first);
+    body.blocks[0].ssz.truncate(200);
+    cases.push(("no block", body, ErrorCode::SszDecode, vec![]));
+    let mut body = batches.blocks(first);
+    body.blocks[0].slot = 2;
+    cases.push(("another slot", body, unavailable, vec![]));
+    let mut body = batches.blocks(first);
+    body.blocks[0].fork_digest = vec![0; 4];
+    cases.push((
+        "another digest",
+        body,
+        ErrorCode::ForkDigestMismatch,
+        vec![],
+    ));
+    let mut body = batches.blocks(first);
+    body.blocks[0].payload_type = PayloadType::SignedVoluntaryExit as i32;
+    cases.push(("another type", body, unavailable, vec![]));
+    let mut body = batches.blocks(first);
+    body.blocks[0].payload_type = 99;
+    cases.push(("an unknown type", body, unavailable, vec![]));
+    for (name, body, code, root) in cases {
+        let answer = batches.import(body).await;
+        let failed = (code, root, Some(Failed::Block(0)));
+        assert_eq!(result(&answer), (0, Some(failed)), "{name}");
+    }
+    let mut backfill = batches.blocks(first);
+    backfill.backfill = true;
+    let mut columns = batches.blocks(first);
+    columns.data_columns = vec![batches.wire(PayloadType::DataColumnSidecar, 1, vec![1])];
+    let only = pb::ImportBatchRequestBody {
+        data_columns: vec![batches.wire(PayloadType::DataColumnSidecar, 1, vec![1])],
+        ..Default::default()
+    };
+    let column = Some(Failed::DataColumn(0));
+    for (name, body, item) in [
+        ("backfill", backfill, None),
+        ("data columns", columns, column),
+        ("data columns only", only, column),
+    ] {
+        let answer = batches.import(body).await;
+        let failed = (unavailable, vec![], item);
+        assert_eq!(result(&answer), (0, Some(failed)), "{name}");
+    }
+    let core = batches.into_core().await;
+    assert_eq!(core.pre_states(), 1);
+    drop(core);
+    assert!(recorded(dir.path()).is_empty());
+}
+
+/// A core that halted takes no block, also not one that it has: no proof against a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_halted_core_blames_no_peer() {
+    let chain = Chain::new(|_| ());
+    let block = chain.block(1, requests(vec![]), true);
+    let dir = tempfile::tempdir().unwrap();
+    let (files, _) = FileSet::open(dir.path()).unwrap();
+    let store = chain
+        .store(&open_env(dir.path()), files)
+        .with_before_commit(|| true);
+    let verify = Verify::new(Deposit::Valid);
+    let core = chain.core(store, &verify);
+    let mut batches = Batches::new(core, chain.config.clone(), verify).await;
+    for block in [block.clone(), chain.anchor.clone()] {
+        let body = batches.blocks(std::slice::from_ref(&block));
+        let answer = batches.import(body).await;
+        assert_eq!(answer.imported, 0);
+        let error = answer.error.unwrap();
+        assert_eq!(error.code(), ErrorCode::ResourceUnavailable);
+        assert!(error.detail.contains("did not reach the disk"), "{error:?}");
+    }
+}
+
+/// A batch that breaks the contract fails the stream, and a stop ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_request_rules_fail_the_stream() {
+    let start = || async {
+        let f = fixture();
+        Batches::new(f.core, f.config, FakeVerify::new(Answer::Valid)).await
+    };
+    let tagged = |batches: &Batches| pb::ImportBatchRequestBody {
+        request_id: 1,
+        generation: batches.out.generation().get(),
+        ..Default::default()
+    };
+    type Edit = fn(&mut pb::ImportBatchRequestBody);
+    let edits: [Edit; 5] = [
+        |body| body.request_id = 0,
+        |body| body.generation ^= 1,
+        |body| body.batch_id = vec![0; 33],
+        |body| body.blocks = vec![Wire::default(); MAX_BATCH_BLOCKS + 1],
+        |body| body.payload_envelopes = vec![Wire::default(); MAX_BATCH_BLOCKS + 1],
+    ];
+    for edit in edits {
+        let mut batches = start().await;
+        let mut body = tagged(&batches);
+        edit(&mut body);
+        let envelopes = body.blocks.iter_mut().chain(&mut body.payload_envelopes);
+        for (wire, seq) in envelopes.zip(1..) {
+            wire.seq = seq;
+            wire.payload_type = PayloadType::SignedBeaconBlock as i32;
+        }
+        batches.seq = 0;
+        batches.refused(body).await;
+    }
+    let mut batches = start().await;
+    let body = batches.blocks(&[]);
+    assert_eq!(result(&batches.import(body).await), (0, None));
+    let again = tagged(&batches);
+    batches.refused(again).await;
+
+    let mut batches = start().await;
+    batches.stop.send(true).unwrap();
+    let status = batches.next().await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
 }

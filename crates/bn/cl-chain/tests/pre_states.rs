@@ -197,7 +197,7 @@ async fn a_committed_child_makes_its_parent_the_most_recent() {
 }
 
 #[tokio::test]
-async fn an_evicted_committed_block_again_is_ignored_and_the_head_stays() {
+async fn an_evicted_committed_block_again_changes_nothing_and_the_head_stays() {
     let (core, first, _, siblings) = full_core().await;
     let first_root = first.message.tree_hash_root();
     // One more commit removes the least recently used pre-state: the one of the first block.
@@ -218,10 +218,8 @@ async fn an_evicted_committed_block_again_is_ignored_and_the_head_stays() {
         .unwrap();
     assert_eq!(head.block_root, *highest);
     let (outcome, core, verify) = import_one(core, first, Answer::Valid).await;
-    assert!(
-        matches!(outcome, Outcome::Ignored(_)),
-        "a committed block must be IGNORE after its pre-state is gone: {outcome:?}"
-    );
+    let block_root = first_root;
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     assert!(
         verify.calls().is_empty(),
         "a committed block must not run the transition again"

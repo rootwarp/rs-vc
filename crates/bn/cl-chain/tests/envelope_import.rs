@@ -78,7 +78,11 @@ async fn a_valid_answer_verifies_the_payload_and_a_block_on_it_commits() {
     // Its payload is not verified yet: a block on it is IGNORE, before cl-verify.
     let calls = verify.calls().len();
     let (outcome, core) = step(core, Item::Block(Box::new(c.clone())), &verify).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let unverified = Outcome::ParentPayloadUnverified {
+        parent_root: root(&p),
+        parent_slot: 1,
+    };
+    assert_eq!(outcome, unverified);
     assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
 
     let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
@@ -115,10 +119,11 @@ async fn a_valid_answer_verifies_the_payload_and_a_block_on_it_commits() {
             state_root: c.message.state_root
         }
     );
-    // The same envelope again: IGNORE, with no VerifyBls call and no newPayload.
+    // The same envelope again: nothing changes, with no VerifyBls call and no newPayload.
     let calls = verify.calls().len();
     let (outcome, _) = step(core, envelope(&config, &p, &post), &verify).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let block_root = root(&p);
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     assert_eq!(verify.calls().len(), calls);
     assert_eq!(el.new_payloads().len(), 1);
 }
@@ -263,7 +268,8 @@ async fn an_optimistic_payload_is_not_checked_again_by_its_envelope() {
     let before = observe(&core, &roots);
     let calls = verify.calls().len();
     let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let block_root = root(&p);
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
     assert_eq!(el.new_payloads(), vec![hash(0x56)], "no second newPayload");
     let statuses = core.execution_statuses();
@@ -719,10 +725,8 @@ async fn an_envelope_without_its_block_its_data_or_an_engine_is_ignored_before_c
     );
     let core = ready(core, &el);
     let (outcome, core) = step(core, envelope(&config, &unknown, &unknown_post), &verify).await;
-    assert!(
-        matches!(outcome, Outcome::Ignored(_)),
-        "not committed: {outcome:?}"
-    );
+    let block_root = root(&unknown);
+    assert_eq!(outcome, Outcome::UnknownBlock { block_root });
     assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
     assert!(el.new_payloads().is_empty(), "no newPayload");
     assert_eq!(observe(&core, &roots), before);
@@ -1003,7 +1007,10 @@ async fn each_refused_path_leaves_the_core_state_as_it_was() {
         let before = observe(&core, &roots);
         let (outcome, next) = step(core, item, &FakeVerify::new(answer)).await;
         assert!(
-            matches!(outcome, Outcome::Ignored(_) | Outcome::InvalidEnvelope(_)),
+            matches!(
+                outcome,
+                Outcome::Ignored(_) | Outcome::UnknownBlock { .. } | Outcome::InvalidEnvelope(_)
+            ),
             "{what}: {outcome:?}"
         );
         assert_eq!(observe(&next, &roots), before, "{what}");

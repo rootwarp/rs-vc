@@ -40,7 +40,8 @@ use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 /// The most deposit verdicts that the chain core keeps \[est\], about 1 MiB. One import needs
-/// at most 64 for the parent payload and 16 for each epoch boundary. Past it, the oldest goes.
+/// at most 64 for the parent payload and 16 for each epoch boundary. Past it, the oldest goes,
+/// but no verdict that the running import needs.
 pub const MAX_DEPOSIT_VERDICTS: usize = 8_192;
 
 /// The verdicts of one [`DepositVerifier::verify_deposits`] call.
@@ -124,18 +125,27 @@ impl DepositVerdicts {
 
     /// Gets the verdict of each of `sets` that is missing, by `deadline`: at most
     /// [`MAX_INLINE_KEYS`] sets in each call, on `runtime`. The calling thread waits for them.
+    ///
+    /// Each verdict of `sets` is there until the next fetch, also if there are more of them than
+    /// the bound: the import of this fetch needs them all.
     pub(crate) fn fetch(&mut self, sets: Vec<SignatureSet>, runtime: &Handle, deadline: Instant) {
-        let mut listed = HashSet::new();
+        // The needed ones go last in the order, so that the older ones go first.
+        let mut listed: HashSet<Key> = sets.iter().map(key).collect();
+        let room = self.max.max(listed.len());
+        let (needed, mut order): (VecDeque<_>, VecDeque<_>) =
+            self.order.drain(..).partition(|key| listed.contains(key));
+        order.extend(needed);
+        self.order = order;
         let mut ask = Vec::new();
         for set in sets {
             let key = key(&set);
-            if self.verdicts.contains_key(&key) || !listed.insert(key) {
+            if self.verdicts.contains_key(&key) || !listed.remove(&key) {
                 continue;
             }
             if decodes(&set) {
                 ask.push(set);
             } else {
-                self.keep(key, false);
+                self.keep(key, false, room);
             }
         }
         let Some(verifier) = self.verifier.clone() else {
@@ -149,19 +159,21 @@ impl DepositVerdicts {
             }
             for (set, answer) in batch.iter().zip(answers) {
                 match answer {
-                    BlsOutcome::Valid => self.keep(key(set), true),
-                    BlsOutcome::Invalid => self.keep(key(set), false),
+                    BlsOutcome::Valid => self.keep(key(set), true, room),
+                    BlsOutcome::Invalid => self.keep(key(set), false, room),
                     BlsOutcome::NoVerdict(why) => tracing::warn!(%why, "no deposit verdict"),
                 }
             }
         }
     }
 
-    fn keep(&mut self, key: Key, valid: bool) {
-        if self.order.len() >= self.max {
-            if let Some(oldest) = self.order.pop_front() {
-                self.verdicts.remove(&oldest);
-            }
+    /// Keeps a verdict, and at most `room` of them.
+    fn keep(&mut self, key: Key, valid: bool, room: usize) {
+        while self.order.len() >= room {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.verdicts.remove(&oldest);
         }
         self.order.push_back(key);
         self.verdicts.insert(key, valid);
@@ -296,10 +308,35 @@ mod tests {
         let mut verdicts = DepositVerdicts::new(2);
         let fake = fake(BlsOutcome::Invalid, 0);
         let sets: Vec<_> = (0..3).map(|n| set(n, IDENTITY)).collect();
-        fetch(&mut verdicts, &fake, sets.clone());
+        for set in &sets {
+            fetch(&mut verdicts, &fake, vec![set.clone()]);
+        }
         assert!(verdicts.verdict(&sets[0]).is_err());
         assert_eq!(verdicts.verdict(&sets[1]), Ok(false));
         assert_eq!(verdicts.verdict(&sets[2]), Ok(false));
         assert_eq!(verdicts.verdicts.len(), 2);
+    }
+
+    /// A fetch must not push out a verdict that the same import needs: one that it just got, or
+    /// one that was there before it. The next fetch is back at the bound.
+    #[test]
+    fn a_fetch_keeps_each_verdict_that_it_needs() {
+        let fake = fake(BlsOutcome::Valid, 0);
+        let mut verdicts = DepositVerdicts::new(2);
+        fetch(
+            &mut verdicts,
+            &fake,
+            vec![set(0, IDENTITY), set(9, IDENTITY)],
+        );
+        let needed: Vec<_> = (0..4).map(|n| set(n, IDENTITY)).collect();
+        fetch(&mut verdicts, &fake, needed.clone());
+        for set in &needed {
+            assert!(verdicts.verdict(set).is_ok(), "{:?}", set.signing_root());
+        }
+        assert!(verdicts.verdict(&set(9, IDENTITY)).is_err(), "the oldest");
+
+        fetch(&mut verdicts, &fake, vec![set(5, IDENTITY)]);
+        assert!(verdicts.verdict(&set(5, IDENTITY)).is_ok());
+        assert_eq!((verdicts.verdicts.len(), verdicts.order.len()), (2, 2));
     }
 }

@@ -146,13 +146,13 @@ pub(crate) fn validate_place(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePe
     })
 }
 
-/// The status a `Validate` stream ends with when cl-chain stops.
-fn stopping() -> Status {
+/// The status a `Validate` or `ImportBatch` stream ends with when cl-chain stops.
+pub(crate) fn stopping() -> Status {
     Status::unavailable("cl-chain is stopping")
 }
 
 /// Waits until `stop` turns true or its sender is dropped.
-async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|stopped| *stopped).await);
 }
 

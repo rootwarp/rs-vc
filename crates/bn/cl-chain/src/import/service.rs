@@ -1,0 +1,536 @@
+//! `ImportService/ImportBatch`: cl-sync hands over blocks in batches, and gets one answer for each
+//! batch. One stream goes like this:
+//!
+//! 1. **The hellos**, as on a `Validate` stream ([`crate::gossip::server`]): cl-sync's hello is
+//!    checked, then ours goes out with a fresh server generation.
+//! 2. **Each batch.** The contract layer checks the frame, `Envelope.seq`, and the payload type and
+//!    fork digest of each envelope. Then the batch must have a `request_id` above the one before
+//!    it, the stream's generation, a `batch_id` of at most 32 bytes, and at most
+//!    [`MAX_BATCH_BLOCKS`] blocks and as many payload envelopes. Else the stream fails with
+//!    `ERROR_CODE_CONTRACT_VIOLATION`, and nothing of the batch is imported.
+//! 3. **The blocks**, in the order of the batch, which is the order of their slots. Each one is
+//!    decoded by the fork of its slot and goes to the chain core alone. The next one waits for its
+//!    answer, so a batch has one block at most in the queue of the core. The first block that
+//!    fails stops the batch.
+//! 4. **The payload envelopes.** An envelope goes to the core before the first block of a later
+//!    slot (B0, E0, B1, E1), or after the last block. So a block on the FULL payload of its parent
+//!    finds it verified. An envelope that fails does not stop the batch: a block on the EMPTY node
+//!    of its parent needs no payload, and the chain goes on without a payload that nobody reveals.
+//! 5. **The answer**, with the fence of the batch and one credit, also on an error. So cl-sync
+//!    always has a credit or a batch in flight. The next batch is read after the answer.
+//!
+//! # The answer
+//!
+//! `imported` counts the blocks that the core has: imported now, or before. So a batch that comes
+//! again goes on where it stopped. Each of them is on disk with its import record
+//! ([`crate::import`]). `failed_item` says what the error is about, and the comments of
+//! `import.proto` say what cl-sync does then:
+//!
+//! | `failed_item` | `imported` | `failed_root` |
+//! |---|---|---|
+//! | a block | its index | the block |
+//! | an envelope, and the next block needs its payload | the index of that block | the block of the envelope |
+//! | the first envelope that failed, and each block imported | the number of blocks | the block of the envelope |
+//! | a data column, or nothing: the batch is refused | 0 | empty |
+//!
+//! `failed_root` is empty if the object does not decode.
+//!
+//! The second row is only for a block that the core refused as
+//! [`Outcome::ParentPayloadUnverified`], and the envelope is the first failed one of that parent,
+//! from anywhere in the batch. An envelope that does not decode names no block, so it counts as the
+//! one of the parent if no other failed envelope does and its `Envelope.slot` is the slot of the
+//! parent. In each other case the failed item is the block.
+//!
+//! **The code of an error says if a peer is at fault.** `ERROR_CODE_INVALID` and
+//! `ERROR_CODE_SSZ_DECODE` are proven spec violations (REJECT). Each other code is no verdict
+//! (IGNORE): `ERROR_CODE_NOT_FOUND` for a parent, or a block of an envelope, that the core never
+//! had, `ERROR_CODE_FORK_DIGEST_MISMATCH` for an object that is not decoded,
+//! `ERROR_CODE_OVERLOADED` for a full queue, and `ERROR_CODE_RESOURCE_UNAVAILABLE` for the rest,
+//! such as no verdict of cl-verify, or a core that halted.
+//!
+//! # Not served yet
+//!
+//! A batch with `backfill` (#1582) or with `data_columns` (no column import of cl-chain takes
+//! them) gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is imported. `Bootstrap` and
+//! `GetChainStatus` are stubs.
+
+use crate::core::{CoreSender, Outcome, Served, SubmitError};
+use crate::gossip::server::{stopped, stopping};
+use consensus_types::caps::ObjectKind;
+use consensus_types::codec::{decode, DecodeError, Object};
+use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::gloas;
+use consensus_types::primitives::{Root, Slot};
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
+use ipc::envelope::EnvelopeError;
+use ipc::error::wire_error;
+use ipc::fence::{check_request, FencedRequest, FencedResult};
+use ipc::frame::{Inbound, OutFrame};
+use ipc::hello::stream_hello;
+use ipc::stub::StubStream;
+use ipc::{ContractError, Link};
+use pb::import_failed_item::Item;
+use pb::import_service_server::{ImportService, ImportServiceServer};
+use state_transition::Preset;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+use tree_hash::TreeHash;
+
+/// The most blocks of a batch, and the most payload envelopes: `MAX_REQUEST_BLOCKS_DENEB`, the
+/// most blocks of one req/resp answer.
+pub const MAX_BATCH_BLOCKS: usize = 128;
+
+/// The most bytes of `ImportBatchRequestBody.batch_id`.
+const MAX_BATCH_ID_BYTES: usize = 32;
+
+/// The largest `ImportBatch` request frame that cl-chain decodes \[est\]: six objects of
+/// `MAX_PAYLOAD_SIZE` (10 MiB). cl-sync splits a range with larger blocks.
+pub const MAX_IMPORT_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// The `ImportBatch` streams open at once at most \[est\]: cl-sync holds one, and a reconnect may
+/// briefly hold a second.
+pub const MAX_IMPORT_STREAMS: usize = 2;
+
+/// The credits of each answer: one more batch.
+const CREDITS: u32 = 1;
+
+/// `ethswarm.chain.v1.ImportService` with `ImportBatch` served by a chain core. The rest are stubs
+/// (contract checks, then `UNIMPLEMENTED`).
+pub struct ImportServer<E: Preset> {
+    importer: Importer<E>,
+    stop: watch::Receiver<bool>,
+    /// A place per open `ImportBatch` stream ([`MAX_IMPORT_STREAMS`]).
+    places: Arc<Semaphore>,
+}
+
+impl<E: Preset> ImportServer<E> {
+    /// A server that holds each stream to `link` and imports into `core`. Each stream ends with
+    /// `UNAVAILABLE` when `stop` turns true or its sender is dropped.
+    #[must_use]
+    pub fn new(link: Link, core: CoreSender<E>, stop: watch::Receiver<bool>) -> Self {
+        Self {
+            importer: Importer { link, core },
+            stop,
+            places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
+        }
+    }
+
+    /// The tonic service. It decodes request frames of up to [`MAX_IMPORT_REQUEST_BYTES`].
+    #[must_use]
+    pub fn into_service(self) -> ImportServiceServer<Self> {
+        ImportServiceServer::new(self).max_decoding_message_size(MAX_IMPORT_REQUEST_BYTES)
+    }
+}
+
+#[tonic::async_trait]
+impl<E: Preset> ImportService for ImportServer<E> {
+    async fn bootstrap(
+        &self,
+        request: Request<pb::BootstrapRequest>,
+    ) -> Result<Response<pb::BootstrapResponse>, Status> {
+        let r = request.get_ref();
+        let parts = r.state.iter().chain(&r.block).chain(&r.payload_envelope);
+        ipc::stub::unary(&self.importer.link, "bootstrap", &parts.collect::<Vec<_>>())
+    }
+
+    async fn get_chain_status(
+        &self,
+        _: Request<pb::GetChainStatusRequest>,
+    ) -> Result<Response<pb::GetChainStatusResponse>, Status> {
+        ipc::stub::unary(&self.importer.link, "get_chain_status", &[])
+    }
+
+    type ImportBatchStream = StubStream<pb::ImportBatchResponse>;
+
+    /// If cl-sync drops the stream, the import that runs stops at the next check of the core.
+    async fn import_batch(
+        &self,
+        request: Request<Streaming<pb::ImportBatchRequest>>,
+    ) -> Result<Response<Self::ImportBatchStream>, Status> {
+        let place = Arc::clone(&self.places).try_acquire_owned().map_err(|_| {
+            Status::resource_exhausted(format!(
+                "{MAX_IMPORT_STREAMS} ImportBatch streams are open already"
+            ))
+        })?;
+        let (importer, mut stop) = (self.importer.clone(), self.stop.clone());
+        let (tx, rx) = mpsc::channel(1);
+        ipc::spawn_in_span(async move {
+            let _place = place;
+            let served = tokio::select! {
+                served = importer.serve(request.into_inner(), &tx) => served,
+                () = stopped(&mut stop) => Err(stopping()),
+                () = tx.closed() => return,
+            };
+            if let Err(status) = served {
+                let _ = tx.send(Err(status)).await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+/// Why a batch has an error: its code, the item that it is about (`None` for the whole batch), and
+/// the block of that item if its root is known.
+struct Failure {
+    item: Option<Item>,
+    /// The parent, and its slot, whose payload the block needs: it is not verified.
+    needs: Option<(Root, Slot)>,
+    root: Option<Root>,
+    code: ErrorCode,
+    why: String,
+}
+
+/// No verdict and no proof (IGNORE).
+fn no_verdict(why: impl Into<String>) -> Failure {
+    Failure {
+        item: None,
+        needs: None,
+        root: None,
+        code: ErrorCode::ResourceUnavailable,
+        why: why.into(),
+    }
+}
+
+/// What serves the batches of a stream.
+struct Importer<E: Preset> {
+    link: Link,
+    core: CoreSender<E>,
+}
+
+impl<E: Preset> Clone for Importer<E> {
+    fn clone(&self) -> Self {
+        Self {
+            link: self.link.clone(),
+            core: self.core.clone(),
+        }
+    }
+}
+
+impl Failure {
+    fn of(self, item: Item) -> Self {
+        Self {
+            item: Some(item),
+            ..self
+        }
+    }
+}
+
+impl<E: Preset> Importer<E> {
+    /// The frames of one stream, into `tx`, until cl-sync closes its side. `Err` is the status that
+    /// the stream ends with.
+    async fn serve(
+        &self,
+        requests: Streaming<pb::ImportBatchRequest>,
+        tx: &mpsc::Sender<Result<pb::ImportBatchResponse, Status>>,
+    ) -> Result<(), Status> {
+        let link = &self.link;
+        let mut guarded = link
+            .open(Inbound::new(requests))
+            .await
+            .map_err(|e| e.to_status())?;
+        let (generation, ours) = stream_hello(&link.local()).map_err(|e| e.to_status())?;
+        let mut last_id = 0;
+        let mut frame = pb::ImportBatchResponse::hello(ours);
+        while tx.send(Ok(frame)).await.is_ok() {
+            let Some(accepted) = guarded.body().await.map_err(|e| e.to_status())? else {
+                return Ok(());
+            };
+            let batch = accepted.body;
+            check_batch(&batch, last_id)
+                .and_then(|()| check_request(&batch, generation))
+                .map_err(|e| link.fail(&e))?;
+            last_id = batch.request_id;
+            let dropped = accepted.dropped.into_iter().collect();
+            frame = pb::ImportBatchResponse::body(self.answer(batch, dropped).await);
+        }
+        Ok(())
+    }
+
+    /// The fenced answer to `batch`, whose envelopes at the `dropped` indexes are not to be used.
+    async fn answer(
+        &self,
+        mut batch: pb::ImportBatchRequestBody,
+        dropped: HashMap<usize, EnvelopeError>,
+    ) -> pb::ImportBatchResponseBody {
+        let fences = batch.result_fences();
+        let mut answer = pb::ImportBatchResponseBody {
+            batch_id: std::mem::take(&mut batch.batch_id),
+            request_id: batch.request_id,
+            credits: CREDITS,
+            ..Default::default()
+        };
+        if let Err(failure) = self.import(batch, dropped, &mut answer.imported).await {
+            tracing::warn!(
+                code = failure.code.as_str_name(),
+                why = failure.why,
+                imported = answer.imported,
+                "an import batch failed"
+            );
+            answer.failed_root = failure.root.map(|root| root.to_vec()).unwrap_or_default();
+            answer.failed_item = Some(pb::ImportFailedItem { item: failure.item });
+            answer.error = Some(wire_error(failure.code, failure.why));
+        }
+        answer.stamp(&fences);
+        answer
+    }
+
+    /// Imports the blocks and the payload envelopes of `batch` (see the module docs, steps 3 and
+    /// 4), and counts the blocks in `imported`.
+    async fn import(
+        &self,
+        batch: pb::ImportBatchRequestBody,
+        mut dropped: HashMap<usize, EnvelopeError>,
+        imported: &mut u64,
+    ) -> Result<(), Failure> {
+        if batch.backfill {
+            return Err(no_verdict("no backfill import yet"));
+        }
+        if !batch.data_columns.is_empty() {
+            return Err(no_verdict("no import of data columns yet").of(Item::DataColumn(0)));
+        }
+        // The contract layer counts the payload envelopes after the blocks.
+        let mut payloads: VecDeque<_> = batch
+            .payload_envelopes
+            .into_iter()
+            .zip(0u32..)
+            .map(|(wire, at)| {
+                let dropped = dropped.remove(&(batch.blocks.len() + at as usize));
+                (at, wire, dropped)
+            })
+            .collect();
+        let mut failed = Vec::new();
+        for (at, wire) in (0u32..).zip(batch.blocks) {
+            let (before, rest) = payloads
+                .into_iter()
+                .partition(|(_, payload, _)| payload.slot < wire.slot);
+            payloads = rest;
+            self.import_payloads(before, &mut failed).await;
+            let dropped = dropped.remove(&(at as usize));
+            if let Err(failure) = self.import_block(&wire, dropped).await {
+                let cause = failure.needs.and_then(|parent| envelope_of(parent, failed));
+                return Err(cause.unwrap_or_else(|| failure.of(Item::Block(at))));
+            }
+            *imported += 1;
+        }
+        self.import_payloads(payloads, &mut failed).await;
+        failed
+            .into_iter()
+            .next()
+            .map_or(Ok(()), |(_, first)| Err(first))
+    }
+
+    async fn import_block(
+        &self,
+        wire: &Envelope,
+        dropped: Option<EnvelopeError>,
+    ) -> Result<(), Failure> {
+        let block = self.block(wire, dropped)?;
+        let root = block.message.tree_hash_root();
+        core_answer(self.core.import(block), root).await
+    }
+
+    /// Sends each of `payloads` to the core, one at a time, and waits for its answer. Decoded one
+    /// at a time too: an envelope can take many times its size in memory. Each
+    /// failure goes to `failed`, with the slot of its wire envelope.
+    async fn import_payloads(
+        &self,
+        payloads: VecDeque<(u32, Envelope, Option<EnvelopeError>)>,
+        failed: &mut Vec<(Slot, Failure)>,
+    ) {
+        for (at, wire, dropped) in payloads {
+            let imported = match self.payload(&wire, dropped) {
+                Ok(payload) => {
+                    let root = payload.message.beacon_block_root;
+                    core_answer(self.core.envelope(payload), root).await
+                }
+                Err(failure) => Err(failure),
+            };
+            if let Err(failure) = imported {
+                tracing::warn!(
+                    slot = wire.slot,
+                    why = failure.why,
+                    "a payload envelope failed"
+                );
+                failed.push((wire.slot, failure.of(Item::PayloadEnvelope(at))));
+            }
+        }
+    }
+
+    /// The Gloas block of `wire`, decoded by the fork of its slot. The contract layer checked the
+    /// digest for the slot of `wire` only, so a block of another slot is not decoded.
+    fn block(
+        &self,
+        wire: &Envelope,
+        dropped: Option<EnvelopeError>,
+    ) -> Result<gloas::SignedBeaconBlock<E>, Failure> {
+        usable(wire, dropped, PayloadType::SignedBeaconBlock)?;
+        same_slot(SignedBeaconBlock::<E>::peek_slot(&wire.ssz)?, wire)?;
+        match SignedBeaconBlock::from_ssz_bytes_by_slot(&wire.ssz, self.link.schedule())? {
+            SignedBeaconBlock::Gloas(block) => Ok(block),
+            SignedBeaconBlock::Fulu(_) => Err(no_verdict("no import of a Fulu block")),
+        }
+    }
+
+    /// The payload envelope of `wire`, decoded by the fork of its slot.
+    fn payload(
+        &self,
+        wire: &Envelope,
+        dropped: Option<EnvelopeError>,
+    ) -> Result<gloas::SignedExecutionPayloadEnvelope<E>, Failure> {
+        usable(wire, dropped, PayloadType::SignedExecutionPayloadEnvelope)?;
+        let checked = self.link.check_envelope(wire).map_err(dropped_for)?;
+        let kind = ObjectKind::SignedExecutionPayloadEnvelope;
+        let Object::SignedExecutionPayloadEnvelope(payload) =
+            decode::<E>(kind, checked.fork, checked.ssz)?
+        else {
+            return Err(no_verdict("no payload envelope"));
+        };
+        same_slot(payload.message.payload.slot_number, wire).map_err(|failure| Failure {
+            root: Some(payload.message.beacon_block_root),
+            ..failure
+        })?;
+        Ok(payload)
+    }
+}
+
+/// The first of the `failed` envelopes that is the one of the block `parent`. One that did not
+/// decode has no root: it counts by the slot of its wire envelope, if no other one has the root.
+fn envelope_of((parent, slot): (Root, Slot), mut failed: Vec<(Slot, Failure)>) -> Option<Failure> {
+    let at = failed
+        .iter()
+        .position(|(_, failure)| failure.root == Some(parent))
+        .or_else(|| {
+            let same_slot = |(at, failure): &(Slot, Failure)| failure.root.is_none() && *at == slot;
+            failed.iter().position(same_slot)
+        })?;
+    Some(failed.swap_remove(at).1)
+}
+
+/// `Ok` if the contract layer did not drop `wire`, and it is of the type `want`.
+fn usable(
+    wire: &Envelope,
+    dropped: Option<EnvelopeError>,
+    want: PayloadType,
+) -> Result<(), Failure> {
+    match dropped {
+        Some(why) => Err(dropped_for(why)),
+        None if wire.payload_type == want as i32 => Ok(()),
+        None => Err(no_verdict(format!(
+            "payload_type {} is not {want:?}",
+            wire.payload_type
+        ))),
+    }
+}
+
+/// The failure of an object that the contract layer dropped.
+fn dropped_for(why: EnvelopeError) -> Failure {
+    Failure {
+        item: None,
+        needs: None,
+        root: None,
+        code: why.code().unwrap_or(ErrorCode::ResourceUnavailable),
+        why: why.to_string(),
+    }
+}
+
+fn same_slot(slot: Slot, wire: &Envelope) -> Result<(), Failure> {
+    if slot == wire.slot {
+        return Ok(());
+    }
+    Err(no_verdict(format!(
+        "the slot {slot} of the object is not the slot of its envelope, {}",
+        wire.slot
+    )))
+}
+
+/// A proof only for bytes that are not the object. A slot without a shape is none.
+impl From<DecodeError> for Failure {
+    fn from(e: DecodeError) -> Self {
+        let code = match e {
+            DecodeError::TooLarge { .. } | DecodeError::Ssz(_) => ErrorCode::SszDecode,
+            DecodeError::NotInFork { .. }
+            | DecodeError::NeedsNetworkCaps { .. }
+            | DecodeError::PreFulu { .. } => ErrorCode::ResourceUnavailable,
+        };
+        Self {
+            item: None,
+            needs: None,
+            root: None,
+            code,
+            why: e.to_string(),
+        }
+    }
+}
+
+/// `Ok` if the core has the item of block `root` now. The core bounds each wait of an item
+/// (`ChainCore::with_verify_timeout`, `ChainCore::with_engine_timeout`).
+async fn core_answer(
+    answer: Result<oneshot::Receiver<Served>, SubmitError>,
+    root: Root,
+) -> Result<(), Failure> {
+    let mut needs = None;
+    let (code, why) = match answer {
+        Err(SubmitError::Full) => (ErrorCode::Overloaded, SubmitError::Full.to_string()),
+        Err(SubmitError::Stopped) => (
+            ErrorCode::ResourceUnavailable,
+            SubmitError::Stopped.to_string(),
+        ),
+        Ok(answer) => match answer.await.map(|served| served.outcome) {
+            Ok(
+                Outcome::Committed { .. }
+                | Outcome::AlreadyImported { .. }
+                | Outcome::PayloadVerified { .. },
+            ) => return Ok(()),
+            Ok(Outcome::Invalid(e)) => (ErrorCode::Invalid, e.to_string()),
+            Ok(Outcome::InvalidEnvelope(why)) => (ErrorCode::Invalid, why),
+            Ok(Outcome::UnknownBlock { block_root }) => (
+                ErrorCode::NotFound,
+                format!("block {block_root} is unknown"),
+            ),
+            Ok(Outcome::ParentPayloadUnverified {
+                parent_root,
+                parent_slot,
+            }) => {
+                needs = Some((parent_root, parent_slot));
+                let why = format!("the payload of the parent {parent_root} is not verified");
+                (ErrorCode::ResourceUnavailable, why)
+            }
+            Ok(Outcome::Ignored(why)) => (ErrorCode::ResourceUnavailable, why),
+            Err(_) => (
+                ErrorCode::ResourceUnavailable,
+                SubmitError::Stopped.to_string(),
+            ),
+        },
+    };
+    Err(Failure {
+        item: None,
+        needs,
+        root: Some(root),
+        code,
+        why,
+    })
+}
+
+/// The checks of a batch that fail the stream (see the module docs, step 2), apart from the
+/// generation.
+fn check_batch(batch: &pb::ImportBatchRequestBody, last_id: u64) -> Result<(), ContractError> {
+    let id = batch.request_id;
+    let violation = |why: String| Err(ContractError::violation(format!("request {id}: {why}")));
+    if id <= last_id {
+        return violation(format!("the request_id does not increase on {last_id}"));
+    }
+    if batch.batch_id.len() > MAX_BATCH_ID_BYTES {
+        return violation(format!("a batch_id of {} bytes", batch.batch_id.len()));
+    }
+    let most = batch.blocks.len().max(batch.payload_envelopes.len());
+    if most > MAX_BATCH_BLOCKS {
+        return violation(format!(
+            "{most} blocks or payload envelopes, want at most {MAX_BATCH_BLOCKS}"
+        ));
+    }
+    Ok(())
+}

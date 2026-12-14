@@ -78,6 +78,7 @@ use pb::gossip_service_server::{GossipService, GossipServiceServer};
 use pb::import_service_server::{ImportService, ImportServiceServer};
 use pb::query_service_server::{QueryService, QueryServiceServer};
 use pb::req_resp_service_server::{ReqRespService, ReqRespServiceServer};
+use state_transition::Preset;
 use tonic::service::Routes;
 
 /// The `cl-chain` service: contract checks, then `UNIMPLEMENTED`, except `ReqRespService`
@@ -150,6 +151,17 @@ impl ChainStub {
     /// Every `ethswarm.chain.v1` service, ready to serve.
     #[must_use]
     pub fn routes(self) -> Routes {
+        let imports = ImportServiceServer::new(self.clone());
+        self.routes_with(imports)
+    }
+
+    /// [`Self::routes`] with `ImportService` served by `imports` instead of the stub.
+    #[must_use]
+    pub fn routes_importing<E: Preset>(self, imports: import::service::ImportServer<E>) -> Routes {
+        self.routes_with(imports.into_service())
+    }
+
+    fn routes_with<I: ImportService>(self, imports: ImportServiceServer<I>) -> Routes {
         let routes = match self.gossip.clone() {
             Some(server) => Routes::new(server.into_service()),
             None => Routes::new(GossipServiceServer::new(self.clone())),
@@ -159,7 +171,7 @@ impl ChainStub {
             None => routes.add_service(ReqRespServiceServer::new(self.clone())),
         };
         routes
-            .add_service(ImportServiceServer::new(self.clone()))
+            .add_service(imports)
             .add_service(QueryServiceServer::new(self.clone()))
             .add_service(self.events.into_service())
     }

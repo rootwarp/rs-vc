@@ -239,7 +239,8 @@ async fn unknown_parent_ignores() {
     block.message.parent_root = Root::repeat_byte(0x22);
     let block_root = block.message.tree_hash_root();
     let (outcome, core, verify) = import_one(f.core, block, Answer::Valid).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let parent = Root::repeat_byte(0x22);
+    assert_eq!(outcome, Outcome::UnknownBlock { block_root: parent });
     assert!(
         verify.calls().is_empty(),
         "a block without a pre-state must not reach cl-verify"
@@ -334,7 +335,11 @@ async fn a_block_on_the_unverified_full_payload_of_its_parent_is_ignored_before_
     );
     let core = f.core.with_payload_gate(PermitAll);
     let (outcome, core, verify) = import_one(core, f.block.clone(), Answer::Valid).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let unverified = Outcome::ParentPayloadUnverified {
+        parent_root: f.anchor.block_root,
+        parent_slot: 0,
+    };
+    assert_eq!(outcome, unverified);
     assert!(
         verify.calls().is_empty(),
         "a block on an unverified payload must not reach cl-verify"
@@ -354,7 +359,7 @@ async fn a_block_on_the_unverified_full_payload_of_its_parent_is_ignored_before_
 }
 
 #[tokio::test]
-async fn a_committed_block_again_is_ignored_without_a_transition() {
+async fn a_committed_block_again_changes_nothing_without_a_transition() {
     let f = fixture();
     let verify = FakeVerify::new(Answer::Valid);
     let (sender, queue) = queue::<Minimal>(QUEUE);
@@ -369,11 +374,8 @@ async fn a_committed_block_again_is_ignored_without_a_transition() {
         first.outcome
     );
     let again = sender.import(f.block.clone()).unwrap().await.unwrap();
-    assert!(
-        matches!(again.outcome, Outcome::Ignored(_)),
-        "a block that is the head must be IGNORE: {:?}",
-        again.outcome
-    );
+    let block_root = f.block.message.tree_hash_root();
+    assert_eq!(again.outcome, Outcome::AlreadyImported { block_root });
     assert_eq!(
         verify.calls().len(),
         2,

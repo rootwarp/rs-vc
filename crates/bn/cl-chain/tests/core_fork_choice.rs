@@ -267,7 +267,7 @@ async fn an_imported_envelope_moves_the_head_to_the_full_node_and_the_el_head_to
 }
 
 /// A block on the FULL head moves the head to its EMPTY node, which is the same payload for the
-/// EL. A block that is already committed is IGNORE. A sibling of a lower root does not move the
+/// EL. A block that is already committed changes nothing. A sibling of a lower root does not move the
 /// head. None of them changes the head, safe or finalized hash, so none sends a forkchoiceUpdated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_forkchoice_update_is_sent_while_the_head_safe_and_finalized_hashes_stay() {
@@ -300,7 +300,8 @@ async fn no_forkchoice_update_is_sent_while_the_head_safe_and_finalized_hashes_s
     );
 
     let (outcome, core) = step(core, block_item(&c), &verify).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let block_root = root(&c);
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     let core = commit_all(core, &[&lower], &verify).await;
     assert_eq!(core.head(), head_of(&c, PayloadStatus::Empty));
     assert_eq!(sink.sent().len(), 2, "nothing changed for the EL");
@@ -376,8 +377,8 @@ async fn no_forkchoice_update_is_sent_when_fork_choice_gives_no_head() {
 /// `get_head` reads the fork choice store, not the pre-state LRU of the core, so the head can be
 /// a block whose pre-state the LRU dropped. The store still holds that post-state, and the core
 /// reads it from there: the envelope of the head imports and moves the head to its FULL node,
-/// and a child on that payload commits and becomes the head. The head block sent again is still
-/// IGNORE, and its envelope sent again does not reach the EL again.
+/// and a child on that payload commits and becomes the head. The head block sent again
+/// changes nothing, and its envelope sent again does not reach the EL again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_whose_pre_state_left_the_lru_imports_its_envelope_and_a_child() {
     let el = El::start().await;
@@ -409,10 +410,8 @@ async fn a_head_whose_pre_state_left_the_lru_imports_its_envelope_and_a_child() 
     );
 
     let (outcome, core) = step(core, block_item(&head), &verify).await;
-    assert!(
-        matches!(outcome, Outcome::Ignored(_)),
-        "a committed block sent again must be IGNORE: {outcome:?}"
-    );
+    let block_root = root(&head);
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     // Both steps read the pre-state of the head, which only the store holds.
     let (verified, core) = step(core, envelope(&config, &head, &head_post), &verify).await;
     let full_head = core.head();
@@ -437,10 +436,7 @@ async fn a_head_whose_pre_state_left_the_lru_imports_its_envelope_and_a_child() 
 
     let payloads = el.new_payloads().len();
     let (outcome, core) = step(core, envelope(&config, &head, &head_post), &verify).await;
-    assert!(
-        matches!(outcome, Outcome::Ignored(_)),
-        "a verified payload: {outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     assert_eq!(
         el.new_payloads().len(),
         payloads,

@@ -31,7 +31,11 @@ message ImportBatchRequest {
 message ImportBatchRequestBody {
   // Idempotency key, max 32 bytes.
   bytes batch_id = 1;
+  // In the order of their slots, at most 128. cl-chain imports them in this order, one at a time.
   repeated ethswarm.common.v1.Envelope blocks = 2;
+  // In the order of their slots, at most 128. cl-chain imports an envelope before the first block of
+  // a later slot (B0, E0, B1, E1), and the rest after the last block. So a block that builds on the
+  // FULL payload of its parent needs the envelope of that parent in this batch, or in one before it.
   repeated ethswarm.common.v1.Envelope payload_envelopes = 3;
   repeated ethswarm.common.v1.Envelope data_columns = 4;
   // Below the checkpoint anchor: verify by parent-root chain only.
@@ -57,16 +61,26 @@ message ImportBatchResponse {
 message ImportBatchResponseBody {
   // Max 32 bytes.
   bytes batch_id = 1;
-  // The blocks of the request that are imported, counted from its first one. On an error it is the
-  // index in `blocks` of the block that failed: the blocks before it stay imported. If it is the
-  // number of blocks on an error, each block is imported and a payload envelope failed.
+  // How many of `blocks` cl-chain has, counted from the first: imported now, or before this batch. So
+  // a batch can come again as it is. They stay imported on an error, and `blocks` goes on from this
+  // index. It counts blocks only and does not say what failed: see failed_item.
   uint64 imported = 2;
+  // Unset if each item is imported. The code says what to do with failed_item:
+  //   INVALID, SSZ_DECODE: a proven spec violation. Do not send it again; its peer is at fault.
+  //   NOT_FOUND: no verdict. cl-chain does not have the parent of the block, or the block of the
+  //     payload envelope. Send that one first.
+  //   FORK_DIGEST_MISMATCH: no verdict. The digest is not the one of the slot, so it is not decoded.
+  //   OVERLOADED: no verdict. The import queue is full. Send it again later.
+  //   RESOURCE_UNAVAILABLE: no verdict for each other reason, such as a payload that is not verified,
+  //     data that is not available, or a service that does not answer. Send it again later.
+  // No verdict is IGNORE: no peer is at fault.
   ethswarm.common.v1.Error error = 3;
-  // 32 bytes, empty on success. The root of the block that failed, or of the block whose payload
-  // envelope failed. Empty on an error too if that root is not known.
+  // 32 bytes. The root of the block in failed_item, or of the block of its payload envelope. Empty
+  // without an error, and if that root is not known, as for an object that does not decode.
   bytes failed_root = 4;
-  // Credits granted for further batches (backpressure). They come on the answer to a batch only, so
-  // a client sends its first batch on a stream without one.
+  // The credits that this answer adds to those the client has. A stream starts with one, and each
+  // batch takes one. An answer, with an error or without, adds at least one, so a client with no
+  // credit has a batch in flight. A client that gives up on that batch opens a new stream.
   uint32 credits = 5;
   // The request_id of the ImportBatchRequestBody answered.
   uint64 request_id = 6;
@@ -74,6 +88,30 @@ message ImportBatchResponseBody {
   // ImportBatchRequestBody's protobuf encoding. A missing or mismatched fence is
   // ERROR_CODE_CONTRACT_VIOLATION; the response is dropped and no block of it counts as imported.
   ethswarm.common.v1.Fence fence = 7;
+  // Set exactly if `error` is set: what the error is about.
+  ImportFailedItem failed_item = 8;
+}
+
+// One item of an ImportBatchRequestBody, by its index in its list.
+message ImportFailedItem {
+  // Unset: the batch as a whole is refused and none of it is imported, as a `backfill` batch that
+  // cl-chain does not serve. The same batch again gets the same answer.
+  oneof item {
+    // The first block that failed, equal to `imported`. It stops the batch: nothing after it is tried.
+    uint32 block = 1;
+    // A payload envelope that failed. It does not stop the batch, since a block on the EMPTY node of
+    // its parent does not need it. The answer has an envelope in two cases:
+    //   `imported` is below the number of blocks: blocks[imported] needs the payload of its parent,
+    //     and this is the first failed envelope of that parent. One that does not decode names no
+    //     block, so it is found by its Envelope.slot, the slot of the parent. Other envelopes may
+    //     have failed too, but that block does not need them.
+    //   `imported` is the number of blocks: the first envelope that failed.
+    // Send the envelopes from this one on again, or another one in place of it if its peer is at
+    // fault. One whose payload is verified already is no error.
+    uint32 payload_envelope = 2;
+    // A data column that cl-chain does not take. Nothing of the batch is imported.
+    uint32 data_column = 3;
+  }
 }
 
 message SyncStatus {

@@ -28,18 +28,21 @@
 //!   that misses [`ChainCore::with_payload_gate`] commits nothing
 //!   ([`PermitAll`](crate::import::block::PermitAll) is an explicit opt-in);
 //! - no [`ImportStore`] is set ([`ChainCore::with_import_store`]): IGNORE;
+//! - the core committed the block, or it is the anchor: nothing changes
+//!   ([`Outcome::AlreadyImported`]);
 //! - the block slot is more than [`MAX_FUTURE_SLOTS`] ahead of the slot of the wall clock
 //!   ([`ChainCore::with_clock`], the system clock if not set), or after the current slot of the
 //!   fork choice store at that clock (`on_tick` never goes back), which `on_block` refuses, or
 //!   the wall clock is before genesis: IGNORE;
 //! - the block slot is at or before the first slot of the finalized epoch of the store, which
 //!   `on_block` refuses: IGNORE;
-//! - the core committed the block, or it is the anchor: IGNORE;
 //! - the core refused the block before and kept the refusal: the same answer again;
 //! - the parent has no pre-state, in the LRU or else in the fork choice store (see
-//!   [Seen roots](#seen-roots)): IGNORE;
+//!   [Seen roots](#seen-roots)): IGNORE, as [`Outcome::UnknownBlock`] if the core never committed
+//!   the parent;
 //! - the block slot is at or before the slot of the parent block: INVALID, not kept, but IGNORE
-//!   while the parent payload that the block builds on is not verified (see below);
+//!   while the parent payload that the block builds on is not verified
+//!   ([`Outcome::ParentPayloadUnverified`], see below);
 //! - the block slot is at most [`PRE_STATE_EPOCHS`] epochs of slots after the slot of the parent
 //!   pre-state, and `proposer_index` is another validator than the proposer of that slot in the
 //!   lookahead of that pre-state: INVALID, not kept, but IGNORE as in the check before. The
@@ -202,8 +205,8 @@
 //! # Seen roots
 //!
 //! The core keeps the root of each block it committed, and of the anchor, apart from the
-//! pre-states: a committed block sent again is still IGNORE, also once its pre-state left the
-//! LRU. `get_head` reads the fork choice store, not the LRU, so such a block can still be the
+//! pre-states: a committed block sent again is still [`Outcome::AlreadyImported`], also once its
+//! pre-state left the LRU. `get_head` reads the fork choice store, not the LRU, so such a block can still be the
 //! head. Where the LRU no longer holds the pre-state of a block, the core reads it from the fork
 //! choice store ([`Store::block_state`]), which holds the post-state of each block until
 //! finality prunes it: such a head can still import its envelope and a child. These roots are
@@ -232,7 +235,8 @@
 //!
 //! - the EL contradicted itself: IGNORE;
 //! - the fork choice store has verified the payload of `beacon_block_root`
-//!   (`is_payload_verified`), an optimistic one (SYNCING or ACCEPTED) included: IGNORE. Its
+//!   (`is_payload_verified`), an optimistic one (SYNCING or ACCEPTED) included: nothing
+//!   changes ([`Outcome::AlreadyImported`]). Its
 //!   envelope sent again does not check that payload again: its status changes only through a
 //!   later verdict on a descendant or a later fork-choice update;
 //! - a newPayload call is out for `beacon_block_root`, or for the envelope's
@@ -241,7 +245,7 @@
 //!   newPayload. This comes before the signature check, so it is no proof about the envelope,
 //!   which can come again once a call is back;
 //! - the block is not committed, or it has no pre-state in the LRU or else in the fork choice
-//!   store: IGNORE;
+//!   store: IGNORE, as [`Outcome::UnknownBlock`] if it is not committed;
 //! - no data availability check ([`ChainCore::with_data_availability`]) or no engine
 //!   ([`ChainCore::with_engine`]) is set: IGNORE;
 //! - the store does not hold the block, or its data is not available: IGNORE;
@@ -470,6 +474,12 @@ pub enum Outcome {
         /// The root of the post-state, equal to `block.state_root`.
         state_root: Root,
     },
+    /// The core has it already: the block is committed (or the anchor), or the payload of the
+    /// envelope's block is verified. Nothing changes (IGNORE on gossip).
+    AlreadyImported {
+        /// The root of the block.
+        block_root: Root,
+    },
     /// The payload of the envelope's block is verified: VALID, or SYNCING or ACCEPTED
     /// (optimistic).
     PayloadVerified {
@@ -481,6 +491,21 @@ pub enum Outcome {
     /// A proven invalid envelope (REJECT): a failed check of `verify_execution_payload_envelope`,
     /// or an EL verdict of INVALID. Why, for the log. Nothing is verified.
     InvalidEnvelope(String),
+    /// No verdict (IGNORE): the core never committed the parent of the block, or the block of the
+    /// envelope. The item can come again after that block.
+    UnknownBlock {
+        /// The root of the block that is not there.
+        block_root: Root,
+    },
+    /// No verdict (IGNORE): the block builds on the FULL payload of its parent, and that payload is
+    /// not verified, or the EL found it INVALID. The block can come again after the envelope of
+    /// the parent.
+    ParentPayloadUnverified {
+        /// `block.parent_root`.
+        parent_root: Root,
+        /// The slot of the parent, which is the slot of its payload too.
+        parent_slot: Slot,
+    },
     /// No verdict and no proof (IGNORE): why, for the log. Nothing is committed.
     Ignored(String),
 }
@@ -1413,6 +1438,21 @@ impl<E: Preset> ChainCore<E> {
         Outcome::PayloadVerified { block_root: root }
     }
 
+    /// [`Outcome::ParentPayloadUnverified`] if `block` builds on the FULL payload of its parent and
+    /// that payload is not verified. `None` without a pre-state of the parent.
+    fn unverified_parent(&self, block: &SignedBeaconBlock<E>) -> Option<Outcome> {
+        let parent_root = block.message.parent_root;
+        let state = pre_state(&self.snapshots, &self.store, &parent_root)?;
+        let bid = &block.message.body.signed_execution_payload_bid.message;
+        // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
+        let unverified = bid.parent_block_hash == state.latest_execution_payload_bid.block_hash
+            && !is_payload_verified(&self.store, parent_root);
+        unverified.then_some(Outcome::ParentPayloadUnverified {
+            parent_root,
+            parent_slot: state.latest_block_header.slot,
+        })
+    }
+
     /// Imports `block` and commits it only if it imports (see the module docs). `reply` is the
     /// answer channel of the import: once it is closed, the import stops at the next check. Sets
     /// `waits` to the block root if the block can wait for a newPayload call that is out: the
@@ -1432,7 +1472,12 @@ impl<E: Preset> ChainCore<E> {
         let bid = &block.message.body.signed_execution_payload_bid.message;
         for hash in [bid.block_hash, bid.parent_block_hash] {
             if self.statuses.status(&hash) == Some(ExecutionStatus::Invalid) {
-                return Outcome::Ignored(format!("the EL found payload {hash} of the bid INVALID"));
+                return match self.unverified_parent(block) {
+                    Some(outcome) if hash != bid.block_hash => outcome,
+                    _ => {
+                        Outcome::Ignored(format!("the EL found payload {hash} of the bid INVALID"))
+                    }
+                };
             }
         }
         let Some(gate) = self.gate.as_deref() else {
@@ -1440,6 +1485,11 @@ impl<E: Preset> ChainCore<E> {
         };
         if self.imports.is_none() {
             return Outcome::Ignored(NO_IMPORT_STORE.into());
+        }
+        // Before the slot checks: a batch that comes again can start below a newer finality.
+        let block_root = block.message.tree_hash_root();
+        if self.committed.contains(&block_root) {
+            return Outcome::AlreadyImported { block_root };
         }
         let slot = block.message.slot;
         if let Err(why) = self.check_slot(slot) {
@@ -1451,10 +1501,6 @@ impl<E: Preset> ChainCore<E> {
                 "block slot {slot} is not after the finalized slot {finalized_slot}"
             ));
         }
-        let block_root = block.message.tree_hash_root();
-        if self.committed.contains(&block_root) {
-            return Outcome::Ignored(format!("block {block_root} is already committed"));
-        }
         if let Some(refused) = self.refused.get(&block_root, &block.signature) {
             return refused.clone();
         }
@@ -1463,29 +1509,18 @@ impl<E: Preset> ChainCore<E> {
         // failed import does not change the order of use. A parent that the LRU dropped, such
         // as a head, gets its pre-state from the fork choice store.
         let Some(parent_state) = pre_state(&self.snapshots, &self.store, &parent) else {
+            if !self.committed.contains(&parent) {
+                return Outcome::UnknownBlock { block_root: parent };
+            }
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
-        // The store alone: `payload_verified` is `false` for a parent that the LRU dropped.
-        let unverified = bid.parent_block_hash
-            == parent_state.latest_execution_payload_bid.block_hash
-            && !is_payload_verified(&self.store, parent);
-        let ignored = || {
-            Outcome::Ignored(format!(
-                "the payload of the parent {parent} is not verified"
-            ))
-        };
+        let unverified = self.unverified_parent(block);
         // Two proofs about the message: its parent root fixes the slot of the parent block and the
         // lookahead of the parent state. So an honest block has another root, whoever signed this
         // one. Not kept: they cost no VerifyBls call to find again, and an unsigned message must
         // not push out a kept refusal. INVALID only if the parent payload is not the question: the
         // gossip rules ignore a block on a payload that is not verified before these two checks.
-        let refuse = |e| {
-            if unverified {
-                ignored()
-            } else {
-                Outcome::Invalid(e)
-            }
-        };
+        let refuse = |e| unverified.clone().unwrap_or(Outcome::Invalid(e));
         let parent_slot = parent_state.latest_block_header.slot;
         if slot <= parent_slot {
             return refuse(StfError::BlockNotNewer {
@@ -1511,8 +1546,10 @@ impl<E: Preset> ChainCore<E> {
         // proposer signed it. A block that has no place costs no VerifyBls call. A block past the
         // lookahead, and so each far one, has none: each validator could sign such blocks and fill
         // the places.
-        if unverified && (scheduled.is_err() || !self.can_wait(block_root, block)) {
-            return ignored();
+        if let Some(outcome) = &unverified {
+            if scheduled.is_err() || !self.can_wait(block_root, block) {
+                return outcome.clone();
+            }
         }
         let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
         let version = self.config.genesis_fork_version();
@@ -1539,9 +1576,9 @@ impl<E: Preset> ChainCore<E> {
             {
                 return stop;
             }
-            if unverified {
+            if let Some(outcome) = unverified {
                 *waits = Some(block_root);
-                return ignored();
+                return outcome;
             }
             let sets = deposits::prefetch(parent_state, block, version);
             self.deposits.fetch(sets, runtime, deadline);
@@ -1708,6 +1745,9 @@ impl<E: Preset> ChainCore<E> {
                          acknowledged is on disk"
                     );
                     self.import_lost = true;
+                    if let Some(sink) = self.sink.as_deref() {
+                        sink.halt();
+                    }
                     return Outcome::Ignored(format!("{IMPORT_LOST}: {why}"));
                 }
                 self.snapshots.promote(&parent);
@@ -1748,9 +1788,7 @@ impl<E: Preset> ChainCore<E> {
         // An optimistic payload too: its envelope sent again does not check it again. The store
         // alone: `payload_verified` is `false` for a block that the LRU dropped.
         if is_payload_verified(&self.store, root) {
-            return Err(Outcome::Ignored(format!(
-                "the payload of block {root} is already verified"
-            )));
+            return Err(Outcome::AlreadyImported { block_root: root });
         }
         // No second VerifyBls call and no second newPayload for a block or a payload whose call
         // is out.
@@ -1769,8 +1807,11 @@ impl<E: Preset> ChainCore<E> {
         let committed = self.committed.contains(&root);
         let state = pre_state(&self.snapshots, &self.store, &root).filter(|_| committed);
         let Some(state) = state else {
+            if !committed {
+                return Err(Outcome::UnknownBlock { block_root: root });
+            }
             return Err(Outcome::Ignored(format!(
-                "block {root} is not committed with a pre-state"
+                "no pre-state for the block {root} of the envelope"
             )));
         };
         // A copy: the state can be the store's, which the envelope check below changes.
@@ -1928,9 +1969,9 @@ impl<E: Preset> ChainCore<E> {
 
     /// A new finalized checkpoint of the store prunes the EL's verdicts at the bid
     /// `parent_block_hash` of its block, which the table keeps as the finalized payload. Nothing
-    /// while the EL contradiction is set: the table does not change then.
+    /// once the core halted: the table does not change then.
     fn note_finality(&mut self) {
-        if self.statuses.el_contradiction() {
+        if self.halted().is_some() {
             return;
         }
         let finalized = self.store.finalized_checkpoint();
@@ -1945,10 +1986,10 @@ impl<E: Preset> ChainCore<E> {
     /// The sink's next answer to a forkchoiceUpdated, once (see [Fork choice](#fork-choice)).
     /// Only INVALID with a `latestValidHash` for the head hash sent counts, and
     /// INVALID_BLOCK_HASH, a protocol fault that sets the EL contradiction
-    /// ([`ExecutionStatuses::record_head`]). Nothing while the EL contradiction is set: a call
-    /// already on its way when the sink halted moves nothing.
+    /// ([`ExecutionStatuses::record_head`]). Nothing once the core halted: a call already on its
+    /// way when the sink halted moves nothing.
     fn fcu_answer(&mut self) {
-        if self.statuses.el_contradiction() {
+        if self.halted().is_some() {
             return;
         }
         let Some(outcome) = self.sink.as_deref().and_then(|sink| sink.take_outcome()) else {

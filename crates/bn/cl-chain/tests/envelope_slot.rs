@@ -276,7 +276,10 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 }
 
 fn ignored(outcome: &Outcome) -> bool {
-    matches!(outcome, Outcome::Ignored(_))
+    matches!(
+        outcome,
+        Outcome::Ignored(_) | Outcome::ParentPayloadUnverified { .. }
+    )
 }
 
 fn committed(block: &Block) -> Outcome {
@@ -643,7 +646,8 @@ async fn a_second_envelope_while_its_call_is_out_starts_no_second_call() {
     assert_eq!(due(&mut first, "the first envelope").await, verified(&p));
     let mut retry = live.envelope(envelope);
     let outcome = soon(&mut retry, "the envelope after the import").await;
-    assert!(ignored(&outcome), "{outcome:?}");
+    let block_root = root(&p);
+    assert_eq!(outcome, Outcome::AlreadyImported { block_root });
     assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
     live.no_call();
     let core = live.stop().await;

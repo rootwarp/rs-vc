@@ -39,8 +39,8 @@
 //!
 //! **Halt.** `on_block` has no undo. After an error in step 4 or 5 the fork choice store holds a
 //! block that a restart would not find. So the core stops: each later block, envelope and gossip
-//! item is IGNORE, and the head and the forkchoiceUpdated stay as they were, until a restart
-//! builds the store again from the disk.
+//! item is IGNORE, the sink of the forkchoiceUpdated calls halts, and the head and the EL's verdicts
+//! stay as they were, until a restart builds the store again from the disk.
 //!
 //! An operator sees one log line at level `error`, "an import did not reach the disk: no import
 //! until a restart", with the slot and the root of the block and the error of the disk. The process
@@ -53,4 +53,5 @@
 //! makes it `Update::New`.
 
 pub mod block;
+pub mod service;
 pub mod store;
