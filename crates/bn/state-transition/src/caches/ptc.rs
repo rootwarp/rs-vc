@@ -10,6 +10,7 @@ use crate::{Preset, StfError};
 use consensus_types::gloas::{BeaconState, PayloadTimelinessCommittee};
 use consensus_types::primitives::{Bytes32, Gwei, Slot, ValidatorIndex};
 use consensus_types::signing::DOMAIN_PTC_ATTESTER;
+use rayon::prelude::*;
 use ssz_types::typenum::Unsigned;
 use std::ops::Range;
 
@@ -58,28 +59,39 @@ fn select_ptc<E: Preset>(
 }
 
 /// The PTC of each of `slots`, which are in the epoch of `cache`. The caller checks that `cache` is
-/// of `state`.
+/// of `state`, and `balance` gives the effective balances of `state`.
 ///
-/// It reads all effective balances in one pass first. At 32 ETH the selection takes one of 64
+/// `balance` must read them from one pass over the registry. At 32 ETH the selection takes one of 64
 /// candidates, so an epoch of mainnet draws 1,000,000 of them in shuffled order, and that many
 /// reads of the validator tree cost 2 s more than the pass.
 pub(crate) fn compute_ptcs<E: Preset>(
     state: &BeaconState<E>,
     cache: &CommitteeCache,
     slots: Range<Slot>,
+    balance: impl Fn(ValidatorIndex) -> Result<Gwei, StfError> + Sync,
 ) -> Result<Vec<PayloadTimelinessCommittee<E>>, StfError> {
-    let validators = state.validators.iter();
-    let balances: Vec<Gwei> = validators.map(|v| v.effective_balance).collect();
-    let balance = |index| {
-        let balance = balances.get(index as usize).copied();
-        balance.ok_or(unknown_candidate(index))
-    };
-    slots
+    // Each slot has its own draws. The list of results keeps the error of the first slot that has one.
+    let slots: Vec<Slot> = slots.collect();
+    let selected: Vec<Result<_, StfError>> = slots
+        .into_par_iter()
         .map(|slot| {
-            PayloadTimelinessCommittee::<E>::new(select_ptc(state, cache, slot, balance)?)
+            PayloadTimelinessCommittee::<E>::new(select_ptc(state, cache, slot, &balance)?)
                 .map_err(|e| StfError::Tree(format!("PTC length: {e:?}")))
         })
-        .collect()
+        .collect();
+    selected.into_iter().collect()
+}
+
+/// The effective balance of a validator from `validators`, one entry for each validator of the
+/// registry.
+pub(crate) fn effective_balance_of<'a, T>(
+    validators: &'a [T],
+    balance: impl Fn(&T) -> Gwei + 'a,
+) -> impl Fn(ValidatorIndex) -> Result<Gwei, StfError> + 'a {
+    move |index| {
+        let validator = validators.get(index as usize);
+        validator.map(&balance).ok_or(unknown_candidate(index))
+    }
 }
 
 /// `get_ptc` (G L1392-1404, New in Gloas): the PTC of `slot` from `state.ptc_window`.
@@ -127,6 +139,9 @@ pub fn initialize_ptc_window<E: Preset>(
 ) -> Result<Vec<PayloadTimelinessCommittee<E>>, StfError> {
     let spe = E::slots_per_epoch();
     let mut window = vec![PayloadTimelinessCommittee::<E>::default(); spe as usize];
+    let validators = state.validators.iter();
+    let balances: Vec<Gwei> = validators.map(|v| v.effective_balance).collect();
+    let balance = effective_balance_of(&balances, |balance| *balance);
     let current_epoch = get_current_epoch(state);
     for e in 0..=MIN_SEED_LOOKAHEAD {
         let epoch = current_epoch
@@ -137,7 +152,7 @@ pub fn initialize_ptc_window<E: Preset>(
         let end_slot = start_slot
             .checked_add(spe)
             .ok_or(StfError::ArithmeticOverflow)?;
-        window.extend(compute_ptcs(state, &cache, start_slot..end_slot)?);
+        window.extend(compute_ptcs(state, &cache, start_slot..end_slot, &balance)?);
     }
     Ok(window)
 }

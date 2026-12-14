@@ -5089,6 +5089,7 @@ dependencies = [
  "ethereum_hashing",
  "ethereum_ssz",
  "milhouse",
+ "rayon",
  "ssz_types",
  "thiserror 2.0.21",
  "tree_hash",

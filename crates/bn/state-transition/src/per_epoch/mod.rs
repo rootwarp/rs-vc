@@ -38,6 +38,7 @@ use crate::{BlsContext, Preset, StfError};
 use consensus_types::common::Validator;
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::ValidatorIndex;
+use milhouse::ProgressiveList;
 use participation::ParticipationCache;
 
 /// `state.validators[index]` for an index that a step read from the state, not from an
@@ -54,6 +55,28 @@ pub(crate) fn state_validator<E: Preset>(
             list: "validators",
             index,
         })
+}
+
+/// Writes `changed`, pairs of an index and its new value in the order of the indices, to `list`.
+///
+/// Each write to a list costs a walk from the root of its tree, so a new tree is faster if many
+/// values change. It shares nothing with the old one, so a few changes go into the old tree.
+fn set_values(list: &mut ProgressiveList<u64>, changed: Vec<(usize, u64)>) -> Result<(), StfError> {
+    if changed.len() <= list.len() / 8 {
+        for (index, value) in changed {
+            *list
+                .get_mut(index)
+                .ok_or_else(|| StfError::Tree("a list is shorter than its length".into()))? = value;
+        }
+        return Ok(());
+    }
+    let mut changed = changed.into_iter().peekable();
+    let values = list.iter().enumerate().map(|(index, old)| {
+        let new = changed.next_if(|(next, _)| *next == index);
+        new.map_or(*old, |(_, value)| value)
+    });
+    *list = ProgressiveList::try_from_iter(values)?;
+    Ok(())
 }
 
 /// One step of `process_epoch` (G L1633-1653).
@@ -144,9 +167,9 @@ pub const EPOCH_STEPS: [EpochStep; 17] = [
 /// One `process_epoch` call: the state, the BLS context, and the caches that the steps
 /// share.
 ///
-/// The participation cache is valid for the first three steps (see [`ParticipationCache`]).
-/// The total-balance cache is valid up to `process_effective_balance_updates`, and no later
-/// step reads the total (see the limits in the rustdoc of `TotalActiveBalanceCache`).
+/// [`ParticipationCache`] says why each step can read it. The total-balance cache is valid up to
+/// `process_effective_balance_updates`, which gives it the values of the next epoch. No later step
+/// reads the total (see the limits in the rustdoc of `TotalActiveBalanceCache`).
 struct EpochRun<'s, 'b, E: Preset> {
     state: &'s mut BeaconState<E>,
     bls: &'s BlsContext<'b>,
@@ -189,16 +212,20 @@ impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
                 rewards::process_rewards_and_penalties_with(state, &self.participation)
             }
             EpochStep::RegistryUpdates => {
-                registry::process_registry_updates_with(state, caches.total_active_balance())
+                let candidates = &self.participation.registry_updates;
+                let totals = caches.total_active_balance();
+                registry::process_registry_updates_with(state, candidates, totals)
             }
             EpochStep::Slashings => {
-                registry::process_slashings_with(state, caches.total_active_balance())
+                let slashed = &self.participation.slashed;
+                registry::process_slashings_with(state, slashed, caches.total_active_balance())
             }
             EpochStep::Eth1DataReset => resets::process_eth1_data_reset(state),
             EpochStep::PendingDeposits => pending::process_pending_deposits_with(
                 state,
                 bls.genesis_fork_version,
                 bls.backend,
+                &mut self.participation.deposit_indices,
                 caches.total_active_balance(),
             ),
             EpochStep::PendingConsolidations => pending::process_pending_consolidations(state),
@@ -206,7 +233,12 @@ impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
                 gloas::process_builder_pending_payments_with(state, caches.total_active_balance())
             }
             EpochStep::EffectiveBalanceUpdates => {
-                registry::process_effective_balance_updates(state)
+                let totals = caches.total_active_balance();
+                registry::process_effective_balance_updates_with(
+                    state,
+                    &mut self.participation,
+                    totals,
+                )
             }
             EpochStep::SlashingsReset => resets::process_slashings_reset(state),
             EpochStep::RandaoMixesReset => resets::process_randao_mixes_reset(state),
@@ -214,13 +246,17 @@ impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
                 resets::process_historical_summaries_update(state)
             }
             EpochStep::ParticipationFlagUpdates => {
-                resets::process_participation_flag_updates(state)
+                resets::process_participation_flag_updates_with(state, caches)
             }
             EpochStep::SyncCommitteeUpdates => {
                 resets::process_sync_committee_updates(state, bls.aggregator)
             }
-            EpochStep::ProposerLookahead => gloas::process_proposer_lookahead(state),
-            EpochStep::PtcWindow => gloas::process_ptc_window_with(state, caches),
+            EpochStep::ProposerLookahead => {
+                gloas::process_proposer_lookahead_with(state, &self.participation)
+            }
+            EpochStep::PtcWindow => {
+                gloas::process_ptc_window_with(state, &self.participation, caches)
+            }
         }
     }
 }
@@ -268,16 +304,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accessors::TotalActiveBalanceCache;
     use crate::per_slot::process_slots;
     use crate::signatures::deposit_signature_set;
     use crate::testing::{
-        bls_context, genesis_state, PrefetchedBackend, ScriptedBackend, GENESIS_FORK_VERSION,
+        bls_context, genesis_state, registry_state, ContractBackend, PrefetchedBackend,
+        ScriptedBackend, GENESIS_FORK_VERSION,
     };
-    use crate::{BackendError, BlsContext, SignatureSet};
+    use crate::{state_root, BackendError, BlsContext, SignatureSet};
     use consensus_types::common::{PendingConsolidation, PendingDeposit};
     use consensus_types::gloas::Eth1Data;
     use consensus_types::primitives::{BLSPubkey, Bytes32, Gwei, Root, Slot};
     use consensus_types::{EthSpec, Minimal};
+    use proptest::prelude::*;
     use ssz_types::typenum::Unsigned;
 
     const ETH: Gwei = 1_000_000_000;
@@ -646,5 +685,173 @@ mod tests {
             }
         );
         assert!(!err.proves_invalid());
+    }
+
+    /// One validator of [`random_boundary`]: what it is, its effective balance and its balance in
+    /// half ETH, its previous and current participation and its inactivity score.
+    type Random = (u8, u64, u64, (u8, u8), u64);
+
+    fn random() -> impl Strategy<Value = Random> {
+        let effective = prop_oneof![5 => Just(32u64), 1 => Just(16), 1 => Just(31), 1 => Just(64)];
+        let flags = prop_oneof![3 => Just((7u8, 7u8)), 1 => any::<(u8, u8)>()];
+        (0..16u8, effective, 0..=130u64, flags, 0..40u64)
+    }
+
+    /// A state in the last slot of epoch 7 in which each loop over the registry has work: active,
+    /// new, queued, exiting, exited, slashed and compounding validators, and deposits for new keys,
+    /// for known keys and two for one key.
+    fn random_boundary(
+        validators: &[Random],
+        deposits: &[(u8, u64)],
+        finalized: u64,
+    ) -> BeaconState<Minimal> {
+        let effective: Vec<Gwei> = validators.iter().map(|v| v.1 * ETH).collect();
+        let mut state = registry_state::<Minimal>(&effective, Bytes32::repeat_byte(3));
+        state.slot = Minimal::start_slot_at_epoch(8) - 1;
+        for i in 0..64 {
+            *state.randao_mixes.get_mut(i).unwrap() = Bytes32::repeat_byte(i as u8);
+            *state.block_roots.get_mut(i).unwrap() = Root::repeat_byte(i as u8);
+        }
+        state.finalized_checkpoint.epoch = finalized;
+        state.current_justified_checkpoint.epoch = 6;
+        *state.slashings.get_mut(5).unwrap() = 20 * ETH;
+        let half = <Minimal as EthSpec>::EpochsPerSlashingsVector::to_u64() / 2;
+        for (i, &(kind, _, balance, flags, score)) in validators.iter().enumerate() {
+            let v = state.validators.get_mut(i).unwrap();
+            match kind {
+                0 => (v.activation_eligibility_epoch, v.activation_epoch) = (u64::MAX, u64::MAX),
+                1 => (v.activation_eligibility_epoch, v.activation_epoch) = (4, u64::MAX),
+                2 => (v.activation_eligibility_epoch, v.activation_epoch) = (7, u64::MAX),
+                3 => (v.exit_epoch, v.withdrawable_epoch) = (8, 300),
+                4 => (v.exit_epoch, v.withdrawable_epoch) = (9, 300),
+                5 => (v.exit_epoch, v.withdrawable_epoch) = (5, 6),
+                6 => v.activation_epoch = 9,
+                7 => {
+                    v.slashed = true;
+                    (v.exit_epoch, v.withdrawable_epoch) = (6, 7 + half);
+                }
+                8 => {
+                    v.slashed = true;
+                    (v.exit_epoch, v.withdrawable_epoch) = (12, 8 + half);
+                }
+                9 | 10 => v.withdrawal_credentials[0] = 2,
+                _ => {}
+            }
+            *state.balances.get_mut(i).unwrap() = balance * ETH / 2;
+            *state.previous_epoch_participation.get_mut(i).unwrap() = flags.0;
+            *state.current_epoch_participation.get_mut(i).unwrap() = flags.1;
+            *state.inactivity_scores.get_mut(i).unwrap() = score;
+        }
+        for &(key, amount) in deposits {
+            // Half of the keys are new, and the first byte of a known key is its index.
+            let mut pubkey = [0; 48];
+            match key {
+                0..=7 => pubkey[0] = key,
+                _ => pubkey = [0xd0 + key; 48],
+            }
+            let amount = amount * ETH;
+            state
+                .pending_deposits
+                .push(deposit(pubkey, amount, 0))
+                .unwrap();
+        }
+        state
+    }
+
+    /// The steps of the spec, where each loop over the registry is the text of the spec and reads
+    /// the state as it is at that step.
+    fn literal_epoch(state: &mut BeaconState<Minimal>, bls: &BlsContext) {
+        literal::process_justification_and_finalization(state).unwrap();
+        literal::process_inactivity_updates(state).unwrap();
+        literal::process_rewards_and_penalties(state).unwrap();
+        literal::process_registry_updates(state).unwrap();
+        literal::process_slashings(state).unwrap();
+        resets::process_eth1_data_reset(state).unwrap();
+        pending::process_pending_deposits(state, bls.genesis_fork_version, bls.backend).unwrap();
+        pending::process_pending_consolidations(state).unwrap();
+        gloas::process_builder_pending_payments(state).unwrap();
+        literal::process_effective_balance_updates(state);
+        resets::process_slashings_reset(state).unwrap();
+        resets::process_randao_mixes_reset(state).unwrap();
+        resets::process_historical_summaries_update(state).unwrap();
+        state.previous_epoch_participation = state.current_epoch_participation.clone();
+        let empty = vec![0; state.validators.len()];
+        state.current_epoch_participation = ProgressiveList::try_from_iter(empty).unwrap();
+        resets::process_sync_committee_updates(state, bls.aggregator).unwrap();
+        let next = state.slot / 8 + 2;
+        let mut lookahead = state.proposer_lookahead.to_vec().split_off(8);
+        lookahead.extend(crate::caches::literal::proposers(state, next));
+        state.proposer_lookahead = milhouse::Vector::new(lookahead).unwrap();
+        let mut window = state.ptc_window.to_vec().split_off(8);
+        for slot in next * 8..(next + 1) * 8 {
+            let ptc = crate::caches::literal::ptc(state, slot);
+            window.push(
+                consensus_types::gloas::PayloadTimelinessCommittee::<Minimal>::new(ptc).unwrap(),
+            );
+        }
+        state.ptc_window = milhouse::Vector::new(window).unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(60))]
+
+        /// The one pass over the registry is right in each step: four boundaries in a row, with one
+        /// set of kept caches, give the state of the spec.
+        #[test]
+        fn one_pass_gives_the_epoch_of_the_spec(
+            validators in prop::collection::vec(random(), 24..=48),
+            deposits in prop::collection::vec((0..16u8, 1..=33u64), 0..=24),
+            finalized in prop_oneof![Just(1u64), Just(5)],
+        ) {
+            // Enough balance, so that a draw by balance ends soon.
+            let mut validators = validators;
+            validators[..8].fill((15, 32, 64, (7, 7), 0));
+            let mut got = random_boundary(&validators, &deposits, finalized);
+            let mut want = got.clone();
+            let backend = ContractBackend::new([[0xdf; 48]]);
+            let bls = bls_context(&backend);
+            let caches = &mut TransitionCaches::default();
+            for boundary in 0..4 {
+                prop_assert_eq!(process_epoch_with(&mut got, &bls, caches), Ok(()));
+                literal_epoch(&mut want, &bls);
+                // It also applies the writes, which `==` tells apart from the values of the tree.
+                let roots = [&mut got, &mut want].map(|state| state_root(state).unwrap());
+                prop_assert!(got.validators == want.validators, "validators {}", boundary);
+                prop_assert!(got.balances == want.balances, "balances {}", boundary);
+                prop_assert!(got == want, "boundary {}", boundary);
+                prop_assert_eq!(roots[0], roots[1]);
+                // The kept balances of the next epoch are those that its first state gives.
+                let mut next = want.clone();
+                next.slot += 1;
+                let mut fresh = TotalActiveBalanceCache::default();
+                fresh.get(&next).unwrap();
+                prop_assert_eq!(&*caches.total_active_balance(), &fresh);
+                for state in [&mut got, &mut want] {
+                    state.slot += 8;
+                    state.current_epoch_participation = state.previous_epoch_participation.clone();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_values_gives_the_values_for_few_and_for_many_changes() {
+        for changes in [0, 1, 7, 8, 9, 64] {
+            let mut list = ProgressiveList::try_from_iter(0..64u64).unwrap();
+            // The changes are at the end, and one at the front.
+            let changed: Vec<(usize, u64)> = (0..64)
+                .filter(|index| *index >= 64 - changes || (changes > 1 && *index == 3))
+                .map(|index| (index, 900 + index as u64))
+                .collect();
+            let mut values: Vec<u64> = (0..64).collect();
+            changed
+                .iter()
+                .for_each(|(index, value)| values[*index] = *value);
+            let in_place = (1..=8).contains(&changed.len());
+            set_values(&mut list, changed).unwrap();
+            assert_eq!(list.to_vec(), values, "{changes}");
+            // A few changes keep the tree, and go into it at the next root.
+            assert_eq!(list.has_pending_updates(), in_place);
+        }
     }
 }

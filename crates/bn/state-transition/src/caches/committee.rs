@@ -35,6 +35,32 @@ pub fn compute_shuffled_index(
     Ok(index)
 }
 
+/// The pivot of each round of [`compute_shuffled_index`] for one seed and one count. Half of its
+/// hashes are for them, so a caller of many indices makes them one time.
+pub(crate) fn shuffle_pivots(index_count: u64, seed: &[u8; 32], rounds: u8) -> Vec<u64> {
+    let rounds = 0..rounds;
+    rounds.map(|r| pivot(seed, &[r], index_count)).collect()
+}
+
+/// [`compute_shuffled_index`] of an index below `index_count`, with the [`shuffle_pivots`] of
+/// `seed`.
+pub(crate) fn shuffled_index_with(
+    pivots: &[u64],
+    mut index: u64,
+    index_count: u64,
+    seed: &[u8; 32],
+) -> u64 {
+    for (round, pivot) in (0u8..).zip(pivots) {
+        let flip = (pivot + index_count - index) % index_count;
+        let position = index.max(flip);
+        let source = hash(&[seed, &[round], &((position / 256) as u32).to_le_bytes()]);
+        if bit_at(&source, position) {
+            index = flip;
+        }
+    }
+    index
+}
+
 /// `bytes_to_uint64(hash(seed + uint_to_bytes(uint8(round)))[0:8]) % index_count`.
 fn pivot(seed: &[u8; 32], round: &[u8; 1], index_count: u64) -> u64 {
     let digest = hash(&[seed, round]);
@@ -202,6 +228,8 @@ impl CommitteeCache {
         decision_root: Option<Root>,
     ) -> Result<Self, StfError> {
         let mut shuffling = get_active_validator_indices(state, epoch);
+        // It is kept for some epochs, and the filter of the registry left up to as much free space.
+        shuffling.shrink_to_fit();
         let seed = attester_seed(state, epoch)?;
         let len = shuffling.len() as u64;
         shuffle_list(&mut shuffling, seed.as_ref(), E::SHUFFLE_ROUND_COUNT);

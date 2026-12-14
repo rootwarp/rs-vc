@@ -5,12 +5,13 @@
 
 use super::state_validator;
 use crate::accessors::{get_current_epoch, get_next_sync_committee_indices, get_randao_mix};
+use crate::caches::TransitionCaches;
 use crate::preset::epochs_per_eth1_voting_period;
 use crate::{Preset, PubkeyAggregator, StfError};
 use consensus_types::common::{HistoricalSummary, SyncCommittee};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{BLSPubkey, Epoch};
-use milhouse::{List, ProgressiveList};
+use milhouse::List;
 use ssz_types::typenum::Unsigned;
 use ssz_types::FixedVector;
 use tree_hash::TreeHash;
@@ -85,9 +86,17 @@ pub fn process_historical_summaries_update<E: Preset>(
 pub fn process_participation_flag_updates<E: Preset>(
     state: &mut BeaconState<E>,
 ) -> Result<(), StfError> {
-    state.previous_epoch_participation = state.current_epoch_participation.clone();
-    state.current_epoch_participation =
-        ProgressiveList::try_from_iter(std::iter::repeat_n(0, state.validators.len()))?;
+    process_participation_flag_updates_with(state, &mut TransitionCaches::default())
+}
+
+/// [`process_participation_flag_updates`] with the empty list of `caches`.
+pub(crate) fn process_participation_flag_updates_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    caches: &mut TransitionCaches,
+) -> Result<(), StfError> {
+    let empty = caches.no_participation(state.validators.len())?;
+    state.previous_epoch_participation =
+        std::mem::replace(&mut state.current_epoch_participation, empty);
     Ok(())
 }
 

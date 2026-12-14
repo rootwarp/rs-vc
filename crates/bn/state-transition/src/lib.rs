@@ -33,6 +33,7 @@ pub mod per_block;
 pub mod per_epoch;
 pub mod per_slot;
 pub mod preset;
+mod pubkeys;
 pub mod signatures;
 
 #[cfg(any(test, feature = "testing"))]

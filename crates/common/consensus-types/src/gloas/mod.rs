@@ -51,6 +51,7 @@ use milhouse::{List, ProgressiveList, Vector};
 use ssz::{BitVector, ProgressiveBitList};
 use ssz_types::typenum::U0;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+use std::collections::BTreeMap;
 
 /// `Transaction` (EIP-7688 `ProgressiveList[Byte]`): no Gloas bound.
 ///
@@ -392,6 +393,9 @@ container! {
 container! {
     /// `BeaconState` (EIP-7688 progressive container). Lists and vectors are `milhouse` trees;
     /// call `apply_updates()` on any mutated one before `tree_hash_root`, which panics otherwise.
+    ///
+    /// The pending writes of `validators` are in a `BTreeMap`. The default, a `VecMap`, has a place
+    /// for each index below the largest one: 230 MB for one new validator of Hoodi.
     #[tree_hash(
         struct_behaviour = "progressive_container",
         active_fields(
@@ -411,7 +415,7 @@ container! {
         eth1_data: Eth1Data,
         eth1_data_votes: List<Eth1Data, E::SlotsPerEth1VotingPeriod>,
         eth1_deposit_index: u64,
-        validators: ProgressiveList<Validator>,
+        validators: ProgressiveList<Validator, BTreeMap<usize, Validator>>,
         balances: ProgressiveList<Gwei>,
         randao_mixes: Vector<Bytes32, E::EpochsPerHistoricalVector>,
         slashings: Vector<Gwei, E::EpochsPerSlashingsVector>,

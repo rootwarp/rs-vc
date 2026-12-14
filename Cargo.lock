@@ -7323,6 +7323,8 @@ dependencies = [
  "ethereum_ssz",
  "milhouse",
  "proptest",
+ "rayon",
+ "rustix",
  "ssz_types",
  "thiserror 2.0.21",
  "tree_hash",

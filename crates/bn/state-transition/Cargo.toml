@@ -26,10 +26,19 @@ ethereum_ssz.workspace = true
 ssz_types.workspace = true
 tree_hash.workspace = true
 milhouse.workspace = true
+# The passes over the registry at the start of an epoch. The tree hash of milhouse uses it too.
+rayon.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The CPU clocks of the bench, without unsafe code.
+rustix = { workspace = true, features = ["time"] }
+
+[[bench]]
+name = "hoodi"
+harness = false
+required-features = ["testing"]
 
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.

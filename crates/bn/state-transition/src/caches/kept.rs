@@ -6,7 +6,8 @@ use crate::per_block::sync_aggregate;
 use crate::preset::GENESIS_EPOCH;
 use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{Epoch, Root, ValidatorIndex};
+use consensus_types::primitives::{Epoch, ParticipationFlags, Root, ValidatorIndex};
+use milhouse::ProgressiveList;
 use std::sync::Arc;
 
 /// The most epochs of committees that [`TransitionCaches`] keeps. A block reads those of the
@@ -25,13 +26,19 @@ pub const MAX_KEPT_COMMITTEES: usize = 4;
 /// - Committees: [`CommitteeCache::check_state`] accepts them.
 /// - Sync committee indices: the registry has the key of each member at its index. A key is in the
 ///   registry one time, because a deposit for a key that is there is a top-up.
-/// - Total active balance: see [`TotalActiveBalanceCache`].
+/// - Total active balance and effective balances: see [`TotalActiveBalanceCache`].
+/// - A list of zeros, for the participation at the start of an epoch. A state of another length gets
+///   its own.
+///
+/// With 1,664,885 validators that is at most 53 MB of committees, 13 MB of effective balances and the
+/// small tree of the zeros, which the states share.
 #[derive(Debug, Default)]
 pub struct TransitionCaches {
     /// The one that was used last is the last one.
     committees: Vec<Arc<CommitteeCache>>,
     sync_committee: Vec<ValidatorIndex>,
     total_active_balance: TotalActiveBalanceCache,
+    no_participation: ProgressiveList<ParticipationFlags>,
     shuffles: usize,
     #[cfg(test)]
     pub(crate) sync_index_scans: usize,
@@ -123,6 +130,26 @@ impl TransitionCaches {
             self.sync_committee = sync_aggregate::sync_committee_indices(state)?;
         }
         Ok(&self.sync_committee)
+    }
+
+    /// The participation of `len` validators at the start of an epoch, all without a flag. A state
+    /// shares the tree of it, with the hashes.
+    pub(crate) fn no_participation(
+        &mut self,
+        len: usize,
+    ) -> Result<ProgressiveList<ParticipationFlags>, StfError> {
+        let kept = self.no_participation.len();
+        if kept > len {
+            self.no_participation = ProgressiveList::empty();
+        }
+        if self.no_participation.is_empty() {
+            self.no_participation = ProgressiveList::try_from_iter(std::iter::repeat_n(0, len))?;
+        }
+        for _ in self.no_participation.len()..len {
+            self.no_participation.push(0)?;
+        }
+        self.no_participation.apply_updates()?;
+        Ok(self.no_participation.clone())
     }
 
     /// The kept total active balance.
@@ -267,6 +294,17 @@ mod tests {
         assert_eq!(caches.shuffles, 13);
         // Genesis has the same sync committee for two periods of 8 epochs.
         assert_eq!(caches.sync_index_scans, 1);
+    }
+
+    /// The kept list of zeros has the length of each state, also after a state with a longer registry.
+    #[test]
+    fn no_participation_has_the_length_of_the_registry() {
+        let mut caches = TransitionCaches::default();
+        for len in [5, 40, 41, 80, 7, 0, 3] {
+            let zeros = caches.no_participation(len).unwrap();
+            assert_eq!(zeros.to_vec(), vec![0; len]);
+            assert!(!zeros.has_pending_updates());
+        }
     }
 
     /// Two branches from one block that share one set of caches, block by block. One has other

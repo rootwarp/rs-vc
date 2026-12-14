@@ -14,7 +14,7 @@
 //! on each call, so only the tests have them.
 
 use crate::accessors::{
-    base_reward, base_reward_per_increment, get_attesting_indices_with, get_block_root,
+    attesting_indices, base_reward, base_reward_per_increment, get_block_root,
     get_block_root_at_slot, get_committee_indices, get_current_epoch, get_previous_epoch, has_flag,
     integer_squareroot,
 };
@@ -97,6 +97,7 @@ pub fn process_attestation_with<E: Preset>(
         })?;
     let same_slot = is_attestation_same_slot(state, data)?;
     let per_increment = base_reward_per_increment(ctx.total_active_balance().get(state)?);
+    let effective_balances = ctx.total_active_balance().effective_balances(state)?;
     // The reward and the weight sums read only values of our own state (the effective
     // balances, the total active balance and the payment weight), so a failed sum is
     // `StateArithmetic`, not a proof. The attestation selects the indices only.
@@ -107,11 +108,14 @@ pub fn process_attestation_with<E: Preset>(
     let mut proposer_reward_numerator: u64 = 0;
     for &index in indexed.attesting_indices.iter() {
         // `check_indexed_attestation` proves that each index is in the registry.
-        let effective_balance = state
-            .validators
-            .get(index as usize)
-            .ok_or(StfError::UnknownValidator(index))?
-            .effective_balance;
+        let effective_balance = match effective_balances.get(index as usize) {
+            Some(balance) => *balance,
+            None => {
+                let validator = state.validators.get(index as usize);
+                let validator = validator.ok_or(StfError::UnknownValidator(index))?;
+                validator.effective_balance
+            }
+        };
         let (epoch_participation, list) = if current_epoch_target {
             (
                 &mut state.current_epoch_participation,
@@ -346,7 +350,7 @@ pub fn is_attestation_same_slot<E: Preset>(
 }
 
 /// `get_indexed_attestation` (P0 L1603-1613; Gloas keeps it) over the committees of `cache`
-/// ([`get_attesting_indices_with`]).
+/// ([`crate::accessors::get_attesting_indices_with`]).
 ///
 /// The spec's `AttestingIndices` is a `ProgressiveList` without a limit, and
 /// `is_valid_indexed_attestation` refuses more than `MAX_VALIDATORS_PER_COMMITTEE *
@@ -357,9 +361,9 @@ pub fn get_indexed_attestation_with<E: Preset>(
     cache: &CommitteeCache,
     attestation: &Attestation<E>,
 ) -> Result<IndexedAttestation<E>, StfError> {
-    let attesting_indices = get_attesting_indices_with(state, cache, attestation)?;
+    let attesting_indices = attesting_indices(state, cache, attestation)?;
     Ok(IndexedAttestation {
-        attesting_indices: ProgressiveVariableList::new(attesting_indices.into_iter().collect())
+        attesting_indices: ProgressiveVariableList::new(attesting_indices)
             .map_err(|_| StfError::InvalidIndexedAttestation)?,
         data: attestation.data.clone(),
         signature: attestation.signature,

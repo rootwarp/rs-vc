@@ -114,6 +114,12 @@ impl Entry {
             && same_active_set(state, epoch, decision_root, self.registry_len)
     }
 
+    /// Whether the task ended without a result. It sets a result before it drops its reference, so
+    /// no reference and then no result is a failure.
+    fn is_failed(&self) -> bool {
+        Arc::strong_count(&self.result) == 1 && self.result.get().is_none()
+    }
+
     fn is_running(&self) -> bool {
         // In this order: the task sets the result before it drops its reference.
         Arc::strong_count(&self.result) > 1 && self.result.get().is_none()
@@ -183,7 +189,8 @@ impl Committees {
     }
 
     /// Keeps the committees of `epoch` on `state`, the state of the head, that the import of a block
-    /// made.
+    /// made. They take the place of a shuffle that failed. One that runs keeps its entry, so that it
+    /// counts until it ends.
     pub(super) fn put<E: Preset>(
         &mut self,
         state: &BeaconState<E>,
@@ -193,15 +200,20 @@ impl Committees {
         let Some(shuffling) = shuffling(state, epoch) else {
             return;
         };
-        if self.at(state, shuffling).is_none() {
-            self.entries.push(Entry {
-                shuffling,
-                registry_len: committees.registry_len(),
-                by: For::Head,
-                result: Arc::new(OnceLock::from(Arc::clone(committees))),
-            });
-            self.trim(For::Head);
+        match self.at(state, shuffling) {
+            Some(at) if self.entries[at].is_failed() => {
+                self.entries.remove(at);
+            }
+            Some(_) => return,
+            None => {}
         }
+        self.entries.push(Entry {
+            shuffling,
+            registry_len: committees.registry_len(),
+            by: For::Head,
+            result: Arc::new(OnceLock::from(Arc::clone(committees))),
+        });
+        self.trim(For::Head);
     }
 
     /// Gives `caches` the ready committees that a block after `parent` can need: those of the
@@ -529,6 +541,24 @@ mod tests {
     }
 
     /// A shuffle that died gives no committees, starts no second one and takes no running place.
+    #[test]
+    fn committees_of_an_import_replace_a_failed_shuffle_and_no_running_one() {
+        let state = branch(1);
+        let made = Arc::new(CommitteeCache::new(&state, 1).unwrap());
+        let mut world = World::default();
+        world.get(&state, 1, For::Head);
+        world.committees.put(&state, 1, &made);
+        assert!(world.committees.kept(&state, 1).is_none());
+        assert!(world.committees.entries[0].is_running());
+        // The task ends without a result.
+        world.waiting.clear();
+        assert!(world.committees.kept(&state, 1).is_none());
+        world.committees.put(&state, 1, &made);
+        let kept = world.committees.kept(&state, 1).unwrap();
+        assert!(Arc::ptr_eq(&kept, &made));
+        assert_eq!(world.committees.entries.len(), 1);
+    }
+
     #[test]
     fn a_failed_shuffle_is_not_started_again_by_its_key() {
         let mut w = World::default();

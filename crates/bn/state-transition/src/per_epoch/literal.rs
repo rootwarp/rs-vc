@@ -21,23 +21,28 @@
 use super::inactivity::INACTIVITY_SCORE;
 use super::justification::{JUSTIFICATION_TARGET_BALANCE, JUSTIFICATION_TOTAL_BALANCE};
 use super::participation::{get_total_balance, get_unslashed_participating_indices};
+use super::registry::get_max_effective_balance;
 use super::rewards::{
     Deltas, FLAG_PENALTY, FLAG_REWARD_NUMERATOR, INACTIVITY_PENALTY_NUMERATOR, REWARD_BALANCE,
 };
 use crate::accessors::{
-    get_active_validator_indices, get_block_root, get_current_epoch, get_previous_epoch,
-    is_active_validator,
+    compute_activation_exit_epoch, get_active_validator_indices, get_block_root, get_current_epoch,
+    get_previous_epoch, is_active_validator, TotalActiveBalanceCache,
 };
+use crate::mutators::initiate_validator_exit;
 use crate::preset::{
-    BASE_REWARD_FACTOR, EFFECTIVE_BALANCE_INCREMENT, GENESIS_EPOCH,
+    BASE_REWARD_FACTOR, EFFECTIVE_BALANCE_INCREMENT, EJECTION_BALANCE, GENESIS_EPOCH,
+    HYSTERESIS_DOWNWARD_MULTIPLIER, HYSTERESIS_QUOTIENT, HYSTERESIS_UPWARD_MULTIPLIER,
     INACTIVITY_PENALTY_QUOTIENT_BELLATRIX, INACTIVITY_SCORE_BIAS, INACTIVITY_SCORE_RECOVERY_RATE,
-    MIN_EPOCHS_TO_INACTIVITY_PENALTY, PARTICIPATION_FLAG_WEIGHTS, TIMELY_HEAD_FLAG_INDEX,
-    TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
+    MIN_ACTIVATION_BALANCE, MIN_EPOCHS_TO_INACTIVITY_PENALTY, PARTICIPATION_FLAG_WEIGHTS,
+    PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX,
+    WEIGHT_DENOMINATOR,
 };
 use crate::{Preset, StfError};
 use consensus_types::common::Checkpoint;
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{Epoch, Gwei, ValidatorIndex};
+use consensus_types::primitives::{Epoch, Gwei, ValidatorIndex, FAR_FUTURE_EPOCH};
+use ssz_types::typenum::Unsigned;
 use std::collections::BTreeSet;
 
 const OVERFLOW: StfError = StfError::ArithmeticOverflow;
@@ -220,6 +225,69 @@ pub(crate) fn process_rewards_and_penalties<E: Preset>(
         }
     }
     Ok(())
+}
+
+/// `process_registry_updates` (E L1057-1073).
+pub(crate) fn process_registry_updates<E: Preset>(
+    state: &mut BeaconState<E>,
+) -> Result<(), StfError> {
+    let current_epoch = get_current_epoch(state);
+    let activation_epoch = compute_activation_exit_epoch(current_epoch)?;
+    for index in 0..state.validators.len() {
+        let finalized_epoch = state.finalized_checkpoint.epoch;
+        let validator = state.validators.get_mut(index).unwrap();
+        if validator.activation_eligibility_epoch == FAR_FUTURE_EPOCH
+            && validator.effective_balance >= MIN_ACTIVATION_BALANCE
+        {
+            validator.activation_eligibility_epoch = current_epoch + 1;
+        } else if is_active_validator(validator, current_epoch)
+            && validator.effective_balance <= EJECTION_BALANCE
+        {
+            let index = index as ValidatorIndex;
+            initiate_validator_exit(state, index, &mut TotalActiveBalanceCache::default())?;
+        } else if validator.activation_eligibility_epoch <= finalized_epoch
+            && validator.activation_epoch == FAR_FUTURE_EPOCH
+        {
+            validator.activation_epoch = activation_epoch;
+        }
+    }
+    Ok(())
+}
+
+/// `process_slashings` (E L1082-1102), for a state whose sums do not overflow.
+pub(crate) fn process_slashings<E: Preset>(state: &mut BeaconState<E>) -> Result<(), StfError> {
+    let epoch = get_current_epoch(state);
+    let total_balance = get_total_active_balance(state)?;
+    let slashings: Gwei = state.slashings.iter().sum();
+    let adjusted = (slashings * PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX).min(total_balance);
+    let per_increment = adjusted / (total_balance / EFFECTIVE_BALANCE_INCREMENT);
+    let half = E::EpochsPerSlashingsVector::to_u64() / 2;
+    for index in 0..state.validators.len() {
+        let validator = state.validators.get(index).unwrap();
+        if validator.slashed && epoch + half == validator.withdrawable_epoch {
+            let increments = validator.effective_balance / EFFECTIVE_BALANCE_INCREMENT;
+            decrease_balance(state, index as ValidatorIndex, per_increment * increments)?;
+        }
+    }
+    Ok(())
+}
+
+/// `process_effective_balance_updates` (E L1238-1254), for a state whose sums do not overflow.
+pub(crate) fn process_effective_balance_updates<E: Preset>(state: &mut BeaconState<E>) {
+    let increment = EFFECTIVE_BALANCE_INCREMENT / HYSTERESIS_QUOTIENT;
+    let downward = increment * HYSTERESIS_DOWNWARD_MULTIPLIER;
+    let upward = increment * HYSTERESIS_UPWARD_MULTIPLIER;
+    for index in 0..state.validators.len() {
+        let balance = *state.balances.get(index).unwrap();
+        let validator = state.validators.get_mut(index).unwrap();
+        let max = get_max_effective_balance(validator);
+        if balance + downward < validator.effective_balance
+            || validator.effective_balance + upward < balance
+        {
+            validator.effective_balance =
+                (balance - balance % EFFECTIVE_BALANCE_INCREMENT).min(max);
+        }
+    }
 }
 
 /// `increase_balance` (P0 L1653-1657).

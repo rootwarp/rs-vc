@@ -22,6 +22,7 @@ use super::state_validator;
 use crate::accessors::{get_activation_churn_limit, get_current_epoch, TotalActiveBalanceCache};
 use crate::mutators::{decrease_balance, increase_balance_from_state, state_sum};
 use crate::preset::{EFFECTIVE_BALANCE_INCREMENT, MAX_PENDING_DEPOSITS_PER_EPOCH};
+use crate::pubkeys::PubkeyIndices;
 use crate::signatures::{deposit_signature_set, is_valid_deposit_signature};
 use crate::{Preset, SignatureBackend, SignatureSet, StfError};
 use consensus_types::common::{PendingDeposit, Validator};
@@ -29,8 +30,8 @@ use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{
     BLSPubkey, Bytes32, Gwei, Slot, ValidatorIndex, Version, FAR_FUTURE_EPOCH,
 };
-use milhouse::{ProgressiveList, Value};
-use std::collections::{HashMap, HashSet};
+use milhouse::{ProgressiveList, UpdateMap, Value};
+use std::collections::HashSet;
 
 /// `validator_pubkeys.index(pubkey)`: the index of the first validator with `pubkey`. It
 /// reads the registry until the first match.
@@ -45,29 +46,16 @@ fn validator_index_of<E: Preset>(
         .map(|index| index as ValidatorIndex)
 }
 
-/// `validator_pubkeys.index(pubkey)` for each key of `pubkeys`, in one pass over the
-/// registry: the index of the first validator with the key, or `None` for a key that no
-/// validator has. The pass stops when it found each key.
-fn validator_indices_of<'a, E: Preset>(
-    state: &BeaconState<E>,
-    pubkeys: impl IntoIterator<Item = &'a BLSPubkey>,
-) -> HashMap<BLSPubkey, Option<ValidatorIndex>> {
-    let mut indices: HashMap<BLSPubkey, Option<ValidatorIndex>> =
-        pubkeys.into_iter().map(|pubkey| (*pubkey, None)).collect();
-    let mut missing = indices.len();
-    if missing == 0 {
-        return indices;
-    }
-    for (i, validator) in state.validators.iter().enumerate() {
-        if let Some(index @ None) = indices.get_mut(&validator.pubkey) {
-            *index = Some(i as ValidatorIndex);
-            missing -= 1;
-            if missing == 0 {
-                break;
-            }
-        }
-    }
-    indices
+/// The indices of the keys of the deposits that one boundary can apply, the first
+/// `MAX_PENDING_DEPOSITS_PER_EPOCH` of the queue, before any validator is seen.
+pub(super) fn deposit_indices<E: Preset>(state: &BeaconState<E>) -> PubkeyIndices {
+    PubkeyIndices::wanted(next_deposits(state).map(|deposit| &deposit.pubkey))
+}
+
+/// The first `MAX_PENDING_DEPOSITS_PER_EPOCH` deposits of the queue.
+fn next_deposits<E: Preset>(state: &BeaconState<E>) -> impl Iterator<Item = &PendingDeposit> {
+    let deposits = state.pending_deposits.iter();
+    deposits.take(MAX_PENDING_DEPOSITS_PER_EPOCH as usize)
 }
 
 /// The deposit signature sets that `process_slots(state, slot, bls)` can give to
@@ -120,11 +108,11 @@ pub fn pending_deposit_signature_sets<E: Preset>(
         .iter()
         .take(usize::try_from(reach).unwrap_or(usize::MAX))
         .collect();
-    let indices = validator_indices_of(state, window.iter().map(|deposit| &deposit.pubkey));
+    let indices = PubkeyIndices::of(state, window.iter().map(|deposit| &deposit.pubkey));
     let mut listed = HashSet::new();
     window
         .into_iter()
-        .filter(|deposit| matches!(indices.get(&deposit.pubkey), Some(None)))
+        .filter(|deposit| indices.get(&deposit.pubkey).is_none())
         .filter(|deposit| {
             listed.insert((
                 deposit.pubkey,
@@ -173,8 +161,8 @@ pub fn get_validator_from_deposit(
 /// raises on an index past the end. The registry index is the length of the validators, so
 /// that error means that a state list is shorter than the registry: our own state error
 /// (`ListIndexOutOfRange`), not a proof.
-fn set_or_append_list<T: Value>(
-    list: &mut ProgressiveList<T>,
+fn set_or_append_list<T: Value, U: UpdateMap<T>>(
+    list: &mut ProgressiveList<T, U>,
     name: &'static str,
     index: ValidatorIndex,
     value: T,
@@ -304,19 +292,23 @@ pub fn process_pending_deposits<E: Preset>(
     genesis_fork_version: Version,
     backend: &dyn SignatureBackend,
 ) -> Result<(), StfError> {
+    let mut indices = PubkeyIndices::of(state, next_deposits(state).map(|d| &d.pubkey));
     process_pending_deposits_with(
         state,
         genesis_fork_version,
         backend,
+        &mut indices,
         &mut TotalActiveBalanceCache::default(),
     )
 }
 
-/// [`process_pending_deposits`] with the activation churn from `totals`.
+/// [`process_pending_deposits`] with the activation churn from `totals`, and with the indices of the
+/// keys of [`next_deposits`]. It adds the keys that it adds to the registry.
 pub(crate) fn process_pending_deposits_with<E: Preset>(
     state: &mut BeaconState<E>,
     genesis_fork_version: Version,
     backend: &dyn SignatureBackend,
+    indices: &mut PubkeyIndices,
     totals: &mut TotalActiveBalanceCache,
 ) -> Result<(), StfError> {
     // Kept a proof: unreachable, an epoch is at most `u64::MAX / SLOTS_PER_EPOCH`.
@@ -347,21 +339,7 @@ pub(crate) fn process_pending_deposits_with<E: Preset>(
     // The loop applies at most `MAX_PENDING_DEPOSITS_PER_EPOCH` deposits and does not change
     // the queue, so a copy of them lets it change the state. A deposit past them only stops
     // the loop.
-    let deposits: Vec<PendingDeposit> = state
-        .pending_deposits
-        .iter()
-        .take(MAX_PENDING_DEPOSITS_PER_EPOCH as usize)
-        .cloned()
-        .collect();
-    // The finalized slot does not change in the step, so the loop stops at the first deposit
-    // past it. One pass over the registry finds the index of each key before that deposit.
-    let mut indices = validator_indices_of(
-        state,
-        deposits
-            .iter()
-            .take_while(|deposit| deposit.slot <= finalized_slot)
-            .map(|deposit| &deposit.pubkey),
-    );
+    let deposits: Vec<PendingDeposit> = next_deposits(state).cloned().collect();
     for deposit in &deposits {
         // Check if deposit has been finalized, otherwise, stop processing.
         if deposit.slot > finalized_slot {
@@ -375,7 +353,7 @@ pub(crate) fn process_pending_deposits_with<E: Preset>(
         // Read validator state
         let mut is_validator_exited = false;
         let mut is_validator_withdrawn = false;
-        let index = indices.get(&deposit.pubkey).copied().flatten();
+        let index = indices.get(&deposit.pubkey);
         if let Some(index) = index {
             let validator = state_validator(state, index)?;
             is_validator_exited = validator.exit_epoch < FAR_FUTURE_EPOCH;
@@ -386,7 +364,7 @@ pub(crate) fn process_pending_deposits_with<E: Preset>(
                 state,
                 deposit,
                 index,
-                &mut indices,
+                indices,
                 genesis_fork_version,
                 backend,
             )
@@ -439,7 +417,7 @@ fn apply_indexed_deposit<E: Preset>(
     state: &mut BeaconState<E>,
     deposit: &PendingDeposit,
     index: Option<ValidatorIndex>,
-    indices: &mut HashMap<BLSPubkey, Option<ValidatorIndex>>,
+    indices: &mut PubkeyIndices,
     genesis_fork_version: Version,
     backend: &dyn SignatureBackend,
 ) -> Result<(), StfError> {
@@ -447,7 +425,7 @@ fn apply_indexed_deposit<E: Preset>(
     apply_pending_deposit_at(state, deposit, index, genesis_fork_version, backend)?;
     if index.is_none() && state.validators.len() as ValidatorIndex > new_index {
         // `add_validator_to_registry` appends the key at the end of the registry.
-        indices.insert(deposit.pubkey, Some(new_index));
+        indices.see(new_index, &deposit.pubkey);
     }
     Ok(())
 }

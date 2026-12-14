@@ -1,6 +1,6 @@
 //! Beacon-state accessors and the misc helpers they share.
 
-use crate::caches::committee::{compute_shuffled_index, CommitteeCache};
+use crate::caches::committee::{shuffle_pivots, shuffled_index_with, CommitteeCache};
 use crate::mutators::state_sum;
 use crate::preset::{
     BASE_REWARD_FACTOR, BUILDER_INDEX_FLAG, BUILDER_WITHDRAWAL_PREFIX,
@@ -19,6 +19,7 @@ use ethereum_hashing::{Context, Sha256Context};
 use ssz::BitVector;
 use ssz_types::typenum::Unsigned;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// `hash` (P0 "Crypto"): SHA-256 of the concatenation of `parts`, without a copy.
 pub(crate) fn hash(parts: &[&[u8]]) -> [u8; 32] {
@@ -153,10 +154,24 @@ pub fn get_attesting_indices_with<E: Preset>(
     cache: &CommitteeCache,
     attestation: &Attestation<E>,
 ) -> Result<BTreeSet<ValidatorIndex>, StfError> {
+    Ok(BTreeSet::from_iter(attesting_indices(
+        state,
+        cache,
+        attestation,
+    )?))
+}
+
+/// [`get_attesting_indices_with`] as a sorted list without duplicates. An attestation of mainnet
+/// has up to 50,000 of them, for which a set is slow.
+pub(crate) fn attesting_indices<E: Preset>(
+    state: &BeaconState<E>,
+    cache: &CommitteeCache,
+    attestation: &Attestation<E>,
+) -> Result<Vec<ValidatorIndex>, StfError> {
     let slot = attestation.data.slot;
     cache.check_state(state, slot)?;
     let bits = &attestation.aggregation_bits;
-    let mut output = BTreeSet::new();
+    let mut output = Vec::new();
     let mut committee_offset = 0usize;
     for committee_index in get_committee_indices(&attestation.committee_bits) {
         let committee = cache.committee(slot, committee_index)?;
@@ -167,11 +182,13 @@ pub fn get_attesting_indices_with<E: Preset>(
                 len: bits.len(),
             })?;
             if set {
-                output.insert(*attester_index);
+                output.push(*attester_index);
             }
         }
         committee_offset += committee.len();
     }
+    output.sort_unstable();
+    output.dedup();
     Ok(output)
 }
 
@@ -249,6 +266,10 @@ pub(crate) fn select_by_balance<E: Preset>(
     }
     let seed: &[u8; 32] = seed.as_ref();
     let mut selected = Vec::with_capacity(size as usize);
+    let pivots = match shuffle_indices {
+        true => shuffle_pivots(total, seed, E::SHUFFLE_ROUND_COUNT),
+        false => Vec::new(),
+    };
     let mut random_bytes = [0u8; 32];
     let mut i = 0u64;
     while (selected.len() as u64) < size {
@@ -258,7 +279,7 @@ pub(crate) fn select_by_balance<E: Preset>(
         }
         let mut next_index = i % total;
         if shuffle_indices {
-            next_index = compute_shuffled_index(next_index, total, seed, E::SHUFFLE_ROUND_COUNT)?;
+            next_index = shuffled_index_with(&pivots, next_index, total, seed);
         }
         let candidate = indices[next_index as usize];
         let weight = effective_balance(candidate)?
@@ -317,14 +338,32 @@ pub fn compute_activation_exit_epoch(epoch: Epoch) -> Result<Epoch, StfError> {
 /// [`StfError::StateArithmetic`], not a proof.
 pub fn get_total_active_balance<E: Preset>(state: &BeaconState<E>) -> Result<Gwei, StfError> {
     let epoch = get_current_epoch(state);
-    let total = state
+    let mut active = state
         .validators
         .iter()
-        .filter(|v| is_active_validator(v, epoch))
-        .try_fold(0u64, |sum, v| sum.checked_add(v.effective_balance))
-        .ok_or(StfError::StateArithmetic {
-            what: "total active balance",
-        })?;
+        .filter(|v| is_active_validator(v, epoch));
+    total_active_balance_of(active.try_fold(0u64, |sum, v| sum.checked_add(v.effective_balance)))
+}
+
+/// [`get_total_active_balance`] and the effective balance of each validator.
+fn read_balances<E: Preset>(state: &BeaconState<E>) -> Result<(Gwei, Vec<Gwei>), StfError> {
+    let epoch = get_current_epoch(state);
+    let mut balances = Vec::with_capacity(state.validators.len());
+    let mut sum = Some(0u64);
+    for v in state.validators.iter() {
+        balances.push(v.effective_balance);
+        if is_active_validator(v, epoch) {
+            sum = sum.and_then(|sum| sum.checked_add(v.effective_balance));
+        }
+    }
+    Ok((total_active_balance_of(sum)?, balances))
+}
+
+/// [`get_total_active_balance`] from the sum over the active validators, `None` if it overflows.
+fn total_active_balance_of(sum: Option<Gwei>) -> Result<Gwei, StfError> {
+    let total = sum.ok_or(StfError::StateArithmetic {
+        what: "total active balance",
+    })?;
     Ok(total.max(EFFECTIVE_BALANCE_INCREMENT))
 }
 
@@ -351,8 +390,8 @@ fn balance_decision_root<E: Preset>(
         .ok_or_else(|| StfError::Tree("block_roots is shorter than its length".into()))
 }
 
-/// The total active balance of the current epoch, read one time per `(epoch, decision
-/// root)`. The decision root is the block root at the last slot of the previous epoch (the
+/// The total active balance and the effective balances of the current epoch, read one time per
+/// `(epoch, decision root)`. The decision root is the block root at the last slot of the previous epoch (the
 /// genesis validators root in epoch 0).
 ///
 /// The effective balances and the active set of an epoch are fixed by the chain up to the
@@ -366,34 +405,101 @@ fn balance_decision_root<E: Preset>(
 ///   the same `process_epoch` reads the total. Then the state goes to the next epoch, which
 ///   has a new key.
 ///
-/// Thus two states with the same key have the same total, also on two branches, and one
+/// Thus two states with the same key have the same values, also on two branches, and one
 /// cache can follow a state through its blocks and epochs. A key that is not the cached key
 /// reads the registry again. After a direct edit of the registry (for example in a test),
 /// use a new cache.
+///
+/// The effective balances are 8 bytes for each validator: 13 MB with 1,664,885 of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TotalActiveBalanceCache {
-    entry: Option<((Epoch, Root), Gwei)>,
+    entry: Option<BalanceEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BalanceEntry {
+    key: (Epoch, Root),
+    total: Gwei,
+    /// One for each validator. Empty if the caller had the sum alone.
+    effective_balances: Arc<Vec<Gwei>>,
 }
 
 impl TotalActiveBalanceCache {
     /// `get_total_active_balance(state)`. It reads the registry only when the key of `state`
     /// is not the key of the cached total.
     pub fn get<E: Preset>(&mut self, state: &BeaconState<E>) -> Result<Gwei, StfError> {
+        self.get_or(state, || read_balances(state))
+    }
+
+    /// The effective balances of the validators of `state` by index, after [`Self::get`]. The list
+    /// is empty if the cache does not have them.
+    pub(crate) fn effective_balances<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+    ) -> Result<Arc<Vec<Gwei>>, StfError> {
+        self.get(state)?;
+        let entry = self.entry.as_ref();
+        Ok(entry.map_or_else(Arc::default, |entry| Arc::clone(&entry.effective_balances)))
+    }
+
+    /// Keeps the values of the epoch after the one that ends with the slot of `state`, for a caller
+    /// that has just set them: `sum` is of the validators that are active in that epoch, `None` if
+    /// it overflows. The slot processing has the root of that slot in `state.block_roots`, which is
+    /// the decision root of the next epoch.
+    pub(crate) fn offer_next<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+        sum: Option<Gwei>,
+        effective_balances: Vec<Gwei>,
+    ) -> Result<(), StfError> {
+        let next_epoch = get_current_epoch(state) + 1;
+        if state.slot.checked_add(1) != Some(E::start_slot_at_epoch(next_epoch)) {
+            return Ok(());
+        }
+        // An overflow is an error only in a step that reads the total.
+        let Ok(total) = total_active_balance_of(sum) else {
+            return Ok(());
+        };
+        self.entry = Some(BalanceEntry {
+            key: (next_epoch, balance_decision_root(state, next_epoch)?),
+            total,
+            effective_balances: Arc::new(effective_balances),
+        });
+        Ok(())
+    }
+
+    /// [`Self::get`] for a caller that has the sum of the effective balances of the active
+    /// validators of `state`, `None` if it overflows.
+    pub(crate) fn get_of_sum<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+        sum: Option<Gwei>,
+    ) -> Result<Gwei, StfError> {
+        self.get_or(state, || Ok((total_active_balance_of(sum)?, Vec::new())))
+    }
+
+    fn get_or<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+        read: impl FnOnce() -> Result<(Gwei, Vec<Gwei>), StfError>,
+    ) -> Result<Gwei, StfError> {
         let epoch = get_current_epoch(state);
         let key = (epoch, balance_decision_root(state, epoch)?);
-        if let Some((cached, total)) = self.entry {
-            if cached == key {
-                return Ok(total);
-            }
+        if let Some(entry) = self.entry.as_ref().filter(|entry| entry.key == key) {
+            return Ok(entry.total);
         }
-        let total = get_total_active_balance(state)?;
-        self.entry = Some((key, total));
+        let (total, effective_balances) = read()?;
+        self.entry = Some(BalanceEntry {
+            key,
+            total,
+            effective_balances: Arc::new(effective_balances),
+        });
         Ok(total)
     }
 
     /// The `(epoch, decision root)` of the cached total, `None` before the first read.
     pub fn key(&self) -> Option<(Epoch, Root)> {
-        self.entry.map(|(key, _)| key)
+        self.entry.as_ref().map(|entry| entry.key)
     }
 }
 

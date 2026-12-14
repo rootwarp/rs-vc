@@ -1,6 +1,7 @@
 //! Inactivity scores (A L754-771).
 
 use super::participation::{is_in_inactivity_leak, ParticipationCache};
+use super::set_values;
 use crate::accessors::{get_current_epoch, has_flag};
 use crate::mutators::state_sum;
 use crate::preset::{
@@ -40,30 +41,33 @@ pub(crate) fn process_inactivity_updates_with<E: Preset>(
     // that order is the error.
     participation.previous_participation()?;
     let leaking = is_in_inactivity_leak(state);
+    let mut scores = state.inactivity_scores.iter();
+    let mut changed = Vec::new();
     for (index, v) in participation.validators.iter().enumerate() {
+        let score = scores.next();
         if !v.eligible {
             continue;
         }
-        let score =
-            state
-                .inactivity_scores
-                .get_mut(index)
-                .ok_or(StfError::ListIndexOutOfRange {
-                    list: "inactivity_scores",
-                    index: index as u64,
-                })?;
+        let old = *score.ok_or(StfError::ListIndexOutOfRange {
+            list: "inactivity_scores",
+            index: index as u64,
+        })?;
+        let mut score = old;
         // Increase the inactivity score of inactive validators
         if has_flag(v.previous_flags, TIMELY_TARGET_FLAG_INDEX)? {
-            *score = score.saturating_sub(1);
+            score = score.saturating_sub(1);
         } else {
-            *score = state_sum(*score, INACTIVITY_SCORE_BIAS, INACTIVITY_SCORE)?;
+            score = state_sum(score, INACTIVITY_SCORE_BIAS, INACTIVITY_SCORE)?;
         }
         // Decrease the inactivity score of all eligible validators during a leak-free epoch
         if !leaking.clone()? {
-            *score = score.saturating_sub(INACTIVITY_SCORE_RECOVERY_RATE);
+            score = score.saturating_sub(INACTIVITY_SCORE_RECOVERY_RATE);
+        }
+        if score != old {
+            changed.push((index, score));
         }
     }
-    Ok(())
+    set_values(&mut state.inactivity_scores, changed)
 }
 
 #[cfg(test)]

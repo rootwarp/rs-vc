@@ -7,7 +7,7 @@
 pub mod committee;
 mod kept;
 #[cfg(test)]
-mod literal;
+pub(crate) mod literal;
 pub mod proposer;
 pub mod ptc;
 
@@ -18,14 +18,15 @@ pub use committee::{
     slot_committee_members, CommitteeCache,
 };
 pub use kept::{TransitionCaches, MAX_KEPT_COMMITTEES};
+pub(crate) use proposer::beacon_proposers_of;
 pub use proposer::{
     compute_proposer_indices, get_beacon_proposer_index, get_beacon_proposer_indices,
     initialize_proposer_lookahead,
 };
 #[cfg(test)]
 pub use ptc::compute_ptc;
-pub(crate) use ptc::compute_ptcs;
 pub use ptc::{compute_ptc_with, get_ptc, initialize_ptc_window};
+pub(crate) use ptc::{compute_ptcs, effective_balance_of};
 
 #[cfg(test)]
 mod tests {

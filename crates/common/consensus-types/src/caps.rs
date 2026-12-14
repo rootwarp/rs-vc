@@ -174,7 +174,11 @@ impl<T: SszMaxLen + milhouse::Value, N: Unsigned> SszMaxLen for milhouse::List<T
     }
 }
 
-impl<T: SszMaxLen + milhouse::Value> SszMaxLen for milhouse::ProgressiveList<T> {
+impl<T, U> SszMaxLen for milhouse::ProgressiveList<T, U>
+where
+    T: SszMaxLen + milhouse::Value,
+    U: milhouse::UpdateMap<T>,
+{
     fn ssz_max_len() -> u64 {
         u64::MAX
     }

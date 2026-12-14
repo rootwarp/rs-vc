@@ -1,15 +1,16 @@
 //! The Gloas steps at the end of the epoch: the builder payments (G L1719-1731), the Fulu
 //! proposer lookahead (Fu L481-489) and the PTC window (G L1737-1748).
 
+use super::participation::ParticipationCache;
 use crate::accessors::{get_current_epoch, TotalActiveBalanceCache};
-use crate::caches::{compute_ptcs, get_beacon_proposer_indices, TransitionCaches};
+use crate::caches::{beacon_proposers_of, compute_ptcs, TransitionCaches};
 use crate::mutators::empty_payment;
 use crate::preset::{
     BUILDER_PAYMENT_THRESHOLD_DENOMINATOR, BUILDER_PAYMENT_THRESHOLD_NUMERATOR, MIN_SEED_LOOKAHEAD,
 };
 use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{Epoch, Gwei};
+use consensus_types::primitives::{Epoch, Gwei, ValidatorIndex};
 use milhouse::Vector;
 use ssz_types::typenum::Unsigned;
 
@@ -86,6 +87,16 @@ fn shift_window<T>(old: Vec<T>, spe: usize, last_epoch: Vec<T>) -> Vec<T> {
 /// `process_proposer_lookahead` (Fu L481-489, New in Fulu; Gloas keeps it): shifts out the
 /// proposers of the first epoch and appends the proposers of the next epoch past the window.
 pub fn process_proposer_lookahead<E: Preset>(state: &mut BeaconState<E>) -> Result<(), StfError> {
+    let participation = ParticipationCache::of(state);
+    process_proposer_lookahead_with(state, &participation)
+}
+
+/// [`process_proposer_lookahead`] with the candidates and the effective balances of
+/// `participation`.
+pub(crate) fn process_proposer_lookahead_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    participation: &ParticipationCache,
+) -> Result<(), StfError> {
     let spe = E::slots_per_epoch() as usize;
     let last_epoch = last_window_epoch(state)?;
     // `compute_proposer_indices` reads the slots of `last_epoch`. The epoch comes from the
@@ -98,7 +109,13 @@ pub fn process_proposer_lookahead<E: Preset>(state: &mut BeaconState<E>) -> Resu
             what: "proposer lookahead slot",
         })?;
     // Fill in the last epoch with new proposer indices
-    let last_epoch_proposers = get_beacon_proposer_indices(state, last_epoch)?;
+    let candidates = (0..).zip(&participation.validators);
+    let candidates: Vec<ValidatorIndex> = candidates
+        .filter(|(_, validator)| validator.can_propose)
+        .map(|(index, _)| index)
+        .collect();
+    let balance = participation.effective_balance();
+    let last_epoch_proposers = beacon_proposers_of(state, last_epoch, &candidates, balance)?;
     // Shift out proposers in the first epoch
     let lookahead = shift_window(state.proposer_lookahead.to_vec(), spe, last_epoch_proposers);
     state.proposer_lookahead = Vector::new(lookahead)?;
@@ -109,15 +126,18 @@ pub fn process_proposer_lookahead<E: Preset>(state: &mut BeaconState<E>) -> Resu
 /// forward and fills its last epoch with `compute_ptc`. The committees of that epoch come
 /// from one [`CommitteeCache`](crate::caches::CommitteeCache).
 pub fn process_ptc_window<E: Preset>(state: &mut BeaconState<E>) -> Result<(), StfError> {
-    process_ptc_window_with(state, &mut TransitionCaches::default())
+    let participation = ParticipationCache::of(state);
+    process_ptc_window_with(state, &participation, &mut TransitionCaches::default())
 }
 
-/// [`process_ptc_window`] with the committees from `caches`.
+/// [`process_ptc_window`] with the effective balances of `participation` and the committees from
+/// `caches`.
 ///
 /// The step runs in the last slot of an epoch, and that slot has the shuffling decision block of
 /// the epoch that it adds. `process_slot` ran before and wrote the root of it.
 pub(crate) fn process_ptc_window_with<E: Preset>(
     state: &mut BeaconState<E>,
+    participation: &ParticipationCache,
     caches: &mut TransitionCaches,
 ) -> Result<(), StfError> {
     let spe = E::slots_per_epoch();
@@ -133,7 +153,12 @@ pub(crate) fn process_ptc_window_with<E: Preset>(
     };
     let start_slot = next_epoch.checked_mul(spe).ok_or_else(window_slot)?;
     let end_slot = start_slot.checked_add(spe).ok_or_else(window_slot)?;
-    let last_epoch = compute_ptcs(state, cache, start_slot..end_slot)?;
+    let last_epoch = compute_ptcs(
+        state,
+        cache,
+        start_slot..end_slot,
+        participation.effective_balance(),
+    )?;
     // Shift all epochs forward by one
     let window = shift_window(state.ptc_window.to_vec(), spe as usize, last_epoch);
     state.ptc_window = Vector::new(window)?;

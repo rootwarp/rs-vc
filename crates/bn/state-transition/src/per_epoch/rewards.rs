@@ -2,8 +2,9 @@
 //! penalties (Bx L292-310). The base reward (A L386-391) is in [`crate::accessors`].
 //!
 //! Each delta function reads a `ParticipationCache`: one pass over the registry, in place
-//! of a set of participants for each flag. The spec-literal loops are the test oracles in
-//! `per_epoch::literal`.
+//! of a set of participants for each flag. `process_rewards_and_penalties` applies all deltas in
+//! one more pass, without a list for each, and goes through the delta functions only to find the
+//! first error. The spec-literal loops are the test oracles in `per_epoch::literal`.
 
 use super::participation::{is_in_inactivity_leak, ParticipationCache};
 use crate::accessors::{base_reward, base_reward_per_increment, get_current_epoch, has_flag};
@@ -16,6 +17,7 @@ use crate::preset::{
 use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::Gwei;
+use milhouse::ProgressiveList;
 
 /// The rewards and the penalties of one delta function, one entry for each validator.
 pub type Deltas = (Vec<Gwei>, Vec<Gwei>);
@@ -152,12 +154,88 @@ pub(crate) fn process_rewards_and_penalties_with<E: Preset>(
     if get_current_epoch(state) == GENESIS_EPOCH {
         return Ok(());
     }
+    if let Some(balances) = balances_after_rewards(state, participation) {
+        state.balances = balances;
+        return Ok(());
+    }
+    // Something overflows or is missing. The order of the spec gives the first error.
     let mut deltas = Vec::with_capacity(PARTICIPATION_FLAG_WEIGHTS.len() + 1);
     for flag_index in 0..PARTICIPATION_FLAG_WEIGHTS.len() {
         deltas.push(flag_index_deltas(state, participation, flag_index)?);
     }
     deltas.push(inactivity_penalty_deltas(state, participation)?);
     apply_deltas(state, &deltas)
+}
+
+/// The balances after `process_rewards_and_penalties`, in one pass: for each validator, the reward
+/// and the penalty of each flag in order, and then the inactivity penalty. `None` if any value
+/// overflows or is missing, also one that the spec does not read.
+fn balances_after_rewards<E: Preset>(
+    state: &BeaconState<E>,
+    participation: &ParticipationCache,
+) -> Option<ProgressiveList<Gwei>> {
+    participation.previous_participation().ok()?;
+    let total_active_balance = participation.total_active_balance().ok()?;
+    let per_increment = base_reward_per_increment(total_active_balance);
+    let active_increments = total_active_balance / EFFECTIVE_BALANCE_INCREMENT;
+    let leaking = is_in_inactivity_leak(state).ok()?;
+    let mut increments = [0; PARTICIPATION_FLAG_WEIGHTS.len()];
+    for (flag_index, increments) in increments.iter_mut().enumerate() {
+        let balance = participation.previous_flag_balance(flag_index).ok()?;
+        *increments = balance / EFFECTIVE_BALANCE_INCREMENT;
+    }
+    // The reward and the penalty of each flag for an effective balance.
+    let amounts = |effective_balance| -> Option<[(Gwei, Gwei); 3]> {
+        let base_reward = base_reward(effective_balance, per_increment).ok()?;
+        let mut amounts = [(0, 0); PARTICIPATION_FLAG_WEIGHTS.len()];
+        for (flag_index, (reward, penalty)) in amounts.iter_mut().enumerate() {
+            let weighted = base_reward.checked_mul(PARTICIPATION_FLAG_WEIGHTS[flag_index])?;
+            if !leaking {
+                let numerator = weighted.checked_mul(increments[flag_index])?;
+                *reward = numerator / (active_increments * WEIGHT_DENOMINATOR);
+            }
+            if flag_index != TIMELY_HEAD_FLAG_INDEX {
+                *penalty = weighted / WEIGHT_DENOMINATOR;
+            }
+        }
+        Some(amounts)
+    };
+    if state.balances.len() < participation.validators.len() {
+        return None;
+    }
+    let mut validators = participation.validators.iter();
+    let mut scores = state.inactivity_scores.iter();
+    // Nearly all validators have the effective balance of the one before.
+    let mut last = (0, amounts(0)?);
+    let mut after = |mut balance: Gwei| -> Option<Gwei> {
+        let (v, score) = (validators.next(), scores.next());
+        let Some(v) = v.filter(|v| v.eligible) else {
+            return Some(balance);
+        };
+        if last.0 != v.effective_balance {
+            last = (v.effective_balance, amounts(v.effective_balance)?);
+        }
+        for (flag_index, (reward, penalty)) in last.1.iter().enumerate() {
+            if v.previous_flags >> flag_index & 1 == 1 {
+                balance = balance.checked_add(*reward)?;
+            } else {
+                balance = balance.saturating_sub(*penalty);
+            }
+        }
+        if v.previous_flags >> TIMELY_TARGET_FLAG_INDEX & 1 == 0 {
+            let numerator = v.effective_balance.checked_mul(*score?)?;
+            let denominator = INACTIVITY_SCORE_BIAS * INACTIVITY_PENALTY_QUOTIENT_BELLATRIX;
+            balance = balance.saturating_sub(numerator / denominator);
+        }
+        Some(balance)
+    };
+    // Nearly each balance changes, so the new tree is made at once. It ends at the first `None`.
+    let balances = state.balances.iter().map_while(|balance| after(*balance));
+    let balances = ProgressiveList::try_from_iter(balances).ok()?;
+    if balances.len() != state.balances.len() {
+        return None;
+    }
+    Some(balances)
 }
 
 /// The loop of `process_rewards_and_penalties`: for each delta pair in order, and for each

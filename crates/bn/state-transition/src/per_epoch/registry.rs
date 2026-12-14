@@ -2,10 +2,13 @@
 //! penalties (E L1082-1102) and the effective balances (E L1238-1254), with the Electra
 //! predicates that they read.
 //!
-//! Each step reads the registry in one pass, and then writes only the validators and the
-//! balances that change. The decision for one validator reads only that validator and
-//! fields that the step does not write, so the result is the result of the spec loop.
+//! Each step gets its candidates from the one pass of `ParticipationCache`, and then writes only
+//! the validators and the balances that change. The decision for one validator reads only that
+//! validator and fields that the step does not write, so the result is the result of the spec
+//! loop.
 
+use super::participation::ParticipationCache;
+use super::state_validator;
 use crate::accessors::{
     compute_activation_exit_epoch, get_current_epoch, has_compounding_withdrawal_credential,
     is_active_validator, TotalActiveBalanceCache,
@@ -19,7 +22,7 @@ use crate::preset::{
 use crate::{Preset, StfError};
 use consensus_types::common::Validator;
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{Gwei, ValidatorIndex, FAR_FUTURE_EPOCH};
+use consensus_types::primitives::{Epoch, Gwei, ValidatorIndex, FAR_FUTURE_EPOCH};
 use ssz_types::typenum::Unsigned;
 
 /// `is_eligible_for_activation_queue` (E L630-638, Modified in Electra).
@@ -57,39 +60,54 @@ enum RegistryUpdate {
 
 /// `process_registry_updates` (E L1057-1073, Modified in Electra; Gloas keeps it).
 pub fn process_registry_updates<E: Preset>(state: &mut BeaconState<E>) -> Result<(), StfError> {
-    process_registry_updates_with(state, &mut TotalActiveBalanceCache::default())
+    let totals = &mut TotalActiveBalanceCache::default();
+    let candidates = ParticipationCache::new(state, totals).registry_updates;
+    process_registry_updates_with(state, &candidates, totals)
 }
 
-/// [`process_registry_updates`] with the exit churn from `totals`.
+/// Whether `process_registry_updates` at the end of `current_epoch` can change `validator`. The
+/// activation also needs the finalized checkpoint, which the step reads.
+pub(super) fn can_have_registry_update(validator: &Validator, current_epoch: Epoch) -> bool {
+    is_eligible_for_activation_queue(validator)
+        || validator.activation_epoch == FAR_FUTURE_EPOCH
+        || (is_active_validator(validator, current_epoch)
+            && validator.effective_balance <= EJECTION_BALANCE)
+}
+
+/// [`process_registry_updates`] with the exit churn from `totals`, for the validators `candidates`,
+/// which are those of [`can_have_registry_update`] in registry order.
 ///
 /// An ejection moves the exit queue, so the ejections run in registry order, as in the
 /// spec. The decision for each validator reads only its own fields, the current epoch and
 /// the finalized checkpoint, which the step does not write.
 pub(crate) fn process_registry_updates_with<E: Preset>(
     state: &mut BeaconState<E>,
+    candidates: &[ValidatorIndex],
     totals: &mut TotalActiveBalanceCache,
 ) -> Result<(), StfError> {
     let current_epoch = get_current_epoch(state);
     let activation_epoch = compute_activation_exit_epoch(current_epoch)?;
-    let updates: Vec<RegistryUpdate> = state
-        .validators
+    let updates: Vec<RegistryUpdate> = candidates
         .iter()
-        .enumerate()
-        .filter_map(|(i, validator)| {
-            let index = i as ValidatorIndex;
-            if is_eligible_for_activation_queue(validator) {
-                Some(RegistryUpdate::Queue(index))
+        .filter_map(|&index| {
+            let validator = match state_validator(state, index) {
+                Ok(validator) => validator,
+                Err(error) => return Some(Err(error)),
+            };
+            let update = if is_eligible_for_activation_queue(validator) {
+                RegistryUpdate::Queue(index)
             } else if is_active_validator(validator, current_epoch)
                 && validator.effective_balance <= EJECTION_BALANCE
             {
-                Some(RegistryUpdate::Eject(index))
+                RegistryUpdate::Eject(index)
             } else if is_eligible_for_activation(state, validator) {
-                Some(RegistryUpdate::Activate(index))
+                RegistryUpdate::Activate(index)
             } else {
-                None
-            }
+                return None;
+            };
+            Some(Ok(update))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     // Process activation eligibility, ejections, and activations
     for update in updates {
         match update {
@@ -138,12 +156,16 @@ fn validator_mut<E: Preset>(
 
 /// `process_slashings` (E L1082-1102, Modified in Electra; Gloas keeps it).
 pub fn process_slashings<E: Preset>(state: &mut BeaconState<E>) -> Result<(), StfError> {
-    process_slashings_with(state, &mut TotalActiveBalanceCache::default())
+    let totals = &mut TotalActiveBalanceCache::default();
+    let slashed = ParticipationCache::new(state, totals).slashed;
+    process_slashings_with(state, &slashed, totals)
 }
 
-/// [`process_slashings`] with the total active balance from `totals`.
+/// [`process_slashings`] with the total active balance from `totals`, where `slashed` are the
+/// slashed validators in registry order.
 pub(crate) fn process_slashings_with<E: Preset>(
     state: &mut BeaconState<E>,
+    slashed: &[ValidatorIndex],
     totals: &mut TotalActiveBalanceCache,
 ) -> Result<(), StfError> {
     let epoch = get_current_epoch(state);
@@ -169,10 +191,8 @@ pub(crate) fn process_slashings_with<E: Preset>(
     // validator, so an overflow fails only then.
     let withdrawable_epoch = epoch.checked_add(half_vector);
     let mut penalties = Vec::new();
-    for (i, validator) in state.validators.iter().enumerate() {
-        if !validator.slashed {
-            continue;
-        }
+    for &index in slashed {
+        let validator = state_validator(state, index)?;
         // Kept a proof: unreachable, an epoch is at most `u64::MAX / SLOTS_PER_EPOCH`.
         if withdrawable_epoch.ok_or(StfError::ArithmeticOverflow)? != validator.withdrawable_epoch {
             continue;
@@ -183,7 +203,7 @@ pub(crate) fn process_slashings_with<E: Preset>(
             .ok_or(StfError::StateArithmetic {
                 what: "slashing penalty",
             })?;
-        penalties.push((i as ValidatorIndex, penalty));
+        penalties.push((index, penalty));
     }
     for (index, penalty) in penalties {
         decrease_balance(state, index, penalty)?;
@@ -198,6 +218,19 @@ pub(crate) fn process_slashings_with<E: Preset>(
 pub fn process_effective_balance_updates<E: Preset>(
     state: &mut BeaconState<E>,
 ) -> Result<(), StfError> {
+    let totals = &mut TotalActiveBalanceCache::default();
+    let mut participation = ParticipationCache::new(state, totals);
+    process_effective_balance_updates_with(state, &mut participation, totals)
+}
+
+/// [`process_effective_balance_updates`] with the effective balances of `participation`, which it
+/// then changes as those of `state`. It gives `totals` the values of the next epoch.
+pub(crate) fn process_effective_balance_updates_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    participation: &mut ParticipationCache,
+    totals: &mut TotalActiveBalanceCache,
+) -> Result<(), StfError> {
+    participation.append_new(state)?;
     // The balances and the effective balances are our own state, so a failed sum is
     // `StateArithmetic`, not a proof.
     let threshold = |balance: Gwei, delta: Gwei| state_sum(balance, delta, "hysteresis threshold");
@@ -205,27 +238,35 @@ pub fn process_effective_balance_updates<E: Preset>(
     let downward_threshold = hysteresis_increment * HYSTERESIS_DOWNWARD_MULTIPLIER;
     let upward_threshold = hysteresis_increment * HYSTERESIS_UPWARD_MULTIPLIER;
     let mut updates: Vec<(usize, Gwei)> = Vec::new();
+    let mut balances = state.balances.iter();
     // Update effective balances with hysteresis
-    for (index, validator) in state.validators.iter().enumerate() {
-        let balance = *state
-            .balances
-            .get(index)
-            .ok_or(StfError::ListIndexOutOfRange {
-                list: "balances",
-                index: index as u64,
-            })?;
-        let max_effective_balance = get_max_effective_balance(validator);
+    for (index, validator) in participation.validators.iter().enumerate() {
+        let balance = *balances.next().ok_or(StfError::ListIndexOutOfRange {
+            list: "balances",
+            index: index as u64,
+        })?;
         let effective_balance = validator.effective_balance;
         let below = threshold(balance, downward_threshold)? < effective_balance;
         if below || threshold(effective_balance, upward_threshold)? < balance {
+            let max_effective_balance =
+                get_max_effective_balance(state_validator(state, index as ValidatorIndex)?);
             let new = (balance - balance % EFFECTIVE_BALANCE_INCREMENT).min(max_effective_balance);
             updates.push((index, new));
         }
     }
     for (index, effective_balance) in updates {
         validator_mut(state, index as ValidatorIndex)?.effective_balance = effective_balance;
+        participation.validators[index].effective_balance = effective_balance;
     }
-    Ok(())
+    let mut next_sum = Some(0u64);
+    let mut effective_balances = Vec::with_capacity(participation.validators.len());
+    for validator in &participation.validators {
+        effective_balances.push(validator.effective_balance);
+        if validator.active_next {
+            next_sum = next_sum.and_then(|sum| sum.checked_add(validator.effective_balance));
+        }
+    }
+    totals.offer_next(state, next_sum, effective_balances)
 }
 
 #[cfg(test)]
@@ -301,8 +342,12 @@ mod tests {
             assert!(totals.key().is_some());
             totals
         };
+        assert_eq!(
+            ParticipationCache::of(&pre).registry_updates,
+            [0, 1, 2, 3, 4]
+        );
         let mut cached = pre.clone();
-        process_registry_updates_with(&mut cached, &mut filled(&pre)).unwrap();
+        process_registry_updates_with(&mut cached, &[0, 1, 2, 3, 4], &mut filled(&pre)).unwrap();
         assert_eq!(cached, state);
         // The variant reads the cache: a total of another registry with the same key gives
         // another exit churn, so the assertion above can fail.
@@ -311,7 +356,7 @@ mod tests {
             larger.validators.get_mut(i).unwrap().effective_balance = 2_048 * ETH;
         }
         let mut stale = pre.clone();
-        process_registry_updates_with(&mut stale, &mut filled(&larger)).unwrap();
+        process_registry_updates_with(&mut stale, &[0, 1, 2, 3, 4], &mut filled(&larger)).unwrap();
         assert_ne!(stale.exit_balance_to_consume, state.exit_balance_to_consume);
     }
 
@@ -401,7 +446,7 @@ mod tests {
 
         // The adjusted total is capped at the total active balance.
         *state.slashings.get_mut(9).unwrap() = 1_000 * ETH;
-        process_slashings_with(&mut state, &mut TotalActiveBalanceCache::default()).unwrap();
+        process_slashings(&mut state).unwrap();
         assert_eq!(state.balances.get(0), Some(&0));
 
         // The sum of the vector overflows. The vector is our own state, so it is not a proof.

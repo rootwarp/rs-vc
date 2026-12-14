@@ -4,18 +4,26 @@
 //! (`get_block_root`, `has_flag`, `get_base_reward` and the other ones) are in
 //! [`crate::accessors`].
 
+use super::pending::deposit_indices;
+use super::registry::can_have_registry_update;
 use crate::accessors::{
     get_active_validator_indices, get_current_epoch, get_previous_epoch, has_flag,
     is_active_validator, TotalActiveBalanceCache,
 };
+use crate::caches::effective_balance_of;
 use crate::mutators::state_sum;
 use crate::preset::{
-    EFFECTIVE_BALANCE_INCREMENT, MIN_EPOCHS_TO_INACTIVITY_PENALTY, TIMELY_TARGET_FLAG_INDEX,
+    EFFECTIVE_BALANCE_INCREMENT, MIN_EPOCHS_TO_INACTIVITY_PENALTY, MIN_SEED_LOOKAHEAD,
+    TIMELY_TARGET_FLAG_INDEX,
 };
+use crate::pubkeys::PubkeyIndices;
 use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{Epoch, Gwei, ParticipationFlags, ValidatorIndex};
+use consensus_types::primitives::{BLSPubkey, Epoch, Gwei, ParticipationFlags, ValidatorIndex};
+use milhouse::ProgressiveList;
+use rayon::prelude::*;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 /// The `what` of a failed `get_total_balance` sum.
 const TOTAL_BALANCE: &str = "total balance";
@@ -74,7 +82,7 @@ pub fn get_unslashed_participating_indices<E: Preset>(
 fn participation_of<E: Preset>(
     state: &BeaconState<E>,
     epoch: Epoch,
-) -> (&milhouse::ProgressiveList<ParticipationFlags>, &'static str) {
+) -> (&ProgressiveList<ParticipationFlags>, &'static str) {
     if epoch == get_current_epoch(state) {
         (
             &state.current_epoch_participation,
@@ -122,11 +130,16 @@ pub fn is_in_inactivity_leak<E: Preset>(state: &BeaconState<E>) -> Result<bool, 
     Ok(get_finality_delay(state)? > MIN_EPOCHS_TO_INACTIVITY_PENALTY)
 }
 
-/// What the epoch steps need of one validator.
+/// What the epoch steps need of one validator, 16 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ValidatorParticipation {
     /// `validator.effective_balance`.
     pub(crate) effective_balance: Gwei,
+    /// Active in the next epoch.
+    pub(crate) active_next: bool,
+    /// In the candidates of `get_beacon_proposer_indices(state, current_epoch +
+    /// MIN_SEED_LOOKAHEAD + 1)`: active in that epoch, and not slashed.
+    pub(crate) can_propose: bool,
     /// In `get_eligible_validator_indices(state)`.
     pub(crate) eligible: bool,
     /// Bit `f` is set if the validator is in
@@ -134,12 +147,24 @@ pub(crate) struct ValidatorParticipation {
     pub(crate) previous_flags: ParticipationFlags,
 }
 
-/// One pass over the registry and the participation lists at an epoch boundary. It gives
-/// every value that `get_unslashed_participating_indices`, `get_total_balance` and
-/// `get_eligible_validator_indices` give the justification, inactivity and reward steps.
+/// One pass over the registry and the participation lists at an epoch boundary, for all steps of
+/// `process_epoch` that the spec gives a loop over the registry.
 ///
-/// Those steps change only the checkpoints, the justification bits, `inactivity_scores` and
-/// `balances`. Thus one cache, built before the first step, stays valid for all three.
+/// It is built before the first step. This is why each value is still right in the step that reads
+/// it:
+///
+/// - Justification, inactivity and rewards get every value that
+///   `get_unslashed_participating_indices`, `get_total_balance` and
+///   `get_eligible_validator_indices` give. These steps change only the checkpoints, the
+///   justification bits, `inactivity_scores` and `balances`.
+/// - [`Self::registry_updates`] and [`Self::slashed`] name validators, and the step reads each one
+///   from the state again. No step before changes what puts a validator in these lists.
+/// - [`Self::deposit_indices`]: no step before changes a key or the front of the queue.
+/// - [`ValidatorParticipation::active_next`] and [`ValidatorParticipation::can_propose`]: a registry
+///   update takes effect in the epoch `compute_activation_exit_epoch(current_epoch)` or later, which
+///   is after the epoch of the lookahead.
+/// - The effective balances change in `process_effective_balance_updates` alone, and the deposits add
+///   validators before it. That step brings [`Self::validators`] up to date ([`Self::append_new`]).
 ///
 /// A value that the spec cannot compute (a participation list shorter than the registry, a
 /// sum that overflows) is kept as its error. A step gets the error only where the spec
@@ -159,86 +184,99 @@ pub(crate) struct ParticipationCache {
     current_target_balance: Result<Gwei, StfError>,
     /// `get_total_active_balance(state)`.
     total_active_balance: Result<Gwei, StfError>,
+    /// The validators that `process_registry_updates` can change, in registry order
+    /// ([`can_have_registry_update`]).
+    pub(crate) registry_updates: Vec<ValidatorIndex>,
+    /// The slashed validators, in registry order.
+    pub(crate) slashed: Vec<ValidatorIndex>,
+    /// The indices of the keys of the pending deposits that this boundary can apply.
+    pub(crate) deposit_indices: PubkeyIndices,
 }
 
 impl ParticipationCache {
-    /// Reads `state` once. The total active balance comes from `totals`, so the later
+    /// Reads `state` once. The total active balance goes into `totals`, so the later
     /// epoch steps can read it again without a pass over the registry.
     pub(crate) fn new<E: Preset>(
         state: &BeaconState<E>,
         totals: &mut TotalActiveBalanceCache,
     ) -> Self {
-        let current_epoch = get_current_epoch(state);
-        let previous_epoch = get_previous_epoch(state);
-        let (previous_list, previous_name) = participation_of(state, previous_epoch);
-        let mut validators = Vec::with_capacity(state.validators.len());
-        let mut previous_participation = Ok(());
-        let mut current_participation = Ok(());
-        let mut previous_sums = [Some(0u64); 3];
-        let mut current_target_sum = Some(0u64);
-        for (i, v) in state.validators.iter().enumerate() {
-            let index = i as ValidatorIndex;
-            let mut previous_flags = 0;
-            if is_active_validator(v, previous_epoch) {
-                match previous_list.get(i) {
-                    Some(&flags) if !v.slashed => previous_flags = flags & 0b111,
-                    Some(_) => {}
-                    None => {
-                        previous_participation =
-                            previous_participation.and(Err(StfError::ListIndexOutOfRange {
-                                list: previous_name,
-                                index,
-                            }))
-                    }
-                }
+        let mut deposit_indices = deposit_indices(state);
+        let len = state.validators.len();
+        let starts: Vec<usize> = (0..len).step_by(PART).collect();
+        let parts: Vec<Part> = starts
+            .into_par_iter()
+            .map(|start| Part::read(state, start..(start + PART).min(len), &deposit_indices))
+            .collect();
+        let mut validators = Vec::with_capacity(len);
+        let mut registry_updates = Vec::new();
+        let mut slashed = Vec::new();
+        let mut sums = Sums::default();
+        let (mut previous_missing, mut current_missing) = (None, None);
+        for part in parts {
+            validators.extend_from_slice(&part.validators);
+            registry_updates.extend(part.registry_updates);
+            slashed.extend(part.slashed);
+            for (index, pubkey) in part.deposit_keys {
+                deposit_indices.see(index, &pubkey);
             }
-            if is_active_validator(v, current_epoch) {
-                match state.current_epoch_participation.get(i) {
-                    Some(&flags)
-                        if !v.slashed && has_flag(flags, TIMELY_TARGET_FLAG_INDEX) == Ok(true) =>
-                    {
-                        current_target_sum =
-                            current_target_sum.and_then(|s| s.checked_add(v.effective_balance));
-                    }
-                    Some(_) => {}
-                    None => {
-                        current_participation =
-                            current_participation.and(Err(StfError::ListIndexOutOfRange {
-                                list: "current_epoch_participation",
-                                index,
-                            }))
-                    }
-                }
-            }
-            for (flag, sum) in previous_sums.iter_mut().enumerate() {
-                // `flag` is 0, 1 or 2, so `has_flag` cannot fail.
-                if has_flag(previous_flags, flag) == Ok(true) {
-                    *sum = sum.and_then(|s| s.checked_add(v.effective_balance));
-                }
-            }
-            validators.push(ValidatorParticipation {
-                effective_balance: v.effective_balance,
-                eligible: is_eligible(v, previous_epoch),
-                previous_flags,
-            });
+            sums.add(&part.sums);
+            previous_missing = previous_missing.or(part.previous_missing);
+            current_missing = current_missing.or(part.current_missing);
         }
+        let present = |missing: Option<ValidatorIndex>, list| match missing {
+            Some(index) => Err(StfError::ListIndexOutOfRange { list, index }),
+            None => Ok(()),
+        };
+        let previous_name = participation_of(state, get_previous_epoch(state)).1;
+        let previous_participation = present(previous_missing, previous_name);
+        let current_participation = present(current_missing, "current_epoch_participation");
         // The same sum as `get_total_balance`, so the same class.
-        let total = |sum: Option<Gwei>| {
-            sum.map(|s| s.max(EFFECTIVE_BALANCE_INCREMENT))
+        let total = |sum: Sum| {
+            sum.0
+                .map(|s| s.max(EFFECTIVE_BALANCE_INCREMENT))
                 .ok_or(StfError::StateArithmetic {
                     what: TOTAL_BALANCE,
                 })
         };
-        let previous_flag_balances =
-            previous_sums.map(|sum| previous_participation.clone().and(total(sum)));
         Self {
             validators,
-            previous_flag_balances,
-            current_target_balance: current_participation.clone().and(total(current_target_sum)),
+            previous_flag_balances: sums
+                .previous_flags
+                .map(|sum| previous_participation.clone().and(total(sum))),
+            current_target_balance: current_participation
+                .clone()
+                .and(total(sums.current_target)),
             previous_participation,
             current_participation,
-            total_active_balance: totals.get(state),
+            total_active_balance: totals.get_of_sum(state, sums.active.0),
+            registry_updates,
+            slashed,
+            deposit_indices,
         }
+    }
+
+    /// Adds the validators that the deposits of this boundary added to the registry of `state`. They
+    /// are not active, and no step of this boundary after the deposits reads their participation.
+    pub(crate) fn append_new<E: Preset>(&mut self, state: &BeaconState<E>) -> Result<(), StfError> {
+        for v in state.validators.iter_from(self.validators.len())? {
+            self.validators.push(ValidatorParticipation {
+                effective_balance: v.effective_balance,
+                active_next: false,
+                can_propose: false,
+                eligible: false,
+                previous_flags: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// The effective balance of each validator.
+    pub(crate) fn effective_balance(
+        &self,
+    ) -> impl Fn(ValidatorIndex) -> Result<Gwei, StfError> + '_ {
+        effective_balance_of(&self.validators, |v: &ValidatorParticipation| {
+            v.effective_balance
+        })
     }
 
     /// [`Self::new`] with a new total-balance cache, for a step that runs alone.
@@ -284,6 +322,139 @@ impl ParticipationCache {
     pub(crate) fn any_eligible(&self) -> bool {
         self.validators.iter().any(|v| v.eligible)
     }
+}
+
+/// The validators of one task of the pass. The tests have few validators, and need more than one.
+const PART: usize = if cfg!(test) { 7 } else { 1 << 16 };
+
+/// A sum of balances, `None` after an overflow.
+#[derive(Debug, Clone, Copy)]
+struct Sum(Option<Gwei>);
+
+impl Default for Sum {
+    fn default() -> Self {
+        Self(Some(0))
+    }
+}
+
+impl Sum {
+    fn add(&mut self, balance: Option<Gwei>) {
+        let sum = self.0.zip(balance);
+        self.0 = sum.and_then(|(sum, balance)| sum.checked_add(balance));
+    }
+}
+
+/// The sums of effective balances over the registry or over a [`Part`] of it.
+#[derive(Debug, Default)]
+struct Sums {
+    /// The unslashed participants of the previous epoch with each flag.
+    previous_flags: [Sum; 3],
+    /// The unslashed participants of the current epoch with the target flag.
+    current_target: Sum,
+    /// The active validators of the current epoch.
+    active: Sum,
+}
+
+impl Sums {
+    fn add(&mut self, other: &Self) {
+        for (sum, other) in self.previous_flags.iter_mut().zip(&other.previous_flags) {
+            sum.add(other.0);
+        }
+        self.current_target.add(other.current_target.0);
+        self.active.add(other.active.0);
+    }
+}
+
+/// What the pass reads of a range of validators.
+struct Part {
+    validators: Vec<ValidatorParticipation>,
+    registry_updates: Vec<ValidatorIndex>,
+    slashed: Vec<ValidatorIndex>,
+    /// The validators whose key can be one of the pending deposits.
+    deposit_keys: Vec<(ValidatorIndex, BLSPubkey)>,
+    sums: Sums,
+    /// The first active validator that the participation list of each epoch does not have.
+    previous_missing: Option<ValidatorIndex>,
+    current_missing: Option<ValidatorIndex>,
+}
+
+impl Part {
+    fn read<E: Preset>(
+        state: &BeaconState<E>,
+        range: Range<usize>,
+        deposits: &PubkeyIndices,
+    ) -> Self {
+        let current_epoch = get_current_epoch(state);
+        let previous_epoch = get_previous_epoch(state);
+        // Both are at most `u64::MAX / SLOTS_PER_EPOCH + 2`, so the sum cannot overflow.
+        let lookahead_epoch = current_epoch + MIN_SEED_LOOKAHEAD + 1;
+        // An iterator reads a leaf once. `get` walks from the root of the tree for each validator.
+        let mut previous_list = flags_from(participation_of(state, previous_epoch).0, range.start);
+        let mut current_list = flags_from(&state.current_epoch_participation, range.start);
+        let mut part = Self {
+            validators: Vec::with_capacity(range.len()),
+            registry_updates: Vec::new(),
+            slashed: Vec::new(),
+            deposit_keys: Vec::new(),
+            sums: Sums::default(),
+            previous_missing: None,
+            current_missing: None,
+        };
+        let validators = state.validators.iter_from(range.start);
+        for (i, v) in range.zip(validators.into_iter().flatten()) {
+            let index = i as ValidatorIndex;
+            let (previous, current) = (previous_list.next(), current_list.next());
+            let balance = Some(v.effective_balance);
+            if deposits.can_have(&v.pubkey) {
+                part.deposit_keys.push((index, v.pubkey));
+            }
+            if can_have_registry_update(v, current_epoch) {
+                part.registry_updates.push(index);
+            }
+            if v.slashed {
+                part.slashed.push(index);
+            }
+            let mut previous_flags = 0;
+            if is_active_validator(v, previous_epoch) {
+                match previous {
+                    Some(flags) if !v.slashed => previous_flags = flags & 0b111,
+                    Some(_) => {}
+                    None => part.previous_missing = part.previous_missing.or(Some(index)),
+                }
+            }
+            if is_active_validator(v, current_epoch) {
+                part.sums.active.add(balance);
+                match current {
+                    Some(flags) if !v.slashed && flags >> TIMELY_TARGET_FLAG_INDEX & 1 == 1 => {
+                        part.sums.current_target.add(balance);
+                    }
+                    Some(_) => {}
+                    None => part.current_missing = part.current_missing.or(Some(index)),
+                }
+            }
+            for (flag, sum) in part.sums.previous_flags.iter_mut().enumerate() {
+                if previous_flags >> flag & 1 == 1 {
+                    sum.add(balance);
+                }
+            }
+            part.validators.push(ValidatorParticipation {
+                effective_balance: v.effective_balance,
+                active_next: is_active_validator(v, current_epoch + 1),
+                can_propose: is_active_validator(v, lookahead_epoch) && !v.slashed,
+                eligible: is_eligible(v, previous_epoch),
+                previous_flags,
+            });
+        }
+        part
+    }
+}
+
+/// The flags of `list` from index `start`, none if the list is shorter.
+fn flags_from(
+    list: &ProgressiveList<ParticipationFlags>,
+    start: usize,
+) -> impl Iterator<Item = ParticipationFlags> + '_ {
+    list.iter_from(start).into_iter().flatten().copied()
 }
 
 #[cfg(test)]
