@@ -121,6 +121,8 @@ crypto-kzg = { workspace = true }
 # The seams of the fork choice store that `ChainCore::with_fork_choice` edits in the core tests
 # (a verified anchor payload, a finalized checkpoint).
 fork-choice = { workspace = true, features = ["testing"] }
+# The genesis state of the tests of `core::committees` (dev-only: scripts/check-stf-testing.sh).
+state-transition = { workspace = true, features = ["testing"] }
 # The reference-API fixture server (testkit::collector::testing::FixtureServer), and the
 # scriptable mock EL behind an in-process cl-engine (tests/envelope_import.rs).
 testkit = { workspace = true, features = ["test-support", "mock-el"] }

@@ -26,8 +26,8 @@
 //! A verifier that gives no verdict (timeout, overload, a service that is not available) makes
 //! the message IGNORE, never ACCEPT. REJECT is only for a proven spec violation.
 //!
-//! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`] and the three functions of
-//! [`ops`]. Nothing calls the other validations yet.
+//! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`],
+//! [`validate_beacon_aggregate_and_proof_gossip`] and the three functions of [`ops`]. Nothing calls the other validations yet.
 
 pub mod aggregate_and_proof;
 pub mod beacon_block;
@@ -188,8 +188,10 @@ impl<E: Preset> StoreView<E> for Store<E> {
     /// next one.
     fn target_state(&self, target: &Checkpoint) -> Option<&BeaconState<E>> {
         Store::checkpoint_state(self, target).or_else(|| {
-            self.block_state_or_dropped(target.root)
-                .filter(|state| target.epoch <= get_current_epoch(state).saturating_add(1))
+            self.block_state_or_dropped(target.root).filter(|state| {
+                let epoch = get_current_epoch(state);
+                (epoch..=epoch.saturating_add(1)).contains(&target.epoch)
+            })
         })
     }
 

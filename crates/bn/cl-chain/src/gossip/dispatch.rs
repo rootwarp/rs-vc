@@ -1,11 +1,12 @@
 //! The validation of gossip messages, by topic.
 //!
-//! `beacon_block`, `voluntary_exit`, `proposer_slashing` and `attester_slashing` have a validation.
-//! Each other topic is IGNORE, and its payload is not decoded. A validation goes like this:
+//! `beacon_block`, `beacon_aggregate_and_proof`, `voluntary_exit`, `proposer_slashing` and
+//! `attester_slashing` have a validation. Each other topic is IGNORE, and its payload is not decoded. A validation goes like this:
 //!
 //! 1. The payload is decoded by the fork of the slot of its envelope, for which the contract layer
 //!    checked the fork digest. The slot in a block must be that slot: a block of another slot is
-//!    IGNORE and is never decoded. An operation has no block slot. The slots and epochs in it are
+//!    IGNORE and is never decoded. The slot of the votes of an aggregate must be that slot too, else
+//!    it is IGNORE. An operation has no block slot. The slots and epochs in it are
 //!    content, and can be of an earlier fork, so they never select the schema.
 //! 2. The chain core runs each check that needs no BLS, on its own thread: the function of the
 //!    topic in [`gossip_validation`].
@@ -16,7 +17,7 @@
 //! 4. After a VALID verdict only, the core adds the key of the message to `Seen`, and the message
 //!    is ACCEPT.
 //!
-//! A block is not imported, and no operation goes to a pool: ACCEPT is the gossip verdict alone.
+//! A block is not imported, and no operation or aggregate goes to a pool: ACCEPT is the gossip verdict alone.
 //! Only an attester slashing has an effect, on fork choice ([`crate::core::actor`]).
 //!
 //! # The deadline
@@ -36,7 +37,9 @@ use crate::core::{CoreSender, GossipAnswer, Operation, SubmitError, ValidSlashin
 use crate::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
-use consensus_types::forked::{fork_at_slot, AttesterSlashing, SignedBeaconBlock};
+use consensus_types::forked::{
+    fork_at_slot, AttesterSlashing, SignedAggregateAndProof, SignedBeaconBlock,
+};
 use consensus_types::gloas;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict as Wire};
@@ -72,6 +75,11 @@ fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
             "gloas/beacon_block",
             PayloadType::SignedBeaconBlock,
             ObjectKind::SignedBeaconBlock,
+        ),
+        pb::Topic::BeaconAggregateAndProof => (
+            "gloas/beacon_aggregate_and_proof",
+            PayloadType::SignedAggregateAndProof,
+            ObjectKind::SignedAggregateAndProof,
         ),
         pb::Topic::VoluntaryExit => (
             "gloas/voluntary_exit",
@@ -252,7 +260,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     }
 }
 
-/// The operation of `envelope`, decoded by the fork of the slot of the envelope (see the module
+/// The operation or the aggregate of `envelope`, decoded by the fork of the slot of the envelope (see the module
 /// docs).
 fn decode_operation<E: Preset>(
     kind: ObjectKind,
@@ -265,6 +273,16 @@ fn decode_operation<E: Preset>(
         Object::ProposerSlashing(slashing) => Ok(Operation::ProposerSlashing(Box::new(slashing))),
         Object::AttesterSlashing(AttesterSlashing::Gloas(slashing)) => {
             Ok(Operation::AttesterSlashing(Arc::new(slashing)))
+        }
+        Object::SignedAggregateAndProof(SignedAggregateAndProof::Gloas(signed)) => {
+            let slot = signed.message.aggregate.data.slot;
+            if slot != envelope.slot {
+                return Err(ignore(format!(
+                    "the slot {slot} of the votes is not the slot of its envelope, {}",
+                    envelope.slot
+                )));
+            }
+            Ok(Operation::Aggregate(Box::new(signed)))
         }
         _ => Err(ignore(format!("no validation for a {kind:?} of {fork}"))),
     }
@@ -330,7 +348,7 @@ mod tests {
     use consensus_types::gloas::IndexedAttestation;
     use consensus_types::primitives::{Root, ValidatorIndex};
     use consensus_types::{fulu, Mainnet, Minimal};
-    use gossip_validation::Seen;
+    use gossip_validation::{IgnoreReason, Seen};
     use network_config::{ChainConfig, Network};
     use ssz::Encode;
     use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
@@ -431,6 +449,76 @@ mod tests {
         let (answer, core) = commit(MINUTE, false).await;
         assert_eq!(answer, Ok(Verdict::Accept));
         assert!(core.fork_choice().equivocating_indices().is_empty());
+    }
+
+    /// The core thread runs no shuffle, and waits for none: with the one blocking thread of the
+    /// runtime held, it answers each aggregate, IGNORE. After that thread is free, the committees of
+    /// the next epoch of its head are there before the first message asks for them.
+    #[test]
+    fn the_core_thread_does_not_wait_for_a_shuffle() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+        let core = core();
+        let root = core.head().block_root;
+        let now = u128::from(core.state(&root).unwrap().genesis_time) * 1_000 + 9 * 6_000;
+        let core = core.with_clock(Arc::new(move || now));
+        let (sender, items) = queue::<Minimal>(4);
+        let handle = runtime.handle().clone();
+        let writer = core.spawn(items, Arc::new(NoCall), handle).unwrap();
+        let check = |slot: u64, aggregator_index: u64| {
+            let mut committee_bits = ssz::BitVector::new();
+            committee_bits.set(0, true).unwrap();
+            let checkpoint = || Checkpoint {
+                epoch: slot / 8,
+                root,
+            };
+            let message = gloas::AggregateAndProof {
+                aggregator_index,
+                aggregate: gloas::Attestation {
+                    aggregation_bits: ssz::ProgressiveBitList::with_capacity(1),
+                    data: AttestationData {
+                        slot,
+                        index: 0,
+                        beacon_block_root: root,
+                        source: checkpoint(),
+                        target: checkpoint(),
+                    },
+                    signature: [1; 96],
+                    committee_bits,
+                },
+                selection_proof: [2; 96],
+            };
+            let signed = gloas::SignedAggregateAndProof {
+                message,
+                signature: [3; 96],
+            };
+            let check = Operation::Aggregate(Box::new(signed));
+            let answer = sender.check_gossip_operation(check, Instant::now() + MINUTE);
+            answer.unwrap().blocking_recv().unwrap().unwrap()
+        };
+        let no_committees = |verdict: &Verdict| {
+            matches!(verdict, Verdict::Ignore(IgnoreReason::NoTargetState { .. }))
+        };
+        for index in 0..100 {
+            assert!(no_committees(&check(1, index)));
+        }
+        release.send(()).unwrap();
+        // The blocking thread takes its tasks in order, so this one is after each shuffle.
+        runtime.block_on(runtime.spawn_blocking(|| ())).unwrap();
+        // The one bit of the aggregate is not the length of a committee.
+        let judged = check(8, 5);
+        let wrong_length = RejectReason::AggregationBitsLength {
+            bits: 1,
+            committee: 4,
+        };
+        assert_eq!(judged, Verdict::Reject(wrong_length));
+        drop(sender);
+        writer.join().unwrap();
     }
 
     /// The slot of the envelope selects the schema. A slashing of Fulu has no validation: IGNORE.

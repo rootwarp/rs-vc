@@ -706,7 +706,10 @@ fn aggregate_verdict<E: Preset>(
         status.unwrap_or(PayloadValidationStatus::NotValidated)
     };
     let verdict = validate_beacon_aggregate_and_proof_gossip(seen, store, &message, time, &status);
-    resolve_with_head_keys(setup, seen, verdict)
+    resolve_with_keys_of(setup.bls, seen, verdict, || {
+        let state = store.target_state(&data.target);
+        state.ok_or("the store has no state of the target")
+    })
 }
 
 /// Keeps the state of `target` in the store of `setup`, if its block has a post-state that does not
@@ -753,15 +756,24 @@ fn resolve_with_head_keys<E: Preset>(
     seen: &mut Seen,
     verdict: Verdict,
 ) -> Result<Verdict, String> {
+    resolve_with_keys_of(setup.bls, seen, verdict, || {
+        let state = setup.store.head_state();
+        state.ok_or("the store has no head state")
+    })
+}
+
+/// `verdict`, after `Seen::resolve` with the keys of `state` for a pending one.
+fn resolve_with_keys_of<'s, E: Preset>(
+    bls: Bls,
+    seen: &mut Seen,
+    verdict: Verdict,
+    state: impl FnOnce() -> Result<&'s BeaconState<E>, &'static str>,
+) -> Result<Verdict, String> {
     let Verdict::Pending { bls_sets, seen_key } = verdict else {
         return Ok(verdict);
     };
-    let state = setup
-        .store
-        .head_state()
-        .ok_or("the store has no head state")?;
-    let keys = StateKeys::new(state);
-    let signatures = backend_for(setup.bls, &keys).verify_signature_sets(&bls_sets);
+    let keys = StateKeys::new(state()?);
+    let signatures = backend_for(bls, &keys).verify_signature_sets(&bls_sets);
     Ok(seen.resolve(seen_key, signatures))
 }
 
@@ -932,18 +944,21 @@ mod tests {
     use crate::config::tests::config_yaml;
     use crate::fork_choice::MINIMAL_SLOT_DURATION_MS;
     use crate::plan::{CaseFile, CaseKey};
+    use consensus_types::common::AttestationData;
     use consensus_types::gloas::{
-        ExecutionPayload, ExecutionPayloadEnvelope, PayloadAttestationData, VoluntaryExit,
-        WithdrawalRequest,
+        AggregateAndProof, Attestation, ExecutionPayload, ExecutionPayloadEnvelope,
+        PayloadAttestationData, VoluntaryExit, WithdrawalRequest,
     };
     use consensus_types::primitives::BLSPubkey;
     use consensus_types::signing::{
-        compute_signing_root, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
-        DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO,
+        compute_signing_root, BUILDER_INDEX_SELF_BUILD, DOMAIN_AGGREGATE_AND_PROOF,
+        DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER, DOMAIN_PTC_ATTESTER, DOMAIN_RANDAO,
+        DOMAIN_SELECTION_PROOF,
     };
+    use fork_choice::testing::remove_checkpoint_state;
     use fork_choice::{execution_payload_envelope_signature_set, is_payload_verified};
     use gossip_validation::RequestKind;
-    use ssz::Encode;
+    use ssz::{BitVector, Encode, ProgressiveBitList};
     use ssz_types::typenum::Unsigned;
     use state_transition::accessors::get_domain;
     use state_transition::caches::get_ptc;
@@ -963,6 +978,7 @@ mod tests {
     const BLOCK: &str = "gossip_beacon_block";
     const ENVELOPE: &str = "gossip_execution_payload_envelope";
     const PTC: &str = "gossip_payload_attestation_message";
+    const AGGREGATE: &str = "gossip_beacon_aggregate_and_proof";
 
     /// The signature of `root` with the secret key 1, the key of each validator of the tests.
     fn sign(root: Root) -> BLSSignature {
@@ -1701,6 +1717,65 @@ mod tests {
             ],
         );
         assert_eq!(case.run(PTC, &meta), Ok(()));
+    }
+
+    /// The keys of an aggregate come from the state of its target, as its committees do. The store
+    /// of this test has no head state.
+    #[test]
+    fn an_aggregate_takes_the_keys_of_its_target() {
+        let w = world();
+        let target = w.anchor.message.tree_hash_root();
+        let committee = CommitteeCache::new(&w.post, 0).unwrap();
+        let aggregator_index = committee.committee(1, 0).unwrap()[0];
+        let signed = |object_root: &dyn Fn(_) -> Root, domain_type| {
+            sign(object_root(get_domain(&w.post, domain_type, Some(0))))
+        };
+        let data = AttestationData {
+            slot: 1,
+            index: 0,
+            beacon_block_root: block_root(),
+            source: w.post.current_justified_checkpoint.clone(),
+            target: Checkpoint {
+                epoch: 0,
+                root: target,
+            },
+        };
+        let mut aggregation_bits =
+            ProgressiveBitList::with_capacity(committee.committee(1, 0).unwrap().len());
+        aggregation_bits.set(0, true).unwrap();
+        let mut committee_bits = BitVector::new();
+        committee_bits.set(0, true).unwrap();
+        let message = AggregateAndProof::<E> {
+            aggregator_index,
+            selection_proof: signed(&|d| compute_signing_root(&1u64, d), DOMAIN_SELECTION_PROOF),
+            aggregate: Attestation {
+                signature: signed(&|d| compute_signing_root(&data, d), DOMAIN_BEACON_ATTESTER),
+                aggregation_bits,
+                data,
+                committee_bits,
+            },
+        };
+        let signature = signed(
+            &|d| compute_signing_root(&message, d),
+            DOMAIN_AGGREGATE_AND_PROOF,
+        );
+        let mut case = CaseDir::new();
+        case.config("0", &[]);
+        let name = case.object("aggregate", &SignedAggregateAndProof { message, signature });
+        let meta = format!(
+            "topic: beacon_aggregate_and_proof\n{}messages:\n- {{message: {name}}}\n",
+            blocks("")
+        );
+        case.put("meta.yaml", meta.as_bytes());
+        let (reads, case) = (Reads::default(), case.case("minimal", AGGREGATE));
+        let mut setup = setup::<E>(&reads, &case, MINIMAL_SLOT_DURATION_MS).unwrap();
+        let justified = setup.store.store.justified_checkpoint().clone();
+        remove_checkpoint_state(&mut setup.store.store, &justified);
+        assert!(setup.store.head_state().is_none());
+        let mut seen = Seen::default();
+        let name = Yaml::String(name);
+        let verdict = aggregate_verdict(&reads, &case, &mut setup, &mut seen, &name, time_at(1));
+        assert_eq!(verdict, Ok(Verdict::Accept));
     }
 
     #[test]

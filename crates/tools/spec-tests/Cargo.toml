@@ -45,6 +45,8 @@ milhouse.workspace = true
 tempfile.workspace = true
 # Test states and blocks of the fork_choice runner tests (dev-only: scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
+# `remove_checkpoint_state`, for a store without a head (dev-only: scripts/check-fork-choice-testing.sh).
+fork-choice = { workspace = true, features = ["testing"] }
 
 [[test]]
 name = "vectors"

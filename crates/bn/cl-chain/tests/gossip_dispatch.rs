@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block` topic and the
-//! three operation topics, with a fake cl-verify for the signatures. The block is the slot 1 block
+//! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block` and
+//! `beacon_aggregate_and_proof` topics and the three operation topics, with a fake cl-verify for the signatures. The block is the slot 1 block
 //! of the pinned export, on its genesis anchor. Each test settles the fences of its verdicts as
 //! cl-p2p does.
 
@@ -18,7 +18,10 @@ use consensus_types::common::{
     AttestationData, BeaconBlockHeader, Checkpoint, ProposerSlashing, SignedBeaconBlockHeader,
     SignedVoluntaryExit, VoluntaryExit,
 };
-use consensus_types::gloas::{AttesterSlashing, IndexedAttestation, SignedBeaconBlock};
+use consensus_types::gloas::{
+    AggregateAndProof, Attestation, AttesterSlashing, IndexedAttestation, SignedAggregateAndProof,
+    SignedBeaconBlock,
+};
 use consensus_types::primitives::{Gwei, Root, ValidatorIndex};
 use consensus_types::{EthSpec, Minimal};
 use ethswarm_proto::chain as pb;
@@ -33,7 +36,8 @@ use ipc::frame::OutFrame;
 use ipc::hello::{system_ms, Generation};
 use network_config::Genesis;
 use pb::gossip_service_client::GossipServiceClient;
-use ssz::Encode;
+use ssz::{BitVector, Encode, ProgressiveBitList};
+use state_transition::caches::CommitteeCache;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -757,4 +761,199 @@ async fn a_gossip_check_does_not_compute_the_head() {
     let message = served.operation(&slashing, 0);
     let (verdict, why) = served.judge(message).await;
     assert_eq!(verdict, Verdict::Accept, "{why}");
+}
+
+/// The fixture at the start of slot 2, with the clock stopped.
+fn at_slot_2() -> Fixture {
+    let mut f = fixture();
+    let clock = support::clock_at(support::slot_start(&f, 2));
+    f.core = f.core.with_clock(clock);
+    f
+}
+
+/// An aggregate of committee 0 of slot 1 for the anchor of `f`, whose members vote with `index` and
+/// whose first member aggregates, and its committee. Each committee has fewer than 32 members, so
+/// each selection proof selects its validator.
+fn aggregate(f: &Fixture, index: u64) -> (SignedAggregateAndProof<Minimal>, Vec<ValidatorIndex>) {
+    let root = f.anchor.block_root;
+    let committees = CommitteeCache::new(f.core.state(&root).unwrap(), 0).unwrap();
+    let committee = committees.committee(SLOT, 0).unwrap().to_vec();
+    let mut aggregation_bits = ProgressiveBitList::with_capacity(committee.len());
+    (0..committee.len()).for_each(|i| aggregation_bits.set(i, true).unwrap());
+    let mut committee_bits = BitVector::new();
+    committee_bits.set(0, true).unwrap();
+    let checkpoint = || Checkpoint { epoch: 0, root };
+    let signed = SignedAggregateAndProof {
+        message: AggregateAndProof {
+            aggregator_index: committee[0],
+            aggregate: Attestation {
+                aggregation_bits,
+                data: AttestationData {
+                    slot: SLOT,
+                    index,
+                    beacon_block_root: root,
+                    source: checkpoint(),
+                    target: checkpoint(),
+                },
+                signature: [1; 96],
+                committee_bits,
+            },
+            selection_proof: [2; 96],
+        },
+        signature: [3; 96],
+    };
+    (signed, committee)
+}
+
+impl Served {
+    /// The message of `signed`, received now.
+    fn aggregate(&mut self, signed: &SignedAggregateAndProof<Minimal>) -> pb::GossipMessage {
+        let topic = pb::Topic::BeaconAggregateAndProof;
+        let kind = PayloadType::SignedAggregateAndProof;
+        let slot = signed.message.aggregate.data.slot;
+        self.message_of(topic, kind, slot, signed.as_ssz_bytes())
+    }
+
+    /// The verdict and the reason of `signed`, once the first shuffle of the core is done.
+    async fn judge_aggregate(
+        &mut self,
+        signed: &SignedAggregateAndProof<Minimal>,
+    ) -> (Verdict, String) {
+        for _ in 0..40 {
+            let message = self.aggregate(signed);
+            let (verdict, why) = self.judge(message).await;
+            if !why.contains("NoTargetState") {
+                return (verdict, why);
+            }
+            assert_eq!(verdict, Verdict::Ignore, "{why}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no committees");
+    }
+}
+
+/// One VerifyBls call has the three signature sets, with the index of each signer only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_aggregate_is_accepted_once() {
+    let f = at_slot_2();
+    let (signed, committee) = aggregate(&f, 0);
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let want = (
+        Verdict::Accept,
+        "gloas/beacon_aggregate_and_proof: ACCEPT".to_owned(),
+    );
+    assert_eq!(served.judge_aggregate(&signed).await, want);
+    let calls = verify.calls();
+    assert_eq!(calls.len(), 1);
+    let indices = |set: &BlsSet| -> Vec<_> {
+        assert!(set.signers.iter().all(|s| s.inline_pubkey.is_empty()));
+        set.signers.iter().map(|s| s.validator_index).collect()
+    };
+    let mut signers: Vec<_> = calls[0].iter().map(indices).collect();
+    let mut members = signers.pop().unwrap();
+    members.sort_unstable();
+    let mut sorted = committee.clone();
+    sorted.sort_unstable();
+    assert_eq!(members, sorted);
+    assert_eq!(signers, vec![vec![committee[0]]; 2]);
+    let (verdict, why) = served.judge_aggregate(&signed).await;
+    assert_eq!(verdict, Verdict::Ignore);
+    assert!(why.contains("AlreadySeen"), "{why}");
+    assert_eq!(verify.calls().len(), 1, "a copy costs no VerifyBls call");
+    let core = served.into_core().await;
+    assert!(core.seen().has_aggregator(0, committee[0]));
+}
+
+/// An INVALID signature is REJECT, and no verdict is IGNORE. Both leave `Seen` as it was, and a later
+/// valid copy is ACCEPT.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_without_three_valid_signatures_changes_nothing() {
+    for (answer, want, reason) in [
+        (Answer::Invalid, Verdict::Reject, "InvalidSignature"),
+        (Answer::Late, Verdict::Ignore, "no verdict by the deadline"),
+    ] {
+        let f = at_slot_2();
+        let (signed, committee) = aggregate(&f, 0);
+        let verify = FakeVerify::answers(vec![answer, Answer::Valid]);
+        let mut served = Served::new(f, verify).await;
+        let (verdict, why) = served.judge_aggregate(&signed).await;
+        assert_eq!(verdict, want, "{why}");
+        assert!(why.contains(reason), "{why}");
+        assert_eq!(served.judge_aggregate(&signed).await.0, Verdict::Accept);
+        let core = served.into_core().await;
+        assert!(core.seen().has_aggregator(0, committee[0]));
+    }
+}
+
+/// A full batch of copies: one is ACCEPT at most, and none is REJECT.
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_of_an_aggregate_are_accepted_once() {
+    let f = at_slot_2();
+    let (signed, _) = aggregate(&f, 0);
+    let verify = FakeVerify::answers(vec![Answer::Invalid, Answer::Valid]);
+    let mut served = Served::new(f, verify).await;
+    // The committees are there after this one.
+    assert_eq!(served.judge_aggregate(&signed).await.0, Verdict::Reject);
+    let batch = (0..4).map(|_| served.aggregate(&signed)).collect();
+    served.send(batch).await;
+    let verdicts = served.verdicts().await.unwrap();
+    let count = |verdict| verdicts.iter().filter(|v| v.verdict() == verdict).count();
+    assert_eq!((count(Verdict::Accept), count(Verdict::Ignore)), (1, 3));
+}
+
+/// The verdicts of an aggregate that need no signature check. REJECT is only for the two proofs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_is_judged_before_its_signature() {
+    let f = at_slot_2();
+    let (signed, _) = aggregate(&f, 0);
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let mut other_type = served.aggregate(&signed);
+    envelope(&mut other_type).payload_type = PayloadType::SignedBeaconBlock as i32;
+    let mut no_ssz = served.aggregate(&signed);
+    envelope(&mut no_ssz).ssz.truncate(7);
+    let mut other_slot = served.aggregate(&signed);
+    envelope(&mut other_slot).slot = SLOT + 1;
+    let mut waited = served.aggregate(&signed);
+    waited.received_unix_ms -= u64::try_from(TIMEOUT.as_millis()).unwrap();
+    let mut other_index = signed.clone();
+    other_index.message.aggregate.data.index = 2;
+    let other_index = served.aggregate(&other_index);
+    for (message, want, reason) in [
+        (other_type, Verdict::Ignore, "no payload of the topic"),
+        (no_ssz, Verdict::Reject, "REJECT ssz:"),
+        (other_slot, Verdict::Ignore, "the slot of its envelope"),
+        (waited, Verdict::Ignore, "deadline"),
+        (other_index, Verdict::Reject, "AggregateDataIndex"),
+    ] {
+        let (verdict, why) = served.judge(message).await;
+        assert_eq!(verdict, want, "{why}");
+        assert!(why.contains(reason), "{why}");
+    }
+    assert_eq!(verify.calls().len(), 0);
+    let core = served.into_core().await;
+    assert_eq!(core.seen(), &Seen::default());
+}
+
+/// A vote for a payload takes its verdict from the EL's verdicts of the core, after the signatures.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_for_a_payload_takes_the_verdict_of_the_el() {
+    for (f, reason) in [
+        (fixture(), "PayloadOptimistic"),
+        (anchored(), "PayloadNotVerified"),
+    ] {
+        let clock = support::clock_at(support::slot_start(&f, 2));
+        let f = Fixture {
+            core: f.core.with_clock(clock),
+            ..f
+        };
+        let (signed, _) = aggregate(&f, 1);
+        let verify = FakeVerify::new(Answer::Valid);
+        let mut served = Served::new(f, Arc::clone(&verify)).await;
+        let (verdict, why) = served.judge_aggregate(&signed).await;
+        assert_eq!(verdict, Verdict::Ignore, "{why}");
+        assert!(why.contains(reason), "{why}");
+        assert_eq!(verify.calls().len(), 1);
+    }
 }

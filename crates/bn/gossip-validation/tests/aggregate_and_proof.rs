@@ -66,6 +66,8 @@ struct World {
     statuses: HashMap<Root, PayloadValidationStatus>,
     /// How often a check asked for the committees.
     shuffles: Cell<usize>,
+    /// The committees that the view gives, in place of the right ones.
+    other_committees: Option<Arc<CommitteeCache>>,
     b: Root,
     c: Root,
     f: Root,
@@ -101,6 +103,9 @@ impl StoreView<E> for World {
     }
     fn committees(&self, state: &BeaconState<E>, epoch: Epoch) -> Option<Arc<CommitteeCache>> {
         self.shuffles.set(self.shuffles.get() + 1);
+        if let Some(other) = &self.other_committees {
+            return Some(Arc::clone(other));
+        }
         CommitteeCache::new(state, epoch).ok().map(Arc::new)
     }
 }
@@ -131,6 +136,7 @@ fn world_of(validators: usize) -> World {
         verified: vec![],
         statuses: HashMap::new(),
         shuffles: Cell::new(0),
+        other_committees: None,
         b: Root::ZERO,
         c: Root::ZERO,
         f: Root::ZERO,
@@ -656,6 +662,29 @@ mod target_state {
         assert_eq!(w.shuffles.get(), 0);
     }
 
+    /// Committees of another seed, of another registry or of another epoch prove nothing, also
+    /// against an aggregate that is wrong on each of them.
+    #[test]
+    fn committees_of_another_state_are_ignore() {
+        let mut w = world();
+        let (good, mut wrong) = (w.valid(), w.valid());
+        wrong.message.aggregate.aggregation_bits = bits(1, &[0]);
+        let states = [
+            (&w.states[&w.c], 1),
+            (&state_at(8, 72, 8), 1),
+            (&w.states[&w.b], 0),
+        ];
+        let caches = states.map(|(state, epoch)| CommitteeCache::new(state, epoch).unwrap());
+        for cache in caches {
+            w.other_committees = Some(Arc::new(cache));
+            for m in [&good, &wrong] {
+                let verdict = w.validate(&Seen::default(), m);
+                let ignored = matches!(verdict, Verdict::Ignore(IgnoreReason::NotChecked(_)));
+                assert!(ignored, "{verdict:?}");
+            }
+        }
+    }
+
     struct Slots;
 
     impl StateProvider<E> for Slots {
@@ -702,6 +731,21 @@ mod target_state {
         let kept = StoreView::target_state(&store, &later).unwrap();
         assert_eq!(kept.slot, 2 * SPE);
         assert!(StoreView::target_state(&store, &checkpoint(0, Root::ZERO)).is_none());
+    }
+
+    /// The post-state of a block of epoch 1 is no state of a target of epoch 0: its block is after
+    /// the first slot of that epoch.
+    #[test]
+    fn the_store_gives_no_state_for_an_epoch_before_the_block() {
+        let mut state = genesis_state::<E>(&[32_000_000_000; 64]);
+        state.slot = SPE;
+        let mut block = signed_block::<E>(SPE, 0).message;
+        block.state_root = state_root(&mut state).unwrap();
+        let root = block.tree_hash_root();
+        let slot_ms = NonZeroU64::new(SLOT_MS).unwrap();
+        let store = get_forkchoice_store(state, block, slot_ms).unwrap();
+        let given = |epoch| StoreView::target_state(&store, &checkpoint(epoch, root)).is_some();
+        assert_eq!([0, 1, 2, 3].map(given), [false, true, true, false]);
     }
 }
 

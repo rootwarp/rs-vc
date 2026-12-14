@@ -340,6 +340,11 @@
 //!   weight of the equivocating validators from the store. The head moves with the next head of
 //!   the core, at the latest at the next slot start.
 //!
+//! The check of an aggregate reads the committees of its target. The core keeps those of the epochs
+//! of its head, and a blocking thread of the runtime makes them, never the core thread
+//! (`core/committees.rs`). An aggregate whose committees are not there is IGNORE. An accepted
+//! aggregate goes into `Seen` only: its votes do not reach fork choice yet.
+//!
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
 //! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. Neither imports
 //! the block, and neither ticks the store.
@@ -347,6 +352,7 @@
 use super::advance::{
     advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
 };
+use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{HeadView, Operation, ValidSlashing};
 use super::seen::Refused;
@@ -371,17 +377,17 @@ use consensus_types::primitives::{BLSPubkey, Epoch, Hash32, Root, Slot, Validato
 use consensus_types::signing::DOMAIN_BEACON_PROPOSER;
 use ethswarm_proto::verify::BlsSet;
 use fork_choice::{
-    get_checkpoint_block, get_current_slot, get_forkchoice_store, get_head,
-    insert_verified_payload, invalidate_payloads, is_justified_on_invalid_payload,
+    get_checkpoint_block, get_current_slot, get_current_store_epoch, get_forkchoice_store,
+    get_head, insert_verified_payload, invalidate_payloads, is_justified_on_invalid_payload,
     is_payload_verified, on_block, on_execution_payload_envelope, on_tick_unpruned,
     prune_after_tick, store_target_checkpoint_state, DataAvailabilityCheck, EnvelopeError,
     PayloadImport, StateProvider, Store,
 };
 use gossip_validation::{validate_beacon_block_gossip, Seen, SeenKey, Verdict};
 use network_config::ChainConfig;
-use state_transition::accessors::get_domain;
+use state_transition::accessors::{get_current_epoch, get_domain};
 use state_transition::{state_root, BackendError, Preset, StfError};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{poll_fn, ready};
 use std::num::NonZeroU64;
@@ -567,7 +573,7 @@ struct GossipItem<E: Preset> {
 enum GossipWork<E: Preset> {
     /// The checks of a block that need no BLS.
     Check(Box<SignedBeaconBlock<E>>),
-    /// The checks of an operation that need no BLS.
+    /// The checks of an operation or an aggregate that need no BLS.
     Operation(Operation<E>),
     /// The key of a message whose signatures are VALID, and the message if it is an attester
     /// slashing.
@@ -851,6 +857,7 @@ pub struct ChainCore<E: Preset> {
     refused: Refused<Outcome>,
     /// The keys of the valid gossip messages (see [Gossip](#gossip)).
     seen: Seen,
+    committees: Committees,
     /// The EL's verdicts on the payloads of the imported envelopes (see the module docs).
     statuses: ExecutionStatuses,
     head: Head,
@@ -937,6 +944,7 @@ impl<E: Preset> ChainCore<E> {
             committed: HashSet::from([head.block_root]),
             refused: Refused::new(MAX_REFUSED_ROOTS),
             seen: Seen::default(),
+            committees: Committees::default(),
             statuses,
             head,
             finalized: store.finalized_checkpoint().clone(),
@@ -1168,6 +1176,7 @@ impl<E: Preset> ChainCore<E> {
         // `true` while the cap on the ticks of a turn leaves the store behind the wall clock.
         let mut behind = false;
         while open || !self.calls.is_empty() || !self.retry.is_empty() {
+            self.shuffle_ahead(runtime);
             let next = next_event(
                 &mut self.landing,
                 &mut self.retry,
@@ -1247,6 +1256,24 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
+    /// Asks for the committees of the epoch of the head and of the next one, so that their shuffles
+    /// run before the votes come ([`super::committees`]). Not for a head before the previous epoch:
+    /// a node that catches up needs no committees for gossip.
+    fn shuffle_ahead(&mut self, runtime: &Handle) {
+        let Some(state) = self.store.block_state(self.head.block_root) else {
+            return;
+        };
+        let epoch = get_current_epoch(state);
+        if epoch + 1 < get_current_store_epoch(&self.store) {
+            return;
+        }
+        for epoch in [epoch, epoch + 1] {
+            self.committees.get(state, epoch, For::Head, |shuffle| {
+                runtime.spawn_blocking(shuffle);
+            });
+        }
+    }
+
     /// Answers a gossip item (see [Gossip](#gossip)).
     fn serve_gossip(&mut self, item: GossipItem<E>, runtime: &Handle) {
         let GossipItem {
@@ -1272,6 +1299,9 @@ impl<E: Preset> ChainCore<E> {
             let view = HeadView {
                 store: &self.store,
                 head: self.head.block_root,
+                statuses: &self.statuses,
+                committees: RefCell::new(&mut self.committees),
+                runtime,
             };
             match work {
                 GossipWork::Check(block) => {

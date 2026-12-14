@@ -155,6 +155,10 @@ where
         };
         let state = store.target_state(target).ok_or_else(no_state)?;
         let committees = store.committees(state, epoch).ok_or_else(no_state)?;
+        // Committees of another state would make an honest aggregate REJECT below.
+        committees
+            .check_state(state, slot)
+            .map_err(IgnoreReason::NotChecked)?;
         // [REJECT] The committee index is within the expected range
         let count = committees.committees_per_slot();
         if index >= count {

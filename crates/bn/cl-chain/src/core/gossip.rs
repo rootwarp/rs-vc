@@ -1,25 +1,35 @@
-//! What the gossip turns of the core need beside the actor ([`super::actor`]): the operations that
-//! they check ([`Operation`]), the store that they read ([`HeadView`]), and the effect of a valid
+//! What the gossip turns of the core need beside the actor ([`super::actor`]): the operations and
+//! the aggregates that they check ([`Operation`]), the store that they read ([`HeadView`]), and the effect of a valid
 //! attester slashing on fork choice ([`ValidSlashing`]).
 
+use super::committees::{Committees, For};
+use crate::engine::verdict::{ExecutionStatus, ExecutionStatuses};
 use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit};
-use consensus_types::gloas::{AttesterSlashing, BeaconBlock, BeaconState, Checkpoint};
-use consensus_types::primitives::{Root, Version};
+use consensus_types::gloas::{
+    AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, SignedAggregateAndProof,
+};
+use consensus_types::primitives::{Epoch, Root, Version};
 use fork_choice::{on_attester_slashing, SignatureVerifier, Store};
 use gossip_validation::{
-    validate_attester_slashing_gossip, validate_proposer_slashing_gossip,
-    validate_voluntary_exit_gossip, Seen, StoreView, Verdict,
+    validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
+    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, PayloadValidationStatus,
+    Seen, StoreView, Verdict,
 };
+use state_transition::caches::CommitteeCache;
 use state_transition::{BackendError, Preset, SignatureSet};
+use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use tokio::runtime::Handle;
 
-/// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic.
+/// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic, or an
+/// aggregate of the `beacon_aggregate_and_proof` topic.
 pub(crate) enum Operation<E: Preset> {
     VoluntaryExit(SignedVoluntaryExit),
     ProposerSlashing(Box<ProposerSlashing>),
     /// Up to 2 MiB: its commit shares it ([`ValidSlashing`]).
     AttesterSlashing(Arc<AttesterSlashing<E>>),
+    Aggregate(Box<SignedAggregateAndProof<E>>),
 }
 
 impl<E: Preset> Operation<E> {
@@ -41,6 +51,10 @@ impl<E: Preset> Operation<E> {
             Self::AttesterSlashing(slashing) => {
                 validate_attester_slashing_gossip(seen, store, slashing)
             }
+            Self::Aggregate(signed) => {
+                let status = |root| store.payload_status(root);
+                validate_beacon_aggregate_and_proof_gossip(seen, store, signed, now_ms, &status)
+            }
         }
     }
 }
@@ -52,6 +66,27 @@ pub(super) struct HeadView<'a, E: Preset> {
     /// The block of the head of the core. The store can have dropped it, if `get_head` failed
     /// since: no head state then, which is IGNORE.
     pub(super) head: Root,
+    pub(super) statuses: &'a ExecutionStatuses,
+    pub(super) committees: RefCell<&'a mut Committees>,
+    /// Where a shuffle runs.
+    pub(super) runtime: &'a Handle,
+}
+
+impl<E: Preset> HeadView<'_, E> {
+    /// The EL's verdict on the payload that the bid of block `root` commits to. Fork choice drops an
+    /// invalidated payload, so a vote for one is already IGNORE as not verified.
+    fn payload_status(&self, root: Root) -> PayloadValidationStatus {
+        let block = StoreView::block(self.store, root);
+        let status = block.and_then(|block| {
+            let bid = &block.body.signed_execution_payload_bid.message;
+            self.statuses.status(&bid.block_hash)
+        });
+        match status {
+            Some(ExecutionStatus::Valid) => PayloadValidationStatus::Valid,
+            Some(ExecutionStatus::Invalid) => PayloadValidationStatus::Invalidated,
+            Some(ExecutionStatus::Optimistic) | None => PayloadValidationStatus::NotValidated,
+        }
+    }
 }
 
 impl<E: Preset> StoreView<E> for HeadView<'_, E> {
@@ -85,6 +120,18 @@ impl<E: Preset> StoreView<E> for HeadView<'_, E> {
 
     fn is_payload_verified(&self, root: Root) -> bool {
         StoreView::is_payload_verified(self.store, root)
+    }
+
+    fn target_state(&self, target: &Checkpoint) -> Option<&BeaconState<E>> {
+        StoreView::target_state(self.store, target)
+    }
+
+    /// Only kept committees: a shuffle runs on a thread of the runtime ([`super::committees`]).
+    fn committees(&self, state: &BeaconState<E>, epoch: Epoch) -> Option<Arc<CommitteeCache>> {
+        let mut committees = self.committees.borrow_mut();
+        committees.get(state, epoch, For::Message, |shuffle| {
+            self.runtime.spawn_blocking(shuffle);
+        })
     }
 }
 

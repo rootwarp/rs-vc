@@ -28,6 +28,10 @@ fork-choice = { workspace = true, features = ["testing"] }
 # Test states, blocks and builders (dev-only: scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
 
+[[bench]]
+name = "aggregates"
+harness = false
+
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.
 ignored = ["ethereum_ssz"]

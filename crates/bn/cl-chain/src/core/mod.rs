@@ -4,6 +4,7 @@
 
 pub mod actor;
 pub mod advance;
+mod committees;
 mod envelope;
 mod gossip;
 mod seen;
