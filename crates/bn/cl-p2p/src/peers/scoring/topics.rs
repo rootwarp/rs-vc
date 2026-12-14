@@ -1,5 +1,5 @@
 //! The score of a peer on each topic (v1.1 P1 to P4): [`topic_params`] derives the parameters
-//! from the rate of a topic's messages, [`TopicParams::core`] has the rates.
+//! from the rate of a topic's messages, [`TopicParams::gloas`] has the rates.
 //!
 //! # The rates
 //!
@@ -7,6 +7,11 @@
 //! repository yet. The Hoodi capture replaces them (#1550). For the PTC and the aggregates they
 //! are upper bounds, which a network with few validators does not reach. That is safe while a
 //! rate only sets how much a peer can earn (P2), and it is one reason why P3 is off.
+//!
+//! The rate of an attestation subnet is a mean: every active validator attests once in an epoch,
+//! and the committees of the epoch go round the 64 subnets (`compute_subnet_for_attestation`), so
+//! their number cancels out. An epoch with fewer than 64 committees leaves subnets without any
+//! message: 32 of them on the minimal preset, always. A quiet subnet is thus no sign of a bad peer.
 //!
 //! # Why a missing message costs nothing (P3 and P3b have weight 0)
 //!
@@ -24,18 +29,34 @@
 //!
 //! Today the only ones are those that gossipsub or our transform refuses: an author, a signature
 //! or a sequence number (StrictNoSign), data that does not decompress or is over its topic's cap.
-//! No honest peer sends one. But the transform also refuses each message of a topic that we left,
-//! so a retired fork digest gets parameters that cost nothing ([`retired_params`]).
+//! No honest peer sends one.
+//!
+//! # The topics that we leave
+//!
+//! Parameters come with a subscription and go with it: an attestation subnet of the backbone, a
+//! custody column subnet, a whole fork digest. gossipsub has no call that removes parameters, and
+//! it keeps the counters of a topic for each peer, which count again as soon as the topic has
+//! weights again. So a topic that we leave gets parameters that weigh nothing
+//! ([`retired_params`]), and nothing that an honest peer does around our leaving may stay in a
+//! counter:
+//!
+//! - its messages that were on their way are no invalid ones (P4): the transform makes no error of
+//!   them ([`crate::gossip::WireTransform`]), unless they are too long for the topic;
+//! - the PRUNE of our own LEAVE adds no mesh delivery deficit (P3b), because the parameters are
+//!   replaced first and have no threshold.
+//!
+//! An invalid message from before we left does stay, and it decays as if we had not left.
 
 use super::DECAY_TO_ZERO;
 use crate::gossip::config::MESH_N;
 use consensus_types::EthSpec;
 use libp2p::gossipsub::{score_parameter_decay_with_base, TopicScoreParams};
+use p2p_wire::gossip::topic::{ATTESTATION_SUBNET_COUNT, DATA_COLUMN_SIDECAR_SUBNET_COUNT};
 use p2p_wire::gossip::GossipKind;
 use std::time::Duration;
 use typenum::Unsigned as _;
 
-/// The fork digests whose core topics can be subscribed at once: the first two that cl-chain
+/// The fork digests whose topics can be subscribed at once: the first two that cl-chain
 /// names, and those of the last two epochs, which stay for their grace. A digest changes at most
 /// once in an epoch.
 pub const MAX_LIVE_DIGESTS: usize = 4;
@@ -50,18 +71,30 @@ const MESH_TIME_POINTS: f64 = 10.0;
 /// weight \[est\]. With P1 it is [`super::TOPIC_SCORE_CAP`].
 const FIRST_DELIVERY_POINTS: f64 = super::TOPIC_SCORE_CAP - MESH_TIME_POINTS;
 
-/// The weight of each core topic \[est\]. An epoch in one mesh then gives 5 points, the default
-/// `opportunistic_graft` threshold: a settled mesh does not take other peers.
-const CORE_WEIGHT: f64 = 0.5;
+/// The weight of each topic, and of all subnets of one kind together \[est\]. An epoch in one mesh
+/// then gives 5 points, the default `opportunistic_graft` threshold: a settled mesh does not take
+/// other peers. The meshes of one subnet alone give less.
+const KIND_WEIGHT: f64 = 0.5;
 
-/// The topics of [`TopicParams::core`].
-const CORE_TOPICS: usize = 4;
+/// The kinds of [`TopicParams::gloas`], all subnets of a kind as one.
+const SCORED_KINDS: usize = 7;
 
-/// What the first invalid message costs, 500 points \[est\]: more than the core topics of all
-/// live digests can give, so it always takes the peer below 0. gossipsub squares the count, so
-/// under the default thresholds three cut the peer's gossip off and six graylist it.
+/// What the first invalid message costs, 875 points \[est\]: more than the topics of all live
+/// digests can give, every subnet included, so it always takes the peer below 0. gossipsub squares
+/// the count, so under the default thresholds three cut the peer's gossip off and five graylist
+/// it. It costs the same on a subnet as on `beacon_block`.
 const INVALID_MESSAGE_POINTS: f64 =
-    (MAX_LIVE_DIGESTS + 1) as f64 * CORE_TOPICS as f64 * CORE_WEIGHT * super::TOPIC_SCORE_CAP;
+    (MAX_LIVE_DIGESTS + 1) as f64 * SCORED_KINDS as f64 * KIND_WEIGHT * super::TOPIC_SCORE_CAP;
+
+/// The active validators of a network \[est\]: the order of magnitude of Mainnet and of the large
+/// testnets, not a measurement (#1550 measures). Peers earn more slowly on a smaller network, and
+/// lose nothing.
+pub const ACTIVE_VALIDATORS: u64 = 1_000_000;
+
+/// The bids of a slot that are worth a forward \[est\]. The specification has no bound: each
+/// builder has one for a parent, if it is above the best one so far (gloas/p2p-interface.md,
+/// `execution_payload_bid`).
+const BIDS_PER_SLOT: f64 = 10.0;
 
 /// The weight of P3 and of P3b: off (see the module docs).
 const MESH_DELIVERIES_WEIGHT: f64 = 0.0;
@@ -154,47 +187,92 @@ pub fn topic_params(clock: &Clock, expected_per_slot: f64, weight: f64) -> Topic
     }
 }
 
-/// The parameters of a topic whose fork digest retired. gossipsub cannot remove parameters, and
-/// the messages that were on their way when we left the topic are invalid to our transform. So the
-/// topic weighs nothing, and its invalid messages are forgotten at the next decay: the digest can
-/// come back.
-pub(crate) fn retired_params() -> TopicScoreParams {
+/// What takes the place of `live`, the parameters of a topic that we leave (see the module docs):
+/// nothing about the topic moves a score, and its counters decay as before. gossipsub decays the
+/// counters only of a topic with parameters (`PeerScore::refresh_scores`), so without any they would
+/// come back at their old values.
+pub(crate) fn retired_params(live: &TopicScoreParams) -> TopicScoreParams {
     TopicScoreParams {
         topic_weight: 0.0,
-        invalid_message_deliveries_decay: f64::EPSILON,
-        ..TopicScoreParams::default()
+        time_in_mesh_weight: 0.0,
+        first_message_deliveries_weight: 0.0,
+        mesh_message_deliveries_weight: 0.0,
+        // gossipsub adds the deficit below it to P3b when a peer leaves the mesh.
+        mesh_message_deliveries_threshold: 0.0,
+        mesh_failure_penalty_weight: 0.0,
+        invalid_message_deliveries_weight: 0.0,
+        ..live.clone()
     }
 }
 
-/// The parameters of each scored topic, the same under every fork digest.
+/// The kind that has the parameters of `kind`: all subnets of a kind share those of the first.
+fn scored_as(kind: GossipKind) -> GossipKind {
+    match kind {
+        GossipKind::BeaconAttestation { .. } => GossipKind::BeaconAttestation { subnet_id: 0 },
+        GossipKind::DataColumnSidecar { .. } => GossipKind::DataColumnSidecar { subnet_id: 0 },
+        other => other,
+    }
+}
+
+/// The parameters of each scored topic, the same under every fork digest and for every subnet of
+/// a kind.
 #[derive(Clone, Debug, Default)]
 pub struct TopicParams(pub(super) Vec<(GossipKind, TopicScoreParams)>);
 
 impl TopicParams {
-    /// `beacon_block`, `execution_payload`, `payload_attestation_message` and
-    /// `beacon_aggregate_and_proof` on a network of the preset `E` with slots of `slot_ms`.
+    /// The topics that a node subscribes on a network of the preset `E` with slots of `slot_ms`
+    /// and about `validators` active validators ([`ACTIVE_VALIDATORS`] if it is not known):
+    /// blocks, envelopes, bids, PTC messages, aggregates, and the attestation and column subnets.
     ///
-    /// The other topics have no parameters and no score: #1605 adds the subnets.
+    /// All subnets of a kind together weigh as much as one other topic. Without a validator the
+    /// attestation subnets have no rate, which [`Self::check`] refuses.
+    ///
+    /// The slashings and `voluntary_exit` have no parameters and no score: nothing subscribes them.
     #[must_use]
-    pub fn core<E: EthSpec>(slot_ms: u64) -> Self {
+    pub fn gloas<E: EthSpec>(slot_ms: u64, validators: u64) -> Self {
         let clock = Clock::new(slot_ms, E::slots_per_epoch());
-        let rates: [(GossipKind, u64); CORE_TOPICS] = [
+        // Each active validator attests once in an epoch (phase0/validator.md, "Attesting").
+        let attestations = validators as f64 / E::slots_per_epoch() as f64;
+        // One sidecar for each column of a block (fulu/p2p-interface.md); none without blobs.
+        let columns = E::NumberOfColumns::to_u64() as f64;
+        // The kind, its messages in a slot on all its subnets, and the subnets.
+        let kinds: [(GossipKind, f64, u64); SCORED_KINDS] = [
             // One proposer in a slot (phase0/validator.md, "Block proposal").
-            (GossipKind::BeaconBlock, 1),
+            (GossipKind::BeaconBlock, 1.0, 1),
             // One envelope for a block (gloas/p2p-interface.md, `execution_payload`).
-            (GossipKind::ExecutionPayload, 1),
+            (GossipKind::ExecutionPayload, 1.0, 1),
+            (GossipKind::ExecutionPayloadBid, BIDS_PER_SLOT, 1),
             // One message for each place in the PTC at most (gloas/beacon-chain.md, `PTC_SIZE`).
-            (GossipKind::PayloadAttestationMessage, E::PtcSize::to_u64()),
+            (
+                GossipKind::PayloadAttestationMessage,
+                E::PtcSize::to_u64() as f64,
+                1,
+            ),
             // The most committees of a slot (phase0/beacon-chain.md) times the aggregators of one
             // \[est\]: their number is a target.
             (
                 GossipKind::BeaconAggregateAndProof,
-                E::MaxCommitteesPerSlot::to_u64() * TARGET_AGGREGATORS_PER_COMMITTEE,
+                (E::MaxCommitteesPerSlot::to_u64() * TARGET_AGGREGATORS_PER_COMMITTEE) as f64,
+                1,
+            ),
+            (
+                GossipKind::BeaconAttestation { subnet_id: 0 },
+                attestations,
+                ATTESTATION_SUBNET_COUNT,
+            ),
+            (
+                GossipKind::DataColumnSidecar { subnet_id: 0 },
+                columns,
+                DATA_COLUMN_SIDECAR_SUBNET_COUNT,
             ),
         ];
         Self(
-            rates
-                .map(|(kind, rate)| (kind, topic_params(&clock, rate as f64, CORE_WEIGHT)))
+            kinds
+                .map(|(kind, rate, subnets)| {
+                    let subnets = subnets as f64;
+                    let params = topic_params(&clock, rate / subnets, KIND_WEIGHT / subnets);
+                    (kind, params)
+                })
                 .to_vec(),
         )
     }
@@ -202,6 +280,7 @@ impl TopicParams {
     /// The parameters of `kind`, if it has a score.
     #[must_use]
     pub fn get(&self, kind: GossipKind) -> Option<&TopicScoreParams> {
+        let kind = scored_as(kind);
         self.0.iter().find(|(k, _)| *k == kind).map(|(_, p)| p)
     }
 

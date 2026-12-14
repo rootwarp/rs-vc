@@ -373,18 +373,26 @@ What this crate bounds in the probe's gossipsub:
   default 16 KiB for control.
 - **Metric labels**: our topics only (`max_never_subscribed_topics` 0), 418 in one run.
   gossipsub never forgets a topic, so past 418 the topics of a new fork digest have no metrics: a
-  supernode with 135 topics a digest gets there at its fourth digest.
+  supernode with 135 topics a digest gets there at its fourth digest. A backbone that rotates adds
+  at most the 64 attestation subnets to a digest. With every subnet (197 topics) two digests have
+  theirs, and the third only 24.
 - **Topics decoded**: the transform decodes and caches only subscribed topics; a message on
   any other topic (another kind, or ours under another fork digest) is refused before its data
   is decompressed.
+- **Late messages**: a message on one of the last 418 topics that we left is no error and is not
+  decompressed, if it is no longer than `max_compressed_len` of the topic's cap. gossipsub drops
+  it, but keeps the wire bytes of each message-id in its message cache for 6 heartbeats. All late
+  messages have one message-id, so they hold at most 12,233,418 bytes together, whatever the number
+  of topics and peers.
 - **Payloads**: compressed data at most `max_compressed_len(MAX_PAYLOAD_SIZE)`, decompressed
   data at most the topic's SSZ cap at its fork digest, RPCs at most `max_message_size()`.
 - **IHAVE**: ignored (`max_ihave_messages_heartbeat` 0). The probe uses mesh push only.
 
 - **Score state**: gossipsub keeps the score of a peer that left for one epoch (384 s on Mainnet,
   `retain_score`) if it is 0 or less. The application scores are of at most 1,024 peers. The
-  parameters of four topics, and a counter of each for every peer, stay for each fork digest that
-  the process has followed, because gossipsub cannot remove them.
+  parameters of every scored topic that the process has subscribed stay, with counters of each for
+  the peers that used it, because gossipsub cannot remove them: at most 197 topics for each fork
+  digest that the process has followed.
 
 gossipsub's other internal per-peer state is bounded only by upstream's own limits.
 
@@ -395,8 +403,12 @@ gossipsub's other internal per-peer state is bounded only by upstream's own limi
 slot and the epoch of the network. gossipsub prunes a peer with any score below 0 from every mesh,
 whatever the thresholds are, so no part of the score goes below 0 for an honest peer.
 
-Four topics have parameters (`TopicParams::core`): `beacon_block`, `execution_payload`,
-`payload_attestation_message` and `beacon_aggregate_and_proof`. Each one gives a peer:
+Every topic that the node subscribes has parameters (`TopicParams::gloas`): `beacon_block`,
+`execution_payload`, `execution_payload_bid`, `payload_attestation_message`,
+`beacon_aggregate_and_proof`, `beacon_attestation_{subnet_id}` and
+`data_column_sidecar_{subnet_id}`. `voluntary_exit` and the slashings have none, because nothing
+subscribes them; `every_subscribed_topic_has_params` fails for a subscribed topic without any. Each
+topic gives a peer:
 
 - **Up to 5 points** for an epoch in the mesh.
 - **Up to 20 points** for first deliveries, at twice its share of the expected rate. gossipsub
@@ -404,14 +416,32 @@ Four topics have parameters (`TopicParams::core`): `beacon_block`, `execution_pa
 - **Nothing for a missing message.** The mesh delivery penalties have weight 0. With IGNORE no
   delivery counts, so they would take every honest peer below 0. They need ACCEPT (#1555) and
   thresholds from measured rates (#1550).
-- **−500 × n²** for n invalid messages, which is more than all topics can give. They are
-  forgotten in an epoch.
+- **−875 × n²** for n invalid messages, which is more than all topics of every live digest can
+  give. They are forgotten in an epoch.
+
+One subnet gives a 64th (attestations) or a 128th (columns) of the 5 and the 20 points, so all
+subnets of a kind together give as much as one other topic. An invalid message costs the same on a
+subnet.
 
 The rates are the consensus-specs constants \[est\], because no capture of a network is in the
-repository: one block, one envelope, `PTC_SIZE` PTC messages and `MAX_COMMITTEES_PER_SLOT` × 16
-aggregates in a slot. A new fork digest gets the parameters when its topics are subscribed. A
-retired one gets parameters that cost nothing, because gossipsub counts a late message for it as
-invalid.
+repository. In a slot:
+
+| Topic | Messages |
+|---|---|
+| `beacon_block`, `execution_payload` | 1 |
+| `execution_payload_bid` | 10 \[est\]: the specification has no bound |
+| `payload_attestation_message` | `PTC_SIZE` |
+| `beacon_aggregate_and_proof` | `MAX_COMMITTEES_PER_SLOT` × 16 |
+| `beacon_attestation_{subnet_id}` | active validators / `SLOTS_PER_EPOCH` / 64, for 1,000,000 validators \[est\]: 488 on Mainnet |
+| `data_column_sidecar_{subnet_id}` | `NUMBER_OF_COLUMNS` / 128 = 1 for a block with blobs |
+
+The parameters follow the subscriptions. A topic gets them when it is subscribed
+(`IgnoreAll::subscribe`), under each fork digest. When we leave it, as one subnet
+(`IgnoreAll::unsubscribe`) or with its digest (`IgnoreAll::retire_digest`), it gets parameters
+that weigh nothing, because gossipsub cannot remove any. gossipsub also keeps each peer's counters
+of the topic, and they count again when the topic comes back. So what an honest peer does around our
+leaving reaches no counter: the transform makes no error of its late messages, and our LEAVE adds no
+mesh delivery deficit. The invalid messages from before do count again until they decay.
 
 What else moves a score:
 
@@ -451,6 +481,36 @@ the one transport we support. Peers we reach are those with a TCP address, which
 must have; a QUIC-only peer is out of reach. Closed by
 [#154](https://github.com/rootwarp/eth-swarm/issues/154): QUIC dial and listen next to TCP on
 IPv4, with at least one peer each way.
+
+### Invalid snappy has no message-id
+
+`altair/p2p-interface.md` (consensus-specs v1.7.0-beta.4, §Topics and messages, L168–183): "The
+`message-id` MUST be the following 20 byte value computed from the message". If `message.data` has
+no valid snappy decompression, that is the first 20 bytes of `SHA256(MESSAGE_DOMAIN_INVALID_SNAPPY +
+uint_to_bytes(Uint64(len(message.topic))) + message.topic + message.data)`. `phase0/p2p-interface.md`
+(L564–573) has the same rule without the topic.
+
+cl-p2p never computes the id of such a message. The pinned rust-libp2p (`6c5a10b`,
+`protocols/gossipsub/src/behaviour.rs`, `handle_received_message`, L1940–1957) runs the data
+transform first and calls the message-id function only on its result. When the transform fails, it
+rejects the message as `ValidationError::TransformFailed` and returns. What follows from that:
+
+- **The peer is penalised.** The message counts as invalid on its topic (P4), so the first one takes
+  the peer below 0 and out of every mesh at the next heartbeat.
+- **Each copy is penalised.** Without an id the message is not in the seen cache, so a second copy,
+  from the same peer or from another one, counts again.
+- **Nothing else sees it.** The message is neither delivered to the application nor cached, forwarded
+  or announced. It counts in `invalid_messages_per_topic`.
+
+No peer sees the difference on the wire, because we send no id of such a message: an honest client
+does not forward it, and we do not ask for messages (IHAVE is ignored). An id of the
+`MESSAGE_DOMAIN_INVALID_SNAPPY` domain in an IHAVE or IDONTWANT is an unknown id to us.
+`p2p_wire::gossip::message_id::compute_message_id` has the full rule; the node does not
+call it for gossip. `peers::scoring::tests::invalid_snappy_penalised` and
+`invalid_snappy_gets_no_message_id` show both halves with two peers, so a new rust-libp2p revision
+that changes this fails them. The research note of the plan (its recommendation 3)
+asks for this entry; it is not in this repository, so the source above is the citation. No issue
+closes this: it needs a change in rust-libp2p.
 
 ### The execution payload envelope protocols not served
 

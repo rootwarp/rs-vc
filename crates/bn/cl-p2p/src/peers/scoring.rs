@@ -16,8 +16,8 @@
 //!   messages that we ACCEPT, so it is 0 for now.
 //! - **P3** (too few mesh deliveries): off, because it would count what our own IGNORE hides and
 //!   what a quiet topic does not have ([`topic_params`]).
-//! - **P4** (invalid messages): an honest peer sends none. A message that is late for a retired
-//!   fork digest is not one ([`IgnoreAll::retire_digest`]).
+//! - **P4** (invalid messages): an honest peer sends none. A message that is late for a topic
+//!   that we left is not one ([`IgnoreAll::unsubscribe`], [`IgnoreAll::retire_digest`]).
 //! - **P5** (application score): 0 until the peer manager reports a penalty. Nothing reports one
 //!   yet. A withheld response chunk (`rpc_rate_limited_total`) is pacing that a syncing peer
 //!   meets in normal use, so it is not a penalty.
@@ -42,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 
 mod topics;
 pub(crate) use topics::retired_params;
-pub use topics::{topic_params, Clock, TopicParams, MAX_LIVE_DIGESTS};
+pub use topics::{topic_params, Clock, TopicParams, ACTIVE_VALIDATORS, MAX_LIVE_DIGESTS};
 
 /// The default gossip, publish and graylist thresholds \[est, provisional\]: the values of the
 /// plan item 6.16 (#1551). No honest peer is below 0, so none of them cuts one off.

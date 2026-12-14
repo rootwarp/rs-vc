@@ -16,8 +16,8 @@
 //! that drops (and counts) when the reader is behind, so capture never slows the swarm. A tap
 //! can keep only some topics ([`CaptureTap::keeping`]): the others never enter its queue, so
 //! the queue holds at most its capacity of messages of those topics. A topic that is not in the
-//! subscribed set, as after its fork digest retired ([`IgnoreAll::retire_digest`]), never
-//! reaches the tap either.
+//! subscribed set, as after we left it ([`IgnoreAll::unsubscribe`]) or its fork digest retired
+//! ([`IgnoreAll::retire_digest`]), never reaches the tap either.
 
 use super::config::{digest_of, topic_hash};
 use super::{GossipConfig, GossipError, TopicSet};
@@ -313,17 +313,25 @@ impl IgnoreAll<ProbeGossipsub> {
         self.inner.set_application_score(peer, score)
     }
 
+    /// Unsubscribes `topics` under a fork digest that stays: the attestation subnets that the
+    /// backbone rotates out of, the column subnets that leave the custody set. Returns how many
+    /// were subscribed. Their score parameters stop counting (`leave`).
+    ///
+    /// They stay in the whitelist, so gossipsub goes on following which peers are subscribed, and
+    /// a subnet that comes back meshes with them on the same connection. A fork digest has at
+    /// most [`super::config::TOPICS_PER_FORK_DIGEST`] topics, so those of two digests always fit.
+    pub fn unsubscribe(&mut self, topics: &[GossipTopic]) -> usize {
+        let hashes: Vec<TopicHash> = topics.iter().map(topic_hash).collect();
+        let unsubscribed = hashes.iter().filter(|topic| self.leave(topic)).count();
+        self.topics.leave(&hashes);
+        unsubscribed
+    }
+
     /// Retires the fork digest `digest`: unsubscribes every topic under it, and removes them
     /// from the subscribed set and from the whitelist (its whitelisted column subnets too), so
     /// the room takes the topics of later digests. Returns how many topics were unsubscribed.
-    /// gossipsub tells our peers and leaves the meshes; the transform refuses the topics' late
-    /// messages before decompression, as for any topic we do not subscribe.
-    ///
-    /// gossipsub counts such a late message as invalid, so a scored topic gets parameters that
-    /// cost nothing (`retired_params`). They stay: gossipsub can replace the parameters of a
-    /// topic but not remove them. So gossipsub holds those of four topics, and a counter of each
-    /// for each peer it knows, for every digest that the process has followed: one for each fork
-    /// and BPO of the schedule.
+    /// gossipsub tells our peers and leaves the meshes; the transform takes the topics' late
+    /// messages for one empty message ([`super::WireTransform`]), which gossipsub drops.
     pub fn retire_digest(&mut self, digest: ForkDigest) -> usize {
         let ours: Vec<TopicHash> = self
             .inner
@@ -331,20 +339,26 @@ impl IgnoreAll<ProbeGossipsub> {
             .filter(|t| digest_of(t) == Some(digest))
             .cloned()
             .collect();
-        let mut unsubscribed = 0;
-        for topic in &ours {
-            let ident = gossipsub::IdentTopic::new(topic.as_str());
-            if self.inner.unsubscribe(&ident) {
-                unsubscribed += 1;
-            }
-            if self.inner.get_topic_params(&ident).is_some() {
-                // It fails only without a peer score, and then the topic has no parameters.
-                let _ = self.inner.set_topic_params(ident, retired_params());
-            }
-        }
-        self.topics.remove_digest(digest);
+        let unsubscribed = ours.iter().filter(|topic| self.leave(topic)).count();
+        self.topics.leave(&ours);
         self.whitelist.remove_digest(digest);
         unsubscribed
+    }
+
+    /// Leaves `topic` in gossipsub, whether or not it was subscribed. A scored topic first gets
+    /// parameters that count nothing (`retired_params`, which says why first), until
+    /// [`Self::subscribe`] gives it its own again.
+    ///
+    /// They stay: gossipsub can replace the parameters of a topic but not remove them. So it holds
+    /// those of every topic that the process has ever subscribed, and counters of them for each
+    /// peer it knows: at most 197 topics for each fork and BPO digest of the schedule.
+    fn leave(&mut self, topic: &TopicHash) -> bool {
+        let ident = gossipsub::IdentTopic::new(topic.as_str());
+        if let Some(retired) = self.inner.get_topic_params(&ident).map(retired_params) {
+            // It fails only without a peer score, and then the topic has no parameters.
+            let _ = self.inner.set_topic_params(ident.clone(), retired);
+        }
+        self.inner.unsubscribe(&ident)
     }
 }
 

@@ -6,8 +6,9 @@
 
 use super::*;
 use crate::behaviour::ConnectionCaps;
+use crate::gossip::config::MAX_TOPICS;
 use crate::gossip::config::{message_id, topic_hash, GossipConfig, WireTransform};
-use crate::gossip::{GossipError, IgnoreAllEvent, TopicList, TopicSet};
+use crate::gossip::{capture_tap, GossipError, IgnoreAllEvent, TopicList, TopicSet};
 use crate::service::digests::{tests as devnet, DigestTopics};
 use cl_chain::probe::service::Subscriptions;
 use consensus_types::caps::NetworkCaps;
@@ -27,9 +28,12 @@ use libp2p::{Multiaddr, Swarm, SwarmBuilder};
 use network_config::{ChainConfig, Network};
 use p2p_wire::gossip::{GossipKind, GossipTopic, SnappyTransform, TopicCaps};
 use p2p_wire::ip::NetworkMode;
+use p2p_wire::rpc::codec::max_compressed_len;
 use p2p_wire::rpc::messages::ForkDigest;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::Duration;
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
@@ -37,13 +41,15 @@ const WAIT: Duration = Duration::from_secs(30);
 /// The shortest decay interval gossipsub accepts, in milliseconds.
 const FAST_SLOT_MS: u64 = 1_000;
 
-/// The topics with a score.
+/// The topics of the tests that need no subnet.
 const KINDS: [GossipKind; 4] = [
     GossipKind::BeaconBlock,
     GossipKind::ExecutionPayload,
     GossipKind::PayloadAttestationMessage,
     GossipKind::BeaconAggregateAndProof,
 ];
+/// gossipsub's counter of every message it gets, before it looks at it.
+const RECEIVED: &str = "topic_msg_recv_counts_unfiltered_total";
 /// gossipsub's counter of messages that failed its own checks or our transform.
 const INVALID: &str = "invalid_messages_per_topic_total";
 /// The peer of [`Net::with_liar`] whose messages are all invalid.
@@ -72,15 +78,38 @@ fn caps() -> TopicCaps {
     TopicCaps::gloas::<Mainnet>(&NetworkCaps::from_blob_schedule(21, &[]))
 }
 
+fn attestation(digest: ForkDigest, subnet_id: u64) -> GossipTopic {
+    GossipTopic::new(digest, GossipKind::BeaconAttestation { subnet_id })
+}
+
+fn column(digest: ForkDigest, subnet_id: u64) -> GossipTopic {
+    GossipTopic::new(digest, GossipKind::DataColumnSidecar { subnet_id })
+}
+
+/// The topics that `gossip` is subscribed to and that have no parameters which count: none, or a
+/// topic was added without a rate in [`TopicParams::gloas`].
+fn unscored(gossip: &IgnoreAll) -> Vec<String> {
+    let gossipsub = gossip.gossipsub();
+    let counts = |topic: &str| {
+        let params = gossipsub.get_topic_params(&IdentTopic::new(topic));
+        params
+            .map(best_and_worst)
+            .is_some_and(|(best, invalid)| best > 0.0 && invalid < 0.0)
+    };
+    let topics = gossipsub.topics().map(|t| t.as_str().to_owned());
+    topics.filter(|topic| !counts(topic)).collect()
+}
+
 /// The configuration of a node on the topics of `KINDS` under `digest`, scored as on a network of
-/// the minimal preset with slots of one second.
+/// the minimal preset with slots of one second, where a subnet gets two attestations in a slot.
 fn scored_config(digest: ForkDigest) -> GossipConfig {
     let per_epoch = Minimal::slots_per_epoch();
     let mut cfg = fast_config(per_epoch, &ScoreThresholds::default());
     cfg.topics = core(digest);
-    cfg.scoring = cfg
-        .scoring
-        .with_topics(TopicParams::core::<Minimal>(FAST_SLOT_MS));
+    cfg.scoring = cfg.scoring.with_topics(TopicParams::gloas::<Minimal>(
+        FAST_SLOT_MS,
+        2 * 64 * per_epoch,
+    ));
     cfg
 }
 
@@ -288,6 +317,21 @@ impl Net {
         self.publish_on(i, &block, b"block");
         self.until("invalid message", |net| net.metric(INVALID) > before)
             .await;
+    }
+
+    /// Peer `i`, which has not read that our node left `topics`, sends three messages on each. Our
+    /// node counts none of them as invalid.
+    async fn publish_late(&mut self, topics: &[GossipTopic], i: usize) {
+        let (received, invalid) = (self.metric(RECEIVED), self.metric(INVALID));
+        for topic in topics {
+            for n in 0..3 {
+                self.publish_on(i, topic, format!("late {received} {n}").as_bytes());
+            }
+        }
+        let all = received + 3 * topics.len() as u64;
+        self.until("late messages", |net| net.metric(RECEIVED) >= all)
+            .await;
+        assert_eq!(self.metric(INVALID), invalid, "{topics:?}");
     }
 
     fn scrape(&self) -> String {
@@ -704,41 +748,47 @@ fn best_and_worst(params: &TopicScoreParams) -> (f64, f64) {
     )
 }
 
-/// On each preset the four core topics have parameters, derived from the preset's rates, and
-/// `with_peer_score` takes them; no other topic has any. One invalid message costs more than all
-/// topics of every live digest can give, and nothing else costs a peer anything.
+/// On each preset the topics that a node subscribes have parameters, derived from the preset's
+/// rates, and `with_peer_score` takes them; no other topic has any. One invalid message costs more
+/// than all topics of every live digest can give, and nothing else costs a peer anything.
 #[test]
 fn core_topics_have_params() {
     fn built<E: EthSpec>() -> Vec<TopicScoreParams> {
         let chain = ChainConfig::load(Network::Sepolia).unwrap();
         let digest = [7; 4];
         let mut topics = core(digest);
-        let unscored = [
-            GossipKind::ExecutionPayloadBid,
-            GossipKind::BeaconAttestation { subnet_id: 0 },
-            GossipKind::DataColumnSidecar { subnet_id: 0 },
-        ]
-        .map(|kind| GossipTopic::new(digest, kind));
-        topics.extend(unscored);
+        topics.push(GossipTopic::new(digest, GossipKind::ExecutionPayloadBid));
+        topics.extend([attestation(digest, 63), column(digest, 127)]);
+        let scored = topics.clone();
+        let exit = GossipTopic::new(digest, GossipKind::VoluntaryExit);
+        topics.push(exit);
         let cfg = GossipConfig::ethereum_profile::<E>(&chain, topics, caps());
         let gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
         let params = |t: &GossipTopic| gossip.gossipsub().get_topic_params(&ident_of(t));
-        for topic in &unscored {
-            assert!(params(topic).is_none(), "{topic}");
-        }
-        core(digest)
+        assert_eq!(unscored(&gossip), [exit.to_string()]);
+        scored
             .iter()
             .map(|t| params(t).unwrap_or_else(|| panic!("{t}: none")).clone())
             .collect()
     }
     // Messages in a slot: one block, one envelope, PTC_SIZE, and MAX_COMMITTEES_PER_SLOT times
-    // 16 aggregators.
+    // 16 aggregators. Then ten bids, a 64th of the attestations of a million validators in an
+    // epoch, and one sidecar of each column.
     for (params, rates, epoch) in [
-        (built::<Mainnet>(), [1.0, 1.0, 512.0, 1_024.0], 32),
-        (built::<Minimal>(), [1.0, 1.0, 16.0, 64.0], 8),
+        (
+            built::<Mainnet>(),
+            [1.0, 1.0, 512.0, 1_024.0, 10.0, 488.28125, 1.0],
+            32,
+        ),
+        (
+            built::<Minimal>(),
+            [1.0, 1.0, 16.0, 64.0, 10.0, 1_953.125, 1.0],
+            8,
+        ),
     ] {
         let mut best = 0.0;
-        for (p, rate) in params.iter().zip(rates) {
+        let subnets = [1.0, 1.0, 1.0, 1.0, 1.0, 64.0, 128.0];
+        for ((p, rate), subnets) in params.iter().zip(rates).zip(subnets) {
             // Twice a mesh peer's share of the first deliveries, D = 8.
             let decay = 0.01_f64.powf(1.0 / epoch as f64);
             let share = rate / 8.0 / (1.0 - decay);
@@ -752,7 +802,10 @@ fn core_topics_have_params() {
             assert!(p.mesh_message_deliveries_threshold > 0.0);
             assert_eq!(p.mesh_message_deliveries_weight, 0.0);
             assert_eq!(p.mesh_failure_penalty_weight, 0.0);
-            best += best_and_worst(p).0;
+            // All subnets of a kind give as much as one other topic.
+            let all = subnets * best_and_worst(p).0;
+            assert!((all / 25.0 - 1.0).abs() < 1e-9, "{rate}: {all}");
+            best += all;
         }
         for p in &params {
             let (_, invalid) = best_and_worst(p);
@@ -783,6 +836,11 @@ fn bad_topic_params_are_refused() {
         topic_params(&clock, f64::NAN, 0.5),
         topic_params(&clock, 1.0, f64::INFINITY),
         topic_params(&clock, 1.0, -0.5),
+        // A network without a validator.
+        TopicParams::gloas::<Mainnet>(12_000, 0)
+            .get(GossipKind::BeaconAttestation { subnet_id: 0 })
+            .unwrap()
+            .clone(),
         TopicScoreParams {
             mesh_message_deliveries_threshold: f64::NAN,
             ..good.clone()
@@ -825,15 +883,22 @@ async fn invalid_block_penalised() {
 }
 
 /// Each message at its expected rate, from every peer of the mesh, for one epoch, with an empty
-/// slot in it; then nothing, until the mesh delivery counters of every topic are active. Our node
-/// reports all of it IGNORE. No peer is below 0 in any slot, and the meshes stay whole.
+/// slot in it, and nothing at all on one attestation and one column subnet; then nothing, until the
+/// mesh delivery counters of every topic are active. Our node reports all of it IGNORE. No peer is
+/// below 0 in any slot, and the meshes stay whole.
 #[tokio::test]
 async fn honest_rate_neutral() {
     let digest = [1; 4];
-    let cfg = scored_config(digest);
+    let mut cfg = scored_config(digest);
+    cfg.topics.extend([
+        attestation(digest, 5),
+        column(digest, 0),
+        attestation(digest, 40),
+        column(digest, 127),
+    ]);
+    let topics = cfg.topics.clone();
     let mut net = Net::meshed(&cfg).await;
-    let topics = core(digest);
-    let rates = [1, 1, 16, 64];
+    let rates = [1, 1, 16, 64, 2, 1, 0, 0];
     let epoch = Minimal::slots_per_epoch();
     let activation = topics
         .iter()
@@ -875,8 +940,8 @@ async fn honest_rate_neutral() {
 /// cl-chain's subscriptions of a devnet with a fork (epoch 2) and BPO changes (1, 4, 5, 8),
 /// followed by [`DigestTopics::follow`] on a connected node. At every epoch each subscribed
 /// digest has the parameters of its core topics, so an invalid block costs a peer its score right
-/// after the fork; a retired digest has none that count, so a message that was on its way when
-/// the digest retired costs its honest peer nothing, though gossipsub counts it as invalid.
+/// after the fork; a retired digest has none that count, and a message that was on its way when
+/// the digest retired costs its honest peer nothing, even if the digest comes back at once.
 #[tokio::test]
 async fn digest_change_reregisters() {
     let net_config = devnet::network();
@@ -938,18 +1003,470 @@ async fn digest_change_reregisters() {
         }
         if retired.contains(&before) {
             assert_eq!(epoch, 4, "two epochs after the fork");
-            // The peer has not read that we left the topic.
-            net.publish_invalid(before, 0).await;
-            assert!(net.score(0) >= 0.0, "{:?}", net.scores());
+            let block = GossipTopic::new(before, GossipKind::BeaconBlock);
+            net.publish_late(&[block], 0).await;
+            net.node.behaviour_mut().subscribe(&core(before)).unwrap();
+            let (_, invalid) = best_and_worst(net.params_of(&block).unwrap());
+            assert!(invalid < 0.0 && net.score(0) >= 0.0, "{:?}", net.scores());
+            net.node.behaviour_mut().retire_digest(before);
         }
     }
     assert!(all_retired.contains(&before) && all_retired.contains(&fork));
     assert!(ever.len() >= 5, "five digests in turn: {ever:?}");
+}
 
-    // A digest can come back: a decay interval later its late message is forgotten.
-    net.heartbeats(20).await;
+/// The subscriptions of the node at every epoch of a devnet with a fork and BPO changes, with the
+/// shipped topic list, two backbone subnets and the custody columns of a full node and of a
+/// supernode: each topic has parameters that count. A topic that the table does not know fails.
+#[test]
+fn every_subscribed_topic_has_params() {
+    const SHIPPED: &str = include_str!("../../../../../../ops/probe/gossip-topics.toml");
+    let chain = ChainConfig::load(Network::Sepolia).unwrap();
+    let net_config = devnet::network();
+    let run = |list: &str, groups: u64| {
+        let columns = custody_columns(U256::from(7u64), groups).unwrap();
+        let subs = Subscriptions::new(&net_config, columns);
+        let body_at = |epoch| {
+            let at = net_config.epoch_start_ms(epoch) + 1;
+            devnet::body_of(&subs.body_at(at).unwrap())
+        };
+        let grace = crate::service::digest_grace(DEVNET_SLOT_MS, 8);
+        let list = TopicList::parse(list).unwrap();
+        let mut digests = DigestTopics::new(list, grace, body_at(0));
+        let topics = digests.start_topics();
+        let cfg = GossipConfig::ethereum_profile::<Mainnet>(&chain, topics, caps());
+        let mut gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
+        let t0 = tokio::time::Instant::now();
+        let mut without = unscored(&gossip);
+        for epoch in 0..=9u32 {
+            digests.set_body(body_at(u64::from(epoch)));
+            let now = t0 + Duration::from_millis(DEVNET_SLOT_MS * 8) * epoch;
+            digests.follow(&mut gossip, now).unwrap();
+            let current = net_config.digest_at(epoch.into()).unwrap();
+            let backbone = [17, 18].map(|subnet| attestation(current, subnet));
+            gossip.subscribe(&backbone).unwrap();
+            assert!(gossip.gossipsub().topics().count() > groups as usize);
+            without.extend(unscored(&gossip));
+        }
+        without
+    };
+    for groups in [CUSTODY_REQUIREMENT, 128] {
+        assert_eq!(run(SHIPPED, groups), Vec::<String>::new(), "{groups}");
+    }
+    let unknown = run(r#"topics = ["beacon_block", "proposer_slashing"]"#, 4);
+    assert!(!unknown.is_empty());
+    assert!(unknown.iter().all(|t| t.contains("/proposer_slashing/")));
+}
+
+/// Every subnet and every other scored topic, live on two fork digests at once: the topic set and
+/// the score keep their bounds, also after one digest gave way to a third. Each topic of the two
+/// digests has its metrics. gossipsub forgets no topic, so the third has only what is left of them.
+#[test]
+fn all_subnets_on_two_digests_fit_the_bounds() {
+    let all = |digest: ForkDigest| {
+        let mut topics = core(digest);
+        topics.push(GossipTopic::new(digest, GossipKind::ExecutionPayloadBid));
+        topics.extend((0..64).map(|subnet| attestation(digest, subnet)));
+        topics.extend((0..128).map(|subnet| column(digest, subnet)));
+        topics
+    };
+    let chain = ChainConfig::load(Network::Sepolia).unwrap();
+    let topics: Vec<_> = [all([1; 4]), all([2; 4])].concat();
+    let cfg = GossipConfig::ethereum_profile::<Mainnet>(&chain, topics.clone(), caps());
+    let mut registry = Registry::default();
+    let mut gossip = IgnoreAll::new(&cfg, &mut registry).unwrap();
+    let check = |gossip: &IgnoreAll, digests: [ForkDigest; 2]| {
+        let live: Vec<_> = digests.into_iter().flat_map(all).collect();
+        assert_eq!(gossip.gossipsub().topics().count(), live.len());
+        assert!(gossip.whitelist_len() <= MAX_TOPICS);
+        assert_eq!(unscored(gossip), Vec::<String>::new());
+        let score = |t: &GossipTopic| {
+            let params = gossip.gossipsub().get_topic_params(&ident_of(t)).unwrap();
+            best_and_worst(params)
+        };
+        let best: f64 = live.iter().map(|t| score(t).0).sum();
+        for topic in &live {
+            let invalid = score(topic).1;
+            assert!(best + invalid < 0.0, "{topic}: {best} {invalid}");
+        }
+    };
+    check(&gossip, [[1; 4], [2; 4]]);
+    let labelled = || {
+        let mut text = String::new();
+        encode(&mut text, &registry).unwrap();
+        text.matches("topic_subscription_status{").count()
+    };
+    assert_eq!((labelled(), topics.len()), (2 * 197, 2 * 197));
+
+    assert_eq!(gossip.retire_digest([1; 4]), 197);
+    assert_eq!(gossip.subscribe(&all([3; 4])).unwrap(), 197);
+    check(&gossip, [[2; 4], [3; 4]]);
+    assert_eq!(labelled(), MAX_TOPICS);
+    assert_eq!(MAX_TOPICS - 2 * 197, 24);
+}
+
+/// A fake schedule of the backbone and of the custody set: two rotations, the second back to a
+/// subnet that was left a moment ago, a custody set that grows and shrinks, and a fork digest
+/// change. After each step exactly the subscribed topics have parameters that count, and no honest
+/// peer is below 0: not for what it sent before it read that we left, not when it just joined, and
+/// not on a subnet without messages. An invalid message on a subnet still costs its peer the score.
+#[tokio::test]
+async fn subnet_params_follow_subscriptions() {
+    let (a, b) = ([0xa; 4], [0xb; 4]);
+    let steps: [(&[ForkDigest], [u64; 2], &[u64]); 7] = [
+        (&[a], [5, 40], &[0, 32]),
+        (&[a], [40, 63], &[0, 32]),
+        (&[a], [5, 40], &[0, 32]),
+        (&[a], [5, 40], &[0, 32, 64, 127]),
+        (&[a], [5, 40], &[0, 32]),
+        (&[a, b], [5, 41], &[0, 32]),
+        (&[b], [5, 41], &[0, 32]),
+    ];
+    let topics_of = |(digests, backbone, custody): (&[ForkDigest], [u64; 2], &[u64])| {
+        let mut topics = Vec::new();
+        for &digest in digests {
+            topics.extend(core(digest));
+            topics.extend(backbone.map(|subnet| attestation(digest, subnet)));
+            topics.extend(custody.iter().map(|&subnet| column(digest, subnet)));
+        }
+        topics
+    };
+    let mut cfg = scored_config(a);
+    cfg.topics = topics_of(steps[0]);
+    let mut net = Net::with_liar(&cfg).await;
+    let mut live = cfg.topics.clone();
+    let mut ever: HashSet<GossipTopic> = live.iter().copied().collect();
+    for (step, &names) in steps.iter().enumerate() {
+        let next = topics_of(names);
+        let left: Vec<_> = live.iter().filter(|t| !next.contains(t)).copied().collect();
+        let gossip = net.node.behaviour_mut();
+        if names.0.contains(&a) {
+            assert_eq!(gossip.unsubscribe(&left), left.len(), "step {step}");
+        } else {
+            assert_eq!(gossip.retire_digest(a), left.len(), "step {step}");
+        }
+        net.publish_late(&left, 0).await;
+        let joined: Vec<_> = next.iter().filter(|t| !live.contains(t)).copied().collect();
+        let gossip = net.node.behaviour_mut();
+        assert_eq!(gossip.subscribe(&joined).unwrap(), joined.len());
+        assert_eq!(gossip.subscribed_len(), next.len());
+        let scores = net.scores();
+        assert!(scores.iter().all(|s| *s >= 0.0), "step {step}: {scores:?}");
+
+        ever.extend(&next);
+        assert_eq!(unscored(net.node.behaviour()), Vec::<String>::new());
+        for topic in ever.iter().filter(|t| !next.contains(t)) {
+            let params = net.params_of(topic).map(best_and_worst);
+            assert_eq!(params, Some((0.0, 0.0)), "step {step}: {topic}");
+        }
+        // The peers join what is new to them; a subnet that is back waits for its backoff.
+        let known: Vec<_> = net.peers[0].behaviour().topics().cloned().collect();
+        let new: Vec<_> = joined
+            .iter()
+            .filter(|t| !known.contains(&topic_hash(t)))
+            .copied()
+            .collect();
+        net.join(&new).await;
+        // Past a decay.
+        net.heartbeats(12).await;
+        let scores = net.scores();
+        assert!(scores.iter().all(|s| *s >= 0.0), "step {step}: {scores:?}");
+        live = next;
+    }
+    net.restart(1).await;
+    assert!(net.score(1) >= 0.0);
+
+    let subnet = attestation(b, 41);
+    let before = net.metric(INVALID);
+    net.publish_on(LIAR, &subnet, b"attestation");
+    net.until("invalid attestation", |net| net.metric(INVALID) > before)
+        .await;
+    assert!(net.score(LIAR) < 0.0 && net.score(0) >= 0.0);
+}
+
+/// Our own LEAVE while a peer is behind on its mesh deliveries (P3 active) adds nothing that counts
+/// when the subnet comes back: with a weight on P3b, which needs no weight on P3, the peer of a
+/// quiet subnet stays at 0 or more.
+#[tokio::test]
+async fn leaving_a_quiet_subnet_is_no_mesh_failure() {
+    let digest = [1; 4];
+    let subnet = attestation(digest, 5);
+    let mut cfg = scored_config(digest);
+    cfg.topics = vec![subnet];
+    for (_, params) in &mut cfg.scoring.topics.0 {
+        params.mesh_failure_penalty_weight = -1e6;
+        params.mesh_message_deliveries_activation = Duration::from_secs(1);
+    }
+    let mut net = Net::meshed(&cfg).await;
+    // Two decays past the activation.
+    net.heartbeats(35).await;
     let gossip = net.node.behaviour_mut();
-    gossip.subscribe(&core(before)).unwrap();
-    let (_, invalid) = best_and_worst(net.params_of(&core(before)[0]).unwrap());
-    assert!(invalid < 0.0 && net.score(0) >= 0.0, "{:?}", net.scores());
+    assert_eq!(gossip.unsubscribe(&[subnet]), 1);
+    assert_eq!(gossip.subscribe(&[subnet]).unwrap(), 1);
+    let scores = net.scores();
+    assert!(scores.iter().all(|s| *s >= 0.0), "{scores:?}");
+}
+
+/// A gossipsub peer that puts the bytes it publishes on the wire as they are, the same bytes as
+/// often as it is told.
+type RawPeer = Swarm<gossipsub::Behaviour>;
+
+fn raw_peer(topic: &GossipTopic) -> RawPeer {
+    let sent = AtomicU64::new(0);
+    let config = gossipsub::ConfigBuilder::default()
+        .validation_mode(gossipsub::ValidationMode::Anonymous)
+        .message_id_fn(move |_| MessageId::new(&sent.fetch_add(1, Relaxed).to_be_bytes()))
+        .heartbeat_interval(HEARTBEAT)
+        .heartbeat_initial_delay(HEARTBEAT)
+        .build()
+        .unwrap();
+    // gossipsub's own filter ignores a list of more than 100 subscriptions.
+    let filter = gossipsub::MaxCountSubscriptionFilter {
+        filter: gossipsub::AllowAllSubscriptionFilter {},
+        max_subscribed_topics: MAX_TOPICS,
+        max_subscriptions_per_request: MAX_TOPICS,
+    };
+    let mut behaviour = gossipsub::Behaviour::new_with_subscription_filter(
+        MessageAuthenticity::Anonymous,
+        config,
+        filter,
+    )
+    .unwrap();
+    behaviour.subscribe(&ident_of(topic)).unwrap();
+    swarm(Keypair::generate_secp256k1(), behaviour)
+}
+
+/// Drives `node` and `peer` until `done`; the events of `node`.
+async fn drive<B: NetworkBehaviour>(
+    node: &mut Swarm<B>,
+    peer: &mut RawPeer,
+    what: &str,
+    done: impl Fn(&Swarm<B>, &RawPeer) -> bool,
+) -> Vec<B::ToSwarm> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut events = Vec::new();
+    while !done(node, peer) {
+        assert!(tokio::time::Instant::now() < deadline, "no {what}");
+        tokio::select! {
+            event = node.select_next_some() => {
+                if let SwarmEvent::Behaviour(event) = event {
+                    events.push(event);
+                }
+            }
+            _ = peer.select_next_some() => {}
+            () = tokio::time::sleep(HEARTBEAT) => {}
+        }
+    }
+    events
+}
+
+/// `peer` connects to `node` and has read its subscription.
+async fn link<B: NetworkBehaviour>(node: &mut Swarm<B>, peer: &mut RawPeer, topic: &GossipTopic) {
+    node.listen_on("/memory/0".parse().unwrap()).unwrap();
+    let addr = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = node.select_next_some().await {
+            break address;
+        }
+    };
+    peer.dial(addr).unwrap();
+    let hash = topic_hash(topic);
+    drive(node, peer, "subscription", |_, peer| {
+        let mut known = peer.behaviour().all_peers();
+        known.any(|(_, topics)| topics.contains(&&hash))
+    })
+    .await;
+}
+
+fn count(registry: &Registry, name: &str) -> u64 {
+    let mut text = String::new();
+    encode(&mut text, registry).unwrap();
+    let series = text.lines().filter(|l| l.starts_with(&format!("{name}{{")));
+    series
+        .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum()
+}
+
+/// Data that is no snappy costs its peer the score (P4), each copy of it again, and neither the
+/// owner of the swarm nor the capture tap sees it. The same peer's valid message on the same topic
+/// arrives. The deviation "Invalid snappy has no message-id" of the README rests on this test and
+/// the next one.
+#[tokio::test]
+async fn invalid_snappy_penalised() {
+    // A length that is no length, and a good length with a copy from before the start of the data.
+    let no_header = vec![0xff; 40];
+    let no_body = vec![8, 0x01, 0xff, 0xff];
+    for (topic, bad) in [
+        (attestation([1; 4], 5), no_header),
+        (column([1; 4], 32), no_body),
+    ] {
+        let mut cfg = scored_config([1; 4]);
+        cfg.topics = vec![topic];
+        // Slots of 12 s: no counter decays while the test runs.
+        let defaults = thresholds(&ScoreThresholds::default()).unwrap();
+        let params = TopicParams::gloas::<Mainnet>(12_000, ACTIVE_VALIDATORS);
+        cfg.scoring = Scoring::new(12_000, 32, defaults).with_topics(params);
+        let mut registry = Registry::default();
+        let (tap, reader) = capture_tap(8);
+        let gossip = IgnoreAll::new(&cfg, &mut registry).unwrap().with_tap(tap);
+        let mut node = swarm(Keypair::generate_secp256k1(), gossip);
+        let mut peer = raw_peer(&topic);
+        let id = *peer.local_peer_id();
+        link(&mut node, &mut peer, &topic).await;
+        let score = |node: &Swarm<IgnoreAll>| node.behaviour().gossipsub().peer_score(&id).unwrap();
+        assert!(score(&node) >= 0.0);
+
+        let mut events = Vec::new();
+        for (n, cost) in [(1, -875.0), (2, -3_500.0)] {
+            let gossipsub = peer.behaviour_mut();
+            gossipsub.publish(ident_of(&topic), bad.clone()).unwrap();
+            let seen = drive(&mut node, &mut peer, "invalid message", |_, _| {
+                count(&registry, INVALID) >= n
+            });
+            events.extend(seen.await);
+            // 875 points for the square of the count.
+            let now = score(&node);
+            assert!((now - cost).abs() < 1e-6, "{topic}: {n} messages: {now}");
+        }
+        let ignored = |e: &IgnoreAllEvent| matches!(e, IgnoreAllEvent::Ignored { .. });
+        assert!(!events.iter().any(ignored), "{topic}: {events:?}");
+        assert_eq!(count(&registry, "topic_msg_recv_counts_total"), 0);
+        assert!(reader.try_next().is_none());
+
+        let wire = SnappyTransform::new(caps());
+        let good = wire.outbound(&topic.to_string(), b"valid").unwrap();
+        let gossipsub = peer.behaviour_mut();
+        gossipsub.publish(ident_of(&topic), good).unwrap();
+        let done = |node: &Swarm<IgnoreAll>, _: &RawPeer| node.behaviour().ignored() == 1;
+        drive(&mut node, &mut peer, "valid message", done).await;
+        assert_eq!(reader.try_next().unwrap().data, b"valid");
+    }
+}
+
+/// The wire bytes of the messages in gossipsub's message cache, one length for each message, from
+/// its `Debug` output: it has no other way to read the cache.
+fn cached(gossip: &IgnoreAll) -> Vec<usize> {
+    let shown = format!("{:?}", gossip.gossipsub());
+    let lengths = shown.split("RawMessage {").skip(1).map(|m| {
+        let length = m.split("data length: ").nth(1).unwrap();
+        length.split(',').next().unwrap().parse().unwrap()
+    });
+    lengths.collect()
+}
+
+/// A peer sends one message of the greatest length on each of 128 topics that we left, and then on
+/// 64 more. gossipsub keeps the wire bytes of only one of them, and the peer keeps its score of 0.
+/// Longer data than any honest peer sends on a topic is invalid and is not kept. A topic that is
+/// back delivers the message that was late before.
+#[tokio::test]
+async fn late_messages_pin_one_message() {
+    let digest = [1; 4];
+    let columns: Vec<_> = (0..128).map(|subnet| column(digest, subnet)).collect();
+    let subnets: Vec<_> = (0..64).map(|subnet| attestation(digest, subnet)).collect();
+    let mut cfg = scored_config(digest);
+    cfg.topics = [columns.clone(), subnets.clone()].concat();
+    // No heartbeat while the test runs: nothing leaves the message cache by itself.
+    cfg.heartbeat_interval = 10 * WAIT;
+    cfg.heartbeat_initial_delay = 10 * WAIT;
+    let mut registry = Registry::default();
+    let gossip = IgnoreAll::new(&cfg, &mut registry).unwrap();
+    let mut node = swarm(Keypair::generate_secp256k1(), gossip);
+    let mut peer = raw_peer(&columns[0]);
+    let id = *peer.local_peer_id();
+    link(&mut node, &mut peer, &columns[0]).await;
+    let hashes: Vec<_> = cfg.topics.iter().map(topic_hash).collect();
+    drive(&mut node, &mut peer, "all subscriptions", |_, peer| {
+        let mut known = peer.behaviour().all_peers();
+        known.any(|(_, topics)| hashes.iter().all(|hash| topics.contains(&hash)))
+    })
+    .await;
+
+    let gossip = node.behaviour_mut();
+    assert_eq!(gossip.unsubscribe(&columns), 128);
+    assert_eq!(gossip.unsubscribe(&subnets), 64);
+    let most = |topic: &GossipTopic| max_compressed_len(caps().cap(topic.kind));
+    for topic in &cfg.topics {
+        let data = vec![0xff; most(topic)];
+        peer.behaviour_mut().publish(ident_of(topic), data).unwrap();
+    }
+    let wire = SnappyTransform::new(caps());
+    let good = wire.outbound(&columns[7].to_string(), b"valid").unwrap();
+    let gossipsub = peer.behaviour_mut();
+    gossipsub
+        .publish(ident_of(&columns[7]), good.clone())
+        .unwrap();
+    drive(&mut node, &mut peer, "late messages", |_, _| {
+        count(&registry, RECEIVED) == 192 + 1
+    })
+    .await;
+    assert_eq!(cached(node.behaviour()), [most(&columns[0])]);
+    assert_eq!(count(&registry, INVALID), 0);
+    let score = |node: &Swarm<IgnoreAll>| node.behaviour().gossipsub().peer_score(&id);
+    assert_eq!(score(&node), Some(0.0));
+
+    // The peer has read by now that we left, so one topic comes back to let it send, and goes.
+    let gossip = node.behaviour_mut();
+    assert_eq!(gossip.subscribe(&[subnets[0], columns[7]]).unwrap(), 2);
+    let both = [topic_hash(&subnets[0]), topic_hash(&columns[7])];
+    drive(&mut node, &mut peer, "two topics back", |_, peer| {
+        let mut known = peer.behaviour().all_peers();
+        known.any(|(_, topics)| both.iter().all(|hash| topics.contains(&hash)))
+    })
+    .await;
+    node.behaviour_mut().unsubscribe(&[subnets[0]]);
+    let gossipsub = peer.behaviour_mut();
+    let long = vec![0xff; most(&subnets[0]) + 1];
+    gossipsub.publish(ident_of(&subnets[0]), long).unwrap();
+    gossipsub.publish(ident_of(&columns[7]), good).unwrap();
+    let done = |node: &Swarm<IgnoreAll>, _: &RawPeer| node.behaviour().ignored() == 1;
+    drive(&mut node, &mut peer, "the message again", done).await;
+    assert_eq!(count(&registry, INVALID), 1);
+    assert_eq!(cached(node.behaviour()), [most(&columns[0])]);
+    assert_eq!(score(&node), Some(0.0));
+}
+
+/// The pinned gossipsub computes no message-id for data that its transform refuses: the function of
+/// our configuration is called for the valid message and not for the invalid one before it.
+#[tokio::test]
+async fn invalid_snappy_gets_no_message_id() {
+    let topic = attestation([1; 4], 5);
+    let mut cfg = scored_config([1; 4]);
+    cfg.topics = vec![topic];
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&calls);
+    let config = gossipsub::ConfigBuilder::from(cfg.gossipsub().unwrap())
+        .message_id_fn(move |m| {
+            counter.fetch_add(1, Relaxed);
+            message_id(m)
+        })
+        .build()
+        .unwrap();
+    let transform = cfg.transform(&cfg.topic_set().unwrap());
+    let mut registry = Registry::default();
+    let mut behaviour = gossipsub::Behaviour::<WireTransform>::new_with_transform(
+        MessageAuthenticity::Anonymous,
+        config,
+        transform,
+    )
+    .unwrap()
+    .with_metrics(&mut registry, crate::gossip::config::metrics_config());
+    behaviour.subscribe(&ident_of(&topic)).unwrap();
+    let mut node = swarm(Keypair::generate_secp256k1(), behaviour);
+    let mut peer = raw_peer(&topic);
+    link(&mut node, &mut peer, &topic).await;
+
+    let gossipsub = peer.behaviour_mut();
+    gossipsub.publish(ident_of(&topic), [0xff; 40]).unwrap();
+    drive(&mut node, &mut peer, "invalid message", |_, _| {
+        count(&registry, INVALID) == 1
+    })
+    .await;
+    assert_eq!(calls.load(Relaxed), 0);
+    let wire = SnappyTransform::new(caps());
+    let good = wire.outbound(&topic.to_string(), b"valid").unwrap();
+    let gossipsub = peer.behaviour_mut();
+    gossipsub.publish(ident_of(&topic), good).unwrap();
+    drive(&mut node, &mut peer, "valid message", |_, _| {
+        calls.load(Relaxed) > 0
+    })
+    .await;
 }

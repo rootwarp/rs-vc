@@ -13,7 +13,8 @@
 //! - A subscription filter ([`ProbeSubscriptionFilter`]): gossipsub keeps, for each peer, only
 //!   the subscriptions to whitelisted topics, from RPCs of bounded size.
 //! - Two [`TopicSet`]s, which grow all or nothing and never past [`MAX_TOPICS`], and shrink
-//!   only by a whole fork digest ([`TopicSet::remove_digest`], when the probe retires it):
+//!   by a whole fork digest ([`TopicSet::remove_digest`], when the probe retires it). Single topics
+//!   leave only the first ([`super::IgnoreAll::unsubscribe`]):
 //!   - the subscribed set, behind the transform: [`GossipConfig::topics`] at start, and the
 //!     topics subscribed later ([`super::IgnoreAll::subscribe`], e.g. the custody column
 //!     subnets), so a topic is decodable from the moment we subscribe it;
@@ -29,7 +30,7 @@
 //! [`GossipConfig::ethereum_profile`] takes `seen_ttl` from a network's [`ChainConfig`].
 
 use super::GossipError;
-use crate::peers::scoring::{self, Scoring, TopicParams};
+use crate::peers::scoring::{self, Scoring, TopicParams, ACTIVE_VALIDATORS};
 use consensus_types::EthSpec;
 use libp2p::gossipsub;
 use libp2p::gossipsub::{
@@ -43,7 +44,7 @@ use p2p_wire::gossip::{
 };
 use p2p_wire::rpc::codec::max_compressed_len;
 use p2p_wire::rpc::messages::ForkDigest;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -111,6 +112,7 @@ pub const MAX_CONTROL_MESSAGE_SIZE: usize =
 /// gossipsub never forgets a topic that had a label, one of a retired fork digest neither. So the
 /// bound is on the topics of the whole run: past it, the topics of a new digest have no metrics.
 /// The probe's 11 to 15 topics a digest reach it after 27 digests, a supernode's 135 in the fourth.
+/// A backbone that rotates adds at most the 64 attestation subnets to a digest.
 pub fn metrics_config() -> MetricsConfig {
     MetricsConfig {
         max_topics: MAX_TOPICS,
@@ -130,11 +132,24 @@ pub const SUBSCRIBED_TOPICS_HEADROOM: usize = 4;
 /// two digests' 418 topics.
 pub const MAX_TOPICS: usize = MAX_SUBSCRIPTIONS_PER_REQUEST;
 
+/// The most topics that we remember having left: as many as we can leave at once.
+pub const MAX_LEFT_TOPICS: usize = MAX_TOPICS;
+
 /// A set of topics read by the subscription filter (the whitelist) or the transform (the
-/// subscribed set); see the module docs. Clones share one set. It shrinks only by a whole fork
-/// digest.
+/// subscribed set); see the module docs. Clones share one set.
+///
+/// It also remembers the last [`MAX_LEFT_TOPICS`] topics that we left ([`Self::leave`]), until they
+/// come back: the messages of an honest peer can be on their way when we leave a topic, and the
+/// transform tells them from those of a topic that was never ours.
 #[derive(Clone, Debug, Default)]
-pub struct TopicSet(Arc<RwLock<HashSet<TopicHash>>>);
+pub struct TopicSet(Arc<RwLock<Topics>>);
+
+#[derive(Debug, Default)]
+struct Topics {
+    ours: HashSet<TopicHash>,
+    /// The oldest first.
+    left: VecDeque<TopicHash>,
+}
 
 impl TopicSet {
     /// A set holding `topics`.
@@ -153,12 +168,26 @@ impl TopicSet {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .ours
+            .contains(topic)
+    }
+
+    /// Whether `topic` is one of the last that we left.
+    pub fn has_left(&self, topic: &TopicHash) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .left
             .contains(topic)
     }
 
     /// The number of topics.
     pub fn len(&self) -> usize {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).len()
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ours
+            .len()
     }
 
     /// Whether the set is empty.
@@ -169,9 +198,24 @@ impl TopicSet {
     /// Removes every topic under `digest`; returns how many there were.
     pub fn remove_digest(&self, digest: ForkDigest) -> usize {
         let mut set = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let before = set.len();
-        set.retain(|t| digest_of(t) != Some(digest));
-        before - set.len()
+        let before = set.ours.len();
+        set.ours.retain(|t| digest_of(t) != Some(digest));
+        before - set.ours.len()
+    }
+
+    /// Removes `topics` and remembers them ([`Self::has_left`]), past [`MAX_LEFT_TOPICS`] instead
+    /// of the oldest; returns how many of them there were.
+    pub fn leave(&self, topics: &[TopicHash]) -> usize {
+        let mut set = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let before = set.ours.len();
+        for topic in topics {
+            if let Some(topic) = set.ours.take(topic) {
+                set.left.push_back(topic);
+            }
+        }
+        let over = set.left.len().saturating_sub(MAX_LEFT_TOPICS);
+        set.left.drain(..over);
+        before - set.ours.len()
     }
 
     /// Adds `topics`, all of them or none; returns how many were new.
@@ -181,16 +225,19 @@ impl TopicSet {
     /// [`GossipError::TooManyTopics`] if the set would pass [`MAX_TOPICS`]; it is unchanged.
     pub fn extend(&self, topics: &[TopicHash]) -> Result<usize, GossipError> {
         let mut set = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let new: HashSet<&TopicHash> = topics.iter().filter(|t| !set.contains(*t)).collect();
-        if set.len() + new.len() > MAX_TOPICS {
+        let new: HashSet<&TopicHash> = topics.iter().filter(|t| !set.ours.contains(*t)).collect();
+        if set.ours.len() + new.len() > MAX_TOPICS {
             return Err(GossipError::TooManyTopics {
-                have: set.len(),
+                have: set.ours.len(),
                 adding: new.len(),
                 max: MAX_TOPICS,
             });
         }
         let added = new.len();
-        set.extend(new.into_iter().cloned());
+        let new: Vec<TopicHash> = new.into_iter().cloned().collect();
+        set.ours.extend(new);
+        let Topics { ours, left } = &mut *set;
+        left.retain(|topic| !ours.contains(topic));
         Ok(added)
     }
 }
@@ -261,7 +308,8 @@ impl GossipConfig {
     /// The Ethereum gossip profile of `chain` under the preset `E`: `topics` held to `caps`,
     /// and seen ids remembered for [`seen_ttl`] of the network's `SLOT_DURATION_MS` and `E`'s
     /// `SLOTS_PER_EPOCH`, which the peer score follows too ([`scoring::global_params`],
-    /// [`TopicParams::core`]). [`Self::gossipsub`] builds the gossipsub `Config` from it.
+    /// [`TopicParams::gloas`] for [`ACTIVE_VALIDATORS`]). [`Self::gossipsub`] builds the
+    /// gossipsub `Config` from it.
     pub fn ethereum_profile<E: EthSpec>(
         chain: &ChainConfig,
         topics: Vec<GossipTopic>,
@@ -271,7 +319,7 @@ impl GossipConfig {
         Self {
             scoring: Scoring {
                 params: scoring::global_params(slot_ms, per_epoch),
-                topics: TopicParams::core::<E>(slot_ms),
+                topics: TopicParams::gloas::<E>(slot_ms, ACTIVE_VALIDATORS),
                 ..Scoring::default()
             },
             ..Self::new(topics, caps, seen_ttl(slot_ms, per_epoch))
@@ -386,6 +434,19 @@ pub fn message_id(message: &Message) -> MessageId {
 /// It decodes and caches only subscribed topics: a message on any other topic, even a kind
 /// [`SnappyTransform`] supports or our kind under another fork digest, is refused before its
 /// data is decompressed.
+///
+/// A message on a topic that we left ([`TopicSet::has_left`]) is not decompressed either, but it is
+/// no error: an honest peer had sent it before it knew, and gossipsub would count it as invalid in
+/// the score of the peer. Data longer than any honest encoding of a message of the topic is an
+/// error still.
+///
+/// gossipsub keeps the first message of each message-id in its message cache as it came from the
+/// wire, for [`MCACHE_LEN`] heartbeats, and it does so before it finds that we have no mesh of the
+/// topic. So **all** late messages come out as one and the same message, empty and on a topic with
+/// no name, with one message-id: the cache holds one of them at a time, whatever the number of
+/// topics and of peers. It is at most `max_compressed_len(MAX_PAYLOAD_SIZE)`, 12,233,418 bytes. The
+/// id is that of no other message, because it hashes the length of the topic name and no name of
+/// ours is empty; so no late message hides one of a topic that is back.
 #[derive(Clone, Debug)]
 pub struct WireTransform {
     snappy: SnappyTransform,
@@ -397,7 +458,10 @@ impl WireTransform {
     pub fn new(snappy: SnappyTransform, topics: HashSet<TopicHash>) -> Self {
         Self {
             snappy,
-            topics: TopicSet(Arc::new(RwLock::new(topics))),
+            topics: TopicSet(Arc::new(RwLock::new(Topics {
+                ours: topics,
+                left: VecDeque::new(),
+            }))),
         }
     }
 
@@ -418,10 +482,32 @@ impl WireTransform {
             ))
         }
     }
+
+    /// What every message on a topic that we left becomes (see the type's docs).
+    fn late(&self, raw: &RawMessage) -> Result<Message, io::Error> {
+        let cap = GossipTopic::parse(raw.topic.as_str())
+            .ok()
+            .and_then(|t| self.snappy.caps().cap_at(t.fork_digest, t.kind));
+        if cap.is_none_or(|cap| raw.data.len() > max_compressed_len(cap)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "late message over the cap of its topic",
+            ));
+        }
+        Ok(Message {
+            source: None,
+            data: Vec::new(),
+            sequence_number: None,
+            topic: TopicHash::from_raw(""),
+        })
+    }
 }
 
 impl DataTransform for WireTransform {
     fn inbound_transform(&self, raw: RawMessage) -> Result<Message, io::Error> {
+        if !self.topics.contains(&raw.topic) && self.topics.has_left(&raw.topic) {
+            return self.late(&raw);
+        }
         self.subscribed(&raw.topic)?;
         let data = self
             .snappy
@@ -742,6 +828,82 @@ mod tests {
                 .is_err());
         }
         assert_eq!(t.inbound_transform(raw(BLOCK, data)).unwrap().data, ssz);
+    }
+
+    /// Each message on a topic that we left comes out as the same empty message, undecompressed, if
+    /// an honest peer can have sent as many bytes. The topic is refused like any other before it
+    /// was ours, and decodes again when it is back.
+    #[test]
+    fn a_late_message_is_no_error() {
+        let c = config();
+        let set = c.topic_set().unwrap();
+        let t = c.transform(&set);
+        let subnet = "/eth2/00000000/beacon_attestation_5/ssz_snappy";
+        let hash = [TopicHash::from_raw(subnet)];
+        let data = SnappyTransform::new(c.caps.clone()).outbound(subnet, b"att");
+        let data = data.unwrap();
+        assert!(t.inbound_transform(raw(subnet, data.clone())).is_err());
+        assert_eq!((set.leave(&hash), set.has_left(&hash[0])), (0, false));
+        let most = max_compressed_len(c.caps.cap(GossipKind::BeaconAttestation { subnet_id: 5 }));
+        let mut late = Vec::new();
+        for _ in 0..2 {
+            set.extend(&hash).unwrap();
+            let m = t.inbound_transform(raw(subnet, data.clone())).unwrap();
+            assert_eq!(m.data, b"att");
+            assert_eq!((set.leave(&hash), set.has_left(&hash[0])), (1, true));
+            for data in [data.clone(), vec![0xff; most]] {
+                late.push(t.inbound_transform(raw(subnet, data)).unwrap());
+            }
+            let refused = t.inbound_transform(raw(subnet, vec![0xff; most + 1]));
+            assert!(refused.unwrap_err().to_string().contains("over the cap"));
+        }
+        let block = [TopicHash::from_raw(BLOCK)];
+        assert_eq!((set.leave(&block), set.len()), (1, 0));
+        late.push(t.inbound_transform(raw(BLOCK, vec![1])).unwrap());
+        assert_eq!(
+            max_compressed_len(MAX_PAYLOAD_SIZE),
+            12_233_418,
+            "the longest"
+        );
+        let id = message_id(&late[0]);
+        assert!(late
+            .iter()
+            .all(|m| m.data.is_empty() && message_id(m) == id));
+        let empty = Message {
+            topic: hash[0].clone(),
+            ..late[0].clone()
+        };
+        assert_ne!(
+            message_id(&empty),
+            id,
+            "an empty message on a topic of ours"
+        );
+    }
+
+    /// The set remembers the last [`MAX_LEFT_TOPICS`] topics it left, over any number of fork
+    /// digests, and none of those that a whitelist removes.
+    #[test]
+    fn the_topics_we_left_are_bounded() {
+        let set = TopicSet::default();
+        let topics = |digest: u32| -> Vec<TopicHash> {
+            (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
+                .map(|subnet_id| GossipKind::DataColumnSidecar { subnet_id })
+                .map(|kind| topic_hash(&GossipTopic::new(digest.to_be_bytes(), kind)))
+                .collect()
+        };
+        let left = |set: &TopicSet| set.0.read().unwrap().left.len();
+        for digest in 0..20 {
+            set.extend(&topics(digest)).unwrap();
+            assert_eq!(set.leave(&topics(digest)), 128);
+            assert!(topics(digest).iter().all(|t| set.has_left(t)));
+            assert!(left(&set) <= MAX_LEFT_TOPICS);
+        }
+        assert_eq!(left(&set), MAX_LEFT_TOPICS);
+        assert!(!topics(0).iter().any(|t| set.has_left(t)));
+        set.extend(&topics(19)).unwrap();
+        assert_eq!(left(&set), MAX_LEFT_TOPICS - 128);
+        assert_eq!(set.remove_digest(19u32.to_be_bytes()), 128);
+        assert_eq!(left(&set), MAX_LEFT_TOPICS - 128);
     }
 
     /// The topics of a fork digest leave the set together, and only they: the room they free
