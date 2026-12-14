@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-//! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block` topic, with a
-//! fake cl-verify for the signatures. The block is the slot 1 block of the pinned export, on its
-//! genesis anchor. Each test settles the fences of its verdicts as cl-p2p does.
+//! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block` topic and the
+//! three operation topics, with a fake cl-verify for the signatures. The block is the slot 1 block
+//! of the pinned export, on its genesis anchor. Each test settles the fences of its verdicts as
+//! cl-p2p does.
 
 #[allow(dead_code)]
 mod support;
@@ -13,12 +14,19 @@ use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::gossip::{Dispatch, GossipServer, MAX_BATCH_MESSAGES};
 use cl_chain::probe::service::{chain_link, ProbeNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
-use consensus_types::gloas::SignedBeaconBlock;
-use consensus_types::Minimal;
+use consensus_types::common::{
+    AttestationData, BeaconBlockHeader, Checkpoint, ProposerSlashing, SignedBeaconBlockHeader,
+    SignedVoluntaryExit, VoluntaryExit,
+};
+use consensus_types::gloas::{AttesterSlashing, IndexedAttestation, SignedBeaconBlock};
+use consensus_types::primitives::{Gwei, Root, ValidatorIndex};
+use consensus_types::{EthSpec, Minimal};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict};
 use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadStatusKind};
-use ethswarm_proto::verify::BlsSet;
+use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
+use fork_choice::testing::{remove_checkpoint_state, set_latest_message};
+use fork_choice::{get_head, get_weight, ForkChoiceNode, LatestMessage, Store};
 use gossip_validation::Seen;
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
@@ -114,17 +122,36 @@ impl Served {
         }
     }
 
-    /// The message of `block`, received now. Its message ID is its `Envelope.seq`.
+    /// The message of `block`, received now.
     fn message(&mut self, block: &SignedBeaconBlock<Minimal>) -> pb::GossipMessage {
+        let (topic, kind) = (pb::Topic::BeaconBlock, PayloadType::SignedBeaconBlock);
+        self.message_of(topic, kind, block.message.slot, block.as_ssz_bytes())
+    }
+
+    /// The message of `op`, received now, under the digest of `slot`.
+    fn operation(&mut self, op: &Op, slot: u64) -> pb::GossipMessage {
+        let (topic, kind, ssz) = op.parts();
+        self.message_of(topic, kind, slot, ssz)
+    }
+
+    /// The message of `ssz`, received now. Its message ID is its `Envelope.seq`.
+    fn message_of(
+        &mut self,
+        topic: pb::Topic,
+        payload_type: PayloadType,
+        slot: u64,
+        ssz: Vec<u8>,
+    ) -> pb::GossipMessage {
         self.seq += 1;
+        let epoch = Minimal::epoch_at_slot(slot);
         pb::GossipMessage {
             message_id: vec![u8::try_from(self.seq).unwrap(); 20],
-            topic: pb::Topic::BeaconBlock as i32,
+            topic: topic as i32,
             payload: Some(Envelope {
-                fork_digest: self.net.digest_at(0).unwrap().to_vec(),
-                slot: block.message.slot,
-                ssz: block.as_ssz_bytes(),
-                payload_type: PayloadType::SignedBeaconBlock as i32,
+                fork_digest: self.net.digest_at(epoch).unwrap().to_vec(),
+                slot,
+                ssz,
+                payload_type: payload_type as i32,
                 seq: self.seq,
                 ..Default::default()
             }),
@@ -163,6 +190,11 @@ impl Served {
     /// The verdict and the reason of `block` alone.
     async fn validate(&mut self, block: &SignedBeaconBlock<Minimal>) -> (Verdict, String) {
         let message = self.message(block);
+        self.judge(message).await
+    }
+
+    /// The verdict and the reason of `message` alone.
+    async fn judge(&mut self, message: pb::GossipMessage) -> (Verdict, String) {
         self.send(vec![message]).await;
         let one = self.verdicts().await.unwrap().remove(0);
         (one.verdict(), one.reason)
@@ -311,7 +343,7 @@ async fn each_message_gets_its_own_verdict_in_order() {
     add(unknown_topic, Verdict::Ignore, "no validation");
     let mut other_type = served.message(&block);
     envelope(&mut other_type).payload_type = PayloadType::DataColumnSidecar as i32;
-    add(other_type, Verdict::Ignore, "no block");
+    add(other_type, Verdict::Ignore, "no payload of the topic");
     // No block, but the contract layer drops it first: the digest is of no epoch.
     let mut other_digest = served.message(&block);
     envelope(&mut other_digest).fork_digest = vec![1; 4];
@@ -440,4 +472,289 @@ async fn a_core_that_cannot_judge_ignores() {
     assert_eq!(verify.calls().len(), 1);
     let core = served.into_core().await;
     assert_eq!(core.seen(), &Seen::default());
+}
+
+/// A message of an operation topic.
+enum Op {
+    Exit(SignedVoluntaryExit),
+    Proposer(ProposerSlashing),
+    Attester(AttesterSlashing<Minimal>),
+}
+
+impl Op {
+    fn parts(&self) -> (pb::Topic, PayloadType, Vec<u8>) {
+        match self {
+            Self::Exit(exit) => (
+                pb::Topic::VoluntaryExit,
+                PayloadType::SignedVoluntaryExit,
+                exit.as_ssz_bytes(),
+            ),
+            Self::Proposer(slashing) => (
+                pb::Topic::ProposerSlashing,
+                PayloadType::ProposerSlashing,
+                slashing.as_ssz_bytes(),
+            ),
+            Self::Attester(slashing) => (
+                pb::Topic::AttesterSlashing,
+                PayloadType::AttesterSlashing,
+                slashing.as_ssz_bytes(),
+            ),
+        }
+    }
+
+    /// The name in the reasons of the topic.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Exit(_) => "gloas/voluntary_exit",
+            Self::Proposer(_) => "gloas/proposer_slashing",
+            Self::Attester(_) => "gloas/attester_slashing",
+        }
+    }
+
+    /// `true` if `seen` has validator 5, who does each of [`operations`].
+    fn is_in(&self, seen: &Seen) -> bool {
+        match self {
+            Self::Exit(_) => seen.has_voluntary_exit(5),
+            Self::Proposer(_) => seen.has_proposer_slashing(5),
+            Self::Attester(_) => seen.has_attester_slashing(5),
+        }
+    }
+}
+
+/// Validator 5 exits, proposes twice, and votes twice: a message of each topic that is valid on
+/// [`aged`].
+fn operations() -> [Op; 3] {
+    let header = |n: u8| SignedBeaconBlockHeader {
+        message: BeaconBlockHeader {
+            slot: 3,
+            proposer_index: 5,
+            parent_root: Root::ZERO,
+            state_root: Root::ZERO,
+            body_root: Root::repeat_byte(n),
+        },
+        signature: [n; 96],
+    };
+    [
+        Op::Exit(SignedVoluntaryExit {
+            message: VoluntaryExit {
+                epoch: 0,
+                validator_index: 5,
+            },
+            signature: [1; 96],
+        }),
+        Op::Proposer(ProposerSlashing {
+            signed_header_1: header(1),
+            signed_header_2: header(2),
+        }),
+        Op::Attester(votes(&[2, 5], &[5, 7])),
+    ]
+}
+
+/// A double vote of target epoch 0: `first` and `second` attest to two blocks.
+fn votes(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> AttesterSlashing<Minimal> {
+    let checkpoint = || Checkpoint {
+        epoch: 0,
+        root: Root::ZERO,
+    };
+    let vote = |indices: &[ValidatorIndex], n: u8| IndexedAttestation {
+        attesting_indices: indices.to_vec().try_into().unwrap(),
+        data: AttestationData {
+            slot: 1,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(n),
+            source: checkpoint(),
+            target: checkpoint(),
+        },
+        signature: [n; 96],
+    };
+    AttesterSlashing {
+        attestation_1: vote(first, 1),
+        attestation_2: vote(second, 2),
+    }
+}
+
+/// The slot of the anchor of [`aged`]: the start of epoch 64 (`SHARD_COMMITTEE_PERIOD` of the
+/// minimal config), the first in which a genesis validator can exit.
+const AGED_SLOT: u64 = 64 * 8;
+
+/// The fixture on an anchor of [`AGED_SLOT`]: the genesis state with another slot.
+fn aged() -> Fixture {
+    let f = fixture();
+    let mut state = f.core.state(&f.anchor.block_root).unwrap().clone();
+    let genesis_ms = u128::from(state.genesis_time) * 1_000;
+    let slot_ms = u128::from(f.config.slot_duration_ms());
+    state.slot = AGED_SLOT;
+    let mut block = f.block.clone();
+    block.message.slot = AGED_SLOT;
+    block.message.state_root = state_transition::state_root(&mut state).unwrap();
+    let core = ChainCore::from_anchor(state, block, f.config.clone())
+        .unwrap()
+        .with_clock(support::slot_start_clock(genesis_ms, slot_ms));
+    let anchor = core.head();
+    Fixture { core, anchor, ..f }
+}
+
+/// The operation topics: ACCEPT once, with one VerifyBls call that names each signer by its index
+/// only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_operation_is_accepted_once() {
+    let signer = |validator_index| Signer {
+        validator_index,
+        namespace: KeyNamespace::Validator as i32,
+        ..Default::default()
+    };
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(aged(), Arc::clone(&verify)).await;
+    let signers = [
+        vec![vec![signer(5)]],
+        vec![vec![signer(5)], vec![signer(5)]],
+        vec![vec![signer(2), signer(5)], vec![signer(5), signer(7)]],
+    ];
+    for (i, (op, signers)) in operations().iter().zip(signers).enumerate() {
+        let message = served.operation(op, AGED_SLOT);
+        let want = (Verdict::Accept, format!("{}: ACCEPT", op.name()));
+        assert_eq!(served.judge(message).await, want);
+        let calls = verify.calls();
+        assert_eq!(calls.len(), i + 1, "{}", op.name());
+        let sent: Vec<_> = calls[i].iter().map(|set| set.signers.clone()).collect();
+        assert_eq!(sent, signers, "{}", op.name());
+
+        let copy = served.operation(op, AGED_SLOT);
+        let (verdict, why) = served.judge(copy).await;
+        assert_eq!(verdict, Verdict::Ignore);
+        assert!(why.contains("AlreadySeen"), "{why}");
+        assert_eq!(
+            verify.calls().len(),
+            i + 1,
+            "a copy costs no VerifyBls call"
+        );
+    }
+    let core = served.into_core().await;
+    assert!(operations().iter().all(|op| op.is_in(core.seen())));
+}
+
+/// An INVALID signature is REJECT, and no verdict is IGNORE. Both leave `Seen` and fork choice as
+/// they were, and a later valid copy is ACCEPT.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_without_a_valid_signature_changes_nothing() {
+    for op in operations() {
+        for (answer, want, reason) in [
+            (Answer::Invalid, Verdict::Reject, "InvalidSignature"),
+            (Answer::Late, Verdict::Ignore, "no verdict by the deadline"),
+        ] {
+            let mut served = Served::new(aged(), FakeVerify::new(answer)).await;
+            let message = served.operation(&op, AGED_SLOT);
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, want, "{why}");
+            assert!(why.starts_with(op.name()) && why.contains(reason), "{why}");
+            let core = served.into_core().await;
+            assert_eq!(core.seen(), &Seen::default());
+            assert!(core.fork_choice().equivocating_indices().is_empty());
+        }
+        let verify = FakeVerify::answers(vec![Answer::Invalid, Answer::Valid]);
+        let mut served = Served::new(aged(), verify).await;
+        for want in [Verdict::Reject, Verdict::Accept] {
+            let message = served.operation(&op, AGED_SLOT);
+            assert_eq!(served.judge(message).await.0, want);
+        }
+    }
+}
+
+/// The verdicts of an operation that need no signature check. REJECT is only for the two proofs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_is_judged_before_its_signature() {
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(fixture(), Arc::clone(&verify)).await;
+    for op in operations() {
+        let mut other_type = served.operation(&op, 0);
+        envelope(&mut other_type).payload_type = PayloadType::SignedBeaconBlock as i32;
+        let mut no_ssz = served.operation(&op, 0);
+        envelope(&mut no_ssz).ssz.truncate(7);
+        let mut waited = served.operation(&op, 0);
+        waited.received_unix_ms -= u64::try_from(TIMEOUT.as_millis()).unwrap();
+        for (message, want, reason) in [
+            (other_type, Verdict::Ignore, "no payload of the topic"),
+            (no_ssz, Verdict::Reject, "REJECT ssz:"),
+            (waited, Verdict::Ignore, "deadline"),
+        ] {
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, want, "{why}");
+            assert!(why.starts_with(op.name()) && why.contains(reason), "{why}");
+        }
+    }
+    // No validator can exit in epoch 0.
+    let [exit, ..] = operations();
+    let message = served.operation(&exit, 0);
+    let (verdict, why) = served.judge(message).await;
+    assert_eq!(verdict, Verdict::Reject, "{why}");
+    assert!(why.contains("ExitTooEarly"), "{why}");
+    assert_eq!(verify.calls().len(), 0);
+    let core = served.into_core().await;
+    assert_eq!(core.seen(), &Seen::default());
+}
+
+/// The weight of the block `root`.
+fn weight(store: &Store<Minimal>, root: Root) -> Gwei {
+    let node = ForkChoiceNode {
+        root,
+        payload_status: fork_choice::PayloadStatus::Pending,
+    };
+    get_weight(store, &node).unwrap()
+}
+
+/// Validators 2, 5, 6 and 7 voted for the head. After a validated slashing of 5 and 6, their votes
+/// have no weight, and the votes of 2 and 7, each in one attestation only, still count.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_attester_slashing_removes_the_weight_of_the_equivocators() {
+    let mut f = fixture();
+    let root = f.anchor.block_root;
+    let vote = LatestMessage {
+        slot: 1,
+        root,
+        payload_present: false,
+    };
+    f.core = f.core.with_fork_choice(|store| {
+        for index in [2, 5, 6, 7] {
+            set_latest_message(store, index, vote);
+        }
+    });
+    let balance = |index| {
+        let state = f.core.state(&root).unwrap();
+        state.validators.get(index).unwrap().effective_balance
+    };
+    let (slashed, honest) = (balance(5) + balance(6), balance(2) + balance(7));
+    assert!(slashed > 0 && honest > 0);
+    assert_eq!(weight(f.core.fork_choice(), root), slashed + honest);
+
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    let op = Op::Attester(votes(&[2, 5, 6], &[5, 6, 7]));
+    let message = served.operation(&op, 0);
+    let (verdict, why) = served.judge(message).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}");
+    let core = served.into_core().await;
+    let store = core.fork_choice();
+    assert_eq!(store.equivocating_indices(), &[5, 6].into());
+    assert_eq!(weight(store, root), honest);
+}
+
+/// A gossip check reads the head that the core keeps, and runs no `get_head`: here it would fail,
+/// and a check without a head state is IGNORE.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gossip_check_does_not_compute_the_head() {
+    let mut f = fixture();
+    f.core = f.core.with_fork_choice(|store| {
+        let justified = store.justified_checkpoint().clone();
+        remove_checkpoint_state(store, &justified);
+    });
+    assert!(get_head(f.core.fork_choice()).is_err());
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    let mut block = served.block.clone();
+    block.message.proposer_index = u64::MAX;
+    let (verdict, why) = served.validate(&block).await;
+    assert_eq!(verdict, Verdict::Reject, "{why}");
+    assert!(why.contains("UnknownValidator"), "{why}");
+    let [_, slashing, _] = operations();
+    let message = served.operation(&slashing, 0);
+    let (verdict, why) = served.judge(message).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}");
 }

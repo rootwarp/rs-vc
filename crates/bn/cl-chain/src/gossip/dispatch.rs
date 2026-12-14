@@ -1,21 +1,23 @@
 //! The validation of gossip messages, by topic.
 //!
-//! Only `beacon_block` has a validation. Each other topic is IGNORE, and its payload is not
-//! decoded. The validation of a block goes like this:
+//! `beacon_block`, `voluntary_exit`, `proposer_slashing` and `attester_slashing` have a validation.
+//! Each other topic is IGNORE, and its payload is not decoded. A validation goes like this:
 //!
-//! 1. The slot in the block is the slot of its envelope. The contract layer checked the fork
-//!    digest for the slot of the envelope only, so a block of another slot is IGNORE and is
-//!    never decoded. Then the block is decoded by the fork of its slot.
-//! 2. The chain core runs each check that needs no BLS, on its own thread
-//!    ([`gossip_validation::validate_beacon_block_gossip`]).
-//! 3. The signature goes to cl-verify. The core does not wait for it, so a slow cl-verify holds no
+//! 1. The payload is decoded by the fork of the slot of its envelope, for which the contract layer
+//!    checked the fork digest. The slot in a block must be that slot: a block of another slot is
+//!    IGNORE and is never decoded. An operation has no block slot. The slots and epochs in it are
+//!    content, and can be of an earlier fork, so they never select the schema.
+//! 2. The chain core runs each check that needs no BLS, on its own thread: the function of the
+//!    topic in [`gossip_validation`].
+//! 3. The signatures go to cl-verify. The core does not wait for them, so a slow cl-verify holds no
 //!    import. A gossip signer carries its index only, never a key (`VERIFY_ORIGIN_GOSSIP`): give
 //!    [`Dispatch::new`] a client of that origin
 //!    ([`BlsClient::gossip`](crate::verify::client::BlsClient::gossip)).
-//! 4. After a VALID verdict only, the core adds the key of the block to `Seen`, and the block is
-//!    ACCEPT.
+//! 4. After a VALID verdict only, the core adds the key of the message to `Seen`, and the message
+//!    is ACCEPT.
 //!
-//! The block is not imported: ACCEPT is the gossip verdict alone.
+//! A block is not imported, and no operation goes to a pool: ACCEPT is the gossip verdict alone.
+//! Only an attester slashing has an effect, on fork choice ([`crate::core::actor`]).
 //!
 //! # The deadline
 //!
@@ -26,14 +28,15 @@
 //! the core, and a core that is late does not change `Seen`.
 //!
 //! An overload, a core that stopped, and cl-verify without a verdict are IGNORE. REJECT is only
-//! for bytes that are no block, an INVALID signature and a [`RejectReason`].
+//! for bytes that are not the object, an INVALID signature and a [`RejectReason`].
 
 use super::server::{Judge, Judged};
 use crate::core::actor::verdict_by;
-use crate::core::{CoreSender, GossipAnswer, SubmitError};
+use crate::core::{CoreSender, GossipAnswer, Operation, SubmitError, ValidSlashing};
 use crate::verify::client::{BlsOutcome, BlsVerifier};
-use consensus_types::codec::DecodeError;
-use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::caps::ObjectKind;
+use consensus_types::codec::{decode, DecodeError, Object};
+use consensus_types::forked::{fork_at_slot, AttesterSlashing, SignedBeaconBlock};
 use consensus_types::gloas;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict as Wire};
@@ -54,7 +57,7 @@ use tokio::time::Instant;
 pub const VALIDATE_TIMEOUT: Duration = Duration::from_millis(450);
 
 /// How long after the deadline the core's last answer may come \[est\]. The core adds a key only
-/// before the deadline. So the answer of a key that it added gets here, and no block is in `Seen`
+/// before the deadline. So the answer of a key that it added gets here, and no message is in `Seen`
 /// with the verdict IGNORE.
 pub const COMMIT_GRACE: Duration = Duration::from_millis(25);
 
@@ -62,8 +65,32 @@ pub const COMMIT_GRACE: Duration = Duration::from_millis(25);
 const P2P_DEADLINE_MS: u128 = 500;
 const _: () = assert!(VALIDATE_TIMEOUT.as_millis() + COMMIT_GRACE.as_millis() < P2P_DEADLINE_MS);
 
-/// The rule of the reasons of a block.
-const BEACON_BLOCK: &str = "gloas/beacon_block";
+/// The rule in the reasons of `topic`, its payload type and its object, if it has a validation.
+fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
+    Some(match pb::Topic::try_from(topic).ok()? {
+        pb::Topic::BeaconBlock => (
+            "gloas/beacon_block",
+            PayloadType::SignedBeaconBlock,
+            ObjectKind::SignedBeaconBlock,
+        ),
+        pb::Topic::VoluntaryExit => (
+            "gloas/voluntary_exit",
+            PayloadType::SignedVoluntaryExit,
+            ObjectKind::SignedVoluntaryExit,
+        ),
+        pb::Topic::ProposerSlashing => (
+            "gloas/proposer_slashing",
+            PayloadType::ProposerSlashing,
+            ObjectKind::ProposerSlashing,
+        ),
+        pb::Topic::AttesterSlashing => (
+            "gloas/attester_slashing",
+            PayloadType::AttesterSlashing,
+            ObjectKind::AttesterSlashing,
+        ),
+        _ => return None,
+    })
+}
 
 /// Why a message is not ACCEPT.
 enum Refusal {
@@ -153,43 +180,59 @@ impl<E: Preset, V: BlsVerifier + 'static> Judge for Dispatch<E, V> {
 impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     /// The verdict of `message` by its topic, IGNORE past `deadline`.
     async fn validate(&self, message: &pb::GossipMessage, deadline: Instant) -> Judged {
+        let Some((rule, payload_type, kind)) = rule(message.topic) else {
+            let why = format!("gossip: IGNORE no validation for topic {}", message.topic);
+            return (Wire::Ignore, why);
+        };
         let envelope = match &message.payload {
-            _ if message.topic != pb::Topic::BeaconBlock as i32 => {
-                let why = format!("gossip: IGNORE no validation for topic {}", message.topic);
+            Some(envelope) if envelope.payload_type == payload_type as i32 => envelope,
+            _ => {
+                let why = format!("{rule}: IGNORE no payload of the topic");
                 return (Wire::Ignore, why);
             }
-            Some(envelope) if envelope.payload_type == PayloadType::SignedBeaconBlock as i32 => {
-                envelope
-            }
-            _ => return (Wire::Ignore, format!("{BEACON_BLOCK}: IGNORE no block")),
         };
-        match self.beacon_block(envelope, deadline).await {
-            Ok(()) => (Wire::Accept, format!("{BEACON_BLOCK}: ACCEPT")),
-            Err(Refusal::Ignore(why)) => (Wire::Ignore, format!("{BEACON_BLOCK}: IGNORE {why}")),
-            Err(Refusal::Reject(why)) => (Wire::Reject, format!("{BEACON_BLOCK}: REJECT {why}")),
+        match self.object(kind, envelope, deadline).await {
+            Ok(()) => (Wire::Accept, format!("{rule}: ACCEPT")),
+            Err(Refusal::Ignore(why)) => (Wire::Ignore, format!("{rule}: IGNORE {why}")),
+            Err(Refusal::Reject(why)) => (Wire::Reject, format!("{rule}: REJECT {why}")),
         }
     }
 
-    /// The `beacon_block` topic (see the module docs). `Ok` is ACCEPT: the block is in `Seen`.
-    async fn beacon_block(&self, envelope: &Envelope, deadline: Instant) -> Result<(), Refusal> {
+    /// The validation of a `kind` (see the module docs). `Ok` is ACCEPT: its key is in `Seen`.
+    async fn object(
+        &self,
+        kind: ObjectKind,
+        envelope: &Envelope,
+        deadline: Instant,
+    ) -> Result<(), Refusal> {
         if Instant::now() >= deadline {
             return Err(ignore("the deadline passed before the validation"));
         }
-        let block = self.decode_block(envelope)?;
-        let checked = self.core.check_gossip_block(block, deadline);
+        let mut slashing = None;
+        let checked = if kind == ObjectKind::SignedBeaconBlock {
+            let block = self.decode_block(envelope)?;
+            self.core.check_gossip_block(block, deadline)
+        } else {
+            let operation = decode_operation(kind, envelope, &self.schedule)?;
+            if let Operation::AttesterSlashing(attester) = &operation {
+                slashing = Some(Arc::clone(attester));
+            }
+            self.core.check_gossip_operation(operation, deadline)
+        };
         let (sets, seen_key) = match core_answer(checked, deadline).await? {
             Verdict::Pending { bls_sets, seen_key } => (bls_sets, seen_key),
             verdict => return settled(verdict),
         };
-        let sets = sets.iter().map(gossip_set).collect::<Result<_, _>>()?;
-        match verdict_by(&*self.verifier, sets, deadline).await {
+        let wire_sets = sets.iter().map(gossip_set).collect::<Result<_, _>>()?;
+        match verdict_by(&*self.verifier, wire_sets, deadline).await {
             BlsOutcome::Valid => {}
             BlsOutcome::Invalid => {
                 return settled(Verdict::Reject(RejectReason::InvalidSignature));
             }
             BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
         }
-        let added = self.core.commit_seen(seen_key, deadline);
+        let slashing = slashing.map(|slashing| ValidSlashing { slashing, sets });
+        let added = self.core.commit_seen(seen_key, slashing, deadline);
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
 
@@ -206,6 +249,24 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             SignedBeaconBlock::Gloas(block) => Ok(block),
             SignedBeaconBlock::Fulu(_) => Err(ignore("no validation for a Fulu block")),
         }
+    }
+}
+
+/// The operation of `envelope`, decoded by the fork of the slot of the envelope (see the module
+/// docs).
+fn decode_operation<E: Preset>(
+    kind: ObjectKind,
+    envelope: &Envelope,
+    schedule: &ForkSchedule,
+) -> Result<Operation<E>, Refusal> {
+    let fork = fork_at_slot::<E>(schedule, envelope.slot)?;
+    match decode::<E>(kind, fork, &envelope.ssz)? {
+        Object::SignedVoluntaryExit(exit) => Ok(Operation::VoluntaryExit(exit)),
+        Object::ProposerSlashing(slashing) => Ok(Operation::ProposerSlashing(Box::new(slashing))),
+        Object::AttesterSlashing(AttesterSlashing::Gloas(slashing)) => {
+            Ok(Operation::AttesterSlashing(Arc::new(slashing)))
+        }
+        _ => Err(ignore(format!("no validation for a {kind:?} of {fork}"))),
     }
 }
 
@@ -258,4 +319,155 @@ fn gossip_set(set: &SignatureSet) -> Result<BlsSet, Refusal> {
         signing_root: set.signing_root().to_vec(),
         signature: set.signature().to_vec(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{queue, ChainCore};
+    use crate::import::store::ImportStore;
+    use consensus_types::common::{AttestationData, Checkpoint};
+    use consensus_types::gloas::IndexedAttestation;
+    use consensus_types::primitives::{Root, ValidatorIndex};
+    use consensus_types::{fulu, Mainnet, Minimal};
+    use gossip_validation::Seen;
+    use network_config::{ChainConfig, Network};
+    use ssz::Encode;
+    use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
+    use testkit::anchor::load_anchor;
+    use tokio::runtime::Handle;
+
+    /// A cl-verify that no test here calls.
+    struct NoCall;
+
+    impl BlsVerifier for NoCall {
+        async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+            panic!("no VerifyBls call")
+        }
+    }
+
+    /// The core on the genesis anchor of the pinned export.
+    fn core() -> ChainCore<Minimal> {
+        let pinned = pinned_export().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        AnchorFiles::genesis(&pinned.export)
+            .unwrap()
+            .write(dir.path())
+            .unwrap();
+        let (state, block) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
+        ChainCore::from_anchor(state, block, pinned.config.clone())
+            .unwrap()
+            .with_import_store(ImportStore::memory_only())
+    }
+
+    /// Validator 5 votes twice for target epoch 0.
+    fn double_vote() -> gloas::AttesterSlashing<Minimal> {
+        let checkpoint = || Checkpoint {
+            epoch: 0,
+            root: Root::ZERO,
+        };
+        let vote = |n: u8| IndexedAttestation {
+            attesting_indices: vec![5 as ValidatorIndex].try_into().unwrap(),
+            data: AttestationData {
+                slot: 1,
+                index: 0,
+                beacon_block_root: Root::repeat_byte(n),
+                source: checkpoint(),
+                target: checkpoint(),
+            },
+            signature: [n; 96],
+        };
+        gloas::AttesterSlashing {
+            attestation_1: vote(1),
+            attestation_2: vote(2),
+        }
+    }
+
+    /// The answer of the core to the commit of [`double_vote`] with a deadline in `time`, and the
+    /// core after it. `verified` is false for a commit without the sets that cl-verify checked.
+    async fn commit(time: Duration, verified: bool) -> (GossipAnswer, ChainCore<Minimal>) {
+        let (sender, items) = queue::<Minimal>(4);
+        let runtime = Handle::current();
+        let writer = core().spawn(items, Arc::new(NoCall), runtime).unwrap();
+        let slashing = Arc::new(double_vote());
+        let check = Operation::AttesterSlashing(Arc::clone(&slashing));
+        let checked = sender.check_gossip_operation(check, Instant::now() + MINUTE);
+        let (mut sets, seen_key) = match checked.unwrap().await.unwrap() {
+            Ok(Verdict::Pending { bls_sets, seen_key }) => (bls_sets, seen_key),
+            other => panic!("not pending: {other:?}"),
+        };
+        if !verified {
+            sets.clear();
+        }
+        let valid = ValidSlashing { slashing, sets };
+        let added = sender.commit_seen(seen_key, Some(valid), Instant::now() + time);
+        // The caller waits, so only the deadline can stop the commit.
+        let answer = added.unwrap().await.unwrap();
+        drop(sender);
+        let core = tokio::task::spawn_blocking(move || writer.join().unwrap());
+        (answer, core.await.unwrap())
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// A commit that the core takes at its deadline has no verdict, and neither `Seen` nor fork
+    /// choice changes. The same commit in time is ACCEPT.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_commit_changes_nothing() {
+        let (answer, core) = commit(Duration::ZERO, true).await;
+        assert_eq!(answer, Err("the chain core was busy until the deadline"));
+        assert_eq!(core.seen(), &Seen::default());
+        assert!(core.fork_choice().equivocating_indices().is_empty());
+
+        let (answer, core) = commit(MINUTE, true).await;
+        assert_eq!(answer, Ok(Verdict::Accept));
+        assert!(core.seen().has_attester_slashing(5));
+        assert_eq!(core.fork_choice().equivocating_indices(), &[5].into());
+    }
+
+    /// Fork choice takes no set that cl-verify did not check. The verdict stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_without_a_verdict_does_not_reach_fork_choice() {
+        let (answer, core) = commit(MINUTE, false).await;
+        assert_eq!(answer, Ok(Verdict::Accept));
+        assert!(core.fork_choice().equivocating_indices().is_empty());
+    }
+
+    /// The slot of the envelope selects the schema. A slashing of Fulu has no validation: IGNORE.
+    #[test]
+    fn an_operation_is_decoded_by_the_fork_of_its_envelope() {
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let schedule = config.fork_schedule();
+        let gloas_slot = schedule
+            .fork_epoch(consensus_types::ForkName::Gloas)
+            .unwrap()
+            * 32;
+        let decoded = |slot, ssz: Vec<u8>| {
+            let envelope = Envelope {
+                slot,
+                ssz,
+                ..Default::default()
+            };
+            decode_operation::<Mainnet>(ObjectKind::AttesterSlashing, &envelope, schedule)
+        };
+        // Empty index lists: the schemas of the two forks have the same bytes.
+        let vote = || fulu::IndexedAttestation::<Mainnet> {
+            attesting_indices: Vec::new().try_into().unwrap(),
+            data: double_vote().attestation_1.data,
+            signature: [1; 96],
+        };
+        let ssz = fulu::AttesterSlashing {
+            attestation_1: vote(),
+            attestation_2: vote(),
+        };
+        let ssz = ssz.as_ssz_bytes();
+        let gloas = decoded(gloas_slot, ssz.clone());
+        assert!(matches!(gloas, Ok(Operation::AttesterSlashing(_))));
+        for slot in [gloas_slot - 1, 0] {
+            assert!(
+                matches!(decoded(slot, ssz.clone()), Err(Refusal::Ignore(_))),
+                "{slot}"
+            );
+        }
+    }
 }

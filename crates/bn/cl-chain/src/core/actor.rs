@@ -325,12 +325,16 @@
 //!
 //! # Gossip
 //!
-//! The core holds the [`Seen`] set beside the fork choice store. A gossip `beacon_block`
+//! The core holds the [`Seen`] set beside the fork choice store. A gossip message
 //! ([`crate::gossip::dispatch`]) takes two turns, and the core waits for no verdict of cl-verify
 //! between them:
 //!
-//! - the check: `validate_beacon_block_gossip` on `Seen` and the store. It changes nothing;
-//! - the commit, only for a block whose signature is VALID: the key of the block goes into `Seen`.
+//! - the check: the validation function of the topic on `Seen` and the store. It changes nothing,
+//!   and takes the head that the core keeps: no message costs a `get_head`;
+//! - the commit, only for a message whose signatures are VALID: its key goes into `Seen`. If that
+//!   is ACCEPT and the message is an attester slashing, `on_attester_slashing` then takes the
+//!   weight of the equivocating validators from the store. The head moves with the next head of
+//!   the core, at the latest at the next slot start.
 //!
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
 //! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. Neither imports
@@ -340,6 +344,7 @@ use super::advance::{
     advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
 };
 use super::envelope::{record, EnvelopeHooks};
+use super::gossip::{HeadView, Operation, ValidSlashing};
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
 use crate::engine::client::{new_payload_send_by, NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
@@ -537,8 +542,11 @@ struct GossipItem<E: Preset> {
 enum GossipWork<E: Preset> {
     /// The checks of a block that need no BLS.
     Check(Box<SignedBeaconBlock<E>>),
-    /// The key of a block whose signature is VALID.
-    Commit(SeenKey),
+    /// The checks of an operation that need no BLS.
+    Operation(Operation<E>),
+    /// The key of a message whose signatures are VALID, and the message if it is an attester
+    /// slashing.
+    Commit(SeenKey, Option<ValidSlashing<E>>),
 }
 
 /// An item of the gossip queue.
@@ -658,14 +666,25 @@ impl<E: Preset> CoreSender<E> {
         self.submit_gossip(GossipWork::Check(Box::new(block)), deadline)
     }
 
-    /// Queues the commit of `seen_key`, the key of a gossip message. The caller must have a VALID
-    /// verdict of cl-verify for each signature set of the message.
+    /// Queues the gossip checks of `operation` that need no BLS (see [Gossip](#gossip)).
+    pub(crate) fn check_gossip_operation(
+        &self,
+        operation: Operation<E>,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        self.submit_gossip(GossipWork::Operation(operation), deadline)
+    }
+
+    /// Queues the commit of `seen_key`, the key of a gossip message, with `slashing` if the message
+    /// is one. The caller must have a VALID verdict of cl-verify for each signature set of the
+    /// message.
     pub(crate) fn commit_seen(
         &self,
         seen_key: SeenKey,
+        slashing: Option<ValidSlashing<E>>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(GossipWork::Commit(seen_key), deadline)
+        self.submit_gossip(GossipWork::Commit(seen_key, slashing), deadline)
     }
 
     fn submit_gossip(
@@ -1215,6 +1234,7 @@ impl<E: Preset> ChainCore<E> {
             let _context = runtime.enter();
             Instant::now() >= deadline
         };
+        let mut equivocation = None;
         let answer = if late {
             Err("the chain core was busy until the deadline")
         } else if reply.is_closed() {
@@ -1222,18 +1242,38 @@ impl<E: Preset> ChainCore<E> {
         } else if let Some(why) = self.halted() {
             Err(why)
         } else {
-            Ok(match work {
+            let now_ms = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+            let (seen, config) = (&self.seen, &self.config);
+            let view = HeadView {
+                store: &self.store,
+                head: self.head.block_root,
+            };
+            match work {
                 GossipWork::Check(block) => {
-                    let now_ms = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
-                    let config = &self.config;
                     let blobs =
                         |epoch: Epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
-                    validate_beacon_block_gossip(&self.seen, &self.store, &block, now_ms, &blobs)
+                    Ok(validate_beacon_block_gossip(
+                        seen, &view, &block, now_ms, &blobs,
+                    ))
                 }
-                GossipWork::Commit(seen_key) => self.seen.resolve(seen_key, Ok(true)),
-            })
+                GossipWork::Operation(operation) => match config.capella_fork_version() {
+                    Ok(version) => Ok(operation.check(seen, &view, now_ms, version)),
+                    Err(_) => Err("the config has no CAPELLA_FORK_VERSION"),
+                },
+                GossipWork::Commit(seen_key, slashing) => {
+                    let verdict = self.seen.resolve(seen_key, Ok(true));
+                    if verdict == Verdict::Accept {
+                        equivocation = slashing;
+                    }
+                    Ok(verdict)
+                }
+            }
         };
+        // The answer first: it has a deadline.
         let _ = reply.send(answer);
+        if let Some(slashing) = equivocation {
+            slashing.apply(&mut self.store);
+        }
     }
 
     /// `true` if the block `block_root` can wait for the verdict of a newPayload call: one is out

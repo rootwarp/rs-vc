@@ -1,10 +1,11 @@
 //! The chain core: the single writer of cl-chain's chain state and fork choice ([`actor`]), its
 //! pre-states ([`snapshot`]), its walks over empty slots ([`advance`]), the blocks it refused
-//! (`seen`) and the hooks of its envelope import (`envelope`).
+//! (`seen`), the hooks of its envelope import (`envelope`) and its gossip items (`gossip`).
 
 pub mod actor;
 pub mod advance;
 mod envelope;
+mod gossip;
 mod seen;
 pub mod snapshot;
 
@@ -19,3 +20,4 @@ pub use advance::{
     MAX_ADVANCED_STATES, MAX_ADVANCE_BUDGET_PROPOSERS, MAX_ADVANCE_EPOCHS,
     MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_SLOT,
 };
+pub(crate) use gossip::{Operation, ValidSlashing};
