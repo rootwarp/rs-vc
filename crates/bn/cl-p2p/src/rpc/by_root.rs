@@ -26,8 +26,13 @@
 //! is checked from the length prefix, before the payload is read, and the rest as each chunk comes.
 //! The first one that breaks a rule ends the stream, proves a fault of the peer, and drops the whole
 //! answer. A column that is missing proves nothing: a peer that does not have it yet
-//! sends fewer chunks or `3: ResourceUnavailable`. KZG proofs, and the block that a Gloas sidecar
-//! names, are for cl-chain to check.
+//! sends fewer chunks or `3: ResourceUnavailable`.
+//!
+//! **Not checked here.** A sidecar that passes is still unverified. cl-chain must check its
+//! structure (a column that is not empty, with as many cells as proofs and commitments, within the
+//! blob limit), its KZG proofs against the commitments of the bid (Gloas) or of the sidecar (Fulu),
+//! the inclusion proof and the header signature (Fulu), and that its block is verified and has its
+//! slot (Gloas). `RequestDataColumnsByRootResponseBody` in `network.proto` has the whole list.
 
 use super::codec::ReceivedChunk;
 use super::limits::largest_column_sidecar;

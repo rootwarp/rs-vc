@@ -1,6 +1,6 @@
 # cl-p2p
 
-The `ethswarm.p2p.v1` service stub, the req/resp codec and control protocols (`src/rpc`), the
+The `ethswarm.p2p.v1` service (`RequestDataColumnsByRoot`; the rest is a stub), the req/resp codec and control protocols (`src/rpc`), the
 probe swarm (`transport::build_swarm`, `src/behaviour.rs`), and the `m2a-session` binary, which
 dials one pinned reference node and nothing else.
 

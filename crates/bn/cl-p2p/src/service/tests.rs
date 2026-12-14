@@ -287,6 +287,7 @@ fn sepolia_owner(
     let first = CustodySubscriptions::from_chain(&body(Vec::new(), &[[1; 4]])).unwrap();
     let owner = Owner {
         swarm,
+        calls: mpsc::channel(1).1,
         peer_metrics: PeerMetrics::register(registry),
         dialer: peers::Dialer::new(1, Vec::new(), p2p_wire::ip::NetworkMode::Public),
         feed: FeedSender::new(feed_tx, registry),
@@ -443,6 +444,51 @@ async fn the_owner_dials_feeds_the_ledger_and_says_goodbye() {
         .any(|l| l.ends_with(" 1"));
     assert!(sent, "{text}");
     assert!(text.contains("p2p_peers{direction=\"outbound\"}"), "{text}");
+}
+
+/// The owner loop takes a column request of `ethswarm.p2p.v1`: with no peer it is answered at
+/// once, not at its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_takes_the_column_requests() {
+    use ethswarm_proto::common::ErrorCode;
+    use ethswarm_proto::p2p as p2p_pb;
+    use p2p_pb::network_service_server::NetworkService as _;
+    use p2p_pb::request_data_columns_by_root_response::Frame;
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let sepolia = network_config::Network::Sepolia;
+    let config = network_config::ChainConfig::load(sepolia).unwrap();
+    let network = NetworkHello::new(BUILD, &config, sepolia.genesis().unwrap()).unwrap();
+    let link = Link::network(Arc::new(network), 1).unwrap();
+    let (server, calls) = network::NetworkServer::new(link.clone());
+    owner.calls = calls;
+    let (_candidates, candidates_rx) = mpsc::channel(1);
+    let (_subscriptions, subscriptions_rx) = mpsc::channel(1);
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(owner.drive(candidates_rx, subscriptions_rx, stopped));
+    let request = p2p_pb::RequestDataColumnsByRootRequest {
+        target: None,
+        ids: vec![p2p_pb::ColumnsIdentifier {
+            block_root: vec![1; 32],
+            columns: vec![3],
+        }],
+        hello: Some(link.local()),
+    };
+    let answer = server
+        .request_data_columns_by_root(tonic::Request::new(request))
+        .await
+        .unwrap();
+    let frames: Vec<_> = answer.into_inner().collect().await;
+    let last = frames.last().unwrap().as_ref().unwrap().frame.clone();
+    let Some(Frame::Body(body)) = last else {
+        panic!("{frames:?}");
+    };
+    match body.item.unwrap().result.unwrap() {
+        p2p_pb::response_chunk::Result::Error(e) => {
+            assert_eq!(e.code, ErrorCode::ResourceUnavailable as i32, "{e:?}");
+        }
+        chunk => panic!("{chunk:?}"),
+    }
 }
 
 /// cl-chain's socket that is not there yet is a restart (69); a server of another user is a

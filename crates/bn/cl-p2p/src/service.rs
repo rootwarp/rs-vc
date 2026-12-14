@@ -37,8 +37,8 @@
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
-//! - **Its own socket**: `ethswarm.p2p.v1` (still the stub), behind the method ACL of its
-//!   config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
+//! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`, the
+//!   rest still a stub), behind the method ACL of its config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
 //!   `topic_msg_*`, `p2p_peers`, `p2p_goodbye_received_total`, and the rest.
 //!
 //! On SIGTERM the swarm sends Goodbye 1 (client shutdown) to every peer and gives the Goodbyes
@@ -58,6 +58,7 @@ pub mod backoff;
 pub mod config;
 pub mod digests;
 pub mod feed;
+pub mod network;
 pub mod peers;
 pub mod record;
 pub mod swarm;
@@ -74,7 +75,6 @@ use crate::rpc::columns::ChainColumns;
 use crate::rpc::inbound::{MetaDataSource as _, SharedMetaData, StatusSource};
 use crate::rpc::limits::{RpcLimits, MAX_COLUMN_RESPONSE_BYTES};
 use crate::transport::PeerMetrics;
-use crate::P2pStub;
 use config::P2pSettings;
 use consensus_types::das::{
     custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
@@ -594,8 +594,10 @@ pub async fn serve<E: EthSpec>(
         fatal.clone(),
         peers::watch_peers(discv5, link.clone(), candidates_tx, stop.clone()),
     ));
+    let (network, calls) = network::NetworkServer::new(link);
     let owner = Owner {
         swarm,
+        calls,
         peer_metrics,
         dialer: peers::Dialer::new(
             settings.target_peers,
@@ -612,9 +614,7 @@ pub async fn serve<E: EthSpec>(
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
-    let services = Services::new().add_service(
-        ethswarm_proto::p2p::network_service_server::NetworkServiceServer::new(P2pStub::new(link)),
-    );
+    let services = Services::new().add_service(network.into_service());
     // The stop: SIGTERM, or the first fault of a task that must stop the process.
     let (failed_tx, mut failed) = tokio::sync::oneshot::channel::<ServeError>();
     let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(std::future::pending()));
@@ -776,6 +776,8 @@ async fn read_subscriptions(
 /// The owner of the swarm: it drives it and keeps what it learns (see the module docs).
 pub struct Owner<E: EthSpec> {
     swarm: Swarm<SpecBehaviour<E>>,
+    /// The column requests that callers of `ethswarm.p2p.v1` want sent.
+    calls: mpsc::Receiver<network::ColumnsCall<E>>,
     peer_metrics: PeerMetrics,
     dialer: peers::Dialer,
     feed: FeedSender,
@@ -818,6 +820,9 @@ impl<E: EthSpec> Owner<E> {
                     }
                 }
                 event = self.swarm.select_next_some() => self.on_event(event),
+                Some(call) = self.calls.recv() => {
+                    network::answer(&mut self.swarm.behaviour_mut().req_resp, call);
+                }
                 Some(candidate) = candidates.recv() => self.dialer.add(candidate),
                 Some(body) = subscriptions.recv() => {
                     if let Err(e) = self.check(&body) {

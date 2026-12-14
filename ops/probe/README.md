@@ -241,11 +241,13 @@ metrics_port = 9101
 [socket]
 group = 991                             # the GID of ethswarm-p2p
 
-[callers]                               # the p2p.v1 stub's ACL: its future callers
+[callers]                               # the ACL of p2p.v1; cl-sync is a future caller
+cl-chain = 990
 cl-sync = 994
 
 [methods]
 "/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
+"/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]
 
 [p2p]
 chain_uid = 990                         # the UID of ethswarm-chain

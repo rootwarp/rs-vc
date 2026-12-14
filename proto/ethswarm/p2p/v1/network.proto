@@ -11,6 +11,9 @@ message PeerTarget {
   // Empty => p2p picks a suitable peer.
   ethswarm.common.v1.PeerId peer = 1;
   uint32 timeout_ms = 2;
+  // The peers that p2p does not pick, such as the ones the caller asked before. At most 128
+  // entries. Not read when `peer` is set. Only RequestDataColumnsByRoot reads it.
+  repeated ethswarm.common.v1.PeerId exclude = 3;
 }
 
 message ResponseChunk {
@@ -120,7 +123,9 @@ message ColumnsIdentifier {
   repeated uint64 columns = 2;
 }
 
-// Total columns <= MAX_REQUEST_DATA_COLUMN_SIDECARS = 16384.
+// Total columns <= MAX_REQUEST_DATA_COLUMN_SIDECARS = 16384, at most
+// MAX_REQUEST_BLOCKS_DENEB = 128 ids. One call asks one peer: the target, for every column, or
+// the peer that p2p picks, for the columns in its custody.
 message RequestDataColumnsByRootRequest {
   PeerTarget target = 1;
   repeated ColumnsIdentifier ids = 2;
@@ -138,6 +143,29 @@ message RequestDataColumnsByRootResponse {
   }
 }
 
+// Each chunk is a sidecar that the request names, at most once. Beyond what p2p checks, it is
+// UNVERIFIED data of one peer. p2p checks only:
+// - the req/resp framing and the SSZ decoding;
+// - that the pair of block root and column index was asked, and came once;
+// - that the sidecar is no longer than one with the most blobs of the epoch of its fork digest;
+// - that this fork digest is the one of the epoch of the sidecar's own slot.
+// Before the caller trusts a sidecar, or counts it as available data, it MUST check:
+// - the structure (`verify_data_column_sidecar`): the column is not empty, it has as many cells as
+//   proofs and as commitments, and no more than the blob limit of the epoch;
+// - the KZG proof of each cell (`verify_data_column_sidecar_kzg_proofs`), against
+//   `blob_kzg_commitments` of the block's bid in Gloas, or `kzg_commitments` of the sidecar in Fulu;
+// - in Fulu, `kzg_commitments_inclusion_proof` against the body root of `signed_block_header`, and
+//   the proposer signature of that header, or that it is the header of a block already verified;
+// - in Gloas, which has no header and no inclusion proof, that `beacon_block_root` is a block
+//   already verified, and that the sidecar's slot is the slot of that block.
+//
+// If not each named sidecar came, the last item is an error, with the peer if one was asked:
+// - ERROR_CODE_RESOURCE_UNAVAILABLE: the peer did not send them, it left, or the exchange failed.
+//   This proves nothing against the peer. Without a peer: no connected peer can be asked.
+// - ERROR_CODE_DEADLINE_EXCEEDED: no answer within timeout_ms (at most 10 s, which 0 means too).
+// - ERROR_CODE_INVALID: the answer broke a rule that p2p checks. No chunk of it is given. Without
+//   this error the sidecars are still unverified.
+// - ERROR_CODE_OVERLOADED: p2p has too many open requests. No peer was asked.
 message RequestDataColumnsByRootResponseBody {
   ResponseChunk item = 1;
 }
