@@ -601,6 +601,18 @@ pub enum StfError {
         /// `len(state.validators)`.
         state_len: u64,
     },
+    /// A [`caches::CommitteeCache`] from a state of another branch, whose shuffling decision block
+    /// ([`accessors::shuffling_decision_root`]) is another one. The seed can still be the same, and
+    /// the active validators not. This is a caller error, never a proof that the input is invalid.
+    #[error("committee cache of epoch {epoch} is for the decision block {cache_root:?}, the state has {state_root:?}")]
+    CacheDecisionMismatch {
+        /// The epoch of the cache.
+        epoch: Epoch,
+        /// The decision block of the state that the cache was shuffled from.
+        cache_root: Option<Root>,
+        /// The decision block of the state.
+        state_root: Option<Root>,
+    },
 }
 
 impl StfError {
@@ -692,7 +704,8 @@ impl StfError {
             // about the bid.
             | Self::UnknownBlobLimit(_)
             // A cache of another registry is a fault of the caller, not of the object.
-            | Self::CacheRegistryMismatch { .. } => false,
+            | Self::CacheRegistryMismatch { .. }
+            | Self::CacheDecisionMismatch { .. } => false,
             Self::SlotNotLater { .. }
             | Self::InvalidBlockSignature
             | Self::StateRootMismatch { .. }
@@ -1254,7 +1267,7 @@ mod tests {
 
     /// The number of [`StfError`] variants: one more than the largest [`variant_id`].
     /// Increase `VARIANTS` when you add an id.
-    const VARIANTS: usize = 78;
+    const VARIANTS: usize = 79;
 
     /// A distinct id for each variant. The match has no `_` arm, so a new variant does not
     /// compile until it gets an id here, and then the table test fails until it has an entry.
@@ -1338,6 +1351,7 @@ mod tests {
             StfError::ParentRequestsRootMismatch { .. } => 75,
             StfError::ParentRequestsPastLimit { .. } => 76,
             StfError::CacheRegistryMismatch { .. } => 77,
+            StfError::CacheDecisionMismatch { .. } => 78,
         }
     }
 
@@ -1624,6 +1638,14 @@ mod tests {
                     epoch: 0,
                     cache_len: 64,
                     state_len: 32,
+                },
+                false,
+            ),
+            (
+                StfError::CacheDecisionMismatch {
+                    epoch: 2,
+                    cache_root: None,
+                    state_root: Some(Root::ZERO),
                 },
                 false,
             ),

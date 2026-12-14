@@ -9,6 +9,7 @@ mod envelope;
 mod gossip;
 mod seen;
 pub mod snapshot;
+mod votes;
 
 pub(crate) use actor::GossipAnswer;
 pub use actor::{
@@ -21,4 +22,5 @@ pub use advance::{
     MAX_ADVANCED_STATES, MAX_ADVANCE_BUDGET_PROPOSERS, MAX_ADVANCE_EPOCHS,
     MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_SLOT,
 };
-pub(crate) use gossip::{Operation, ValidSlashing};
+pub(crate) use gossip::Operation;
+pub use votes::MAX_HELD_VOTES;

@@ -67,7 +67,6 @@ pub use verdict::{IgnoreReason, OperationKind, RejectReason, RequestKind, Verdic
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
 use consensus_types::primitives::{Epoch, Root, Slot, ValidatorIndex};
 use fork_choice::Store;
-use state_transition::accessors::get_current_epoch;
 use state_transition::caches::CommitteeCache;
 use state_transition::Preset;
 use std::num::NonZeroU64;
@@ -184,15 +183,9 @@ impl<E: Preset> StoreView<E> for Store<E> {
         fork_choice::is_payload_verified(self, root)
     }
 
-    /// The kept checkpoint state, else the post-state of the target block for its own epoch and the
-    /// next one.
+    /// [`Store::committee_state`].
     fn target_state(&self, target: &Checkpoint) -> Option<&BeaconState<E>> {
-        Store::checkpoint_state(self, target).or_else(|| {
-            self.block_state_or_dropped(target.root).filter(|state| {
-                let epoch = get_current_epoch(state);
-                (epoch..=epoch.saturating_add(1)).contains(&target.epoch)
-            })
-        })
+        Store::committee_state(self, target)
     }
 
     /// The store keeps no committees: this shuffles on each call.

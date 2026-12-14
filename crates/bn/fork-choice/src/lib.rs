@@ -49,7 +49,9 @@ pub mod proposer_head;
 pub mod store;
 pub mod weights;
 
-pub use attestations::{on_attestation, on_attester_slashing, SignatureVerifier};
+pub use attestations::{
+    on_attestation, on_attestation_with, on_attester_slashing, SignatureVerifier,
+};
 pub use envelope::{
     execution_payload_envelope_signature_set, insert_verified_payload,
     on_execution_payload_envelope, verify_execution_payload_envelope, DataAvailability,

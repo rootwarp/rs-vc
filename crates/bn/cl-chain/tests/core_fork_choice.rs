@@ -28,7 +28,8 @@ use cl_chain::engine::fcu::{
     Bid, ForkchoiceArgs, ForkchoiceSink, PayloadStatus, CUSTODY_COLUMN_BYTES,
 };
 use cl_chain::engine::verdict::ExecutionStatus;
-use consensus_types::gloas::{BeaconState, Checkpoint};
+use consensus_types::common::AttestationData;
+use consensus_types::gloas::{AttesterSlashing, BeaconState, Checkpoint, IndexedAttestation};
 use consensus_types::primitives::{Bytes32, Hash32};
 use consensus_types::{EthSpec, Minimal};
 use el::{
@@ -1856,4 +1857,39 @@ async fn a_later_invalid_that_changes_no_status_does_not_scan_the_store() {
     );
     assert_eq!(core.head(), head_of(p, PayloadStatus::Empty));
     assert_eq!(t.sink.sent(), sent, "no forkchoiceUpdated");
+}
+
+/// Fork choice gets the attester slashing of an imported block after `on_block`, as in the spec:
+/// validator 5, which signed both votes, has no weight from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_attester_slashing_of_an_imported_block_reaches_fork_choice() {
+    let f = fixture();
+    let vote = |indices: &[u64], n: u8| IndexedAttestation {
+        attesting_indices: indices.to_vec().try_into().unwrap(),
+        data: AttestationData {
+            slot: 0,
+            index: 0,
+            beacon_block_root: Bytes32::repeat_byte(n),
+            source: Checkpoint {
+                epoch: 0,
+                root: Bytes32::ZERO,
+            },
+            target: Checkpoint {
+                epoch: 0,
+                root: Bytes32::ZERO,
+            },
+        },
+        signature: [n; 96],
+    };
+    let slashing = AttesterSlashing {
+        attestation_1: vote(&[2, 5], 1),
+        attestation_2: vote(&[5, 6], 2),
+    };
+    let mut block = f.block.clone();
+    block.message.body.attester_slashings = vec![slashing].try_into().unwrap();
+    let anchor = f.core.state(&f.anchor.block_root).unwrap();
+    let (block, _) = sealed(anchor, block, &f.config);
+    assert!(f.core.fork_choice().equivocating_indices().is_empty());
+    let core = commit_all(f.core, &[&block], &FakeVerify::new(Answer::Valid)).await;
+    assert_eq!(core.fork_choice().equivocating_indices(), &[5].into());
 }

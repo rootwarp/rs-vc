@@ -352,8 +352,9 @@ impl Boost {
 }
 
 /// `get_attestation_score` (P0 L338-356). It walks the latest messages instead of the
-/// registry: the sum is the same. Each node walks every message, so `get_head` costs nodes
-/// times messages times the ancestor walk; vote deltas are a later change.
+/// registry: the sum is the same. Many messages support one node, so the ancestor walk runs once for
+/// each supported node, not for each message. Each node still reads every message, so `get_head`
+/// costs nodes times messages; vote deltas are a later change.
 ///
 /// A message for a block that is not in `store.blocks` counts for no node. Only a prune drops
 /// a block that a message names, and `on_attestation` can still set a message for a dropped
@@ -370,6 +371,7 @@ pub(crate) fn get_attestation_score<E: Preset>(
 ) -> Result<Gwei, Error> {
     let epoch = get_current_epoch(state);
     let mut score: Gwei = 0;
+    let mut counted: HashMap<ForkChoiceNode, bool> = HashMap::new();
     for (index, message) in &store.latest_messages {
         let Some(validator) = usize::try_from(*index)
             .ok()
@@ -387,7 +389,16 @@ pub(crate) fn get_attestation_score<E: Preset>(
             continue;
         };
         let supported = get_supported_node(block, message);
-        if is_ancestor(store, supported, *node)? && !invalidated.contains(store, &supported)? {
+        let counts = match counted.get(&supported) {
+            Some(counts) => *counts,
+            None => {
+                let counts = is_ancestor(store, supported, *node)?
+                    && !invalidated.contains(store, &supported)?;
+                counted.insert(supported, counts);
+                counts
+            }
+        };
+        if counts {
             score = score
                 .checked_add(validator.effective_balance)
                 .ok_or(Error::Overflow)?;

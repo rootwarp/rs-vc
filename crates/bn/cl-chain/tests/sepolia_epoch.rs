@@ -38,7 +38,7 @@ use el::{Data, El, ENGINE_TIMEOUT};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope as Wire, PayloadType};
 use flate2::read::GzDecoder;
-use fork_choice::DataAvailability;
+use fork_choice::{DataAvailability, LatestMessage};
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
@@ -48,6 +48,9 @@ use pb::import_batch_response::Frame;
 use pb::import_service_client::ImportServiceClient;
 use sha2::{Digest, Sha256};
 use ssz::{Decode, Encode};
+use state_transition::accessors::get_attesting_indices_with;
+use state_transition::caches::CommitteeCache;
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -256,6 +259,39 @@ async fn each_post_state_of_a_sepolia_epoch_has_the_state_root_of_its_block() {
             "slot {slot}"
         );
     }
+    // The spec gives each attestation of a block to `on_attestation`: the latest one of a validator
+    // is its latest message. It refuses those that name a block before the anchor.
+    let store = core.fork_choice();
+    let (mut want, mut refused) = (BTreeMap::new(), 0);
+    for block in &blocks {
+        let post = core.state(&block.message.tree_hash_root()).unwrap();
+        for attestation in block.message.body.attestations.iter() {
+            let data = &attestation.data;
+            let named = [data.beacon_block_root, data.target.root];
+            if named.iter().any(|root| store.block(*root).is_none()) {
+                refused += 1;
+                continue;
+            }
+            let committees = CommitteeCache::new(post, data.target.epoch).unwrap();
+            let message = LatestMessage {
+                slot: data.slot,
+                root: data.beacon_block_root,
+                payload_present: data.index == 1,
+            };
+            for index in get_attesting_indices_with(post, &committees, attestation).unwrap() {
+                let latest = want.entry(index).or_insert(message);
+                if message.slot > latest.slot {
+                    *latest = message;
+                }
+            }
+        }
+    }
+    assert!(want.len() > 1_000, "{}", want.len());
+    let got = |index: &u64| store.latest_message(*index).copied();
+    assert!(want
+        .iter()
+        .all(|(index, message)| got(index) == Some(*message)));
+    assert_eq!(core.dropped_votes(), refused);
     let head = core.head();
     assert_eq!(
         (head.slot, format!("{:#x}", head.block_root)),

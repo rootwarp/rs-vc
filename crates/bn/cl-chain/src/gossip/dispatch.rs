@@ -18,7 +18,8 @@
 //!    is ACCEPT.
 //!
 //! A block is not imported, and no operation or aggregate goes to a pool: ACCEPT is the gossip verdict alone.
-//! Only an attester slashing has an effect, on fork choice ([`crate::core::actor`]).
+//! Only an attester slashing and an aggregate have an effect, on fork choice
+//! ([`crate::core::actor`]).
 //!
 //! # The deadline
 //!
@@ -33,7 +34,7 @@
 
 use super::server::{Judge, Judged};
 use crate::core::actor::verdict_by;
-use crate::core::{CoreSender, GossipAnswer, Operation, SubmitError, ValidSlashing};
+use crate::core::{CoreSender, GossipAnswer, Operation, SubmitError};
 use crate::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
@@ -216,15 +217,13 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         if Instant::now() >= deadline {
             return Err(ignore("the deadline passed before the validation"));
         }
-        let mut slashing = None;
+        let mut kept = None;
         let checked = if kind == ObjectKind::SignedBeaconBlock {
             let block = self.decode_block(envelope)?;
             self.core.check_gossip_block(block, deadline)
         } else {
             let operation = decode_operation(kind, envelope, &self.schedule)?;
-            if let Operation::AttesterSlashing(attester) = &operation {
-                slashing = Some(Arc::clone(attester));
-            }
+            kept = Some(operation.clone());
             self.core.check_gossip_operation(operation, deadline)
         };
         let (sets, seen_key) = match core_answer(checked, deadline).await? {
@@ -239,8 +238,8 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             }
             BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
         }
-        let slashing = slashing.map(|slashing| ValidSlashing { slashing, sets });
-        let added = self.core.commit_seen(seen_key, slashing, deadline);
+        let effect = kept.and_then(|operation| operation.effect(sets));
+        let added = self.core.commit_seen(seen_key, effect, deadline);
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
 
@@ -282,7 +281,7 @@ fn decode_operation<E: Preset>(
                     envelope.slot
                 )));
             }
-            Ok(Operation::Aggregate(Box::new(signed)))
+            Ok(Operation::Aggregate(Arc::new(signed)))
         }
         _ => Err(ignore(format!("no validation for a {kind:?} of {fork}"))),
     }
@@ -417,8 +416,8 @@ mod tests {
         if !verified {
             sets.clear();
         }
-        let valid = ValidSlashing { slashing, sets };
-        let added = sender.commit_seen(seen_key, Some(valid), Instant::now() + time);
+        let effect = Operation::AttesterSlashing(slashing).effect(sets);
+        let added = sender.commit_seen(seen_key, effect, Instant::now() + time);
         // The caller waits, so only the deadline can stop the commit.
         let answer = added.unwrap().await.unwrap();
         drop(sender);
@@ -497,7 +496,7 @@ mod tests {
                 message,
                 signature: [3; 96],
             };
-            let check = Operation::Aggregate(Box::new(signed));
+            let check = Operation::Aggregate(Arc::new(signed));
             let answer = sender.check_gossip_operation(check, Instant::now() + MINUTE);
             answer.unwrap().blocking_recv().unwrap().unwrap()
         };

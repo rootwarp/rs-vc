@@ -133,8 +133,8 @@
 //! `on_tick` with the wall clock (never back), then `on_block`, whose state transition gives the
 //! post-state the core computed (no second transition, no second VerifyBls call). A refusal of
 //! the store is IGNORE and not kept: the core commits nothing (a tick stays, as time passed).
-//! Since no attestation reaches the store yet, the core keeps the state of the justified
-//! checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
+//! The votes do not keep the state of their target (`core/votes.rs`), so the core keeps the state of
+//! the justified checkpoint that `get_head` reads (`store_target_checkpoint_state`, with the real
 //! `process_slots`).
 //!
 //! At each slot start of the wall clock, and after a commit, an envelope import, a payload that
@@ -342,8 +342,18 @@
 //!
 //! The check of an aggregate reads the committees of its target. The core keeps those of the epochs
 //! of its head, and a blocking thread of the runtime makes them, never the core thread
-//! (`core/committees.rs`). An aggregate whose committees are not there is IGNORE. An accepted
-//! aggregate goes into `Seen` only: its votes do not reach fork choice yet.
+//! (`core/committees.rs`). An aggregate whose committees are not there is IGNORE. The votes of an
+//! accepted one reach fork choice in the first refresh of the head after their slot, normally at the
+//! next slot start (`core/votes.rs`).
+//!
+//! The attestations of an imported block go the same way, in that import, and then its attester
+//! slashings.
+//!
+//! **Do not mount this core on a network of the size of Hoodi before issue #1620.** `get_head` reads
+//! each latest message for each node, and the core thread does nothing else meanwhile. One block
+//! runs it three times: in `on_block`, after the import and after its payload. Rough numbers for one
+//! run, release builds on a busy Apple M2 Pro, with one vote for each validator: 0.2 s for 2,000
+//! validators (Sepolia) and 96 blocks, and 45 s for 1.66 million validators (Hoodi) and 32 blocks.
 //!
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
 //! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. Neither imports
@@ -354,9 +364,10 @@ use super::advance::{
 };
 use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
-use super::gossip::{HeadView, Operation, ValidSlashing};
+use super::gossip::{Effect, HeadView, Operation};
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
+use super::votes::{slash_in_block, Votes};
 use crate::engine::client::{new_payload_send_by, NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
 use crate::engine::fcu::{
     forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceSink, ForkchoiceView, PayloadStatus,
@@ -575,9 +586,8 @@ enum GossipWork<E: Preset> {
     Check(Box<SignedBeaconBlock<E>>),
     /// The checks of an operation or an aggregate that need no BLS.
     Operation(Operation<E>),
-    /// The key of a message whose signatures are VALID, and the message if it is an attester
-    /// slashing.
-    Commit(SeenKey, Option<ValidSlashing<E>>),
+    /// The key of a message whose signatures are VALID, and what it does to fork choice.
+    Commit(SeenKey, Option<Effect<E>>),
 }
 
 /// An item of the gossip queue.
@@ -706,16 +716,16 @@ impl<E: Preset> CoreSender<E> {
         self.submit_gossip(GossipWork::Operation(operation), deadline)
     }
 
-    /// Queues the commit of `seen_key`, the key of a gossip message, with `slashing` if the message
-    /// is one. The caller must have a VALID verdict of cl-verify for each signature set of the
+    /// Queues the commit of `seen_key`, the key of a gossip message, with what the message does to
+    /// fork choice. The caller must have a VALID verdict of cl-verify for each signature set of the
     /// message.
     pub(crate) fn commit_seen(
         &self,
         seen_key: SeenKey,
-        slashing: Option<ValidSlashing<E>>,
+        effect: Option<Effect<E>>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(GossipWork::Commit(seen_key, slashing), deadline)
+        self.submit_gossip(GossipWork::Commit(seen_key, effect), deadline)
     }
 
     fn submit_gossip(
@@ -858,6 +868,8 @@ pub struct ChainCore<E: Preset> {
     /// The keys of the valid gossip messages (see [Gossip](#gossip)).
     seen: Seen,
     committees: Committees,
+    /// The votes that fork choice does not have yet (`core/votes.rs`).
+    votes: Votes<E>,
     /// The EL's verdicts on the payloads of the imported envelopes (see the module docs).
     statuses: ExecutionStatuses,
     head: Head,
@@ -945,6 +957,7 @@ impl<E: Preset> ChainCore<E> {
             refused: Refused::new(MAX_REFUSED_ROOTS),
             seen: Seen::default(),
             committees: Committees::default(),
+            votes: Votes::default(),
             statuses,
             head,
             finalized: store.finalized_checkpoint().clone(),
@@ -1125,6 +1138,11 @@ impl<E: Preset> ChainCore<E> {
         self.deposits.verdict(set).ok()
     }
 
+    /// The number of votes of gossip and of blocks that fork choice never got (`core/votes.rs`).
+    pub fn dropped_votes(&self) -> u64 {
+        self.votes.dropped()
+    }
+
     /// The number of pre-states the core holds, the anchor included.
     pub fn pre_states(&self) -> usize {
         self.snapshots.len()
@@ -1273,9 +1291,19 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// Asks for the committees of the epoch of the head and of the next one, so that their shuffles
-    /// run before the votes come ([`super::committees`]). Not for a head before the previous epoch:
+    /// run before the votes come (`core/committees.rs`). Not for a head before the previous epoch:
     /// a node that catches up needs no committees for gossip.
     fn shuffle_ahead(&mut self, runtime: &Handle) {
+        // The votes of a block can have a target whose committees nobody asked for, also while the
+        // node catches up.
+        if let Some(target) = self.votes.first_target() {
+            if let Some(state) = self.store.committee_state(target) {
+                let epoch = target.epoch;
+                self.committees.get(state, epoch, For::Message, |shuffle| {
+                    runtime.spawn_blocking(shuffle);
+                });
+            }
+        }
         let Some(state) = self.store.block_state(self.head.block_root) else {
             return;
         };
@@ -1302,7 +1330,7 @@ impl<E: Preset> ChainCore<E> {
             let _context = runtime.enter();
             Instant::now() >= deadline
         };
-        let mut equivocation = None;
+        let mut accepted = None;
         let answer = if late {
             Err("the chain core was busy until the deadline")
         } else if reply.is_closed() {
@@ -1331,10 +1359,10 @@ impl<E: Preset> ChainCore<E> {
                     Ok(version) => Ok(operation.check(seen, &view, now_ms, version)),
                     Err(_) => Err("the config has no CAPELLA_FORK_VERSION"),
                 },
-                GossipWork::Commit(seen_key, slashing) => {
+                GossipWork::Commit(seen_key, effect) => {
                     let verdict = self.seen.resolve(seen_key, Ok(true));
                     if verdict == Verdict::Accept {
-                        equivocation = slashing;
+                        accepted = effect;
                     }
                     Ok(verdict)
                 }
@@ -1342,8 +1370,10 @@ impl<E: Preset> ChainCore<E> {
         };
         // The answer first: it has a deadline.
         let _ = reply.send(answer);
-        if let Some(slashing) = equivocation {
-            slashing.apply(&mut self.store);
+        match accepted {
+            Some(Effect::Slashing(slashing)) => slashing.apply(&mut self.store),
+            Some(Effect::Vote(vote)) => self.votes.hold(*vote),
+            None => {}
         }
     }
 
@@ -1796,6 +1826,11 @@ impl<E: Preset> ChainCore<E> {
                     }
                     return Outcome::Ignored(format!("{IMPORT_LOST}: {why}"));
                 }
+                // As `add_block` of the spec's tests: the attestations, then the attester slashings.
+                // One that fork choice refuses does not fail the import.
+                self.votes.hold_block(block, &imported.post);
+                self.votes.apply(&mut self.store, &self.committees);
+                slash_in_block(&mut self.store, block, &imported.post);
                 self.snapshots.promote(&parent);
                 self.snapshots.insert(imported.block_root, imported.post);
                 // The insert can drop the pre-state of a parent, and a parent that the store
@@ -1984,6 +2019,7 @@ impl<E: Preset> ChainCore<E> {
             };
             keep_justified_state(&mut self.store, &provider);
         }
+        self.votes.apply(&mut self.store, &self.committees);
         // It reads only the finalized checkpoint, so it does not wait for a head.
         self.note_finality();
         match store_head(&self.store) {
@@ -2203,8 +2239,7 @@ impl<E: Preset> StateProvider<E> for Provider<'_, E> {
 }
 
 /// Keeps the state of the justified checkpoint of `store`, which `get_head` reads. In the spec
-/// `on_attestation` keeps it, and no attestation reaches the store yet. Without it, `get_head`
-/// fails.
+/// `on_attestation` keeps it. Here the votes do not (`core/votes.rs`). Without it, `get_head` fails.
 fn keep_justified_state<E: Preset>(store: &mut Store<E>, provider: &Provider<'_, E>) {
     let justified = store.justified_checkpoint().clone();
     if let Err(e) = store_target_checkpoint_state(store, provider, &justified) {

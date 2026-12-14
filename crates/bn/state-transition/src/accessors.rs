@@ -462,6 +462,15 @@ pub fn get_block_root_at_slot<E: Preset>(
         .ok_or_else(|| StfError::Tree("block_roots is shorter than its length".into()))
 }
 
+/// The shuffling decision block of `epoch` on the chain of `state`: the last block before the epoch
+/// `epoch - 1`. The seed and the active validators of `epoch` are final in its post-state, so two
+/// states with the same decision block have the same committees for `epoch`. `None` for epochs 0 and
+/// 1, which genesis decides, and for a slot that `state.block_roots` does not have.
+pub fn shuffling_decision_root<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Option<Root> {
+    let first_slot = epoch.checked_sub(1)?.checked_mul(E::slots_per_epoch())?;
+    get_block_root_at_slot(state, first_slot.checked_sub(1)?).ok()
+}
+
 /// `get_block_root` (P0 L1438-1442).
 pub fn get_block_root<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Result<Root, StfError> {
     let slot = epoch

@@ -98,17 +98,59 @@ where
         // The target epoch is the epoch of the attestation slot (validated above).
         let committees =
             CommitteeCache::new(target_state, target.epoch).map_err(Error::IndexedAttestation)?;
-        let indexed = get_indexed_attestation_with(target_state, &committees, attestation)
-            .map_err(Error::IndexedAttestation)?;
-        if !is_valid_indexed_attestation(provider, target_state, &indexed)? {
-            return Err(AttestationError::InvalidIndexedAttestation.into());
-        }
-        indexed
+        checked_indexed_attestation(provider, target_state, &committees, attestation)?
     };
     if let Some(state) = new_state {
         store.checkpoint_states.insert(key(target), state);
     }
     update_latest_messages(store, &indexed_attestation.attesting_indices, attestation);
+    Ok(())
+}
+
+/// The indexed attestation of `attestation` on the state of its target, with a valid signature.
+fn checked_indexed_attestation<E: Preset, V: SignatureVerifier<E> + ?Sized>(
+    verifier: &V,
+    target_state: &BeaconState<E>,
+    committees: &CommitteeCache,
+    attestation: &Attestation<E>,
+) -> Result<IndexedAttestation<E>, Error> {
+    let indexed = get_indexed_attestation_with(target_state, committees, attestation)
+        .map_err(Error::IndexedAttestation)?;
+    if !is_valid_indexed_attestation(verifier, target_state, &indexed)? {
+        return Err(AttestationError::InvalidIndexedAttestation.into());
+    }
+    Ok(indexed)
+}
+
+/// [`on_attestation`] with `committees`, the kept committees of the target epoch. It runs no shuffle
+/// and no `process_slots`: it reads [`Store::committee_state`] of the target, which gives the same
+/// committees and the same fork as the state that [`on_attestation`] advances to the target. It sets
+/// the same latest messages and gives the same refusals. It does not keep the state of the target
+/// ([`crate::store_target_checkpoint_state`]).
+///
+/// `Err(MissingCheckpointState)` without such a state, and `Err(IndexedAttestation)` for committees
+/// of another epoch, seed or registry length ([`CommitteeCache::check_state`]). Neither proves
+/// something about the attestation.
+pub fn on_attestation_with<E, V>(
+    store: &mut Store<E>,
+    verifier: &V,
+    attestation: &Attestation<E>,
+    is_from_block: bool,
+    committees: &CommitteeCache,
+) -> Result<(), Error>
+where
+    E: Preset,
+    V: SignatureVerifier<E> + ?Sized,
+{
+    validate_on_attestation(store, attestation, is_from_block)?;
+    let target = &attestation.data.target;
+    let state = store.committee_state(target);
+    let state = state.ok_or(Error::MissingCheckpointState {
+        epoch: target.epoch,
+        root: target.root,
+    })?;
+    let indexed = checked_indexed_attestation(verifier, state, committees, attestation)?;
+    update_latest_messages(store, &indexed.attesting_indices, attestation);
     Ok(())
 }
 

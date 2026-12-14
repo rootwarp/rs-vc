@@ -277,6 +277,19 @@ impl<E: Preset> Store<E> {
         }
     }
 
+    /// A state with the committees, the domains and the fork of `target`, where nothing is computed:
+    /// the kept checkpoint state, else the post-state of the target block for its own epoch and the
+    /// next one. The seed and the active validators of both epochs are final in it. `None` for a
+    /// block of another epoch.
+    pub fn committee_state(&self, target: &Checkpoint) -> Option<&BeaconState<E>> {
+        self.checkpoint_state(target).or_else(|| {
+            self.block_state_or_dropped(target.root).filter(|state| {
+                let epoch = get_current_epoch(state);
+                (epoch..=epoch.saturating_add(1)).contains(&target.epoch)
+            })
+        })
+    }
+
     /// `store.block_states[root]` for `store_target_checkpoint_state`: the state of a block of
     /// the store, or of a block that a prune dropped and the store keeps.
     pub(crate) fn target_block_state(&self, root: Root) -> Result<&BeaconState<E>, Error> {

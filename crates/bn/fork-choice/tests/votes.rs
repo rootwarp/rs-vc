@@ -17,9 +17,9 @@ use consensus_types::primitives::{BLSSignature, Gwei, Root, Slot, ValidatorIndex
 use consensus_types::Minimal;
 use fork_choice::testing::mark_payload_verified;
 use fork_choice::{
-    get_forkchoice_store, get_head, get_weight, on_attestation, on_attester_slashing, on_block,
-    on_tick, AttestationError, Error, ForkChoiceNode, LatestMessage, PayloadStatus,
-    SignatureVerifier, StateProvider, Store,
+    get_forkchoice_store, get_head, get_weight, on_attestation, on_attestation_with,
+    on_attester_slashing, on_block, on_tick, store_target_checkpoint_state, AttestationError,
+    Error, ForkChoiceNode, LatestMessage, PayloadStatus, SignatureVerifier, StateProvider, Store,
 };
 use ssz::{BitVector, ProgressiveBitList};
 use ssz_types::ProgressiveVariableList;
@@ -842,4 +842,81 @@ fn target_before_the_anchor_block_is_refused() {
     // A target of the epoch of the anchor state is at or after the anchor block.
     let vote = Vote::new(&store, 2 * SLOTS_PER_EPOCH, root, 0).target(2, root);
     assert_eq!(gossip(&mut store, &vote), Ok(()));
+}
+
+/// `on_attestation` is the oracle: with kept committees, each vote gives the same result and, once
+/// the state of the target is kept too, the same store. A refused vote changes nothing.
+#[test]
+fn kept_committees_give_the_store_of_the_spec_path() {
+    let One {
+        mut store,
+        anchor,
+        a,
+    } = one_block(10);
+    let (root, anchor_root) = (root_of(&a), anchor.tree_hash_root());
+    let vote = |slot| Vote::new(&store, slot, root, 0);
+    let votes = [
+        vote(1).positions(&[0, 2]),
+        vote(2).committee(1).positions(&[0, 1, 2, 3]),
+        vote(2).positions(&[1]),
+        vote(8).target(1, root).positions(&[0, 3]),
+        vote(3).signature(BAD_SIGNATURE),
+        vote(3).index(1),
+        vote(1).index(1),
+        vote(10).target(1, root),
+        vote(9).target(1, anchor_root),
+    ];
+    for is_from_block in [false, true] {
+        let mut accepted = 0;
+        for vote in &votes {
+            let attestation = vote.attestation(&store);
+            let target = &attestation.data.target;
+            let state = store.committee_state(target).unwrap();
+            let kept = CommitteeCache::new(state, target.epoch).unwrap();
+            let mut spec = store.clone();
+            let want = on_attestation(&mut spec, &plain(), &attestation, is_from_block);
+            let before = store.clone();
+            let got = on_attestation_with(&mut store, &plain(), &attestation, is_from_block, &kept);
+            assert_eq!(got, want);
+            if want.is_ok() {
+                accepted += 1;
+                store_target_checkpoint_state(&mut store, &plain(), target).unwrap();
+                assert_eq!(store, spec);
+            } else {
+                assert_eq!(store, before);
+            }
+        }
+        assert_eq!(accepted, 4);
+    }
+}
+
+/// A target without a state, and the committees of another state, change nothing.
+#[test]
+fn kept_committees_must_be_of_the_state_of_the_target() {
+    let One { mut store, a, .. } = one_block(18);
+    let root = root_of(&a);
+    let mut state = store.block_state(root).unwrap().clone();
+    let before = store.clone();
+    // Two epochs after its block, the target has no state until one is kept.
+    let late = Vote::new(&store, 16, root, 0).target(2, root);
+    let late = late.attestation(&store);
+    let missing = Error::MissingCheckpointState { epoch: 2, root };
+    let committees = CommitteeCache::new(&state, 2).unwrap();
+    let got = on_attestation_with(&mut store, &plain(), &late, false, &committees);
+    assert_eq!((got, &store), (Err(missing), &before));
+
+    let vote = Vote::new(&store, 8, root, 0).target(1, root);
+    let vote = vote.attestation(&store);
+    let kept = CommitteeCache::new(&state, 1).unwrap();
+    let longer = CommitteeCache::new(&genesis_state::<E>(&[BALANCE; 72]), 1).unwrap();
+    // `get_seed` of epoch 1 reads the mix of epoch -1, modulo `EPOCHS_PER_HISTORICAL_VECTOR`.
+    *state.randao_mixes.get_mut(63).unwrap() = Root::repeat_byte(7);
+    let other_seed = CommitteeCache::new(&state, 1).unwrap();
+    for committees in [committees, longer, other_seed] {
+        let got = on_attestation_with(&mut store, &plain(), &vote, false, &committees);
+        assert!(matches!(got, Err(Error::IndexedAttestation(_))), "{got:?}");
+        assert_eq!(store, before);
+    }
+    on_attestation_with(&mut store, &plain(), &vote, false, &kept).unwrap();
+    assert_ne!(store, before);
 }

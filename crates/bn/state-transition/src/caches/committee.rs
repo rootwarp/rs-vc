@@ -2,10 +2,11 @@
 
 use crate::accessors::{
     attester_seed, bytes_to_uint64, committee_count_per_slot, get_active_validator_indices, hash,
+    shuffling_decision_root,
 };
 use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{Bytes32, CommitteeIndex, Epoch, Slot, ValidatorIndex};
+use consensus_types::primitives::{Bytes32, CommitteeIndex, Epoch, Root, Slot, ValidatorIndex};
 
 /// `compute_shuffled_index` (P0 L1240-1245), as the per-index swap-or-not loop. The spec
 /// text at the pin defines it through `compute_shuffled_permutation`; both give the same
@@ -129,6 +130,8 @@ pub struct CommitteeCache {
     committees_per_slot: u64,
     /// `len(state.validators)` of the state that the cache was shuffled from.
     registry_len: u64,
+    /// The shuffling decision block of that state.
+    decision_root: Option<Root>,
     /// `indices[compute_shuffled_index(k)]` for each position `k` of the active set.
     shuffling: Vec<ValidatorIndex>,
 }
@@ -150,6 +153,7 @@ impl CommitteeCache {
             slots_per_epoch: E::slots_per_epoch(),
             committees_per_slot: committee_count_per_slot::<E>(len),
             registry_len: state.validators.len() as u64,
+            decision_root: shuffling_decision_root(state, epoch),
             shuffling,
         })
     }
@@ -181,11 +185,13 @@ impl CommitteeCache {
 
     /// `Err(CacheEpochMismatch)` unless `slot` is in the epoch of the cache,
     /// `Err(CacheSeedMismatch)` unless the cache's seed is the attester seed of `state` for
-    /// that epoch, and `Err(CacheRegistryMismatch)` unless the cache was shuffled from a
+    /// that epoch, `Err(CacheDecisionMismatch)` unless the two have the same shuffling decision
+    /// block ([`shuffling_decision_root`]), and `Err(CacheRegistryMismatch)` unless the cache was shuffled from a
     /// registry of the length of `state.validators`. A cache of the same epoch from another
     /// branch can have another seed, and then its committees are wrong for `state`. The seed
     /// alone does not fix the active set: a cache of a longer registry can hold indices past
-    /// the registry of `state`. All three errors are caller errors, never a proof.
+    /// the registry of `state`. A branch with the same RANDAO mixes can have other exits, and only
+    /// the decision block tells the two apart. All four errors are caller errors, never a proof.
     pub fn check_state<E: Preset>(
         &self,
         state: &BeaconState<E>,
@@ -198,6 +204,14 @@ impl CommitteeCache {
                 epoch: self.epoch,
                 cache_seed: self.seed,
                 state_seed,
+            });
+        }
+        let state_root = shuffling_decision_root(state, self.epoch);
+        if state_root != self.decision_root {
+            return Err(StfError::CacheDecisionMismatch {
+                epoch: self.epoch,
+                cache_root: self.decision_root,
+                state_root,
             });
         }
         let state_len = state.validators.len() as u64;
@@ -501,6 +515,27 @@ mod tests {
         assert_eq!(compute_ptc_with(&short, &cache, 3), Err(want));
         // The cache of the same registry passes.
         assert_eq!(cache.check_state(&long, 3), Ok(()));
+    }
+
+    /// Two branches can have the same RANDAO mixes and registry length, and another exit. Then the
+    /// seeds are equal and the committees are not. The block before the previous epoch differs.
+    #[test]
+    fn cache_of_another_branch_with_the_same_seed_is_refused() {
+        use crate::testing::genesis_state;
+        use consensus_types::Minimal;
+
+        let mut ours = genesis_state::<Minimal>(&[32_000_000_000; 64]);
+        ours.slot = 24;
+        let mut theirs = ours.clone();
+        *theirs.block_roots.get_mut(15).unwrap() = Root::repeat_byte(1);
+        theirs.validators.get_mut(5).unwrap().exit_epoch = 3;
+        theirs.apply_updates().unwrap();
+        let [cache, other] = [&ours, &theirs].map(|s| CommitteeCache::new(s, 3).unwrap());
+        assert_eq!(cache.key(), other.key());
+        assert_ne!(cache.committee(24, 0), other.committee(24, 0));
+        assert_eq!(cache.check_state(&ours, 24), Ok(()));
+        let error = cache.check_state(&theirs, 24).unwrap_err();
+        assert!(!error.proves_invalid());
     }
 
     /// Every range `committee_range` gives slices a list of `len` safely. Mainnet has 32

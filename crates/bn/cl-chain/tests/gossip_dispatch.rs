@@ -19,8 +19,8 @@ use consensus_types::common::{
     SignedVoluntaryExit, VoluntaryExit,
 };
 use consensus_types::gloas::{
-    AggregateAndProof, Attestation, AttesterSlashing, IndexedAttestation, SignedAggregateAndProof,
-    SignedBeaconBlock,
+    AggregateAndProof, Attestation, AttesterSlashing, BeaconState, IndexedAttestation,
+    SignedAggregateAndProof, SignedBeaconBlock,
 };
 use consensus_types::primitives::{Gwei, Root, ValidatorIndex};
 use consensus_types::{EthSpec, Minimal};
@@ -29,7 +29,10 @@ use ethswarm_proto::common::{Envelope, PayloadType, Verdict};
 use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadStatusKind};
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
 use fork_choice::testing::{remove_checkpoint_state, set_latest_message};
-use fork_choice::{get_head, get_weight, ForkChoiceNode, LatestMessage, Store};
+use fork_choice::{
+    get_head, get_weight, on_attestation, ForkChoiceNode, LatestMessage, SignatureVerifier,
+    StateProvider, Store,
+};
 use gossip_validation::Seen;
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
@@ -38,6 +41,7 @@ use network_config::Genesis;
 use pb::gossip_service_client::GossipServiceClient;
 use ssz::{BitVector, Encode, ProgressiveBitList};
 use state_transition::caches::CommitteeCache;
+use state_transition::{BackendError, SignatureSet, StfError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -955,5 +959,79 @@ async fn a_vote_for_a_payload_takes_the_verdict_of_the_el() {
         assert_eq!(verdict, Verdict::Ignore, "{why}");
         assert!(why.contains(reason), "{why}");
         assert_eq!(verify.calls().len(), 1);
+    }
+}
+
+/// The spec's `process_slots` is not needed for a target of the epoch of the anchor, and each
+/// signature is valid.
+struct Spec;
+
+impl StateProvider<Minimal> for Spec {
+    fn state_transition(
+        &self,
+        _: &mut BeaconState<Minimal>,
+        _: &SignedBeaconBlock<Minimal>,
+    ) -> Result<(), StfError> {
+        panic!("no block goes to the store")
+    }
+
+    fn process_slots(&self, _: &mut BeaconState<Minimal>, _: u64) -> Result<(), StfError> {
+        panic!("the target is of the epoch of the anchor")
+    }
+}
+
+impl SignatureVerifier<Minimal> for Spec {
+    fn verify_signature_sets(
+        &self,
+        _: &BeaconState<Minimal>,
+        _: &[SignatureSet],
+    ) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+}
+
+/// An accepted aggregate of slot 1 has no weight in slot 1. After the next slot start it has the
+/// weight that the spec's `on_attestation` gives, and a copy adds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_aggregate_votes_from_the_next_slot_start() {
+    for moves in [false, true] {
+        let mut f = fixture();
+        let root = f.anchor.block_root;
+        let before_slot_2 = support::slot_start(&f, 2) - 1_500;
+        let start = std::time::Instant::now();
+        let now = move || match moves {
+            true => before_slot_2 + start.elapsed().as_millis(),
+            false => before_slot_2,
+        };
+        f.core = f.core.with_clock(Arc::new(now));
+        let slot_ms = u128::from(f.config.slot_duration_ms());
+        let (signed, committee) = aggregate(&f, 0);
+        let mut spec = f.core.fork_choice().clone();
+        let slot_2 = u64::try_from(before_slot_2 + 1_500).unwrap();
+        fork_choice::on_tick(&mut spec, slot_2).unwrap();
+        on_attestation(&mut spec, &Spec, &signed.message.aggregate, false).unwrap();
+
+        let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+        assert_eq!(served.judge_aggregate(&signed).await.0, Verdict::Accept);
+        assert_eq!(served.judge_aggregate(&signed).await.0, Verdict::Ignore);
+        if moves {
+            // To the next slot start after the ACCEPT, and a little more.
+            let into_slot = (now() - before_slot_2 + slot_ms - 1_500) % slot_ms;
+            let wait = slot_ms - into_slot + 500;
+            tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap())).await;
+        }
+        let core = served.into_core().await;
+        let store = core.fork_choice();
+        assert_eq!(core.dropped_votes(), 0);
+        if moves {
+            assert!(weight(&spec, root) > 0);
+            assert_eq!(weight(store, root), weight(&spec, root));
+            for index in committee {
+                assert_eq!(store.latest_message(index), spec.latest_message(index));
+            }
+            assert_eq!(get_head(store), get_head(&spec));
+        } else {
+            assert_eq!(weight(store, root), 0);
+        }
     }
 }

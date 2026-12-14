@@ -3,6 +3,7 @@
 //! attester slashing on fork choice ([`ValidSlashing`]).
 
 use super::committees::{Committees, For};
+use super::votes::{Checked, ValidVote};
 use crate::engine::verdict::{ExecutionStatus, ExecutionStatuses};
 use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit};
 use consensus_types::gloas::{
@@ -24,15 +25,37 @@ use tokio::runtime::Handle;
 
 /// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic, or an
 /// aggregate of the `beacon_aggregate_and_proof` topic.
+#[derive(Clone)]
 pub(crate) enum Operation<E: Preset> {
     VoluntaryExit(SignedVoluntaryExit),
     ProposerSlashing(Box<ProposerSlashing>),
     /// Up to 2 MiB: its commit shares it ([`ValidSlashing`]).
     AttesterSlashing(Arc<AttesterSlashing<E>>),
-    Aggregate(Box<SignedAggregateAndProof<E>>),
+    /// Its votes go to fork choice ([`ValidVote`]).
+    Aggregate(Arc<SignedAggregateAndProof<E>>),
+}
+
+/// What an accepted message does to fork choice.
+pub(crate) enum Effect<E: Preset> {
+    Slashing(ValidSlashing<E>),
+    Vote(Box<ValidVote<E>>),
 }
 
 impl<E: Preset> Operation<E> {
+    /// What the message does once it is ACCEPT, where cl-verify found each of `sets` VALID.
+    pub(crate) fn effect(self, sets: Vec<SignatureSet>) -> Option<Effect<E>> {
+        match self {
+            Self::AttesterSlashing(slashing) => {
+                Some(Effect::Slashing(ValidSlashing { slashing, sets }))
+            }
+            Self::Aggregate(signed) => Some(Effect::Vote(Box::new(ValidVote {
+                attestation: Arc::unwrap_or_clone(signed).message.aggregate,
+                checked: Checked::Sets(sets),
+            }))),
+            Self::VoluntaryExit(_) | Self::ProposerSlashing(_) => None,
+        }
+    }
+
     /// The checks that need no BLS. It changes nothing.
     pub(super) fn check(
         &self,
@@ -147,25 +170,78 @@ impl<E: Preset> ValidSlashing<E> {
     /// state. If that state cannot check the slashing, `store` does not change: no fault of the
     /// message, so it is logged only.
     pub(super) fn apply(&self, store: &mut Store<E>) {
-        if let Err(error) = on_attester_slashing(store, self, &self.slashing) {
+        if let Err(error) = on_attester_slashing(store, &CheckedSets(&self.sets), &self.slashing) {
             tracing::warn!(%error, "a valid attester slashing did not reach fork choice");
         }
     }
 }
 
-/// The verdicts of cl-verify, for the same signers, root and signature only. Another set has no
-/// verdict. cl-verify takes the key of a gossip signer from the finalized registry, so its index is
-/// the same key in the head state and in the justified state.
-impl<E: Preset> SignatureVerifier<E> for ValidSlashing<E> {
+/// The signature sets of one message that cl-verify found VALID, as the verdicts of fork choice: for
+/// the same signers, root and signature only. Another set has no verdict. cl-verify takes the key of
+/// a gossip signer from the finalized registry, so its index is the same key in the head state, in
+/// the justified state and in the state of a target.
+pub(super) struct CheckedSets<'a>(pub(super) &'a [SignatureSet]);
+
+impl<E: Preset> SignatureVerifier<E> for CheckedSets<'_> {
     fn verify_signature_sets(
         &self,
         _: &BeaconState<E>,
         sets: &[SignatureSet],
     ) -> Result<bool, BackendError> {
-        if sets.iter().all(|set| self.sets.contains(set)) {
+        if sets.iter().all(|set| self.0.contains(set)) {
             Ok(true)
         } else {
             Err(BackendError("cl-verify did not check this set".into()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::verdict::ElVerdict;
+    use consensus_types::primitives::Hash32;
+    use consensus_types::Minimal;
+    use fork_choice::get_forkchoice_store;
+    use state_transition::state_root;
+    use state_transition::testing::{genesis_state, signed_block};
+
+    /// The status that the EL gave the payload of a block is the one of a vote for that payload.
+    #[tokio::test]
+    async fn the_payload_status_of_a_block_is_the_verdict_of_the_el() {
+        let mut state = genesis_state::<Minimal>(&[32_000_000_000; 64]);
+        let mut block = signed_block::<Minimal>(0, 0).message;
+        let (hash, parent) = (Hash32::repeat_byte(2), Hash32::repeat_byte(1));
+        block.body.signed_execution_payload_bid.message.block_hash = hash;
+        block.state_root = state_root(&mut state).unwrap();
+        let slot_ms = NonZeroU64::new(6_000).unwrap();
+        let store = get_forkchoice_store(state, block, slot_ms).unwrap();
+        let root = store.finalized_checkpoint().root;
+        let invalid = ElVerdict::Invalid {
+            latest_valid_hash: Some(parent),
+        };
+        for (verdict, want) in [
+            (None, PayloadValidationStatus::NotValidated),
+            (
+                Some(ElVerdict::Optimistic),
+                PayloadValidationStatus::NotValidated,
+            ),
+            (Some(ElVerdict::Valid), PayloadValidationStatus::Valid),
+            (Some(invalid), PayloadValidationStatus::Invalidated),
+        ] {
+            let mut statuses = ExecutionStatuses::new();
+            if let Some(verdict) = &verdict {
+                statuses.record(hash, parent, verdict);
+            }
+            let mut committees = Committees::default();
+            let view = HeadView {
+                store: &store,
+                head: root,
+                statuses: &statuses,
+                committees: RefCell::new(&mut committees),
+                runtime: &Handle::current(),
+            };
+            assert_eq!(view.payload_status(root), want, "{verdict:?}");
         }
     }
 }
