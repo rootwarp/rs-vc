@@ -92,11 +92,15 @@ message BootstrapStreamResponseBody {
     // anchor left it; GetChainStatus has the current head. `optimistic` is true: cl-chain does not
     // apply BootstrapStart.payload_envelope.
     SyncStatus status = 1;
-    // Nothing is installed or written. The code says what to do with the anchor:
-    //   INVALID, SSZ_DECODE, FORK_DIGEST_MISMATCH: cl-chain refuses this anchor. Do not send it again.
-    //     INVALID includes a fork other than Gloas, a wrong payload type, a state whose root is not
-    //     block.state_root, and any anchor other than the one the chain has.
-    //   RESOURCE_UNAVAILABLE: cl-chain did not judge or could not install it. See the detail.
+    // The code says what to do with the anchor:
+    //   INVALID, SSZ_DECODE, FORK_DIGEST_MISMATCH: cl-chain refuses this anchor and writes nothing of
+    //     it. Do not send it again. INVALID includes a fork other than Gloas, a wrong payload type, a
+    //     state that is not at the slot of its block, a state whose root is not block.state_root, and
+    //     any anchor other than the one the chain has.
+    //   RESOURCE_UNAVAILABLE: cl-chain did not judge it, or could not install it. See the detail. It is
+    //     no refusal, and it does not say that nothing is written: a failed write can leave a part of
+    //     the anchor on disk, and an anchor that is written without a core that starts is the anchor of
+    //     the chain after a restart. The same anchor again is safe.
     ethswarm.common.v1.Error error = 2;
   }
   // The request_id of the BootstrapStart answered.

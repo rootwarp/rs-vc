@@ -53,7 +53,12 @@
 //! and the next call opens a new one. Only a request that went out does that: a call that ends
 //! before it takes its id (cancelled or out of time at the send lock or the queue) leaves the
 //! stream to the requests on it.
+//!
+//! The caller gives each validator key inline. Beside the key feeds ([`BlsClient::with_key_feeds`]),
+//! the client takes out each key that the feed sends, before it counts the keys for the caps. A batch
+//! with another key inline is no verdict until cl-verify holds the registry.
 
+use crate::verify::key_feeds::{FeedStatus, KeyFeeds};
 use ethswarm_proto::common::{ErrorCode, Hello};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ethswarm_proto::verify::{
@@ -321,6 +326,8 @@ pub struct BlsClient {
     streams: Streams<Bls>,
     /// The origin of each request.
     origin: VerifyOrigin,
+    /// The key feeds to the same cl-verify ([`Self::with_key_feeds`]).
+    feeds: Option<KeyFeeds>,
 }
 
 /// The stream of one method: its hello, its fencing and the open stream.
@@ -610,7 +617,16 @@ impl BlsClient {
         Self {
             streams: Streams::new(client, OurHello::Fixed(hello)),
             origin: VerifyOrigin::Import,
+            feeds: None,
         }
+    }
+
+    /// The same client beside `feeds`, the key feeds to the same cl-verify. A client needs them once
+    /// they run: cl-verify refuses an inline key of an index that it holds.
+    #[must_use]
+    pub fn with_key_feeds(mut self, feeds: KeyFeeds) -> Self {
+        self.feeds = Some(feeds);
+        self
     }
 
     /// The same client for gossip validation: each request has `VERIFY_ORIGIN_GOSSIP`, and no
@@ -693,7 +709,11 @@ impl Drop for Unsettled<'_> {
 
 impl BlsVerifier for BlsClient {
     async fn verify_sets(&self, sets: Vec<BlsSet>, deadline: Instant) -> BlsOutcome {
-        let requests = match bls_requests(sets) {
+        let sets = match &self.feeds {
+            Some(feeds) => for_cache(sets, *feeds.status().borrow()),
+            None => Ok(sets),
+        };
+        let requests = match sets.and_then(bls_requests) {
             Ok(requests) => requests,
             Err(why) => return BlsOutcome::NoVerdict(why),
         };
@@ -752,6 +772,26 @@ impl Load {
 /// A validator signer with an inline key, or a builder signer marked inline.
 fn is_inline(signer: &Signer) -> bool {
     !signer.inline_pubkey.is_empty() || signer.builder.as_ref().is_some_and(|b| b.inline)
+}
+
+/// `sets` with the validator keys that cl-verify can take inline beside its key feed (verify.v1, the
+/// inline bound). An index of the registry that was fed goes without its key: until cl-verify holds it,
+/// the answer is `UNKNOWN_INDEX`, no verdict. `Err` if a key must go inline while cl-verify does not
+/// hold the registry, as it can be restoring its cache. A builder key needs nothing here: cl-verify
+/// compares it with the one it holds.
+fn for_cache(mut sets: Vec<BlsSet>, feed: FeedStatus) -> Result<Vec<BlsSet>, String> {
+    let keys = sets.iter_mut().flat_map(|set| &mut set.signers);
+    for signer in keys.filter(|signer| !signer.inline_pubkey.is_empty()) {
+        if signer.validator_index < feed.validators {
+            signer.inline_pubkey.clear();
+        } else if !feed.validators_held {
+            return Err(format!(
+                "cl-verify does not hold the finalized keys yet, so validator {} cannot go inline",
+                signer.validator_index
+            ));
+        }
+    }
+    Ok(sets)
 }
 
 /// `sets` split into requests within the caps of verify.v1, in order (see the module docs).

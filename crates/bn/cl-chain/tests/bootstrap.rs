@@ -17,46 +17,60 @@ use cl_chain::import::install::{Installer, Parts, MAX_PREFETCH_EPOCHS};
 use cl_chain::import::service::ImportServer;
 use cl_chain::persist::durable::{BaseKind, FileSet, Step};
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
-use cl_chain::verify::client::BlsOutcome;
+use cl_chain::verify::client::{BlsClient, BlsOutcome};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier, MAX_DEPOSIT_VERDICTS};
+use cl_chain::verify::key_feeds::{FeedStatus, KeyFeeds};
 use cl_chain::ChainStub;
+use cl_verify::feed::SharedCache;
+use cl_verify::handshake::Handshake;
+use cl_verify::kzg::TrustedSetupConfig;
+use cl_verify::server::{
+    serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
+};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::common::PendingDeposit;
-use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
-use consensus_types::primitives::{BLSPubkey, Bytes32, Root};
+use consensus_types::gloas::{
+    BeaconState, Builder, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
+use consensus_types::primitives::{Address, BLSPubkey, Bytes32, Root, FAR_FUTURE_EPOCH};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
+use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
+use ethswarm_proto::verify::{builder_key_feed_response, BuilderKeyFeedRequest};
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
 use ipc::testkit::fixture::{v1_link, SLOTS_PER_EPOCH};
 use ipc::testkit::{Connection, Mode, Server};
+use ipc::uds::{Ownership, PeerCheckedConnector};
 use ipc::{ContractError, Link};
 use network_config::{ChainConfig, ForkName, Genesis, Network};
 use pb::bootstrap_stream_request_body::Part;
 use pb::bootstrap_stream_response::Frame;
 use pb::bootstrap_stream_response_body::Result as Answer;
 use pb::import_service_client::ImportServiceClient;
-use ssz::Encode;
+use ssz::{Decode, Encode};
 use state_transition::per_epoch::pending_deposit_signature_sets;
 use state_transition::{state_root, SignatureSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
 use store_schema::stamp::{self, Stamp};
 use support::{
-    anchored, envelope_of, export_block, import_one, slot_start_clock, Answer as Verdict,
-    PayloadVerified,
+    anchored, envelope_of, export_block, import_one, import_with, slot_start_clock,
+    Answer as Verdict, PayloadVerified,
 };
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
+use tokio::net::UnixListener;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Status, Streaming};
 use tree_hash::TreeHash;
 
@@ -751,6 +765,7 @@ struct Node {
     dir: tempfile::TempDir,
     env: Arc<WriterEnv>,
     deposits: Arc<Deposits>,
+    feeds: KeyFeeds,
     /// Each core that started.
     cores: Arc<Mutex<Vec<ChainCore<Minimal>>>>,
 }
@@ -764,6 +779,11 @@ impl Node {
             dir,
             env: Arc::new(env),
             deposits,
+            feeds: KeyFeeds::new(
+                VerifyServiceClient::new(Endpoint::from_static("http://[::1]:1").connect_lazy()),
+                v1_link(),
+                watch::channel(false).1,
+            ),
             cores: Arc::default(),
         }
     }
@@ -789,6 +809,7 @@ impl Node {
             genesis: anchor.genesis,
             env: Arc::clone(&self.env),
             deposits: Arc::clone(&self.deposits) as Arc<dyn DepositVerifier>,
+            feeds: self.feeds.clone(),
             runtime: Handle::current(),
         };
         let cores = Arc::clone(&self.cores);
@@ -808,6 +829,11 @@ impl Node {
         let (_, loaded) = FileSet::open(self.dir.path()).unwrap();
         assert_eq!(loaded.base, None, "{what}");
         assert!(self.cores.lock().unwrap().is_empty(), "{what}");
+        assert_eq!(
+            *self.feeds.status().borrow(),
+            FeedStatus::default(),
+            "{what}"
+        );
     }
 }
 
@@ -985,6 +1011,14 @@ async fn a_refused_anchor_installs_nothing() {
     block_slot.block.as_mut().unwrap().slot = 1;
     let mut state_slot = good.request();
     state_slot.state.as_mut().unwrap().slot = 1;
+    // A payload envelope of the anchor, with another slot on the outside and then inside.
+    let mut payload_envelope = good.with_payload_of(&good.block);
+    payload_envelope.payload_envelope.as_mut().unwrap().slot = 1;
+    let mut payload_slot = good.with_payload_of(&good.block);
+    let wire = payload_slot.payload_envelope.as_mut().unwrap();
+    let mut payload = SignedExecutionPayloadEnvelope::<Minimal>::from_ssz_bytes(&wire.ssz).unwrap();
+    payload.message.payload.slot_number = 1;
+    wire.ssz = payload.as_ssz_bytes();
     let cases = [
         (
             "network",
@@ -1043,6 +1077,18 @@ async fn a_refused_anchor_installs_nothing() {
             ErrorCode::Invalid,
             "payload envelope is of block",
         ),
+        (
+            "payload envelope slot",
+            payload_envelope,
+            ErrorCode::Invalid,
+            "payload envelope is at slot 1",
+        ),
+        (
+            "payload slot",
+            payload_slot,
+            ErrorCode::Invalid,
+            "payload envelope: slot 1",
+        ),
     ];
     let mut installed = Vec::new();
     for (what, request, code, why) in cases {
@@ -1076,14 +1122,19 @@ async fn only_a_gloas_anchor_is_installed() {
         assert_eq!(err.code(), ErrorCode::Invalid);
         node.assert_empty(fork);
     }
-    // The state is of the slot before its Gloas block, so it decodes as Fulu, which it is not.
+    // A state of another fork under a Gloas block. Only its slot is read: these bytes are no state.
     anchor.block.message.slot = gloas;
-    anchor.state.slot = gloas - 1;
-    let err = install(&node.installer(&anchor), anchor.request())
-        .await
-        .expect_err("a state of another fork");
-    assert!(matches!(err, BootstrapError::Ssz { .. }), "{err:?}");
-    node.assert_empty("a state of another fork");
+    for (slot, fork) in [(0, "no fork"), (gloas - 1, "fulu")] {
+        anchor.state.slot = slot;
+        let mut request = anchor.request();
+        request.state.as_mut().unwrap().ssz.truncate(48);
+        let err = install(&node.installer(&anchor), request)
+            .await
+            .expect_err(fork);
+        assert!(matches!(err, BootstrapError::Fork { .. }), "{err:?}");
+        assert!(err.to_string().contains(fork), "{err}");
+        node.assert_empty(fork);
+    }
 }
 
 /// On Sepolia's schedule, Gloas comes after Fulu: the state must have the fork that the upgrade
@@ -1281,5 +1332,215 @@ async fn a_core_that_does_not_start_is_reported_each_time() {
         let err = install(&installer, anchor.request()).await.unwrap_err();
         assert!(matches!(err, BootstrapError::Unavailable(_)), "{err:?}");
         assert!(err.to_string().contains(why), "{err}");
+    }
+}
+
+/// The real cl-verify of the network of an anchor, at a socket, with nothing in its cache and no
+/// snapshot: each restore rebuilds from the feed and checks the hash of the registry.
+struct ClVerify {
+    cache: SharedCache,
+    stop: oneshot::Sender<()>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl ClVerify {
+    fn start(socket: &Path, link: &Link) -> Self {
+        let setup = "../crypto-kzg/data/trusted_setup_4096.json";
+        let config = ServerConfig {
+            handshake: Handshake::new(link.local(), 1),
+            peer_uid: Ownership::current().uid,
+            trusted_setup: TrustedSetupConfig {
+                path: Path::new(env!("CARGO_MANIFEST_DIR")).join(setup),
+            },
+            limits: Limits::default(),
+            pubkey_snapshot: socket.with_file_name("no-such-dir").join("pubkeys.bin"),
+            snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
+        };
+        let cache = SharedCache::default();
+        let server = VerifyServer::new(config, cache.clone()).unwrap();
+        let listener = UnixListener::bind(socket).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            let stopped = async {
+                let _ = stopped.await;
+            };
+            // The snapshot has no directory to go to, so the flush at the end fails.
+            let _ = serve_uds_draining(listener, server, stopped, Duration::ZERO).await;
+        });
+        Self {
+            cache,
+            stop,
+            serving,
+        }
+    }
+
+    fn validators(&self) -> u64 {
+        self.cache.read().unwrap().high_water()
+    }
+
+    async fn stop(self, socket: &Path) {
+        self.stop.send(()).unwrap();
+        self.serving.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+}
+
+/// cl-chain's side of the verify.v1 link to the cl-verify at `socket`, for the network of `anchor`.
+struct ToVerify {
+    socket: PathBuf,
+    link: Link,
+    client: VerifyServiceClient<Channel>,
+    feeds: KeyFeeds,
+    stop: watch::Sender<bool>,
+}
+
+impl ToVerify {
+    /// Nothing has to listen at the socket yet.
+    fn new(dir: &Path, anchor: &Anchor) -> Self {
+        let net =
+            ProbeNetwork::new("cl-chain/test", anchor.config.clone(), anchor.genesis).unwrap();
+        let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+        let socket = dir.join("verify.sock");
+        let uid = Ownership::current().uid;
+        let channel = Endpoint::from_static("http://localhost")
+            .connect_with_connector_lazy(PeerCheckedConnector::new(&socket, uid));
+        let client = VerifyServiceClient::new(channel);
+        let (stop, stopped) = watch::channel(false);
+        Self {
+            socket,
+            feeds: KeyFeeds::new(client.clone(), link.clone(), stopped),
+            link,
+            client,
+            stop,
+        }
+    }
+
+    async fn status(&self, what: &str, is: impl FnMut(&FeedStatus) -> bool) -> FeedStatus {
+        let mut status = self.feeds.status();
+        let waited = tokio::time::timeout(PATIENCE, status.wait_for(is)).await;
+        let now = waited.expect(what).unwrap();
+        *now
+    }
+
+    async fn held(&self) -> FeedStatus {
+        self.status("the feeds end", |s| s.validators_held && s.builders_held)
+            .await
+    }
+
+    /// The builder high-water mark as cl-verify says it, on a stream of its own. That stream
+    /// fences the one of the feed.
+    async fn builders(&self) -> u64 {
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(BuilderKeyFeedRequest::hello(self.link.local()))
+            .await
+            .unwrap();
+        let mut client = self.client.clone();
+        let answers = client.builder_key_feed(ReceiverStream::new(rx)).await;
+        let mut answers = answers.unwrap().into_inner();
+        answers.message().await.unwrap().unwrap();
+        match answers.message().await.unwrap().unwrap().frame {
+            Some(builder_key_feed_response::Frame::Body(body)) => body.high_water,
+            other => panic!("a high-water mark, got {other:?}"),
+        }
+    }
+}
+
+/// `state` with builders until it has `len`, all with a key that is a valid point.
+fn add_builders(state: &mut State, len: usize) {
+    let pubkey = state.validators.get(0).unwrap().pubkey;
+    while state.builders.len() < len {
+        let builder = Builder {
+            pubkey,
+            version: 0,
+            execution_address: Address::ZERO,
+            balance: 1,
+            deposit_epoch: 0,
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+        };
+        state.builders.push(builder).unwrap();
+    }
+}
+
+/// After the install, cl-verify holds both registries of the anchor. The same anchor again starts no
+/// second pair of feeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn pubkey_feed_started() {
+    let anchor = Anchor::new(|state| add_builders(state, state.builders.len() + 3));
+    let mut node = Node::valid();
+    let to = ToVerify::new(node.dir.path(), &anchor);
+    let verify = ClVerify::start(&to.socket, &to.link);
+    node.feeds = to.feeds.clone();
+    let installer = node.installer(&anchor);
+    install(&installer, anchor.request()).await.unwrap();
+
+    let validators = anchor.state.validators.len() as u64;
+    let held = to.held().await;
+    assert_eq!(held.validators, validators);
+    assert_eq!(verify.validators(), validators);
+
+    let mut status = to.feeds.status();
+    status.mark_unchanged();
+    install(&installer, anchor.request()).await.unwrap();
+    assert!(
+        !status.has_changed().unwrap(),
+        "the feeds go on as they are"
+    );
+    assert_eq!(to.builders().await, anchor.state.builders.len() as u64);
+}
+
+/// An import after the feeds, with the real cl-verify: it refuses an inline key of an index that it
+/// holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_is_imported_with_the_keys_that_were_fed() {
+    let anchor = Anchor::plain();
+    let mut node = Node::valid();
+    let to = ToVerify::new(node.dir.path(), &anchor);
+    let _verify = ClVerify::start(&to.socket, &to.link);
+    node.feeds = to.feeds.clone();
+    install(&node.installer(&anchor), anchor.request())
+        .await
+        .unwrap();
+    to.held().await;
+    let core = node.cores.lock().unwrap().pop().unwrap();
+    let genesis_ms = u128::from(anchor.genesis.genesis_time) * 1000;
+    let slot_ms = u128::from(anchor.config.slot_duration_ms());
+    let core = core
+        .with_clock(slot_start_clock(genesis_ms, slot_ms))
+        .with_payload_gate(PermitAll)
+        .with_payload_verified(anchor.block_root());
+    let client = BlsClient::new(to.client.clone(), to.link.local());
+    let verifier = Arc::new(client.with_key_feeds(to.feeds.clone()));
+    let (outcome, _) = import_with(core, export_block(1), verifier).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+}
+
+/// The feeds wait for a cl-verify that is not there yet, send a registry of more than one frame, and
+/// send it again to a cl-verify that starts with nothing. They end at the stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_cl_verify_gets_the_whole_registries() {
+    const LEN: usize = 4_097;
+    let anchor = Anchor::plain();
+    let dir = tempfile::tempdir().unwrap();
+    let to = ToVerify::new(dir.path(), &anchor);
+    let mut state = anchor.state.clone();
+    add_builders(&mut state, LEN);
+    let validator = state.validators.get(0).unwrap().clone();
+    while state.validators.len() < LEN {
+        state.validators.push(validator.clone()).unwrap();
+    }
+    to.feeds.start(&Handle::current(), state, 7);
+    for start in ["first", "second"] {
+        let verify = ClVerify::start(&to.socket, &to.link);
+        assert_eq!(to.held().await.validators, LEN as u64, "{start}");
+        assert_eq!(verify.validators(), LEN as u64, "{start}");
+        if start == "second" {
+            assert_eq!(to.builders().await, LEN as u64);
+            to.stop.send(true).unwrap();
+        }
+        verify.stop(&to.socket).await;
+        to.status("cl-verify is gone", |s| {
+            !s.validators_held && !s.builders_held
+        })
+        .await;
     }
 }

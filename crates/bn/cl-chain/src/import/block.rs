@@ -11,8 +11,8 @@
 //!
 //! Each signer goes to cl-verify as a verify.v1 `Signer` of `VERIFY_ORIGIN_IMPORT`: a validator
 //! by its index with its key inline, a builder through [`builder_signer`] with the key of the
-//! state. cl-chain runs no PubkeyFeed client yet, so cl-verify holds no validator key, and the
-//! verify.v1 inline bound (`max(acked, sent)`, both 0) puts each validator key inline. A
+//! state. The client to cl-verify takes out each validator key that the PubkeyFeed sends
+//! ([`BlsClient::with_key_feeds`](crate::verify::client::BlsClient::with_key_feeds)). A
 //! BLS-to-execution change has a key without a registry index, which has no verify.v1 signer:
 //! such a set is no verdict.
 //!

@@ -154,6 +154,14 @@ pub enum BootstrapError {
         /// The root of the block.
         anchor: Root,
     },
+    /// The payload envelope is at another slot than the block.
+    #[error("the payload envelope is at slot {got}, and its block at slot {block}")]
+    OtherPayloadSlot {
+        /// The slot of the payload envelope.
+        got: u64,
+        /// The slot of the block.
+        block: u64,
+    },
     /// The chain has another anchor already.
     #[error("the chain has the anchor {installed} already, and not {got}")]
     OtherAnchor {
@@ -183,6 +191,7 @@ impl BootstrapError {
             | Self::EarlierState { .. }
             | Self::RootMismatch { .. }
             | Self::OtherPayload { .. }
+            | Self::OtherPayloadSlot { .. }
             | Self::OtherAnchor { .. } => ErrorCode::Invalid,
         }
     }

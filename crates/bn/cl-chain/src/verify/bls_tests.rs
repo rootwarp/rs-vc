@@ -51,6 +51,41 @@ fn the_caps_are_the_caps_of_cl_verify() {
     assert_eq!(MAX_BLS_MESSAGE_BYTES, cl_verify::caps::MAX_MESSAGE_BYTES);
 }
 
+/// verify.v1 inline bound: an inline key of an index that cl-verify holds is a contract violation,
+/// and no key goes inline while cl-verify restores its cache.
+#[test]
+fn a_key_goes_inline_only_past_the_registry_that_was_fed() {
+    let inline = |sets: &[BlsSet]| -> Vec<(u64, bool)> {
+        let signers = sets.iter().flat_map(|set| &set.signers);
+        signers
+            .map(|s| (s.validator_index, !s.inline_pubkey.is_empty()))
+            .collect()
+    };
+    let status = |validators_held| FeedStatus {
+        validators: 2,
+        validators_held,
+        builders_held: false,
+    };
+    let held = for_cache(vec![set(3, true)], status(true)).unwrap();
+    assert_eq!(inline(&held), [(0, false), (1, false), (2, true)]);
+    // The index alone is safe before the restore ends: at worst it is UNKNOWN_INDEX.
+    let waiting = for_cache(vec![set(2, true)], status(false)).unwrap();
+    assert_eq!(inline(&waiting), [(0, false), (1, false)]);
+    for not_held in [status(false), FeedStatus::default()] {
+        assert!(for_cache(vec![set(2, true), set(3, true)], not_held).is_err());
+    }
+    // A builder key is compared with the cache and not with its length.
+    let mut builder = set(1, false);
+    builder.signers[0].namespace = KeyNamespace::Builder as i32;
+    builder.signers[0].builder = Some(ethswarm_proto::verify::BuilderSigner {
+        inline: true,
+        pubkey: vec![0xa0; 48],
+        ..Default::default()
+    });
+    let sent = for_cache(vec![builder.clone()], status(true));
+    assert_eq!(sent, Ok(vec![builder]));
+}
+
 #[test]
 fn a_batch_over_256_sets_splits_in_order() {
     let sets: Vec<BlsSet> = (0..600)
