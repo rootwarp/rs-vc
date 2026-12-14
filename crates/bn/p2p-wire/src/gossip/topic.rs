@@ -7,7 +7,7 @@
 //! with a leading zero or a sign, and any name this node does not handle are refused (clients
 //! MUST reject messages with an unknown topic).
 //!
-//! The names are every topic the probe may subscribe, with their Gloas message types
+//! The names are every topic a node may subscribe, with their Gloas message types
 //! (`gloas/p2p-interface.md` "Topics and messages", `fulu/p2p-interface.md`
 //! `data_column_sidecar_{subnet_id}`). Which of them are subscribed is configuration.
 
@@ -33,6 +33,9 @@ const DATA_COLUMN_SIDECAR_PREFIX: &str = "data_column_sidecar_";
 const EXECUTION_PAYLOAD_BID: &str = "execution_payload_bid";
 const EXECUTION_PAYLOAD: &str = "execution_payload";
 const PAYLOAD_ATTESTATION_MESSAGE: &str = "payload_attestation_message";
+const VOLUNTARY_EXIT: &str = "voluntary_exit";
+const PROPOSER_SLASHING: &str = "proposer_slashing";
+const ATTESTER_SLASHING: &str = "attester_slashing";
 
 /// The `Name` part of a topic: what the topic carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +60,12 @@ pub enum GossipKind {
     ExecutionPayload,
     /// `payload_attestation_message`: `PayloadAttestationMessage`.
     PayloadAttestationMessage,
+    /// `voluntary_exit`: `SignedVoluntaryExit`.
+    VoluntaryExit,
+    /// `proposer_slashing`: `ProposerSlashing`.
+    ProposerSlashing,
+    /// `attester_slashing`: `AttesterSlashing`.
+    AttesterSlashing,
 }
 
 impl GossipKind {
@@ -70,6 +79,9 @@ impl GossipKind {
             GossipKind::ExecutionPayloadBid => ObjectKind::SignedExecutionPayloadBid,
             GossipKind::ExecutionPayload => ObjectKind::SignedExecutionPayloadEnvelope,
             GossipKind::PayloadAttestationMessage => ObjectKind::PayloadAttestationMessage,
+            GossipKind::VoluntaryExit => ObjectKind::SignedVoluntaryExit,
+            GossipKind::ProposerSlashing => ObjectKind::ProposerSlashing,
+            GossipKind::AttesterSlashing => ObjectKind::AttesterSlashing,
         }
     }
 
@@ -86,6 +98,9 @@ impl GossipKind {
             EXECUTION_PAYLOAD_BID => GossipKind::ExecutionPayloadBid,
             EXECUTION_PAYLOAD => GossipKind::ExecutionPayload,
             PAYLOAD_ATTESTATION_MESSAGE => GossipKind::PayloadAttestationMessage,
+            VOLUNTARY_EXIT => GossipKind::VoluntaryExit,
+            PROPOSER_SLASHING => GossipKind::ProposerSlashing,
+            ATTESTER_SLASHING => GossipKind::AttesterSlashing,
             _ => {
                 if let Some(id) = name.strip_prefix(BEACON_ATTESTATION_PREFIX) {
                     GossipKind::BeaconAttestation {
@@ -118,6 +133,9 @@ impl fmt::Display for GossipKind {
             GossipKind::ExecutionPayloadBid => f.write_str(EXECUTION_PAYLOAD_BID),
             GossipKind::ExecutionPayload => f.write_str(EXECUTION_PAYLOAD),
             GossipKind::PayloadAttestationMessage => f.write_str(PAYLOAD_ATTESTATION_MESSAGE),
+            GossipKind::VoluntaryExit => f.write_str(VOLUNTARY_EXIT),
+            GossipKind::ProposerSlashing => f.write_str(PROPOSER_SLASHING),
+            GossipKind::AttesterSlashing => f.write_str(ATTESTER_SLASHING),
         }
     }
 }
@@ -256,6 +274,9 @@ pub(crate) mod tests {
             GossipKind::ExecutionPayloadBid,
             GossipKind::ExecutionPayload,
             GossipKind::PayloadAttestationMessage,
+            GossipKind::VoluntaryExit,
+            GossipKind::ProposerSlashing,
+            GossipKind::AttesterSlashing,
         ]
     }
 
@@ -336,14 +357,17 @@ pub(crate) mod tests {
                 ObjectKind::SignedExecutionPayloadBid,
                 ObjectKind::SignedExecutionPayloadEnvelope,
                 ObjectKind::PayloadAttestationMessage,
+                ObjectKind::SignedVoluntaryExit,
+                ObjectKind::ProposerSlashing,
+                ObjectKind::AttesterSlashing,
             ]
         );
     }
 
     #[test]
     fn errors_name_the_offending_part() {
-        let err = parse("/eth2/00000000/voluntary_exit/ssz_snappy").unwrap_err();
-        assert_eq!(err.to_string(), "unknown topic name: \"voluntary_exit\"");
+        let err = parse("/eth2/00000000/bls_to_execution_change/ssz_snappy").unwrap_err();
+        assert_eq!(err.to_string(), "unknown topic name: \"bls_to_execution_change\"");
         assert!(parse("x").unwrap_err().to_string().contains("not an eth2 topic"));
         assert!(parse("/eth2/0000000X/beacon_block/ssz_snappy")
             .unwrap_err()

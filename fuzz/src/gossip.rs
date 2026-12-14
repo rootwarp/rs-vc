@@ -22,10 +22,12 @@
 //!   message the transform accepted.
 //! - `prefilter_beacon_block` runs `Prefilter::prefilter` (`p2p_wire::gossip`) at the last
 //!   millisecond of the clock, where only a slot past the clock is a future slot, and holds the
-//!   result to the snappy transform and to the block decode: a size or snappy REJECT is the error
+//!   result to the snappy transform and to the decode of the topic's object: a size or snappy REJECT is the error
 //!   of the transform, a payload REJECT is a message that does not decode at the fork of its
 //!   digest, and a block that passes re-encodes to the decompressed bytes under the digest of its
 //!   own epoch. That block passes from 500 ms before its slot, and not one millisecond earlier.
+//!   An exit or a slashing re-encodes to the decompressed bytes too, and the clock does not
+//!   matter.
 //!
 //! The caps are the probe's: `TopicCaps::from_config` of the mainnet preset on the pinned
 //! Sepolia config (computed once; no network-config code runs on the input), so each digest is
@@ -37,7 +39,6 @@ use cl_p2p::gossip::config::{message_id as gossipsub_message_id, seen_ttl};
 use cl_p2p::gossip::{GossipConfig, WireTransform};
 use consensus_types::caps::{NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE};
 use consensus_types::codec::{decode_for, Object};
-use consensus_types::forked::SignedBeaconBlock;
 use consensus_types::{EthSpec, ForkName};
 use libp2p::gossipsub::{DataTransform, RawMessage, TopicHash};
 use network_config::digest::{digest_schedule, DigestInputs};
@@ -268,23 +269,40 @@ pub fn prefilter_beacon_block(input: &[u8]) {
             );
             block.slot()
         }
+        Ok(operation) => {
+            let ssz = match &operation {
+                Decoded::VoluntaryExit(exit) => exit.as_ssz_bytes(),
+                Decoded::ProposerSlashing(slashing) => slashing.as_ssz_bytes(),
+                Decoded::AttesterSlashing(slashing) => slashing.as_ssz_bytes(),
+                Decoded::BeaconBlock(_) => unreachable!("the arm above"),
+            };
+            assert!(
+                inner.ok() == Some(ssz),
+                "the operation re-encodes to other bytes"
+            );
+            assert_eq!(
+                g.prefilter.prefilter(topic, data, 0),
+                Ok(operation),
+                "the clock changes the result of an operation"
+            );
+            return;
+        }
         Err(PreVerdict::Reject(PreReject::Data(e))) => {
             assert_eq!(inner, Err(e), "REJECT of data the transform accepts");
             return;
         }
         Err(PreVerdict::Reject(PreReject::Payload(_))) => {
             let ssz = inner.expect("a payload is decompressed data");
-            let digest = GossipTopic::parse(topic)
-                .expect("a served topic")
-                .fork_digest;
+            let GossipTopic { fork_digest, kind } =
+                GossipTopic::parse(topic).expect("a served topic");
             let (_, fork, _) = g
                 .digests
                 .iter()
-                .find(|(d, _, _)| *d == digest)
+                .find(|(d, _, _)| *d == fork_digest)
                 .expect("a scheduled digest");
             assert!(
-                SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&ssz, *fork).is_err(),
-                "REJECT of a block that decodes"
+                decode_for::<E>(kind.object_kind(), *fork, &g.network, &ssz).is_err(),
+                "REJECT of an object that decodes"
             );
             return;
         }

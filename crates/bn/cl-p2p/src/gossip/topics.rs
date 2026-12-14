@@ -255,7 +255,10 @@ mod tests {
     #[test]
     fn a_list_is_refused_whole() {
         for (text, want) in [
-            ("topics = [\"voluntary_exit\"]", "unknown topic name"),
+            (
+                "topics = [\"bls_to_execution_change\"]",
+                "unknown topic name",
+            ),
             ("topics = [\"beacon_attestation_64\"]", "bad subnet id"),
             ("topics = [\"data_column_sidecar_01\"]", "bad subnet id"),
             ("topics = [\"beacon_block/x\"]", "not an eth2 topic"),

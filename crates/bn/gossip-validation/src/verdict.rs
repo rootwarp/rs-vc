@@ -4,6 +4,7 @@
 use crate::seen::SeenKey;
 use consensus_types::primitives::{BuilderIndex, Epoch, Hash32, Root, Slot, ValidatorIndex};
 use consensus_types::signing::SignatureSet;
+use state_transition::StfError;
 
 /// The verdict of a gossip message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +170,20 @@ pub enum IgnoreReason {
         /// `block.slot`.
         slot: Slot,
     },
+    /// A valid voluntary exit of this validator is already seen.
+    VoluntaryExitAlreadySeen(ValidatorIndex),
+    /// The epoch of the voluntary exit is in the future, with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`.
+    FutureEpoch(Epoch),
+    /// The validator of the voluntary exit already exits (`exit_epoch` is set).
+    ExitAlreadyInitiated(ValidatorIndex),
+    /// A valid proposer slashing of this proposer is already seen.
+    ProposerSlashingAlreadySeen(ValidatorIndex),
+    /// Each validator that is in both attestations of the attester slashing is already seen in a
+    /// valid one, or no validator is in both.
+    AttesterSlashingAlreadySeen,
+    /// A check of an operation failed in a way that proves nothing against it
+    /// ([`StfError::proves_invalid`]).
+    NotChecked(StfError),
 }
 
 /// A kind of operation that `verify_block_body_operation_limits` bounds.
@@ -324,4 +339,7 @@ pub enum RejectReason {
         /// `parent_state.latest_block_hash`.
         expected: Hash32,
     },
+    /// The voluntary exit or the slashing fails this check of the state transition on the head
+    /// state.
+    InvalidOperation(StfError),
 }

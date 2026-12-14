@@ -59,6 +59,9 @@ struct DigestCaps {
     execution_payload_bid: Option<usize>,
     execution_payload: Option<usize>,
     payload_attestation_message: Option<usize>,
+    voluntary_exit: Option<usize>,
+    proposer_slashing: Option<usize>,
+    attester_slashing: Option<usize>,
 }
 
 impl DigestCaps {
@@ -80,6 +83,9 @@ impl DigestCaps {
             execution_payload_bid: cap(ObjectKind::SignedExecutionPayloadBid),
             execution_payload: cap(ObjectKind::SignedExecutionPayloadEnvelope),
             payload_attestation_message: cap(ObjectKind::PayloadAttestationMessage),
+            voluntary_exit: cap(ObjectKind::SignedVoluntaryExit),
+            proposer_slashing: cap(ObjectKind::ProposerSlashing),
+            attester_slashing: cap(ObjectKind::AttesterSlashing),
         }
     }
 
@@ -92,6 +98,9 @@ impl DigestCaps {
             GossipKind::ExecutionPayloadBid => self.execution_payload_bid,
             GossipKind::ExecutionPayload => self.execution_payload,
             GossipKind::PayloadAttestationMessage => self.payload_attestation_message,
+            GossipKind::VoluntaryExit => self.voluntary_exit,
+            GossipKind::ProposerSlashing => self.proposer_slashing,
+            GossipKind::AttesterSlashing => self.attester_slashing,
         }
     }
 
@@ -107,6 +116,9 @@ impl DigestCaps {
             payload_attestation_message: self
                 .payload_attestation_message
                 .max(other.payload_attestation_message),
+            voluntary_exit: self.voluntary_exit.max(other.voluntary_exit),
+            proposer_slashing: self.proposer_slashing.max(other.proposer_slashing),
+            attester_slashing: self.attester_slashing.max(other.attester_slashing),
         }
     }
 }
@@ -333,10 +345,10 @@ mod tests {
     #[test]
     fn an_unknown_topic_is_refused_before_the_data_is_read() {
         let t = transform();
-        let topic = "/eth2/00000000/voluntary_exit/ssz_snappy";
+        let topic = "/eth2/00000000/bls_to_execution_change/ssz_snappy";
         assert_eq!(
             t.inbound(topic, &[0xff; 4]),
-            Err(TransformError::Topic(TopicError::UnknownName("voluntary_exit".into())))
+            Err(TransformError::Topic(TopicError::UnknownName("bls_to_execution_change".into())))
         );
         assert!(matches!(t.outbound(topic, b"x"), Err(TransformError::Topic(_))));
     }

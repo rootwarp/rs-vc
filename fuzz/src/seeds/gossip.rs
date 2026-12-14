@@ -15,6 +15,8 @@ use super::{Seed, VectorBlock, OVER_4GIB, VECTOR_PREFIX};
 use crate::gossip::{gossip_digests, gossip_first_slot, topic_caps};
 use crate::{message_input, E};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
+use consensus_types::common::{AttestationData, Checkpoint};
+use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
 use p2p_wire::gossip::{GossipKind, GossipTopic};
 use p2p_wire::rpc::codec::encode_varint;
 use p2p_wire::testkit;
@@ -74,7 +76,8 @@ pub fn all(seeds: &mut Vec<Seed>, vector_blocks: &[VectorBlock]) {
 }
 
 /// The `prefilter_beacon_block` seeds: a block at the first slot of each digest, then one message
-/// for each check that can refuse it. Each other target has its blocks at slots before Fulu.
+/// for each check that can refuse it, then an exit and two slashings. Each other target has its
+/// blocks at slots before Fulu.
 fn prefilter_seeds() -> Vec<(String, Vec<u8>)> {
     let gloas = topic(digest(3), GossipKind::BeaconBlock);
     let first = gossip_first_slot(3);
@@ -96,7 +99,7 @@ fn prefilter_seeds() -> Vec<(String, Vec<u8>)> {
     for (name, text, data) in [
         (
             "topic-unknown-name",
-            "/eth2/669e6c11/voluntary_exit/ssz_snappy".to_owned(),
+            "/eth2/669e6c11/bls_to_execution_change/ssz_snappy".to_owned(),
             compress(&valid),
         ),
         (
@@ -126,7 +129,53 @@ fn prefilter_seeds() -> Vec<(String, Vec<u8>)> {
     ] {
         out.push((name.to_owned(), message_input(&text, &data)));
     }
+    let attester_slashing = attester_slashing();
+    for (name, kind, ssz) in [
+        ("exit", GossipKind::VoluntaryExit, &[1; 112][..]),
+        (
+            "proposer-slashing",
+            GossipKind::ProposerSlashing,
+            &[1; 416][..],
+        ),
+        (
+            "attester-slashing",
+            GossipKind::AttesterSlashing,
+            &attester_slashing[..],
+        ),
+    ] {
+        let text = topic(digest(3), kind);
+        for (shape, ssz) in [("valid", ssz), ("truncated", &ssz[..ssz.len() - 1])] {
+            out.push((
+                format!("{name}-{shape}"),
+                message_input(&text, &compress(ssz)),
+            ));
+        }
+    }
     out
+}
+
+/// The SSZ of a slashing of two attestations, each by the validators 2 and 5.
+fn attester_slashing() -> Vec<u8> {
+    let checkpoint = Checkpoint {
+        epoch: 1,
+        root: Default::default(),
+    };
+    let attestation = IndexedAttestation::<E> {
+        attesting_indices: vec![2, 5].try_into().expect("two indices"),
+        data: AttestationData {
+            slot: 32,
+            index: 0,
+            beacon_block_root: Default::default(),
+            source: checkpoint.clone(),
+            target: checkpoint,
+        },
+        signature: [2; 96],
+    };
+    AttesterSlashing {
+        attestation_1: attestation.clone(),
+        attestation_2: attestation,
+    }
+    .as_ssz_bytes()
 }
 
 /// The `n`th digest of the Sepolia schedule: 0 Fulu, 1 and 2 its BPO digests, 3 Gloas.
@@ -229,7 +278,7 @@ fn messages() -> Vec<(String, Vec<u8>)> {
         ),
         (
             "topic-unknown-name".to_owned(),
-            "/eth2/669e6c11/voluntary_exit/ssz_snappy".to_owned(),
+            "/eth2/669e6c11/bls_to_execution_change/ssz_snappy".to_owned(),
             compress(b"x"),
         ),
         (

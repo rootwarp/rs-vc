@@ -7,6 +7,9 @@
 //!   `validate_execution_payload_envelope_gossip`.
 //! - `gossip_payload_attestation_message` (topic `payload_attestation_message`):
 //!   `validate_payload_attestation_message_gossip`.
+//! - `gossip_voluntary_exit`, `gossip_proposer_slashing` and `gossip_attester_slashing` (the topics
+//!   `voluntary_exit`, `proposer_slashing` and `attester_slashing`): the functions of
+//!   `gossip_validation::ops`.
 //!
 //! A case holds `meta.yaml`, `state.ssz_snappy` (the anchor state), the block and message files
 //! that `meta.yaml` names, an optional `config.yaml` and `manifest.yaml` (the suite checks it).
@@ -25,7 +28,7 @@
 //!    post-state of it. `finalized_checkpoint` replaces the finalized checkpoint of the store.
 //! 3. validates each message in order with one `Seen`. The signature sets of a pending verdict
 //!    go to the in-process BLS backend with the keys of the post-state of the block (an
-//!    envelope) or of the head state (a payload attestation message), or to no check for
+//!    envelope) or of the head state (each other topic), or to no check for
 //!    `bls_setting: 2`, and `Seen::resolve` gives the verdict. Its category must be `expected`:
 //!    `valid` is ACCEPT, `ignore` IGNORE, `reject` REJECT. The format makes `reason`
 //!    informational, so the runner does not compare it.
@@ -33,7 +36,7 @@
 //! Each input that the runner does not give fails the case: an unknown key of `meta.yaml`, of a
 //! `blocks` or `messages` entry or of `finalized_checkpoint`, `payload_status`, a non-empty
 //! `seen_partial_data_column_headers`, `subnet_id`, `column_index` and `group_id`, and
-//! `current_time_ms` for an envelope, whose validation takes no time. Thus a case that needs
+//! `current_time_ms` for an envelope or a slashing, whose validation takes no time. Thus a case that needs
 //! more than the runner does cannot pass.
 //!
 //! An envelope whose payload withdrawals or execution request lists are longer than the bounds
@@ -42,7 +45,9 @@
 //! lets a client check the conditions in any order, and the vectors fail only that condition. A
 //! block past a limit of `verify_block_body_operation_limits` is the same.
 
-use crate::bls_backend::{backend_for, blob_schedule, bls_setting, Bls, StateKeys};
+use crate::bls_backend::{
+    backend_for, blob_schedule, bls_setting, capella_fork_version, Bls, StateKeys,
+};
 use crate::config::ForkEpoch;
 use crate::coverage::Reads;
 use crate::fixture;
@@ -66,8 +71,9 @@ use consensus_types::primitives::{
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use fork_choice::{get_forkchoice_store, on_execution_payload_envelope, on_tick, Store};
 use gossip_validation::{
-    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip,
-    validate_payload_attestation_message_gossip, verify_block_limits,
+    validate_attester_slashing_gossip, validate_beacon_block_gossip,
+    validate_execution_payload_envelope_gossip, validate_payload_attestation_message_gossip,
+    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, verify_block_limits,
     verify_execution_requests_limits, verify_withdrawals_limit, BodyOperationCounts, RejectReason,
     RequestCounts, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
@@ -81,17 +87,19 @@ use tree_hash::TreeHash;
 use yaml_rust2::Yaml;
 
 /// The Gloas gossip handler directories that this runner runs.
-pub const RUNNABLE: [&str; 3] = [
+pub const RUNNABLE: [&str; 6] = [
+    "gossip_attester_slashing",
     "gossip_beacon_block",
     "gossip_execution_payload_envelope",
     "gossip_payload_attestation_message",
+    "gossip_proposer_slashing",
+    "gossip_voluntary_exit",
 ];
 
 /// The Gloas gossip handler directories of v1.7.0-beta.4 that this runner does not run, and
 /// that `testing/skip.toml` must skip: `crates/gossip-validation` has no validation of their
 /// topics.
-pub const NOT_RUN: [&str; 12] = [
-    "gossip_attester_slashing",
+pub const NOT_RUN: [&str; 9] = [
     "gossip_beacon_aggregate_and_proof",
     "gossip_beacon_attestation",
     "gossip_bls_to_execution_change",
@@ -99,10 +107,8 @@ pub const NOT_RUN: [&str; 12] = [
     "gossip_execution_payload_bid",
     "gossip_partial_data_column_sidecar",
     "gossip_proposer_preferences",
-    "gossip_proposer_slashing",
     "gossip_sync_committee_contribution_and_proof",
     "gossip_sync_committee_message",
-    "gossip_voluntary_exit",
 ];
 
 /// Whether this runner runs a Gloas gossip handler directory. `Err` for a directory that it
@@ -201,6 +207,9 @@ enum Topic {
     BeaconBlock,
     ExecutionPayload,
     PayloadAttestationMessage,
+    VoluntaryExit,
+    ProposerSlashing,
+    AttesterSlashing,
 }
 
 impl Topic {
@@ -209,6 +218,9 @@ impl Topic {
             "gossip_beacon_block" => Ok(Self::BeaconBlock),
             "gossip_execution_payload_envelope" => Ok(Self::ExecutionPayload),
             "gossip_payload_attestation_message" => Ok(Self::PayloadAttestationMessage),
+            "gossip_voluntary_exit" => Ok(Self::VoluntaryExit),
+            "gossip_proposer_slashing" => Ok(Self::ProposerSlashing),
+            "gossip_attester_slashing" => Ok(Self::AttesterSlashing),
             other => Err(format!("no gossip runner for handler {other}")),
         }
     }
@@ -219,6 +231,9 @@ impl Topic {
             Self::BeaconBlock => "beacon_block",
             Self::ExecutionPayload => "execution_payload",
             Self::PayloadAttestationMessage => "payload_attestation_message",
+            Self::VoluntaryExit => "voluntary_exit",
+            Self::ProposerSlashing => "proposer_slashing",
+            Self::AttesterSlashing => "attester_slashing",
         }
     }
 }
@@ -575,20 +590,34 @@ fn validate<E: Preset>(
         (Topic::PayloadAttestationMessage, Some(time)) => {
             let message: PayloadAttestationMessage = object(reads, case, name)?;
             let epoch = setup.gloas_fork_epoch;
-            match validate_payload_attestation_message_gossip(seen, store, &message, time, epoch) {
-                Verdict::Pending { bls_sets, seen_key } => {
-                    let state = store.head_state().ok_or("the store has no head state")?;
-                    let keys = StateKeys::new(state);
-                    let signatures = backend_for(setup.bls, &keys).verify_signature_sets(&bls_sets);
-                    seen.resolve(seen_key, signatures)
-                }
-                verdict => verdict,
-            }
+            let verdict =
+                validate_payload_attestation_message_gossip(seen, store, &message, time, epoch);
+            resolve_with_head_keys(setup, seen, verdict)?
         }
-        (Topic::ExecutionPayload, Some(_)) => {
-            return Err("current_time_ms: the execution_payload topic takes no time".into())
+        (Topic::VoluntaryExit, Some(time)) => {
+            let exit: SignedVoluntaryExit = object(reads, case, name)?;
+            let capella = capella_fork_version(&case.key.preset)?;
+            let verdict = validate_voluntary_exit_gossip(seen, store, &exit, time, capella);
+            resolve_with_head_keys(setup, seen, verdict)?
         }
-        (Topic::BeaconBlock | Topic::PayloadAttestationMessage, None) => {
+        (Topic::ProposerSlashing, None) => {
+            let slashing: ProposerSlashing = object(reads, case, name)?;
+            let verdict = validate_proposer_slashing_gossip(seen, store, &slashing);
+            resolve_with_head_keys(setup, seen, verdict)?
+        }
+        (Topic::AttesterSlashing, None) => {
+            let slashing: AttesterSlashing<E> = object(reads, case, name)?;
+            let verdict = validate_attester_slashing_gossip(seen, store, &slashing);
+            resolve_with_head_keys(setup, seen, verdict)?
+        }
+        (
+            topic @ (Topic::ExecutionPayload | Topic::ProposerSlashing | Topic::AttesterSlashing),
+            Some(_),
+        ) => {
+            let topic = topic.name();
+            return Err(format!("current_time_ms: the {topic} topic takes no time"));
+        }
+        (Topic::BeaconBlock | Topic::PayloadAttestationMessage | Topic::VoluntaryExit, None) => {
             return Err("missing `current_time_ms`".into())
         }
     };
@@ -623,17 +652,26 @@ fn block_verdict<E: Preset>(
         }
     };
     let (store, blobs) = (&setup.store, &*setup.blob_schedule);
-    Ok(
-        match validate_beacon_block_gossip(seen, store, &signed, time, blobs) {
-            Verdict::Pending { bls_sets, seen_key } => {
-                let state = store.head_state().ok_or("the store has no head state")?;
-                let keys = StateKeys::new(state);
-                let signatures = backend_for(setup.bls, &keys).verify_signature_sets(&bls_sets);
-                seen.resolve(seen_key, signatures)
-            }
-            verdict => verdict,
-        },
-    )
+    let verdict = validate_beacon_block_gossip(seen, store, &signed, time, blobs);
+    resolve_with_head_keys(setup, seen, verdict)
+}
+
+/// `verdict`, after `Seen::resolve` with the keys of the head state for a pending one.
+fn resolve_with_head_keys<E: Preset>(
+    setup: &Setup<E>,
+    seen: &mut Seen,
+    verdict: Verdict,
+) -> Result<Verdict, String> {
+    let Verdict::Pending { bls_sets, seen_key } = verdict else {
+        return Ok(verdict);
+    };
+    let state = setup
+        .store
+        .head_state()
+        .ok_or("the store has no head state")?;
+    let keys = StateKeys::new(state);
+    let signatures = backend_for(setup.bls, &keys).verify_signature_sets(&bls_sets);
+    Ok(seen.resolve(seen_key, signatures))
 }
 
 /// The verdict of the envelope of the file `name`, after `Seen::resolve` for a pending verdict.
@@ -804,7 +842,8 @@ mod tests {
     use crate::fork_choice::MINIMAL_SLOT_DURATION_MS;
     use crate::plan::{CaseFile, CaseKey};
     use consensus_types::gloas::{
-        ExecutionPayload, ExecutionPayloadEnvelope, PayloadAttestationData, WithdrawalRequest,
+        ExecutionPayload, ExecutionPayloadEnvelope, PayloadAttestationData, VoluntaryExit,
+        WithdrawalRequest,
     };
     use consensus_types::primitives::BLSPubkey;
     use consensus_types::signing::{
@@ -1163,6 +1202,36 @@ mod tests {
         assert!(err.contains("current_time_ms"), "{err}");
     }
 
+    /// An exit needs its time, and a slashing takes none.
+    #[test]
+    fn an_operation_case_has_a_time_only_for_an_exit() {
+        let mut case = CaseDir::new();
+        let exit = SignedVoluntaryExit {
+            message: VoluntaryExit {
+                epoch: 0,
+                validator_index: 64,
+            },
+            signature: [0; 96],
+        };
+        let slashing = ProposerSlashing::from_ssz_bytes(&[0; 416]).unwrap();
+        let exit = case.object("voluntary_exit", &exit);
+        let slashing = case.object("proposer_slashing", &slashing);
+        let time = format!(", current_time_ms: {}", time_at(1));
+        for (topic, name, good, bad) in [
+            ("voluntary_exit", exit, &*time, ""),
+            ("proposer_slashing", slashing, "", &*time),
+        ] {
+            let mut run = |extra: &str| {
+                let message = format!("- {{message: {name}, expected: reject{extra}}}");
+                let meta = format!("topic: {topic}\n{}messages:\n{message}\n", blocks(""));
+                case.run(&format!("gossip_{topic}"), &meta)
+            };
+            assert_eq!(run(good), Ok(()), "{topic}");
+            let err = run(bad).unwrap_err();
+            assert!(err.contains("current_time_ms"), "{topic}: {err}");
+        }
+    }
+
     /// The `BLOB_SCHEDULE` of the case replaces the one of the preset, whose limit is 9.
     #[test]
     fn a_block_case_takes_the_blob_schedule_of_its_config() {
@@ -1222,10 +1291,10 @@ mod tests {
         );
         let err = run(
             &Reads::default(),
-            &CaseDir::new().case("minimal", "gossip_voluntary_exit"),
+            &CaseDir::new().case("minimal", "gossip_sync_committee_message"),
         )
         .unwrap_err();
-        assert!(err.contains("gossip_voluntary_exit"), "{err}");
+        assert!(err.contains("gossip_sync_committee_message"), "{err}");
         let err = run(&Reads::default(), &CaseDir::new().case("general", ENVELOPE)).unwrap_err();
         assert!(err.contains("general"), "{err}");
     }

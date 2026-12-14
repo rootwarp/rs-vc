@@ -7,8 +7,13 @@
 //!
 //! # Bounds
 //!
-//! The spec does not prune `Seen`, so its sets grow for as long as the node runs. Here the
-//! block keys have the bounds of [`crate::beacon_block`], and two parts of `Seen` have bounds by
+//! The spec does not prune `Seen`, so its sets grow for as long as the node runs. The three sets
+//! of [`crate::ops`] hold validator indices. An index goes in only with a valid signature of that
+//! validator of the registry, so no set has more entries than the registry, whatever a peer sends.
+//! Nothing prunes them: without its index, a late copy of a slashing that is already in the chain
+//! is REJECT, and the peer that sends it can be honest.
+//!
+//! The block keys have the bounds of [`crate::beacon_block`], and two parts of `Seen` have bounds by
 //! slot:
 //!
 //! - the envelope keys (`seen.execution_payload_envelopes`), with the payloads of their
@@ -122,6 +127,12 @@ pub struct Seen {
     /// The oldest slot of the block keys: the floor. It only increases, and the keys of the
     /// slots before it are removed.
     min_beacon_block_slot: Slot,
+    /// `seen.voluntary_exit_indices`.
+    voluntary_exit_indices: HashSet<ValidatorIndex>,
+    /// `seen.proposer_slashing_indices`.
+    proposer_slashing_indices: HashSet<ValidatorIndex>,
+    /// `seen.attester_slashing_indices`.
+    attester_slashing_indices: HashSet<ValidatorIndex>,
 }
 
 /// The envelope keys of one slot, and the payloads of their envelopes.
@@ -185,6 +196,12 @@ enum Key {
         /// verdict of a block with a valid signature, and the key is not added.
         after_signature: Result<(), Failure>,
     },
+    /// The validator of a voluntary exit.
+    VoluntaryExit(ValidatorIndex),
+    /// The proposer of a proposer slashing.
+    ProposerSlashing(ValidatorIndex),
+    /// The validators that are in both attestations of an attester slashing.
+    AttesterSlashing(Vec<ValidatorIndex>),
 }
 
 impl SeenKey {
@@ -243,9 +260,51 @@ impl SeenKey {
             after_signature,
         })
     }
+
+    /// The key of a voluntary exit of `validator_index`, an index of the registry.
+    pub(crate) fn voluntary_exit(validator_index: ValidatorIndex) -> Self {
+        Self(Key::VoluntaryExit(validator_index))
+    }
+
+    /// The key of a slashing of `proposer_index`, an index of the registry.
+    pub(crate) fn proposer_slashing(proposer_index: ValidatorIndex) -> Self {
+        Self(Key::ProposerSlashing(proposer_index))
+    }
+
+    /// The key of an attester slashing whose attestations both have `slashable_indices`, each an
+    /// index of the registry.
+    pub(crate) fn attester_slashing(slashable_indices: Vec<ValidatorIndex>) -> Self {
+        Self(Key::AttesterSlashing(slashable_indices))
+    }
 }
 
 impl Seen {
+    /// `validator_index in seen.voluntary_exit_indices`.
+    pub fn has_voluntary_exit(&self, validator_index: ValidatorIndex) -> bool {
+        self.voluntary_exit_indices.contains(&validator_index)
+    }
+
+    /// `proposer_index in seen.proposer_slashing_indices`.
+    pub fn has_proposer_slashing(&self, proposer_index: ValidatorIndex) -> bool {
+        self.proposer_slashing_indices.contains(&proposer_index)
+    }
+
+    /// `validator_index in seen.attester_slashing_indices`.
+    pub fn has_attester_slashing(&self, validator_index: ValidatorIndex) -> bool {
+        self.attester_slashing_indices.contains(&validator_index)
+    }
+
+    /// `true` if no index of `slashable_indices` is new to `seen.attester_slashing_indices`, also
+    /// for no index at all.
+    pub(crate) fn has_attester_slashing_of_all(
+        &self,
+        slashable_indices: &[ValidatorIndex],
+    ) -> bool {
+        slashable_indices
+            .iter()
+            .all(|&index| self.has_attester_slashing(index))
+    }
+
     /// `(slot, proposer_index) in seen.proposer_slots`.
     pub fn has_beacon_block(&self, slot: Slot, proposer_index: ValidatorIndex) -> bool {
         self.proposer_slots.contains(&(slot, proposer_index))
@@ -477,7 +536,7 @@ impl Seen {
 
     /// Adds the key of a fully valid message ("Mark this envelope as seen and store its
     /// payload", L881-883; "Mark this payload_attestation as seen", L952-953; "Mark this block
-    /// as seen", L668-669). Only
+    /// as seen", L668-669; and the last step of each function of [`crate::ops`]). Only
     /// [`Seen::resolve`] calls it, after a valid signature.
     fn commit(&mut self, SeenKey(key): SeenKey) -> Verdict {
         match key {
@@ -608,6 +667,28 @@ impl Seen {
                     let oldest = self.proposer_slots.first().map_or(slot, |key| key.0);
                     self.prune_beacon_blocks_before(oldest.saturating_add(1));
                 }
+                Verdict::Accept
+            }
+            // Another copy can have accepted after the check.
+            Key::VoluntaryExit(index) => {
+                if self.voluntary_exit_indices.insert(index) {
+                    Verdict::Accept
+                } else {
+                    Verdict::Ignore(IgnoreReason::VoluntaryExitAlreadySeen(index))
+                }
+            }
+            Key::ProposerSlashing(index) => {
+                if self.proposer_slashing_indices.insert(index) {
+                    Verdict::Accept
+                } else {
+                    Verdict::Ignore(IgnoreReason::ProposerSlashingAlreadySeen(index))
+                }
+            }
+            Key::AttesterSlashing(indices) => {
+                if self.has_attester_slashing_of_all(&indices) {
+                    return Verdict::Ignore(IgnoreReason::AttesterSlashingAlreadySeen);
+                }
+                self.attester_slashing_indices.extend(indices);
                 Verdict::Accept
             }
         }

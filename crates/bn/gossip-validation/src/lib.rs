@@ -6,8 +6,12 @@
 //!   [`validate_execution_payload_envelope_gossip`] (L811-885).
 //! - [`payload_attestation`]: the `payload_attestation_message` topic,
 //!   [`validate_payload_attestation_message_gossip`] (L891-954).
+//! - [`ops`]: the `voluntary_exit`, `proposer_slashing` and `attester_slashing` topics,
+//!   [`validate_voluntary_exit_gossip`], [`validate_proposer_slashing_gossip`] and
+//!   [`validate_attester_slashing_gossip`].
 //! - [`seen`]: the spec's `Seen` (L188-219), for the topics of this crate, with bounds by slot
-//!   on the envelope keys and payloads, on the payload attestation keys and on the block keys.
+//!   on the envelope keys and payloads, on the payload attestation keys and on the block keys, and
+//!   with at most one entry for each validator in each set of [`ops`].
 //! - [`verdict`]: the [`Verdict`] of a message, and why it is IGNORE or REJECT.
 //!
 //! The crate does no I/O and links no BLS library. A validation function runs each check that
@@ -24,6 +28,7 @@
 
 pub mod beacon_block;
 pub mod execution_payload;
+pub mod ops;
 pub mod payload_attestation;
 pub mod seen;
 pub mod verdict;
@@ -34,6 +39,10 @@ pub use beacon_block::{
 pub use execution_payload::{
     validate_execution_payload_envelope_gossip, verify_execution_requests_limits,
     verify_withdrawals_limit, RequestCounts,
+};
+pub use ops::{
+    validate_attester_slashing_gossip, validate_proposer_slashing_gossip,
+    validate_voluntary_exit_gossip,
 };
 pub use payload_attestation::{
     is_current_slot, oldest_current_slot, validate_payload_attestation_message_gossip,

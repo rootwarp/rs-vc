@@ -7,8 +7,7 @@
 //! - [`transform`]: the snappy block decompression of a message's `data`, bounded by the topic's
 //!   SSZ cap ([`TopicCaps`]) before anything is decompressed.
 //! - [`message_id`]: the Altair `message-id`.
-//! - [`prefilter`]: the checks of a message that need no chain state, with the bounded block
-//!   decode.
+//! - [`prefilter`]: the checks of a message that need no chain state, with the bounded decode.
 //!
 //! `cl-p2p` adapts these to gossipsub (its `DataTransform` and `message_id_fn`).
 
@@ -75,6 +74,10 @@ fn b9_topics() {
             GossipKind::DataColumnSidecar { subnet_id: 127 },
             gloas(ObjectKind::DataColumnSidecar),
         ),
+        ("voluntary_exit", GossipKind::VoluntaryExit, 112),
+        ("proposer_slashing", GossipKind::ProposerSlashing, 416),
+        // MAX_ATTESTER_SLASHING_SIZE (gloas/p2p-interface.md L77).
+        ("attester_slashing", GossipKind::AttesterSlashing, 2_097_616),
     ];
     for (name, kind, cap) in table {
         let text = format!("/eth2/1234abcd/{name}/ssz_snappy");
@@ -114,7 +117,7 @@ fn topic_roundtrip() {
         assert!(matches!(GossipTopic::parse(upper), Err(TopicError::ForkDigest(_))), "{upper}");
     }
     for unknown in [
-        "/eth2/ab0100ff/voluntary_exit/ssz_snappy",
+        "/eth2/ab0100ff/bls_to_execution_change/ssz_snappy",
         "/eth2/ab0100ff/beacon_blocks/ssz_snappy",
         "/eth2/ab0100ff/Beacon_block/ssz_snappy",
         "/eth2/ab0100ff//ssz_snappy",

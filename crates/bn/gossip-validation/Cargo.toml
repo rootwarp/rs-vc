@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_block, execution_payload and payload_attestation_message topics. No I/O and no BLS: a signature leaves as a signature set."
+description = "Gloas gossip validation as pure functions of a Seen set and the fork-choice store: the beacon_block, execution_payload, payload_attestation_message, voluntary_exit, proposer_slashing and attester_slashing topics. No I/O and no BLS: a signature leaves as a signature set."
 
 [lints]
 workspace = true

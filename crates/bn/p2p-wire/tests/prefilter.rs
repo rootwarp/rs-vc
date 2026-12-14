@@ -2,7 +2,9 @@
 
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::codec::DecodeError;
+use consensus_types::common::{AttestationData, Checkpoint, SignedVoluntaryExit, VoluntaryExit};
 use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
 use consensus_types::{EthSpec, ForkName, Mainnet};
 use network_config::digest::{compute_fork_digest, digest_schedule, DigestInputs};
 use network_config::{ChainConfig, Genesis, Network};
@@ -93,8 +95,8 @@ fn valid_blocks_pass_under_the_digest_of_their_slot() {
         let last = if n == 3 { first_slot(3) + 1 } else { first_slot(n + 1) - 1 };
         for slot in [first_slot(n), last] {
             let ssz = block(n, slot);
-            let Decoded::BeaconBlock(got) =
-                check(&block_topic(n), &compress(&ssz), time_at(slot)).unwrap();
+            let got = check(&block_topic(n), &compress(&ssz), time_at(slot)).unwrap();
+            let Decoded::BeaconBlock(got) = got else { panic!("{got:?}") };
             assert_eq!(got.fork_name(), net().schedule[n].fork, "{n} at {slot}");
             assert_eq!((got.slot(), got.as_ssz_bytes()), (slot, ssz), "{n} at {slot}");
         }
@@ -222,7 +224,7 @@ fn unserved_topics_ignored_unread() {
     for topic in [
         "",
         "/eth2/669E6C11/beacon_block/ssz_snappy",
-        "/eth2/669e6c11/voluntary_exit/ssz_snappy",
+        "/eth2/669e6c11/bls_to_execution_change/ssz_snappy",
         &off_schedule.to_string(),
         &topic(2, GossipKind::ExecutionPayload),
     ] {
@@ -236,6 +238,94 @@ fn unserved_topics_ignored_unread() {
             "{kind:?}"
         );
     }
+}
+
+/// A message of each operation topic, with its SSZ: an exit from epoch 7 and two slashings with
+/// slots before Fulu.
+fn operations() -> [(GossipKind, Vec<u8>); 3] {
+    let exit = SignedVoluntaryExit {
+        message: VoluntaryExit { epoch: 7, validator_index: 5 },
+        signature: [1; 96],
+    };
+    let checkpoint = Checkpoint { epoch: 1, root: Default::default() };
+    let attestation = IndexedAttestation::<E> {
+        attesting_indices: vec![2, 5].try_into().unwrap(),
+        data: AttestationData {
+            slot: 32,
+            index: 0,
+            beacon_block_root: Default::default(),
+            source: checkpoint.clone(),
+            target: checkpoint,
+        },
+        signature: [2; 96],
+    };
+    let slashing =
+        AttesterSlashing { attestation_1: attestation.clone(), attestation_2: attestation };
+    [
+        (GossipKind::VoluntaryExit, exit.as_ssz_bytes()),
+        (GossipKind::ProposerSlashing, vec![3; 416]),
+        (GossipKind::AttesterSlashing, slashing.as_ssz_bytes()),
+    ]
+}
+
+/// An operation decodes as the fork of the topic digest, under each digest and at any time: no
+/// epoch and no slot in it selects a fork.
+#[test]
+fn operations_decode_by_the_fork_of_the_topic_digest() {
+    for (n, inputs) in net().schedule.iter().enumerate() {
+        for (kind, ssz) in operations() {
+            for now in [0, time_at(first_slot(n)), u64::MAX] {
+                let got = check(&topic(n, kind), &compress(&ssz), now).unwrap();
+                let (got_kind, bytes) = match &got {
+                    Decoded::VoluntaryExit(exit) => {
+                        (GossipKind::VoluntaryExit, exit.as_ssz_bytes())
+                    }
+                    Decoded::ProposerSlashing(slashing) => {
+                        (GossipKind::ProposerSlashing, slashing.as_ssz_bytes())
+                    }
+                    Decoded::AttesterSlashing(slashing) => {
+                        assert_eq!(slashing.fork_name(), inputs.fork, "{n}");
+                        (GossipKind::AttesterSlashing, slashing.as_ssz_bytes())
+                    }
+                    Decoded::BeaconBlock(_) => panic!("{kind:?}: a block"),
+                };
+                assert_eq!((got_kind, bytes), (kind, ssz.clone()), "digest {n} at {now}");
+            }
+        }
+    }
+}
+
+/// A declared length over the cap, a body that is no snappy block, and an SSZ that is cut short
+/// are REJECT, each with its own reason.
+#[test]
+fn malformed_operations_rejected() {
+    for (kind, ssz) in operations() {
+        let (topic, cap) = (topic(3, kind), [112, 416, 2_097_616][kind_index(kind)]);
+        let mut bomb = Vec::new();
+        encode_varint(cap as u64 + 1, &mut bomb);
+        let declared = cap + 1;
+        assert_eq!(
+            check(&topic, &bomb, 0),
+            reject(PreReject::Data(TransformError::DeclaredTooLarge { declared, cap }))
+        );
+        let got = check(&topic, &[0x05, 0xff], 0);
+        let snappy =
+            matches!(got, Err(PreVerdict::Reject(PreReject::Data(TransformError::Snappy(_)))));
+        assert!(snappy, "{kind:?}: {got:?}");
+        for ssz in [&ssz[..0], &ssz[..ssz.len() - 1]] {
+            let got = check(&topic, &compress(ssz), 0);
+            assert!(
+                matches!(got, Err(PreVerdict::Reject(PreReject::Payload(DecodeError::Ssz(_))))),
+                "{kind:?}, {} bytes: {got:?}",
+                ssz.len()
+            );
+        }
+    }
+}
+
+/// The place of `kind` in [`operations`].
+fn kind_index(kind: GossipKind) -> usize {
+    operations().iter().position(|(k, _)| *k == kind).unwrap()
 }
 
 /// What the prefilter may say of a message.
@@ -336,12 +426,13 @@ proptest! {
         let now = time_at(slot).saturating_add_signed(clock_ms);
         let got = check(&block_topic(n), &data, now);
         let answer = match &got {
-            Ok(Decoded::BeaconBlock(_)) => Answer::Passed,
+            Ok(_) => Answer::Passed,
             Err(PreVerdict::Ignore(_)) => Answer::Ignore,
             Err(PreVerdict::Reject(_)) => Answer::Reject,
         };
         prop_assert_eq!(answer, spec_answer(n, &data, now), "{:?}", got);
-        if let Ok(Decoded::BeaconBlock(block)) = got {
+        if let Ok(got) = got {
+            let Decoded::BeaconBlock(block) = got else { panic!("{got:?}") };
             let ssz = snap::raw::Decoder::new().decompress_vec(&data).unwrap();
             prop_assert_eq!(block.as_ssz_bytes(), ssz);
         }

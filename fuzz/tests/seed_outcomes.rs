@@ -644,8 +644,28 @@ fn prefilter_beacon_block_seeds() {
         gossip_prefilter().prefilter(topic, data, u64::MAX)
     };
     for (n, (_, fork, _)) in gossip_digests().iter().enumerate() {
-        let Decoded::BeaconBlock(block) = got(&format!("valid-digest-{n}")).unwrap();
+        let Ok(Decoded::BeaconBlock(block)) = got(&format!("valid-digest-{n}")) else {
+            panic!("valid-digest-{n}: no block");
+        };
         assert_eq!(block.fork_name(), *fork, "digest {n}");
+    }
+    let operations: [(&str, fn(&Decoded<E>) -> bool); 3] = [
+        ("exit", |d| matches!(d, Decoded::VoluntaryExit(_))),
+        ("proposer-slashing", |d| {
+            matches!(d, Decoded::ProposerSlashing(_))
+        }),
+        ("attester-slashing", |d| {
+            matches!(d, Decoded::AttesterSlashing(_))
+        }),
+    ];
+    for (name, decoded) in operations {
+        let valid = got(&format!("{name}-valid")).expect(name);
+        assert!(decoded(&valid), "{name}: {valid:?}");
+        let verdict = got(&format!("{name}-truncated")).expect_err(name);
+        assert!(
+            matches!(verdict, PreVerdict::Reject(PreReject::Payload(_))),
+            "{name}: {verdict:?}"
+        );
     }
     let refused: [(&str, fn(&PreVerdict) -> bool); 9] = [
         ("topic-unknown-name", |v| {
