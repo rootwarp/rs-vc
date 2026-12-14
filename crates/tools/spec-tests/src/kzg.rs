@@ -63,7 +63,7 @@ pub fn handler_runs(handler: &str) -> Result<bool, String> {
 }
 
 /// The setup, loaded once through `TrustedSetup::load_pinned`.
-fn setup() -> Result<&'static TrustedSetup, String> {
+pub(crate) fn setup() -> Result<&'static TrustedSetup, String> {
     static SETUP: OnceLock<Result<TrustedSetup, String>> = OnceLock::new();
     SETUP
         .get_or_init(|| {

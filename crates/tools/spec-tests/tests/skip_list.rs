@@ -896,13 +896,47 @@ expires = "2026-11-30"
     assert!(skipped[0].starts_with("minimal/gossip_execution_payload_envelope"));
 }
 
+/// The plan item in the `issue` of the entry of each Gloas gossip handler that does not run, and the
+/// GitHub issue that its reason names. `none`: rootwarp/rvc#1554 keeps the entry.
+const GOSSIP_ISSUES: [(&str, &str, &str); 7] = [
+    ("gossip_beacon_attestation", "6.43", "rootwarp/rvc#1622 "),
+    (
+        "gossip_bls_to_execution_change",
+        "6.20a",
+        "rootwarp/rvc#1554 ",
+    ),
+    (
+        "gossip_execution_payload_bid",
+        "5.13b",
+        "rootwarp/rvc#1510 ",
+    ),
+    (
+        "gossip_partial_data_column_sidecar",
+        "6.20a",
+        "rootwarp/rvc#1554 ",
+    ),
+    ("gossip_proposer_preferences", "none", "rootwarp/rvc#1554 "),
+    (
+        "gossip_sync_committee_contribution_and_proof",
+        "6.20a",
+        "rootwarp/rvc#1554 ",
+    ),
+    (
+        "gossip_sync_committee_message",
+        "6.20a",
+        "rootwarp/rvc#1554 ",
+    ),
+];
+
 /// Each Gloas gossip handler that does not run is skipped by its own entry, whose reason names
-/// its topic, and each Fulu gossip handler is skipped as Fulu.
+/// its topic and its issue, and each Fulu gossip handler is skipped as Fulu.
 #[test]
 fn gossip_handlers_that_do_not_run_are_skipped_with_reasons() {
     let skips = committed();
+    let pinned = GOSSIP_ISSUES.map(|(handler, _, _)| handler);
+    assert_eq!(pinned, spec_tests::gossip::NOT_RUN);
     for preset in ["minimal", "mainnet"] {
-        for handler in spec_tests::gossip::NOT_RUN {
+        for (handler, plan_item, issue) in GOSSIP_ISSUES {
             let k = consensus("gloas", preset, "networking", handler);
             let e = skips
                 .skipped_by(&k)
@@ -912,7 +946,8 @@ fn gossip_handlers_that_do_not_run_are_skipped_with_reasons() {
                 e.reason.contains(&format!("`{topic}`")),
                 "{k} is skipped by an entry that does not name {topic}: {e:?}"
             );
-            assert_eq!(e.issue, "none", "{k}");
+            assert_eq!(e.issue, plan_item, "{k}");
+            assert!(e.reason.contains(issue), "{k}: {e:?}");
         }
         for handler in spec_tests::gossip::RUNNABLE
             .iter()

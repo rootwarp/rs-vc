@@ -19,7 +19,8 @@ SPEC_SETS="ssz-specs minimal" cargo test -p spec-tests --release --test vectors
   `ssz_static` (Fulu and Gloas, types from `consensus-types`; decode, re-encode,
   `hash_tree_root`), `kzg` (cell handlers through `crypto-kzg` with `TrustedSetup::load_pinned`)
   `bls` (every handler through `crypto-bls`, `sign`/`aggregate`/`aggregate_verify` via its
-  `test-vectors` feature), `networking` (the custody handlers through `consensus_types::das`),
+  `test-vectors` feature), `networking` (the custody handlers through `consensus_types::das`,
+  and the Gloas gossip handlers of `src/gossip.rs` through `gossip-validation`),
   `sanity` (Gloas `sanity/slots` through `state_transition::per_slot::process_slots`, and
   `sanity/blocks` through `state_transition::state_transition` with the in-process BLS backend,
   post-state `hash_tree_root`; each block also checks that the batch verdict of its signature
@@ -31,9 +32,9 @@ SPEC_SETS="ssz-specs minimal" cargo test -p spec-tests --release --test vectors
   per-index `compute_shuffled_index` must both equal `mapping`). The state-transition
   runners check a `config.yaml` with one helper (`src/config.rs`). consensus-spec-tests cases also have their `manifest.yaml` checked
   against the directory.
-- **Handler directories:** `kzg.rs` and `bls.rs` list every handler they run and every one they
-  know but do not run. Any other directory under `bls/` or `kzg/` fails the run, skip entry or
-  not.
+- **Handler directories:** `kzg.rs`, `bls.rs` and `gossip.rs` list every handler they run and every
+  one they know but do not run. Any other directory under `bls/`, `kzg/` or Gloas `networking/`
+  fails the run, skip entry or not.
 - **Skips:** `testing/skip.toml` (schema in `testing/skip.toml.example`, rules and groups in
   `testing/README.md`). The run fails on a case that is neither run nor skipped, on an expired
   entry, and on a stale entry of a scanned set.

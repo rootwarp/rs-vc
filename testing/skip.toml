@@ -266,11 +266,9 @@ expires = "2027-07-01"
 # ---------------------------------------------------------------------------------------
 # Networking gossip validation and fast confirmation. The networking custody handlers
 # (get_custody_groups, compute_columns_for_custody_group) run, and so do the Gloas gossip
-# handlers of crates/tools/spec-tests/src/gossip.rs RUNNABLE (gossip_attester_slashing,
-# gossip_beacon_aggregate_and_proof, gossip_beacon_block, gossip_execution_payload_envelope,
-# gossip_payload_attestation_message, gossip_proposer_slashing, gossip_voluntary_exit): no entry
-# may reach them. Each other Gloas gossip handler (gossip.rs NOT_RUN) has its own entry, so a new
-# Gloas handler fails setup until gossip.rs classifies it. No plan item names the other topics yet.
+# handlers of crates/tools/spec-tests/src/gossip.rs RUNNABLE: no entry may reach them. Each other
+# Gloas gossip handler (gossip.rs NOT_RUN) has its own entry, whose reason names its GitHub issue.
+# A new Gloas handler fails setup until gossip.rs classifies it.
 
 [[skip]]
 source  = "consensus-specs"
@@ -289,7 +287,7 @@ fork    = "fulu"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_*"
-reason  = "No Fulu gossip validation: crates/gossip-validation has only the Gloas execution_payload and payload_attestation_message topics, and the gossip runner takes only Gloas"
+reason  = "No Fulu gossip validation: crates/bn/gossip-validation ports only the Gloas functions, and no open issue plans the Fulu ones"
 owner   = "rust-developer"
 issue   = "none"
 expires = "2027-07-01"
@@ -300,9 +298,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_beacon_attestation"
-reason  = "No gossip validation of the Gloas `beacon_attestation` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `beacon_attestation` topic yet: rootwarp/rvc#1622 [6.43] adds it, and its vectors run then"
 owner   = "rust-developer"
-issue   = "none"
+issue   = "6.43"
 expires = "2027-07-01"
 
 [[skip]]
@@ -311,20 +309,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_bls_to_execution_change"
-reason  = "No gossip validation of the Gloas `bls_to_execution_change` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `bls_to_execution_change` topic, which v1 does not subscribe to: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
 owner   = "rust-developer"
-issue   = "none"
-expires = "2027-07-01"
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "*"
-runner  = "networking"
-handler = "gossip_data_column_sidecar"
-reason  = "No gossip validation of the Gloas `data_column_sidecar` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
-owner   = "rust-developer"
-issue   = "none"
+issue   = "6.20a"
 expires = "2027-07-01"
 
 [[skip]]
@@ -333,9 +320,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_execution_payload_bid"
-reason  = "No gossip validation of the Gloas `execution_payload_bid` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `execution_payload_bid` topic yet: rootwarp/rvc#1596 [5.39] adds the function, and rootwarp/rvc#1510 [5.13b] runs its vectors"
 owner   = "rust-developer"
-issue   = "none"
+issue   = "5.13b"
 expires = "2027-07-01"
 
 [[skip]]
@@ -344,9 +331,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_partial_data_column_sidecar"
-reason  = "No gossip validation of the Gloas `partial_data_column_sidecar` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `partial_data_column_sidecar` topic: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
 owner   = "rust-developer"
-issue   = "none"
+issue   = "6.20a"
 expires = "2027-07-01"
 
 [[skip]]
@@ -355,7 +342,7 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_proposer_preferences"
-reason  = "No gossip validation of the Gloas `proposer_preferences` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `proposer_preferences` topic: rootwarp/rvc#1554 [6.20a] keeps it skipped until v1.1, and no open issue plans it"
 owner   = "rust-developer"
 issue   = "none"
 expires = "2027-07-01"
@@ -366,9 +353,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_sync_committee_contribution_and_proof"
-reason  = "No gossip validation of the Gloas `sync_committee_contribution_and_proof` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `sync_committee_contribution_and_proof` topic: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
 owner   = "rust-developer"
-issue   = "none"
+issue   = "6.20a"
 expires = "2027-07-01"
 
 [[skip]]
@@ -377,9 +364,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_sync_committee_message"
-reason  = "No gossip validation of the Gloas `sync_committee_message` topic yet: crates/gossip-validation has only execution_payload and payload_attestation_message"
+reason  = "No gossip validation of the Gloas `sync_committee_message` topic: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
 owner   = "rust-developer"
-issue   = "none"
+issue   = "6.20a"
 expires = "2027-07-01"
 
 # ---------------------------------------------------------------------------------------

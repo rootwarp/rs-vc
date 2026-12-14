@@ -5,6 +5,8 @@
 //! - `gossip_beacon_aggregate_and_proof` (topic `beacon_aggregate_and_proof`):
 //!   `validate_beacon_aggregate_and_proof_gossip`.
 //! - `gossip_beacon_block` (topic `beacon_block`): `validate_beacon_block_gossip`.
+//! - `gossip_data_column_sidecar` (topic `data_column_sidecar`):
+//!   `validate_data_column_sidecar_gossip`.
 //! - `gossip_execution_payload_envelope` (topic `execution_payload`):
 //!   `validate_execution_payload_envelope_gossip`.
 //! - `gossip_payload_attestation_message` (topic `payload_attestation_message`):
@@ -24,14 +26,16 @@
 //! 2. builds the store: `get_forkchoice_store` on the anchor state and the first entry of
 //!    `blocks`, which is not state-transitioned (with no `blocks`, the anchor block of
 //!    `get_store_from_state` of the pyspec helpers). Each later entry ticks the store to its
-//!    slot and goes through `on_block` with the state transition of the fork_choice runner. An
-//!    entry with `payload` then goes through `on_execution_payload_envelope`. An entry with
-//!    `failed` or `pending` is seen with no post-state: [`GossipStore`] gives its block but no
-//!    post-state of it. `finalized_checkpoint` replaces the finalized checkpoint of the store.
+//!    slot and goes through `on_block` with the state transition of the fork_choice runner and the
+//!    blob schedule of the case (`BlockImport`). An entry with `payload` then goes through
+//!    `on_execution_payload_envelope`. An entry with `failed` or `pending` is seen with no
+//!    post-state: [`GossipStore`] gives its block but no post-state of it. `finalized_checkpoint`
+//!    replaces the finalized checkpoint of the store.
 //! 3. validates each message in order with one `Seen`. The signature sets of a pending verdict
 //!    go to the in-process BLS backend with the keys of the post-state of the block (an
 //!    envelope) or of the head state (each other topic), or to no check for
-//!    `bls_setting: 2`, and `Seen::resolve` gives the verdict. Its category must be `expected`:
+//!    `bls_setting: 2`, and `Seen::resolve` gives the verdict. The KZG proofs of a column go to
+//!    `crypto-kzg`, for each `bls_setting`. The category of the verdict must be `expected`:
 //!    `valid` is ACCEPT, `ignore` IGNORE, `reject` REJECT. The format makes `reason`
 //!    informational, so the runner does not compare it.
 //!
@@ -41,10 +45,10 @@
 //!
 //! Each input that the runner does not give fails the case: an unknown key of `meta.yaml`, of a
 //! `blocks` or `messages` entry or of `finalized_checkpoint`, `payload_status` for a topic that
-//! does not read it, a non-empty
-//! `seen_partial_data_column_headers`, `subnet_id`, `column_index` and `group_id`, and
-//! `current_time_ms` for an envelope or a slashing, whose validation takes no time. Thus a case that needs
-//! more than the runner does cannot pass.
+//! does not read it, a non-empty `seen_partial_data_column_headers`, `column_index` and `group_id`,
+//! `subnet_id` for a topic other than `data_column_sidecar`, and `current_time_ms` for an envelope
+//! or a slashing, whose validation takes no time. Thus a case that needs more than the runner does
+//! cannot pass.
 //!
 //! An envelope whose payload withdrawals or execution request lists are longer than the bounds
 //! of consensus-types does not decode. Decoded with the unbounded lists of the spec, it has the
@@ -53,7 +57,7 @@
 //! block past a limit of `verify_block_body_operation_limits` is the same.
 
 use crate::bls_backend::{
-    backend_for, blob_schedule, bls_setting, capella_fork_version, Bls, StateKeys,
+    backend_for, blob_schedule, bls_context, bls_setting, capella_fork_version, Bls, StateKeys,
 };
 use crate::config::ForkEpoch;
 use crate::coverage::Reads;
@@ -62,11 +66,12 @@ use crate::fork_choice::{
     check_store_config, decode, import_block, object, root, unsigned, Transition,
     MAINNET_SLOT_DURATION_MS, MINIMAL_SLOT_DURATION_MS,
 };
+use crate::kzg;
 use crate::operations::SpecExecutionRequests;
 use crate::plan::Case;
 use consensus_types::gloas::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconState, BlockAccessList,
-    Checkpoint, Deposit, Eth1Data, ExecutionRequests, PayloadAttestation,
+    Checkpoint, DataColumnSidecar, Deposit, Eth1Data, ExecutionRequests, PayloadAttestation,
     PayloadAttestationMessage, ProposerSlashing, SignedAggregateAndProof,
     SignedBLSToExecutionChange, SignedBeaconBlock, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedVoluntaryExit, SyncAggregate, Transaction, Withdrawal,
@@ -76,23 +81,27 @@ use consensus_types::primitives::{
     ValidatorIndex, U256,
 };
 use consensus_types::{EthSpec, Mainnet, Minimal};
+use crypto_kzg::{Bytes48, Cell, KzgError};
 use fork_choice::{
-    get_forkchoice_store, on_execution_payload_envelope, on_tick, store_target_checkpoint_state,
-    Store,
+    get_forkchoice_store, on_block, on_execution_payload_envelope, on_tick,
+    store_target_checkpoint_state, StateProvider, Store,
 };
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
-    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip,
-    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
-    validate_voluntary_exit_gossip, verify_block_limits, verify_execution_requests_limits,
-    verify_withdrawals_limit, BodyOperationCounts, PayloadValidationStatus, RejectReason,
-    RequestCounts, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
+    validate_beacon_block_gossip, validate_data_column_sidecar_gossip,
+    validate_execution_payload_envelope_gossip, validate_payload_attestation_message_gossip,
+    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, verify_block_limits,
+    verify_execution_requests_limits, verify_withdrawals_limit, BodyOperationCounts, KzgProofSet,
+    PayloadValidationStatus, RejectReason, RequestCounts, Seen, StoreView, Verdict,
+    MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use ssz::{BitVector, Decode};
 use ssz_types::typenum::U0;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use state_transition::caches::CommitteeCache;
-use state_transition::{state_root, BlobSchedule, Preset};
+use state_transition::{
+    state_root, state_transition, BackendError, BlobSchedule, BlsContext, Preset, StfError,
+};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -100,10 +109,11 @@ use tree_hash::TreeHash;
 use yaml_rust2::Yaml;
 
 /// The Gloas gossip handler directories that this runner runs.
-pub const RUNNABLE: [&str; 7] = [
+pub const RUNNABLE: [&str; 8] = [
     "gossip_attester_slashing",
     "gossip_beacon_aggregate_and_proof",
     "gossip_beacon_block",
+    "gossip_data_column_sidecar",
     "gossip_execution_payload_envelope",
     "gossip_payload_attestation_message",
     "gossip_proposer_slashing",
@@ -111,12 +121,11 @@ pub const RUNNABLE: [&str; 7] = [
 ];
 
 /// The Gloas gossip handler directories of v1.7.0-beta.4 that this runner does not run, and
-/// that `testing/skip.toml` must skip: `crates/gossip-validation` has no validation of their
+/// that `testing/skip.toml` must skip: `crates/bn/gossip-validation` has no validation of their
 /// topics.
-pub const NOT_RUN: [&str; 8] = [
+pub const NOT_RUN: [&str; 7] = [
     "gossip_beacon_attestation",
     "gossip_bls_to_execution_change",
-    "gossip_data_column_sidecar",
     "gossip_execution_payload_bid",
     "gossip_partial_data_column_sidecar",
     "gossip_proposer_preferences",
@@ -229,6 +238,7 @@ impl<E: Preset> StoreView<E> for GossipStore<E> {
 enum Topic {
     AggregateAndProof,
     BeaconBlock,
+    DataColumnSidecar,
     ExecutionPayload,
     PayloadAttestationMessage,
     VoluntaryExit,
@@ -241,6 +251,7 @@ impl Topic {
         match handler {
             "gossip_beacon_aggregate_and_proof" => Ok(Self::AggregateAndProof),
             "gossip_beacon_block" => Ok(Self::BeaconBlock),
+            "gossip_data_column_sidecar" => Ok(Self::DataColumnSidecar),
             "gossip_execution_payload_envelope" => Ok(Self::ExecutionPayload),
             "gossip_payload_attestation_message" => Ok(Self::PayloadAttestationMessage),
             "gossip_voluntary_exit" => Ok(Self::VoluntaryExit),
@@ -255,6 +266,7 @@ impl Topic {
         match self {
             Self::AggregateAndProof => "beacon_aggregate_and_proof",
             Self::BeaconBlock => "beacon_block",
+            Self::DataColumnSidecar => "data_column_sidecar",
             Self::ExecutionPayload => "execution_payload",
             Self::PayloadAttestationMessage => "payload_attestation_message",
             Self::VoluntaryExit => "voluntary_exit",
@@ -319,7 +331,13 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
             ForkEpoch::Differs(epoch) => epoch,
         };
     let slot_duration = NonZeroU64::new(slot_duration_ms).ok_or("SLOT_DURATION_MS is zero")?;
-    let provider = Transition::new(&case.key.preset, bls);
+    let blob_schedule = case_blob_schedule(reads, case)?;
+    let provider = BlockImport {
+        transition: Transition::new(&case.key.preset, bls),
+        preset: &case.key.preset,
+        bls,
+        blob_schedule: &*blob_schedule,
+    };
     let mut store = build_store(
         reads,
         case,
@@ -345,7 +363,7 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
         topic,
         bls,
         gloas_fork_epoch,
-        blob_schedule: case_blob_schedule(reads, case)?,
+        blob_schedule,
         messages: messages.to_vec(),
     })
 }
@@ -377,6 +395,43 @@ fn case_blob_schedule(reads: &Reads, case: &Case) -> Result<Box<dyn BlobSchedule
     }))
 }
 
+/// The state transition of the `blocks` entries: [`Transition`] with the blob schedule of the
+/// case in place of the one of its preset. A case can have a block with more blobs than the
+/// preset allows: `gossip_data_column_sidecar__valid` has 15 in minimal, and its `config.yaml`
+/// allows 15 (`BLOB_SCHEDULE`), while `configs/minimal.yaml` allows 9.
+struct BlockImport<'a> {
+    /// For all that reads no blob limit.
+    transition: Transition<'a>,
+    preset: &'a str,
+    bls: Bls,
+    blob_schedule: &'a dyn BlobSchedule,
+}
+
+impl<E: Preset> StateProvider<E> for BlockImport<'_> {
+    fn state_transition(
+        &self,
+        state: &mut BeaconState<E>,
+        signed_block: &SignedBeaconBlock<E>,
+    ) -> Result<(), StfError> {
+        // The keys of the state at the slot of the block: an epoch boundary on the way can add
+        // some. If the slots fail, `state_transition` fails on them in the same way.
+        let mut at_slot = state.clone();
+        let advanced = self.process_slots(&mut at_slot, signed_block.message.slot);
+        let keys = StateKeys::new(if advanced.is_ok() { &at_slot } else { &*state });
+        let preset = bls_context(self.preset, backend_for(self.bls, &keys))
+            .map_err(|e| StfError::SignatureBackend(BackendError(e)))?;
+        let bls = BlsContext {
+            blob_schedule: self.blob_schedule,
+            ..preset
+        };
+        state_transition(state, signed_block, true, &bls)
+    }
+
+    fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
+        self.transition.process_slots(state, slot)
+    }
+}
+
 /// `Err` naming the first key of the mapping `map` that is not in `known`.
 fn only(map: &Yaml, known: &[&str]) -> Result<(), String> {
     let map = map
@@ -395,7 +450,7 @@ fn only(map: &Yaml, known: &[&str]) -> Result<(), String> {
 fn build_store<E: Preset>(
     reads: &Reads,
     case: &Case,
-    provider: &Transition<'_>,
+    provider: &BlockImport<'_>,
     state: BeaconState<E>,
     blocks: &Yaml,
     slot_duration: NonZeroU64,
@@ -481,7 +536,7 @@ fn add_block<E: Preset>(
     reads: &Reads,
     case: &Case,
     store: &mut GossipStore<E>,
-    provider: &Transition<'_>,
+    provider: &BlockImport<'_>,
     entry: &BlockEntry<'_>,
     import: bool,
 ) -> Result<(), String> {
@@ -506,7 +561,9 @@ fn add_block<E: Preset>(
             on_tick(fc, slot_time).map_err(|e| format!("on_tick: {e}"))?;
         }
         let name = entry.block.as_str().unwrap_or_default();
-        import_block(fc, provider, &signed, name, true)?;
+        on_block(fc, provider, &signed).map_err(|e| format!("on_block refused {name}: {e}"))?;
+        // The store has the block now, so this adds only its attestations, slashings and votes.
+        import_block(fc, &provider.transition, &signed, name, true)?;
     }
     if let Some(payload) = entry.payload {
         let envelope: SignedExecutionPayloadEnvelope<E> = object(reads, case, payload)?;
@@ -516,7 +573,7 @@ fn add_block<E: Preset>(
                 envelope.message.beacon_block_root
             ));
         }
-        on_execution_payload_envelope(fc, provider, &envelope)
+        on_execution_payload_envelope(fc, &provider.transition, &envelope)
             .map_err(|e| format!("on_execution_payload_envelope refused the payload: {e}"))?;
     }
     Ok(())
@@ -599,7 +656,13 @@ fn finalized_checkpoint<E: Preset>(
 }
 
 /// The keys of a message of `messages` that the runner reads.
-const MESSAGE_KEYS: [&str; 4] = ["current_time_ms", "message", "expected", "reason"];
+const MESSAGE_KEYS: [&str; 5] = [
+    "subnet_id",
+    "current_time_ms",
+    "message",
+    "expected",
+    "reason",
+];
 
 /// Validates one message of `messages`, and compares the verdict with `expected`.
 fn validate<E: Preset>(
@@ -609,7 +672,7 @@ fn validate<E: Preset>(
     seen: &mut Seen,
     entry: &Yaml,
 ) -> Result<(), String> {
-    for key in ["subnet_id", "column_index", "group_id"] {
+    for key in ["column_index", "group_id"] {
         if !entry[key].is_badvalue() {
             return Err(format!(
                 "`{key}` is not supported: no runnable topic takes it"
@@ -621,10 +684,17 @@ fn validate<E: Preset>(
         Some(want @ ("valid" | "ignore" | "reject")) => want,
         other => return Err(format!("expected: unknown result {other:?}")),
     };
-    let time = match &entry["current_time_ms"] {
-        Yaml::BadValue => None,
-        value => Some(unsigned(value).ok_or_else(|| format!("current_time_ms {value:?}"))?),
+    let number = |key: &str| match &entry[key] {
+        Yaml::BadValue => Ok(None),
+        value => unsigned(value)
+            .map(Some)
+            .ok_or_else(|| format!("{key} {value:?}")),
     };
+    let (time, subnet) = (number("current_time_ms")?, number("subnet_id")?);
+    if subnet.is_some() && setup.topic != Topic::DataColumnSidecar {
+        let topic = setup.topic.name();
+        return Err(format!("subnet_id: the {topic} topic takes no subnet"));
+    }
     let name = fixture::field(entry, "message")?;
     let store = &setup.store;
     let verdict = match (setup.topic, time) {
@@ -632,6 +702,17 @@ fn validate<E: Preset>(
             aggregate_verdict(reads, case, setup, seen, name, time)?
         }
         (Topic::BeaconBlock, Some(time)) => block_verdict(reads, case, setup, seen, name, time)?,
+        (Topic::DataColumnSidecar, Some(time)) => {
+            let subnet = subnet.ok_or("missing `subnet_id`")?;
+            let sidecar: DataColumnSidecar<E> = object(reads, case, name)?;
+            match validate_data_column_sidecar_gossip(seen, store, &sidecar, time, subnet) {
+                Ok(pending) => {
+                    let proofs = kzg_proofs_are_valid(&pending.kzg_set)?;
+                    seen.resolve(pending.seen_key, Ok(proofs))
+                }
+                Err(failure) => failure.into(),
+            }
+        }
         (Topic::ExecutionPayload, None) => envelope_verdict(reads, case, setup, seen, name)?,
         (Topic::PayloadAttestationMessage, Some(time)) => {
             let message: PayloadAttestationMessage = object(reads, case, name)?;
@@ -666,6 +747,7 @@ fn validate<E: Preset>(
         (
             Topic::AggregateAndProof
             | Topic::BeaconBlock
+            | Topic::DataColumnSidecar
             | Topic::PayloadAttestationMessage
             | Topic::VoluntaryExit,
             None,
@@ -681,6 +763,25 @@ fn validate<E: Preset>(
         Ok(())
     } else {
         Err(format!("got {verdict:?}, but the vector expects {want}"))
+    }
+}
+
+/// `verify_cell_kzg_proof_batch` of `set`. A commitment or a proof that is no point of the curve is
+/// not valid. Lists that do not match are no verdict on the column: the validation refuses them.
+fn kzg_proofs_are_valid<E: Preset>(set: &KzgProofSet<'_, E>) -> Result<bool, String> {
+    let points = |points: &[[u8; 48]]| points.iter().map(|p| Bytes48::new(*p)).collect::<Vec<_>>();
+    let cells = set
+        .cells()
+        .iter()
+        .map(|cell| cell[..].try_into().map(Cell::new))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("cell: {e}"))?;
+    let (commitments, proofs) = (points(set.commitments()), points(set.proofs()));
+    let setup = kzg::setup()?;
+    match setup.verify_cell_kzg_proof_batch(&commitments, set.cell_indices(), &cells, &proofs) {
+        Ok(valid) => Ok(valid),
+        Err(KzgError::Backend(_)) => Ok(false),
+        Err(e) => Err(format!("verify_cell_kzg_proof_batch: {e}")),
     }
 }
 
@@ -979,6 +1080,15 @@ mod tests {
     const ENVELOPE: &str = "gossip_execution_payload_envelope";
     const PTC: &str = "gossip_payload_attestation_message";
     const AGGREGATE: &str = "gossip_beacon_aggregate_and_proof";
+    const COLUMN: &str = "gossip_data_column_sidecar";
+
+    /// The compressed point at infinity of G1: the commitment to the blob of zeros, and the proof of
+    /// each of its cells.
+    const G1_INFINITY: [u8; 48] = {
+        let mut point = [0; 48];
+        point[0] = 0xc0;
+        point
+    };
 
     /// The signature of `root` with the secret key 1, the key of each validator of the tests.
     fn sign(root: Root) -> BLSSignature {
@@ -1041,18 +1151,32 @@ mod tests {
     /// signature, a self-build bid on the EMPTY parent that commits to no requests, and the
     /// root of its post-state. Gives the block and its post-state.
     fn block_on(state: &BeaconState<E>, slot: Slot) -> (SignedBeaconBlock<E>, BeaconState<E>) {
+        block_with_blobs(state, slot, 0)
+    }
+
+    /// [`block_on`] with a bid that commits to `blobs` blobs of zeros, for any blob schedule.
+    fn block_with_blobs(
+        state: &BeaconState<E>,
+        slot: Slot,
+        blobs: usize,
+    ) -> (SignedBeaconBlock<E>, BeaconState<E>) {
         let mut at_slot = state.clone();
         process_slots(&mut at_slot, slot, &no_bls()).unwrap();
         let mut block = block_at_state_slot(&at_slot);
         let mut bid = bid_for_state(&at_slot, BUILDER_INDEX_SELF_BUILD, 0);
         bid.message.execution_requests_root = empty_requests::<E>().tree_hash_root();
+        bid.message.blob_kzg_commitments = vec![G1_INFINITY; blobs].try_into().unwrap();
         block.message.body.signed_execution_payload_bid = bid;
         let epoch = E::epoch_at_slot(slot);
         let randao = get_domain(&at_slot, DOMAIN_RANDAO, Some(epoch));
         block.message.body.randao_reveal = sign(compute_signing_root(&epoch, randao));
         let mut post = state.clone();
         let backend = ContractBackend::new([]);
-        state_transition(&mut post, &block, false, &bls_context(&backend)).unwrap();
+        let bls = BlsContext {
+            blob_schedule: &|_| blobs as u64,
+            ..bls_context(&backend)
+        };
+        state_transition(&mut post, &block, false, &bls).unwrap();
         block.message.state_root = state_root(&mut post).unwrap();
         let proposer = get_domain(&at_slot, DOMAIN_BEACON_PROPOSER, Some(epoch));
         block.signature = sign(compute_signing_root(&block.message, proposer));
@@ -1226,6 +1350,15 @@ mod tests {
             self.put("config.yaml", text.as_bytes());
         }
 
+        /// [`Self::config`] with `GLOAS_FORK_EPOCH: 0` and the `BLOB_SCHEDULE` `schedule`.
+        fn blob_config(&mut self, schedule: &str) {
+            self.config("0", &[]);
+            let path = self.dir.path().join("config.yaml");
+            let mut text = std::fs::read_to_string(path).unwrap();
+            text += &format!("MAX_BLOBS_PER_BLOCK_ELECTRA: 9\nBLOB_SCHEDULE: {schedule}\n");
+            self.put("config.yaml", text.as_bytes());
+        }
+
         fn case(&self, preset: &str, handler: &str) -> Case {
             Case {
                 key: CaseKey {
@@ -1349,19 +1482,126 @@ mod tests {
         block.signature = sign(compute_signing_root(&block.message, domain));
         let mut case = CaseDir::new();
         let name = case.object("block", &block);
-        case.config("0", &[]);
-        let path = case.dir.path().join("config.yaml");
-        let config = std::fs::read_to_string(path).unwrap();
         for (schedule, expected) in [
             ("[]", "reject"),
             ("[{EPOCH: 1, MAX_BLOBS_PER_BLOCK: 10}]", "reject"),
             ("[{EPOCH: 0, MAX_BLOBS_PER_BLOCK: 10}]", "valid"),
         ] {
-            let text =
-                format!("{config}MAX_BLOBS_PER_BLOCK_ELECTRA: 9\nBLOB_SCHEDULE: {schedule}\n");
-            case.put("config.yaml", text.as_bytes());
+            case.blob_config(schedule);
             let meta = block_meta(&[(&name, expected)]);
             assert_eq!(case.run(BLOCK, &meta), Ok(()), "{schedule}");
+        }
+    }
+
+    /// A column case on a block of slot 1 with 10 blobs of zeros, one more than the 9 of the preset,
+    /// whose `config.yaml` allows 10, and the sidecar of column 1 of that block.
+    fn column_case() -> (CaseDir, String, DataColumnSidecar<E>) {
+        let w = world();
+        let (block, _) = block_with_blobs(&w.state, 1, 10);
+        let mut case = CaseDir::new();
+        let name = case.object("block", &block);
+        case.blob_config("[{EPOCH: 0, MAX_BLOBS_PER_BLOCK: 10}]");
+        let sidecar = DataColumnSidecar {
+            index: 1,
+            column: vec![Default::default(); 10].try_into().unwrap(),
+            kzg_proofs: vec![G1_INFINITY; 10].try_into().unwrap(),
+            slot: 1,
+            beacon_block_root: block.message.tree_hash_root(),
+        };
+        let blocks = format!(
+            "topic: data_column_sidecar\nblocks:\n- {{block: {}}}\n- {{block: {name}}}\n",
+            name_of(&w.anchor)
+        );
+        (case, blocks, sidecar)
+    }
+
+    /// The `meta.yaml` of a column case with `head` and the messages `(name, expected)`, each on
+    /// `subnet` in slot 1.
+    fn column_meta(head: &str, subnet: &str, messages: &[(&str, &str)]) -> String {
+        let time = time_at(1) + 100;
+        let mut meta = format!("{head}messages:\n");
+        for (name, expected) in messages {
+            meta += &format!(
+                "- {{{subnet}current_time_ms: {time}, message: {name}, expected: {expected}}}\n"
+            );
+        }
+        meta
+    }
+
+    /// The import of a `blocks` entry has the blob limit of the `config.yaml` of the case, not the 9
+    /// of the preset.
+    #[test]
+    fn a_blocks_entry_takes_the_blob_schedule_of_its_config() {
+        let (mut case, head, sidecar) = column_case();
+        let name = case.object("data_column_sidecar", &sidecar);
+        let meta = column_meta(&head, "subnet_id: 1, ", &[(&name, "valid")]);
+        assert_eq!(case.run(COLUMN, &meta), Ok(()));
+        for schedule in [
+            "[]",
+            "[{EPOCH: 0, MAX_BLOBS_PER_BLOCK: 9}]",
+            "[{EPOCH: 1, MAX_BLOBS_PER_BLOCK: 10}]",
+        ] {
+            case.blob_config(schedule);
+            let err = case.run(COLUMN, &meta).unwrap_err();
+            assert!(
+                err.contains("blocks[1]") && err.contains("on_block"),
+                "{schedule}: {err}"
+            );
+        }
+        case.files.retain(|f| f.name != "config.yaml");
+        let err = case.run(COLUMN, &meta).unwrap_err();
+        assert!(err.contains("blocks[1]"), "no config: {err}");
+    }
+
+    /// `crypto-kzg` gives the verdict of the proofs: a wrong proof and bytes that are no point are
+    /// both REJECT, and neither marks the column as seen.
+    #[test]
+    fn a_column_rejects_on_its_proofs_and_its_copy_ignores() {
+        let (mut case, head, sidecar) = column_case();
+        let with_last_proof = |proof| {
+            let mut sidecar = sidecar.clone();
+            *sidecar.kzg_proofs.last_mut().unwrap() = proof;
+            sidecar
+        };
+        let generator: BLSPubkey = hex::decode(PUBKEY_1).unwrap().try_into().unwrap();
+        let wrong = case.object("data_column_sidecar", &with_last_proof(generator));
+        let no_point = case.object("data_column_sidecar", &with_last_proof([0xff; 48]));
+        let good = case.object("data_column_sidecar", &sidecar);
+        let messages = [
+            (&*wrong, "reject"),
+            (&*no_point, "reject"),
+            (&*good, "valid"),
+            (&*good, "ignore"),
+        ];
+        let meta = column_meta(&head, "subnet_id: 1, ", &messages);
+        case.put("meta.yaml", meta.as_bytes());
+        let reads = Reads::default();
+        let case_files = case.case("minimal", COLUMN);
+        assert_eq!(run(&reads, &case_files), Ok(()));
+        // The block of slot 1 without blobs is in each `CaseDir`, and no message names it.
+        let unused = format!("{}.ssz_snappy", name_of(&world().block));
+        for file in case.files.iter().filter(|f| f.name != unused) {
+            assert!(reads.contains(&file.path), "{}", file.name);
+        }
+        // With BLS off, the proofs are still checked.
+        let meta = format!("bls_setting: 2\n{meta}");
+        assert_eq!(case.run(COLUMN, &meta), Ok(()));
+    }
+
+    #[test]
+    fn a_column_needs_its_subnet_and_its_time() {
+        let (mut case, head, sidecar) = column_case();
+        let name = case.object("data_column_sidecar", &sidecar);
+        let meta = column_meta(&head, "subnet_id: 2, ", &[(&name, "reject")]);
+        assert_eq!(case.run(COLUMN, &meta), Ok(()));
+        let no_time = meta.replace(&format!("current_time_ms: {}, ", time_at(1) + 100), "");
+        for (meta, needle) in [
+            (meta.replace("subnet_id: 2, ", ""), "missing `subnet_id`"),
+            (meta.replace("subnet_id: 2", "subnet_id: x"), "subnet_id"),
+            (no_time, "missing `current_time_ms`"),
+        ] {
+            let err = case.run(COLUMN, &meta).unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
         }
     }
 
