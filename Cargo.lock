@@ -1335,6 +1335,8 @@ dependencies = [
  "ipc",
  "milhouse",
  "network-config",
+ "p2p-wire",
+ "proptest",
  "rustix",
  "rustls",
  "serde",

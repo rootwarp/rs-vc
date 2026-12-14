@@ -24,6 +24,8 @@ consensus-types = { workspace = true }
 # and the Gloas churn limits of the weak-subjectivity period.
 network-config = { workspace = true }
 state-transition = { workspace = true }
+# Range sync (`range`): the request limits of the p2p spec. No libp2p.
+p2p-wire = { workspace = true }
 tree_hash = { workspace = true }
 alloy-primitives = { workspace = true }
 # The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,
@@ -59,6 +61,8 @@ ethereum_ssz = { workspace = true }
 ssz_types = { workspace = true }
 milhouse = { workspace = true }
 tempfile = { workspace = true }
+# range::scheduler::tests::prop_cover_no_gap_no_overlap.
+proptest = { workspace = true }
 # tests/bootstrap.rs: the hand-over to the real BootstrapStream server and install of cl-chain.
 cl-chain = { workspace = true }
 store-schema = { workspace = true }

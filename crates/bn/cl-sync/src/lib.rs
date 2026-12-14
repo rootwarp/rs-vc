@@ -10,6 +10,8 @@
 //! by root, and every root checked before `anchor.json` is written.
 //!
 //! [`bootstrap`] hands that anchor to cl-chain. No binary calls it yet.
+//!
+//! [`range`] plans which peer of cl-p2p gives which blocks after the anchor. No binary calls it yet.
 
 use ethswarm_proto::sync as pb;
 use ipc::Link;
@@ -56,3 +58,4 @@ ipc::stub_service!(SyncStub => SyncService {
 
 pub mod bootstrap;
 pub mod checkpoint;
+pub mod range;
