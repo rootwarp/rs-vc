@@ -54,10 +54,11 @@ use consensus_types::signing::{compute_domain, compute_signing_root, DOMAIN_BEAC
 use crypto_bls::{eth_aggregate_pubkeys, PublicKey};
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer, VerifyOrigin};
 use network_config::ChainConfig;
-use state_transition::per_slot::process_slots;
+use state_transition::caches::TransitionCaches;
+use state_transition::per_slot::process_slots_with;
 use state_transition::signatures::verify_block_signature;
 use state_transition::{
-    state_root, state_transition, AggregationError, BackendError, BlsContext, Preset,
+    state_root, state_transition_with, AggregationError, BackendError, BlsContext, Preset,
     PubkeyAggregator, SignatureBackend, SignatureSet, SignerRef, StfError,
 };
 use tree_hash::TreeHash;
@@ -110,7 +111,7 @@ pub enum NotImported {
 /// Imports `block` on `pre`, the post-state of its parent or that state after
 /// [`process_empty_slots`] (see the module docs). `verdict` gives one cl-verify verdict for a
 /// batch of sets, or none, and `deposits` the verdict of each deposit signature. `gate` can refuse
-/// the payload bid of the block (IGNORE).
+/// the payload bid of the block (IGNORE). `caches` can be any: the result is the same.
 pub fn import_block<E: Preset>(
     pre: &BeaconState<E>,
     block: &SignedBeaconBlock<E>,
@@ -118,10 +119,11 @@ pub fn import_block<E: Preset>(
     verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     deposits: &DepositVerdicts,
     gate: &dyn PayloadImportGate,
+    caches: &mut TransitionCaches,
 ) -> Result<Imported<E>, NotImported> {
     let mut post = pre.clone();
     let applied = with_bls(pre, config, verdict, deposits, |bls| {
-        state_transition(&mut post, block, true, bls)
+        state_transition_with(&mut post, block, true, bls, caches)
     })
     .map_err(NotImported::Ignored)?;
     match applied {
@@ -247,9 +249,10 @@ pub fn process_empty_slots<E: Preset>(
     config: &ChainConfig,
     verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     deposits: &DepositVerdicts,
+    caches: &mut TransitionCaches,
 ) -> Result<(), String> {
     with_bls(keys, config, verdict, deposits, |bls| {
-        process_slots(state, slot, bls)
+        process_slots_with(state, slot, bls, caches)
     })?
     .map_err(|e| format!("the empty slots before the block: {e}"))
 }

@@ -2,7 +2,7 @@
 //! proposer lookahead (Fu L481-489) and the PTC window (G L1737-1748).
 
 use crate::accessors::{get_current_epoch, TotalActiveBalanceCache};
-use crate::caches::{compute_ptcs, get_beacon_proposer_indices, CommitteeCache};
+use crate::caches::{compute_ptcs, get_beacon_proposer_indices, TransitionCaches};
 use crate::mutators::empty_payment;
 use crate::preset::{
     BUILDER_PAYMENT_THRESHOLD_DENOMINATOR, BUILDER_PAYMENT_THRESHOLD_NUMERATOR, MIN_SEED_LOOKAHEAD,
@@ -11,6 +11,7 @@ use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Epoch, Gwei};
 use milhouse::Vector;
+use ssz_types::typenum::Unsigned;
 
 /// `get_builder_payment_quorum_threshold` (G L1433-1439, New in Gloas) for a total active
 /// balance of `total_active_balance`: 6/10 of the balance of one slot.
@@ -106,12 +107,25 @@ pub fn process_proposer_lookahead<E: Preset>(state: &mut BeaconState<E>) -> Resu
 
 /// `process_ptc_window` (G L1737-1748, New in Gloas): shifts the PTC window one epoch
 /// forward and fills its last epoch with `compute_ptc`. The committees of that epoch come
-/// from one [`CommitteeCache`].
+/// from one [`CommitteeCache`](crate::caches::CommitteeCache).
 pub fn process_ptc_window<E: Preset>(state: &mut BeaconState<E>) -> Result<(), StfError> {
+    process_ptc_window_with(state, &mut TransitionCaches::default())
+}
+
+/// [`process_ptc_window`] with the committees from `caches`.
+///
+/// The step runs in the last slot of an epoch, and that slot has the shuffling decision block of
+/// the epoch that it adds. `process_slot` ran before and wrote the root of it.
+pub(crate) fn process_ptc_window_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    caches: &mut TransitionCaches,
+) -> Result<(), StfError> {
     let spe = E::slots_per_epoch();
     // Fill in the last epoch
     let next_epoch = last_window_epoch(state)?;
-    let cache = CommitteeCache::new(state, next_epoch)?;
+    let history = E::SlotsPerHistoricalRoot::to_u64();
+    let decision_root = state.block_roots.get((state.slot % history) as usize);
+    let cache = caches.committees_after(state, next_epoch, decision_root.copied())?;
     // The epoch comes from the slot of our own state, so a slot past `u64::MAX` is
     // `StateArithmetic`, not a proof.
     let window_slot = || StfError::StateArithmetic {
@@ -119,7 +133,7 @@ pub fn process_ptc_window<E: Preset>(state: &mut BeaconState<E>) -> Result<(), S
     };
     let start_slot = next_epoch.checked_mul(spe).ok_or_else(window_slot)?;
     let end_slot = start_slot.checked_add(spe).ok_or_else(window_slot)?;
-    let last_epoch = compute_ptcs(state, &cache, start_slot..end_slot)?;
+    let last_epoch = compute_ptcs(state, cache, start_slot..end_slot)?;
     // Shift all epochs forward by one
     let window = shift_window(state.ptc_window.to_vec(), spe as usize, last_epoch);
     state.ptc_window = Vector::new(window)?;

@@ -60,6 +60,7 @@ use ethswarm_proto::common::{Checkpoint as WireCheckpoint, Envelope};
 use network_config::{ChainConfig, ForkName, Genesis};
 use ssz::Decode;
 use state_transition::accessors::get_block_root;
+use state_transition::caches::TransitionCaches;
 use state_transition::per_epoch::pending_deposit_signature_sets;
 use state_transition::preset::{GENESIS_EPOCH, MAX_PENDING_DEPOSITS_PER_EPOCH};
 use state_transition::{Preset, StfError};
@@ -289,8 +290,17 @@ impl<E: Preset> Installer<E> {
         );
         let no_block = |_| BlsOutcome::NoVerdict("an empty slot has no other signature".into());
         let mut copy = state.clone();
-        process_empty_slots(&mut copy, after, state, &parts.config, &no_block, &deposits)
-            .map_err(|e| unavailable(&format!("the checkpoint of epoch {epoch}: {e}")))?;
+        let caches = &mut TransitionCaches::default();
+        process_empty_slots(
+            &mut copy,
+            after,
+            state,
+            &parts.config,
+            &no_block,
+            &deposits,
+            caches,
+        )
+        .map_err(|e| unavailable(&format!("the checkpoint of epoch {epoch}: {e}")))?;
         let got = get_block_root(&copy, epoch).map_err(|e| unavailable(&e))?;
         if got == root {
             return Ok(());

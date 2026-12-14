@@ -146,8 +146,8 @@ pub fn get_attesting_indices<E: Preset>(
 
 /// `get_attesting_indices` over the committees of `cache`, which must be the cache of the
 /// attestation slot's epoch (else `Err(CacheEpochMismatch)`) with the attester seed of
-/// `state` for that epoch (else `Err(CacheSeedMismatch)`), shuffled from a registry of the
-/// length of `state.validators` (else `Err(CacheRegistryMismatch)`).
+/// `state` for that epoch (else `Err(CacheSeedMismatch)`), and must fit `state` in the other
+/// points of [`CommitteeCache::check_state`].
 pub fn get_attesting_indices_with<E: Preset>(
     state: &BeaconState<E>,
     cache: &CommitteeCache,
@@ -854,6 +854,23 @@ mod tests {
             };
             let selected = select_by_balance::<Minimal>(&indices, &seed, size, shuffle, balance);
             assert_eq!(selected, Ok(reads));
+        }
+    }
+
+    /// The maximum effective balance passes each draw, also the largest one, which comes one time in
+    /// 65,536. No balance passes only a draw of 0.
+    #[test]
+    fn a_candidate_at_its_threshold_is_selected() {
+        for (balance, size) in [(2048 * ETH, 300_000), (0, 5)] {
+            let mut reads = 0;
+            let count = |_| {
+                reads += 1;
+                Ok(balance)
+            };
+            let seed = Bytes32::repeat_byte(7);
+            let selected = select_by_balance::<Minimal>(&[3], &seed, size, false, count);
+            assert_eq!(selected, Ok(vec![3; size as usize]));
+            assert_eq!(reads == size, balance > 0, "{reads}");
         }
     }
 

@@ -138,6 +138,32 @@ pub fn compute_committee(
         .collect()
 }
 
+/// Whether a state with a registry of `registry_len` validators has the active set that `state` has
+/// for `epoch`, if `decision_root` is the shuffling decision block of both.
+///
+/// The decision block is the last one before epoch `epoch - 1`. An activation or an exit that comes
+/// after it takes effect `MAX_SEED_LOOKAHEAD + 1` epochs later at the earliest, so after `epoch`.
+/// Thus the two states agree on each validator that both have, and a longer registry has only
+/// validators that are not active in `epoch`. The function reads those, and gives `false` if one is
+/// active. A registry of another length does not fit if it is longer than the one of `state`, or
+/// without a known decision block.
+pub fn same_active_set<E: Preset>(
+    state: &BeaconState<E>,
+    epoch: Epoch,
+    decision_root: Option<Root>,
+    registry_len: u64,
+) -> bool {
+    let len = state.validators.len() as u64;
+    if registry_len == len {
+        return true;
+    }
+    if registry_len > len || decision_root.is_none() {
+        return false;
+    }
+    let added = state.validators.iter_from(registry_len as usize);
+    added.is_ok_and(|mut added| !added.any(|validator| is_active_validator(validator, epoch)))
+}
+
 /// The beacon committees of one epoch: the active validators shuffled once by the epoch's
 /// attester seed, which fixes them for that `(epoch, seed)`.
 ///
@@ -161,6 +187,20 @@ impl CommitteeCache {
     /// Shuffles the active validators of `epoch` with
     /// `get_seed(state, epoch, DOMAIN_BEACON_ATTESTER)`.
     pub fn new<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Result<Self, StfError> {
+        Self::new_after(state, epoch, shuffling_decision_root(state, epoch))
+    }
+
+    /// [`CommitteeCache::new`] for a state that cannot give the shuffling decision block of `epoch`
+    /// yet: `decision_root` is the root of that block.
+    ///
+    /// For a head whose epoch `e` has no more blocks, that is the root of the head, and `epoch` is
+    /// `e + 2`: so the committees that the start of `e + 1` needs can be shuffled before it. A
+    /// later block of `e` changes the root, and then [`CommitteeCache::check_state`] refuses them.
+    pub fn new_after<E: Preset>(
+        state: &BeaconState<E>,
+        epoch: Epoch,
+        decision_root: Option<Root>,
+    ) -> Result<Self, StfError> {
         let mut shuffling = get_active_validator_indices(state, epoch);
         let seed = attester_seed(state, epoch)?;
         let len = shuffling.len() as u64;
@@ -171,7 +211,7 @@ impl CommitteeCache {
             slots_per_epoch: E::slots_per_epoch(),
             committees_per_slot: committee_count_per_slot::<E>(len),
             registry_len: state.validators.len() as u64,
-            decision_root: shuffling_decision_root(state, epoch),
+            decision_root,
             shuffling,
         })
     }
@@ -179,6 +219,12 @@ impl CommitteeCache {
     /// The `(epoch, seed)` the committees belong to.
     pub fn key(&self) -> (Epoch, Bytes32) {
         (self.epoch, self.seed)
+    }
+
+    /// What the cache was shuffled from: the epoch, the seed, the shuffling decision block and the
+    /// length of the registry.
+    pub fn shuffled_from(&self) -> (Epoch, Bytes32, Option<Root>, u64) {
+        (self.epoch, self.seed, self.decision_root, self.registry_len)
     }
 
     /// `Err(CacheEpochMismatch)` unless `slot` is in the epoch of the cache.
@@ -201,21 +247,34 @@ impl CommitteeCache {
         self.registry_len
     }
 
-    /// `Err(CacheEpochMismatch)` unless `slot` is in the epoch of the cache,
-    /// `Err(CacheSeedMismatch)` unless the cache's seed is the attester seed of `state` for
-    /// that epoch, `Err(CacheDecisionMismatch)` unless the two have the same shuffling decision
-    /// block ([`shuffling_decision_root`]), and `Err(CacheRegistryMismatch)` unless the cache was shuffled from a
-    /// registry of the length of `state.validators`. A cache of the same epoch from another
-    /// branch can have another seed, and then its committees are wrong for `state`. The seed
-    /// alone does not fix the active set: a cache of a longer registry can hold indices past
-    /// the registry of `state`. A branch with the same RANDAO mixes can have other exits, and only
-    /// the decision block tells the two apart. All four errors are caller errors, never a proof.
+    /// `Ok` if the committees are those of `state` for the epoch of `slot`. Else a caller error, never
+    /// a proof:
+    ///
+    /// - `CacheEpochMismatch` unless `slot` is in the epoch of the cache.
+    /// - `CacheSeedMismatch` unless the seed is the attester seed of `state` for that epoch. Another
+    ///   branch can have another one.
+    /// - `CacheDecisionMismatch` unless the two have the same shuffling decision block
+    ///   ([`shuffling_decision_root`]). The seed alone does not fix the active set: a branch with the
+    ///   same RANDAO mixes can have other exits.
+    /// - `CacheRegistryMismatch` unless the registry is the one that the cache was shuffled from, or
+    ///   grew since by validators that are not active in the epoch ([`same_active_set`]). A cache of
+    ///   a longer registry can hold indices past the registry of `state`.
     pub fn check_state<E: Preset>(
         &self,
         state: &BeaconState<E>,
         slot: Slot,
     ) -> Result<(), StfError> {
         self.check_slot(slot)?;
+        self.check_decision(state, shuffling_decision_root(state, self.epoch))
+    }
+
+    /// [`CommitteeCache::check_state`] without the epoch, where `state_root` is the shuffling
+    /// decision block of the epoch of the cache on the chain of `state`.
+    pub(crate) fn check_decision<E: Preset>(
+        &self,
+        state: &BeaconState<E>,
+        state_root: Option<Root>,
+    ) -> Result<(), StfError> {
         let state_seed = attester_seed(state, self.epoch)?;
         if state_seed != self.seed {
             return Err(StfError::CacheSeedMismatch {
@@ -224,7 +283,6 @@ impl CommitteeCache {
                 state_seed,
             });
         }
-        let state_root = shuffling_decision_root(state, self.epoch);
         if state_root != self.decision_root {
             return Err(StfError::CacheDecisionMismatch {
                 epoch: self.epoch,
@@ -232,12 +290,11 @@ impl CommitteeCache {
                 state_root,
             });
         }
-        let state_len = state.validators.len() as u64;
-        if state_len != self.registry_len {
+        if !same_active_set(state, self.epoch, state_root, self.registry_len) {
             return Err(StfError::CacheRegistryMismatch {
                 epoch: self.epoch,
                 cache_len: self.registry_len,
-                state_len,
+                state_len: state.validators.len() as u64,
             });
         }
         Ok(())
@@ -617,6 +674,51 @@ mod tests {
         assert_eq!(compute_ptc_with(&short, &cache, 3), Err(want));
         // The cache of the same registry passes.
         assert_eq!(cache.check_state(&long, 3), Ok(()));
+    }
+
+    /// A start of an epoch adds validators, and the committees of the shorter registry are those of
+    /// the longer one. Not if an added validator is active in the epoch, if the registry is
+    /// shorter, or if nobody knows the decision block.
+    #[test]
+    fn cache_of_a_shorter_registry_fits_if_no_added_validator_is_active() {
+        use crate::testing::genesis_state;
+        use consensus_types::Minimal;
+
+        let mut short = genesis_state::<Minimal>(&[32_000_000_000; 64]);
+        short.slot = 24;
+        let mut pending = short.validators.get(0).unwrap().clone();
+        pending.activation_epoch = 4;
+        let mut long = short.clone();
+        for _ in 0..3 {
+            long.validators.push(pending.clone()).unwrap();
+        }
+        fn cache(state: &BeaconState<Minimal>, epoch: Epoch) -> CommitteeCache {
+            CommitteeCache::new(state, epoch).unwrap()
+        }
+        let grown = cache(&short, 3);
+        assert_eq!(grown.check_state(&long, 24), Ok(()));
+        for slot in 24..32 {
+            for index in 0..grown.committees_per_slot() {
+                let want = crate::caches::literal::committee(&long, slot, index);
+                assert_eq!(grown.committee(slot, index), Ok(&want[..]));
+            }
+        }
+        let mismatch = |epoch, cache_len, state_len| {
+            Err(StfError::CacheRegistryMismatch {
+                epoch,
+                cache_len,
+                state_len,
+            })
+        };
+        assert_eq!(cache(&long, 3).check_state(&short, 24), mismatch(3, 67, 64));
+        // In epoch 4 the added validators are active.
+        assert_eq!(cache(&short, 4).check_state(&long, 32), mismatch(4, 64, 67));
+        let last = long.validators.get_mut(66).unwrap();
+        last.activation_epoch = 3;
+        assert_eq!(grown.check_state(&long, 24), mismatch(3, 64, 67));
+        // Genesis decides epoch 1.
+        assert_eq!(shuffling_decision_root(&short, 1), None);
+        assert_eq!(cache(&short, 1).check_state(&long, 8), mismatch(1, 64, 67));
     }
 
     /// Two branches can have the same RANDAO mixes and registry length, and another exit. Then the

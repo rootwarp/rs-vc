@@ -65,11 +65,12 @@ use consensus_types::gloas::{
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::{Mainnet, Minimal};
 use ssz::Decode;
-use state_transition::caches::get_ptc;
-use state_transition::per_slot::process_slots;
+use state_transition::caches::{get_ptc, TransitionCaches};
+use state_transition::per_slot::process_slots_with;
 use state_transition::{
-    state_transition, BackendError, BlsContext, Preset, SignatureSet, StfError,
+    state_transition_with, BackendError, BlsContext, Preset, SignatureSet, StfError,
 };
+use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::path::Path;
 use tree_hash::TreeHash;
@@ -241,15 +242,22 @@ pub(crate) fn check_store_config<E: Preset>(
 
 /// The state transition of the vectors. The signatures go to the in-process BLS backend with
 /// the keys of the state, or to no check for `bls_setting: 2`, with the config of the preset.
+///
+/// All branches of a case share one set of caches.
 pub(crate) struct Transition<'a> {
     preset: &'a str,
     bls: Bls,
+    caches: RefCell<TransitionCaches>,
 }
 
 impl<'a> Transition<'a> {
     /// The transition of the vectors of `preset` with the signature check of `bls`.
     pub(crate) fn new(preset: &'a str, bls: Bls) -> Self {
-        Self { preset, bls }
+        Self {
+            preset,
+            bls,
+            caches: RefCell::default(),
+        }
     }
 
     fn context<'k>(&self, keys: &'k StateKeys) -> Result<BlsContext<'k>, StfError> {
@@ -270,10 +278,12 @@ impl<E: Preset> StateProvider<E> for Transition<'_> {
         // `state_transition` fails on them in the same way.
         let pre_keys = StateKeys::new(state);
         let mut at_slot = state.clone();
-        let advanced = process_slots(
+        let caches = &mut *self.caches.borrow_mut();
+        let advanced = process_slots_with(
             &mut at_slot,
             signed_block.message.slot,
             &self.context(&pre_keys)?,
+            caches,
         )
         .is_ok();
         let keys = if advanced {
@@ -281,12 +291,13 @@ impl<E: Preset> StateProvider<E> for Transition<'_> {
         } else {
             pre_keys
         };
-        state_transition(state, signed_block, true, &self.context(&keys)?)
+        state_transition_with(state, signed_block, true, &self.context(&keys)?, caches)
     }
 
     fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
         let keys = StateKeys::new(state);
-        process_slots(state, slot, &self.context(&keys)?)
+        let caches = &mut *self.caches.borrow_mut();
+        process_slots_with(state, slot, &self.context(&keys)?, caches)
     }
 }
 

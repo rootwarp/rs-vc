@@ -1,5 +1,6 @@
 //! Slot processing: `process_slots` (P0 L1848-1855) and the Gloas `process_slot`.
 
+use crate::caches::TransitionCaches;
 use crate::{per_epoch, state_root, BlsContext, Preset, StfError};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Root, Slot};
@@ -29,6 +30,17 @@ pub fn process_slots<E: Preset>(
     slot: Slot,
     bls: &BlsContext,
 ) -> Result<(), StfError> {
+    process_slots_with(state, slot, bls, &mut TransitionCaches::default())
+}
+
+/// [`process_slots`] with `caches`, which the caller keeps from one call to the next. The result is
+/// the same for any caches.
+pub fn process_slots_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    slot: Slot,
+    bls: &BlsContext,
+    caches: &mut TransitionCaches,
+) -> Result<(), StfError> {
     if state.slot >= slot {
         return Err(StfError::SlotNotLater {
             state_slot: state.slot,
@@ -40,7 +52,7 @@ pub fn process_slots<E: Preset>(
         // `state.slot < slot`, so `state.slot + 1` cannot overflow.
         let next_slot = state.slot + 1;
         if next_slot.is_multiple_of(E::slots_per_epoch()) {
-            per_epoch::process_epoch(state, bls)?;
+            per_epoch::process_epoch_with(state, bls, caches)?;
         }
         state.slot = next_slot;
     }

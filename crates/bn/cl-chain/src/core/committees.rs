@@ -1,31 +1,32 @@
 //! The committees that the gossip checks of the core read, and the shuffles that make them
 //! ([`Committees`]).
 //!
-//! A shuffle of one epoch takes about 1.9 s for the registry of Hoodi (1.66 million validators,
-//! `crates/bn/gossip-validation/benches/aggregates.rs`). So the core thread never runs one: each
-//! goes to a blocking thread of the runtime, and the core reads the result in a later turn. A check
-//! whose committees are not there is IGNORE.
+//! A shuffle of one epoch takes about 0.45 s of CPU time for the registry of Hoodi (1.66 million
+//! validators). So no check runs one on the core thread: each goes to a blocking thread of the
+//! runtime, and the core reads the result in a later turn. A check whose committees are not there is
+//! IGNORE. An import gets the ready ones too ([`Committees::lend`]), and runs a shuffle of its own
+//! only for those that are not there.
 //!
 //! # Who starts a shuffle
 //!
 //! - The core, in the first turn after its head enters epoch `e`: for `e` and for `e + 1`, whose
 //!   seed is final since the end of `e - 1`. So the shuffle of an epoch starts about one epoch
-//!   before the first vote of it. Not if the start of an epoch adds a validator: the committees are
-//!   the same, but [`CommitteeCache::check_state`] refuses another registry length, so the core
-//!   starts a second shuffle once the first block of the epoch is its head. Then, after a start of
-//!   the node and after a reorg across an epoch, the aggregates of `e` are IGNORE until the shuffle
-//!   ends.
+//!   before the first vote of it, also if the start of an epoch adds validators
+//!   ([`same_active_set`]). After a start of the node and after a reorg across an epoch, the
+//!   aggregates of `e` are IGNORE until the shuffle ends.
+//! - The core, once the epoch `e` of its head is over: for `e + 2`, which the start of `e + 1` needs
+//!   for the PTC window. `e` is over with a block in its last slot, or at the start of `e + 1`.
 //! - An aggregate with no checked signature, if its target is not on the chain of the head: the
 //!   checks before it leave only the checkpoint block of a vote block that the node imported, for
 //!   the current or the previous epoch.
 //!
 //! # What a peer can force
 //!
-//! There is one shuffle for each key: the epoch, its seed, its shuffling decision block and the
-//! length of the registry. A key
-//! that is here, with its shuffle done, running or failed, starts no other one, so copies and
-//! variants of a message cost nothing more. Each new key needs a branch of imported blocks, each
-//! signed by its proposer, with another RANDAO mix two epochs before, or another registry length.
+//! There is one shuffle for each key: the epoch, its seed and its shuffling decision block (and in
+//! the epochs that genesis decides, the length of the registry). A key that is here, with its
+//! shuffle done, running or failed, starts no other one, so copies and variants of a message cost
+//! nothing more. Each new key needs a branch of imported blocks, each
+//! signed by its proposer, with another last block two epochs before.
 //! With such branches a peer can force at most [`MAX_RUNNING_OF_MESSAGES`] shuffle at a time: one
 //! blocking thread, and no time of the core thread but the copy of a state, which shares its trees.
 //! The results have [`MAX_COMMITTEES_OF_MESSAGES`] places of their own, so no message removes the
@@ -35,14 +36,14 @@
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Bytes32, Epoch, Root};
 use consensus_types::signing::DOMAIN_BEACON_ATTESTER;
-use state_transition::accessors::{get_seed, shuffling_decision_root};
-use state_transition::caches::CommitteeCache;
+use state_transition::accessors::{get_current_epoch, get_seed, shuffling_decision_root};
+use state_transition::caches::{same_active_set, CommitteeCache, TransitionCaches};
 use state_transition::Preset;
 use std::sync::{Arc, OnceLock};
 
 /// The most epochs of committees that the core keeps for the chain of its head \[est\]: the
-/// previous, the current and the next epoch, and one more for a reorg. One has 8 bytes for each
-/// active validator, 13 MB on Hoodi.
+/// previous, the current and the next epoch, and at the end of an epoch the one after those. One
+/// has 8 bytes for each active validator, 13 MB on Hoodi.
 pub const MAX_COMMITTEES_OF_HEAD: usize = 4;
 
 /// The most epochs of committees that the core keeps for the targets of messages that are not on
@@ -87,21 +88,32 @@ pub(super) fn shuffling<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Opti
     Some((epoch, seed, shuffling_decision_root(state, epoch)))
 }
 
-/// With the length of the registry: what [`CommitteeCache::check_state`] compares.
-type Key = (Shuffling, usize);
-
-fn key_of<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Option<Key> {
-    Some((shuffling(state, epoch)?, state.validators.len()))
+/// The shuffling of the epoch two after the one of `head`, the post-state of block `root`, if that
+/// is the last block of its epoch.
+fn shuffling_ahead<E: Preset>(head: &BeaconState<E>, root: Root) -> Option<Shuffling> {
+    let epoch = get_current_epoch(head).checked_add(2)?;
+    let seed = get_seed(head, epoch, DOMAIN_BEACON_ATTESTER).ok()?;
+    Some((epoch, seed, Some(root)))
 }
 
 struct Entry {
-    key: Key,
+    shuffling: Shuffling,
+    /// The length of the registry of the state that the shuffle reads.
+    registry_len: u64,
     by: For,
     /// The task has the other reference. Without it and without a result, the shuffle failed.
     result: Arc<OnceLock<Arc<CommitteeCache>>>,
 }
 
 impl Entry {
+    /// Whether the committees are those of `shuffling` on `state`, as
+    /// [`CommitteeCache::check_state`] compares them.
+    fn is_of<E: Preset>(&self, state: &BeaconState<E>, shuffling: Shuffling) -> bool {
+        let (epoch, _, decision_root) = shuffling;
+        self.shuffling == shuffling
+            && same_active_set(state, epoch, decision_root, self.registry_len)
+    }
+
     fn is_running(&self) -> bool {
         // In this order: the task sets the result before it drops its reference.
         Arc::strong_count(&self.result) > 1 && self.result.get().is_none()
@@ -122,15 +134,26 @@ impl Committees {
         state: &BeaconState<E>,
         epoch: Epoch,
     ) -> Option<Arc<CommitteeCache>> {
-        let key = key_of(state, epoch)?;
-        let entry = self.entries.iter().find(|entry| entry.key == key)?;
-        entry.result.get().cloned()
+        self.ready(state, shuffling(state, epoch)?)
+    }
+
+    fn at<E: Preset>(&self, state: &BeaconState<E>, shuffling: Shuffling) -> Option<usize> {
+        let mut entries = self.entries.iter();
+        entries.position(|entry| entry.is_of(state, shuffling))
+    }
+
+    fn ready<E: Preset>(
+        &self,
+        state: &BeaconState<E>,
+        shuffling: Shuffling,
+    ) -> Option<Arc<CommitteeCache>> {
+        let at = self.at(state, shuffling)?;
+        self.entries[at].result.get().cloned()
     }
 
     /// Whether the shuffle of `epoch` on `state` runs, failed, or is done.
     pub(super) fn is_asked<E: Preset>(&self, state: &BeaconState<E>, epoch: Epoch) -> bool {
-        let key = key_of(state, epoch);
-        self.entries.iter().any(|entry| Some(entry.key) == key)
+        shuffling(state, epoch).is_some_and(|of| self.at(state, of).is_some())
     }
 
     /// The committees of `epoch` on `state`, if they are ready. Else `None`, and a key that is not
@@ -142,8 +165,73 @@ impl Committees {
         by: For,
         run: impl FnOnce(Shuffle),
     ) -> Option<Arc<CommitteeCache>> {
-        let key = key_of(state, epoch)?;
-        if let Some(at) = self.entries.iter().position(|entry| entry.key == key) {
+        self.get_of(state, shuffling(state, epoch)?, by, run)
+    }
+
+    /// Asks for the committees that the start of the epoch after the one of `head` needs, those of
+    /// two epochs after it: `head` is the post-state of block `root`, and its epoch gets no more
+    /// blocks. If it does get one, nobody uses them.
+    pub(super) fn get_ahead<E: Preset>(
+        &mut self,
+        head: &BeaconState<E>,
+        root: Root,
+        run: impl FnOnce(Shuffle),
+    ) {
+        if let Some(of) = shuffling_ahead(head, root) {
+            self.get_of(head, of, For::Head, run);
+        }
+    }
+
+    /// Keeps the committees of `epoch` on `state`, the state of the head, that the import of a block
+    /// made.
+    pub(super) fn put<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+        epoch: Epoch,
+        committees: &Arc<CommitteeCache>,
+    ) {
+        let Some(shuffling) = shuffling(state, epoch) else {
+            return;
+        };
+        if self.at(state, shuffling).is_none() {
+            self.entries.push(Entry {
+                shuffling,
+                registry_len: committees.registry_len(),
+                by: For::Head,
+                result: Arc::new(OnceLock::from(Arc::clone(committees))),
+            });
+            self.trim(For::Head);
+        }
+    }
+
+    /// Gives `caches` the ready committees that a block after `parent` can need: those of the
+    /// previous, the current and the next epoch of `pre`, its post-state, and those that the start of
+    /// the next epoch adds to the PTC window.
+    pub(super) fn lend<E: Preset>(
+        &self,
+        pre: &BeaconState<E>,
+        parent: Root,
+        caches: &mut TransitionCaches,
+    ) {
+        let epoch = get_current_epoch(pre);
+        let on_chain = [epoch.checked_sub(1), Some(epoch), epoch.checked_add(1)];
+        let on_chain = on_chain.into_iter().flatten();
+        let shufflings = on_chain.filter_map(|epoch| shuffling(pre, epoch));
+        for shuffling in shuffling_ahead(pre, parent).into_iter().chain(shufflings) {
+            if let Some(ready) = self.ready(pre, shuffling) {
+                caches.offer(ready);
+            }
+        }
+    }
+
+    fn get_of<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+        shuffling: Shuffling,
+        by: For,
+        run: impl FnOnce(Shuffle),
+    ) -> Option<Arc<CommitteeCache>> {
+        if let Some(at) = self.at(state, shuffling) {
             let ready = self.entries[at].result.get().cloned();
             if by == For::Head {
                 let mut entry = self.entries.remove(at);
@@ -160,13 +248,23 @@ impl Committees {
         }
         let result = Arc::new(OnceLock::new());
         let (state, shuffled) = (state.clone(), Arc::clone(&result));
-        self.entries.push(Entry { key, by, result });
+        self.entries.push(Entry {
+            shuffling,
+            registry_len: state.validators.len() as u64,
+            by,
+            result,
+        });
         self.trim(by);
-        run(Box::new(move || match CommitteeCache::new(&state, epoch) {
-            Ok(committees) => {
-                let _ = shuffled.set(Arc::new(committees));
+        let (epoch, _, decision_root) = shuffling;
+        run(Box::new(move || {
+            match CommitteeCache::new_after(&state, epoch, decision_root) {
+                Ok(committees) => {
+                    let _ = shuffled.set(Arc::new(committees));
+                }
+                Err(error) => {
+                    tracing::error!(%error, epoch, "no committees: each aggregate is IGNORE");
+                }
             }
-            Err(error) => tracing::error!(%error, epoch, "no committees: each aggregate is IGNORE"),
         }));
         None
     }
@@ -286,14 +384,95 @@ mod tests {
             w.get(&state, epoch, For::Head);
             w.run();
         }
-        let mut kept: Vec<_> = w.committees.entries.iter().map(|e| e.key.0 .0).collect();
+        let mut kept: Vec<_> = w.committees.entries.iter().map(|e| e.shuffling.0).collect();
         kept.sort_unstable();
         assert_eq!(kept, [3, 4, 5, 6]);
         assert_eq!(w.started, 6);
     }
 
-    /// The registry can grow at the start of an epoch, with the same seed. The committees of the
-    /// shorter registry are not given for the longer one.
+    /// The state of `branch` in epoch 2, with its own last blocks of epochs 0 and 1, and the state
+    /// after a start of an epoch that adds a validator.
+    fn grown(branch: u8) -> [BeaconState<Minimal>; 2] {
+        let mut short = self::branch(branch);
+        short.slot = 16;
+        for last in [7, 15] {
+            *short.block_roots.get_mut(last).unwrap() = Root::repeat_byte(branch);
+        }
+        short.apply_updates().unwrap();
+        let mut long = short.clone();
+        let mut pending = short.validators.get(0).unwrap().clone();
+        pending.activation_epoch = u64::MAX;
+        long.validators.push(pending).unwrap();
+        long.apply_updates().unwrap();
+        [short, long]
+    }
+
+    /// Once a decision block is known, a longer registry needs no second shuffle, also while the
+    /// first one runs.
+    #[test]
+    fn a_longer_registry_has_the_committees_of_the_shorter_one() {
+        let (mut w, [short, long]) = (World::default(), grown(1));
+        assert!(w.get(&short, 2, For::Head).is_none());
+        assert!(w.get(&long, 2, For::Head).is_none());
+        w.run();
+        let given = w.get(&long, 2, For::Head).unwrap();
+        assert_eq!(given.check_state(&long, 16), Ok(()));
+        assert_eq!(w.started, 1);
+        assert!(w.committees.is_asked(&long, 2));
+        // A validator that is active in the epoch, as on no real chain.
+        let mut active = long.clone();
+        active.validators.get_mut(64).unwrap().activation_epoch = 2;
+        assert!(w.committees.kept(&active, 2).is_none());
+    }
+
+    /// At the end of an epoch: the committees that the next import needs, and no one of a branch.
+    #[test]
+    fn an_import_gets_the_ready_committees_of_its_chain() {
+        let (mut w, [head, _], [other, _]) = (World::default(), grown(1), grown(2));
+        let root = Root::repeat_byte(9);
+        for epoch in [1, 2, 3] {
+            w.get(&head, epoch, For::Head);
+            w.run();
+        }
+        let (committees, waiting) = (&mut w.committees, &mut w.waiting);
+        committees.get_ahead(&head, root, |shuffle| waiting.push(shuffle));
+        w.run();
+        w.get(&other, 2, For::Message);
+        w.run();
+        let lent = |pre: &BeaconState<Minimal>, parent| {
+            let mut caches = TransitionCaches::default();
+            w.committees.lend(pre, parent, &mut caches);
+            [1, 2, 3].map(|epoch| caches.kept(pre, epoch).is_some())
+        };
+        assert_eq!(lent(&head, root), [true; 3]);
+        assert_eq!(lent(&other, root), [false, true, false]);
+        // The state after the start of epoch 3, where `root` is the last block of epoch 2.
+        let mut next = head.clone();
+        next.slot = 24;
+        *next.block_roots.get_mut(23).unwrap() = root;
+        let mut caches = TransitionCaches::default();
+        w.committees.lend(&head, root, &mut caches);
+        assert!(caches.kept(&next, 4).is_some());
+        *next.block_roots.get_mut(23).unwrap() = Root::repeat_byte(8);
+        assert!(caches.kept(&next, 4).is_none());
+    }
+
+    /// The committees that an import made are those of the head, and need no shuffle.
+    #[test]
+    fn committees_of_an_import_start_no_shuffle() {
+        let (mut w, state) = (World::default(), branch(1));
+        for epoch in 1..=6 {
+            let made = Arc::new(CommitteeCache::new(&state, epoch).unwrap());
+            w.committees.put(&state, epoch, &made);
+            w.committees.put(&state, epoch, &made);
+            assert_eq!(w.get(&state, epoch, For::Head), Some(made));
+        }
+        assert_eq!(w.started, 0);
+        assert_eq!(w.committees.entries.len(), MAX_COMMITTEES_OF_HEAD);
+    }
+
+    /// The registry can grow at the start of epoch 1, with the same seed. Genesis decides the
+    /// committees of epoch 1, so no block tells two chains apart, and each registry has its own.
     #[test]
     fn a_longer_registry_has_its_own_committees() {
         let (mut w, short) = (World::default(), branch(1));

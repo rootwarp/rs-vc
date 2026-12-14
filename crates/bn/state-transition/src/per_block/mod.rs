@@ -51,10 +51,10 @@ pub use withdrawals::process_withdrawals;
 
 use crate::accessors::{get_current_epoch, TotalActiveBalanceCache};
 use crate::caches::get_beacon_proposer_index;
-use crate::caches::CommitteeCache;
+use crate::caches::{CommitteeCache, TransitionCaches};
 use crate::{Preset, SignatureBackend, StfError};
 use consensus_types::gloas::{BeaconBlock, BeaconState};
-use consensus_types::primitives::{BLSPubkey, Epoch, Slot, ValidatorIndex, Version};
+use consensus_types::primitives::{Epoch, Slot, ValidatorIndex, Version};
 use std::fmt;
 
 /// A step of `process_block`, in the order of G L1754-1771.
@@ -82,18 +82,12 @@ pub enum BlockStep {
 ///
 /// - `parent_slot`: the slot of `state.latest_block_header` before the block (G L1756),
 ///   which the operations read. [`process_block_with`] sets it before the first step.
-/// - The indices of the current sync committee members (A L684-686), computed at most one
-///   time for each block. The signature set and the rewards of the sync aggregate both read
-///   them. No step of a Gloas block changes the registry keys or the sync committee, so the
-///   indices of the pre-state are the indices that `process_sync_aggregate` computes.
-///   The context keeps the indices with the `state.slot` and the
-///   `current_sync_committee.aggregate_pubkey` that they are for. It computes them again
-///   for a state with another slot or another committee, for example a state on another
-///   fork after a sync committee period boundary.
-/// - The beacon committees of each attestation epoch, shuffled at most one time for each
-///   block: the attestation sets and `process_attestation` read them. The attestations of a
-///   block are of the previous or the current epoch, so the context keeps at most two.
-/// - The total active balance, which the attestation rewards and `slash_validator` read.
+/// - The [`TransitionCaches`]: the indices of the current sync committee members (A L684-686), the
+///   beacon committees of each attestation epoch, and the total active balance. The signature
+///   sets and the steps both read them. They are those of the caller
+///   ([`BlockContext::with_caches`]), or of this context alone. No step of a Gloas block changes
+///   the registry keys or the sync committee, so the indices of the pre-state are the indices that
+///   `process_sync_aggregate` computes.
 /// - The blob limit of the network for the epoch of the block, which the bid step reads
 ///   ([`BlockContext::set_max_blobs_per_block`]). [`crate::state_transition`] sets it from
 ///   [`crate::BlsContext::blob_schedule`]. A context without it fails the bid step with
@@ -104,17 +98,12 @@ pub enum BlockStep {
 ///   [`crate::BlsContext::genesis_fork_version`]. With a context without them, a builder
 ///   deposit that needs a verdict gives [`StfError::MissingVerdict`], which is not a proof.
 ///
-/// Use one context for one block on one state, and a new context for the next block. A
-/// committee cache of another state with another seed is not used:
-/// [`crate::accessors::get_attesting_indices_with`] gives `CacheSeedMismatch` for it. A state
-/// with the same seed and another registry length gets its own shuffle.
+/// Use one context for one block on one state, and a new context for the next block.
 #[derive(Debug, Default)]
 pub struct BlockContext<'a> {
     parent_slot: Slot,
-    sync_committee_indices: Option<SyncCommitteeIndices>,
-    sync_index_scans: usize,
-    committee_caches: Vec<CommitteeCache>,
-    total_active_balance: TotalActiveBalanceCache,
+    own: TransitionCaches,
+    kept: Option<&'a mut TransitionCaches>,
     max_blobs_per_block: Option<(Epoch, u64)>,
     deposit_verdicts: Option<DepositVerdicts<'a>>,
 }
@@ -135,23 +124,15 @@ impl fmt::Debug for DepositVerdicts<'_> {
     }
 }
 
-/// The sync committee indices of a state, with the key of the state that they are for.
-#[derive(Debug)]
-struct SyncCommitteeIndices {
-    slot: Slot,
-    aggregate_pubkey: BLSPubkey,
-    indices: Vec<ValidatorIndex>,
-}
-
-impl SyncCommitteeIndices {
-    /// Whether the indices are for the slot and the current sync committee of `state`.
-    fn is_for<E: Preset>(&self, state: &BeaconState<E>) -> bool {
-        self.slot == state.slot
-            && self.aggregate_pubkey == state.current_sync_committee.aggregate_pubkey
-    }
-}
-
 impl<'a> BlockContext<'a> {
+    /// A context that reads and fills `caches`, which the caller keeps from one block to the next.
+    pub fn with_caches(caches: &'a mut TransitionCaches) -> Self {
+        Self {
+            kept: Some(caches),
+            ..Self::default()
+        }
+    }
+
     /// Sets the source of the verdicts of the builder deposit signatures of the parent
     /// payload: `backend`, and `genesis_fork_version`, the `GENESIS_FORK_VERSION` of the
     /// network (see [`builder::builder_deposit_signature_set`]).
@@ -178,50 +159,30 @@ impl BlockContext<'_> {
         self.parent_slot
     }
 
+    /// The caches of the caller, or those of this context alone.
+    fn caches(&mut self) -> &mut TransitionCaches {
+        self.kept.as_deref_mut().unwrap_or(&mut self.own)
+    }
+
     /// The validator index of each member of `state.current_sync_committee`
-    /// ([`sync_aggregate::sync_committee_indices`]). The first call for a `state.slot` and a
-    /// `current_sync_committee.aggregate_pubkey` reads the registry. The later calls for the
-    /// same slot and the same committee give the same indices.
+    /// ([`sync_aggregate::sync_committee_indices`]). It reads the registry only if the indices of
+    /// the last call are not those of this committee.
     pub fn sync_committee_indices<E: Preset>(
         &mut self,
         state: &BeaconState<E>,
     ) -> Result<&[ValidatorIndex], StfError> {
-        let fresh = self
-            .sync_committee_indices
-            .as_ref()
-            .is_some_and(|cached| cached.is_for(state));
-        if !fresh {
-            self.sync_committee_indices = None;
-            self.sync_index_scans += 1;
-            let indices = sync_aggregate::sync_committee_indices(state)?;
-            self.sync_committee_indices = Some(SyncCommitteeIndices {
-                slot: state.slot,
-                aggregate_pubkey: state.current_sync_committee.aggregate_pubkey,
-                indices,
-            });
-        }
-        Ok(self
-            .sync_committee_indices
-            .as_ref()
-            .map(|cached| cached.indices.as_slice())
-            .unwrap_or_default())
+        self.caches().sync_committee_indices(state)
     }
 
     /// The number of registry reads for the sync committee indices.
     #[cfg(test)]
-    pub(crate) fn sync_index_scans(&self) -> usize {
-        self.sync_index_scans
+    pub(crate) fn sync_index_scans(&mut self) -> usize {
+        self.caches().sync_index_scans
     }
 
-    /// The beacon committees of `epoch` on `state`. The first call for an epoch and a
-    /// registry length shuffles the epoch, and the later calls give the same cache.
-    ///
-    /// The key holds the registry length, because the attester seed alone does not identify
-    /// the active set. A state with the same seed and another registry gets a new shuffle.
-    /// Thus the committees of a longer registry never give an index past the registry of
-    /// `state`, which would be [`StfError::UnknownValidator`], a proof, for a fault of our
-    /// own state. [`CommitteeCache::check_state`] refuses a cache with another seed or
-    /// another registry length.
+    /// The beacon committees of `epoch` on `state`: kept ones that [`CommitteeCache::check_state`]
+    /// accepts, else of a new shuffle. Thus it never gives an index past the registry of `state`,
+    /// which would be [`StfError::UnknownValidator`], a proof, for a fault of our own.
     ///
     /// Call it only for the previous or the current epoch of `state`: the cache of another
     /// epoch costs a shuffle, and the spec reads no committee of it.
@@ -230,31 +191,18 @@ impl BlockContext<'_> {
         state: &BeaconState<E>,
         epoch: Epoch,
     ) -> Result<&CommitteeCache, StfError> {
-        let registry_len = state.validators.len() as u64;
-        let position = match self
-            .committee_caches
-            .iter()
-            .position(|cache| cache.key().0 == epoch && cache.registry_len() == registry_len)
-        {
-            Some(position) => position,
-            None => {
-                self.committee_caches
-                    .push(CommitteeCache::new(state, epoch)?);
-                self.committee_caches.len() - 1
-            }
-        };
-        Ok(&self.committee_caches[position])
+        self.caches().committees(state, epoch)
     }
 
     /// The number of shuffles for the committee caches.
     #[cfg(test)]
-    pub(crate) fn committee_shuffles(&self) -> usize {
-        self.committee_caches.len()
+    pub(crate) fn committee_shuffles(&mut self) -> usize {
+        self.caches().shuffles()
     }
 
     /// The total active balance cache of the block.
     pub fn total_active_balance(&mut self) -> &mut TotalActiveBalanceCache {
-        &mut self.total_active_balance
+        self.caches().total_active_balance()
     }
 
     /// Sets the blob limit of the network for `epoch`:

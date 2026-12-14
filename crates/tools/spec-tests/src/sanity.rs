@@ -32,9 +32,10 @@ use crate::plan::Case;
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::{Mainnet, Minimal};
 use ssz::Decode;
-use state_transition::per_slot::process_slots;
+use state_transition::caches::TransitionCaches;
+use state_transition::per_slot::{process_slots, process_slots_with};
 use state_transition::signatures::{block_signature_sets, verify_block_signatures};
-use state_transition::{state_root, state_transition, Preset, StfError};
+use state_transition::{state_root, state_transition_with, Preset, StfError};
 use std::fmt;
 use std::path::Path;
 use tree_hash::TreeHash;
@@ -163,9 +164,10 @@ fn blocks<E: Preset>(reads: &Reads, case: &Case, check: BatchCheck) -> Result<()
         );
     }
     let preset = &case.key.preset;
+    let caches = &mut TransitionCaches::default();
     let failure = blocks.into_iter().enumerate().find_map(|(i, block)| {
         block
-            .and_then(|block| apply_block(&mut state, &block, preset, setting, check))
+            .and_then(|block| apply_block(&mut state, &block, preset, setting, check, caches))
             .err()
             .map(|e| (i, e))
     });
@@ -192,7 +194,8 @@ fn blocks_count(reads: &Reads, case: &Case) -> Result<usize, String> {
         .ok_or_else(|| format!("meta.yaml: blocks_count is {count:?}"))
 }
 
-/// Applies one block with `state_transition(state, block, validate_result = true)`.
+/// Applies one block with `state_transition(state, block, validate_result = true)`, with the
+/// `caches` of the blocks before it.
 ///
 /// The backend takes the keys of the state at the block's slot: an epoch boundary on the way
 /// can add validators. With [`BatchCheck::Compare`], [`batch_matches_single`] runs on that
@@ -203,13 +206,14 @@ fn apply_block<E: Preset>(
     preset: &str,
     setting: Bls,
     check: BatchCheck,
+    caches: &mut TransitionCaches,
 ) -> Result<(), BlockFailure> {
     let runner = BlockFailure::Runner;
     let pre_keys = StateKeys::new(state);
     let mut at_slot = state.clone();
     let slot_bls = bls_context(preset, backend_for(setting, &pre_keys)).map_err(runner)?;
     // If the slots fail, `state_transition` fails on them in the same way.
-    let advanced = process_slots(&mut at_slot, block.message.slot, &slot_bls).is_ok();
+    let advanced = process_slots_with(&mut at_slot, block.message.slot, &slot_bls, caches).is_ok();
     let keys = if advanced {
         StateKeys::new(&at_slot)
     } else {
@@ -219,7 +223,7 @@ fn apply_block<E: Preset>(
         batch_matches_single(&at_slot, block, &keys, preset).map_err(runner)?;
     }
     let bls = bls_context(preset, backend_for(setting, &keys)).map_err(runner)?;
-    state_transition(state, block, true, &bls).map_err(BlockFailure::Transition)
+    state_transition_with(state, block, true, &bls, caches).map_err(BlockFailure::Transition)
 }
 
 /// Checks the signature sets of `block` in one batch and each set alone, and fails if the two

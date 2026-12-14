@@ -402,6 +402,7 @@ use fork_choice::{
 use gossip_validation::{validate_beacon_block_gossip, Seen, SeenKey, Verdict};
 use network_config::ChainConfig;
 use state_transition::accessors::{get_current_epoch, get_domain};
+use state_transition::caches::TransitionCaches;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -873,6 +874,8 @@ pub struct ChainCore<E: Preset> {
     /// The keys of the valid gossip messages (see [Gossip](#gossip)).
     seen: Seen,
     committees: Committees,
+    /// What the imports keep for the next ones.
+    caches: TransitionCaches,
     /// The votes that fork choice does not have yet (`core/votes.rs`).
     votes: Votes<E>,
     /// The EL's verdicts on the payloads of the imported envelopes (see the module docs).
@@ -962,6 +965,7 @@ impl<E: Preset> ChainCore<E> {
             refused: Refused::new(MAX_REFUSED_ROOTS),
             seen: Seen::default(),
             committees: Committees::default(),
+            caches: TransitionCaches::default(),
             votes: Votes::default(),
             statuses,
             head,
@@ -1125,6 +1129,12 @@ impl<E: Preset> ChainCore<E> {
     /// fork choice store can hold it too (see [Seen roots](#seen-roots)).
     pub fn state(&self, block_root: &Root) -> Option<&BeaconState<E>> {
         self.snapshots.peek(block_root)
+    }
+
+    /// The number of shuffles that the imports ran on the core thread, because the committees that
+    /// they needed were not there (`core/committees.rs`).
+    pub fn import_shuffles(&self) -> usize {
+        self.caches.shuffles()
     }
 
     /// Gets the missing deposit verdicts of `sets` by `deadline`, before the core runs. The
@@ -1296,7 +1306,8 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// Asks for the committees of the epoch of the head and of the next one, so that their shuffles
-    /// run before the votes come (`core/committees.rs`). Not for a head before the previous epoch:
+    /// run before the votes come, and at the end of the epoch for those that the first import of the
+    /// next one needs (`core/committees.rs`). Not for a head before the previous epoch:
     /// a node that catches up needs no committees for gossip.
     fn shuffle_ahead(&mut self, runtime: &Handle) {
         // Late votes, and those whose shuffle ended, do not wait for the next slot start: so they
@@ -1320,7 +1331,18 @@ impl<E: Preset> ChainCore<E> {
             return;
         }
         for epoch in [epoch, epoch + 1] {
+            if let Some(made) = self.caches.kept(state, epoch) {
+                self.committees.put(state, epoch, made);
+            }
             self.committees.get(state, epoch, For::Head, |shuffle| {
+                runtime.spawn_blocking(shuffle);
+            });
+        }
+        // A block in the last slot of the epoch ends it, and so does the next epoch.
+        let last_slot = E::start_slot_at_epoch(epoch + 1) - 1;
+        if state.slot == last_slot || get_current_slot(&self.store) > last_slot {
+            let root = self.head.block_root;
+            self.committees.get_ahead(state, root, |shuffle| {
                 runtime.spawn_blocking(shuffle);
             });
         }
@@ -1745,8 +1767,11 @@ impl<E: Preset> ChainCore<E> {
             let sets = deposits::prefetch(start, block, version);
             self.deposits.fetch(sets, runtime, deadline);
             let (config, deposits) = (&self.config, &self.deposits);
+            self.committees.lend(start, parent, &mut self.caches);
+            let caches = RefCell::new(&mut self.caches);
             let walk = |state: &mut BeaconState<E>, to: Slot| {
-                process_empty_slots(state, to, parent_state, config, &verdict, deposits)
+                let caches = &mut *caches.borrow_mut();
+                process_empty_slots(state, to, parent_state, config, &verdict, deposits, caches)
             };
             let walked = advance(&mut self.advanced, parent, parent_state, slot, &stop, &walk);
             advanced = match walked {
@@ -1800,7 +1825,10 @@ impl<E: Preset> ChainCore<E> {
         if reply.is_closed() {
             return Outcome::Ignored(CALLER_GONE.into());
         }
-        let imported = import_block(pre, block, &self.config, &verdict, &self.deposits, gate);
+        let caches = &mut self.caches;
+        self.committees.lend(pre, parent, caches);
+        let deposits = &self.deposits;
+        let imported = import_block(pre, block, &self.config, &verdict, deposits, gate, caches);
         // The same for the VerifyBls call of the block sets, before any change of the core: no
         // commit and no kept refusal.
         if reply.is_closed() {
@@ -1967,6 +1995,7 @@ impl<E: Preset> ChainCore<E> {
             config: &self.config,
             verdict,
             deposits: &self.deposits,
+            caches: RefCell::new(&mut self.caches),
         };
         keep_justified_state(&mut self.store, &provider);
         let justified = self.store.justified_checkpoint().clone();
@@ -2022,6 +2051,7 @@ impl<E: Preset> ChainCore<E> {
                 config: &self.config,
                 verdict: &verdict,
                 deposits: &self.deposits,
+                caches: RefCell::new(&mut self.caches),
             };
             keep_justified_state(&mut self.store, &provider);
         }
@@ -2222,6 +2252,7 @@ struct Provider<'a, E: Preset> {
     config: &'a ChainConfig,
     verdict: &'a dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     deposits: &'a DepositVerdicts,
+    caches: RefCell<&'a mut TransitionCaches>,
 }
 
 impl<E: Preset> StateProvider<E> for Provider<'_, E> {
@@ -2239,7 +2270,9 @@ impl<E: Preset> StateProvider<E> for Provider<'_, E> {
 
     fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
         let keys = state.clone();
-        process_empty_slots(state, slot, &keys, self.config, self.verdict, self.deposits)
+        let caches = &mut *self.caches.borrow_mut();
+        let (config, verdict) = (self.config, self.verdict);
+        process_empty_slots(state, slot, &keys, config, verdict, self.deposits, caches)
             .map_err(|e| StfError::SignatureBackend(BackendError(e)))
     }
 }

@@ -45,6 +45,7 @@ pub use signatures::{
     SignerRef,
 };
 
+use crate::caches::TransitionCaches;
 use consensus_types::gloas::{BeaconBlock, BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{
     BuilderIndex, Bytes32, CommitteeIndex, Epoch, Gwei, Hash32, Root, Slot, ValidatorIndex,
@@ -618,7 +619,7 @@ pub enum StfError {
 impl StfError {
     /// Whether the error proves that the input is invalid by the spec (REJECT). It does not
     /// for a backend without a verdict, a missing deposit verdict, a failed pubkey
-    /// aggregation, a committee cache of another epoch, seed or registry length
+    /// aggregation, a committee cache of another epoch, seed, decision block or registry
     /// (`CacheRegistryMismatch`), a failure of the state trees, a state list shorter than
     /// the registry, a
     /// `proposer_lookahead` entry past the registry or a code index past a spec table
@@ -885,22 +886,37 @@ pub fn state_transition<E: Preset>(
     validate_result: bool,
     bls: &BlsContext,
 ) -> Result<(), StfError> {
-    apply_block(
-        state,
-        signed_block,
-        validate_result,
-        bls,
-        per_block::process_block_with,
-    )
+    let caches = &mut TransitionCaches::default();
+    state_transition_with(state, signed_block, validate_result, bls, caches)
 }
 
-/// The body of [`state_transition`] with the block processing as a parameter, so that tests
-/// can run the slot loop, the signature check and the root check with any `block_fn`.
-pub(crate) fn apply_block<E, F>(
+/// [`state_transition`] with `caches`, which the caller keeps from one block to the next. The
+/// result is the same for any caches.
+pub fn state_transition_with<E: Preset>(
     state: &mut BeaconState<E>,
     signed_block: &SignedBeaconBlock<E>,
     validate_result: bool,
     bls: &BlsContext,
+    caches: &mut TransitionCaches,
+) -> Result<(), StfError> {
+    apply_block_with(
+        state,
+        signed_block,
+        validate_result,
+        bls,
+        caches,
+        per_block::process_block_with,
+    )
+}
+
+/// The body of [`state_transition_with`] with the block processing as a parameter, so that tests
+/// can run the slot loop, the signature check and the root check with any `block_fn`.
+fn apply_block_with<E, F>(
+    state: &mut BeaconState<E>,
+    signed_block: &SignedBeaconBlock<E>,
+    validate_result: bool,
+    bls: &BlsContext,
+    caches: &mut TransitionCaches,
     block_fn: F,
 ) -> Result<(), StfError>
 where
@@ -912,10 +928,10 @@ where
     ) -> Result<(), StfError>,
 {
     let block = &signed_block.message;
-    per_slot::process_slots(state, block.slot, bls)?;
+    per_slot::process_slots_with(state, block.slot, bls, caches)?;
     // One context for the block: the signature sets and the steps share the sync committee
     // indices. The bid step reads the blob limit of the network for the epoch of the block.
-    let mut ctx = per_block::BlockContext::default();
+    let mut ctx = per_block::BlockContext::with_caches(caches);
     let epoch = accessors::get_current_epoch(state);
     ctx.set_max_blobs_per_block(epoch, bls.blob_schedule.max_blobs_per_block(epoch));
     // The parent payload step asks the backend for the builder deposits of new keys.
@@ -966,6 +982,25 @@ mod tests {
             self.seen.borrow_mut().extend_from_slice(sets);
             self.verdict.clone()
         }
+    }
+
+    /// [`apply_block_with`] without kept caches.
+    fn apply_block<F>(
+        state: &mut BeaconState<Minimal>,
+        block: &SignedBeaconBlock<Minimal>,
+        validate_result: bool,
+        bls: &BlsContext,
+        block_fn: F,
+    ) -> Result<(), StfError>
+    where
+        F: FnOnce(
+            &mut BeaconState<Minimal>,
+            &BeaconBlock<Minimal>,
+            &mut per_block::BlockContext,
+        ) -> Result<(), StfError>,
+    {
+        let caches = &mut TransitionCaches::default();
+        apply_block_with(state, block, validate_result, bls, caches, block_fn)
     }
 
     fn no_op(

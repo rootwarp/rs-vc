@@ -4,7 +4,7 @@
 //! The signature check of L640-664 is in [`crate::signatures::sync_aggregate_signature_set`];
 //! [`process_sync_aggregate`] applies the rewards only.
 
-use crate::accessors::{base_reward_per_increment, get_total_active_balance};
+use crate::accessors::base_reward_per_increment;
 use crate::mutators::{decrease_balance, increase_balance_from_state};
 use crate::per_block::{state_proposer_index, BlockContext};
 use crate::preset::{EFFECTIVE_BALANCE_INCREMENT, PROPOSER_WEIGHT, WEIGHT_DENOMINATOR};
@@ -49,7 +49,7 @@ pub fn process_sync_aggregate_with<E: Preset>(
         return Err(StfError::InvalidSyncAggregateSignature);
     }
     // Compute participant and proposer rewards
-    let total_active_balance = get_total_active_balance(state)?;
+    let total_active_balance = ctx.total_active_balance().get(state)?;
     let total_active_increments = total_active_balance / EFFECTIVE_BALANCE_INCREMENT;
     // Kept a proof, but the three products cannot fail: `total_base_rewards` is at most
     // `64 * sqrt(total_active_balance)`, far below `u64::MAX`.
@@ -132,6 +132,7 @@ pub fn sync_committee_indices<E: Preset>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accessors::get_total_active_balance;
     use crate::caches::get_beacon_proposer_index;
     use crate::testing::genesis_state;
     use consensus_types::{EthSpec, Minimal};

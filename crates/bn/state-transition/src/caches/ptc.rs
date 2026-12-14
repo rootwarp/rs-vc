@@ -28,24 +28,24 @@ pub fn compute_ptc<E: Preset>(
 
 /// `compute_ptc` over the committees of `cache`, which must be the cache of `slot`'s epoch
 /// (else `Err(CacheEpochMismatch)`) with the attester seed of `state` for that epoch (else
-/// `Err(CacheSeedMismatch)`), shuffled from a registry of the length of `state.validators`
-/// (else `Err(CacheRegistryMismatch)`).
+/// `Err(CacheSeedMismatch)`), and must fit `state` in the other points of
+/// [`CommitteeCache::check_state`].
 pub fn compute_ptc_with<E: Preset>(
     state: &BeaconState<E>,
     cache: &CommitteeCache,
     slot: Slot,
 ) -> Result<Vec<ValidatorIndex>, StfError> {
+    cache.check_state(state, slot)?;
     select_ptc(state, cache, slot, effective_balance(state))
 }
 
-/// [`compute_ptc_with`], with the effective balances from `balance`.
+/// [`compute_ptc_with`], with the effective balances from `balance`. The caller checks `cache`.
 fn select_ptc<E: Preset>(
     state: &BeaconState<E>,
     cache: &CommitteeCache,
     slot: Slot,
     balance: impl Fn(ValidatorIndex) -> Result<Gwei, StfError>,
 ) -> Result<Vec<ValidatorIndex>, StfError> {
-    cache.check_state(state, slot)?;
     let epoch = E::epoch_at_slot(slot);
     let seed = get_seed(state, epoch, DOMAIN_PTC_ATTESTER)?;
     let seed = Bytes32::from(hash(&[seed.as_slice(), &slot.to_le_bytes()]));
@@ -57,7 +57,8 @@ fn select_ptc<E: Preset>(
     select_by_balance::<E>(&indices, &seed, E::PtcSize::to_u64(), false, balance)
 }
 
-/// The PTC of each of `slots`, which are in the epoch of `cache` (see [`compute_ptc_with`]).
+/// The PTC of each of `slots`, which are in the epoch of `cache`. The caller checks that `cache` is
+/// of `state`.
 ///
 /// It reads all effective balances in one pass first. At 32 ETH the selection takes one of 64
 /// candidates, so an epoch of mainnet draws 1,000,000 of them in shuffled order, and that many

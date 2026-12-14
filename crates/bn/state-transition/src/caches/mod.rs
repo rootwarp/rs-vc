@@ -5,6 +5,7 @@
 //! per-index [`committee::compute_shuffled_index`] stays the reference oracle.
 
 pub mod committee;
+mod kept;
 #[cfg(test)]
 mod literal;
 pub mod proposer;
@@ -13,9 +14,10 @@ pub mod ptc;
 #[cfg(test)]
 pub use committee::get_beacon_committee;
 pub use committee::{
-    compute_committee, compute_shuffled_index, compute_shuffled_permutation,
+    compute_committee, compute_shuffled_index, compute_shuffled_permutation, same_active_set,
     slot_committee_members, CommitteeCache,
 };
+pub use kept::{TransitionCaches, MAX_KEPT_COMMITTEES};
 pub use proposer::{
     compute_proposer_indices, get_beacon_proposer_index, get_beacon_proposer_indices,
     initialize_proposer_lookahead,
@@ -33,7 +35,7 @@ mod tests {
         hash, is_active_validator, TotalActiveBalanceCache,
     };
     use crate::mutators::{initiate_validator_exit, slash_validator};
-    use crate::per_slot::process_slots;
+    use crate::per_slot::process_slots_with;
     use crate::preset::COMPOUNDING_WITHDRAWAL_PREFIX;
     use crate::testing::{
         bls_context, genesis_state, genesis_state_with_mix, refresh_lookahead, ContractBackend,
@@ -174,7 +176,8 @@ mod tests {
     /// 64 epochs from genesis through `process_slots`, each with a changed registry but for each
     /// seventh, which has no block. At each epoch, the proposer lookahead and the PTC window of the
     /// state, and the committees of the previous, the current and the next epoch, are those of the
-    /// spec text ([`literal`]).
+    /// spec text ([`literal`]). The state and the committees come from one set of kept caches, which
+    /// shuffles each epoch one time, also if deposits add validators.
     #[test]
     fn differential() {
         let backend = ContractBackend::new([]);
@@ -190,13 +193,15 @@ mod tests {
         let no_ptcs = vec![vec![0; size]; spe];
         let mut window = [no_ptcs, ptcs(&state, 0), ptcs(&state, 1)].concat();
         let mut registries = BTreeSet::new();
+        let mut kept = TransitionCaches::default();
+        let mut above_32_eth = 0;
         for epoch in 0..=64 {
             assert_eq!(get_current_epoch(&state), epoch);
             assert_eq!(state.proposer_lookahead.to_vec(), proposers, "{epoch}");
             let got: Vec<_> = state.ptc_window.iter().map(|ptc| ptc.to_vec()).collect();
             assert_eq!(got, window, "epoch {epoch}");
             for epoch in epoch.saturating_sub(1)..=epoch + 1 {
-                let cache = CommitteeCache::new(&state, epoch).unwrap();
+                let cache = kept.committees(&state, epoch).unwrap();
                 for slot in slots(epoch) {
                     for index in 0..get_committee_count_per_slot(&state, epoch) {
                         let want = literal::committee(&state, slot, index);
@@ -210,32 +215,36 @@ mod tests {
             }
             let active = get_active_validator_indices(&state, epoch);
             let balance = |i: &u64| state.validators.get(*i as usize).unwrap().effective_balance;
+            above_32_eth += active.iter().filter(|i| balance(i) > 32 * ETH).count();
             registries.insert(active.iter().map(|i| (*i, balance(i))).collect::<Vec<_>>());
 
             let block = slots(epoch).start + pick(epoch, 5, spe) as u64;
             if epoch % 7 != 6 {
                 if block > state.slot {
-                    process_slots(&mut state, block, &bls).unwrap();
+                    process_slots_with(&mut state, block, &bls, &mut kept).unwrap();
                 }
                 blocks_of(&mut state, epoch);
             }
-            process_slots(&mut state, slots(epoch + 1).start, &bls).unwrap();
+            process_slots_with(&mut state, slots(epoch + 1).start, &bls, &mut kept).unwrap();
             proposers.drain(..spe);
             proposers.extend(literal::proposers(&state, epoch + 2));
             window.drain(..spe);
             window.extend(ptcs(&state, epoch + 2));
         }
+        // Epochs 0 to 66: the start of epoch 65 was the last one.
+        assert_eq!(kept.shuffles(), 67);
         let count = |f: fn(&consensus_types::common::Validator) -> bool| {
             state.validators.iter().filter(|v| f(v)).count()
         };
         let counts = [
             registries.len(),
+            above_32_eth,
             state.validators.len(),
             count(|v| v.slashed),
             count(|v| v.exit_epoch < 64 && !v.slashed),
             count(|v| (1..=64).contains(&v.activation_epoch)),
         ];
-        let least = [50, 150, 10, 20, 20];
+        let least = [50, 1_000, 150, 10, 20, 20];
         assert!(
             counts.iter().zip(least).all(|(n, least)| *n >= least),
             "{counts:?}"

@@ -33,7 +33,7 @@ pub use rewards::{
     get_flag_index_deltas, get_inactivity_penalty_deltas, process_rewards_and_penalties,
 };
 
-use crate::accessors::TotalActiveBalanceCache;
+use crate::caches::TransitionCaches;
 use crate::{BlsContext, Preset, StfError};
 use consensus_types::common::Validator;
 use consensus_types::gloas::BeaconState;
@@ -150,19 +150,22 @@ pub const EPOCH_STEPS: [EpochStep; 17] = [
 struct EpochRun<'s, 'b, E: Preset> {
     state: &'s mut BeaconState<E>,
     bls: &'s BlsContext<'b>,
-    totals: TotalActiveBalanceCache,
+    caches: &'s mut TransitionCaches,
     participation: ParticipationCache,
 }
 
 impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
     /// Reads the participation of `state` one time, before the first step.
-    fn new(state: &'s mut BeaconState<E>, bls: &'s BlsContext<'b>) -> Self {
-        let mut totals = TotalActiveBalanceCache::default();
-        let participation = ParticipationCache::new(state, &mut totals);
+    fn new(
+        state: &'s mut BeaconState<E>,
+        bls: &'s BlsContext<'b>,
+        caches: &'s mut TransitionCaches,
+    ) -> Self {
+        let participation = ParticipationCache::new(state, caches.total_active_balance());
         Self {
             state,
             bls,
-            totals,
+            caches,
             participation,
         }
     }
@@ -171,6 +174,7 @@ impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
     fn run(&mut self, step: EpochStep) -> Result<(), StfError> {
         let state = &mut *self.state;
         let bls = self.bls;
+        let caches = &mut *self.caches;
         match step {
             EpochStep::JustificationAndFinalization => {
                 justification::process_justification_and_finalization_with(
@@ -185,19 +189,21 @@ impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
                 rewards::process_rewards_and_penalties_with(state, &self.participation)
             }
             EpochStep::RegistryUpdates => {
-                registry::process_registry_updates_with(state, &mut self.totals)
+                registry::process_registry_updates_with(state, caches.total_active_balance())
             }
-            EpochStep::Slashings => registry::process_slashings_with(state, &mut self.totals),
+            EpochStep::Slashings => {
+                registry::process_slashings_with(state, caches.total_active_balance())
+            }
             EpochStep::Eth1DataReset => resets::process_eth1_data_reset(state),
             EpochStep::PendingDeposits => pending::process_pending_deposits_with(
                 state,
                 bls.genesis_fork_version,
                 bls.backend,
-                &mut self.totals,
+                caches.total_active_balance(),
             ),
             EpochStep::PendingConsolidations => pending::process_pending_consolidations(state),
             EpochStep::BuilderPendingPayments => {
-                gloas::process_builder_pending_payments_with(state, &mut self.totals)
+                gloas::process_builder_pending_payments_with(state, caches.total_active_balance())
             }
             EpochStep::EffectiveBalanceUpdates => {
                 registry::process_effective_balance_updates(state)
@@ -214,7 +220,7 @@ impl<'s, 'b, E: Preset> EpochRun<'s, 'b, E> {
                 resets::process_sync_committee_updates(state, bls.aggregator)
             }
             EpochStep::ProposerLookahead => gloas::process_proposer_lookahead(state),
-            EpochStep::PtcWindow => gloas::process_ptc_window(state),
+            EpochStep::PtcWindow => gloas::process_ptc_window_with(state, caches),
         }
     }
 }
@@ -229,20 +235,30 @@ pub fn process_epoch<E: Preset>(
     state: &mut BeaconState<E>,
     bls: &BlsContext,
 ) -> Result<(), StfError> {
-    process_epoch_with(state, bls, |step, epoch| epoch.run(step))
+    process_epoch_with(state, bls, &mut TransitionCaches::default())
+}
+
+/// [`process_epoch`] with `caches` of the states before.
+pub(crate) fn process_epoch_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    bls: &BlsContext,
+    caches: &mut TransitionCaches,
+) -> Result<(), StfError> {
+    process_epoch_steps(state, bls, caches, |step, epoch| epoch.run(step))
 }
 
 /// [`process_epoch`] with each step through `run_step`, so that a test can trace the steps.
-fn process_epoch_with<E, F>(
+fn process_epoch_steps<E, F>(
     state: &mut BeaconState<E>,
     bls: &BlsContext,
+    caches: &mut TransitionCaches,
     mut run_step: F,
 ) -> Result<(), StfError>
 where
     E: Preset,
     F: FnMut(EpochStep, &mut EpochRun<'_, '_, E>) -> Result<(), StfError>,
 {
-    let mut epoch = EpochRun::new(state, bls);
+    let mut epoch = EpochRun::new(state, bls, caches);
     for step in EPOCH_STEPS {
         run_step(step, &mut epoch)?;
     }
@@ -377,7 +393,8 @@ mod tests {
         bls: &BlsContext,
     ) -> (Vec<EpochStep>, Result<(), StfError>) {
         let mut trace = Vec::new();
-        let result = process_epoch_with(state, bls, |step, epoch| {
+        let caches = &mut TransitionCaches::default();
+        let result = process_epoch_steps(state, bls, caches, |step, epoch| {
             trace.push(step);
             epoch.run(step)
         });
