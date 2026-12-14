@@ -3,6 +3,7 @@
 //! Line references: G `specs/gloas/fork-choice.md`, P0 `specs/phase0/fork-choice.md`, P0b
 //! `specs/phase0/beacon-chain.md`, all at v1.7.0-beta.4.
 
+use crate::index::Votes;
 use crate::Error;
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
 use consensus_types::primitives::{Epoch, Hash32, Root, Slot, ValidatorIndex};
@@ -86,6 +87,9 @@ pub(crate) const PTC_TIMELINESS_INDEX: usize = 1;
 /// `ptc_timely_proposals` maps a slot and a proposer to the roots of the blocks of that slot
 /// and proposer that were timely for the PTC deadline (`block_timeliness[root][1]`).
 ///
+/// `votes` has the spec fields `latest_messages` and `equivocating_indices`, and the index of them
+/// that head selection reads (`src/index`).
+///
 /// `slot_duration_ms` is the config value `SLOT_DURATION_MS`, the one config value of fork
 /// choice that differs between the presets ([`crate::config_values`] lists the others).
 /// `payloads` holds the roots only: fork choice reads only `root in store.payloads`.
@@ -104,12 +108,11 @@ pub struct Store<E: Preset> {
     pub(crate) unrealized_justified_checkpoint: Checkpoint,
     pub(crate) unrealized_finalized_checkpoint: Checkpoint,
     pub(crate) proposer_boost_root: Root,
-    pub(crate) equivocating_indices: BTreeSet<ValidatorIndex>,
+    pub(crate) votes: Votes,
     pub(crate) blocks: HashMap<Root, BeaconBlock<E>>,
     pub(crate) block_states: HashMap<Root, BeaconState<E>>,
     pub(crate) block_timeliness: HashMap<Root, [bool; 2]>,
     pub(crate) checkpoint_states: HashMap<(Epoch, Root), BeaconState<E>>,
-    pub(crate) latest_messages: BTreeMap<ValidatorIndex, LatestMessage>,
     pub(crate) unrealized_justifications: HashMap<Root, Checkpoint>,
     pub(crate) payloads: HashSet<Root>,
     pub(crate) payload_timeliness_vote: HashMap<Root, Vec<Option<bool>>>,
@@ -229,12 +232,17 @@ impl<E: Preset> Store<E> {
 
     /// `store.latest_messages[validator_index]`.
     pub fn latest_message(&self, validator_index: ValidatorIndex) -> Option<&LatestMessage> {
-        self.latest_messages.get(&validator_index)
+        self.votes.messages().get(&validator_index)
     }
 
     /// `store.equivocating_indices`.
     pub fn equivocating_indices(&self) -> &BTreeSet<ValidatorIndex> {
-        &self.equivocating_indices
+        self.votes.equivocating()
+    }
+
+    /// The root of each block of `store.blocks`, in no order.
+    pub fn block_roots(&self) -> impl Iterator<Item = Root> + '_ {
+        self.blocks.keys().copied()
     }
 
     /// `store.block_timeliness[root]`: timely for the attestation deadline, then for the PTC
@@ -307,6 +315,23 @@ impl<E: Preset> Store<E> {
                 root: checkpoint.root,
             })
     }
+
+    /// Gives the index of the votes the balances of the justified state. Each change of
+    /// `justified_checkpoint` or of `checkpoint_states` calls it: it does nothing if the index
+    /// has them, or if the store does not have that state yet.
+    pub(crate) fn sync_votes(&mut self) {
+        let checkpoint = &self.justified_checkpoint;
+        match self.checkpoint_states.get(&key(checkpoint)) {
+            Some(state) => self.votes.rebase(checkpoint, state),
+            None => self.votes.forget_balances(),
+        }
+    }
+
+    /// `store.checkpoint_states[target] = state`.
+    pub(crate) fn insert_checkpoint_state(&mut self, target: &Checkpoint, state: BeaconState<E>) {
+        self.checkpoint_states.insert(key(target), state);
+        self.sync_votes();
+    }
 }
 
 /// The `checkpoint_states` key of a checkpoint.
@@ -345,7 +370,7 @@ pub fn get_forkchoice_store<E: Preset>(
     let votes = vec![None; ptc_size::<E>()];
     // The anchor is timely for both deadlines.
     let anchor_proposal = (anchor_block.slot, anchor_block.proposer_index);
-    Ok(Store {
+    let mut store = Store {
         slot_duration_ms,
         anchor_root,
         time_ms,
@@ -353,12 +378,11 @@ pub fn get_forkchoice_store<E: Preset>(
         unrealized_justified_checkpoint: justified_checkpoint.clone(),
         unrealized_finalized_checkpoint: finalized_checkpoint.clone(),
         proposer_boost_root: Root::ZERO,
-        equivocating_indices: BTreeSet::new(),
+        votes: Votes::default(),
         blocks: HashMap::from([(anchor_root, anchor_block)]),
         block_states: HashMap::from([(anchor_root, anchor_state.clone())]),
         block_timeliness: HashMap::from([(anchor_root, [true, true])]),
         checkpoint_states: HashMap::from([(key(&justified_checkpoint), anchor_state)]),
-        latest_messages: BTreeMap::new(),
         unrealized_justifications: HashMap::from([(anchor_root, justified_checkpoint.clone())]),
         payloads: HashSet::new(),
         payload_timeliness_vote: HashMap::from([(anchor_root, votes.clone())]),
@@ -369,7 +393,9 @@ pub fn get_forkchoice_store<E: Preset>(
         forgotten: HashSet::new(),
         justified_checkpoint,
         finalized_checkpoint,
-    })
+    };
+    store.sync_votes();
+    Ok(store)
 }
 
 /// `seconds_to_milliseconds` (P0 L550-557): `UINT64_MAX` on overflow.

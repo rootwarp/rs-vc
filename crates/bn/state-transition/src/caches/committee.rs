@@ -2,11 +2,12 @@
 
 use crate::accessors::{
     attester_seed, bytes_to_uint64, committee_count_per_slot, get_active_validator_indices, hash,
-    shuffling_decision_root,
+    is_active_validator, shuffling_decision_root,
 };
 use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Bytes32, CommitteeIndex, Epoch, Root, Slot, ValidatorIndex};
+use std::collections::{BTreeSet, HashMap};
 
 /// `compute_shuffled_index` (P0 L1240-1245), as the per-index swap-or-not loop. The spec
 /// text at the pin defines it through `compute_shuffled_permutation`; both give the same
@@ -253,6 +254,69 @@ impl CommitteeCache {
     }
 }
 
+/// The members of the committees of `slot` that are in `validators`, in the order of those
+/// committees: what a filter of each [`CommitteeCache::committee`] of `slot` gives.
+///
+/// It reads the registry once and undoes the shuffle for these validators alone, so for a few of
+/// them it costs much less than a [`CommitteeCache`]. Its error is the one of
+/// [`CommitteeCache::new`].
+pub fn slot_committee_members<E: Preset>(
+    state: &BeaconState<E>,
+    slot: Slot,
+    validators: &BTreeSet<ValidatorIndex>,
+) -> Result<Vec<ValidatorIndex>, StfError> {
+    let epoch = E::epoch_at_slot(slot);
+    let seed = attester_seed(state, epoch)?;
+    // The position of each validator in the active set, then in the shuffled list.
+    let mut members: Vec<(u64, ValidatorIndex)> = Vec::new();
+    let mut active = 0;
+    let mut wanted = validators.iter().copied().peekable();
+    for (index, validator) in (0..).zip(state.validators.iter()) {
+        let is_wanted = wanted.next_if_eq(&index).is_some();
+        if is_active_validator(validator, epoch) {
+            if is_wanted {
+                members.push((active, index));
+            }
+            active += 1;
+        }
+    }
+    unshuffle(&mut members, active, seed.as_ref(), E::SHUFFLE_ROUND_COUNT);
+    // The committees of a slot are next to each other in the shuffled list.
+    let per_slot = committee_count_per_slot::<E>(active);
+    let count = per_slot * E::slots_per_epoch();
+    let first = slot % E::slots_per_epoch() * per_slot;
+    let unknown = |index| StfError::UnknownCommittee { slot, index };
+    let (start, _) = committee_range(active, first, count).ok_or(unknown(0))?;
+    let last = first + per_slot - 1;
+    let (_, end) = committee_range(active, last, count).ok_or(unknown(per_slot - 1))?;
+    members.retain(|(position, _)| (start as u64..end as u64).contains(position));
+    members.sort_unstable();
+    Ok(members.into_iter().map(|(_, index)| index).collect())
+}
+
+/// Replaces each position `compute_shuffled_index(k)` with `k`. A round swaps pairs of positions,
+/// so it is its own inverse, and the rounds in reverse order undo the shuffle.
+fn unshuffle<T>(positions: &mut [(u64, T)], index_count: u64, seed: &[u8; 32], rounds: u8) {
+    if positions.is_empty() {
+        return;
+    }
+    for current_round in (0..rounds).rev() {
+        let round = [current_round];
+        let pivot = pivot(seed, &round, index_count);
+        let mut sources: HashMap<u64, [u8; 32]> = HashMap::new();
+        for (index, _) in positions.iter_mut() {
+            let flip = (pivot + index_count - *index) % index_count;
+            let position = (*index).max(flip);
+            let source = sources
+                .entry(position / 256)
+                .or_insert_with_key(|b| hash(&[seed, &round, &(*b as u32).to_le_bytes()]));
+            if bit_at(source, position) {
+                *index = flip;
+            }
+        }
+    }
+}
+
 /// `get_beacon_committee` (P0 L1527-1540). It shuffles the whole epoch on each call, so only
 /// the tests have it: to read a committee, build one [`CommitteeCache`] and call
 /// [`CommitteeCache::committee`], which this function delegates to.
@@ -269,6 +333,7 @@ pub fn get_beacon_committee<E: Preset>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::registry_state;
 
     const SEED: [u8; 32] = [
         0x23, 0xbc, 0xd1, 0x16, 0x24, 0xa0, 0x74, 0x65, 0xb1, 0xc2, 0xfc, 0x1a, 0x0f, 0xe5, 0x29,
@@ -536,6 +601,48 @@ mod tests {
         assert_eq!(cache.check_state(&ours, 24), Ok(()));
         let error = cache.check_state(&theirs, 24).unwrap_err();
         assert!(!error.proves_invalid());
+    }
+
+    /// The committees are the oracle, for each slot of an epoch: for no validator, some, some past
+    /// the registry, and all. Some validators of the registry are not active.
+    fn members_are_the_filtered_committees<E: Preset>(registry: usize) {
+        let mut state = registry_state::<E>(&vec![32_000_000_000; registry], Bytes32::ZERO);
+        for index in (0..registry).step_by(7) {
+            state.validators.get_mut(index).unwrap().exit_epoch = 1;
+        }
+        state.apply_updates().unwrap();
+        let slots = E::slots_per_epoch();
+        state.slot = slots;
+        let cache = CommitteeCache::new(&state, 1).unwrap();
+        let end = registry as u64 + 9;
+        for step in [end, 5, 2, 1] {
+            let validators: BTreeSet<u64> = (end % 3..end).step_by(step as usize).collect();
+            let mut total = 0;
+            for slot in slots..2 * slots {
+                let want: Vec<u64> = (0..cache.committees_per_slot())
+                    .flat_map(|index| cache.committee(slot, index).unwrap())
+                    .filter(|index| validators.contains(index))
+                    .copied()
+                    .collect();
+                let got = slot_committee_members(&state, slot, &validators);
+                assert_eq!(got.as_ref(), Ok(&want), "slot {slot} step {step}");
+                total += want.len();
+            }
+            let active = |v: &&u64| **v < registry as u64 && !v.is_multiple_of(7);
+            assert_eq!(total, validators.iter().filter(active).count());
+        }
+        let late = 4 * slots;
+        let error = CommitteeCache::new(&state, 4).map(|_| ());
+        let got = slot_committee_members(&state, late, &BTreeSet::new());
+        assert_eq!(got.map(|_| ()), error);
+    }
+
+    #[test]
+    fn slot_committee_members_are_the_filtered_committees() {
+        members_are_the_filtered_committees::<consensus_types::Minimal>(1);
+        members_are_the_filtered_committees::<consensus_types::Minimal>(300);
+        members_are_the_filtered_committees::<consensus_types::Mainnet>(20);
+        members_are_the_filtered_committees::<consensus_types::Mainnet>(500);
     }
 
     /// Every range `committee_range` gives slices a list of `len` safely. Mainnet has 32

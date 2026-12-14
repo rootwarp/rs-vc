@@ -11,7 +11,8 @@ pub mod ptc;
 #[cfg(test)]
 pub use committee::get_beacon_committee;
 pub use committee::{
-    compute_committee, compute_shuffled_index, compute_shuffled_permutation, CommitteeCache,
+    compute_committee, compute_shuffled_index, compute_shuffled_permutation,
+    slot_committee_members, CommitteeCache,
 };
 pub use proposer::{
     compute_proposer_indices, get_beacon_proposer_index, get_beacon_proposer_indices,

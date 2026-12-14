@@ -11,6 +11,10 @@ description = "The pure Gloas fork choice: the Store, on_tick, on_block and get_
 workspace = true
 
 [features]
+default = ["fc-index"]
+# The vote index behind get_weight, get_head and get_proposer_head (src/index). Without it they
+# read each latest message for each node, as the spec does. `literal` has that path in both cases.
+fc-index = []
 # Dev-only: the seams of `testing`, which change the store without the checks of a handler:
 # `mark_payload_verified` (a root in `store.payloads` without an envelope),
 # `set_finalized_checkpoint`, `set_latest_message` and `add_equivocating_index`. Only a
@@ -30,7 +34,8 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-fork-choice = { path = ".", features = ["testing"] }
+# No default features, so that `--no-default-features` tests the store without `fc-index`.
+fork-choice = { path = ".", default-features = false, features = ["testing"] }
 # Test states and blocks, and ContractBackend for the replay fixture (dev-only:
 # scripts/check-stf-testing.sh).
 state-transition = { workspace = true, features = ["testing"] }
@@ -38,7 +43,13 @@ state-transition = { workspace = true, features = ["testing"] }
 testkit = { workspace = true }
 network-config = { workspace = true }
 milhouse.workspace = true
+# The sequences of tests/differential.rs.
+proptest = { workspace = true }
 ethereum_ssz.workspace = true
 toml = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+
+[[bench]]
+name = "get_head"
+harness = false

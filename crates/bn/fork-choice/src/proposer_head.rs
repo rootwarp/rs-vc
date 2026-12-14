@@ -10,9 +10,7 @@ use crate::store::{
     get_parent_payload_status, get_slot_component_duration_ms, get_time_into_slot_ms,
     ForkChoiceNode, PayloadStatus, Store, ATTESTATION_TIMELINESS_INDEX,
 };
-use crate::weights::{
-    calculate_committee_fraction, get_attestation_score, is_head_weak, Invalidated,
-};
+use crate::weights::{is_head_weak, Weigh};
 use crate::{
     Error, PROPOSER_REORG_CUTOFF_BPS, REORG_MAX_EPOCHS_SINCE_FINALIZATION,
     REORG_PARENT_WEIGHT_THRESHOLD,
@@ -38,6 +36,16 @@ pub fn get_proposer_head<E: Preset>(
     head_node: &ForkChoiceNode,
     slot: Slot,
 ) -> Result<ForkChoiceNode, Error> {
+    proposer_head(store, head_node, slot, Weigh::default())
+}
+
+/// [`get_proposer_head`] with the weights of `weigh`.
+pub(crate) fn proposer_head<E: Preset>(
+    store: &Store<E>,
+    head_node: &ForkChoiceNode,
+    slot: Slot,
+    mut weigh: Weigh,
+) -> Result<ForkChoiceNode, Error> {
     let head_block = store.get_block(head_node.root)?;
     let parent_root = head_block.parent_root;
     let parent_block = store.get_block(parent_root)?;
@@ -56,8 +64,8 @@ pub fn get_proposer_head<E: Preset>(
     if store.proposer_boost_root == head_node.root {
         return Err(Error::HeadHasProposerBoost(head_node.root));
     }
-    let head_weak = is_head_weak(store, head_node.root)?;
-    let parent_strong = is_parent_strong(store, head_node.root)?;
+    let head_weak = is_head_weak(store, head_node.root, &mut weigh)?;
+    let parent_strong = is_parent_strong(store, head_node.root, &mut weigh)?;
     let proposer_equivocation = is_proposer_equivocation(store, head_node.root)?;
 
     let reorg_late_head = head_late
@@ -121,14 +129,17 @@ fn is_proposing_on_time<E: Preset>(store: &Store<E>) -> bool {
 /// `is_parent_strong` (G L841-848): the votes for the parent of `root`, for either payload status
 /// of it. Not in the spec: a vote on an invalidated FULL branch does not count, as in
 /// [`crate::get_weight`].
-fn is_parent_strong<E: Preset>(store: &Store<E>, root: Root) -> Result<bool, Error> {
+fn is_parent_strong<E: Preset>(
+    store: &Store<E>,
+    root: Root,
+    weigh: &mut Weigh,
+) -> Result<bool, Error> {
     let justified_state = store.justified_state()?;
     let parent_threshold =
-        calculate_committee_fraction(justified_state, REORG_PARENT_WEIGHT_THRESHOLD)?;
+        weigh.committee_fraction(store, justified_state, REORG_PARENT_WEIGHT_THRESHOLD)?;
     let parent_root = store.get_block(root)?.parent_root;
     let parent_node = ForkChoiceNode::new(parent_root, PayloadStatus::Pending);
-    let invalidated = &mut Invalidated::default();
-    let parent_weight = get_attestation_score(store, &parent_node, justified_state, invalidated)?;
+    let parent_weight = weigh.attestation_score(store, &parent_node, justified_state)?;
     Ok(parent_weight > parent_threshold)
 }
 

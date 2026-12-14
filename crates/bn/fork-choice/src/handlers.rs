@@ -101,6 +101,7 @@ fn update_checkpoints<E: Preset>(
 ) {
     if justified_checkpoint.epoch > store.justified_checkpoint.epoch {
         store.justified_checkpoint = justified_checkpoint.clone();
+        store.sync_votes();
     }
     if finalized_checkpoint.epoch > store.finalized_checkpoint.epoch {
         store.finalized_checkpoint = finalized_checkpoint.clone();
@@ -285,7 +286,7 @@ pub fn store_target_checkpoint_state<E: Preset, P: StateProvider<E> + ?Sized>(
     target: &Checkpoint,
 ) -> Result<(), Error> {
     if let Some(state) = target_checkpoint_state(store, provider, target)? {
-        store.checkpoint_states.insert(key(target), state);
+        store.insert_checkpoint_state(target, state);
     }
     Ok(())
 }

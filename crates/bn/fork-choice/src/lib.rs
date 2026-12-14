@@ -12,6 +12,8 @@
 //! - [`payload_attestation`]: [`on_payload_attestation_message`], which also gives `on_block`
 //!   the votes of the payload attestations of a block.
 //! - [`proposer_head`]: [`get_proposer_head`], the node that a proposer builds on.
+//! - [`literal`]: the same queries without the vote index of the feature `fc-index`, the oracle
+//!   of its tests.
 //!
 //! The crate does no I/O and links no BLS library. The state transition of a block comes
 //! from the caller through a [`StateProvider`], and the BLS verdicts of an attestation, an
@@ -44,6 +46,8 @@
 pub mod attestations;
 pub mod envelope;
 pub mod handlers;
+mod index;
+pub mod literal;
 pub mod payload_attestation;
 pub mod proposer_head;
 pub mod store;
@@ -497,6 +501,7 @@ pub mod testing {
                 .or_insert_with(|| state.clone());
         }
         store.justified_checkpoint = checkpoint;
+        store.sync_votes();
     }
 
     /// Sets `store.unrealized_justified_checkpoint` to `checkpoint`, as
@@ -527,6 +532,7 @@ pub mod testing {
         store
             .checkpoint_states
             .remove(&crate::store::key(checkpoint));
+        store.sync_votes();
     }
 
     /// Puts `root` in `store.payloads`, as `on_execution_payload_envelope` does after it
@@ -543,7 +549,7 @@ pub mod testing {
         validator_index: ValidatorIndex,
         message: LatestMessage,
     ) {
-        store.latest_messages.insert(validator_index, message);
+        store.votes.set(validator_index, message);
     }
 
     /// Puts `validator_index` in `store.equivocating_indices`, as `on_attester_slashing` does
@@ -552,6 +558,12 @@ pub mod testing {
         store: &mut Store<E>,
         validator_index: ValidatorIndex,
     ) {
-        store.equivocating_indices.insert(validator_index);
+        store.votes.equivocate(validator_index);
+    }
+
+    /// The size of the vote index, for the bench: the bytes of its balances, and the number of its
+    /// distinct latest messages (80 bytes of key and value for each).
+    pub fn vote_index_size<E: Preset>(store: &Store<E>) -> (usize, usize) {
+        store.votes.index_size()
     }
 }

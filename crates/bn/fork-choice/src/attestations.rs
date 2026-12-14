@@ -101,7 +101,7 @@ where
         checked_indexed_attestation(provider, target_state, &committees, attestation)?
     };
     if let Some(state) = new_state {
-        store.checkpoint_states.insert(key(target), state);
+        store.insert_checkpoint_state(target, state);
     }
     update_latest_messages(store, &indexed_attestation.attesting_indices, attestation);
     Ok(())
@@ -293,15 +293,16 @@ fn update_latest_messages<E: Preset>(
         payload_present: data.index == 1,
     };
     for index in attesting_indices {
-        if store.equivocating_indices.contains(index) {
+        if store.votes.equivocating().contains(index) {
             continue;
         }
         let is_later = store
-            .latest_messages
+            .votes
+            .messages()
             .get(index)
             .is_none_or(|latest| message.slot > latest.slot);
         if is_later {
-            store.latest_messages.insert(*index, message);
+            store.votes.set(*index, message);
         }
     }
 }
@@ -332,6 +333,8 @@ pub fn on_attester_slashing<E: Preset, V: SignatureVerifier<E> + ?Sized>(
         .filter(|index| indices_2.contains(index))
         .copied()
         .collect();
-    store.equivocating_indices.extend(both);
+    for index in both {
+        store.votes.equivocate(index);
+    }
     Ok(())
 }

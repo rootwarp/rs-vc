@@ -38,6 +38,10 @@
 //!   does a case that runs no check. No Gloas case of v1.7.0-beta.4 has the `get_proposer_head`
 //!   check: the pyspec makes these cases for Altair to Fulu only.
 //!
+//! After each step, of each kind, the head, the proposer head and the weight of each node of the
+//! store must also be those of the spec-literal path (`fork_choice::literal`), which does not use
+//! the vote index of `fork-choice`. This is not a check of the format.
+//!
 //! Each other step, step key or check key fails the case. Thus a case that needs a handler
 //! or a check that is not here cannot pass because the runner does less.
 
@@ -48,11 +52,11 @@ use crate::fixture;
 use crate::plan::Case;
 use ::fork_choice::{
     get_current_slot, get_filtered_node_tree, get_forkchoice_store, get_head, get_node_children,
-    get_proposer_head, get_weight, milliseconds_to_seconds, on_attestation, on_attester_slashing,
-    on_block, on_execution_payload_envelope, on_payload_attestation_message, on_tick,
-    seconds_to_milliseconds, DataAvailability, DataAvailabilityCheck, Error, ExecutionEngine,
-    ForkChoiceNode, NewPayloadRequestRef, PayloadImport, PayloadStatus, SignatureVerifier,
-    StateProvider, Store,
+    get_proposer_head, get_weight, literal, milliseconds_to_seconds, on_attestation,
+    on_attester_slashing, on_block, on_execution_payload_envelope, on_payload_attestation_message,
+    on_tick, seconds_to_milliseconds, DataAvailability, DataAvailabilityCheck, Error,
+    ExecutionEngine, ForkChoiceNode, NewPayloadRequestRef, PayloadImport, PayloadStatus,
+    SignatureVerifier, StateProvider, Store,
 };
 use consensus_types::gloas::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, PayloadAttestation,
@@ -145,6 +149,7 @@ fn run_case<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Res
     let mut checks = 0;
     for (i, step) in steps.iter().enumerate() {
         checks += apply_step(reads, case, &mut store, &provider, step)
+            .and_then(|ran| check_literal(&store).map(|()| ran))
             .map_err(|e| format!("steps.yaml step {i}: {e}"))?;
     }
     // A case with no check would pass for any store.
@@ -152,6 +157,41 @@ fn run_case<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Res
         return Err("steps.yaml runs no check".into());
     }
     Ok(())
+}
+
+/// The vote index of `fork-choice` gives the results of the spec-literal path: the head, the
+/// proposer head for the current slot, and the weight of each node, errors included.
+fn check_literal<E: Preset>(store: &Store<E>) -> Result<(), String> {
+    fn same<T: PartialEq + std::fmt::Debug>(what: &str, got: T, want: T) -> Result<(), String> {
+        (got == want)
+            .then_some(())
+            .ok_or_else(|| format!("{what}: got {got:?}, the literal path {want:?}"))
+    }
+    use PayloadStatus::{Empty, Full, Pending};
+    for root in store.block_roots() {
+        for payload_status in [Empty, Full, Pending] {
+            let node = ForkChoiceNode {
+                root,
+                payload_status,
+            };
+            let want = literal::get_weight(store, &node);
+            same(
+                &format!("weight of {node:?}"),
+                get_weight(store, &node),
+                want,
+            )?;
+        }
+    }
+    let head = literal::get_head(store);
+    same("get_head", get_head(store), head.clone())?;
+    let Ok(head) = head else { return Ok(()) };
+    let slot = get_current_slot(store);
+    let want = literal::get_proposer_head(store, &head, slot);
+    same(
+        "get_proposer_head",
+        get_proposer_head(store, &head, slot),
+        want,
+    )
 }
 
 /// The `config.yaml` of a case, if it has one: [`check_store_config`], and its

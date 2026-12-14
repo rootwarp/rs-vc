@@ -1,9 +1,11 @@
 //! Head selection: `get_head`, the filtered node tree, `get_weight` and the payload
 //! tiebreaker, with the helpers that they call.
 //!
-//! The scores read `store.latest_messages` and `store.equivocating_indices`, which
-//! `on_attestation` and `on_attester_slashing` fill.
+//! The scores come from `store.latest_messages` and `store.equivocating_indices`, which
+//! `on_attestation` and `on_attester_slashing` fill: through the vote index with the feature
+//! `fc-index`, else with the sums of the spec (`Weigh`).
 
+use crate::index::{Scores, ENABLED};
 use crate::store::{
     compute_start_slot_at_epoch, get_current_slot, get_current_store_epoch,
     get_parent_payload_status, is_ancestor, is_parent_node_full, is_payload_verified, ptc_size,
@@ -11,7 +13,7 @@ use crate::store::{
 };
 use crate::{Error, PROPOSER_SCORE_BOOST, REORG_HEAD_WEIGHT_THRESHOLD};
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
-use consensus_types::primitives::{Gwei, Root, Slot};
+use consensus_types::primitives::{Gwei, Root, Slot, ValidatorIndex};
 use state_transition::accessors::{get_current_epoch, is_active_validator};
 use state_transition::caches::CommitteeCache;
 use state_transition::per_epoch::participation::get_total_balance;
@@ -24,12 +26,16 @@ const GENESIS_EPOCH: u64 = 0;
 /// `get_head` (G L638-670). The parts of `get_weight` that are the same for each node are
 /// computed once for the call (`Weigh`), not once for each node.
 pub fn get_head<E: Preset>(store: &Store<E>) -> Result<ForkChoiceNode, Error> {
+    head(store, Weigh::default())
+}
+
+/// [`get_head`] with the weights of `weigh`.
+pub(crate) fn head<E: Preset>(store: &Store<E>, mut weigh: Weigh) -> Result<ForkChoiceNode, Error> {
     let nodes = get_filtered_node_tree(store)?;
     let justified_root = store.justified_checkpoint.root;
     if nodes.is_empty() {
         return Ok(ForkChoiceNode::new(justified_root, PayloadStatus::Empty));
     }
-    let mut weigh = Weigh::default();
     let mut head = ForkChoiceNode::new(justified_root, PayloadStatus::Pending);
     loop {
         let mut best: Option<((Gwei, Root, u8), ForkChoiceNode)> = None;
@@ -207,17 +213,84 @@ pub fn get_weight<E: Preset>(store: &Store<E>, node: &ForkChoiceNode) -> Result<
 
 /// The parts of `get_weight` that are the same for each node of one call: the [`Boost`], and
 /// the blocks that a walk found on an invalidated FULL branch or not ([`Invalidated`]).
-#[derive(Default)]
-struct Weigh {
+///
+/// It is also the choice between the two ways to sum the balances. The default is the vote index
+/// ([`Scores`], computed at the first node that needs them), or the literal way without the
+/// feature `fc-index`. [`Self::literal`] is always the sums of the spec.
+pub(crate) struct Weigh {
+    literal: bool,
+    scores: Option<Scores>,
     boost: Option<Boost>,
     invalidated: Invalidated,
+}
+
+impl Default for Weigh {
+    fn default() -> Self {
+        Self {
+            literal: !ENABLED,
+            scores: None,
+            boost: None,
+            invalidated: Invalidated::default(),
+        }
+    }
+}
+
+impl Weigh {
+    /// [`get_attestation_score`] and [`calculate_committee_fraction`] for each node.
+    pub(crate) fn literal() -> Self {
+        Self {
+            literal: true,
+            ..Self::default()
+        }
+    }
+
+    fn scores<E: Preset>(
+        &mut self,
+        store: &Store<E>,
+        state: &BeaconState<E>,
+    ) -> Result<&Scores, Error> {
+        match &mut self.scores {
+            Some(scores) => Ok(scores),
+            none => Ok(none.insert(Scores::new(store, state)?)),
+        }
+    }
+
+    /// `get_attestation_score(store, node, state)` for a node of the store and the justified
+    /// state.
+    pub(crate) fn attestation_score<E: Preset>(
+        &mut self,
+        store: &Store<E>,
+        node: &ForkChoiceNode,
+        state: &BeaconState<E>,
+    ) -> Result<Gwei, Error> {
+        if self.literal {
+            return get_attestation_score(store, node, state, &mut self.invalidated);
+        }
+        self.scores(store, state)?.attestation_score(node)
+    }
+
+    /// `calculate_committee_fraction(state, committee_percent)` for the justified state. The
+    /// index has the total balance, so it does not read the registry.
+    pub(crate) fn committee_fraction<E: Preset>(
+        &mut self,
+        store: &Store<E>,
+        state: &BeaconState<E>,
+        committee_percent: u64,
+    ) -> Result<Gwei, Error> {
+        if !self.literal {
+            if let Some(total) = self.scores(store, state)?.total_active_balance() {
+                return committee_fraction::<E>(total, committee_percent);
+            }
+        }
+        calculate_committee_fraction(state, committee_percent)
+    }
 }
 
 /// `get_weight` with the [`Weigh`] of the caller. The [`Boost`] is computed at the first node
 /// that is not a payload decision of the previous slot (`is_previous_slot_payload_decision`).
 /// The spec first reads the justified state and `should_apply_proposer_boost` at that node too,
 /// so the call fails where the spec fails.
-fn weight<E: Preset>(
+pub(crate) fn weight<E: Preset>(
     store: &Store<E>,
     node: &ForkChoiceNode,
     weigh: &mut Weigh,
@@ -226,14 +299,12 @@ fn weight<E: Preset>(
         return Ok(0);
     }
     let state = store.justified_state()?;
-    let attestation_score = get_attestation_score(store, node, state, &mut weigh.invalidated)?;
-    let boost = match &mut weigh.boost {
+    let attestation_score = weigh.attestation_score(store, node, state)?;
+    let boost = match weigh.boost.take() {
         Some(boost) => boost,
-        None => weigh
-            .boost
-            .insert(Boost::new(store, state, &mut weigh.invalidated)?),
+        None => Boost::new(store, state, weigh)?,
     };
-    let proposer_score = boost.proposer_score(node)?;
+    let proposer_score = weigh.boost.insert(boost).proposer_score(node)?;
     attestation_score
         .checked_add(proposer_score)
         .ok_or(Error::Overflow)
@@ -250,7 +321,7 @@ fn weight<E: Preset>(
 /// It keeps the answer for each block that a walk passed, and a later walk stops at the first
 /// such block, as [`CheckpointBlocks`] does.
 #[derive(Default)]
-pub(crate) struct Invalidated(HashMap<Root, bool>);
+struct Invalidated(HashMap<Root, bool>);
 
 impl Invalidated {
     /// Whether `node` is on an invalidated FULL branch: a FULL node whose payload is not in
@@ -314,10 +385,12 @@ impl Boost {
     fn new<E: Preset>(
         store: &Store<E>,
         state: &BeaconState<E>,
-        invalidated: &mut Invalidated,
+        weigh: &mut Weigh,
     ) -> Result<Self, Error> {
         let root = store.proposer_boost_root;
-        if !should_apply_proposer_boost(store)? || invalidated.has_block(store, root)? {
+        if !should_apply_proposer_boost(store, weigh)?
+            || weigh.invalidated.has_block(store, root)?
+        {
             return Ok(Self::Off);
         }
         let mut chain = HashMap::new();
@@ -330,7 +403,7 @@ impl Boost {
             }
             node = ForkChoiceNode::new(block.parent_root, get_parent_payload_status(store, block)?);
         }
-        let score = calculate_committee_fraction(state, PROPOSER_SCORE_BOOST);
+        let score = weigh.committee_fraction(store, state, PROPOSER_SCORE_BOOST);
         Ok(Self::On { chain, score })
     }
 
@@ -354,7 +427,7 @@ impl Boost {
 /// `get_attestation_score` (P0 L338-356). It walks the latest messages instead of the
 /// registry: the sum is the same. Many messages support one node, so the ancestor walk runs once for
 /// each supported node, not for each message. Each node still reads every message, so `get_head`
-/// costs nodes times messages; vote deltas are a later change.
+/// costs nodes times messages. [`Scores`] gives the same sums from the vote index.
 ///
 /// A message for a block that is not in `store.blocks` counts for no node. Only a prune drops
 /// a block that a message names, and `on_attestation` can still set a message for a dropped
@@ -363,7 +436,7 @@ impl Boost {
 ///
 /// Not in the spec: a message whose supported node is on an invalidated FULL branch counts for
 /// no node ([`Invalidated`]). The message stays in `store.latest_messages`.
-pub(crate) fn get_attestation_score<E: Preset>(
+fn get_attestation_score<E: Preset>(
     store: &Store<E>,
     node: &ForkChoiceNode,
     state: &BeaconState<E>,
@@ -372,7 +445,7 @@ pub(crate) fn get_attestation_score<E: Preset>(
     let epoch = get_current_epoch(state);
     let mut score: Gwei = 0;
     let mut counted: HashMap<ForkChoiceNode, bool> = HashMap::new();
-    for (index, message) in &store.latest_messages {
+    for (index, message) in store.votes.messages() {
         let Some(validator) = usize::try_from(*index)
             .ok()
             .and_then(|i| state.validators.get(i))
@@ -381,7 +454,7 @@ pub(crate) fn get_attestation_score<E: Preset>(
         };
         if !is_active_validator(validator, epoch)
             || validator.slashed
-            || store.equivocating_indices.contains(index)
+            || store.votes.equivocating().contains(index)
         {
             continue;
         }
@@ -408,7 +481,7 @@ pub(crate) fn get_attestation_score<E: Preset>(
 }
 
 /// `get_supported_node` (G L436-451). `block` is `store.blocks[message.root]`.
-fn get_supported_node<E: Preset>(
+pub(crate) fn get_supported_node<E: Preset>(
     block: &BeaconBlock<E>,
     message: &LatestMessage,
 ) -> ForkChoiceNode {
@@ -425,7 +498,7 @@ fn get_supported_node<E: Preset>(
 /// `calculate_committee_fraction` (P0 L300-307). `compute_proposer_score` and
 /// `get_proposer_score` (P0 L362-371) are this function with `PROPOSER_SCORE_BOOST` on the
 /// justified state.
-pub(crate) fn calculate_committee_fraction<E: Preset>(
+fn calculate_committee_fraction<E: Preset>(
     state: &BeaconState<E>,
     committee_percent: u64,
 ) -> Result<Gwei, Error> {
@@ -438,7 +511,12 @@ pub(crate) fn calculate_committee_fraction<E: Preset>(
         .map(|(i, _)| i as u64)
         .collect();
     let total_balance = get_total_balance(state, &indices).map_err(Error::Stf)?;
-    let committee_weight = total_balance / E::slots_per_epoch();
+    committee_fraction::<E>(total_balance, committee_percent)
+}
+
+/// [`calculate_committee_fraction`] of the total balance.
+fn committee_fraction<E: Preset>(total: Gwei, committee_percent: u64) -> Result<Gwei, Error> {
+    let committee_weight = total / E::slots_per_epoch();
     committee_weight
         .checked_mul(committee_percent)
         .map(|w| w / 100)
@@ -507,7 +585,10 @@ fn get_payload_status_tiebreaker<E: Preset>(
 }
 
 /// `should_apply_proposer_boost` (G L531-561).
-fn should_apply_proposer_boost<E: Preset>(store: &Store<E>) -> Result<bool, Error> {
+fn should_apply_proposer_boost<E: Preset>(
+    store: &Store<E>,
+    weigh: &mut Weigh,
+) -> Result<bool, Error> {
     if store.proposer_boost_root == Root::ZERO {
         return Ok(false);
     }
@@ -515,7 +596,7 @@ fn should_apply_proposer_boost<E: Preset>(store: &Store<E>) -> Result<bool, Erro
     let parent_root = block.parent_root;
     let parent = store.get_block(parent_root)?;
     let slot = block.slot;
-    if parent.slot.saturating_add(1) < slot || !is_head_weak(store, parent_root)? {
+    if parent.slot.saturating_add(1) < slot || !is_head_weak(store, parent_root, weigh)? {
         return Ok(true);
     }
     // A weak parent of the previous slot: boost only without an early equivocation, a block
@@ -531,38 +612,54 @@ fn should_apply_proposer_boost<E: Preset>(store: &Store<E>) -> Result<bool, Erro
 
 /// `is_head_weak` (G L810-832). The equivocation term needs the committees of the head slot
 /// only when a validator equivocated; with none, the term is zero.
-pub(crate) fn is_head_weak<E: Preset>(store: &Store<E>, head_root: Root) -> Result<bool, Error> {
+pub(crate) fn is_head_weak<E: Preset>(
+    store: &Store<E>,
+    head_root: Root,
+    weigh: &mut Weigh,
+) -> Result<bool, Error> {
     let justified_state = store.justified_state()?;
     let reorg_threshold =
-        calculate_committee_fraction(justified_state, REORG_HEAD_WEIGHT_THRESHOLD)?;
+        weigh.committee_fraction(store, justified_state, REORG_HEAD_WEIGHT_THRESHOLD)?;
     let head_block = store.get_block(head_root)?;
     let head_node = ForkChoiceNode::new(head_root, PayloadStatus::Pending);
-    let invalidated = &mut Invalidated::default();
-    let mut head_weight = get_attestation_score(store, &head_node, justified_state, invalidated)?;
-    if !store.equivocating_indices.is_empty() {
+    let mut head_weight = weigh.attestation_score(store, &head_node, justified_state)?;
+    if !store.votes.equivocating().is_empty() {
         let head_state = store.get_block_state(head_root)?;
-        let epoch = E::epoch_at_slot(head_block.slot);
-        let committees = CommitteeCache::new(head_state, epoch).map_err(Error::Stf)?;
-        for index in 0..committees.committees_per_slot() {
-            let committee = committees
-                .committee(head_block.slot, index)
-                .map_err(Error::Stf)?;
-            for validator_index in committee {
-                if !store.equivocating_indices.contains(validator_index) {
-                    continue;
-                }
-                let balance = usize::try_from(*validator_index)
-                    .ok()
-                    .and_then(|i| justified_state.validators.get(i))
-                    .ok_or(Error::Stf(state_transition::StfError::UnknownValidator(
-                        *validator_index,
-                    )))?
-                    .effective_balance;
-                head_weight = head_weight.checked_add(balance).ok_or(Error::Overflow)?;
-            }
+        let equivocators = if weigh.literal {
+            slot_equivocators(store, head_state, head_block.slot)?.into()
+        } else {
+            let votes = &store.votes;
+            votes.slot_equivocators(head_root, head_block.slot, head_state)?
+        };
+        for validator_index in equivocators.iter() {
+            let balance = usize::try_from(*validator_index)
+                .ok()
+                .and_then(|i| justified_state.validators.get(i))
+                .ok_or(Error::Stf(state_transition::StfError::UnknownValidator(
+                    *validator_index,
+                )))?
+                .effective_balance;
+            head_weight = head_weight.checked_add(balance).ok_or(Error::Overflow)?;
         }
     }
     Ok(head_weight < reorg_threshold)
+}
+
+/// The equivocating validators in the committees of `slot`, in the order of those committees. It
+/// shuffles the registry: [`crate::index::Votes::slot_equivocators`] gives the same without that.
+fn slot_equivocators<E: Preset>(
+    store: &Store<E>,
+    state: &BeaconState<E>,
+    slot: Slot,
+) -> Result<Vec<ValidatorIndex>, Error> {
+    let committees = CommitteeCache::new(state, E::epoch_at_slot(slot)).map_err(Error::Stf)?;
+    let mut equivocators = Vec::new();
+    for index in 0..committees.committees_per_slot() {
+        let committee = committees.committee(slot, index).map_err(Error::Stf)?;
+        let equivocating = store.votes.equivocating();
+        equivocators.extend(committee.iter().filter(|v| equivocating.contains(v)));
+    }
+    Ok(equivocators)
 }
 
 /// `is_valid_dependent_root` (G L732-744): `root` is, or can become, the latest block at or
