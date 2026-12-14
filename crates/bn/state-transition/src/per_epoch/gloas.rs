@@ -2,13 +2,13 @@
 //! proposer lookahead (Fu L481-489) and the PTC window (G L1737-1748).
 
 use crate::accessors::{get_current_epoch, TotalActiveBalanceCache};
-use crate::caches::{compute_ptc_with, get_beacon_proposer_indices, CommitteeCache};
+use crate::caches::{compute_ptcs, get_beacon_proposer_indices, CommitteeCache};
 use crate::mutators::empty_payment;
 use crate::preset::{
     BUILDER_PAYMENT_THRESHOLD_DENOMINATOR, BUILDER_PAYMENT_THRESHOLD_NUMERATOR, MIN_SEED_LOOKAHEAD,
 };
 use crate::{Preset, StfError};
-use consensus_types::gloas::{BeaconState, PayloadTimelinessCommittee};
+use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Epoch, Gwei};
 use milhouse::Vector;
 
@@ -119,12 +119,7 @@ pub fn process_ptc_window<E: Preset>(state: &mut BeaconState<E>) -> Result<(), S
     };
     let start_slot = next_epoch.checked_mul(spe).ok_or_else(window_slot)?;
     let end_slot = start_slot.checked_add(spe).ok_or_else(window_slot)?;
-    let last_epoch = (start_slot..end_slot)
-        .map(|slot| {
-            PayloadTimelinessCommittee::<E>::new(compute_ptc_with(state, &cache, slot)?)
-                .map_err(|e| StfError::Tree(format!("PTC length: {e:?}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let last_epoch = compute_ptcs(state, &cache, start_slot..end_slot)?;
     // Shift all epochs forward by one
     let window = shift_window(state.ptc_window.to_vec(), spe as usize, last_epoch);
     state.ptc_window = Vector::new(window)?;

@@ -1,8 +1,8 @@
 //! Proposer selection and the Fulu proposer lookahead.
 
 use crate::accessors::{
-    compute_balance_weighted_selection, get_active_validator_indices, get_current_epoch, get_seed,
-    hash,
+    check_registry_indices, effective_balance, get_current_epoch, get_seed, hash,
+    is_active_validator, select_by_balance,
 };
 use crate::preset::MIN_SEED_LOOKAHEAD;
 use crate::{Preset, StfError};
@@ -21,13 +21,14 @@ pub fn compute_proposer_indices<E: Preset>(
     let start_slot = epoch
         .checked_mul(E::slots_per_epoch())
         .ok_or(StfError::ArithmeticOverflow)?;
+    check_registry_indices(state, indices)?;
     (0..E::slots_per_epoch())
         .map(|index| {
             let slot = start_slot
                 .checked_add(index)
                 .ok_or(StfError::ArithmeticOverflow)?;
             let slot_seed = Bytes32::from(hash(&[seed.as_slice(), &slot.to_le_bytes()]));
-            compute_balance_weighted_selection(state, indices, &slot_seed, 1, true)?
+            select_by_balance::<E>(indices, &slot_seed, 1, true, effective_balance(state))?
                 .first()
                 .copied()
                 .ok_or(StfError::NoCandidates)
@@ -41,9 +42,10 @@ pub fn get_beacon_proposer_indices<E: Preset>(
     state: &BeaconState<E>,
     epoch: Epoch,
 ) -> Result<Vec<ValidatorIndex>, StfError> {
-    let indices: Vec<ValidatorIndex> = get_active_validator_indices(state, epoch)
-        .into_iter()
-        .filter(|&i| state.validators.get(i as usize).is_some_and(|v| !v.slashed))
+    let indices: Vec<ValidatorIndex> = (0..)
+        .zip(state.validators.iter())
+        .filter(|(_, v)| is_active_validator(v, epoch) && !v.slashed)
+        .map(|(index, _)| index)
         .collect();
     let seed = get_seed(state, epoch, DOMAIN_BEACON_PROPOSER)?;
     compute_proposer_indices(state, epoch, &seed, &indices)

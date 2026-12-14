@@ -58,24 +58,44 @@ pub fn compute_shuffled_permutation(index_count: u64, seed: &[u8; 32], rounds: u
         return Vec::new();
     }
     let mut indices: Vec<u64> = (0..index_count).collect();
-    let buckets = index_count.div_ceil(256);
-    for current_round in 0..rounds {
-        let round = [current_round];
-        let pivot = pivot(seed, &round, index_count);
-        // Every bucket a position can fall in, hashed once per round (the spec memoizes the
-        // same values in `source_by_bucket`).
-        let sources: Vec<[u8; 32]> = (0..buckets)
-            .map(|bucket| hash(&[seed, &round, &(bucket as u32).to_le_bytes()]))
-            .collect();
-        for index in &mut indices {
-            let flip = (pivot + index_count - *index) % index_count;
-            let position = (*index).max(flip);
-            if bit_at(&sources[(position / 256) as usize], position) {
-                *index = flip;
-            }
-        }
-    }
+    shuffle_list(&mut indices, seed, rounds);
     indices
+}
+
+/// Puts `list[compute_shuffled_index(i)]` at each place `i` of `list`.
+///
+/// A round of the shuffle swaps the pairs of positions with the sum `pivot` or `pivot + len`.
+/// So the rounds in reverse order on the whole list give the same as each index through all
+/// rounds. It walks each pair once, from both ends, and hashes one block for 256 pairs.
+fn shuffle_list(list: &mut [u64], seed: &[u8; 32], rounds: u8) {
+    if list.is_empty() {
+        return;
+    }
+    for current_round in (0..rounds).rev() {
+        let round = [current_round];
+        let pivot = pivot(seed, &round, list.len() as u64) as usize;
+        let (low, high) = list.split_at_mut(pivot + 1);
+        swap_pairs(low, 0, seed, &round);
+        swap_pairs(high, pivot + 1, seed, &round);
+    }
+}
+
+/// One round on the pairs of `part`, the first with the last and so on inward. `start` is the
+/// position of `part[0]` in the list. The bit of the larger position of a pair says if it swaps.
+fn swap_pairs(part: &mut [u64], start: usize, seed: &[u8; 32], round: &[u8; 1]) {
+    let end = start + part.len();
+    let (front, back) = part.split_at_mut(part.len() / 2);
+    let mut source = [0; 32];
+    let pairs = front.iter_mut().zip(back.iter_mut().rev());
+    for (position, (a, b)) in (start..end).rev().zip(pairs) {
+        if position % 256 == 255 || position + 1 == end {
+            source = hash(&[seed, round, &((position / 256) as u32).to_le_bytes()]);
+        }
+        // Without a branch: the bit is random, so a processor cannot predict it.
+        let swap = (*a ^ *b) & u64::from(bit_at(&source, position as u64)).wrapping_neg();
+        *a ^= swap;
+        *b ^= swap;
+    }
 }
 
 /// The range `[start, end)` of committee `index` out of `count` over `len` validators
@@ -141,13 +161,10 @@ impl CommitteeCache {
     /// Shuffles the active validators of `epoch` with
     /// `get_seed(state, epoch, DOMAIN_BEACON_ATTESTER)`.
     pub fn new<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Result<Self, StfError> {
-        let indices = get_active_validator_indices(state, epoch);
+        let mut shuffling = get_active_validator_indices(state, epoch);
         let seed = attester_seed(state, epoch)?;
-        let len = indices.len() as u64;
-        let shuffling = compute_shuffled_permutation(len, seed.as_ref(), E::SHUFFLE_ROUND_COUNT)
-            .into_iter()
-            .map(|k| indices[k as usize])
-            .collect();
+        let len = shuffling.len() as u64;
+        shuffle_list(&mut shuffling, seed.as_ref(), E::SHUFFLE_ROUND_COUNT);
         Ok(Self {
             epoch,
             seed,
@@ -360,6 +377,26 @@ mod tests {
                 .map(|i| compute_shuffled_index(i, count, &SEED, 10).unwrap())
                 .collect();
             assert_eq!(perm, oracle, "count {count}");
+        }
+    }
+
+    /// The rounds of both presets, on lists with and without a middle pair, around the size of a
+    /// bucket of 256 positions.
+    #[test]
+    fn a_shuffled_list_follows_the_index_oracle() {
+        let sizes = (0..=40).chain([255, 256, 257, 258, 511, 512, 513, 1_000, 5_000]);
+        for count in sizes {
+            for rounds in [0, 1, 10, 90] {
+                let seed = hash(&[&SEED, &[rounds], &u64::to_le_bytes(count)]);
+                let list: Vec<u64> = (0..count).map(|i| i * 3 + 7).collect();
+                let want: Vec<u64> = (0..count)
+                    .map(|i| compute_shuffled_index(i, count, &seed, rounds).unwrap())
+                    .map(|i| list[i as usize])
+                    .collect();
+                let mut got = list;
+                shuffle_list(&mut got, &seed, rounds);
+                assert_eq!(got, want, "count {count}, {rounds} rounds");
+            }
         }
     }
 

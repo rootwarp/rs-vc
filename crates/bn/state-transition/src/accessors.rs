@@ -191,24 +191,62 @@ pub fn compute_balance_weighted_selection<E: Preset>(
     size: u64,
     shuffle_indices: bool,
 ) -> Result<Vec<ValidatorIndex>, StfError> {
+    check_registry_indices(state, indices)?;
+    select_by_balance::<E>(
+        indices,
+        seed,
+        size,
+        shuffle_indices,
+        effective_balance(state),
+    )
+}
+
+/// `Err` for the first of `indices` that is past the registry of `state`: the spec reads each
+/// candidate before the first draw of [`select_by_balance`].
+pub(crate) fn check_registry_indices<E: Preset>(
+    state: &BeaconState<E>,
+    indices: &[ValidatorIndex],
+) -> Result<(), StfError> {
+    let len = state.validators.len() as u64;
+    match indices.iter().find(|index| **index >= len) {
+        Some(&index) => Err(unknown_candidate(index)),
+        None => Ok(()),
+    }
+}
+
+/// The error of a candidate past the registry.
+pub(crate) fn unknown_candidate(index: ValidatorIndex) -> StfError {
+    StfError::ListIndexOutOfRange {
+        list: "validators",
+        index,
+    }
+}
+
+/// The effective balance of a validator of `state`.
+pub(crate) fn effective_balance<E: Preset>(
+    state: &BeaconState<E>,
+) -> impl Fn(ValidatorIndex) -> Result<Gwei, StfError> + '_ {
+    |index| {
+        let validator = state.validators.get(index as usize);
+        Ok(validator.ok_or(unknown_candidate(index))?.effective_balance)
+    }
+}
+
+/// The draws of [`compute_balance_weighted_selection`]. It asks `effective_balance` only for a
+/// candidate that it draws. The spec reads the balance of each candidate first, which costs
+/// 0.4 s for each call with 1,664,885 validators. At 32 ETH one proposer needs about 64 draws.
+pub(crate) fn select_by_balance<E: Preset>(
+    indices: &[ValidatorIndex],
+    seed: &Bytes32,
+    size: u64,
+    shuffle_indices: bool,
+    mut effective_balance: impl FnMut(ValidatorIndex) -> Result<Gwei, StfError>,
+) -> Result<Vec<ValidatorIndex>, StfError> {
     const MAX_RANDOM_VALUE: u64 = (1 << 16) - 1;
     let total = indices.len() as u64;
     if total == 0 {
         return Err(StfError::NoCandidates);
     }
-    let effective_balances = indices
-        .iter()
-        .map(|&index| {
-            state
-                .validators
-                .get(index as usize)
-                .map(|v| v.effective_balance)
-                .ok_or(StfError::ListIndexOutOfRange {
-                    list: "validators",
-                    index,
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let seed: &[u8; 32] = seed.as_ref();
     let mut selected = Vec::with_capacity(size as usize);
     let mut random_bytes = [0u8; 32];
@@ -222,7 +260,8 @@ pub fn compute_balance_weighted_selection<E: Preset>(
         if shuffle_indices {
             next_index = compute_shuffled_index(next_index, total, seed, E::SHUFFLE_ROUND_COUNT)?;
         }
-        let weight = effective_balances[next_index as usize]
+        let candidate = indices[next_index as usize];
+        let weight = effective_balance(candidate)?
             .checked_mul(MAX_RANDOM_VALUE)
             .ok_or(StfError::ArithmeticOverflow)?;
         let random_value = u64::from(u16::from_le_bytes([
@@ -232,7 +271,7 @@ pub fn compute_balance_weighted_selection<E: Preset>(
         // At most 2048 ETH * (2**16 - 1), far below u64::MAX.
         let threshold = MAX_EFFECTIVE_BALANCE_ELECTRA * random_value;
         if weight >= threshold {
-            selected.push(indices[next_index as usize]);
+            selected.push(candidate);
         }
         i = i.checked_add(1).ok_or(StfError::ArithmeticOverflow)?;
     }
@@ -799,6 +838,23 @@ mod tests {
             compute_balance_weighted_selection(&huge, &[0], &seed, 1, false),
             Err(StfError::ArithmeticOverflow)
         );
+    }
+
+    /// 1,000 candidates at the maximum effective balance: each draw is taken, so a selection of
+    /// `size` members needs `size` balances.
+    #[test]
+    fn a_selection_reads_only_the_candidates_that_it_draws() {
+        let indices: Vec<u64> = (0..1_000).collect();
+        for (size, shuffle) in [(1, true), (16, false)] {
+            let mut reads = Vec::new();
+            let seed = Bytes32::repeat_byte(7);
+            let balance = |index| {
+                reads.push(index);
+                Ok(2048 * ETH)
+            };
+            let selected = select_by_balance::<Minimal>(&indices, &seed, size, shuffle, balance);
+            assert_eq!(selected, Ok(reads));
+        }
     }
 
     #[test]

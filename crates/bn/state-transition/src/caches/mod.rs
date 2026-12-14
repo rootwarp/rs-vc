@@ -5,6 +5,8 @@
 //! per-index [`committee::compute_shuffled_index`] stays the reference oracle.
 
 pub mod committee;
+#[cfg(test)]
+mod literal;
 pub mod proposer;
 pub mod ptc;
 
@@ -20,15 +22,25 @@ pub use proposer::{
 };
 #[cfg(test)]
 pub use ptc::compute_ptc;
+pub(crate) use ptc::compute_ptcs;
 pub use ptc::{compute_ptc_with, get_ptc, initialize_ptc_window};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accessors::{get_active_validator_indices, get_committee_count_per_slot, get_seed};
-    use crate::testing::{genesis_state_with_mix, refresh_lookahead};
+    use crate::accessors::{
+        get_active_validator_indices, get_committee_count_per_slot, get_current_epoch, get_seed,
+        hash, is_active_validator, TotalActiveBalanceCache,
+    };
+    use crate::mutators::{initiate_validator_exit, slash_validator};
+    use crate::per_slot::process_slots;
+    use crate::preset::COMPOUNDING_WITHDRAWAL_PREFIX;
+    use crate::testing::{
+        bls_context, genesis_state, genesis_state_with_mix, refresh_lookahead, ContractBackend,
+    };
+    use consensus_types::common::PendingDeposit;
     use consensus_types::gloas::BeaconState;
-    use consensus_types::primitives::{Bytes32, Gwei};
+    use consensus_types::primitives::{Bytes32, Epoch, Gwei};
     use consensus_types::signing::DOMAIN_BEACON_PROPOSER;
     use consensus_types::{EthSpec, Minimal};
     use proptest::prelude::*;
@@ -113,5 +125,120 @@ mod tests {
                 previous = Some(lookahead);
             }
         }
+    }
+
+    /// The slots of `epoch`.
+    fn slots(epoch: Epoch) -> std::ops::Range<u64> {
+        Minimal::start_slot_at_epoch(epoch)..Minimal::start_slot_at_epoch(epoch + 1)
+    }
+
+    /// A number below `end`, fixed by `epoch` and `salt`.
+    fn pick(epoch: Epoch, salt: u8, end: usize) -> usize {
+        let hash = hash(&[&epoch.to_le_bytes(), &[salt]]);
+        usize::from(u16::from_le_bytes([hash[0], hash[1]])) % end
+    }
+
+    /// What the blocks of an epoch do to the registry and the RANDAO mix: an attester slashing, an
+    /// exit, a deposit of a new key, and a balance that changes the effective balance, also to one
+    /// of an ejection. Each validator votes, so that finality goes on and new validators activate.
+    fn blocks_of(state: &mut BeaconState<Minimal>, epoch: Epoch) {
+        let len = state.validators.len();
+        let mix = Bytes32::from(hash(&[&epoch.to_le_bytes()]));
+        *state.randao_mixes.get_mut(epoch as usize % 64).unwrap() = mix;
+        for index in 0..len {
+            *state.previous_epoch_participation.get_mut(index).unwrap() = 0b111;
+            *state.current_epoch_participation.get_mut(index).unwrap() = 0b111;
+        }
+        let mut totals = TotalActiveBalanceCache::default();
+        let (slashed, exits) = (pick(epoch, 0, len), pick(epoch, 1, len));
+        let validator = state.validators.get(slashed).unwrap();
+        if epoch % 3 == 1 && is_active_validator(validator, epoch) && !validator.slashed {
+            slash_validator(state, slashed as u64, None, &mut totals).unwrap();
+        }
+        if epoch % 4 == 1 {
+            initiate_validator_exit(state, exits as u64, &mut totals).unwrap();
+        }
+        *state.balances.get_mut(pick(epoch, 2, len)).unwrap() = (pick(epoch, 3, 90) as u64) * ETH;
+        let mut withdrawal_credentials = Bytes32::ZERO;
+        withdrawal_credentials[0] = COMPOUNDING_WITHDRAWAL_PREFIX;
+        let deposit = PendingDeposit {
+            pubkey: [0x80 + epoch as u8; 48],
+            withdrawal_credentials,
+            amount: (32 + pick(epoch, 4, 600) as u64) * ETH,
+            signature: [0x44; 96],
+            slot: state.slot,
+        };
+        state.pending_deposits.push(deposit).unwrap();
+    }
+
+    /// 64 epochs from genesis through `process_slots`, each with a changed registry but for each
+    /// seventh, which has no block. At each epoch, the proposer lookahead and the PTC window of the
+    /// state, and the committees of the previous, the current and the next epoch, are those of the
+    /// spec text ([`literal`]).
+    #[test]
+    fn differential() {
+        let backend = ContractBackend::new([]);
+        let bls = bls_context(&backend);
+        let balances: Vec<Gwei> = (0..128).map(|i| (17 + i % 40) * ETH).collect();
+        let mut state = genesis_state::<Minimal>(&balances);
+        let ptcs = |state: &_, epoch| -> Vec<Vec<u64>> {
+            slots(epoch).map(|slot| literal::ptc(state, slot)).collect()
+        };
+        let spe = Minimal::slots_per_epoch() as usize;
+        let mut proposers = [0, 1].map(|e| literal::proposers(&state, e)).concat();
+        let size = <Minimal as EthSpec>::PtcSize::to_usize();
+        let no_ptcs = vec![vec![0; size]; spe];
+        let mut window = [no_ptcs, ptcs(&state, 0), ptcs(&state, 1)].concat();
+        let mut registries = BTreeSet::new();
+        for epoch in 0..=64 {
+            assert_eq!(get_current_epoch(&state), epoch);
+            assert_eq!(state.proposer_lookahead.to_vec(), proposers, "{epoch}");
+            let got: Vec<_> = state.ptc_window.iter().map(|ptc| ptc.to_vec()).collect();
+            assert_eq!(got, window, "epoch {epoch}");
+            for epoch in epoch.saturating_sub(1)..=epoch + 1 {
+                let cache = CommitteeCache::new(&state, epoch).unwrap();
+                for slot in slots(epoch) {
+                    for index in 0..get_committee_count_per_slot(&state, epoch) {
+                        let want = literal::committee(&state, slot, index);
+                        assert_eq!(
+                            cache.committee(slot, index),
+                            Ok(&want[..]),
+                            "{slot} {index}"
+                        );
+                    }
+                }
+            }
+            let active = get_active_validator_indices(&state, epoch);
+            let balance = |i: &u64| state.validators.get(*i as usize).unwrap().effective_balance;
+            registries.insert(active.iter().map(|i| (*i, balance(i))).collect::<Vec<_>>());
+
+            let block = slots(epoch).start + pick(epoch, 5, spe) as u64;
+            if epoch % 7 != 6 {
+                if block > state.slot {
+                    process_slots(&mut state, block, &bls).unwrap();
+                }
+                blocks_of(&mut state, epoch);
+            }
+            process_slots(&mut state, slots(epoch + 1).start, &bls).unwrap();
+            proposers.drain(..spe);
+            proposers.extend(literal::proposers(&state, epoch + 2));
+            window.drain(..spe);
+            window.extend(ptcs(&state, epoch + 2));
+        }
+        let count = |f: fn(&consensus_types::common::Validator) -> bool| {
+            state.validators.iter().filter(|v| f(v)).count()
+        };
+        let counts = [
+            registries.len(),
+            state.validators.len(),
+            count(|v| v.slashed),
+            count(|v| v.exit_epoch < 64 && !v.slashed),
+            count(|v| (1..=64).contains(&v.activation_epoch)),
+        ];
+        let least = [50, 150, 10, 20, 20];
+        assert!(
+            counts.iter().zip(least).all(|(n, least)| *n >= least),
+            "{counts:?}"
+        );
     }
 }
