@@ -20,8 +20,9 @@ GATE1_TARGETS=(rpc_chunk gossip_transform message_id enr_fields status_v2 metada
 
 # Gate 2a: the column decoders. The Gloas DataColumnSidecar as gossip (the snappy transform, then
 # the bounded decode) and as a response chunk of both column protocols (the chunk decoder, the
-# scanners and the timed codec), on the pinned Sepolia blob schedule's caps; and the two column
-# requests (DataColumnSidecarsByRange v1, DataColumnSidecarsByRoot v1) through the timed codec
+# scanners and the timed codec), on the pinned Sepolia blob schedule's caps, then the gossip
+# validation of each sidecar that decodes (gossip-validation, on stores made for it); and the two
+# column requests (DataColumnSidecarsByRange v1, DataColumnSidecarsByRoot v1) through the timed codec
 # and the request decoder, then the admission check.
 GATE2A_TARGETS=(data_column_sidecar columns_by_range_req columns_by_root_req)
 

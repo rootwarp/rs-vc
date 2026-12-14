@@ -47,10 +47,11 @@
 //! The decoders do not check that a sidecar's cells, proofs and commitments line up, or that its
 //! index is below `NUMBER_OF_COLUMNS`: those are `verify_data_column_sidecar` rules, which gossip
 //! validation and the column store apply to a decoded sidecar. The seeds hold such sidecars, so
-//! the fuzzer starts next to them.
+//! the fuzzer starts next to them. `data_column_sidecar` gives each Gloas sidecar that decodes to
+//! gossip validation (the `validate` module).
 
 use crate::chunk::{agree, feed};
-use crate::{check_chunk_in, timed, E};
+use crate::{check_chunk_in, timed, validate, E};
 use cl_chain::reqresp::{range_request_bounds, root_request_bounds, Refusal};
 use consensus_types::caps::{
     compute_max_data_column_sidecar_size, NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE,
@@ -202,7 +203,7 @@ fn gossip(subnet: u8, data: &[u8]) {
                 ForkName::Gloas,
                 "a Gloas decode of another fork"
             );
-            check_sidecar(&sidecar, &ssz, ForkName::Gloas);
+            check_sidecar(&sidecar, &ssz, ForkName::Gloas, Some(u64::from(subnet)));
         }
         Ok(other) => panic!("a DataColumnSidecar decode returned {:?}", other.kind()),
         Err(e) => {
@@ -216,8 +217,14 @@ fn gossip(subnet: u8, data: &[u8]) {
 }
 
 /// The invariants of a decoded sidecar `sidecar` of `ssz`, decoded by `named`, the fork the
-/// topic or the context bytes named.
-fn check_sidecar(sidecar: &forked::DataColumnSidecar<E>, ssz: &[u8], named: ForkName) {
+/// topic or the context bytes named. A Gloas sidecar then goes through gossip validation, on the
+/// subnet `arrived` of its topic (`None` in a response).
+fn check_sidecar(
+    sidecar: &forked::DataColumnSidecar<E>,
+    ssz: &[u8],
+    named: ForkName,
+    arrived: Option<u64>,
+) {
     assert!(
         sidecar.as_ssz_bytes() == ssz,
         "the sidecar re-encodes to other bytes"
@@ -239,6 +246,9 @@ fn check_sidecar(sidecar: &forked::DataColumnSidecar<E>, ssz: &[u8], named: Fork
         );
     }
     by_slot(ssz, Some(sidecar), named);
+    if let forked::DataColumnSidecar::Gloas(sidecar) = sidecar {
+        validate::check(sidecar, arrived);
+    }
 }
 
 /// `ssz` decoded by the fork of its own slot agrees with `shaped`, its decode by `named` (`None`
@@ -317,7 +327,7 @@ fn chunk(protocol: Protocol, wire: &[u8]) {
         check_chunk_in(contexts, wire, protocol, decoded);
         if let ResponseChunk::Success(Response::DataColumn(sidecar)) = decoded {
             let named = sidecar.fork_name();
-            check_sidecar(sidecar, &sidecar.as_ssz_bytes(), named);
+            check_sidecar(sidecar, &sidecar.as_ssz_bytes(), named, None);
         }
     }
     let request = one_sidecar_request(protocol);

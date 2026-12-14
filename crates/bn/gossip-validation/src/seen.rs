@@ -22,6 +22,14 @@
 //! a signature that a validator cannot choose, and it selects about 16 members of a committee
 //! (each one, if the committee is below 32). That is about 32,768 for a mainnet epoch.
 //!
+//! The column keys ([`crate::data_column_sidecar`]) are one entry of 128 bits for each block root,
+//! with the slot of the block. An entry needs a block with a post-state in the store and a column
+//! with valid proofs, so a column of a made-up root adds nothing. A valid column first removes
+//! the entries up to the finalized slot at its check, and the floor
+//! ([`Seen::min_data_column_sidecar_slot`]) does not decrease. Without finality the bound is
+//! [`MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS`]: past it, the oldest slot goes, and the floor moves past
+//! that slot.
+//!
 //! The block keys have the bounds of [`crate::beacon_block`], and two parts of `Seen` have bounds by
 //! slot:
 //!
@@ -84,8 +92,9 @@
 use crate::payload_attestation::oldest_current_slot;
 use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
 use crate::StoreView;
+use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::primitives::{
-    BuilderIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
+    BuilderIndex, ColumnIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
 };
 use ssz::ProgressiveBitList;
 use state_transition::{BackendError, Preset};
@@ -113,6 +122,10 @@ pub const MAX_PAYLOAD_ATTESTATION_HEADS_PER_SLOT: usize = 4;
 /// The most block keys that [`Seen`] keeps \[est\]: more than two days of mainnet slots with
 /// no finality. Past it, the oldest slot goes, and the floor moves past that slot.
 pub const MAX_BEACON_BLOCK_SEEN_KEYS: usize = 16_384;
+
+/// The most blocks whose column keys [`Seen`] keeps \[est\]: more than two days of mainnet slots
+/// with no finality. Past it, the oldest slot goes, and the floor moves past that slot.
+pub const MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS: usize = 16_384;
 
 /// The keys of the fully valid gossip messages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,6 +163,29 @@ pub struct Seen {
     /// The oldest target epoch of `aggregates`: the floor. It only increases, and the epochs
     /// before it are removed.
     min_aggregate_epoch: Epoch,
+    /// `seen.data_column_sidecar_tuples`, by block root.
+    data_column_sidecars: HashMap<Root, BlockColumns>,
+    /// The oldest slot of `data_column_sidecars`: the floor. It only increases, and the blocks of
+    /// the slots before it are removed.
+    min_data_column_sidecar_slot: Slot,
+}
+
+/// The column keys of one block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockColumns {
+    slot: Slot,
+    /// Bit `index` for each column index that is seen.
+    columns: u128,
+}
+
+const _: () = assert!(NUMBER_OF_COLUMNS == u128::BITS as u64);
+
+/// The bit of column `index`, or 0 for an index that is not below `NUMBER_OF_COLUMNS`.
+fn column_bit(index: ColumnIndex) -> u128 {
+    u32::try_from(index)
+        .ok()
+        .and_then(|index| 1_u128.checked_shl(index))
+        .unwrap_or(0)
 }
 
 /// The keys of the aggregates of one target epoch.
@@ -237,6 +273,17 @@ enum Key {
     AttesterSlashing(Vec<ValidatorIndex>),
     /// The two keys of an aggregate.
     Aggregate(Box<AggregateKey>),
+    /// The key of a column sidecar, `sidecar_key`.
+    DataColumnSidecar {
+        /// The slot of the block.
+        slot: Slot,
+        block_root: Root,
+        /// Below `NUMBER_OF_COLUMNS`.
+        index: ColumnIndex,
+        /// The slot after the finalized one at the time of the check: the blocks before it are
+        /// removed.
+        prune_before: Slot,
+    },
 }
 
 /// The keys of an aggregate, `aggregator_epoch_key` and `aggregate_cache_key`, with its bits.
@@ -331,6 +378,22 @@ impl SeenKey {
     pub(crate) fn aggregate(key: AggregateKey) -> Self {
         Self(Key::Aggregate(Box::new(key)))
     }
+
+    /// The key of a column sidecar that passed the check of its index, for the block `block_root`
+    /// of `slot`.
+    pub(crate) fn data_column_sidecar(
+        slot: Slot,
+        block_root: Root,
+        index: ColumnIndex,
+        prune_before: Slot,
+    ) -> Self {
+        Self(Key::DataColumnSidecar {
+            slot,
+            block_root,
+            index,
+            prune_before,
+        })
+    }
 }
 
 impl Seen {
@@ -410,6 +473,34 @@ impl Seen {
         slashable_indices
             .iter()
             .all(|&index| self.has_attester_slashing(index))
+    }
+
+    /// `(block_root, index) in seen.data_column_sidecar_tuples`, whatever the slot.
+    pub fn has_data_column_sidecar(&self, block_root: Root, index: ColumnIndex) -> bool {
+        self.data_column_sidecars
+            .get(&block_root)
+            .is_some_and(|kept| kept.columns & column_bit(index) != 0)
+    }
+
+    /// The number of blocks with a column key. A block has at most `NUMBER_OF_COLUMNS` keys.
+    pub fn data_column_sidecar_block_count(&self) -> usize {
+        self.data_column_sidecars.len()
+    }
+
+    /// The floor of the column keys: the oldest slot that `Seen` can keep. A column of an earlier
+    /// slot is IGNORE. It does not decrease.
+    pub fn min_data_column_sidecar_slot(&self) -> Slot {
+        self.min_data_column_sidecar_slot
+    }
+
+    /// Removes the column keys of each slot before `min_slot`, and makes `min_slot` the floor. A
+    /// `min_slot` at or before the floor changes nothing.
+    fn prune_data_column_sidecars_before(&mut self, min_slot: Slot) {
+        if min_slot > self.min_data_column_sidecar_slot {
+            self.min_data_column_sidecar_slot = min_slot;
+            self.data_column_sidecars
+                .retain(|_, kept| kept.slot >= min_slot);
+        }
     }
 
     /// `(slot, proposer_index) in seen.proposer_slots`.
@@ -623,6 +714,9 @@ impl Seen {
     /// - `Ok(false)`: REJECT, and `Seen` does not change.
     /// - `Err`: no verdict. IGNORE, and `Seen` does not change.
     ///
+    /// For the key of a [`crate::PendingColumn`], `signatures` is the KZG verdict of its set in the
+    /// same form.
+    ///
     /// The key also applies the bounds of `Seen` (see the module documentation), only for
     /// `Ok(true)`. A key of a slot before the floor is never ACCEPT: IGNORE as a duplicate if
     /// the record of the last pruned slot has it, else IGNORE as not current. A new key of a
@@ -634,17 +728,21 @@ impl Seen {
         seen_key: SeenKey,
         signatures: Result<bool, BackendError>,
     ) -> Verdict {
+        let kzg = matches!(seen_key.0, Key::DataColumnSidecar { .. });
         match signatures {
             Ok(true) => self.commit(seen_key), // stamped-commits: not an env txn (Seen)
+            Ok(false) if kzg => Verdict::Reject(RejectReason::InvalidKzgProofs),
             Ok(false) => Verdict::Reject(RejectReason::InvalidSignature),
+            Err(_) if kzg => Verdict::Ignore(IgnoreReason::NoKzgVerdict),
             Err(_) => Verdict::Ignore(IgnoreReason::NoSignatureVerdict),
         }
     }
 
     /// Adds the key of a fully valid message ("Mark this envelope as seen and store its
     /// payload", L881-883; "Mark this payload_attestation as seen", L952-953; "Mark this block
-    /// as seen", L668-669; and the last step of each function of [`crate::ops`]). Only
-    /// [`Seen::resolve`] calls it, after a valid signature.
+    /// as seen", L668-669; "Mark this data column sidecar as seen", L1348-1349; and the last step
+    /// of each function of [`crate::ops`]). Only [`Seen::resolve`] calls it, after a valid
+    /// signature or valid KZG proofs.
     fn commit(&mut self, SeenKey(key): SeenKey) -> Verdict {
         match key {
             Key::ExecutionPayloadEnvelope {
@@ -829,6 +927,35 @@ impl Seen {
                 lists.push(bits);
                 Verdict::Accept
             }
+            Key::DataColumnSidecar {
+                slot,
+                block_root,
+                index,
+                prune_before,
+            } => {
+                self.prune_data_column_sidecars_before(prune_before);
+                // The slot went before the floor after the check. Another copy can have accepted
+                // before that.
+                let floor = self.min_data_column_sidecar_slot;
+                if slot < floor {
+                    return Verdict::Ignore(IgnoreReason::BeforeSeenFloor { slot, floor });
+                }
+                if self.has_data_column_sidecar(block_root, index) {
+                    return Verdict::Ignore(IgnoreReason::DataColumnSidecarAlreadySeen {
+                        block_root,
+                        index,
+                    });
+                }
+                let blocks = &mut self.data_column_sidecars;
+                let new = BlockColumns { slot, columns: 0 };
+                blocks.entry(block_root).or_insert(new).columns |= column_bit(index);
+                // At most one block came in, so the removal of one slot is enough.
+                if blocks.len() > MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS {
+                    let oldest = blocks.values().map(|kept| kept.slot).min().unwrap_or(slot);
+                    self.prune_data_column_sidecars_before(oldest.saturating_add(1));
+                }
+                Verdict::Accept
+            }
         }
     }
 }
@@ -875,5 +1002,42 @@ mod tests {
             seen.resolve(key(1), Ok(true)),
             Verdict::Ignore(IgnoreReason::BeforeSeenFloor { slot: 1, floor: 2 })
         );
+    }
+
+    /// The same for the blocks of the column keys.
+    #[test]
+    fn the_column_keys_have_a_bound_without_finality() {
+        let root = |slot: Slot| Root::from(consensus_types::primitives::U256::from(slot));
+        let key = |slot| SeenKey::data_column_sidecar(slot, root(slot), 127, 1);
+        let mut seen = Seen::default();
+        let last = MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS as u64;
+        for slot in 1..=last {
+            assert_eq!(seen.resolve(key(slot), Ok(true)), Verdict::Accept);
+        }
+        assert!(seen.has_data_column_sidecar(root(1), 127));
+        assert_eq!(seen.resolve(key(last + 1), Ok(true)), Verdict::Accept);
+        assert_eq!(
+            seen.data_column_sidecar_block_count(),
+            MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS
+        );
+        assert!(!seen.has_data_column_sidecar(root(1), 127));
+        assert!(seen.has_data_column_sidecar(root(2), 127));
+        assert_eq!(
+            seen.resolve(key(1), Ok(true)),
+            Verdict::Ignore(IgnoreReason::BeforeSeenFloor { slot: 1, floor: 2 })
+        );
+    }
+
+    /// Each index of a block has its own bit, and an index past the last column has none.
+    #[test]
+    fn each_column_index_has_its_own_bit() {
+        let all = (0..NUMBER_OF_COLUMNS).fold(0, |all, index| {
+            assert_eq!(all & column_bit(index), 0);
+            all | column_bit(index)
+        });
+        assert_eq!(all, u128::MAX);
+        for index in [128, 129, 1 << 32, u64::MAX] {
+            assert_eq!(column_bit(index), 0);
+        }
     }
 }

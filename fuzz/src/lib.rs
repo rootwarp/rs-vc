@@ -32,9 +32,10 @@
 //! digest, slot and block decode), [`enr_fields`] (a node record's `eth2`, `cgc` and `nfd`),
 //! the column targets of gate 2a, [`data_column_sidecar`], [`columns_by_range_req`] and
 //! [`columns_by_root_req`] (the `columns` module: the Gloas sidecar over gossip and req/resp on
-//! the Sepolia blob schedule's caps, and the two column requests with their admission check and
-//! cl-chain's bounds), and gate 2b's [`column_contract`] (the `contract` module: cl-chain's
-//! storage contract, column store and column RPCs, driven with sequences of sidecars and
+//! the Sepolia blob schedule's caps, with its gossip validation in the `validate` module, and the
+//! two column requests with their admission check and cl-chain's bounds), and gate 2b's
+//! [`column_contract`] (the `contract` module: cl-chain's storage contract, column store and
+//! column RPCs, driven with sequences of sidecars and
 //! requests).
 
 mod chunk;
@@ -44,6 +45,7 @@ mod gossip;
 mod record;
 pub mod seeds;
 mod timed;
+mod validate;
 
 pub use chunk::{rpc_chunk, REQUEST_SELECTOR};
 pub(crate) use columns::column_transform;

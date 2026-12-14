@@ -3,9 +3,9 @@
 #
 # Targets (GATE2A_TARGETS in fuzz/m2a-common.sh): data_column_sidecar (the Gloas
 # DataColumnSidecar as a gossip message and as a response chunk of both column protocols, on the
-# pinned Sepolia blob schedule's caps), columns_by_range_req and columns_by_root_req (the two
-# column requests through the timed codec, then the admission check). This is
-# fuzz/run-m2a-gate.sh with --gate gate2a: the same build, environment refusals, limits
+# pinned Sepolia blob schedule's caps, then its gossip validation), columns_by_range_req and
+# columns_by_root_req (the two column requests through the timed codec, then the admission check).
+# This is fuzz/run-m2a-gate.sh with --gate gate2a: the same build, environment refusals, limits
 # (-rss_limit_mb=2048, -malloc_limit_mb=128, -timeout=10, the per-target -max_len) and
 # clean-tree rule, gate 2a's decoder key, and the gate file fuzz/artifacts/gate2a.json (log:
 # gate2a.log beside it) recording the commit, every target's seconds, executions, crashes, OOMs,

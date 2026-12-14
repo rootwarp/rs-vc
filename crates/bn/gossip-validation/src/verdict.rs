@@ -3,7 +3,7 @@
 
 use crate::seen::SeenKey;
 use consensus_types::primitives::{
-    BuilderIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
+    BuilderIndex, ColumnIndex, CommitteeIndex, Epoch, Hash32, Root, Slot, ValidatorIndex,
 };
 use consensus_types::signing::SignatureSet;
 use state_transition::StfError;
@@ -29,10 +29,13 @@ pub enum Verdict {
     },
 }
 
-/// Why a message is not valid: IGNORE or REJECT.
+/// Why a message is not valid: IGNORE or REJECT. The error of a function that gives no
+/// [`Verdict::Pending`], as [`crate::validate_data_column_sidecar_gossip`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
+    /// [`Verdict::Ignore`].
     Ignore(IgnoreReason),
+    /// [`Verdict::Reject`].
     Reject(RejectReason),
 }
 
@@ -136,8 +139,8 @@ pub enum IgnoreReason {
         /// `block.proposer_index`.
         proposer_index: ValidatorIndex,
     },
-    /// The block is from a future slot, with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`. It MAY wait until
-    /// its slot.
+    /// The block or the column is from a future slot, with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`. It MAY
+    /// wait until its slot.
     FutureSlot(Slot),
     /// The block is from the finalized slot or an earlier slot.
     NotAfterFinalizedSlot {
@@ -146,11 +149,11 @@ pub enum IgnoreReason {
         /// `compute_start_slot_at_epoch(store.finalized_checkpoint.epoch)`.
         finalized_slot: Slot,
     },
-    /// The slot of the block is before the floor of the block keys of `Seen`
-    /// ([`crate::Seen::min_beacon_block_slot`]), so `Seen` cannot tell a duplicate. Not a spec
-    /// check, and not a proof against the block.
+    /// The slot of the block or of the column is before the floor of its keys in `Seen`
+    /// ([`crate::Seen::min_beacon_block_slot`], [`crate::Seen::min_data_column_sidecar_slot`]), so
+    /// `Seen` cannot tell a duplicate. Not a spec check, and not a proof against the message.
     BeforeSeenFloor {
-        /// `block.slot`.
+        /// `block.slot`, or `sidecar.slot`.
         slot: Slot,
         /// The oldest slot whose keys `Seen` keeps.
         floor: Slot,
@@ -224,6 +227,15 @@ pub enum IgnoreReason {
     PayloadNotVerified(Root),
     /// The vote is for the payload of this block, on which the execution layer has no verdict.
     PayloadOptimistic(Root),
+    /// A valid column sidecar of this block root and column index is already seen.
+    DataColumnSidecarAlreadySeen {
+        /// `sidecar.beacon_block_root`.
+        block_root: Root,
+        /// `sidecar.index`.
+        index: ColumnIndex,
+    },
+    /// The KZG verifier gave no verdict.
+    NoKzgVerdict,
 }
 
 /// A kind of operation that `verify_block_body_operation_limits` bounds.
@@ -425,4 +437,38 @@ pub enum RejectReason {
     SameSlotPayloadVote(Root),
     /// The vote is for the payload of this block, and the execution layer found it invalid.
     PayloadInvalid(Root),
+    /// The column sidecar came on another subnet than the one of its index.
+    WrongSubnet {
+        /// `subnet_id`.
+        subnet_id: u64,
+        /// `compute_subnet_for_data_column_sidecar(sidecar.index)`.
+        expected: u64,
+    },
+    /// The slot of the column sidecar is not the slot of its block.
+    ColumnSlotMismatch {
+        /// `block.slot`.
+        block: Slot,
+        /// `sidecar.slot`.
+        sidecar: Slot,
+    },
+    /// The column index is not below `NUMBER_OF_COLUMNS`.
+    ColumnIndexOutOfRange(ColumnIndex),
+    /// The column sidecar has no cell. A sidecar for zero blobs is not valid.
+    EmptyColumn,
+    /// The number of cells is not the number of commitments of the bid.
+    ColumnLengthMismatch {
+        /// `len(sidecar.column)`.
+        cells: usize,
+        /// `len(bid.blob_kzg_commitments)`.
+        commitments: usize,
+    },
+    /// The number of proofs is not the number of cells.
+    KzgProofsLengthMismatch {
+        /// `len(sidecar.column)`.
+        cells: usize,
+        /// `len(sidecar.kzg_proofs)`.
+        proofs: usize,
+    },
+    /// A cell does not match its commitment and its proof.
+    InvalidKzgProofs,
 }

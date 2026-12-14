@@ -35,6 +35,10 @@ cl-p2p = { path = "../crates/bn/cl-p2p" }
 # parse_enr_fields, the ENR target's entry point.
 cl-discv5 = { path = "../crates/bn/cl-discv5" }
 consensus-types = { path = "../crates/common/consensus-types" }
+# data_column_sidecar: the gossip validation of a decoded sidecar, and BackendError, the KZG
+# verifier's "no verdict" for it.
+gossip-validation = { path = "../crates/bn/gossip-validation" }
+state-transition = { path = "../crates/bn/state-transition" }
 # The pinned Sepolia config: the fork schedule the ENR seeds at BPO digest boundaries are built
 # from, and the blob schedule the gossip and column caps come from (each computed once; no
 # network-config code runs on fuzz input).

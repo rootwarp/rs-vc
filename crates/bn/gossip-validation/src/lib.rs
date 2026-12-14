@@ -4,6 +4,9 @@
 //! - [`aggregate_and_proof`]: the `beacon_aggregate_and_proof` topic,
 //!   [`validate_beacon_aggregate_and_proof_gossip`] (L681-808).
 //! - [`beacon_block`]: the `beacon_block` topic, [`validate_beacon_block_gossip`] (L565-669).
+//! - [`data_column_sidecar`]: the `data_column_sidecar_{subnet_id}` topic,
+//!   [`validate_data_column_sidecar_gossip`] (L1297-1349), and the same content checks for the
+//!   req/resp responses, [`validate_data_column_sidecar_response`].
 //! - [`execution_payload`]: the `execution_payload` topic,
 //!   [`validate_execution_payload_envelope_gossip`] (L811-885).
 //! - [`payload_attestation`]: the `payload_attestation_message` topic,
@@ -12,26 +15,29 @@
 //!   [`validate_voluntary_exit_gossip`], [`validate_proposer_slashing_gossip`] and
 //!   [`validate_attester_slashing_gossip`].
 //! - [`seen`]: the spec's `Seen` (L188-219), for the topics of this crate, with bounds by slot
-//!   on the envelope keys and payloads, on the payload attestation keys and on the block keys, and
-//!   with at most one entry for each validator in each set of [`ops`], and with the aggregates of
-//!   at most three epochs.
+//!   on the envelope keys and payloads, on the payload attestation keys, on the block keys and on
+//!   the column keys, and with at most one entry for each validator in each set of [`ops`], and
+//!   with the aggregates of at most three epochs.
 //! - [`verdict`]: the [`Verdict`] of a message, and why it is IGNORE or REJECT.
 //!
 //! The crate does no I/O and links no BLS library. A validation function runs each check that
 //! needs no BLS, in spec order, and then gives [`Verdict::Pending`] with the signature sets and
 //! the [`SeenKey`] of the message. The caller verifies the sets with its own backend and gives
 //! the BLS verdict to [`Seen::resolve`]. Only a valid signature puts the key into `Seen`, so an
-//! invalid copy of a message does not stop a later valid copy.
+//! invalid copy of a message does not stop a later valid copy. A column has KZG proofs and no
+//! signature: its function gives a [`PendingColumn`] with a [`KzgProofSet`] in the same way.
 //!
 //! A verifier that gives no verdict (timeout, overload, a service that is not available) makes
 //! the message IGNORE, never ACCEPT. REJECT is only for a proven spec violation.
 //!
 //! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`],
 //! [`validate_beacon_aggregate_and_proof_gossip`], [`validate_payload_attestation_message_gossip`] and
-//! the three functions of [`ops`]. Nothing calls [`validate_execution_payload_envelope_gossip`] yet.
+//! the three functions of [`ops`]. Nothing calls [`validate_execution_payload_envelope_gossip`]
+//! and the two functions of [`data_column_sidecar`] yet.
 
 pub mod aggregate_and_proof;
 pub mod beacon_block;
+pub mod data_column_sidecar;
 pub mod execution_payload;
 pub mod ops;
 pub mod payload_attestation;
@@ -45,6 +51,10 @@ pub use aggregate_and_proof::{
 pub use beacon_block::{
     lookahead_proposer, validate_beacon_block_gossip, verify_block_limits, BodyOperationCounts,
 };
+pub use data_column_sidecar::{
+    validate_data_column_sidecar_gossip, validate_data_column_sidecar_response, KzgProofRow,
+    KzgProofSet, PendingColumn,
+};
 pub use execution_payload::{
     validate_execution_payload_envelope_gossip, verify_execution_requests_limits,
     verify_withdrawals_limit, RequestCounts,
@@ -57,13 +67,13 @@ pub use payload_attestation::{
     is_current_slot, oldest_current_slot, validate_payload_attestation_message_gossip,
     MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
-pub use seen::MAX_BEACON_BLOCK_SEEN_KEYS;
 pub use seen::{
     Seen, SeenKey, SeenPayload, MAX_EXECUTION_PAYLOAD_ENVELOPES_PER_SLOT,
     MAX_EXECUTION_PAYLOAD_ENVELOPE_SEEN_SLOTS, MAX_PAYLOAD_ATTESTATION_HEADS_PER_SLOT,
     MAX_PAYLOAD_ATTESTATION_SEEN_SLOTS,
 };
-pub use verdict::{IgnoreReason, OperationKind, RejectReason, RequestKind, Verdict};
+pub use seen::{MAX_BEACON_BLOCK_SEEN_KEYS, MAX_DATA_COLUMN_SIDECAR_SEEN_BLOCKS};
+pub use verdict::{Failure, IgnoreReason, OperationKind, RejectReason, RequestKind, Verdict};
 
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
 use consensus_types::primitives::{Epoch, Root, Slot, ValidatorIndex};
