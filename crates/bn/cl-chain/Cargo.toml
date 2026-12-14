@@ -130,6 +130,9 @@ tokio-stream = { workspace = true, features = ["net"] }
 # consensus-types links.
 milhouse = { workspace = true }
 ssz_types = { workspace = true }
+# tests/sepolia_epoch.rs: the gzip files of its fixture, and their sha256.
+flate2 = { workspace = true }
+sha2 = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.
