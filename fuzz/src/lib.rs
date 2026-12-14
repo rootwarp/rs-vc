@@ -261,6 +261,11 @@ pub(crate) fn request(protocol: Protocol, wire: &[u8]) -> Option<Request> {
             );
             None
         }
+        // It holds the bytes that our own request reserved: only `Control::ask_columns` makes one.
+        // A peer's request has no such bytes, so the codec reads it as `Valid` or `Malformed`.
+        RpcRequest::Columns(columns) => {
+            unreachable!("the codec read our own kind of request from a peer: {columns:?}")
+        }
     }
 }
 

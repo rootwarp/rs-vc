@@ -251,6 +251,18 @@ pub enum OutboundError {
     Disconnected,
 }
 
+impl OutboundError {
+    /// Whether the peer broke a rule of the protocol: its response was malformed, more than the
+    /// request allows, or not what was requested. A failed exchange is not a fault.
+    #[must_use]
+    pub fn is_peer_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidBlocks(_) | Self::InvalidResponse(_) | Self::UnexpectedResponse(_)
+        )
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -544,14 +556,7 @@ impl RangeError {
     /// branch is not.
     #[must_use]
     pub fn is_peer_fault(&self) -> bool {
-        matches!(
-            self,
-            Self::Outbound(
-                OutboundError::InvalidBlocks(_)
-                    | OutboundError::InvalidResponse(_)
-                    | OutboundError::UnexpectedResponse(_)
-            )
-        )
+        matches!(self, Self::Outbound(e) if e.is_peer_fault())
     }
 
     /// Whether the same request may succeed if sent again: a failed exchange or an IGNOREd

@@ -207,6 +207,8 @@ pub struct ContextTable {
     /// `(epoch, digest, fork)`, ascending by epoch: each digest applies from its epoch until
     /// the next entry's.
     epochs: Vec<(u64, ForkDigest, ForkName)>,
+    /// `get_blob_parameters(epoch).max_blobs_per_block` at the epochs of a digest.
+    blobs: Vec<(ForkDigest, u64)>,
 }
 
 impl ContextTable {
@@ -226,6 +228,20 @@ impl ContextTable {
     /// The network's caps, if the table has them.
     pub fn network_caps(&self) -> Option<&NetworkCaps> {
         self.network.as_ref()
+    }
+
+    /// The blocks at the epochs of `digest` have at most `blobs` blobs.
+    pub fn limit_blobs(&mut self, digest: ForkDigest, blobs: u64) {
+        self.blobs.retain(|(d, _)| *d != digest);
+        self.blobs.push((digest, blobs));
+    }
+
+    /// The most blobs of a block at the epochs of `digest`; the network's most if the table has
+    /// no limit for it, and `None` if it has no network caps.
+    pub fn max_blobs(&self, digest: &ForkDigest) -> Option<u64> {
+        let network = self.network?.max_blobs_per_block();
+        let limit = self.blobs.iter().find(|(d, _)| d == digest);
+        Some(limit.map_or(network, |(_, blobs)| network.min(*blobs)))
     }
 
     /// Maps `digest` to `fork`, returning the fork it named before.

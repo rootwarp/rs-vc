@@ -65,6 +65,7 @@ use crate::custody::CustodySubscriptions;
 use crate::peers::manager::GoodbyeLedger;
 use crate::rpc::blocks::BlockSource;
 use crate::rpc::blocks_ipc::IpcBlocks;
+use crate::rpc::by_root::node_id_of;
 use crate::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_REFRESH};
 use crate::rpc::columns::ChainColumns;
 use crate::rpc::inbound::StatusSource;
@@ -75,7 +76,7 @@ use config::P2pSettings;
 use consensus_types::das::{
     custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
 };
-use consensus_types::primitives::{keccak256, U256};
+use consensus_types::primitives::U256;
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use ethswarm_proto::chain as pb;
 use feed::{FeedSender, FEED_CAPACITY};
@@ -155,9 +156,7 @@ pub fn digest_grace(slot_ms: u64, slots_per_epoch: u64) -> Duration {
 /// spec's `uint256` (what `get_custody_groups` takes). `None` for a key of another type.
 #[must_use]
 pub fn node_id(key: &Keypair) -> Option<U256> {
-    let public = key.public().try_into_secp256k1().ok()?;
-    let point = public.to_bytes_uncompressed();
-    Some(U256::from_be_bytes(keccak256(&point[1..]).0))
+    node_id_of(key.public())
 }
 
 /// Why the custody columns that cl-chain names are refused.

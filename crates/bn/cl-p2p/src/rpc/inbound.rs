@@ -266,6 +266,10 @@
 //! connection. Every passed deadline counts in `rpc_timeouts_total{kind}`.
 
 use super::blocks_head::NoBlocks;
+use super::by_root::{
+    covered, peer_custody, request_of, Asked, ColumnPool, ColumnsAsk, ColumnsOutcome,
+    ColumnsRequest, NotAsked, OpenColumns, MAX_COLUMN_REQUESTS,
+};
 use super::codec::{
     Answer, Deadline, Deadlines, InboundCodec, ReadError, ReceivedChunk, RpcCodec, RpcRequest,
 };
@@ -305,13 +309,14 @@ use p2p_wire::rpc::protocols::{
     column_request_error, Protocol, Request, Response, ResponseChunk, ResultCode,
     MAX_REQUEST_BLOCKS_DENEB,
 };
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
@@ -908,6 +913,10 @@ struct PeerState<E: EthSpec> {
     status: Option<StatusV2>,
     /// The `seq_number` of its last MetaData.
     metadata_seq: Option<u64>,
+    /// The columns in its custody, by its last MetaData.
+    custody: Option<Vec<u64>>,
+    /// How many column requests of ours it got.
+    columns_asked: u64,
     /// Whether our GetMetaData request is open (in flight or waiting for a slot).
     metadata_open: bool,
     /// The highest `seq_number` the peer announced while our request was open, if above the
@@ -1029,6 +1038,11 @@ pub struct Control<E: EthSpec> {
     /// Every ticket neither taken nor cancelled: `None` while its request is open.
     blocks: HashMap<BlocksTicket, Option<BlocksOutcome<E>>>,
     next_ticket: u64,
+    /// Our column requests in flight, by the by-root behaviour's request ID. They hold no slot
+    /// of [`Self::outbound`] ([`super::by_root`]).
+    columns_in_flight: HashMap<OutboundRequestId, OpenColumns<E>>,
+    /// The bytes that they and their answers hold.
+    column_pool: ColumnPool,
     /// Every peer's response quota, shared with the inbound streams' writers.
     limiter: SharedLimiter,
     /// Wakes the behaviour when the next Ping or Goodbye close is due; `None` with neither.
@@ -1145,6 +1159,7 @@ impl<E: EthSpec> Control<E> {
                 metrics.queues().clone(),
             ),
             limiter: shared_limiter(cfg.limits.rate),
+            column_pool: ColumnPool::new::<E>(&cfg.contexts),
             cfg,
             metrics,
             peers: HashMap::new(),
@@ -1154,6 +1169,7 @@ impl<E: EthSpec> Control<E> {
             blocks_in_flight: HashMap::new(),
             blocks: HashMap::new(),
             next_ticket: 0,
+            columns_in_flight: HashMap::new(),
             timer: None,
             pending: VecDeque::new(),
             status_answers: HashSet::new(),
@@ -1312,6 +1328,9 @@ impl<E: EthSpec> Control<E> {
                 .set_outbound_inflight(protocol, self.pings_in_flight());
             return;
         }
+        if protocol == Protocol::DataColumnsByRootV1 {
+            return;
+        }
         self.release(protocol);
     }
 
@@ -1448,6 +1467,91 @@ impl<E: EthSpec> Control<E> {
             }
             None => tracing::debug!(%peer, "a cancelled BlocksByRange request ended: dropped"),
         }
+    }
+
+    /// Asks one peer for the columns of `ask`, as [`super::by_root`] says.
+    ///
+    /// # Errors
+    ///
+    /// [`NotAsked`]: nothing was sent.
+    pub fn ask_columns(&mut self, ask: &ColumnsAsk) -> Result<Asked<E>, NotAsked> {
+        if self.columns_in_flight.len() >= MAX_COLUMN_REQUESTS {
+            return Err(NotAsked::Overloaded);
+        }
+        let mut unknown = Vec::new();
+        let mut best = None;
+        for (peer, state) in &self.peers {
+            let named = ask
+                .target
+                .map_or(!ask.exclude.contains(peer), |t| t == *peer);
+            let open = self.columns_open(*peer);
+            if !named
+                || state.status_valid != Some(true)
+                || state.leaving()
+                || open >= MAX_CONCURRENT_REQUESTS
+            {
+                continue;
+            }
+            let (part, count) = match (&ask.target, &state.custody) {
+                (Some(_), _) => (ask.wanted.clone(), usize::MAX),
+                (None, Some(custody)) => covered(&ask.wanted, custody),
+                (None, None) => {
+                    unknown.push(*peer);
+                    continue;
+                }
+            };
+            let rank = (count, Reverse(open), Reverse(state.columns_asked));
+            if count > 0 && best.as_ref().is_none_or(|(_, _, top)| rank > *top) {
+                best = Some((*peer, part, rank));
+            }
+        }
+        // Their custody is known for the next request.
+        for peer in unknown {
+            self.request_metadata(peer);
+        }
+        let (peer, part, _) = best.ok_or(NotAsked::NoPeer)?;
+        let part = self.column_pool.fitting(&part);
+        let request = request_of(&part).ok_or(NotAsked::NoPeer)?;
+        let columns = part.values().map(|columns| columns.len()).sum();
+        let bytes = self.column_pool.reserve(columns);
+        let bytes = bytes.ok_or(NotAsked::Overloaded)?;
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.columns_asked += 1;
+        }
+        let protocol = Protocol::DataColumnsByRootV1;
+        let sent = RpcRequest::Columns(ColumnsRequest {
+            request: request.clone(),
+            bytes: bytes.clone(),
+        });
+        let id = self.inner.of(protocol).send_request(&peer, sent);
+        let (reply, answer) = oneshot::channel();
+        self.in_flight.insert((protocol, id));
+        let held = bytes.clone();
+        self.columns_in_flight.insert(id, (peer, reply, held));
+        self.metrics
+            .set_outbound_inflight(protocol, self.columns_in_flight.len());
+        Ok(Asked {
+            peer,
+            request,
+            answer,
+            bytes,
+        })
+    }
+
+    /// Our column requests in flight to `peer`.
+    fn columns_open(&self, peer: PeerId) -> usize {
+        let open = self.columns_in_flight.values();
+        open.filter(|(to, ..)| *to == peer).count()
+    }
+
+    /// Column request `id` ended with `outcome`, which its caller may have given up.
+    fn columns_done(&mut self, id: OutboundRequestId, outcome: ColumnsOutcome<E>) {
+        // An answer without a caller is dropped here, and its bytes are free after it.
+        if let Some((_, reply, _held)) = self.columns_in_flight.remove(&id) {
+            let _ = reply.send(outcome);
+        }
+        self.metrics
+            .set_outbound_inflight(Protocol::DataColumnsByRootV1, self.columns_in_flight.len());
     }
 
     /// Every peer whose last Status was valid, with that Status, by peer ID.
@@ -1866,6 +1970,7 @@ impl<E: EthSpec> Control<E> {
     ) {
         let request = match request {
             RpcRequest::Valid(request) => request,
+            RpcRequest::Columns(columns) => Request::DataColumnsByRoot(columns.request),
             RpcRequest::Malformed(error) => {
                 self.metrics.invalid_data(Direction::Inbound);
                 tracing::debug!(%peer, %protocol, %error, "malformed request");
@@ -2443,6 +2548,7 @@ impl<E: EthSpec> Control<E> {
                     let seq_number = metadata.seq_number;
                     if let Some(state) = self.peers.get_mut(&peer) {
                         state.metadata_seq = Some(seq_number);
+                        state.custody = peer_custody(&peer, metadata.custody_group_count);
                     }
                     self.emit(ControlEvent::MetaData {
                         peer,
@@ -2470,8 +2576,9 @@ impl<E: EthSpec> Control<E> {
                 Some(ticket) => self.blocks_done(peer, ticket, Ok(chunks)),
                 None => tracing::debug!(%peer, chunks = chunks.len(), "a BlocksByRange response"),
             },
-            // We send no column request yet.
-            Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
+            Protocol::DataColumnsByRootV1 => self.columns_done(id, Ok(chunks)),
+            // We send no request for columns by range.
+            Protocol::DataColumnsByRangeV1 => {
                 tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a column response");
             }
             // We send no BlocksByHead or BlocksByRoot request.
@@ -2526,6 +2633,9 @@ impl<E: EthSpec> Control<E> {
             // A peer may close without answering our Goodbye: a failure after it is expected.
             Protocol::GoodbyeV1 => self.on_goodbye_done(id),
             Protocol::MetaDataV3 => self.metadata_done(peer, None),
+            Protocol::DataColumnsByRootV1 => {
+                return self.columns_done(id, Err(outbound_failure(error)))
+            }
             _ => {}
         }
         // Request IDs are numbered per behaviour: only a BlocksByRange ID names a ticket.
@@ -2710,6 +2820,8 @@ impl<E: EthSpec> NetworkBehaviour for Control<E> {
                         status_valid: None,
                         status: None,
                         metadata_seq: None,
+                        custody: None,
+                        columns_asked: 0,
                         metadata_open: false,
                         metadata_announced: None,
                         goodbye_sent: false,
@@ -3176,6 +3288,70 @@ mod tests {
                 proptest::prop_assert_eq!(metrics.outbound_inflight(q), 0);
             }
         }
+    }
+
+    /// Two column requests to a peer and 32 over all; one that ends makes room, and one whose
+    /// caller gave up keeps its place until then.
+    #[test]
+    fn column_requests_are_bounded_per_peer_and_in_total() {
+        let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        let caps = consensus_types::caps::NetworkCaps::from_blob_schedule(21, &[]);
+        cfg.contexts = Arc::new(testkit::context_table().with_network_caps(caps));
+        let (mut control, metrics, peers) = control_with(cfg, 17);
+        for peer in &peers {
+            control.judge(*peer, testkit::status(), StatusVia::Response);
+        }
+        let to = |peer: PeerId| ColumnsAsk {
+            target: Some(peer),
+            wanted: [([1; 32].into(), [3].into())].into(),
+            ..Default::default()
+        };
+        let stranger = control.ask_columns(&to(PeerId::random())).unwrap_err();
+        assert_eq!(stranger, NotAsked::NoPeer);
+        for peer in &peers[..15] {
+            drop(control.ask_columns(&to(*peer)).unwrap());
+            drop(control.ask_columns(&to(*peer)).unwrap());
+            let third = control.ask_columns(&to(*peer)).unwrap_err();
+            assert_eq!(third, NotAsked::NoPeer);
+        }
+        let mut kept = control.ask_columns(&to(peers[15])).unwrap();
+        drop(control.ask_columns(&to(peers[15])).unwrap());
+        let full = control.ask_columns(&to(peers[16])).unwrap_err();
+        assert_eq!(full, NotAsked::Overloaded);
+
+        let p = Protocol::DataColumnsByRootV1;
+        assert_eq!(metrics.outbound_inflight(p), 32);
+        let mut open = control.columns_in_flight.iter();
+        let id = *open
+            .find(|(_, (_, reply, _))| !reply.is_closed())
+            .unwrap()
+            .0;
+        control.on_outbound_failure(peers[15], p, id, OutboundFailure::ConnectionClosed);
+        let outcome = kept.answer.try_recv().unwrap();
+        assert!(matches!(outcome, Err(OutboundError::Disconnected)));
+        assert_eq!(metrics.outbound_inflight(p), 31);
+        assert!(!control.in_flight.contains(&(p, id)));
+        assert_eq!(control.ask_columns(&to(peers[16])).unwrap().peer, peers[16]);
+
+        // Each deadline gives the place back too.
+        let ids: Vec<_> = control.columns_in_flight.keys().copied().collect();
+        let late = ReadError::Deadline(Deadline::Ttfb);
+        let failures = [OutboundFailure::Timeout, OutboundFailure::Io(late.into())];
+        for (id, failure) in ids.into_iter().zip(failures) {
+            let open = metrics.outbound_inflight(p);
+            let peer = control.columns_in_flight[&id].0;
+            control.on_outbound_failure(peer, p, id, failure);
+            assert_eq!(metrics.outbound_inflight(p), open - 1);
+        }
+
+        // An open request holds its bytes by itself, until its answer was given or dropped.
+        let id = *control.columns_in_flight.keys().next().unwrap();
+        let held = control.column_pool.reserve(1).unwrap();
+        let alone = (peers[0], oneshot::channel().0, held);
+        control.columns_in_flight.insert(id, alone);
+        let left = control.column_pool.left();
+        control.columns_done(id, Ok(Vec::new()));
+        assert!(control.column_pool.left() > left);
     }
 
     #[test]

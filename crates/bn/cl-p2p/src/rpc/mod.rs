@@ -50,6 +50,7 @@ pub mod blocks;
 pub mod blocks_head;
 pub mod blocks_ipc;
 pub mod blocks_root;
+pub mod by_root;
 pub mod chain_status;
 pub mod codec;
 pub mod columns;
@@ -113,6 +114,8 @@ pub fn network_context_table(
     let mut table = ContextTable::new().with_network_caps(NetworkCaps::from_config(config));
     for entry in digest_schedule(config, genesis_validators_root) {
         table.insert_from(entry.epoch, entry.fork_digest, entry.fork);
+        let blobs = entry.blob_parameters.max_blobs_per_block;
+        table.limit_blobs(entry.fork_digest, blobs);
     }
     table
 }

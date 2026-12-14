@@ -79,6 +79,7 @@
 //! chunk refused) gets `2: ServerError` if nothing went out, else a clean end. The unused
 //! booked tokens go back when the writer returns `Ok`; a failed write refunds nothing.
 
+use super::by_root::{ColumnsCheck, ColumnsError, ColumnsRequest};
 use super::columns::{block_lengths, error_answer, fixed_message};
 use super::inbound::STATUS_ANSWER_SLACK;
 use super::limits::{AnswerPermit, BookedChunks, ChunkPacer, Reservation};
@@ -160,6 +161,9 @@ pub enum ReadError {
         /// The budget.
         budget: usize,
     },
+    /// A column sidecar broke a rule of its request ([`super::by_root`]).
+    #[error("invalid columns: {0}")]
+    Columns(#[from] ColumnsError),
     /// A single-response protocol's stream ended without a chunk.
     #[error("the stream ended without a response chunk")]
     NoResponse,
@@ -198,10 +202,12 @@ where
 /// while a peer cannot make one exchange hold more. Exceeding it is
 /// [`ReadError::ResponseTooLarge`].
 ///
-/// Across streams: only `BeaconBlocksByRange` responses hold more than one small chunk, and its
-/// behaviour opens at most [`MAX_CONCURRENT_REQUESTS`](super::MAX_CONCURRENT_REQUESTS) streams
-/// per peer, so one peer can make the session hold at most 2 × 256 MiB of responses, plus one
-/// chunk being decoded per stream (`consensus_types::caps` bounds its decode heap).
+/// Across streams: `Control` reads two kinds of response with more than one small chunk. It opens
+/// at most [`MAX_CONCURRENT_REQUESTS`](super::MAX_CONCURRENT_REQUESTS) `BeaconBlocksByRange`
+/// streams over all peers, so they hold at most 2 × 256 MiB, plus one chunk being decoded per
+/// stream (`consensus_types::caps` bounds its decode heap). A response to
+/// [`RpcRequest::Columns`] does not use this limit: all of them share
+/// [`MAX_COLUMN_BYTES`](super::by_root::MAX_COLUMN_BYTES), where the sum of both is.
 pub const MAX_RESPONSE_BYTES: usize = 256 << 20;
 
 /// Heap one transaction of a Fulu block adds once decoded beyond its SSZ bytes: a 24-byte list
@@ -248,15 +254,31 @@ pub struct ReceivedChunk<E: EthSpec> {
 }
 
 /// What a response may still hold.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Budget {
     total: usize,
     used: usize,
+    columns: Option<ColumnsCheck>,
+}
+
+impl From<usize> for Budget {
+    fn from(total: usize) -> Self {
+        Self {
+            total,
+            used: 0,
+            columns: None,
+        }
+    }
 }
 
 impl Budget {
-    fn new(total: usize) -> Self {
-        Self { total, used: 0 }
+    /// An answer held to `columns`. The number of its chunks and the size of each are bounded, and
+    /// the request reserved both, so it has no total of its own.
+    fn columns(columns: ColumnsCheck) -> Self {
+        Self {
+            columns: Some(columns),
+            ..usize::MAX.into()
+        }
     }
 
     /// Fails unless `cost` more bytes fit.
@@ -288,8 +310,20 @@ async fn read_chunk<E: EthSpec, T: AsyncRead + Unpin>(
 ) -> Result<Option<ReceivedChunk<E>>, ReadError> {
     let mut scanner = ResponseChunkScanner::<E>::new(protocol, contexts);
     let mut buf = Vec::new();
+    // The scanner names a fork only after reading a success chunk's context bytes, which follow
+    // the result byte.
+    let context_of = |buf: &[u8]| {
+        buf.get(1..=CONTEXT_BYTES_LEN)
+            .and_then(|raw| ForkDigest::try_from(raw).ok())
+    };
     loop {
-        let (need, max_len) = match scanner.scan(&buf)? {
+        let scan = scanner.scan(&buf)?;
+        if let (Some(check), Some(fork)) = (&budget.columns, scanner.fork()) {
+            if let Some(len) = scanner.declared_len() {
+                check.declared::<E>(len, fork, context_of(&buf), contexts)?;
+            }
+        }
+        let (need, max_len) = match scan {
             Scan::Complete { .. } => {
                 let ssz_len = scanner.declared_len().unwrap_or(0);
                 // The wire bytes and the SSZ length are a floor of the cost: refuse before
@@ -297,12 +331,12 @@ async fn read_chunk<E: EthSpec, T: AsyncRead + Unpin>(
                 budget.check(buf.len().saturating_add(ssz_len))?;
                 let chunk = decode_response_chunk(&buf, protocol, contexts)?;
                 budget.charge(buf.len().saturating_add(decoded_size(&chunk, ssz_len)))?;
-                // The scanner names a fork only after reading a success chunk's context bytes,
-                // which follow the result byte.
-                let context = scanner.fork().and_then(|_| {
-                    buf.get(1..=CONTEXT_BYTES_LEN)
-                        .and_then(|raw| ForkDigest::try_from(raw).ok())
-                });
+                let context = scanner.fork().and_then(|_| context_of(&buf));
+                if let (Some(check), ResponseChunk::Success(Response::DataColumn(sidecar))) =
+                    (&mut budget.columns, &chunk)
+                {
+                    check.came(context, sidecar, contexts)?;
+                }
                 return Ok(Some(ReceivedChunk { context, chunk }));
             }
             Scan::Incomplete { need, max_len } => (need, max_len),
@@ -349,9 +383,9 @@ async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
     max_chunks: u64,
     contexts: &ContextTable,
     per_chunk: Option<Duration>,
-    budget: usize,
+    budget: impl Into<Budget>,
 ) -> Result<Vec<ReceivedChunk<E>>, ReadError> {
-    let mut budget = Budget::new(budget);
+    let mut budget = budget.into();
     let mut chunks = Vec::new();
     loop {
         if chunks.len() as u64 == max_chunks {
@@ -409,7 +443,7 @@ async fn read_response_within<E: EthSpec, T: AsyncRead + Unpin>(
     max_chunks: u64,
     contexts: &ContextTable,
     deadlines: Deadlines,
-    budget: usize,
+    budget: impl Into<Budget>,
 ) -> Result<Vec<ReceivedChunk<E>>, ReadError> {
     let exchange = async {
         let mut first = [0u8; 1];
@@ -439,6 +473,8 @@ pub enum RpcRequest {
     /// A peer's request that broke the wire format; the responder answers `1: InvalidRequest`.
     /// Never written.
     Malformed(CodecError),
+    /// Our column request ([`super::by_root`]). Never read.
+    Columns(ColumnsRequest),
 }
 
 impl From<Request> for RpcRequest {
@@ -636,6 +672,8 @@ pub struct RpcCodec<E: EthSpec> {
     contexts: Arc<ContextTable>,
     deadlines: Deadlines,
     expected_chunks: Option<u64>,
+    /// The column request written, which holds its bytes until the read ends.
+    columns: Option<ColumnsRequest>,
     metrics: Option<RpcMetrics>,
     _spec: PhantomData<fn() -> E>,
 }
@@ -646,6 +684,7 @@ impl<E: EthSpec> Clone for RpcCodec<E> {
             contexts: Arc::clone(&self.contexts),
             deadlines: self.deadlines,
             expected_chunks: self.expected_chunks,
+            columns: self.columns.clone(),
             metrics: self.metrics.clone(),
             _spec: PhantomData,
         }
@@ -659,6 +698,7 @@ impl<E: EthSpec> RpcCodec<E> {
             contexts,
             deadlines,
             expected_chunks: None,
+            columns: None,
             metrics: None,
             _spec: PhantomData,
         }
@@ -1063,13 +1103,16 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
             .take()
             .ok_or_else(|| io::Error::other("read_response before write_request"))?;
         let contexts = Arc::clone(&self.contexts);
+        let columns = self.columns.take();
+        let check = |columns: &ColumnsRequest| ColumnsCheck::new(&columns.request);
+        let budget = columns.as_ref().map(check).map(Budget::columns);
         let read = read_response_within(
             io,
             *protocol,
             max_chunks,
             &contexts,
             self.deadlines,
-            MAX_RESPONSE_BYTES,
+            budget.unwrap_or_else(|| MAX_RESPONSE_BYTES.into()),
         )
         .await;
         self.count(&read);
@@ -1085,11 +1128,19 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let RpcRequest::Valid(req) = req else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a malformed request is never sent",
-            ));
+        let req = match req {
+            RpcRequest::Valid(req) => req,
+            RpcRequest::Columns(columns) => {
+                let req = Request::DataColumnsByRoot(columns.request.clone());
+                self.columns = Some(columns);
+                req
+            }
+            RpcRequest::Malformed(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a malformed request is never sent",
+                ))
+            }
         };
         if req.protocol() != *protocol {
             return Err(io::Error::new(

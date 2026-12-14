@@ -1,13 +1,14 @@
 //! Test fixtures (feature `testkit`): the probe's req/resp behaviour over fixed sources
 //! ([`control`]), and a loopback libp2p peer that answers Status v2 and, if asked to, MetaData
-//! v3, Ping v1 and BeaconBlocksByRange v2.
+//! v3, Ping v1, BeaconBlocksByRange v2 and DataColumnSidecarsByRoot v1.
 //!
 //! [`StatusPeer`] listens on an ephemeral 127.0.0.1 TCP port with TCP + Noise + yamux, serves
 //! `/eth2/beacon_chain/req/status/2/ssz_snappy` (inbound), given a [`MetaDataResponder`]
 //! `/eth2/beacon_chain/req/metadata/3/ssz_snappy`, given a [`PingResponder`]
 //! `/eth2/beacon_chain/req/ping/1/ssz_snappy`, given a [`BlocksResponder`]
-//! `/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy`, and answers each request with
-//! whatever its responder returns. Nothing here leaves the host.
+//! `/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy`, given a [`ColumnsResponder`]
+//! `/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy`, and answers each request
+//! with whatever its responder returns. Nothing here leaves the host.
 
 use crate::behaviour::ReqRespSlot;
 use crate::m2a_session::PinnedPeer;
@@ -20,7 +21,9 @@ use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use p2p_wire::rpc::codec::{decode_request, encode_error_chunk, encode_success_chunk};
-use p2p_wire::rpc::messages::{BlocksByRangeV2Request, ForkDigest, MetaDataV3, Ping, StatusV2};
+use p2p_wire::rpc::messages::{
+    BlocksByRangeV2Request, DataColumnsByRootV1Request, ForkDigest, MetaDataV3, Ping, StatusV2,
+};
 use p2p_wire::rpc::protocols::{Protocol, Request, ResultCode};
 use prometheus_client::registry::Registry;
 use std::io;
@@ -227,17 +230,25 @@ pub enum PingReply {
 /// Answers the `n`th (0-based) Ping request, given the requester's `seq_number`.
 pub type PingResponder = Box<dyn Fn(u64, usize) -> PingReply + Send + Sync>;
 
-/// What the peer answers one BlocksByRange request with.
+/// What the peer answers one BlocksByRange or DataColumnSidecarsByRoot request with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlocksReply {
-    /// One success chunk per entry: its context bytes, then the SSZ of a `SignedBeaconBlock`.
+    /// One success chunk per entry: its context bytes, then the SSZ of a `SignedBeaconBlock` or
+    /// a `DataColumnSidecar`.
     Blocks(Vec<(ForkDigest, Vec<u8>)>),
+    /// These bytes on the wire.
+    Wire(Vec<u8>),
     /// An error chunk.
     Error(ResultCode, Vec<u8>),
 }
 
 /// Answers the `n`th (0-based) BlocksByRange request, given the request.
 pub type BlocksResponder = Box<dyn Fn(&BlocksByRangeV2Request, usize) -> BlocksReply + Send + Sync>;
+
+/// Answers the `n`th (0-based) DataColumnSidecarsByRoot request, given the request; `None`
+/// leaves it open and never answers.
+pub type ColumnsResponder =
+    Box<dyn Fn(&DataColumnsByRootV1Request, usize) -> Option<BlocksReply> + Send + Sync>;
 
 /// One answer of the fixture, by protocol.
 #[derive(Debug, Clone)]
@@ -348,6 +359,7 @@ impl request_response::Codec for ResponderCodec {
                 }
                 bytes
             }
+            Reply::Blocks(BlocksReply::Wire(bytes)) => bytes,
             Reply::Blocks(BlocksReply::Blocks(all)) => {
                 let mut bytes = Vec::new();
                 for (digest, ssz) in &all {
@@ -375,6 +387,7 @@ pub struct StatusPeer {
     metadata_requests: Arc<AtomicU32>,
     pings: Arc<Mutex<Vec<u64>>>,
     blocks_requests: Arc<Mutex<Vec<BlocksByRangeV2Request>>>,
+    columns_requests: Arc<Mutex<Vec<DataColumnsByRootV1Request>>>,
     connections: Arc<AtomicU32>,
 }
 
@@ -415,10 +428,23 @@ impl StatusPeer {
         blocks: Option<BlocksResponder>,
         disconnect_after: Option<usize>,
     ) -> Self {
+        Self::spawn_with_columns(respond, metadata, ping, blocks, None, disconnect_after).await
+    }
+
+    /// [`Self::spawn_with_blocks`], and DataColumnSidecarsByRoot v1 if `columns` is given.
+    pub async fn spawn_with_columns(
+        respond: Responder,
+        metadata: Option<MetaDataResponder>,
+        ping: Option<PingResponder>,
+        blocks: Option<BlocksResponder>,
+        columns: Option<ColumnsResponder>,
+        disconnect_after: Option<usize>,
+    ) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let metadata_requests = Arc::new(AtomicU32::new(0));
         let pings = Arc::new(Mutex::new(Vec::new()));
         let blocks_requests = Arc::new(Mutex::new(Vec::new()));
+        let columns_requests = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicU32::new(0));
         let mut protocols = vec![(Protocol::StatusV2, ProtocolSupport::Inbound)];
         if metadata.is_some() {
@@ -429,6 +455,9 @@ impl StatusPeer {
         }
         if blocks.is_some() {
             protocols.push((Protocol::BlocksByRangeV2, ProtocolSupport::Inbound));
+        }
+        if columns.is_some() {
+            protocols.push((Protocol::DataColumnsByRootV1, ProtocolSupport::Inbound));
         }
         let mut swarm = SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
             .with_tokio()
@@ -461,9 +490,11 @@ impl StatusPeer {
         let metadata_seen = Arc::clone(&metadata_requests);
         let pings_seen = Arc::clone(&pings);
         let blocks_seen = Arc::clone(&blocks_requests);
+        let columns_seen = Arc::clone(&columns_requests);
         let established = Arc::clone(&connections);
         tokio::spawn(async move {
             let mut answered = 0usize;
+            let mut unanswered = Vec::new();
             // The requester to drop, and when: a moment after the answer, so the answer is
             // read before the connection goes.
             let mut drop_at: Option<(tokio::time::Instant, PeerId)> = None;
@@ -499,6 +530,19 @@ impl StatusPeer {
                                     seen.len() - 1
                                 };
                                 Reply::Blocks(answer(range, n))
+                            }
+                            (Request::DataColumnsByRoot(asked), _, _) => {
+                                let Some(answer) = &columns else { continue };
+                                let n = {
+                                    let mut seen = columns_seen.lock().expect("not poisoned");
+                                    seen.push(asked.clone());
+                                    seen.len() - 1
+                                };
+                                let Some(reply) = answer(asked, n) else {
+                                    unanswered.push(channel);
+                                    continue;
+                                };
+                                Reply::Blocks(reply)
                             }
                             (Request::Status(status), _, _) => {
                                 let n = {
@@ -544,6 +588,7 @@ impl StatusPeer {
             metadata_requests,
             pings,
             blocks_requests,
+            columns_requests,
             connections,
         }
     }
@@ -588,6 +633,11 @@ impl StatusPeer {
     /// Every BlocksByRange request received, in order.
     pub fn blocks_requests(&self) -> Vec<BlocksByRangeV2Request> {
         self.blocks_requests.lock().expect("not poisoned").clone()
+    }
+
+    /// Every DataColumnSidecarsByRoot request received, in order.
+    pub fn columns_requests(&self) -> Vec<DataColumnsByRootV1Request> {
+        self.columns_requests.lock().expect("not poisoned").clone()
     }
 
     /// Connections ever established to the peer.
