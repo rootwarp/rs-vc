@@ -1,0 +1,373 @@
+//! The install of an anchor: what [`crate::import::bootstrap`] gives it becomes the trust root of the
+//! chain. [`Installer`] does this, in this order:
+//!
+//! 1. **The block.** Its fork must be Gloas, by the slot in its SSZ. Its root is computed here.
+//! 2. **The chain has an anchor already.** The same block is a success that changes nothing, so
+//!    cl-sync can ask again after a lost answer. Another one is refused: the operator removes the
+//!    datadir to change the anchor.
+//! 3. **The state.** It must be of this network (genesis, and each field of `fork`) and at the slot of
+//!    the block. An older state is refused. A state that was advanced through empty slots is refused
+//!    until #1520.
+//! 4. **The payload envelope**, if there is one. It must be of the block. It is kept with the anchor
+//!    and it is not applied: fork choice starts with no verified payload, as `get_forkchoice_store`
+//!    says (#1513 does the rest).
+//! 5. **The core** ([`ChainCore::from_anchor`]), which computes the root of the state again. It must be
+//!    `block.state_root`.
+//! 6. **The deposit verdicts** of the pending deposits, for [`MAX_PREFETCH_EPOCHS`] epochs and in
+//!    [`PREFETCH_TIMEOUT`]. A missing verdict does not stop the install: the import that needs it asks
+//!    again.
+//! 7. **The write** (`write`), and then the core starts.
+//!
+//! Before step 7 nothing is written. The order of the write is the block and the stamp in MDBX, then
+//! the base in the durable file set: the chain has an anchor once `CURRENT` names it. If the second
+//! part fails, the next bootstrap can be any anchor that is not older. #1521 proves this for a crash at
+//! each step.
+
+use crate::core::{AnchorError, ChainCore};
+use crate::import::bootstrap::{BootstrapError, InstallAnchor};
+use crate::import::store::{ImportStore, StoreError};
+use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, Loaded};
+use crate::verify::deposits::{DepositVerifier, MAX_DEPOSIT_VERDICTS};
+use consensus_types::forked;
+use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use consensus_types::primitives::{Root, Slot};
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{Checkpoint as WireCheckpoint, Envelope};
+use network_config::{ChainConfig, ForkName, Genesis};
+use ssz::Decode;
+use state_transition::per_epoch::pending_deposit_signature_sets;
+use state_transition::preset::{GENESIS_EPOCH, MAX_PENDING_DEPOSITS_PER_EPOCH};
+use state_transition::{Preset, StfError};
+use std::cmp::Ordering;
+use std::fmt::Display;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use store_schema::blocks;
+use store_schema::env::WriterEnv;
+use store_schema::stamp::{self, Stamp};
+use store_schema::txn::{self, Update};
+use tokio::runtime::Handle;
+use tokio::time::Instant;
+use tree_hash::TreeHash;
+
+/// The epochs after the anchor whose pending deposits get their verdict before the install returns:
+/// [`MAX_PENDING_DEPOSITS_PER_EPOCH`] for each one, and as many as the core keeps. A queue can be
+/// longer (`PENDING_DEPOSITS_LIMIT` is 2^27). Each import asks for the rest when it needs them.
+pub const MAX_PREFETCH_EPOCHS: u64 = MAX_DEPOSIT_VERDICTS as u64 / MAX_PENDING_DEPOSITS_PER_EPOCH;
+
+/// The time for all deposit verdicts of one install \[est\]: at most 32 calls to cl-verify, of
+/// [`MAX_BLS_SETS`](crate::verify::client::MAX_BLS_SETS) sets each. A debug build of cl-verify took 7 to 12 s for them on a busy laptop.
+pub const PREFETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What an [`Installer`] works with.
+pub struct Parts {
+    /// The config of the network.
+    pub config: ChainConfig,
+    /// The genesis of the network.
+    pub genesis: Genesis,
+    /// The MDBX env of cl-chain.
+    pub env: Arc<WriterEnv>,
+    /// Gives the deposit verdicts, also to the core that starts.
+    pub deposits: Arc<dyn DepositVerifier>,
+    /// Runs the calls to cl-verify.
+    pub runtime: Handle,
+}
+
+/// Starts the core of an anchor: adds what else it needs, and spawns it.
+type Start<E> = Box<dyn FnOnce(ChainCore<E>) -> std::io::Result<()> + Send>;
+
+/// What the chain has.
+enum Chain<E: Preset> {
+    /// No anchor.
+    Empty { files: FileSet, start: Start<E> },
+    /// This anchor.
+    Anchored(Root),
+    /// An anchor on disk with no core. Only a restart helps.
+    NotStarted,
+}
+
+/// Installs the anchor of a chain that has none (see the module docs).
+pub struct Installer<E: Preset> {
+    parts: Parts,
+    prefetch_timeout: Duration,
+    chain: Mutex<Chain<E>>,
+}
+
+impl<E: Preset> Installer<E> {
+    /// An installer on the datadir of `files`, which `loaded` describes. `start` gets the core of
+    /// the anchor, with its import store and deposit verifier. If the datadir has an anchor, `start`
+    /// is not called: the restart builds that core.
+    pub fn new(
+        parts: Parts,
+        files: FileSet,
+        loaded: &Loaded,
+        start: impl FnOnce(ChainCore<E>) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
+        let chain = match &loaded.base {
+            Some(base) => Chain::Anchored(Root::from(base.anchor.root)),
+            None => Chain::Empty {
+                files,
+                start: Box::new(start),
+            },
+        };
+        Self {
+            parts,
+            prefetch_timeout: PREFETCH_TIMEOUT,
+            chain: Mutex::new(chain),
+        }
+    }
+
+    /// The same installer with `timeout` in place of [`PREFETCH_TIMEOUT`].
+    #[must_use]
+    pub fn with_prefetch_timeout(mut self, timeout: Duration) -> Self {
+        self.prefetch_timeout = timeout;
+        self
+    }
+
+    /// The block of the anchor. Its fork is checked before it decodes, as another fork has another
+    /// shape.
+    fn block(&self, wire: &Envelope) -> Result<SignedBeaconBlock<E>, BootstrapError> {
+        let what = "block";
+        let slot = forked::SignedBeaconBlock::<E>::peek_slot(&wire.ssz)
+            .map_err(|e| ssz_error(what, &e))?;
+        match self
+            .parts
+            .config
+            .fork_schedule()
+            .fork_at(E::epoch_at_slot(slot))
+        {
+            Some(ForkName::Gloas) => {}
+            fork => {
+                let fork = fork.map_or_else(|| "no fork".to_owned(), |fork| fork.to_string());
+                return Err(BootstrapError::Fork { slot, fork });
+            }
+        }
+        same_slot(what, slot, wire)?;
+        SignedBeaconBlock::from_ssz_bytes(&wire.ssz).map_err(|e| ssz_error(what, &e))
+    }
+
+    /// The state of the anchor. It decodes by the fork of its own slot. The core takes its clock from
+    /// `genesis_time` and its signature domains from `fork`, so both must be those of the network.
+    fn state(&self, wire: &Envelope, block_slot: Slot) -> Result<BeaconState<E>, BootstrapError> {
+        let (what, schedule) = ("state", self.parts.config.fork_schedule());
+        let state = match forked::BeaconState::<E>::from_ssz_bytes_by_slot(&wire.ssz, schedule)
+            .map_err(|e| ssz_error(what, &e))?
+        {
+            forked::BeaconState::Gloas(state) => state,
+            forked::BeaconState::Fulu(state) => {
+                let (slot, fork) = (state.slot, ForkName::Fulu.to_string());
+                return Err(BootstrapError::Fork { slot, fork });
+            }
+        };
+        let (genesis, fork) = (&self.parts.genesis, &state.fork);
+        let root = state.genesis_validators_root;
+        let (fulu, gloas) = (
+            schedule.fork_version(ForkName::Fulu),
+            schedule.fork_version(ForkName::Gloas),
+        );
+        let epoch = schedule.fork_epoch(ForkName::Gloas);
+        // Nothing reads the previous version of a fork at genesis: some networks name Fulu there, and
+        // others Gloas.
+        let previous = fork.previous_version == fulu
+            || (epoch == Some(GENESIS_EPOCH) && fork.previous_version == gloas);
+        for (field, same, got) in [
+            (
+                "genesis_validators_root",
+                root.0 == genesis.genesis_validators_root,
+                root.to_string(),
+            ),
+            (
+                "genesis_time",
+                state.genesis_time == genesis.genesis_time,
+                state.genesis_time.to_string(),
+            ),
+            (
+                "fork.previous_version",
+                previous,
+                format!("{:?}", fork.previous_version),
+            ),
+            (
+                "fork.current_version",
+                fork.current_version == gloas,
+                format!("{:?}", fork.current_version),
+            ),
+            (
+                "fork.epoch",
+                Some(fork.epoch) == epoch,
+                fork.epoch.to_string(),
+            ),
+        ] {
+            if !same {
+                return Err(BootstrapError::OtherNetwork { field, got });
+            }
+        }
+        let (slot, block) = (state.slot, block_slot);
+        match slot.cmp(&block) {
+            Ordering::Equal => {}
+            Ordering::Greater => return Err(BootstrapError::AdvancedState { state: slot, block }),
+            Ordering::Less => return Err(BootstrapError::EarlierState { state: slot, block }),
+        }
+        same_slot(what, state.slot, wire)?;
+        Ok(state)
+    }
+
+    /// The core on the anchor, with the deposit verdicts that came in time.
+    fn core(
+        &self,
+        state: BeaconState<E>,
+        block: SignedBeaconBlock<E>,
+    ) -> Result<ChainCore<E>, BootstrapError> {
+        let parts = &self.parts;
+        let slot = state
+            .slot
+            .saturating_add(MAX_PREFETCH_EPOCHS * E::slots_per_epoch());
+        let version = parts.config.genesis_fork_version();
+        let sets = pending_deposit_signature_sets(&state, slot, version);
+        let mut core = ChainCore::from_anchor(state, block, parts.config.clone())
+            .map_err(|e| match e {
+                AnchorError::State(StfError::StateRootMismatch { block, computed }) => {
+                    BootstrapError::RootMismatch { block, computed }
+                }
+                e => unavailable(&e),
+            })?
+            .with_deposit_verifier(Arc::clone(&parts.deposits));
+        core.prefetch_deposits(sets, &parts.runtime, Instant::now() + self.prefetch_timeout);
+        Ok(core)
+    }
+
+    /// Writes the anchor: this is the only function of the install that writes (#1521).
+    fn write(
+        &self,
+        files: &mut FileSet,
+        anchor: Checkpoint,
+        bytes: &BaseFiles<'_>,
+    ) -> Result<(), StoreError> {
+        let env = &self.parts.env;
+        // An install that failed after this commit left its stamp.
+        let head_seq = match stamp::read(&env.begin_ro_txn()?)? {
+            Some(old) if old.head_root != anchor.root => old.head_seq.saturating_add(1),
+            Some(old) => old.head_seq,
+            None => 1,
+        };
+        let txn = txn::begin(env)?;
+        let schedule = self.parts.config.fork_schedule();
+        let (slot, root) = blocks::put::<E>(&txn, schedule, bytes.block)?;
+        let stamp = Stamp {
+            head_seq,
+            head_root: root,
+            head_slot: slot,
+            finalized_root: root,
+            finalized_slot: slot,
+        };
+        txn::commit(txn, Update::New(stamp))?;
+        files.install_anchor(anchor, bytes)?;
+        Ok(())
+    }
+}
+
+impl<E: Preset> InstallAnchor for Installer<E> {
+    fn install(&self, anchor: pb::BootstrapRequest) -> Result<pb::SyncStatus, BootstrapError> {
+        let mut chain = self
+            .chain
+            .lock()
+            .map_err(|_| unavailable(&"an install panicked: restart cl-chain"))?;
+        let (Some(block_wire), Some(state_wire)) = (&anchor.block, &anchor.state) else {
+            return Err(unavailable(&"the anchor has no block or no state"));
+        };
+        let block = self.block(block_wire)?;
+        let root = block.message.tree_hash_root();
+        let status = status_of(&block, root);
+        let files = match &mut *chain {
+            Chain::Empty { files, .. } => files,
+            Chain::Anchored(installed) if *installed == root => return Ok(status),
+            Chain::Anchored(installed) => {
+                let installed = *installed;
+                return Err(BootstrapError::OtherAnchor {
+                    installed,
+                    got: root,
+                });
+            }
+            Chain::NotStarted => return Err(unavailable(&"no core runs: restart cl-chain")),
+        };
+        let state = self.state(state_wire, block.message.slot)?;
+        if let Some(wire) = &anchor.payload_envelope {
+            check_payload::<E>(wire, root)?;
+        }
+        let checkpoint = Checkpoint {
+            root: root.0,
+            epoch: E::epoch_at_slot(block.message.slot),
+        };
+        let core = self.core(state, block)?;
+        let bytes = BaseFiles {
+            block: &block_wire.ssz,
+            state: &state_wire.ssz,
+            envelope: anchor.payload_envelope.as_ref().map(|e| e.ssz.as_slice()),
+        };
+        self.write(files, checkpoint, &bytes)
+            .map_err(|e| unavailable(&e))?;
+        // The anchor is on disk. Until the core starts, only a restart helps.
+        let Chain::Empty { files, start } = std::mem::replace(&mut *chain, Chain::NotStarted)
+        else {
+            unreachable!("the chain had no anchor");
+        };
+        let schedule = *self.parts.config.fork_schedule();
+        let store = ImportStore::new(Arc::clone(&self.parts.env), files, schedule)
+            .map_err(|e| unavailable(&e))?;
+        start(core.with_import_store(store))
+            .map_err(|e| unavailable(&format!("the core did not start: {e}")))?;
+        *chain = Chain::Anchored(root);
+        tracing::info!(%root, slot = status.anchor_slot, "the anchor is installed");
+        Ok(status)
+    }
+}
+
+/// The payload envelope is of the block `root`. Its content is not checked.
+fn check_payload<E: Preset>(wire: &Envelope, root: Root) -> Result<(), BootstrapError> {
+    let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&wire.ssz)
+        .map_err(|e| ssz_error("payload envelope", &e))?;
+    let got = envelope.message.beacon_block_root;
+    if got != root {
+        return Err(BootstrapError::OtherPayload { got, anchor: root });
+    }
+    Ok(())
+}
+
+/// The status of a chain that has only the anchor `block`: it is the head and it is finalized. It is
+/// optimistic, as the EL knows nothing of its payload yet.
+fn status_of<E: Preset>(block: &SignedBeaconBlock<E>, root: Root) -> pb::SyncStatus {
+    let slot = block.message.slot;
+    pb::SyncStatus {
+        head_slot: slot,
+        head_root: root.0.to_vec(),
+        finalized: Some(WireCheckpoint {
+            epoch: E::epoch_at_slot(slot),
+            root: root.0.to_vec(),
+        }),
+        anchor_slot: slot,
+        optimistic: true,
+        el_offline: false,
+    }
+}
+
+/// The fork digest of `wire` was checked for its slot, so the SSZ must have the same slot.
+fn same_slot(what: &'static str, ssz: Slot, wire: &Envelope) -> Result<(), BootstrapError> {
+    if ssz == wire.slot {
+        return Ok(());
+    }
+    Err(BootstrapError::OtherSlot {
+        what,
+        ssz,
+        envelope: wire.slot,
+    })
+}
+
+fn ssz_error(what: &'static str, why: &impl std::fmt::Debug) -> BootstrapError {
+    BootstrapError::Ssz {
+        what,
+        why: format!("{why:?}"),
+    }
+}
+
+fn unavailable(why: &impl Display) -> BootstrapError {
+    BootstrapError::Unavailable(why.to_string())
+}

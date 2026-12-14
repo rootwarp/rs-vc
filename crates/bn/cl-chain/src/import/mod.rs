@@ -52,9 +52,10 @@
 //! events yet. So step 4 uses `Update::Carry`. The change that gives the core the event bus
 //! makes it `Update::New`.
 //!
-//! [`bootstrap`] takes the anchor that all of this starts from.
+//! [`bootstrap`] takes the anchor that all of this starts from, and [`install`] installs it.
 
 pub mod block;
 pub mod bootstrap;
+pub mod install;
 pub mod service;
 pub mod store;

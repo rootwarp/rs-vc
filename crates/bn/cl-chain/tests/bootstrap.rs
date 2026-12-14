@@ -1,14 +1,29 @@
 //! Tests of `ImportService/BootstrapStream`: the anchor comes in chunks, and cl-chain puts it
 //! together under its limits before the install sees it. A fake install keeps what it gets.
+//!
+//! The second part is the real install ([`Installer`]), on the genesis of the pinned minimal devnet
+//! export with edits.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use cl_chain::core::queue;
+#[allow(dead_code)]
+mod support;
+
+use cl_chain::core::{queue, ChainCore, Outcome};
+use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::{
-    BootstrapError, InstallAnchor, MAX_STATE_BYTES, TRANSFER_TIMEOUT,
+    BootstrapError, InstallAnchor, IDLE_TIMEOUT, MAX_STATE_BYTES, TRANSFER_TIMEOUT,
 };
+use cl_chain::import::install::{Installer, Parts, MAX_PREFETCH_EPOCHS};
 use cl_chain::import::service::ImportServer;
+use cl_chain::persist::durable::{BaseKind, FileSet, Step};
+use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
+use cl_chain::verify::client::BlsOutcome;
+use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use cl_chain::ChainStub;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
+use consensus_types::common::PendingDeposit;
+use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
+use consensus_types::primitives::{BLSPubkey, Bytes32, Root};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
@@ -18,15 +33,32 @@ use ipc::hello::Generation;
 use ipc::testkit::fixture::{v1_link, SLOTS_PER_EPOCH};
 use ipc::testkit::{Connection, Mode, Server};
 use ipc::{ContractError, Link};
+use network_config::{ChainConfig, ForkName, Genesis, Network};
 use pb::bootstrap_stream_request_body::Part;
 use pb::bootstrap_stream_response::Frame;
 use pb::bootstrap_stream_response_body::Result as Answer;
 use pb::import_service_client::ImportServiceClient;
+use ssz::Encode;
+use state_transition::per_epoch::pending_deposit_signature_sets;
+use state_transition::{state_root, SignatureSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
+use store_schema::stamp::{self, Stamp};
+use support::{
+    anchored, envelope_of, export_block, import_one, slot_start_clock, Answer as Verdict,
+    PayloadVerified,
+};
+use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
+use testkit::anchor::load_anchor;
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, Streaming};
+use tree_hash::TreeHash;
 
 /// The first Gloas slot of the fixture schedule.
 const SLOT: u64 = 353_024 * SLOTS_PER_EPOCH;
@@ -94,6 +126,13 @@ struct Chain {
     fake: Arc<Fake>,
     connection: Connection,
     stop: watch::Sender<bool>,
+}
+
+/// A failed assertion opens the gate, or the runtime waits for the install.
+impl Drop for Chain {
+    fn drop(&mut self) {
+        self.fake.set_open(true);
+    }
 }
 
 impl Chain {
@@ -391,7 +430,7 @@ async fn an_envelope_not_to_use_refuses_the_anchor() {
         (
             "another type",
             |e| e.payload_type = PayloadType::ProposerSlashing as i32,
-            ErrorCode::ResourceUnavailable,
+            ErrorCode::Invalid,
         ),
     ];
     let chain = Chain::in_process(Act::Install).await;
@@ -500,7 +539,7 @@ async fn a_client_that_leaves_installs_nothing() {
 async fn a_client_that_stalls_is_cut_off() {
     let chain = Chain::in_process(Act::Install).await;
     let mut stream = chain.open().await.unwrap();
-    let opened = tokio::time::Instant::now();
+    let opened = Instant::now();
     stream.send(Part::Start(stream.start(6))).await;
     stream.send(chunk(3, 0, b"abc")).await;
     let err = match stream.answers.message().await {
@@ -508,9 +547,50 @@ async fn a_client_that_stalls_is_cut_off() {
         other => panic!("an error, got {other:?}"),
     };
     assert_eq!(code(&err), ErrorCode::DeadlineExceeded, "{err:?}");
-    assert!(opened.elapsed() <= TRANSFER_TIMEOUT + Duration::from_secs(1));
+    assert!(opened.elapsed() <= IDLE_TIMEOUT + Duration::from_secs(1));
     assert!(chain.fake.got().is_empty());
     drop(open_when_free(&chain).await);
+}
+
+/// A byte now and then keeps the stream from the idle limit, and not from the limit of the whole
+/// transfer.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_drips_is_cut_off() {
+    let chain = Chain::in_process(Act::Install).await;
+    let mut stream = chain.open().await.unwrap();
+    let opened = Instant::now();
+    stream.send(Part::Start(stream.start(1_000))).await;
+    let tx = stream.tx.clone();
+    let drip = tokio::spawn(async move {
+        for at in 0..1_000 {
+            tokio::time::sleep(IDLE_TIMEOUT / 2).await;
+            let part = Some(chunk(3 + at, at, b"x"));
+            let body = pb::BootstrapStreamRequestBody { part };
+            if tx
+                .send(pb::BootstrapStreamRequest::body(body))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let err = match stream.answers.message().await {
+        Err(err) => err,
+        other => panic!("an error, got {other:?}"),
+    };
+    drip.abort();
+    assert_eq!(code(&err), ErrorCode::DeadlineExceeded, "{err:?}");
+    let took = opened.elapsed();
+    assert!(
+        took >= TRANSFER_TIMEOUT - Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert!(
+        took <= TRANSFER_TIMEOUT + Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert!(chain.fake.got().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -538,5 +618,668 @@ async fn a_failed_install_is_reported() {
             assert_eq!(answers[0].fence, Some(fences[0].to_wire()));
         }
         assert_eq!(chain.fake.got().len(), 2);
+    }
+}
+
+type State = BeaconState<Minimal>;
+type Block = SignedBeaconBlock<Minimal>;
+
+/// An anchor: the genesis of the export, edited.
+#[derive(Clone)]
+struct Anchor {
+    state: State,
+    block: Block,
+    config: ChainConfig,
+    /// The genesis of the network, whatever the state says.
+    genesis: Genesis,
+}
+
+impl Anchor {
+    fn new(edit: impl FnOnce(&mut State)) -> Self {
+        let pinned = pinned_export().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        AnchorFiles::genesis(&pinned.export)
+            .unwrap()
+            .write(dir.path())
+            .unwrap();
+        let (mut state, mut block) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
+        let genesis = Genesis {
+            genesis_time: state.genesis_time,
+            genesis_validators_root: state.genesis_validators_root.0,
+        };
+        edit(&mut state);
+        block.message.state_root = state_root(&mut state).unwrap();
+        Self {
+            state,
+            block,
+            config: pinned.config,
+            genesis,
+        }
+    }
+
+    /// The genesis as it is.
+    fn plain() -> Self {
+        Self::new(|_| {})
+    }
+
+    fn block_root(&self) -> Root {
+        self.block.message.tree_hash_root()
+    }
+
+    /// The anchor as the chunks give it to the install.
+    fn request(&self) -> pb::BootstrapRequest {
+        let wire = |slot, payload_type: PayloadType, ssz| Envelope {
+            slot,
+            payload_type: payload_type as i32,
+            ssz,
+            ..Default::default()
+        };
+        pb::BootstrapRequest {
+            state: Some(wire(
+                self.state.slot,
+                PayloadType::BeaconState,
+                self.state.as_ssz_bytes(),
+            )),
+            block: Some(wire(
+                self.block.message.slot,
+                PayloadType::SignedBeaconBlock,
+                self.block.as_ssz_bytes(),
+            )),
+            payload_envelope: None,
+        }
+    }
+
+    /// The same request with the payload envelope of `block`.
+    fn with_payload_of(&self, block: &Block) -> pb::BootstrapRequest {
+        let envelope = envelope_of(block, &self.state, &self.config);
+        pb::BootstrapRequest {
+            payload_envelope: Some(Envelope {
+                slot: self.state.slot,
+                payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+                ssz: envelope.as_ssz_bytes(),
+                ..Default::default()
+            }),
+            ..self.request()
+        }
+    }
+
+    fn status(&self) -> pb::SyncStatus {
+        let root = self.block_root().0.to_vec();
+        pb::SyncStatus {
+            head_slot: self.block.message.slot,
+            head_root: root.clone(),
+            finalized: Some(ethswarm_proto::common::Checkpoint { epoch: 0, root }),
+            anchor_slot: self.block.message.slot,
+            // Nothing of its payload is known to the EL.
+            optimistic: true,
+            el_offline: false,
+        }
+    }
+}
+
+/// A fake cl-verify for deposits. It keeps the sets of each call.
+struct Deposits {
+    /// `None`: no answer ever.
+    answer: Option<BlsOutcome>,
+    calls: Mutex<Vec<Vec<SignatureSet>>>,
+}
+
+impl Deposits {
+    fn new(answer: Option<BlsOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            calls: Mutex::default(),
+        })
+    }
+}
+
+impl DepositVerifier for Deposits {
+    fn verify_deposits(&self, sets: Vec<SignatureSet>, _: Instant) -> DepositVerdictsFuture<'_> {
+        let answers = self.answer.clone().map(|answer| vec![answer; sets.len()]);
+        self.calls.lock().unwrap().push(sets);
+        Box::pin(async move {
+            match answers {
+                Some(answers) => answers,
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+/// A datadir, and what starts on it.
+struct Node {
+    dir: tempfile::TempDir,
+    env: Arc<WriterEnv>,
+    deposits: Arc<Deposits>,
+    /// Each core that started.
+    cores: Arc<Mutex<Vec<ChainCore<Minimal>>>>,
+}
+
+impl Node {
+    fn new(deposits: Arc<Deposits>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let max_size = MIN_MAX_SIZE;
+        let env = open_writer(&dir.path().join("env"), WriterOptions { max_size }).unwrap();
+        Self {
+            dir,
+            env: Arc::new(env),
+            deposits,
+            cores: Arc::default(),
+        }
+    }
+
+    fn valid() -> Self {
+        Self::new(Deposits::new(Some(BlsOutcome::Valid)))
+    }
+
+    /// An installer on the files as they are, for the network of `anchor`.
+    fn installer(&self, anchor: &Anchor) -> Arc<Installer<Minimal>> {
+        self.installer_on(anchor, |datadir| FileSet::open(datadir).unwrap(), Ok(()))
+    }
+
+    fn installer_on(
+        &self,
+        anchor: &Anchor,
+        open: impl FnOnce(&Path) -> (FileSet, cl_chain::persist::durable::Loaded),
+        start: std::io::Result<()>,
+    ) -> Arc<Installer<Minimal>> {
+        let (files, loaded) = open(self.dir.path());
+        let parts = Parts {
+            config: anchor.config.clone(),
+            genesis: anchor.genesis,
+            env: Arc::clone(&self.env),
+            deposits: Arc::clone(&self.deposits) as Arc<dyn DepositVerifier>,
+            runtime: Handle::current(),
+        };
+        let cores = Arc::clone(&self.cores);
+        Arc::new(Installer::new(parts, files, &loaded, move |core| {
+            cores.lock().unwrap().push(core);
+            start
+        }))
+    }
+
+    fn stamp(&self) -> Option<Stamp> {
+        stamp::read(&self.env.begin_ro_txn().unwrap()).unwrap()
+    }
+
+    /// Nothing of an anchor is on disk, and no core started.
+    fn assert_empty(&self, what: &str) {
+        assert_eq!(self.stamp(), None, "{what}");
+        let (_, loaded) = FileSet::open(self.dir.path()).unwrap();
+        assert_eq!(loaded.base, None, "{what}");
+        assert!(self.cores.lock().unwrap().is_empty(), "{what}");
+    }
+}
+
+/// The install on a blocking thread, as the server runs it.
+async fn install(
+    installer: &Arc<Installer<Minimal>>,
+    request: pb::BootstrapRequest,
+) -> Result<pb::SyncStatus, BootstrapError> {
+    let installer = Arc::clone(installer);
+    tokio::task::spawn_blocking(move || installer.install(request))
+        .await
+        .unwrap()
+}
+
+/// Sends `anchor` to `installer` through `BootstrapStream` and returns the answer.
+async fn bootstrap(installer: Arc<Installer<Minimal>>, anchor: &Anchor) -> Answer {
+    let net = ProbeNetwork::new("cl-chain/test", anchor.config.clone(), anchor.genesis).unwrap();
+    let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+    let (_stop, stopped) = watch::channel(false);
+    let (core, _) = queue::<Minimal>(1);
+    let imports = ImportServer::new(link.clone(), core, stopped).with_anchor_install(installer);
+    let server = Server::new(tonic::service::Routes::new(imports.into_service()));
+    let server = Mode::InProcess.connect(server).await;
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(pb::BootstrapStreamRequest::hello(link.local()))
+        .await
+        .unwrap();
+    let mut answers = ImportServiceClient::new(server.transport.clone())
+        .bootstrap_stream(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Frame::Hello(hello)) = answers.message().await.unwrap().unwrap().frame else {
+        panic!("a hello first");
+    };
+    let request = anchor.request();
+    let stamped = |envelope: Option<Envelope>, seq| {
+        let envelope = envelope.unwrap();
+        let digest = link.fork_digest_at_slot(envelope.slot).unwrap();
+        Some(Envelope {
+            fork_digest: digest.to_vec(),
+            seq,
+            ..envelope
+        })
+    };
+    let state = stamped(request.state, 2);
+    let start = Part::Start(pb::BootstrapStart {
+        request_id: 1,
+        generation: Generation::from_hello(&hello).unwrap().get(),
+        state_bytes: state.as_ref().unwrap().ssz.len() as u64,
+        block: stamped(request.block, 1),
+        payload_envelope: None,
+    });
+    for part in [
+        start,
+        Part::StateChunk(pb::BootstrapStateChunk { state, offset: 0 }),
+    ] {
+        let body = pb::BootstrapStreamRequestBody { part: Some(part) };
+        tx.send(pb::BootstrapStreamRequest::body(body))
+            .await
+            .unwrap();
+    }
+    drop(tx);
+    match answers.message().await.unwrap().unwrap().frame {
+        Some(Frame::Body(body)) => body.result.unwrap(),
+        other => panic!("an answer, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recomputes_roots() {
+    let good = Anchor::plain();
+    let mut bad = good.clone();
+    let balance = bad.state.balances.get_mut(0).unwrap();
+    *balance += 1;
+    let computed = state_root(&mut bad.state).unwrap();
+    let node = Node::valid();
+    match install(&node.installer(&good), bad.request()).await {
+        Err(BootstrapError::RootMismatch {
+            block,
+            computed: got,
+        }) => {
+            assert_eq!((block, got), (good.block.message.state_root, computed));
+        }
+        other => panic!("a root mismatch, got {other:?}"),
+    }
+    node.assert_empty("a direct install");
+    match bootstrap(node.installer(&good), &bad).await {
+        Answer::Error(error) => assert_eq!(error.code(), ErrorCode::Invalid),
+        other => panic!("an error, got {other:?}"),
+    }
+    node.assert_empty("over the service");
+}
+
+/// Over the service: the bytes are on disk as they came, the stamp names the anchor, and the core
+/// that starts imports a block on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anchor_is_installed_and_the_core_starts_on_it() {
+    let anchor = Anchor::plain();
+    let node = Node::valid();
+    let answer = bootstrap(node.installer(&anchor), &anchor).await;
+    assert_eq!(answer, Answer::Status(anchor.status()));
+
+    let root = anchor.block_root();
+    let expected = Stamp {
+        head_seq: 1,
+        head_root: root.0,
+        head_slot: 0,
+        finalized_root: root.0,
+        finalized_slot: 0,
+    };
+    assert_eq!(node.stamp(), Some(expected));
+    let base = FileSet::open(node.dir.path()).unwrap().1.base.unwrap();
+    assert_eq!((base.kind, base.root), (BaseKind::Anchor, root.0));
+    assert_eq!((base.anchor.root, base.anchor.epoch), (root.0, 0));
+    assert!(base.state == anchor.state.as_ssz_bytes());
+    assert!(base.block == anchor.block.as_ssz_bytes());
+    assert_eq!(base.envelope, None);
+
+    let core = node.cores.lock().unwrap().pop().unwrap();
+    assert_eq!(core.head().block_root, root);
+    let finalized = core.fork_choice().finalized_checkpoint();
+    assert_eq!((finalized.root, finalized.epoch), (root, 0));
+    let genesis_ms = u128::from(anchor.genesis.genesis_time) * 1000;
+    let core = core
+        .with_clock(slot_start_clock(
+            genesis_ms,
+            u128::from(anchor.config.slot_duration_ms()),
+        ))
+        .with_payload_gate(PermitAll)
+        .with_payload_verified(root);
+    let block = export_block(1);
+    let imported = block.message.tree_hash_root();
+    let (outcome, _, _) = import_one(core, block, Verdict::Valid).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    let (_, loaded) = FileSet::open(node.dir.path()).unwrap();
+    assert!(loaded.is_imported(&imported.0), "the core has the store");
+}
+
+/// The payload envelope is kept with the anchor and not applied: the spec starts with no verified
+/// payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_payload_envelope_is_kept_and_not_applied() {
+    let anchor = Anchor::plain();
+    let node = Node::valid();
+    let request = anchor.with_payload_of(&anchor.block);
+    let ssz = request.payload_envelope.clone().unwrap().ssz;
+    install(&node.installer(&anchor), request).await.unwrap();
+    let base = FileSet::open(node.dir.path()).unwrap().1.base.unwrap();
+    assert_eq!(base.envelope, Some(ssz));
+    let cores = node.cores.lock().unwrap();
+    assert_eq!(cores[0].head(), anchored().anchor, "the EMPTY node");
+}
+
+/// Each anchor that is refused, and nothing of it is on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_anchor_installs_nothing() {
+    let good = Anchor::plain();
+    let other_network = Anchor::new(|state| state.genesis_validators_root = Root::repeat_byte(7));
+    let other_time = Anchor::new(|state| state.genesis_time += 1);
+    // Gloas is at genesis here. `the_fork_of_the_state_is_the_one_of_the_schedule` has the other case.
+    let other_version = Anchor::new(|state| state.fork.current_version = [9; 4]);
+    let other_previous = Anchor::new(|state| state.fork.previous_version = [9; 4]);
+    let other_epoch = Anchor::new(|state| state.fork.epoch = u64::MAX);
+    // The block is one epoch after its state, and commits to the root of that state.
+    let mut earlier = good.clone();
+    earlier.block.message.slot = 8;
+    // The block stays at slot 0: its state went through one empty slot.
+    let advanced = Anchor::new(|state| state.slot = 1);
+    let mut no_state = good.request();
+    no_state.state.as_mut().unwrap().ssz.truncate(100);
+    let mut no_block = good.request();
+    no_block.block.as_mut().unwrap().ssz.truncate(150);
+    let mut block_slot = good.request();
+    block_slot.block.as_mut().unwrap().slot = 1;
+    let mut state_slot = good.request();
+    state_slot.state.as_mut().unwrap().slot = 1;
+    let cases = [
+        (
+            "network",
+            other_network.request(),
+            ErrorCode::Invalid,
+            "another network",
+        ),
+        (
+            "genesis time",
+            other_time.request(),
+            ErrorCode::Invalid,
+            "genesis_time",
+        ),
+        (
+            "fork version",
+            other_version.request(),
+            ErrorCode::Invalid,
+            "fork.current_version",
+        ),
+        (
+            "previous version",
+            other_previous.request(),
+            ErrorCode::Invalid,
+            "fork.previous_version",
+        ),
+        (
+            "fork epoch",
+            other_epoch.request(),
+            ErrorCode::Invalid,
+            "fork.epoch",
+        ),
+        ("advanced", advanced.request(), ErrorCode::Invalid, "#1520"),
+        (
+            "earlier",
+            earlier.request(),
+            ErrorCode::Invalid,
+            "before its block",
+        ),
+        ("state bytes", no_state, ErrorCode::SszDecode, "state"),
+        ("block bytes", no_block, ErrorCode::SszDecode, "block"),
+        (
+            "block slot",
+            block_slot,
+            ErrorCode::Invalid,
+            "envelope says 1",
+        ),
+        (
+            "state slot",
+            state_slot,
+            ErrorCode::Invalid,
+            "envelope says 1",
+        ),
+        (
+            "payload",
+            good.with_payload_of(&export_block(1)),
+            ErrorCode::Invalid,
+            "payload envelope is of block",
+        ),
+    ];
+    let mut installed = Vec::new();
+    for (what, request, code, why) in cases {
+        let node = Node::valid();
+        let Err(err) = install(&node.installer(&good), request).await else {
+            installed.push(what);
+            continue;
+        };
+        assert_eq!(err.code(), code, "{what}: {err}");
+        assert!(err.to_string().contains(why), "{what}: {err}");
+        node.assert_empty(what);
+    }
+    assert!(installed.is_empty(), "installed: {installed:?}");
+}
+
+/// On Sepolia's schedule, slot 0 has no fork that cl-chain knows, and the slot before Gloas is in
+/// Fulu. The fork is checked before the rest of the bytes decode.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_gloas_anchor_is_installed() {
+    let mut anchor = Anchor::plain();
+    anchor.config = ChainConfig::load(Network::Sepolia).unwrap();
+    let gloas = 353_024 * 8;
+    let node = Node::valid();
+    for (slot, fork) in [(0, "no fork"), (gloas - 1, "fulu")] {
+        anchor.block.message.slot = slot;
+        let err = install(&node.installer(&anchor), anchor.request())
+            .await
+            .expect_err(fork);
+        assert!(matches!(err, BootstrapError::Fork { .. }), "{err:?}");
+        assert!(err.to_string().contains(fork), "{err}");
+        assert_eq!(err.code(), ErrorCode::Invalid);
+        node.assert_empty(fork);
+    }
+    // The state is of the slot before its Gloas block, so it decodes as Fulu, which it is not.
+    anchor.block.message.slot = gloas;
+    anchor.state.slot = gloas - 1;
+    let err = install(&node.installer(&anchor), anchor.request())
+        .await
+        .expect_err("a state of another fork");
+    assert!(matches!(err, BootstrapError::Ssz { .. }), "{err:?}");
+    node.assert_empty("a state of another fork");
+}
+
+/// On Sepolia's schedule, Gloas comes after Fulu: the state must have the fork that the upgrade
+/// leaves, in each field.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fork_of_the_state_is_the_one_of_the_schedule() {
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let schedule = *config.fork_schedule();
+    let (fulu, gloas) = (
+        schedule.fork_version(ForkName::Fulu),
+        schedule.fork_version(ForkName::Gloas),
+    );
+    let epoch = schedule.fork_epoch(ForkName::Gloas).unwrap();
+    let mut installed = Vec::new();
+    for (field, previous, current, at) in [
+        ("fork.previous_version", gloas, gloas, epoch),
+        ("fork.current_version", fulu, fulu, epoch),
+        ("fork.epoch", fulu, gloas, epoch + 1),
+        ("", fulu, gloas, epoch),
+    ] {
+        let mut anchor = Anchor::new(|state| {
+            state.slot = epoch * 8;
+            state.fork.previous_version = previous;
+            state.fork.current_version = current;
+            state.fork.epoch = at;
+        });
+        anchor.block.message.slot = anchor.state.slot;
+        anchor.config = config.clone();
+        let node = Node::valid();
+        match install(&node.installer(&anchor), anchor.request()).await {
+            Ok(_) => installed.push(field),
+            Err(e @ BootstrapError::OtherNetwork { field: got, .. }) => {
+                assert_eq!((got, e.code()), (field, ErrorCode::Invalid));
+                node.assert_empty(field);
+            }
+            Err(e) => panic!("{field}: {e}"),
+        }
+    }
+    assert_eq!(installed, [""], "only the right fork");
+}
+
+/// With Gloas at genesis, some networks have the version of Fulu as the previous one, and the pinned
+/// export has the one of Gloas. Nothing reads it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_genesis_state_can_name_fulu_as_its_previous_fork() {
+    let config = Anchor::plain().config;
+    let fulu = config.fork_schedule().fork_version(ForkName::Fulu);
+    let gloas = config.fork_schedule().fork_version(ForkName::Gloas);
+    assert_ne!(fulu, gloas);
+    for previous in [fulu, gloas] {
+        let anchor = Anchor::new(|state| state.fork.previous_version = previous);
+        let installed = install(&Node::valid().installer(&anchor), anchor.request()).await;
+        assert_eq!(installed.unwrap(), anchor.status());
+    }
+}
+
+/// A deposit of a key in no registry: the G1 generator.
+fn pending(pubkey: BLSPubkey, amount: u64) -> PendingDeposit {
+    let mut withdrawal_credentials = Bytes32::ZERO;
+    withdrawal_credentials[0] = 0x01;
+    PendingDeposit {
+        pubkey,
+        withdrawal_credentials,
+        amount,
+        signature: export_block(1).signature,
+        slot: 0,
+    }
+}
+
+/// An anchor with `new` deposits of a new key, one of them two times, and one of a validator.
+fn with_deposits(new: u64) -> Anchor {
+    let key = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
+               6c55e83ff97a1aeffb3af00adb22c6bb";
+    let key: BLSPubkey = hex::decode(key).unwrap().try_into().unwrap();
+    Anchor::new(|state| {
+        assert!(state.pending_deposits.is_empty());
+        let known = state.validators.get(0).unwrap().pubkey;
+        state.pending_deposits.push(pending(known, 1)).unwrap();
+        for amount in (1..=new).chain([1]) {
+            state.pending_deposits.push(pending(key, amount)).unwrap();
+        }
+    })
+}
+
+/// More deposits than one epoch takes (16) and than one call takes (256): each set of a new key is
+/// asked for once, in order, before the install returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn deposit_verdicts_prefetched() {
+    let anchor = with_deposits(300);
+    let version = anchor.config.genesis_fork_version();
+    let expected = pending_deposit_signature_sets(&anchor.state, 40 * 8, version);
+    assert_eq!(expected.len(), 300);
+    for (answer, verdict) in [
+        (BlsOutcome::Valid, Some(true)),
+        (BlsOutcome::Invalid, Some(false)),
+        (BlsOutcome::NoVerdict("withheld".into()), None),
+    ] {
+        let node = Node::new(Deposits::new(Some(answer)));
+        let installed = install(&node.installer(&anchor), anchor.request()).await;
+        assert_eq!(installed.unwrap(), anchor.status(), "{verdict:?}");
+        let calls = node.deposits.calls.lock().unwrap().clone();
+        assert_eq!(calls.iter().map(Vec::len).collect::<Vec<_>>(), [256, 44]);
+        assert!(calls.concat() == expected);
+        let cores = node.cores.lock().unwrap();
+        for set in &expected {
+            assert_eq!(cores[0].deposit_verdict(set), verdict);
+        }
+    }
+}
+
+/// A cl-verify that never answers does not hold the install, and a real queue can be longer than
+/// what the core keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prefetch_is_bounded() {
+    assert_eq!(MAX_PREFETCH_EPOCHS * 16, MAX_DEPOSIT_VERDICTS as u64);
+    let anchor = with_deposits(1);
+    let node = Node::new(Deposits::new(None));
+    let installer = node.installer(&anchor);
+    let installer = Arc::into_inner(installer).unwrap();
+    let installer = Arc::new(installer.with_prefetch_timeout(Duration::from_millis(50)));
+    let installed = tokio::time::timeout(PATIENCE, install(&installer, anchor.request())).await;
+    assert_eq!(installed.expect("the bound").unwrap(), anchor.status());
+    assert_eq!(node.deposits.calls.lock().unwrap().len(), 1);
+}
+
+/// The same anchor again is a success that does nothing. Another one is refused. Both hold after a
+/// restart too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_bootstrap_changes_nothing() {
+    let anchor = Anchor::plain();
+    let other = with_deposits(1);
+    let node = Node::valid();
+    let mut installer = node.installer(&anchor);
+    install(&installer, anchor.request()).await.unwrap();
+    let before = (node.stamp(), FileSet::open(node.dir.path()).unwrap().1);
+    for when in ["running", "restarted"] {
+        let again = install(&installer, anchor.request()).await;
+        assert_eq!(again.unwrap(), anchor.status(), "{when}");
+        match install(&installer, other.request()).await {
+            Err(e @ BootstrapError::OtherAnchor { installed, got }) => {
+                assert_eq!((installed, got), (anchor.block_root(), other.block_root()));
+                assert_eq!(e.code(), ErrorCode::Invalid);
+            }
+            result => panic!("{when}: another anchor, got {result:?}"),
+        }
+        let after = (node.stamp(), FileSet::open(node.dir.path()).unwrap().1);
+        assert!(after == before, "{when}");
+        assert_eq!(node.cores.lock().unwrap().len(), 1, "{when}");
+        installer = node.installer(&anchor);
+    }
+}
+
+/// A write that fails leaves a chain with no anchor, and the next bootstrap can be another anchor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_is_no_anchor() {
+    let anchor = Anchor::plain();
+    let node = Node::valid();
+    let fail = Arc::new(AtomicBool::new(false));
+    let failing = Arc::clone(&fail);
+    let installer = node.installer_on(
+        &anchor,
+        |datadir| {
+            let crash = move |step, _: &str| step == Step::Synced && failing.load(Ordering::SeqCst);
+            FileSet::open_crashing(datadir, crash).unwrap()
+        },
+        Ok(()),
+    );
+    fail.store(true, Ordering::SeqCst);
+    let err = install(&installer, anchor.request()).await.unwrap_err();
+    assert!(matches!(err, BootstrapError::Unavailable(_)), "{err:?}");
+    assert!(node.cores.lock().unwrap().is_empty());
+
+    fail.store(false, Ordering::SeqCst);
+    let other = with_deposits(1);
+    install(&installer, other.request()).await.unwrap();
+    let base = FileSet::open(node.dir.path()).unwrap().1.base.unwrap();
+    assert_eq!(base.root, other.block_root().0);
+    let stamp = node.stamp().unwrap();
+    assert_eq!(
+        (stamp.head_root, stamp.finalized_root),
+        (base.root, base.root)
+    );
+    assert_eq!(node.cores.lock().unwrap().len(), 1);
+}
+
+/// The anchor is on disk and no core runs: only a restart helps, so the same anchor is no success.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_that_does_not_start_is_reported_each_time() {
+    let anchor = Anchor::plain();
+    let node = Node::valid();
+    let no_thread = Err(std::io::Error::other("no thread"));
+    let open = |datadir: &Path| FileSet::open(datadir).unwrap();
+    let installer = node.installer_on(&anchor, open, no_thread);
+    for why in ["no thread", "restart"] {
+        let err = install(&installer, anchor.request()).await.unwrap_err();
+        assert!(matches!(err, BootstrapError::Unavailable(_)), "{err:?}");
+        assert!(err.to_string().contains(why), "{err}");
     }
 }

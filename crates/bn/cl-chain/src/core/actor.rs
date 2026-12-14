@@ -1109,6 +1109,22 @@ impl<E: Preset> ChainCore<E> {
         self.snapshots.peek(block_root)
     }
 
+    /// Gets the missing deposit verdicts of `sets` by `deadline`, before the core runs. The
+    /// calling thread waits for them.
+    pub(crate) fn prefetch_deposits(
+        &mut self,
+        sets: Vec<state_transition::SignatureSet>,
+        runtime: &Handle,
+        deadline: Instant,
+    ) {
+        self.deposits.fetch(sets, runtime, deadline);
+    }
+
+    /// The deposit verdict of `set` that the core has. `None` if it is missing.
+    pub fn deposit_verdict(&self, set: &state_transition::SignatureSet) -> Option<bool> {
+        self.deposits.verdict(set).ok()
+    }
+
     /// The number of pre-states the core holds, the anchor included.
     pub fn pre_states(&self) -> usize {
         self.snapshots.len()

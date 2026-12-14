@@ -11,7 +11,7 @@
 //! 5. **The answer**, with the fence of the start.
 //!
 //! cl-chain trusts none of the bytes. This module checks the wire rules only, and no SSZ: the install
-//! decodes the parts and computes each root again.
+//! ([`crate::import::install`]) decodes the parts and computes each root again.
 //!
 //! # What an error is
 //!
@@ -20,7 +20,7 @@
 //! | A broken wire rule: a length, an order, a missing part | the stream fails, `ERROR_CODE_CONTRACT_VIOLATION` |
 //! | An envelope that the contract layer drops, or one of another type | an answer with an error |
 //! | An install that fails | an answer with an error |
-//! | The chunks take more than [`TRANSFER_TIMEOUT`] | the stream fails, `ERROR_CODE_DEADLINE_EXCEEDED` |
+//! | No message for [`IDLE_TIMEOUT`], or all of them take more than [`TRANSFER_TIMEOUT`] | the stream fails, `ERROR_CODE_DEADLINE_EXCEEDED` |
 //!
 //! After an error answer the rest of the stream is still read and checked, and then dropped. So the
 //! answer is not lost while cl-sync sends.
@@ -34,6 +34,7 @@
 
 use crate::gossip::server::{stopped, stopping};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
+use consensus_types::primitives::Root;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
 use ipc::envelope::EnvelopeError;
@@ -41,7 +42,7 @@ use ipc::error::wire_error;
 use ipc::fence::{check_request, FencedRequest, FencedResult};
 use ipc::frame::{Inbound, OutFrame};
 use ipc::hello::{stream_hello, Generation};
-use ipc::link::Guarded;
+use ipc::link::{Accepted, Guarded};
 use ipc::stub::StubStream;
 use ipc::{ContractError, Link};
 use pb::bootstrap_stream_request_body::Part;
@@ -49,7 +50,7 @@ use pb::bootstrap_stream_response_body::Result as Answer;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{timeout_at, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, Streaming};
 
@@ -59,6 +60,10 @@ pub const MAX_STATE_BYTES: u64 = 1 << 30;
 /// The time for the chunks of one anchor \[est\], from the open of the stream: 9 MB/s for the largest
 /// state, over a Unix socket. The install has no part in it.
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The time for each message of the client \[est\]. A client that stalls holds the place, and the
+/// memory for its state, no longer than this.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why an anchor is not installed.
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +84,84 @@ pub enum BootstrapError {
         /// The type of its envelope.
         got: i32,
     },
+    /// The network has another fork than Gloas at the slot of the block, or none.
+    #[error("slot {slot} is in {fork}, and cl-chain starts from a Gloas anchor only")]
+    Fork {
+        /// The slot of the block.
+        slot: u64,
+        /// The fork of the network there.
+        fork: String,
+    },
+    /// Bytes that do not decode.
+    #[error("{what}: the SSZ does not decode: {why}")]
+    Ssz {
+        /// The part of the anchor.
+        what: &'static str,
+        /// Why.
+        why: String,
+    },
+    /// The slot of an envelope, whose fork digest was checked, is not the one of its SSZ.
+    #[error("{what}: slot {ssz}, and its envelope says {envelope}")]
+    OtherSlot {
+        /// The part of the anchor.
+        what: &'static str,
+        /// The slot in the SSZ.
+        ssz: u64,
+        /// The slot of the envelope.
+        envelope: u64,
+    },
+    /// The state is from another network.
+    #[error("the state has {field} {got}, which is another network")]
+    OtherNetwork {
+        /// The field of the state.
+        field: &'static str,
+        /// Its value.
+        got: String,
+    },
+    /// The state was advanced through empty slots, so its root is not `block.state_root`.
+    #[error(
+        "the state is at slot {state} and its block at slot {block}: a state that was advanced \
+         through empty slots is not supported yet (#1520)"
+    )]
+    AdvancedState {
+        /// The slot of the state.
+        state: u64,
+        /// The slot of the block.
+        block: u64,
+    },
+    /// The state is older than its block. The finalized epoch of fork choice comes from the state, and
+    /// the one on disk from the block.
+    #[error("the state is at slot {state}, before its block at slot {block}")]
+    EarlierState {
+        /// The slot of the state.
+        state: u64,
+        /// The slot of the block.
+        block: u64,
+    },
+    /// The state does not hash to the `state_root` of the block.
+    #[error("the state has the root {computed}, and block.state_root is {block}")]
+    RootMismatch {
+        /// `block.state_root`.
+        block: Root,
+        /// The root that cl-chain computed.
+        computed: Root,
+    },
+    /// The payload envelope is of another block.
+    #[error("the payload envelope is of block {got}, and the anchor is {anchor}")]
+    OtherPayload {
+        /// `beacon_block_root` of the envelope.
+        got: Root,
+        /// The root of the block.
+        anchor: Root,
+    },
+    /// The chain has another anchor already.
+    #[error("the chain has the anchor {installed} already, and not {got}")]
+    OtherAnchor {
+        /// The anchor of the chain.
+        installed: Root,
+        /// The anchor of this bootstrap.
+        got: Root,
+    },
     /// cl-chain could not install it, which says nothing about the anchor.
     #[error("{0}")]
     Unavailable(String),
@@ -90,7 +173,17 @@ impl BootstrapError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Dropped { why, .. } => why.code().unwrap_or(ErrorCode::ResourceUnavailable),
-            Self::WrongType { .. } | Self::Unavailable(_) => ErrorCode::ResourceUnavailable,
+            Self::Unavailable(_) => ErrorCode::ResourceUnavailable,
+            Self::Ssz { .. } => ErrorCode::SszDecode,
+            Self::WrongType { .. }
+            | Self::Fork { .. }
+            | Self::OtherSlot { .. }
+            | Self::OtherNetwork { .. }
+            | Self::AdvancedState { .. }
+            | Self::EarlierState { .. }
+            | Self::RootMismatch { .. }
+            | Self::OtherPayload { .. }
+            | Self::OtherAnchor { .. } => ErrorCode::Invalid,
         }
     }
 }
@@ -181,12 +274,8 @@ impl BootstrapServer {
         let (generation, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
         let _ = tx.send(Ok(pb::BootstrapStreamResponse::hello(ours))).await;
 
-        let late = |_| {
-            let why = format!("the anchor did not come within {TRANSFER_TIMEOUT:?}");
-            ContractError::new(ErrorCode::DeadlineExceeded, why).to_status()
-        };
-        let first = timeout_at(deadline, requests.body()).await.map_err(late)?;
-        let Some(first) = first.map_err(|e| e.to_status())? else {
+        let late = |_| late("the anchor", TRANSFER_TIMEOUT);
+        let Some(first) = next(&mut requests).await? else {
             return Ok(());
         };
         let Some(Part::Start(start)) = first.body.part else {
@@ -215,7 +304,7 @@ impl BootstrapServer {
         let _ = tx.send(Ok(pb::BootstrapStreamResponse::body(answer))).await;
         if rest {
             let drain = async {
-                while requests.body().await.map_err(|e| e.to_status())?.is_some() {}
+                while next(&mut requests).await?.is_some() {}
                 Ok(())
             };
             return timeout_at(deadline, drain).await.map_err(late)?;
@@ -283,7 +372,7 @@ impl BootstrapServer {
         let mut whole: Option<Envelope> = None;
         let mut ssz = Vec::new();
         ssz.try_reserve_exact(total).map_err(|e| no_room(&e))?;
-        while let Some(accepted) = requests.body().await.map_err(|e| e.to_status())? {
+        while let Some(accepted) = next(requests).await? {
             let Some(Part::StateChunk(pb::BootstrapStateChunk {
                 state: Some(mut chunk),
                 offset,
@@ -346,6 +435,22 @@ impl BootstrapServer {
         self.link
             .fail(&ContractError::violation(format!("bootstrap: {why}")))
     }
+}
+
+/// The next body of the client, within [`IDLE_TIMEOUT`].
+async fn next(
+    requests: &mut Requests,
+) -> Result<Option<Accepted<pb::BootstrapStreamRequestBody>>, Status> {
+    timeout(IDLE_TIMEOUT, requests.body())
+        .await
+        .map_err(|_| late("the next message", IDLE_TIMEOUT))?
+        .map_err(|e| e.to_status())
+}
+
+fn late(what: &str, limit: Duration) -> Status {
+    tracing::warn!(?limit, "bootstrap: {what} did not come in time");
+    let why = format!("{what} did not come within {limit:?}");
+    ContractError::new(ErrorCode::DeadlineExceeded, why).to_status()
 }
 
 fn check_type(

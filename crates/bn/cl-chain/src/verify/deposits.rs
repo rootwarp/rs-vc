@@ -24,7 +24,7 @@
 //! the shape. Until a verify.v1 client implements [`DepositVerifier`], a block that needs the
 //! verdict of a well-formed deposit is IGNORE, as before.
 
-use crate::verify::client::{BlsOutcome, MAX_INLINE_KEYS};
+use crate::verify::client::{BlsOutcome, MAX_BLS_SETS};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{BLSSignature, Root, Version};
 use crypto_bls::{PublicKey, Signature};
@@ -49,7 +49,8 @@ pub type DepositVerdictsFuture<'a> = Pin<Box<dyn Future<Output = Vec<BlsOutcome>
 
 /// Checks deposit signatures. Each set has one inline key, which passed `KeyValidate`.
 pub trait DepositVerifier: Send + Sync {
-    /// One verdict for each of `sets`, in order, by `deadline`. At most [`MAX_INLINE_KEYS`] sets.
+    /// One verdict for each of `sets`, in order, by `deadline`. At most [`MAX_BLS_SETS`] sets, which
+    /// is what one VerifyBls request takes.
     /// An answer of another length is no verdict for any of them.
     fn verify_deposits(
         &self,
@@ -124,7 +125,7 @@ impl DepositVerdicts {
     }
 
     /// Gets the verdict of each of `sets` that is missing, by `deadline`: at most
-    /// [`MAX_INLINE_KEYS`] sets in each call, on `runtime`. The calling thread waits for them.
+    /// [`MAX_BLS_SETS`] sets in each call, on `runtime`. The calling thread waits for them.
     ///
     /// Each verdict of `sets` is there until the next fetch, also if there are more of them than
     /// the bound: the import of this fetch needs them all.
@@ -151,7 +152,7 @@ impl DepositVerdicts {
         let Some(verifier) = self.verifier.clone() else {
             return;
         };
-        for batch in ask.chunks(MAX_INLINE_KEYS) {
+        for batch in ask.chunks(MAX_BLS_SETS) {
             let answers = call(&verifier, batch.to_vec(), runtime, deadline);
             if answers.len() != batch.len() {
                 tracing::warn!(sets = batch.len(), "no deposit verdicts from cl-verify");
@@ -267,16 +268,16 @@ mod tests {
     }
 
     #[test]
-    fn a_request_has_at_most_1024_inline_keys_and_each_set_goes_once() {
-        let mut sets: Vec<_> = (0..1_025).map(|n| set(n, IDENTITY)).collect();
+    fn a_call_has_at_most_256_sets_and_each_set_goes_once() {
+        let mut sets: Vec<_> = (0..513).map(|n| set(n, IDENTITY)).collect();
         sets.push(set(0, IDENTITY));
         let fake = fake(BlsOutcome::Valid, 0);
         let mut verdicts = DepositVerdicts::new(MAX_DEPOSIT_VERDICTS);
         fetch(&mut verdicts, &fake, sets.clone());
-        assert_eq!(*fake.calls.lock().unwrap(), [1_024, 1]);
+        assert_eq!(*fake.calls.lock().unwrap(), [256, 256, 1]);
         assert!(sets.iter().all(|set| verdicts.verdict(set) == Ok(true)));
         fetch(&mut verdicts, &fake, sets);
-        assert_eq!(fake.calls.lock().unwrap().len(), 2, "each verdict is kept");
+        assert_eq!(fake.calls.lock().unwrap().len(), 3, "each verdict is kept");
     }
 
     #[test]

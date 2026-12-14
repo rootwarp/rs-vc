@@ -24,6 +24,10 @@ message BootstrapResponse {
 // One anchor for each stream: `start`, then the state in chunks. The client closes its side after the
 // last byte of the state. A close before that byte is ERROR_CODE_CONTRACT_VIOLATION, and a close
 // before `start` asks for nothing.
+//
+// After the last byte the install runs to its end, also if the client leaves or cl-chain stops the
+// stream with UNAVAILABLE. A client with no answer does not know if the anchor is installed: it asks
+// GetChainStatus. It can also send the same anchor again: that is a success if the chain has it.
 message BootstrapStreamRequest {
   // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
   // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
@@ -84,10 +88,14 @@ message BootstrapStreamResponse {
 message BootstrapStreamResponseBody {
   // Leaving both unset is ERROR_CODE_CONTRACT_VIOLATION.
   oneof result {
-    // The anchor is installed.
+    // The anchor is installed, by this stream or by an earlier one. It describes the chain as the
+    // anchor left it; GetChainStatus has the current head. `optimistic` is true: cl-chain does not
+    // apply BootstrapStart.payload_envelope.
     SyncStatus status = 1;
     // Nothing is installed or written. The code says what to do with the anchor:
     //   INVALID, SSZ_DECODE, FORK_DIGEST_MISMATCH: cl-chain refuses this anchor. Do not send it again.
+    //     INVALID includes a fork other than Gloas, a wrong payload type, a state whose root is not
+    //     block.state_root, and any anchor other than the one the chain has.
     //   RESOURCE_UNAVAILABLE: cl-chain did not judge or could not install it. See the detail.
     ethswarm.common.v1.Error error = 2;
   }
@@ -216,7 +224,7 @@ service ImportService {
   rpc Bootstrap(BootstrapRequest) returns (BootstrapResponse);
   // Hands over the weak-subjectivity anchor. At most one at a time: a second one fails with
   // RESOURCE_EXHAUSTED while the first runs. cl-chain computes each root again. It ends a stream that
-  // takes too long with ERROR_CODE_DEADLINE_EXCEEDED.
+  // takes too long, in total or for one message, with ERROR_CODE_DEADLINE_EXCEEDED.
   rpc BootstrapStream(stream BootstrapStreamRequest) returns (stream BootstrapStreamResponse);
   rpc ImportBatch(stream ImportBatchRequest) returns (stream ImportBatchResponse);
   rpc GetChainStatus(GetChainStatusRequest) returns (GetChainStatusResponse);
