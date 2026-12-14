@@ -200,7 +200,8 @@ async fn starts_the_core(honest: checkpoint_server::Mode, slot: u64) {
     let installer = Installer::<Minimal>::new(parts, files, &loaded, move |core| {
         started.send(core).unwrap();
         Ok(())
-    });
+    })
+    .unwrap();
     let server = chain(Arc::new(installer), &link, &Mode::InProcess).await;
 
     for time in ["first", "second"] {

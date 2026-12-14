@@ -21,7 +21,8 @@
 //! 2. **Fetch.** The block from A (`/eth/v2/beacon/blocks/{root}`) and the state from B
 //!    (`/eth/v2/debug/beacon/states/{state_root}`), both SSZ with `Eth-Consensus-Version:
 //!    gloas`, so no single provider supplies both. Bodies stream into `<out>/quarantine/` under
-//!    the byte cap ([`crate::checkpoint::http`]).
+//!    the byte cap, the time limit and the floor of free disk space
+//!    ([`crate::checkpoint::http`]).
 //! 3. **Check.** `hash_tree_root(block.message) == root`; `block.message.state_root` equals
 //!    the headers' `state_root` (and the other header fields match the block); the state is the
 //!    post-block state (its slot is the block's and its `latest_block_header` is the block's
@@ -64,6 +65,16 @@
 //! `abort` line in the run log, and leaves no `anchor.json` this run published, unless the
 //! rollback of a failed publish fails too: then the error and the `abort` line's `left` list
 //! name every file that may remain, and the operator deletes them.
+//!
+//! **A killed run** deletes nothing. Its `quarantine/<random>/` stays, with bodies that no check
+//! passed or that were not published. Nothing reads them, as a consumer starts at `anchor.json`. The
+//! next run into the directory removes them before its first request: it holds the lock, so each such
+//! directory is of a run that is gone. It removes only a directory with the name of a run that has
+//! nothing but `block.ssz` and `state.ssz`, as regular files. Any other one stays as it is. If the
+//! run died while it published, with no `anchor.json`, the links that it made in the output directory
+//! go too: each is one file with the one in quarantine, so it is of that run. A `block.ssz` from
+//! anywhere else is never deleted, and it refuses the run
+//! ([`AnchorError::OutputExists`]).
 //!
 //! [`check`] compares the two providers only. It takes no operator checkpoint and gives no
 //! anchor: its candidate is the finalized checkpoint that both report, with the header asked
@@ -191,6 +202,18 @@ pub enum AnchorError {
         path: String,
         limit: u64,
         content_length: Option<u64>,
+    },
+    /// The body, or its next bytes, would take the free space under the floor. The partial file was
+    /// deleted.
+    #[error(
+        "{}: {free} bytes are free, {more} more are needed, and {floor} must stay free",
+        path.display()
+    )]
+    DiskFloor {
+        path: PathBuf,
+        free: u64,
+        more: u64,
+        floor: u64,
     },
     /// The providers do not agree on the finalized root or its header.
     #[error("providers disagree: {0}")]
@@ -323,6 +346,7 @@ impl AnchorError {
             AnchorError::HttpStatus { .. } => "http_status",
             AnchorError::BadResponse { .. } => "bad_response",
             AnchorError::BodyTooLarge { .. } => "body_too_large",
+            AnchorError::DiskFloor { .. } => "disk_floor",
             AnchorError::ProvidersDisagree(_) => "providers_disagree",
             AnchorError::WsRootMismatch { .. } => "ws_root_mismatch",
             AnchorError::WsNotFinalized { .. } => "ws_not_finalized",
@@ -355,7 +379,7 @@ impl AnchorError {
 
     /// The process exit code: 1 a provider served something that fails a check, 2 the config
     /// or output directory is refused, 3 a provider could not be reached or refused the
-    /// request, 4 a local I/O or run-log failure.
+    /// request, 4 a local I/O or run-log failure, or no room on the disk.
     pub fn exit_code(&self) -> u8 {
         match self {
             AnchorError::Config(_)
@@ -370,6 +394,7 @@ impl AnchorError {
             | AnchorError::Timeout { .. }
             | AnchorError::HttpStatus { .. } => 3,
             AnchorError::RunLog(_)
+            | AnchorError::DiskFloor { .. }
             | AnchorError::Io { .. }
             | AnchorError::PublishRolledBackIncompletely { .. } => 4,
             AnchorError::BadResponse { .. }
@@ -824,14 +849,57 @@ impl Fetch {
         }
     }
 
-    /// Opens `quarantine/` (created mode 0700 if missing) and creates this run's own
-    /// `quarantine/<random>/` (mode 0700) in it; a new name never collides with another
-    /// run's or a crashed run's. Both are refused unless safe.
+    /// Opens `quarantine/` (mode 0700, created if missing), removes what killed runs left in it, and
+    /// creates this run's own `quarantine/<random>/` (mode 0700). Both are refused unless safe.
     fn open_quarantine(&mut self) -> Result<(), AnchorError> {
         let parent = self.out.open_child(QUARANTINE_DIR, true)?;
+        parent.make_private()?;
+        self.remove_leftovers(&parent)?;
         let name = random_name()?;
         let run = parent.create_child(&name)?;
         self.quarantine = Some(Quarantine { parent, name, run });
+        Ok(())
+    }
+
+    /// Removes what killed runs left in `quarantine`, and the links of a publish that one of them did
+    /// not end (see the module docs). The caller holds the lock, so no such run is alive.
+    fn remove_leftovers(&mut self, quarantine: &Dir) -> Result<(), AnchorError> {
+        for name in quarantine.names()? {
+            let Some(name) = name.to_str().filter(|n| is_random_name(n)) else {
+                continue;
+            };
+            // A symlink, a file or a directory of another user is of no run.
+            let Ok(run) = quarantine.open_child(name, false) else {
+                continue;
+            };
+            let Some(files) = run.only_files(&[BLOCK_FILE, STATE_FILE])? else {
+                continue;
+            };
+            if !self.out.exists(ANCHOR_FILE)? {
+                for file in &files {
+                    if run.same_file(file, &self.out)? {
+                        let path = self.out.join(file);
+                        self.out
+                            .unlink(file)
+                            .map_err(|e| io_err("remove", &path, e))?;
+                    }
+                }
+                // Before the proof that they are of that run goes.
+                let path = self.out.path();
+                self.out.sync().map_err(|e| io_err("fsync", path, e))?;
+            }
+            for file in &files {
+                run.unlink(file)
+                    .map_err(|e| io_err("remove", &run.join(file), e))?;
+            }
+            quarantine
+                .remove_empty(name)
+                .map_err(|e| io_err("remove", run.path(), e))?;
+            self.event(
+                "leftover_removed",
+                json!({"quarantine": name, "files": files}),
+            )?;
+        }
         Ok(())
     }
 
@@ -869,7 +937,12 @@ impl Fetch {
             self.event("insecure_http_allowed", json!({}))?;
         }
         // Every request dials the addresses just checked, never a fresh lookup.
-        let client = Client::new(config.request_timeout, config.body_timeout)?.pinned(pins);
+        let client = Client::new(
+            config.request_timeout,
+            config.body_timeout,
+            config.min_free_disk_bytes,
+        )?
+        .pinned(pins);
 
         let resolved = self.resolve::<E>(&client, config).await?;
         let (block, block_download) = self.fetch_block::<E>(&client, config, &resolved).await?;
@@ -1503,6 +1576,11 @@ fn random_name() -> Result<String, AnchorError> {
             source: e,
         }),
     }
+}
+
+/// Whether [`random_name`] can give `name`.
+fn is_random_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Publishes the checked bodies in `run_dir` and `anchor_json` into `out`, never replacing an

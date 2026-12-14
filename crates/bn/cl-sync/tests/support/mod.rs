@@ -20,6 +20,17 @@ pub const GENESIS: Genesis = Genesis {
 /// the pinned devnet with the genesis `genesis`, at the unix time `now`. B is on ::1: the fetch
 /// refuses two providers on one address.
 pub async fn fetch_at(
+    modes: [Mode; 3],
+    genesis: Genesis,
+    now: u64,
+    out: &Path,
+) -> Result<Anchor, AnchorError> {
+    fetch_with("", modes, genesis, now, out).await
+}
+
+/// [`fetch_at`] with the lines `limits` in the config.
+pub async fn fetch_with(
+    limits: &str,
     [operator, a, b]: [Mode; 3],
     genesis: Genesis,
     now: u64,
@@ -33,7 +44,7 @@ pub async fn fetch_at(
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("anchor-fetch.toml");
     let text = format!(
-        "allow_insecure_http = true\n\
+        "allow_insecure_http = true\n{limits}\n\
          [[provider]]\nname = \"a\"\noperator = \"A\"\nurl = \"{}\"\n\
          [[provider]]\nname = \"b\"\noperator = \"B\"\nurl = \"{}\"\n",
         a.url(),

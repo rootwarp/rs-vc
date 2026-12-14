@@ -12,8 +12,11 @@
 //! the client dials those, never a second lookup's answer. JSON bodies are
 //! buffered under [`MAX_JSON_BYTES`]. SSZ bodies are streamed into a quarantine file under the
 //! caller's cap: a `Content-Length` over the cap is refused before anything is read, and the
-//! running count is checked on every chunk, so an endless body is cut at the cap. On any
-//! failure the partial file is deleted.
+//! running count is checked on every chunk, so an endless body is cut at the cap. The free space of
+//! the file system is checked too, before the request and before each write: the download stops
+//! before it takes the space under the floor. A `Content-Length` is only a hint there, with which a
+//! body that has no room is refused before anything is read. On any failure the partial file is
+//! deleted.
 
 use crate::checkpoint::config::{Provider, Scheme};
 use crate::checkpoint::fetch::AnchorError;
@@ -54,12 +57,19 @@ pub struct Download {
     pub consensus_version: Option<String>,
 }
 
+/// Reads the free space on the file system of a directory.
+type FreeSpace = Arc<dyn Fn(&Dir) -> std::io::Result<u64> + Send + Sync>;
+
 /// The beacon API client.
 #[derive(Clone)]
 pub struct Client {
     tls: TlsConnector,
     request_timeout: Duration,
     body_timeout: Duration,
+    /// The free space that a download leaves.
+    min_free_disk: u64,
+    /// [`Dir::free_bytes`], or the fake of a test.
+    free_space: FreeSpace,
     /// Host → the addresses to dial for it ([`Client::pinned`]). `None`: an unpinned client,
     /// which dials by name. `Some`: only these hosts, at only these addresses; any other host
     /// (an empty map included) is refused.
@@ -71,14 +81,19 @@ impl std::fmt::Debug for Client {
         f.debug_struct("Client")
             .field("request_timeout", &self.request_timeout)
             .field("body_timeout", &self.body_timeout)
+            .field("min_free_disk", &self.min_free_disk)
             .finish_non_exhaustive()
     }
 }
 
 impl Client {
     /// A client with `request_timeout` for connect, response headers and JSON bodies, and
-    /// `body_timeout` for one SSZ body.
-    pub fn new(request_timeout: Duration, body_timeout: Duration) -> Result<Self, AnchorError> {
+    /// `body_timeout` for one SSZ body. A download leaves `min_free_disk` bytes free.
+    pub fn new(
+        request_timeout: Duration,
+        body_timeout: Duration,
+        min_free_disk: u64,
+    ) -> Result<Self, AnchorError> {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -94,6 +109,8 @@ impl Client {
             tls: TlsConnector::from(Arc::new(tls)),
             request_timeout,
             body_timeout,
+            min_free_disk,
+            free_space: Arc::new(Dir::free_bytes),
             pins: None,
         })
     }
@@ -104,6 +121,23 @@ impl Client {
     pub fn pinned(mut self, pins: HashMap<String, Vec<IpAddr>>) -> Self {
         self.pins = Some(Arc::new(pins));
         self
+    }
+
+    /// `Err` if `more` bytes in `dir` take the free space under the floor.
+    fn check_room(&self, dir: &Dir, more: u64) -> Result<(), AnchorError> {
+        let free = (self.free_space)(dir).map_err(|source| AnchorError::Io {
+            context: format!("statvfs {}", dir.path().display()),
+            source,
+        })?;
+        if free.saturating_sub(more) >= self.min_free_disk {
+            return Ok(());
+        }
+        Err(AnchorError::DiskFloor {
+            path: dir.path().to_owned(),
+            free,
+            more,
+            floor: self.min_free_disk,
+        })
     }
 
     /// GETs `path` as JSON and parses it as `T`.
@@ -137,7 +171,7 @@ impl Client {
     /// GETs `path` as SSZ of `expected_version` and streams the body into the file `name`
     /// in `dir` (created new, mode 0600, never through a symlink) under `cap` bytes. A
     /// response whose `Eth-Consensus-Version` names another fork is refused before its body
-    /// is read. Deletes the file on any failure.
+    /// is read. `dir` keeps the free space of the floor. Deletes the file on any failure.
     pub async fn download_ssz(
         &self,
         provider: &Provider,
@@ -147,6 +181,7 @@ impl Client {
         name: &str,
         cap: u64,
     ) -> Result<Download, AnchorError> {
+        self.check_room(dir, 0)?;
         let response = self
             .get(provider, path, OCTET_STREAM, Some(expected_version))
             .await?;
@@ -176,7 +211,10 @@ impl Client {
                 });
             }
         }
-        let copy = stream_to_file(response.into_body(), dir, name, cap, provider, path);
+        self.check_room(dir, declared.unwrap_or(0))?;
+        let room = |more| self.check_room(dir, more);
+        let body = response.into_body();
+        let copy = stream_to_file(body, dir, name, cap, room, provider, path);
         let result = match tokio::time::timeout(self.body_timeout, copy).await {
             Ok(result) => result,
             Err(_) => Err(timeout(provider, path)),
@@ -284,12 +322,14 @@ where
 }
 
 /// Streams `body` into the new file `name` in `dir`, failing as soon as more than `cap` bytes
-/// arrive. Returns the length and sha256. The caller deletes the file on failure.
+/// arrive, or `room` has none for the next ones. Returns the length and sha256. The caller deletes
+/// the file on failure.
 async fn stream_to_file<B>(
     mut body: B,
     dir: &Dir,
     name: &str,
     cap: u64,
+    room: impl Fn(u64) -> Result<(), AnchorError>,
     provider: &Provider,
     path: &str,
 ) -> Result<(u64, [u8; 32]), AnchorError>
@@ -313,6 +353,7 @@ where
         if len > cap {
             return Err(too_large(provider, path, cap, None));
         }
+        room(data.len() as u64)?;
         hasher.update(&data);
         file.write_all(&data).await.map_err(|e| io("write", e))?;
     }
@@ -385,7 +426,7 @@ mod tests {
     }
 
     fn client() -> Client {
-        Client::new(Duration::from_secs(5), Duration::from_secs(5)).unwrap()
+        Client::new(Duration::from_secs(5), Duration::from_secs(5), 1).unwrap()
     }
 
     async fn serve(path: &str, reply: Reply) -> Server {
@@ -631,7 +672,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let out = Dir::open_out(dir.path()).unwrap();
             let p = provider("127.0.0.1:1".parse().unwrap(), Scheme::Http);
-            let err = stream_to_file(body, &out, "x.ssz", cap, &p, "/ssz")
+            let err = stream_to_file(body, &out, "x.ssz", cap, |_| Ok(()), &p, "/ssz")
                 .await
                 .unwrap_err();
             assert!(
@@ -718,7 +759,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("x.ssz");
         let out = Dir::open_out(dir.path()).unwrap();
-        let c = Client::new(Duration::from_secs(5), Duration::from_millis(200)).unwrap();
+        let c = Client::new(Duration::from_secs(5), Duration::from_millis(200), 1).unwrap();
         let err = c
             .download_ssz(
                 &provider(s.addr, Scheme::Http),
@@ -734,6 +775,47 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// A download with `free` as the free space at each look, and a floor of 1000 bytes: its error,
+    /// and the looks. Its file is gone.
+    async fn floored(
+        reply: Reply,
+        free: impl Fn(usize) -> u64 + Send + Sync + 'static,
+    ) -> (AnchorError, usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let s = serve("/ssz", reply).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = Dir::open_out(dir.path()).unwrap();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let mut c = Client::new(Duration::from_secs(60), Duration::from_secs(60), 1000).unwrap();
+        let seen = Arc::clone(&looks);
+        c.free_space = Arc::new(move |_| Ok(free(seen.fetch_add(1, SeqCst))));
+        let p = provider(s.addr, Scheme::Http);
+        let got = c.download_ssz(&p, "/ssz", "gloas", &out, "x.ssz", 1 << 40);
+        let err = got.await.unwrap_err();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        (err, looks.load(SeqCst), s.seen().len())
+    }
+
+    #[tokio::test]
+    async fn a_download_stops_at_the_disk_floor() {
+        let floor = |err: &AnchorError| match err {
+            AnchorError::DiskFloor { free, more, .. } => (*free, *more),
+            other => panic!("not the floor: {other:?}"),
+        };
+        // Under it already: no request.
+        let (err, _, requests) = floored(Reply::Endless, |_| 999).await;
+        assert_eq!((floor(&err), requests), ((999, 0), 0));
+        // The length that the server names has no room: nothing of the body is read.
+        let (err, looks, _) = floored(Reply::Declared(501), |_| 1500).await;
+        assert_eq!((floor(&err), looks), ((1500, 501), 2));
+        // A server that names none, and a disk that fills up while the body comes.
+        let full = |look| if look < 10 { 1 << 30 } else { 1000 };
+        let (err, looks, _) = floored(Reply::Endless, full).await;
+        let (free, more) = floor(&err);
+        assert!(more > 0, "the next bytes have no room");
+        assert_eq!((free, looks), (1000, 11));
+    }
+
     #[tokio::test]
     async fn a_silent_server_times_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -744,7 +826,7 @@ mod tests {
                 held.push(stream);
             }
         });
-        let c = Client::new(Duration::from_millis(200), Duration::from_secs(5)).unwrap();
+        let c = Client::new(Duration::from_millis(200), Duration::from_secs(5), 1).unwrap();
         let err = c
             .get_json::<Small>(&provider(addr, Scheme::Http), "/j")
             .await

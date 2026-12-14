@@ -196,10 +196,11 @@ impl Node {
             runtime: Handle::current(),
         };
         let cores = Arc::clone(&self.cores);
-        Arc::new(Installer::new(parts, files, &loaded, move |core| {
+        let installer = Installer::new(parts, files, &loaded, move |core| {
             cores.lock().unwrap().push(core);
             Ok(())
-        }))
+        });
+        Arc::new(installer.unwrap())
     }
 
     /// Nothing of an anchor is on disk, and no core started.

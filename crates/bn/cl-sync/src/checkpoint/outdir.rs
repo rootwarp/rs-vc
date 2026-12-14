@@ -15,8 +15,10 @@ use crate::checkpoint::fetch::AnchorError;
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, CWD};
 use rustix::io::Errno;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Mode of every directory a run creates.
@@ -202,6 +204,70 @@ impl Dir {
     /// fsyncs this directory.
     pub fn sync(&self) -> io::Result<()> {
         Ok(rustix::fs::fsync(&self.fd)?)
+    }
+
+    /// Makes this directory readable for its owner only. An existing one can have a wider mode, as
+    /// [`Dir::open_child`] refuses only a mode with which others write.
+    pub fn make_private(&self) -> Result<(), AnchorError> {
+        rustix::fs::fchmod(&self.fd, mode(DIR_MODE))
+            .map_err(|e| io_err("chmod", &self.path, e.into()))
+    }
+
+    /// The free space for this user on the file system of this directory.
+    pub fn free_bytes(&self) -> io::Result<u64> {
+        let stat = rustix::fs::fstatvfs(&self.fd)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
+    /// Each name in this directory, also one that is not UTF-8, without `.` and `..`.
+    pub fn names(&self) -> Result<Vec<OsString>, AnchorError> {
+        let read = |e: Errno| io_err("read", &self.path, e.into());
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&self.fd).map_err(read)? {
+            let entry = entry.map_err(read)?;
+            match entry.file_name().to_bytes() {
+                b"." | b".." => {}
+                name => names.push(OsStr::from_bytes(name).to_owned()),
+            }
+        }
+        Ok(names)
+    }
+
+    /// Which of the names `allowed` are in this directory. `None` if anything else is in it, or if one of
+    /// them is not a regular file.
+    pub fn only_files(
+        &self,
+        allowed: &[&'static str],
+    ) -> Result<Option<Vec<&'static str>>, AnchorError> {
+        let mut files = Vec::new();
+        for name in self.names()? {
+            let Some(&file) = allowed.iter().find(|a| name == **a) else {
+                return Ok(None);
+            };
+            let st = rustix::fs::statat(&self.fd, file, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| io_err("stat", &self.join(file), e.into()))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Ok(None);
+            }
+            files.push(file);
+        }
+        Ok(Some(files))
+    }
+
+    /// Whether `name` in this directory and in `other` is one file with two links.
+    pub fn same_file(&self, name: &str, other: &Dir) -> Result<bool, AnchorError> {
+        let id = |dir: &Dir| match rustix::fs::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some((st.st_dev, st.st_ino))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(io_err("stat", &dir.join(name), e.into())),
+        };
+        let ours = id(self)?;
+        Ok(ours.is_some() && ours == id(other)?)
+    }
+
+    /// Removes the directory `name` in this one, and fails if anything is in it.
+    pub fn remove_empty(&self, name: &str) -> io::Result<()> {
+        Ok(rustix::fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR)?)
     }
 
     /// Removes the directory `name` in this one after removing every file in it (it holds

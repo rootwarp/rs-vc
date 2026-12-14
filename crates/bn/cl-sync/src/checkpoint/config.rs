@@ -4,6 +4,7 @@
 //! # max_body_bytes = 1073741824     # cap per SSZ body (default 1 GiB)
 //! # request_timeout_secs = 30       # connect, response headers and JSON bodies
 //! # body_timeout_secs = 1800        # one SSZ body download
+//! # min_free_disk_bytes = 2147483648  # what a download leaves free (default 2 GiB)
 //! # allow_insecure_http = false     # plain http:// URLs (local fixtures only)
 //!
 //! [[provider]]
@@ -56,6 +57,12 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = 1 << 30;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default timeout for one SSZ body download.
 pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Default of the free space that a download leaves on the file system of its quarantine: 2 GiB \[est\].
+/// cl-chain writes the anchor a second time after the hand-over, and its state has up to 1 GiB. The
+/// rest is room for what else writes there. It is not the floor of cl-chain (10 GiB or more), which
+/// guards its own volume: a `--check` keeps its bodies in `/tmp`, which can be a small tmpfs. If the
+/// output directory is on the volume of cl-chain, set the floor of cl-chain here too.
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 2 << 30;
 /// The operator of a provider given by URL alone (`--providers`), which names none.
 pub const PROVIDER_URLS_OPERATOR: &str = "unnamed";
 
@@ -152,6 +159,8 @@ pub struct Config {
     pub request_timeout: Duration,
     /// Timeout for one SSZ body.
     pub body_timeout: Duration,
+    /// The free space that a download must leave on the file system of its quarantine.
+    pub min_free_disk_bytes: u64,
     /// Whether `http://` URLs are accepted.
     pub allow_insecure_http: bool,
 }
@@ -164,6 +173,7 @@ struct RawConfig {
     max_body_bytes: Option<u64>,
     request_timeout_secs: Option<u64>,
     body_timeout_secs: Option<u64>,
+    min_free_disk_bytes: Option<u64>,
     #[serde(default)]
     allow_insecure_http: bool,
 }
@@ -219,12 +229,21 @@ impl Config {
                 "max_body_bytes must be positive".into(),
             ));
         }
+        let min_free_disk_bytes = raw
+            .min_free_disk_bytes
+            .unwrap_or(DEFAULT_MIN_FREE_DISK_BYTES);
+        if min_free_disk_bytes == 0 {
+            return Err(AnchorError::Config(
+                "min_free_disk_bytes must be positive".into(),
+            ));
+        }
         Ok(Config {
             a,
             b,
             max_body_bytes,
             request_timeout: timeout(raw.request_timeout_secs, DEFAULT_REQUEST_TIMEOUT)?,
             body_timeout: timeout(raw.body_timeout_secs, DEFAULT_BODY_TIMEOUT)?,
+            min_free_disk_bytes,
             allow_insecure_http,
         })
     }
@@ -258,6 +277,7 @@ impl Config {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             body_timeout: DEFAULT_BODY_TIMEOUT,
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
             allow_insecure_http,
         })
     }
@@ -404,7 +424,9 @@ mod tests {
         assert_eq!(c.b.authority(), "b.example:8443");
         assert_eq!(c.b.path("/eth/v1/x"), "/beacon/eth/v1/x");
         assert_eq!(c.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(c.min_free_disk_bytes, DEFAULT_MIN_FREE_DISK_BYTES);
         assert_eq!(c.max_body_bytes, 1 << 30);
+        assert_eq!(c.min_free_disk_bytes, 2 << 30);
         assert_eq!(c.request_timeout, DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(c.body_timeout, DEFAULT_BODY_TIMEOUT);
         assert!(!c.allow_insecure_http);
@@ -461,6 +483,7 @@ mod tests {
             (("a", " ", "https://a.example"), ""),
             (("B", "A", "https://a.example"), ""),
             (("a", "A", "https://a.example"), "max_body_bytes = 0"),
+            (("a", "A", "https://a.example"), "min_free_disk_bytes = 0"),
             (("a", "A", "https://a.example"), "request_timeout_secs = 0"),
             (("a", "A", "https://a.example"), "body_timeout_secs = 0"),
             (("a", "A", "https://a.example"), "unknown_key = 1"),
@@ -512,10 +535,11 @@ mod tests {
         let c = Config::from_toml(&two(
             ("a", "A", "https://a.example"),
             ("b", "B", "https://b.example"),
-            "max_body_bytes = 10\nrequest_timeout_secs = 2\nbody_timeout_secs = 3",
+            "max_body_bytes = 10\nrequest_timeout_secs = 2\nbody_timeout_secs = 3\nmin_free_disk_bytes = 4",
         ))
         .unwrap();
         assert_eq!(c.max_body_bytes, 10);
+        assert_eq!(c.min_free_disk_bytes, 4);
         assert_eq!(c.request_timeout, Duration::from_secs(2));
         assert_eq!(c.body_timeout, Duration::from_secs(3));
     }
@@ -625,6 +649,7 @@ mod tests {
         assert_eq!(c.b.redacted_url(), "https://b.example:8443/…");
         assert_eq!(c.b.path("/x"), "/k3y/x");
         assert_eq!(c.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(c.min_free_disk_bytes, DEFAULT_MIN_FREE_DISK_BYTES);
         assert_eq!(c.request_timeout, DEFAULT_REQUEST_TIMEOUT);
         assert_eq!(c.body_timeout, DEFAULT_BODY_TIMEOUT);
         assert!(!c.allow_insecure_http);

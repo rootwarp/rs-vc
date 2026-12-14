@@ -74,6 +74,8 @@ anchor.json is written last and is the commit marker: a killed run can leave blo
 state.ssz without it. Consumers must ignore block.ssz and state.ssz unless an anchor.json next
 to them names their sha256 values and they match.
 
+What a killed run left in DIR/quarantine is removed by the next run into DIR.
+
 DIR and DIR/quarantine must not be symlinks, must be owned by you and not writable by group or
 other (else exit 2, unsafe_path). If a failed publish cannot be rolled back (exit 4,
 publish_rollback_incomplete), the error and the run log's abort line list the files left
@@ -83,7 +85,8 @@ An anchor is refused with one of these reason codes, on stderr and in the run lo
 and exit 1: stale, future_anchor, wrong_network, wrong_fork_digest, provider_mismatch, oversize.
 
 Exit codes: 0 anchor written (or, with --check, agreed), 1 check failed, 2 config or output
-refused, 3 provider unreachable, 4 local I/O, 64 usage (--help is honoured only alone),
+refused, 3 provider unreachable, 4 local I/O or too little free disk space (disk_floor, set by
+min_free_disk_bytes in the config), 64 usage (--help is honoured only alone),
 130/143 a --check cancelled by SIGINT/SIGTERM (its scratch directory removed). check-log exits
 0 only if the last run in RUN_LOG names both providers.";
 

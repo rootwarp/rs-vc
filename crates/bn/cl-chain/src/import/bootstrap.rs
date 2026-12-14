@@ -183,6 +183,18 @@ pub enum BootstrapError {
         /// The anchor of this bootstrap.
         got: Root,
     },
+    /// The chain has no anchor, and MDBX has a later finalized block. No install leaves that, so the
+    /// datadir is of another use of cl-chain, or it lost its file set.
+    #[error(
+        "the anchor is at slot {slot}, and the store has finalized slot {stored}: remove the datadir \
+         to start from an older anchor"
+    )]
+    OlderThanStore {
+        /// The slot of the anchor.
+        slot: u64,
+        /// The finalized slot of the stamp.
+        stored: u64,
+    },
     /// cl-chain could not install it, which says nothing about the anchor.
     #[error("{0}")]
     Unavailable(String),
@@ -206,7 +218,8 @@ impl BootstrapError {
             | Self::OtherCheckpoint { .. }
             | Self::OtherPayload { .. }
             | Self::OtherPayloadSlot { .. }
-            | Self::OtherAnchor { .. } => ErrorCode::Invalid,
+            | Self::OtherAnchor { .. }
+            | Self::OlderThanStore { .. } => ErrorCode::Invalid,
         }
     }
 }

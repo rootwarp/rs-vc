@@ -744,6 +744,12 @@ fn every_error_has_a_distinct_name_and_a_non_zero_exit() {
             limit: 1,
             content_length: None,
         },
+        AnchorError::DiskFloor {
+            path: PathBuf::new(),
+            free: 1,
+            more: 1,
+            floor: 1,
+        },
         AnchorError::ProvidersDisagree(s()),
         AnchorError::WsRootMismatch {
             provider: s(),
@@ -962,7 +968,7 @@ async fn an_overlapping_run_into_the_same_out_dir_is_refused() {
 async fn each_run_quarantines_into_its_own_directory() {
     let a0 = anchor0();
     let net = Net::start(Node::honest(&a0, 5), Node::honest(&a0, 5)).await;
-    // A leftover from a crashed run is neither reused nor touched.
+    // A directory that has not the name of a run is neither used nor touched.
     let stale = net.out.join(QUARANTINE_DIR).join("stale");
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(stale.join(BLOCK_FILE), b"stale").unwrap();

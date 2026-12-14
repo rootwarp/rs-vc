@@ -4,7 +4,7 @@
 //! 1. **The block.** Its fork must be Gloas, by the slot in its SSZ. Its root is computed here.
 //! 2. **The chain has an anchor already.** The same block is a success that changes nothing, so
 //!    cl-sync can ask again after a lost answer. Another one is refused: the operator removes the
-//!    datadir to change the anchor.
+//!    datadir to change the anchor. So is one that is older than what MDBX has finalized.
 //! 3. **The state.** It must be of this network (genesis, and each field of `fork`) and at the slot of
 //!    the block. An older state is refused, and so is one that was advanced through empty slots (see
 //!    below).
@@ -20,10 +20,22 @@
 //! 8. **The write** (`write`), and then the core starts, and the key feeds of the anchor ([`KeyFeeds`]).
 //!    cl-verify can be away: the install does not wait for them.
 //!
-//! Before step 8 nothing is written. The order of the write is the block and the stamp in MDBX, then
-//! the base in the durable file set: the chain has an anchor once `CURRENT` names it. If the second
-//! part fails, the next bootstrap can be any anchor that is not older. #1521 proves this for a crash at
-//! each step.
+//! Before step 8 nothing is written.
+//!
+//! # A crash
+//!
+//! The write has two parts: the base in the durable file set, and then the block and the stamp in MDBX.
+//! The rename of `CURRENT` in the first part is the one commit point. An anchor is installed only where
+//! there is none, so the old anchor is always "no anchor":
+//!
+//! | The process dies | After the restart |
+//! |---|---|
+//! | before the rename of `CURRENT` | no anchor, and MDBX knows of none. The next bootstrap can be any anchor, also an older one |
+//! | after it | the new anchor. [`Installer::new`] writes the part in MDBX if it is missing. The same bootstrap is a success, and another anchor is refused |
+//!
+//! MDBX is second because a stamp never goes back: with the stamp of an anchor that was not installed,
+//! each older anchor would be refused for ever. If only the second part fails and the process lives, the
+//! same rules hold without a restart.
 //!
 //! # An empty boundary slot
 //!
@@ -48,7 +60,7 @@ use crate::core::{AnchorError, ChainCore};
 use crate::import::block::process_empty_slots;
 use crate::import::bootstrap::{BootstrapError, InstallAnchor};
 use crate::import::store::{ImportStore, StoreError};
-use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, Loaded};
+use crate::persist::durable::{self, BaseFiles, BaseKind, Checkpoint, FileSet, Loaded};
 use crate::verify::client::BlsOutcome;
 use crate::verify::deposits::{DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::key_feeds::KeyFeeds;
@@ -57,7 +69,7 @@ use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayl
 use consensus_types::primitives::{Epoch, Root, Slot};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Checkpoint as WireCheckpoint, Envelope};
-use network_config::{ChainConfig, ForkName, Genesis};
+use network_config::{ChainConfig, ForkName, ForkSchedule, Genesis};
 use ssz::Decode;
 use state_transition::accessors::get_block_root;
 use state_transition::caches::TransitionCaches;
@@ -109,10 +121,34 @@ pub struct Parts {
 /// Starts the core of an anchor: adds what else it needs, and spawns it.
 type Start<E> = Box<dyn FnOnce(ChainCore<E>) -> std::io::Result<()> + Send>;
 
+/// Where a test stops an install, next to the steps of the file set
+/// ([`Step`](crate::persist::durable::Step)).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The whole anchor came, and nothing of it is checked.
+    Downloaded,
+    /// Each check passed, and nothing is written.
+    Verified,
+    /// The base is in the file set, and MDBX has nothing.
+    Swapped,
+    /// Both are written, and the core does not run.
+    Stamped,
+}
+
+/// `true` stops the install at this stage.
+#[cfg(feature = "test-hooks")]
+type StopAt = Box<dyn Fn(Stage) -> bool + Send + Sync>;
+
 /// What the chain has.
 enum Chain<E: Preset> {
     /// No anchor.
-    Empty { files: FileSet, start: Start<E> },
+    Empty {
+        files: FileSet,
+        start: Start<E>,
+        /// The anchor that `CURRENT` names, if its part in MDBX failed. No other one is taken.
+        written: Option<Root>,
+    },
     /// This anchor.
     Anchored(Root),
     /// An anchor on disk with no core. Only a restart helps.
@@ -124,29 +160,61 @@ pub struct Installer<E: Preset> {
     parts: Parts,
     prefetch_timeout: Duration,
     chain: Mutex<Chain<E>>,
+    #[cfg(feature = "test-hooks")]
+    stop_at: Option<StopAt>,
 }
 
 impl<E: Preset> Installer<E> {
     /// An installer on the datadir of `files`, which `loaded` describes. `start` gets the core of
     /// the anchor, with its import store and deposit verifier. If the datadir has an anchor, `start`
-    /// is not called: the restart builds that core.
+    /// is not called: the restart builds that core, and it does so after this call. A crash can leave
+    /// an anchor with no part in MDBX, which this call writes.
+    ///
+    /// # Errors
+    ///
+    /// The missing part in MDBX cannot be written.
     pub fn new(
         parts: Parts,
         files: FileSet,
         loaded: &Loaded,
         start: impl FnOnce(ChainCore<E>) -> std::io::Result<()> + Send + 'static,
-    ) -> Self {
+    ) -> Result<Self, StoreError> {
         let chain = match &loaded.base {
-            Some(base) => Chain::Anchored(Root::from(base.anchor.root)),
+            Some(base) => {
+                if base.kind == BaseKind::Anchor {
+                    let schedule = parts.config.fork_schedule();
+                    repair_stamp::<E>(&parts.env, schedule, base.root.into(), &base.block)?;
+                }
+                Chain::Anchored(Root::from(base.anchor.root))
+            }
             None => Chain::Empty {
                 files,
                 start: Box::new(start),
+                written: None,
             },
         };
-        Self {
+        Ok(Self {
             parts,
             prefetch_timeout: PREFETCH_TIMEOUT,
             chain: Mutex::new(chain),
+            #[cfg(feature = "test-hooks")]
+            stop_at: None,
+        })
+    }
+
+    /// The same installer that stops, as if it failed there, at each stage where `stop_at` is `true`.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_stop_at(mut self, stop_at: impl Fn(Stage) -> bool + Send + Sync + 'static) -> Self {
+        self.stop_at = Some(Box::new(stop_at));
+        self
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn at(&self, stage: Stage) -> Result<(), StoreError> {
+        match &self.stop_at {
+            Some(stop) if stop(stage) => Err(StoreError::Stopped),
+            _ => Ok(()),
         }
     }
 
@@ -309,34 +377,93 @@ impl<E: Preset> Installer<E> {
         Err(BootstrapError::OtherCheckpoint { epoch, got, anchor })
     }
 
-    /// Writes the anchor: this is the only function of the install that writes (#1521).
+    /// The anchor at `slot` is not older than what MDBX has finalized. There is something only if
+    /// another mode of cl-chain used the env, or if the file set was lost: an install that stopped
+    /// leaves nothing there. The stamp could not go back, and that must not come out after `CURRENT`.
+    fn check_stamp(&self, slot: Slot) -> Result<(), BootstrapError> {
+        let env = &self.parts.env;
+        let stamp = env.begin_ro_txn().and_then(|txn| stamp::read(&txn));
+        match stamp.map_err(|e| unavailable(&e))? {
+            Some(Stamp { finalized_slot, .. }) if finalized_slot > slot => {
+                let stored = finalized_slot;
+                Err(BootstrapError::OlderThanStore { slot, stored })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes the anchor, in the order of the module docs. `written` gets its root once `CURRENT`
+    /// names it.
     fn write(
         &self,
         files: &mut FileSet,
+        written: &mut Option<Root>,
         anchor: Checkpoint,
         bytes: &BaseFiles<'_>,
     ) -> Result<(), StoreError> {
-        let env = &self.parts.env;
-        // An install that failed after this commit left its stamp.
-        let head_seq = match stamp::read(&env.begin_ro_txn()?)? {
-            Some(old) if old.head_root != anchor.root => old.head_seq.saturating_add(1),
-            Some(old) => old.head_seq,
-            None => 1,
-        };
-        let txn = txn::begin(env)?;
-        let schedule = self.parts.config.fork_schedule();
-        let (slot, root) = blocks::put::<E>(&txn, schedule, bytes.block)?;
-        let stamp = Stamp {
-            head_seq,
-            head_root: root,
-            head_slot: slot,
-            finalized_root: root,
-            finalized_slot: slot,
-        };
-        txn::commit(txn, Update::New(stamp))?;
-        files.install_anchor(anchor, bytes)?;
+        let (parts, root) = (&self.parts, Root::from(anchor.root));
+        match files.install_anchor(anchor, bytes) {
+            // The second one is of an earlier call that failed after the rename.
+            Ok(()) | Err(durable::Error::BaseIsCurrent { .. }) => *written = Some(root),
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(feature = "test-hooks")]
+        self.at(Stage::Swapped)?;
+        stamp_anchor::<E>(&parts.env, parts.config.fork_schedule(), root, bytes.block)?;
+        #[cfg(feature = "test-hooks")]
+        self.at(Stage::Stamped)?;
         Ok(())
     }
+}
+
+/// Writes the part of the anchor `root` in MDBX if a crash left it out. A stamp that finalizes the
+/// anchor or a later block came after that part, so it stays, also if its head moved on.
+fn repair_stamp<E: Preset>(
+    env: &WriterEnv,
+    schedule: &ForkSchedule,
+    root: Root,
+    block: &[u8],
+) -> Result<(), StoreError> {
+    let decoded = SignedBeaconBlock::<E>::from_ssz_bytes(block);
+    let before = |finalized| decoded.is_ok_and(|b| b.message.slot < finalized);
+    match stamp::read(&env.begin_ro_txn()?)? {
+        Some(s) if s.finalized_root == root.0 || before(s.finalized_slot) => Ok(()),
+        _ => stamp_anchor::<E>(env, schedule, root, block),
+    }
+}
+
+/// Writes the part of the anchor `root` in MDBX, which is its block and the stamp that names it as the
+/// head and the finalized block. It changes nothing if both are there.
+fn stamp_anchor<E: Preset>(
+    env: &WriterEnv,
+    schedule: &ForkSchedule,
+    root: Root,
+    block: &[u8],
+) -> Result<(), StoreError> {
+    let old = stamp::read(&env.begin_ro_txn()?)?;
+    let txn = txn::begin(env)?;
+    let (slot, stored) = blocks::put::<E>(&txn, schedule, block)?;
+    if stored != root.0 {
+        return Err(StoreError::OtherRoot {
+            stored: stored.into(),
+            imported: root,
+        });
+    }
+    let stamp = Stamp {
+        head_seq: match old {
+            Some(old) if old.head_root != stored => old.head_seq.saturating_add(1),
+            Some(old) => old.head_seq,
+            None => 1,
+        },
+        head_root: stored,
+        head_slot: slot,
+        finalized_root: stored,
+        finalized_slot: slot,
+    };
+    if old != Some(stamp) {
+        txn::commit(txn, Update::New(stamp))?;
+    }
+    Ok(())
 }
 
 impl<E: Preset> InstallAnchor for Installer<E> {
@@ -345,24 +472,31 @@ impl<E: Preset> InstallAnchor for Installer<E> {
             .chain
             .lock()
             .map_err(|_| unavailable(&"an install panicked: restart cl-chain"))?;
+        #[cfg(feature = "test-hooks")]
+        self.at(Stage::Downloaded).map_err(|e| unavailable(&e))?;
         let (Some(block_wire), Some(state_wire)) = (&anchor.block, &anchor.state) else {
             return Err(unavailable(&"the anchor has no block or no state"));
         };
         let block = self.block(block_wire)?;
         let root = block.message.tree_hash_root();
         let status = status_of(&block, root);
-        let files = match &mut *chain {
-            Chain::Empty { files, .. } => files,
-            Chain::Anchored(installed) if *installed == root => return Ok(status),
-            Chain::Anchored(installed) => {
+        let (files, written) = match &mut *chain {
+            Chain::Anchored(installed)
+            | Chain::Empty {
+                written: Some(installed),
+                ..
+            } if *installed != root => {
                 let installed = *installed;
                 return Err(BootstrapError::OtherAnchor {
                     installed,
                     got: root,
                 });
             }
+            Chain::Anchored(_) => return Ok(status),
+            Chain::Empty { files, written, .. } => (files, written),
             Chain::NotStarted => return Err(unavailable(&"no core runs: restart cl-chain")),
         };
+        self.check_stamp(block.message.slot)?;
         let state = self.state(state_wire, block.message.slot)?;
         if let Some(wire) = &anchor.payload_envelope {
             check_payload::<E>(wire, root, block.message.slot)?;
@@ -382,10 +516,12 @@ impl<E: Preset> InstallAnchor for Installer<E> {
             state: &state_wire.ssz,
             envelope: anchor.payload_envelope.as_ref().map(|e| e.ssz.as_slice()),
         };
-        self.write(files, checkpoint, &bytes)
+        #[cfg(feature = "test-hooks")]
+        self.at(Stage::Verified).map_err(|e| unavailable(&e))?;
+        self.write(files, written, checkpoint, &bytes)
             .map_err(|e| unavailable(&e))?;
         // The anchor is on disk. Until the core starts, only a restart helps.
-        let Chain::Empty { files, start } = std::mem::replace(&mut *chain, Chain::NotStarted)
+        let Chain::Empty { files, start, .. } = std::mem::replace(&mut *chain, Chain::NotStarted)
         else {
             unreachable!("the chain had no anchor");
         };
