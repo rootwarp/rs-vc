@@ -29,7 +29,8 @@ use crate::accessors::{get_current_epoch, get_previous_epoch};
 use crate::mutators::settle_builder_payment;
 use crate::per_block::builder::{process_builder_deposit_request, process_builder_exit_request};
 use crate::per_block::requests::{
-    process_consolidation_request, process_deposit_request, process_withdrawal_request,
+    process_consolidation_request_with, process_deposit_request, process_withdrawal_request_with,
+    request_indices,
 };
 use crate::per_block::BlockContext;
 use crate::{BackendError, Preset, SignatureBackend, SignatureSet, StfError};
@@ -185,13 +186,14 @@ pub fn apply_parent_execution_payload<E: Preset>(
         trace("process_deposit_request");
         process_deposit_request(state, request)?;
     }
+    let indices = request_indices(state, &requests.withdrawals, &requests.consolidations);
     for request in requests.withdrawals.iter() {
         trace("process_withdrawal_request");
-        process_withdrawal_request(state, request, ctx.total_active_balance())?;
+        process_withdrawal_request_with(state, request, &indices, ctx.total_active_balance())?;
     }
     for request in requests.consolidations.iter() {
         trace("process_consolidation_request");
-        process_consolidation_request(state, request, ctx.total_active_balance())?;
+        process_consolidation_request_with(state, request, &indices, ctx.total_active_balance())?;
     }
     let verdicts = ctx.deposit_verdicts();
     let (backend, genesis_fork_version): (&dyn SignatureBackend, Version) = match &verdicts {
@@ -223,6 +225,8 @@ pub fn apply_parent_execution_payload<E: Preset>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accessors::TotalActiveBalanceCache;
+    use crate::per_block::requests::{process_consolidation_request, process_withdrawal_request};
     use crate::per_block::{block_steps, process_block, BlockStep};
     use crate::testing::{
         builder, builder_deposit_request, builder_exit_request, empty_requests, genesis_state,
@@ -570,6 +574,75 @@ mod tests {
         // The top-up of builder 1 needs no verdict, and builder 0 exits in epoch 4.
         assert_eq!(state.builders.get(1).unwrap().balance, 6 * ETH);
         assert_eq!(state.builders.get(0).unwrap().withdrawable_epoch, 4 + 2);
+    }
+
+    /// The requests of one payload give the state of the same requests one by one, each with its own
+    /// pass: for keys that come again, an unknown key, a switch to compounding and a key that two
+    /// validators have.
+    #[test]
+    fn requests_of_one_payload_find_their_validators() {
+        let mut state = state_with_parent(33, 0, &empty_requests());
+        state.slot = 64 * 8 + 1;
+        let twin = state.validators.get(21).unwrap().pubkey;
+        state.validators.get_mut(40).unwrap().pubkey = twin;
+        for index in 0..64 {
+            let credentials = &mut state
+                .validators
+                .get_mut(index)
+                .unwrap()
+                .withdrawal_credentials;
+            credentials[0] = if index % 2 == 0 { 2 } else { 1 };
+            credentials[12..].fill(0x11);
+            *state.balances.get_mut(index).unwrap() = 40 * ETH;
+        }
+        let key = |index: usize| match index {
+            64.. => [0xff; 48],
+            _ => state.validators.get(index).unwrap().pubkey,
+        };
+        let mut requests = empty_requests::<Minimal>();
+        for (index, amount) in [(30, ETH), (3, 0), (64, 0), (30, 2 * ETH), (40, 0), (3, 0)] {
+            let request = WithdrawalRequest {
+                source_address: Address::repeat_byte(0x11),
+                validator_pubkey: key(index),
+                amount,
+            };
+            requests.withdrawals.push(request).unwrap();
+        }
+        for (source, target) in [(9, 9), (50, 30)] {
+            let request = ConsolidationRequest {
+                source_address: Address::repeat_byte(0x11),
+                source_pubkey: key(source),
+                target_pubkey: key(target),
+            };
+            requests.consolidations.push(request).unwrap();
+        }
+        let mut want = state.clone();
+        let mut got = state;
+        apply_parent_execution_payload(&mut got, &requests, &mut BlockContext::default()).unwrap();
+        let mut totals = TotalActiveBalanceCache::default();
+        for request in requests.withdrawals.iter() {
+            process_withdrawal_request(&mut want, request, &mut totals).unwrap();
+        }
+        for request in requests.consolidations.iter() {
+            process_consolidation_request(&mut want, request, &mut totals).unwrap();
+        }
+        got.apply_updates().unwrap();
+        want.apply_updates().unwrap();
+        assert!(got.validators == want.validators);
+        assert!(got.pending_partial_withdrawals == want.pending_partial_withdrawals);
+        assert!(got.pending_consolidations == want.pending_consolidations);
+        assert!(got.pending_deposits == want.pending_deposits);
+        // The requests had an effect, on the first validator with the key.
+        let validator = |index| got.validators.get(index).unwrap();
+        for index in [3, 21, 50] {
+            assert_ne!(validator(index).exit_epoch, FAR_FUTURE_EPOCH, "{index}");
+        }
+        assert_eq!(validator(40).exit_epoch, FAR_FUTURE_EPOCH);
+        assert_eq!(validator(9).withdrawal_credentials[0], 2);
+        assert_eq!(got.pending_partial_withdrawals.len(), 2);
+        let consolidation = got.pending_consolidations.get(0).unwrap();
+        let pair = (consolidation.source_index, consolidation.target_index);
+        assert_eq!(pair, (50, 30));
     }
 
     #[test]

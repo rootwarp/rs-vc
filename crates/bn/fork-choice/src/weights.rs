@@ -626,12 +626,12 @@ pub(crate) fn is_head_weak<E: Preset>(
     if !store.votes.equivocating().is_empty() {
         let head_state = store.get_block_state(head_root)?;
         let equivocators = if weigh.literal {
-            slot_equivocators(store, head_state, head_block.slot)?.into()
+            slot_equivocators(store, head_state, head_block.slot)?
         } else {
             let votes = &store.votes;
-            votes.slot_equivocators(head_root, head_block.slot, head_state)?
+            votes.slot_equivocators(head_block.slot, head_state)?
         };
-        for validator_index in equivocators.iter() {
+        for validator_index in &equivocators {
             let balance = usize::try_from(*validator_index)
                 .ok()
                 .and_then(|i| justified_state.validators.get(i))
@@ -647,7 +647,7 @@ pub(crate) fn is_head_weak<E: Preset>(
 
 /// The equivocating validators in the committees of `slot`, in the order of those committees. It
 /// shuffles the registry: [`crate::index::Votes::slot_equivocators`] gives the same without that.
-fn slot_equivocators<E: Preset>(
+pub(crate) fn slot_equivocators<E: Preset>(
     store: &Store<E>,
     state: &BeaconState<E>,
     slot: Slot,

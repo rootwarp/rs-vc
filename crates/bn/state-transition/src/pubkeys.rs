@@ -1,8 +1,10 @@
 //! The registry indices of a few public keys, from one pass over the registry.
 
+use crate::accessors::registry_parts;
 use crate::Preset;
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{BLSPubkey, ValidatorIndex};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// `validator_pubkeys.index(pubkey)` for each key of a set: the index of the first validator with
@@ -16,7 +18,6 @@ pub(crate) struct PubkeyIndices {
     /// cost no hash.
     prefixes: Box<[u64; 1024]>,
     indices: HashMap<BLSPubkey, Option<ValidatorIndex>>,
-    missing: usize,
 }
 
 /// 16 bits of a key, without its first byte, which has the flags of the encoding.
@@ -32,25 +33,31 @@ impl PubkeyIndices {
         for pubkey in indices.keys() {
             prefixes[prefix(pubkey) / 64] |= 1 << (prefix(pubkey) % 64);
         }
-        let missing = indices.len();
-        Self {
-            prefixes,
-            indices,
-            missing,
-        }
+        Self { prefixes, indices }
     }
 
-    /// The indices of `pubkeys` in the registry of `state`. The pass stops once it has each key.
+    /// The indices of `pubkeys` in the registry of `state`, from one parallel pass, or without one if
+    /// there is no key.
     pub(crate) fn of<'a, E: Preset>(
         state: &BeaconState<E>,
         pubkeys: impl IntoIterator<Item = &'a BLSPubkey>,
     ) -> Self {
         let mut indices = Self::wanted(pubkeys);
-        for (index, validator) in (0..).zip(state.validators.iter()) {
-            if indices.missing == 0 {
-                break;
-            }
-            indices.see(index, &validator.pubkey);
+        if indices.indices.is_empty() {
+            return indices;
+        }
+        let seen: Vec<Vec<(ValidatorIndex, BLSPubkey)>> = registry_parts(state.validators.len())
+            .into_par_iter()
+            .map(|part| {
+                let validators = state.validators.iter_from(part.start);
+                let keys = part.zip(validators.into_iter().flatten().map(|v| v.pubkey));
+                let keys = keys.filter(|(_, pubkey)| indices.can_have(pubkey));
+                keys.map(|(i, pubkey)| (i as ValidatorIndex, pubkey))
+                    .collect()
+            })
+            .collect();
+        for (index, pubkey) in seen.into_iter().flatten() {
+            indices.see(index, &pubkey);
         }
         indices
     }
@@ -67,7 +74,6 @@ impl PubkeyIndices {
         }
         if let Some(first @ None) = self.indices.get_mut(pubkey) {
             *first = Some(index);
-            self.missing -= 1;
         }
     }
 
@@ -102,9 +108,5 @@ mod tests {
         let indices = PubkeyIndices::of(&state, &keys);
         let want = [Some(3), Some(5), Some(15), None, None];
         assert_eq!(keys.map(|key| indices.get(&key)), want);
-        assert_eq!(indices.missing, 2);
-        // The pass ends at the last wanted key.
-        let found = PubkeyIndices::of(&state, &keys[..2]);
-        assert_eq!((found.missing, found.get(&key(1))), (0, Some(3)));
     }
 }

@@ -514,6 +514,27 @@ mod tests {
         process_rewards_and_penalties(state)
     }
 
+    /// A balance stops at zero, so the order of the deltas counts for a validator that has less than
+    /// one penalty: here the penalty for the source comes before the reward for the target.
+    #[test]
+    fn the_deltas_of_one_validator_apply_in_the_order_of_the_flags() {
+        let mut state = registry_state::<Minimal>(&[32 * ETH; 32], Root::ZERO);
+        state.slot = Minimal::start_slot_at_epoch(4) - 1;
+        state.finalized_checkpoint.epoch = 1;
+        for index in 0..32 {
+            *state.previous_epoch_participation.get_mut(index).unwrap() = 0b111;
+        }
+        *state.previous_epoch_participation.get_mut(3).unwrap() = 0b010;
+        *state.balances.get_mut(3).unwrap() = 0;
+        let reward = get_flag_index_deltas(&state, TIMELY_TARGET_FLAG_INDEX)
+            .unwrap()
+            .0[3];
+        let penalty = get_flag_index_deltas(&state, 0).unwrap().1[3];
+        assert!(reward > 0 && penalty > 0);
+        process_rewards_and_penalties(&mut state).unwrap();
+        assert_eq!(state.balances.get(3), Some(&reward));
+    }
+
     /// The random states of [`cached_vs_literal`] cover the leak: a fixed one with a finality
     /// delay of 5 leaks, and the cached and the literal rewards agree on it.
     #[test]

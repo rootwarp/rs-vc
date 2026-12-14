@@ -354,11 +354,13 @@
 //! The attestations of an imported block go the same way as an aggregate, in that import, and then its
 //! attester slashings.
 //!
-//! **Do not mount this core on a network of the size of Hoodi before issue #1620.** `get_head` reads
-//! each latest message for each node, and the core thread does nothing else meanwhile. One block
-//! runs it three times: in `on_block`, after the import and after its payload. Rough numbers for one
-//! run, release builds on a busy Apple M2 Pro, with one vote for each validator: 0.2 s for 2,000
-//! validators (Sepolia) and 96 blocks, and 45 s for 1.66 million validators (Hoodi) and 32 blocks.
+//! The core thread does nothing else during a `get_head`. One block runs it three times: in
+//! `on_block`, after the import and after its payload. It reads the vote index of fork choice, so it
+//! reads the blocks and no validator. Medians of `cargo bench -p fork-choice --bench get_head` for
+//! 1.66 million validators (Hoodi) and 64 blocks, on a busy Apple M2 Pro (load 25 to 48): 0.3 ms, and
+//! 0.5 ms for a new head once a validator has equivocated. Two things in fork choice read each
+//! validator: a change of the justified checkpoint (0.24 to 0.34 s), and the first head of an epoch after
+//! an equivocation (up to 0.33 s). The time of a whole import at that size is not measured.
 //!
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
 //! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. Neither imports

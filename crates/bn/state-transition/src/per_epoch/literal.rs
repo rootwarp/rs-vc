@@ -14,34 +14,40 @@
 //! - `get_block_root` (and `get_block_root_at_slot` under it), `is_active_validator`,
 //!   `has_flag` (in `get_unslashed_participating_indices`), `get_current_epoch` and
 //!   `get_previous_epoch`, which the cached steps also call.
+//! - `compute_activation_exit_epoch` and `initiate_validator_exit` (registry updates),
+//!   `get_activation_churn_limit` and `apply_pending_deposit` (deposits), and
+//!   `get_max_effective_balance` (effective balances), which the cached steps also call or share.
 //!
-//! Thus `cached_vs_literal` cannot find a bug in the functions of the last two items. Their
+//! Thus the tests with this oracle cannot find a bug in the functions of the last three items. Their
 //! own unit tests and the spec vectors test them.
 
 use super::inactivity::INACTIVITY_SCORE;
 use super::justification::{JUSTIFICATION_TARGET_BALANCE, JUSTIFICATION_TOTAL_BALANCE};
 use super::participation::{get_total_balance, get_unslashed_participating_indices};
+use super::pending::apply_pending_deposit;
 use super::registry::get_max_effective_balance;
 use super::rewards::{
     Deltas, FLAG_PENALTY, FLAG_REWARD_NUMERATOR, INACTIVITY_PENALTY_NUMERATOR, REWARD_BALANCE,
 };
 use crate::accessors::{
-    compute_activation_exit_epoch, get_active_validator_indices, get_block_root, get_current_epoch,
-    get_previous_epoch, is_active_validator, TotalActiveBalanceCache,
+    compute_activation_exit_epoch, get_activation_churn_limit, get_active_validator_indices,
+    get_block_root, get_current_epoch, get_previous_epoch, is_active_validator,
+    TotalActiveBalanceCache,
 };
 use crate::mutators::initiate_validator_exit;
 use crate::preset::{
     BASE_REWARD_FACTOR, EFFECTIVE_BALANCE_INCREMENT, EJECTION_BALANCE, GENESIS_EPOCH,
     HYSTERESIS_DOWNWARD_MULTIPLIER, HYSTERESIS_QUOTIENT, HYSTERESIS_UPWARD_MULTIPLIER,
     INACTIVITY_PENALTY_QUOTIENT_BELLATRIX, INACTIVITY_SCORE_BIAS, INACTIVITY_SCORE_RECOVERY_RATE,
-    MIN_ACTIVATION_BALANCE, MIN_EPOCHS_TO_INACTIVITY_PENALTY, PARTICIPATION_FLAG_WEIGHTS,
-    PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX, TIMELY_HEAD_FLAG_INDEX, TIMELY_TARGET_FLAG_INDEX,
-    WEIGHT_DENOMINATOR,
+    MAX_PENDING_DEPOSITS_PER_EPOCH, MIN_ACTIVATION_BALANCE, MIN_EPOCHS_TO_INACTIVITY_PENALTY,
+    PARTICIPATION_FLAG_WEIGHTS, PROPORTIONAL_SLASHING_MULTIPLIER_BELLATRIX, TIMELY_HEAD_FLAG_INDEX,
+    TIMELY_TARGET_FLAG_INDEX, WEIGHT_DENOMINATOR,
 };
-use crate::{Preset, StfError};
-use consensus_types::common::Checkpoint;
+use crate::{BlsContext, Preset, StfError};
+use consensus_types::common::{Checkpoint, PendingConsolidation};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Epoch, Gwei, ValidatorIndex, FAR_FUTURE_EPOCH};
+use milhouse::ProgressiveList;
 use ssz_types::typenum::Unsigned;
 use std::collections::BTreeSet;
 
@@ -269,6 +275,83 @@ pub(crate) fn process_slashings<E: Preset>(state: &mut BeaconState<E>) -> Result
             decrease_balance(state, index as ValidatorIndex, per_increment * increments)?;
         }
     }
+    Ok(())
+}
+
+/// `process_pending_deposits` (G L1659-1713), with a search of the registry for each deposit.
+pub(crate) fn process_pending_deposits<E: Preset>(
+    state: &mut BeaconState<E>,
+    bls: &BlsContext,
+) -> Result<(), StfError> {
+    let next_epoch = get_current_epoch(state) + 1;
+    let churn = get_activation_churn_limit(state, &mut TotalActiveBalanceCache::default())?;
+    let available_for_processing = state.deposit_balance_to_consume + churn;
+    let finalized_slot = E::start_slot_at_epoch(state.finalized_checkpoint.epoch);
+    let mut processed_amount = 0;
+    let mut next_deposit_index = 0;
+    let mut deposits_to_postpone = Vec::new();
+    let mut is_churn_limit_reached = false;
+    for deposit in state.pending_deposits.to_vec() {
+        if deposit.slot > finalized_slot || next_deposit_index >= MAX_PENDING_DEPOSITS_PER_EPOCH {
+            break;
+        }
+        let mut validators = state.validators.iter();
+        let validator = validators.find(|v| v.pubkey == deposit.pubkey);
+        let is_validator_exited = validator.is_some_and(|v| v.exit_epoch < FAR_FUTURE_EPOCH);
+        let is_validator_withdrawn = validator.is_some_and(|v| v.withdrawable_epoch < next_epoch);
+        if is_validator_withdrawn {
+            apply_pending_deposit(state, &deposit, bls.genesis_fork_version, bls.backend)?;
+        } else if is_validator_exited {
+            deposits_to_postpone.push(deposit);
+        } else {
+            is_churn_limit_reached = processed_amount + deposit.amount > available_for_processing;
+            if is_churn_limit_reached {
+                break;
+            }
+            processed_amount += deposit.amount;
+            apply_pending_deposit(state, &deposit, bls.genesis_fork_version, bls.backend)?;
+        }
+        next_deposit_index += 1;
+    }
+    let mut queue = state.pending_deposits.to_vec();
+    queue.drain(..next_deposit_index as usize);
+    queue.extend(deposits_to_postpone);
+    state.pending_deposits = ProgressiveList::try_from_iter(queue)?;
+    state.deposit_balance_to_consume = match is_churn_limit_reached {
+        true => available_for_processing - processed_amount,
+        false => 0,
+    };
+    Ok(())
+}
+
+/// `process_pending_consolidations` (E L1208-1229).
+pub(crate) fn process_pending_consolidations<E: Preset>(
+    state: &mut BeaconState<E>,
+) -> Result<(), StfError> {
+    let next_epoch = get_current_epoch(state) + 1;
+    let mut queue = state.pending_consolidations.to_vec();
+    let mut next_pending_consolidation = 0;
+    for PendingConsolidation {
+        source_index,
+        target_index,
+    } in queue.clone()
+    {
+        let source = state.validators.get(source_index as usize).unwrap();
+        if source.slashed {
+            next_pending_consolidation += 1;
+            continue;
+        }
+        if source.withdrawable_epoch > next_epoch {
+            break;
+        }
+        let balance = *state.balances.get(source_index as usize).unwrap();
+        let source_effective_balance = balance.min(source.effective_balance);
+        decrease_balance(state, source_index, source_effective_balance)?;
+        increase_balance(state, target_index, source_effective_balance)?;
+        next_pending_consolidation += 1;
+    }
+    queue.drain(..next_pending_consolidation);
+    state.pending_consolidations = ProgressiveList::try_from_iter(queue)?;
     Ok(())
 }
 

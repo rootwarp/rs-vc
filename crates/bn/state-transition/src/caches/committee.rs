@@ -356,44 +356,89 @@ impl CommitteeCache {
     }
 }
 
-/// The members of the committees of `slot` that are in `validators`, in the order of those
-/// committees: what a filter of each [`CommitteeCache::committee`] of `slot` gives.
+/// The members of the committees of one epoch that are in a set of validators.
 ///
 /// It reads the registry once and undoes the shuffle for these validators alone, so for a few of
-/// them it costs much less than a [`CommitteeCache`]. Its error is the one of
-/// [`CommitteeCache::new`].
-pub fn slot_committee_members<E: Preset>(
-    state: &BeaconState<E>,
-    slot: Slot,
-    validators: &BTreeSet<ValidatorIndex>,
-) -> Result<Vec<ValidatorIndex>, StfError> {
-    let epoch = E::epoch_at_slot(slot);
-    let seed = attester_seed(state, epoch)?;
-    // The position of each validator in the active set, then in the shuffled list.
-    let mut members: Vec<(u64, ValidatorIndex)> = Vec::new();
-    let mut active = 0;
-    let mut wanted = validators.iter().copied().peekable();
-    for (index, validator) in (0..).zip(state.validators.iter()) {
-        let is_wanted = wanted.next_if_eq(&index).is_some();
-        if is_active_validator(validator, epoch) {
-            if is_wanted {
-                members.push((active, index));
+/// them it costs much less than a [`CommitteeCache`]. It has 16 bytes for each of them.
+#[derive(Debug)]
+pub struct CommitteeMembers {
+    epoch: Epoch,
+    seed: Bytes32,
+    registry_len: u64,
+    decision_root: Option<Root>,
+    /// The number of the active validators.
+    active: u64,
+    /// The position in the shuffled active set and the index of each one, in order.
+    members: Vec<(u64, ValidatorIndex)>,
+}
+
+impl CommitteeMembers {
+    /// Those of `validators` that are active in `epoch`. Its error is the one of
+    /// [`CommitteeCache::new`].
+    pub fn new<E: Preset>(
+        state: &BeaconState<E>,
+        epoch: Epoch,
+        validators: &BTreeSet<ValidatorIndex>,
+    ) -> Result<Self, StfError> {
+        let seed = attester_seed(state, epoch)?;
+        // The position of each validator in the active set, then in the shuffled list.
+        let mut members: Vec<(u64, ValidatorIndex)> = Vec::new();
+        let mut active = 0;
+        let mut wanted = validators.iter().copied().peekable();
+        for (index, validator) in (0..).zip(state.validators.iter()) {
+            let is_wanted = wanted.next_if_eq(&index).is_some();
+            if is_active_validator(validator, epoch) {
+                if is_wanted {
+                    members.push((active, index));
+                }
+                active += 1;
             }
-            active += 1;
         }
+        unshuffle(&mut members, active, seed.as_ref(), E::SHUFFLE_ROUND_COUNT);
+        members.sort_unstable();
+        Ok(Self {
+            epoch,
+            seed,
+            registry_len: state.validators.len() as u64,
+            decision_root: shuffling_decision_root(state, epoch),
+            active,
+            members,
+        })
     }
-    unshuffle(&mut members, active, seed.as_ref(), E::SHUFFLE_ROUND_COUNT);
-    // The committees of a slot are next to each other in the shuffled list.
-    let per_slot = committee_count_per_slot::<E>(active);
-    let count = per_slot * E::slots_per_epoch();
-    let first = slot % E::slots_per_epoch() * per_slot;
-    let unknown = |index| StfError::UnknownCommittee { slot, index };
-    let (start, _) = committee_range(active, first, count).ok_or(unknown(0))?;
-    let last = first + per_slot - 1;
-    let (_, end) = committee_range(active, last, count).ok_or(unknown(per_slot - 1))?;
-    members.retain(|(position, _)| (start as u64..end as u64).contains(position));
-    members.sort_unstable();
-    Ok(members.into_iter().map(|(_, index)| index).collect())
+
+    /// Whether these are the members for `state` and `epoch`: the checks of
+    /// [`CommitteeCache::check_state`]. The caller checks that the set of validators is the same.
+    pub fn is_of<E: Preset>(&self, state: &BeaconState<E>, epoch: Epoch) -> bool {
+        self.epoch == epoch
+            && attester_seed(state, epoch) == Ok(self.seed)
+            && shuffling_decision_root(state, epoch) == self.decision_root
+            && same_active_set(state, epoch, self.decision_root, self.registry_len)
+    }
+
+    /// The members of the committees of `slot`, in the order of those committees: what a filter of
+    /// each [`CommitteeCache::committee`] of `slot` gives.
+    pub fn of_slot<E: Preset>(
+        &self,
+        slot: Slot,
+    ) -> Result<impl Iterator<Item = ValidatorIndex> + '_, StfError> {
+        let epoch = E::epoch_at_slot(slot);
+        if epoch != self.epoch {
+            return Err(StfError::CacheEpochMismatch {
+                cache_epoch: self.epoch,
+                epoch,
+            });
+        }
+        // The committees of a slot are next to each other in the shuffled list.
+        let per_slot = committee_count_per_slot::<E>(self.active);
+        let count = per_slot * E::slots_per_epoch();
+        let first = slot % E::slots_per_epoch() * per_slot;
+        let unknown = |index| StfError::UnknownCommittee { slot, index };
+        let (start, _) = committee_range(self.active, first, count).ok_or(unknown(0))?;
+        let last = first + per_slot - 1;
+        let (_, end) = committee_range(self.active, last, count).ok_or(unknown(per_slot - 1))?;
+        let at = |bound: usize| self.members.partition_point(|(p, _)| *p < bound as u64);
+        Ok(self.members[at(start)..at(end)].iter().map(|(_, v)| *v))
+    }
 }
 
 /// Replaces each position `compute_shuffled_index(k)` with `k`. A round swaps pairs of positions,
@@ -768,6 +813,18 @@ mod tests {
         assert_eq!(cache.check_state(&ours, 24), Ok(()));
         let error = cache.check_state(&theirs, 24).unwrap_err();
         assert!(!error.proves_invalid());
+        let members = CommitteeMembers::new(&ours, 3, &(0..64).collect()).unwrap();
+        assert!(members.is_of(&ours, 3) && !members.is_of(&theirs, 3) && !members.is_of(&ours, 2));
+        let mut other_seed = ours.clone();
+        *other_seed.randao_mixes.get_mut(1).unwrap() = Bytes32::repeat_byte(9);
+        assert!(!members.is_of(&other_seed, 3));
+        let mut grown = ours.clone();
+        let mut added = ours.validators.get(0).unwrap().clone();
+        added.activation_epoch = 4;
+        grown.validators.push(added).unwrap();
+        assert!(members.is_of(&grown, 3));
+        grown.validators.get_mut(64).unwrap().activation_epoch = 3;
+        assert!(!members.is_of(&grown, 3));
     }
 
     /// The committees are the oracle, for each slot of an epoch: for no validator, some, some past
@@ -781,9 +838,12 @@ mod tests {
         let slots = E::slots_per_epoch();
         state.slot = slots;
         let cache = CommitteeCache::new(&state, 1).unwrap();
+        let members =
+            |epoch, validators: &BTreeSet<u64>| CommitteeMembers::new(&state, epoch, validators);
         let end = registry as u64 + 9;
         for step in [end, 5, 2, 1] {
             let validators: BTreeSet<u64> = (end % 3..end).step_by(step as usize).collect();
+            let members = members(1, &validators).unwrap();
             let mut total = 0;
             for slot in slots..2 * slots {
                 let want: Vec<u64> = (0..cache.committees_per_slot())
@@ -791,21 +851,26 @@ mod tests {
                     .filter(|index| validators.contains(index))
                     .copied()
                     .collect();
-                let got = slot_committee_members(&state, slot, &validators);
-                assert_eq!(got.as_ref(), Ok(&want), "slot {slot} step {step}");
+                let got: Vec<u64> = members.of_slot::<E>(slot).unwrap().collect();
+                assert_eq!(got, want, "slot {slot} step {step}");
                 total += want.len();
             }
             let active = |v: &&u64| **v < registry as u64 && !v.is_multiple_of(7);
             assert_eq!(total, validators.iter().filter(active).count());
         }
-        let late = 4 * slots;
         let error = CommitteeCache::new(&state, 4).map(|_| ());
-        let got = slot_committee_members(&state, late, &BTreeSet::new());
-        assert_eq!(got.map(|_| ()), error);
+        assert_eq!(members(4, &BTreeSet::new()).map(|_| ()), error);
+        let of_epoch_1 = members(1, &BTreeSet::new()).unwrap();
+        let other = of_epoch_1.of_slot::<E>(2 * slots).map(|_| ());
+        let (cache_epoch, epoch) = (1, 2);
+        assert_eq!(
+            other,
+            Err(StfError::CacheEpochMismatch { cache_epoch, epoch })
+        );
     }
 
     #[test]
-    fn slot_committee_members_are_the_filtered_committees() {
+    fn committee_members_are_the_filtered_committees() {
         members_are_the_filtered_committees::<consensus_types::Minimal>(1);
         members_are_the_filtered_committees::<consensus_types::Minimal>(300);
         members_are_the_filtered_committees::<consensus_types::Mainnet>(20);

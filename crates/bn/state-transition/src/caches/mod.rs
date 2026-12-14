@@ -15,7 +15,7 @@ pub mod ptc;
 pub use committee::get_beacon_committee;
 pub use committee::{
     compute_committee, compute_shuffled_index, compute_shuffled_permutation, same_active_set,
-    slot_committee_members, CommitteeCache,
+    CommitteeCache, CommitteeMembers,
 };
 pub use kept::{TransitionCaches, MAX_KEPT_COMMITTEES};
 pub(crate) use proposer::beacon_proposers_of;

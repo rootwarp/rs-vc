@@ -143,9 +143,13 @@ impl Committees {
         self.ready(state, shuffling(state, epoch)?)
     }
 
+    /// The entry of `shuffling` that fits `state`. Two can fit if the registry grew: the first ready
+    /// one, else one that runs, else one that failed.
     fn at<E: Preset>(&self, state: &BeaconState<E>, shuffling: Shuffling) -> Option<usize> {
-        let mut entries = self.entries.iter();
-        entries.position(|entry| entry.is_of(state, shuffling))
+        let entries = self.entries.iter().enumerate();
+        let fit = entries.filter(|(_, entry)| entry.is_of(state, shuffling));
+        let best = fit.min_by_key(|(_, entry)| (entry.result.get().is_none(), entry.is_failed()));
+        best.map(|(at, _)| at)
     }
 
     fn ready<E: Preset>(
@@ -189,7 +193,7 @@ impl Committees {
     }
 
     /// Keeps the committees of `epoch` on `state`, the state of the head, that the import of a block
-    /// made. They take the place of a shuffle that failed. One that runs keeps its entry, so that it
+    /// made. They take the place of the shuffles that failed. One that runs keeps its entry, so that it
     /// counts until it ends.
     pub(super) fn put<E: Preset>(
         &mut self,
@@ -202,7 +206,8 @@ impl Committees {
         };
         match self.at(state, shuffling) {
             Some(at) if self.entries[at].is_failed() => {
-                self.entries.remove(at);
+                let replaced = |entry: &Entry| entry.is_failed() && entry.is_of(state, shuffling);
+                self.entries.retain(|entry| !replaced(entry));
             }
             Some(_) => return,
             None => {}
@@ -540,7 +545,22 @@ mod tests {
         assert_eq!(w.committees.entries.len(), MAX_COMMITTEES_OF_HEAD);
     }
 
-    /// A shuffle that died gives no committees, starts no second one and takes no running place.
+    /// The shuffle of the longer registry failed, and the one of the shorter registry fits too.
+    #[test]
+    fn a_failed_shuffle_does_not_hide_ready_committees() {
+        let (mut w, [short, long]) = (World::default(), grown(1));
+        w.get(&long, 2, For::Head);
+        w.waiting.clear();
+        w.get(&short, 2, For::Head);
+        w.run();
+        let ready = w.committees.kept(&short, 2).unwrap();
+        assert_eq!(w.committees.kept(&long, 2), Some(Arc::clone(&ready)));
+        let made = Arc::new(CommitteeCache::new(&long, 2).unwrap());
+        w.committees.put(&long, 2, &made);
+        assert!(Arc::ptr_eq(&w.committees.kept(&long, 2).unwrap(), &ready));
+        assert_eq!(w.committees.entries.len(), 2);
+    }
+
     #[test]
     fn committees_of_an_import_replace_a_failed_shuffle_and_no_running_one() {
         let state = branch(1);
@@ -559,6 +579,7 @@ mod tests {
         assert_eq!(world.committees.entries.len(), 1);
     }
 
+    /// A shuffle that died gives no committees, starts no second one and takes no running place.
     #[test]
     fn a_failed_shuffle_is_not_started_again_by_its_key() {
         let mut w = World::default();

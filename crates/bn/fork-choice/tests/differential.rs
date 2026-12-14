@@ -1,5 +1,6 @@
 //! The vote index against the spec-literal path ([`fork_choice::literal`]): after each step of
-//! 10,000 random sequences, the head, the proposer head and the weight of each node are the same.
+//! 10,000 random sequences, the head, the proposer head, the weight of each node and the
+//! equivocators that `is_head_weak` counts are the same.
 //!
 //! The steps go through the handlers: blocks with their own registry, justified and finalized
 //! checkpoints, attestations, attester slashings, envelopes, late engine answers, invalidated
@@ -7,9 +8,11 @@
 //! of any validator, slot and root, and a pulled-up checkpoint, which a tick promotes.
 //!
 //! The post-state of a block is the parent state with the header and the bid of the block, and
-//! the edits of the step. The registry has 16 validators, two for each slot of the minimal
-//! preset. The seeds are fixed, so each run has the same sequences and a failure repeats. A
-//! failure prints the smallest sequence that proptest finds.
+//! the edits of the step. As on a real chain, it has the roots of the blocks before it, and an
+//! activation or an exit does not change the active set of its epoch or of the next one, which an
+//! earlier block decided. The registry has 16 validators, two for each slot of the minimal preset.
+//! Genesis gives some of them another first and last epoch. The seeds are fixed, so each run has the
+//! same sequences and a failure repeats. A failure prints the smallest sequence that proptest finds.
 
 #![cfg(feature = "fc-index")]
 
@@ -19,11 +22,11 @@ use consensus_types::gloas::{
     ExecutionPayload, ExecutionPayloadEnvelope, IndexedAttestation, SignedBeaconBlock,
     SignedExecutionPayloadEnvelope,
 };
-use consensus_types::primitives::{Address, Gwei, Root, Slot, ValidatorIndex, U256};
+use consensus_types::primitives::{Address, Epoch, Gwei, Root, Slot, ValidatorIndex, U256};
 use consensus_types::Minimal;
 use fork_choice::testing::{
-    add_equivocating_index, set_latest_message, set_unrealized_finalized_checkpoint,
-    set_unrealized_justified_checkpoint,
+    add_equivocating_index, remove_checkpoint_state, set_justified_checkpoint, set_latest_message,
+    set_unrealized_finalized_checkpoint, set_unrealized_justified_checkpoint, slot_equivocators,
 };
 use fork_choice::{
     get_checkpoint_block, get_current_slot, get_forkchoice_store, get_head, get_proposer_head,
@@ -38,6 +41,7 @@ use proptest::sample::Index;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use ssz::{BitVector, ProgressiveBitList};
 use ssz_types::{FixedVector, ProgressiveVariableList};
+use state_transition::accessors::get_active_validator_indices;
 use state_transition::caches::CommitteeCache;
 use state_transition::testing::{empty_requests, genesis_state, signed_block};
 use state_transition::{state_root, BackendError, SignatureSet, StfError};
@@ -253,6 +257,21 @@ fn anchor() -> (BeaconState<E>, BeaconBlock<E>) {
     (state, block)
 }
 
+/// [`anchor`] with other first or last epochs of some validators. Genesis decides them, so they can
+/// be in any epoch.
+fn anchor_with(
+    (mut state, mut block): (BeaconState<E>, BeaconBlock<E>),
+    active: &[(usize, Epoch, Epoch)],
+) -> (BeaconState<E>, BeaconBlock<E>) {
+    for (index, activation, epochs) in active {
+        let validator = state.validators.get_mut(*index).unwrap();
+        validator.activation_epoch = *activation;
+        validator.exit_epoch = activation + epochs;
+    }
+    block.state_root = state_root(&mut state).unwrap();
+    (state, block)
+}
+
 fn store_of(state: BeaconState<E>, block: BeaconBlock<E>) -> Store<E> {
     let slot_duration = NonZeroU64::new(SLOT_MS).unwrap();
     get_forkchoice_store(state, block, slot_duration).unwrap()
@@ -294,6 +313,12 @@ impl World {
                     assert!(self.store == before, "{result:?}");
                     return;
                 }
+                let is_other = |state: &BeaconState<E>| {
+                    let active = |epoch| get_active_validator_indices(state, epoch);
+                    active(state.slot / SLOTS_PER_EPOCH) != active(0)
+                };
+                let post = self.store.block_state_or_dropped(root);
+                count("another active set", post.is_some_and(is_other));
                 if self.store.block(root).is_some() && before.block(root).is_none() {
                     self.blocks.push((root, block.message));
                 }
@@ -445,13 +470,24 @@ impl World {
             .signed_execution_payload_bid
             .message
             .clone();
+        for passed in parent.slot..slot {
+            let at = passed as usize % post.block_roots.len();
+            *post.block_roots.get_mut(at).unwrap() = parent_root;
+        }
+        // The first epoch whose active set this block can change.
+        let open = slot / SLOTS_PER_EPOCH + 2;
         for (index, edit) in &step.edits {
             let validator = post.validators.get_mut(*index).unwrap();
             match edit {
                 Edit::Balance(balance) => validator.effective_balance = *balance,
                 Edit::Slashed => validator.slashed = true,
-                Edit::Activation(epoch) => validator.activation_epoch = *epoch,
-                Edit::Exit(epoch) => validator.exit_epoch = *epoch,
+                Edit::Activation(epoch) if validator.activation_epoch >= open => {
+                    validator.activation_epoch = open.max(*epoch);
+                }
+                Edit::Exit(epoch) if validator.exit_epoch >= open => {
+                    validator.exit_epoch = open.max(*epoch);
+                }
+                Edit::Activation(_) | Edit::Exit(_) => {}
             }
         }
         if let Some(back) = step.justify {
@@ -569,6 +605,25 @@ fn literal_weights(store: &Store<E>) -> Vec<(ForkChoiceNode, Result<Gwei, Error>
         .collect()
 }
 
+/// The two paths give the same equivocators for `is_head_weak`, for each block and back to the
+/// first one: the index keeps those of the last epochs, so a key without the branch or without the
+/// number of equivocating validators gives a wrong one here. Gives the number of equivocators.
+fn compare_equivocators(store: &Store<E>) -> Result<usize, TestCaseError> {
+    // Without one, both are empty, and a shuffle for each block makes the test much slower.
+    if store.equivocating_indices().is_empty() {
+        return Ok(0);
+    }
+    let mut roots: Vec<Root> = store.block_roots().collect();
+    roots.sort_unstable();
+    let mut found = 0;
+    for root in roots.iter().chain(roots.first()) {
+        let [indexed, want] = slot_equivocators(store, *root);
+        prop_assert_eq!(&indexed, &want, "equivocators of {:?}", root);
+        found += want.len();
+    }
+    Ok(found)
+}
+
 /// The two paths give the same head, proposer head and weight of each node, errors included.
 /// Gives whether there is a head, and the number of nodes with a weight.
 fn compare(store: &Store<E>) -> Result<(bool, usize), TestCaseError> {
@@ -597,12 +652,17 @@ fn run(seed: u8, cases: u32) {
     let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[seed; 32]);
     let anchor = anchor();
     let counts = RefCell::new(Counts::new());
+    let active = prop::collection::vec((0..VALIDATORS, 0..4u64, 1..4u64), 0..5);
+    let sequence = (active, prop::collection::vec(step(), 10..32));
     TestRunner::new_with_rng(config, rng)
-        .run(&prop::collection::vec(step(), 10..32), |steps| {
-            let mut world = World::new(anchor.clone());
+        .run(&sequence, |(active, steps)| {
+            let mut world = World::new(anchor_with(anchor.clone(), &active));
             for (i, step) in steps.iter().enumerate() {
                 let counts = &mut counts.borrow_mut();
                 world.apply(step, counts);
+                let found = compare_equivocators(&world.store)
+                    .map_err(|e| TestCaseError::fail(format!("after step {i}: {e}")))?;
+                *counts.entry("slot equivocators").or_default() += found as u64;
                 let (has_head, weighted) = compare(&world.store)
                     .map_err(|e| TestCaseError::fail(format!("after step {i}: {e}")))?;
                 *counts.entry("head").or_default() += u64::from(has_head);
@@ -618,7 +678,7 @@ fn run(seed: u8, cases: u32) {
     for (name, count) in &counts {
         assert!(*count >= u64::from(cases) / 50, "{name}: {counts:?}");
     }
-    assert_eq!(counts.len(), 14, "{counts:?}");
+    assert_eq!(counts.len(), 16, "{counts:?}");
 }
 
 /// Four tests of 2,500 sequences, so that nextest runs them at the same time.
@@ -638,6 +698,15 @@ sequences! {
     random_sequences_give_the_head_and_the_weights_of_the_literal_path_4: 4,
 }
 
+fn vote(store: &mut Store<E>, validator: ValidatorIndex, slot: Slot, root: Root) {
+    let message = LatestMessage {
+        slot,
+        root,
+        payload_present: false,
+    };
+    set_latest_message(store, validator, message);
+}
+
 /// The balances of a hostile state: a sum above `u64::MAX` fails as the literal path does, and the
 /// index has the right sum again once the votes move away.
 #[test]
@@ -654,21 +723,42 @@ fn a_sum_above_u64_max_is_the_error_of_the_literal_path_and_not_a_panic() {
         root,
         payload_status: PayloadStatus::Pending,
     };
-    let vote = |slot, root| LatestMessage {
-        slot,
-        root,
-        payload_present: false,
-    };
     for validator in 0..3 {
-        set_latest_message(&mut store, validator, vote(1, root));
+        vote(&mut store, validator, 1, root);
         compare(&store).unwrap();
     }
     assert_eq!(get_weight(&store, &pending), Err(Error::Overflow));
-    set_latest_message(&mut store, 2, vote(2, Root::ZERO));
+    vote(&mut store, 2, 2, Root::ZERO);
     compare(&store).unwrap();
     assert_eq!(get_weight(&store, &pending), Ok(u64::MAX / 2 * 2));
     add_equivocating_index(&mut store, 0);
     add_equivocating_index(&mut store, 0);
     compare(&store).unwrap();
     assert_eq!(get_weight(&store, &pending), Ok(u64::MAX / 2));
+}
+
+/// A justified state that the store loses and gets again with other balances: the index takes the
+/// new ones.
+#[test]
+fn a_new_state_of_the_justified_checkpoint_replaces_the_balances() {
+    let (state, block) = anchor();
+    let root = block.tree_hash_root();
+    let mut store = store_of(state, block);
+    on_tick(&mut store, time_at(9)).unwrap();
+    vote(&mut store, 0, 1, root);
+    let pending = ForkChoiceNode {
+        root,
+        payload_status: PayloadStatus::Pending,
+    };
+    assert_eq!(get_weight(&store, &pending), Ok(32 * ETH));
+    let justified = store.justified_checkpoint().clone();
+    remove_checkpoint_state(&mut store, &justified);
+    let missing = Error::MissingCheckpointState { epoch: 0, root };
+    assert_eq!(get_weight(&store, &pending), Err(missing));
+    compare(&store).unwrap();
+    // A vote while the store has no balances.
+    vote(&mut store, 1, 1, root);
+    set_justified_checkpoint(&mut store, justified);
+    assert_eq!(get_weight(&store, &pending), Ok(64 * ETH));
+    compare(&store).unwrap();
 }

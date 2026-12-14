@@ -19,6 +19,7 @@ use ethereum_hashing::{Context, Sha256Context};
 use ssz::BitVector;
 use ssz_types::typenum::Unsigned;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// `hash` (P0 "Crypto"): SHA-256 of the concatenation of `parts`, without a copy.
@@ -43,6 +44,14 @@ pub fn get_current_epoch<E: Preset>(state: &BeaconState<E>) -> Epoch {
 /// `is_active_validator` (P0 L1091-1095).
 pub fn is_active_validator(validator: &Validator, epoch: Epoch) -> bool {
     validator.activation_epoch <= epoch && epoch < validator.exit_epoch
+}
+
+/// The ranges of a registry of `len` validators for the tasks of one parallel pass, in order. The
+/// tests have few validators, and need more than one task.
+pub(crate) fn registry_parts(len: usize) -> Vec<Range<usize>> {
+    const PART: usize = if cfg!(test) { 7 } else { 1 << 16 };
+    let starts = (0..len).step_by(PART);
+    starts.map(|start| start..(start + PART).min(len)).collect()
 }
 
 /// `get_active_validator_indices` (P0 L1469-1477).

@@ -16,7 +16,8 @@
 //!
 //! Once a validator has equivocated, the spec's `is_head_weak` reads the committees of the slot of
 //! the parent. The last lines time `get_head` then: again for one head, and with a new block for
-//! each call, which is the first call for a new head.
+//! each call, which is the first call for a new head. Its maximum is the first call of an epoch, which
+//! reads the registry.
 
 use consensus_types::gloas::{BeaconBlock, BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{Root, Slot};

@@ -19,7 +19,7 @@
 //! | `invalidate_payloads`, and a payload that comes back after it | query: the same |
 //! | the slot of a block against the slot of a message (PENDING, or EMPTY and FULL) | query: `get_supported_node` |
 //! | a prune, and a vote for a dropped or a forgotten block | query: only blocks of `store.blocks` are read |
-//! | an equivocating index in the committees of a weak head (`is_head_weak`) | query: [`Votes::slot_equivocators`], kept for the last head and number of equivocating indices |
+//! | an equivocating index in the committees of a weak head (`is_head_weak`) | query: [`Votes::slot_equivocators`], with the members of the last epochs, for one number of equivocating indices |
 //! | the proposer boost, the zero weight of a payload decision of the previous slot, the tiebreaker | query: `weights`, the code of the literal path |
 //!
 //! [`Votes`] owns the messages and the equivocating indices, and its methods are the one way to
@@ -32,7 +32,8 @@
 //! query with [`Error::Overflow`], as the checked sum of the literal path does.
 //!
 //! Memory: 8 bytes for each validator of the registry (13.3 MB for the 1,664,885 of Hoodi), and
-//! one entry of less than 100 bytes for each distinct latest message.
+//! one entry of less than 100 bytes for each distinct latest message. Each equivocating validator has
+//! 16 bytes in each of at most two [`CommitteeMembers`].
 
 use crate::store::{is_payload_verified, ForkChoiceNode, LatestMessage, PayloadStatus, Store};
 use crate::weights::get_supported_node;
@@ -40,13 +41,13 @@ use crate::Error;
 use consensus_types::gloas::{BeaconState, Checkpoint};
 use consensus_types::primitives::{Gwei, Root, Slot, ValidatorIndex};
 use state_transition::accessors::{get_current_epoch, is_active_validator};
-use state_transition::caches::slot_committee_members;
+use state_transition::caches::CommitteeMembers;
 use state_transition::preset::EFFECTIVE_BALANCE_INCREMENT;
 use state_transition::Preset;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 /// Whether the store keeps the index and the queries read it.
 pub(crate) const ENABLED: bool = cfg!(feature = "fc-index");
@@ -61,19 +62,23 @@ pub(crate) struct Votes {
     slot_equivocators: SlotEquivocators,
 }
 
-/// The last result of [`Votes::slot_equivocators`] by its inputs: the root of the block and the
-/// number of equivocating indices, which only grows. So a head pays for it once, and once more
-/// after a slashing. It is not a part of the value of the store: a clone starts without it, and
-/// two stores are equal with or without it.
+/// The equivocating validators in the committees of the last epochs that
+/// [`Votes::slot_equivocators`] read. So an epoch reads the registry once, and once more after a
+/// slashing or on another branch. It is not a part of the value of the store: a clone starts
+/// without it, and two stores are equal with or without it.
 #[derive(Debug, Default)]
-struct SlotEquivocators(Mutex<Option<LastSlot>>);
+struct SlotEquivocators(Mutex<KeptMembers>);
 
-#[derive(Debug)]
-struct LastSlot {
-    root: Root,
+#[derive(Debug, Default)]
+struct KeptMembers {
+    /// The number of equivocating indices that `epochs` is of. It only grows, so it names the set.
     equivocating: usize,
-    members: Arc<[ValidatorIndex]>,
+    /// At most [`MAX_KEPT_MEMBERS`], the newest last.
+    epochs: Vec<CommitteeMembers>,
 }
+
+/// The epoch of the head and the one before it, or two branches.
+const MAX_KEPT_MEMBERS: usize = 2;
 
 impl Clone for SlotEquivocators {
     fn clone(&self) -> Self {
@@ -135,33 +140,37 @@ impl Votes {
         self.index.checkpoint = None;
     }
 
-    /// The equivocating validators in the committees of the slot of block `root`, in the order of
-    /// those committees, for `is_head_weak`. `state` is the post-state of the block.
+    /// The equivocating validators in the committees of `slot`, in the order of those committees,
+    /// for `is_head_weak`. `state` is the post-state of the block of `slot`.
     pub(crate) fn slot_equivocators<E: Preset>(
         &self,
-        root: Root,
         slot: Slot,
         state: &BeaconState<E>,
-    ) -> Result<Arc<[ValidatorIndex]>, Error> {
-        let last = &mut *self
+    ) -> Result<Vec<ValidatorIndex>, Error> {
+        let kept = &mut *self
             .slot_equivocators
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let equivocating = self.equivocating.len();
-        if let Some(last) = last {
-            if last.root == root && last.equivocating == equivocating {
-                return Ok(Arc::clone(&last.members));
-            }
+        if kept.equivocating != self.equivocating.len() {
+            kept.epochs.clear();
+            kept.equivocating = self.equivocating.len();
         }
-        let members = slot_committee_members(state, slot, &self.equivocating);
-        let members: Arc<[ValidatorIndex]> = members.map_err(Error::Stf)?.into();
-        *last = Some(LastSlot {
-            root,
-            equivocating,
-            members: Arc::clone(&members),
-        });
-        Ok(members)
+        let epoch = E::epoch_at_slot(slot);
+        let at = match kept.epochs.iter().position(|m| m.is_of(state, epoch)) {
+            Some(at) => at,
+            None => {
+                let members = CommitteeMembers::new(state, epoch, &self.equivocating);
+                let members = members.map_err(Error::Stf)?;
+                if kept.epochs.len() == MAX_KEPT_MEMBERS {
+                    kept.epochs.remove(0);
+                }
+                kept.epochs.push(members);
+                kept.epochs.len() - 1
+            }
+        };
+        let members = kept.epochs[at].of_slot::<E>(slot).map_err(Error::Stf)?;
+        Ok(members.collect())
     }
 
     /// The bytes of the balances, and the number of the tallies.

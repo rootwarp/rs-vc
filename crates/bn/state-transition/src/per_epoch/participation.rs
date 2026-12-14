@@ -8,7 +8,7 @@ use super::pending::deposit_indices;
 use super::registry::can_have_registry_update;
 use crate::accessors::{
     get_active_validator_indices, get_current_epoch, get_previous_epoch, has_flag,
-    is_active_validator, TotalActiveBalanceCache,
+    is_active_validator, registry_parts, TotalActiveBalanceCache,
 };
 use crate::caches::effective_balance_of;
 use crate::mutators::state_sum;
@@ -202,10 +202,9 @@ impl ParticipationCache {
     ) -> Self {
         let mut deposit_indices = deposit_indices(state);
         let len = state.validators.len();
-        let starts: Vec<usize> = (0..len).step_by(PART).collect();
-        let parts: Vec<Part> = starts
+        let parts: Vec<Part> = registry_parts(len)
             .into_par_iter()
-            .map(|start| Part::read(state, start..(start + PART).min(len), &deposit_indices))
+            .map(|part| Part::read(state, part, &deposit_indices))
             .collect();
         let mut validators = Vec::with_capacity(len);
         let mut registry_updates = Vec::new();
@@ -323,9 +322,6 @@ impl ParticipationCache {
         self.validators.iter().any(|v| v.eligible)
     }
 }
-
-/// The validators of one task of the pass. The tests have few validators, and need more than one.
-const PART: usize = if cfg!(test) { 7 } else { 1 << 16 };
 
 /// A sum of balances, `None` after an overflow.
 #[derive(Debug, Clone, Copy)]
@@ -503,6 +499,21 @@ mod tests {
                 what: "total active balance"
             })
         );
+    }
+
+    /// Both lists end in another task than the first one with a missing entry.
+    #[test]
+    fn a_short_list_names_its_first_missing_validator() {
+        let mut state = genesis_state::<Minimal>(&[32 * ETH; 40]);
+        state.slot = Minimal::start_slot_at_epoch(4) - 1;
+        state.previous_epoch_participation = ProgressiveList::try_from_iter([7; 10]).unwrap();
+        state.current_epoch_participation = ProgressiveList::try_from_iter([7; 17]).unwrap();
+        let cache = cache_of(&state);
+        let missing = |list, index| Err(StfError::ListIndexOutOfRange { list, index });
+        let previous = missing("previous_epoch_participation", 10);
+        assert_eq!(cache.previous_participation(), previous);
+        let current = missing("current_epoch_participation", 17);
+        assert_eq!(cache.current_participation(), current);
     }
 
     #[test]

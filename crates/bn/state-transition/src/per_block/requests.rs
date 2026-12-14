@@ -9,8 +9,8 @@
 //! not valid does nothing, as in the spec: it is never an error. An `Err` comes only from a
 //! `Uint64` overflow or from a fault of our own state.
 //!
-//! Each request finds its validators by key, with a scan of the registry
-//! (`validator_pubkeys.index(pubkey)`, the first match). A payload has at most
+//! The requests name validators by key (`validator_pubkeys.index(pubkey)`, the first match). One pass
+//! over the registry finds those of all requests of a payload. A payload has at most
 //! `MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD` (16) withdrawal requests and
 //! `MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD` (2) consolidation requests. A deposit request
 //! does not read the registry.
@@ -28,6 +28,7 @@ use crate::preset::{
     COMPOUNDING_WITHDRAWAL_PREFIX, GENESIS_SLOT, MIN_ACTIVATION_BALANCE,
     MIN_VALIDATOR_WITHDRAWABILITY_DELAY,
 };
+use crate::pubkeys::PubkeyIndices;
 use crate::signatures::G2_POINT_AT_INFINITY;
 use crate::{Preset, StfError};
 use consensus_types::common::{
@@ -35,28 +36,30 @@ use consensus_types::common::{
     PendingPartialWithdrawal, Validator, WithdrawalRequest,
 };
 use consensus_types::gloas::BeaconState;
-use consensus_types::primitives::{BLSPubkey, Gwei, ValidatorIndex, FAR_FUTURE_EPOCH};
+use consensus_types::primitives::{Gwei, ValidatorIndex, FAR_FUTURE_EPOCH};
 use ssz_types::typenum::Unsigned;
 
 /// `FULL_EXIT_REQUEST_AMOUNT` (E "Misc", a constant): the amount of a withdrawal request
 /// that asks for a full exit.
 pub const FULL_EXIT_REQUEST_AMOUNT: Gwei = 0;
 
-/// The index of the validator with `pubkey`: `validator_pubkeys.index(pubkey)`, the first
-/// match. It reads the registry.
-fn validator_index_of<E: Preset>(
+/// The indices of the validators that `withdrawals` and `consolidations` name by key:
+/// `validator_pubkeys.index(pubkey)`, the first match. No request adds a validator to the registry
+/// or changes a key, so they stay right for all requests of one payload.
+pub(super) fn request_indices<'a, E: Preset>(
     state: &BeaconState<E>,
-    pubkey: &BLSPubkey,
-) -> Option<ValidatorIndex> {
-    state
-        .validators
-        .iter()
-        .position(|validator| validator.pubkey == *pubkey)
-        .map(|index| index as ValidatorIndex)
+    withdrawals: impl IntoIterator<Item = &'a WithdrawalRequest>,
+    consolidations: impl IntoIterator<Item = &'a ConsolidationRequest>,
+) -> PubkeyIndices {
+    let withdrawals = withdrawals.into_iter().map(|w| &w.validator_pubkey);
+    let consolidations = consolidations
+        .into_iter()
+        .flat_map(|c| [&c.source_pubkey, &c.target_pubkey]);
+    PubkeyIndices::of(state, withdrawals.chain(consolidations))
 }
 
 /// The error for an index past the registry that our own code computed (for example with
-/// [`validator_index_of`]). It is a fault of our own state, not a proof that the request is
+/// [`request_indices`]). It is a fault of our own state, not a proof that the request is
 /// invalid.
 fn past_registry(index: ValidatorIndex) -> StfError {
     StfError::ListIndexOutOfRange {
@@ -65,7 +68,7 @@ fn past_registry(index: ValidatorIndex) -> StfError {
     }
 }
 
-/// `state.validators[index]` for an index from [`validator_index_of`].
+/// `state.validators[index]` for an index from [`request_indices`].
 fn validator<E: Preset>(
     state: &BeaconState<E>,
     index: ValidatorIndex,
@@ -77,18 +80,18 @@ fn validator<E: Preset>(
 }
 
 /// The source index of a valid switch to compounding credentials, with the checks of
-/// `is_valid_switch_to_compounding_request` (E L1962-1994), so that the registry is read
-/// one time.
+/// `is_valid_switch_to_compounding_request` (E L1962-1994).
 fn switch_to_compounding_source<E: Preset>(
     state: &BeaconState<E>,
     consolidation_request: &ConsolidationRequest,
+    indices: &PubkeyIndices,
 ) -> Option<ValidatorIndex> {
     // Switch to compounding requires source and target be equal
     if consolidation_request.source_pubkey != consolidation_request.target_pubkey {
         return None;
     }
     // Verify pubkey exists
-    let source_index = validator_index_of(state, &consolidation_request.source_pubkey)?;
+    let source_index = indices.get(&consolidation_request.source_pubkey)?;
     let source_validator = state.validators.get(source_index as usize)?;
     // Verify request has been authorized
     if source_validator.withdrawal_credentials[12..] != consolidation_request.source_address[..] {
@@ -116,7 +119,8 @@ pub fn is_valid_switch_to_compounding_request<E: Preset>(
     state: &BeaconState<E>,
     consolidation_request: &ConsolidationRequest,
 ) -> bool {
-    switch_to_compounding_source(state, consolidation_request).is_some()
+    let indices = request_indices(state, [], [consolidation_request]);
+    switch_to_compounding_source(state, consolidation_request, &indices).is_some()
 }
 
 /// `switch_to_compounding_validator` (E L887-892, New in Electra): the validator gets the
@@ -212,6 +216,17 @@ pub fn process_withdrawal_request<E: Preset>(
     withdrawal_request: &WithdrawalRequest,
     cache: &mut TotalActiveBalanceCache,
 ) -> Result<(), StfError> {
+    let indices = request_indices(state, [withdrawal_request], []);
+    process_withdrawal_request_with(state, withdrawal_request, &indices, cache)
+}
+
+/// [`process_withdrawal_request`] with the [`request_indices`] of the payload.
+pub(super) fn process_withdrawal_request_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    withdrawal_request: &WithdrawalRequest,
+    indices: &PubkeyIndices,
+    cache: &mut TotalActiveBalanceCache,
+) -> Result<(), StfError> {
     let amount = withdrawal_request.amount;
     let is_full_exit_request = amount == FULL_EXIT_REQUEST_AMOUNT;
 
@@ -223,7 +238,7 @@ pub fn process_withdrawal_request<E: Preset>(
     }
 
     // Verify pubkey exists
-    let Some(index) = validator_index_of(state, &withdrawal_request.validator_pubkey) else {
+    let Some(index) = indices.get(&withdrawal_request.validator_pubkey) else {
         return Ok(());
     };
     let validator = validator(state, index)?;
@@ -319,7 +334,19 @@ pub fn process_consolidation_request<E: Preset>(
     consolidation_request: &ConsolidationRequest,
     cache: &mut TotalActiveBalanceCache,
 ) -> Result<(), StfError> {
-    if let Some(source_index) = switch_to_compounding_source(state, consolidation_request) {
+    let indices = request_indices(state, [], [consolidation_request]);
+    process_consolidation_request_with(state, consolidation_request, &indices, cache)
+}
+
+/// [`process_consolidation_request`] with the [`request_indices`] of the payload.
+pub(super) fn process_consolidation_request_with<E: Preset>(
+    state: &mut BeaconState<E>,
+    consolidation_request: &ConsolidationRequest,
+    indices: &PubkeyIndices,
+    cache: &mut TotalActiveBalanceCache,
+) -> Result<(), StfError> {
+    let switch = switch_to_compounding_source(state, consolidation_request, indices);
+    if let Some(source_index) = switch {
         return switch_to_compounding_validator(state, source_index);
     }
 
@@ -337,10 +364,10 @@ pub fn process_consolidation_request<E: Preset>(
     }
 
     // Verify pubkeys exists
-    let Some(source_index) = validator_index_of(state, &consolidation_request.source_pubkey) else {
+    let Some(source_index) = indices.get(&consolidation_request.source_pubkey) else {
         return Ok(());
     };
-    let Some(target_index) = validator_index_of(state, &consolidation_request.target_pubkey) else {
+    let Some(target_index) = indices.get(&consolidation_request.target_pubkey) else {
         return Ok(());
     };
     let source_validator = validator(state, source_index)?;

@@ -698,11 +698,12 @@ mod tests {
     }
 
     /// A state in the last slot of epoch 7 in which each loop over the registry has work: active,
-    /// new, queued, exiting, exited, slashed and compounding validators, and deposits for new keys,
-    /// for known keys and two for one key.
+    /// new, queued, exiting, exited, slashed and compounding validators, deposits for new keys,
+    /// for known keys and two for one key, and consolidations that are due in the next epochs.
     fn random_boundary(
         validators: &[Random],
         deposits: &[(u8, u64)],
+        consolidations: &[(u64, u64)],
         finalized: u64,
     ) -> BeaconState<Minimal> {
         let effective: Vec<Gwei> = validators.iter().map(|v| v.1 * ETH).collect();
@@ -743,17 +744,27 @@ mod tests {
             *state.inactivity_scores.get_mut(i).unwrap() = score;
         }
         for &(key, amount) in deposits {
-            // Half of the keys are new, and the first byte of a known key is its index.
+            // A third of the keys are new, and the first byte of a known key is its index.
             let mut pubkey = [0; 48];
             match key {
-                0..=7 => pubkey[0] = key,
-                _ => pubkey = [0xd0 + key; 48],
+                0..=23 => pubkey[0] = key,
+                _ => pubkey = [0xd8 + key - 24; 48],
             }
             let amount = amount * ETH;
             state
                 .pending_deposits
                 .push(deposit(pubkey, amount, 0))
                 .unwrap();
+        }
+        for (i, &(source, target)) in (0..).zip(consolidations) {
+            let source_validator = state.validators.get_mut(source as usize).unwrap();
+            source_validator.exit_epoch = 5;
+            source_validator.withdrawable_epoch = 7 + i;
+            let consolidation = PendingConsolidation {
+                source_index: source,
+                target_index: target,
+            };
+            state.pending_consolidations.push(consolidation).unwrap();
         }
         state
     }
@@ -767,8 +778,8 @@ mod tests {
         literal::process_registry_updates(state).unwrap();
         literal::process_slashings(state).unwrap();
         resets::process_eth1_data_reset(state).unwrap();
-        pending::process_pending_deposits(state, bls.genesis_fork_version, bls.backend).unwrap();
-        pending::process_pending_consolidations(state).unwrap();
+        literal::process_pending_deposits(state, bls).unwrap();
+        literal::process_pending_consolidations(state).unwrap();
         gloas::process_builder_pending_payments(state).unwrap();
         literal::process_effective_balance_updates(state);
         resets::process_slashings_reset(state).unwrap();
@@ -800,13 +811,14 @@ mod tests {
         #[test]
         fn one_pass_gives_the_epoch_of_the_spec(
             validators in prop::collection::vec(random(), 24..=48),
-            deposits in prop::collection::vec((0..16u8, 1..=33u64), 0..=24),
+            deposits in prop::collection::vec((0..32u8, 1..=33u64), 0..=24),
+            consolidations in prop::collection::vec((8..24u64, 0..24u64), 0..=5),
             finalized in prop_oneof![Just(1u64), Just(5)],
         ) {
             // Enough balance, so that a draw by balance ends soon.
             let mut validators = validators;
             validators[..8].fill((15, 32, 64, (7, 7), 0));
-            let mut got = random_boundary(&validators, &deposits, finalized);
+            let mut got = random_boundary(&validators, &deposits, &consolidations, finalized);
             let mut want = got.clone();
             let backend = ContractBackend::new([[0xdf; 48]]);
             let bls = bls_context(&backend);

@@ -561,6 +561,15 @@ pub mod testing {
         store.votes.equivocate(validator_index);
     }
 
+    /// The equivocating validators in the committees of the slot of block `root`, for
+    /// `is_head_weak`: of the index, and of the spec-literal path.
+    pub fn slot_equivocators<E: Preset>(store: &Store<E>, root: Root) -> [Vec<ValidatorIndex>; 2] {
+        let (slot, state) = (store.blocks[&root].slot, &store.block_states[&root]);
+        let indexed = store.votes.slot_equivocators(slot, state);
+        let literal = crate::weights::slot_equivocators(store, state, slot);
+        [indexed, literal].map(|equivocators| equivocators.expect("committees"))
+    }
+
     /// The size of the vote index, for the bench: the bytes of its balances, and the number of its
     /// distinct latest messages (80 bytes of key and value for each).
     pub fn vote_index_size<E: Preset>(store: &Store<E>) -> (usize, usize) {
