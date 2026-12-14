@@ -1,0 +1,151 @@
+//! The client of cl-p2p's `NetworkService` (`ethswarm.p2p.v1`).
+
+use super::batch::Batch;
+use super::budget::Blocks;
+use super::peers::{PeerId, PeerView};
+use consensus_types::caps::MAX_PAYLOAD_SIZE;
+use ethswarm_proto::common::{self, ErrorCode, PayloadType};
+use ethswarm_proto::p2p as pb;
+use ipc::frame::Inbound;
+use ipc::{ContractError, Link};
+use pb::network_service_client::NetworkServiceClient;
+use pb::response_chunk::Result as Item;
+use tonic::client::GrpcService;
+use tonic::codegen::{Body, Bytes, StdError};
+
+/// The largest message of an answer: one block and its framing.
+const MAX_MESSAGE_BYTES: usize = MAX_PAYLOAD_SIZE + 64 * 1024;
+
+/// Why a request gave no blocks.
+#[derive(Debug)]
+pub(super) enum AnswerError {
+    /// The answer is bad, or there is none.
+    Bad(ContractError),
+    /// The blocks do not fit into the share of the answer. This is no fault of the peer.
+    TooLarge,
+}
+
+impl From<ContractError> for AnswerError {
+    fn from(why: ContractError) -> Self {
+        Self::Bad(why)
+    }
+}
+
+/// cl-p2p, as cl-sync calls it.
+#[derive(Clone, Debug)]
+pub struct P2p<T> {
+    client: NetworkServiceClient<T>,
+    link: Link,
+}
+
+impl<T> P2p<T>
+where
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    /// The cl-p2p behind `transport`.
+    pub fn new(transport: T, link: Link) -> Self {
+        let client =
+            NetworkServiceClient::new(transport).max_decoding_message_size(MAX_MESSAGE_BYTES);
+        Self { client, link }
+    }
+
+    /// The contract of the link.
+    #[must_use]
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// The peers of cl-p2p now. It has no deadline of its own.
+    ///
+    /// # Errors
+    ///
+    /// The error of the call.
+    pub async fn list_peers(&self) -> Result<PeerView, ContractError> {
+        let mut client = self.client.clone();
+        let answer = client.list_peers(pb::ListPeersRequest {}).await;
+        let answer = answer.map_err(|s| ContractError::from_status(&s))?;
+        Ok(answer.into_inner().into())
+    }
+
+    /// The blocks that `peer` gives for the slots of `batch`, as they came: they are not decoded, and
+    /// not checked against the slots. `blocks` is the empty share for them. It has no deadline of its
+    /// own, and cl-p2p uses its own one for the peer. To drop it ends the call.
+    ///
+    /// # Errors
+    ///
+    /// The error of the call or of a chunk, an envelope that the link drops, a block over
+    /// `MAX_PAYLOAD_SIZE`, more than [`count`](Batch::count) blocks, or more bytes than the share.
+    /// Nothing of such an answer is kept.
+    pub(super) async fn blocks_by_range(
+        &self,
+        peer: &PeerId,
+        batch: &Batch,
+        mut blocks: Blocks,
+    ) -> Result<Blocks, AnswerError> {
+        let peer = common::PeerId::from(peer);
+        let request = pb::RequestBlocksByRangeRequest {
+            target: Some(pb::PeerTarget {
+                peer: Some(peer.clone()),
+                ..Default::default()
+            }),
+            start_slot: batch.start_slot(),
+            count: batch.count(),
+            hello: Some(self.link.local()),
+        };
+        let mut client = self.client.clone();
+        let answer = client.request_blocks_by_range(request).await;
+        let answer = answer.map_err(|s| ContractError::from_status(&s))?;
+        let inbound = Inbound::from_server(answer.into_inner());
+        let mut answer = self.link.open(inbound).await?;
+        while let Some(accepted) = answer.body().await? {
+            if let Some((_, why)) = accepted.dropped.first() {
+                let error = why.to_contract_error();
+                return Err(error.unwrap_or_else(|| invalid(why.to_string())).into());
+            }
+            let chunk = accepted.body.item.unwrap_or_default();
+            if chunk.peer.as_ref() != Some(&peer) {
+                let why = "a chunk of another peer than the one that was asked";
+                return Err(ContractError::violation(why).into());
+            }
+            let block = match chunk.result {
+                Some(Item::Chunk(block)) => block,
+                Some(Item::Error(why)) => return Err(of_peer(why.into()).into()),
+                None => return Err(ContractError::violation("a chunk with no result").into()),
+            };
+            if block.payload_type() != PayloadType::SignedBeaconBlock {
+                return Err(invalid(format!("{:?} for a block", block.payload_type())).into());
+            }
+            if blocks.len() as u64 == batch.count() {
+                return Err(invalid(format!("more than {} blocks", batch.count())).into());
+            }
+            if block.ssz.len() > MAX_PAYLOAD_SIZE {
+                return Err(invalid(format!("a block of {} bytes", block.ssz.len())).into());
+            }
+            if !blocks.push(block) {
+                return Err(AnswerError::TooLarge);
+            }
+        }
+        Ok(blocks.finish())
+    }
+}
+
+/// The error is between cl-p2p and cl-sync. No other peer can change it.
+pub(super) fn is_ours(why: &ContractError) -> bool {
+    use ErrorCode::{ContractViolation, VersionMismatch};
+    matches!(why.code(), ContractViolation | VersionMismatch)
+}
+
+/// The error of a chunk is about the peer, whatever its code is.
+fn of_peer(why: ContractError) -> ContractError {
+    match is_ours(&why) {
+        true => invalid(why.to_string()),
+        false => why,
+    }
+}
+
+fn invalid(why: String) -> ContractError {
+    ContractError::new(ErrorCode::Invalid, why)
+}

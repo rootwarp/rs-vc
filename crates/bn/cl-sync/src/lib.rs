@@ -11,7 +11,7 @@
 //!
 //! [`bootstrap`] hands that anchor to cl-chain. No binary calls it yet.
 //!
-//! [`range`] plans which peer of cl-p2p gives which blocks after the anchor. No binary calls it yet.
+//! [`range`] downloads the blocks after the anchor from the peers of cl-p2p. No binary calls it yet.
 
 use ethswarm_proto::sync as pb;
 use ipc::Link;

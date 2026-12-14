@@ -148,6 +148,21 @@ impl Batch {
         };
     }
 
+    /// Cuts it in half. The second half is returned, and it has the odd slot. No peer has one of them, and
+    /// this is no failure. `None` if it has one slot.
+    pub(super) fn cut(&mut self) -> Option<Self> {
+        let count = self.count / 2;
+        if count == 0 {
+            return None;
+        }
+        self.give_back();
+        let mut rest = self.clone();
+        rest.start_slot += count;
+        rest.count -= count;
+        self.count = count;
+        Some(rest)
+    }
+
     pub(super) fn status_update(&mut self) {
         self.may_repeat = true;
     }

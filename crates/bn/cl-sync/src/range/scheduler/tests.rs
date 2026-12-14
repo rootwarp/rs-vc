@@ -1,4 +1,6 @@
+use super::super::budget::ANSWER_BYTES;
 use super::*;
+use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use proptest::prelude::*;
 
 const SLOTS: u64 = 32;
@@ -348,12 +350,85 @@ fn a_refused_answer_is_asked_again() {
     assert_eq!(asked(&mut scheduler)[0].0, "b");
 }
 
+/// An answer was too large for us. The peer has no failure, so it gets both parts at once.
+#[test]
+fn a_batch_that_is_cut_has_the_same_slots() {
+    let mut scheduler = Scheduler::new(127, 255, SLOTS);
+    scheduler.set_peers(view(&[("a", ALL)]));
+    let [(_, _, id)] = asked(&mut scheduler)[..] else {
+        panic!("one request");
+    };
+    assert!(scheduler.cut(id));
+    assert!(!scheduler.cut(id), "that request is not open now");
+    let next = scheduler.next_batches();
+    let got: Vec<Slots> = next.iter().map(|(_, batch)| slots(batch)).collect();
+    assert_eq!(got, [(128, 191), (192, 255)]);
+    assert!(next.iter().all(|(_, batch)| batch.failures().is_empty()));
+}
+
+/// A batch can begin small: the range ends in it. Each piece that can be too large for its share is cut. The
+/// pieces that are left always fit, no slot is lost, and none is smaller than it must be.
+#[test]
+fn the_pieces_of_a_batch_of_any_size_fit_their_share() {
+    let always_fit = (ANSWER_BYTES / MAX_PAYLOAD_SIZE) as u64;
+    for count in 1..=128 {
+        let mut scheduler = Scheduler::new(127, 127 + count, SLOTS);
+        scheduler.set_peers(view(&[("a", ALL)]));
+        let (mut cuts, mut next) = (0, 128);
+        while !scheduler.is_done() {
+            for (_, batch) in scheduler.next_batches() {
+                let request_id = request(&batch);
+                if batch.count() > always_fit {
+                    assert!(scheduler.cut(request_id), "{count}");
+                    cuts += 1;
+                } else {
+                    assert!(scheduler.downloaded(request_id));
+                }
+            }
+            while let Some(batch) = scheduler.take_first() {
+                assert_eq!(batch.start_slot(), next, "{count}");
+                assert!(batch.count() >= count.min(3), "{count}: {}", batch.count());
+                next = batch.last_slot() + 1;
+            }
+        }
+        assert_eq!(next, 128 + count);
+        assert!(cuts <= 31, "{count}: {cuts} cuts");
+    }
+}
+
+/// The batch of one slot has no half, so the caller gets `false` and the request stays open.
+#[test]
+fn a_batch_of_one_slot_is_not_cut() {
+    let mut scheduler = Scheduler::new(127, 128, SLOTS);
+    scheduler.set_peers(view(&[("a", ALL)]));
+    let id = asked(&mut scheduler)[0].2;
+    assert!(!scheduler.cut(id));
+    assert!(scheduler.is_open(id));
+}
+
+/// The first batch with no room keeps the later ones back, and what waits keeps its place.
+#[test]
+fn a_batch_without_room_waits() {
+    let mut scheduler = Scheduler::new(127, 10_000, SLOTS);
+    scheduler.set_peers(view(&[("a", ALL)]));
+    let mut seen = Vec::new();
+    let next = scheduler.next_batches_if(|batch, first| {
+        seen.push((batch.start_slot(), first));
+        first
+    });
+    assert_eq!(next.len(), 1);
+    assert_eq!(seen, [(128, true), (256, false)]);
+    assert_eq!(asked(&mut scheduler)[0].1, 256);
+}
+
 #[derive(Clone, Debug)]
 enum Event {
     /// The oldest open request gets its answer.
     Answer,
     /// The newest open request fails.
     Fail,
+    /// The oldest open request gets too much.
+    Cut,
     /// The first batch is taken.
     Take,
     Peers(Vec<(u8, PeerStatus)>),
@@ -370,6 +445,7 @@ fn any_event() -> impl Strategy<Value = Event> {
     prop_oneof![
         3 => Just(Event::Answer),
         2 => Just(Event::Fail),
+        1 => Just(Event::Cut),
         3 => Just(Event::Take),
         2 => peers.prop_map(Event::Peers),
         1 => (0..400u64).prop_map(Event::Forward),
@@ -405,6 +481,9 @@ proptest! {
                         prop_assert!(scheduler.fail(id).is_some());
                     }
                 }
+                Event::Cut if !open.is_empty() && scheduler.cut(open[0]) => {
+                    open.remove(0);
+                }
                 Event::Take => {
                     if let Some(batch) = scheduler.take_first() {
                         prop_assert_eq!(batch.start_slot(), covered + 1);
@@ -421,7 +500,7 @@ proptest! {
                     target = target.saturating_add(by);
                     scheduler.set_target(target);
                 }
-                Event::Answer => {}
+                Event::Answer | Event::Cut => {}
             }
             for (peer, batch) in scheduler.next_batches() {
                 prop_assert!((1..=128).contains(&batch.count()));

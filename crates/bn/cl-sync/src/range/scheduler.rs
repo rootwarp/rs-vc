@@ -28,8 +28,8 @@ pub const MAX_CONCURRENT_REQUESTS: usize = 2;
 /// The most open requests in all.
 pub const MAX_OPEN_REQUESTS: usize = 2;
 
-/// The batches that are planned and not yet taken, at most \[est\]. It bounds the blocks in memory
-/// while the first batch waits for a peer.
+/// The batches that are planned ahead, at most \[est\]. A batch that is cut is more than one, and no new
+/// one is planned then.
 pub const MAX_BATCHES: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +117,16 @@ impl Scheduler {
     /// an end whatever the peers do.
     #[must_use]
     pub fn next_batches(&mut self) -> Vec<(PeerId, Batch)> {
+        self.next_batches_if(|_, _| true)
+    }
+
+    /// [`next_batches`](Self::next_batches), as long as `room` has room for the request. It gets the batch,
+    /// and if that is the first one. The batches after one with no room wait too.
+    #[must_use]
+    pub fn next_batches_if(
+        &mut self,
+        mut room: impl FnMut(&Batch, bool) -> bool,
+    ) -> Vec<(PeerId, Batch)> {
         while self.batches.len() < MAX_BATCHES {
             let Some(next) = Batch::after(self.planned, self.target, self.slots_per_epoch) else {
                 break;
@@ -135,6 +145,9 @@ impl Scheduler {
             let Some(peer) = self.peer_for(&self.batches[i]) else {
                 continue;
             };
+            if !room(&self.batches[i], i == 0) {
+                break;
+            }
             let request_id = self.number();
             if let Some(chosen) = self.peers.get_mut(&peer) {
                 chosen.turn = request_id;
@@ -168,6 +181,19 @@ impl Scheduler {
         })?;
         batch.fail();
         Some(batch)
+    }
+
+    /// The answer to `request_id` is too large for us. Its batch is cut in half, both halves wait again, and
+    /// the peer has no failure. `false` if that request is not open, or if the batch has one slot.
+    pub fn cut(&mut self, request_id: u64) -> bool {
+        let Some(i) = self.batches.iter().position(|b| is_request(b, request_id)) else {
+            return false;
+        };
+        let Some(rest) = self.batches[i].cut() else {
+            return false;
+        };
+        self.batches.insert(i + 1, rest);
+        true
     }
 
     /// The first batch that is not taken yet.
