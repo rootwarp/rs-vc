@@ -1035,3 +1035,29 @@ async fn an_accepted_aggregate_votes_from_the_next_slot_start() {
         }
     }
 }
+
+/// The slot of a late aggregate is over, so its votes do not wait for the next slot start: the clock
+/// stays in slot 2 here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_aggregate_votes_at_once() {
+    let mut f = at_slot_2();
+    let slot_2 = u64::try_from(support::slot_start(&f, 2)).unwrap();
+    f.core = f
+        .core
+        .with_fork_choice(|store| fork_choice::on_tick(store, slot_2).unwrap());
+    let root = f.anchor.block_root;
+    let (signed, committee) = aggregate(&f, 0);
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    let (verdict, why) = served.judge_aggregate(&signed).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}");
+    let core = served.into_core().await;
+    let vote = LatestMessage {
+        slot: 1,
+        root,
+        payload_present: false,
+    };
+    for index in committee {
+        assert_eq!(core.fork_choice().latest_message(index), Some(&vote));
+    }
+    assert_eq!(core.dropped_votes(), 0);
+}

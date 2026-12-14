@@ -127,6 +127,12 @@ impl Committees {
         entry.result.get().cloned()
     }
 
+    /// Whether the shuffle of `epoch` on `state` runs, failed, or is done.
+    pub(super) fn is_asked<E: Preset>(&self, state: &BeaconState<E>, epoch: Epoch) -> bool {
+        let key = key_of(state, epoch);
+        self.entries.iter().any(|entry| Some(entry.key) == key)
+    }
+
     /// The committees of `epoch` on `state`, if they are ready. Else `None`, and a key that is not
     /// here gives its shuffle to `run`, if `by` has room for it.
     pub(super) fn get<E: Preset>(

@@ -343,8 +343,8 @@
 //! The check of an aggregate reads the committees of its target. The core keeps those of the epochs
 //! of its head, and a blocking thread of the runtime makes them, never the core thread
 //! (`core/committees.rs`). An aggregate whose committees are not there is IGNORE. The votes of an
-//! accepted one reach fork choice in the first refresh of the head after their slot, normally at the
-//! next slot start (`core/votes.rs`).
+//! accepted one reach fork choice once their slot is over, normally at the next slot start
+//! (`core/votes.rs`).
 //!
 //! The attestations of an imported block go the same way, in that import, and then its attester
 //! slashings.
@@ -1294,15 +1294,18 @@ impl<E: Preset> ChainCore<E> {
     /// run before the votes come (`core/committees.rs`). Not for a head before the previous epoch:
     /// a node that catches up needs no committees for gossip.
     fn shuffle_ahead(&mut self, runtime: &Handle) {
+        // Late votes, and those whose shuffle ended, do not wait for the next slot start: so they
+        // leave before the next shuffle below can push out their committees.
+        if self.halted().is_none() && self.votes.is_ready(&self.store, &self.committees) {
+            self.votes.apply(&mut self.store, &self.committees);
+        }
         // The votes of a block can have a target whose committees nobody asked for, also while the
         // node catches up.
-        if let Some(target) = self.votes.first_target() {
-            if let Some(state) = self.store.committee_state(target) {
-                let epoch = target.epoch;
-                self.committees.get(state, epoch, For::Message, |shuffle| {
+        if let Some((target, state)) = self.votes.first_unasked(&self.store, &self.committees) {
+            self.committees
+                .get(state, target.epoch, For::Message, |shuffle| {
                     runtime.spawn_blocking(shuffle);
                 });
-            }
         }
         let Some(state) = self.store.block_state(self.head.block_root) else {
             return;

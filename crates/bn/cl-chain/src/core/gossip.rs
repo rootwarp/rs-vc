@@ -50,7 +50,7 @@ impl<E: Preset> Operation<E> {
             }
             Self::Aggregate(signed) => Some(Effect::Vote(Box::new(ValidVote {
                 attestation: Arc::unwrap_or_clone(signed).message.aggregate,
-                checked: Checked::Sets(sets),
+                checked: Checked::InGossip,
             }))),
             Self::VoluntaryExit(_) | Self::ProposerSlashing(_) => None,
         }
@@ -178,9 +178,9 @@ impl<E: Preset> ValidSlashing<E> {
 
 /// The signature sets of one message that cl-verify found VALID, as the verdicts of fork choice: for
 /// the same signers, root and signature only. Another set has no verdict. cl-verify takes the key of
-/// a gossip signer from the finalized registry, so its index is the same key in the head state, in
-/// the justified state and in the state of a target.
-pub(super) struct CheckedSets<'a>(pub(super) &'a [SignatureSet]);
+/// a gossip signer from the finalized registry, so its index is the same key in the head state and in
+/// the justified state.
+struct CheckedSets<'a>(&'a [SignatureSet]);
 
 impl<E: Preset> SignatureVerifier<E> for CheckedSets<'_> {
     fn verify_signature_sets(
