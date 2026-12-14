@@ -13,8 +13,9 @@
 //! by its index with its key inline, a builder through [`builder_signer`] with the key of the
 //! state. The client to cl-verify takes out each validator key that the PubkeyFeed sends
 //! ([`BlsClient::with_key_feeds`](crate::verify::client::BlsClient::with_key_feeds)). A
-//! BLS-to-execution change has a key without a registry index, which has no verify.v1 signer:
-//! such a set is no verdict.
+//! BLS-to-execution change has a key without a registry index: it goes as an external signer, and only
+//! a [`SignerRef::Inline`] does. An INVALID verdict of it, also for a key that fails `KeyValidate`,
+//! makes the block invalid, as for each other set of the batch.
 //!
 //! The verdict of a deposit signature, in the slot loop or in the parent payload, comes from the
 //! [`DepositVerdicts`] that the caller fetched before. The transition sends no request for it, and
@@ -44,7 +45,7 @@
 //! commits nothing without one. Before the transition, the core also checks the bid against
 //! the EL's verdicts that it recorded (see [`crate::core::actor`]).
 
-use crate::verify::client::BlsOutcome;
+use crate::verify::client::{external_signer, BlsOutcome};
 use crate::verify::deposits::DepositVerdicts;
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
@@ -101,8 +102,8 @@ pub enum NotImported {
     /// `block.state_root`.
     Invalid(StfError),
     /// No verdict and no proof (IGNORE): no verdict from cl-verify (a timeout, a dropped or
-    /// late answer, `UNKNOWN_INDEX`, an overload, a stream error), a set that verify.v1 cannot
-    /// carry, or a transition error that is not a proof. Why, for the log.
+    /// late answer, `UNKNOWN_INDEX`, an overload, a stream error), a signer with no key in the
+    /// pre-state, or a transition error that is not a proof. Why, for the log.
     Ignored(String),
 }
 
@@ -320,9 +321,7 @@ impl<E: Preset> ClVerify<'_, E> {
                 }
                 Ok(signer)
             }
-            SignerRef::Inline(_) => Err(BackendError(
-                "verify.v1 has no signer for a key without a registry index".into(),
-            )),
+            SignerRef::Inline(ref key) => Ok(external_signer(key)),
         }
     }
 }
@@ -350,7 +349,8 @@ impl<E: Preset> SignatureBackend for ClVerify<'_, E> {
 }
 
 /// The signature backend of a transition: a deposit set, which comes alone, from the prefetched
-/// verdicts, and each other batch from cl-verify.
+/// verdicts, and each other batch from cl-verify. A BLS-to-execution change has a key of its own too, but
+/// it never comes alone: it is in the batch of its block, after the proposer and the RANDAO set.
 struct Prefetched<'a, E: Preset> {
     sets: ClVerify<'a, E>,
     deposits: &'a DepositVerdicts,

@@ -14,7 +14,8 @@
 //! by the message itself with no validator index (`SignerRef::Inline`: deposits,
 //! BLS-to-execution-change withdrawal keys) must not be resolved through it. A builder index
 //! passed as `Validator(i)` would resolve to an unrelated validator's key. Builder signers go
-//! through [`crate::builders`], a separate cache with its own rules.
+//! through [`crate::builders`], a separate cache with its own rules. A key carried by the message is
+//! in no registry and needs no cache: [`ResolvedKey::external`].
 //!
 //! # Why gossip needs no inline keys
 //!
@@ -100,7 +101,8 @@ pub enum Resolution<'a, K> {
     ContractViolation(Violation),
 }
 
-/// A key that passed the eligibility rules, and where it came from.
+/// A key that passed the eligibility rules, or one that they are not about
+/// ([`external`](Self::external)), and where it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedKey<'a, K> {
     key: &'a K,
@@ -110,6 +112,13 @@ pub struct ResolvedKey<'a, K> {
 impl<'a, K> ResolvedKey<'a, K> {
     pub(crate) fn new(key: &'a K, source: KeySource) -> Self {
         Self { key, source }
+    }
+
+    /// The key of a signer of no registry (`KEY_NAMESPACE_EXTERNAL`), on either origin. It reads no
+    /// cache and enters none. Never for a signer that names a validator or a builder: those go through
+    /// their `resolve_signer`.
+    pub fn external(key: &'a K) -> Self {
+        Self::new(key, KeySource::External)
     }
 
     pub fn key(&self) -> &'a K {
@@ -128,6 +137,8 @@ pub enum KeySource {
     Cache,
     /// The signer's inline key, for this call only.
     Inline,
+    /// The signed message: a key of no registry, for this call only.
+    External,
 }
 
 /// Why a signer is IGNOREd before BLS.

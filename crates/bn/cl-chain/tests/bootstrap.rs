@@ -15,9 +15,10 @@ use cl_chain::import::bootstrap::{
 };
 use cl_chain::import::install::{Installer, Parts, MAX_PREFETCH_EPOCHS};
 use cl_chain::import::service::ImportServer;
+use cl_chain::import::store::ImportStore;
 use cl_chain::persist::durable::{BaseKind, FileSet, Step};
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
-use cl_chain::verify::client::{BlsClient, BlsOutcome};
+use cl_chain::verify::client::{BlsClient, BlsOutcome, BlsVerifier};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use cl_chain::verify::key_feeds::{FeedStatus, KeyFeeds};
 use cl_chain::ChainStub;
@@ -28,17 +29,25 @@ use cl_verify::server::{
     serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
 };
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
-use consensus_types::common::PendingDeposit;
+use consensus_types::common::{BLSToExecutionChange, PendingDeposit, SignedBLSToExecutionChange};
 use consensus_types::gloas::{
     BeaconState, Builder, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
-use consensus_types::primitives::{Address, BLSPubkey, Bytes32, Root, FAR_FUTURE_EPOCH};
+use consensus_types::primitives::{
+    Address, BLSPubkey, BLSSignature, Bytes32, Root, FAR_FUTURE_EPOCH,
+};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
-use ethswarm_proto::verify::{builder_key_feed_response, BuilderKeyFeedRequest};
-use ipc::fence::{FencedRequest, Outstanding};
+use ethswarm_proto::verify::verify_service_server::{VerifyService, VerifyServiceServer};
+use ethswarm_proto::verify::{
+    bls_result, builder_key_feed_response, verify_bls_request, verify_bls_response, BlsResult,
+    BlsSet, BuilderKeyFeedRequest, BuilderKeyFeedResponse, KeyNamespace, PubkeyFeedRequest,
+    PubkeyFeedResponse, Signer, VerifyBlsRequest, VerifyBlsRequestBody, VerifyBlsResponse,
+    VerifyBlsResponseBody, VerifyKzgRequest, VerifyKzgResponse, VerifyOrigin, VerifyStatus,
+};
+use ipc::fence::{FencedRequest, FencedResult, Outstanding};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
 use ipc::testkit::fixture::{v1_link, SLOTS_PER_EPOCH};
@@ -50,9 +59,16 @@ use pb::bootstrap_stream_request_body::Part;
 use pb::bootstrap_stream_response::Frame;
 use pb::bootstrap_stream_response_body::Result as Answer;
 use pb::import_service_client::ImportServiceClient;
+use sha2::{Digest, Sha256};
 use ssz::{Decode, Encode};
+use state_transition::caches::proposer::get_beacon_proposer_index;
 use state_transition::per_epoch::pending_deposit_signature_sets;
-use state_transition::{state_root, SignatureSet};
+use state_transition::per_slot::process_slots;
+use state_transition::signatures::bls_to_execution_change_signature_set;
+use state_transition::{
+    state_root, state_transition, AggregationError, BackendError, BlsContext, PubkeyAggregator,
+    SignatureBackend, SignatureSet, SignerRef, StfError,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -765,6 +781,8 @@ struct Node {
     dir: tempfile::TempDir,
     env: Arc<WriterEnv>,
     deposits: Arc<Deposits>,
+    /// What the install gets: `deposits`, if a test sets no other.
+    verifier: Arc<dyn DepositVerifier>,
     feeds: KeyFeeds,
     /// Each core that started.
     cores: Arc<Mutex<Vec<ChainCore<Minimal>>>>,
@@ -778,6 +796,7 @@ impl Node {
         Self {
             dir,
             env: Arc::new(env),
+            verifier: Arc::clone(&deposits) as Arc<dyn DepositVerifier>,
             deposits,
             feeds: KeyFeeds::new(
                 VerifyServiceClient::new(Endpoint::from_static("http://[::1]:1").connect_lazy()),
@@ -808,7 +827,7 @@ impl Node {
             config: anchor.config.clone(),
             genesis: anchor.genesis,
             env: Arc::clone(&self.env),
-            deposits: Arc::clone(&self.deposits) as Arc<dyn DepositVerifier>,
+            deposits: Arc::clone(&self.verifier),
             feeds: self.feeds.clone(),
             runtime: Handle::current(),
         };
@@ -1191,7 +1210,15 @@ async fn a_genesis_state_can_name_fulu_as_its_previous_fork() {
     }
 }
 
-/// A deposit of a key in no registry: the G1 generator.
+/// A key in no registry: the G1 generator.
+const NEW_KEY: &str = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
+                       6c55e83ff97a1aeffb3af00adb22c6bb";
+
+fn new_key() -> BLSPubkey {
+    hex::decode(NEW_KEY).unwrap().try_into().unwrap()
+}
+
+/// A deposit of a key in no registry.
 fn pending(pubkey: BLSPubkey, amount: u64) -> PendingDeposit {
     let mut withdrawal_credentials = Bytes32::ZERO;
     withdrawal_credentials[0] = 0x01;
@@ -1206,9 +1233,7 @@ fn pending(pubkey: BLSPubkey, amount: u64) -> PendingDeposit {
 
 /// An anchor with `new` deposits of a new key, one of them two times, and one of a validator.
 fn with_deposits(new: u64) -> Anchor {
-    let key = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac58\
-               6c55e83ff97a1aeffb3af00adb22c6bb";
-    let key: BLSPubkey = hex::decode(key).unwrap().try_into().unwrap();
+    let key = new_key();
     Anchor::new(|state| {
         assert!(state.pending_deposits.is_empty());
         let known = state.validators.get(0).unwrap().pubkey;
@@ -1442,6 +1467,289 @@ impl ToVerify {
             Some(builder_key_feed_response::Frame::Body(body)) => body.high_water,
             other => panic!("a high-water mark, got {other:?}"),
         }
+    }
+}
+
+/// A verify.v1 server that keeps each VerifyBls request. It answers the sets of a request VALID, INVALID
+/// and OVERLOADED in turn, so the last is withheld.
+struct Recorder {
+    hello: ethswarm_proto::common::Hello,
+    requests: Arc<Mutex<Vec<VerifyBlsRequestBody>>>,
+}
+
+const ANSWERS: [(VerifyStatus, Option<bool>); 3] = [
+    (VerifyStatus::Valid, Some(true)),
+    (VerifyStatus::Invalid, Some(false)),
+    (VerifyStatus::Overloaded, None),
+];
+
+type Frames<T> = ReceiverStream<Result<T, Status>>;
+
+#[tonic::async_trait]
+impl VerifyService for Recorder {
+    type VerifyBlsStream = Frames<VerifyBlsResponse>;
+    type VerifyKzgStream = Frames<VerifyKzgResponse>;
+    type PubkeyFeedStream = Frames<PubkeyFeedResponse>;
+    type BuilderKeyFeedStream = Frames<BuilderKeyFeedResponse>;
+
+    async fn verify_bls(
+        &self,
+        request: tonic::Request<tonic::Streaming<VerifyBlsRequest>>,
+    ) -> Result<tonic::Response<Self::VerifyBlsStream>, Status> {
+        let mut inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(8);
+        let hello = ethswarm_proto::common::Hello {
+            generation: 0x5eed,
+            ..self.hello.clone()
+        };
+        let requests = Arc::clone(&self.requests);
+        tokio::spawn(async move {
+            let frame = |frame| Ok(VerifyBlsResponse { frame: Some(frame) });
+            let hello = frame(verify_bls_response::Frame::Hello(hello));
+            tx.send(hello).await.unwrap();
+            while let Ok(Some(request)) = inbound.message().await {
+                let Some(verify_bls_request::Frame::Body(body)) = request.frame else {
+                    continue;
+                };
+                let answers = ANSWERS.iter().cycle().take(body.sets.len());
+                let mut answer = VerifyBlsResponseBody {
+                    request_id: body.request_id,
+                    results: answers
+                        .map(|(status, _)| BlsResult {
+                            result: Some(bls_result::Result::Status(*status as i32)),
+                            fence: None,
+                        })
+                        .collect(),
+                };
+                answer.stamp(&body.result_fences());
+                requests.lock().unwrap().push(body);
+                let answer = frame(verify_bls_response::Frame::Body(answer));
+                let _ = tx.send(answer).await;
+            }
+        });
+        Ok(tonic::Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn verify_kzg(
+        &self,
+        _: tonic::Request<tonic::Streaming<VerifyKzgRequest>>,
+    ) -> Result<tonic::Response<Self::VerifyKzgStream>, Status> {
+        Err(Status::unimplemented("recorder"))
+    }
+
+    async fn pubkey_feed(
+        &self,
+        _: tonic::Request<tonic::Streaming<PubkeyFeedRequest>>,
+    ) -> Result<tonic::Response<Self::PubkeyFeedStream>, Status> {
+        Err(Status::unimplemented("recorder"))
+    }
+
+    async fn builder_key_feed(
+        &self,
+        _: tonic::Request<tonic::Streaming<BuilderKeyFeedRequest>>,
+    ) -> Result<tonic::Response<Self::BuilderKeyFeedStream>, Status> {
+        Err(Status::unimplemented("recorder"))
+    }
+}
+
+/// #1579: the production path of the prefetch, over the socket. When the install returns, cl-verify got
+/// exactly the sets of the pending deposits, in order and each one time, and each verdict is in the core.
+/// cl-verify holds no registry at that time, as the key feeds start after the install.
+#[tokio::test(flavor = "multi_thread")]
+async fn deposit_verdicts_prefetched_over_verify_bls() {
+    let anchor = with_deposits(300);
+    let version = anchor.config.genesis_fork_version();
+    let expected = pending_deposit_signature_sets(&anchor.state, 40 * 8, version);
+    assert_eq!(expected.len(), 300);
+    let mut node = Node::valid();
+    let to = ToVerify::new(node.dir.path(), &anchor);
+    let requests = Arc::<Mutex<Vec<VerifyBlsRequestBody>>>::default();
+    let recorder = Recorder {
+        hello: to.link.local(),
+        requests: Arc::clone(&requests),
+    };
+    let listener = UnixListener::bind(&to.socket).unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(VerifyServiceServer::new(recorder))
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener)),
+    );
+    let client = BlsClient::new(to.client.clone(), to.link.local());
+    node.verifier = Arc::new(client.with_key_feeds(to.feeds.clone()));
+    node.feeds = to.feeds.clone();
+
+    let installed = install(&node.installer(&anchor), anchor.request()).await;
+    let got = requests.lock().unwrap().clone();
+    assert_eq!(installed.unwrap(), anchor.status());
+    let sizes: Vec<_> = got.iter().map(|body| body.sets.len()).collect();
+    assert_eq!(sizes, [256, 44]);
+    assert!(got.iter().all(|b| b.origin == VerifyOrigin::Import as i32));
+    let sets: Vec<BlsSet> = got.into_iter().flat_map(|body| body.sets).collect();
+    assert!(sets == expected.iter().map(external_set).collect::<Vec<_>>());
+    let cores = node.cores.lock().unwrap();
+    for request in expected.chunks(256) {
+        for (set, (status, verdict)) in request.iter().zip(ANSWERS.iter().cycle()) {
+            assert_eq!(cores[0].deposit_verdict(set), *verdict, "{status:?}");
+        }
+    }
+}
+
+/// The signature of the change in `a_bls_change_is_checked_by_its_own_key` by [`NEW_KEY`], whose secret
+/// key is 1: from blst, over the signing root on the genesis of the pinned export.
+const CHANGE_SIGNATURE: &str = "ac8d72a87aa49372bff33a023c999cba27a4350599d60cd8d2969880a0264dcb\
+                                5d3a5425d58790906c66d41a4e9246021307a5cbd4d3aa8ff6d88462c9bcdd44\
+                                8441a08a62b200d78d9139cd06ecfa641d4f439fcf9975c3ce4a4c4bb3910981";
+
+/// The signatures of a block that a test builds: each is valid.
+struct Signed;
+
+impl SignatureBackend for Signed {
+    fn verify_signature_sets(&self, _: &[SignatureSet]) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+}
+
+impl PubkeyAggregator for Signed {
+    fn aggregate_pubkeys(&self, _: &[BLSPubkey]) -> Result<BLSPubkey, AggregationError> {
+        Ok(new_key())
+    }
+}
+
+/// A block at slot 1 on the FULL payload of `anchor`, with `change`.
+fn block_with_change(anchor: &Anchor, change: SignedBLSToExecutionChange) -> Block {
+    let config = &anchor.config;
+    let blobs = |epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
+    let bls = BlsContext {
+        backend: &Signed,
+        aggregator: &Signed,
+        genesis_fork_version: config.genesis_fork_version(),
+        capella_fork_version: config.capella_fork_version().unwrap(),
+        blob_schedule: &blobs,
+    };
+    let mut at = anchor.state.clone();
+    process_slots(&mut at, 1, &bls).unwrap();
+    let mut block = export_block(1);
+    block.message.parent_root = anchor.block_root();
+    block.message.proposer_index = get_beacon_proposer_index(&at).unwrap();
+    let body = &mut block.message.body;
+    body.attestations = vec![].try_into().unwrap();
+    body.payload_attestations = vec![].try_into().unwrap();
+    body.bls_to_execution_changes.push(change).unwrap();
+    let bid = &mut body.signed_execution_payload_bid.message;
+    bid.parent_block_root = anchor.block_root();
+    let mut post = anchor.state.clone();
+    state_transition(&mut post, &block, false, &bls).expect("the block must apply");
+    block.message.state_root = state_root(&mut post).unwrap();
+    block
+}
+
+/// Sends the sets of the external signers to the real cl-verify, and says VALID for the rest, whose
+/// signatures are of another block. It keeps the sets of each call.
+struct Externals {
+    client: BlsClient,
+    calls: Mutex<Vec<Vec<BlsSet>>>,
+}
+
+impl BlsVerifier for Externals {
+    async fn verify_sets(&self, sets: Vec<BlsSet>, deadline: Instant) -> BlsOutcome {
+        self.calls.lock().unwrap().push(sets.clone());
+        let external: Vec<_> = sets.into_iter().filter(is_external).collect();
+        if external.is_empty() {
+            return BlsOutcome::Valid;
+        }
+        self.client.verify_sets(external, deadline).await
+    }
+}
+
+fn is_external(set: &BlsSet) -> bool {
+    let external = KeyNamespace::External as i32;
+    set.signers.iter().any(|s| s.namespace == external)
+}
+
+/// The import sends the set of a BLS-to-execution change in the batch of its block, with an external key.
+/// By the real cl-verify, a valid change commits, and one with another signature, or with a key that fails
+/// `KeyValidate`, makes the block invalid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bls_change_is_checked_by_its_own_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let to = ToVerify::new(dir.path(), &Anchor::plain());
+    let _served = ClVerify::start(&to.socket, &to.link);
+    let mut infinity = [0; 48];
+    infinity[0] = 0xc0;
+    let signed: BLSSignature = hex::decode(CHANGE_SIGNATURE).unwrap().try_into().unwrap();
+    for (what, key, signature, valid) in [
+        ("the signature of the key", new_key(), signed, true),
+        (
+            "another signature",
+            new_key(),
+            export_block(1).signature,
+            false,
+        ),
+        ("the infinity key", infinity, signed, false),
+    ] {
+        let anchor = Anchor::new(|state| {
+            let validator = state.validators.get_mut(0).unwrap();
+            validator.withdrawal_credentials = Bytes32::from_slice(&Sha256::digest(key));
+            validator.withdrawal_credentials[0] = 0x00;
+        });
+        let change = SignedBLSToExecutionChange {
+            message: BLSToExecutionChange {
+                validator_index: 0,
+                from_bls_pubkey: key,
+                to_execution_address: Address::repeat_byte(0x11),
+            },
+            signature,
+        };
+        let version = anchor.config.genesis_fork_version();
+        let set = bls_to_execution_change_signature_set(&anchor.state, &change, version);
+        let expected = external_set(&set);
+        let block = block_with_change(&anchor, change);
+        let genesis_ms = u128::from(anchor.genesis.genesis_time) * 1000;
+        let slot_ms = u128::from(anchor.config.slot_duration_ms());
+        let root = anchor.block_root();
+        let core = ChainCore::from_anchor(anchor.state, anchor.block, anchor.config)
+            .unwrap()
+            .with_clock(slot_start_clock(genesis_ms, slot_ms))
+            .with_payload_gate(PermitAll)
+            .with_payload_verified(root)
+            .with_import_store(ImportStore::memory_only());
+        let client = BlsClient::new(to.client.clone(), to.link.local());
+        let verify = Arc::new(Externals {
+            client: client.with_key_feeds(to.feeds.clone()),
+            calls: Mutex::default(),
+        });
+        let (outcome, _) = import_with(core, block.clone(), Arc::clone(&verify)).await;
+        let wanted = if valid {
+            Outcome::Committed {
+                block_root: block.message.tree_hash_root(),
+                state_root: block.message.state_root,
+            }
+        } else {
+            Outcome::Invalid(StfError::InvalidBlockSignature)
+        };
+        assert_eq!(outcome, wanted, "{what}");
+        let calls = verify.calls.lock().unwrap().clone();
+        let batch = calls.last().unwrap();
+        assert!(batch.len() > 1, "{what}: it is in the batch of the block");
+        let external: Vec<_> = calls.concat().into_iter().filter(is_external).collect();
+        assert_eq!(external, [expected], "{what}: no other signer is external");
+    }
+}
+
+/// The verify.v1 set of `set`, whose one signer has a key of its own.
+fn external_set(set: &SignatureSet) -> BlsSet {
+    let [SignerRef::Inline(key)] = set.signers() else {
+        panic!("one key of its own");
+    };
+    BlsSet {
+        signers: vec![Signer {
+            validator_index: 0,
+            inline_pubkey: key.to_vec(),
+            namespace: KeyNamespace::External as i32,
+            builder: None,
+        }],
+        signing_root: set.signing_root().to_vec(),
+        signature: set.signature().to_vec(),
     }
 }
 

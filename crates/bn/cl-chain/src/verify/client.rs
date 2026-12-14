@@ -57,15 +57,21 @@
 //! The caller gives each validator key inline. Beside the key feeds ([`BlsClient::with_key_feeds`]),
 //! the client takes out each key that the feed sends, before it counts the keys for the caps. A batch
 //! with another key inline is no verdict until cl-verify holds the registry.
+//!
+//! A key that the signed message carries, of a deposit or of a BLS-to-execution change, is in no registry. It
+//! goes as an external signer (`external_signer`), which the key feeds say nothing about. The client also
+//! gives the deposit verdicts ([`DepositVerifier`](crate::verify::deposits::DepositVerifier)): one for each
+//! set, as an invalid deposit proves nothing about the others.
 
 use crate::verify::key_feeds::{FeedStatus, KeyFeeds};
+use consensus_types::primitives::BLSPubkey;
 use ethswarm_proto::common::{ErrorCode, Hello};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ethswarm_proto::verify::{
     bls_result, verify_bls_request, verify_bls_response, verify_kzg_request, verify_kzg_response,
-    BlsSet, KzgCellProof, Signer, VerifyBlsRequest, VerifyBlsRequestBody, VerifyBlsResponse,
-    VerifyBlsResponseBody, VerifyKzgRequest, VerifyKzgRequestBody, VerifyKzgResponse,
-    VerifyKzgResponseBody, VerifyOrigin, VerifyStatus,
+    BlsResult, BlsSet, KeyNamespace, KzgCellProof, Signer, VerifyBlsRequest, VerifyBlsRequestBody,
+    VerifyBlsResponse, VerifyBlsResponseBody, VerifyKzgRequest, VerifyKzgRequestBody,
+    VerifyKzgResponse, VerifyKzgResponseBody, VerifyOrigin, VerifyStatus,
 };
 use ipc::deadline::{Calls, FenceMetrics, Ignored, Pending};
 use ipc::fence::{FencedRequest, FencedResult, ItemHash, RequestTag};
@@ -640,17 +646,58 @@ impl BlsClient {
         }
     }
 
-    /// Sends one request of `sets` and waits for its verdict until `deadline`. A request
-    /// without an answer by then, or whose call is dropped before its answer, closes its stream.
-    /// A call that sends nothing leaves the stream as it is.
-    async fn request(&self, sets: Vec<BlsSet>, deadline: Instant, unix_ms: u64) -> BlsOutcome {
+    /// `sets` as the requests that can go out now: without the keys that the feeds send, and within the
+    /// caps. `Err` if they cannot go out: no part of them does.
+    fn requests(&self, sets: Vec<BlsSet>) -> Result<Vec<Vec<BlsSet>>, String> {
+        let sets = match &self.feeds {
+            Some(feeds) => for_cache(sets, *feeds.status().borrow())?,
+            None => sets,
+        };
+        bls_requests(sets)
+    }
+
+    /// The outcome of each of `sets` by `deadline`, in order. A request without an answer leaves its own
+    /// sets without a verdict.
+    pub(crate) async fn verify_each(
+        &self,
+        sets: Vec<BlsSet>,
+        deadline: Instant,
+    ) -> Vec<BlsOutcome> {
+        let count = sets.len();
+        let requests = match self.requests(sets) {
+            Ok(requests) => requests,
+            Err(why) => return vec![BlsOutcome::NoVerdict(why); count],
+        };
+        let unix_ms = unix_deadline(deadline);
+        let mut outcomes = Vec::with_capacity(count);
+        for sets in requests {
+            let asked = sets.len();
+            match self.request(sets, deadline, unix_ms).await {
+                Ok(body) => outcomes.extend(body.results.iter().map(set_outcome)),
+                Err(why) => {
+                    outcomes.extend(std::iter::repeat_n(BlsOutcome::NoVerdict(why), asked));
+                }
+            }
+        }
+        outcomes
+    }
+
+    /// Sends one request of `sets` and waits for its answer until `deadline`: one result for each set,
+    /// as its fences prove. `Err` says why there is none. A request without an answer by then, or whose
+    /// call is dropped before its answer, closes its stream. A call that sends nothing leaves the stream
+    /// as it is.
+    async fn request(
+        &self,
+        sets: Vec<BlsSet>,
+        deadline: Instant,
+        unix_ms: u64,
+    ) -> Result<VerifyBlsResponseBody, String> {
         if Instant::now() >= deadline {
-            return BlsOutcome::NoVerdict(LATE.into());
+            return Err(LATE.into());
         }
         let link = match tokio::time::timeout_at(deadline, self.streams.live()).await {
-            Ok(Ok(link)) => link,
-            Ok(Err(why)) => return BlsOutcome::NoVerdict(why),
-            Err(_) => return BlsOutcome::NoVerdict(LATE.into()),
+            Ok(link) => link?,
+            Err(_) => return Err(LATE.into()),
         };
         let build = |tag: RequestTag| {
             let body = VerifyBlsRequestBody {
@@ -667,10 +714,10 @@ impl BlsClient {
             (request, hashes)
         };
         // Not sent: the call holds no id, so there is no request on the stream to close it for.
-        let pending = match link.send(build, deadline, Box::new(())).await {
-            Ok(pending) => pending,
-            Err(failure) => return BlsOutcome::NoVerdict(failure.why()),
-        };
+        let pending = link
+            .send(build, deadline, Box::new(()))
+            .await
+            .map_err(Failure::why)?;
         // The request is on the stream from here, with no await before: until it is settled,
         // a drop or a late answer closes the stream.
         let mut unsettled = Unsettled {
@@ -678,15 +725,11 @@ impl BlsClient {
             link: &link,
             settled: false,
         };
-        let outcome = match answer::<Bls>(pending, deadline).await {
-            Ok(body) => bls_outcome(&body),
-            // `unsettled` closes the stream on its drop.
-            Err(Failure::Late) => return BlsOutcome::NoVerdict(LATE.into()),
-            // The stream ended: there is no request on it to wait for.
-            Err(Failure::Other(why)) => BlsOutcome::NoVerdict(why),
-        };
-        unsettled.settled = true;
-        outcome
+        let answer = answer::<Bls>(pending, deadline).await;
+        // A late one is not settled: `unsettled` closes the stream on its drop. After any other failure the
+        // stream has ended, and there is no request on it to wait for.
+        unsettled.settled = !matches!(answer, Err(Failure::Late));
+        answer.map_err(Failure::why)
     }
 }
 
@@ -709,24 +752,39 @@ impl Drop for Unsettled<'_> {
 
 impl BlsVerifier for BlsClient {
     async fn verify_sets(&self, sets: Vec<BlsSet>, deadline: Instant) -> BlsOutcome {
-        let sets = match &self.feeds {
-            Some(feeds) => for_cache(sets, *feeds.status().borrow()),
-            None => Ok(sets),
-        };
-        let requests = match sets.and_then(bls_requests) {
+        let requests = match self.requests(sets) {
             Ok(requests) => requests,
             Err(why) => return BlsOutcome::NoVerdict(why),
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        let left_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
-        let unix_ms = now_unix_ms().saturating_add(left_ms);
+        let unix_ms = unix_deadline(deadline);
         for sets in requests {
-            let outcome = self.request(sets, deadline, unix_ms).await;
+            let outcome = match self.request(sets, deadline, unix_ms).await {
+                Ok(body) => bls_outcome(&body),
+                Err(why) => BlsOutcome::NoVerdict(why),
+            };
             if outcome != BlsOutcome::Valid {
                 return outcome;
             }
         }
         BlsOutcome::Valid
+    }
+}
+
+/// `deadline` on the wall clock, in Unix milliseconds.
+fn unix_deadline(deadline: Instant) -> u64 {
+    let left = deadline.saturating_duration_since(Instant::now());
+    now_unix_ms().saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The signer of a key that the signed message itself carries: of a deposit or of a BLS-to-execution
+/// change. Never for a signer that the spec names by an index (verify.v1 `Signer`): its key goes through
+/// the cache and the inline rules.
+pub(crate) fn external_signer(pubkey: &BLSPubkey) -> Signer {
+    Signer {
+        validator_index: 0,
+        inline_pubkey: pubkey.to_vec(),
+        namespace: KeyNamespace::External as i32,
+        builder: None,
     }
 }
 
@@ -769,7 +827,8 @@ impl Load {
     }
 }
 
-/// A validator signer with an inline key, or a builder signer marked inline.
+/// A signer that counts against the inline cap: a validator with an inline key, an external key, or a builder
+/// marked inline.
 fn is_inline(signer: &Signer) -> bool {
     !signer.inline_pubkey.is_empty() || signer.builder.as_ref().is_some_and(|b| b.inline)
 }
@@ -778,10 +837,11 @@ fn is_inline(signer: &Signer) -> bool {
 /// inline bound). An index of the registry that was fed goes without its key: until cl-verify holds it,
 /// the answer is `UNKNOWN_INDEX`, no verdict. `Err` if a key must go inline while cl-verify does not
 /// hold the registry, as it can be restoring its cache. A builder key needs nothing here: cl-verify
-/// compares it with the one it holds.
+/// compares it with the one it holds. An external key stays too: it is in no registry.
 fn for_cache(mut sets: Vec<BlsSet>, feed: FeedStatus) -> Result<Vec<BlsSet>, String> {
-    let keys = sets.iter_mut().flat_map(|set| &mut set.signers);
-    for signer in keys.filter(|signer| !signer.inline_pubkey.is_empty()) {
+    let signers = sets.iter_mut().flat_map(|set| &mut set.signers);
+    let validators = signers.filter(|s| s.namespace == KeyNamespace::Validator as i32);
+    for signer in validators.filter(|signer| !signer.inline_pubkey.is_empty()) {
         if signer.validator_index < feed.validators {
             signer.inline_pubkey.clear();
         } else if !feed.validators_held {
@@ -834,23 +894,31 @@ fn bls_outcome(body: &VerifyBlsResponseBody) -> BlsOutcome {
         outcome = BlsOutcome::NoVerdict("no results".into());
     }
     for result in &body.results {
-        let status = match result.result {
-            Some(bls_result::Result::Status(status)) => VerifyStatus::try_from(status).ok(),
-            _ => None,
-        };
-        match status {
-            Some(VerifyStatus::Valid) => {}
-            Some(VerifyStatus::Invalid | VerifyStatus::DecodeError) => return BlsOutcome::Invalid,
-            _ => {
-                if status == Some(VerifyStatus::Unspecified) {
-                    tracing::warn!("contract violation: VERIFY_STATUS_UNSPECIFIED from cl-verify");
-                }
-                outcome =
-                    BlsOutcome::NoVerdict(format!("a set has no verdict: {:?}", result.result));
-            }
+        match set_outcome(result) {
+            BlsOutcome::Valid => {}
+            BlsOutcome::Invalid => return BlsOutcome::Invalid,
+            none => outcome = none,
         }
     }
     outcome
+}
+
+/// The outcome of one set.
+fn set_outcome(result: &BlsResult) -> BlsOutcome {
+    let status = match result.result {
+        Some(bls_result::Result::Status(status)) => VerifyStatus::try_from(status).ok(),
+        _ => None,
+    };
+    match status {
+        Some(VerifyStatus::Valid) => BlsOutcome::Valid,
+        Some(VerifyStatus::Invalid | VerifyStatus::DecodeError) => BlsOutcome::Invalid,
+        _ => {
+            if status == Some(VerifyStatus::Unspecified) {
+                tracing::warn!("contract violation: VERIFY_STATUS_UNSPECIFIED from cl-verify");
+            }
+            BlsOutcome::NoVerdict(format!("a set has no verdict: {:?}", result.result))
+        }
+    }
 }
 
 impl<M: Method> Streams<M> {

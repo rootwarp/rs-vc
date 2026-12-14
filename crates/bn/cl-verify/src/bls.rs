@@ -5,7 +5,9 @@
 //! builders); only a [`ResolvedKey`] reaches BLS, and a [`PreparedSet`] can only be built from
 //! resolved keys plus a [`ValidatedSignature`]. A builder signer resolves from the cache only if
 //! the cached entry has the signer's key version AND its full 48-byte key; the key never comes
-//! from the validator cache, and a validator never from the builder cache. The whole batch is
+//! from the validator cache, and a validator never from the builder cache. An external signer (a
+//! deposit or a BLS-to-execution change) carries a key of no registry: it is decoded and
+//! validated for its set only, with no cache read or written. The whole batch is
 //! then checked with one random-linear-combination multi-pairing using non-zero 64-bit scalars.
 //! If the batch fails, each set is re-checked on its own so one bad set never changes the verdict
 //! of another.
@@ -13,8 +15,10 @@
 //! Per-item outcomes before BLS: an unknown index (or a builder with no matching cached entry and
 //! no inline key) is `UNKNOWN_INDEX` (IGNORE); a signer of an unknown namespace is an `err` with
 //! `ERROR_CODE_VERSION_MISMATCH` (IGNORE, nothing in the set decoded); an inline key for a cached
-//! validator index, or a key that is not a valid 48-byte compressed key, is an `err` with
-//! `ERROR_CODE_CONTRACT_VIOLATION` (IGNORE); a signing root that is not 32 bytes or a signature
+//! validator index, or an inline key that is not a valid 48-byte compressed key, is an `err` with
+//! `ERROR_CODE_CONTRACT_VIOLATION` (IGNORE); an external key that fails `KeyValidate` is `INVALID`,
+//! as it comes from a peer and not from cl-chain, and one that is not 48 bytes is a contract
+//! violation; a signing root that is not 32 bytes or a signature
 //! that is not a 96-byte compressed, subgroup-checked G2 point is `DECODE_ERROR`. Request-shape
 //! violations (a set without signers, an inline key on gossip, the caps) fail the stream in
 //! [`crate::caps::check_bls`] before this module runs; the per-item handling of the first two here
@@ -453,6 +457,8 @@ struct DecodedSet {
 enum DecodedSigner {
     Validator(Signer<PublicKey>),
     Builder(BuilderSigner<PublicKey>),
+    /// A key of no registry.
+    External(PublicKey),
 }
 
 /// Decodes and resolves one set. The `Err` side is the set's final result (never VALID).
@@ -488,6 +494,16 @@ fn decode_set(set: &BlsSet) -> Result<DecodedSet, BlsResult> {
             &format!("unknown KeyNamespace {}", unknown.namespace),
         ));
     }
+    // The shape of an external signer comes before the signature: a DECODE_ERROR would hide it.
+    let is_external = |s: &&WireSigner| s.namespace == KeyNamespace::External as i32;
+    if let Some(external) = set.signers.iter().find(is_external) {
+        if set.signers.len() > 1 {
+            return Err(violation("an external signer beside another signer"));
+        }
+        if external.inline_pubkey.len() != PUBKEY_BYTES {
+            return Err(violation("external pubkey is not 48 bytes"));
+        }
+    }
     let signing_root: [u8; 32] = set
         .signing_root
         .as_slice()
@@ -522,9 +538,10 @@ fn resolve_set(
         .ok_or_else(|| status(VerifyStatus::DecodeError))
 }
 
-/// The wire signer in its namespace. A key comes from cl-chain, not from a peer, so one that is
-/// not a valid 48-byte compressed key is a contract violation, and so is a signer whose fields do
-/// not fit its namespace (the request-shape check in [`crate::caps`] refuses those first).
+/// The wire signer in its namespace. The key of a registry comes from cl-chain, not from a peer, so
+/// one that is not a valid 48-byte compressed key is a contract violation, and so is a signer whose
+/// fields do not fit its namespace (the request-shape check in [`crate::caps`] refuses those first).
+/// An external key comes from a peer: one that fails `KeyValidate` is `INVALID`.
 fn decode_signer(s: &WireSigner) -> Result<DecodedSigner, BlsResult> {
     match (KeyNamespace::try_from(s.namespace), &s.builder) {
         (Ok(KeyNamespace::Validator), None) => decode_validator(s).map(DecodedSigner::Validator),
@@ -532,6 +549,11 @@ fn decode_signer(s: &WireSigner) -> Result<DecodedSigner, BlsResult> {
             if s.validator_index == 0 && s.inline_pubkey.is_empty() =>
         {
             decode_builder(b).map(DecodedSigner::Builder)
+        }
+        (Ok(KeyNamespace::External), None) if s.validator_index == 0 => {
+            decode_pubkey(&s.inline_pubkey)
+                .map(DecodedSigner::External)
+                .ok_or_else(|| status(VerifyStatus::Invalid))
         }
         (Ok(KeyNamespace::Unspecified), _) => Err(violation("KEY_NAMESPACE_UNSPECIFIED")),
         (Ok(_), _) => Err(violation("signer fields do not fit its KeyNamespace")),
@@ -586,6 +608,7 @@ fn resolve_signer<'a>(
     let resolution = match signer {
         DecodedSigner::Validator(s) => snapshot.validators.resolve_signer(s, origin),
         DecodedSigner::Builder(b) => snapshot.builders.resolve_signer(b, origin),
+        DecodedSigner::External(key) => return Ok(ResolvedKey::external(key)),
     };
     match resolution {
         Resolution::Resolved(key) => Ok(key),
@@ -1365,6 +1388,40 @@ mod tests {
             vec![Err(ErrorCode::VersionMismatch), Ok(VerifyStatus::Valid)]
         );
         assert_eq!(counting.0.load(Ordering::SeqCst), 1);
+    }
+
+    /// The second line of defence for a direct caller: no mixed or misnamed external set reaches BLS.
+    #[test]
+    fn a_misused_external_signer_is_a_per_item_violation() {
+        let c = cache(2);
+        let external = WireSigner {
+            namespace: KeyNamespace::External as i32,
+            ..inline(0)
+        };
+        let alone = signed(vec![external.clone()], &[0], 1);
+        let mixed = signed(vec![external.clone(), signer(1)], &[0, 1], 2);
+        let with_index = signed(
+            vec![WireSigner {
+                validator_index: 1,
+                ..external
+            }],
+            &[0],
+            3,
+        );
+        for origin in [Origin::Gossip, Origin::Import] {
+            assert_eq!(
+                run_from(
+                    &[alone.clone(), mixed.clone(), with_index.clone()],
+                    origin,
+                    &c
+                ),
+                vec![
+                    Ok(VerifyStatus::Valid),
+                    Err(ErrorCode::ContractViolation),
+                    Err(ErrorCode::ContractViolation)
+                ]
+            );
+        }
     }
 
     #[test]

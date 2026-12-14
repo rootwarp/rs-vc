@@ -19,7 +19,8 @@ import "ethswarm/common/v1/error.proto";
 // (gossip never carries one; see Signer). Such an
 // index with no inline pubkey yields VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE (or retry), never ACCEPT.
 // A lagging cache can therefore only be missing entries, never wrong. Inline keys are used for that
-// call only and never enter the cache. The cache is append-only: a gap, an overlap or a changed key for
+// call only and never enter the cache. An external key (KEY_NAMESPACE_EXTERNAL) has no index and never
+// enters a cache either. The cache is append-only: a gap, an overlap or a changed key for
 // a cached index is rejected (ERROR_CODE_CONTRACT_VIOLATION on PubkeyFeed), so a cached index is never re-keyed.
 // Restart: cl-verify may load an on-disk snapshot of the cache. Any header, length or root mismatch means
 // rebuild from index 0 via PubkeyFeed, never trust; the high_water it reports covers verified entries only.
@@ -31,11 +32,14 @@ import "ethswarm/common/v1/error.proto";
 // is a packing cap, not a hard limit: a request of exactly one set may exceed it (e.g. one Electra
 // on-chain aggregate with more than 1,024 inline signers after a cache rebuild), and cl-verify MUST
 // accept that request. A request of more than one set whose sets together carry more than 1,024 inline
-// pubkeys is ERROR_CODE_CONTRACT_VIOLATION.
+// pubkeys is ERROR_CODE_CONTRACT_VIOLATION. On import, an external key counts as one inline pubkey of this
+// cap, as cl-verify decodes it too. The gossip cap of 0 is not about it: it has no registry index.
 // Inline bound: cl-chain sends a signer inline only if validator_index >= max(acked, sent), where acked
 // is the last PubkeyFeedResponseBody.high_water and sent the end of the feed range cl-chain has sent.
 // Indices below that bound go without an inline pubkey; if their append has not landed yet they get a
 // transient VERIFY_STATUS_UNKNOWN_INDEX -> IGNORE and retry.
+// The inline bound and the restart, hold-back and range rules below are about validator indices. An external
+// key has none: cl-chain sends it at any time, a restore included, and it holds no feed range back.
 // Restart: after either side (re)starts, cl-chain sends NO inline signers until a PubkeyFeedResponseBody
 // on the new feed stream reports high_water >= the finalized_registry.len cl-chain announced on that
 // stream's first frame (the restore-complete reply; see Restore at PubkeyFeedRequestBody). Earlier replies
@@ -122,13 +126,13 @@ enum VerifyStatus {
 enum VerifyOrigin {
   // Contract violation if sent.
   VERIFY_ORIGIN_UNSPECIFIED = 0;
-  // Gossip validation: no signer may carry an inline pubkey.
+  // Gossip validation: no validator or builder signer may carry an inline pubkey.
   VERIFY_ORIGIN_GOSSIP = 1;
   // Block or batch import: inline pubkeys at or past the cache high-water mark, 1,024 packing cap.
   VERIFY_ORIGIN_IMPORT = 2;
 }
 
-// The key registry that a signer or a key feed frame belongs to. Each namespace has its own cache in
+// The key registry that a signer or a key feed frame belongs to. Each registry has its own cache in
 // cl-verify, so an index of one namespace never resolves to a key of the other.
 enum KeyNamespace {
   // Contract violation if sent.
@@ -137,22 +141,44 @@ enum KeyNamespace {
   KEY_NAMESPACE_VALIDATOR = 1;
   // state.builders (Gloas): the builder registry that BuilderKeyFeed feeds. It is not append-only.
   KEY_NAMESPACE_BUILDER = 2;
+  // No registry: the signed message itself carries the key (see Signer). No cache and no feed.
+  KEY_NAMESPACE_EXTERNAL = 3;
 }
 
-// One signer of a BlsSet, in the registry that namespace names.
+// One signer of a BlsSet, in the registry that namespace names, or with an external key.
 // namespace is required: KEY_NAMESPACE_UNSPECIFIED (0) fails the call or stream with
 // ERROR_CODE_CONTRACT_VIOLATION (a request-shape rule). A signer with an unknown non-zero namespace is
 // IGNOREd: its set gets an err with ERROR_CODE_VERSION_MISMATCH, nothing in it is decoded and it is
 // never VALID.
 // KEY_NAMESPACE_VALIDATOR: validator_index and inline_pubkey as below; builder must be unset.
 // KEY_NAMESPACE_BUILDER: builder is required, validator_index must be 0 and inline_pubkey empty.
+// KEY_NAMESPACE_EXTERNAL: inline_pubkey is the key, validator_index must be 0 and builder unset, and the
+// signer is the only one of its set.
 // Anything else is ERROR_CODE_CONTRACT_VIOLATION (a request-shape rule).
-// A key carried by the message itself with no registry index (deposits, BLS-to-execution-change
-// withdrawal keys) must not be sent as a Signer of either namespace.
+//
+// External key: a key that the signed message itself carries and that has no registry index. cl-chain sends
+// it for these signatures only, on either origin:
+// - a deposit (is_valid_deposit_signature: DepositMessage.pubkey, also of a builder deposit);
+// - a BLS-to-execution change (process_bls_to_execution_change: from_bls_pubkey).
+// cl-chain MUST NOT send it for a signer that the spec names by a validator or a builder index, also not for
+// one that cl-verify does not hold yet: such a key goes as KEY_NAMESPACE_VALIDATOR or KEY_NAMESPACE_BUILDER,
+// under the cache, gossip and inline-bound rules. VERIFY_STATUS_VALID says only that this key signed
+// signing_root. It says nothing about a registry.
+// - cl-verify uses the key for this set only, and adds it to no cache.
+// - The key comes from a peer, so 48 bytes that do not decode or that fail KeyValidate (infinity, off the
+//   curve, off the subgroup) are VERIFY_STATUS_INVALID for the set, as bls.Verify is false, and never a
+//   contract violation. The other sets of the request keep their verdicts. cl-chain then skips the deposit,
+//   or refuses the block or the message with the change.
+// - The key must be alone in its set because it has no proof of possession: in an aggregate it could cancel
+//   the key of another signer.
+// - A cl-verify that does not know the namespace answers ERROR_CODE_VERSION_MISMATCH for the set: no verdict,
+//   IGNORE. The key uses a field that such a build knows, so the item_hash of both sides is the same.
 message Signer {
   uint64 validator_index = 1;
-  // 48 bytes compressed G1. KEY_NAMESPACE_VALIDATOR only.
-  // The rules depend on the request's VerifyBlsRequestBody.origin.
+  // 48 bytes compressed G1. KEY_NAMESPACE_VALIDATOR and KEY_NAMESPACE_EXTERNAL only.
+  // KEY_NAMESPACE_EXTERNAL: required on both origins. Another length, 0 included, is a shape error and not a
+  //   bad key: ERROR_CODE_CONTRACT_VIOLATION for the set, before anything in the set is decoded.
+  // KEY_NAMESPACE_VALIDATOR: the rules depend on the request's VerifyBlsRequestBody.origin.
   // Gossip: always empty; a non-empty inline_pubkey is ERROR_CODE_CONTRACT_VIOLATION.
   // Import: required iff validator_index >= the cache high-water mark (unfinalized); empty otherwise.
   //   Empty at or past the mark yields VERIFY_STATUS_UNKNOWN_INDEX. Non-empty for a cached (finalized)
@@ -228,6 +254,7 @@ message VerifyBlsRequestBody {
   // The path every set in this request serves; one origin per request, as the inline cap is per request.
   // VERIFY_ORIGIN_UNSPECIFIED (0) is ERROR_CODE_CONTRACT_VIOLATION, like every enum. An unknown non-zero
   // value is IGNOREd: no BLS work, and no set is reported VALID.
+  // An external key is allowed on both origins. For the validator signers:
   // VERIFY_ORIGIN_GOSSIP: every signer with a non-empty inline_pubkey is ERROR_CODE_CONTRACT_VIOLATION.
   // VERIFY_ORIGIN_IMPORT: inline_pubkey is required iff validator_index >= the cache high-water mark (a
   //   cached index with one is ERROR_CODE_CONTRACT_VIOLATION), and the 1,024 inline packing cap applies.
@@ -477,9 +504,9 @@ message BuilderKeyEntry {
 }
 
 message BuilderKeyFeedRequestBody {
-  // Must be KEY_NAMESPACE_BUILDER. KEY_NAMESPACE_UNSPECIFIED (0) and KEY_NAMESPACE_VALIDATOR are
-  // ERROR_CODE_CONTRACT_VIOLATION. An unknown non-zero value is IGNOREd: the frame is not decoded or
-  // applied, and the reply carries ERROR_CODE_VERSION_MISMATCH.
+  // Must be KEY_NAMESPACE_BUILDER. KEY_NAMESPACE_UNSPECIFIED (0), KEY_NAMESPACE_VALIDATOR and
+  // KEY_NAMESPACE_EXTERNAL are ERROR_CODE_CONTRACT_VIOLATION. An unknown non-zero value is IGNOREd: the
+  // frame is not decoded or applied, and the reply carries ERROR_CODE_VERSION_MISMATCH.
   KeyNamespace namespace = 1;
   // At most cl-verify's high-water mark; a gap is ERROR_CODE_CONTRACT_VIOLATION.
   uint64 start_index = 2;

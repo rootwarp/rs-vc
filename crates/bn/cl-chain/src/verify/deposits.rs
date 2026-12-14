@@ -8,9 +8,9 @@
 //! that cache: it never waits for cl-verify on a deposit.
 //!
 //! - A key that fails `KeyValidate` (the identity, off the curve, off the subgroup) or a
-//!   signature that does not decode is `false`, as `bls.Verify` says. cl-chain finds it itself
-//!   and sends no request: cl-verify would refuse the key, which is no verdict. This is point
-//!   decoding, not a signature check.
+//!   signature that does not decode is `false`, as `bls.Verify` says. cl-verify says the same, but
+//!   cl-chain finds it itself and sends no request: anyone can make such a deposit, and its verdict
+//!   must not wait for cl-verify. This is point decoding, not a signature check.
 //! - An INVALID verdict is `false` too. The spec then skips the deposit: the block stays valid.
 //! - No verdict (a timeout, an overload, an unavailable cl-verify) is missing, and is not kept.
 //!   A transition that needs it is IGNORE. The next import asks again.
@@ -19,15 +19,15 @@
 //! signing root, which commits to the deposit message and its key, with the signature: a VALID
 //! verdict must not answer for another signature on the same message.
 //!
-//! **No production verifier yet.** A deposit key has no registry index, and verify.v1 forbids it
-//! in a `Signer` of either namespace (`proto/ethswarm/verify/v1/verify.proto`). Issue #1626 adds
-//! the shape. Until a verify.v1 client implements [`DepositVerifier`], a block that needs the
-//! verdict of a well-formed deposit is IGNORE, as before.
+//! The production [`DepositVerifier`] is the [`BlsClient`] of the import. A deposit key has no registry
+//! index, so it goes to cl-verify as an external signer (`proto/ethswarm/verify/v1/verify.proto`). A
+//! cl-verify that does not know that signer gives no verdict.
 
-use crate::verify::client::{BlsOutcome, MAX_BLS_SETS};
+use crate::verify::client::{external_signer, BlsClient, BlsOutcome, MAX_BLS_SETS};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{BLSSignature, Root, Version};
 use crypto_bls::{PublicKey, Signature};
+use ethswarm_proto::verify::BlsSet;
 use state_transition::accessors::is_builder_withdrawal_credential;
 use state_transition::per_block::builder::builder_deposit_signature_set;
 use state_transition::per_epoch::pending_deposit_signature_sets;
@@ -57,6 +57,33 @@ pub trait DepositVerifier: Send + Sync {
         sets: Vec<SignatureSet>,
         deadline: Instant,
     ) -> DepositVerdictsFuture<'_>;
+}
+
+impl DepositVerifier for BlsClient {
+    fn verify_deposits(
+        &self,
+        sets: Vec<SignatureSet>,
+        deadline: Instant,
+    ) -> DepositVerdictsFuture<'_> {
+        Box::pin(async move {
+            match sets.iter().map(deposit_set).collect() {
+                Some(wire) => self.verify_each(wire, deadline).await,
+                None => vec![BlsOutcome::NoVerdict("a set is not of a deposit".into()); sets.len()],
+            }
+        })
+    }
+}
+
+/// The verify.v1 set of a deposit. `None` if its signer is not one key of its own.
+fn deposit_set(set: &SignatureSet) -> Option<BlsSet> {
+    let [SignerRef::Inline(key)] = set.signers() else {
+        return None;
+    };
+    Some(BlsSet {
+        signers: vec![external_signer(key)],
+        signing_root: set.signing_root().to_vec(),
+        signature: set.signature().to_vec(),
+    })
 }
 
 /// Each deposit signature set that the import of `block` can ask a verdict for, from `state`, the

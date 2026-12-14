@@ -62,10 +62,14 @@ pub enum CapError {
     UnspecifiedOrigin,
     #[error("set {set} has a signer with KEY_NAMESPACE_UNSPECIFIED")]
     UnspecifiedNamespace { set: usize },
-    /// A validator signer with a `builder`, or a builder signer without one or with a
-    /// `validator_index` or an `inline_pubkey`.
+    /// A validator signer with a `builder`, a builder signer without one or with a
+    /// `validator_index` or an `inline_pubkey`, or an external signer with a `builder` or a
+    /// `validator_index`.
     #[error("set {set} has a signer whose fields do not fit its KeyNamespace")]
     SignerShape { set: usize },
+    /// An external key has no proof of possession, so it never goes into an aggregate.
+    #[error("set {set} has an external signer beside another signer")]
+    ExternalNotAlone { set: usize },
     #[error("{got} inline pubkeys across the sets of one import request exceed the cap of {max}")]
     TooManyInlineKeys { got: usize, max: usize },
     /// The spec's empty batch is vacuously true; an empty request would read as ACCEPT with no
@@ -88,9 +92,9 @@ impl CapError {
 
 /// Request-shape checks for VerifyBls: set count, at least one and at most
 /// [`MAX_SIGNERS_PER_SET`] signers per set, [`MAX_SIGNERS_PER_REQUEST`] in all, a zero origin, a
-/// zero signer namespace, signer fields that do not fit their namespace, any inline key (validator
-/// or builder) on gossip, and the import inline packing cap over both namespaces (which a request
-/// of exactly one set may exceed). Each fails the stream with `ERROR_CODE_CONTRACT_VIOLATION`, and
+/// zero signer namespace, signer fields that do not fit their namespace, an external signer that is
+/// not alone in its set, any inline key (validator or builder) on gossip, and the import inline
+/// packing cap over all namespaces (which a request of exactly one set may exceed). Each fails the stream with `ERROR_CODE_CONTRACT_VIOLATION`, and
 /// the server runs these before the deadline check, so a malformed request is reported even when
 /// its deadline is 0 or past. An unknown non-zero origin or signer namespace passes here; the
 /// verifier IGNOREs it without BLS work.
@@ -111,6 +115,9 @@ pub fn check_bls(body: &VerifyBlsRequestBody) -> Result<(), CapError> {
         }
         for signer in &s.signers {
             check_signer(signer, set)?;
+        }
+        if got > 1 && s.signers.iter().any(is_external) {
+            return Err(CapError::ExternalNotAlone { set });
         }
         if gossip && s.signers.iter().any(is_inline) {
             return Err(CapError::InlineOnGossip { set });
@@ -138,7 +145,7 @@ pub fn check_bls(body: &VerifyBlsRequestBody) -> Result<(), CapError> {
             .sets
             .iter()
             .flat_map(|s| &s.signers)
-            .filter(|s| is_inline(s))
+            .filter(|s| is_inline(s) || is_external(s))
             .count();
         if inline > MAX_INLINE_KEYS_PER_BATCH {
             return Err(CapError::TooManyInlineKeys {
@@ -161,6 +168,8 @@ fn check_signer(signer: &Signer, set: usize) -> Result<(), CapError> {
                 && signer.validator_index == 0
                 && signer.inline_pubkey.is_empty()
         }
+        // The length of the key is checked per set, in `crate::bls`.
+        Ok(KeyNamespace::External) => signer.builder.is_none() && signer.validator_index == 0,
         Err(_) => true,
     };
     if fits {
@@ -170,15 +179,20 @@ fn check_signer(signer: &Signer, set: usize) -> Result<(), CapError> {
     }
 }
 
-/// Whether a signer carries an inline key: a validator `inline_pubkey`, or a builder marked
-/// `inline`. A signer of an unknown namespace never does: its set is IGNOREd without decoding,
+/// Whether a registry signer carries its key inline: a validator `inline_pubkey`, or a builder marked
+/// `inline`. An external key is not inline: no registry has it, so gossip takes it ([`is_external`]). A signer of an unknown namespace never does: its set is IGNOREd without decoding,
 /// so its fields neither fail a gossip request nor count against the inline cap.
 fn is_inline(signer: &Signer) -> bool {
     match KeyNamespace::try_from(signer.namespace) {
         Ok(KeyNamespace::Validator) => !signer.inline_pubkey.is_empty(),
         Ok(KeyNamespace::Builder) => signer.builder.as_ref().is_some_and(|b| b.inline),
-        Ok(KeyNamespace::Unspecified) | Err(_) => false,
+        Ok(KeyNamespace::Unspecified | KeyNamespace::External) | Err(_) => false,
     }
+}
+
+/// Whether a signer has a key of no registry.
+fn is_external(signer: &Signer) -> bool {
+    signer.namespace == KeyNamespace::External as i32
 }
 
 /// Most cells one KZG request may carry: every column of one block at the largest blob count in
@@ -463,6 +477,35 @@ mod tests {
             ],
             VerifyOrigin::Import,
         );
+        assert_eq!(
+            check_bls(&over),
+            Err(CapError::TooManyInlineKeys {
+                got: cap + 1,
+                max: cap
+            })
+        );
+    }
+
+    /// An external key is no inline key of a registry, so gossip takes it. It costs a decode, so it
+    /// counts against the import cap.
+    #[test]
+    fn an_external_key_is_fine_on_gossip_and_counts_against_the_import_cap() {
+        let external = || {
+            set_of(vec![Signer {
+                inline_pubkey: vec![3; 48],
+                namespace: KeyNamespace::External as i32,
+                ..Signer::default()
+            }])
+        };
+        let gossip = with_sets(vec![external(); MAX_BLS_SETS], VerifyOrigin::Gossip);
+        assert_eq!(check_bls(&gossip), Ok(()));
+        let cap = MAX_INLINE_KEYS_PER_BATCH;
+        let at = with_sets(
+            vec![signers(cap - 1, true), external()],
+            VerifyOrigin::Import,
+        );
+        assert_eq!(check_bls(&at), Ok(()));
+        let over = with_sets(vec![signers(cap, true), external()], VerifyOrigin::Import);
         assert_eq!(
             check_bls(&over),
             Err(CapError::TooManyInlineKeys {

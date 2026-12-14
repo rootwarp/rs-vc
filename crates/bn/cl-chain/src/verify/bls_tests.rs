@@ -3,10 +3,13 @@
 
 use super::*;
 use crate::testing::{ClVerify, Stub, StubVerify};
+use crate::verify::deposits::DepositVerifier;
+use consensus_types::primitives::Root;
 use ethswarm_proto::common::Error as WireError;
 use ethswarm_proto::verify::{
     bls_result, BlsResult, BlsSet, KeyNamespace, Signer, VerifyBlsResponseBody,
 };
+use state_transition::{SignatureSet, SignerRef};
 
 /// A set of `signers` validator signers. Each signer carries a key inline if `inline` is true.
 fn set(signers: u64, inline: bool) -> BlsSet {
@@ -422,4 +425,148 @@ async fn a_gossip_client_sends_the_gossip_origin() {
             "{why}: {outcome:?}"
         );
     }
+}
+
+/// bls12-381-tests v0.1.2: the key, the message and the signature of
+/// `verify_valid_case_195246ee3bd3b6ec`, and the signature of `verify_wrong_pubkey_case_195246ee3bd3b6ec`,
+/// which is not of this key.
+const KAT_KEY: &str = "b53d21a4cfd562c469cc81514d4ce5a6b577d8403d32a394dc265dd190b47fa9\
+                       f829fdd7963afdf972e5e77854051f6f";
+const KAT_MESSAGE: [u8; 32] = [0xab; 32];
+const KAT_SIGNATURE: &str = "ae82747ddeefe4fd64cf9cedb9b04ae3e8a43420cd255e3c7cd06a8d88b7c7f8\
+                             638543719981c5d16fa3527c468c25f0026704a6951bde891360c7e8d12ddee0\
+                             559004ccdbe6046b55bae1b257ee97f7cdb955773d7cf29adf3ccbb9975e4eb9";
+const KAT_OTHER_SIGNATURE: &str =
+    "9674e2228034527f4c083206032b020310face156d4a4685e2fcaec2f6f3665a\
+     a635d90347b6ce124eb879266b1e801d185de36a0a289b85e9039662634f2eea\
+     1e02e670bc7ab849d006a70b2f93b84597558a05b879c8d445f387a5d5b653df";
+
+/// A deposit set with the key of the valid case.
+fn deposit(signature: &str) -> SignatureSet {
+    let key = hex::decode(KAT_KEY).unwrap().try_into().unwrap();
+    deposit_of(SignerRef::Inline(key), signature)
+}
+
+fn deposit_of(signer: SignerRef, signature: &str) -> SignatureSet {
+    let signature = hex::decode(signature).unwrap().try_into().unwrap();
+    SignatureSet::single(signer, Root::from(KAT_MESSAGE), signature)
+}
+
+fn external() -> BlsSet {
+    let mut one = set(1, true);
+    one.signers[0].namespace = KeyNamespace::External as i32;
+    one
+}
+
+/// The key of an external signer has no index, so the key feeds say nothing about it. Its
+/// `validator_index` of 0 must not read as validator 0, whose key was fed.
+#[test]
+fn an_external_key_stays_whatever_the_key_feeds_sent() {
+    for (validators, validators_held) in [(0, false), (2, false), (2, true)] {
+        let status = FeedStatus {
+            validators,
+            validators_held,
+            builders_held: false,
+        };
+        let sent = for_cache(vec![external()], status);
+        assert_eq!(sent, Ok(vec![external()]), "{status:?}");
+    }
+}
+
+/// cl-verify counts an external key against the inline cap, so the split must too.
+#[test]
+fn external_keys_split_with_the_inline_keys() {
+    let sets = vec![set(1_023, true), external(), external()];
+    assert_eq!(sizes(&bls_requests(sets).unwrap()), vec![2, 1]);
+}
+
+/// `BlsSet` and `Signer` as a cl-verify from before the external key has them.
+mod before {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct BlsSet {
+        #[prost(message, repeated, tag = "1")]
+        pub signers: Vec<Signer>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub signing_root: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub signature: Vec<u8>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Signer {
+        #[prost(uint64, tag = "1")]
+        pub validator_index: u64,
+        #[prost(bytes = "vec", tag = "2")]
+        pub inline_pubkey: Vec<u8>,
+        #[prost(int32, tag = "3")]
+        pub namespace: i32,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub builder: Option<Vec<u8>>,
+    }
+}
+
+/// An old cl-verify answers an external set with VERSION_MISMATCH. The fence of that answer has the
+/// hash of the set as the old build encodes it: another hash would end the stream, and the other sets of
+/// the request would have no verdict either.
+#[test]
+fn a_cl_verify_from_before_the_external_key_hashes_the_same_set() {
+    let ours = external().encode_to_vec();
+    let theirs = before::BlsSet::decode(ours.as_slice()).unwrap();
+    assert_eq!(theirs.encode_to_vec(), ours);
+    assert_eq!(theirs.signers[0].namespace, 3);
+}
+
+/// The production [`DepositVerifier`] and the real cl-verify: one verdict for each set, in order, and an
+/// invalid one changes no other. cl-verify says INVALID for a bad key, which is the verdict that skips
+/// the deposit, and not a refusal.
+#[tokio::test]
+async fn each_deposit_gets_its_own_verdict_from_cl_verify() {
+    let served = ClVerify::start();
+    let client = served.bls_client().await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut infinity = [0; 48];
+    infinity[0] = 0xc0;
+    // Two requests: 256 sets, then 4.
+    let mut sets = vec![deposit(KAT_SIGNATURE); 257];
+    let mut expected = vec![BlsOutcome::Valid; 257];
+    sets[3] = deposit(KAT_OTHER_SIGNATURE);
+    expected[3] = BlsOutcome::Invalid;
+    for (set, outcome) in [
+        (deposit(KAT_OTHER_SIGNATURE), BlsOutcome::Invalid),
+        (
+            deposit_of(SignerRef::Inline(infinity), KAT_SIGNATURE),
+            BlsOutcome::Invalid,
+        ),
+        (deposit(KAT_SIGNATURE), BlsOutcome::Valid),
+    ] {
+        sets.push(set);
+        expected.push(outcome);
+    }
+    assert_eq!(client.verify_deposits(sets, deadline).await, expected);
+}
+
+/// No answer is no verdict for each set, and a set of a registry signer is not a deposit: nothing goes
+/// out for it as an external key.
+#[tokio::test]
+async fn a_deposit_without_an_answer_has_no_verdict() {
+    let silent = StubVerify::start(Stub::Silent);
+    let client = silent.bls_client().await;
+    let sets = vec![deposit(KAT_SIGNATURE); 2];
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let late = vec![BlsOutcome::NoVerdict(LATE.into()); 2];
+    assert_eq!(client.verify_deposits(sets, deadline).await, late);
+
+    let valid = StubVerify::start(Stub::ValidAfter(Duration::ZERO));
+    let client = valid.bls_client().await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let sets = vec![
+        deposit(KAT_SIGNATURE),
+        deposit_of(SignerRef::Validator(0), KAT_SIGNATURE),
+    ];
+    let outcomes = client.verify_deposits(sets, deadline).await;
+    assert_eq!(outcomes.len(), 2);
+    for outcome in outcomes {
+        assert!(matches!(outcome, BlsOutcome::NoVerdict(_)), "{outcome:?}");
+    }
+    assert_eq!(valid.bls_requests(), 0);
 }

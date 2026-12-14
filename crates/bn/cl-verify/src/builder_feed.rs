@@ -36,16 +36,17 @@ pub fn status(cache: &RwLock<BuilderKeyCache<PublicKey>>) -> BuilderKeyFeedRespo
     reply(cache, None)
 }
 
-/// The namespace rule of a frame: `KEY_NAMESPACE_BUILDER` only. `UNSPECIFIED` and
-/// `KEY_NAMESPACE_VALIDATOR` are contract violations; an unknown non-zero value is a version
+/// The namespace rule of a frame: `KEY_NAMESPACE_BUILDER` only. Another namespace that this build
+/// knows, and `UNSPECIFIED`, are contract violations; an unknown non-zero value is a version
 /// mismatch, and the frame is not looked at further.
 pub fn check_namespace(body: &BuilderKeyFeedRequestBody) -> Result<(), Error> {
     match KeyNamespace::try_from(body.namespace) {
         Ok(KeyNamespace::Builder) => Ok(()),
         Ok(KeyNamespace::Unspecified) => Err(violation("KEY_NAMESPACE_UNSPECIFIED")),
-        Ok(KeyNamespace::Validator) => {
-            Err(violation("KEY_NAMESPACE_VALIDATOR on the builder key feed"))
-        }
+        Ok(other @ (KeyNamespace::Validator | KeyNamespace::External)) => Err(violation(&format!(
+            "{} on the builder key feed",
+            other.as_str_name()
+        ))),
         Err(_) => Err(wire_error(
             ErrorCode::VersionMismatch,
             format!("unknown KeyNamespace {}", body.namespace),
@@ -260,6 +261,7 @@ mod tests {
                 ErrorCode::ContractViolation,
             ),
             (KeyNamespace::Validator as i32, ErrorCode::ContractViolation),
+            (KeyNamespace::External as i32, ErrorCode::ContractViolation),
             (99, ErrorCode::VersionMismatch),
         ] {
             let mut f = frame(0, 0..2);
