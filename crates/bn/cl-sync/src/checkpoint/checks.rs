@@ -313,8 +313,8 @@ mod tests {
 
     /// By hand, in ETH, from the formula and `configs/mainnet.yaml`: exit churn e = max(128, t /
     /// 32,768), activation churn a = min(256, e), consolidation churn c = t / 65,536, each rounded
-    /// down; period = 256 + 10 t / (200 (2 e / 3 + a / 3 + c)). These are synthetic registries, not
-    /// the ones of Sepolia or Hoodi.
+    /// down; period = 256 + 10 t / (200 (2 e / 3 + a / 3 + c)). These are synthetic registries; the
+    /// real ones of Sepolia and Hoodi are below.
     #[test]
     fn ws_period_equals_hand_computed_values() {
         for (eth, epochs) in [
@@ -330,6 +330,42 @@ mod tests {
         ] {
             assert_eq!(period_of(eth), epochs, "{eth} ETH");
         }
+    }
+
+    /// The registry of a finalized Sepolia anchor, by hand with the steps above.
+    ///
+    /// - Slot 11,789,536 (epoch 368,423), a Gloas state.
+    /// - Block root 0xeede39be2a89a184577f3598437b10161e8c92d33e5917484402bb094f3ebe3e.
+    /// - State root 0xf3c3925fe53af50f989326e7b693e4191a460bd0c9689bc51f1ce128402b6c30.
+    /// - Both roots the same at ethpandaops and ChainSafe on 2026-12-14, and recomputed from the
+    ///   block and the state.
+    /// - 1,873 active validators of 2,089, with 60,922 ETH in total. The test has that total in one
+    ///   validator: the period reads nothing else of the registry.
+    ///
+    /// e = a = 128, c = 60,922 / 65,536 = 0: delta = 128. 609,220 / 25,600 = 23.
+    #[test]
+    fn ws_period_of_the_sepolia_anchor_registry_at_epoch_368423() {
+        assert_eq!(period_of(60_922), 256 + 23);
+    }
+
+    /// The arithmetic on the total of a real, large registry. This is a **Fulu** state, not an
+    /// anchor: the bootstrap refuses it, because Hoodi has Gloas from epoch 143,616 only.
+    ///
+    /// - Slot 4,582,912 (epoch 143,216), a Fulu state.
+    /// - Block root 0x1d3ca81e00ad76091b959b9891d6bc0dbc0ca78c4ced79cf73a1b43f1877f00c.
+    /// - State root 0x646210f797ae584c7cdbd6c60ddae1b2f93e475b5eed5e6472aedfc0cb8f7835.
+    /// - Both roots the same at ethpandaops, ChainSafe, Attestant and Stakely on 2026-12-14, and
+    ///   recomputed from the block and the state.
+    /// - 1,089,358 active validators of 1,736,852, with 43,001,393 ETH in total, here in one
+    ///   validator.
+    ///
+    /// e = 43,001,393 / 32,768 = 1,312, a = 256, c = 43,001,393 / 65,536 = 656: delta = 874.67 +
+    /// 85.33 + 656 = 1,616. 430,013,930 / 323,200 = 1,330.
+    #[test]
+    fn ws_period_arithmetic_on_the_hoodi_fulu_registry_at_epoch_143216_which_is_no_anchor() {
+        assert_eq!(period_of(43_001_393), 256 + 1_330);
+        let hoodi = ChainConfig::load(Network::Hoodi).unwrap();
+        assert_eq!(hoodi.fork_schedule().fork_at(143_216), Some(ForkName::Fulu));
     }
 
     #[test]

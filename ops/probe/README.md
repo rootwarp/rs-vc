@@ -322,6 +322,7 @@ no key.
 
 The check compares the two providers only. It takes no operator checkpoint and gives no anchor
 to sync from. A fetch (`anchor-fetch` without `--check`) does give one, and it requires
+`--network NAME` (`sepolia` or `hoodi`), the network that the anchor must be of, and
 `--ws-checkpoint BLOCK_ROOT:EPOCH`, the weak-subjectivity checkpoint that the operator trusts.
 
 `TimeoutStartSec=70min` covers the check's worst case with anchor-fetch's defaults (four JSON

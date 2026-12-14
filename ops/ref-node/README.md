@@ -303,7 +303,8 @@ command (see above).
    the start (the `TODO` in `preflight.sh` marks the place); until then the header comparison
    above is the cross-check. The check writes no file. A verified state and block for
    Lighthouse's checkpoint flags need a fetch without `--check`, which requires
-   `--ws-checkpoint BLOCK_ROOT:EPOCH`, the checkpoint that you trust.
+   `--network NAME`, the `.env`'s `NETWORK`, and `--ws-checkpoint BLOCK_ROOT:EPOCH`, the
+   checkpoint that you trust.
 5. **Start:** the `start:` line `preflight.sh` printed, `sudo docker compose -p <network>-ref
    --env-file <.env> -f <compose.yaml> up -d` (Sepolia: `-p sepolia-ref --env-file .env -f
    compose.yaml`; Hoodi: `-p hoodi-ref --env-file .env.hoodi -f compose.yaml`).
