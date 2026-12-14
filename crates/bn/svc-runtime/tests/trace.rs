@@ -62,6 +62,7 @@ ipc::stub_service!(ImportStub => ImportService {
     server_stream: [
     ],
     bidi: [
+        bootstrap_stream(pb::BootstrapStreamRequest) -> pb::BootstrapStreamResponse as BootstrapStreamStream,
         import_batch(pb::ImportBatchRequest) -> pb::ImportBatchResponse as ImportBatchStream,
     ],
 });

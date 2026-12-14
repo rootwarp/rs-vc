@@ -90,10 +90,11 @@ macro_rules! hello_field {
 }
 
 use chain::{
-    blocks_by_range_response, blocks_by_root_response, data_columns_by_range_response,
-    data_columns_by_root_response, import_batch_request, import_batch_response,
-    payload_envelopes_by_range_response, payload_envelopes_by_root_response, subscribe_response,
-    validate_request, validate_response, watch_publish_response, watch_subscriptions_response,
+    blocks_by_range_response, blocks_by_root_response, bootstrap_stream_request,
+    bootstrap_stream_response, data_columns_by_range_response, data_columns_by_root_response,
+    import_batch_request, import_batch_response, payload_envelopes_by_range_response,
+    payload_envelopes_by_root_response, subscribe_response, validate_request, validate_response,
+    watch_publish_response, watch_subscriptions_response,
 };
 use discv5::{find_peers_response, watch_peers_response};
 use engine::{forkchoice_updated_gated_request, forkchoice_updated_gated_response};
@@ -124,6 +125,8 @@ framed!(
     Verdicts
 );
 framed!(chain:
+    BootstrapStreamRequest / bootstrap_stream_request / BootstrapStreamRequestBody,
+    BootstrapStreamResponse / bootstrap_stream_response / BootstrapStreamResponseBody,
     ImportBatchRequest / import_batch_request / ImportBatchRequestBody,
     ImportBatchResponse / import_batch_response / ImportBatchResponseBody,
     WatchPublishResponse / watch_publish_response / WatchPublishResponseBody,

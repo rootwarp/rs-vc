@@ -23,7 +23,8 @@
 //!
 //! Item bytes: an item is the request's i-th repeated element when the request has one result
 //! per element (`VerifyBlsRequestBody.sets`, `ValidateBatch.messages`), else the whole request
-//! body (`VerifyKzgRequestBody`, `ImportBatchRequestBody`, index 0). Its bytes are its
+//! body (`VerifyKzgRequestBody`, `ImportBatchRequestBody`, index 0), or the first message of a
+//! request in more than one frame (`BootstrapStart`, index 0). Its bytes are its
 //! deterministic protobuf encoding, as prost encodes it (fields in field-number order, defaults
 //! omitted, no unknown fields), so both sides compute the same hash from the message they hold
 //! ([`FencedRequest`], [`FencedResult`]).
@@ -241,6 +242,16 @@ impl FencedRequest for chain::ImportBatchRequestBody {
     }
 }
 
+/// The one item of a `BootstrapStream` request: the block in it commits to the state of the chunks.
+impl FencedRequest for chain::BootstrapStart {
+    fn wire_tag(&self) -> (u64, u64) {
+        (self.request_id, self.generation)
+    }
+    fn item_hashes(&self) -> Vec<ItemHash> {
+        vec![message_hash(self)]
+    }
+}
+
 /// Refuses fences that name another request than their body's `request_id`.
 fn named_by(request_id: u64, fences: Vec<Fence>) -> Result<Vec<Fence>, FenceError> {
     match fences.iter().find(|f| f.request_id != request_id) {
@@ -303,6 +314,23 @@ impl FencedResult for chain::VerdictBatch {
     fn stamp(&mut self, fences: &[Fence]) {
         for (verdict, fence) in self.verdicts.iter_mut().zip(fences) {
             verdict.fence = Some(fence.to_wire());
+        }
+    }
+}
+
+impl FencedResult for chain::BootstrapStreamResponseBody {
+    fn request_id(&self) -> u64 {
+        self.request_id
+    }
+    fn fences(&self) -> Result<Vec<Fence>, FenceError> {
+        named_by(
+            self.request_id,
+            vec![Fence::from_wire(self.fence.as_ref())?],
+        )
+    }
+    fn stamp(&mut self, fences: &[Fence]) {
+        if let Some(fence) = fences.first() {
+            self.fence = Some(fence.to_wire());
         }
     }
 }
@@ -971,6 +999,53 @@ mod tests {
         assert_eq!(response.fences().unwrap()[0].index, 0);
         assert_eq!(out.settle_body(&response), Ok(1));
         // A response that names another request than its fence is substituted.
+        response.request_id = 2;
+        assert!(matches!(
+            response.fences(),
+            Err(FenceError::Substituted { .. })
+        ));
+    }
+
+    /// The start of a bootstrap is its one item: an answer to another block or another state length
+    /// does not settle it.
+    #[test]
+    fn a_bootstrap_carries_a_fence_end_to_end() {
+        let mut out = Outstanding::new(generation(51), 1);
+        let (tag, start) = out
+            .issue(|tag| {
+                let start = chain::BootstrapStart {
+                    request_id: tag.request_id,
+                    generation: tag.generation.get(),
+                    state_bytes: 9,
+                    block: Some(Default::default()),
+                    payload_envelope: None,
+                };
+                let hashes = start.item_hashes();
+                (start, hashes)
+            })
+            .unwrap();
+        assert_eq!(start.wire_tag(), (1, 51));
+        assert_eq!(start.item_hashes(), vec![message_hash(&start)]);
+        assert_eq!(check_request(&start, tag.generation), Ok(()));
+        assert!(check_request(&start, generation(52)).is_err());
+
+        let mut response = chain::BootstrapStreamResponseBody {
+            request_id: tag.request_id,
+            ..Default::default()
+        };
+        assert_eq!(response.request_id(), 1);
+        assert!(matches!(response.fences(), Err(FenceError::Malformed(_))));
+        let other = chain::BootstrapStart {
+            state_bytes: 10,
+            ..start.clone()
+        };
+        response.stamp(&other.result_fences());
+        assert!(matches!(
+            out.settle_body(&response),
+            Err(FenceError::Substituted { .. })
+        ));
+        response.stamp(&start.result_fences());
+        assert_eq!(out.settle_body(&response), Ok(1));
         response.request_id = 2;
         assert!(matches!(
             response.fences(),

@@ -7,8 +7,10 @@ import "ethswarm/common/v1/error.proto";
 
 // Served by cl-chain, called by cl-sync.
 
+// The anchor in one message. cl-chain does not serve the unary Bootstrap (UNIMPLEMENTED), because a
+// state does not fit in one message: see BootstrapStream.
 message BootstrapRequest {
-  // Weak-subjectivity BeaconState (Fulu or Gloas only). SSZ max 1 GiB (1073741824 bytes), operational and configurable. No spec bound applies (VALIDATOR_REGISTRY_LIMIT = 2**40 is not a practical bound). Measured 2026-10-15: Hoodi finalized (Fulu) state 234,500,681 B with 1,664,885 validators; Sepolia (Gloas) 3,600,008 B with 2,088 validators and 7 builders. 1 GiB = 4.58x Hoodi; registry growth <= MAX_PENDING_DEPOSITS_PER_EPOCH (16/epoch, electra/beacon-chain.md) means about 4.6 years to reach it (see arch/review-vera.md section 4). Must be sent as a chunked stream (<= MAX_PAYLOAD_SIZE = 10485760 bytes per chunk, phase0/p2p-interface.md); state root must match the trusted checkpoint before use (fail closed).
+  // Weak-subjectivity BeaconState (Fulu or Gloas only). SSZ max 1 GiB (1073741824 bytes), operational and configurable. No spec bound applies (VALIDATOR_REGISTRY_LIMIT = 2**40 is not a practical bound). Measured 2026-10-15: Hoodi finalized (Fulu) state 234,500,681 B with 1,664,885 validators; Sepolia (Gloas) 3,600,008 B with 2,088 validators and 7 builders. 1 GiB = 4.58x Hoodi; registry growth <= MAX_PENDING_DEPOSITS_PER_EPOCH (16/epoch, electra/beacon-chain.md) means about 4.6 years to reach it (see arch/review-vera.md section 4). Must be sent as a chunked stream (BootstrapStream); state root must match the trusted checkpoint before use (fail closed).
   ethswarm.common.v1.Envelope state = 1;
   ethswarm.common.v1.Envelope block = 2;
   // Gloas: SignedExecutionPayloadEnvelope of the anchor block, if any.
@@ -17,6 +19,84 @@ message BootstrapRequest {
 
 message BootstrapResponse {
   SyncStatus status = 1;
+}
+
+// One anchor for each stream: `start`, then the state in chunks. The client closes its side after the
+// last byte of the state. A close before that byte is ERROR_CODE_CONTRACT_VIOLATION, and a close
+// before `start` asks for nothing.
+message BootstrapStreamRequest {
+  // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
+  // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    BootstrapStreamRequestBody body = 2;
+  }
+}
+
+message BootstrapStreamRequestBody {
+  // `start` in the first body, and `state_chunk` in each later one. Anything else, or neither, is
+  // ERROR_CODE_CONTRACT_VIOLATION.
+  oneof part {
+    BootstrapStart start = 1;
+    BootstrapStateChunk state_chunk = 2;
+  }
+}
+
+message BootstrapStart {
+  // Always 1: a stream has one request. Echoed in BootstrapStreamResponseBody.request_id and in its
+  // fence.
+  uint64 request_id = 1;
+  // The server generation of this stream (common.v1 Hello.generation of cl-chain's hello). Any other
+  // value is ERROR_CODE_CONTRACT_VIOLATION. The request is one item: this message. The block commits
+  // to the state (block.state_root), so the chunks need no hash of their own.
+  uint64 generation = 2;
+  // The SSZ length of the whole state: 1 to 1073741824 (1 GiB, see BootstrapRequest.state). cl-chain
+  // checks it before it allocates, and the chunks must have exactly this many bytes.
+  uint64 state_bytes = 3;
+  // Required. SignedBeaconBlock of the anchor. SSZ max MAX_PAYLOAD_SIZE = 10485760 bytes.
+  ethswarm.common.v1.Envelope block = 4;
+  // Gloas: SignedExecutionPayloadEnvelope of the anchor block, if any. SSZ max MAX_PAYLOAD_SIZE =
+  // 10485760 bytes.
+  ethswarm.common.v1.Envelope payload_envelope = 5;
+}
+
+message BootstrapStateChunk {
+  // Required. PAYLOAD_TYPE_BEACON_STATE, with the fork digest and the slot of the state, the same in
+  // each chunk. `ssz` is a PART of the SSZ of the state, so a chunk does not decode alone: 1 to
+  // MAX_PAYLOAD_SIZE = 10485760 bytes.
+  ethswarm.common.v1.Envelope state = 1;
+  // Where `ssz` starts in the SSZ of the state. It must be the number of state bytes before this
+  // chunk: the chunks come in order, with no gap and no overlap.
+  uint64 offset = 2;
+}
+
+message BootstrapStreamResponse {
+  // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
+  // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    BootstrapStreamResponseBody body = 2;
+  }
+}
+
+// The one answer of a stream that had a `start`. An error can come before the client sent each chunk:
+// the client then stops, and closes its side.
+message BootstrapStreamResponseBody {
+  // Leaving both unset is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof result {
+    // The anchor is installed.
+    SyncStatus status = 1;
+    // Nothing is installed or written. The code says what to do with the anchor:
+    //   INVALID, SSZ_DECODE, FORK_DIGEST_MISMATCH: cl-chain refuses this anchor. Do not send it again.
+    //   RESOURCE_UNAVAILABLE: cl-chain did not judge or could not install it. See the detail.
+    ethswarm.common.v1.Error error = 2;
+  }
+  // The request_id of the BootstrapStart answered.
+  uint64 request_id = 3;
+  // Required. request_id and generation of the request, index 0, item_hash = SHA-256 of the
+  // BootstrapStart's protobuf encoding. A missing or mismatched fence is
+  // ERROR_CODE_CONTRACT_VIOLATION.
+  ethswarm.common.v1.Fence fence = 4;
 }
 
 message ImportBatchRequest {
@@ -132,7 +212,12 @@ message GetChainStatusResponse {
 }
 
 service ImportService {
+  // Not served: UNIMPLEMENTED. Use BootstrapStream.
   rpc Bootstrap(BootstrapRequest) returns (BootstrapResponse);
+  // Hands over the weak-subjectivity anchor. At most one at a time: a second one fails with
+  // RESOURCE_EXHAUSTED while the first runs. cl-chain computes each root again. It ends a stream that
+  // takes too long with ERROR_CODE_DEADLINE_EXCEEDED.
+  rpc BootstrapStream(stream BootstrapStreamRequest) returns (stream BootstrapStreamResponse);
   rpc ImportBatch(stream ImportBatchRequest) returns (stream ImportBatchResponse);
   rpc GetChainStatus(GetChainStatusRequest) returns (GetChainStatusResponse);
 }

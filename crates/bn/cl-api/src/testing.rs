@@ -184,6 +184,15 @@ impl ImportService for FakeChain {
         Err(Status::unimplemented("bootstrap"))
     }
 
+    type BootstrapStreamStream = ipc::stub::StubStream<pb::BootstrapStreamResponse>;
+
+    async fn bootstrap_stream(
+        &self,
+        _: tonic::Request<Streaming<pb::BootstrapStreamRequest>>,
+    ) -> Result<tonic::Response<Self::BootstrapStreamStream>, Status> {
+        Err(Status::unimplemented("bootstrap_stream"))
+    }
+
     type ImportBatchStream = ipc::stub::StubStream<pb::ImportBatchResponse>;
 
     async fn import_batch(

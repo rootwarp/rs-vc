@@ -157,6 +157,48 @@ impl FromEnvelopes for chain::ImportBatchResponseBody {
     }
 }
 
+/// The start first, with a block and a payload envelope, then the chunks of the state.
+impl FromEnvelopes for chain::BootstrapStreamRequestBody {
+    fn from_envelopes(envelopes: Vec<Envelope>, index: u64) -> Self {
+        use chain::bootstrap_stream_request_body::Part;
+        let mut envelopes = envelopes.into_iter();
+        let part = match index {
+            0 => Part::Start(chain::BootstrapStart {
+                request_id: 1,
+                state_bytes: 1,
+                block: envelopes.next(),
+                payload_envelope: envelopes.next(),
+                ..Default::default()
+            }),
+            _ => Part::StateChunk(chain::BootstrapStateChunk {
+                state: envelopes.next(),
+                offset: 0,
+            }),
+        };
+        Self { part: Some(part) }
+    }
+
+    fn with_generation(mut self, generation: u64) -> Self {
+        use chain::bootstrap_stream_request_body::Part;
+        if let Some(Part::Start(start)) = &mut self.part {
+            start.generation = generation;
+        }
+        self
+    }
+}
+
+impl FromEnvelopes for chain::BootstrapStreamResponseBody {
+    fn from_envelopes(_: Vec<Envelope>, index: u64) -> Self {
+        Self {
+            request_id: index + 1,
+            result: Some(chain::bootstrap_stream_response_body::Result::Status(
+                chain::SyncStatus::default(),
+            )),
+            ..Default::default()
+        }
+    }
+}
+
 impl FromEnvelopes for verify::VerifyBlsRequestBody {
     fn from_envelopes(_: Vec<Envelope>, index: u64) -> Self {
         Self {
@@ -743,6 +785,20 @@ pub fn chain_import_batch() -> Arc<dyn Probe> {
     ))
 }
 
+/// `chain.v1.ImportService/BootstrapStream`: bidi, request bodies carry the anchor in parts.
+#[must_use]
+pub fn chain_bootstrap() -> Arc<dyn Probe> {
+    Arc::new(BidiProbe::<
+        chain::BootstrapStreamRequest,
+        chain::BootstrapStreamResponse,
+        ImportService,
+    >::new(
+        "/ethswarm.chain.v1.ImportService/BootstrapStream",
+        true,
+        false,
+    ))
+}
+
 /// `chain.v1.QueryService/Submit`: unary, the request carries envelopes (`seq` 0).
 #[must_use]
 pub fn chain_submit() -> Arc<dyn UnaryProbe> {
@@ -838,5 +894,25 @@ mod tests {
         assert_eq!(tags, [(1, 5), (2, 5)]);
         let answer = chain::ImportBatchResponseBody::from_envelopes(Vec::new(), 1);
         assert_eq!(answer.request_id, 2);
+    }
+
+    /// Only the start of a bootstrap names the request.
+    #[test]
+    fn a_bootstrap_probe_stamps_its_start() {
+        use chain::bootstrap_stream_request_body::Part;
+        let steps = [Step::Body(Vec::new()), Step::Body(Vec::new())];
+        let parts: Vec<Option<(u64, u64)>> =
+            stamped_messages::<chain::BootstrapStreamRequest>(&steps, 5)
+                .into_iter()
+                .map(|m| match m.into_frame() {
+                    Some(Frame::Body(b)) => match b.part {
+                        Some(Part::Start(s)) => Some((s.request_id, s.generation)),
+                        Some(Part::StateChunk(_)) => None,
+                        None => panic!("no part"),
+                    },
+                    _ => panic!("not a body"),
+                })
+                .collect();
+        assert_eq!(parts, [Some((1, 5)), None]);
     }
 }

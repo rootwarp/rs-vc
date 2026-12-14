@@ -51,7 +51,10 @@
 //! **The stamp.** `Stamp::head_seq` is the `seq` of a HEAD event, and the core publishes no
 //! events yet. So step 4 uses `Update::Carry`. The change that gives the core the event bus
 //! makes it `Update::New`.
+//!
+//! [`bootstrap`] takes the anchor that all of this starts from.
 
 pub mod block;
+pub mod bootstrap;
 pub mod service;
 pub mod store;

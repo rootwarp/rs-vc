@@ -52,10 +52,12 @@
 //!
 //! A batch with `backfill` (#1582) or with `data_columns` (no column import of cl-chain takes
 //! them) gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is imported. `Bootstrap` and
-//! `GetChainStatus` are stubs.
+//! `GetChainStatus` are stubs. `BootstrapStream` is one too, until
+//! [`ImportServer::with_anchor_install`] ([`crate::import::bootstrap`]).
 
 use crate::core::{CoreSender, Outcome, Served, SubmitError};
 use crate::gossip::server::{stopped, stopping};
+use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
 use consensus_types::forked::SignedBeaconBlock;
@@ -98,13 +100,16 @@ pub const MAX_IMPORT_STREAMS: usize = 2;
 /// The credits of each answer: one more batch.
 const CREDITS: u32 = 1;
 
-/// `ethswarm.chain.v1.ImportService` with `ImportBatch` served by a chain core. The rest are stubs
+/// `ethswarm.chain.v1.ImportService` with `ImportBatch` served by a chain core, and
+/// `BootstrapStream` by an install ([`Self::with_anchor_install`]). The rest are stubs
 /// (contract checks, then `UNIMPLEMENTED`).
 pub struct ImportServer<E: Preset> {
     importer: Importer<E>,
     stop: watch::Receiver<bool>,
     /// A place per open `ImportBatch` stream ([`MAX_IMPORT_STREAMS`]).
     places: Arc<Semaphore>,
+    /// `None` until [`Self::with_anchor_install`].
+    bootstrap: Option<BootstrapServer>,
 }
 
 impl<E: Preset> ImportServer<E> {
@@ -116,7 +121,16 @@ impl<E: Preset> ImportServer<E> {
             importer: Importer { link, core },
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
+            bootstrap: None,
         }
+    }
+
+    /// The same server with `BootstrapStream` served: each anchor goes to `install`. Without it,
+    /// `BootstrapStream` is a stub.
+    #[must_use]
+    pub fn with_anchor_install(mut self, install: Arc<dyn InstallAnchor>) -> Self {
+        self.bootstrap = Some(BootstrapServer::new(self.importer.link.clone(), install));
+        self
     }
 
     /// The tonic service. It decodes request frames of up to [`MAX_IMPORT_REQUEST_BYTES`].
@@ -142,6 +156,19 @@ impl<E: Preset> ImportService for ImportServer<E> {
         _: Request<pb::GetChainStatusRequest>,
     ) -> Result<Response<pb::GetChainStatusResponse>, Status> {
         ipc::stub::unary(&self.importer.link, "get_chain_status", &[])
+    }
+
+    type BootstrapStreamStream = StubStream<pb::BootstrapStreamResponse>;
+
+    async fn bootstrap_stream(
+        &self,
+        request: Request<Streaming<pb::BootstrapStreamRequest>>,
+    ) -> Result<Response<Self::BootstrapStreamStream>, Status> {
+        let Some(server) = &self.bootstrap else {
+            return ipc::stub::bidi(&self.importer.link, "bootstrap_stream", request);
+        };
+        let answers = server.serve(request.into_inner(), self.stop.clone())?;
+        Ok(Response::new(answers))
     }
 
     type ImportBatchStream = StubStream<pb::ImportBatchResponse>;

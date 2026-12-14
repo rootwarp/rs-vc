@@ -298,6 +298,46 @@ no_envelopes!(
     ethswarm_proto::engine::ForkchoiceUpdatedGatedResponseBody,
 );
 
+impl Envelopes for chain::BootstrapStreamRequestBody {
+    fn envelopes(&self) -> Vec<&Envelope> {
+        use chain::bootstrap_stream_request_body::Part;
+        match &self.part {
+            Some(Part::Start(start)) => start.block.iter().chain(&start.payload_envelope).collect(),
+            Some(Part::StateChunk(chunk)) => chunk.state.iter().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The start carries the block, and each chunk its part of the state.
+    fn check_shape(&self) -> Result<(), ContractError> {
+        use chain::bootstrap_stream_request_body::Part;
+        let missing = match &self.part {
+            Some(Part::Start(start)) if start.block.is_none() => "the start has no block",
+            Some(Part::StateChunk(chunk)) if chunk.state.is_none() => "a chunk has no state",
+            Some(_) => return Ok(()),
+            None => "a body has neither start nor state_chunk",
+        };
+        Err(ContractError::violation(format!("bootstrap: {missing}")))
+    }
+}
+
+impl Envelopes for chain::BootstrapStreamResponseBody {
+    fn envelopes(&self) -> Vec<&Envelope> {
+        Vec::new()
+    }
+
+    /// `oneof result { status; error }`: one of them, and no error with the zero code.
+    fn check_shape(&self) -> Result<(), ContractError> {
+        use chain::bootstrap_stream_response_body::Result as Answer;
+        let why = match &self.result {
+            None => "neither status nor error",
+            Some(Answer::Error(e)) if e.code == ErrorCode::Unspecified as i32 => "error code 0",
+            Some(_) => return Ok(()),
+        };
+        Err(ContractError::violation(format!("bootstrap answer: {why}")))
+    }
+}
+
 impl Envelopes for chain::ImportBatchRequestBody {
     fn envelopes(&self) -> Vec<&Envelope> {
         self.blocks
@@ -416,6 +456,68 @@ impl Envelopes for store::GetBlocksByRootResponseBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer is a status, or an error with a code.
+    #[test]
+    fn a_bootstrap_answer_has_a_result() {
+        use chain::bootstrap_stream_response_body::Result as Answer;
+        let shape = |result| {
+            let body = chain::BootstrapStreamResponseBody {
+                result,
+                ..Default::default()
+            };
+            body.check_shape().map_err(|e| e.code())
+        };
+        let error = |code| Some(Answer::Error(crate::error::wire_error(code, "")));
+        assert_eq!(shape(Some(Answer::Status(Default::default()))), Ok(()));
+        assert_eq!(shape(error(ErrorCode::Invalid)), Ok(()));
+        for bad in [None, error(ErrorCode::Unspecified)] {
+            assert_eq!(shape(bad), Err(ErrorCode::ContractViolation));
+        }
+    }
+
+    /// `seq` runs over the block, the payload envelope and then each chunk of the state.
+    #[test]
+    fn a_bootstrap_body_lists_its_envelopes_and_needs_its_parts() {
+        use chain::bootstrap_stream_request_body::Part;
+        let envelope = |seq| Envelope {
+            seq,
+            ..Default::default()
+        };
+        let body = |part| chain::BootstrapStreamRequestBody { part };
+        let start = |block, payload_envelope| {
+            body(Some(Part::Start(chain::BootstrapStart {
+                block,
+                payload_envelope,
+                ..Default::default()
+            })))
+        };
+        let chunk = |state| {
+            let offset = 0;
+            body(Some(Part::StateChunk(chain::BootstrapStateChunk {
+                state,
+                offset,
+            })))
+        };
+        let seqs = |body: &chain::BootstrapStreamRequestBody| -> Vec<u64> {
+            body.envelopes().iter().map(|e| e.seq).collect()
+        };
+        let full = start(Some(envelope(1)), Some(envelope(2)));
+        assert_eq!(seqs(&full), [1, 2]);
+        assert_eq!(seqs(&start(Some(envelope(1)), None)), [1]);
+        assert_eq!(seqs(&chunk(Some(envelope(3)))), [3]);
+        for ok in [
+            full,
+            start(Some(envelope(1)), None),
+            chunk(Some(envelope(3))),
+        ] {
+            assert_eq!(ok.check_shape(), Ok(()));
+        }
+        for bad in [body(None), start(None, Some(envelope(1))), chunk(None)] {
+            let err = bad.check_shape().expect_err("a required part is missing");
+            assert_eq!(err.code(), ErrorCode::ContractViolation);
+        }
+    }
     use consensus_types::Mainnet;
     use network_config::{ChainConfig, Network};
 
