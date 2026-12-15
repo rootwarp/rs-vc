@@ -1,4 +1,4 @@
-//! The fetch of the custody columns of each imported block: gossip first, then
+//! The fetch of the sampling columns of each imported block: gossip first, then
 //! `DataColumnSidecarsByRoot` for what is missing.
 //!
 //! # A job
@@ -23,10 +23,11 @@
 //!
 //! # What counts
 //!
-//! The columns wanted are those of the custody groups that cl-chain publishes **now**
-//! ([`Inputs::custody`]). If the set grows during a job, the job wants the new columns too. A block
-//! whose result is out is not opened again: the columns of a new group for earlier blocks are for
-//! the backfill.
+//! The columns wanted are the sampling columns the caller publishes **now**
+//! ([`Inputs::sampling`], [`crate::da::sampling::sampling_columns`]). Custody columns are a subset
+//! of that set. If the set grows during a job, the job wants the new columns too. A block whose
+//! fetch already ended is opened again when the set grows and a new column is missing: until
+//! those columns are stored the block is not available. A grown set is never left at Available.
 //!
 //! A column counts once it is stored. What cl-p2p gives is unverified, so each check is here that
 //! `RequestDataColumnsByRootResponseBody` (`network.proto`) leaves to the caller in Gloas:
@@ -43,9 +44,12 @@
 //! # The result
 //!
 //! The block is imported before its job starts, and nothing of it waits for the job.
-//! [`ColumnFetch::results`] holds [`FetchResult`] for each block whose fetch ended, for the data
-//! availability check of the payload. A block without commitments is `Complete` at once. A column
-//! that comes after `GaveUp` is stored too, and can still make the result `Complete`.
+//! [`ColumnFetch::results`] holds [`FetchResult`] for each block whose fetch ended.
+//! [`ColumnFetch::statuses`] holds the [`DaStatus`] of each known root, which is what
+//! [`ColumnFetch::is_data_available`] reads. A block without commitments is `Complete` and
+//! [`DaStatus::Available`] at once, and no request is sent. A column that comes after `GaveUp`
+//! is stored too, and can still make the result `Complete` and the status Available. The watch
+//! fires on each change, so a reader does not poll.
 //!
 //! # A full table
 //!
@@ -70,7 +74,30 @@
 //!
 //! A column that breaks a rule of its block, or whose proofs are invalid, goes to the hook of
 //! [`Fetcher::on_bad_column`] with the peer that sent it (#1590 cuts that peer). A missing column, a
-//! timeout, or no verdict from cl-verify is no fault of the peer.
+//! timeout, or no verdict from cl-verify is no fault of the peer. A column with no verdict does
+//! not count, and the block stays Pending while the job runs.
+//!
+//! # Memory
+//!
+//! cl-chain's cgroup is `MemoryHigh` 2 GiB and `MemoryMax` 3 GiB ([`CHAIN_MEMORY_HIGH`],
+//! [`CHAIN_MEMORY_MAX`]). The fetcher's share of that, [`fetcher_memory`], is three caps:
+//!
+//! | What | Bound |
+//! |---|---|
+//! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut. |
+//! | Those answers at once | [`FetchLimits::max_jobs`] (32), so 512 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort the task, so a finished job does not keep its 16 MiB until the 45 s deadline. |
+//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (256 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
+//! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
+//! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments. |
+//!
+//! Sampling asks for 8 groups, not the 4 custody groups, one column per group here. Eight columns
+//! of a configured network fit in one answer; the 16 MiB cap is unchanged, and it is what bounds
+//! a supernode's 128 columns. [`fetcher_memory`] at the default limits is under `MemoryHigh`. The
+//! rest of the process (the state, fork choice, the column map) lives in what remains of the 3 GiB.
+//!
+//! Columns whose block is not known yet sit in an early buffer, inside the same byte cap: at most
+//! 128 of them. A new column drops the oldest until it fits. A column older than the job time, and
+//! a column whose slot is already final, is dropped. An unknown root cannot hold the cap.
 //!
 //! # What calls it
 //!
@@ -78,6 +105,7 @@
 //! tells it of each imported block: `ImportBatch` is the only way a block reaches the core today.
 //! No gossip column comes yet: the validation of that topic calls [`ColumnFetch::gossip`].
 
+use crate::da::sampling::DaStatus;
 use crate::da::source::{ColumnSource, Fetched};
 use crate::persist::budget::Branch;
 use crate::verify::client::{KzgOutcome, KzgVerifier};
@@ -88,20 +116,37 @@ use consensus_types::EthSpec;
 use ethswarm_proto::verify::KzgCellProof;
 use fork_choice::PAYLOAD_ATTESTATION_DUE_BPS;
 use ssz::Decode;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 /// Committed blocks, and gossip columns, that wait for the fetcher \[est\].
 const QUEUE: usize = 256;
 
 /// Gossip columns kept for a block that the fetcher does not know yet \[est\]: the column can pass
-/// the block on its way from the core.
+/// the block on its way from the core. At most this many, and at most [`RETAINED_COLUMN_BYTES`]
+/// of them. The oldest is dropped when a new column needs the room. A column older than the job
+/// time, or whose slot is already final, is dropped.
 const MAX_EARLY_COLUMNS: usize = 128;
+
+/// Slot in the fixed part of a Gloas `DataColumnSidecar`: `index`, two list offsets, then `slot`.
+const SIDECAR_SLOT_AT: usize = 16;
+const SIDECAR_FIXED_BYTES: usize = 56;
+
+/// The slot of a Gloas sidecar, when `ssz` is long enough to be one. Short gossip bytes have none.
+fn sidecar_slot(ssz: &[u8]) -> Option<Slot> {
+    if ssz.len() < SIDECAR_FIXED_BYTES {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&ssz[SIDECAR_SLOT_AT..SIDECAR_SLOT_AT + 8]);
+    Some(u64::from_le_bytes(bytes))
+}
 
 /// The most blocks without commitments between a block and the one its columns link to \[est\].
 const MAX_LINK_WALK: usize = 64;
@@ -116,6 +161,137 @@ const ANSWER_GRACE: Duration = Duration::from_secs(1);
 
 /// The time cl-verify has for one column \[est\].
 const VERIFY_TIME: Duration = Duration::from_secs(2);
+
+/// `MemoryHigh` of the cl-chain cgroup (`cl-node` units): 2 GiB.
+pub const CHAIN_MEMORY_HIGH: usize = 2 << 30;
+
+/// `MemoryMax` of the cl-chain cgroup: 3 GiB.
+pub const CHAIN_MEMORY_MAX: usize = 3 << 30;
+
+/// The most bytes of one by-root answer the fetcher holds. cl-p2p's `MAX_COLUMN_REQUEST_BYTES`
+/// is the same 16 MiB: a request reserves no more, and an answer past this is cut here.
+pub const MAX_ANSWER_BYTES: usize = 16 << 20;
+
+/// Gossip column SSZ the fetcher retains at once: queued, waiting for a block, and writing.
+pub const RETAINED_COLUMN_BYTES: usize = 256 << 20;
+
+/// Gossip column writes in flight. The rest wait in the channel (256), which is what
+/// pushes back on [`ColumnFetch::gossip`].
+pub const MAX_GOSSIP_WRITES: usize = 2;
+
+/// The bytes of one [`KZGCommitment`], measured once for [`fetcher_memory`].
+const COMMITMENT_BYTES: usize = std::mem::size_of::<KZGCommitment>();
+
+/// What the fetcher retains, at `limits`, with up to `commitments_per_block` bid commitments.
+///
+/// The three caps in the module docs. Sampling wants [`crate::da::sampling::SAMPLES_PER_SLOT`]
+/// columns (8), not the 4 custody columns; those 8 still fit under [`MAX_ANSWER_BYTES`] on a
+/// configured network, and the cap is what a supernode's answer is held to.
+#[must_use]
+pub fn fetcher_memory(limits: &FetchLimits, commitments_per_block: usize) -> FetcherMemory {
+    let by_root_answers = limits.max_jobs.saturating_mul(MAX_ANSWER_BYTES);
+    let per_block = 32 + 32 + 8 + commitments_per_block.saturating_mul(COMMITMENT_BYTES);
+    let blocks = limits.max_blocks.saturating_mul(per_block);
+    let total = by_root_answers
+        .saturating_add(RETAINED_COLUMN_BYTES)
+        .saturating_add(blocks);
+    FetcherMemory {
+        by_root_answers,
+        retained_columns: RETAINED_COLUMN_BYTES,
+        blocks,
+        total,
+    }
+}
+
+/// The three parts of [`fetcher_memory`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetcherMemory {
+    /// [`FetchLimits::max_jobs`] answers of [`MAX_ANSWER_BYTES`].
+    pub by_root_answers: usize,
+    /// [`RETAINED_COLUMN_BYTES`].
+    pub retained_columns: usize,
+    /// The block table: roots, the slot, and the bid commitments.
+    pub blocks: usize,
+    /// The sum.
+    pub total: usize,
+}
+
+/// Reserves `n` bytes of [`RETAINED_COLUMN_BYTES`]. `false` when they do not fit.
+fn try_retain(retained: &AtomicUsize, n: usize) -> bool {
+    if n == 0 || n > RETAINED_COLUMN_BYTES {
+        return false;
+    }
+    let mut cur = retained.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(n) else {
+            return false;
+        };
+        if next > RETAINED_COLUMN_BYTES {
+            return false;
+        }
+        match retained.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+fn release_bytes(retained: &AtomicUsize, n: usize) {
+    if n != 0 {
+        retained.fetch_sub(n, Ordering::Release);
+    }
+}
+
+/// Keeps a prefix of `columns` that fits in [`MAX_ANSWER_BYTES`]. A longer answer is cut here.
+/// The peer is not blamed: the cut is this process's own bound.
+fn bounded_answer(columns: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut bytes = 0usize;
+    for column in columns {
+        let Some(next) = bytes
+            .checked_add(column.len())
+            .filter(|n| *n <= MAX_ANSWER_BYTES)
+        else {
+            tracing::warn!(
+                kept = kept.len(),
+                bytes,
+                "a by-root answer is cut at the column budget"
+            );
+            break;
+        };
+        bytes = next;
+        kept.push(column);
+    }
+    kept
+}
+
+/// Drops the in-flight mark of one gossip write.
+struct WriteSlot {
+    columns: Arc<Mutex<HashSet<(Root, ColumnIndex)>>>,
+    key: (Root, ColumnIndex),
+}
+
+impl Drop for WriteSlot {
+    fn drop(&mut self) {
+        self.columns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
+/// Gives back the retained bytes of one gossip column.
+struct HeldBytes {
+    retained: Arc<AtomicUsize>,
+    n: usize,
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        release_bytes(&self.retained, self.n);
+        self.n = 0;
+    }
+}
 
 /// The bounds of the fetcher.
 #[derive(Debug, Clone, Copy)]
@@ -162,8 +338,9 @@ pub type GossipWait = Arc<dyn Fn(Slot) -> Duration + Send + Sync>;
 /// What the fetcher follows of the node.
 #[derive(Debug, Clone)]
 pub struct Inputs {
-    /// The custody columns that cl-chain publishes. While it is empty no job ends as complete.
-    pub custody: watch::Receiver<BTreeSet<ColumnIndex>>,
+    /// The sampling columns cl-chain publishes ([`crate::da::sampling::sampling_columns`]).
+    /// Custody columns are a subset. While it is empty no job ends as complete.
+    pub sampling: watch::Receiver<BTreeSet<ColumnIndex>>,
     /// The root of the head.
     pub head: watch::Receiver<Option<Root>>,
     /// The finalized slot.
@@ -173,7 +350,7 @@ pub struct Inputs {
 /// How the fetch of a block ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchResult {
-    /// Each custody column of the block is stored.
+    /// Each sampling column of the block is stored.
     Complete,
     /// Some did not come. This says nothing about the block.
     GaveUp,
@@ -232,12 +409,38 @@ pub struct GossipColumn {
     pub ssz: Vec<u8>,
 }
 
+/// The status of each block the fetcher knows, by root.
+pub type DaStatuses = HashMap<Root, DaStatus>;
+
+/// One gossip column kept until its block is known, or until a write slot is free.
+#[derive(Debug)]
+struct EarlyColumn {
+    column: GossipColumn,
+    /// When it was buffered. Compared with [`FetchLimits::job_time`].
+    at: Instant,
+    /// Slot from the sidecar, when the bytes are long enough to carry one.
+    slot: Option<Slot>,
+}
+
+type EarlyColumns = Arc<Mutex<VecDeque<EarlyColumn>>>;
+
+fn early_bytes(early: &VecDeque<EarlyColumn>) -> usize {
+    early
+        .iter()
+        .fold(0, |sum, entry| sum.saturating_add(entry.column.ssz.len()))
+}
+
 /// The fetcher, for the rest of cl-chain. The fetcher ends with the last clone.
 #[derive(Debug, Clone)]
 pub struct ColumnFetch {
     blocks: mpsc::Sender<CommittedBlock>,
     columns: mpsc::Sender<GossipColumn>,
     results: watch::Receiver<FetchResults>,
+    statuses: watch::Receiver<DaStatuses>,
+    retained: Arc<AtomicUsize>,
+    early: EarlyColumns,
+    #[cfg(test)]
+    writes: Arc<AtomicUsize>,
 }
 
 impl ColumnFetch {
@@ -250,10 +453,41 @@ impl ColumnFetch {
         }
     }
 
-    /// Gossip brought `column`, and it is valid. Never waits: past the queue it is dropped.
+    /// Gossip brought `column`, and it is valid. Never waits: past the queue, or past
+    /// [`RETAINED_COLUMN_BYTES`], it is dropped. Early columns are dropped oldest first when this
+    /// column needs their bytes. A second copy of a column already being written is dropped once
+    /// the fetcher reads it.
     pub fn gossip(&self, column: GossipColumn) {
+        let n = column.ssz.len();
+        self.evict_early_for(n);
+        if !try_retain(&self.retained, n) {
+            tracing::debug!(
+                bytes = n,
+                "a gossip column is dropped: the column budget is full"
+            );
+            return;
+        }
         if let Err(e) = self.columns.try_send(column) {
+            release_bytes(&self.retained, n);
             tracing::debug!(error = %e, "a gossip column is dropped");
+        }
+    }
+
+    /// Drops the oldest early columns until `n` more bytes fit in [`RETAINED_COLUMN_BYTES`].
+    fn evict_early_for(&self, n: usize) {
+        if n == 0 || n > RETAINED_COLUMN_BYTES {
+            return;
+        }
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let held = self.retained.load(Ordering::Acquire);
+            if held.saturating_add(n) <= RETAINED_COLUMN_BYTES {
+                return;
+            }
+            let Some(old) = early.pop_front() else {
+                return;
+            };
+            release_bytes(&self.retained, old.column.ssz.len());
         }
     }
 
@@ -262,6 +496,35 @@ impl ColumnFetch {
     pub fn results(&self) -> watch::Receiver<FetchResults> {
         self.results.clone()
     }
+
+    /// The data-availability status of each known root. The watch fires on each change.
+    #[must_use]
+    pub fn statuses(&self) -> watch::Receiver<DaStatuses> {
+        self.statuses.clone()
+    }
+
+    /// The status of `root`. A root the fetcher does not know is [`DaStatus::Pending`].
+    #[must_use]
+    pub fn is_data_available(&self, root: Root) -> DaStatus {
+        self.statuses
+            .borrow()
+            .get(&root)
+            .copied()
+            .unwrap_or(DaStatus::Pending)
+    }
+
+    /// How many gossip writes have been started. Tests use it to see the cap.
+    #[cfg(test)]
+    fn gossip_writes_started(&self) -> usize {
+        self.writes.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether [`Fetcher::on_gossip`] starts a write for a column.
+enum Admit {
+    Write,
+    Duplicate,
+    Full,
 }
 
 /// Where a job is.
@@ -285,6 +548,9 @@ struct ColumnJob {
     attempts: usize,
     peers_tried: Vec<String>,
     phase: Phase,
+    /// The request or the check in flight. Aborted when the job ends, so the task does not
+    /// keep its answer until the deadline.
+    task: Option<AbortHandle>,
 }
 
 /// The stored columns of a block. The check of an answer reads it too, to skip a column that gossip
@@ -333,10 +599,18 @@ pub struct Fetcher<E, S, V> {
     limits: FetchLimits,
     on_bad_column: Arc<dyn Fn(BadColumn) + Send + Sync>,
     blocks: HashMap<Root, Block>,
-    early: VecDeque<GossipColumn>,
+    early: EarlyColumns,
     tasks: JoinSet<Done>,
     next_job: u64,
     results: watch::Sender<FetchResults>,
+    statuses: watch::Sender<DaStatuses>,
+    retained: Arc<AtomicUsize>,
+    /// `(root, index)` of a gossip column whose write has not finished.
+    writing: Arc<Mutex<HashSet<(Root, ColumnIndex)>>>,
+    #[cfg(test)]
+    hold_writes: Option<watch::Receiver<bool>>,
+    #[cfg(test)]
+    writes: Arc<AtomicUsize>,
     _spec: PhantomData<fn() -> E>,
 }
 
@@ -364,10 +638,17 @@ where
             limits: FetchLimits::default(),
             on_bad_column: Arc::new(|bad| tracing::warn!(?bad, "a peer sent a bad column")),
             blocks: HashMap::new(),
-            early: VecDeque::new(),
+            early: Arc::new(Mutex::new(VecDeque::new())),
             tasks: JoinSet::new(),
             next_job: 0,
             results: watch::channel(FetchResults::new()).0,
+            statuses: watch::channel(DaStatuses::new()).0,
+            retained: Arc::new(AtomicUsize::new(0)),
+            writing: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            hold_writes: None,
+            #[cfg(test)]
+            writes: Arc::new(AtomicUsize::new(0)),
             _spec: PhantomData,
         }
     }
@@ -386,17 +667,36 @@ where
         self
     }
 
+    /// The same fetcher, holding each column write until `hold` is true. Tests use it to see
+    /// that gossip writes stay at [`MAX_GOSSIP_WRITES`].
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_write_hold(mut self, hold: watch::Receiver<bool>) -> Self {
+        self.hold_writes = Some(hold);
+        self
+    }
+
     /// Starts the task.
     #[must_use]
     pub fn spawn(self) -> ColumnFetch {
         let (blocks, blocks_rx) = mpsc::channel(QUEUE);
         let (columns, columns_rx) = mpsc::channel(QUEUE);
         let results = self.results.subscribe();
+        let statuses = self.statuses.subscribe();
+        let retained = Arc::clone(&self.retained);
+        let early = Arc::clone(&self.early);
+        #[cfg(test)]
+        let writes = Arc::clone(&self.writes);
         ipc::spawn_in_span(self.run(blocks_rx, columns_rx));
         ColumnFetch {
             blocks,
             columns,
             results,
+            statuses,
+            retained,
+            early,
+            #[cfg(test)]
+            writes,
         }
     }
 
@@ -412,13 +712,19 @@ where
                     Some(block) => self.on_committed(block),
                     None => return,
                 },
-                Some(column) = columns.recv() => self.on_gossip(column),
-                Some(done) = self.tasks.join_next() => match done {
-                    Ok(Done::Answer(root, job, answer)) => self.on_answer(root, job, answer),
-                    Ok(Done::Stored(root, job, new, e)) => self.on_stored(root, job, &new, e),
-                    Err(e) => tracing::error!(error = %e, "a column fetch task failed"),
-                },
-                Ok(()) = self.inputs.custody.changed() => self.on_custody(),
+                Some(done) = self.tasks.join_next() => {
+                    match done {
+                        Ok(Done::Answer(root, job, answer)) => self.on_answer(root, job, answer),
+                        Ok(Done::Stored(root, job, new, e)) => self.on_stored(root, job, &new, e),
+                        Err(e) if e.is_cancelled() => {}
+                        Err(e) => tracing::error!(error = %e, "a column fetch task failed"),
+                    }
+                    // A finished write frees a gossip slot. Columns that waited in the early
+                    // buffer take it; the channel stays the backpressure for the rest.
+                    self.drain_early();
+                }
+                Ok(()) = self.inputs.sampling.changed() => self.on_sampling(),
+                Some(column) = columns.recv(), if self.gossip_room() => self.on_gossip(column),
                 Ok(()) = self.inputs.head.changed() => self.on_head(),
                 Ok(()) = self.inputs.finalized.changed() => self.on_finalized(),
                 () = timer => self.on_timer(),
@@ -426,15 +732,151 @@ where
         }
     }
 
-    /// When the next job has something to do; some later time without a job.
+    /// When the next job or the oldest early column is due; some later time with neither.
     fn next_due(&self) -> Instant {
+        let ttl = self.limits.job_time;
         let jobs = self.blocks.values().filter_map(|block| block.job.as_ref());
-        jobs.map(|job| match job.phase {
-            Phase::AwaitGossip(at) | Phase::Retry(at) => at.min(job.deadline),
-            Phase::ByRoot => job.deadline,
-        })
-        .min()
-        .unwrap_or_else(|| Instant::now() + self.limits.job_time)
+        let job_at = jobs
+            .map(|job| match job.phase {
+                Phase::AwaitGossip(at) | Phase::Retry(at) => at.min(job.deadline),
+                Phase::ByRoot => job.deadline,
+            })
+            .min();
+        let early_at = self
+            .early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|entry| entry.at + ttl)
+            .min();
+        match (job_at, early_at) {
+            (Some(job), Some(early)) => job.min(early),
+            (Some(job), None) => job,
+            (None, Some(early)) => early,
+            (None, None) => Instant::now() + ttl,
+        }
+    }
+
+    /// Records `status` for `root`, or forgets it. The watch fires only when the value changes.
+    fn note(&self, root: Root, status: Option<DaStatus>) {
+        self.statuses.send_if_modified(|map| {
+            let before = match status {
+                Some(status) => map.insert(root, status),
+                None => map.remove(&root),
+            };
+            before != status
+        });
+    }
+
+    /// Drops the job and aborts its request or its check. A gossip write is not this task.
+    fn abort_job(block: &mut Block) {
+        if let Some(mut job) = block.job.take() {
+            if let Some(task) = job.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    /// Remembers `task` as the job's in-flight work. If the job is already gone, `task` stops.
+    fn arm(&mut self, root: Root, task: AbortHandle) {
+        let Some(block) = self.blocks.get_mut(&root) else {
+            task.abort();
+            return;
+        };
+        let Some(job) = block.job.as_mut() else {
+            task.abort();
+            return;
+        };
+        job.task = Some(task);
+    }
+
+    /// Whether another gossip write may start. The lock is not held across an await.
+    fn gossip_room(&self) -> bool {
+        let writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        writing.len() < MAX_GOSSIP_WRITES
+    }
+
+    fn write_hold(&self) -> Option<watch::Receiver<bool>> {
+        #[cfg(test)]
+        {
+            self.hold_writes.clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    fn release_column(&self, column: &GossipColumn) {
+        release_bytes(&self.retained, column.ssz.len());
+    }
+
+    /// Keeps `column` until its block is known. The oldest is dropped, and its bytes with it,
+    /// once [`MAX_EARLY_COLUMNS`] are waiting or the retained bytes would pass the cap.
+    fn buffer_early(&mut self, column: GossipColumn) {
+        let n = column.ssz.len();
+        let slot = sidecar_slot(&column.ssz);
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        while !early.is_empty()
+            && (early.len() >= MAX_EARLY_COLUMNS
+                || early_bytes(&early).saturating_add(n) > RETAINED_COLUMN_BYTES)
+        {
+            if let Some(old) = early.pop_front() {
+                release_bytes(&self.retained, old.column.ssz.len());
+            }
+        }
+        if early_bytes(&early).saturating_add(n) > RETAINED_COLUMN_BYTES {
+            release_bytes(&self.retained, n);
+            return;
+        }
+        early.push_back(EarlyColumn {
+            column,
+            at: Instant::now(),
+            slot,
+        });
+    }
+
+    /// Writes early columns of a known block while a gossip slot is free. The rest stay
+    /// buffered, with the time they were first kept.
+    fn drain_early(&mut self) {
+        let ready = {
+            let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut keep = VecDeque::new();
+            let mut ready = Vec::new();
+            while let Some(entry) = early.pop_front() {
+                if self.blocks.contains_key(&entry.column.block_root) && self.gossip_room() {
+                    ready.push(entry.column);
+                } else {
+                    keep.push_back(entry);
+                }
+            }
+            *early = keep;
+            ready
+        };
+        for column in ready {
+            self.on_gossip(column);
+        }
+    }
+
+    /// Drops early columns that have outlived the job time, and columns of a final slot.
+    fn expire_early(&mut self) {
+        let now = Instant::now();
+        let ttl = self.limits.job_time;
+        let finalized = *self.inputs.finalized.borrow();
+        let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keep = VecDeque::new();
+        while let Some(entry) = early.pop_front() {
+            let aged = now
+                .checked_duration_since(entry.at)
+                .is_some_and(|age| age >= ttl);
+            let final_slot = entry.slot.is_some_and(|slot| slot <= finalized);
+            if aged || final_slot {
+                release_bytes(&self.retained, entry.column.ssz.len());
+            } else {
+                keep.push_back(entry);
+            }
+        }
+        *early = keep;
     }
 
     fn on_committed(&mut self, block: CommittedBlock) {
@@ -464,17 +906,17 @@ where
             },
         );
         if finalized {
+            self.drain_early();
             return;
         }
         if no_blobs {
             self.publish(root, Some(FetchResult::Complete));
+            self.note(root, Some(DaStatus::Available));
+            self.drain_early();
             return;
         }
         self.start(root);
-        // Those of other blocks go back to the queue.
-        for column in std::mem::take(&mut self.early) {
-            self.on_gossip(column);
-        }
+        self.drain_early();
     }
 
     /// Forgets the oldest block without a job once [`FetchLimits::max_blocks`] are known.
@@ -486,6 +928,7 @@ where
         if let Some(oldest) = idle.min_by_key(|(_, block)| block.slot).map(|(r, _)| *r) {
             self.blocks.remove(&oldest);
             self.publish(oldest, None);
+            self.note(oldest, None);
         }
     }
 
@@ -499,38 +942,52 @@ where
             let Some(oldest) = oldest.filter(|_| is_head) else {
                 tracing::debug!(%root, "the column fetch table is full: a block is ignored");
                 self.publish(root, Some(FetchResult::GaveUp));
+                self.note(root, Some(DaStatus::Unavailable));
                 return;
             };
             if let Some(block) = self.blocks.get_mut(&oldest) {
-                block.job = None;
+                // Not closed: a later head can start this block again.
+                Self::abort_job(block);
             }
             self.publish(oldest, Some(FetchResult::GaveUp));
+            self.note(oldest, Some(DaStatus::Unavailable));
         }
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
         };
+        Self::abort_job(block);
         let until = Instant::now() + (self.gossip_wait)(block.slot);
         block.job = Some(ColumnJob {
             id: self.next_job,
-            wanted: self.inputs.custody.borrow().clone(),
+            wanted: self.inputs.sampling.borrow().clone(),
             deadline: until + self.limits.job_time,
             attempts: 0,
             peers_tried: Vec::new(),
             phase: Phase::AwaitGossip(until),
+            task: None,
         });
         self.next_job += 1;
         self.publish(root, None);
+        self.note(root, Some(DaStatus::Pending));
         self.finish_if_complete(root);
     }
 
-    /// Ends the job of `root` with `result`.
+    /// Ends the job of `root` with `result` and aborts whatever it still has in flight.
     fn finish(&mut self, root: Root, result: FetchResult) {
-        if let Some(block) = self.blocks.get_mut(&root) {
+        let ended = self.blocks.get_mut(&root).map(|block| {
             tracing::debug!(%root, slot = block.slot, ?result, "a column fetch ended");
-            block.job = None;
+            Self::abort_job(block);
             block.closed = true;
-            self.publish(root, Some(result));
+        });
+        if ended.is_none() {
+            return;
         }
+        let status = match result {
+            FetchResult::Complete => DaStatus::Available,
+            FetchResult::GaveUp => DaStatus::Unavailable,
+        };
+        self.publish(root, Some(result));
+        self.note(root, Some(status));
     }
 
     fn publish(&self, root: Root, result: Option<FetchResult>) {
@@ -548,8 +1005,8 @@ where
         let Some(block) = self.blocks.get(&root) else {
             return false;
         };
-        let custody = self.inputs.custody.borrow().clone();
-        let wanted = block.job.as_ref().map_or(&custody, |job| &job.wanted);
+        let sampling = self.inputs.sampling.borrow().clone();
+        let wanted = block.job.as_ref().map_or(&sampling, |job| &job.wanted);
         let complete = !wanted.is_empty() && block.have.missing(wanted).is_empty();
         if complete {
             self.finish(root, FetchResult::Complete);
@@ -559,32 +1016,97 @@ where
 
     fn on_gossip(&mut self, column: GossipColumn) {
         let root = column.block_root;
-        let Some(block) = self.blocks.get(&root) else {
-            if self.early.len() >= MAX_EARLY_COLUMNS {
-                self.early.pop_front();
+        let block_slot = {
+            let Some(block) = self.blocks.get(&root) else {
+                self.buffer_early(column);
+                return;
+            };
+            let wanted = self.inputs.sampling.borrow().contains(&column.index);
+            let have = block.have.with(|have| have.contains(&column.index));
+            if !wanted || have {
+                self.release_column(&column);
+                return;
             }
-            self.early.push_back(column);
-            return;
+            block.slot
         };
-        let wanted = self.inputs.custody.borrow().contains(&column.index);
-        if !wanted || block.have.with(|have| have.contains(&column.index)) {
-            return;
+        let key = (root, column.index);
+        let admit = {
+            let mut writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            if writing.contains(&key) {
+                Admit::Duplicate
+            } else if writing.len() >= MAX_GOSSIP_WRITES {
+                Admit::Full
+            } else {
+                writing.insert(key);
+                Admit::Write
+            }
+        };
+        match admit {
+            Admit::Duplicate => {
+                self.release_column(&column);
+                return;
+            }
+            // The select already waits for a slot. A drain that raced the cap keeps the column.
+            Admit::Full => {
+                self.buffer_early(column);
+                return;
+            }
+            Admit::Write => {}
         }
-        let (slot, place) = (block.slot, self.place(root));
+        let held = HeldBytes {
+            retained: Arc::clone(&self.retained),
+            n: column.ssz.len(),
+        };
+        let slot = WriteSlot {
+            columns: Arc::clone(&self.writing),
+            key,
+        };
+        #[cfg(test)]
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        let hold = self.write_hold();
+        let place = self.place(root);
         let store = Arc::clone(&self.store);
         let columns = vec![(column.index, column.ssz)];
-        self.tasks
-            .spawn(write(store, slot, root, None, place, columns));
+        self.tasks.spawn(async move {
+            let _slot = slot;
+            let _held = held;
+            write(store, block_slot, root, None, place, columns, hold).await
+        });
     }
 
-    fn on_custody(&mut self) {
-        let custody = self.inputs.custody.borrow_and_update().clone();
-        let running = self.blocks.iter_mut().filter_map(|(root, block)| {
-            block.job.as_mut()?.wanted.clone_from(&custody);
-            Some(*root)
-        });
-        for root in running.collect::<Vec<_>>() {
+    /// The sampling set changed. Running jobs want the new columns. A block whose fetch ended
+    /// is opened again when a new column is not stored yet.
+    fn on_sampling(&mut self) {
+        let sampling = self.inputs.sampling.borrow_and_update().clone();
+        let running = self
+            .blocks
+            .iter_mut()
+            .filter_map(|(root, block)| {
+                block.job.as_mut()?.wanted.clone_from(&sampling);
+                Some(*root)
+            })
+            .collect::<Vec<_>>();
+        for root in running {
             self.finish_if_complete(root);
+        }
+        let finalized = *self.inputs.finalized.borrow();
+        let reopen = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| {
+                block.closed
+                    && !block.commitments.is_empty()
+                    && block.slot > finalized
+                    && block.job.is_none()
+                    && !block.have.missing(&sampling).is_empty()
+            })
+            .map(|(root, _)| *root)
+            .collect::<Vec<_>>();
+        for root in reopen {
+            if let Some(block) = self.blocks.get_mut(&root) {
+                block.closed = false;
+            }
+            self.start(root);
         }
     }
 
@@ -601,17 +1123,26 @@ where
 
     fn on_finalized(&mut self) {
         let finalized = *self.inputs.finalized.borrow_and_update();
-        for (root, block) in &mut self.blocks {
-            if block.slot <= finalized {
-                block.job = None;
+        self.expire_early();
+        let roots = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| block.slot <= finalized)
+            .map(|(root, _)| *root)
+            .collect::<Vec<_>>();
+        for root in roots {
+            if let Some(block) = self.blocks.get_mut(&root) {
+                Self::abort_job(block);
                 block.closed = true;
-                self.results
-                    .send_if_modified(|results| results.remove(root).is_some());
             }
+            self.results
+                .send_if_modified(|results| results.remove(&root).is_some());
+            self.note(root, None);
         }
     }
 
     fn on_timer(&mut self) {
+        self.expire_early();
         let now = Instant::now();
         let (mut late, mut due) = (Vec::new(), Vec::new());
         for (root, block) in &self.blocks {
@@ -645,7 +1176,7 @@ where
         }
         let missing = block.have.missing(&job.wanted);
         if missing.is_empty() {
-            // No custody set is published yet.
+            // The sampling set is empty, so nothing is missing yet.
             job.phase = Phase::Retry(Instant::now() + self.limits.retry_every);
             return;
         }
@@ -653,11 +1184,12 @@ where
         let left = job.deadline.saturating_duration_since(Instant::now());
         let (id, exclude) = (job.id, job.peers_tried.clone());
         let (source, time) = (Arc::clone(&self.source), self.limits.request_time.min(left));
-        self.tasks.spawn(async move {
+        let task = self.tasks.spawn(async move {
             let request = source.by_root(root, missing, exclude, time);
             let answer = tokio::time::timeout(time + ANSWER_GRACE, request).await;
             Done::Answer(root, id, answer.ok())
         });
+        self.arm(root, task);
     }
 
     fn on_answer(&mut self, root: Root, id: u64, answer: Option<Fetched>) {
@@ -684,7 +1216,9 @@ where
         let commitments = Arc::clone(&block.commitments);
         let (verifier, store) = (Arc::clone(&self.verifier), Arc::clone(&self.store));
         let on_bad = Arc::clone(&self.on_bad_column);
-        self.tasks.spawn(async move {
+        let hold = self.write_hold();
+        let columns = bounded_answer(columns);
+        let task = self.tasks.spawn(async move {
             let mut valid = Vec::new();
             for ssz in columns {
                 if Instant::now() >= deadline {
@@ -717,8 +1251,9 @@ where
                     }),
                 }
             }
-            write(store, slot, root, Some(id), place, valid).await
+            write(store, slot, root, Some(id), place, valid, hold).await
         });
+        self.arm(root, task);
     }
 
     fn on_stored(
@@ -728,20 +1263,33 @@ where
         stored: &[ColumnIndex],
         error: Option<StoreError>,
     ) {
-        let Some(block) = self.blocks.get_mut(&root) else {
-            return;
-        };
-        block.have.with(|have| have.extend(stored));
-        match &error {
-            Some(StoreError::SlotFinalized { .. } | StoreError::RootOrphaned) => {
-                block.job = None;
+        let pruned = matches!(
+            &error,
+            Some(StoreError::SlotFinalized { .. } | StoreError::RootOrphaned)
+        );
+        {
+            let Some(block) = self.blocks.get_mut(&root) else {
+                return;
+            };
+            block.have.with(|have| have.extend(stored));
+            if pruned {
+                Self::abort_job(block);
                 block.closed = true;
-                return self.publish(root, None);
+            } else if let Some(e) = &error {
+                tracing::warn!(%root, error = %e, "the columns of a block are not stored");
             }
-            Some(e) => tracing::warn!(%root, error = %e, "the columns of a block are not stored"),
-            None => {}
         }
-        if block.slot <= *self.inputs.finalized.borrow() || self.finish_if_complete(root) {
+        if pruned {
+            self.publish(root, None);
+            self.note(root, None);
+            return;
+        }
+        if self
+            .blocks
+            .get(&root)
+            .is_some_and(|block| block.slot <= *self.inputs.finalized.borrow())
+            || self.finish_if_complete(root)
+        {
             return;
         }
         let job = self.blocks.get(&root).and_then(|block| block.job.as_ref());
@@ -819,7 +1367,11 @@ async fn write(
     job: Option<u64>,
     (link, branch): (BlockLink, Branch),
     columns: Vec<(ColumnIndex, Vec<u8>)>,
+    mut hold: Option<watch::Receiver<bool>>,
 ) -> Done {
+    if let Some(hold) = hold.as_mut() {
+        let _ = hold.wait_for(|open| *open).await;
+    }
     if columns.is_empty() {
         return Done::Stored(root, job, Vec::new(), None);
     }
@@ -854,6 +1406,7 @@ mod tests {
     use consensus_types::primitives::U256;
     use consensus_types::Minimal;
     use ssz::Encode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ROOT: Root = Root::repeat_byte(7);
     const SLOT: Slot = 9;
@@ -901,7 +1454,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
             let inputs = Inputs {
-                custody: watch::channel(custody.clone()).1,
+                sampling: watch::channel(custody.clone()).1,
                 head: watch::channel(None).1,
                 finalized: watch::channel(0).1,
             };
@@ -937,5 +1490,567 @@ mod tests {
             assert!(found.try_recv().is_err());
             commitments.reverse();
         }
+    }
+
+    fn sidecar_len(blobs: usize) -> usize {
+        DataColumnSidecar::<Minimal> {
+            index: 0,
+            column: vec![Default::default(); blobs].try_into().unwrap(),
+            kzg_proofs: vec![[0u8; 48]; blobs].try_into().unwrap(),
+            slot: 1,
+            beacon_block_root: Root::ZERO,
+        }
+        .as_ssz_bytes()
+        .len()
+    }
+
+    /// The fetcher's caps, measured from a real sidecar, stay under cl-chain's cgroup.
+    #[test]
+    fn fetcher_memory_stays_under_the_cgroup() {
+        use crate::da::sampling::sampling_columns;
+        use consensus_types::caps::{compute_max_data_column_sidecar_size, NetworkCaps};
+
+        let one = sidecar_len(1);
+        let wide = sidecar_len(21);
+        let one_cap = compute_max_data_column_sidecar_size::<Minimal>(
+            &NetworkCaps::from_blob_schedule(1, &[]),
+        );
+        let wide_cap = compute_max_data_column_sidecar_size::<Minimal>(
+            &NetworkCaps::from_blob_schedule(21, &[]),
+        );
+        assert_eq!(one as u64, one_cap);
+        assert_eq!(wide as u64, wide_cap);
+        assert!(8 * wide > 4 * wide);
+        assert!(8 * one <= MAX_ANSWER_BYTES);
+        assert!(
+            8 * wide <= MAX_ANSWER_BYTES,
+            "eight configured columns fit in one answer"
+        );
+        let preset =
+            compute_max_data_column_sidecar_size::<Minimal>(&NetworkCaps::PRESET_BOUND) as usize;
+        assert!(super::QUEUE.saturating_mul(preset) > CHAIN_MEMORY_HIGH);
+
+        let mem = fetcher_memory(&FetchLimits::default(), 21);
+        assert_eq!(
+            mem.by_root_answers,
+            FetchLimits::default().max_jobs * MAX_ANSWER_BYTES
+        );
+        assert_eq!(mem.retained_columns, RETAINED_COLUMN_BYTES);
+        assert_eq!(
+            mem.total,
+            mem.by_root_answers + mem.retained_columns + mem.blocks
+        );
+        assert!(mem.total < CHAIN_MEMORY_HIGH);
+        assert!(mem.total < CHAIN_MEMORY_MAX);
+        assert_eq!(sampling_columns(U256::MAX, 4).unwrap().len(), 8);
+
+        let over = vec![vec![1u8; MAX_ANSWER_BYTES], vec![2u8; 1]];
+        assert_eq!(super::bounded_answer(over).len(), 1);
+        assert!(super::bounded_answer(vec![vec![1u8; MAX_ANSWER_BYTES + 1]]).is_empty());
+    }
+
+    async fn until(mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct Empty;
+
+    impl ColumnSource for Empty {
+        async fn by_root(
+            &self,
+            _: Root,
+            _: BTreeSet<ColumnIndex>,
+            _: Vec<String>,
+            _: Duration,
+        ) -> Fetched {
+            Fetched::default()
+        }
+    }
+
+    /// A request that never returns. `live` drops when the task is aborted.
+    struct Hang {
+        started: Arc<AtomicUsize>,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl ColumnSource for Hang {
+        async fn by_root(
+            &self,
+            _: Root,
+            _: BTreeSet<ColumnIndex>,
+            _: Vec<String>,
+            _: Duration,
+        ) -> Fetched {
+            self.started.fetch_add(1, Ordering::Relaxed);
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.live.fetch_add(1, Ordering::Relaxed);
+            let _guard = Guard(Arc::clone(&self.live));
+            std::future::pending().await
+        }
+    }
+
+    struct NoKzg;
+
+    impl KzgVerifier for NoKzg {
+        async fn verify_cells(
+            &self,
+            _: Vec<ethswarm_proto::verify::KzgCellProof>,
+            _: Duration,
+        ) -> crate::verify::client::KzgOutcome {
+            crate::verify::client::KzgOutcome::NoVerdict("test".into())
+        }
+    }
+
+    fn open_fetch<S: ColumnSource + 'static>(
+        source: S,
+        sampling: BTreeSet<ColumnIndex>,
+        limits: FetchLimits,
+        hold: Option<watch::Receiver<bool>>,
+        head: Option<watch::Sender<Option<Root>>>,
+    ) -> (
+        ColumnFetch,
+        Arc<ColumnWriter>,
+        tempfile::TempDir,
+        watch::Sender<Option<Root>>,
+        watch::Sender<Slot>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let (head_tx, head_rx) = match head {
+            Some(tx) => {
+                let rx = tx.subscribe();
+                (tx, rx)
+            }
+            None => watch::channel(None),
+        };
+        let (finalized_tx, finalized_rx) = watch::channel(0);
+        let inputs = Inputs {
+            sampling: watch::channel(sampling).1,
+            head: head_rx,
+            finalized: finalized_rx,
+        };
+        let mut fetcher = Fetcher::<Minimal, _, _>::new(
+            Arc::new(source),
+            Arc::new(NoKzg),
+            Arc::clone(&store),
+            inputs,
+            Arc::new(|_| Duration::ZERO),
+        )
+        .with_limits(limits);
+        if let Some(hold) = hold {
+            fetcher = fetcher.with_write_hold(hold);
+        }
+        (fetcher.spawn(), store, dir, head_tx, finalized_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gossip_writes_stay_at_the_cap() {
+        let (hold_tx, hold_rx) = watch::channel(false);
+        let sampling: BTreeSet<_> = (0..10).collect();
+        let (fetch, store, _dir, _, _) =
+            open_fetch(Empty, sampling, FetchLimits::default(), Some(hold_rx), None);
+        fetch.committed(CommittedBlock {
+            root: ROOT,
+            parent: Root::ZERO,
+            slot: SLOT,
+            commitments: [[7; 48]].into(),
+        });
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        for index in 0..10 {
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index,
+                ssz: vec![index as u8; 32],
+            });
+        }
+        until(|| fetch.gossip_writes_started() == 2).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fetch.gossip_writes_started(), 2);
+        hold_tx.send_replace(true);
+        until(|| store.reader().columns_for_root(&ROOT.0).unwrap().len() == 10).await;
+        assert_eq!(fetch.gossip_writes_started(), 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_duplicate_gossip_column_starts_one_write() {
+        let (hold_tx, hold_rx) = watch::channel(false);
+        let (fetch, store, _dir, _, _) = open_fetch(
+            Empty,
+            BTreeSet::from([3]),
+            FetchLimits::default(),
+            Some(hold_rx),
+            None,
+        );
+        fetch.committed(CommittedBlock {
+            root: ROOT,
+            parent: Root::ZERO,
+            slot: SLOT,
+            commitments: [[7; 48]].into(),
+        });
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        for _ in 0..2 {
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index: 3,
+                ssz: vec![9; 32],
+            });
+        }
+        until(|| fetch.gossip_writes_started() == 1).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fetch.gossip_writes_started(), 1);
+        hold_tx.send_replace(true);
+        until(|| store.reader().columns_for_root(&ROOT.0).unwrap().len() == 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evicted_job_aborts_its_request() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let (head, _) = watch::channel(None);
+        let (fetch, _store, _dir, head, _) = open_fetch(
+            Hang {
+                started: Arc::clone(&started),
+                live: Arc::clone(&live),
+            },
+            BTreeSet::from([1]),
+            FetchLimits {
+                max_jobs: 1,
+                ..FetchLimits::default()
+            },
+            None,
+            Some(head),
+        );
+        let commit = |root, slot| CommittedBlock {
+            root,
+            parent: Root::ZERO,
+            slot,
+            commitments: [[7; 48]].into(),
+        };
+        let one = Root::repeat_byte(1);
+        let two = Root::repeat_byte(2);
+        fetch.committed(commit(one, 10));
+        until(|| started.load(Ordering::Relaxed) == 1).await;
+        head.send_replace(Some(two));
+        fetch.committed(commit(two, 11));
+        until(|| started.load(Ordering::Relaxed) == 2 && live.load(Ordering::Relaxed) == 1).await;
+    }
+
+    fn one_blob(root: Root, index: ColumnIndex, slot: Slot) -> Vec<u8> {
+        DataColumnSidecar::<Minimal> {
+            index,
+            column: vec![Default::default(); 1].try_into().unwrap(),
+            kzg_proofs: vec![[0u8; 48]; 1].try_into().unwrap(),
+            slot,
+            beacon_block_root: root,
+        }
+        .as_ssz_bytes()
+    }
+
+    /// One preset-bound sidecar, then `index`, `slot` and `root` patched into its fixed part.
+    fn preset_column(root: Root, index: ColumnIndex, slot: Slot) -> Vec<u8> {
+        use std::sync::OnceLock;
+        static TEMPLATE: OnceLock<Vec<u8>> = OnceLock::new();
+        let template = TEMPLATE.get_or_init(|| {
+            use consensus_types::caps::NetworkCaps;
+            let n = NetworkCaps::PRESET_BOUND.max_blobs_per_block() as usize;
+            DataColumnSidecar::<Minimal> {
+                index: 0,
+                column: vec![Default::default(); n].try_into().unwrap(),
+                kzg_proofs: vec![[0u8; 48]; n].try_into().unwrap(),
+                slot: 0,
+                beacon_block_root: Root::ZERO,
+            }
+            .as_ssz_bytes()
+        });
+        let mut ssz = template.clone();
+        ssz[0..8].copy_from_slice(&index.to_le_bytes());
+        ssz[16..24].copy_from_slice(&slot.to_le_bytes());
+        ssz[24..56].copy_from_slice(root.as_slice());
+        ssz
+    }
+
+    fn held(fetch: &ColumnFetch) -> usize {
+        fetch.retained.load(Ordering::Acquire)
+    }
+
+    async fn until_for(secs: u64, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn commit(root: Root, slot: Slot) -> CommittedBlock {
+        CommittedBlock {
+            root,
+            parent: Root::ZERO,
+            slot,
+            commitments: [[7; 48]].into(),
+        }
+    }
+
+    /// Real sidecars fill the retained-byte cap. The next column is dropped, the counter never
+    /// passes the cap, and every release path returns the counter to 0.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn retained_column_bytes_stay_under_the_cap() {
+        let sample = one_blob(ROOT, 4, 11);
+        assert_eq!(super::sidecar_slot(&sample), Some(11));
+        let decoded = DataColumnSidecar::<Minimal>::from_ssz_bytes(&sample).unwrap();
+        assert_eq!(
+            (decoded.index, decoded.slot, decoded.beacon_block_root),
+            (4, 11, ROOT)
+        );
+        let wide = preset_column(ROOT, 0, SLOT);
+        assert_eq!(super::sidecar_slot(&wide), Some(SLOT));
+        assert!(wide.len() > RETAINED_COLUMN_BYTES / 64);
+
+        let sampling: BTreeSet<_> = (0..40).collect();
+        let (hold_tx, hold_rx) = watch::channel(false);
+        let (fetch, store, _dir, _, _) =
+            open_fetch(Empty, sampling, FetchLimits::default(), Some(hold_rx), None);
+        fetch.committed(commit(ROOT, SLOT));
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+
+        let mut dropped = None;
+        let mut accepted = 0usize;
+        for index in 0..40 {
+            let ssz = preset_column(ROOT, index, SLOT);
+            let n = ssz.len();
+            let before = held(&fetch);
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index,
+                ssz,
+            });
+            let after = held(&fetch);
+            assert!(after <= RETAINED_COLUMN_BYTES, "retained {after}");
+            if before.saturating_add(n) > RETAINED_COLUMN_BYTES {
+                assert_eq!(after, before, "a column past the cap is kept");
+                dropped = Some(index);
+                break;
+            }
+            assert!(after >= before);
+            accepted += 1;
+        }
+        let dropped = dropped.expect("the cap was never reached");
+        assert!(accepted > 1);
+        assert!(held(&fetch) > RETAINED_COLUMN_BYTES / 2);
+
+        hold_tx.send_replace(true);
+        until_for(60, || {
+            store.reader().columns_for_root(&ROOT.0).unwrap().len() == accepted
+        })
+        .await;
+        let stored = store.reader().columns_for_root(&ROOT.0).unwrap();
+        assert!(stored.iter().all(|(index, _)| *index != dropped));
+        until_for(10, || held(&fetch) == 0).await;
+
+        // Channel full: the send that does not fit is released at once. The queued columns are
+        // copies of one index, so the fetcher releases each extra when it reads it. Column
+        // indexes stop at 128, short of the channel, so the depth is not one column per index.
+        let n = sample.len();
+        let (hold_tx, hold_rx) = watch::channel(false);
+        let (fetch, store, _dir, _, _) = open_fetch(
+            Empty,
+            BTreeSet::from([0, 1]),
+            FetchLimits::default(),
+            Some(hold_rx),
+            None,
+        );
+        fetch.committed(commit(ROOT, SLOT));
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        for index in 0..2 {
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index,
+                ssz: one_blob(ROOT, index, SLOT),
+            });
+        }
+        until(|| fetch.gossip_writes_started() == 2).await;
+        for _ in 0..super::QUEUE {
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index: 0,
+                ssz: one_blob(ROOT, 0, SLOT),
+            });
+        }
+        let full = held(&fetch);
+        assert_eq!(full, (super::QUEUE + 2) * n);
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 1,
+            ssz: one_blob(ROOT, 1, SLOT),
+        });
+        assert_eq!(held(&fetch), full, "a column past a full channel is kept");
+        hold_tx.send_replace(true);
+        until_for(30, || held(&fetch) == 0).await;
+        assert_eq!(store.reader().columns_for_root(&ROOT.0).unwrap().len(), 2);
+
+        // Early eviction drops the oldest column's bytes. The block then wants none of them,
+        // and the buffer releases the rest.
+        let (fetch, store, _dir, _, _) = open_fetch(
+            Empty,
+            BTreeSet::from([999]),
+            FetchLimits::default(),
+            None,
+            None,
+        );
+        let early_root = Root::repeat_byte(3);
+        for index in 0..super::MAX_EARLY_COLUMNS as ColumnIndex + 1 {
+            fetch.gossip(GossipColumn {
+                block_root: early_root,
+                index,
+                ssz: one_blob(early_root, index, SLOT),
+            });
+        }
+        until(|| held(&fetch) == super::MAX_EARLY_COLUMNS * n).await;
+        fetch.committed(commit(early_root, SLOT));
+        until_for(10, || held(&fetch) == 0).await;
+        assert!(store
+            .reader()
+            .columns_for_root(&early_root.0)
+            .unwrap()
+            .is_empty());
+
+        // A second copy is released, and the write that finishes releases the first.
+        let (hold_tx, hold_rx) = watch::channel(false);
+        let (fetch, store, _dir, _, _) = open_fetch(
+            Empty,
+            BTreeSet::from([3]),
+            FetchLimits::default(),
+            Some(hold_rx),
+            None,
+        );
+        fetch.committed(commit(ROOT, SLOT));
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        let column = one_blob(ROOT, 3, SLOT);
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 3,
+            ssz: column.clone(),
+        });
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 3,
+            ssz: column,
+        });
+        until(|| fetch.gossip_writes_started() == 1 && held(&fetch) == n).await;
+        hold_tx.send_replace(true);
+        until(|| store.reader().columns_for_root(&ROOT.0).unwrap().len() == 1).await;
+        until_for(10, || held(&fetch) == 0).await;
+
+        // The write task is aborted with the fetcher. Its guard releases the bytes.
+        let (_hold_tx, hold_rx) = watch::channel(false);
+        let (fetch, _store, _dir, _, _) = open_fetch(
+            Empty,
+            BTreeSet::from([3]),
+            FetchLimits::default(),
+            Some(hold_rx),
+            None,
+        );
+        fetch.committed(commit(ROOT, SLOT));
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        let retained = Arc::clone(&fetch.retained);
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 3,
+            ssz: one_blob(ROOT, 3, SLOT),
+        });
+        until(|| fetch.gossip_writes_started() == 1 && retained.load(Ordering::Acquire) == n).await;
+        drop(fetch);
+        until_for(10, || retained.load(Ordering::Acquire) == 0).await;
+    }
+
+    /// Unknown columns may fill the early buffer up to the byte cap. A column of a block the
+    /// fetcher already knows is still stored: the oldest early column makes room for it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_full_early_buffer_still_stores_a_known_column() {
+        let (fetch, store, _dir, _, _) = open_fetch(
+            Empty,
+            BTreeSet::from([1]),
+            FetchLimits::default(),
+            None,
+            None,
+        );
+        let unknown = Root::repeat_byte(9);
+        let wide = preset_column(unknown, 0, 80).len();
+        let mut saw_cap = false;
+        for index in 0..40 {
+            let ssz = preset_column(unknown, index, 80);
+            let before = held(&fetch);
+            fetch.gossip(GossipColumn {
+                block_root: unknown,
+                index,
+                ssz,
+            });
+            let after = held(&fetch);
+            assert!(after <= RETAINED_COLUMN_BYTES, "retained {after}");
+            if before.saturating_add(wide) > RETAINED_COLUMN_BYTES {
+                saw_cap = true;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(saw_cap, "the unknown columns never filled the byte cap");
+        // The byte budget has to sit in the early buffer. Bytes still in the channel are not
+        // columns `evict_early_for` can drop, so a known column would be refused for the wrong reason.
+        until_for(5, || {
+            let early = fetch.early.lock().unwrap_or_else(PoisonError::into_inner);
+            super::early_bytes(&early) == held(&fetch) && held(&fetch) > RETAINED_COLUMN_BYTES / 2
+        })
+        .await;
+
+        fetch.committed(commit(ROOT, SLOT));
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 1,
+            ssz: preset_column(ROOT, 1, SLOT),
+        });
+        until_for(8, || {
+            store.reader().columns_for_root(&ROOT.0).unwrap().len() == 1
+        })
+        .await;
+        assert!(held(&fetch) <= RETAINED_COLUMN_BYTES);
+
+        tokio::time::advance(FetchLimits::default().job_time).await;
+        until_for(10, || held(&fetch) == 0).await;
+
+        // A column of a slot that is now final is released without waiting out the job time.
+        let (fetch, _store, _dir, _, finalized) =
+            open_fetch(Empty, BTreeSet::new(), FetchLimits::default(), None, None);
+        let root = Root::repeat_byte(4);
+        let ssz = one_blob(root, 1, 6);
+        let n = ssz.len();
+        fetch.gossip(GossipColumn {
+            block_root: root,
+            index: 1,
+            ssz,
+        });
+        until(|| {
+            fetch
+                .early
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+                == 1
+                && held(&fetch) == n
+        })
+        .await;
+        finalized.send_replace(6);
+        until_for(10, || held(&fetch) == 0).await;
     }
 }

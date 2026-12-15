@@ -44,6 +44,7 @@
 //!
 //! [`da::custody`] owns the node's custody group count: never decreasing, stored in the column
 //! env, advertised through the MetaData and the ENR, and the column subnets cl-p2p subscribes.
+//! [`da::sampling`] is the wider set the node samples, and the per-root data-availability status.
 //!
 //! [`finalized_index`] backfills the store's finalized slot index when cl-chain opens a store
 //! that an older cl-chain left unindexed, down to the start of the block serve window.

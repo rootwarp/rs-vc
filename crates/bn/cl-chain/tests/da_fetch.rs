@@ -296,7 +296,7 @@ impl Node {
         let (head, head_rx) = watch::channel(None);
         let (finalized, finalized_rx) = watch::channel(gloas());
         let inputs = Inputs {
-            custody: custody_rx,
+            sampling: custody_rx,
             head: head_rx,
             finalized: finalized_rx,
         };

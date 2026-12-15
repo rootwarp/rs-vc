@@ -1136,6 +1136,7 @@ dependencies = [
  "network-config",
  "p2p-wire",
  "prometheus-client",
+ "proptest",
  "prost",
  "rustix",
  "serde",

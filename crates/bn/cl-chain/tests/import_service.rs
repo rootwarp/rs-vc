@@ -1048,7 +1048,7 @@ async fn each_imported_block_is_told_to_the_column_fetch() {
     let roots: Vec<Root> = blocks.iter().map(|b| b.message.tree_hash_root()).collect();
     let columns = tempfile::tempdir().unwrap();
     let inputs = Inputs {
-        custody: watch::channel(BTreeSet::from([1])).1,
+        sampling: watch::channel(BTreeSet::from([1])).1,
         head: watch::channel(None).1,
         finalized: watch::channel(0).1,
     };

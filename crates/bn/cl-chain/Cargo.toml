@@ -118,6 +118,8 @@ p2p-wire = { workspace = true, features = ["testkit"] }
 cl-verify = { workspace = true }
 # tests/kzg_fixture.rs: the fixture blobs' cells and proofs, from the pinned setup.
 crypto-kzg = { workspace = true }
+# tests/da_sampling.rs: custody columns are a subset of the sampling columns.
+proptest = { workspace = true }
 # The seams of the fork choice store that `ChainCore::with_fork_choice` edits in the core tests
 # (a verified anchor payload, a finalized checkpoint).
 fork-choice = { workspace = true, features = ["testing"] }

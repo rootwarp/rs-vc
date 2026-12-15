@@ -14,12 +14,13 @@
 //!
 //! # What is served
 //!
-//! - **The custody columns only.** The store holds the node's custody columns (4 groups), and
-//!   nothing else is ever stored. A range request that names another column gets
+//! - **The custody columns only.** Sampling columns outside custody may be stored. They are
+//!   not served. A range request that names another column gets
 //!   `3: ResourceUnavailable`: every block it would include lacks that column, and "Clients
 //!   MUST include all data column sidecars of each block from which they include data column
-//!   sidecars" (L672–673), so the answer below would be empty. A by-root request just gets no such sidecar ("It may be less in the
-//!   case that the responding peer is missing blocks or sidecars", L728–733).
+//!   sidecars" (L672–673), so the answer below would be empty. A by-root request omits a
+//!   column that is missing or not in custody ("It may be less in the case that the responding
+//!   peer is missing blocks or sidecars", L728–733).
 //! - **From `earliest_available_slot`.** That is [`ColumnServer::earliest_available_slot`]:
 //!   [`earliest_servable_slot`] of the store's first stored slot, its retained-from slot,
 //!   `cgc_set_slot` and its contiguous-from slot, and never before the first block of the
@@ -605,6 +606,10 @@ pub fn columns_by_root(
         }
         let mut block = Vec::new();
         for index in columns {
+            // Sampling columns live in the same store. Only custody columns are served.
+            if view.custody.binary_search(&index).is_err() {
+                continue;
+            }
             if let Some(ssz) = snapshot.get(root, index)? {
                 block.push(Served {
                     slot,
