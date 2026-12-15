@@ -95,10 +95,11 @@ ssz-specs types go in the `(handler, type_name)` table in `crates/tools/spec-tes
 ```bash
 bash scripts/check-workflows.sh
 bash scripts/tests/check-locked.test.sh && bash scripts/check-locked.sh
+bash scripts/tests/check-release-inputs.test.sh && bash scripts/check-release-inputs.sh
 cargo test -p ci-checks
 ```
 
-`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. `deny.toml` fails on a second version of a crate, dev-dependencies included. Unify the split, or add the exact older version to `[bans] skip` with a reason, and never a `libp2p*` crate. `scripts/check-deny-negative.sh` proves that the rule fails. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests run against `testing/kurtosis/gloas-genesis.yaml`.
+`scripts/check-workflows.sh` parses `.github/workflows`. `scripts/check-locked.sh` requires `--locked` on cargo commands that resolve the lockfile. `scripts/check-release-inputs.sh` checks the release pin: `rust-toolchain.toml`, `--locked` on the image build, digest-pinned `FROM` lines, `SOURCE_DATE_EPOCH`, path remaps, and `codegen-units = 1`. `release.yml` runs it and rejects a runner path in the `repro-stamp` release binary. `cargo audit`, `cargo machete`, and `cargo tree` are classified there. `cargo llvm-cov report` reads no lockfile. `deny.toml` fails on a second version of a crate, dev-dependencies included. Unify the split, or add the exact older version to `[bans] skip` with a reason, and never a `libp2p*` crate. `scripts/check-deny-negative.sh` proves that the rule fails. Reviewed job permissions and `secrets.NAME` entries live in `crates/tools/ci-checks`, and `scripts/tests/test_workflow_hardening.py` reads that list. The fuzz key tests are `crates/tools/ci-checks/tests/fuzz_keys.rs`. The Kurtosis pin tests run against `testing/kurtosis/gloas-genesis.yaml`.
 
 ### Decoder fuzz (`fuzz/`)
 

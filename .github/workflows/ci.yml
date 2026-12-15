@@ -585,6 +585,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+    env:
+      # llvm-tools-preview is installed on the stable toolchain directory.
+      # rust-toolchain.toml selects 1.100.1, a different directory.
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - name: Free disk space
         run: |
@@ -823,7 +827,9 @@ jobs:
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
           shellcheck scripts/check-locked.sh scripts/check-workflows.sh
+          shellcheck scripts/check-release-inputs.sh scripts/check-release-strings.sh scripts/release-repro-build.sh scripts/source-date-epoch.sh
           shellcheck scripts/tests/check-locked.test.sh
+          shellcheck scripts/tests/check-release-inputs.test.sh scripts/tests/check-release-strings.test.sh
           shellcheck scripts/check-fuzz-lock.sh scripts/fuzz-ci-build.sh
           shellcheck scripts/tests/check-fuzz-lock.test.sh
           shellcheck scripts/tests/fuzz-gate-fixture.sh

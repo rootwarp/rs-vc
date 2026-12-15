@@ -124,7 +124,14 @@ def test_adr_keeps_the_rvc_toolchain_policy() -> None:
     assert "1.92" in text
     assert "rust-version" in text
     assert "clippy.toml" in text
-    assert "does not add a root `rust-toolchain.toml`" in text
+    assert "rust-toolchain.toml" in text
+    assert "1.100.1" in text
+    assert "release.yml" in text
+    assert "rustup run stable" in text
+    assert ".dockerignore" in text
+    assert "deliberate" in text
+    assert "Rust 1.97.1" not in text
+    assert "does not add a root `rust-toolchain.toml`" not in text
     assert "`1.99.0` is not carried over" in text
     assert "`fuzz/` keeps its own nightly pin" in text
 

@@ -120,9 +120,10 @@ pub const COMPILER_VARS: [&str; 4] = [
     "RUSTUP_HOME",
 ];
 
-/// The release and the official commit hash of the compiler that `rust-toolchain.toml` pins
-/// (`rustc +1.99.0 -vV` of the rustup distribution). Change it together with the pin: a test
-/// fails if the two releases differ.
+/// The release and the official commit hash of the eth-swarm compiler
+/// (`rustc +1.99.0 -vV` of the rustup distribution). The root `rust-toolchain.toml`
+/// pins 1.100.1 and rustup applies it in this checkout. The two releases differ,
+/// so a build of this checkout is unclean.
 pub const PINNED_RUSTC: (&str, &str) = ("1.99.0", "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4");
 
 /// The variables of the C builds that cc reads (ring and blst compile C), also with a target
@@ -1315,18 +1316,15 @@ mod tests {
         assert_eq!(why, "compiler: the host triple (HOST) is not set");
     }
 
-    /// RVC has no `rust-toolchain.toml`. CI installs stable (`toolchain: stable` on
-    /// `dtolnay/rust-toolchain`). The workspace `rust-version` is 1.92. A missing file makes
-    /// `compiler_state` record the build unclean (`rust-toolchain.toml: ...`): the pinned-channel
-    /// check with no pin. [`PINNED_RUSTC`] stays the eth-swarm compiler. This checkout does not
-    /// select it.
+    /// The root `rust-toolchain.toml` pins 1.100.1 and rustup applies it in this
+    /// checkout. [`PINNED_RUSTC`] stays the eth-swarm compiler, so the two releases
+    /// differ and a build of this checkout is unclean.
     #[test]
     fn the_pinned_rustc_commit_is_for_the_toolchain_pin() {
-        let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../rust-toolchain.toml");
-        assert!(
-            !toolchain.exists(),
-            "RVC pins no rust-toolchain.toml; a file here would outrank CI stable"
-        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../rust-toolchain.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(pinned_channel(&text).as_deref(), Some("1.100.1"));
+        assert_eq!(PINNED_RUSTC.0, "1.99.0");
         assert_eq!(PINNED_RUSTC.1.len(), 40);
     }
 

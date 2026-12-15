@@ -30,3 +30,7 @@ path = "src/kurtosis_main.rs"
 [[bin]]
 name = "check-locked"
 path = "src/locked_main.rs"
+
+[[bin]]
+name = "check-release-inputs"
+path = "src/release_main.rs"

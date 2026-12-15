@@ -52,12 +52,12 @@ RUNTIME_STAGES = tuple(STAGE_BINARIES)
 # reference, give registry evidence for the two platforms in the pull request.
 RUNTIME_BASE = "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 
-# The reviewed builder uses cargo-chef 0.1.78 and Rust 1.97.1 on Alpine 3.24.
+# The reviewed builder uses cargo-chef 0.1.78 and Rust 1.100.1 on Alpine 3.24.
 # Its image index contains both platforms. If you change this reference,
 # record the Rust and cargo-chef versions in the pull request.
 BUILDER_BASE = (
-    "lukemathwalker/cargo-chef:latest-rust-1.97-alpine3.24"
-    "@sha256:980619ec8e88608ad967ee0fb697ed3b3e4368acdbac71e5e85ae61f9e2f1a2a"
+    "lukemathwalker/cargo-chef:latest-rust-1.100.1-alpine3.24"
+    "@sha256:a7945ca573f690174afe26b575b5838f2dca94e5a444c6da3e9d0a7a554fe8ee"
 )
 
 # The `chef` stage maps the image platform to a Rust target. It writes the

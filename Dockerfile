@@ -2,8 +2,10 @@
 
 # Stage 1: chef — Alpine (musl) base image with cargo-chef
 # The digest is the digest of the image index (linux/amd64 and linux/arm64) of
-# cargo-chef 0.1.78 with Rust 1.97.1. Change the tag and the digest together.
-FROM lukemathwalker/cargo-chef:latest-rust-1.97-alpine3.24@sha256:980619ec8e88608ad967ee0fb697ed3b3e4368acdbac71e5e85ae61f9e2f1a2a AS chef
+# cargo-chef 0.1.78 with Rust 1.100.1. Change the tag and the digest together.
+# .dockerignore excludes rust-toolchain.toml, so this baked compiler builds
+# the release. Rustup does not download another.
+FROM lukemathwalker/cargo-chef:latest-rust-1.100.1-alpine3.24@sha256:a7945ca573f690174afe26b575b5838f2dca94e5a444c6da3e9d0a7a554fe8ee AS chef
 WORKDIR /app
 
 # Write the musl target of the image platform to /rust-target. BuildKit sets
@@ -22,8 +24,16 @@ RUN arch="${TARGETARCH:-$(apk --print-arch)}" && \
 # cook and each cargo build use the baseline CPU of the platform.
 # rustc has no static PIE for aarch64-unknown-linux-musl. Thus the arm64
 # binaries link musl dynamically, and the kernel loads them at a random address.
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=x86-64" \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=generic -C target-feature=-crt-static"
+# Remap the work dir, the cargo home and the rustup sysroot so a release
+# binary has no builder path. Drop the GNU build id. The CPU baseline stays.
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=x86-64 --remap-path-prefix=/app=/build --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup -C link-arg=-Wl,--build-id=none" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-cpu=generic -C target-feature=-crt-static --remap-path-prefix=/app=/build --remap-path-prefix=/usr/local/cargo=/cargo --remap-path-prefix=/usr/local/rustup=/rustup -C link-arg=-Wl,--build-id=none"
+
+# Commit time of the source, passed by the workflow. Zero is only the default
+# for a build that does not set the arg. Incremental compilation stays off.
+ARG SOURCE_DATE_EPOCH=0
+ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \
+    CARGO_INCREMENTAL=0
 
 # Stage 2: planner — generate dependency recipe
 FROM chef AS planner
@@ -52,8 +62,8 @@ ENV CARGO_PROFILE_RELEASE_LTO=true
 # packages of ethswarm-bn, with the same list as the builder.
 COPY --from=planner /app/recipe.json recipe.json
 RUN rust_target="$(cat /rust-target)" && \
-    cargo chef cook --release --target "$rust_target" --recipe-path recipe.json && \
-    cargo chef cook --release --target "$rust_target" --recipe-path recipe.json \
+    cargo chef cook --release --locked --target "$rust_target" --recipe-path recipe.json && \
+    cargo chef cook --release --locked --target "$rust_target" --recipe-path recipe.json \
         -p cl-engine -p cl-verify -p cl-store \
         -p cl-chain -p cl-p2p -p cl-discv5 \
         -p cl-sync -p cl-api -p cl-node
@@ -74,12 +84,12 @@ ARG SIGNER_FEATURES=""
 RUN rust_target="$(cat /rust-target)" && \
     rvc_feats="$(sh scripts/docker-cargo-features.sh rvc "$RVC_FEATURES")" && \
     signer_feats="$(sh scripts/docker-cargo-features.sh signer "$SIGNER_FEATURES")" && \
-    cargo build --release --target "$rust_target" -p rvc-bin --bin rvc \
+    cargo build --release --locked --target "$rust_target" -p rvc-bin --bin rvc \
         ${rvc_feats:+--features "$rvc_feats"} && \
-    cargo build --release --target "$rust_target" -p rvc-signer-bin --bin rvc-signer \
+    cargo build --release --locked --target "$rust_target" -p rvc-signer-bin --bin rvc-signer \
         ${signer_feats:+--features "$signer_feats"} && \
-    cargo build --release --target "$rust_target" -p rvc-keygen --bin rvc-keygen && \
-    cargo build --release --target "$rust_target" \
+    cargo build --release --locked --target "$rust_target" -p rvc-keygen --bin rvc-keygen && \
+    cargo build --release --locked --target "$rust_target" \
         -p cl-engine -p cl-verify -p cl-store \
         -p cl-chain -p cl-p2p -p cl-discv5 \
         -p cl-sync -p cl-api -p cl-node \

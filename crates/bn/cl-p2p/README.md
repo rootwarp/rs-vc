@@ -628,7 +628,8 @@ the summary fails a test-binary run. Never deploy it.
   `RUSTC` (and `CARGO_BUILD_RUSTC`, if set) is, by its canonical path, the `rustc` of the rustup
   toolchain `<channel>-*` under `$RUSTUP_HOME` (default `~/.rustup`). `RUSTC`,
   `RUSTUP_TOOLCHAIN`, a rustup override, `cargo +<toolchain>` or a wrapper can replace the pin.
-  Change `PINNED_RUSTC` together with `rust-toolchain.toml`: a test fails if they differ.
+  The root file pins 1.100.1 and rustup applies it in this checkout. `PINNED_RUSTC` stays
+  the eth-swarm compiler `1.99.0`. The two differ, so a build of this checkout is unclean.
 
 The Status probe refuses to dial with a build that was not clean. The summary writes the values
 as `build_commit`, `build_rustc_commit` and `build_dirty`. Its `clean_build` check fails a

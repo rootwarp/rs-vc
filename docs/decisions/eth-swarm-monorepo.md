@@ -58,7 +58,15 @@ CI sets `toolchain: stable`.
 The MSRV stays 1.92.
 `rust-version` in the root `Cargo.toml` records 1.92.
 `msrv` in `clippy.toml` records the same value.
-This repository does not add a root `rust-toolchain.toml`.
+`rust-toolchain.toml` pins rustc 1.100.1 (`20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`), the stable release on 2026-11-27.
+Rustup applies that file to every `cargo` and `rustc` in this checkout, including every CI job and `bench/verify-ipc`.
+That override is deliberate.
+`fuzz/rust-toolchain.toml` wins inside `fuzz/`.
+The coverage job sets `RUSTUP_TOOLCHAIN=stable` because `llvm-tools-preview` is installed on the `stable` toolchain directory, and a component there is not on the `1.100.1` directory.
+`release.yml` compares `rustup run stable` with the file, so a different stable release fails.
+The directory override does not make that comparison succeed.
+The release image is the digest-pinned cargo-chef image `latest-rust-1.100.1-alpine3.24` (cargo-chef 0.1.78, Rust 1.100.1, index `sha256:a7945ca573f690174afe26b575b5838f2dca94e5a444c6da3e9d0a7a554fe8ee`, `linux/amd64` and `linux/arm64`).
+`.dockerignore` excludes `rust-toolchain.toml`, so the build uses that image's compiler and does not download one.
 The eth-swarm pin `1.99.0` is not carried over.
 `fuzz/` keeps its own nightly pin.
 

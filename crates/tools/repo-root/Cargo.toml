@@ -8,6 +8,9 @@ repository.workspace = true
 publish = false
 description = "Find the workspace root from a directory inside the repository"
 
+[dependencies]
+bytes = { workspace = true }
+
 [lints]
 workspace = true
 

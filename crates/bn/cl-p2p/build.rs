@@ -129,9 +129,9 @@ fn main() {
     };
     let (commit, tree) = build;
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    // One directory deeper than eth-swarm (`crates/bn/cl-p2p`). RVC has no
-    // rust-toolchain.toml. A missing file is an unclean compiler: the pin check
-    // with no pin. `PINNED_RUSTC` stays the eth-swarm compiler.
+    // One directory deeper than eth-swarm (`crates/bn/cl-p2p`). The root file
+    // pins 1.100.1 and rustup applies it in this checkout. `PINNED_RUSTC` stays
+    // the eth-swarm compiler, so this checkout is unclean until those two agree.
     let toolchain = std::fs::read_to_string(manifest.join("../../../rust-toolchain.toml"))
         .map_err(|e| format!("rust-toolchain.toml: {e}"));
     let (rustc_commit, compiler) =

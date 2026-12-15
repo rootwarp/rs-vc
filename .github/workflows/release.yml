@@ -1,0 +1,52 @@
+name: Release inputs
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-inputs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  inputs:
+    name: Pinned release inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Lint release inputs
+        run: bash scripts/tests/check-release-inputs.test.sh && bash scripts/check-release-inputs.sh
+
+      # `rustup run stable` ignores rust-toolchain.toml. A bare rustc here cannot fail.
+      - name: The stable toolchain matches rust-toolchain.toml
+        run: bash scripts/check-release-inputs.sh --installed-rustc
+
+      - name: Commit time
+        id: epoch
+        run: bash scripts/source-date-epoch.sh
+
+      - name: Release probe has no runner path
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
+        run: bash scripts/release-repro-build.sh
