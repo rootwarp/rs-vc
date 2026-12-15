@@ -159,6 +159,73 @@ pub(crate) fn fulu_block<E: EthSpec>(
     }
 }
 
+/// A small Gloas block. Empty lists, so the historical-fork test stays compact.
+#[cfg(test)]
+pub(crate) fn gloas_block<E: EthSpec>(
+    slot: u64,
+    parent: [u8; 32],
+    salt: u64,
+) -> consensus_types::gloas::SignedBeaconBlock<E> {
+    use consensus_types::gloas;
+    use consensus_types::primitives::{Address, B256, U256};
+    use ssz_types::BitVector;
+
+    let root = |byte: u8| B256::repeat_byte(byte);
+    gloas::SignedBeaconBlock {
+        message: gloas::BeaconBlock {
+            slot,
+            proposer_index: salt % 64,
+            parent_root: B256::from(parent),
+            state_root: root(2),
+            body: gloas::BeaconBlockBody {
+                randao_reveal: [0x11; 96],
+                eth1_data: gloas::Eth1Data {
+                    deposit_root: root(4),
+                    deposit_count: 5,
+                    block_hash: root(6),
+                },
+                graffiti: B256::from(U256::from(salt)),
+                proposer_slashings: Default::default(),
+                attester_slashings: Default::default(),
+                attestations: Default::default(),
+                deposits: Default::default(),
+                voluntary_exits: Default::default(),
+                sync_aggregate: gloas::SyncAggregate {
+                    sync_committee_bits: BitVector::new(),
+                    sync_committee_signature: [0xc0; 96],
+                },
+                bls_to_execution_changes: Default::default(),
+                signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
+                    message: gloas::ExecutionPayloadBid {
+                        parent_block_hash: root(7),
+                        parent_block_root: root(8),
+                        block_hash: root(9),
+                        prev_randao: root(10),
+                        fee_recipient: Address::repeat_byte(11),
+                        gas_limit: 12,
+                        builder_index: salt,
+                        slot,
+                        value: 13,
+                        execution_payment: 14,
+                        blob_kzg_commitments: Default::default(),
+                        execution_requests_root: root(15),
+                    },
+                    signature: [0x44; 96],
+                },
+                payload_attestations: Default::default(),
+                parent_execution_requests: gloas::ExecutionRequests {
+                    deposits: Default::default(),
+                    withdrawals: Default::default(),
+                    consolidations: Default::default(),
+                    builder_deposits: Default::default(),
+                    builder_exits: Default::default(),
+                },
+            },
+        },
+        signature: [0x22; 96],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use consensus_types::Minimal;

@@ -174,10 +174,11 @@ impl NodeState {
         self.last().reachable
     }
 
-    /// The last head's optimistic flag. A failed poll keeps that head. No head yet is false.
+    /// A reachable head whose verdict is VALID.
     #[must_use]
-    pub fn optimistic(&self) -> bool {
-        self.last().head.is_some_and(|head| head.optimistic)
+    pub fn valid_head(&self) -> bool {
+        let last = self.last();
+        last.reachable && last.head.is_some_and(|head| !head.optimistic)
     }
 
     /// A reachable head whose verdict is VALID, and which is at or after both slots.

@@ -1,5 +1,7 @@
 //! cl-store `GetBlock`, or [`Catalog`] in tests. One id is one read. A root is two reads
-//! from one stamp. `justified` is not sent.
+//! from one stamp. An unfiltered headers list is the head block. A `slot` filter is one
+//! read of that slot. Only `parent_root` alone walks from the head, at most
+//! [`HEADER_READ_BOUND`] blocks, all from one stamp. `justified` is not sent.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -26,6 +28,13 @@ pub const STORE_BAD: &str = "Stored block could not be decoded";
 /// cl-store refused the id this process sent.
 pub const STORE_REJECTED: &str = "Beacon store rejected the request";
 
+/// How many blocks one `parent_root` headers walk reads, counting the head.
+pub const HEADER_READ_BOUND: u32 = 64;
+
+/// `GetBlock` may carry [`MAX_PAYLOAD_SIZE`] of SSZ plus the protobuf around it.
+/// tonic's default decode limit is 4 MiB, which refuses a valid larger block.
+const STORE_DECODE_LIMIT: usize = MAX_PAYLOAD_SIZE + 64 * 1024;
+
 /// Why a block read failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockError {
@@ -37,7 +46,7 @@ pub enum BlockError {
     Server(&'static str),
 }
 
-/// One block, already reduced to the header the Beacon API returns.
+/// One block. The header routes use `header`. The v2 route also returns `ssz`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockView {
     pub header: SignedHeader,
@@ -46,6 +55,8 @@ pub struct BlockView {
     pub store_optimistic: bool,
     /// cl-store `ReadMeta` for this read. Catalog uses one stamp until a test changes it.
     pub stamp: Stamp,
+    /// Signed-block SSZ. Empty when the row was stored as a header only.
+    pub ssz: Arc<[u8]>,
 }
 
 /// The chain head a store read was opened on.
@@ -84,7 +95,7 @@ impl BeaconBlocks {
         let channel =
             Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector);
         Self::Store(StoreClient {
-            client: StoreServiceClient::new(channel),
+            client: StoreServiceClient::new(channel).max_decoding_message_size(STORE_DECODE_LIMIT),
         })
     }
 
@@ -127,6 +138,78 @@ impl BeaconBlocks {
             }
         }
         Err(BlockError::Unavailable(STORE_DOWN))
+    }
+
+    /// Headers for the query. No filter is the head block. `slot` is one read of that
+    /// slot, dropped when `parent` does not match. Only `parent` alone walks.
+    ///
+    /// The walk uses one stamp. One stamp change restarts it once, then 503.
+    /// A block is canonical only when its own read shares that stamp.
+    pub async fn headers(
+        &self,
+        slot: Option<u64>,
+        parent: Option<[u8; 32]>,
+        ctx: &ChainCtx,
+    ) -> Result<Vec<BlockView>, BlockError> {
+        match (slot, parent) {
+            (None, None) => match self.load(BlockId::Head, ctx).await {
+                Ok(view) => Ok(vec![view]),
+                Err(BlockError::NotFound) => Ok(Vec::new()),
+                Err(err) => Err(err),
+            },
+            (Some(wanted), parent) => match self.load(BlockId::Slot(wanted), ctx).await {
+                Ok(view) if parent.is_none_or(|root| view.header.parent_root == root) => {
+                    Ok(vec![view])
+                }
+                Ok(_) | Err(BlockError::NotFound) => Ok(Vec::new()),
+                Err(err) => Err(err),
+            },
+            (None, Some(parent)) => {
+                for _ in 0..2 {
+                    if let Some(found) = self.walk(parent, ctx).await? {
+                        return Ok(found);
+                    }
+                }
+                Err(BlockError::Unavailable(STORE_DOWN))
+            }
+        }
+    }
+
+    /// `Ok(None)` is a stamp change. `Ok(Some)` is the block with this parent, or none.
+    async fn walk(
+        &self,
+        parent: [u8; 32],
+        ctx: &ChainCtx,
+    ) -> Result<Option<Vec<BlockView>>, BlockError> {
+        let head = match self.load(BlockId::Head, ctx).await {
+            Ok(view) => view,
+            Err(BlockError::NotFound) => return Ok(Some(Vec::new())),
+            Err(err) => return Err(err),
+        };
+        let stamp = head.stamp;
+        let mut current = head;
+        let mut found = Vec::new();
+        for n in 1..=HEADER_READ_BOUND {
+            if current.stamp != stamp {
+                return Ok(None);
+            }
+            // A canonical chain has one block per parent. Stop there so the
+            // walk does not read the next ancestor after the match.
+            let matched = current.header.parent_root == parent;
+            if matched {
+                found.push(current.clone());
+            }
+            if n == HEADER_READ_BOUND || matched || current.header.slot == 0 {
+                break;
+            }
+            let parent_root = current.header.parent_root;
+            current = match self.load(BlockId::Root(parent_root), ctx).await {
+                Ok(view) => view,
+                Err(BlockError::NotFound) => break,
+                Err(err) => return Err(err),
+            };
+        }
+        Ok(Some(found))
     }
 }
 
@@ -232,11 +315,13 @@ fn view_from_envelope(
         finalized,
         store_optimistic,
         stamp,
+        ssz: Arc::from(envelope.ssz.as_slice()),
     })
 }
 
 struct Stored {
     header: SignedHeader,
+    ssz: Arc<[u8]>,
     finalized: bool,
     store_optimistic: bool,
 }
@@ -301,20 +386,23 @@ impl Catalog {
             root,
             Stored {
                 header,
+                ssz: Arc::from([]),
                 finalized,
                 store_optimistic,
             },
         );
     }
 
+    /// The signed-block bytes a v2 read returns for `root`.
+    pub fn set_ssz(&self, root: [u8; 32], ssz: Vec<u8>) {
+        if let Some(stored) = self.lock().by_root.get_mut(&root) {
+            stored.ssz = Arc::from(ssz);
+        }
+    }
+
     /// The head a `head` lookup returns.
     pub fn set_head(&self, root: [u8; 32]) {
         self.lock().head = Some(root);
-    }
-
-    /// The block a `finalized` lookup returns.
-    pub fn set_finalized(&self, root: [u8; 32]) {
-        self.lock().finalized = Some(root);
     }
 
     /// The block a `justified` lookup returns.
@@ -366,6 +454,7 @@ impl Catalog {
             canonical,
             finalized: stored.finalized,
             store_optimistic: stored.store_optimistic,
+            ssz: Arc::clone(&stored.ssz),
             stamp: Stamp {
                 seq,
                 root: [seq as u8; 32],
@@ -520,6 +609,163 @@ mod tests {
         catalog.stamps_differ_every_read();
         let err = blocks_err(catalog, BlockId::Root(root)).await;
         assert_eq!(err, BlockError::Unavailable(STORE_DOWN));
+    }
+
+    #[tokio::test]
+    async fn a_parent_walk_restarts_once_after_one_stamp_change() {
+        let catalog = Catalog::new();
+        let target = [1; 32];
+        let parent = signed(11, target, 8);
+        let child = signed(12, parent.root, 9);
+        catalog.insert(parent, false, false, true);
+        catalog.insert(child.clone(), false, false, true);
+        catalog.set_head(child.root);
+        catalog.stamp_flips_after_first_read();
+        let found = BeaconBlocks::Catalog(catalog.clone())
+            .headers(None, Some(target), &ctx())
+            .await
+            .expect("one restart");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].canonical);
+        assert_eq!(found[0].stamp.seq, 2);
+        assert_eq!(catalog.reads(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_parent_walk_does_not_mark_a_mixed_stamp_canonical() {
+        let catalog = Catalog::new();
+        let target = [1; 32];
+        let parent = signed(11, target, 8);
+        let child = signed(12, parent.root, 9);
+        catalog.insert(parent, false, false, true);
+        catalog.insert(child.clone(), false, false, true);
+        catalog.set_head(child.root);
+        catalog.stamps_differ_every_read();
+        let err = BeaconBlocks::Catalog(catalog)
+            .headers(None, Some(target), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err, BlockError::Unavailable(STORE_DOWN));
+    }
+
+    #[tokio::test]
+    async fn a_block_over_four_mebibytes_is_not_store_down() {
+        use ethswarm_proto::common::{Envelope, PayloadType};
+        use ethswarm_proto::store::store_service_server::{StoreService, StoreServiceServer};
+        use ethswarm_proto::store::{GetBlockRequest, GetBlockResponse};
+        use ipc::peercred::effective_uid;
+        use std::pin::Pin;
+        use tokio::net::UnixListener;
+        use tokio_stream::wrappers::UnixListenerStream;
+        use tonic::{Request, Response, Status};
+
+        const OVER_FOUR_MIB: usize = 4 * 1024 * 1024 + 1;
+
+        struct Big;
+        type Empty<T> = Pin<Box<dyn futures_util::Stream<Item = Result<T, Status>> + Send>>;
+
+        #[tonic::async_trait]
+        impl StoreService for Big {
+            type GetDataColumnsStream = Empty<store_pb::GetDataColumnsResponse>;
+            type GetBlocksByRangeStream = Empty<store_pb::GetBlocksByRangeResponse>;
+            type GetDataColumnsByRangeStream = Empty<store_pb::GetDataColumnsByRangeResponse>;
+            type GetBlocksByHeadStream = Empty<store_pb::GetBlocksByHeadResponse>;
+            type GetBlocksByRootStream = Empty<store_pb::GetBlocksByRootResponse>;
+
+            async fn get_block(
+                &self,
+                _: Request<GetBlockRequest>,
+            ) -> Result<Response<GetBlockResponse>, Status> {
+                Ok(Response::new(GetBlockResponse {
+                    block: Some(Envelope {
+                        slot: 1,
+                        payload_type: PayloadType::SignedBeaconBlock as i32,
+                        ssz: vec![0; OVER_FOUR_MIB],
+                        ..Envelope::default()
+                    }),
+                    meta: Some(store_pb::ReadMeta {
+                        as_of_seq: 1,
+                        as_of_root: vec![1; 32],
+                        as_of_slot: 1,
+                        ..store_pb::ReadMeta::default()
+                    }),
+                    error: None,
+                }))
+            }
+
+            async fn get_state(
+                &self,
+                _: Request<store_pb::GetStateRequest>,
+            ) -> Result<Response<store_pb::GetStateResponse>, Status> {
+                Err(Status::unimplemented("get_state"))
+            }
+
+            async fn get_data_columns(
+                &self,
+                _: Request<store_pb::GetDataColumnsRequest>,
+            ) -> Result<Response<Self::GetDataColumnsStream>, Status> {
+                Err(Status::unimplemented("get_data_columns"))
+            }
+
+            async fn get_payload_envelope(
+                &self,
+                _: Request<store_pb::GetPayloadEnvelopeRequest>,
+            ) -> Result<Response<store_pb::GetPayloadEnvelopeResponse>, Status> {
+                Err(Status::unimplemented("get_payload_envelope"))
+            }
+
+            async fn get_blocks_by_range(
+                &self,
+                _: Request<store_pb::GetBlocksByRangeRequest>,
+            ) -> Result<Response<Self::GetBlocksByRangeStream>, Status> {
+                Err(Status::unimplemented("get_blocks_by_range"))
+            }
+
+            async fn get_data_columns_by_range(
+                &self,
+                _: Request<store_pb::GetDataColumnsByRangeRequest>,
+            ) -> Result<Response<Self::GetDataColumnsByRangeStream>, Status> {
+                Err(Status::unimplemented("get_data_columns_by_range"))
+            }
+
+            async fn get_chain_head(
+                &self,
+                _: Request<store_pb::GetChainHeadRequest>,
+            ) -> Result<Response<store_pb::GetChainHeadResponse>, Status> {
+                Err(Status::unimplemented("get_chain_head"))
+            }
+
+            async fn get_blocks_by_head(
+                &self,
+                _: Request<store_pb::GetBlocksByHeadRequest>,
+            ) -> Result<Response<Self::GetBlocksByHeadStream>, Status> {
+                Err(Status::unimplemented("get_blocks_by_head"))
+            }
+
+            async fn get_blocks_by_root(
+                &self,
+                _: Request<store_pb::GetBlocksByRootRequest>,
+            ) -> Result<Response<Self::GetBlocksByRootStream>, Status> {
+                Err(Status::unimplemented("get_blocks_by_root"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let svc = StoreServiceServer::new(Big).max_encoding_message_size(STORE_DECODE_LIMIT);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(UnixListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let err = BeaconBlocks::connect(&path, effective_uid())
+            .get(BlockId::Head, &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(err, BlockError::Server(STORE_BAD));
     }
 
     async fn blocks_err(catalog: Catalog, id: BlockId) -> BlockError {

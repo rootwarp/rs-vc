@@ -6,10 +6,10 @@
 //!   `ErrorMessage`; `stacktraces` is never sent). An unknown route answers 404 and a known route
 //!   with another method 405 (with `Allow`). A bad parameter answers 400.
 //! - **Content negotiation** ([`negotiate`]). Without `Accept`, the answer is JSON. A route that
-//!   can produce none of the accepted types answers 406. Part 1 has no SSZ route, so each route
-//!   takes [`JsonOnly`].
+//!   can produce none of the accepted types answers 406. The v1 beacon routes take [`JsonOnly`].
+//!   `/eth/v2/beacon/blocks/{block_id}` also produces `application/octet-stream`.
 //! - **`Eth-Consensus-Version`** ([`with_consensus_version`]): set on fork-versioned responses.
-//!   No part 1 route is fork-versioned, and neither are genesis, headers or the block root.
+//!   Genesis, headers and the block root are not fork-versioned. The v2 block route is.
 //! - **Host** ([`serve`]). DNS rebinding is the threat: a page on `evil.example` that re-resolves
 //!   to 127.0.0.1 reaches the port, but its requests still say `Host: evil.example`. So a request
 //!   whose `Host` (or absolute-form target) names a host outside [`HttpLimits::allowed_hosts`]
@@ -175,6 +175,17 @@ pub fn json_bytes(status: StatusCode, body: Bytes) -> Response {
     (
         status,
         [(CONTENT_TYPE, HeaderValue::from_static(JSON))],
+        body,
+    )
+        .into_response()
+}
+
+/// An SSZ response. The body is the stored signed-block bytes.
+#[must_use]
+pub fn ssz_response(status: StatusCode, body: Bytes) -> Response {
+    (
+        status,
+        [(CONTENT_TYPE, HeaderValue::from_static(SSZ))],
         body,
     )
         .into_response()

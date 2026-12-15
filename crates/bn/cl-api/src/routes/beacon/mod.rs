@@ -1,35 +1,47 @@
-//! `/eth/v1/beacon/genesis`, `/eth/v1/beacon/headers/{block_id}` and
-//! `/eth/v1/beacon/blocks/{block_id}/root` (beacon-APIs `01e99a6`).
+//! `/eth/v1/beacon/genesis`, `/eth/v1/beacon/headers`, `/eth/v1/beacon/headers/{block_id}`,
+//! `/eth/v2/beacon/blocks/{block_id}` and `/eth/v1/beacon/blocks/{block_id}/root`
+//! (beacon-APIs `01e99a6`).
 //!
-//! JSON only. None of these routes sets `Eth-Consensus-Version`; that header, and
-//! `application/octet-stream`, belong to `/eth/v2/beacon/blocks/{block_id}`.
+//! The v1 routes are JSON only and set no `Eth-Consensus-Version`. The v2 block route sets
+//! that header and also answers `Accept: application/octet-stream` with the stored SSZ.
 
 mod blocks;
 mod header;
 mod id;
+mod json;
 mod source;
 
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use http::HeaderMap;
 use http::StatusCode;
 use serde_json::{json, Value};
 
 use crate::node_state::NodeState;
-use crate::server::{json_response, ApiError, ApiState, JsonOnly};
+use crate::server::{
+    json_response, negotiate, ssz_response, with_consensus_version, ApiError, ApiState, Encoding,
+    JsonOnly,
+};
+
+use json::signed_json;
 
 pub use blocks::execution_optimistic;
 pub use header::{Preset, SignedHeader};
-pub use source::{BeaconBlocks, BlockError, BlockView, Catalog, ChainCtx};
+pub use source::{BeaconBlocks, BlockError, BlockView, Catalog, ChainCtx, HEADER_READ_BOUND};
 
-use id::parse_block_id;
+use id::{parse_block_id, parse_root};
+use source::STORE_BAD;
 
 /// Beacon routes this crate serves. The part 1 schema test subtracts these,
 /// and the beacon route tests check them.
 pub const PATHS: &[&str] = &[
     "/eth/v1/beacon/genesis",
+    "/eth/v1/beacon/headers",
     "/eth/v1/beacon/headers/{block_id}",
+    "/eth/v2/beacon/blocks/{block_id}",
     "/eth/v1/beacon/blocks/{block_id}/root",
 ];
 
@@ -50,7 +62,9 @@ pub struct GenesisInfo {
 pub fn routes() -> Router<ApiState> {
     Router::new()
         .route("/eth/v1/beacon/genesis", get(genesis))
+        .route("/eth/v1/beacon/headers", get(headers))
         .route("/eth/v1/beacon/headers/{block_id}", get(header))
+        .route("/eth/v2/beacon/blocks/{block_id}", get(block_v2))
         .route("/eth/v1/beacon/blocks/{block_id}/root", get(block_root))
 }
 
@@ -70,6 +84,21 @@ async fn genesis(_: JsonOnly, State(state): State<ApiState>) -> Response {
     )
 }
 
+async fn headers(
+    _: JsonOnly,
+    State(state): State<ApiState>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let (slot, parent_root) = match header_query(query.as_deref()) {
+        Ok(filter) => filter,
+        Err(err) => return err.into_response(),
+    };
+    match state.blocks.headers(slot, parent_root, &ctx(&state)).await {
+        Ok(views) => json_response(StatusCode::OK, &list_body(&views, &state.node)),
+        Err(err) => block_error(err).into_response(),
+    }
+}
+
 async fn header(
     _: JsonOnly,
     State(state): State<ApiState>,
@@ -84,6 +113,49 @@ async fn block_root(
     Path(block_id): Path<String>,
 ) -> Response {
     one(&state, &block_id, true).await
+}
+
+async fn block_v2(
+    State(state): State<ApiState>,
+    Path(block_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let id = match parse_block_id(&block_id) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    let encoding = match negotiate(&headers, true) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
+    };
+    let view = match state.blocks.get(id, &ctx(&state)).await {
+        Ok(view) => view,
+        Err(err) => return block_error(err).into_response(),
+    };
+    if view.ssz.is_empty() {
+        return block_error(BlockError::Server(STORE_BAD)).into_response();
+    }
+    let response = match encoding {
+        Encoding::Json => {
+            let data = match signed_json(&view.ssz, &ctx(&state)) {
+                Ok(data) => data,
+                Err(err) => return block_error(err).into_response(),
+            };
+            let (execution_optimistic, finalized) =
+                response_flags(std::slice::from_ref(&view), &state.node);
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "version": view.header.fork.as_str(),
+                    "execution_optimistic": execution_optimistic,
+                    "finalized": finalized,
+                    "data": data,
+                }),
+            )
+        }
+        Encoding::Ssz => ssz_response(StatusCode::OK, Bytes::copy_from_slice(&view.ssz)),
+    };
+    with_consensus_version(response, view.header.fork)
 }
 
 async fn one(state: &ApiState, raw: &str, root_only: bool) -> Response {
@@ -115,8 +187,18 @@ fn one_body(view: &BlockView, node: &NodeState, data: Value) -> Value {
     json!({ "execution_optimistic": execution_optimistic, "finalized": finalized, "data": data })
 }
 
-/// Optimistic if any block is, and finalized only when every block is.
+fn list_body(views: &[BlockView], node: &NodeState) -> Value {
+    let (execution_optimistic, finalized) = response_flags(views, node);
+    let data: Vec<Value> = views.iter().map(header_json).collect();
+    json!({ "execution_optimistic": execution_optimistic, "finalized": finalized, "data": data })
+}
+
+/// An empty list fails closed: optimistic unless a reachable VALID head exists, and not
+/// finalized. Otherwise optimistic if any block is, and finalized only when every block is.
 fn response_flags(views: &[BlockView], node: &NodeState) -> (bool, bool) {
+    if views.is_empty() {
+        return (!node.valid_head(), false);
+    }
     let optimistic = views.iter().any(|view| {
         execution_optimistic(
             view.finalized,
@@ -124,7 +206,7 @@ fn response_flags(views: &[BlockView], node: &NodeState) -> (bool, bool) {
             node.covers(view.header.slot, view.stamp.slot),
         )
     });
-    let finalized = !views.is_empty() && views.iter().all(|view| view.finalized);
+    let finalized = views.iter().all(|view| view.finalized);
     (optimistic, finalized)
 }
 
@@ -146,6 +228,38 @@ fn header_json(view: &BlockView) -> Value {
     })
 }
 
+fn header_query(query: Option<&str>) -> Result<(Option<u64>, Option<[u8; 32]>), ApiError> {
+    let mut slot = None;
+    let mut parent = None;
+    for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        match key.as_ref() {
+            "slot" => {
+                if slot.is_some() {
+                    return Err(ApiError::bad_request("slot is given twice"));
+                }
+                let parsed = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()));
+                slot = Some(
+                    parsed
+                        .ok_or_else(|| ApiError::bad_request(format!("Invalid slot: {value}")))?,
+                );
+            }
+            "parent_root" => {
+                if parent.is_some() {
+                    return Err(ApiError::bad_request("parent_root is given twice"));
+                }
+                parent = Some(parse_root(&value).ok_or_else(|| {
+                    ApiError::bad_request(format!("Invalid parent_root: {value}"))
+                })?);
+            }
+            _ => {}
+        }
+    }
+    Ok((slot, parent))
+}
+
 fn block_error(err: BlockError) -> ApiError {
     match err {
         BlockError::NotFound => ApiError::new(StatusCode::NOT_FOUND, BLOCK_NOT_FOUND),
@@ -154,7 +268,7 @@ fn block_error(err: BlockError) -> ApiError {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 + bytes.len() * 2);
     out.push_str("0x");
@@ -175,7 +289,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::node_state::NodeState;
+    use crate::node_state::{ChainHead, NodeState};
     use crate::openapi::check_response;
     use crate::routes::beacon::source::STORE_ABSENT;
     use crate::server::CONSENSUS_VERSION;
@@ -272,6 +386,189 @@ mod tests {
             hex(&config.genesis_fork_version())
         );
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn headers_filters_canonical_and_the_read_bound() {
+        let spec = Spec::load();
+        let catalog = Catalog::new();
+        let parent = root_of(1);
+        let a = header_of(10, parent, 10);
+        let b = header_of(12, a.root, 12);
+        let c = header_of(15, b.root, 15);
+        catalog.insert(a.clone(), true, false, true);
+        catalog.insert(b.clone(), false, false, true);
+        catalog.insert(c.clone(), false, false, true);
+        catalog.set_head(c.root);
+        let node = NodeState::new(testing::clock());
+        let app = serve(
+            node.clone(),
+            chain(catalog.clone()),
+            Some(testing_genesis()),
+        );
+
+        let before = catalog.reads();
+        let (status, _, body) = get(&app, "/eth/v1/beacon/headers").await;
+        let body = parse_json(&body);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["root"], hex(&c.root));
+        assert_eq!(catalog.reads() - before, 1);
+        assert_eq!(
+            body["execution_optimistic"], true,
+            "no head yet fails closed"
+        );
+        assert_eq!(body["finalized"], false);
+
+        let (status, _, body) = get(
+            &app,
+            &format!("/eth/v1/beacon/headers?parent_root={}", hex(&a.root)),
+        )
+        .await;
+        let body = parse_json(&body);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["header"]["message"]["slot"], "12");
+        assert_eq!(body["data"][0]["canonical"], true);
+
+        let (status, _, body) = get(&app, "/eth/v1/beacon/headers?slot=13").await;
+        let body = parse_json(&body);
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["data"].as_array().unwrap().is_empty());
+        assert_eq!(
+            body["execution_optimistic"], true,
+            "an empty list fails closed"
+        );
+
+        node.record_head(ChainHead {
+            head_slot: c.slot,
+            optimistic: false,
+            el_offline: false,
+        });
+        let (status, _, body) = get(&app, "/eth/v1/beacon/headers?slot=13").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse_json(&body)["execution_optimistic"], false);
+        let (status, _, body) = get(
+            &app,
+            &format!(
+                "/eth/v1/beacon/headers?slot=12&parent_root={}",
+                hex(&a.root)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            parse_json(&body)["data"][0]["header"]["message"]["slot"],
+            "12"
+        );
+        let (status, _, body) = get(
+            &app,
+            &format!(
+                "/eth/v1/beacon/headers?slot=12&parent_root={}",
+                hex(&parent)
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(parse_json(&body)["data"].as_array().unwrap().is_empty());
+
+        for bad in [
+            "/eth/v1/beacon/headers?slot=current",
+            "/eth/v1/beacon/headers?slot=",
+            "/eth/v1/beacon/headers?parent_root=0xabc",
+            "/eth/v1/beacon/headers?slot=1&slot=2",
+        ] {
+            let (status, _, body) = get(&app, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(parse_json(&body)["code"], 400);
+        }
+
+        let long = chain_of(70, 100);
+        let app = serve(
+            NodeState::new(testing::clock()),
+            chain(long.clone()),
+            Some(testing_genesis()),
+        );
+        let before = long.reads();
+        let (status, _, body) = get(
+            &app,
+            &format!(
+                "/eth/v1/beacon/headers?parent_root={}",
+                hex(&root_of(1_000))
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(parse_json(&body)["data"].as_array().unwrap().is_empty());
+        assert_eq!(long.reads() - before, u64::from(HEADER_READ_BOUND));
+
+        let before = long.reads();
+        let (status, _, body) = get(&app, "/eth/v1/beacon/headers?slot=100").await;
+        assert_eq!(status, StatusCode::OK);
+        let body = parse_json(&body);
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["header"]["message"]["slot"], "100");
+        assert_eq!(body["data"][0]["canonical"], true);
+        assert_eq!(long.reads() - before, 1);
+
+        let (fit, target) = bounded_chain();
+        let app = serve(
+            NodeState::new(testing::clock()),
+            chain(fit.clone()),
+            Some(testing_genesis()),
+        );
+        let before = fit.reads();
+        let (status, _, body) = get(
+            &app,
+            &format!("/eth/v1/beacon/headers?parent_root={}", hex(&target)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse_json(&body)["data"][0]["canonical"], true);
+        assert_eq!(fit.reads() - before, u64::from(HEADER_READ_BOUND));
+
+        let mut seen = std::collections::BTreeSet::new();
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/headers",
+            Request::get("/eth/v1/beacon/headers?slot=300")
+                .body(Body::empty())
+                .unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = seen;
+    }
+
+    fn chain_of(len: u64, slot0: u64) -> Catalog {
+        let catalog = Catalog::new();
+        let mut parent = root_of(1_000);
+        let mut tip = parent;
+        for n in 0..len {
+            let block = header_of(slot0 + n, parent, 2_000 + n);
+            parent = block.root;
+            tip = block.root;
+            catalog.insert(block, false, false, true);
+        }
+        catalog.set_head(tip);
+        catalog
+    }
+
+    fn bounded_chain() -> (Catalog, [u8; 32]) {
+        let catalog = Catalog::new();
+        let target = root_of(9);
+        let mut parent = target;
+        let mut tip = target;
+        for n in 0..HEADER_READ_BOUND {
+            let block = header_of(300 + u64::from(n), parent, 3_000 + u64::from(n));
+            parent = block.root;
+            tip = block.root;
+            catalog.insert(block, false, false, true);
+        }
+        catalog.set_head(tip);
+        (catalog, target)
     }
 
     #[tokio::test]
