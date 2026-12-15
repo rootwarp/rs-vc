@@ -266,13 +266,11 @@ mod tests {
 
     const WITHIN: Duration = Duration::from_secs(30);
 
-    /// `rvc start` still needs three routes cl-api does not serve:
-    /// `GET /eth/v1/beacon/genesis`, `SLOTS_PER_EPOCH` inside
-    /// `GET /eth/v1/config/spec`, and `GET /eth/v1/beacon/states/head/fork`.
-    /// Admission reads all three, so `BnManager::start_sse`
-    /// does not connect and a full `rvc start` cannot pass. This test drives
-    /// [`BeaconClient`] and [`subscribe_events`] on the routes that exist.
-    /// When the three routes land, grow it to `start_sse` and `rvc start`.
+    /// `rvc start` still needs `SLOTS_PER_EPOCH` in `GET /eth/v1/config/spec`
+    /// and `GET /eth/v1/beacon/states/head/fork`. Admission reads both, so
+    /// `BnManager::start_sse` does not connect and a full `rvc start` cannot
+    /// pass. This test drives [`BeaconClient`] and [`subscribe_events`] on the
+    /// routes that exist. When those two land, grow it to `start_sse`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn beacon_client_and_sse_drive_the_beacon_node() {
         tokio::time::timeout(Duration::from_secs(60), drive())
@@ -304,10 +302,18 @@ mod tests {
         );
         let schedule = client.get_fork_schedule().await.expect("fork schedule from spec");
         assert_ne!(schedule.fulu_fork_epoch, u64::MAX);
-        assert!(matches!(
-            client.get_genesis().await,
-            Err(BeaconError::ApiError { status: 404, .. })
-        ));
+        let pinned = Network::Sepolia.genesis().expect("sepolia genesis");
+        let chain = ChainConfig::load(Network::Sepolia).expect("sepolia config");
+        let genesis = client.get_genesis().await.expect("genesis");
+        assert_eq!(genesis.data.genesis_time, pinned.genesis_time.to_string());
+        assert_eq!(
+            genesis.data.genesis_validators_root,
+            format!("0x{}", hex::encode(pinned.genesis_validators_root))
+        );
+        assert_eq!(
+            genesis.data.genesis_fork_version,
+            format!("0x{}", hex::encode(chain.genesis_fork_version()))
+        );
         assert!(matches!(
             client.get_fork("head").await,
             Err(BeaconError::ApiError { status: 404, .. })

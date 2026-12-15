@@ -5,7 +5,8 @@
 //!   content negotiation, `Eth-Consensus-Version` and the router.
 //! - [`node_state`]: what `node/health` and `node/syncing` report. That is cl-chain's chain
 //!   status, polled over chain.v1 `ImportService.GetChainStatus`, set against the wall clock.
-//! - [`routes`]: `node/{health,syncing,version}` and `config/{spec,fork_schedule,deposit_contract}`.
+//! - [`routes`]: `node/{health,syncing,version}`, `config/{spec,fork_schedule,deposit_contract}`,
+//!   and `beacon/{genesis,headers,blocks/{block_id}/root}`.
 //! - [`sse`]: `/eth/v1/events`, cl-chain's chain.v1 events as the beacon-APIs event stream, one
 //!   subscription shared by every client.
 //! - [`service`]: the process. It reads the config's `[api]` table, serves the gRPC service on

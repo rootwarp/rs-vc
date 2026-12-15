@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-api: the Beacon API on HTTP (node, config and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
+description = "cl-api: the Beacon API on HTTP (node, config, beacon genesis/headers/block root, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
 
 [lints]
 workspace = true
@@ -16,6 +16,7 @@ workspace = true
 # Cargo ignores that override on a workspace dependency.
 axum = { workspace = true }
 beacon-api-types = { workspace = true }
+consensus-types = { workspace = true }
 ethswarm-proto = { workspace = true }
 # The `syncing_status` and `topics` query parameters. The version matches eth-swarm a0b8f25.
 # The root workspace there has none. The crate manifest sets version 1.
@@ -34,6 +35,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 svc-runtime = { workspace = true }
 thiserror = { workspace = true }
+# `hash_tree_root` of a block body, for the beacon header's `body_root`.
+tree_hash = { workspace = true }
 # The workspace tokio entry already enables `full`, including `rt-multi-thread`, `macros`,
 # `net`, `sync`, and `time`.
 tokio = { workspace = true }
@@ -44,6 +47,7 @@ tracing = { workspace = true }
 # The end-to-end test of /eth/v1/events: cl-chain's own EventsService and its event types.
 cl-chain = { workspace = true }
 consensus-types = { workspace = true }
+ethereum_ssz = { workspace = true }
 # The test SSE client: hyper's HTTP/1 client, as cl-chain's reference API client uses it.
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
@@ -51,6 +55,7 @@ ipc = { workspace = true, features = ["testkit"] }
 tempfile = { workspace = true }
 # `io-util` is part of the workspace `full` feature set.
 tokio = { workspace = true }
+ssz_types = { workspace = true }
 # A Unix socket served behind a method ACL (tonic's incoming stream).
 tokio-stream = { workspace = true, features = ["net"] }
 tower = { workspace = true, features = ["util"] }

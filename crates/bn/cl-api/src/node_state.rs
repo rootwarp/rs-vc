@@ -174,6 +174,22 @@ impl NodeState {
         self.last().reachable
     }
 
+    /// The last head's optimistic flag. A failed poll keeps that head. No head yet is false.
+    #[must_use]
+    pub fn optimistic(&self) -> bool {
+        self.last().head.is_some_and(|head| head.optimistic)
+    }
+
+    /// A reachable head whose verdict is VALID, and which is at or after both slots.
+    #[must_use]
+    pub fn covers(&self, slot: u64, as_of_slot: u64) -> bool {
+        let last = self.last();
+        last.reachable
+            && last.head.is_some_and(|head| {
+                !head.optimistic && slot <= head.head_slot && as_of_slot <= head.head_slot
+            })
+    }
+
     /// `node/syncing`'s data now.
     #[must_use]
     pub fn syncing(&self) -> Syncing {

@@ -1,0 +1,418 @@
+//! `/eth/v1/beacon/genesis`, `/eth/v1/beacon/headers/{block_id}` and
+//! `/eth/v1/beacon/blocks/{block_id}/root` (beacon-APIs `01e99a6`).
+//!
+//! JSON only. None of these routes sets `Eth-Consensus-Version`; that header, and
+//! `application/octet-stream`, belong to `/eth/v2/beacon/blocks/{block_id}`.
+
+mod blocks;
+mod header;
+mod id;
+mod source;
+
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use http::StatusCode;
+use serde_json::{json, Value};
+
+use crate::node_state::NodeState;
+use crate::server::{json_response, ApiError, ApiState, JsonOnly};
+
+pub use blocks::execution_optimistic;
+pub use header::{Preset, SignedHeader};
+pub use source::{BeaconBlocks, BlockError, BlockView, Catalog, ChainCtx};
+
+use id::parse_block_id;
+
+/// Beacon routes this crate serves. The part 1 schema test subtracts these,
+/// and the beacon route tests check them.
+pub const PATHS: &[&str] = &[
+    "/eth/v1/beacon/genesis",
+    "/eth/v1/beacon/headers/{block_id}",
+    "/eth/v1/beacon/blocks/{block_id}/root",
+];
+
+/// 404 when the process has no genesis record.
+pub const GENESIS_UNKNOWN: &str = "Chain genesis info is not yet known";
+/// 404 when the block id names nothing.
+pub const BLOCK_NOT_FOUND: &str = "Block not found";
+
+/// `genesis` of the network the process loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenesisInfo {
+    pub genesis_time: u64,
+    pub genesis_validators_root: [u8; 32],
+    pub genesis_fork_version: [u8; 4],
+}
+
+/// The beacon routes.
+pub fn routes() -> Router<ApiState> {
+    Router::new()
+        .route("/eth/v1/beacon/genesis", get(genesis))
+        .route("/eth/v1/beacon/headers/{block_id}", get(header))
+        .route("/eth/v1/beacon/blocks/{block_id}/root", get(block_root))
+}
+
+async fn genesis(_: JsonOnly, State(state): State<ApiState>) -> Response {
+    let Some(info) = state.genesis else {
+        return ApiError::new(StatusCode::NOT_FOUND, GENESIS_UNKNOWN).into_response();
+    };
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "data": {
+                "genesis_time": info.genesis_time.to_string(),
+                "genesis_validators_root": hex(&info.genesis_validators_root),
+                "genesis_fork_version": hex(&info.genesis_fork_version),
+            }
+        }),
+    )
+}
+
+async fn header(
+    _: JsonOnly,
+    State(state): State<ApiState>,
+    Path(block_id): Path<String>,
+) -> Response {
+    one(&state, &block_id, false).await
+}
+
+async fn block_root(
+    _: JsonOnly,
+    State(state): State<ApiState>,
+    Path(block_id): Path<String>,
+) -> Response {
+    one(&state, &block_id, true).await
+}
+
+async fn one(state: &ApiState, raw: &str, root_only: bool) -> Response {
+    let id = match parse_block_id(raw) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    let view = match state.blocks.get(id, &ctx(state)).await {
+        Ok(view) => view,
+        Err(err) => return block_error(err).into_response(),
+    };
+    let data = if root_only {
+        json!({ "root": hex(&view.header.root) })
+    } else {
+        header_json(&view)
+    };
+    json_response(StatusCode::OK, &one_body(&view, &state.node, data))
+}
+
+fn ctx(state: &ApiState) -> ChainCtx {
+    ChainCtx {
+        preset: state.preset,
+        schedule: state.schedule,
+    }
+}
+
+fn one_body(view: &BlockView, node: &NodeState, data: Value) -> Value {
+    let (execution_optimistic, finalized) = response_flags(std::slice::from_ref(view), node);
+    json!({ "execution_optimistic": execution_optimistic, "finalized": finalized, "data": data })
+}
+
+/// Optimistic if any block is, and finalized only when every block is.
+fn response_flags(views: &[BlockView], node: &NodeState) -> (bool, bool) {
+    let optimistic = views.iter().any(|view| {
+        execution_optimistic(
+            view.finalized,
+            view.store_optimistic,
+            node.covers(view.header.slot, view.stamp.slot),
+        )
+    });
+    let finalized = !views.is_empty() && views.iter().all(|view| view.finalized);
+    (optimistic, finalized)
+}
+
+fn header_json(view: &BlockView) -> Value {
+    let header = &view.header;
+    json!({
+        "root": hex(&header.root),
+        "canonical": view.canonical,
+        "header": {
+            "message": {
+                "slot": header.slot.to_string(),
+                "proposer_index": header.proposer_index.to_string(),
+                "parent_root": hex(&header.parent_root),
+                "state_root": hex(&header.state_root),
+                "body_root": hex(&header.body_root),
+            },
+            "signature": hex(&header.signature),
+        }
+    })
+}
+
+fn block_error(err: BlockError) -> ApiError {
+    match err {
+        BlockError::NotFound => ApiError::new(StatusCode::NOT_FOUND, BLOCK_NOT_FOUND),
+        BlockError::Unavailable(message) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message),
+        BlockError::Server(message) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use beacon_api_types::Spec;
+    use http::header::{ACCEPT, CONTENT_TYPE};
+    use http::{Request, StatusCode};
+    use network_config::{ChainConfig, ForkName, Network};
+    use serde_json::json;
+
+    use super::*;
+    use crate::node_state::NodeState;
+    use crate::openapi::check_response;
+    use crate::routes::beacon::source::STORE_ABSENT;
+    use crate::server::CONSENSUS_VERSION;
+    use crate::testing::{self, get, json as parse_json, router};
+
+    fn header_of(slot: u64, parent: [u8; 32], n: u64) -> SignedHeader {
+        let mut root = [0u8; 32];
+        root[..8].copy_from_slice(&n.to_le_bytes());
+        SignedHeader {
+            slot,
+            proposer_index: 3,
+            parent_root: parent,
+            state_root: [0x11; 32],
+            body_root: [0x22; 32],
+            signature: [0x33; 96],
+            root,
+            fork: ForkName::Fulu,
+        }
+    }
+
+    fn root_of(n: u64) -> [u8; 32] {
+        let mut root = [0u8; 32];
+        root[..8].copy_from_slice(&n.to_le_bytes());
+        root
+    }
+
+    fn serve(node: NodeState, blocks: BeaconBlocks, genesis: Option<GenesisInfo>) -> axum::Router {
+        let state = ApiState {
+            blocks,
+            genesis,
+            ..testing::api_state(node)
+        };
+        router(state)
+    }
+
+    fn chain(catalog: Catalog) -> BeaconBlocks {
+        BeaconBlocks::Catalog(catalog)
+    }
+
+    #[tokio::test]
+    async fn genesis_matches_the_pinned_network() {
+        let spec = Spec::load();
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let pinned = Network::Sepolia.genesis().unwrap();
+        let node = NodeState::new(testing::clock());
+        let app = serve(node, chain(Catalog::new()), None);
+        let mut seen = std::collections::BTreeSet::new();
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/genesis",
+            Request::get("/eth/v1/beacon/genesis")
+                .body(Body::empty())
+                .unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, _, body) = get(&app, "/eth/v1/beacon/genesis").await;
+        assert_eq!(parse_json(&body)["message"], GENESIS_UNKNOWN);
+
+        let info = GenesisInfo {
+            genesis_time: pinned.genesis_time,
+            genesis_validators_root: pinned.genesis_validators_root,
+            genesis_fork_version: config.genesis_fork_version(),
+        };
+        let app = serve(
+            NodeState::new(testing::clock()),
+            chain(Catalog::new()),
+            Some(info),
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/genesis",
+            Request::get("/eth/v1/beacon/genesis")
+                .body(Body::empty())
+                .unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, headers, body) = get(&app, "/eth/v1/beacon/genesis").await;
+        assert!(headers.get(CONSENSUS_VERSION).is_none());
+        let data = &parse_json(&body)["data"];
+        assert_eq!(data["genesis_time"], pinned.genesis_time.to_string());
+        assert_eq!(
+            data["genesis_validators_root"],
+            hex(&pinned.genesis_validators_root)
+        );
+        assert_eq!(
+            data["genesis_fork_version"],
+            hex(&config.genesis_fork_version())
+        );
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn one_block_404_400_and_canonical() {
+        let spec = Spec::load();
+        let catalog = Catalog::new();
+        let canonical = header_of(20, root_of(1), 20);
+        let fork = SignedHeader {
+            root: root_of(21),
+            ..canonical.clone()
+        };
+        catalog.insert(canonical.clone(), false, false, true);
+        catalog.insert(fork.clone(), false, false, false);
+        catalog.set_head(canonical.root);
+        catalog.set_justified(canonical.root);
+        let app = serve(
+            NodeState::new(testing::clock()),
+            chain(catalog.clone()),
+            Some(testing_genesis()),
+        );
+
+        let root = hex(&canonical.root);
+        for uri in [
+            format!("/eth/v1/beacon/headers/{root}"),
+            format!("/eth/v1/beacon/headers/{}", canonical.slot),
+            "/eth/v1/beacon/headers/head".to_owned(),
+            "/eth/v1/beacon/headers/justified".to_owned(),
+        ] {
+            let (status, headers, body) = get(&app, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(headers.get(CONSENSUS_VERSION).is_none(), "{uri}");
+            assert_eq!(parse_json(&body)["data"]["canonical"], true, "{uri}");
+        }
+        let before = catalog.reads();
+        let (status, _, _) = get(&app, &format!("/eth/v1/beacon/headers/{root}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            catalog.reads() - before,
+            2,
+            "a root reads the block and its slot"
+        );
+
+        let fork_root = hex(&fork.root);
+        let (status, _, body) = get(&app, &format!("/eth/v1/beacon/headers/{fork_root}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(parse_json(&body)["data"]["canonical"], false);
+
+        let (status, _, body) = get(&app, "/eth/v1/beacon/headers/current").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            parse_json(&body),
+            json!({"code": 400, "message": "Invalid block ID: current"})
+        );
+        let (status, _, body) = get(
+            &app,
+            &format!("/eth/v1/beacon/blocks/{}/root", hex(&root_of(99))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            parse_json(&body),
+            json!({"code": 404, "message": BLOCK_NOT_FOUND})
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        let block = format!("/eth/v1/beacon/headers/{root}");
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/headers/{block_id}",
+            Request::get(&block).body(Body::empty()).unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/blocks/{block_id}/root",
+            Request::get(format!("/eth/v1/beacon/blocks/{root}/root"))
+                .body(Body::empty())
+                .unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = get(&app, &format!("/eth/v1/beacon/blocks/{root}/root")).await;
+        assert_eq!(parse_json(&body)["data"]["root"], root);
+        assert_eq!(status, StatusCode::OK);
+
+        let ssz = Request::get("/eth/v1/beacon/headers/head")
+            .header(ACCEPT, "application/octet-stream")
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, _) = crate::testing::request(&app, ssz).await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(headers[CONTENT_TYPE], "application/json");
+
+        let absent = serve(
+            NodeState::new(testing::clock()),
+            BeaconBlocks::Absent,
+            Some(testing_genesis()),
+        );
+        let (status, _, body) = get(&absent, "/eth/v1/beacon/headers/head").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(parse_json(&body)["message"], STORE_ABSENT);
+        let (status, _, _) = get(&absent, "/eth/v1/beacon/genesis").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = get(&absent, "/eth/v1/beacon/headers/current").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/headers/{block_id}",
+            Request::get("/eth/v1/beacon/headers/current")
+                .body(Body::empty())
+                .unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let missing = format!("/eth/v1/beacon/blocks/{}/root", hex(&root_of(99)));
+        let status = check_response(
+            &spec,
+            &app,
+            "/eth/v1/beacon/blocks/{block_id}/root",
+            Request::get(&missing).body(Body::empty()).unwrap(),
+            &mut seen,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn testing_genesis() -> GenesisInfo {
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let pinned = Network::Sepolia.genesis().unwrap();
+        GenesisInfo {
+            genesis_time: pinned.genesis_time,
+            genesis_validators_root: pinned.genesis_validators_root,
+            genesis_fork_version: config.genesis_fork_version(),
+        }
+    }
+}

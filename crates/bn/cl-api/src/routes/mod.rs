@@ -1,4 +1,5 @@
-//! The Beacon API routes of part 1.
+//! The Beacon API routes.
 
+pub mod beacon;
 pub mod config;
 pub mod node;

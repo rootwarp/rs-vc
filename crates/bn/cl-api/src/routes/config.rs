@@ -189,9 +189,8 @@ mod tests {
 
     async fn data(chain: &ChainConfig, uri: &str) -> Value {
         let state = ApiState {
-            node: NodeState::new(testing::clock()),
             config: std::sync::Arc::new(ConfigData::new(chain).unwrap()),
-            events: crate::sse::EventHub::new(),
+            ..testing::api_state(NodeState::new(testing::clock()))
         };
         let (status, headers, body) = get(&router(state), uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}");

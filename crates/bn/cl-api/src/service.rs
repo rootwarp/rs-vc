@@ -26,6 +26,8 @@
 //! http_write_timeout_ms = 30000                          # optional, this default
 //! http_max_connections = 64                              # optional, this default
 //! http_allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]  # optional, this default
+//! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
+//! store_uid = 994                                        # the UID cl-store runs as
 //! ```
 //!
 //! - **`http_listen`** must be a loopback address unless `http_allow_non_loopback = true`
@@ -43,12 +45,16 @@
 //!   cl-api [`CHAIN_METHODS`]: `ImportService/GetChainStatus` (the poller) and
 //!   `EventsService/Subscribe` (`/eth/v1/events`, one subscription for every client:
 //!   [`crate::sse`]). Without the subscription, `/eth/v1/events` answers 503.
+//! - **cl-store** (`store_socket` and `store_uid`, both or neither). With them the beacon
+//!   block routes call `StoreService.GetBlock` ([`STORE_METHODS`]). Without them those routes
+//!   answer 503 and `/eth/v1/beacon/genesis` still answers. cl-store opens MDBX read-only; this
+//!   process never opens it and never sees the JWT secret.
 //! - **Shutdown.** At SIGTERM, the gRPC socket drains (svc-runtime), and the HTTP server stops
 //!   accepting and lets its open requests finish. Every `/eth/v1/events` stream ends then, so
 //!   none holds up the drain.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +73,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 
 use crate::node_state::{poll_chain, NodeState, SlotClock};
+use crate::routes::beacon::{BeaconBlocks, GenesisInfo, Preset};
 use crate::routes::config::{ConfigData, ConfigDataError};
 use crate::server::{is_bare_host, router, ApiState, BindError, HttpBind, HttpLimits};
 use crate::sse::EventHub;
@@ -89,6 +96,12 @@ pub const CHAIN_METHODS: [&str; 2] = [
     "/ethswarm.chain.v1.ImportService/GetChainStatus",
     "/ethswarm.chain.v1.EventsService/Subscribe",
 ];
+
+/// The store.v1 methods cl-api calls. cl-store's method ACL must give each of them to cl-api.
+pub const STORE_METHODS: [&str; 1] = ["/ethswarm.store.v1.StoreService/GetBlock"];
+
+/// The socket operators set for cl-store. Leaving it out of the table connects nothing.
+pub const DEFAULT_STORE_SOCKET: &str = "/run/ethswarm/cl-store/cl-store.sock";
 
 /// How often cl-chain is polled unless `poll_interval_ms` says otherwise.
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
@@ -123,6 +136,12 @@ pub struct ApiSettings {
     /// [`HttpLimits::allowed_hosts`].
     #[serde(default = "default_http_allowed_hosts")]
     pub http_allowed_hosts: Vec<String>,
+    /// cl-store's socket. With [`Self::store_uid`], or neither.
+    #[serde(default)]
+    pub store_socket: Option<PathBuf>,
+    /// The UID cl-store's server must run as.
+    #[serde(default)]
+    pub store_uid: Option<u32>,
 }
 
 fn default_http_listen() -> SocketAddr {
@@ -227,7 +246,31 @@ impl ApiSettings {
                 "[api] http_allowed_hosts entry {bad:?} is not a host without a port"
             )));
         }
+        match (&settings.store_socket, settings.store_uid) {
+            (None, None) => {}
+            (Some(socket), Some(_)) if socket.is_absolute() => {}
+            (Some(socket), Some(_)) => {
+                let socket = socket.display();
+                return Err(ServiceError::Config(format!(
+                    "[api] store_socket {socket} is not an absolute path"
+                )));
+            }
+            _ => {
+                return Err(ServiceError::Config(
+                    "[api] give store_socket and store_uid together".into(),
+                ));
+            }
+        }
         Ok(settings)
+    }
+
+    /// cl-store's socket and UID, when both are set.
+    #[must_use]
+    pub fn store(&self) -> Option<(&Path, u32)> {
+        match (&self.store_socket, self.store_uid) {
+            (Some(path), Some(uid)) => Some((path, uid)),
+            _ => None,
+        }
     }
 
     /// Where the Beacon API listens.
@@ -289,6 +332,9 @@ pub async fn start_http(
     stop: watch::Receiver<bool>,
 ) -> Result<Http, ServiceError> {
     let config = Arc::new(ConfigData::new(chain)?);
+    let preset = Preset::parse(chain.preset_base()).map_err(|name| {
+        ServiceError::Config(format!("PRESET_BASE {name} is not mainnet or minimal"))
+    })?;
     let link = link(chain, genesis)?;
     let listener = settings.bind().bind().await?;
     let addr = listener.local_addr().map_err(|source| BindError::Io {
@@ -318,11 +364,23 @@ pub async fn start_http(
         stopped(stop.clone()),
     ));
     let limits = settings.limits();
+    let blocks = match settings.store() {
+        Some((socket, uid)) => BeaconBlocks::connect(socket, uid),
+        None => BeaconBlocks::Absent,
+    };
     let app = router(
         ApiState {
             node,
             config,
             events,
+            blocks,
+            genesis: Some(GenesisInfo {
+                genesis_time: genesis.genesis_time,
+                genesis_validators_root: genesis.genesis_validators_root,
+                genesis_fork_version: chain.genesis_fork_version(),
+            }),
+            preset,
+            schedule: *chain.fork_schedule(),
         },
         limits.request_timeout,
     );
@@ -503,8 +561,11 @@ mod tests {
                 http_write_timeout_ms: 30000,
                 http_max_connections: 64,
                 http_allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()],
+                store_socket: None,
+                store_uid: None,
             }
         );
+        assert!(settings.store().is_none());
         assert_eq!(settings.bind(), HttpBind::default());
         assert_eq!(settings.poll_interval(), Duration::from_secs(1));
         assert_eq!(settings.limits(), HttpLimits::default());
@@ -570,10 +631,17 @@ mod tests {
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"user@localhost\"]\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"\"]\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"::1\"]\n",
+            "[api]\nchain_uid = 1\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\n",
+            "[api]\nchain_uid = 1\nstore_uid = 1\n",
+            "[api]\nchain_uid = 1\nstore_socket = \"run/store.sock\"\nstore_uid = 1\n",
         ] {
             let err = ApiSettings::load(&config(root, bad)).unwrap_err();
             assert!(matches!(err, ServiceError::Config(_)), "{bad:?}: {err}");
         }
+        let with_store = "[api]\nchain_uid = 1\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\nstore_uid = 4\n";
+        let settings = ApiSettings::load(&config(root, with_store)).unwrap();
+        assert_eq!(settings.store(), Some((Path::new(DEFAULT_STORE_SOCKET), 4)));
+        assert_eq!(STORE_METHODS, ["/ethswarm.store.v1.StoreService/GetBlock"]);
     }
 
     /// `GET path` over TCP: the status and the body; `None` if nothing listens yet.

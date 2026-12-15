@@ -29,6 +29,7 @@ use tonic::{Status, Streaming};
 use tower::ServiceExt;
 
 use crate::node_state::{NodeState, SlotClock};
+use crate::routes::beacon::{BeaconBlocks, Catalog, GenesisInfo, Preset};
 use crate::routes::config::ConfigData;
 use crate::server::ApiState;
 use crate::sse::EventHub;
@@ -51,12 +52,23 @@ pub fn sepolia() -> ChainConfig {
     ChainConfig::load(Network::Sepolia).unwrap()
 }
 
-/// Handlers over `node` and Sepolia's config, with an event hub that follows nothing.
+/// Handlers over `node` and Sepolia's config, with an event hub that follows nothing and an
+/// empty block catalog. Genesis is Sepolia's pinned genesis.
 pub fn api_state(node: NodeState) -> ApiState {
+    let chain = sepolia();
+    let pinned = Network::Sepolia.genesis().unwrap();
     ApiState {
         node,
-        config: Arc::new(ConfigData::new(&sepolia()).unwrap()),
+        config: Arc::new(ConfigData::new(&chain).unwrap()),
         events: EventHub::new(),
+        blocks: BeaconBlocks::Catalog(Catalog::new()),
+        genesis: Some(GenesisInfo {
+            genesis_time: pinned.genesis_time,
+            genesis_validators_root: pinned.genesis_validators_root,
+            genesis_fork_version: chain.genesis_fork_version(),
+        }),
+        preset: Preset::Mainnet,
+        schedule: *chain.fork_schedule(),
     }
 }
 

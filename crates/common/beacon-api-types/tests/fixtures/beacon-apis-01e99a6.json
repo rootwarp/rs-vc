@@ -10,11 +10,14 @@
       "apis/config/spec.yaml",
       "apis/config/fork_schedule.yaml",
       "apis/config/deposit_contract.yaml",
+      "apis/beacon/genesis.yaml",
+      "apis/beacon/blocks/header.yaml",
+      "apis/beacon/blocks/root.yaml",
       "types/http.yaml",
       "types/misc.yaml",
       "types/primitive.yaml"
     ],
-    "note": "Only the response schemas of the cl-api part 1 routes, converted by hand from YAML to JSON. Each $ref into beacon-node-oapi.yaml or types/*.yaml points at a copy under components, named as beacon-node-oapi.yaml names it. Descriptions, summaries, tags and examples are dropped. Every validation keyword is kept as written."
+    "note": "Response schemas of the cl-api part 1 routes and of beacon genesis, the block header and the block root, converted by hand from YAML to JSON. Each $ref into beacon-node-oapi.yaml or types/*.yaml points at a copy under components, named as beacon-node-oapi.yaml names it. Descriptions, summaries, tags and examples are dropped. allOf and enum are inlined, because the checker does not walk them. Every validation keyword that is kept is written as the checker accepts it."
   },
   "components": {
     "schemas": {
@@ -51,7 +54,14 @@
           "message": { "type": "string" },
           "stacktraces": { "type": "array", "items": { "type": "string" } }
         }
-      }
+      },
+      "Root": {"type": "string", "format": "hex", "pattern": "^0x[a-fA-F0-9]{64}$"},
+      "Signature": {"type": "string", "format": "hex", "pattern": "^0x[a-fA-F0-9]{192}$"},
+      "ExecutionOptimistic": {"type": "boolean"},
+      "Finalized": {"type": "boolean"},
+      "BeaconBlockHeader": {"type": "object", "required": ["slot", "proposer_index", "parent_root", "state_root", "body_root"], "properties": {"slot": {"$ref": "#/components/schemas/Uint64"}, "proposer_index": {"$ref": "#/components/schemas/Uint64"}, "parent_root": {"$ref": "#/components/schemas/Root"}, "state_root": {"$ref": "#/components/schemas/Root"}, "body_root": {"$ref": "#/components/schemas/Root"}}},
+      "SignedBeaconBlockHeader": {"type": "object", "required": ["message", "signature"], "properties": {"message": {"$ref": "#/components/schemas/BeaconBlockHeader"}, "signature": {"$ref": "#/components/schemas/Signature"}}},
+      "BeaconBlockHeaderData": {"type": "object", "required": ["root", "canonical", "header"], "properties": {"root": {"$ref": "#/components/schemas/Root"}, "canonical": {"type": "boolean"}, "header": {"$ref": "#/components/schemas/SignedBeaconBlockHeader"}}}
     },
     "responses": {
       "InternalError": {
@@ -242,6 +252,9 @@
           "500": { "$ref": "#/components/responses/InternalError" }
         }
       }
-    }
+    },
+    "/eth/v1/beacon/genesis": {"get": {"operationId": "getGenesis", "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetGenesisResponse", "type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["genesis_time", "genesis_validators_root", "genesis_fork_version"], "properties": {"genesis_time": {"$ref": "#/components/schemas/Uint64"}, "genesis_validators_root": {"$ref": "#/components/schemas/Root"}, "genesis_fork_version": {"$ref": "#/components/schemas/ForkVersion"}}}}}}}}, "404": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}},
+    "/eth/v1/beacon/headers/{block_id}": {"get": {"operationId": "getBlockHeader", "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetBlockHeaderResponse", "type": "object", "required": ["execution_optimistic", "finalized", "data"], "properties": {"execution_optimistic": {"$ref": "#/components/schemas/ExecutionOptimistic"}, "finalized": {"$ref": "#/components/schemas/Finalized"}, "data": {"$ref": "#/components/schemas/BeaconBlockHeaderData"}}}}}}, "400": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "404": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}},
+    "/eth/v1/beacon/blocks/{block_id}/root": {"get": {"operationId": "getBlockRoot", "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetBlockRootResponse", "type": "object", "required": ["execution_optimistic", "finalized", "data"], "properties": {"execution_optimistic": {"$ref": "#/components/schemas/ExecutionOptimistic"}, "finalized": {"$ref": "#/components/schemas/Finalized"}, "data": {"type": "object", "required": ["root"], "properties": {"root": {"$ref": "#/components/schemas/Root"}}}}}}}}, "400": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "404": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}}
   }
 }

@@ -9,7 +9,7 @@
 //!   can produce none of the accepted types answers 406. Part 1 has no SSZ route, so each route
 //!   takes [`JsonOnly`].
 //! - **`Eth-Consensus-Version`** ([`with_consensus_version`]): set on fork-versioned responses.
-//!   No part 1 route is fork-versioned.
+//!   No part 1 route is fork-versioned, and neither are genesis, headers or the block root.
 //! - **Host** ([`serve`]). DNS rebinding is the threat: a page on `evil.example` that re-resolves
 //!   to 127.0.0.1 reaches the port, but its requests still say `Host: evil.example`. So a request
 //!   whose `Host` (or absolute-form target) names a host outside [`HttpLimits::allowed_hosts`]
@@ -54,13 +54,14 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
-use network_config::ForkName;
+use network_config::{ForkName, ForkSchedule};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, Sleep};
 
 use crate::node_state::NodeState;
+use crate::routes::beacon::{BeaconBlocks, GenesisInfo, Preset};
 use crate::routes::config::ConfigData;
 use crate::sse::EventHub;
 
@@ -293,6 +294,14 @@ pub struct ApiState {
     pub config: Arc<ConfigData>,
     /// `/eth/v1/events`' fan-out of cl-chain's events.
     pub events: EventHub,
+    /// Beacon block headers and roots. [`BeaconBlocks::Absent`] answers 503 on those routes.
+    pub blocks: BeaconBlocks,
+    /// `None` makes `/eth/v1/beacon/genesis` answer 404. The process sets it from the network.
+    pub genesis: Option<GenesisInfo>,
+    /// `PRESET_BASE`. Block SSZ is decoded with it.
+    pub preset: Preset,
+    /// Fulu and Gloas, used to pick the block's fork from its slot.
+    pub schedule: ForkSchedule,
 }
 
 /// Default [`HttpLimits::header_read_timeout`], in milliseconds.
@@ -352,7 +361,8 @@ pub fn router(state: ApiState, request_timeout: Duration) -> Router {
     app(
         Router::new()
             .merge(crate::routes::node::routes())
-            .merge(crate::routes::config::routes()),
+            .merge(crate::routes::config::routes())
+            .merge(crate::routes::beacon::routes()),
         crate::sse::routes(),
         request_timeout,
     )

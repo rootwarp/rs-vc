@@ -1,8 +1,51 @@
 //! The part 1 routes against the beacon-APIs `01e99a6` OpenAPI schemas.
 //!
-//! The schema checker and the pinned fixture live in `beacon-api-types`.
+//! The schema checker and the pinned fixture live in `beacon-api-types`. Beacon routes use
+//! [`check_response`] on the same fixture.
 
+use std::collections::BTreeSet;
+
+use axum::body::Body;
+use axum::Router;
 use beacon_api_types::{Spec, BEACON_APIS_COMMIT};
+use http::header::CONTENT_TYPE;
+use http::{Request, StatusCode};
+
+use crate::testing::{json, request};
+
+/// Checks one response against the fixture; returns its status. `path` is the fixture key,
+/// which may differ from the request URI when the route has a parameter.
+pub(crate) async fn check_response(
+    spec: &Spec,
+    app: &Router,
+    path: &str,
+    req: Request<Body>,
+    seen: &mut BTreeSet<String>,
+) -> StatusCode {
+    let uri = req.uri().to_string();
+    let (status, headers, body) = request(app, req).await;
+    seen.insert(path.to_owned());
+    let response = spec.response(path, status.as_u16());
+    assert!(
+        response.is_some() || !status.is_success(),
+        "{uri}: {status} is not a response of {path}"
+    );
+    let schema = match response.and_then(|r| spec.json_schema(r)) {
+        Some(schema) => schema,
+        // A documented response without content has no body (`node/health`).
+        None if response.is_some() && body.is_empty() => return status,
+        None if status.is_success() => panic!("{uri}: {status} has no content: {body:?}"),
+        // Any other error carries the beacon-APIs error body.
+        None => spec.schema("ErrorMessage"),
+    };
+    assert_eq!(headers[CONTENT_TYPE], "application/json", "{uri}");
+    let errors = spec.errors(schema, &json(&body));
+    assert!(
+        errors.is_empty(),
+        "{uri} ({status}) breaks the schema: {errors:#?}"
+    );
+    status
+}
 
 #[cfg(test)]
 mod tests {
@@ -10,49 +53,15 @@ mod tests {
     use std::sync::Arc;
 
     use axum::body::Body;
-    use axum::Router;
-    use http::header::{ACCEPT, CONTENT_TYPE};
+    use http::header::ACCEPT;
     use http::{Method, Request, StatusCode};
     use network_config::{ChainConfig, Network};
 
-    use super::*;
+    use super::{check_response, Spec, BEACON_APIS_COMMIT};
     use crate::node_state::{ChainHead, NodeState};
     use crate::routes::config::ConfigData;
     use crate::server::ApiState;
     use crate::testing::{self, json, request, router, WALL_SLOT};
-
-    /// Checks one response against the fixture; returns its status.
-    async fn check(
-        spec: &Spec,
-        app: &Router,
-        path: &str,
-        req: Request<Body>,
-        seen: &mut BTreeSet<String>,
-    ) -> StatusCode {
-        let uri = req.uri().to_string();
-        let (status, headers, body) = request(app, req).await;
-        seen.insert(path.to_owned());
-        let response = spec.response(path, status.as_u16());
-        assert!(
-            response.is_some() || !status.is_success(),
-            "{uri}: {status} is not a response of {path}"
-        );
-        let schema = match response.and_then(|r| spec.json_schema(r)) {
-            Some(schema) => schema,
-            // A documented response without content has no body (`node/health`).
-            None if response.is_some() && body.is_empty() => return status,
-            None if status.is_success() => panic!("{uri}: {status} has no content: {body:?}"),
-            // Any other error carries the beacon-APIs error body.
-            None => spec.schema("ErrorMessage"),
-        };
-        assert_eq!(headers[CONTENT_TYPE], "application/json", "{uri}");
-        let errors = spec.errors(schema, &json(&body));
-        assert!(
-            errors.is_empty(),
-            "{uri} ({status}) breaks the schema: {errors:#?}"
-        );
-        status
-    }
 
     fn get(uri: &str) -> Request<Body> {
         Request::get(uri).body(Body::empty()).unwrap()
@@ -87,16 +96,16 @@ mod tests {
             }
             for uri in [health, "/eth/v1/node/health?syncing_status=200"] {
                 codes.insert(
-                    check(&spec, &app, health, get(uri), &mut seen)
+                    check_response(&spec, &app, health, get(uri), &mut seen)
                         .await
                         .as_u16(),
                 );
             }
-            check(&spec, &app, syncing, get(syncing), &mut seen).await;
+            check_response(&spec, &app, syncing, get(syncing), &mut seen).await;
         }
         node.record_unreachable();
-        check(&spec, &app, health, get(health), &mut seen).await;
-        check(&spec, &app, syncing, get(syncing), &mut seen).await;
+        check_response(&spec, &app, health, get(health), &mut seen).await;
+        check_response(&spec, &app, syncing, get(syncing), &mut seen).await;
         assert_eq!(codes, BTreeSet::from([200, 206, 503]));
 
         // `syncing_status` follows the parameter's schema: in range is used, out of range is 400.
@@ -118,12 +127,12 @@ mod tests {
                 assert_eq!(status.as_u16(), value, "{uri}");
                 assert!(body.is_empty(), "{uri}");
             } else {
-                let status = check(&spec, &app, health, get(&uri), &mut seen).await;
+                let status = check_response(&spec, &app, health, get(&uri), &mut seen).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
             }
         }
 
-        check(
+        check_response(
             &spec,
             &app,
             "/eth/v1/node/version",
@@ -137,7 +146,7 @@ mod tests {
             let state = ApiState {
                 node: node.clone(),
                 config: Arc::new(ConfigData::new(&ChainConfig::load(network).unwrap()).unwrap()),
-                events: crate::sse::EventHub::new(),
+                ..testing::api_state(node.clone())
             };
             let app = router(state);
             for path in [
@@ -145,13 +154,14 @@ mod tests {
                 "/eth/v1/config/fork_schedule",
                 "/eth/v1/config/deposit_contract",
             ] {
-                let status = check(&spec, &app, path, get(path), &mut seen).await;
+                let status = check_response(&spec, &app, path, get(path), &mut seen).await;
                 assert_eq!(status, StatusCode::OK, "{network} {path}");
             }
         }
 
         // Errors: an unknown route, another method, an unacceptable type.
-        let not_found = check(&spec, &app, "/eth/v1/nope", get("/eth/v1/nope"), &mut seen).await;
+        let not_found =
+            check_response(&spec, &app, "/eth/v1/nope", get("/eth/v1/nope"), &mut seen).await;
         assert_eq!(not_found, StatusCode::NOT_FOUND);
         let post = Request::builder()
             .method(Method::POST)
@@ -159,7 +169,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            check(&spec, &app, syncing, post, &mut seen).await,
+            check_response(&spec, &app, syncing, post, &mut seen).await,
             StatusCode::METHOD_NOT_ALLOWED
         );
         let ssz = Request::get(syncing)
@@ -172,13 +182,16 @@ mod tests {
         let errors = spec.errors(spec.json_schema(not_acceptable).unwrap(), &json(&body));
         assert!(errors.is_empty(), "406: {errors:#?}");
 
-        // Every route of the fixture was checked.
-        let paths: BTreeSet<String> = spec.root["paths"]
+        // Every part 1 route of the fixture was checked. Beacon routes have their own test.
+        let mut paths: BTreeSet<String> = spec.root["paths"]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
+        for path in crate::routes::beacon::PATHS {
+            assert!(paths.remove(*path), "{path} is not in the fixture");
+        }
         seen.remove("/eth/v1/nope");
         assert_eq!(seen, paths);
     }

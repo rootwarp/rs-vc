@@ -1085,6 +1085,7 @@ dependencies = [
  "beacon-api-types",
  "cl-chain",
  "consensus-types",
+ "ethereum_ssz",
  "ethswarm-proto",
  "form_urlencoded",
  "futures-util",
@@ -1096,6 +1097,7 @@ dependencies = [
  "network-config",
  "serde",
  "serde_json",
+ "ssz_types",
  "svc-runtime",
  "tempfile",
  "thiserror 2.0.21",
@@ -1104,6 +1106,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "tree_hash",
 ]
 
 [[package]]

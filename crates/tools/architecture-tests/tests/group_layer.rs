@@ -59,9 +59,9 @@
 //! `ipc`, and `store-schema` in `bn`, and on `network-config` and
 //! `consensus-types` in `common`.
 //! `cl-api` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`, and
-//! `svc-runtime` in `bn`, and on `beacon-api-types` and `network-config` in
-//! `common`. It dev-depends on `cl-chain` and `ipc` in `bn`, and on
-//! `consensus-types` in `common`.
+//! `svc-runtime` in `bn`, and on `beacon-api-types`, `consensus-types`, and
+//! `network-config` in `common`. It dev-depends on `cl-chain` and `ipc` in
+//! `bn`, and on `consensus-types` in `common`.
 //! `cl-p2p` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`,
 //! `p2p-wire`, `svc-runtime`, and `node-key` in `bn`, and on `consensus-types`
 //! and `network-config` in `common`. It dev-depends on itself, on `cl-chain`,
@@ -867,6 +867,7 @@ fn cl_api_depends_on_bn_and_common_and_not_on_vc() {
     let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-api").collect();
     for (to, group, kind) in [
         ("beacon-api-types", Group::Common, DepKind::Normal),
+        ("consensus-types", Group::Common, DepKind::Normal),
         ("ethswarm-proto", Group::Bn, DepKind::Normal),
         ("ipc", Group::Bn, DepKind::Normal),
         ("network-config", Group::Common, DepKind::Normal),
