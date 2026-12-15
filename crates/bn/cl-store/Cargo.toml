@@ -26,6 +26,9 @@ libmdbx = { workspace = true }
 prometheus-client = { workspace = true }
 # The `[store]` table (`settings`). The workspace serde entry already enables `derive`.
 serde = { workspace = true }
+# The column env (`columns_dir`), read-only. The chain env's column tables stay empty;
+# production rows live in the column writer's env.
+cl-chain-columns = { workspace = true }
 # The env's options, tables, keys and stamp; opened only through `env::open_reader`.
 store-schema = { workspace = true }
 # The `[store]` table through the service config (`Config::section`).
@@ -44,6 +47,8 @@ tracing = { workspace = true }
 # The follower's tests subscribe to cl-chain's own EventsService (its `events` source) over a
 # Unix socket. A workspace crate: it adds no crate to Cargo.lock.
 cl-chain = { workspace = true }
+# test-hooks: column range tests seed a column env through `testing::Seeded`.
+cl-chain-columns = { workspace = true, features = ["test-hooks"] }
 ipc = { workspace = true, features = ["testkit"] }
 network-config = { workspace = true }
 # test-hooks: tests stand in for cl-chain (`env::test_writer`, `txn::seed_unstamped`) and read

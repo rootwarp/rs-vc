@@ -1,5 +1,6 @@
-//! Finalized block ranges: the blocks of a slot range at or below the stamp's finalized slot,
-//! in one read transaction with its stamp, under the call's deadline.
+//! Finalized ranges: blocks of a slot range at or below the stamp's finalized slot, and
+//! columns of a slot range at or below the column env's finalized-slot watermark. Each is one
+//! read transaction under the call's deadline.
 //!
 //! The blocks are the stamp's finalized chain, found in the finalized slot index that cl-chain
 //! writes with the stamp that finalizes them ([`store_schema::finalized`]): a fork block the
@@ -11,7 +12,34 @@
 //! `block_index` and one in the index, in one read transaction; only a finalized block is
 //! served.
 
+use std::collections::BTreeSet;
+
+use cl_chain_columns::{claim_from, BlockLink, ColumnReader, RangeBudget, Snapshot};
+
 use crate::reader::{Block, Deadline, ReadError, Reader, Root, Stamped};
+
+/// `MAX_REQUEST_DATA_COLUMN_SIDECARS` (`fulu/p2p-interface.md`).
+pub(crate) const MAX_COLUMN_SIDECARS: u64 = 16_384;
+
+/// SSZ bytes one finalized column answer holds: 8 MiB, the same bound cl-chain uses for one
+/// answer. A later block that would pass it is cut whole.
+pub(crate) const COLUMN_ANSWER_BYTES: usize = 8 << 20;
+
+/// Sidecars one finalized column answer holds: 756, the same bound cl-chain uses for one answer.
+pub(crate) const COLUMN_ANSWER_SIDECARS: usize = 756;
+
+/// One finalized column sidecar, SSZ as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizedColumn {
+    /// Its block's slot.
+    pub slot: u64,
+    /// Its block's root.
+    pub block_root: [u8; 32],
+    /// Its column index.
+    pub index: u64,
+    /// Its SSZ, as stored.
+    pub ssz: Vec<u8>,
+}
 
 /// What the store holds at one requested root ([`Reader::blocks_by_root`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +123,134 @@ impl Reader {
                 })
                 .collect()
         })
+    }
+}
+
+/// The finalized columns of `start..start + count` whose index is in `indices`.
+///
+/// Only slots at or below the column env's finalized-slot watermark are read. A start below
+/// the claim floor (the first stored slot, the retained-from slot, `cgc_set_slot`, the
+/// contiguous-from slot, and the slot after a custody hole that is that floor) is
+/// [`ReadError::Unavailable`] before any column is read. So is a finalized range when nothing
+/// was stored: an empty answer would claim those slots carry no blobs. A block that lacks a
+/// requested column ends the range before it. A later block that would pass
+/// [`COLUMN_ANSWER_BYTES`] or [`COLUMN_ANSWER_SIDECARS`] ends it the same way; the first block
+/// is read whole, past the budget if it must. Ending before any block is served is
+/// unavailable. Slots with no stored column are skipped. Nothing above the watermark is
+/// served: that half stays with cl-chain.
+///
+/// The column env holds the rows. This is one read transaction of that env. No queue.
+///
+/// # Errors
+///
+/// [`ReadError`].
+pub(crate) fn columns(
+    reader: &ColumnReader,
+    start: u64,
+    count: u64,
+    indices: &[u64],
+    deadline: &Deadline,
+) -> Result<Vec<FinalizedColumn>, ReadError> {
+    deadline.check()?;
+    if count == 0 || indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snap = reader.snapshot().map_err(store_err)?;
+    let Some(finalized) = snap.finalized_slot().map_err(store_err)? else {
+        return Ok(Vec::new());
+    };
+    let end = start.saturating_add(count).min(finalized.saturating_add(1));
+    if start >= end {
+        return Ok(Vec::new());
+    }
+    let Some(floor) = serve_floor(&snap)? else {
+        return Err(ReadError::Unavailable);
+    };
+    if start < floor {
+        return Err(ReadError::Unavailable);
+    }
+    let wanted: BTreeSet<u64> = indices.iter().copied().collect();
+    let read = snap
+        .columns_in_range(
+            start,
+            end,
+            |index| wanted.contains(&index),
+            RangeBudget {
+                max_bytes: COLUMN_ANSWER_BYTES,
+                max_columns: COLUMN_ANSWER_SIDECARS,
+                deadline: deadline.instant(),
+            },
+        )
+        .map_err(store_err)?;
+    let mut pending = read.columns.into_iter().peekable();
+    let mut served = Vec::new();
+    for block in &read.blocks {
+        if block.slot > finalized {
+            break;
+        }
+        let cut = read.cut == Some((block.slot, block.block_root));
+        let mut got = Vec::new();
+        if !cut {
+            while pending.peek().is_some_and(|column| {
+                (column.slot, column.block_root) == (block.slot, block.block_root)
+            }) {
+                got.push(pending.next().expect("peeked column of this block"));
+            }
+        }
+        let short = cut || got.len() != wanted.len();
+        if short || (served.is_empty() && gap_before(block, start, &snap)?) {
+            if served.is_empty() {
+                return Err(ReadError::Unavailable);
+            }
+            break;
+        }
+        served.extend(got.into_iter().map(|column| FinalizedColumn {
+            slot: column.slot,
+            block_root: column.block_root,
+            index: column.index,
+            ssz: column.ssz,
+        }));
+    }
+    Ok(served)
+}
+
+/// The slot a finalized range may start at, or `None` when nothing was stored.
+fn serve_floor(snap: &Snapshot<'_>) -> Result<Option<u64>, ReadError> {
+    let first = snap.first_stored_slot().map_err(store_err)?;
+    let retained = snap.retained_from().map_err(store_err)?.unwrap_or(0);
+    let contiguous = snap.contiguous_from().map_err(store_err)?.unwrap_or(0);
+    let cgc_set = snap
+        .custody()
+        .map_err(store_err)?
+        .map(|record| record.cgc_set_slot)
+        .unwrap_or(0);
+    let floor = first.map(|slot| slot.max(retained).max(contiguous).max(cgc_set));
+    let incomplete = snap.incomplete_slot().map_err(store_err)?;
+    Ok(claim_from(floor, incomplete))
+}
+
+/// A stored block before `start` on this block's chain is missing, so the range cannot start.
+fn gap_before(
+    block: &cl_chain_columns::RangeBlock,
+    start: u64,
+    snap: &Snapshot<'_>,
+) -> Result<bool, ReadError> {
+    Ok(match block.link {
+        BlockLink::Parent(parent) => snap
+            .slot_of(&parent)
+            .map_err(store_err)?
+            .is_some_and(|slot| slot >= start),
+        BlockLink::Pending(_, target) => target >= start,
+        BlockLink::Gap => block.slot > start,
+        BlockLink::Start => false,
+    })
+}
+
+fn store_err(err: cl_chain_columns::Error) -> ReadError {
+    if matches!(err, cl_chain_columns::Error::Deadline) {
+        ReadError::DeadlineExceeded
+    } else {
+        ReadError::Internal
     }
 }
 

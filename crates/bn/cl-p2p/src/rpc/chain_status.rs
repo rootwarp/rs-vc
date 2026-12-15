@@ -392,4 +392,82 @@ mod tests {
         assert_eq!(fresh(&source).await.map(|s| s.head_slot), Some(72));
         assert!(Arc::ptr_eq(&source.cached(), &source.cached()));
     }
+
+    /// `GetStatus`'s `earliest_available_slot`, as [`ChainStatus`] reads it, is the column
+    /// store's floor. A custody hole at that floor is slot 6; the same slot held complete is 5.
+    #[tokio::test]
+    async fn the_status_client_reads_the_column_floor() {
+        assert_eq!(column_floor(false).await, 6);
+        assert_eq!(column_floor(true).await, 5);
+    }
+
+    /// The floor [`ColumnServer::status_floor`] reports, through `GetStatus`.
+    async fn column_floor(complete: bool) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let writer =
+            std::sync::Arc::new(ColumnWriter::open_seeded(dir.path().join("columns")).unwrap());
+        writer
+            .set_custody(&cl_chain_columns::CustodyRecord {
+                cgc: 4,
+                cgc_set_slot: 0,
+                metadata_seq: 1,
+                advertised_cgc: 4,
+                attnets: 0,
+            })
+            .unwrap();
+        writer.set_custody_columns(&[1, 2]).unwrap();
+        let root = [0x11; 32];
+        let indices: &[u64] = if complete { &[1, 2] } else { &[1] };
+        let stored: Vec<_> = indices
+            .iter()
+            .map(|&index| cl_chain_columns::Column { index, ssz: b"x" })
+            .collect();
+        writer.write_columns(5, &root, &stored).unwrap();
+        writer
+            .finalize(5, &std::collections::HashSet::from([root]), 0)
+            .unwrap();
+        let columns = std::sync::Arc::new(ColumnServer::new(
+            std::sync::Arc::clone(&writer) as std::sync::Arc<dyn ColumnStore>,
+            U256::MAX,
+            std::sync::Arc::new(Always),
+            ServeBudget::default(),
+        ));
+        let server = ReqRespServer::new(link(), std::sync::Arc::clone(&columns))
+            .serving_status(std::sync::Arc::new(LiveFloor(columns)));
+        let socket = dir.path().join("chain.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(ipc::stub::serve_uds(
+            listener,
+            tonic::service::Routes::new(server.into_service()),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let uid = ipc::uds::Ownership::current().uid;
+        let channel = ipc::uds::connect_path(&socket, uid).await.unwrap();
+        let earliest = ChainStatus::new(channel)
+            .status()
+            .await
+            .unwrap()
+            .earliest_available_slot;
+        let _ = stop.send(());
+        earliest
+    }
+
+    /// [`ColumnServer::status_floor`], served as `GetStatus`.
+    struct LiveFloor(std::sync::Arc<ColumnServer>);
+
+    impl Served for LiveFloor {
+        fn status(&self) -> StatusLookup<'_> {
+            let columns = std::sync::Arc::clone(&self.0);
+            Box::pin(async move {
+                let earliest = columns.status_floor().map_err(ProbeError::Unavailable)?;
+                Ok(pb::GetStatusResponse {
+                    earliest_available_slot: earliest,
+                    ..response(64)
+                })
+            })
+        }
+    }
 }

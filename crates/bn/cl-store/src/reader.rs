@@ -97,6 +97,11 @@ impl Deadline {
             _ => Ok(()),
         }
     }
+
+    /// The instant [`Self::check`] compares, for a reader that stops on `Instant::now`.
+    pub(crate) fn instant(&self) -> Option<Instant> {
+        self.at
+    }
 }
 
 /// Why a read served nothing. The messages are fixed: no MDBX error text leaves cl-store.

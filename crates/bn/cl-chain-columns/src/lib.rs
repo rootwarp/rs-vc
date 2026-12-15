@@ -75,6 +75,8 @@ mod error;
 pub mod keys;
 mod reader;
 mod sched;
+#[cfg(feature = "test-hooks")]
+pub mod testing;
 mod writer;
 
 pub use env::{

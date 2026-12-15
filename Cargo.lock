@@ -1302,6 +1302,7 @@ version = "0.9.0"
 dependencies = [
  "alloy-primitives",
  "cl-chain",
+ "cl-chain-columns",
  "consensus-types",
  "ethereum_ssz",
  "ethswarm-proto",

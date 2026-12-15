@@ -32,14 +32,24 @@
 //! - `GetChainHead` carries the stamp's head and its finalized block's slot (`finalized_slot`,
 //!   where cl-p2p splits a BeaconBlocksByRange answer between cl-store and cl-chain); the stamp
 //!   holds no checkpoint epoch, justified checkpoint, head state root or earliest slot, so those
-//!   fields stay empty.
-//! - `GetState`, `GetPayloadEnvelope`, `GetDataColumns` and `GetDataColumnsByRange` run the
-//!   contract checks and answer `UNIMPLEMENTED`; so does `include_envelopes`.
+//!   fields stay empty. `earliest_available_slot` here is blocks, not columns: cl-p2p reads the
+//!   column floor from cl-chain's `GetStatus`.
+//! - `GetDataColumnsByRange` is served when [`StoreServer::with_columns`] attached the column
+//!   env: sidecars at or below that env's finalized watermark, each body stamped with the chain
+//!   env's head. One answer holds at most 8 MiB and 756 sidecars, cut before a later block that
+//!   would pass that budget (the first block is read whole), and those frames are built before
+//!   the first is sent. A start below the custody claim, or a finalized range with nothing
+//!   stored, is `UNAVAILABLE`. At most [`MAX_COLUMN_READS`] of these reads run at once; a call
+//!   past them is `UNAVAILABLE`, unread.
+//!   Without that reader the call stays `UNIMPLEMENTED`, as do `GetState`, `GetPayloadEnvelope`,
+//!   `GetDataColumns` and `include_envelopes`. cl-chain keeps serving columns, finalized and
+//!   not, for the running node; this binary does not open the column env.
 //! - The method ACL is [`store_acl`]: the server's owner puts it in front as an
 //!   [`ipc::acl::AclLayer`].
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use cl_chain_columns::ColumnReader;
 use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::store as pb;
 use ipc::{
@@ -60,7 +70,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{service::Routes, Code, Request, Response, Status};
 
 use crate::{
-    ranges::AtRoot,
+    ranges::{self, AtRoot, FinalizedColumn, MAX_COLUMN_SIDECARS},
     reader::{
         system_clock, Block, BlockRef, Clock, Deadline, ParentWalk, ReadError, Reader, Root, Stamp,
         Stamped,
@@ -134,6 +144,11 @@ pub const HEAD_WALK_TIMEOUT: Duration = Duration::from_secs(10);
 /// them is `UNAVAILABLE` before any read.
 pub const MAX_HEAD_STREAMS: usize = 32;
 
+/// Column range reads at once: 8, the same bound cl-chain uses. Each holds at most one
+/// answer's budget, so at most 8 × 8 MiB of SSZ is in a read at once. A call past them is
+/// `UNAVAILABLE` before any read.
+pub const MAX_COLUMN_READS: usize = 8;
+
 /// The `StoreService`.
 #[derive(Clone)]
 pub struct StoreServer {
@@ -145,6 +160,10 @@ pub struct StoreServer {
     walk: Duration,
     /// The open `GetBlocksByHead` streams' places ([`MAX_HEAD_STREAMS`]).
     head_streams: Arc<Semaphore>,
+    /// Column range reads in flight ([`MAX_COLUMN_READS`]).
+    column_reads: Arc<Semaphore>,
+    /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
+    columns: Option<Arc<ColumnReader>>,
 }
 
 impl StoreServer {
@@ -164,7 +183,20 @@ impl StoreServer {
             clock: system_clock(),
             walk: HEAD_WALK_TIMEOUT,
             head_streams: Arc::new(Semaphore::new(MAX_HEAD_STREAMS)),
+            column_reads: Arc::new(Semaphore::new(MAX_COLUMN_READS)),
+            columns: None,
         }
+    }
+
+    /// Serves `GetDataColumnsByRange` from `columns`, the column writer's env opened read-only.
+    ///
+    /// The chain env's column tables stay empty. Production rows live in this env. cl-chain
+    /// keeps answering columns for the running node; this attaches the same rows for when
+    /// cl-store itself runs.
+    #[must_use]
+    pub fn with_columns(mut self, columns: Arc<ColumnReader>) -> Self {
+        self.columns = Some(columns);
+        self
     }
 
     /// The same server with another per-call deadline.
@@ -192,6 +224,12 @@ impl StoreServer {
         self
     }
 
+    #[cfg(test)]
+    fn with_column_reads(mut self, reads: usize) -> Self {
+        self.column_reads = Arc::new(Semaphore::new(reads));
+        self
+    }
+
     /// Every `ethswarm.store.v1` service, ready to serve.
     #[must_use]
     pub fn routes(self) -> Routes {
@@ -214,6 +252,24 @@ impl StoreServer {
             .await
             .map_err(|_| status(ReadError::Internal))?
             .map_err(status)
+    }
+
+    /// `column` as an envelope at `seq`, with its slot's fork digest. The SSZ stays opaque:
+    /// the store checks the digest and does not decode a data-column sidecar.
+    fn column_envelope(&self, column: FinalizedColumn, seq: u64) -> Result<Envelope, Status> {
+        let digest = self
+            .link
+            .fork_digest_at_slot(column.slot)
+            .ok_or_else(|| status(ReadError::Internal))?;
+        Ok(Envelope {
+            fork_digest: digest.to_vec(),
+            slot: column.slot,
+            root: column.block_root.to_vec(),
+            ssz: column.ssz,
+            payload_type: PayloadType::DataColumnSidecar as i32,
+            trace_id: Vec::new(),
+            seq,
+        })
     }
 
     /// `block` as an envelope at `seq` (0 in a unary response), with its slot's fork digest.
@@ -316,6 +372,25 @@ fn failed(code: Code, error: ErrorCode, detail: &str) -> Status {
 
 fn invalid(detail: &str) -> Status {
     failed(Code::InvalidArgument, ErrorCode::Invalid, detail)
+}
+
+/// Each index below `NUMBER_OF_COLUMNS`, named once, and `count * len(columns)` at most
+/// [`MAX_COLUMN_SIDECARS`].
+fn check_column_request(columns: &[u64], count: u64) -> Result<(), Status> {
+    if columns
+        .iter()
+        .any(|index| *index >= cl_chain_columns::NUMBER_OF_COLUMNS)
+    {
+        return Err(invalid("a column index is below 128"));
+    }
+    let unique: BTreeSet<u64> = columns.iter().copied().collect();
+    if unique.len() != columns.len() {
+        return Err(invalid("a column index is named once"));
+    }
+    if count.saturating_mul(columns.len() as u64) > MAX_COLUMN_SIDECARS {
+        return Err(invalid("count times columns is at most 16384"));
+    }
+    Ok(())
 }
 
 fn root_of(bytes: &[u8]) -> Result<Root, Status> {
@@ -463,7 +538,42 @@ impl StoreService for StoreServer {
         &self,
         request: Request<pb::GetDataColumnsByRangeRequest>,
     ) -> Result<Response<Self::GetDataColumnsByRangeStream>, Status> {
-        stub::server_stream(&self.link, "get_data_columns_by_range", request.get_ref())
+        let Some(columns) = self.columns.clone() else {
+            return stub::server_stream(&self.link, "get_data_columns_by_range", request.get_ref());
+        };
+        let req = request.into_inner();
+        self.link
+            .accept_hello_field(req.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        check_column_request(&req.columns, req.count)?;
+        // Held until the read ends. Past the cap the call reads nothing. The frames below are
+        // that one answer, cut before a later block that would pass its budget.
+        let permit = Arc::clone(&self.column_reads)
+            .try_acquire_owned()
+            .map_err(|_| status(ReadError::Unavailable))?;
+        let (start, count, indices) = (req.start_slot, req.count, req.columns);
+        let store = Arc::clone(&self.store);
+        let deadline = self.deadline();
+        let (stamp, served) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let stamp = store.read(|reader| reader.head(&deadline))?;
+            let served = ranges::columns(&columns, start, count, &indices, &deadline)?;
+            Ok::<_, ReadError>((stamp, served))
+        })
+        .await
+        .map_err(|_| status(ReadError::Internal))?
+        .map_err(status)?;
+        let meta = read_meta(&stamp, true);
+        let mut frames = vec![Ok(pb::GetDataColumnsByRangeResponse::hello(self.hello()?))];
+        for (seq, column) in (1..).zip(served) {
+            let body = pb::GetDataColumnsByRangeResponseBody {
+                column: Some(self.column_envelope(column, seq)?),
+                meta: Some(meta.clone()),
+                error: None,
+            };
+            frames.push(Ok(pb::GetDataColumnsByRangeResponse::body(body)));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
     }
 
     async fn get_chain_head(
@@ -1365,5 +1475,151 @@ mod tests {
             (vec![true; n], 0),
             "no credentials"
         );
+    }
+
+    /// `GetDataColumnsByRange` with a column reader: one stamped sidecar at or below the column
+    /// watermark, nothing above it. Without a reader the stream still opens with hello and then
+    /// fails unimplemented.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finalized_columns_by_range_carry_the_chain_stamp() {
+        use cl_chain_columns::testing::Seeded;
+        use cl_chain_columns::ColumnReader;
+        use tokio_stream::StreamExt as _;
+
+        let (store, _dir, columns, stamped, slot, later, root) = {
+            let _serial = crate::testkit::serial();
+            let store = Store::new();
+            let blocks = chain(2);
+            let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+            let stamped = stamp_of(2, &blocks[1], &blocks[0]);
+            store.import(&all, stamped);
+            let dir = tempfile::tempdir().unwrap();
+            let writer = Seeded::open(dir.path()).unwrap();
+            let root = blocks[0].root;
+            let slot = blocks[0].slot;
+            let later = blocks[1].slot;
+            writer.store(slot, &root, &[1], b"x").unwrap();
+            writer.store(later, &blocks[1].root, &[1], b"y").unwrap();
+            writer.finalize(slot, &[root], 0).unwrap();
+            drop(writer);
+            let columns = Arc::new(ColumnReader::open(dir.path()).unwrap());
+            (store, dir, columns, stamped, slot, later, root)
+        };
+        let request = |start: u64| pb::GetDataColumnsByRangeRequest {
+            start_slot: start,
+            count: 4,
+            columns: vec![1],
+            hello: None,
+        };
+        let mut reader = client(server(&store).with_columns(columns)).await;
+        let bodies = reader
+            .get_data_columns_by_range(request(slot))
+            .await
+            .unwrap();
+        assert_eq!(bodies.len(), 1);
+        let column = bodies[0].column.as_ref().expect("one sidecar");
+        assert_eq!(column.payload_type, PayloadType::DataColumnSidecar as i32);
+        assert_eq!(column.seq, 1);
+        assert_eq!(column.slot, slot);
+        assert_eq!(column.root, root.to_vec());
+        assert_eq!(column.ssz, b"x");
+        assert_eq!(bodies[0].meta, meta(&stamped, true));
+        let above = reader
+            .get_data_columns_by_range(request(later))
+            .await
+            .unwrap();
+        assert!(
+            above.is_empty(),
+            "a column above the watermark is not served"
+        );
+
+        let bare = server(&store);
+        let mut stream = bare
+            .get_data_columns_by_range(Request::new(pb::GetDataColumnsByRangeRequest {
+                start_slot: slot,
+                count: 1,
+                columns: vec![1],
+                hello: Some(fixture::v1_link().local()),
+            }))
+            .await
+            .expect("the stream opens")
+            .into_inner();
+        let hello = stream.next().await.expect("a hello frame").expect("hello");
+        assert!(matches!(
+            hello.frame,
+            Some(pb::get_data_columns_by_range_response::Frame::Hello(_))
+        ));
+        let err = stream
+            .next()
+            .await
+            .expect("the stub fails")
+            .expect_err("unimplemented");
+        assert_eq!(err.code(), Code::Unimplemented);
+    }
+
+    /// The column-read cap is cl-chain's. A call past it (here, no place at all) is
+    /// `UNAVAILABLE` before any read. The same request with a place is served, so this fails
+    /// when the cap is not taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_read_past_the_cap_is_unavailable() {
+        use cl_chain_columns::testing::Seeded;
+        use cl_chain_columns::ColumnReader;
+        use tokio_stream::StreamExt as _;
+
+        let (store, _dir, columns, slot) = {
+            let _serial = crate::testkit::serial();
+            let store = Store::new();
+            let blocks = chain(1);
+            let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+            store.import(&all, stamp_of(1, &blocks[0], &blocks[0]));
+            let dir = tempfile::tempdir().unwrap();
+            let writer = Seeded::open(dir.path()).unwrap();
+            let root = blocks[0].root;
+            let slot = blocks[0].slot;
+            writer.store(slot, &root, &[1], b"x").unwrap();
+            writer.finalize(slot, &[root], 0).unwrap();
+            drop(writer);
+            let columns = Arc::new(ColumnReader::open(dir.path()).unwrap());
+            (store, dir, columns, slot)
+        };
+        let request = || {
+            Request::new(pb::GetDataColumnsByRangeRequest {
+                start_slot: slot,
+                count: 1,
+                columns: vec![1],
+                hello: Some(fixture::v1_link().local()),
+            })
+        };
+        let refused = server(&store)
+            .with_columns(Arc::clone(&columns))
+            .with_column_reads(0)
+            .get_data_columns_by_range(request())
+            .await;
+        let Err(refused) = refused else {
+            panic!("past the cap the call is served");
+        };
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        let served = server(&store)
+            .with_columns(columns)
+            .get_data_columns_by_range(request())
+            .await
+            .expect("a place serves the column");
+        let mut stream = served.into_inner();
+        let mut bodies = 0usize;
+        while let Some(frame) = stream.next().await {
+            let frame = frame.expect("a frame");
+            if matches!(
+                frame.frame,
+                Some(pb::get_data_columns_by_range_response::Frame::Body(_))
+            ) {
+                bodies += 1;
+            }
+        }
+        assert_eq!(bodies, 1, "the same request is served when a place is free");
+    }
+
+    #[test]
+    fn column_read_cap_matches_the_chain_read_cap() {
+        assert_eq!(MAX_COLUMN_READS, cl_chain::reqresp::DEFAULT_MAX_READS);
     }
 }

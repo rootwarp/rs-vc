@@ -16,7 +16,8 @@ workspace = true
 # so a test can crash a prune between chunks; `ColumnWriter::put_legacy_pending_link`, a link row in the layout stores wrote
 # before, for a reader of an env not migrated yet; and `ColumnWriter::open_seeded` /
 # `seed_stamp`, a store's first stamp, since no column or custody write commits before one.
-# Only dev-dependencies enable it (this crate's own, cl-chain's and cl-p2p's),
+# `testing::Seeded` is that stamped env for a crate that must not name the writer.
+# Only dev-dependencies enable it (this crate's own, cl-chain's, cl-store's and cl-p2p's),
 # so a normal build of a service leaves it off; `--all-features` (or a dependent's tests in the
 # same build) turns it on, so release artifacts come from per-service builds without it.
 test-hooks = []

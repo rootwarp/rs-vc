@@ -55,9 +55,9 @@
 //! `p2p-wire`, `cl-verify`, `crypto-kzg`, `fork-choice`, and `cl-engine` in
 //! `bn`, and on `testkit` in `tools`.
 //! `cl-store` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`,
-//! `store-schema`, and `svc-runtime` in `bn`. It dev-depends on `cl-chain`,
-//! `ipc`, and `store-schema` in `bn`, and on `network-config` and
-//! `consensus-types` in `common`.
+//! `store-schema`, `cl-chain-columns`, and `svc-runtime` in `bn`. It dev-depends
+//! on `cl-chain`, `cl-chain-columns`, `ipc`, and `store-schema` in `bn`, and on
+//! `network-config` and `consensus-types` in `common`.
 //! `cl-api` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`, and
 //! `svc-runtime` in `bn`, and on `beacon-api-types`, `consensus-types`, and
 //! `network-config` in `common`. It dev-depends on `cl-chain` and `ipc` in
@@ -832,6 +832,7 @@ fn cl_store_depends_on_bn_and_common_and_not_on_vc() {
         ("ethswarm-proto", Group::Bn, DepKind::Normal),
         ("ipc", Group::Bn, DepKind::Normal),
         ("store-schema", Group::Bn, DepKind::Normal),
+        ("cl-chain-columns", Group::Bn, DepKind::Normal),
         ("svc-runtime", Group::Bn, DepKind::Normal),
         ("cl-chain", Group::Bn, DepKind::Dev),
         ("ipc", Group::Bn, DepKind::Dev),

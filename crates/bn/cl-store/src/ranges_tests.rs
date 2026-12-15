@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cl_chain_columns::testing::Seeded;
 use store_schema::{tables::META, txn::seed_unstamped};
 
 use crate::{
@@ -237,6 +238,166 @@ fn blocks_by_root_finalized_only() {
     let gone = Deadline::after(Arc::new(Instant::now), Duration::ZERO);
     assert_eq!(
         reader.blocks_by_root(&roots, &gone).map(|r| r.value.len()),
+        Err(ReadError::DeadlineExceeded)
+    );
+}
+
+fn put_columns(env: &Seeded, slot: u64, root: &[u8; 32], indices: &[u64]) {
+    env.store(slot, root, indices, b"x").unwrap();
+}
+
+fn column_ids(
+    env: &Seeded,
+    start: u64,
+    count: u64,
+    indices: &[u64],
+) -> Result<Vec<(u64, u64)>, ReadError> {
+    Ok(
+        super::columns(env.reader(), start, count, indices, &deadline())?
+            .into_iter()
+            .map(|column| (column.slot, column.index))
+            .collect(),
+    )
+}
+
+/// Finalized columns stop at the watermark: an orphan at that slot is gone, a column above it
+/// is not served, and a start below the retained-from slot is unavailable.
+#[test]
+fn finalized_columns_stop_at_the_watermark_and_below_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    let canon = [0x11; 32];
+    let orphan = [0x22; 32];
+    let later = [0x33; 32];
+    put_columns(&writer, 10, &canon, &[1]);
+    put_columns(&writer, 10, &orphan, &[1]);
+    put_columns(&writer, 12, &later, &[1]);
+    assert_eq!(
+        column_ids(&writer, 10, 8, &[1]).unwrap(),
+        Vec::<(u64, u64)>::new()
+    );
+
+    writer.finalize(10, &[canon], 0).unwrap();
+    assert_eq!(column_ids(&writer, 10, 8, &[1]).unwrap(), vec![(10, 1)]);
+    assert_eq!(
+        column_ids(&writer, 11, 4, &[1]).unwrap(),
+        Vec::<(u64, u64)>::new()
+    );
+
+    writer.retain_from(11).unwrap();
+    assert_eq!(
+        column_ids(&writer, 10, 4, &[1]),
+        Err(ReadError::Unavailable)
+    );
+}
+
+/// A custody hole at the floor moves the claim to the next slot. The hole's slot is
+/// unavailable; the slot after it is an empty range, not an error.
+#[test]
+fn a_custody_hole_at_the_floor_is_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1, 2]).unwrap();
+    let root = [0x44; 32];
+    put_columns(&writer, 5, &root, &[1]);
+    writer.finalize(5, &[root], 0).unwrap();
+    assert_eq!(column_ids(&writer, 5, 1, &[1]), Err(ReadError::Unavailable));
+    assert_eq!(
+        column_ids(&writer, 6, 1, &[1]).unwrap(),
+        Vec::<(u64, u64)>::new()
+    );
+}
+
+/// A later block that lacks a requested column ends the range at the last complete block.
+/// When the first block lacks one, the range is unavailable.
+#[test]
+fn a_block_that_lacks_a_requested_column_ends_the_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    let first = [0x55; 32];
+    let second = [0x66; 32];
+    put_columns(&writer, 8, &first, &[1, 2]);
+    put_columns(&writer, 9, &second, &[1]);
+    writer.finalize(9, &[first, second], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 8, 4, &[1, 2]).unwrap(),
+        vec![(8, 1), (8, 2)]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    put_columns(&writer, 8, &first, &[1]);
+    writer.finalize(8, &[first], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 8, 1, &[1, 2]),
+        Err(ReadError::Unavailable)
+    );
+}
+
+/// A finalized watermark with no stored column is unavailable. An empty answer would claim
+/// those slots carry no blobs. Above the watermark, and before any watermark, the range is
+/// empty: those slots are not a finalized range here.
+#[test]
+fn a_finalized_range_with_no_columns_stored_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    assert_eq!(
+        column_ids(&writer, 5, 1, &[1]).unwrap(),
+        Vec::<(u64, u64)>::new(),
+        "no watermark yet"
+    );
+    writer.finalize(5, &[], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 6, 1, &[1]).unwrap(),
+        Vec::<(u64, u64)>::new(),
+        "above the watermark"
+    );
+    assert_eq!(
+        column_ids(&writer, 5, 1, &[1]),
+        Err(ReadError::Unavailable),
+        "nothing stored"
+    );
+}
+
+/// A later block whose sidecar would pass cl-chain's answer byte budget is not served. The
+/// first block still goes whole. Without that budget the second block is served too.
+#[test]
+fn a_later_block_past_the_byte_budget_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    let first = [0x81; 32];
+    let second = [0x82; 32];
+    put_columns(&writer, 1, &first, &[1]);
+    let fat = vec![0u8; cl_chain::reqresp::DEFAULT_MAX_RESPONSE_BYTES];
+    writer.store(2, &second, &[1], &fat).unwrap();
+    writer.finalize(2, &[first, second], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 1, 2, &[1]).unwrap(),
+        vec![(1, 1)],
+        "the answer ends before the block past the byte budget"
+    );
+}
+
+/// The answer budget is cl-chain's serve budget, so the two readers cut a range at the same block.
+#[test]
+fn column_answer_budget_matches_the_chain_serve_budget() {
+    let budget = cl_chain::reqresp::ServeBudget::default();
+    assert_eq!(super::COLUMN_ANSWER_BYTES, budget.max_bytes);
+    assert_eq!(super::COLUMN_ANSWER_SIDECARS, budget.max_sidecars);
+}
+
+/// A deadline that has already passed serves nothing, including a column that is stored.
+#[test]
+fn a_column_read_past_its_deadline_serves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    let root = [0x77; 32];
+    put_columns(&writer, 3, &root, &[1]);
+    writer.finalize(3, &[root], 0).unwrap();
+    let clock: Clock = Arc::new(|| Instant::now() - Duration::from_secs(60));
+    let past = Deadline::after(clock, Duration::from_secs(1));
+    assert_eq!(
+        super::columns(writer.reader(), 3, 1, &[1], &past),
         Err(ReadError::DeadlineExceeded)
     );
 }
