@@ -1,5 +1,5 @@
-//! Keys of the env. Big-endian slot first, so MDBX's byte order is slot order and a range of
-//! slots is one cursor walk.
+//! Keys of the env. Big-endian slot or epoch first, so MDBX's byte order is that order and a
+//! range is one cursor walk.
 
 /// A block root (`Root`, 32 bytes).
 pub type Root = [u8; 32];
@@ -7,8 +7,8 @@ pub type Root = [u8; 32];
 /// Length of a [`slot_root_key`].
 pub const SLOT_ROOT_KEY_LEN: usize = 8 + 32;
 
-/// `slot (u64 BE) ‖ root`: the key of `blocks` and `states` (by block root), and the prefix
-/// of every `columns` key of the block.
+/// `slot (u64 BE) ‖ root`: the key of `blocks`, and the prefix of every `columns` key of the
+/// block. `states` uses [`epoch_state_key`].
 #[must_use]
 pub fn slot_root_key(slot: u64, root: &Root) -> [u8; SLOT_ROOT_KEY_LEN] {
     let mut key = [0u8; SLOT_ROOT_KEY_LEN];
@@ -23,6 +23,26 @@ pub fn decode_slot_root_key(key: &[u8]) -> Option<(u64, Root)> {
     let key: &[u8; SLOT_ROOT_KEY_LEN] = key.try_into().ok()?;
     let (slot, root) = key.split_at(8);
     Some((u64::from_be_bytes(slot.try_into().ok()?), root.try_into().ok()?))
+}
+
+/// Length of an [`epoch_state_key`].
+pub const EPOCH_STATE_KEY_LEN: usize = 8 + 32;
+
+/// `epoch (u64 BE) ‖ state_root`: the key of `states`. One row per (epoch, post-state).
+#[must_use]
+pub fn epoch_state_key(epoch: u64, state_root: &Root) -> [u8; EPOCH_STATE_KEY_LEN] {
+    let mut key = [0u8; EPOCH_STATE_KEY_LEN];
+    key[..8].copy_from_slice(&epoch.to_be_bytes());
+    key[8..].copy_from_slice(state_root);
+    key
+}
+
+/// `(epoch, state_root)` of an [`epoch_state_key`]; `None` for any other length.
+#[must_use]
+pub fn decode_epoch_state_key(key: &[u8]) -> Option<(u64, Root)> {
+    let key: &[u8; EPOCH_STATE_KEY_LEN] = key.try_into().ok()?;
+    let (epoch, root) = key.split_at(8);
+    Some((u64::from_be_bytes(epoch.try_into().ok()?), root.try_into().ok()?))
 }
 
 /// `meta` row of the schema version, `u64 BE` ([`crate::version`]).
@@ -60,6 +80,20 @@ mod tests {
         assert_eq!(decode_slot_root_key(&key), Some((0x0102_0304_0506_0708, root)));
         assert_eq!(decode_slot_root_key(&key[..39]), None);
         assert_eq!(decode_slot_root_key(&[0; 41]), None);
+    }
+
+    #[test]
+    fn epoch_state_key_is_epoch_big_endian_then_state() {
+        // kat_exempt: byte layout of an epoch-and-state key, not a container hash
+        let root: Root = std::array::from_fn(|i| i as u8);
+        let key = epoch_state_key(0x0102_0304_0506_0708, &root);
+        assert_eq!(key.len(), EPOCH_STATE_KEY_LEN);
+        assert_eq!(EPOCH_STATE_KEY_LEN, 40);
+        assert_eq!(&key[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&key[8..], &root);
+        assert_eq!(decode_epoch_state_key(&key), Some((0x0102_0304_0506_0708, root)));
+        assert_eq!(decode_epoch_state_key(&key[..39]), None);
+        assert_eq!(decode_epoch_state_key(&[0; 41]), None);
     }
 
     proptest! {

@@ -70,6 +70,10 @@ gossip-validation = { workspace = true }
 # probe::storage_contract: block roots of the reference node's blocks, the stored sidecar's SSZ.
 tree_hash = { workspace = true }
 ethereum_ssz = { workspace = true }
+# persist::state_snapshot: raw snappy of a post-state (the block encoding gossip uses, not framed).
+snap = { workspace = true }
+# persist::state_snapshot: WriteFlags for the states put. store-schema does not re-export them.
+libmdbx = { workspace = true }
 # The reference Beacon API client (probe::BeaconApi): hyper 1 over plain TCP to a loopback host,
 # the crates and versions testkit's collector and cl-sync already use. No new HTTP client crate.
 hyper = { workspace = true, features = ["client", "http1"] }

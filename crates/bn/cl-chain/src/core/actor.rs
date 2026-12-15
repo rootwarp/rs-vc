@@ -398,7 +398,8 @@ use crate::import::block::{
     check_proposer_signature, check_proposer_signature_in, import_block, process_empty_slots,
     schedule_proposer_domain, NotImported, PayloadImportGate,
 };
-use crate::import::store::ImportStore;
+use crate::import::store::{EpochSnap, ImportStore};
+use crate::persist::budget::{Branch as DiskBranch, Budget as DiskAccount};
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
@@ -996,6 +997,8 @@ pub struct ChainCore<E: Preset> {
     gate: Option<Box<dyn PayloadImportGate>>,
     /// `None` until [`Self::with_import_store`]: no block commits without it.
     imports: Option<ImportStore>,
+    /// `None` until [`Self::with_disk_budget`]: an import writes the block and no epoch snapshot.
+    disk_budget: Option<Arc<DiskAccount>>,
     /// An import reached fork choice and not the disk: the core halts (see [`crate::import`]).
     import_lost: bool,
     /// The deposit verdicts of the imports.
@@ -1086,6 +1089,7 @@ impl<E: Preset> ChainCore<E> {
             engine_timeout: DEFAULT_ENGINE_TIMEOUT,
             gate: None,
             imports: None,
+            disk_budget: None,
             import_lost: false,
             deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
             data: None,
@@ -1124,6 +1128,15 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_import_store(mut self, store: ImportStore) -> Self {
         self.imports = Some(store);
+        self
+    }
+
+    /// The same core that charges epoch snapshots to `budget` and prunes them when the store's
+    /// finalized epoch moves. The service does not call this yet: until it does, an import writes
+    /// the block only.
+    #[must_use]
+    pub fn with_disk_budget(mut self, budget: Arc<DiskAccount>) -> Self {
+        self.disk_budget = Some(budget);
         self
     }
 
@@ -2021,7 +2034,7 @@ impl<E: Preset> ChainCore<E> {
             return Outcome::Ignored(CALLER_GONE.into());
         }
         match imported {
-            Ok(imported) => {
+            Ok(mut imported) => {
                 // Fork choice first: a block that the store refuses commits nothing.
                 if let Err(why) = self.store_block(block, &imported.post, &verdict) {
                     // Its tick can have moved the store: the head and the forkchoiceUpdated
@@ -2031,7 +2044,9 @@ impl<E: Preset> ChainCore<E> {
                 }
                 // Then the disk, before the core, the EL or the caller counts the block as
                 // imported. Fork choice has no undo, so a failure here halts the core.
-                if let Err(why) = self.keep(block, imported.block_root) {
+                if let Err(why) =
+                    self.keep(block, imported.block_root, &mut imported.post, parent_slot)
+                {
                     tracing::error!(
                         %why,
                         slot,
@@ -2386,11 +2401,58 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
-    /// Writes `block` and its import record to disk. `Err` says why one of them is not there.
-    fn keep(&mut self, block: &SignedBeaconBlock<E>, block_root: Root) -> Result<(), String> {
+    /// Writes `block` and its import record to disk, and the epoch snapshot when this core has a
+    /// disk budget and `block` opens its epoch. `Err` says why the import is not on disk. A budget
+    /// IGNORE still stores the block.
+    fn keep(
+        &mut self,
+        block: &SignedBeaconBlock<E>,
+        block_root: Root,
+        post: &mut BeaconState<E>,
+        parent_slot: Slot,
+    ) -> Result<(), String> {
+        // The head is current: `store_block` already ran. Clone the budget before borrowing the
+        // store, then the import store.
+        let budget = self.disk_budget.clone();
+        let canonical = store_head(&self.store)
+            .ok()
+            .is_some_and(|head| head.block_root == block_root);
+        // The checkpoint root names the latest block at or before the epoch boundary. That
+        // block's epoch is the snapshot prune must keep when the boundary slot, or the epoch,
+        // was empty. A block the store has already forgotten leaves only the checkpoint epoch.
+        let finalized_epoch = self.store.finalized_checkpoint().epoch;
+        let checkpoint_root = self.store.finalized_checkpoint().root;
+        let spe = E::slots_per_epoch().max(1);
+        let checkpoint_epoch = self
+            .store
+            .block_or_dropped(checkpoint_root)
+            .map(|block| block.slot / spe)
+            .unwrap_or(finalized_epoch);
         let imports = self.imports.as_mut().ok_or(NO_IMPORT_STORE)?;
+        let Some(budget) = budget else {
+            return imports
+                .write_block(block, block_root)
+                .map_err(|e| e.to_string());
+        };
+        let branch = if canonical {
+            DiskBranch::Canonical
+        } else {
+            DiskBranch::Side
+        };
         imports
-            .write_block(block, block_root)
+            .write_block_with(
+                block,
+                block_root,
+                Some(EpochSnap {
+                    state: post,
+                    parent_slot: Some(parent_slot),
+                    slots_per_epoch: E::slots_per_epoch(),
+                    branch,
+                    budget: &budget,
+                    finalized_epoch,
+                    checkpoint_epoch,
+                }),
+            )
             .map_err(|e| e.to_string())
     }
 

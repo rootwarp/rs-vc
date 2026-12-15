@@ -1,8 +1,10 @@
 //! The disk writes of one block import: the `blocks` commit, then its `import.log` record
 //! ([`super`] has the order of an import, and what a crash leaves).
 
+use crate::persist::budget::{Branch, Budget};
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
-use consensus_types::gloas::SignedBeaconBlock;
+use crate::persist::state_snapshot::{self, Retain, KEPT_EPOCHS};
+use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::Root;
 use consensus_types::{EthSpec, ForkSchedule};
 use ssz::Encode;
@@ -32,6 +34,9 @@ pub enum StoreError {
     /// The block is in `blocks`, but `import.log` does not record it.
     #[error("the import record: {0}")]
     Record(#[from] crate::persist::durable::Error),
+    /// The epoch snapshot could not be encoded or stored. Nothing of this import is committed.
+    #[error("the state snapshot: {0}")]
+    Snapshot(#[from] crate::persist::state_snapshot::Error),
     /// A test stopped the import before its `blocks` commit.
     #[cfg(feature = "test-hooks")]
     #[error("a test stopped the import before the blocks commit")]
@@ -41,6 +46,29 @@ pub enum StoreError {
 /// A hook before the `blocks` commit; `true` stops the import there.
 #[cfg(feature = "test-hooks")]
 type BeforeCommit = Box<dyn Fn() -> bool + Send>;
+
+/// The post-state of one import, when the core has a disk budget.
+///
+/// `None` on [`ImportStore::write_block_with`] writes the block only.
+pub(crate) struct EpochSnap<'a, E: EthSpec> {
+    /// The block's post-state. The snapshot flushes its pending milhouse updates.
+    pub state: &'a mut BeaconState<E>,
+    /// Slot of the parent block. `None` opens the block's epoch (an anchor has no parent).
+    pub parent_slot: Option<u64>,
+    /// Slots in one epoch of this preset.
+    pub slots_per_epoch: u64,
+    /// Canonical or side, as the caller knows it. Finalized is never charged.
+    pub branch: Branch,
+    /// Charged the compressed size of a new snapshot.
+    pub budget: &'a Budget,
+    /// The fork-choice store's finalized epoch. A move past the last prune runs retention.
+    pub finalized_epoch: u64,
+    /// Epoch of the block that epoch's checkpoint root names.
+    ///
+    /// Below `finalized_epoch` when that epoch's boundary slot, or the whole epoch, is empty.
+    /// Prune keeps the newest stored snapshot at or before this epoch.
+    pub checkpoint_epoch: u64,
+}
 
 /// Where the chain core keeps its imports.
 pub struct ImportStore {
@@ -52,6 +80,8 @@ struct Disk {
     env: Arc<WriterEnv>,
     files: FileSet,
     schedule: ForkSchedule,
+    /// Finalized epoch of the last prune that committed. The next higher one prunes again.
+    pruned_through: u64,
     #[cfg(feature = "test-hooks")]
     before_commit: Option<BeforeCommit>,
 }
@@ -82,6 +112,7 @@ impl ImportStore {
                 env,
                 files,
                 schedule,
+                pruned_through: 0,
                 #[cfg(feature = "test-hooks")]
                 before_commit: None,
             }),
@@ -107,36 +138,108 @@ impl ImportStore {
     }
 
     /// Writes `block`, whose root is `block_root`, and then its import record. Both are durable
-    /// once it returns.
+    /// once it returns. No epoch snapshot: the core calls [`Self::write_block_with`] when it has
+    /// a disk budget.
     pub(crate) fn write_block<E: EthSpec>(
         &mut self,
         block: &SignedBeaconBlock<E>,
         block_root: Root,
     ) -> Result<(), StoreError> {
+        self.write_block_with(block, block_root, None)
+    }
+
+    /// [`Self::write_block`], and the epoch snapshot when `snap` says this block opens its epoch.
+    ///
+    /// The snapshot and the block share one transaction. A budget IGNORE skips the snapshot and
+    /// still commits the block. Dropping the transaction, or the test hook stopping it, leaves
+    /// neither. The stamp stays `Update::Carry`. Finality is the fork-choice epoch in `snap`:
+    /// the prune runs in this transaction when that epoch moves, and `pruned_through` advances
+    /// only after the commit. The prune keeps the snapshot at or before the block named by
+    /// `snap.checkpoint_epoch`, which is earlier than the checkpoint epoch when that epoch is empty.
+    pub(crate) fn write_block_with<E: EthSpec>(
+        &mut self,
+        block: &SignedBeaconBlock<E>,
+        block_root: Root,
+        mut snap: Option<EpochSnap<'_, E>>,
+    ) -> Result<(), StoreError> {
         let Some(disk) = &mut self.disk else {
             return Ok(());
         };
-        // Each row of the import goes into this one transaction.
-        let txn = txn::begin(&disk.env)?;
-        let (slot, root) = blocks::put::<E>(&txn, &disk.schedule, &block.as_ssz_bytes())?;
-        if root != block_root.0 {
-            return Err(StoreError::OtherRoot {
-                stored: Root::from(root),
-                imported: block_root,
-            });
+        let wrote = (|| -> Result<Wrote, StoreError> {
+            // Each row of the import goes into this one transaction.
+            let txn = txn::begin(&disk.env)?;
+            let (slot, root) = blocks::put::<E>(&txn, &disk.schedule, &block.as_ssz_bytes())?;
+            if root != block_root.0 {
+                return Err(StoreError::OtherRoot {
+                    stored: Root::from(root),
+                    imported: block_root,
+                });
+            }
+            let mut prune_at = None;
+            if let Some(snap) = snap.as_mut() {
+                if let Some(epoch) = state_snapshot::opens_epoch(
+                    snap.parent_slot,
+                    block.message.slot,
+                    snap.slots_per_epoch,
+                ) {
+                    // Stored and Ignored both keep the block. Only an encode or env error aborts.
+                    let _outcome =
+                        state_snapshot::write(&txn, epoch, snap.state, snap.branch, snap.budget)?;
+                }
+                if snap.finalized_epoch > disk.pruned_through {
+                    state_snapshot::prune(
+                        &txn,
+                        snap.budget,
+                        &Retain {
+                            finalized_epoch: snap.finalized_epoch,
+                            checkpoint_epoch: snap.checkpoint_epoch,
+                            keep_newest: KEPT_EPOCHS,
+                            trusted: None,
+                        },
+                    )?;
+                    prune_at = Some(snap.finalized_epoch);
+                }
+            }
+            #[cfg(feature = "test-hooks")]
+            if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
+                return Err(StoreError::Stopped);
+            }
+            txn::commit(txn, Update::Carry)?;
+            Ok(Wrote {
+                slot,
+                root,
+                prune_at,
+            })
+        })();
+        let wrote = match wrote {
+            Ok(wrote) => wrote,
+            Err(error) => {
+                // `admit` mirrors the charge before the commit. An abort leaves the row unwritten.
+                if let Some(snap) = snap.as_ref() {
+                    if let Ok(seen) = disk.env.begin_ro_txn() {
+                        let _ = snap.budget.load(&seen);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some(epoch) = wrote.prune_at {
+            disk.pruned_through = epoch;
         }
-        #[cfg(feature = "test-hooks")]
-        if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
-            return Err(StoreError::Stopped);
-        }
-        txn::commit(txn, Update::Carry)?;
         // The payload comes later, in its envelope.
         disk.files.record_import(&ImportRecord {
-            root,
-            slot,
+            root: wrote.root,
+            slot: wrote.slot,
             payload_status: PayloadStatus::Pending,
             el_status: ElStatus::NotVerified,
         })?;
         Ok(())
     }
+}
+
+/// What one committed import wrote.
+struct Wrote {
+    slot: u64,
+    root: [u8; 32],
+    prune_at: Option<u64>,
 }

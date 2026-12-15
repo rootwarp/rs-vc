@@ -15,7 +15,8 @@ pub const COLUMN_LINKS: &str = "column_links";
 pub const META: &str = "meta";
 /// Imported blocks by [`crate::keys::slot_root_key`].
 pub const BLOCKS: &str = "blocks";
-/// States by [`crate::keys::slot_root_key`] of the block they are the post-state of.
+/// Post-states by [`crate::keys::epoch_state_key`] (`epoch (u64 BE) ‖ state_root`). The value
+/// is snappy-compressed SSZ of that post-state, written by cl-chain in the import transaction.
 pub const STATES: &str = "states";
 /// Block root → its slot (`u64 BE`), written with its `blocks` row ([`crate::blocks::put`]).
 pub const BLOCK_INDEX: &str = "block_index";

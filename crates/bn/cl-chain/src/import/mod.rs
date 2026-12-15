@@ -11,7 +11,9 @@
 //! 2. **State transition**, on a copy. A deposit that needs a missing verdict is IGNORE.
 //! 3. **Fork choice.** `on_tick` and `on_block` on the store in memory. It can refuse the block,
 //!    so it comes before the disk: a refused block is never written.
-//! 4. **The `blocks` commit.** One MDBX transaction. Other rows of the import go in it too.
+//! 4. **The `blocks` commit.** One MDBX transaction. Other rows of the import go in it too,
+//!    including the epoch's state snapshot when this block opens the epoch, and the states
+//!    prune when finality has moved. The stamp stays `Update::Carry`.
 //! 5. **`record_import`.** One frame of `import.log`, fsync'd. Now the block is imported.
 //! 6. **The core's own state**: the pre-states, the committed roots, the head and its
 //!    forkchoiceUpdated. The EL never hears of a head that a restart would not find.
@@ -31,9 +33,10 @@
 //! A crash loses the memory, so only the disk column counts, and a restart is correct in each row:
 //!
 //! - Up to step 3 the disk does not know the block. It was not acknowledged, so it comes again.
-//! - After step 4 the block has no record. `Loaded::is_imported` is `false` for it and no reader
-//!   finds it from the head: the commit carries the head stamp, it does not move it. The block
-//!   comes again, and the same row is written over itself.
+//! - After step 4 the block (and its snapshot, when this block opened the epoch) has no record.
+//!   `Loaded::is_imported` is `false` for it and no reader finds it from the head: the commit
+//!   carries the head stamp, it does not move it. The block comes again, and the same row is
+//!   written over itself.
 //! - From step 5 the import is durable, acknowledged or not. A caller that got no answer sends
 //!   the block again.
 //!

@@ -7,6 +7,8 @@
 //!
 //! [`budget`] is the non-finality disk budget over that env: the caps on unfinalized data, the
 //! reserved free-space floor and its import gate, the envelope window and their metrics.
+//! [`state_snapshot`] writes one snappy-compressed post-state per epoch into the MDBX `states`
+//! table, in the import transaction, and prunes it when finality moves.
 
 mod atomic;
 mod base;
@@ -14,3 +16,4 @@ pub mod budget;
 mod crc32c;
 pub mod durable;
 mod import_log;
+pub mod state_snapshot;

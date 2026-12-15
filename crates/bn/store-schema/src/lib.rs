@@ -12,7 +12,7 @@
 //! | `meta`              | ASCII name                                      | per row, below              |
 //! | `blocks`            | [`keys::slot_root_key`]: `slot (u64 BE) ‖ block_root (32)` | SSZ `SignedBeaconBlock` ([`blocks::put`]) |
 //! | `block_index`       | `block_root (32)`                               | `slot (u64 BE)` ([`blocks::put`]) |
-//! | `states`            | [`keys::slot_root_key`]: `slot (u64 BE) ‖ block_root (32)` | opaque (the importer's SSZ) |
+//! | `states`            | [`keys::epoch_state_key`]: `epoch (u64 BE) ‖ state_root (32)` | snappy-compressed SSZ `BeaconState` |
 //! | `envelopes`         | not written yet ([5.14a])                       |                             |
 //! | `fc_snapshot`       | not written yet (#128)                          |                             |
 //! | `finalized_slots`   | `slot (u64 BE)`                                 | the root of the stamp's finalized chain's block there ([`finalized`]) |
