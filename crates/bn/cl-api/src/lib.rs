@@ -31,6 +31,8 @@ pub mod sse;
 #[cfg(test)]
 mod openapi;
 #[cfg(test)]
+mod stored_state;
+#[cfg(test)]
 mod testing;
 
 /// The `cl-api` service: contract checks, then `UNIMPLEMENTED`.

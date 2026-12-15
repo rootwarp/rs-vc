@@ -11,10 +11,9 @@ description = "cl-store: the ethswarm.store.v1 service, the read side of the sto
 workspace = true
 
 [features]
-# Seam for other crates' tests only: `Reader::over`, a reader of an env this process already
-# has open (cl-p2p's tests/byrange_serve.rs serves cl-store and cl-chain over one env). Only
-# dev-dependencies enable it, so a normal build of the service leaves it off.
-test-hooks = []
+# Seam for other crates' tests: `Reader::over`, and [`crate::fixture`] which writes the rows
+# cl-chain would. Only dev-dependencies enable it, so a normal build of the service leaves it off.
+test-hooks = ["dep:network-config", "dep:ssz_types", "store-schema/test-hooks"]
 
 [dependencies]
 ethswarm-proto = { workspace = true }
@@ -31,6 +30,16 @@ serde = { workspace = true }
 cl-chain-columns = { workspace = true }
 # The env's options, tables, keys and stamp; opened only through `env::open_reader`.
 store-schema = { workspace = true }
+# A `states` row is a snappy `BeaconState` of the slot's fork (#1539). The hash is checked against the key.
+snap = { workspace = true }
+consensus-types = { workspace = true }
+ethereum_ssz = { workspace = true }
+tree_hash = { workspace = true }
+# `GetState` validator query JSON.
+serde_json = { workspace = true }
+# The test-hooks fixture builds a Minimal state. Production reads do not name these crates.
+network-config = { workspace = true, optional = true }
+ssz_types = { workspace = true, optional = true }
 # The `[store]` table through the service config (`Config::section`).
 svc-runtime = { workspace = true }
 thiserror = { workspace = true }

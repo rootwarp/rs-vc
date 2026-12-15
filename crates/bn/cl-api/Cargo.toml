@@ -48,6 +48,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 # The end-to-end test of /eth/v1/events: cl-chain's own EventsService and its event types.
 cl-chain = { workspace = true }
+# A real MDBX `states` row served by cl-store, then by the five beacon state routes.
+cl-store = { workspace = true, features = ["test-hooks"] }
 consensus-types = { workspace = true }
 # The test SSE client: hyper's HTTP/1 client, as cl-chain's reference API client uses it.
 http-body-util = { workspace = true }

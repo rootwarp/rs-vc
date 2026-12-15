@@ -129,6 +129,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `BuilderPendingWithdrawal`.
     BuilderPendingWithdrawal {
         fee_recipient: ExecutionAddress,
@@ -138,6 +139,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `BuilderPendingPayment`.
     BuilderPendingPayment {
         weight: Gwei,
@@ -201,6 +203,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `ExecutionPayloadBid`.
     #[tree_hash(
         struct_behaviour = "progressive_container",
@@ -391,6 +394,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `BeaconState` (EIP-7688 progressive container). Lists and vectors are `milhouse` trees;
     /// call `apply_updates()` on any mutated one before `tree_hash_root`, which panics otherwise.
     ///

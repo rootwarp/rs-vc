@@ -6,7 +6,8 @@
 //!   ([`crate::recover`]).
 //! - A failed read fails the call with a fixed message and the `common.v1.Error` in the status
 //!   details: `UNAVAILABLE` (`ERROR_CODE_RESOURCE_UNAVAILABLE`: nothing stamped to serve, or
-//!   the env cannot be read now), `NOT_FOUND`, `DEADLINE_EXCEEDED`; a malformed request is
+//!   the env cannot be read now), `NOT_FOUND`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`
+//!   (`ERROR_CODE_OVERLOADED`: validator JSON over 16 MiB); a malformed request is
 //!   `INVALID_ARGUMENT` (`ERROR_CODE_INVALID`); anything else is `INTERNAL`.
 //! - `GetBlock` (a root, a slot, `head` or `finalized`) and `GetChainHead` answer from one read
 //!   transaction and its stamp. `GetBlocksByRange` serves finalized blocks only, at most
@@ -41,9 +42,16 @@
 //!   the first is sent. A start below the custody claim, or a finalized range with nothing
 //!   stored, is `UNAVAILABLE`. At most [`MAX_COLUMN_READS`] of these reads run at once; a call
 //!   past them is `UNAVAILABLE`, unread.
-//!   Without that reader the call stays `UNIMPLEMENTED`, as do `GetState`, `GetPayloadEnvelope`,
-//!   `GetDataColumns` and `include_envelopes`. cl-chain keeps serving columns, finalized and
-//!   not, for the running node; this binary does not open the column env.
+//!   Without that reader the call stays `UNIMPLEMENTED`. cl-chain keeps serving columns,
+//!   finalized and not, for the running node; this binary does not open the column env.
+//! - `GetState` answers `root`, `fork`, `finality_checkpoints` and `validators` from a stored
+//!   epoch snapshot, decoded as the fork of that state's slot. A slot, a name or a root with
+//!   no row is `NOT_FOUND`. An empty path (full SSZ) is `UNIMPLEMENTED`: a beacon state does
+//!   not fit one unary envelope. `params_json` over 64 KiB is `INVALID_ARGUMENT`
+//!   (`ERROR_CODE_CONTRACT_VIOLATION`). At most [`MAX_STATE_READS`] of these reads run at
+//!   once; a call past them is `UNAVAILABLE`, unread.
+//! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
+//!   and answer `UNIMPLEMENTED`.
 //! - The method ACL is [`store_acl`]: the server's owner puts it in front as an
 //!   [`ipc::acl::AclLayer`].
 
@@ -149,6 +157,11 @@ pub const MAX_HEAD_STREAMS: usize = 32;
 /// `UNAVAILABLE` before any read.
 pub const MAX_COLUMN_READS: usize = 8;
 
+/// State reads at once. A Hoodi `BeaconState` is about 234 MB. cl-store's `MemoryMax` is 512M.
+/// Two of those copies fit (468 MB). Three do not (702 MB). A call past the two is
+/// `UNAVAILABLE` before any read.
+pub const MAX_STATE_READS: usize = 2;
+
 /// The `StoreService`.
 #[derive(Clone)]
 pub struct StoreServer {
@@ -162,6 +175,8 @@ pub struct StoreServer {
     head_streams: Arc<Semaphore>,
     /// Column range reads in flight ([`MAX_COLUMN_READS`]).
     column_reads: Arc<Semaphore>,
+    /// State reads in flight ([`MAX_STATE_READS`]).
+    state_reads: Arc<Semaphore>,
     /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
     columns: Option<Arc<ColumnReader>>,
 }
@@ -184,6 +199,7 @@ impl StoreServer {
             walk: HEAD_WALK_TIMEOUT,
             head_streams: Arc::new(Semaphore::new(MAX_HEAD_STREAMS)),
             column_reads: Arc::new(Semaphore::new(MAX_COLUMN_READS)),
+            state_reads: Arc::new(Semaphore::new(MAX_STATE_READS)),
             columns: None,
         }
     }
@@ -227,6 +243,12 @@ impl StoreServer {
     #[cfg(test)]
     fn with_column_reads(mut self, reads: usize) -> Self {
         self.column_reads = Arc::new(Semaphore::new(reads));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_state_reads(mut self, reads: usize) -> Self {
+        self.state_reads = Arc::new(Semaphore::new(reads));
         self
     }
 
@@ -359,6 +381,7 @@ fn status(err: ReadError) -> Status {
         ReadError::Unavailable => (Code::Unavailable, ErrorCode::ResourceUnavailable),
         ReadError::NotFound => (Code::NotFound, ErrorCode::NotFound),
         ReadError::DeadlineExceeded => (Code::DeadlineExceeded, ErrorCode::DeadlineExceeded),
+        ReadError::Overloaded => (Code::ResourceExhausted, ErrorCode::Overloaded),
         ReadError::Internal => return Status::internal(err.to_string()),
     };
     failed(code, error, &err.to_string())
@@ -397,6 +420,130 @@ fn root_of(bytes: &[u8]) -> Result<Root, Status> {
     bytes
         .try_into()
         .map_err(|_| invalid("a block root is 32 bytes"))
+}
+
+fn state_view(path: &str) -> Result<crate::state::View, Status> {
+    match path {
+        "root" => Ok(crate::state::View::Root),
+        "fork" => Ok(crate::state::View::Fork),
+        "finality_checkpoints" => Ok(crate::state::View::Finality),
+        "validators" => Ok(crate::state::View::Validators),
+        _ => Err(invalid(
+            "state path: root, fork, finality_checkpoints or validators",
+        )),
+    }
+}
+
+fn state_id(req: &pb::GetStateRequest) -> Result<crate::state::StateRef, Status> {
+    let id = req
+        .id
+        .as_ref()
+        .and_then(|id| id.id.as_ref())
+        .ok_or_else(|| {
+            invalid("state id: head, finalized, justified, genesis, a slot or a root")
+        })?;
+    Ok(match id {
+        Id::Named(name) if name == "head" => crate::state::StateRef::Head,
+        Id::Named(name) if name == "finalized" => crate::state::StateRef::Finalized,
+        Id::Named(name) if name == "justified" => crate::state::StateRef::Justified,
+        Id::Named(name) if name == "genesis" => crate::state::StateRef::Genesis,
+        Id::Slot(slot) => crate::state::StateRef::Slot(*slot),
+        Id::Root(bytes) => {
+            let root = root_of(bytes)?;
+            if req.by_block_root {
+                crate::state::StateRef::BlockRoot(root)
+            } else {
+                crate::state::StateRef::StateRoot(root)
+            }
+        }
+        Id::Named(_) => {
+            return Err(invalid(
+                "state id: head, finalized, justified, genesis, a slot or a root",
+            ));
+        }
+    })
+}
+
+fn state_filter(bytes: &[u8]) -> Result<crate::state::Filter, Status> {
+    if bytes.is_empty() {
+        return Ok(crate::state::Filter {
+            ids: Vec::new(),
+            statuses: Vec::new(),
+        });
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| invalid("params_json is not json"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid("params_json is an object"))?;
+    let mut ids = Vec::new();
+    if let Some(raw) = obj.get("ids") {
+        let list = raw
+            .as_array()
+            .ok_or_else(|| invalid("validator ids are strings"))?;
+        for item in list {
+            let text = item
+                .as_str()
+                .ok_or_else(|| invalid("validator ids are strings"))?;
+            ids.push(val_id(text)?);
+        }
+    }
+    let mut statuses = Vec::new();
+    if let Some(raw) = obj.get("statuses") {
+        let list = raw
+            .as_array()
+            .ok_or_else(|| invalid("validator statuses are strings"))?;
+        for item in list {
+            let text = item
+                .as_str()
+                .ok_or_else(|| invalid("validator statuses are strings"))?;
+            if !known_status(text) {
+                return Err(invalid("unknown validator status"));
+            }
+            statuses.push(text.to_owned());
+        }
+    }
+    Ok(crate::state::Filter { ids, statuses })
+}
+
+fn val_id(text: &str) -> Result<crate::state::ValId, Status> {
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        let index = text
+            .parse()
+            .map_err(|_| invalid("validator index does not fit"))?;
+        return Ok(crate::state::ValId::Index(index));
+    }
+    let Some(digits) = text.strip_prefix("0x") else {
+        return Err(invalid("validator id is an index or a pubkey"));
+    };
+    if digits.len() != 96 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("validator id is an index or a pubkey"));
+    }
+    let mut pubkey = [0u8; 48];
+    for (i, byte) in pubkey.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[2 * i..2 * i + 2], 16)
+            .map_err(|_| invalid("validator id is an index or a pubkey"))?;
+    }
+    Ok(crate::state::ValId::Pubkey(pubkey))
+}
+
+fn known_status(text: &str) -> bool {
+    matches!(
+        text,
+        "pending_initialized"
+            | "pending_queued"
+            | "active_ongoing"
+            | "active_exiting"
+            | "active_slashed"
+            | "exited_unslashed"
+            | "exited_slashed"
+            | "withdrawal_possible"
+            | "withdrawal_done"
+            | "pending"
+            | "active"
+            | "exited"
+            | "withdrawal"
+    )
 }
 
 fn read_meta(stamp: &Stamp, finalized: bool) -> pb::ReadMeta {
@@ -482,9 +629,50 @@ impl StoreService for StoreServer {
 
     async fn get_state(
         &self,
-        _: Request<pb::GetStateRequest>,
+        request: Request<pb::GetStateRequest>,
     ) -> Result<Response<pb::GetStateResponse>, Status> {
-        stub::unary(&self.link, "get_state", &[])
+        let req = request.into_inner();
+        if req.params_json.len() > 65_536 {
+            return Err(failed(
+                Code::InvalidArgument,
+                ErrorCode::ContractViolation,
+                "params_json is at most 65536 bytes",
+            ));
+        }
+        if req.path.is_empty() {
+            // Before any read. The stub suffix is how the contract suite tells a handler's
+            // UNIMPLEMENTED from tonic's answer to an unrouted call.
+            return Err(stub::not_implemented(
+                "full beacon state SSZ (not a unary response)",
+            ));
+        }
+        let view = state_view(&req.path)?;
+        let id = state_id(&req)?;
+        let filter = state_filter(&req.params_json)?;
+        // Held until the read ends. Past the cap the call reads nothing.
+        let permit = Arc::clone(&self.state_reads)
+            .try_acquire_owned()
+            .map_err(|_| status(ReadError::Unavailable))?;
+        let spe = self.link.slots_per_epoch().max(1);
+        let ask = crate::state::Ask {
+            id,
+            view,
+            filter,
+            spe,
+            schedule: *self.link.schedule(),
+        };
+        let read = self
+            .blocking(move |r, d| {
+                let _permit = permit;
+                crate::state::read(r, &ask, d)
+            })
+            .await?;
+        Ok(Response::new(pb::GetStateResponse {
+            state: None,
+            json: read.value.json,
+            meta: Some(read_meta(&read.stamp, read.value.finalized)),
+            error: None,
+        }))
     }
 
     async fn get_data_columns(
@@ -756,6 +944,55 @@ mod tests {
 
     fn server(store: &Store) -> StoreServer {
         StoreServer::new(fixture::v1_link(), Arc::new(store.reader()))
+    }
+
+    /// Full SSZ is not a unary response. An oversized filter and an unknown path fail before
+    /// any read.
+    #[tokio::test]
+    async fn a_full_state_is_not_a_unary_response() {
+        let store = Store::new();
+        let err = server(&store)
+            .get_state(Request::new(pb::GetStateRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::Unimplemented);
+        assert_eq!(
+            err.message(),
+            format!(
+                "full beacon state SSZ (not a unary response){}",
+                ipc::stub::NOT_IMPLEMENTED_SUFFIX
+            )
+        );
+        let err = server(&store)
+            .get_state(Request::new(pb::GetStateRequest {
+                path: "root".into(),
+                params_json: vec![0; 65_537],
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(err.message(), "params_json is at most 65536 bytes");
+        let err = server(&store)
+            .get_state(Request::new(pb::GetStateRequest {
+                path: "committees".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        let err = server(&store)
+            .get_state(Request::new(pb::GetStateRequest {
+                id: Some(pb::BlockId {
+                    id: Some(Id::Root(vec![1, 2, 3])),
+                }),
+                path: "root".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert_eq!(err.message(), "a block root is 32 bytes");
     }
 
     /// The contract-checking client of `server`, in process.
@@ -1616,6 +1853,39 @@ mod tests {
             }
         }
         assert_eq!(bodies, 1, "the same request is served when a place is free");
+    }
+
+    /// Two Hoodi states are the most that fit under the 512M cap. A call with no place left is
+    /// `UNAVAILABLE` before any read. The same request with a place is served.
+    #[tokio::test]
+    async fn a_state_read_past_the_cap_is_unavailable() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = crate::fixture::Chain::open(dir.path(), true);
+        let reader = Arc::new(chain.reader());
+        let request = || {
+            Request::new(pb::GetStateRequest {
+                id: Some(pb::BlockId {
+                    id: Some(Id::Slot(8)),
+                }),
+                path: "root".into(),
+                ..Default::default()
+            })
+        };
+        let refused = StoreServer::new(crate::fixture::minimal_link(), Arc::clone(&reader))
+            .with_state_reads(0)
+            .get_state(request())
+            .await
+            .expect_err("past the cap");
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        assert_eq!(
+            ipc::error::error_from_status(&refused).code,
+            ErrorCode::ResourceUnavailable as i32
+        );
+        let served = StoreServer::new(crate::fixture::minimal_link(), reader)
+            .get_state(request())
+            .await
+            .expect("a place serves the state");
+        assert!(served.into_inner().json.windows(4).any(|b| b == b"root"));
     }
 
     #[test]

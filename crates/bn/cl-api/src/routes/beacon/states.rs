@@ -1,8 +1,9 @@
 //! `/eth/v1/beacon/states/{state_id}`: root, fork, finality checkpoints and validators.
 //!
-//! cl-store `GetState` is the read. That RPC is still unimplemented, so a configured store
-//! answers 503 and these routes do not invent a chain body. A validator id list over 64 is
-//! 414. Unknown ids are omitted. A list past the byte budget is 413, and no array is sent.
+//! cl-store `GetState` is the read. A snapshot the table does not hold is 404, and these
+//! routes do not invent a body. A validator id list over 64 is 414. Unknown ids are omitted.
+//! The catalog answers 413 when a list is past its byte budget, and sends no array.
+//! A stored unfiltered list past 16 MiB answers 503, and sends no array.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1617,6 +1618,12 @@ mod tests {
         );
         assert_eq!(
             status_error(tonic::Status::unimplemented("get_state")),
+            StateError::Unavailable(STORE_DOWN)
+        );
+        assert_eq!(
+            status_error(tonic::Status::resource_exhausted(
+                "validator json exceeds 16 MiB"
+            )),
             StateError::Unavailable(STORE_DOWN)
         );
     }

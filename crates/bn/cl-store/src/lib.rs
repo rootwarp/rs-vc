@@ -10,9 +10,11 @@
 //!   `GetBlocksByRoot`, the streamed parent walk `GetBlocksByHead`, and `GetDataColumnsByRange`
 //!   when a column reader is attached ([`server::StoreServer::with_columns`]), behind the `ipc`
 //!   contract layer and the method ACL ([`server::store_acl`]: cl-api, cl-sync, cl-p2p). The
-//!   other RPCs run the contract checks and answer `UNIMPLEMENTED`. cl-chain keeps serving
-//!   columns for the running node; this binary still does not. `tests/contract.rs` runs the
-//!   contract suite against the server, in process and over a Unix socket.
+//!   other RPCs run the contract checks and answer `UNIMPLEMENTED`. `GetState` serves a stored
+//!   epoch snapshot as JSON; a snapshot the table does not hold is `NOT_FOUND`, and full SSZ is
+//!   not a unary response. cl-chain keeps serving columns for the running node; this binary
+//!   still does not. `tests/contract.rs` runs the contract suite against the server, in process
+//!   and over a Unix socket.
 //! - [`stamp`]: the client side every caller of cl-store uses: a response without its full
 //!   `ReadMeta` stamp is refused.
 //! - [`recover`]: the env as the server holds it ([`Recovering`]). An env that wants recovery
@@ -23,6 +25,8 @@
 //! - [`settings`]: the `[store]` table (cl-chain's events socket).
 
 mod backoff;
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod fixture;
 pub mod follow;
 mod ranges;
 pub mod reader;
@@ -30,6 +34,7 @@ pub mod recover;
 pub mod server;
 pub mod settings;
 pub mod stamp;
+mod state;
 #[cfg(test)]
 mod testkit;
 

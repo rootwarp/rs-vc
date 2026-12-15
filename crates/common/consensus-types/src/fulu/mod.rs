@@ -144,6 +144,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `ExecutionPayloadHeader` (Deneb).
     ExecutionPayloadHeader<E> {
         parent_hash: Hash32,
@@ -221,6 +222,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `BeaconState` (`fulu/beacon-chain.md`). Lists and vectors are `milhouse` trees; call
     /// `apply_updates()` on any mutated one before `tree_hash_root`, which panics otherwise.
     BeaconState<E> {

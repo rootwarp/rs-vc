@@ -16,11 +16,13 @@ pub type Cell<E> = FixedVector<u8, <E as EthSpec>::BytesPerCell>;
 pub type DataColumnIndices<E> = VariableList<ColumnIndex, <E as EthSpec>::NumberOfColumns>;
 
 container! {
+    #[default]
     /// `Checkpoint`.
     Checkpoint { epoch: Epoch, root: Root }
 }
 
 container! {
+    #[default]
     /// `Fork`.
     Fork { previous_version: Version, current_version: Version, epoch: Epoch }
 }
@@ -57,6 +59,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `BeaconBlockHeader`.
     BeaconBlockHeader {
         slot: Slot,
@@ -81,6 +84,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `Eth1Data`.
     Eth1Data { deposit_root: Root, deposit_count: u64, block_hash: Hash32 }
 }
@@ -141,6 +145,12 @@ container! {
     }
 }
 
+impl<E: EthSpec> Default for SyncCommittee<E> {
+    fn default() -> Self {
+        Self { pubkeys: FixedVector::from_elem([0; 48]), aggregate_pubkey: [0; 48] }
+    }
+}
+
 container! {
     /// `SyncCommitteeMessage` (Altair validator guide).
     SyncCommitteeMessage {
@@ -196,6 +206,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `Withdrawal` (Capella).
     Withdrawal {
         index: WithdrawalIndex,
@@ -206,6 +217,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `HistoricalSummary` (Capella).
     HistoricalSummary { block_summary_root: Root, state_summary_root: Root }
 }
@@ -265,6 +277,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `PendingPartialWithdrawal` (Electra).
     PendingPartialWithdrawal {
         validator_index: ValidatorIndex,
@@ -274,6 +287,7 @@ container! {
 }
 
 container! {
+    #[default]
     /// `PendingConsolidation` (Electra).
     PendingConsolidation { source_index: ValidatorIndex, target_index: ValidatorIndex }
 }

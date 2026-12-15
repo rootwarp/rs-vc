@@ -44,7 +44,7 @@ use std::{
 use store_schema::{
     blocks::{self, Stored},
     env::{self, Env, RoTxn},
-    finalized, stamp,
+    finalized, keys, stamp, tables,
 };
 pub use store_schema::{keys::Root, stamp::Stamp};
 
@@ -113,12 +113,16 @@ pub enum ReadError {
     /// index (what cl-chain has not indexed yet).
     #[error("store unavailable")]
     Unavailable,
-    /// No such block in the snapshot, or none on the stamp's chain at that slot.
+    /// No such block in the snapshot, none on the stamp's chain at that slot, or no stored
+    /// beacon-state snapshot for the state that was asked for.
     #[error("not found")]
     NotFound,
     /// The call's deadline passed while one of its read transactions was open.
     #[error("store read deadline exceeded")]
     DeadlineExceeded,
+    /// Validator JSON would pass the 16 MiB proto bound. Nothing is returned in its place.
+    #[error("validator json exceeds 16 MiB")]
+    Overloaded,
     /// Any other failure: an MDBX error, or a row that does not have its table's layout.
     #[error("store read failed")]
     Internal,
@@ -339,6 +343,50 @@ impl Snapshot<'_> {
         Ok(blocks::stored(&self.txn, root)?)
     }
 
+    /// The epoch of a `states` row whose key ends in `want`, or none. The cursor reads keys
+    /// only, so a missing root does not decompress every snapshot.
+    pub(crate) fn find_state_epoch(&self, want: &Root) -> Result<Option<u64>, ReadError> {
+        let table = self.txn.open_table(Some(tables::STATES))?;
+        let deadline = self.deadline;
+        let mut found = None;
+        let mut n = self.walked.get();
+        {
+            let mut cursor = self.txn.cursor(&table)?;
+            for row in cursor.iter::<Vec<u8>, ()>() {
+                n += 1;
+                if n.is_multiple_of(DEADLINE_EVERY) {
+                    deadline.check()?;
+                }
+                let (key, ()) = row?;
+                let (epoch, root) =
+                    keys::decode_epoch_state_key(&key).ok_or(ReadError::Internal)?;
+                if &root == want {
+                    found = Some(epoch);
+                    break;
+                }
+            }
+        }
+        self.walked.set(n);
+        Ok(found)
+    }
+
+    /// The snappy bytes of the `states` row `(epoch, root)`, or none when it is absent.
+    pub(crate) fn state_bytes(
+        &self,
+        epoch: u64,
+        root: &Root,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        self.step()?;
+        let table = self.txn.open_table(Some(tables::STATES))?;
+        let key = keys::epoch_state_key(epoch, root);
+        Ok(self.txn.get(&table, &key)?)
+    }
+
+    /// The finalized slot index's block root at `slot`.
+    pub(crate) fn indexed_root(&self, slot: u64) -> Result<Option<Root>, ReadError> {
+        Ok(finalized::root_at(&self.txn, slot)?)
+    }
+
     /// One block or index row read: the deadline looked at every [`DEADLINE_EVERY`].
     pub(crate) fn step(&self) -> Result<(), ReadError> {
         let walked = self.walked.get() + 1;
@@ -386,7 +434,7 @@ impl Snapshot<'_> {
     /// below its finalized slot the index's, or below the index's floor the one on the walk
     /// down from its finalized block. `None` for a skipped slot, a slot above the head and one
     /// below what is stored.
-    fn canonical_at(&self, stamp: &Stamp, slot: u64) -> Result<Option<Root>, ReadError> {
+    pub(crate) fn canonical_at(&self, stamp: &Stamp, slot: u64) -> Result<Option<Root>, ReadError> {
         if slot > stamp.head_slot {
             return Ok(None);
         }

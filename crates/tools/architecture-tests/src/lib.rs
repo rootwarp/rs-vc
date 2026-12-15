@@ -2335,6 +2335,8 @@ mod unit_tests {
             "prometheus-client = { workspace = true }",
             "serde = { workspace = true }",
             "store-schema = { workspace = true }",
+            "snap = { workspace = true }",
+            "serde_json = { workspace = true }",
             "svc-runtime = { workspace = true }",
             "thiserror = { workspace = true }",
             "tokio = { workspace = true }",
@@ -2354,6 +2356,8 @@ mod unit_tests {
             "consensus-types = { workspace = true }",
             "ethereum_ssz = { workspace = true }",
             "ssz_types = { workspace = true }",
+            "ssz_types = { workspace = true, optional = true }",
+            "network-config = { workspace = true, optional = true }",
             "tree_hash = { workspace = true }",
         ] {
             assert!(text.contains(dep), "cl-store must use the workspace {dep}");
@@ -2460,6 +2464,7 @@ mod unit_tests {
             "tonic = { workspace = true }",
             "tracing = { workspace = true }",
             "cl-chain = { workspace = true }",
+            "cl-store = { workspace = true, features = [\"test-hooks\"] }",
             "consensus-types = { workspace = true }",
             "http-body-util = { workspace = true }",
             "hyper = { workspace = true, features = [\"client\", \"http1\"] }",
