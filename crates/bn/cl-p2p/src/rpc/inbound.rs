@@ -69,7 +69,8 @@
 //!   the codec. The service's responder is [`super::blocks_root::ByRootResponder`]: cl-chain's
 //!   unfinalized blocks, then cl-store's finalized ones, in request order, each root once,
 //!   from a bucket of its own; with none it is `NoBlocks`, an empty success. Streamed as
-//!   below.
+//!   below. Our own request is [`Control::ask_blocks`]: one peer, the first roots that fit in
+//!   the block pool, each block checked as it comes.
 //!
 //!   With a [`Responder`] the answer is streamed ([`super::responder`]): the request is checked
 //!   first, as above, before the responder runs or anything is read or booked (a BlocksByRange
@@ -267,8 +268,9 @@
 
 use super::blocks_head::NoBlocks;
 use super::by_root::{
-    covered, peer_custody, request_of, Asked, ColumnPool, ColumnsAsk, ColumnsOutcome,
-    ColumnsRequest, NotAsked, OpenColumns, MAX_COLUMN_REQUESTS,
+    blocks_request_of, covered, peer_custody, request_of, unique_roots, Asked, BlockNotAsked,
+    BlockPool, BlocksAsk, BlocksAsked, BlocksRequest, ColumnPool, ColumnsAsk, ColumnsOutcome,
+    ColumnsRequest, NotAsked, OpenBlocks, OpenColumns, MAX_COLUMN_REQUESTS,
 };
 use super::codec::{
     Answer, Deadline, Deadlines, InboundCodec, ReadError, ReceivedChunk, RpcCodec, RpcRequest,
@@ -917,6 +919,8 @@ struct PeerState<E: EthSpec> {
     custody: Option<Vec<u64>>,
     /// How many column requests of ours it got.
     columns_asked: u64,
+    /// How many block-by-root requests of ours it got.
+    blocks_asked: u64,
     /// Whether our GetMetaData request is open (in flight or waiting for a slot).
     metadata_open: bool,
     /// The highest `seq_number` the peer announced while our request was open, if above the
@@ -1043,6 +1047,11 @@ pub struct Control<E: EthSpec> {
     columns_in_flight: HashMap<OutboundRequestId, OpenColumns<E>>,
     /// The bytes that they and their answers hold.
     column_pool: ColumnPool,
+    /// Our block-by-root requests in flight, by that behaviour's request ID. Not the
+    /// BlocksByRange map [`Self::blocks_in_flight`]. They hold no slot of [`Self::outbound`].
+    blocks_by_root_in_flight: HashMap<OutboundRequestId, OpenBlocks<E>>,
+    /// The bytes that they and their answers hold.
+    block_pool: BlockPool,
     /// Every peer's response quota, shared with the inbound streams' writers.
     limiter: SharedLimiter,
     /// Wakes the behaviour when the next Ping or Goodbye close is due; `None` with neither.
@@ -1160,6 +1169,8 @@ impl<E: EthSpec> Control<E> {
             ),
             limiter: shared_limiter(cfg.limits.rate),
             column_pool: ColumnPool::new::<E>(&cfg.contexts),
+            block_pool: BlockPool::new(),
+            blocks_by_root_in_flight: HashMap::new(),
             cfg,
             metrics,
             peers: HashMap::new(),
@@ -1552,6 +1563,90 @@ impl<E: EthSpec> Control<E> {
         }
         self.metrics
             .set_outbound_inflight(Protocol::DataColumnsByRootV1, self.columns_in_flight.len());
+    }
+
+    /// Asks one peer for the blocks of `ask`.
+    ///
+    /// The request names the first roots that fit in [`super::by_root::MAX_BLOCK_BYTES`], so an
+    /// honest block of the largest Gloas size is never too large for us. A root is asked once.
+    /// The peer is the one named, or the Status-valid peer asked least often. No custody applies.
+    ///
+    /// # Errors
+    ///
+    /// [`BlockNotAsked`]: nothing was sent.
+    pub fn ask_blocks(&mut self, ask: &BlocksAsk) -> Result<BlocksAsked<E>, BlockNotAsked> {
+        let roots = unique_roots(&ask.roots);
+        if roots.is_empty() {
+            return Err(BlockNotAsked::NoPeer);
+        }
+        let mut best: Option<(PeerId, u64)> = None;
+        for (peer, state) in &self.peers {
+            let named = ask
+                .target
+                .map_or(!ask.exclude.contains(peer), |target| target == *peer);
+            let open = self.blocks_by_root_open(*peer);
+            if !named
+                || state.status_valid != Some(true)
+                || state.leaving()
+                || open >= MAX_CONCURRENT_REQUESTS
+            {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, asked)| state.blocks_asked < *asked)
+            {
+                best = Some((*peer, state.blocks_asked));
+            }
+        }
+        let (peer, _) = best.ok_or(BlockNotAsked::NoPeer)?;
+        let fit = BlockPool::fitting(&roots);
+        let request = blocks_request_of(&fit).ok_or(BlockNotAsked::NoPeer)?;
+        let bytes = self
+            .block_pool
+            .reserve(fit.len())
+            .ok_or(BlockNotAsked::Overloaded)?;
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.blocks_asked += 1;
+        }
+        let protocol = Protocol::BlocksByRootV2;
+        let sent = RpcRequest::Blocks(BlocksRequest {
+            request: request.clone(),
+            bytes: bytes.clone(),
+        });
+        let id = self.inner.of(protocol).send_request(&peer, sent);
+        let (reply, answer) = oneshot::channel();
+        self.in_flight.insert((protocol, id));
+        let held = bytes.clone();
+        self.blocks_by_root_in_flight
+            .insert(id, (peer, reply, held));
+        self.metrics
+            .set_outbound_inflight(protocol, self.blocks_by_root_in_flight.len());
+        Ok(BlocksAsked {
+            peer,
+            request,
+            answer,
+            bytes,
+        })
+    }
+
+    /// Our block-by-root requests in flight to `peer`.
+    fn blocks_by_root_open(&self, peer: PeerId) -> usize {
+        self.blocks_by_root_in_flight
+            .values()
+            .filter(|(to, ..)| *to == peer)
+            .count()
+    }
+
+    /// Block-by-root request `id` ended with `outcome`, which its caller may have given up.
+    fn blocks_by_root_done(&mut self, id: OutboundRequestId, outcome: BlocksOutcome<E>) {
+        if let Some((_, reply, _held)) = self.blocks_by_root_in_flight.remove(&id) {
+            let _ = reply.send(outcome);
+        }
+        self.metrics.set_outbound_inflight(
+            Protocol::BlocksByRootV2,
+            self.blocks_by_root_in_flight.len(),
+        );
     }
 
     /// Every peer whose last Status was valid, with that Status, by peer ID.
@@ -1971,6 +2066,7 @@ impl<E: EthSpec> Control<E> {
         let request = match request {
             RpcRequest::Valid(request) => request,
             RpcRequest::Columns(columns) => Request::DataColumnsByRoot(columns.request),
+            RpcRequest::Blocks(blocks) => Request::BlocksByRoot(blocks.request),
             RpcRequest::Malformed(error) => {
                 self.metrics.invalid_data(Direction::Inbound);
                 tracing::debug!(%peer, %protocol, %error, "malformed request");
@@ -2577,12 +2673,13 @@ impl<E: EthSpec> Control<E> {
                 None => tracing::debug!(%peer, chunks = chunks.len(), "a BlocksByRange response"),
             },
             Protocol::DataColumnsByRootV1 => self.columns_done(id, Ok(chunks)),
+            Protocol::BlocksByRootV2 => self.blocks_by_root_done(id, Ok(chunks)),
             // We send no request for columns by range.
             Protocol::DataColumnsByRangeV1 => {
                 tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a column response");
             }
-            // We send no BlocksByHead or BlocksByRoot request.
-            Protocol::BlocksByHeadV1 | Protocol::BlocksByRootV2 => {
+            // We send no BlocksByHead request.
+            Protocol::BlocksByHeadV1 => {
                 tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a block response");
             }
         }
@@ -2623,7 +2720,8 @@ impl<E: EthSpec> Control<E> {
         match &error {
             OutboundFailure::Timeout => self.metrics.timed_out(Deadline::Total),
             OutboundFailure::Io(e) => match codec_error(e) {
-                Some(ReadError::Deadline(_) | ReadError::Io(_)) | None => {}
+                Some(ReadError::Deadline(_) | ReadError::Io(_) | ReadError::BlockShare { .. })
+                | None => {}
                 Some(_) => self.metrics.invalid_data(Direction::Outbound),
             },
             _ => {}
@@ -2635,6 +2733,9 @@ impl<E: EthSpec> Control<E> {
             Protocol::MetaDataV3 => self.metadata_done(peer, None),
             Protocol::DataColumnsByRootV1 => {
                 return self.columns_done(id, Err(outbound_failure(error)))
+            }
+            Protocol::BlocksByRootV2 => {
+                return self.blocks_by_root_done(id, Err(outbound_failure(error)))
             }
             _ => {}
         }
@@ -2822,6 +2923,7 @@ impl<E: EthSpec> NetworkBehaviour for Control<E> {
                         metadata_seq: None,
                         custody: None,
                         columns_asked: 0,
+                        blocks_asked: 0,
                         metadata_open: false,
                         metadata_announced: None,
                         goodbye_sent: false,

@@ -777,7 +777,7 @@ async fn read_subscriptions(
 pub struct Owner<E: EthSpec> {
     swarm: Swarm<SpecBehaviour<E>>,
     /// The column requests that callers of `ethswarm.p2p.v1` want sent.
-    calls: mpsc::Receiver<network::ColumnsCall<E>>,
+    calls: mpsc::Receiver<network::OutboundCall<E>>,
     peer_metrics: PeerMetrics,
     dialer: peers::Dialer,
     feed: FeedSender,

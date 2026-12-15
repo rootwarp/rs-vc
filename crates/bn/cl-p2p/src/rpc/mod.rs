@@ -25,7 +25,10 @@
 //! - [`outbound`]: one exchange on a swarm, for the m2a session.
 //! - [`inbound`]: the probe swarm's behaviour, answering and initiating Status, MetaData, Ping
 //!   and Goodbye, serving the custody columns, and BlocksByRange, BlocksByHead and BlocksByRoot
-//!   through responders ([`inbound::Control`]).
+//!   through responders ([`inbound::Control`]). [`inbound::Control::ask_blocks`] asks a peer for
+//!   blocks by root.
+//! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
+//!   ([`by_root::BlocksAsk`]).
 //! - [`limits`]: the per-peer rate limit, the outbound semaphore, the bounded IGNORE queues and
 //!   the streamed answers' global cap and per-peer byte budget.
 //! - [`metrics`]: `rpc_timeouts_total`, the Goodbye counters, `p2p_status_valid_peers` and the

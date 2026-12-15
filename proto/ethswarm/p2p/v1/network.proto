@@ -12,7 +12,7 @@ message PeerTarget {
   ethswarm.common.v1.PeerId peer = 1;
   uint32 timeout_ms = 2;
   // The peers that p2p does not pick, such as the ones the caller asked before. At most 128
-  // entries. Not read when `peer` is set. Only RequestDataColumnsByRoot reads it.
+  // entries. Not read when `peer` is set. RequestDataColumnsByRoot and RequestBlocksByRoot read it.
   repeated ethswarm.common.v1.PeerId exclude = 3;
 }
 
@@ -89,6 +89,37 @@ message RequestBlocksByRootResponse {
   }
 }
 
+// Each chunk is a block the request names, at most once. Beyond what p2p checks, it is
+// UNVERIFIED data of one peer. p2p checks only:
+// - the req/resp framing and the SSZ decoding;
+// - that the block root was asked, and came once;
+// - that the context bytes are the fork digest of the epoch of the block's own slot;
+// - that the declared length fits the share reserved for one block. A Gloas block of
+//   MAX_PAYLOAD_SIZE fits. A Fulu length is charged as if every four bytes were an empty
+//   transaction, and one past that share is not read.
+// Before the caller trusts a block, or imports it, it MUST check:
+// - the proposer signature;
+// - that the parent is known, or is fetched and imported first;
+// - every other consensus check the import path runs.
+//
+// A declared length that does not fit the share is not a fault of the peer. The stream ends with
+// ERROR_CODE_RESOURCE_UNAVAILABLE, the detail says the block does not fit, and no chunk of that
+// answer is given. The caller stops asking for that root by root.
+//
+// p2p asks for at most two roots, the first that fit. When the caller named more, the blocks that
+// came are still given and the last item is an error. Its detail is exactly `asked N of M`, or
+// `asked N of M (C came)` when fewer than those N came. This is p2p's limit, not a fault of the
+// peer. A missing block is the same code, with the detail `C of N blocks came`.
+//
+// If not each asked block came, or the request was cut, the last item is an error, with the peer
+// if one was asked:
+// - ERROR_CODE_RESOURCE_UNAVAILABLE: the peer did not send them, it left, the exchange failed,
+//   the block did not fit our share, or the request was cut. This proves nothing against the peer.
+//   Without a peer: no connected peer can be asked.
+// - ERROR_CODE_DEADLINE_EXCEEDED: no answer within timeout_ms (at most 10 s, which 0 means too).
+// - ERROR_CODE_INVALID: the answer broke a rule that p2p checks. No chunk of it is given. Without
+//   this error the blocks are still unverified.
+// - ERROR_CODE_OVERLOADED: p2p has too many open block requests. No peer was asked.
 message RequestBlocksByRootResponseBody {
   ResponseChunk item = 1;
 }

@@ -1133,6 +1133,8 @@ pub(crate) fn outbound_failure(error: request_response::OutboundFailure) -> Outb
     match error {
         OutboundFailure::ConnectionClosed => OutboundError::Disconnected,
         OutboundFailure::Io(e) => match refused_response(e) {
+            // A block past the share we reserved is our limit. The body was not read.
+            Ok(read @ ReadError::BlockShare { .. }) => OutboundError::Failure(read.to_string()),
             Ok(read) => OutboundError::InvalidResponse(read),
             Err(e) => OutboundError::Failure(error_chain(&OutboundFailure::Io(e))),
         },
@@ -1837,6 +1839,15 @@ mod tests {
             outbound_failure(OutboundFailure::ConnectionClosed),
             OutboundError::Disconnected
         ));
+        let share = outbound_failure(io(ReadError::BlockShare {
+            len: 2_000_000,
+            share: 1,
+        }));
+        assert!(!share.is_peer_fault(), "{share}");
+        assert!(
+            matches!(&share, OutboundError::Failure(m) if m.contains("does not fit")),
+            "{share}"
+        );
         assert!(matches!(
             outbound_failure(OutboundFailure::Timeout),
             OutboundError::Failure(_)

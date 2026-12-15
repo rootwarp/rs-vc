@@ -1,15 +1,21 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
-//! `RequestDataColumnsByRoot` is served: the call goes over a bounded queue to the owner of the
-//! swarm ([`answer`]), which asks one peer, and its answer comes back as one stream. The answer
-//! keeps to the request ([`crate::rpc::by_root`]), but its sidecars are unverified: `network.proto`
-//! lists what the caller must check. A full queue is `ERROR_CODE_OVERLOADED`, never a wait. A caller that
-//! hangs up gives its request up, and one that does not read its answer in [`READ_TIME`] loses the
-//! rest: until then the answer holds its bytes of
-//! [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). Every other RPC is a stub: it runs
-//! the `ipc` contract layer and then answers `UNIMPLEMENTED`.
+//! `RequestDataColumnsByRoot` and `RequestBlocksByRoot` are served: the call goes over a bounded
+//! queue to the owner of the swarm ([`answer`]), which asks one peer, and its answer comes back
+//! as one stream. The answer keeps to the request ([`crate::rpc::by_root`]), but its sidecars and
+//! blocks are unverified: `network.proto` lists what the caller must check. A full queue is
+//! `ERROR_CODE_OVERLOADED`, never a wait. A caller that hangs up gives its request up. A column
+//! caller that does not read its answer in [`READ_TIME`] loses the rest: until then the answer
+//! holds its bytes of [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). A block answer
+//! is a [`HeldAnswer`]: it holds its frames, its share of
+//! [`MAX_BLOCK_BYTES`](crate::rpc::by_root::MAX_BLOCK_BYTES) and its deadline, and the share stays
+//! until the stream is dropped, including when nobody reads it. Every other RPC is a stub: it
+//! runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
 
-use crate::rpc::by_root::{fetched, Asked, ColumnBytes, ColumnsAsk, NotAsked};
+use crate::rpc::by_root::{
+    fetched, fetched_blocks, unique_roots, Asked, BlockBytes, BlockNotAsked, BlocksAsk,
+    BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked,
+};
 use crate::rpc::inbound::Control;
 use crate::rpc::outbound::OutboundError;
 use crate::rpc::REQUEST_TIMEOUT;
@@ -18,6 +24,8 @@ use consensus_types::primitives::Root;
 use consensus_types::EthSpec;
 use ethswarm_proto::common::{self, Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::p2p as pb;
+use futures::Stream;
+use hyper::body::{Body as HttpBody, Bytes, Frame};
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
 use ipc::stub::{self, StubStream};
@@ -26,9 +34,14 @@ use libp2p::PeerId;
 use p2p_wire::rpc::protocols::{MAX_REQUEST_BLOCKS_DENEB, MAX_REQUEST_DATA_COLUMN_SIDECARS};
 use pb::network_service_server::{NetworkService, NetworkServiceServer};
 use pb::response_chunk::Result as Item;
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
+use tonic::codegen::{BoxFuture, Service};
+use tonic::server::NamedService;
 use tonic::{Request, Response, Status};
 
 /// Calls that wait for the owner of the swarm \[est\]. It takes them as they come.
@@ -40,17 +53,42 @@ pub const READ_TIME: Duration = REQUEST_TIMEOUT;
 /// The most peers one call excludes (`PeerTarget.exclude`).
 pub const MAX_EXCLUDED: usize = 128;
 
-/// One call on its way to the owner of the swarm.
+/// One column call on its way to the owner of the swarm.
 #[derive(Debug)]
 pub struct ColumnsCall<E: EthSpec> {
     ask: ColumnsAsk,
     asked: oneshot::Sender<Result<Asked<E>, NotAsked>>,
 }
 
+/// One block call on its way to the owner of the swarm.
+#[derive(Debug)]
+pub struct BlocksCall<E: EthSpec> {
+    ask: BlocksAsk,
+    asked: oneshot::Sender<Result<BlocksAsked<E>, BlockNotAsked>>,
+}
+
+/// A call waiting for the owner of the swarm.
+#[derive(Debug)]
+pub enum OutboundCall<E: EthSpec> {
+    /// `RequestDataColumnsByRoot`.
+    Columns(ColumnsCall<E>),
+    /// `RequestBlocksByRoot`.
+    Blocks(BlocksCall<E>),
+}
+
 /// Asks a peer for `call` on `control`.
-pub fn answer<E: EthSpec>(control: &mut Control<E>, call: ColumnsCall<E>) {
-    if !call.asked.is_closed() {
-        let _ = call.asked.send(control.ask_columns(&call.ask));
+pub fn answer<E: EthSpec>(control: &mut Control<E>, call: OutboundCall<E>) {
+    match call {
+        OutboundCall::Columns(call) => {
+            if !call.asked.is_closed() {
+                let _ = call.asked.send(control.ask_columns(&call.ask));
+            }
+        }
+        OutboundCall::Blocks(call) => {
+            if !call.asked.is_closed() {
+                let _ = call.asked.send(control.ask_blocks(&call.ask));
+            }
+        }
     }
 }
 
@@ -58,21 +96,87 @@ pub fn answer<E: EthSpec>(control: &mut Control<E>, call: ColumnsCall<E>) {
 #[derive(Clone, Debug)]
 pub struct NetworkServer<E: EthSpec> {
     link: Link,
-    calls: mpsc::Sender<ColumnsCall<E>>,
+    calls: mpsc::Sender<OutboundCall<E>>,
+}
+
+// `send_data` keeps a whole chunk after one reserved byte. 16 KiB fills the buffer first.
+const BLOCK_FRAME: usize = 16 * 1024;
+type BlockPoll = Poll<Option<Result<Frame<Bytes>, Status>>>;
+
+/// Blocks-by-root answers go out a frame at a time, so the share stays until the client reads.
+#[derive(Clone)]
+pub struct BlockAnswerService<E: EthSpec> {
+    inner: NetworkServiceServer<NetworkServer<E>>,
+}
+impl<E: EthSpec> NamedService for BlockAnswerService<E> {
+    const NAME: &'static str = NetworkServiceServer::<NetworkServer<E>>::NAME;
+}
+impl<E: EthSpec> Service<http::Request<tonic::body::Body>> for BlockAnswerService<E> {
+    type Response = http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    #[rustfmt::skip]
+    fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
+        let limit = request.uri().path().ends_with("/RequestBlocksByRoot");
+        let response = self.inner.call(request);
+        Box::pin(async move {
+            let response = response.await?;
+            Ok(if limit { response.map(limit_block_frames) } else { response })
+        })
+    }
+}
+struct LimitedBlockBody {
+    inner: tonic::body::Body,
+    rest: Bytes,
+}
+impl HttpBody for LimitedBlockBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> BlockPoll {
+        let this = self.get_mut();
+        loop {
+            if !this.rest.is_empty() {
+                let n = this.rest.len().min(BLOCK_FRAME);
+                return Poll::Ready(Some(Ok(Frame::data(this.rest.split_to(n)))));
+            }
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => this.rest = data,
+                    Err(frame) => return Poll::Ready(Some(Ok(frame))),
+                },
+                Poll::Ready(Some(Err(status))) => return Poll::Ready(Some(Err(status))),
+                other => return other,
+            }
+        }
+    }
+}
+fn limit_block_frames(body: tonic::body::Body) -> tonic::body::Body {
+    tonic::body::Body::new(LimitedBlockBody {
+        inner: body,
+        rest: Bytes::new(),
+    })
 }
 
 impl<E: EthSpec> NetworkServer<E> {
     /// The service, and the calls for [`answer`].
     #[must_use]
-    pub fn new(link: Link) -> (Self, mpsc::Receiver<ColumnsCall<E>>) {
+    pub fn new(link: Link) -> (Self, mpsc::Receiver<OutboundCall<E>>) {
         let (calls, queue) = mpsc::channel(CALL_QUEUE);
         (Self { link, calls }, queue)
     }
 
     /// The service, ready to serve.
     #[must_use]
-    pub fn into_service(self) -> NetworkServiceServer<Self> {
-        NetworkServiceServer::new(self)
+    pub fn into_service(self) -> BlockAnswerService<E> {
+        BlockAnswerService {
+            inner: NetworkServiceServer::new(self),
+        }
     }
 
     /// The items of the answer to `ask`, within `wait`, and the bytes to hold with them.
@@ -86,7 +190,10 @@ impl<E: EthSpec> NetworkServer<E> {
         }
         let wanted: usize = ask.wanted.values().map(|columns| columns.len()).sum();
         let (asked, reply) = oneshot::channel();
-        if let Err(e) = self.calls.try_send(ColumnsCall { ask, asked }) {
+        if let Err(e) = self
+            .calls
+            .try_send(OutboundCall::Columns(ColumnsCall { ask, asked }))
+        {
             let (code, why) = match e {
                 TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
                 TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
@@ -152,6 +259,145 @@ impl<E: EthSpec> NetworkServer<E> {
         }
         (items, bytes)
     }
+
+    /// The blocks of the answer to `ask`, within `wait`, and the bytes to hold with them.
+    ///
+    /// A request is cut to the first roots that fit. The last item then says `asked N of M`,
+    /// and ` (C came)` when fewer than those N came. A peer that sends fewer is
+    /// `C of N blocks came`. Neither is a fault of the peer.
+    async fn blocks(
+        &self,
+        ask: BlocksAsk,
+        wait: Duration,
+    ) -> (Vec<pb::ResponseChunk>, Option<BlockBytes>) {
+        let offered = unique_roots(&ask.roots);
+        if offered.is_empty() {
+            return (Vec::new(), None);
+        }
+        let offered_n = offered.len();
+        let (tx, reply) = oneshot::channel();
+        if let Err(e) = self
+            .calls
+            .try_send(OutboundCall::Blocks(BlocksCall { ask, asked: tx }))
+        {
+            let (code, why) = match e {
+                TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
+                TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
+            };
+            return (vec![error(None, code, why)], None);
+        }
+        let (mut peer, mut bytes, mut asked_n) = (None, None, 0);
+        let exchange = async {
+            let asked = match reply.await {
+                Ok(Ok(asked)) => asked,
+                Ok(Err(e @ BlockNotAsked::NoPeer)) => {
+                    return Err((ErrorCode::ResourceUnavailable, e.to_string()))
+                }
+                Ok(Err(e @ BlockNotAsked::Overloaded)) => {
+                    return Err((ErrorCode::Overloaded, e.to_string()))
+                }
+                Err(_) => return Err((ErrorCode::ResourceUnavailable, "stopping".into())),
+            };
+            peer = Some(asked.peer);
+            bytes = Some(asked.bytes);
+            asked_n = asked.request.0.len();
+            let outcome = asked
+                .answer
+                .await
+                .unwrap_or(Err(OutboundError::Disconnected));
+            outcome.map(fetched_blocks).map_err(|e| {
+                let code = if e.is_peer_fault() {
+                    ErrorCode::Invalid
+                } else {
+                    ErrorCode::ResourceUnavailable
+                };
+                (code, e.to_string())
+            })
+        };
+        let fetched = tokio::time::timeout(wait, exchange)
+            .await
+            .unwrap_or_else(|_| Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"))));
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err((code, why)) => {
+                tracing::debug!(?peer, ?code, %why, "no blocks by root");
+                return (vec![error(peer, code, &why)], None);
+            }
+        };
+        let came = fetched.blocks.len();
+        let mut items: Vec<_> = (1..)
+            .zip(fetched.blocks)
+            .map(|(seq, block)| pb::ResponseChunk {
+                peer: wire_peer(peer),
+                result: Some(Item::Chunk(Envelope {
+                    fork_digest: block.context.to_vec(),
+                    slot: block.slot,
+                    root: block.root.to_vec(),
+                    ssz: block.ssz,
+                    payload_type: PayloadType::SignedBeaconBlock as i32,
+                    trace_id: Vec::new(),
+                    seq,
+                })),
+            })
+            .collect();
+        let short = if asked_n < offered_n && came < asked_n {
+            Some(format!("asked {asked_n} of {offered_n} ({came} came)"))
+        } else if asked_n < offered_n {
+            Some(format!("asked {asked_n} of {offered_n}"))
+        } else if came < asked_n {
+            Some(format!("{came} of {asked_n} blocks came"))
+        } else {
+            None
+        };
+        if let Some(why) = short {
+            items.push(error(peer, ErrorCode::ResourceUnavailable, &why));
+        }
+        (items, bytes)
+    }
+}
+
+/// One block answer: its frames, the share of [`MAX_BLOCK_BYTES`](crate::rpc::by_root::MAX_BLOCK_BYTES)
+/// they were reserved under, and the deadline by which the caller must read them.
+///
+/// Nothing is spawned. A caller that does not read keeps the share until this value is dropped,
+/// including after the deadline. The deadline ends the unread frames with one
+/// `DEADLINE_EXCEEDED` and then yields nothing; it does not give the share back.
+pub struct HeldAnswer<T> {
+    frames: std::vec::IntoIter<T>,
+    _bytes: Option<BlockBytes>,
+    deadline: tokio::time::Instant,
+    late: bool,
+}
+
+impl<T: Unpin> Stream for HeldAnswer<T> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.late || this.frames.as_slice().is_empty() {
+            return Poll::Ready(None);
+        }
+        if tokio::time::Instant::now() >= this.deadline {
+            this.late = true;
+            this.frames = Vec::new().into_iter();
+            let late = Status::deadline_exceeded("the answer was not read in time");
+            return Poll::Ready(Some(Err(late)));
+        }
+        match this.frames.next() {
+            Some(frame) => Poll::Ready(Some(Ok(frame))),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+/// `frames` for a caller, holding `bytes` until the stream is dropped.
+fn hold<T>(frames: Vec<T>, bytes: Option<BlockBytes>) -> HeldAnswer<T> {
+    HeldAnswer {
+        frames: frames.into_iter(),
+        _bytes: bytes,
+        deadline: tokio::time::Instant::now() + READ_TIME,
+        late: false,
+    }
 }
 
 /// Sends `frames` to a caller that reads them in [`READ_TIME`], and drops `bytes` with the last.
@@ -192,8 +438,44 @@ fn error(peer: Option<PeerId>, code: ErrorCode, why: &str) -> pb::ResponseChunk 
     }
 }
 
-/// What `request` asks, and the time it gives: `timeout_ms`, at most [`REQUEST_TIMEOUT`], which 0
-/// means too.
+/// The peer, the excluded peers and the wait of `target`.
+///
+/// `timeout_ms` is at most [`REQUEST_TIMEOUT`], which 0 means too. `exclude` is not applied when
+/// a peer is named: [`ColumnsAsk`] and [`BlocksAsk`] ignore it then.
+///
+/// # Errors
+///
+/// A contract violation: a peer ID that is none, or more excluded peers than [`MAX_EXCLUDED`].
+fn peer_target(
+    target: Option<&pb::PeerTarget>,
+) -> Result<(Option<PeerId>, HashSet<PeerId>, Duration), ContractError> {
+    let peer_id = |peer: &common::PeerId| {
+        peer.id
+            .parse::<PeerId>()
+            .map_err(|e| ContractError::violation(format!("a peer ID: {e}")))
+    };
+    let Some(target) = target else {
+        return Ok((None, HashSet::new(), REQUEST_TIMEOUT));
+    };
+    let wait = if target.timeout_ms > 0 {
+        REQUEST_TIMEOUT.min(Duration::from_millis(target.timeout_ms.into()))
+    } else {
+        REQUEST_TIMEOUT
+    };
+    if target.exclude.len() > MAX_EXCLUDED {
+        let n = target.exclude.len();
+        return Err(ContractError::violation(format!("{n} excluded peers")));
+    }
+    let exclude = target
+        .exclude
+        .iter()
+        .map(peer_id)
+        .collect::<Result<_, _>>()?;
+    let picked = target.peer.as_ref().map(peer_id).transpose()?;
+    Ok((picked, exclude, wait))
+}
+
+/// What `request` asks, and the time it gives.
 ///
 /// # Errors
 ///
@@ -201,28 +483,12 @@ fn error(peer: Option<PeerId>, code: ErrorCode, why: &str) -> pb::ResponseChunk 
 fn parse(
     request: &pb::RequestDataColumnsByRootRequest,
 ) -> Result<(ColumnsAsk, Duration), ContractError> {
-    let peer_id = |peer: &common::PeerId| {
-        peer.id
-            .parse::<PeerId>()
-            .map_err(|e| ContractError::violation(format!("a peer ID: {e}")))
+    let (target, exclude, wait) = peer_target(request.target.as_ref())?;
+    let mut ask = ColumnsAsk {
+        target,
+        exclude,
+        ..ColumnsAsk::default()
     };
-    let mut ask = ColumnsAsk::default();
-    let mut wait = REQUEST_TIMEOUT;
-    if let Some(target) = &request.target {
-        if target.timeout_ms > 0 {
-            wait = wait.min(Duration::from_millis(target.timeout_ms.into()));
-        }
-        ask.target = target.peer.as_ref().map(peer_id).transpose()?;
-        if target.exclude.len() > MAX_EXCLUDED {
-            let n = target.exclude.len();
-            return Err(ContractError::violation(format!("{n} excluded peers")));
-        }
-        ask.exclude = target
-            .exclude
-            .iter()
-            .map(peer_id)
-            .collect::<Result<_, _>>()?;
-    }
     let named: usize = request.ids.iter().map(|id| id.columns.len()).sum();
     if request.ids.len() as u64 > MAX_REQUEST_BLOCKS_DENEB
         || named as u64 > MAX_REQUEST_DATA_COLUMN_SIDECARS
@@ -243,6 +509,35 @@ fn parse(
         }
     }
     Ok((ask, wait))
+}
+
+/// What `request` asks, and the time it gives.
+///
+/// # Errors
+///
+/// A contract violation: a peer ID or a root that is none, or more roots than the protocol allows.
+fn parse_blocks(
+    request: &pb::RequestBlocksByRootRequest,
+) -> Result<(BlocksAsk, Duration), ContractError> {
+    let (target, exclude, wait) = peer_target(request.target.as_ref())?;
+    if request.roots.len() as u64 > MAX_REQUEST_BLOCKS_DENEB {
+        let n = request.roots.len();
+        return Err(ContractError::violation(format!("{n} roots")));
+    }
+    let mut roots = Vec::with_capacity(request.roots.len());
+    for root in &request.roots {
+        let root = Root::try_from(root.as_slice())
+            .map_err(|_| ContractError::violation("a block root that is not 32 bytes"))?;
+        roots.push(root);
+    }
+    Ok((
+        BlocksAsk {
+            target,
+            exclude,
+            roots,
+        },
+        wait,
+    ))
 }
 
 /// The answer of a stub RPC.
@@ -294,13 +589,25 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
         stub::server_stream(&self.link, "request_blocks_by_range", request.get_ref())
     }
 
-    type RequestBlocksByRootStream = StubStream<pb::RequestBlocksByRootResponse>;
+    type RequestBlocksByRootStream = HeldAnswer<pb::RequestBlocksByRootResponse>;
 
     async fn request_blocks_by_root(
         &self,
         request: Request<pb::RequestBlocksByRootRequest>,
-    ) -> Stubbed<pb::RequestBlocksByRootResponse> {
-        stub::server_stream(&self.link, "request_blocks_by_root", request.get_ref())
+    ) -> Result<Response<Self::RequestBlocksByRootStream>, Status> {
+        let request = request.into_inner();
+        self.link
+            .accept_hello_field(request.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        let (ask, wait) = parse_blocks(&request).map_err(|e| self.link.fail(&e))?;
+        let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
+        let (items, bytes) = self.blocks(ask, wait).await;
+        let mut frames = vec![pb::RequestBlocksByRootResponse::hello(ours)];
+        frames.extend(items.into_iter().map(|item| {
+            let body = pb::RequestBlocksByRootResponseBody { item: Some(item) };
+            pb::RequestBlocksByRootResponse::body(body)
+        }));
+        Ok(Response::new(hold(frames, bytes)))
     }
 
     type RequestDataColumnsByRangeStream = StubStream<pb::RequestDataColumnsByRangeResponse>;
@@ -384,5 +691,46 @@ mod tests {
         assert_eq!(answer().count().await, 9);
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(pool.left(), MAX_COLUMN_BYTES);
+    }
+
+    /// A block answer that nobody reads keeps its share past [`READ_TIME`]. The deadline ends the
+    /// frames and leaves the share until the stream is dropped, so another request of two roots
+    /// still does not fit.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_block_answer_keeps_its_share() {
+        use crate::rpc::by_root::{BlockPool, MAX_BLOCK_BYTES, ROOTS_PER_REQUEST};
+
+        let pool = BlockPool::new();
+        let frame = || pb::RequestBlocksByRootResponse { frame: None };
+        let unread = || {
+            let frames = std::iter::repeat_with(frame).take(4).collect();
+            hold(frames, pool.reserve(ROOTS_PER_REQUEST))
+        };
+
+        let mut held = unread();
+        tokio::time::sleep(READ_TIME + Duration::from_millis(1)).await;
+        assert!(
+            pool.reserve(1).is_none(),
+            "an unread answer still holds the pool"
+        );
+        let late = held.next().await.unwrap().unwrap_err();
+        assert_eq!(late.code(), tonic::Code::DeadlineExceeded);
+        assert!(held.next().await.is_none());
+        assert!(
+            pool.reserve(1).is_none(),
+            "the deadline does not give the share back"
+        );
+        drop(held);
+        assert_eq!(pool.left(), MAX_BLOCK_BYTES);
+
+        let mut read = hold(vec![frame()], pool.reserve(1));
+        assert!(read.next().await.unwrap().is_ok());
+        tokio::time::sleep(READ_TIME + Duration::from_millis(1)).await;
+        assert!(
+            read.next().await.is_none(),
+            "a finished answer does not fail"
+        );
+        drop(read);
+        assert_eq!(pool.left(), MAX_BLOCK_BYTES);
     }
 }

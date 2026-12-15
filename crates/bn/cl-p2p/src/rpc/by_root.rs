@@ -33,12 +33,20 @@
 //! blob limit), its KZG proofs against the commitments of the bid (Gloas) or of the sidecar (Fulu),
 //! the inclusion proof and the header signature (Fulu), and that its block is verified and has its
 //! slot (Gloas). `RequestDataColumnsByRootResponseBody` in `network.proto` has the whole list.
+//!
+//! **Blocks by root.** [`BlocksAsk`] is the same shape for `BeaconBlocksByRoot` v2
+//! ([`super::inbound::Control::ask_blocks`]). One request may take all of [`MAX_BLOCK_BYTES`]:
+//! two roots of [`BLOCK_UNIT`] fill it and a third does not ([`ROOTS_PER_REQUEST`]). A Fulu block
+//! is charged from its declared length, before the body is read, and a length past [`BLOCK_UNIT`]
+//! is not read and is not a fault of the peer. A block that passes is still unverified: the caller
+//! checks the signature, the parent and the import rules. `RequestBlocksByRootResponseBody` says so.
 
-use super::codec::ReceivedChunk;
+use super::codec::{ReceivedChunk, PER_TRANSACTION_HEAP};
 use super::limits::largest_column_sidecar;
 use super::outbound::OutboundError;
 use consensus_types::caps::{
     compute_max_data_column_sidecar_size, fulu_data_column_sidecar_size, NetworkCaps,
+    BLOCK_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE, MAX_PAYLOAD_SIZE,
 };
 use consensus_types::das::custody_columns;
 use consensus_types::primitives::{keccak256, ColumnIndex, Root, Slot, U256};
@@ -47,7 +55,7 @@ use libp2p::identity::PublicKey;
 use libp2p::PeerId;
 use p2p_wire::rpc::codec::ContextTable;
 use p2p_wire::rpc::messages::{
-    DataColumnsByRootIdentifier, DataColumnsByRootV1Request, ForkDigest,
+    BlocksByRootV2Request, DataColumnsByRootIdentifier, DataColumnsByRootV1Request, ForkDigest,
 };
 use p2p_wire::rpc::protocols::{Response, ResponseChunk, ResultCode};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -68,12 +76,13 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// | our blocks by range: 2 streams over all peers ([`MAX_RESPONSE_BYTES`](super::codec::MAX_RESPONSE_BYTES)) | 512 MiB |
 /// | our answers to column requests ([`DEFAULT_MAX_COLUMN_ANSWERS`](super::limits::DEFAULT_MAX_COLUMN_ANSWERS)) | 68 MiB |
 /// | our column requests | 64 MiB |
+/// | our block requests ([`MAX_BLOCK_BYTES`]) | 64 MiB |
 /// | their unread stream windows: 32 × 256 KiB of yamux | 8 MiB |
-/// | sum | 652 MiB |
+/// | sum | 716 MiB |
 ///
-/// The blocks count in full, though no RPC of the service sends such a request yet. The other
-/// 116 MiB are for the rest of the process. The muxer has its own budget for each connection
-/// ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
+/// The blocks by range count in full, though no RPC of the service sends such a request yet.
+/// The other 52 MiB are for the rest of the process. The muxer has its own budget for each
+/// connection ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
 ///
 /// It is enough for 32 requests of 4 columns, or 10 of 128, at 21 blobs.
 pub const MAX_COLUMN_BYTES: usize = 64 << 20;
@@ -425,6 +434,285 @@ pub fn fetched<E: EthSpec>(chunks: Vec<ReceivedChunk<E>>) -> FetchedColumns {
     answer
 }
 
+/// The most bytes that our block-by-root requests hold together: every answer, the copy still in
+/// the codec, and the copy the caller has not dropped.
+///
+/// One request may take the whole pool. [`BLOCK_UNIT`] is one block at [`MAX_PAYLOAD_SIZE`] on
+/// Gloas: the decode peak (twice the SSZ), the SSZ that is kept, and the compressed wire (a sixth).
+/// Two such blocks fit and a third does not, so a request is cut to the first
+/// [`ROOTS_PER_REQUEST`] roots. A Fulu block is charged from its declared length before the body
+/// is read, at [`PER_TRANSACTION_HEAP`] for every four bytes, which is what an empty transaction
+/// costs. That model makes one honest Fulu block of [`MAX_PAYLOAD_SIZE`] about 210 MiB, which does
+/// not fit in the 52 MiB left under `MemoryMax=768M` once the table above is counted. A declared
+/// length whose model is past [`BLOCK_UNIT`] is not read and is not a fault of the peer. The caller
+/// asks for fewer roots instead; one root always fits.
+pub const MAX_BLOCK_BYTES: usize = 64 << 20;
+
+/// What one block of an answer is reserved as. See [`MAX_BLOCK_BYTES`].
+pub const BLOCK_UNIT: usize = MAX_PAYLOAD_SIZE * 3 + MAX_PAYLOAD_SIZE / 6;
+
+/// How many roots one request may name. Two fill [`MAX_BLOCK_BYTES`]; three do not.
+pub const ROOTS_PER_REQUEST: usize = MAX_BLOCK_BYTES / BLOCK_UNIT;
+
+const _: () = assert!(ROOTS_PER_REQUEST == 2);
+const _: () = assert!(2 * BLOCK_UNIT <= MAX_BLOCK_BYTES);
+const _: () = assert!(3 * BLOCK_UNIT > MAX_BLOCK_BYTES);
+
+/// The bytes one block of declared length `len` is taken to hold, by the fork of its context.
+#[must_use]
+pub fn block_share(fork: ForkName, len: usize) -> usize {
+    let decode = match fork {
+        ForkName::Fulu => {
+            let txs = len / 4;
+            len.saturating_add(txs.saturating_mul(PER_TRANSACTION_HEAP))
+        }
+        ForkName::Gloas => len.saturating_mul(BLOCK_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE),
+    };
+    decode.saturating_add(len).saturating_add(len / 6)
+}
+
+/// Whether a block of declared length `len` fits in one [`BLOCK_UNIT`].
+#[must_use]
+pub fn block_fits(fork: ForkName, len: usize) -> bool {
+    block_share(fork, len) <= BLOCK_UNIT
+}
+
+/// What is left of [`MAX_BLOCK_BYTES`]. The unit does not depend on the epoch.
+#[derive(Debug)]
+pub(crate) struct BlockPool {
+    free: Arc<Semaphore>,
+}
+
+impl BlockPool {
+    /// The whole pool.
+    pub(crate) fn new() -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(MAX_BLOCK_BYTES)),
+        }
+    }
+
+    /// The first roots one request may ask, in order.
+    pub(crate) fn fitting(roots: &[Root]) -> Vec<Root> {
+        roots.iter().copied().take(ROOTS_PER_REQUEST).collect()
+    }
+
+    /// The share of a request for `roots` blocks; `None` when there is no root, or no room.
+    pub(crate) fn reserve(&self, roots: usize) -> Option<BlockBytes> {
+        if roots == 0 {
+            return None;
+        }
+        let bytes = roots.checked_mul(BLOCK_UNIT)?;
+        let free = Arc::clone(&self.free);
+        let permit = free.try_acquire_many_owned(bytes.try_into().ok()?).ok()?;
+        Some(BlockBytes {
+            _permit: Arc::new(permit),
+        })
+    }
+}
+
+#[cfg(test)]
+impl BlockPool {
+    /// The bytes that nobody holds.
+    pub(crate) fn left(&self) -> usize {
+        self.free.available_permits()
+    }
+}
+
+/// The share of one block request in [`MAX_BLOCK_BYTES`], given back with the last clone.
+#[derive(Debug, Clone)]
+pub struct BlockBytes {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+/// A block request in flight: its peer, its caller, and the bytes of an answer on its way there.
+pub(crate) type OpenBlocks<E> = (PeerId, oneshot::Sender<BlocksOutcome<E>>, BlockBytes);
+
+/// A block request on its way to its stream, which holds the bytes while it reads.
+#[derive(Debug, Clone)]
+pub struct BlocksRequest {
+    /// What is asked.
+    pub request: BlocksByRootV2Request,
+    /// Its share.
+    pub bytes: BlockBytes,
+}
+
+impl PartialEq for BlocksRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.request == other.request
+    }
+}
+
+/// One request of a caller. Roots are in the caller's order; a repeated root counts once, at its
+/// first place.
+#[derive(Debug, Clone, Default)]
+pub struct BlocksAsk {
+    /// The peer to ask; `None` picks one.
+    pub target: Option<PeerId>,
+    /// The peers not to pick.
+    pub exclude: HashSet<PeerId>,
+    /// The roots, in order.
+    pub roots: Vec<Root>,
+}
+
+/// How a block request ended: the chunks of the answer, or why there are none.
+pub type BlocksOutcome<E> = Result<Vec<ReceivedChunk<E>>, OutboundError>;
+
+/// A block request that went out.
+#[derive(Debug)]
+pub struct BlocksAsked<E: EthSpec> {
+    /// The peer asked.
+    pub peer: PeerId,
+    /// What it was asked for, after the cut to [`ROOTS_PER_REQUEST`].
+    pub request: BlocksByRootV2Request,
+    /// The outcome. Dropping it gives the answer up; the bytes stay until this value is dropped.
+    pub answer: oneshot::Receiver<BlocksOutcome<E>>,
+    /// To hold as long as any of the answer.
+    pub bytes: BlockBytes,
+}
+
+/// Why no peer was asked for blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BlockNotAsked {
+    /// The target is not there, or no Status-valid peer is left.
+    #[error("no connected peer can be asked for these blocks")]
+    NoPeer,
+    /// [`MAX_BLOCK_BYTES`] has no room for the request.
+    #[error("too many open block requests")]
+    Overloaded,
+}
+
+/// How an answer broke the rules of its block request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BlockAnswerError {
+    /// A block that was not asked.
+    #[error("block {root} was not requested")]
+    Unrequested {
+        /// The block's root.
+        root: Root,
+    },
+    /// A block that came before.
+    #[error("block {root} came twice")]
+    Duplicate {
+        /// The block's root.
+        root: Root,
+    },
+    /// Context bytes other than the fork digest of the block's epoch.
+    #[error("a block at slot {slot} with context {got:02x?}, not {want:02x?}")]
+    WrongContextDigest {
+        /// The block's slot.
+        slot: Slot,
+        /// The context bytes it came with.
+        got: Option<ForkDigest>,
+        /// `compute_fork_digest` of its epoch.
+        want: Option<ForkDigest>,
+    },
+}
+
+/// One block of a checked answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedBlock {
+    /// Its slot.
+    pub slot: Slot,
+    /// `hash_tree_root` of its message.
+    pub root: Root,
+    /// The fork digest of its slot's epoch.
+    pub context: ForkDigest,
+    /// Its SSZ.
+    pub ssz: Vec<u8>,
+}
+
+/// A checked block answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchedBlocks {
+    /// The blocks, in the order they came.
+    pub blocks: Vec<FetchedBlock>,
+    /// The code of the error chunk that ended the answer.
+    pub refused: Option<ResultCode>,
+}
+
+/// The roots of `roots` with later repeats dropped.
+pub(crate) fn unique_roots(roots: &[Root]) -> Vec<Root> {
+    let mut seen = HashSet::new();
+    roots
+        .iter()
+        .copied()
+        .filter(|root| seen.insert(*root))
+        .collect()
+}
+
+/// The request for `roots`; `None` when the list is empty or past the protocol's limit.
+pub(crate) fn blocks_request_of(roots: &[Root]) -> Option<BlocksByRootV2Request> {
+    if roots.is_empty() {
+        return None;
+    }
+    Some(BlocksByRootV2Request(roots.to_vec().try_into().ok()?))
+}
+
+/// Holds each block of an answer to the rules of [`MAX_BLOCK_BYTES`], as it comes.
+#[derive(Debug)]
+pub struct BlocksCheck {
+    /// Each root asked, and whether it came.
+    asked: HashMap<Root, bool>,
+}
+
+impl BlocksCheck {
+    /// The check of the answer to `request`.
+    #[must_use]
+    pub fn new(request: &BlocksByRootV2Request) -> Self {
+        let asked = request.0.iter().map(|root| (*root, false)).collect();
+        Self { asked }
+    }
+
+    /// `block` came with the context `got`.
+    ///
+    /// # Errors
+    ///
+    /// The rule it breaks.
+    pub fn came<E: EthSpec>(
+        &mut self,
+        got: Option<ForkDigest>,
+        block: &forked::SignedBeaconBlock<E>,
+        contexts: &ContextTable,
+    ) -> Result<(), BlockAnswerError> {
+        let root = block.message_root();
+        match self.asked.get_mut(&root) {
+            None => return Err(BlockAnswerError::Unrequested { root }),
+            Some(true) => return Err(BlockAnswerError::Duplicate { root }),
+            Some(came) => *came = true,
+        }
+        let slot = block.slot();
+        let at = contexts.at_epoch(slot / E::slots_per_epoch());
+        let want = at.map(|(digest, _)| digest);
+        if want.is_none() || got != want {
+            return Err(BlockAnswerError::WrongContextDigest { slot, got, want });
+        }
+        Ok(())
+    }
+}
+
+/// The blocks of `chunks`, which passed a [`BlocksCheck`], encoded one at a time.
+#[must_use]
+pub fn fetched_blocks<E: EthSpec>(chunks: Vec<ReceivedChunk<E>>) -> FetchedBlocks {
+    let mut answer = FetchedBlocks::default();
+    for ReceivedChunk { context, chunk } in chunks {
+        match chunk {
+            ResponseChunk::Success(Response::Block(block)) => {
+                let root = block.message_root();
+                let slot = block.slot();
+                answer.blocks.push(FetchedBlock {
+                    slot,
+                    root,
+                    context: context.unwrap_or_default(),
+                    ssz: Response::Block(block).ssz_bytes(),
+                });
+            }
+            ResponseChunk::Error { code, .. } => answer.refused = Some(code),
+            ResponseChunk::Success(_) => {}
+        }
+    }
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +774,48 @@ mod tests {
         assert_eq!(peer_custody(&peer, 4), Some(own));
         assert_eq!(peer_custody(&peer, 129), None);
         assert_eq!(peer_custody(&PeerId::random(), 4), None);
+    }
+
+    /// Two Gloas blocks of the maximum size fill the pool. A third root is not asked, and a clone
+    /// of the share keeps it until the last one is dropped.
+    #[test]
+    fn two_blocks_fill_the_pool() {
+        let pool = BlockPool::new();
+        let roots: Vec<_> = (0..5).map(Root::repeat_byte).collect();
+        let fit = BlockPool::fitting(&roots);
+        assert_eq!(fit, roots[..ROOTS_PER_REQUEST]);
+        let held = pool.reserve(fit.len()).unwrap();
+        assert!(pool.reserve(1).is_none(), "a second request waits");
+        let clone = held.clone();
+        drop(held);
+        assert!(pool.reserve(1).is_none(), "a clone holds the share");
+        drop(clone);
+        assert_eq!(pool.left(), MAX_BLOCK_BYTES);
+        assert!(pool.reserve(0).is_none());
+    }
+
+    /// A Gloas block of [`MAX_PAYLOAD_SIZE`] fits in one unit. A Fulu length is charged as if every
+    /// four bytes were an empty transaction, and one of the maximum size does not fit.
+    #[test]
+    fn a_max_gloas_block_fits_and_a_max_fulu_block_does_not() {
+        assert_eq!(block_share(ForkName::Gloas, MAX_PAYLOAD_SIZE), BLOCK_UNIT);
+        assert!(block_fits(ForkName::Gloas, MAX_PAYLOAD_SIZE));
+        assert!(!block_fits(ForkName::Fulu, MAX_PAYLOAD_SIZE));
+        assert!(block_fits(ForkName::Fulu, 1_200_000));
+        let mut len = 1_200_000;
+        while block_fits(ForkName::Fulu, len) {
+            len += 1;
+        }
+        assert!(len < 1_600_000, "the accepted Fulu length is {len}");
+        assert!(!block_fits(ForkName::Fulu, len));
+        assert!(block_fits(ForkName::Fulu, len - 1));
+    }
+
+    /// A repeated root is asked once, at the place it first appeared.
+    #[test]
+    fn a_repeated_root_is_asked_once() {
+        let a = Root::repeat_byte(1);
+        let b = Root::repeat_byte(2);
+        assert_eq!(unique_roots(&[a, b, a, b]), vec![a, b]);
     }
 }

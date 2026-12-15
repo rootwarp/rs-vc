@@ -79,7 +79,10 @@
 //! chunk refused) gets `2: ServerError` if nothing went out, else a clean end. The unused
 //! booked tokens go back when the writer returns `Ok`; a failed write refunds nothing.
 
-use super::by_root::{ColumnsCheck, ColumnsError, ColumnsRequest};
+use super::by_root::{
+    block_fits, BlockAnswerError, BlocksCheck, BlocksRequest, ColumnsCheck, ColumnsError,
+    ColumnsRequest, BLOCK_UNIT,
+};
 use super::columns::{block_lengths, error_answer, fixed_message};
 use super::inbound::STATUS_ANSWER_SLACK;
 use super::limits::{AnswerPermit, BookedChunks, ChunkPacer, Reservation};
@@ -164,6 +167,18 @@ pub enum ReadError {
     /// A column sidecar broke a rule of its request ([`super::by_root`]).
     #[error("invalid columns: {0}")]
     Columns(#[from] ColumnsError),
+    /// A block broke a rule of its request ([`super::by_root`]).
+    #[error("invalid blocks: {0}")]
+    BlockAnswer(#[from] BlockAnswerError),
+    /// A block's declared length does not fit the share reserved for it. The body is not read.
+    /// This is our limit, not a fault of the peer.
+    #[error("a block of {len} bytes does not fit a share of {share}")]
+    BlockShare {
+        /// The declared SSZ length.
+        len: usize,
+        /// [`BLOCK_UNIT`].
+        share: usize,
+    },
     /// A single-response protocol's stream ended without a chunk.
     #[error("the stream ended without a response chunk")]
     NoResponse,
@@ -207,7 +222,9 @@ where
 /// streams over all peers, so they hold at most 2 × 256 MiB, plus one chunk being decoded per
 /// stream (`consensus_types::caps` bounds its decode heap). A response to
 /// [`RpcRequest::Columns`] does not use this limit: all of them share
-/// [`MAX_COLUMN_BYTES`](super::by_root::MAX_COLUMN_BYTES), where the sum of both is.
+/// [`MAX_COLUMN_BYTES`](super::by_root::MAX_COLUMN_BYTES). [`RpcRequest::Blocks`] does not
+/// either: all of them share [`MAX_BLOCK_BYTES`](super::by_root::MAX_BLOCK_BYTES), where the
+/// sum of the three is.
 pub const MAX_RESPONSE_BYTES: usize = 256 << 20;
 
 /// Heap one transaction of a Fulu block adds once decoded beyond its SSZ bytes: a 24-byte list
@@ -259,6 +276,7 @@ struct Budget {
     total: usize,
     used: usize,
     columns: Option<ColumnsCheck>,
+    blocks: Option<BlocksCheck>,
 }
 
 impl From<usize> for Budget {
@@ -267,6 +285,7 @@ impl From<usize> for Budget {
             total,
             used: 0,
             columns: None,
+            blocks: None,
         }
     }
 }
@@ -277,6 +296,15 @@ impl Budget {
     fn columns(columns: ColumnsCheck) -> Self {
         Self {
             columns: Some(columns),
+            ..usize::MAX.into()
+        }
+    }
+
+    /// An answer held to `blocks`. The request reserved one [`BLOCK_UNIT`] per root, and a block
+    /// past that unit is refused from its length prefix, so it has no total of its own.
+    fn blocks(blocks: BlocksCheck) -> Self {
+        Self {
+            blocks: Some(blocks),
             ..usize::MAX.into()
         }
     }
@@ -318,9 +346,15 @@ async fn read_chunk<E: EthSpec, T: AsyncRead + Unpin>(
     };
     loop {
         let scan = scanner.scan(&buf)?;
-        if let (Some(check), Some(fork)) = (&budget.columns, scanner.fork()) {
-            if let Some(len) = scanner.declared_len() {
+        if let (Some(fork), Some(len)) = (scanner.fork(), scanner.declared_len()) {
+            if let Some(check) = &budget.columns {
                 check.declared::<E>(len, fork, context_of(&buf), contexts)?;
+            }
+            if budget.blocks.is_some() && !block_fits(fork, len) {
+                return Err(ReadError::BlockShare {
+                    len,
+                    share: BLOCK_UNIT,
+                });
             }
         }
         let (need, max_len) = match scan {
@@ -336,6 +370,11 @@ async fn read_chunk<E: EthSpec, T: AsyncRead + Unpin>(
                     (&mut budget.columns, &chunk)
                 {
                     check.came(context, sidecar, contexts)?;
+                }
+                if let (Some(check), ResponseChunk::Success(Response::Block(block))) =
+                    (&mut budget.blocks, &chunk)
+                {
+                    check.came(context, block, contexts)?;
                 }
                 return Ok(Some(ReceivedChunk { context, chunk }));
             }
@@ -475,6 +514,8 @@ pub enum RpcRequest {
     Malformed(CodecError),
     /// Our column request ([`super::by_root`]). Never read.
     Columns(ColumnsRequest),
+    /// Our blocks-by-root request ([`super::by_root`]). Never read.
+    Blocks(BlocksRequest),
 }
 
 impl From<Request> for RpcRequest {
@@ -674,6 +715,8 @@ pub struct RpcCodec<E: EthSpec> {
     expected_chunks: Option<u64>,
     /// The column request written, which holds its bytes until the read ends.
     columns: Option<ColumnsRequest>,
+    /// The block request written, which holds its bytes until the read ends.
+    blocks: Option<BlocksRequest>,
     metrics: Option<RpcMetrics>,
     _spec: PhantomData<fn() -> E>,
 }
@@ -685,6 +728,7 @@ impl<E: EthSpec> Clone for RpcCodec<E> {
             deadlines: self.deadlines,
             expected_chunks: self.expected_chunks,
             columns: self.columns.clone(),
+            blocks: self.blocks.clone(),
             metrics: self.metrics.clone(),
             _spec: PhantomData,
         }
@@ -699,6 +743,7 @@ impl<E: EthSpec> RpcCodec<E> {
             deadlines,
             expected_chunks: None,
             columns: None,
+            blocks: None,
             metrics: None,
             _spec: PhantomData,
         }
@@ -1104,17 +1149,17 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
             .ok_or_else(|| io::Error::other("read_response before write_request"))?;
         let contexts = Arc::clone(&self.contexts);
         let columns = self.columns.take();
-        let check = |columns: &ColumnsRequest| ColumnsCheck::new(&columns.request);
-        let budget = columns.as_ref().map(check).map(Budget::columns);
-        let read = read_response_within(
-            io,
-            *protocol,
-            max_chunks,
-            &contexts,
-            self.deadlines,
-            budget.unwrap_or_else(|| MAX_RESPONSE_BYTES.into()),
-        )
-        .await;
+        let blocks = self.blocks.take();
+        let budget = if let Some(columns) = columns.as_ref() {
+            Budget::columns(ColumnsCheck::new(&columns.request))
+        } else if let Some(blocks) = blocks.as_ref() {
+            Budget::blocks(BlocksCheck::new(&blocks.request))
+        } else {
+            MAX_RESPONSE_BYTES.into()
+        };
+        let read =
+            read_response_within(io, *protocol, max_chunks, &contexts, self.deadlines, budget)
+                .await;
         self.count(&read);
         Ok(read?)
     }
@@ -1133,6 +1178,11 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
             RpcRequest::Columns(columns) => {
                 let req = Request::DataColumnsByRoot(columns.request.clone());
                 self.columns = Some(columns);
+                req
+            }
+            RpcRequest::Blocks(blocks) => {
+                let req = Request::BlocksByRoot(blocks.request.clone());
+                self.blocks = Some(blocks);
                 req
             }
             RpcRequest::Malformed(_) => {

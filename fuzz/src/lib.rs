@@ -266,6 +266,10 @@ pub(crate) fn request(protocol: Protocol, wire: &[u8]) -> Option<Request> {
         RpcRequest::Columns(columns) => {
             unreachable!("the codec read our own kind of request from a peer: {columns:?}")
         }
+        // The same, for a block request: only `Control::ask_blocks` makes one.
+        RpcRequest::Blocks(blocks) => {
+            unreachable!("the codec read our own kind of request from a peer: {blocks:?}")
+        }
     }
 }
 
