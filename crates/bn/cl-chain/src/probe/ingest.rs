@@ -477,8 +477,13 @@ pub fn first_stored_column_slot(
 /// stored. The column server also never claims a slot before the reference's chain it knows
 /// (`crate::reqresp::ColumnServer::earliest_available_slot`).
 ///
-/// Still not proof that every custody column from there on is held: a block whose columns
-/// partly arrived is stored, and a range answer ends before it (`crate::reqresp`).
+/// This floor is not itself proof that every custody column is held. The column server passes
+/// it through [`cl_chain_columns::claim_from`] for a range: when the highest slot of a stored
+/// block that lacks a recorded custody column is this floor, the range floor moves to the slot
+/// after it. A hole above the floor does not raise it, so earlier complete blocks stay served.
+/// Status v2 uses [`cl_chain_columns::status_claim`] after the known-chain raise, and is never
+/// at or below that hole. A range answer still ends before a block whose columns partly arrived
+/// (`crate::reqresp`).
 #[must_use]
 pub fn earliest_servable_slot(
     first_stored_slot: Option<Slot>,

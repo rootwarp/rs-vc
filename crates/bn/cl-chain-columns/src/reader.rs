@@ -12,8 +12,8 @@ use crate::{
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
         ATTNETS_KEY, BLOCK_PREFIX_LEN, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
-        CONTIGUOUS_FROM_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, LINKS_TABLE,
-        METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
+        CONTIGUOUS_FROM_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY,
+        LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
     },
 };
 
@@ -115,6 +115,44 @@ const DEADLINE_EVERY: usize = 64;
 #[derive(Debug)]
 pub struct ColumnReader {
     pub(crate) db: Db,
+}
+
+/// The by-range serving floor.
+///
+/// `floor` is the lowest slot the other watermarks allow (the first stored slot, the
+/// retained-from slot, `cgc_set_slot`, the contiguous-from slot). `incomplete` is the highest
+/// slot of a stored block that lacks a recorded custody column
+/// ([`Snapshot::incomplete_slot`]). When that slot is the floor, or below it, the floor moves
+/// to the slot after it: a range from there would start on a block that is not fully held. A
+/// hole above the floor does not raise it, so earlier complete blocks stay served, and a range
+/// that asks for the missing column is refused on its own. Nothing stored (`floor` is `None`)
+/// serves nothing, even when a stale incomplete key remains.
+///
+/// Status v2 does not use this. [`status_claim`] is never at or below a missing custody column,
+/// including a hole above this floor.
+#[must_use]
+pub fn claim_from(floor: Option<u64>, incomplete: Option<u64>) -> Option<u64> {
+    let floor = floor?;
+    Some(match incomplete {
+        Some(slot) if slot <= floor => floor.max(slot.saturating_add(1)),
+        _ => floor,
+    })
+}
+
+/// Status v2 `earliest_available_slot`.
+///
+/// `serving` is the by-range floor after the known-chain raise ([`claim_from`], then
+/// `known_from`). `incomplete` is the highest slot of a stored block that lacks a recorded
+/// custody column. The claim is `max(serving, incomplete + 1)`: never at or below that slot,
+/// and a later hole does not move it backwards onto an earlier one. Nothing stored claims
+/// nothing.
+#[must_use]
+pub fn status_claim(serving: Option<u64>, incomplete: Option<u64>) -> Option<u64> {
+    let serving = serving?;
+    Some(match incomplete {
+        Some(slot) => serving.max(slot.saturating_add(1)),
+        None => serving,
+    })
 }
 
 /// The env a [`ColumnReader`] reads: opened read-only, or the writer's own (with its guard).
@@ -252,6 +290,11 @@ impl ColumnReader {
         self.snapshot()?.retained_from()
     }
 
+    /// [`Snapshot::incomplete_slot`] in a transaction of its own.
+    pub fn incomplete_slot(&self) -> Result<Option<u64>> {
+        self.snapshot()?.incomplete_slot()
+    }
+
     /// [`Snapshot::first_stored_slot`] in a transaction of its own.
     pub fn first_stored_slot(&self) -> Result<Option<u64>> {
         self.snapshot()?.first_stored_slot()
@@ -347,6 +390,15 @@ impl Snapshot<'_> {
     /// ([`RETAINED_FROM_KEY`](crate::keys::RETAINED_FROM_KEY)). `None` before the first prune.
     pub fn retained_from(&self) -> Result<Option<u64>> {
         retained_from(&self.txn)
+    }
+
+    /// The highest slot of a stored block that lacks one recorded custody column
+    /// ([`INCOMPLETE_SLOT_KEY`](crate::keys::INCOMPLETE_SLOT_KEY)). `None` when the indices
+    /// were never recorded, or every stored block holds them. [`status_claim`] is never at or
+    /// below this slot. [`claim_from`] moves the by-range floor past it only when this slot is
+    /// that floor, or below it.
+    pub fn incomplete_slot(&self) -> Result<Option<u64>> {
+        meta_u64(&self.txn, INCOMPLETE_SLOT_KEY)
     }
 
     /// The lowest slot any column was ever stored at, `None` before the first column. Written in

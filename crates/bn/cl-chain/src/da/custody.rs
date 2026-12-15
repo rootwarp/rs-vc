@@ -44,6 +44,11 @@ pub trait CustodyStore {
     fn load(&self) -> Result<Option<CustodyRecord>, cl_chain_columns::Error>;
     /// Stores `record` whole and durably. A `cgc` below the stored one is refused.
     fn save(&self, record: &CustodyRecord) -> Result<(), cl_chain_columns::Error>;
+    /// Records the custody column indices the node must hold. The default records nothing, so a
+    /// store that only keeps the [`CustodyRecord`] still compiles.
+    fn remember_columns(&self, _indices: &[u64]) -> Result<(), cl_chain_columns::Error> {
+        Ok(())
+    }
 }
 
 impl CustodyStore for ColumnWriter {
@@ -54,6 +59,10 @@ impl CustodyStore for ColumnWriter {
     fn save(&self, record: &CustodyRecord) -> Result<(), cl_chain_columns::Error> {
         self.set_custody(record)
     }
+
+    fn remember_columns(&self, indices: &[u64]) -> Result<(), cl_chain_columns::Error> {
+        self.set_custody_columns(indices)
+    }
 }
 
 impl<T: CustodyStore + ?Sized> CustodyStore for Arc<T> {
@@ -63,6 +72,10 @@ impl<T: CustodyStore + ?Sized> CustodyStore for Arc<T> {
 
     fn save(&self, record: &CustodyRecord) -> Result<(), cl_chain_columns::Error> {
         (**self).save(record)
+    }
+
+    fn remember_columns(&self, indices: &[u64]) -> Result<(), cl_chain_columns::Error> {
+        (**self).remember_columns(indices)
     }
 }
 
@@ -136,7 +149,9 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     /// A stored count below `CUSTODY_REQUIREMENT` is raised to it (at `slot`). An advertised
     /// count that differs from the stored one (the [`Advertise`] switch moved across a
     /// restart) bumps the MetaData `seq_number` once. `node_id` is the discv5 node id as the
-    /// spec's `uint256` (`U256::from_be_bytes(node_id.raw())`).
+    /// spec's `uint256` (`U256::from_be_bytes(node_id.raw())`). The custody column indices of
+    /// `node_id` at the count in effect are recorded after the record, including when the
+    /// record itself is unchanged.
     ///
     /// # Errors
     ///
@@ -166,6 +181,11 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
         if stored != Some(record) {
             store.save(&record)?;
         }
+        // Always, including when the record did not change: a crash between the record and the
+        // column indices is repaired the next time the store opens.
+        let indices = das::custody_columns(node_id, record.cgc)
+            .expect("cgc is at most NUMBER_OF_CUSTODY_GROUPS");
+        store.remember_columns(&indices)?;
         let mut custody = Self {
             store,
             enr,
@@ -187,8 +207,9 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     ///
     /// [`CustodyError::Decrease`] for a count below the current one and
     /// [`CustodyError::OutOfRange`] above `NUMBER_OF_CUSTODY_GROUPS`, both with nothing
-    /// changed; [`CustodyError::Store`] with nothing changed; [`CustodyError::Enr`] with the new
-    /// count stored and in effect.
+    /// changed; [`CustodyError::Store`] before the new count is in effect (a record that was
+    /// stored without its column indices is repaired on the next open); [`CustodyError::Enr`]
+    /// with the new count stored and in effect.
     pub fn set_cgc(&mut self, cgc: u64, slot: Slot) -> Result<bool, CustodyError> {
         if cgc > NUMBER_OF_CUSTODY_GROUPS {
             return Err(CustodyError::OutOfRange(cgc));
@@ -214,6 +235,9 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
             ..record
         };
         self.store.save(&next)?;
+        let indices = das::custody_columns(self.node_id, cgc)
+            .expect("cgc is at most NUMBER_OF_CUSTODY_GROUPS");
+        self.store.remember_columns(&indices)?;
         *self.lock() = next;
         if advertised_changed {
             self.publish_enr()?;

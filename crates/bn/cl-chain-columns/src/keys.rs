@@ -9,7 +9,7 @@
 //! | [`COLUMNS_TABLE`]  | `slot (u64 BE) ‖ block_root (32) ‖ column_index (u64 BE)`, 48 bytes | SSZ `DataColumnSidecar` |
 //! | [`ROOTS_TABLE`]    | `block_root (32)`                                     | `slot (u64 BE)`             |
 //! | [`LINKS_TABLE`]    | `block_root (32)`                                     | [`BlockLink`]: `kind (1) ‖ root (32)`, and for kind 3 `‖ slot (u64 BE)` |
-//! | [`META_TABLE`]     | ASCII name: [`CGC_KEY`], [`CGC_SET_SLOT_KEY`], [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`ATTNETS_KEY`], [`FINALIZED_SLOT_KEY`], [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`], [`CONTIGUOUS_FROM_KEY`] | `u64 BE` |
+//! | [`META_TABLE`]     | ASCII name: [`CGC_KEY`], [`CGC_SET_SLOT_KEY`], [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`ATTNETS_KEY`], [`FINALIZED_SLOT_KEY`], [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`], [`CONTIGUOUS_FROM_KEY`], [`INCOMPLETE_SLOT_KEY`] (`u64 BE`); [`CUSTODY_COLUMNS_KEY`] (at most 1,024 bytes) | |
 //!
 //! Big-endian slot first makes MDBX's lexicographic key order equal slot order, so finality
 //! pruning is one cursor walk from the first key up to the finalized slot. All columns of a block
@@ -28,7 +28,8 @@ pub const ROOTS_TABLE: &str = store_schema::tables::COLUMN_ROOTS;
 pub const LINKS_TABLE: &str = store_schema::tables::COLUMN_LINKS;
 /// Small scalar values for this env: the custody record ([`CGC_KEY`], [`CGC_SET_SLOT_KEY`],
 /// [`METADATA_SEQ_KEY`], [`ADVERTISED_CGC_KEY`], [`ATTNETS_KEY`]), [`FINALIZED_SLOT_KEY`],
-/// [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`] and [`CONTIGUOUS_FROM_KEY`].
+/// [`RETAINED_FROM_KEY`], [`FIRST_STORED_SLOT_KEY`], [`CONTIGUOUS_FROM_KEY`],
+/// [`INCOMPLETE_SLOT_KEY`] and [`CUSTODY_COLUMNS_KEY`].
 pub const META_TABLE: &str = store_schema::tables::META;
 /// The column store's tables, in creation order. The env holds store-schema's other tables too
 /// ([`store_schema::tables::TABLES`]).
@@ -81,6 +82,18 @@ pub const FIRST_STORED_SLOT_KEY: &[u8] = b"first_stored_slot";
 /// below it. Store-schema's own name for it: the one row this crate's migration may add in the
 /// writer's open before the first stamp ([`store_schema::keys::CONTIGUOUS_FROM_KEY`]).
 pub const CONTIGUOUS_FROM_KEY: &[u8] = store_schema::keys::CONTIGUOUS_FROM_KEY;
+
+/// [`META_TABLE`] key of the custody column indices the node must hold, `u64 BE` each, at most
+/// [`NUMBER_OF_COLUMNS`](crate::NUMBER_OF_COLUMNS) of them (1,024 bytes). Absent until
+/// [`ColumnWriter::set_custody_columns`](crate::ColumnWriter::set_custody_columns).
+pub const CUSTODY_COLUMNS_KEY: &[u8] = b"custody_columns";
+
+/// [`META_TABLE`] key of the highest slot of a stored block that lacks one of
+/// [`CUSTODY_COLUMNS_KEY`]. Status `earliest_available_slot` is never at or below it
+/// ([`status_claim`](crate::status_claim)). The by-range floor moves past it only when it is
+/// that floor ([`claim_from`](crate::claim_from)). Absent when every stored block holds those
+/// columns, or when the indices are not recorded.
+pub const INCOMPLETE_SLOT_KEY: &[u8] = b"incomplete_slot";
 
 /// How a stored block ties to the stored block before it on its chain, as cl-chain learned when
 /// it stored the block (the parent roots come from the blocks the reference vouched for, through

@@ -674,6 +674,105 @@ fn by_range_cuts_at_a_whole_block_by_count_and_bytes() {
     assert_eq!(served.len(), 4);
 }
 
+/// A stored block that lacks one custody column is not claimed. The claim moves down only
+/// once that column is stored.
+#[test]
+fn a_missing_custody_column_moves_earliest_available_slot_past_it() {
+    use crate::da::custody::{Advertise, Custody, EnrCgc, EnrError};
+    struct NoEnr;
+    impl EnrCgc for NoEnr {
+        fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
+            Ok(())
+        }
+    }
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    Custody::open(
+        Arc::clone(&writer),
+        NoEnr,
+        U256::MAX,
+        Advertise::Custody,
+        10,
+    )
+    .unwrap();
+    let server = ColumnServer::new(
+        Arc::clone(&writer) as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    )
+    .following(following_every_block());
+    put_root(&writer, 10, root(10), BlockLink::Start, &[1]);
+    assert_eq!(server.earliest_available_slot(), Some(11));
+    put_root(&writer, 10, root(10), BlockLink::Start, &CUSTODY);
+    assert_eq!(server.earliest_available_slot(), Some(10));
+}
+
+fn column_server(writer: Arc<ColumnWriter>, chain: Arc<CanonicalChain>) -> ColumnServer {
+    ColumnServer::new(
+        writer as Arc<dyn ColumnStore>,
+        U256::MAX,
+        Arc::new(Fixed),
+        ServeBudget::default(),
+    )
+    .following(chain)
+}
+
+/// Slot 10 is complete and slot 11 lacks a custody column. Status does not claim 11.
+/// The range answer still serves slot 10 and refuses slot 11.
+#[test]
+fn an_above_floor_custody_hole_is_outside_the_status_claim() {
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 10);
+    let server = column_server(Arc::clone(&writer), following_every_block());
+    chain(&writer, &[10], &CUSTODY);
+    put_root(&writer, 11, root(11), BlockLink::Parent(root(10)), &[1]);
+    assert_eq!(server.earliest_available_slot(), Some(10));
+    assert_eq!(server.status_floor(), Ok(12));
+    assert_eq!(
+        keys(&server.by_range(10, 2, &CUSTODY, None).unwrap()),
+        [(10, 1), (10, 47), (10, 87), (10, 102)]
+    );
+    let why = unavailable(server.by_range(11, 1, &CUSTODY, None));
+    assert!(why.contains("lacks requested columns"), "{why}");
+}
+
+/// An incomplete block at the floor claims the next slot. A second incomplete block
+/// above it must not move that claim back onto either hole.
+#[test]
+fn a_second_incomplete_block_does_not_move_the_status_claim_backwards() {
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 10);
+    let server = column_server(Arc::clone(&writer), following_every_block());
+    put_root(&writer, 10, root(10), BlockLink::Start, &[1]);
+    assert_eq!(server.status_floor(), Ok(11));
+    put_root(&writer, 11, root(11), BlockLink::Parent(root(10)), &[1]);
+    assert_eq!(server.status_floor(), Ok(12));
+    let why = unavailable(server.by_range(10, 1, &CUSTODY, None));
+    assert!(!why.contains("below earliest_available_slot"), "{why}");
+}
+
+/// `known_from` can raise the serving floor onto an incomplete slot. Status is taken
+/// after that raise, so the claim moves past the hole.
+#[test]
+fn known_from_does_not_raise_the_status_claim_onto_an_incomplete_slot() {
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 10);
+    chain(&writer, &[10, 11, 12, 13, 14], &CUSTODY);
+    put_root(&writer, 15, root(15), BlockLink::Parent(root(14)), &[1]);
+    let server = column_server(
+        writer,
+        Arc::new(CanonicalChain::fixed(
+            ChainView::new([(15, root(15))]).unwrap(),
+        )),
+    );
+    assert_eq!(server.earliest_available_slot(), Some(15));
+    assert_eq!(server.status_floor(), Ok(16));
+}
+
 /// Lead-b: after a gap the store claims nothing before it, so a range over the gap is
 /// unavailable instead of silently skipping the block it never held.
 #[test]

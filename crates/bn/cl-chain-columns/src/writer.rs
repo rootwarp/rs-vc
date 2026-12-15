@@ -21,8 +21,8 @@ use crate::{
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
         ATTNETS_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, CONTIGUOUS_FROM_KEY,
-        FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE,
-        RETAINED_FROM_KEY, ROOTS_TABLE,
+        CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY,
+        LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
     },
     reader::{
         meta_u64, retained_from, scan_block, stored_link, stored_slot, ColumnReader, CustodyRecord,
@@ -36,9 +36,11 @@ use crate::{
 /// large txn stalls block import while it is open.
 pub const MAX_COLUMNS_PER_TXN: usize = 16;
 
-/// Most rows one finality-prune transaction deletes. Blocks are never split across
-/// transactions, and one block holds at most [`NUMBER_OF_COLUMNS`] rows, so this is a hard cap.
-pub const MAX_ROWS_PER_PRUNE_TXN: u64 = NUMBER_OF_COLUMNS;
+/// Most rows one prune transaction deletes. A block with more rows spans transactions; its
+/// root and link stay until its last row is deleted, so a crash between transactions leaves a
+/// prefix gone and the next prune finishes the block. One background transaction is this many
+/// rows, so an import waits on at most one such chunk.
+pub const MAX_ROWS_PER_PRUNE_TXN: u64 = MAX_COLUMNS_PER_TXN as u64;
 
 /// Most orphan tombstones a writer keeps \[est\]: roots [`ColumnWriter::prune_orphaned`] pruned,
 /// whose late columns [`ColumnWriter::write_columns`] refuses. A tombstone is forgotten once
@@ -171,6 +173,9 @@ pub type BeforeCommit = Box<dyn Fn(u64) + Send + Sync>;
 struct Hooks {
     #[cfg(feature = "test-hooks")]
     before_commit: std::sync::OnceLock<BeforeCommit>,
+    /// Runs at the start of each prune transaction. A test crashes the prune between chunks.
+    #[cfg(feature = "test-hooks")]
+    prune_fault: std::sync::OnceLock<BeforeCommit>,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -184,6 +189,14 @@ impl Hooks {
     fn before_commit(&self, _slot: u64) {
         #[cfg(feature = "test-hooks")]
         if let Some(hook) = self.before_commit.get() {
+            hook(_slot);
+        }
+    }
+
+    /// Runs the prune-fault hook, if one is set. The slot is the one the prune was asked for.
+    fn prune_fault(&self, _slot: u64) {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = self.prune_fault.get() {
             hook(_slot);
         }
     }
@@ -303,6 +316,14 @@ impl ColumnWriter {
     #[cfg(feature = "test-hooks")]
     pub fn set_before_commit(&self, hook: BeforeCommit) {
         let _ = self.hooks.before_commit.set(hook);
+    }
+
+    /// Runs `hook` at the start of each prune transaction, with the slot the prune was asked
+    /// for. Only the first call sets it. A crash-test seam: the hook panics after one chunk has
+    /// committed, and the open transaction aborts.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_prune_fault(&self, hook: BeforeCommit) {
+        let _ = self.hooks.prune_fault.set(hook);
     }
 
     /// Stores `child`'s link as a pending link on `target` in the layout stores wrote before
@@ -498,6 +519,7 @@ impl ColumnWriter {
             let written = self.write_txn(Priority::Background, |txn| {
                 charge_chunk(txn, &self.budget, branch, slot, block_root, chunk)?;
                 write_chunk(txn, slot, block_root, chunk)?;
+                note_coverage(txn, slot, block_root)?;
                 if i == 0 {
                     write_link(txn, slot, block_root, link, &mut orphans.pending)?;
                 }
@@ -516,10 +538,10 @@ impl ColumnWriter {
         })
     }
 
-    /// Reorg pruning: removes every column of each orphaned block root, one write transaction
-    /// per block (at most [`NUMBER_OF_COLUMNS`] rows), yielding between blocks, and leaves a
-    /// tombstone for each root, stored or not: [`Self::write_columns`] refuses the root from
-    /// then on ([`Error::RootOrphaned`]), so columns still in flight cannot bring it back. The
+    /// Reorg pruning: removes every column of each orphaned block root, at most
+    /// [`MAX_ROWS_PER_PRUNE_TXN`] rows per write transaction, yielding between transactions,
+    /// and leaves a tombstone for each root, stored or not: [`Self::write_columns`] refuses
+    /// the root from then on ([`Error::RootOrphaned`]), so columns still in flight cannot bring it back. The
     /// tombstone is laid before the root's rows are removed, so it stands even if that fails.
     /// An orphaned root stays orphaned until finality covers its slot ([`MAX_ORPHANED_ROOTS`]):
     /// a reorg back to it does not re-admit its columns. Unknown roots have no rows to remove.
@@ -531,24 +553,30 @@ impl ColumnWriter {
                 thread::yield_now();
             }
             orphans.insert(*block_root, None);
-            let removed = self.write_txn(Priority::Background, |txn| {
-                Ok(match prune_block(txn, &self.budget, block_root)? {
-                    Some(removed) => Commit::Yes(Some(removed)),
-                    None => Commit::No(None),
-                })
-            })?;
-            if let Some((slot, columns)) = removed {
-                orphans.insert(*block_root, Some(slot));
-                report.columns += columns;
-                report.blocks += 1;
+            loop {
+                let removed = self.write_txn(Priority::Background, |txn| {
+                    self.hooks.prune_fault(0);
+                    Ok(match delete_chunk(txn, &self.budget, block_root)? {
+                        Some(removed) => Commit::Yes(Some(removed)),
+                        None => Commit::No(None),
+                    })
+                })?;
+                let Some(removed) = removed else { break };
+                orphans.insert(*block_root, Some(removed.slot));
+                report.columns += removed.columns;
+                if removed.done {
+                    report.blocks += 1;
+                    break;
+                }
+                thread::yield_now();
             }
         }
         Ok(report)
     }
 
     /// Finality and retention at once: removes every column at or below `finalized_slot`,
-    /// whole blocks at a time and at most [`MAX_ROWS_PER_PRUNE_TXN`] rows per write
-    /// transaction, yielding between transactions. The first transaction also raises the
+    /// at most [`MAX_ROWS_PER_PRUNE_TXN`] rows per write transaction, yielding between
+    /// transactions. A block with more rows spans transactions. The first transaction also raises the
     /// finalized-slot watermark to `finalized_slot` and the retained-from slot to the slot after
     /// it (neither lowers), after which [`Self::write_columns`] refuses those slots. A store that
     /// keeps finalized columns for their retention window uses [`Self::finalize`] and
@@ -558,10 +586,13 @@ impl ColumnWriter {
         let mut report = PruneReport::default();
         loop {
             let (batch, more) = self.write_txn(Priority::Background, |txn| {
+                self.hooks.prune_fault(finalized_slot);
                 let kept = raise_retained(txn, finalized_slot.saturating_add(1))?;
                 let advanced = raise_watermark(txn, &self.budget, finalized_slot)? || kept;
                 let (batch, more) = prune_finalized_batch(txn, &self.budget, finalized_slot)?;
-                Ok(if advanced || batch.blocks > 0 {
+                // A chunk that is not the block's last still deletes rows: `blocks` stays 0
+                // until the root goes, and that chunk must commit or the next one repeats it.
+                Ok(if advanced || batch.columns > 0 || batch.blocks > 0 {
                     Commit::Yes((batch, more))
                 } else {
                     Commit::No((batch, more))
@@ -588,8 +619,8 @@ impl ColumnWriter {
     ///
     /// - a block on that chain stays: its columns are kept for their retention window
     ///   ([`Self::prune_before`]);
-    /// - a block off it goes, one write transaction per block, if the chain is known down to
-    ///   the block's slot: the block is at or above `known_from`, or the links lead down to the
+    /// - a block off it goes, in chunks of at most [`MAX_ROWS_PER_PRUNE_TXN`] rows, if the
+    ///   chain is known down to the block's slot: the block is at or above `known_from`, or the links lead down to the
     ///   watermark, or to a [`BlockLink::Start`] or a parent that retention pruned, below which
     ///   the store holds no block of the chain;
     /// - a block below a link that breaks the chain ([`BlockLink::Gap`],
@@ -639,15 +670,21 @@ impl ColumnWriter {
             if i > 0 {
                 thread::yield_now();
             }
-            let removed = self.write_txn(Priority::Background, |txn| {
-                Ok(match prune_block(txn, &self.budget, &block.block_root)? {
-                    Some(removed) => Commit::Yes(Some(removed)),
-                    None => Commit::No(None),
-                })
-            })?;
-            if let Some((_, columns)) = removed {
-                report.columns += columns;
-                report.blocks += 1;
+            loop {
+                let removed = self.write_txn(Priority::Background, |txn| {
+                    self.hooks.prune_fault(finalized_slot);
+                    Ok(match delete_chunk(txn, &self.budget, &block.block_root)? {
+                        Some(removed) => Commit::Yes(Some(removed)),
+                        None => Commit::No(None),
+                    })
+                })?;
+                let Some(removed) = removed else { break };
+                report.columns += removed.columns;
+                if removed.done {
+                    report.blocks += 1;
+                    break;
+                }
+                thread::yield_now();
             }
         }
         self.write_txn(Priority::Background, |txn| {
@@ -663,9 +700,10 @@ impl ColumnWriter {
         Ok(report)
     }
 
-    /// Retention pruning: removes every column below `slot`, finalized or not, whole blocks at
-    /// a time and at most [`MAX_ROWS_PER_PRUNE_TXN`] rows per write transaction, yielding
-    /// between transactions. The first transaction raises the retained-from slot to `slot` (it
+    /// Retention pruning: removes every column below `slot`, finalized or not, at most
+    /// [`MAX_ROWS_PER_PRUNE_TXN`] rows per write transaction, yielding between transactions.
+    /// A block with more rows spans transactions. The first transaction raises the retained-from
+    /// slot to `slot` (it
     /// never lowers), so a reader never sees a pruned column claimed. A `slot` at or below the
     /// retained-from slot does nothing.
     pub fn prune_before(&self, slot: u64) -> Result<PruneReport> {
@@ -676,9 +714,12 @@ impl ColumnWriter {
         };
         loop {
             let (batch, more) = self.write_txn(Priority::Background, |txn| {
+                self.hooks.prune_fault(slot);
                 let advanced = raise_retained(txn, slot)?;
                 let (batch, more) = prune_finalized_batch(txn, &self.budget, last)?;
-                Ok(if advanced || batch.blocks > 0 {
+                // A chunk that is not the block's last still deletes rows: `blocks` stays 0
+                // until the root goes, and that chunk must commit or the next one repeats it.
+                Ok(if advanced || batch.columns > 0 || batch.blocks > 0 {
                     Commit::Yes((batch, more))
                 } else {
                     Commit::No((batch, more))
@@ -772,6 +813,17 @@ impl ColumnWriter {
             ] {
                 txn.put(&meta, key, value.to_be_bytes(), WriteFlags::UPSERT)?;
             }
+            Ok(Commit::Yes(()))
+        })
+    }
+
+    /// Records the custody column indices the node must hold, and the highest slot that lacks
+    /// one of them ([`ColumnReader::incomplete_slot`]). An empty list clears both. Indices must
+    /// be below [`NUMBER_OF_COLUMNS`] and unique. Runs at import priority.
+    pub fn set_custody_columns(&self, indices: &[u64]) -> Result<()> {
+        let stored = checked_indices(indices)?;
+        self.write_txn(Priority::Import, |txn| {
+            write_custody_columns(txn, &stored)?;
             Ok(Commit::Yes(()))
         })
     }
@@ -1154,62 +1206,209 @@ fn del_link(txn: &RwTxn<'_>, block_root: &BlockRoot) -> Result<()> {
     }
 }
 
-/// Removes one block's columns and its root entry, released from the budget if above the
-/// watermark; returns its slot and the number of columns removed, `None` if the block is not
-/// stored.
-fn prune_block(
-    txn: &RwTxn<'_>,
-    budget: &Budget,
-    block_root: &BlockRoot,
-) -> Result<Option<(u64, u64)>> {
+/// One prune chunk of a block: at most [`MAX_ROWS_PER_PRUNE_TXN`] columns, released in this
+/// transaction. `done` once the root and the link are gone with the last column.
+struct Chunk {
+    slot: u64,
+    columns: u64,
+    done: bool,
+}
+
+/// Deletes at most [`MAX_ROWS_PER_PRUNE_TXN`] columns of `block_root`. `None` if it is not
+/// stored. The root and the link stay while a column remains.
+fn delete_chunk(txn: &RwTxn<'_>, budget: &Budget, block_root: &BlockRoot) -> Result<Option<Chunk>> {
     let Some(slot) = stored_slot(txn, block_root)? else {
         return Ok(None);
     };
-    let columns = txn.open_table(Some(COLUMNS_TABLE))?;
-    let rows = scan_block::<_, ObjectLength>(txn, &columns, &block_prefix(slot, block_root))?;
-    release_rows(txn, budget, slot, &rows)?;
-    for (key, _) in &rows {
-        txn.del(&columns, key, None)?;
-    }
-    let roots = txn.open_table(Some(ROOTS_TABLE))?;
-    txn.del(&roots, block_root, None)?;
-    del_link(txn, block_root)?;
-    Ok(Some((slot, rows.len() as u64)))
+    let (take, done) = {
+        let columns = txn.open_table(Some(COLUMNS_TABLE))?;
+        let rows = scan_block::<_, ObjectLength>(txn, &columns, &block_prefix(slot, block_root))?;
+        let take = rows.len().min(MAX_ROWS_PER_PRUNE_TXN as usize);
+        let chunk = &rows[..take];
+        release_rows(txn, budget, slot, chunk)?;
+        for (key, _) in chunk {
+            txn.del(&columns, key, None)?;
+        }
+        let done = take == rows.len();
+        if done {
+            let roots = txn.open_table(Some(ROOTS_TABLE))?;
+            txn.del(&roots, block_root, None)?;
+            del_link(txn, block_root)?;
+        }
+        (take, done)
+    };
+    note_coverage(txn, slot, block_root)?;
+    Ok(Some(Chunk { slot, columns: take as u64, done }))
 }
 
-/// One finality-prune transaction. Rows are deleted from the start of the key space, so the
-/// table's first row is always the next candidate; those above the watermark are released from
-/// the budget. Returns whether finalized rows remain.
+/// The first column key, when the table holds one.
+fn first_column_key(txn: &RwTxn<'_>) -> Result<Option<Vec<u8>>> {
+    let columns = txn.open_table(Some(COLUMNS_TABLE))?;
+    Ok(txn.cursor(&columns)?.first::<Vec<u8>, ()>()?.map(|(key, ())| key))
+}
+
+/// One retention or finality-prune transaction: at most [`MAX_ROWS_PER_PRUNE_TXN`] rows of the
+/// first block at or below `finalized_slot`. Returns whether rows at or below it remain.
 fn prune_finalized_batch(
     txn: &RwTxn<'_>,
     budget: &Budget,
     finalized_slot: u64,
 ) -> Result<(PruneReport, bool)> {
+    let Some(key) = first_column_key(txn)? else {
+        return Ok((PruneReport::default(), false));
+    };
+    let (slot, block_root, _) =
+        decode_column_key(&key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })?;
+    if slot > finalized_slot {
+        return Ok((PruneReport::default(), false));
+    }
+    let Some(chunk) = delete_chunk(txn, budget, &block_root)? else {
+        return Ok((PruneReport::default(), false));
+    };
+    let report = PruneReport { columns: chunk.columns, blocks: u64::from(chunk.done) };
+    if !chunk.done {
+        return Ok((report, true));
+    }
+    let more = match first_column_key(txn)? {
+        Some(key) => {
+            let (slot, ..) =
+                decode_column_key(&key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })?;
+            slot <= finalized_slot
+        }
+        None => false,
+    };
+    Ok((report, more))
+}
+
+/// The custody indices `txn` holds. Empty when they were never recorded. A value that is not a
+/// list of `u64 BE` within [`NUMBER_OF_COLUMNS`] is [`Error::Corrupt`].
+fn read_custody_columns(txn: &impl ReadTxn) -> Result<Vec<u64>> {
+    let meta = txn.open_table(Some(META_TABLE))?;
+    let Some(bytes) = txn.get::<Vec<u8>>(&meta, CUSTODY_COLUMNS_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    if bytes.is_empty() || !rest.is_empty() || chunks.len() > NUMBER_OF_COLUMNS as usize {
+        return Err(Error::Corrupt { table: META_TABLE });
+    }
+    Ok(chunks.iter().map(|chunk| u64::from_be_bytes(*chunk)).collect())
+}
+
+/// Rejects an index past [`NUMBER_OF_COLUMNS`] or a duplicate, and returns the list to store.
+fn checked_indices(indices: &[u64]) -> Result<Vec<u64>> {
+    if indices.len() > NUMBER_OF_COLUMNS as usize {
+        return Err(Error::TooManyColumns { len: indices.len() });
+    }
+    let mut seen = [false; NUMBER_OF_COLUMNS as usize];
+    for &index in indices {
+        let slot = usize::try_from(index)
+            .ok()
+            .and_then(|i| seen.get_mut(i))
+            .ok_or(Error::ColumnIndexOutOfRange { index })?;
+        if std::mem::replace(slot, true) {
+            return Err(Error::DuplicateColumn { index });
+        }
+    }
+    Ok(indices.to_vec())
+}
+
+/// Stores `indices` and recomputes [`INCOMPLETE_SLOT_KEY`]. An empty list clears both.
+fn write_custody_columns(txn: &RwTxn<'_>, indices: &[u64]) -> Result<()> {
+    if indices.is_empty() {
+        del_meta(txn, CUSTODY_COLUMNS_KEY)?;
+        del_meta(txn, INCOMPLETE_SLOT_KEY)?;
+        return Ok(());
+    }
+    {
+        let meta = txn.open_table(Some(META_TABLE))?;
+        let mut bytes = Vec::with_capacity(indices.len() * 8);
+        for index in indices {
+            bytes.extend(index.to_be_bytes());
+        }
+        txn.put(&meta, CUSTODY_COLUMNS_KEY, bytes, WriteFlags::UPSERT)?;
+    }
+    match highest_incomplete(txn, indices)? {
+        Some(slot) => put_meta_u64(txn, INCOMPLETE_SLOT_KEY, slot)?,
+        None => del_meta(txn, INCOMPLETE_SLOT_KEY)?,
+    }
+    Ok(())
+}
+
+/// Moves [`INCOMPLETE_SLOT_KEY`] for the block `root` at `slot` after a write or a prune of it.
+/// Does nothing until custody columns are recorded.
+fn note_coverage(txn: &RwTxn<'_>, slot: u64, root: &BlockRoot) -> Result<()> {
+    let required = read_custody_columns(txn)?;
+    if required.is_empty() {
+        return Ok(());
+    }
+    let present = stored_slot(txn, root)?.is_some();
+    let complete = present && covers(txn, slot, root, &required)?;
+    let current = meta_u64(txn, INCOMPLETE_SLOT_KEY)?;
+    if present && !complete {
+        let next = current.map_or(slot, |held| held.max(slot));
+        if current != Some(next) {
+            put_meta_u64(txn, INCOMPLETE_SLOT_KEY, next)?;
+        }
+        return Ok(());
+    }
+    if current == Some(slot) {
+        match highest_incomplete(txn, &required)? {
+            Some(found) => put_meta_u64(txn, INCOMPLETE_SLOT_KEY, found)?,
+            None => del_meta(txn, INCOMPLETE_SLOT_KEY)?,
+        }
+    }
+    Ok(())
+}
+
+/// Whether `root` at `slot` holds every index in `required`.
+fn covers(txn: &impl ReadTxn, slot: u64, root: &BlockRoot, required: &[u64]) -> Result<bool> {
     let columns = txn.open_table(Some(COLUMNS_TABLE))?;
+    let rows = scan_block::<_, ObjectLength>(txn, &columns, &block_prefix(slot, root))?;
+    let mut have = [false; NUMBER_OF_COLUMNS as usize];
+    for (key, _) in &rows {
+        let (_, _, index) =
+            decode_column_key(key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })?;
+        if let Some(flag) = usize::try_from(index).ok().and_then(|i| have.get_mut(i)) {
+            *flag = true;
+        }
+    }
+    Ok(required.iter().all(|index| {
+        usize::try_from(*index).ok().and_then(|i| have.get(i).copied()).unwrap_or(false)
+    }))
+}
+
+/// The highest slot of a stored block that lacks one of `required`.
+fn highest_incomplete(txn: &impl ReadTxn, required: &[u64]) -> Result<Option<u64>> {
     let roots = txn.open_table(Some(ROOTS_TABLE))?;
-    let mut report = PruneReport::default();
-    loop {
-        let Some((key, ())) = txn.cursor(&columns)?.first::<Vec<u8>, ()>()? else {
-            return Ok((report, false));
-        };
-        let (slot, block_root, _) =
-            decode_column_key(&key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })?;
-        if slot > finalized_slot {
-            return Ok((report, false));
+    let mut cursor = txn.cursor(&roots)?;
+    let mut max = None;
+    let mut row = cursor.first::<Vec<u8>, [u8; 8]>()?;
+    while let Some((root_bytes, slot_bytes)) = row {
+        if root_bytes.len() != 32 {
+            return Err(Error::Corrupt { table: ROOTS_TABLE });
         }
-        let rows = scan_block::<_, ObjectLength>(txn, &columns, &block_prefix(slot, &block_root))?;
-        let rows_len = rows.len() as u64;
-        if report.columns > 0 && report.columns + rows_len > MAX_ROWS_PER_PRUNE_TXN {
-            return Ok((report, true));
+        let mut root = [0u8; 32];
+        root.copy_from_slice(&root_bytes);
+        let slot = u64::from_be_bytes(slot_bytes);
+        if !covers(txn, slot, &root, required)? {
+            max = Some(max.map_or(slot, |held: u64| held.max(slot)));
         }
-        release_rows(txn, budget, slot, &rows)?;
-        for (key, _) in &rows {
-            txn.del(&columns, key, None)?;
-        }
-        txn.del(&roots, block_root, None)?;
-        del_link(txn, &block_root)?;
-        report.columns += rows_len;
-        report.blocks += 1;
+        row = cursor.next::<Vec<u8>, [u8; 8]>()?;
+    }
+    Ok(max)
+}
+
+fn put_meta_u64(txn: &RwTxn<'_>, key: &[u8], value: u64) -> Result<()> {
+    let meta = txn.open_table(Some(META_TABLE))?;
+    txn.put(&meta, key, value.to_be_bytes(), WriteFlags::UPSERT)?;
+    Ok(())
+}
+
+fn del_meta(txn: &RwTxn<'_>, key: &[u8]) -> Result<()> {
+    let meta = txn.open_table(Some(META_TABLE))?;
+    match txn.del(&meta, key, None) {
+        Ok(_) | Err(libmdbx::Error::NotFound) => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -2265,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn finality_prune_deletes_whole_blocks_in_bounded_transactions() {
+    fn finality_prune_deletes_at_most_sixteen_rows_per_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
         let all: Vec<u64> = (0..NUMBER_OF_COLUMNS).collect();
@@ -2279,8 +2478,9 @@ mod tests {
         let before = writer.rw_txns_committed();
         let pruned = writer.prune_finalized(23).unwrap();
         assert_eq!(pruned, PruneReport { columns: 3 * 128 + 100, blocks: 23 });
-        // Three full blocks, one txn each; the twenty 5-column blocks fit in one more.
-        assert_eq!(writer.rw_txns_committed() - before, 4);
+        // Three full blocks take eight transactions each (128 / 16). Each of the twenty
+        // 5-column blocks takes one. The watermark rises inside the first of those.
+        assert_eq!(writer.rw_txns_committed() - before, 3 * 8 + 20);
         assert_eq!(writer.reader().column_count().unwrap(), 0);
         assert_eq!(writer.reader().block_count().unwrap(), 0);
     }

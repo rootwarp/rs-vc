@@ -37,7 +37,11 @@
 //!   a gap, it is that slot (`fulu/validator.md` L173–175: "the `earliest_available_slot` field
 //!   … SHOULD reflect the slot at which the `custody_group_count` was updated"), and the Status
 //!   says so ([`crate::probe::StatusProvider::serving_columns`], [`ColumnServer::status_floor`]:
-//!   with nothing stored yet, the higher of `cgc_set_slot` and the retained-from slot).
+//!   with nothing stored yet, the higher of `cgc_set_slot` and the retained-from slot). A stored
+//!   block that lacks a custody column moves Status past that slot
+//!   ([`cl_chain_columns::status_claim`]), including a hole above this range floor and a raise
+//!   from the known chain onto that hole. The range floor stays, so a complete block before the
+//!   hole is still served.
 //! - **Within `data_column_serve_range`**: `[max(current_epoch -
 //!   MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH), current_epoch]` by the wall
 //!   clock (L647–651, [`ServeClock`]).
@@ -131,7 +135,9 @@ use crate::probe::{
     earliest_servable_slot, Canonical, CanonicalChain, ChainView, ProbeChain, ProbeError,
     ReferenceApi, Root, StatusProvider,
 };
-use cl_chain_columns::{BlockLink, ColumnReader, ColumnWriter, RangeBudget, Snapshot};
+use cl_chain_columns::{
+    claim_from, status_claim, BlockLink, ColumnReader, ColumnWriter, RangeBudget, Snapshot,
+};
 use consensus_types::das;
 use consensus_types::primitives::{Slot, U256};
 use ethswarm_proto::chain as pb;
@@ -788,12 +794,14 @@ impl ColumnServer {
             Some(record) => {
                 let custody = das::custody_columns(self.node_id, record.cgc)
                     .map_err(|e| Refusal::Store(format!("custody: {e:?}")))?;
-                let earliest = earliest_servable_slot(
+                let floor = earliest_servable_slot(
                     reader.first_stored_slot()?,
                     reader.retained_from()?,
                     record.cgc_set_slot,
                     reader.contiguous_from()?,
                 );
+                // The floor slot is not claimed while a stored block there lacks a custody column.
+                let earliest = claim_from(floor, reader.incomplete_slot()?);
                 // A block between the finalized slot and the first block of the chain known
                 // has no known place: a range from there would be refused, so it is not claimed.
                 // While the chain is unknown, the first slot of the last view still holds.
@@ -825,10 +833,14 @@ impl ColumnServer {
         })
     }
 
-    /// The Status `earliest_available_slot`: [`Self::earliest_available_slot`] once a column
-    /// is stored; before that the slot the store serves from at the earliest, the higher of
-    /// `cgc_set_slot` and the retained-from slot. Never below what
-    /// [`columns_by_range`] serves from, so a peer asking from there is never refused for it.
+    /// The Status `earliest_available_slot`: [`status_claim`] of
+    /// [`Self::earliest_available_slot`] and the highest incomplete slot, so it is never at or
+    /// below a stored block that lacks a custody column. The known-chain raise is already in
+    /// that serving floor, and this claim is applied after it. Before anything is stored, the
+    /// higher of `cgc_set_slot` and the retained-from slot. Never below what
+    /// [`columns_by_range`] serves from, so a peer asking from the Status slot is never refused
+    /// for being below the range floor. A range may still serve a complete block before a hole
+    /// that Status has moved past.
     ///
     /// # Errors
     ///
@@ -836,7 +848,8 @@ impl ColumnServer {
     pub fn status_floor(&self) -> Result<Slot, String> {
         let snapshot = self.store.reader().snapshot().map_err(|e| e.to_string())?;
         let view = self.view_in(&snapshot).map_err(|e| e.to_string())?;
-        if let Some(earliest) = view.earliest {
+        let incomplete = snapshot.incomplete_slot().map_err(|e| e.to_string())?;
+        if let Some(earliest) = status_claim(view.earliest, incomplete) {
             return Ok(earliest);
         }
         let record = snapshot

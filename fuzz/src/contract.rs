@@ -56,10 +56,11 @@
 //!   at its index, if and only if the sidecar passed every check before KZG;
 //! - the store holds exactly the copies the contract accepted, the last one per
 //!   `(root, index)`;
-//! - the store's chain links, first stored slot, contiguous-from slot and finalized watermark
-//!   are the harness's own model of them ([`Links`]): the link walk and the writer's link rules
-//!   written out on their own, from the accepted writes alone. A stored sidecar's write is in
-//!   once nothing is queued, but the writer thread's settle step after it runs later: the
+//! - the store's chain links, first stored slot, contiguous-from slot, finalized watermark and
+//!   highest incomplete slot are the harness's own model of them ([`Links`]): the link walk and
+//!   the writer's link rules written out on their own, from the accepted writes alone. A stored
+//!   sidecar's write is in once nothing is queued, but the writer thread's settle step after it
+//!   runs later: the
 //!   harness waits for it (the store's links go from the write's to the settle step's, and to
 //!   nothing else) and never settles for the writer, so a writer that skips or botches its own
 //!   settle step fails here. Every wait on the writer thread, for the queue to drain and for a
@@ -75,9 +76,11 @@
 //! - **a sidecar the contract rejected never appears in a response**: every sidecar served was
 //!   accepted earlier, and is the copy stored last for its `(root, index)`;
 //! - `earliest_available_slot` is the harness's ([`Links::earliest`]: the first stored slot,
-//!   the slot after the finalized watermark, `cgc_set_slot` and the contiguous-from slot, all
-//!   from the model), the server reports exactly that, and every expectation below uses the
-//!   harness's value, never the server's;
+//!   the slot after the finalized watermark, `cgc_set_slot` and the contiguous-from slot, then
+//!   the slot after the highest incomplete stored block when that block is the floor or below
+//!   it; a hole above the floor does not raise it), written from the model's own fields, the
+//!   server reports exactly that, and every expectation below uses the harness's value, never
+//!   the server's;
 //! - a request is refused `1: InvalidRequest` exactly when cl-chain's bounds refuse it
 //!   (`range_request_bounds`, `root_request_bounds`), which agree with the spec rule and with
 //!   cl-p2p's admission check;
@@ -873,6 +876,9 @@ struct Links {
     contiguous_from: Option<u64>,
     /// The finalized-slot watermark: nothing finalizes in this harness.
     finalized: Option<u64>,
+    /// The highest slot of a stored block that lacks one of [`CUSTODY`]. `None` when every
+    /// stored block holds them, or nothing is stored.
+    incomplete: Option<u64>,
 }
 
 impl Links {
@@ -952,17 +958,26 @@ impl Links {
         self.contiguous_from = Some(self.contiguous_from.map_or(slot, |c| c.max(slot)));
     }
 
-    /// `earliest_available_slot` (`cl_chain::reqresp`, `# What is served`): the highest of the
-    /// first stored slot, the slot after the finalized watermark, `cgc_set_slot` and the
-    /// contiguous-from slot; `None` while nothing is stored.
+    /// `earliest_available_slot` (`cl_chain::reqresp`, `# What is served`): the by-range floor.
+    /// The highest of the first stored slot, the slot after the finalized watermark,
+    /// `cgc_set_slot` and the contiguous-from slot. When the highest incomplete stored block
+    /// is that floor or below it, the claim moves to the slot after the block: a range from
+    /// there would start on a block that is not fully held. A hole above the floor does not
+    /// raise it, so a complete block before that hole stays served. Status v2, which moves
+    /// past every incomplete slot, is not this value. `None` while nothing is stored.
+    ///
+    /// The rule is written here from this model's fields. It does not call the store.
     fn earliest(&self) -> Option<u64> {
         let after_finalized = self.finalized.map_or(0, |f| f.saturating_add(1));
-        Some(
-            self.first_stored?
-                .max(after_finalized)
-                .max(cgc_set_slot())
-                .max(self.contiguous_from.unwrap_or(0)),
-        )
+        let floor = self
+            .first_stored?
+            .max(after_finalized)
+            .max(cgc_set_slot())
+            .max(self.contiguous_from.unwrap_or(0));
+        Some(match self.incomplete {
+            Some(slot) if slot <= floor => floor.max(slot.saturating_add(1)),
+            _ => floor,
+        })
     }
 
     /// The chain a range answer follows among the stored blocks `read` (in `(slot, root)`
@@ -1015,6 +1030,7 @@ fn observe(writer: &ColumnWriter) -> Links {
             .contiguous_from()
             .expect("the contiguous-from slot"),
         finalized: snapshot.finalized_slot().expect("the finalized watermark"),
+        incomplete: snapshot.incomplete_slot().expect("the incomplete slot"),
     }
 }
 
@@ -1027,9 +1043,29 @@ impl Model {
         self.accepted.insert(ssz.clone());
         self.stored.insert((block.root, index), ssz);
         self.links.write(b);
+        self.links.incomplete = self.highest_incomplete();
         let written = self.links.clone();
         self.links.settle(block.slot);
         written
+    }
+
+    /// The highest slot of a stored block that does not hold every [`CUSTODY`] column, as
+    /// `cl_chain_columns` records it after a write. Custody is [`CUSTODY`] for this harness:
+    /// the probe records those indices before the first sidecar.
+    fn highest_incomplete(&self) -> Option<u64> {
+        let blocks = known_blocks();
+        self.links
+            .by_block
+            .keys()
+            .copied()
+            .filter(|&b| {
+                let root = blocks[b].root;
+                !CUSTODY
+                    .iter()
+                    .all(|&index| self.stored.contains_key(&(root, index)))
+            })
+            .map(|b| blocks[b].slot)
+            .max()
     }
 
     /// Whether block `b` holds every column of `wanted`.
@@ -1803,9 +1839,21 @@ mod tests {
         }
     }
 
+    /// Column 47 of block A is KZG-valid and stored. Column 87 of the same block is KZG-invalid
+    /// and never stored. A then holds one column of [`CUSTODY`] (`1, 47, 87, 102`), and that
+    /// block is the by-range floor, so the claim moves to the slot after A: a range from A's
+    /// slot would start on a block that is not fully held. A hole above a complete floor does
+    /// not move this claim (see
+    /// [`a_range_ends_before_a_partial_block_and_never_jumps_past_it`]). Both ranges start on A,
+    /// so both are `ResourceUnavailable`, and the by-root request leaves A out.
     #[test]
-    fn a_valid_sidecar_is_stored_and_served_an_invalid_one_never() {
+    fn a_partial_custody_block_is_not_claimed_and_an_invalid_sidecar_is_never_stored() {
         let a = &known_blocks()[1];
+        let only_47 = model_of(&[(1, &[47])]);
+        assert_eq!(only_47.links.incomplete, Some(a.slot));
+        assert_eq!(only_47.links.earliest(), Some(a.slot + 1));
+        assert_eq!(only_47.expected_range(a.slot, 1, &[47]), UNAVAILABLE);
+        assert!(only_47.expected_by_root(&[(a.root, vec![47])]).is_empty());
         let mut input = Vec::new();
         input.extend(spec(1, 47, KZG_VALID).bytes());
         input.extend(spec(1, 87, KZG_INVALID).bytes());
@@ -1836,9 +1884,9 @@ mod tests {
             [
                 Event::Gossip(Some(Ok(()))),
                 Event::Gossip(Some(Err(Drop::KzgInvalid))),
-                Event::Answer(Some(Answer::Sidecars(vec![(a.slot, a.root, 47)]))),
-                Event::Answer(Some(Answer::Refused(ErrorCode::ResourceUnavailable))),
-                Event::Answer(Some(Answer::Sidecars(vec![(a.slot, a.root, 47)]))),
+                Event::Answer(Some(UNAVAILABLE)),
+                Event::Answer(Some(UNAVAILABLE)),
+                Event::Answer(Some(Answer::Sidecars(Vec::new()))),
             ]
         );
     }
@@ -1868,8 +1916,11 @@ mod tests {
     #[test]
     fn a_range_ends_before_a_partial_block_and_never_jumps_past_it() {
         let blocks = known_blocks();
-        // A whole, B with two columns of four, D whole.
+        // A whole, B with two columns of four, D whole. B is above the floor, so the by-range
+        // claim stays at A. Status would move past B; a range from A still serves A.
         let model = model_of(&[(1, &CUSTODY), (2, &[1, 47]), (4, &CUSTODY)]);
+        assert_eq!(model.links.incomplete, Some(blocks[2].slot));
+        assert_eq!(model.links.earliest(), Some(blocks[1].slot));
         assert_eq!(model.links.by_block[&4], BlockLink::Parent(blocks[2].root));
         assert_eq!(
             model.expected_range(blocks[1].slot, 8, &CUSTODY),

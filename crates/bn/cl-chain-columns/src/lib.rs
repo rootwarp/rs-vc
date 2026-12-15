@@ -14,7 +14,10 @@
 //!   at or below it, from the contiguous-from slot on, is on that chain, and later writes at or
 //!   below it are refused. [`ColumnWriter::prune_before`] removes every column
 //!   below a slot (out of the retention window) and raises the retained-from slot
-//!   ([`ColumnReader::retained_from`]), from which the store may claim to serve.
+//!   ([`ColumnReader::retained_from`]), from which the store may claim to serve. A prune
+//!   transaction deletes at most [`MAX_ROWS_PER_PRUNE_TXN`] rows. The root and the link of a
+//!   block stay until its last row is gone, and the bytes leave the disk budget in that same
+//!   transaction.
 //!   [`ColumnWriter::prune_finalized`] does both at once: everything at or below the finalized
 //!   slot. [`ColumnWriter::prune_orphaned`] removes every column of orphaned block roots and
 //!   leaves a tombstone, so later writes of those roots are refused too.
@@ -42,7 +45,11 @@
 //! - **Custody.** The node's custody record lives in the same env for now
 //!   ([`ColumnWriter::set_custody`], [`ColumnReader::custody`]): the custody group count, which
 //!   never decreases ([`Error::CgcDecrease`]), the slot it was set at, the MetaData
-//!   `seq_number` and the count advertised to peers, written in one transaction.
+//!   `seq_number` and the count advertised to peers, written in one transaction. The custody
+//!   column indices ([`ColumnWriter::set_custody_columns`]) and the highest slot that lacks one
+//!   ([`ColumnReader::incomplete_slot`]) live in the same table. [`claim_from`] is the by-range
+//!   floor: it moves past that slot only when the other watermarks would claim it. [`status_claim`]
+//!   is Status v2, and is never at or below it.
 //! - **Single writer.** [`ColumnWriter::open`] holds an OS-level writer guard, so there is at
 //!   most one writer per env across all processes. `EAGAIN`/`EWOULDBLOCK` from that lock is
 //!   retried for about a second ([`WRITER_LOCK_ATTEMPTS`], [`WRITER_LOCK_RETRY_INTERVAL`]); a
@@ -77,7 +84,8 @@ pub use env::{
 pub use error::{Error, Result};
 pub use keys::{BlockLink, BlockRoot};
 pub use reader::{
-    ColumnReader, CustodyRecord, RangeBlock, RangeBudget, RangeColumn, RangeRead, Snapshot,
+    claim_from, status_claim, ColumnReader, CustodyRecord, RangeBlock, RangeBudget, RangeColumn,
+    RangeRead, Snapshot,
 };
 #[cfg(feature = "test-hooks")]
 pub use writer::BeforeCommit;

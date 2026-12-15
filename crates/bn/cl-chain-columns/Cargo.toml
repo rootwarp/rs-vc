@@ -12,7 +12,8 @@ workspace = true
 [features]
 # Seams for tests only: `ColumnWriter::set_before_commit`, a hook that runs in every column
 # write transaction after its puts and before its commit, so a test can kill the writer
-# mid-write; `ColumnWriter::put_legacy_pending_link`, a link row in the layout stores wrote
+# mid-write; `ColumnWriter::set_prune_fault`, a hook at the start of each prune transaction,
+# so a test can crash a prune between chunks; `ColumnWriter::put_legacy_pending_link`, a link row in the layout stores wrote
 # before, for a reader of an env not migrated yet; and `ColumnWriter::open_seeded` /
 # `seed_stamp`, a store's first stamp, since no column or custody write commits before one.
 # Only dev-dependencies enable it (this crate's own, cl-chain's and cl-p2p's),

@@ -12,7 +12,7 @@
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// Consecutive import txns admitted while a background txn waits, before that one goes. One
-/// background txn is at most one 16-column chunk or one 128-row prune.
+/// background txn is at most one 16-column chunk or one 16-row prune.
 pub(crate) const MAX_IMPORT_BURST: usize = 4;
 
 /// Who is asking for the env's write txn.
