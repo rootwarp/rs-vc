@@ -79,6 +79,7 @@
 //! chunk refused) gets `2: ServerError` if nothing went out, else a clean end. The unused
 //! booked tokens go back when the writer returns `Ok`; a failed write refunds nothing.
 
+use super::by_range::RangeRequest;
 use super::by_root::{
     block_fits, BlockAnswerError, BlocksCheck, BlocksRequest, ColumnsCheck, ColumnsError,
     ColumnsRequest, BLOCK_UNIT,
@@ -224,7 +225,8 @@ where
 /// [`RpcRequest::Columns`] does not use this limit: all of them share
 /// [`MAX_COLUMN_BYTES`](super::by_root::MAX_COLUMN_BYTES). [`RpcRequest::Blocks`] does not
 /// either: all of them share [`MAX_BLOCK_BYTES`](super::by_root::MAX_BLOCK_BYTES), where the
-/// sum of the three is.
+/// sum of the three is. [`RpcRequest::Range`] does use it, and also refuses one block whose
+/// declared length does not fit [`BLOCK_UNIT`].
 pub const MAX_RESPONSE_BYTES: usize = 256 << 20;
 
 /// Heap one transaction of a Fulu block adds once decoded beyond its SSZ bytes: a 24-byte list
@@ -277,6 +279,8 @@ struct Budget {
     used: usize,
     columns: Option<ColumnsCheck>,
     blocks: Option<BlocksCheck>,
+    /// Refuse a block from its length prefix, without [`BlocksCheck`]'s root check.
+    limit_block: bool,
 }
 
 impl From<usize> for Budget {
@@ -286,6 +290,7 @@ impl From<usize> for Budget {
             used: 0,
             columns: None,
             blocks: None,
+            limit_block: false,
         }
     }
 }
@@ -306,6 +311,14 @@ impl Budget {
         Self {
             blocks: Some(blocks),
             ..usize::MAX.into()
+        }
+    }
+
+    /// A range answer: the byte budget, and one block must fit [`BLOCK_UNIT`].
+    fn capped(total: usize) -> Self {
+        Self {
+            limit_block: true,
+            ..total.into()
         }
     }
 
@@ -350,7 +363,7 @@ async fn read_chunk<E: EthSpec, T: AsyncRead + Unpin>(
             if let Some(check) = &budget.columns {
                 check.declared::<E>(len, fork, context_of(&buf), contexts)?;
             }
-            if budget.blocks.is_some() && !block_fits(fork, len) {
+            if (budget.blocks.is_some() || budget.limit_block) && !block_fits(fork, len) {
                 return Err(ReadError::BlockShare {
                     len,
                     share: BLOCK_UNIT,
@@ -516,6 +529,8 @@ pub enum RpcRequest {
     Columns(ColumnsRequest),
     /// Our blocks-by-root request ([`super::by_root`]). Never read.
     Blocks(BlocksRequest),
+    /// Our blocks-by-range request ([`super::by_range`]). Never read.
+    Range(RangeRequest),
 }
 
 impl From<Request> for RpcRequest {
@@ -717,6 +732,8 @@ pub struct RpcCodec<E: EthSpec> {
     columns: Option<ColumnsRequest>,
     /// The block request written, which holds its bytes until the read ends.
     blocks: Option<BlocksRequest>,
+    /// The range request written, which holds its permit until the read ends.
+    range: Option<RangeRequest>,
     metrics: Option<RpcMetrics>,
     _spec: PhantomData<fn() -> E>,
 }
@@ -729,10 +746,23 @@ impl<E: EthSpec> Clone for RpcCodec<E> {
             expected_chunks: self.expected_chunks,
             columns: self.columns.clone(),
             blocks: self.blocks.clone(),
+            range: self.range.clone(),
             metrics: self.metrics.clone(),
             _spec: PhantomData,
         }
     }
+}
+
+/// Bytes one range answer may hold. The service uses [`MAX_RESPONSE_BYTES`]. A testkit
+/// request may name a smaller cap so a test can pass it without a 256 MiB body.
+#[cfg(feature = "testkit")]
+fn range_byte_cap(range: &RangeRequest) -> usize {
+    range.test_byte_cap.unwrap_or(MAX_RESPONSE_BYTES)
+}
+
+#[cfg(not(feature = "testkit"))]
+fn range_byte_cap(_range: &RangeRequest) -> usize {
+    MAX_RESPONSE_BYTES
 }
 
 impl<E: EthSpec> RpcCodec<E> {
@@ -744,6 +774,7 @@ impl<E: EthSpec> RpcCodec<E> {
             expected_chunks: None,
             columns: None,
             blocks: None,
+            range: None,
             metrics: None,
             _spec: PhantomData,
         }
@@ -1150,16 +1181,21 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
         let contexts = Arc::clone(&self.contexts);
         let columns = self.columns.take();
         let blocks = self.blocks.take();
+        // Held across the read: the permit stays until the body has been accepted or refused.
+        let range = self.range.take();
         let budget = if let Some(columns) = columns.as_ref() {
             Budget::columns(ColumnsCheck::new(&columns.request))
         } else if let Some(blocks) = blocks.as_ref() {
             Budget::blocks(BlocksCheck::new(&blocks.request))
+        } else if let Some(range) = range.as_ref() {
+            Budget::capped(range_byte_cap(range))
         } else {
             MAX_RESPONSE_BYTES.into()
         };
         let read =
             read_response_within(io, *protocol, max_chunks, &contexts, self.deadlines, budget)
                 .await;
+        drop(range);
         self.count(&read);
         Ok(read?)
     }
@@ -1183,6 +1219,11 @@ impl<E: EthSpec> request_response::Codec for RpcCodec<E> {
             RpcRequest::Blocks(blocks) => {
                 let req = Request::BlocksByRoot(blocks.request.clone());
                 self.blocks = Some(blocks);
+                req
+            }
+            RpcRequest::Range(range) => {
+                let req = Request::BlocksByRange(range.request);
+                self.range = Some(range);
                 req
             }
             RpcRequest::Malformed(_) => {

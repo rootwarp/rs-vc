@@ -80,7 +80,7 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// | their unread stream windows: 32 × 256 KiB of yamux | 8 MiB |
 /// | sum | 716 MiB |
 ///
-/// The blocks by range count in full, though no RPC of the service sends such a request yet.
+/// The blocks by range are the service's RequestBlocksByRange: two streams, each capped here.
 /// The other 52 MiB are for the rest of the process. The muxer has its own budget for each
 /// connection ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
 ///

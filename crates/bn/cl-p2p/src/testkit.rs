@@ -245,6 +245,8 @@ pub enum BlocksReply {
     Wire(Vec<u8>),
     /// An error chunk.
     Error(ResultCode, Vec<u8>),
+    /// Never answered. The request stays open until the peer is dropped.
+    Hang,
 }
 
 /// Answers the `n`th (0-based) BlocksByRange request, given the request.
@@ -371,6 +373,12 @@ impl request_response::Codec for ResponderCodec {
                 bytes
             }
             Reply::Blocks(BlocksReply::Wire(bytes)) => bytes,
+            Reply::Blocks(BlocksReply::Hang) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a hung blocks reply is not written",
+                ))
+            }
             Reply::Blocks(BlocksReply::Blocks(all)) => {
                 let mut bytes = Vec::new();
                 for (digest, ssz) in &all {
@@ -568,7 +576,13 @@ impl StatusPeer {
                                     seen.push(*range);
                                     seen.len() - 1
                                 };
-                                Reply::Blocks(answer(range, n))
+                                match answer(range, n) {
+                                    BlocksReply::Hang => {
+                                        unanswered.push(channel);
+                                        continue;
+                                    }
+                                    reply => Reply::Blocks(reply),
+                                }
                             }
                             (Request::DataColumnsByRoot(asked), _, _) => {
                                 let Some(answer) = &columns else { continue };

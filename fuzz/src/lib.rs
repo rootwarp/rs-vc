@@ -270,6 +270,10 @@ pub(crate) fn request(protocol: Protocol, wire: &[u8]) -> Option<Request> {
         RpcRequest::Blocks(blocks) => {
             unreachable!("the codec read our own kind of request from a peer: {blocks:?}")
         }
+        // The same, for a range request: only `Control::ask_range` makes one.
+        RpcRequest::Range(range) => {
+            unreachable!("the codec read our own kind of request from a peer: {range:?}")
+        }
     }
 }
 

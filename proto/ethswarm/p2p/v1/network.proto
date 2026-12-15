@@ -13,6 +13,7 @@ message PeerTarget {
   uint32 timeout_ms = 2;
   // The peers that p2p does not pick, such as the ones the caller asked before. At most 128
   // entries. Not read when `peer` is set. RequestDataColumnsByRoot and RequestBlocksByRoot read it.
+  // RequestBlocksByRange requires `peer` and does not read `exclude`.
   repeated ethswarm.common.v1.PeerId exclude = 3;
 }
 
@@ -66,6 +67,30 @@ message RequestBlocksByRangeResponse {
   }
 }
 
+// Each chunk is one block of the range, unverified. p2p checks only:
+// - the req/resp framing and the SSZ decoding;
+// - count is 1..=MAX_REQUEST_BLOCKS_DENEB and start_slot + count does not overflow;
+//   the request names one peer, and the step on the wire is 1;
+// - each block's slot is in [start_slot, start_slot + count) and strictly above the previous;
+// - the context bytes are the fork digest of the epoch of the block's own slot;
+// - at most count chunks, and the answer's estimated size is at most 256 MiB.
+// A declared block length that does not fit one block share, or an answer past that byte budget,
+// is not a fault of the peer. The stream ends with ERROR_CODE_RESOURCE_UNAVAILABLE, the detail
+// says it does not fit, and no chunk of that answer is given.
+// A short or empty answer is not an error: the blocks that came are given, and nothing follows.
+// Before the caller trusts a block, or imports it, it MUST check:
+// - the proposer signature;
+// - that the parent is known, or is fetched and imported first;
+// - every other consensus check the import path runs.
+// The answer is an error, and no block is given, when it cannot be used:
+// - ERROR_CODE_RESOURCE_UNAVAILABLE: the peer cannot be asked, it left, the exchange failed,
+//   the peer sent an error chunk, or the answer does not fit. This proves nothing against the peer.
+// - ERROR_CODE_DEADLINE_EXCEEDED: no answer within timeout_ms (at most 10 s, which 0 means too).
+// - ERROR_CODE_INVALID: the answer broke a rule that p2p checks. No chunk of it is given.
+// - ERROR_CODE_OVERLOADED: two range answers are already open, or the call queue is full.
+//   No peer was asked.
+// - ERROR_CODE_CONTRACT_VIOLATION: the request has no named peer, a bad peer id, or a count
+//   outside 1..=128. The stream still opens with hello. A missing hello fails the call.
 message RequestBlocksByRangeResponseBody {
   ResponseChunk item = 1;
 }

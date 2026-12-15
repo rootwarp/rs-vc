@@ -4,8 +4,9 @@
 //! [`service`] is the `cl-p2p` process that `ops/probe/ethswarm-p2p.service` runs: the swarm,
 //! cl-chain's Status, columns and custody subscriptions over its socket, cl-discv5's peers, the
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
-//! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot` and `RequestBlocksByRoot`, and every
-//! other RPC as a stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
+//! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot` and
+//! `RequestBlocksByRange`, and every other RPC as a stub that runs the `ipc` contract layer and
+//! then answers `UNIMPLEMENTED`.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.
 //!

@@ -70,7 +70,9 @@
 //!   unfinalized blocks, then cl-store's finalized ones, in request order, each root once,
 //!   from a bucket of its own; with none it is `NoBlocks`, an empty success. Streamed as
 //!   below. Our own request is [`Control::ask_blocks`]: one peer, the first roots that fit in
-//!   the block pool, each block checked as it comes.
+//!   the block pool, each block checked as it comes. Our range request is
+//!   [`Control::ask_range`]: one named peer, at most two answers open, each block's slot inside
+//!   the requested range and under its own epoch's digest.
 //!
 //!   With a [`Responder`] the answer is streamed ([`super::responder`]): the request is checked
 //!   first, as above, before the responder runs or anything is read or booked (a BlocksByRange
@@ -267,6 +269,10 @@
 //! connection. Every passed deadline counts in `rpc_timeouts_total{kind}`.
 
 use super::blocks_head::NoBlocks;
+use super::by_range::{
+    accept_range, OpenRange, RangeAsk, RangeAsked, RangeNotAsked, RangePool, RangeRequest,
+    MAX_RANGE_STREAMS,
+};
 use super::by_root::{
     blocks_request_of, covered, peer_custody, request_of, unique_roots, Asked, BlockNotAsked,
     BlockPool, BlocksAsk, BlocksAsked, BlocksRequest, ColumnPool, ColumnsAsk, ColumnsOutcome,
@@ -1052,6 +1058,12 @@ pub struct Control<E: EthSpec> {
     blocks_by_root_in_flight: HashMap<OutboundRequestId, OpenBlocks<E>>,
     /// The bytes that they and their answers hold.
     block_pool: BlockPool,
+    /// Our range requests in flight, by the BlocksByRange behaviour's request ID. Not the
+    /// ticket map [`Self::blocks_in_flight`], and not a slot of [`Self::outbound`]: the permit
+    /// stays until the caller drops the answer.
+    range_in_flight: HashMap<OutboundRequestId, OpenRange<E>>,
+    /// The two range answers.
+    range_pool: RangePool,
     /// Every peer's response quota, shared with the inbound streams' writers.
     limiter: SharedLimiter,
     /// Wakes the behaviour when the next Ping or Goodbye close is due; `None` with neither.
@@ -1080,6 +1092,9 @@ pub struct Control<E: EthSpec> {
     root_responder: Arc<dyn Responder<E>>,
     /// The streamed answers' slots ([`RpcLimits::max_inbound_streams`]), over every peer.
     streams: Arc<Semaphore>,
+    /// A smaller range-answer cap for one test. Unset, the codec uses `MAX_RESPONSE_BYTES`.
+    #[cfg(feature = "testkit")]
+    range_byte_cap: Option<usize>,
 }
 
 /// The `ErrorMessage` of `text`, cut at 256 bytes.
@@ -1171,6 +1186,8 @@ impl<E: EthSpec> Control<E> {
             column_pool: ColumnPool::new::<E>(&cfg.contexts),
             block_pool: BlockPool::new(),
             blocks_by_root_in_flight: HashMap::new(),
+            range_pool: RangePool::new(),
+            range_in_flight: HashMap::new(),
             cfg,
             metrics,
             peers: HashMap::new(),
@@ -1193,7 +1210,18 @@ impl<E: EthSpec> Control<E> {
             head_responder: Arc::new(NoBlocks),
             root_responder: Arc::new(NoBlocks),
             streams,
+            #[cfg(feature = "testkit")]
+            range_byte_cap: None,
         }
+    }
+
+    /// Charge each range answer against `cap` bytes instead of `MAX_RESPONSE_BYTES`.
+    ///
+    /// The service binary does not call this. Unset, `ask_range` still tells the codec to use
+    /// `MAX_RESPONSE_BYTES`.
+    #[cfg(feature = "testkit")]
+    pub fn set_range_byte_cap(&mut self, cap: usize) {
+        self.range_byte_cap = Some(cap);
     }
 
     /// The same behaviour, serving BlocksByRange with `responder`'s streamed answers (see the
@@ -1288,8 +1316,7 @@ impl<E: EthSpec> Control<E> {
                 false
             }
         };
-        self.metrics
-            .set_outbound_inflight(protocol, self.outbound.in_flight(protocol));
+        self.note_outbound(protocol);
         taken
     }
 
@@ -1380,8 +1407,16 @@ impl<E: EthSpec> Control<E> {
                 self.blocks_done(peer, ticket, Err(error));
             }
         }
-        self.metrics
-            .set_outbound_inflight(protocol, self.outbound.in_flight(protocol));
+        self.note_outbound(protocol);
+    }
+
+    /// `rpc_outbound_inflight` for `protocol`, plus a service range request still on the wire.
+    fn note_outbound(&self, protocol: Protocol) {
+        let mut n = self.outbound.in_flight(protocol);
+        if protocol == Protocol::BlocksByRangeV2 {
+            n += self.range_in_flight.len();
+        }
+        self.metrics.set_outbound_inflight(protocol, n);
     }
 
     /// Requests the blocks of `request` from `peer` in a free slot of the protocol, or queues
@@ -1647,6 +1682,69 @@ impl<E: EthSpec> Control<E> {
             Protocol::BlocksByRootV2,
             self.blocks_by_root_in_flight.len(),
         );
+    }
+
+    /// Asks `ask.peer` for the blocks of `[start_slot, start_slot + count)`.
+    ///
+    /// Nothing is sent when the peer cannot serve the range, when the probe's range lane is
+    /// already full, or when [`MAX_RANGE_STREAMS`] answers are open. Nothing is queued. The
+    /// request id is not recorded with the probe's in-flight set: finishing that set would
+    /// release a semaphore slot, and this request did not take one. Its permit stays until the
+    /// caller drops the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`RangeNotAsked`]: nothing was sent.
+    pub fn ask_range(&mut self, ask: &RangeAsk) -> Result<RangeAsked<E>, RangeNotAsked> {
+        let request = BlocksByRangeV2Request {
+            start_slot: ask.start_slot,
+            count: ask.count,
+            step: 1,
+        };
+        if check_request(&request).is_err()
+            || self.leaving(ask.peer)
+            || self.servable(ask.peer, &request).is_err()
+        {
+            return Err(RangeNotAsked::NoPeer);
+        }
+        let protocol = Protocol::BlocksByRangeV2;
+        if self.outbound.in_flight(protocol) >= MAX_RANGE_STREAMS {
+            return Err(RangeNotAsked::Overloaded);
+        }
+        let bytes = self.range_pool.reserve().ok_or(RangeNotAsked::Overloaded)?;
+        let id = self.inner.of(protocol).send_request(
+            &ask.peer,
+            RpcRequest::Range(RangeRequest {
+                request,
+                bytes: bytes.clone(),
+                #[cfg(feature = "testkit")]
+                test_byte_cap: self.range_byte_cap,
+            }),
+        );
+        let (reply, answer) = oneshot::channel();
+        self.range_in_flight
+            .insert(id, (reply, request, bytes.clone()));
+        self.note_outbound(protocol);
+        Ok(RangeAsked {
+            peer: ask.peer,
+            request,
+            answer,
+            bytes,
+        })
+    }
+
+    /// Range request `id` ended. A chunk that breaks the range drops the whole answer.
+    fn range_done(
+        &mut self,
+        id: OutboundRequestId,
+        outcome: Result<Vec<ReceivedChunk<E>>, OutboundError>,
+    ) {
+        let Some((reply, request, _held)) = self.range_in_flight.remove(&id) else {
+            return;
+        };
+        let outcome = outcome.and_then(|chunks| accept_range(&request, chunks, &self.cfg.contexts));
+        let _ = reply.send(outcome);
+        self.note_outbound(Protocol::BlocksByRangeV2);
     }
 
     /// Every peer whose last Status was valid, with that Status, by peer ID.
@@ -2067,6 +2165,7 @@ impl<E: EthSpec> Control<E> {
             RpcRequest::Valid(request) => request,
             RpcRequest::Columns(columns) => Request::DataColumnsByRoot(columns.request),
             RpcRequest::Blocks(blocks) => Request::BlocksByRoot(blocks.request),
+            RpcRequest::Range(range) => Request::BlocksByRange(range.request),
             RpcRequest::Malformed(error) => {
                 self.metrics.invalid_data(Direction::Inbound);
                 tracing::debug!(%peer, %protocol, %error, "malformed request");
@@ -2668,10 +2767,18 @@ impl<E: EthSpec> Control<E> {
                 }
                 other => tracing::debug!(%peer, ?other, "no Ping in the response"),
             },
-            Protocol::BlocksByRangeV2 => match self.blocks_in_flight.remove(&id) {
-                Some(ticket) => self.blocks_done(peer, ticket, Ok(chunks)),
-                None => tracing::debug!(%peer, chunks = chunks.len(), "a BlocksByRange response"),
-            },
+            Protocol::BlocksByRangeV2 => {
+                if self.range_in_flight.contains_key(&id) {
+                    self.range_done(id, Ok(chunks));
+                } else {
+                    match self.blocks_in_flight.remove(&id) {
+                        Some(ticket) => self.blocks_done(peer, ticket, Ok(chunks)),
+                        None => {
+                            tracing::debug!(%peer, chunks = chunks.len(), "a BlocksByRange response")
+                        }
+                    }
+                }
+            }
             Protocol::DataColumnsByRootV1 => self.columns_done(id, Ok(chunks)),
             Protocol::BlocksByRootV2 => self.blocks_by_root_done(id, Ok(chunks)),
             // We send no request for columns by range.
@@ -2742,6 +2849,9 @@ impl<E: EthSpec> Control<E> {
         // Request IDs are numbered per behaviour: only a BlocksByRange ID names a ticket.
         if protocol != Protocol::BlocksByRangeV2 {
             return;
+        }
+        if self.range_in_flight.contains_key(&id) {
+            return self.range_done(id, Err(outbound_failure(error)));
         }
         if let Some(ticket) = self.blocks_in_flight.remove(&id) {
             self.blocks_done(peer, ticket, Err(outbound_failure(error)));

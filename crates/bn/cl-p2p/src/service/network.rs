@@ -1,21 +1,24 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
-//! `RequestDataColumnsByRoot` and `RequestBlocksByRoot` are served: the call goes over a bounded
-//! queue to the owner of the swarm ([`answer`]), which asks one peer, and its answer comes back
-//! as one stream. The answer keeps to the request ([`crate::rpc::by_root`]), but its sidecars and
-//! blocks are unverified: `network.proto` lists what the caller must check. A full queue is
+//! `RequestDataColumnsByRoot`, `RequestBlocksByRoot` and `RequestBlocksByRange` are served: the
+//! call goes over a bounded queue to the owner of the swarm ([`answer`]), which asks one peer,
+//! and its answer comes back as one stream. The answer keeps to the request
+//! ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks are
+//! unverified: `network.proto` lists what the caller must check. A full queue is
 //! `ERROR_CODE_OVERLOADED`, never a wait. A caller that hangs up gives its request up. A column
 //! caller that does not read its answer in [`READ_TIME`] loses the rest: until then the answer
 //! holds its bytes of [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). A block answer
-//! is a [`HeldAnswer`]: it holds its frames, its share of
-//! [`MAX_BLOCK_BYTES`](crate::rpc::by_root::MAX_BLOCK_BYTES) and its deadline, and the share stays
-//! until the stream is dropped, including when nobody reads it. Every other RPC is a stub: it
-//! runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
+//! is a [`HeldAnswer`]: it holds its frames, its share and its deadline, and the share stays
+//! until the stream is dropped, including when nobody reads it. A range answer holds one of
+//! [`MAX_RANGE_STREAMS`](crate::rpc::by_range::MAX_RANGE_STREAMS) permits the same way. Every
+//! other RPC is a stub: it runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
 
+use crate::rpc::by_range::{fetched_range, RangeAsk, RangeAsked, RangeBytes, RangeNotAsked};
 use crate::rpc::by_root::{
     fetched, fetched_blocks, unique_roots, Asked, BlockBytes, BlockNotAsked, BlocksAsk,
     BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked,
 };
+use crate::rpc::codec::ReadError;
 use crate::rpc::inbound::Control;
 use crate::rpc::outbound::OutboundError;
 use crate::rpc::REQUEST_TIMEOUT;
@@ -67,6 +70,13 @@ pub struct BlocksCall<E: EthSpec> {
     asked: oneshot::Sender<Result<BlocksAsked<E>, BlockNotAsked>>,
 }
 
+/// One range call on its way to the owner of the swarm.
+#[derive(Debug)]
+pub struct RangeCall<E: EthSpec> {
+    ask: RangeAsk,
+    asked: oneshot::Sender<Result<RangeAsked<E>, RangeNotAsked>>,
+}
+
 /// A call waiting for the owner of the swarm.
 #[derive(Debug)]
 pub enum OutboundCall<E: EthSpec> {
@@ -74,6 +84,8 @@ pub enum OutboundCall<E: EthSpec> {
     Columns(ColumnsCall<E>),
     /// `RequestBlocksByRoot`.
     Blocks(BlocksCall<E>),
+    /// `RequestBlocksByRange`.
+    Range(RangeCall<E>),
 }
 
 /// Asks a peer for `call` on `control`.
@@ -87,6 +99,11 @@ pub fn answer<E: EthSpec>(control: &mut Control<E>, call: OutboundCall<E>) {
         OutboundCall::Blocks(call) => {
             if !call.asked.is_closed() {
                 let _ = call.asked.send(control.ask_blocks(&call.ask));
+            }
+        }
+        OutboundCall::Range(call) => {
+            if !call.asked.is_closed() {
+                let _ = call.asked.send(control.ask_range(&call.ask));
             }
         }
     }
@@ -122,7 +139,8 @@ impl<E: EthSpec> Service<http::Request<tonic::body::Body>> for BlockAnswerServic
 
     #[rustfmt::skip]
     fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
-        let limit = request.uri().path().ends_with("/RequestBlocksByRoot");
+        let path = request.uri().path();
+        let limit = path.ends_with("/RequestBlocksByRoot") || path.ends_with("/RequestBlocksByRange");
         let response = self.inner.call(request);
         Box::pin(async move {
             let response = response.await?;
@@ -356,20 +374,20 @@ impl<E: EthSpec> NetworkServer<E> {
     }
 }
 
-/// One block answer: its frames, the share of [`MAX_BLOCK_BYTES`](crate::rpc::by_root::MAX_BLOCK_BYTES)
-/// they were reserved under, and the deadline by which the caller must read them.
+/// One block or range answer: its frames, the share they were reserved under, and the deadline
+/// by which the caller must read them.
 ///
 /// Nothing is spawned. A caller that does not read keeps the share until this value is dropped,
 /// including after the deadline. The deadline ends the unread frames with one
 /// `DEADLINE_EXCEEDED` and then yields nothing; it does not give the share back.
-pub struct HeldAnswer<T> {
+pub struct HeldAnswer<T, B = BlockBytes> {
     frames: std::vec::IntoIter<T>,
-    _bytes: Option<BlockBytes>,
+    _bytes: Option<B>,
     deadline: tokio::time::Instant,
     late: bool,
 }
 
-impl<T: Unpin> Stream for HeldAnswer<T> {
+impl<T: Unpin, B: Unpin> Stream for HeldAnswer<T, B> {
     type Item = Result<T, Status>;
 
     fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -391,7 +409,7 @@ impl<T: Unpin> Stream for HeldAnswer<T> {
 }
 
 /// `frames` for a caller, holding `bytes` until the stream is dropped.
-fn hold<T>(frames: Vec<T>, bytes: Option<BlockBytes>) -> HeldAnswer<T> {
+fn hold<T, B>(frames: Vec<T>, bytes: Option<B>) -> HeldAnswer<T, B> {
     HeldAnswer {
         frames: frames.into_iter(),
         _bytes: bytes,
@@ -540,6 +558,168 @@ fn parse_blocks(
     ))
 }
 
+/// What `request` asks, and the time it gives. A range request names its peer.
+///
+/// # Errors
+///
+/// A contract violation: no named peer, a peer ID that is none, a count outside
+/// `1..=MAX_REQUEST_BLOCKS_DENEB`, or `start_slot + count` overflowing.
+fn parse_range(
+    request: &pb::RequestBlocksByRangeRequest,
+) -> Result<(RangeAsk, Duration), ContractError> {
+    let (peer, _, wait) = peer_target(request.target.as_ref())?;
+    let Some(peer) = peer else {
+        return Err(ContractError::violation("a range request names its peer"));
+    };
+    if !(1..=MAX_REQUEST_BLOCKS_DENEB).contains(&request.count) {
+        return Err(ContractError::violation(format!(
+            "count {} is not in 1..={MAX_REQUEST_BLOCKS_DENEB}",
+            request.count
+        )));
+    }
+    if request.start_slot.checked_add(request.count).is_none() {
+        return Err(ContractError::violation(format!(
+            "start_slot {} + count {} overflows",
+            request.start_slot, request.count
+        )));
+    }
+    Ok((
+        RangeAsk {
+            peer,
+            start_slot: request.start_slot,
+            count: request.count,
+        },
+        wait,
+    ))
+}
+
+/// The code a failed range exchange is reported with. A block past our share, or a response
+/// past [`crate::rpc::codec::MAX_RESPONSE_BYTES`], is not a fault.
+fn range_fault(error: &OutboundError) -> (ErrorCode, String) {
+    match error {
+        OutboundError::InvalidResponse(ReadError::ResponseTooLarge { .. }) => (
+            ErrorCode::ResourceUnavailable,
+            format!("the response does not fit: {error}"),
+        ),
+        OutboundError::InvalidResponse(ReadError::BlockShare { .. }) => {
+            (ErrorCode::ResourceUnavailable, error.to_string())
+        }
+        OutboundError::Failure(text) if text.contains("does not fit") => {
+            (ErrorCode::ResourceUnavailable, text.clone())
+        }
+        OutboundError::Failure(text) if deadline_text(text) => {
+            (ErrorCode::DeadlineExceeded, error.to_string())
+        }
+        OutboundError::InvalidBlocks(_)
+        | OutboundError::UnexpectedResponse(_)
+        | OutboundError::InvalidResponse(_) => (ErrorCode::Invalid, error.to_string()),
+        other => (ErrorCode::ResourceUnavailable, other.to_string()),
+    }
+}
+
+/// Whether `text` is a timeout of the exchange, not a fault of the peer.
+fn deadline_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("timeout") || lower.contains("deadline")
+}
+
+/// The blocks of the answer to `ask`, within `wait`, and the permit to hold with them.
+///
+/// A short or empty answer is returned with no error. The first chunk that breaks a rule of the
+/// range drops every block. Nothing is queued behind the two open answers.
+async fn range_answer<E: EthSpec>(
+    calls: &mpsc::Sender<OutboundCall<E>>,
+    ask: RangeAsk,
+    wait: Duration,
+) -> (Vec<pb::ResponseChunk>, Option<RangeBytes>) {
+    let peer = ask.peer;
+    let (tx, reply) = oneshot::channel();
+    if let Err(e) = calls.try_send(OutboundCall::Range(RangeCall { ask, asked: tx })) {
+        let (code, why) = match e {
+            TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
+            TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
+        };
+        // cl-sync rejects a chunk whose peer is not the one it asked, before it reads the
+        // result, and that rejection aborts range sync. Every error names this peer.
+        return (vec![error(Some(peer), code, why)], None);
+    }
+    let exchange = async {
+        let asked = match reply.await {
+            Ok(Ok(asked)) => asked,
+            Ok(Err(RangeNotAsked::NoPeer)) => {
+                return Err((
+                    ErrorCode::ResourceUnavailable,
+                    RangeNotAsked::NoPeer.to_string(),
+                    Some(peer),
+                ))
+            }
+            Ok(Err(RangeNotAsked::Overloaded)) => {
+                return Err((
+                    ErrorCode::Overloaded,
+                    RangeNotAsked::Overloaded.to_string(),
+                    Some(peer),
+                ))
+            }
+            Err(_) => {
+                return Err((
+                    ErrorCode::ResourceUnavailable,
+                    "stopping".into(),
+                    Some(peer),
+                ))
+            }
+        };
+        let bytes = asked.bytes;
+        let outcome = asked
+            .answer
+            .await
+            .unwrap_or(Err(OutboundError::Disconnected));
+        match outcome {
+            Ok(chunks) => Ok((fetched_range(chunks), bytes)),
+            Err(e) => {
+                let (code, why) = range_fault(&e);
+                Err((code, why, Some(peer)))
+            }
+        }
+    };
+    match tokio::time::timeout(wait, exchange).await {
+        Ok(Ok((blocks, bytes))) => (range_items(peer, blocks), Some(bytes)),
+        Ok(Err((code, why, who))) => {
+            tracing::debug!(?who, ?code, %why, "no blocks by range");
+            (vec![error(who, code, &why)], None)
+        }
+        Err(_) => (
+            vec![error(
+                Some(peer),
+                ErrorCode::DeadlineExceeded,
+                &format!("after {wait:?}"),
+            )],
+            None,
+        ),
+    }
+}
+
+/// One frame per block, `seq` from 1.
+fn range_items(
+    peer: PeerId,
+    blocks: Vec<crate::rpc::by_range::RangeBlock>,
+) -> Vec<pb::ResponseChunk> {
+    (1..)
+        .zip(blocks)
+        .map(|(seq, block)| pb::ResponseChunk {
+            peer: wire_peer(Some(peer)),
+            result: Some(Item::Chunk(Envelope {
+                fork_digest: block.context.to_vec(),
+                slot: block.slot,
+                root: block.root.to_vec(),
+                ssz: block.ssz,
+                payload_type: PayloadType::SignedBeaconBlock as i32,
+                trace_id: Vec::new(),
+                seq,
+            })),
+        })
+        .collect()
+}
+
 /// The answer of a stub RPC.
 type Stubbed<T> = Result<Response<StubStream<T>>, Status>;
 
@@ -580,13 +760,38 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
         stub::unary(&self.link, "report_peer", &[])
     }
 
-    type RequestBlocksByRangeStream = StubStream<pb::RequestBlocksByRangeResponse>;
+    type RequestBlocksByRangeStream = HeldAnswer<pb::RequestBlocksByRangeResponse, RangeBytes>;
 
     async fn request_blocks_by_range(
         &self,
         request: Request<pb::RequestBlocksByRangeRequest>,
-    ) -> Stubbed<pb::RequestBlocksByRangeResponse> {
-        stub::server_stream(&self.link, "request_blocks_by_range", request.get_ref())
+    ) -> Result<Response<Self::RequestBlocksByRangeStream>, Status> {
+        let request = request.into_inner();
+        self.link
+            .accept_hello_field(request.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
+        let hello = pb::RequestBlocksByRangeResponse::hello(ours);
+        let (ask, wait) = match parse_range(&request) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                // The contract suite treats a failed status, after a valid hello, as the handler
+                // not being reached. The violation is still counted. The body carries it.
+                self.link.record(&e);
+                let body = pb::RequestBlocksByRangeResponseBody {
+                    item: Some(error(None, e.code(), e.detail())),
+                };
+                let frames = vec![hello, pb::RequestBlocksByRangeResponse::body(body)];
+                return Ok(Response::new(hold(frames, None)));
+            }
+        };
+        let (items, bytes) = range_answer(&self.calls, ask, wait).await;
+        let mut frames = vec![hello];
+        frames.extend(items.into_iter().map(|item| {
+            let body = pb::RequestBlocksByRangeResponseBody { item: Some(item) };
+            pb::RequestBlocksByRangeResponse::body(body)
+        }));
+        Ok(Response::new(hold(frames, bytes)))
     }
 
     type RequestBlocksByRootStream = HeldAnswer<pb::RequestBlocksByRootResponse>;
@@ -732,5 +937,75 @@ mod tests {
         );
         drop(read);
         assert_eq!(pool.left(), MAX_BLOCK_BYTES);
+    }
+
+    /// cl-sync's range client (`range/p2p.rs`) compares `chunk.peer` with the asked peer before
+    /// it reads the result. A mismatch is a contract violation and aborts range sync. Each arm
+    /// that can fail before a peer is asked still names the peer the call carried.
+    #[tokio::test]
+    async fn every_range_error_names_the_asked_peer() {
+        let peer = PeerId::random();
+        let ask = RangeAsk {
+            peer,
+            start_slot: 1,
+            count: 1,
+        };
+        let asked = peer.to_base58();
+        let check = |chunks: Vec<pb::ResponseChunk>, code: ErrorCode, detail: &str| {
+            assert_eq!(chunks.len(), 1);
+            let chunk = &chunks[0];
+            assert_eq!(
+                chunk.peer.as_ref().map(|p| p.id.as_str()),
+                Some(asked.as_str())
+            );
+            let Some(Item::Error(error)) = &chunk.result else {
+                panic!("expected an error, got {:?}", chunk.result);
+            };
+            assert_eq!(ErrorCode::try_from(error.code).unwrap(), code);
+            assert_eq!(error.detail, detail);
+        };
+
+        let (full, _held) = mpsc::channel(1);
+        full.try_send(queued_range()).unwrap();
+        let (chunks, bytes) =
+            range_answer::<consensus_types::Minimal>(&full, ask, Duration::from_secs(1)).await;
+        assert!(bytes.is_none());
+        check(chunks, ErrorCode::Overloaded, "the call queue is full");
+
+        let (closed, gone) = mpsc::channel(1);
+        drop(gone);
+        let (chunks, bytes) =
+            range_answer::<consensus_types::Minimal>(&closed, ask, Duration::from_secs(1)).await;
+        assert!(bytes.is_none());
+        check(chunks, ErrorCode::ResourceUnavailable, "stopping");
+
+        let (open, mut queue) = mpsc::channel(1);
+        let dropped = tokio::spawn(async move {
+            let Some(OutboundCall::Range(call)) = queue.recv().await else {
+                panic!("expected a range call");
+            };
+            drop(call.asked);
+        });
+        let (chunks, bytes) = tokio::time::timeout(
+            Duration::from_secs(2),
+            range_answer::<consensus_types::Minimal>(&open, ask, Duration::from_secs(2)),
+        )
+        .await
+        .expect("dropping the reply ends the call");
+        dropped.await.unwrap();
+        assert!(bytes.is_none());
+        check(chunks, ErrorCode::ResourceUnavailable, "stopping");
+    }
+
+    fn queued_range() -> OutboundCall<consensus_types::Minimal> {
+        let (asked, _) = oneshot::channel();
+        OutboundCall::Range(RangeCall {
+            ask: RangeAsk {
+                peer: PeerId::random(),
+                start_slot: 0,
+                count: 1,
+            },
+            asked,
+        })
     }
 }

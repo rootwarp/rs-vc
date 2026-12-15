@@ -29,6 +29,8 @@
 //!   blocks by root.
 //! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
 //!   ([`by_root::BlocksAsk`]).
+//! - [`by_range`]: the two-answer cap and the slot, order and fork-digest checks of our
+//!   BeaconBlocksByRange requests ([`by_range::RangeAsk`]).
 //! - [`limits`]: the per-peer rate limit, the outbound semaphore, the bounded IGNORE queues and
 //!   the streamed answers' global cap and per-peer byte budget.
 //! - [`metrics`]: `rpc_timeouts_total`, the Goodbye counters, `p2p_status_valid_peers` and the
@@ -53,6 +55,7 @@ pub mod blocks;
 pub mod blocks_head;
 pub mod blocks_ipc;
 pub mod blocks_root;
+pub mod by_range;
 pub mod by_root;
 pub mod chain_status;
 pub mod codec;
