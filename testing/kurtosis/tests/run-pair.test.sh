@@ -27,6 +27,14 @@ mkdir -p "$stubs"
 export STUB_DIR="$tmp/stub"
 NOW=1790000000
 
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
+
 cat > "$stubs/kurtosis" <<'SH'
 #!/usr/bin/env bash
 # kurtosis stub; every call is logged to $STUB_DIR/kurtosis.log. The control files are keyed by the
@@ -52,6 +60,13 @@ cat > "$stubs/kurtosis" <<'SH'
 #   and removes E unless $STUB_DIR/rm.<K>.keep.
 # `clean -a`: exits with $STUB_DIR/clean.rc (else 0); with $STUB_DIR/clean.block it first hangs
 #   for 60 s (its pid in $STUB_DIR/clean.pid).
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
 printf '%s\n' "$*" >> "$STUB_DIR/kurtosis.log"
 key() { sed -E 's/-[0-9]+-[0-9]+$//' <<<"$1"; }
 stubborn='trap "" TERM; echo $$ > "$STUB_DIR/$0.pid"; for ((i = 0; i < 600; i++)); do /bin/sleep 0.1; done'
@@ -65,7 +80,7 @@ case "$1 ${2:-}" in
     echo "kurtosis run stub: enclave $e"
     if [[ -f $STUB_DIR/run.$k.leader ]]; then echo $$ > "$STUB_DIR/run.$k.leader.pid"; fi
     if [[ -f $STUB_DIR/run.$k.advance ]]; then
-      echo $(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/run.$k.advance") )) > "$STUB_DIR/now"
+      set_now "$(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/run.$k.advance") ))"
     fi
     if [[ -f $STUB_DIR/run.$k.orphan ]]; then
       ( bash -c "$stubborn" "run.$k.orphan" & ) >/dev/null 2>&1
@@ -110,7 +125,7 @@ case "$1 ${2:-}" in
   "enclave rm")
     e=$4 k=$(key "$4")
     if [[ -f $STUB_DIR/rm.$k.advance ]]; then
-      echo $(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/rm.$k.advance") )) > "$STUB_DIR/now"
+      set_now "$(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/rm.$k.advance") ))"
     fi
     if [[ -f $STUB_DIR/rm.$k.block ]]; then
       echo $$ > "$STUB_DIR/rm.$k.pid"
@@ -162,6 +177,13 @@ cat > "$stubs/sleep" <<'SH'
 # fast poll) really sleeps and leaves the clock alone. With $STUB_DIR/sleep.block, the first call
 # longer than 1 s (the wait for genesis, not a 1 s poll) removes that file and really sleeps for
 # the seconds it holds (empty: 30), the fake clock left alone (its pid in $STUB_DIR/sleep.pid).
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
 printf '%s\n' "$1" >> "$STUB_DIR/sleep.log"
 if [[ $1 == *.* ]]; then exec /bin/sleep "$1"; fi
 if [[ -f $STUB_DIR/sleep.block ]] && (($1 > 1)); then
@@ -170,7 +192,7 @@ if [[ -f $STUB_DIR/sleep.block ]] && (($1 > 1)); then
   echo $$ > "$STUB_DIR/sleep.pid"
   exec /bin/sleep "${real:-30}"
 fi
-echo $(( $(cat "$STUB_DIR/now") + $1 )) > "$STUB_DIR/now"
+set_now "$(( $(cat "$STUB_DIR/now") + $1 ))"
 SH
 cat > "$stubs/tee" <<'SH'
 #!/usr/bin/env bash
@@ -307,7 +329,7 @@ script="$repo/testing/kurtosis/run-pair.sh"
 # base: a fresh repo copy and stub state; every step passes, the clock at $NOW.
 base() {
   rm -rf "$STUB_DIR" "$repo"; mkdir -p "$STUB_DIR" "$repo/testing/kurtosis" "$repo/scripts"
-  echo "$NOW" > "$STUB_DIR/now"
+  set_now "$NOW"
   cp "$kurtosis_dir/run-pair.sh" "$kurtosis_dir/gloas-genesis.yaml" "$repo/testing/kurtosis/"
   cat > "$repo/testing/kurtosis/check-devnet.sh" <<'SH'
 #!/usr/bin/env bash
@@ -318,6 +340,13 @@ base() {
 # that ignores TERM (its pid in $STUB_DIR/stubborn.pid), and with $STUB_DIR/check.orphan a
 # grandchild that ignores TERM and whose parent exits at once, so no walk of the check's children
 # finds it (its pid in $STUB_DIR/orphan.pid); either runs for at most 60 s.
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
 printf '%s @%s\n' "$*" "$(cat "$STUB_DIR/now")" >> "$STUB_DIR/check.log"
 stubborn='trap "" TERM; echo $$ > "$STUB_DIR/$0.pid"; for ((i = 0; i < 600; i++)); do /bin/sleep 0.1; done'
 # started <name>: waits (up to 5 s) for $STUB_DIR/<name>.pid.
@@ -331,7 +360,7 @@ if [[ -f $STUB_DIR/check.orphan ]]; then
   started orphan
 fi
 if [[ -f $STUB_DIR/check.advance ]]; then
-  echo $(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/check.advance") )) > "$STUB_DIR/now"
+  set_now "$(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/check.advance") ))"
   echo $$ > "$STUB_DIR/check.pid"
   for ((i = 0; i < 600; i++)); do /bin/sleep 0.1; done
 fi
@@ -1146,7 +1175,7 @@ logged "the check runs after a genesis sleep that was stopped and continued" che
 base
 touch "$STUB_DIR/sleep.block"
 interrupt 0 "a genesis sleep still stopped (SIGSTOP) at genesis is stopped, and the check runs" \
-  '[[ -f $STUB_DIR/sleep.pid ]] && kill -STOP "$(cat "$STUB_DIR/sleep.pid")" && echo "$T" > "$STUB_DIR/now"' \
+  '[[ -f $STUB_DIR/sleep.pid ]] && kill -STOP "$(cat "$STUB_DIR/sleep.pid")" && set_now "$T"' \
   TERM none sleep.pid
 run_env=()
 logged "the check runs at genesis after a genesis sleep that stayed stopped" check "^--pair .* @$T$"

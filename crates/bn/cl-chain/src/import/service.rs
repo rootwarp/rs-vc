@@ -57,6 +57,7 @@
 
 use crate::core::{CoreSender, Outcome, Served, SubmitError};
 use crate::da::fetch::{ColumnFetch, CommittedBlock};
+use crate::fetch::ParentHandle;
 use crate::gossip::server::{stopped, stopping};
 use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
 use consensus_types::caps::ObjectKind;
@@ -123,6 +124,7 @@ impl<E: Preset> ImportServer<E> {
                 link,
                 core,
                 columns: None,
+                parents: None,
             },
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
@@ -143,6 +145,15 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_column_fetch(mut self, columns: ColumnFetch) -> Self {
         self.importer.columns = Some(columns);
+        self
+    }
+
+    /// The same server that tells `parents` when a block's parent is missing. The import still
+    /// answers `NOT_FOUND`. Nothing here asks a peer or starts range sync: whoever calls
+    /// [`crate::fetch::ParentFetch::next_query`] does.
+    #[must_use]
+    pub fn with_parent_fetch(mut self, parents: ParentHandle) -> Self {
+        self.importer.parents = Some(parents);
         self
     }
 
@@ -241,6 +252,8 @@ struct Importer<E: Preset> {
     core: CoreSender<E>,
     /// `None` until [`ImportServer::with_column_fetch`].
     columns: Option<ColumnFetch>,
+    /// `None` until [`ImportServer::with_parent_fetch`].
+    parents: Option<ParentHandle>,
 }
 
 impl<E: Preset> Clone for Importer<E> {
@@ -249,6 +262,7 @@ impl<E: Preset> Clone for Importer<E> {
             link: self.link.clone(),
             core: self.core.clone(),
             columns: self.columns.clone(),
+            parents: self.parents.clone(),
         }
     }
 }
@@ -373,9 +387,19 @@ impl<E: Preset> Importer<E> {
     ) -> Result<(), Failure> {
         let block = self.block(wire, dropped)?;
         let root = block.message.tree_hash_root();
+        let parent = block.message.parent_root;
+        let slot = block.message.slot;
         let columns = self.columns.as_ref();
         let told = columns.map(|columns| (columns, CommittedBlock::new(root, &block)));
-        core_answer(self.core.import(block), root).await?;
+        let imported = core_answer(self.core.import(block), root).await;
+        if let Err(failure) = &imported {
+            if failure.code == ErrorCode::NotFound {
+                if let Some(parents) = &self.parents {
+                    parents.want(root, parent, slot);
+                }
+            }
+        }
+        imported?;
         if let Some((columns, block)) = told {
             columns.committed(block);
         }

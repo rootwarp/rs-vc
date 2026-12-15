@@ -55,6 +55,11 @@
 //! [`compiled_config`] is the startup check of the config values that the state transition
 //! compiles in: a network config with another value stops the start.
 //!
+//! [`fetch`] asks cl-p2p for a block whose parent import does not have. It holds at most 32 MiB
+//! of those blocks and imports a parent before its child. A walk past depth 32, or a block that
+//! does not fit, increments `chain_parent_fetch_range_sync`. Nothing reads that count, and range
+//! sync does not start.
+//!
 //! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
 //! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml`, the
 //! socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
@@ -64,6 +69,7 @@ pub mod core;
 pub mod da;
 pub mod engine;
 pub mod events;
+pub mod fetch;
 pub mod finalized_index;
 pub mod gossip;
 pub mod import;

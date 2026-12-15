@@ -1,0 +1,1035 @@
+//! Fetch of an unknown parent by root, through `RequestBlocksByRoot`.
+//!
+//! cl-p2p's blocks are checked again here and imported through [`submit_import`] once the parent
+//! is known. [`MAX_PENDING_BYTES`] is 32 MiB of SSZ held while a parent is missing. A block that
+//! does not fit is not a peer fault. Each lookup asks at most [`MAX_ATTEMPTS`] peers. Depth
+//! [`MAX_DEPTH`] and a parent at or below the finalized slot end the walk.
+//! `chain_parent_fetch_range_sync` is only a count. Nothing reads it, and range sync does not start.
+
+use crate::core::{CoreSender, Outcome};
+use consensus_types::forked::SignedBeaconBlock;
+use consensus_types::primitives::{Root, Slot};
+use consensus_types::{EthSpec, ForkSchedule};
+use ethswarm_proto::common::{ErrorCode, PayloadType, PeerId};
+use ethswarm_proto::p2p as pb;
+use ipc::frame::Inbound;
+use ipc::{ContractError, Link};
+use pb::network_service_client::NetworkServiceClient;
+use pb::response_chunk::Result as Item;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::registry::Registry;
+use state_transition::Preset;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tonic::body::Body as RequestBody;
+use tonic::client::GrpcService;
+use tonic::codegen::{Body, Bytes, StdError};
+
+/// SSZ bytes of blocks held while their parents are missing.
+pub const MAX_PENDING_BYTES: usize = 32 << 20;
+
+/// Lookups at once. One request names at most 128, and a cut leaves the rest queued,
+/// so the table holds more than one full request. A stranger does not evict an anchored one.
+pub const MAX_PENDING: usize = 256;
+
+/// The deepest parent requested by root. The next one is a [`RangeGap`].
+pub const MAX_DEPTH: u32 = 32;
+
+/// Peers asked for one root.
+pub const MAX_ATTEMPTS: u8 = 3;
+
+/// Roots in one `RequestBlocksByRoot`. The spec maximum. cl-p2p may ask fewer.
+pub const MAX_ROOTS_PER_REQUEST: usize = 128;
+
+const ROOTS_PER_CALL: usize = 2;
+
+/// The most peers named in `PeerTarget.exclude`.
+const MAX_EXCLUDED: usize = 128;
+
+/// The bounds of one fetcher.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Lookups at once.
+    pub max_pending: usize,
+    /// SSZ bytes held at once.
+    pub max_bytes: usize,
+    /// The deepest parent requested by root.
+    pub max_depth: u32,
+    /// Peers asked for one root.
+    pub max_attempts: u8,
+    /// Roots in one request.
+    pub max_roots: usize,
+    /// The time of one request.
+    pub request_time: Duration,
+    /// The time of a lookup from the moment it is queued.
+    pub job_time: Duration,
+    /// The wait before an attempt that asked no peer is tried again.
+    pub retry_every: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_pending: MAX_PENDING,
+            max_bytes: MAX_PENDING_BYTES,
+            max_depth: MAX_DEPTH,
+            max_attempts: MAX_ATTEMPTS,
+            max_roots: MAX_ROOTS_PER_REQUEST,
+            request_time: Duration::from_secs(10),
+            job_time: Duration::from_secs(45),
+            retry_every: Duration::from_millis(500),
+        }
+    }
+}
+
+/// What the chain already knows. The fetcher does not read the core itself.
+pub struct ChainView {
+    /// The fork digest of the epoch of `slot`.
+    pub digest_at: Arc<dyn Fn(Slot) -> [u8; 4] + Send + Sync>,
+    /// `true` when the block is already imported, or is the anchor.
+    pub known: Arc<dyn Fn(Root) -> bool + Send + Sync>,
+    /// The finalized slot.
+    pub finalized: Arc<dyn Fn() -> Slot + Send + Sync>,
+}
+
+/// A parent that will not be requested by root. Nothing reads this. Range sync does not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeGap {
+    /// The root that was not requested.
+    pub root: Root,
+    /// Its depth in the walk. The first missing parent is depth 1.
+    pub depth: u32,
+    /// Why the walk stopped.
+    pub why: GapWhy,
+}
+
+/// Why a walk stopped short of a parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapWhy {
+    /// The parent is deeper than [`MAX_DEPTH`].
+    Depth,
+    /// The block does not fit in [`MAX_PENDING_BYTES`].
+    Bytes,
+}
+
+/// A lookup that left the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchEnd {
+    /// The attempts, or the job time, ran out.
+    GaveUp(Root),
+    /// The parent is at or below the finalized slot.
+    Finalized(Root),
+}
+
+/// A peer that sent a block the checks refuse. Only this peer is at fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerFault {
+    /// The libp2p peer id, base58.
+    pub peer: String,
+    /// The root the request named, when the answer names none.
+    pub root: Root,
+    /// Why, for the log.
+    pub why: String,
+}
+
+/// A block whose parent is known, ready for [`submit_import`]. Parents come first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBlock {
+    /// `hash_tree_root(message)`.
+    pub root: Root,
+    /// `message.slot`.
+    pub slot: Slot,
+    /// `message.parent_root`.
+    pub parent: Root,
+    /// The SSZ the peer sent.
+    pub ssz: Vec<u8>,
+    /// The peer that sent it.
+    pub peer: String,
+}
+
+/// One request the fetcher wants sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlocksQuery {
+    /// Roots, at most [`MAX_ROOTS_PER_REQUEST`], in the order they were queued.
+    pub roots: Vec<Root>,
+    /// Peers the request must not ask.
+    pub exclude: Vec<String>,
+    /// How long the request may take.
+    pub time: Duration,
+}
+
+/// One block a peer sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GotBlock {
+    /// The context digest on the chunk.
+    pub digest: [u8; 4],
+    /// The SSZ of the signed block.
+    pub ssz: Vec<u8>,
+}
+
+/// How the request ended. A cut, a missing block, and a block that does not fit are not faults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerEnd {
+    /// Every root was asked. A root with no block was missing.
+    Done,
+    /// Only the first `asked` roots were sent. cl-p2p's own limit.
+    Cut { asked: usize },
+    /// A declared length does not fit the share. Only these roots were asked.
+    DoesNotFit { asked: usize },
+    /// The answer broke a check. No block of it is kept.
+    Invalid,
+    /// No peer was asked, or cl-p2p is overloaded. The same attempt waits.
+    Retry,
+    /// The peer was asked and did not answer, or it left.
+    Missed,
+}
+
+/// What one request brought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlocksGot {
+    /// The peer that was asked, if one was.
+    pub peer: Option<String>,
+    /// The blocks it sent, in arrival order. Empty when [`end`](Self::end) keeps none.
+    pub blocks: Vec<GotBlock>,
+    /// How the request ended.
+    pub end: AnswerEnd,
+}
+
+/// The class of a terminal error on `RequestBlocksByRoot`.
+#[must_use]
+pub fn classify(code: i32, detail: &str, peer_known: bool) -> AnswerEnd {
+    if detail.contains("does not fit") {
+        return AnswerEnd::DoesNotFit {
+            asked: asked_prefix(detail).unwrap_or(ROOTS_PER_CALL),
+        };
+    }
+    if let Some(asked) = asked_prefix(detail) {
+        return AnswerEnd::Cut { asked };
+    }
+    if detail.contains("blocks came") {
+        return AnswerEnd::Done;
+    }
+    if code == ErrorCode::Invalid as i32 {
+        return AnswerEnd::Invalid;
+    }
+    if code == ErrorCode::Overloaded as i32 || detail.contains("no connected peer") {
+        return AnswerEnd::Retry;
+    }
+    if code == ErrorCode::DeadlineExceeded as i32 {
+        return AnswerEnd::Missed;
+    }
+    if code == ErrorCode::ResourceUnavailable as i32 && !peer_known {
+        return AnswerEnd::Retry;
+    }
+    AnswerEnd::Missed
+}
+
+/// `asked N of M` and `asked N of M (C came)`.
+fn asked_prefix(detail: &str) -> Option<usize> {
+    let rest = detail.strip_prefix("asked ")?;
+    let (n, _) = rest.split_once(" of ")?;
+    n.parse().ok()
+}
+
+/// Tells import that a block's parent is missing. [`ParentFetch::share`] builds one.
+#[derive(Clone)]
+pub struct ParentHandle {
+    want: Arc<dyn Fn(Root, Root, Slot) + Send + Sync>,
+}
+
+impl ParentHandle {
+    /// Calls `want` for each unknown parent. `child` is the block import already holds.
+    pub fn new(want: impl Fn(Root, Root, Slot) + Send + Sync + 'static) -> Self {
+        Self {
+            want: Arc::new(want),
+        }
+    }
+
+    /// Queues `parent` of `child`. A full queue or a parent at or below finality queues nothing.
+    pub fn want(&self, child: Root, parent: Root, child_slot: Slot) {
+        (self.want)(child, parent, child_slot);
+    }
+}
+
+struct Stored {
+    slot: Slot,
+    parent: Root,
+    ssz: Vec<u8>,
+    peer: String,
+}
+
+struct Lookup {
+    depth: u32,
+    anchored: bool,
+    attempts: u8,
+    excluded: Vec<String>,
+    inflight: bool,
+    retry_at: Instant,
+    deadline: Instant,
+    born: u64,
+    held: Option<Stored>,
+}
+
+struct InFlight {
+    roots: Vec<Root>,
+    until: Instant,
+}
+
+/// The pending parents of blocks import could not take.
+pub struct ParentFetch<E> {
+    limits: Limits,
+    schedule: ForkSchedule,
+    view: ChainView,
+    pending: HashMap<Root, Lookup>,
+    held_bytes: usize,
+    have: HashSet<Root>,
+    inflight: Option<InFlight>,
+    born: u64,
+    ends: Vec<FetchEnd>,
+    gaps: Vec<RangeGap>,
+    faults: Vec<PeerFault>,
+    range_syncs: Counter,
+    _spec: std::marker::PhantomData<fn() -> E>,
+}
+
+impl<E: EthSpec> ParentFetch<E> {
+    /// A fetcher for `schedule`. The range-sync counter is registered on `registry`.
+    #[must_use]
+    pub fn new(schedule: ForkSchedule, view: ChainView, registry: &mut Registry) -> Self {
+        let range_syncs = Counter::default();
+        registry.register(
+            "chain_parent_fetch_range_sync",
+            "Parent walks that stopped for depth or for the byte budget. Nothing reads them, and range sync does not start.",
+            range_syncs.clone(),
+        );
+        Self {
+            limits: Limits::default(),
+            schedule,
+            view,
+            pending: HashMap::new(),
+            held_bytes: 0,
+            have: HashSet::new(),
+            inflight: None,
+            born: 0,
+            ends: Vec::new(),
+            gaps: Vec::new(),
+            faults: Vec::new(),
+            range_syncs,
+            _spec: std::marker::PhantomData,
+        }
+    }
+
+    /// The same fetcher under `limits`.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// A handle import can call, and the fetcher it queues into.
+    #[must_use]
+    pub fn share(self) -> (ParentHandle, Arc<std::sync::Mutex<Self>>) {
+        let shared = Arc::new(std::sync::Mutex::new(self));
+        let fetch = Arc::clone(&shared);
+        let handle = ParentHandle::new(move |child, parent, slot| {
+            let mut guard = fetch.lock().unwrap_or_else(|err| err.into_inner());
+            guard.want(child, parent, slot, Instant::now());
+        });
+        (handle, shared)
+    }
+
+    /// Queues `parent` of `child` when it is not known and its slot can be above finality.
+    pub fn want(&mut self, _child: Root, parent: Root, child_slot: Slot, now: Instant) {
+        if self.is_known(parent) {
+            return;
+        }
+        if let Some(look) = self.pending.get_mut(&parent) {
+            look.anchored = true;
+            return;
+        }
+        let finalized = (self.view.finalized)();
+        if child_slot <= finalized.saturating_add(1) {
+            self.push_end(FetchEnd::Finalized(parent));
+            return;
+        }
+        let look = self.open(1, true, now);
+        let _ = self.insert(parent, look);
+    }
+
+    /// The next request, or nothing while one is out or no lookup is due.
+    pub fn next_query(&mut self, now: Instant) -> Option<BlocksQuery> {
+        if self.inflight.is_some() {
+            return None;
+        }
+        self.expire(now);
+        let mut due: Vec<Root> = self
+            .pending
+            .iter()
+            .filter_map(|(root, look)| {
+                Self::due(look, self.limits.max_attempts, now).then_some(*root)
+            })
+            .collect();
+        if due.is_empty() {
+            return None;
+        }
+        due.sort_by_key(|root| {
+            let look = &self.pending[root];
+            (look.attempts, look.born)
+        });
+        let exclude = self.pending.get(&due[0])?.excluded.clone();
+        let roots: Vec<Root> = due
+            .into_iter()
+            .filter(|root| {
+                self.pending
+                    .get(root)
+                    .is_some_and(|look| look.excluded == exclude)
+            })
+            .take(self.limits.max_roots)
+            .collect();
+        if roots.is_empty() {
+            return None;
+        }
+        for root in &roots {
+            if let Some(look) = self.pending.get_mut(root) {
+                look.inflight = true;
+            }
+        }
+        let time = self.limits.request_time;
+        self.inflight = Some(InFlight {
+            roots: roots.clone(),
+            until: now + time,
+        });
+        Some(BlocksQuery {
+            roots,
+            exclude: exclude.into_iter().take(MAX_EXCLUDED).collect(),
+            time,
+        })
+    }
+
+    /// Applies `answer` to the request that is out.
+    pub fn on_answer(&mut self, answer: BlocksGot, now: Instant) {
+        let Some(flight) = self.inflight.take() else {
+            return;
+        };
+        let roots = flight.roots;
+        match answer.end {
+            AnswerEnd::Retry => self.finish_attempt(&roots, now, false, None),
+            AnswerEnd::Missed => self.finish_attempt(&roots, now, true, answer.peer),
+            AnswerEnd::Invalid => {
+                self.blame(
+                    answer.peer.clone(),
+                    roots.first().copied(),
+                    "the answer broke a check",
+                );
+                self.finish_attempt(&roots, now, true, answer.peer);
+            }
+            AnswerEnd::DoesNotFit { asked } => {
+                let n = asked.min(roots.len());
+                let (asked_roots, rest) = roots.split_at(n);
+                for root in rest {
+                    if let Some(look) = self.pending.get_mut(root) {
+                        look.inflight = false;
+                    }
+                }
+                // One peer's declared length is not proof. `hold` drops a block that does not fit.
+                self.finish_attempt(asked_roots, now, true, answer.peer);
+            }
+            AnswerEnd::Done => self.accept(&roots, answer, now),
+            AnswerEnd::Cut { asked } => {
+                let n = asked.min(roots.len());
+                let (asked_roots, rest) = roots.split_at(n);
+                for root in rest {
+                    if let Some(look) = self.pending.get_mut(root) {
+                        look.inflight = false;
+                    }
+                }
+                self.accept(asked_roots, answer, now);
+            }
+        }
+    }
+
+    /// Ends a request that has been out since before `now`.
+    pub fn on_time(&mut self, now: Instant) {
+        if self
+            .inflight
+            .as_ref()
+            .is_some_and(|flight| now >= flight.until)
+        {
+            let roots = self
+                .inflight
+                .take()
+                .map(|flight| flight.roots)
+                .unwrap_or_default();
+            self.finish_attempt(&roots, now, true, None);
+        }
+        self.expire(now);
+    }
+
+    /// The next held block whose parent is known. Its parent is not still held.
+    pub fn next_import(&mut self) -> Option<HeldBlock> {
+        let have = &self.have;
+        let known = &self.view.known;
+        let root = self.pending.iter().find_map(|(root, look)| {
+            let held = look.held.as_ref()?;
+            (have.contains(&held.parent) || known(held.parent)).then_some(*root)
+        })?;
+        let look = self.pending.remove(&root)?;
+        let held = look.held?;
+        self.held_bytes = self.held_bytes.saturating_sub(held.ssz.len());
+        Some(HeldBlock {
+            root,
+            slot: held.slot,
+            parent: held.parent,
+            ssz: held.ssz,
+            peer: held.peer,
+        })
+    }
+
+    /// `root` is imported. Blocks that name it can be imported next.
+    pub fn imported(&mut self, root: Root) {
+        self.have.insert(root);
+    }
+
+    /// `block` failed import. Its descendants are dropped. The peer on `block` is at fault.
+    pub fn refuse(&mut self, block: &HeldBlock, why: impl Into<String>) {
+        self.faults.push(PeerFault {
+            peer: block.peer.clone(),
+            root: block.root,
+            why: why.into(),
+        });
+        self.abandon_children(block.root);
+    }
+
+    /// SSZ bytes held for missing parents.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    /// Lookups in the table.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// `true` when no lookup is queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// `true` when `root` is queued.
+    #[must_use]
+    pub fn contains(&self, root: Root) -> bool {
+        self.pending.contains_key(&root)
+    }
+
+    /// Lookups that left the queue.
+    #[must_use]
+    pub fn ends(&self) -> &[FetchEnd] {
+        &self.ends
+    }
+
+    /// Walks that stopped for depth or for the byte budget.
+    #[must_use]
+    pub fn gaps(&self) -> &[RangeGap] {
+        &self.gaps
+    }
+
+    /// How many times a walk stopped. The same count as the metric.
+    #[must_use]
+    pub fn range_syncs(&self) -> u64 {
+        self.range_syncs.get()
+    }
+
+    /// Peers that sent a block the checks refused.
+    #[must_use]
+    pub fn faults(&self) -> &[PeerFault] {
+        &self.faults
+    }
+
+    fn open(&mut self, depth: u32, anchored: bool, now: Instant) -> Lookup {
+        self.born = self.born.saturating_add(1);
+        Lookup {
+            depth,
+            anchored,
+            attempts: 0,
+            excluded: Vec::new(),
+            inflight: false,
+            retry_at: now,
+            deadline: now + self.limits.job_time,
+            born: self.born,
+            held: None,
+        }
+    }
+
+    fn insert(&mut self, root: Root, look: Lookup) -> bool {
+        if self.pending.contains_key(&root) {
+            return false;
+        }
+        while self.pending.len() >= self.limits.max_pending {
+            let Some(victim) = self.victim() else {
+                return false;
+            };
+            // The victim is an unanchored parent with no block. A child that already holds
+            // its block stays: dropping the parent must not drop that lookup.
+            self.take(victim);
+        }
+        self.pending.insert(root, look);
+        true
+    }
+
+    fn victim(&self) -> Option<Root> {
+        self.pending
+            .iter()
+            .filter(|(_, look)| !look.anchored && look.held.is_none() && !look.inflight)
+            .max_by_key(|(_, look)| (look.depth, look.born))
+            .map(|(root, _)| *root)
+    }
+
+    fn due(look: &Lookup, max_attempts: u8, now: Instant) -> bool {
+        !look.inflight
+            && look.held.is_none()
+            && look.attempts < max_attempts
+            && look.retry_at <= now
+            && now < look.deadline
+    }
+
+    fn accept(&mut self, asked: &[Root], answer: BlocksGot, now: Instant) {
+        let peer = answer.peer.clone();
+        match self.check(asked, &answer) {
+            Err(why) => {
+                self.blame(peer.clone(), asked.first().copied(), why);
+                self.finish_attempt(asked, now, true, peer);
+            }
+            Ok(blocks) => {
+                let mut by_root: HashMap<Root, Stored> = HashMap::new();
+                for block in blocks {
+                    by_root.insert(block.0, block.1);
+                }
+                for root in asked {
+                    if let Some(block) = by_root.remove(root) {
+                        self.hold(*root, block, now);
+                    } else {
+                        self.finish_attempt(std::slice::from_ref(root), now, true, peer.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn check(&self, asked: &[Root], answer: &BlocksGot) -> Result<Vec<(Root, Stored)>, String> {
+        let wanted: HashSet<Root> = asked.iter().copied().collect();
+        let mut seen = HashSet::new();
+        let mut blocks = Vec::new();
+        let peer = answer.peer.clone().unwrap_or_default();
+        for block in &answer.blocks {
+            let Some((root, slot, parent)) = read_block::<E>(&block.ssz, &self.schedule) else {
+                return Err("did not decode".into());
+            };
+            if !wanted.contains(&root) {
+                return Err("was not asked".into());
+            }
+            if !seen.insert(root) {
+                return Err("came twice".into());
+            }
+            if (self.view.digest_at)(slot) != block.digest {
+                return Err("wrong fork digest".into());
+            }
+            blocks.push((
+                root,
+                Stored {
+                    slot,
+                    parent,
+                    ssz: block.ssz.clone(),
+                    peer: peer.clone(),
+                },
+            ));
+        }
+        Ok(blocks)
+    }
+
+    fn hold(&mut self, root: Root, block: Stored, now: Instant) {
+        let Some(depth) = self.pending.get(&root).map(|look| look.depth) else {
+            return;
+        };
+        let finalized = (self.view.finalized)();
+        if block.slot <= finalized || !self.fits(block.ssz.len()) {
+            if block.slot > finalized {
+                self.signal(root, depth, GapWhy::Bytes);
+                self.drop_lookup(root, None);
+            } else {
+                self.drop_lookup(root, Some(FetchEnd::Finalized(root)));
+            }
+            return;
+        }
+        let parent = block.parent;
+        let slot = block.slot;
+        let len = block.ssz.len();
+        if let Some(look) = self.pending.get_mut(&root) {
+            look.inflight = false;
+            look.held = Some(block);
+            self.held_bytes = self.held_bytes.saturating_add(len);
+        }
+        if self.is_known(parent) {
+            return;
+        }
+        if slot <= finalized.saturating_add(1) {
+            self.drop_lookup(root, Some(FetchEnd::Finalized(root)));
+            return;
+        }
+        self.note_parent(parent, depth.saturating_add(1), now);
+    }
+
+    fn note_parent(&mut self, parent: Root, depth: u32, now: Instant) {
+        if self.is_known(parent) || self.pending.contains_key(&parent) {
+            return;
+        }
+        if depth > self.limits.max_depth {
+            self.signal(parent, depth, GapWhy::Depth);
+            // Nothing will fetch this parent, so the blocks that name it cannot be imported.
+            self.abandon_children(parent);
+            return;
+        }
+        let look = self.open(depth, false, now);
+        if !self.insert(parent, look) {
+            self.abandon_children(parent);
+        }
+    }
+
+    fn fits(&self, more: usize) -> bool {
+        self.held_bytes.saturating_add(more) <= self.limits.max_bytes
+    }
+
+    fn finish_attempt(&mut self, roots: &[Root], now: Instant, count: bool, peer: Option<String>) {
+        let mut done = Vec::new();
+        for root in roots {
+            let Some(look) = self.pending.get_mut(root) else {
+                continue;
+            };
+            look.inflight = false;
+            if count {
+                if let Some(peer) = peer.clone() {
+                    if !look.excluded.contains(&peer) && look.excluded.len() < MAX_EXCLUDED {
+                        look.excluded.push(peer);
+                    }
+                }
+                look.attempts = look.attempts.saturating_add(1);
+            } else {
+                look.retry_at = now + self.limits.retry_every;
+            }
+            if look.attempts >= self.limits.max_attempts || now >= look.deadline {
+                done.push(*root);
+            }
+        }
+        for root in done {
+            self.drop_lookup(root, Some(FetchEnd::GaveUp(root)));
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let late: Vec<Root> = self
+            .pending
+            .iter()
+            .filter(|(_, look)| !look.inflight && now >= look.deadline)
+            .map(|(root, _)| *root)
+            .collect();
+        for root in late {
+            self.drop_lookup(root, Some(FetchEnd::GaveUp(root)));
+        }
+    }
+
+    fn take(&mut self, root: Root) -> bool {
+        let Some(look) = self.pending.remove(&root) else {
+            return false;
+        };
+        if let Some(held) = look.held {
+            self.held_bytes = self.held_bytes.saturating_sub(held.ssz.len());
+        }
+        true
+    }
+
+    fn drop_lookup(&mut self, root: Root, end: Option<FetchEnd>) {
+        if !self.take(root) {
+            return;
+        }
+        if let Some(end) = end {
+            self.push_end(end);
+        }
+        self.abandon_children(root);
+    }
+
+    fn abandon_children(&mut self, parent: Root) {
+        let kids: Vec<Root> = self
+            .pending
+            .iter()
+            .filter_map(|(root, look)| {
+                look.held
+                    .as_ref()
+                    .is_some_and(|held| held.parent == parent)
+                    .then_some(*root)
+            })
+            .collect();
+        for kid in kids {
+            self.drop_lookup(kid, Some(FetchEnd::GaveUp(kid)));
+        }
+    }
+
+    fn signal(&mut self, root: Root, depth: u32, why: GapWhy) {
+        self.range_syncs.inc();
+        if self.gaps.len() < self.limits.max_pending {
+            self.gaps.push(RangeGap { root, depth, why });
+        }
+    }
+
+    fn blame(&mut self, peer: Option<String>, root: Option<Root>, why: impl Into<String>) {
+        self.faults.push(PeerFault {
+            peer: peer.unwrap_or_default(),
+            root: root.unwrap_or_default(),
+            why: why.into(),
+        });
+    }
+
+    fn push_end(&mut self, end: FetchEnd) {
+        if self.ends.len() < self.limits.max_pending.saturating_mul(2).max(1) {
+            self.ends.push(end);
+        }
+    }
+
+    fn is_known(&self, root: Root) -> bool {
+        self.have.contains(&root) || (self.view.known)(root)
+    }
+}
+
+fn read_block<E: EthSpec>(ssz: &[u8], schedule: &ForkSchedule) -> Option<(Root, Slot, Root)> {
+    let block = SignedBeaconBlock::<E>::from_ssz_bytes_by_slot(ssz, schedule).ok()?;
+    let parent = match &block {
+        SignedBeaconBlock::Fulu(block) => block.message.parent_root,
+        SignedBeaconBlock::Gloas(block) => block.message.parent_root,
+    };
+    Some((block.message_root(), block.slot(), parent))
+}
+
+/// Imports `ssz` through the chain core. [`Outcome::Invalid`] is a fault of the peer that sent
+/// the block. Any other refusal is not.
+pub async fn submit_import<E: EthSpec + Preset>(
+    core: &CoreSender<E>,
+    ssz: &[u8],
+    schedule: &ForkSchedule,
+) -> Result<(), ImportRefusal> {
+    let SignedBeaconBlock::Gloas(block) =
+        SignedBeaconBlock::<E>::from_ssz_bytes_by_slot(ssz, schedule)
+            .map_err(|_| ImportRefusal::NotImported)?
+    else {
+        return Err(ImportRefusal::NotImported);
+    };
+    let answer = core.import(block).map_err(|_| ImportRefusal::NotImported)?;
+    match answer.await.map(|served| served.outcome) {
+        Ok(Outcome::Committed { .. } | Outcome::AlreadyImported { .. }) => Ok(()),
+        Ok(Outcome::Invalid(_) | Outcome::InvalidEnvelope(_)) => Err(ImportRefusal::Invalid),
+        _ => Err(ImportRefusal::NotImported),
+    }
+}
+
+/// Why [`submit_import`] did not import a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRefusal {
+    /// The core proved the block invalid. The peer that sent it is at fault.
+    Invalid,
+    /// The block was not imported, and the peer is not at fault.
+    NotImported,
+}
+
+const MAX_MESSAGE_BYTES: usize = consensus_types::caps::MAX_PAYLOAD_SIZE + 64 * 1024;
+
+/// The client of `NetworkService/RequestBlocksByRoot`.
+#[derive(Debug, Clone)]
+pub struct P2pBlocks<T> {
+    client: NetworkServiceClient<T>,
+    link: Link,
+}
+
+impl<T> P2pBlocks<T>
+where
+    T: GrpcService<RequestBody, Future: Send, Error: Into<StdError>> + Clone + Send + Sync,
+    T::ResponseBody: Body<Data = Bytes, Error: Into<StdError> + Send> + Send + 'static,
+{
+    /// A client over `transport`, with its streams held to `link`.
+    #[must_use]
+    pub fn new(transport: T, link: Link) -> Self {
+        Self {
+            client: NetworkServiceClient::new(transport)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES),
+            link,
+        }
+    }
+
+    /// Asks one peer that is not in `query.exclude` for `query.roots`.
+    pub async fn by_roots(&self, query: &BlocksQuery) -> BlocksGot {
+        let request = pb::RequestBlocksByRootRequest {
+            target: Some(pb::PeerTarget {
+                peer: None,
+                timeout_ms: u32::try_from(query.time.as_millis()).unwrap_or(u32::MAX),
+                exclude: query
+                    .exclude
+                    .iter()
+                    .cloned()
+                    .map(|id| PeerId { id })
+                    .collect(),
+            }),
+            roots: query.roots.iter().map(|root| root.to_vec()).collect(),
+            hello: Some(self.link.local()),
+        };
+        let mut got = BlocksGot {
+            peer: None,
+            blocks: Vec::new(),
+            end: AnswerEnd::Retry,
+        };
+        let mut broken = false;
+        let mut detail = String::new();
+        let mut code = 0;
+        let read = async {
+            let mut client = self.client.clone();
+            let stream = client
+                .request_blocks_by_root(request)
+                .await
+                .map_err(|status| ContractError::from_status(&status))?
+                .into_inner();
+            let mut frames = self.link.open(Inbound::from_server(stream)).await?;
+            while let Some(accepted) = frames.body().await? {
+                if !accepted.dropped.is_empty() {
+                    broken = true;
+                }
+                let Some(item) = accepted.body.item else {
+                    continue;
+                };
+                if let Some(peer) = item.peer.clone() {
+                    got.peer = Some(peer.id);
+                }
+                match item.result {
+                    Some(Item::Chunk(envelope))
+                        if !broken
+                            && envelope.payload_type == PayloadType::SignedBeaconBlock as i32 =>
+                    {
+                        let mut digest = [0u8; 4];
+                        if envelope.fork_digest.len() == 4 {
+                            digest.copy_from_slice(&envelope.fork_digest);
+                            got.blocks.push(GotBlock {
+                                digest,
+                                ssz: envelope.ssz,
+                            });
+                        } else {
+                            broken = true;
+                        }
+                    }
+                    Some(Item::Error(error)) => {
+                        // Code 0 is `ERROR_CODE_UNSPECIFIED`: a contract violation, not a clean end.
+                        if error.code == ErrorCode::Unspecified as i32 {
+                            broken = true;
+                        }
+                        code = error.code;
+                        detail = error.detail;
+                    }
+                    _ => broken = true,
+                }
+            }
+            Ok::<_, ContractError>(())
+        };
+        match read.await {
+            // The link rejects an error frame of code 0 before this loop sees it.
+            Err(err)
+                if err.code() == ErrorCode::ContractViolation
+                    && err.detail().contains("error code 0") =>
+            {
+                got.blocks.clear();
+                got.end = AnswerEnd::Invalid;
+                return got;
+            }
+            Err(_) => {
+                return BlocksGot {
+                    peer: None,
+                    blocks: Vec::new(),
+                    end: AnswerEnd::Retry,
+                };
+            }
+            Ok(()) => {}
+        }
+        if broken {
+            got.blocks.clear();
+            got.end = AnswerEnd::Invalid;
+            return got;
+        }
+        // No error frame. Code 0 here is the sentinel for that, not an error on the wire.
+        if code == ErrorCode::Unspecified as i32 && detail.is_empty() {
+            got.end = AnswerEnd::Done;
+            return got;
+        }
+        got.end = classify(code, &detail, got.peer.is_some());
+        if !matches!(got.end, AnswerEnd::Done | AnswerEnd::Cut { .. }) {
+            got.blocks.clear();
+        }
+        got
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_error_detail_keeps_its_meaning() {
+        assert_eq!(
+            classify(ErrorCode::ResourceUnavailable as i32, "asked 2 of 8", true),
+            AnswerEnd::Cut { asked: 2 }
+        );
+        assert_eq!(
+            classify(
+                ErrorCode::ResourceUnavailable as i32,
+                "asked 2 of 8 (1 came)",
+                true
+            ),
+            AnswerEnd::Cut { asked: 2 }
+        );
+        assert_eq!(
+            classify(
+                ErrorCode::ResourceUnavailable as i32,
+                "1 of 2 blocks came",
+                true
+            ),
+            AnswerEnd::Done
+        );
+        assert_eq!(
+            classify(
+                ErrorCode::ResourceUnavailable as i32,
+                "a block of 9 bytes does not fit a share of 8",
+                true
+            ),
+            AnswerEnd::DoesNotFit { asked: 2 }
+        );
+        assert_eq!(
+            classify(
+                ErrorCode::ResourceUnavailable as i32,
+                "no connected peer can be asked for these blocks",
+                false
+            ),
+            AnswerEnd::Retry
+        );
+        assert_eq!(
+            classify(
+                ErrorCode::Overloaded as i32,
+                "too many open block requests",
+                false
+            ),
+            AnswerEnd::Retry
+        );
+        assert_eq!(
+            classify(ErrorCode::Invalid as i32, "a block was not asked", true),
+            AnswerEnd::Invalid
+        );
+        assert_eq!(
+            classify(ErrorCode::DeadlineExceeded as i32, "", true),
+            AnswerEnd::Missed
+        );
+    }
+}

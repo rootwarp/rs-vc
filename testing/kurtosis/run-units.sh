@@ -63,6 +63,9 @@ RUST_IMAGE='rust:1.99-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825
 SYSTEMD_IMAGE='debian:trixie@sha256:4c25275446ca371766b8b093c696782eabce06263fccacb8d5d813b3dc44b308'
 CARGO_VOLUME=ethswarm-cargo
 BINARIES=(cl-chain cl-p2p cl-discv5 anchor-fetch cl-verify devnet-probe)
+# The package of each name above. A virtual workspace rejects `--bin` with no `-p`
+# (`error: no bin target named cl-chain in default-run packages`).
+PACKAGES=(cl-chain cl-p2p cl-discv5 cl-sync cl-verify devnet-probe)
 # The devnet flags of the drop-in's anchor check, added to each unit's own ExecStartPre=.
 DEVNET_FLAGS=' --allow-insecure-http --preset minimal'
 TRUSTED_SETUP=crates/bn/crypto-kzg/data/trusted_setup_4096.json
@@ -309,7 +312,9 @@ if ((skip_build)); then
   echo "--skip-build: using target/linux/release"
 else
   bins=()
-  for b in "${BINARIES[@]}"; do bins+=(--bin "$b"); done
+  for i in "${!BINARIES[@]}"; do
+    bins+=(-p "${PACKAGES[$i]}" --bin "${BINARIES[$i]}")
+  done
   echo "building ${BINARIES[*]} in $RUST_IMAGE (up to $BUILD_TIMEOUT s)"
   mkdir -p "$root/target/linux" || die "mkdir -p $root/target/linux failed"
   CONTAINERS+=("$build_ctr")

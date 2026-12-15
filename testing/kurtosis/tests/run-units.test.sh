@@ -38,6 +38,14 @@ stubs="$tmp/stubs"
 mkdir -p "$stubs"
 export STUB_DIR="$tmp/stub"
 
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
+
 cat > "$stubs/kurtosis" <<'SH'
 #!/usr/bin/env bash
 # kurtosis stub; every call is logged to $STUB_DIR/kurtosis.log.
@@ -103,6 +111,13 @@ cat > "$stubs/docker" <<'SH'
 # `exec [-w D] C <command...>`: the container's answers (see below).
 # `inspect -f ... C`: 172.16.0.50.
 # `rm -f C`: removes C; one never created is "No such container" (exit 1).
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
 printf '%s\n' "$*" >> "$STUB_DIR/docker.log"
 case $1 in
   network) if [[ -f $STUB_DIR/network.rc ]]; then exit "$(cat "$STUB_DIR/network.rc")"; fi ;;
@@ -126,7 +141,7 @@ case $1 in
     fi
     if [[ -f $STUB_DIR/build.block ]]; then
       /bin/sleep 0.3   # the script reads its deadline first
-      echo $(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/build.block") )) > "$STUB_DIR/now"
+      set_now "$(( $(cat "$STUB_DIR/now") + $(cat "$STUB_DIR/build.block") ))"
       echo $$ > "$STUB_DIR/build.pid"
       while :; do /bin/sleep 0.1; done
     fi
@@ -207,12 +222,19 @@ cat > "$stubs/sleep" <<'SH'
 # sleep stub: advances the fake clock by $1 seconds and returns at once; a fraction of a second
 # really sleeps. With $STUB_DIR/sleep.block, a sleep of the hold (more than 5 s) blocks for real
 # (its pid in $STUB_DIR/sleep.pid), the clock left alone.
+# The fake clock is replaced by rename, so a reader never sees it empty.
+set_now() {
+  local f
+  f=$(mktemp "$STUB_DIR/now.XXXXXX")
+  printf '%s\n' "$1" > "$f"
+  mv -f "$f" "$STUB_DIR/now"
+}
 if [[ $1 == *.* ]]; then exec /bin/sleep "$1"; fi
 if [[ -f $STUB_DIR/sleep.block ]] && (($1 > 5)); then
   echo $$ > "$STUB_DIR/sleep.pid"
   exec /bin/sleep 30
 fi
-echo $(( $(cat "$STUB_DIR/now") + $1 )) > "$STUB_DIR/now"
+set_now "$(( $(cat "$STUB_DIR/now") + $1 ))"
 SH
 chmod +x "$stubs"/*
 
@@ -241,7 +263,7 @@ SH
 fresh() {
   rm -rf "$STUB_DIR"
   mkdir -p "$STUB_DIR"
-  echo 1790000000 > "$STUB_DIR/now"
+  set_now 1790000000
   echo "$P1" > "$STUB_DIR/peer.1"
   echo "$P2" > "$STUB_DIR/peer.2"
   cat > "$STUB_DIR/metrics-p2p" <<'TXT'
