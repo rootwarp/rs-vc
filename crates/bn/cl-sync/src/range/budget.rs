@@ -19,8 +19,17 @@ use super::batch::Batch;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_proto::common::Envelope;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+// `(range, answer, payload)` for the next budget. Tests scale the real limits down.
+static TEST_BUDGET: Mutex<(usize, usize, usize)> =
+    Mutex::new((RANGE_BYTES, ANSWER_BYTES, MAX_PAYLOAD_SIZE));
+
+/// The next range sync uses these limits instead of [`RANGE_BYTES`] and [`ANSWER_BYTES`].
+pub fn set_test_budget(range: usize, answer: usize, payload: usize) {
+    *TEST_BUDGET.lock().expect("budget limits") = (range, answer, payload);
+}
 
 /// The SSZ bytes of all blocks that a range sync holds, at most \[est\].
 ///
@@ -37,33 +46,42 @@ pub const ANSWER_BYTES: usize = 64 << 20;
 
 /// What is free of [`RANGE_BYTES`].
 #[derive(Debug)]
-pub(super) struct Budget(Arc<Semaphore>);
+pub(super) struct Budget {
+    permits: Arc<Semaphore>,
+    answer: usize,
+    payload: usize,
+}
 
 impl Budget {
     pub(super) fn new() -> Self {
-        Self(Arc::new(Semaphore::new(RANGE_BYTES)))
+        let (range, answer, payload) = *TEST_BUDGET.lock().expect("budget limits");
+        Self {
+            permits: Arc::new(Semaphore::new(range)),
+            answer,
+            payload,
+        }
     }
 
     /// The share of a request for `batch`, which is the first one or not. `Err` is how many bytes must
     /// be free for it.
     pub(super) fn reserve(&self, batch: &Batch, first: bool) -> Result<Blocks, usize> {
         let slots = usize::try_from(batch.count()).unwrap_or(usize::MAX);
-        let share = slots.saturating_mul(MAX_PAYLOAD_SIZE).min(ANSWER_BYTES);
-        let free = if first { share } else { share + ANSWER_BYTES };
-        if self.0.available_permits() < free {
-            return Err(free);
+        let share = slots.saturating_mul(self.payload).min(self.answer);
+        let need = if first { share } else { share + self.answer };
+        if self.permits.available_permits() < need {
+            return Err(need);
         }
-        let share = Arc::clone(&self.0).try_acquire_many_owned(share as u32);
+        let share = Arc::clone(&self.permits).try_acquire_many_owned(share as u32);
         Ok(Blocks {
             blocks: Vec::new(),
             bytes: 0,
-            share: share.map_err(|_| free)?,
+            share: share.map_err(|_| need)?,
         })
     }
 
     /// Waits until `bytes` are free.
     pub(super) async fn free(&self, bytes: usize) {
-        let _ = self.0.acquire_many(bytes as u32).await;
+        let _ = self.permits.acquire_many(bytes as u32).await;
     }
 }
 
@@ -77,6 +95,11 @@ pub struct Blocks {
 }
 
 impl Blocks {
+    /// `block` fits in the share that is left.
+    pub(super) fn fits(&self, block: &Envelope) -> bool {
+        self.bytes.saturating_add(block.ssz.len()) <= self.share.num_permits()
+    }
+
     /// Keeps `block`. `false` if it does not fit into the share.
     pub(super) fn push(&mut self, block: Envelope) -> bool {
         let bytes = self.bytes.saturating_add(block.ssz.len());

@@ -4,6 +4,12 @@ use super::peers::PeerId;
 use consensus_types::primitives::Slot;
 use p2p_wire::rpc::protocols::MAX_REQUEST_BLOCKS_DENEB;
 
+/// Failed attempts that pause a batch: transport failures, proven faults, and rounds where two
+/// answers disagree and neither is proven. A timeout is one of them. A peer that cannot be proven
+/// wrong is not disconnected. The pause ends when a Status update adds a peer that has not failed
+/// the batch.
+pub const MAX_ATTEMPTS: usize = 5;
+
 /// Where a batch is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchState {
@@ -25,7 +31,12 @@ pub enum BatchState {
     },
     /// The last request failed, and none is open now.
     Failed {
-        /// The requests that failed so far.
+        /// The requests that failed so far. An unresolved disagreement is not one of them.
+        attempts: usize,
+    },
+    /// [`MAX_ATTEMPTS`] were used. It waits for a peer that has not failed it.
+    Paused {
+        /// Failed requests plus unresolved disagreements.
         attempts: usize,
     },
 }
@@ -38,6 +49,10 @@ pub struct Batch {
     state: BatchState,
     /// The peer of each request that failed.
     failures: Vec<PeerId>,
+    /// Peers left out of this round because their answer disagreed with another, and neither is proven.
+    excluded: Vec<PeerId>,
+    /// Rounds where the answers disagreed and neither peer was proven wrong.
+    ambiguous: usize,
     /// A Status update came after the last failure, so a peer that failed it can get it again.
     may_repeat: bool,
 }
@@ -62,6 +77,8 @@ impl Batch {
             count: last.min(target) - start_slot + 1,
             state: BatchState::Pending,
             failures: Vec::new(),
+            excluded: Vec::new(),
+            ambiguous: 0,
             may_repeat: false,
         })
     }
@@ -104,15 +121,35 @@ impl Batch {
         self.may_repeat
     }
 
-    /// It needs a peer.
+    /// Failed requests plus unresolved disagreements.
+    pub(super) fn attempts(&self) -> usize {
+        self.failures.len() + self.ambiguous
+    }
+
+    pub(super) fn excludes(&self, peer: &PeerId) -> bool {
+        self.excluded.iter().any(|id| id == peer)
+    }
+
+    /// It needs a peer. A paused batch does too, once a new peer can serve it.
     pub(super) fn waits(&self) -> bool {
-        matches!(self.state, BatchState::Pending | BatchState::Failed { .. })
+        matches!(
+            self.state,
+            BatchState::Pending | BatchState::Failed { .. } | BatchState::Paused { .. }
+        )
     }
 
     /// The peer of the open request.
     pub(super) fn asked(&self) -> Option<&PeerId> {
         match &self.state {
             BatchState::InFlight { peer, .. } => Some(peer),
+            _ => None,
+        }
+    }
+
+    /// The peer that has the request, or that sent the answer still held.
+    pub(super) fn serving_peer(&self) -> Option<&PeerId> {
+        match &self.state {
+            BatchState::InFlight { peer, .. } | BatchState::Downloaded { peer, .. } => Some(peer),
             _ => None,
         }
     }
@@ -140,12 +177,28 @@ impl Batch {
         }
     }
 
-    /// No peer has it now. This alone is no failure.
+    /// No peer has it now. This alone is no failure. At [`MAX_ATTEMPTS`] the batch pauses.
     pub(super) fn give_back(&mut self) {
-        self.state = match self.failures.len() {
-            0 => BatchState::Pending,
-            attempts => BatchState::Failed { attempts },
+        let attempts = self.attempts();
+        self.state = if attempts >= MAX_ATTEMPTS {
+            BatchState::Paused { attempts }
+        } else {
+            match self.failures.len() {
+                0 => BatchState::Pending,
+                attempts => BatchState::Failed { attempts },
+            }
         };
+    }
+
+    /// The answer disagrees with another one, and neither is proven. The peer is left out of this
+    /// round and is not counted as a failure, so an honest empty answer is not locked out.
+    pub(super) fn dispute_peer(&mut self, peer: &PeerId) {
+        self.ambiguous += 1;
+        if !self.excludes(peer) {
+            self.excluded.push(peer.clone());
+        }
+        self.may_repeat = false;
+        self.give_back();
     }
 
     /// Cuts it in half. The second half is returned, and it has the odd slot. No peer has one of them, and
@@ -164,6 +217,10 @@ impl Batch {
     }
 
     pub(super) fn status_update(&mut self) {
+        if self.attempts() >= MAX_ATTEMPTS {
+            return;
+        }
         self.may_repeat = true;
+        self.excluded.clear();
     }
 }

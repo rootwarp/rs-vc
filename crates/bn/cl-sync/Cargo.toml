@@ -64,6 +64,8 @@ milhouse = { workspace = true }
 tempfile = { workspace = true }
 # range::scheduler::tests::prop_cover_no_gap_no_overlap.
 proptest = { workspace = true }
+# Range-sync tests build small Fulu and Gloas blocks. The feature adds no dependency.
+p2p-wire = { workspace = true, features = ["testkit"] }
 # tests/bootstrap.rs: the hand-over to the real BootstrapStream server and install of cl-chain.
 cl-chain = { workspace = true }
 store-schema = { workspace = true }

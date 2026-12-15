@@ -3,8 +3,9 @@
 use super::batch::Batch;
 use super::budget::Blocks;
 use super::peers::{PeerId, PeerView};
+use super::validate::RangeFault;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
-use ethswarm_proto::common::{self, ErrorCode, PayloadType};
+use ethswarm_proto::common::{self, Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::p2p as pb;
 use ipc::frame::Inbound;
 use ipc::{ContractError, Link};
@@ -16,13 +17,20 @@ use tonic::codegen::{Body, Bytes, StdError};
 /// The largest message of an answer: one block and its framing.
 const MAX_MESSAGE_BYTES: usize = MAX_PAYLOAD_SIZE + 64 * 1024;
 
+pub use super::validate::{DISCONNECT_DELTA, PENALTY_DELTA};
+
 /// Why a request gave no blocks.
 #[derive(Debug)]
 pub(super) enum AnswerError {
     /// The answer is bad, or there is none.
     Bad(ContractError),
-    /// The blocks do not fit into the share of the answer. This is no fault of the peer.
-    TooLarge,
+    /// The blocks that fit, and the one that did not. The caller checks both before it cuts.
+    TooLarge {
+        got: Box<Blocks>,
+        overflow: Box<Envelope>,
+    },
+    /// More blocks than the batch asked for. The blocks are dropped.
+    Excess,
 }
 
 impl From<ContractError> for AnswerError {
@@ -70,9 +78,9 @@ where
         Ok(answer.into_inner().into())
     }
 
-    /// The blocks that `peer` gives for the slots of `batch`, as they came: they are not decoded, and
-    /// not checked against the slots. `blocks` is the empty share for them. It has no deadline of its
-    /// own, and cl-p2p uses its own one for the peer. To drop it ends the call.
+    /// The blocks that `peer` gives for the slots of `batch`, as they came: they are not decoded.
+    /// `blocks` is the empty share for them. It has no deadline of its own, and cl-p2p uses its own
+    /// one for the peer. To drop it ends the call.
     ///
     /// # Errors
     ///
@@ -119,16 +127,44 @@ where
                 return Err(invalid(format!("{:?} for a block", block.payload_type())).into());
             }
             if blocks.len() as u64 == batch.count() {
-                return Err(invalid(format!("more than {} blocks", batch.count())).into());
+                return Err(AnswerError::Excess);
             }
             if block.ssz.len() > MAX_PAYLOAD_SIZE {
                 return Err(invalid(format!("a block of {} bytes", block.ssz.len())).into());
             }
-            if !blocks.push(block) {
-                return Err(AnswerError::TooLarge);
+            if !blocks.fits(&block) {
+                return Err(AnswerError::TooLarge {
+                    got: Box::new(blocks),
+                    overflow: Box::new(block),
+                });
             }
+            let _kept = blocks.push(block);
         }
         Ok(blocks.finish())
+    }
+
+    /// One fault of `peer`. [`RangeFault::delta`] is [`PENALTY_DELTA`] or [`DISCONNECT_DELTA`].
+    /// cl-p2p applies it. The reason is a short rule id and is not echoed to the remote peer.
+    ///
+    /// # Errors
+    ///
+    /// The error of the call.
+    pub(super) async fn report_peer(
+        &self,
+        peer: &PeerId,
+        fault: RangeFault,
+    ) -> Result<(), ContractError> {
+        let mut client = self.client.clone();
+        let request = pb::ReportPeerRequest {
+            peer: Some(common::PeerId::from(peer)),
+            delta: fault.delta(),
+            reason: fault.reason().to_string(),
+        };
+        client
+            .report_peer(request)
+            .await
+            .map_err(|status| ContractError::from_status(&status))?;
+        Ok(())
     }
 }
 

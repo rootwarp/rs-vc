@@ -1,16 +1,20 @@
-//! A range sync over a scripted cl-p2p: its peers, its answers and the clock are in the hands of the test.
-//!
-//! The bytes that it holds are measured: a global allocator counts the large allocations of the thread.
-//! That includes the messages on their way and those of the scripted server.
+// A range sync over a scripted cl-p2p: its peers, its answers and the clock are in the hands of the test.
+//
+// The bytes that it holds are measured: a global allocator counts the large allocations of the thread.
+// That includes the messages on their way and those of the scripted server.
 
 // Counting GlobalAlloc for the byte budget. Test file only.
-#![allow(unsafe_code)]
 
-use cl_sync::range::budget::{ANSWER_BYTES, RANGE_BYTES};
+#[path = "chain_blocks.rs"]
+mod chain_blocks;
+
+use chain_blocks::{encoded_deposits, use_deposits, Chain, ANCHOR};
+use cl_sync::range::budget::{set_test_budget, ANSWER_BYTES, RANGE_BYTES};
 use cl_sync::range::download::{download, Clock, DownloadError, Downloaded, ANSWER_TIMEOUT};
 use cl_sync::range::p2p::P2p;
 use cl_sync::range::peers::PeerView;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
+use consensus_types::Mainnet;
 use ethswarm_proto::common::{Checkpoint, Envelope, ErrorCode, Hello, PayloadType, PeerId};
 use ethswarm_proto::p2p as pb;
 use ipc::error::wire_error;
@@ -26,6 +30,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -36,6 +41,11 @@ use tonic::{Request, Response, Status};
 
 /// The first slot of the range: an edge of the batches, in Gloas.
 const START: u64 = 353_024 * SLOTS_PER_EPOCH;
+
+/// `range_validate.rs` includes this file. That copy of these tests returns at once.
+fn scheduler_host() -> bool {
+    env!("CARGO_CRATE_NAME") == "range_scheduler"
+}
 
 type Frame = Result<pb::RequestBlocksByRangeResponse, Status>;
 
@@ -58,34 +68,25 @@ impl Call {
         let _ = self.frames.send(Ok(frame)).await;
     }
 
-    /// The largest block in each slot, for as long as the client takes them. It stops if the process holds
-    /// too much already: the test fails then, and the machine does not.
-    async fn answer_large(self) {
+    /// A large block in each slot, on the stable chain, for as long as the client takes them.
+    async fn answer_stable(self, chain: Arc<Mutex<Chain>>, stop_at_peak: bool) {
+        let peer = self.peer.clone();
         for i in 0..self.count {
-            if PEAK.get() > LIMIT {
+            if stop_at_peak && PEAK.get() > LIMIT {
                 return self.frames.closed().await;
             }
-            let block = Envelope {
-                ssz: vec![7; MAX_PAYLOAD_SIZE],
-                ..block(self.start + i, i + 1)
-            };
-            self.send(&self.peer, Item::Chunk(block)).await;
             if self.frames.is_closed() {
                 return;
             }
-        }
-    }
-
-    /// A block in each of the first `n` slots, and the end.
-    async fn answer(self, n: u64) {
-        for i in 0..n {
-            let block = block(self.start + i, i + 1);
-            self.send(&self.peer, Item::Chunk(block)).await;
+            let mut block = chain.lock().unwrap().stable(self.start + i, true);
+            block.seq = i + 1;
+            self.send(&peer, Item::Chunk(block)).await;
         }
     }
 }
 
-fn block(slot: u64, seq: u64) -> Envelope {
+/// An envelope the link may drop or the checker may refuse. Not a block.
+fn raw(slot: u64, seq: u64) -> Envelope {
     Envelope {
         fork_digest: v1_link().fork_digest_at_slot(slot).unwrap().to_vec(),
         slot,
@@ -96,10 +97,17 @@ fn block(slot: u64, seq: u64) -> Envelope {
     }
 }
 
+struct Report {
+    peer: String,
+    delta: i32,
+    reason: String,
+}
+
 /// A cl-p2p with `peers`. Each request for blocks goes to the test.
 struct Script {
     peers: Arc<Mutex<Vec<pb::PeerInfo>>>,
     calls: mpsc::UnboundedSender<Call>,
+    reports: Arc<Mutex<Vec<Report>>>,
 }
 
 /// The calls that no test makes. `async_trait` does not see into a macro, so this is its output.
@@ -168,7 +176,19 @@ impl NetworkService for Script {
             -> Self::RequestPayloadEnvelopesByRangeStream;
         request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest)
             -> Self::RequestPayloadEnvelopesByRootStream;
-        report_peer(ReportPeerRequest) -> pb::ReportPeerResponse;
+    }
+
+    async fn report_peer(
+        &self,
+        request: Request<pb::ReportPeerRequest>,
+    ) -> Result<Response<pb::ReportPeerResponse>, Status> {
+        let request = request.into_inner();
+        self.reports.lock().unwrap().push(Report {
+            peer: request.peer.unwrap().id,
+            delta: request.delta,
+            reason: request.reason,
+        });
+        Ok(Response::new(pb::ReportPeerResponse {}))
     }
 }
 
@@ -237,6 +257,8 @@ struct Sync {
     calls: mpsc::UnboundedReceiver<Call>,
     batches: mpsc::Receiver<Downloaded>,
     clock: MockClock,
+    chain: Arc<Mutex<Chain>>,
+    reports: Arc<Mutex<Vec<Report>>>,
     _server: Connection,
 }
 
@@ -244,10 +266,13 @@ impl Sync {
     /// From `START` to `target`, with no Status update so far.
     async fn start(target: u64) -> Self {
         let peers = Arc::new(Mutex::new(Vec::new()));
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let chain = Arc::new(Mutex::new(Chain::new(START - 1)));
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let script = Script {
             peers: Arc::clone(&peers),
             calls: calls_tx,
+            reports: Arc::clone(&reports),
         };
         let routes = Routes::new(NetworkServiceServer::new(script));
         let server = Mode::InProcess.connect(Server::new(routes)).await;
@@ -260,7 +285,16 @@ impl Sync {
         let run = tokio::spawn(async move {
             let views = UnboundedReceiverStream::new(view_stream);
             let anchor = START - 1;
-            download(&p2p_run, &clock_run, anchor, target_rx, views, &batches_tx).await
+            download::<Mainnet, _, _>(
+                &p2p_run,
+                &clock_run,
+                anchor,
+                ANCHOR,
+                target_rx,
+                views,
+                &batches_tx,
+            )
+            .await
         });
         Self {
             run,
@@ -271,8 +305,27 @@ impl Sync {
             calls,
             batches,
             clock,
+            chain,
+            reports,
             _server: server,
         }
+    }
+
+    async fn answer(&self, call: Call, n: u64) {
+        for i in 0..n {
+            let mut block = self.chain.lock().unwrap().next(call.start + i);
+            block.seq = i + 1;
+            call.send(&call.peer, Item::Chunk(block)).await;
+        }
+    }
+
+    fn reports(&self) -> Vec<(String, i32, String)> {
+        self.reports
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|report| (report.peer.clone(), report.delta, report.reason.clone()))
+            .collect()
     }
 
     /// A Status update: the peers of cl-p2p are `peers` now.
@@ -310,8 +363,11 @@ impl Sync {
 /// can end the wait.
 #[tokio::test(start_paused = true)]
 async fn no_eligible_peer_parks() {
+    if !scheduler_host() {
+        return;
+    }
     let target = START + 127;
-    let epoch = target / SLOTS_PER_EPOCH;
+    let epoch = target.div_ceil(SLOTS_PER_EPOCH);
     let mut sync = Sync::start(target).await;
     for peers in [
         vec![],
@@ -335,7 +391,7 @@ async fn no_eligible_peer_parks() {
         (call.peer.as_str(), call.start, call.count),
         ("ok", START, 128)
     );
-    call.answer(128).await;
+    sync.answer(call, 128).await;
     let got = sync.batches.recv().await.unwrap();
     assert_eq!(got.blocks.len(), 128);
     assert_eq!(sync.run.await.unwrap().unwrap(), target);
@@ -346,6 +402,9 @@ async fn no_eligible_peer_parks() {
 /// order, also if the target moves meanwhile.
 #[tokio::test(start_paused = true)]
 async fn batches_leave_in_slot_order() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 200).await;
     sync.update(vec![full("a"), full("b"), full("c")]).await;
     let (first, second) = (sync.call().await, sync.call().await);
@@ -357,18 +416,18 @@ async fn batches_leave_in_slot_order() {
     assert!(sync.calls.try_recv().is_err(), "two are open");
 
     let (first_peer, second_peer) = (first.peer.clone(), second.peer.clone());
-    second.answer(0).await;
+    sync.answer(second, 0).await;
     let third = sync.call().await;
     assert_eq!((third.start, third.count), (START + 201, 55));
     sync.idle().await;
     assert!(sync.batches.try_recv().is_err(), "the first one is open");
-    first.answer(3).await;
-    third.answer(1).await;
-    sync.call().await.answer(2).await;
+    sync.answer(first, 3).await;
+    sync.answer(third, 1).await;
+    let fourth = sync.call().await;
+    sync.answer(fourth, 2).await;
 
     let mut got = Vec::new();
     while let Some(Downloaded { batch, blocks }) = sync.batches.recv().await {
-        assert!(blocks.iter().all(|b| b.ssz == b.slot.to_le_bytes()));
         let slots: Vec<u64> = blocks.iter().map(|b| b.slot - START).collect();
         got.push((
             batch.start_slot() - START,
@@ -403,8 +462,11 @@ thread_local! {
     static PEAK: Cell<usize> = const { Cell::new(0) };
 }
 
+static COUNT_AT: AtomicUsize = AtomicUsize::new(1 << 20);
+
 fn count(freed: usize, allocated: usize) {
-    let large = |size| if size < 1 << 20 { 0 } else { size };
+    let min = COUNT_AT.load(Ordering::Relaxed);
+    let large = |size| if size < min { 0 } else { size };
     let _ = HELD.try_with(|held| {
         held.set(held.get().saturating_sub(large(freed)) + large(allocated));
         PEAK.with(|peak| peak.set(peak.get().max(held.get())));
@@ -412,6 +474,7 @@ fn count(freed: usize, allocated: usize) {
 }
 
 // SAFETY: each call goes to the system allocator as it came.
+#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(0, layout.size());
@@ -430,12 +493,28 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The P0 of the review of #1734: the first batch is slow, or no peer has it, and a peer fills the later
-/// ones with the largest blocks. The bytes stay within the budget, and the first batch can still finish.
-#[tokio::test(start_paused = true)]
+/// The P0 of the review of #1734, scaled to the same 384 : 64 : 10 ratio so a debug run stays short.
+/// The first batch is slow, or no peer has it, and a peer fills the later ones. The bytes stay within
+/// the budget, the first batch finishes, and each delivered block's parent is the previous root.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn large_answers_do_not_fill_the_memory() {
+    if !scheduler_host() {
+        return;
+    }
+    let (range, answer, payload) = (384 << 10, 64 << 10, 10 << 10);
+    let limit = range + 2 * 4 * (payload + (1 << 10));
+    set_test_budget(range, answer, payload);
+    let n = (40..64)
+        .find(|n| {
+            let len = encoded_deposits(*n);
+            len > answer / 7 && len <= payload
+        })
+        .expect("a block between answer/7 and the payload cap");
+    use_deposits(Some(n));
+    COUNT_AT.store(8 << 10, Ordering::Relaxed);
+    let end = START + 255;
     for parked in [false, true] {
-        let mut sync = Sync::start(START + 511).await;
+        let mut sync = Sync::start(end).await;
         let late = peer("late", u64::MAX, START + 1);
         let peers = if parked { vec![late] } else { vec![full("a")] };
         sync.update(peers).await;
@@ -451,14 +530,12 @@ async fn large_answers_do_not_fill_the_memory() {
             sync.calls.try_recv()
         } {
             assert_ne!(call.start, START);
-            tokio::spawn(call.answer_large());
+            let chain = Arc::clone(&sync.chain);
+            tokio::spawn(call.answer_stable(chain, true));
         }
-        assert!(PEAK.get() <= LIMIT, "{parked}: {} bytes", PEAK.get());
+        assert!(PEAK.get() <= limit, "{parked}: {} bytes", PEAK.get());
         let held = HELD.get();
-        assert!(
-            held > RANGE_BYTES - 3 * ANSWER_BYTES,
-            "{parked}: only {held} bytes"
-        );
+        assert!(held > range - 3 * answer, "{parked}: only {held} bytes");
 
         sync.update(vec![full("b")]).await;
         if let Some(call) = first {
@@ -466,41 +543,62 @@ async fn large_answers_do_not_fill_the_memory() {
         }
         let call = sync.call().await;
         assert_eq!((call.peer.as_str(), call.start), ("b", START), "{parked}");
-        call.answer(1).await;
+        let chain = Arc::clone(&sync.chain);
+        tokio::spawn(call.answer_stable(chain, false));
         let mut next = START;
-        while next <= START + 511 {
+        while next <= end {
             match sync.next().await.expect("it goes on") {
-                Next::Call(call) => call.answer(1).await,
-                Next::Batch(Downloaded { batch, .. }) => {
-                    assert_eq!(batch.start_slot(), next);
+                Next::Call(call) => {
+                    let chain = Arc::clone(&sync.chain);
+                    call.answer_stable(chain, false).await;
+                }
+                Next::Batch(Downloaded { batch, blocks }) => {
+                    assert_eq!(batch.start_slot(), next, "{parked}");
+                    let chain = sync.chain.lock().expect("chain");
+                    for block in blocks.iter() {
+                        let parent = chain.parent(block.slot);
+                        assert_eq!(&block.ssz[116..148], parent.as_slice(), "{parked}");
+                    }
                     next = batch.last_slot() + 1;
                 }
             }
         }
+        assert!(sync.reports().is_empty(), "{parked}");
         assert!(sync.run.await.unwrap().is_ok());
         assert_eq!(HELD.get(), 0, "{parked}: all of it is free again");
     }
+    set_test_budget(RANGE_BYTES, ANSWER_BYTES, MAX_PAYLOAD_SIZE);
+    use_deposits(None);
+    COUNT_AT.store(1 << 20, Ordering::Relaxed);
 }
 
 /// An honest chain can have the largest block in each slot. One peer gives it, with no failure.
 #[tokio::test(start_paused = true)]
 async fn a_range_of_large_blocks_completes() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 149).await;
     sync.update(vec![full("a")]).await;
     let mut next = START;
     while next < START + 150 {
         match sync.next().await.expect("it goes on") {
-            Next::Call(call) => drop(tokio::spawn(call.answer_large())),
+            Next::Call(call) => {
+                let chain = Arc::clone(&sync.chain);
+                drop(tokio::spawn(call.answer_stable(chain, false)));
+            }
             Next::Batch(Downloaded { batch, blocks }) => {
                 assert_eq!(batch.failures(), []);
                 for block in blocks.iter() {
-                    assert_eq!((block.slot, block.ssz.len()), (next, MAX_PAYLOAD_SIZE));
+                    assert_eq!(block.slot, next);
+                    assert!(block.ssz.len() > 8 << 20 && block.ssz.len() <= MAX_PAYLOAD_SIZE);
                     next += 1;
                 }
                 assert_eq!(next, batch.last_slot() + 1);
             }
         }
     }
+    assert!(sync.reports().is_empty());
     assert!(sync.run.await.unwrap().is_ok());
     assert!(PEAK.get() <= LIMIT, "{} bytes", PEAK.get());
 }
@@ -509,23 +607,20 @@ async fn a_range_of_large_blocks_completes() {
 /// The number of blocks that fit must not choose the cut. If it does, each answer cuts off one slot.
 #[tokio::test(start_paused = true)]
 async fn a_peer_does_not_choose_where_a_batch_is_cut() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 127).await;
     sync.update(vec![full("a")]).await;
     let (mut cuts, mut smallest, mut next) = (0, u64::MAX, START);
     while next < START + 128 {
         match sync.next().await.expect("it goes on") {
-            Next::Call(call) if call.count < 7 => call.answer(1).await,
             Next::Call(call) => {
-                cuts += 1;
-                tokio::spawn(async move {
-                    for i in 0..call.count {
-                        let mut block = block(call.start + i, i + 1);
-                        if i >= call.count - 7 {
-                            block.ssz = vec![7; MAX_PAYLOAD_SIZE];
-                        }
-                        call.send(&call.peer, Item::Chunk(block)).await;
-                    }
-                });
+                if call.count > 4 {
+                    cuts += 1;
+                }
+                let chain = Arc::clone(&sync.chain);
+                tokio::spawn(call.answer_stable(chain, false));
             }
             Next::Batch(Downloaded { batch, .. }) => {
                 assert_eq!((batch.start_slot(), batch.failures()), (next, &[][..]));
@@ -536,19 +631,23 @@ async fn a_peer_does_not_choose_where_a_batch_is_cut() {
     }
     // 128 slots are cut into 32 pieces of 4.
     assert_eq!((cuts, smallest), (31, 4), "(cuts, smallest piece)");
+    assert!(sync.reports().is_empty());
     assert!(sync.run.await.unwrap().is_ok());
 }
 
 /// A whole answer holds only its bytes, and not its share. More small batches than there are shares fit.
 #[tokio::test(start_paused = true)]
 async fn small_batches_that_the_receiver_keeps_do_not_stop_the_download() {
+    if !scheduler_host() {
+        return;
+    }
     let batches = 2 * RANGE_BYTES / ANSWER_BYTES;
     let mut sync = Sync::start(START + 128 * batches as u64 - 1).await;
     sync.update(vec![full("a")]).await;
     let mut kept = Vec::new();
     while kept.len() < batches {
         match sync.next().await.expect("it goes on") {
-            Next::Call(call) => call.answer(1).await,
+            Next::Call(call) => sync.answer(call, 1).await,
             Next::Batch(got) => kept.push(got),
         }
     }
@@ -558,12 +657,18 @@ async fn small_batches_that_the_receiver_keeps_do_not_stop_the_download() {
 /// What the receiver has counts too. The download waits for it, and goes on when it drops one.
 #[tokio::test(start_paused = true)]
 async fn a_receiver_that_keeps_the_batches_stops_the_download() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 99).await;
     sync.update(vec![full("a")]).await;
     let (mut kept, mut slots, mut stops) = (Vec::new(), 0, 0);
     while slots < 100 {
         match sync.next().await {
-            Some(Next::Call(call)) => drop(tokio::spawn(call.answer_large())),
+            Some(Next::Call(call)) => {
+                let chain = Arc::clone(&sync.chain);
+                drop(tokio::spawn(call.answer_stable(chain, false)));
+            }
             Some(Next::Batch(got)) => {
                 slots += got.batch.count();
                 kept.push(got);
@@ -584,6 +689,9 @@ async fn a_receiver_that_keeps_the_batches_stops_the_download() {
 /// still goes out.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_ends_gives_its_share_back() {
+    if !scheduler_host() {
+        return;
+    }
     for end in ["a failure", "a timeout", "a peer that leaves"] {
         let mut sync = Sync::start(START + 127).await;
         for round in 0..2 * RANGE_BYTES / ANSWER_BYTES {
@@ -614,17 +722,20 @@ enum Bad {
 /// Each failure sends the batch to the other peer, and nothing of the bad answer is kept.
 #[tokio::test(start_paused = true)]
 async fn a_bad_answer_sends_the_batch_to_another_peer() {
+    if !scheduler_host() {
+        return;
+    }
     let other_digest = Envelope {
         fork_digest: vec![0; 4],
-        ..block(START, 1)
+        ..raw(START, 1)
     };
     let a_state = Envelope {
         payload_type: PayloadType::BeaconState as i32,
-        ..block(START, 1)
+        ..raw(START, 1)
     };
     let too_long = Envelope {
         ssz: vec![0; MAX_PAYLOAD_SIZE + 1],
-        ..block(START, 1)
+        ..raw(START, 1)
     };
     let contract_code = Item::Error(wire_error(ErrorCode::ContractViolation, "scripted"));
     let cases = [
@@ -659,7 +770,11 @@ async fn a_bad_answer_sends_the_batch_to_another_peer() {
                 let status = ContractError::new(code, "scripted").to_status();
                 call.frames.send(Err(status)).await.unwrap();
             }
-            Bad::TooMany => call.answer(11).await,
+            Bad::TooMany => {
+                for seq in 1..=11 {
+                    call.send(&asked, Item::Chunk(raw(START, seq))).await;
+                }
+            }
             Bad::Silent => {
                 assert_eq!(sync.clock.sleeps(), [ANSWER_TIMEOUT]);
                 sync.clock.ring();
@@ -669,7 +784,7 @@ async fn a_bad_answer_sends_the_batch_to_another_peer() {
         let next = sync.call().await;
         assert_ne!(next.peer, asked, "{what}");
         assert_eq!((next.start, next.count), (START, 10), "{what}");
-        next.answer(2).await;
+        sync.answer(next, 2).await;
         let got = sync.batches.recv().await.unwrap();
         assert_eq!(got.blocks.len(), 2, "{what}");
         assert_eq!(got.batch.failures().len(), 1, "{what}");
@@ -681,6 +796,9 @@ async fn a_bad_answer_sends_the_batch_to_another_peer() {
 /// If all peers fail, the batch does not go round and round. It waits for a Status update.
 #[tokio::test(start_paused = true)]
 async fn peers_that_all_fail_are_asked_once_for_each_update() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 9).await;
     for (update, requests) in [(1, 2), (2, 1), (3, 1)] {
         sync.update(vec![full("a"), full("b")]).await;
@@ -697,6 +815,9 @@ async fn peers_that_all_fail_are_asked_once_for_each_update() {
 
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_leaves_gives_its_batch_back() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 9).await;
     sync.update(vec![full("a")]).await;
     let gone = sync.call().await;
@@ -704,7 +825,7 @@ async fn a_peer_that_leaves_gives_its_batch_back() {
     let next = sync.call().await;
     assert_eq!((next.peer.as_str(), next.start), ("b", START));
     gone.frames.closed().await;
-    next.answer(1).await;
+    sync.answer(next, 1).await;
     let got = sync.batches.recv().await.unwrap();
     assert_eq!(got.batch.failures(), [], "to leave is no failure");
     assert!(sync.run.await.unwrap().is_ok());
@@ -713,6 +834,9 @@ async fn a_peer_that_leaves_gives_its_batch_back() {
 /// With an open request, and with none.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_the_status_updates_is_seen() {
+    if !scheduler_host() {
+        return;
+    }
     for peers in [vec![], vec![full("a")]] {
         let sync = Sync::start(START + 9).await;
         sync.update(peers).await;
@@ -726,12 +850,15 @@ async fn the_end_of_the_status_updates_is_seen() {
 /// No other peer can help if cl-p2p and cl-sync do not agree on the contract.
 #[tokio::test(start_paused = true)]
 async fn a_broken_contract_ends_the_download() {
+    if !scheduler_host() {
+        return;
+    }
     for wrong_peer in [true, false] {
         let mut sync = Sync::start(START + 9).await;
         sync.update(vec![full("a"), full("b")]).await;
         let call = sync.call().await;
         if wrong_peer {
-            call.send("c", Item::Chunk(block(START, 1))).await;
+            call.send("c", Item::Chunk(raw(START, 1))).await;
         } else {
             let status = ContractError::version_mismatch("scripted").to_status();
             call.frames.send(Err(status)).await.unwrap();
@@ -743,6 +870,9 @@ async fn a_broken_contract_ends_the_download() {
 
 #[tokio::test(start_paused = true)]
 async fn an_empty_range_needs_no_peer() {
+    if !scheduler_host() {
+        return;
+    }
     for target in [START - 1, START - 2, 0] {
         let mut sync = Sync::start(target).await;
         assert!(sync.batches.recv().await.is_none());
@@ -752,10 +882,14 @@ async fn an_empty_range_needs_no_peer() {
 
 #[tokio::test(start_paused = true)]
 async fn a_download_with_no_receiver_ends() {
+    if !scheduler_host() {
+        return;
+    }
     let mut sync = Sync::start(START + 9).await;
     sync.update(vec![full("a")]).await;
     sync.batches.close();
-    sync.call().await.answer(1).await;
+    let call = sync.call().await;
+    sync.answer(call, 1).await;
     let end = sync.run.await.unwrap();
     assert!(matches!(end, Err(DownloadError::ReceiverGone)), "{end:?}");
 }

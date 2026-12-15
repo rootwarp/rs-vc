@@ -136,13 +136,13 @@ fn a_first_batch_that_waits_bounds_the_rest() {
 
 #[test]
 fn only_a_peer_that_can_serve_the_batch_is_selected() {
-    // The batch has the slots 128 to 255, and the target is in epoch 7.
+    // Slots 128 to 255. The target is in epoch 7, and a checkpoint there covers slot 224, not 255.
     let cases = [
-        ("has each slot", status(7, 255, 128), true),
-        ("one slot short", status(7, 255, 129), false),
-        ("one epoch short", status(6, 255, 128), false),
-        ("a head before the last slot", status(7, 254, 128), false),
-        ("has nothing", status(7, 255, u64::MAX), false),
+        ("has each slot", status(8, 255, 128), true),
+        ("one slot short", status(8, 255, 129), false),
+        ("one epoch short", status(7, 255, 128), false),
+        ("a head before the last slot", status(8, 254, 128), false),
+        ("has nothing", status(8, 255, u64::MAX), false),
         ("claims all", ALL, true),
         (
             "claims all, and serves nothing",
@@ -236,6 +236,29 @@ fn a_failed_batch_goes_to_another_peer() {
     assert_eq!(asked(&mut scheduler), [], "once for each update");
 }
 
+/// Five failures pause the batch. The same Status does not ask again. A new peer does.
+#[test]
+fn five_failures_pause_until_a_new_peer() {
+    let mut scheduler = Scheduler::new(127, 255, SLOTS);
+    let only = view(&[("a", ALL)]);
+    scheduler.set_peers(only.clone());
+    for _ in 0..5 {
+        let next = asked(&mut scheduler);
+        assert_eq!(next.len(), 1);
+        scheduler.fail(next[0].2);
+        scheduler.set_peers(only.clone());
+    }
+    assert!(matches!(
+        scheduler.first().unwrap().state(),
+        BatchState::Paused { attempts: 5 }
+    ));
+    assert_eq!(asked(&mut scheduler), []);
+    scheduler.set_peers(only);
+    assert_eq!(asked(&mut scheduler), [], "the same peer is not a new one");
+    scheduler.set_peers(view(&[("a", ALL), ("b", ALL)]));
+    assert_eq!(asked(&mut scheduler)[0].0, "b");
+}
+
 /// `b` can serve the batch that `a` failed, and has no place now. The batch waits for it.
 #[test]
 fn a_failed_batch_waits_for_a_busy_peer() {
@@ -315,13 +338,15 @@ fn a_status_can_change_in_any_way() {
 fn a_target_that_moves_forward_adds_batches() {
     let mut scheduler = Scheduler::new(127, 200, SLOTS);
     let peers = |epoch| view(&[("a", status(epoch, 10_000, 0))]);
-    scheduler.set_peers(peers(6));
+    scheduler.set_peers(peers(7));
     let first = asked(&mut scheduler);
     scheduler.set_target(300);
     scheduler.set_target(250);
     assert_eq!(scheduler.target(), 300, "it does not go back");
-    assert_eq!(asked(&mut scheduler), [], "`a` did not finalize epoch 9");
+    assert_eq!(asked(&mut scheduler), [], "`a` did not finalize epoch 10");
     scheduler.set_peers(peers(9));
+    assert_eq!(asked(&mut scheduler), [], "epoch 9 ends before slot 300");
+    scheduler.set_peers(peers(10));
     let second = asked(&mut scheduler);
     assert!(scheduler.downloaded(second[0].2));
     assert_eq!(scheduler.take_first(), None, "the first one is still open");
@@ -507,7 +532,7 @@ proptest! {
                 prop_assert!(batch.last_slot() <= target);
                 let status = now[&peer];
                 prop_assert!(status.earliest_available_slot <= batch.start_slot());
-                prop_assert!(status.finalized_epoch >= target / slots_per_epoch);
+                prop_assert!(status.finalized_epoch >= target.div_ceil(slots_per_epoch));
                 open.push(request(&batch));
             }
             prop_assert_eq!(scheduler.open_requests(), open.len());

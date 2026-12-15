@@ -27,10 +27,14 @@
 //!
 //! # A peer can lie
 //!
-//! A Status is a claim. A peer that claims too much gets a request that it cannot answer, and the
-//! batch then goes to another peer. If each peer that can serve a batch has failed it, the batch waits
-//! for the next Status update before one of them gets it again. An answer is not checked here against
-//! the range or the chain (#1500): an answer with no block counts as downloaded.
+//! Five failed attempts pause a batch until a Status update names a peer that has not failed it.
+//! The failure count does not grow while it is paused. An answer is checked ([`validate`]) before it
+//! is kept. The scheduler owns the queue and holds no blocks. The loop holds SSZ only: each block is
+//! decoded, hashed once, and dropped. A batch stays until a later non-empty batch links, so an empty
+//! lie is not given away. Empties sit outside [`MAX_BATCHES`](scheduler::MAX_BATCHES). At the end of
+//! the range, blocks that link from the anchor are accepted. A fault is one `ReportPeer`
+//! ([`p2p::PENALTY_DELTA`] or [`p2p::DISCONNECT_DELTA`]). A timeout, an error chunk, a non-block, and
+//! our byte limit are retries. Only a checked batch is sent on. cl-chain is not called from here.
 
 pub mod batch;
 pub mod budget;
@@ -38,3 +42,4 @@ pub mod download;
 pub mod p2p;
 pub mod peers;
 pub mod scheduler;
+pub mod validate;

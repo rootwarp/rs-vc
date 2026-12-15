@@ -17,7 +17,7 @@
 //! often, then one with fewer open requests, then the one that waits longest for a request. A new peer
 //! begins at the end of that line, so peers that come and go do not keep the others out.
 
-use super::batch::{Batch, BatchState};
+use super::batch::{Batch, BatchState, MAX_ATTEMPTS};
 use super::peers::{PeerId, PeerStatus, PeerView};
 use consensus_types::primitives::Slot;
 use std::collections::{BTreeMap, VecDeque};
@@ -62,8 +62,10 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// The range after `anchor`, whose block is there already, up to `target`, which is in it. The range
-    /// is empty if `target` is not after `anchor`. Only a peer that finalized the epoch of `target` gets a
-    /// batch, so a target near the head has no peer. `slots_per_epoch` is that of the preset.
+    /// is empty if `target` is not after `anchor`. Only a peer that finalized the epoch containing
+    /// `target`, rounded up, gets a batch: a checkpoint at epoch E covers the block that opens epoch E,
+    /// not a later slot of that epoch. A target near the head has no peer. `slots_per_epoch` is that of
+    /// the preset.
     #[must_use]
     pub fn new(anchor: Slot, target: Slot, slots_per_epoch: u64) -> Self {
         Self {
@@ -174,13 +176,47 @@ impl Scheduler {
     /// [`Downloaded`](BatchState::Downloaded) and refused later. `None` if no batch has that request
     /// now. Otherwise the batch, which waits again.
     pub fn fail(&mut self, request_id: u64) -> Option<&Batch> {
-        let batch = self.batches.iter_mut().find(|b| match b.state() {
-            BatchState::InFlight { request_id: id, .. }
-            | BatchState::Downloaded { request_id: id, .. } => *id == request_id,
-            _ => false,
-        })?;
+        let batch = self.batches.iter_mut().find(|b| carries(b, request_id))?;
         batch.fail();
         Some(batch)
+    }
+
+    /// The peer that was asked for `request_id`, while the request is open or the answer is held.
+    #[must_use]
+    pub(super) fn serving(&self, request_id: u64) -> Option<&PeerId> {
+        self.batches
+            .iter()
+            .find(|b| carries(b, request_id))
+            .and_then(Batch::serving_peer)
+    }
+
+    /// The answer disagrees with one already held, and there is a gap, so neither peer is proven.
+    pub(super) fn dispute(&mut self, request_id: u64) -> Option<&Batch> {
+        let peer = self.serving(request_id).cloned()?;
+        let batch = self.batches.iter_mut().find(|b| carries(b, request_id))?;
+        batch.dispute_peer(&peer);
+        Some(batch)
+    }
+
+    /// Downloaded batches after `start` wait again. Not a failure.
+    pub(super) fn shelve_after(&mut self, start: Slot) -> bool {
+        let mut shelved = false;
+        for batch in &mut self.batches {
+            if batch.start_slot() > start && matches!(batch.state(), BatchState::Downloaded { .. })
+            {
+                batch.give_back();
+                shelved = true;
+            }
+        }
+        shelved
+    }
+
+    /// Puts `batches` back at the front, in the order they are given. `planned` does not move: these
+    /// slots were planned already.
+    pub(super) fn restore(&mut self, batches: Vec<Batch>) {
+        for batch in batches.into_iter().rev() {
+            self.batches.push_front(batch);
+        }
     }
 
     /// The answer to `request_id` is too large for us. Its batch is cut in half, both halves wait again, and
@@ -236,14 +272,17 @@ impl Scheduler {
     }
 
     fn peer_for(&self, batch: &Batch) -> Option<PeerId> {
-        let epoch = self.target / self.slots_per_epoch;
+        // A finalized checkpoint at epoch E covers the block that opens that epoch. Slot `target`
+        // needs the next epoch when it is not the first slot of its own.
+        let epoch = self.target.div_ceil(self.slots_per_epoch);
         let able = || {
             self.peers
                 .iter()
-                .filter(|(_, peer)| peer.status.serves(batch, epoch))
+                .filter(|(id, peer)| peer.status.serves(batch, epoch) && !batch.excludes(id))
         };
         let fewest = able().map(|(id, _)| batch.failures_of(id)).min()?;
-        if fewest > 0 && !batch.may_repeat() {
+        let paused = batch.attempts() >= MAX_ATTEMPTS;
+        if fewest > 0 && (paused || !batch.may_repeat()) {
             return None;
         }
         able()
@@ -271,6 +310,14 @@ impl Scheduler {
 
 fn is_request(batch: &Batch, request_id: u64) -> bool {
     matches!(batch.state(), BatchState::InFlight { request_id: id, .. } if *id == request_id)
+}
+
+fn carries(batch: &Batch, request_id: u64) -> bool {
+    match batch.state() {
+        BatchState::InFlight { request_id: id, .. }
+        | BatchState::Downloaded { request_id: id, .. } => *id == request_id,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
