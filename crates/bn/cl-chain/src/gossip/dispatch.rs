@@ -1,8 +1,8 @@
 //! The validation of gossip messages, by topic.
 //!
 //! `beacon_block`, `beacon_aggregate_and_proof`, `payload_attestation_message`, `voluntary_exit`,
-//! `proposer_slashing` and `attester_slashing` have a validation. Each other topic is IGNORE, and its
-//! payload is not decoded. A validation goes like this:
+//! `proposer_slashing`, `attester_slashing` and `execution_payload` have a validation. Each other
+//! topic is IGNORE, and its payload is not decoded. A validation goes like this:
 //!
 //! 1. The payload is decoded by the fork of the slot of its envelope, for which the contract layer
 //!    checked the fork digest. The slot in a block must be that slot: a block of another slot is
@@ -18,8 +18,10 @@
 //! 4. After a VALID verdict only, the core adds the key of the message to `Seen`, and the message
 //!    is ACCEPT.
 //!
-//! A block is not imported, and no other message goes to a pool: ACCEPT is the gossip verdict alone.
-//! Only an attester slashing, an aggregate and a payload attestation have an effect, on fork choice
+//! A block is not imported. An execution payload envelope is handed to envelope import after it is
+//! accepted: the core parks it until its data is available, or queues the import when the data
+//! already is. ACCEPT does not wait for the data or the EL. No other message goes to a pool.
+//! An attester slashing, an aggregate, a payload attestation and that envelope have an effect
 //! ([`crate::core::actor`]).
 //!
 //! # The deadline
@@ -42,7 +44,7 @@ use consensus_types::codec::{decode, DecodeError, Object};
 use consensus_types::forked::{
     fork_at_slot, AttesterSlashing, SignedAggregateAndProof, SignedBeaconBlock,
 };
-use consensus_types::gloas;
+use consensus_types::gloas::{self, SignedExecutionPayloadEnvelope};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict as Wire};
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
@@ -51,7 +53,7 @@ use ipc::hello::system_ms;
 use network_config::ForkSchedule;
 use state_transition::{Preset, SignatureSet, SignerRef};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -102,6 +104,11 @@ fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
             "gloas/attester_slashing",
             PayloadType::AttesterSlashing,
             ObjectKind::AttesterSlashing,
+        ),
+        pb::Topic::ExecutionPayload => (
+            "gloas/execution_payload",
+            PayloadType::SignedExecutionPayloadEnvelope,
+            ObjectKind::SignedExecutionPayloadEnvelope,
         ),
         _ => return None,
     })
@@ -155,6 +162,13 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// The verdict of one message, with [`Self::with_timeout`] from now. A test seam. The
+    /// service path judges a batch.
+    #[cfg(feature = "test-hooks")]
+    pub async fn verdict(&self, message: pb::GossipMessage) -> (Wire, String) {
+        self.validate(&message, Instant::now() + self.timeout).await
     }
 }
 
@@ -223,6 +237,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         if Instant::now() >= deadline {
             return Err(ignore("the deadline passed before the validation"));
         }
+        if kind == ObjectKind::SignedExecutionPayloadEnvelope {
+            return self.execution_payload(envelope, deadline).await;
+        }
         let mut kept = None;
         let checked = if kind == ObjectKind::SignedBeaconBlock {
             let block = self.decode_block(envelope)?;
@@ -263,6 +280,62 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             SignedBeaconBlock::Fulu(_) => Err(ignore("no validation for a Fulu block")),
         }
     }
+
+    /// `execution_payload`: decode by the envelope slot, check without BLS, verify the wire
+    /// sets the core built, then park or queue the import. `Seen` changes only if that keeps it.
+    async fn execution_payload(
+        &self,
+        envelope: &Envelope,
+        deadline: Instant,
+    ) -> Result<(), Refusal> {
+        let signed = decode_payload_envelope::<E>(envelope, &self.schedule)?;
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        let checked = self.core.check_gossip_envelope(
+            decode_payload_envelope::<E>(envelope, &self.schedule)?,
+            Arc::clone(&wire),
+            deadline,
+        );
+        let seen_key = match core_answer(checked, deadline).await? {
+            Verdict::Pending { seen_key, .. } => seen_key,
+            verdict => return settled(verdict),
+        };
+        let sets = wire.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if sets.is_empty() {
+            return Err(ignore("the envelope has no signature set"));
+        }
+        match verdict_by(&*self.verifier, sets, deadline).await {
+            BlsOutcome::Valid => {}
+            BlsOutcome::Invalid => return settled(Verdict::Reject(RejectReason::InvalidSignature)),
+            BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
+        }
+        let added = self.core.admit_gossip_envelope(seen_key, signed, deadline);
+        settled(core_answer(added, deadline + COMMIT_GRACE).await?)
+    }
+}
+
+/// The Gloas envelope of `envelope`, decoded by the fork of its slot. A payload slot that is
+/// not that slot is IGNORE, and the block is not decoded from the mismatched slot.
+fn decode_payload_envelope<E: Preset>(
+    envelope: &Envelope,
+    schedule: &ForkSchedule,
+) -> Result<SignedExecutionPayloadEnvelope<E>, Refusal> {
+    let fork = fork_at_slot::<E>(schedule, envelope.slot)?;
+    let signed = match decode::<E>(
+        ObjectKind::SignedExecutionPayloadEnvelope,
+        fork,
+        &envelope.ssz,
+    )? {
+        Object::SignedExecutionPayloadEnvelope(signed) => signed,
+        _ => return Err(ignore("the payload is not an execution payload envelope")),
+    };
+    let slot = signed.message.payload.slot_number;
+    if slot != envelope.slot {
+        return Err(ignore(format!(
+            "the slot {slot} of the payload is not the slot of its envelope, {}",
+            envelope.slot
+        )));
+    }
+    Ok(signed)
 }
 
 /// The [`Operation`] of `envelope`, decoded by the fork of the slot of the envelope (see the module

@@ -7,6 +7,7 @@ pub mod advance;
 mod committees;
 mod envelope;
 mod gossip;
+mod park;
 mod seen;
 pub mod snapshot;
 mod votes;
@@ -23,4 +24,8 @@ pub use advance::{
     MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_SLOT,
 };
 pub(crate) use gossip::Operation;
+pub use park::{
+    MAX_PARKED_AGE_SLOTS, MAX_PARKED_BYTES, MAX_PARKED_BYTES_PER_PROPOSER, MAX_PARKED_ENVELOPES,
+    MAX_PARKED_PER_PROPOSER,
+};
 pub use votes::MAX_HELD_VOTES;

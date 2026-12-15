@@ -528,6 +528,16 @@ fn an_envelope_with_a_wrong_builder_index_fails() {
     assert!(hooks.requests.borrow().is_empty());
 }
 
+/// The envelope checks this file covers: a wrong beacon block root, a wrong slot, a wrong
+/// builder index, and missing data.
+#[test]
+fn verify_execution_payload_envelope_checks() {
+    an_envelope_with_a_wrong_beacon_block_root_fails_verification();
+    an_envelope_with_a_wrong_slot_fails();
+    an_envelope_with_a_wrong_builder_index_fails();
+    missing_data_availability_leaves_the_payload_unverified();
+}
+
 #[test]
 fn an_envelope_of_a_builder_outside_the_registry_fails() {
     let mut chain = chain(BUILDER);

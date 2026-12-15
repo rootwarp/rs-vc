@@ -12,11 +12,12 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{queue, ChainCore, Head, Outcome};
+use cl_chain::core::{queue, ChainCore, Head, Outcome, MAX_PARKED_AGE_SLOTS};
 use cl_chain::engine::client::{
     EngineSeq, NewPayload, NewPayloadClient, NewPayloadFuture, NewPayloadMetrics,
 };
 use cl_chain::engine::verdict::{ElVerdict, ExecutionStatus};
+use cl_chain::gossip::Dispatch;
 use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope};
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
@@ -24,12 +25,17 @@ use el::{
     commit_all, envelope, freeze, full_child, hash, invalid_on, payload_block, ready, root, step,
     within_wall, Block, Data, El, Item, State, WALL_LIMIT,
 };
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{PayloadType, Verdict as Wire};
 use ethswarm_proto::verify::KeyNamespace;
-use fork_choice::DataAvailability;
+use fork_choice::{DataAvailability, DataAvailabilityCheck};
 use network_config::ChainConfig;
-use std::sync::Arc;
+use ssz::Encode;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use support::{envelope_of, fixture, Answer, FakeVerify, Fixture, QUEUE};
+use support::{clock_at, envelope_of, fixture, Answer, FakeVerify, Fixture, SetClock, QUEUE};
 use testkit::mock_el::Reply;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -689,9 +695,10 @@ async fn a_slow_new_payload_runs_off_the_writer_for_the_default_engine_wait() {
     }
 }
 
-/// The checks before cl-verify and the EL: a core with no data availability check, data that
-/// is not available, a core with no engine, and an envelope whose block is not committed are
-/// each IGNORE, with no VerifyBls call and no newPayload.
+/// The checks before cl-verify and the EL: a core with no data availability check, a core with
+/// no engine, and an envelope whose block is not committed are IGNORE. Data that is not
+/// available, once the check and the engine are set, is IGNORE too and is not parked. None of
+/// them makes a VerifyBls call or a newPayload call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_envelope_without_its_block_its_data_or_an_engine_is_ignored_before_cl_verify() {
     let el = El::start().await;
@@ -711,18 +718,22 @@ async fn an_envelope_without_its_block_its_data_or_an_engine_is_ignored_before_c
         matches!(outcome, Outcome::Ignored(_)),
         "no check: {outcome:?}"
     );
-    let core = core.with_data_availability(Data(DataAvailability::Unavailable));
-    let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
-    assert!(
-        matches!(outcome, Outcome::Ignored(_)),
-        "unavailable: {outcome:?}"
-    );
     let core = core.with_data_availability(Data(DataAvailability::Available));
     let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
     assert!(
         matches!(outcome, Outcome::Ignored(_)),
         "no engine: {outcome:?}"
     );
+    let core = core
+        .with_engine(el.client())
+        .with_engine_timeout(el::ENGINE_TIMEOUT)
+        .with_data_availability(Data(DataAvailability::Unavailable));
+    let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
+    assert!(
+        matches!(outcome, Outcome::Ignored(ref why) if why.contains("not available")),
+        "unavailable: {outcome:?}"
+    );
+    assert_eq!(core.parked_envelopes(), 0);
     let core = ready(core, &el);
     let (outcome, core) = step(core, envelope(&config, &unknown, &unknown_post), &verify).await;
     let block_root = root(&unknown);
@@ -1017,4 +1028,548 @@ async fn each_refused_path_leaves_the_core_state_as_it_was() {
         core = next;
     }
     assert!(core.execution_statuses().el_contradiction());
+}
+
+/// A data check that is available for the roots in `open`.
+struct OpenRoots {
+    open: Arc<Mutex<HashSet<Root>>>,
+}
+
+impl DataAvailabilityCheck for OpenRoots {
+    fn is_data_available(&self, root: Root) -> DataAvailability {
+        if self.open.lock().unwrap().contains(&root) {
+            DataAvailability::Available
+        } else {
+            DataAvailability::Unavailable
+        }
+    }
+}
+
+/// A gossip `execution_payload` message carrying `ssz`, the SSZ of one envelope of `slot`.
+fn execution_payload_gossip(slot: u64, ssz: Vec<u8>) -> pb::GossipMessage {
+    pb::GossipMessage {
+        topic: pb::Topic::ExecutionPayload as i32,
+        payload: Some(ethswarm_proto::common::Envelope {
+            slot,
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            ssz,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Data that is not available parks a gossip envelope and does not make it FULL. Available
+/// data and an EL verdict of VALID do. A root that stays unavailable is put back and is never
+/// FULL. A direct import does not park: this test admits both envelopes on gossip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn needs_da_and_el() {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = payload_block(&f, 0xb1, 1);
+    let (other, other_post) = payload_block(&f, 0xb2, 2);
+    let Fixture {
+        core,
+        config,
+        anchor,
+        ..
+    } = f;
+    let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    // The start of slot 1, so both slot-1 envelopes are current. The fixture clock is far ahead.
+    let core = core.with_clock(clock_at(genesis_ms + slot_ms));
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&block, &other], &verify).await;
+    let open = Arc::new(Mutex::new(HashSet::new()));
+    let core = core
+        .with_data_availability(OpenRoots {
+            open: Arc::clone(&open),
+        })
+        .with_engine(el.client())
+        .with_engine_timeout(el::ENGINE_TIMEOUT);
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    for signed in [
+        envelope_of(&block, &post, &config),
+        envelope_of(&other, &other_post, &config),
+    ] {
+        let (wire, why) = dispatch
+            .verdict(execution_payload_gossip(
+                signed.message.payload.slot_number,
+                signed.as_ssz_bytes(),
+            ))
+            .await;
+        assert_eq!(wire, Wire::Accept, "{why}");
+    }
+    assert!(
+        el.new_payloads().is_empty(),
+        "no newPayload before the data"
+    );
+    open.lock().unwrap().insert(root(&block));
+    sender.notify_data();
+    // The data wake is served before this item, so the release has started.
+    sender.gossip().unwrap().await.unwrap();
+    // `Dispatch` keeps a sender. The core stops only once every sender is gone.
+    drop(dispatch);
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        core.payload_verified(&root(&block)),
+        "available data and VALID"
+    );
+    assert!(
+        !core.payload_verified(&root(&other)),
+        "unavailable data is never FULL"
+    );
+    assert_eq!(el.new_payloads(), vec![hash(0xb1)]);
+    assert_eq!(core.parked_envelopes(), 1);
+    assert_eq!(
+        core.execution_statuses().status(&hash(0xb1)),
+        Some(ExecutionStatus::Valid)
+    );
+    assert_eq!(core.execution_statuses().status(&hash(0xb2)), None);
+}
+
+/// SYNCING imports an optimistic FULL payload, and a FULL child of it commits. A timeout is not
+/// FULL. A delayed VALID answer is FULL only once it arrives. Data that is not available is
+/// IGNORE on a direct import, and is never FULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optimistic_envelope_imports() {
+    let el = El::start().await;
+    let f = fixture();
+    let (waiting, waiting_post) = payload_block(&f, 0xc1, 1);
+    let (synced, synced_post) = payload_block(&f, 0xc2, 2);
+    let (child, _) = full_child(&f, &synced, &synced_post, 0xc3);
+    let (late, late_post) = payload_block(&f, 0xc4, 4);
+    let (valid, valid_post) = payload_block(&f, 0xc5, 5);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(
+        ready(core, &el),
+        &[&waiting, &synced, &late, &valid],
+        &verify,
+    )
+    .await;
+
+    let core = core.with_data_availability(Data(DataAvailability::Unavailable));
+    let (outcome, core) = step(core, envelope(&config, &waiting, &waiting_post), &verify).await;
+    assert!(
+        matches!(outcome, Outcome::Ignored(ref why) if why.contains("not available")),
+        "data failed: {outcome:?}"
+    );
+    assert!(!core.payload_verified(&root(&waiting)));
+    assert_eq!(core.parked_envelopes(), 0);
+    assert!(el.new_payloads().is_empty());
+
+    let core = core.with_data_availability(Data(DataAvailability::Available));
+    el.answer(hash(0xc2), Reply::Syncing);
+    let (outcome, core) = step(core, envelope(&config, &synced, &synced_post), &verify).await;
+    assert_eq!(
+        outcome,
+        Outcome::PayloadVerified {
+            block_root: root(&synced)
+        }
+    );
+    assert_eq!(
+        core.execution_statuses().status(&hash(0xc2)),
+        Some(ExecutionStatus::Optimistic)
+    );
+    let core = commit_all(core, &[&child], &verify).await;
+    assert!(core.is_committed(&root(&child)), "a FULL child commits");
+
+    let wait = Duration::from_millis(500);
+    let nowhere = tempfile::tempdir().unwrap();
+    let nobody = NewPayloadClient::new(
+        nowhere.path().join("engine.sock"),
+        ipc::testkit::own_cred().uid(),
+        EngineSeq::new(),
+        NewPayloadMetrics::default(),
+    );
+    let (outcome, core) = step(
+        core.with_engine(nobody).with_engine_timeout(wait),
+        envelope(&config, &late, &late_post),
+        &verify,
+    )
+    .await;
+    assert!(
+        matches!(outcome, Outcome::Ignored(_)),
+        "timeout: {outcome:?}"
+    );
+    assert!(!core.payload_verified(&root(&late)));
+    assert_eq!(core.execution_statuses().status(&hash(0xc4)), None);
+
+    let delay = Duration::from_millis(200);
+    el.answer(hash(0xc5), Reply::Delay(delay));
+    let started = std::time::Instant::now();
+    let (outcome, core) = step(
+        core.with_engine(el.client())
+            .with_engine_timeout(el::ENGINE_TIMEOUT),
+        envelope(&config, &valid, &valid_post),
+        &verify,
+    )
+    .await;
+    assert!(
+        started.elapsed() >= delay,
+        "the payload is not FULL before the EL answers"
+    );
+    assert_eq!(
+        outcome,
+        Outcome::PayloadVerified {
+            block_root: root(&valid)
+        }
+    );
+    assert_eq!(
+        core.execution_statuses().status(&hash(0xc5)),
+        Some(ExecutionStatus::Valid)
+    );
+    assert!(
+        !core.payload_verified(&root(&waiting)),
+        "unavailable data was not imported"
+    );
+    assert_eq!(core.parked_envelopes(), 0);
+}
+
+/// An invalid copy does not commit `Seen`. The valid copy is ACCEPT, and the envelope imports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_then_valid_copy() {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = payload_block(&f, 0xd1, 1);
+    let Fixture {
+        core,
+        config,
+        anchor,
+        ..
+    } = f;
+    let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    // The start of slot 1, so the slot-1 envelope is current. The fixture clock is far ahead.
+    let core = core.with_clock(clock_at(genesis_ms + slot_ms));
+    let committed = FakeVerify::new(Answer::Valid);
+    let core = commit_all(ready(core, &el), &[&block], &committed).await;
+    let verify = FakeVerify::answers(vec![Answer::Invalid, Answer::Valid]);
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+    let writer = core
+        .spawn(queue, FakeVerify::new(Answer::Valid), Handle::current())
+        .unwrap();
+    let signed = envelope_of(&block, &post, &config);
+    let message = pb::GossipMessage {
+        topic: pb::Topic::ExecutionPayload as i32,
+        payload: Some(ethswarm_proto::common::Envelope {
+            slot: signed.message.payload.slot_number,
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            ssz: signed.as_ssz_bytes(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (wire, why) = dispatch.verdict(message.clone()).await;
+    assert_eq!(wire, Wire::Reject, "{why}");
+    assert_eq!(verify.calls().len(), 1);
+    let (wire, why) = dispatch.verdict(message).await;
+    assert_eq!(wire, Wire::Accept, "{why}");
+    assert_eq!(verify.calls().len(), 2, "no second BLS after ACCEPT");
+    // `Dispatch` keeps a sender. The core stops only once every sender is gone.
+    drop(dispatch);
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert!(core
+        .seen()
+        .has_execution_payload_envelope(root(&block), signed.message.builder_index));
+    assert!(core.payload_verified(&root(&block)));
+    assert_eq!(el.new_payloads(), vec![hash(0xd1)]);
+}
+
+/// The answer that sets the EL contradiction drops a parked envelope. It does not import later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_that_sets_the_el_contradiction_drops_the_park() {
+    let el = El::start().await;
+    let f = fixture();
+    let (first, first_post) = payload_block(&f, 0xe1, 1);
+    let (second, second_post) = payload_block(&f, 0xe1, 2);
+    let (pending, pending_post) = payload_block(&f, 0xe3, 3);
+    let Fixture {
+        core,
+        config,
+        anchor,
+        ..
+    } = f;
+    let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    // The start of slot 1, so the slot-1 envelope is current. The fixture clock is far ahead.
+    let core = core.with_clock(clock_at(genesis_ms + slot_ms));
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(ready(core, &el), &[&first, &second, &pending], &verify).await;
+    let core = core.with_data_availability(Data(DataAvailability::Unavailable));
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let signed = envelope_of(&pending, &pending_post, &config);
+    let (wire, why) = dispatch
+        .verdict(execution_payload_gossip(
+            signed.message.payload.slot_number,
+            signed.as_ssz_bytes(),
+        ))
+        .await;
+    assert_eq!(wire, Wire::Accept, "{why}");
+    drop(dispatch);
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(core.parked_envelopes(), 1);
+    let core = core.with_data_availability(Data(DataAvailability::Available));
+    el.answer(hash(0xe1), Reply::Valid);
+    let (outcome, core) = step(core, envelope(&config, &first, &first_post), &verify).await;
+    assert!(
+        matches!(outcome, Outcome::PayloadVerified { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(core.parked_envelopes(), 1, "no release without a data wake");
+    el.answer(hash(0xe1), invalid_on(&second_post));
+    let (outcome, core) = step(core, envelope(&config, &second, &second_post), &verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(core.execution_statuses().el_contradiction());
+    assert_eq!(core.parked_envelopes(), 0);
+    assert!(!core.payload_verified(&root(&pending)));
+}
+
+/// Data that was available when newPayload started, and is not when the verdict lands, is not
+/// FULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_that_closes_while_new_payload_is_out_is_not_full() {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = payload_block(&f, 0xf1, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let open = Arc::new(Mutex::new(HashSet::from([root(&block)])));
+    let core = commit_all(
+        core.with_data_availability(OpenRoots {
+            open: Arc::clone(&open),
+        })
+        .with_engine(el.client())
+        .with_engine_timeout(el::ENGINE_TIMEOUT),
+        &[&block],
+        &verify,
+    )
+    .await;
+    el.answer(hash(0xf1), Reply::Delay(Duration::from_secs(1)));
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let reply = sender
+        .envelope(envelope_of(&block, &post, &config))
+        .expect("the queue must have room");
+    let saw = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if el.new_payloads().contains(&hash(0xf1)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        saw.is_ok(),
+        "newPayload must start while the data is available"
+    );
+    open.lock().unwrap().clear();
+    let outcome = reply.await.expect("the core must answer").outcome;
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, Outcome::Ignored(ref why) if why.contains("not available")),
+        "{outcome:?}"
+    );
+    assert!(!core.payload_verified(&root(&block)));
+    assert_eq!(el.new_payloads(), vec![hash(0xf1)]);
+}
+
+/// An unverified parked copy does not take the place of a verified gossip copy, and Seen is not
+/// the only record of a copy the park dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unverified_parked_copy_does_not_drop_the_valid_gossip_copy() {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = payload_block(&f, 0xf2, 1);
+    let Fixture {
+        core,
+        config,
+        anchor,
+        ..
+    } = f;
+    let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    let core = core.with_clock(clock_at(genesis_ms + slot_ms));
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut core = commit_all(ready(core, &el), &[&block], &verify).await;
+    let mut bad = envelope_of(&block, &post, &config);
+    bad.message.payload.block_hash = hash(0xff);
+    let open = Arc::new(Mutex::new(HashSet::new()));
+    core = core.with_data_availability(OpenRoots {
+        open: Arc::clone(&open),
+    });
+    core.plant_unverified_envelope(bad);
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let signed = envelope_of(&block, &post, &config);
+    let (wire, why) = dispatch
+        .verdict(execution_payload_gossip(
+            signed.message.payload.slot_number,
+            signed.as_ssz_bytes(),
+        ))
+        .await;
+    assert_eq!(wire, Wire::Accept, "{why}");
+    open.lock().unwrap().insert(root(&block));
+    sender.notify_data();
+    sender.gossip().unwrap().await.unwrap();
+    drop(dispatch);
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        core.payload_verified(&root(&block)),
+        "the verified copy imports"
+    );
+    assert!(core
+        .seen()
+        .has_execution_payload_envelope(root(&block), signed.message.builder_index));
+    assert_eq!(el.new_payloads(), vec![hash(0xf2)]);
+}
+
+/// The park key is the post-state bid, or the proposer of a self-build, not the envelope index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_park_key_is_the_verified_proposer() {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = payload_block(&f, 0xf3, 1);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(ready(core, &el), &[&block], &verify).await;
+    let mut forged = envelope_of(&block, &post, &config);
+    let bid = post.latest_execution_payload_bid.builder_index;
+    let expected = if bid == u64::MAX {
+        post.latest_block_header.proposer_index
+    } else {
+        bid
+    };
+    forged.message.builder_index = expected.wrapping_add(1);
+    assert_ne!(forged.message.builder_index, expected);
+    assert_eq!(core.parked_proposer(&forged), expected);
+}
+
+/// A parked envelope leaves once the store moves more than [`MAX_PARKED_AGE_SLOTS`] past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_envelope_expires_past_its_age() {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = payload_block(&f, 0xf4, 1);
+    let (later, _) = payload_block(&f, 0xf5, 2);
+    let Fixture {
+        core,
+        config,
+        anchor,
+        ..
+    } = f;
+    let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    let clock = SetClock::at(genesis_ms + slot_ms);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(
+        core.with_clock(clock.clock())
+            .with_data_availability(Data(DataAvailability::Unavailable))
+            .with_engine(el.client())
+            .with_engine_timeout(el::ENGINE_TIMEOUT),
+        &[&block],
+        &verify,
+    )
+    .await;
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let signed = envelope_of(&block, &post, &config);
+    let (wire, why) = dispatch
+        .verdict(execution_payload_gossip(
+            signed.message.payload.slot_number,
+            signed.as_ssz_bytes(),
+        ))
+        .await;
+    assert_eq!(wire, Wire::Accept, "{why}");
+    clock.set(genesis_ms + slot_ms * u128::from(1 + MAX_PARKED_AGE_SLOTS + 1));
+    let served = sender
+        .import(later)
+        .expect("the queue must have room")
+        .await
+        .expect("the core must answer");
+    assert!(
+        matches!(served.outcome, Outcome::Committed { .. }),
+        "{:?}",
+        served.outcome
+    );
+    drop(dispatch);
+    drop(sender);
+    let core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(core.parked_envelopes(), 0, "the envelope is past its age");
+}
+
+/// A tick that fails without moving the store does not spin the catch-up loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_tick_does_not_spin_the_catch_up() {
+    let f = fixture();
+    let (block, _) = payload_block(&f, 0xf6, 1);
+    let start = f.core.fork_choice().time_ms();
+    let slot_ms = f.config.slot_duration_ms();
+    let at = Arc::new(AtomicU64::new(start.saturating_add(slot_ms)));
+    let failed = Arc::new(AtomicU64::new(0));
+    let clock = SetClock::at(u128::from(start) + u128::from(slot_ms) * 3);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = f
+        .core
+        .with_clock(clock.clock())
+        .with_tick_cap_slots(1)
+        .with_failing_tick(Arc::clone(&at), Arc::clone(&failed));
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+    let served = sender
+        .import(block)
+        .expect("the queue must have room")
+        .await
+        .expect("the core must answer");
+    assert!(
+        matches!(served.outcome, Outcome::Committed { .. }),
+        "{:?}",
+        served.outcome
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let spins = failed.load(Ordering::SeqCst);
+    drop(sender);
+    let _core = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        spins < 40,
+        "a failing tick spun the catch-up loop {spins} times"
+    );
 }

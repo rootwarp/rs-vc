@@ -9,10 +9,13 @@
 //! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the tick of
 //! a slot start (see [Fork choice](#fork-choice)), then the blocks that waited for a verdict (see
 //! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread serves
-//! block import first, then envelope, then gossip commit. The tick of a store that catches up with
+//! block import first, then envelope, then gossip commit. An envelope accepted on gossip is
+//! imported before those queues, and a data-availability wake releases the envelopes parked for
+//! it. The tick of a store that catches up with
 //! the wall clock comes last (see [Fork choice](#fork-choice)). Once each sender is gone, the thread
-//! still applies the verdicts of the calls out, and imports the blocks that waited for them, before
-//! it returns.
+//! still applies the verdicts of the calls out, imports the blocks that waited for them, and
+//! imports the envelopes it already accepted, before it returns. It drops a parked envelope
+//! rather than stay up to wait for data.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
 //! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
@@ -241,14 +244,19 @@
 //!   later verdict on a descendant or a later fork-choice update;
 //! - a newPayload call is out for `beacon_block_root`, or for the envelope's
 //!   `payload.block_hash`: IGNORE, with no second VerifyBls call and no second newPayload;
-//! - [`MAX_NEW_PAYLOAD_CALLS`] newPayload calls are out: IGNORE, with no VerifyBls call and no
-//!   newPayload. This comes before the signature check, so it is no proof about the envelope,
-//!   which can come again once a call is back;
 //! - the block is not committed, or it has no pre-state in the LRU or else in the fork choice
 //!   store: IGNORE, as [`Outcome::UnknownBlock`] if it is not committed;
 //! - no data availability check ([`ChainCore::with_data_availability`]) or no engine
 //!   ([`ChainCore::with_engine`]) is set: IGNORE;
-//! - the store does not hold the block, or its data is not available: IGNORE;
+//! - the data is not available: IGNORE, with no signature check and no newPayload slot. A
+//!   direct import does not park the envelope. The caller can send it again, and a req/resp
+//!   batch names it as the failed item. Gossip parks it (see [Gossip](#gossip)) and imports
+//!   it when the data becomes available and the EL permits it. A full park drops the new
+//!   envelope and counts the drop. The core does not stay up only to wait for that data;
+//! - [`MAX_NEW_PAYLOAD_CALLS`] newPayload calls are out: IGNORE, with no VerifyBls call and no
+//!   newPayload. This comes before the signature check, so it is no proof about the envelope,
+//!   which can come again once a call is back;
+//! - the store does not hold the block: IGNORE;
 //! - `verify_execution_payload_envelope` on the post-state of the block, up to the engine. The
 //!   signature goes to cl-verify with the deadline of a block import, capped at the next slot
 //!   start; a failed check is REJECT, no verdict IGNORE.
@@ -363,8 +371,11 @@
 //! an equivocation (up to 0.33 s). The time of a whole import at that size is not measured.
 //!
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
-//! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. Neither imports
-//! the block, and neither ticks the store.
+//! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. A block is not
+//! imported. An execution payload envelope is: after a VALID signature the core parks it, or
+//! queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or the EL.
+//! A full park is IGNORE and `Seen` does not change, so a later copy can be accepted. The gossip
+//! turn does not tick the store.
 
 use super::advance::{
     advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
@@ -372,9 +383,11 @@ use super::advance::{
 use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{Effect, HeadView, Operation};
+use super::park::{Admit, EnvelopePark};
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
 use super::votes::{slash_in_block, Votes};
+use crate::da::fetch::{ColumnFetch, DaStatuses};
 use crate::engine::client::{new_payload_send_by, NewPayload, NEW_PAYLOAD_CALL_TIMEOUT};
 use crate::engine::fcu::{
     forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceSink, ForkchoiceView, PayloadStatus,
@@ -388,35 +401,44 @@ use crate::import::block::{
 use crate::import::store::ImportStore;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
+use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
 use consensus_types::gloas::{
     BeaconState, Checkpoint, ExecutionPayloadBid, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
 };
 use consensus_types::primitives::{BLSPubkey, Epoch, Hash32, Root, Slot, ValidatorIndex};
-use consensus_types::signing::DOMAIN_BEACON_PROPOSER;
-use ethswarm_proto::verify::BlsSet;
+use consensus_types::signing::{
+    SignatureSet, SignerRef, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
+};
+use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer, VerifyOrigin};
 use fork_choice::{
     get_checkpoint_block, get_current_slot, get_current_store_epoch, get_forkchoice_store,
     get_head, insert_verified_payload, invalidate_payloads, is_justified_on_invalid_payload,
     is_payload_verified, on_block, on_execution_payload_envelope, on_tick_unpruned,
-    prune_after_tick, store_target_checkpoint_state, DataAvailabilityCheck, EnvelopeError,
-    PayloadImport, StateProvider, Store,
+    prune_after_tick, store_target_checkpoint_state, DataAvailability, DataAvailabilityCheck,
+    EnvelopeError, PayloadImport, StateProvider, Store,
 };
-use gossip_validation::{validate_beacon_block_gossip, Seen, SeenKey, Verdict};
+use gossip_validation::{
+    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, Seen, SeenKey,
+    Verdict,
+};
 use network_config::ChainConfig;
+use ssz::Encode;
 use state_transition::accessors::{get_current_epoch, get_domain};
 use state_transition::caches::TransitionCaches;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::{poll_fn, ready};
+use std::future::{pending, poll_fn, ready};
 use std::num::NonZeroU64;
-use std::sync::Arc;
+#[cfg(feature = "test-hooks")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tree_hash::TreeHash;
@@ -596,6 +618,21 @@ enum GossipWork<E: Preset> {
     Operation(Operation<E>),
     /// The key of a message whose signatures are VALID, and what it does to fork choice.
     Commit(SeenKey, Option<Effect<E>>),
+    /// The checks of an execution payload envelope that need no BLS. The core writes the wire
+    /// signature sets into `wire` before it answers.
+    Envelope {
+        /// The envelope.
+        envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+        /// Filled with the verify.v1 sets of the post-state. One request, one mutex.
+        wire: Arc<Mutex<Vec<BlsSet>>>,
+    },
+    /// Park or queue an envelope whose signature is VALID. `Seen` changes only when it is kept.
+    Admit {
+        /// The key `Seen` gets if the envelope is kept.
+        seen_key: SeenKey,
+        /// The envelope.
+        envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+    },
 }
 
 /// An item of the gossip queue.
@@ -616,6 +653,15 @@ type WalkHook = Box<dyn Fn(Slot) + Send + Sync>;
 struct Hooks {
     #[cfg(feature = "test-hooks")]
     walk: Option<WalkHook>,
+    /// `tick` fails, and does not move the store, once the store time is at least this.
+    #[cfg(feature = "test-hooks")]
+    fail_tick_at: Option<Arc<AtomicU64>>,
+    /// How many times that fault fired.
+    #[cfg(feature = "test-hooks")]
+    failed_ticks: Option<Arc<AtomicU64>>,
+    /// Replaces [`MAX_TICK_SLOTS_PER_TURN`] for one core.
+    #[cfg(feature = "test-hooks")]
+    tick_cap_slots: Option<u64>,
 }
 
 impl Hooks {
@@ -640,12 +686,30 @@ struct EnvelopeItem<E: Preset> {
     reply: Reply,
 }
 
+/// An envelope whose import waits for a later turn. Gossip has already checked its signature
+/// when `preverified` is set.
+struct Deferred<E: Preset> {
+    envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+    preverified: bool,
+}
+
+/// Why [`ChainCore::import_envelope`] did not start a newPayload call.
+enum EnvelopeFail {
+    /// The data is not available. Gossip parks the envelope. A direct import answers IGNORE.
+    /// No newPayload slot was taken.
+    Park,
+    /// The answer to the envelope.
+    Done(Outcome),
+}
+
 /// The sending side of the queues of the core.
 #[derive(Clone)]
 pub struct CoreSender<E: Preset> {
     import: mpsc::Sender<ImportItem<E>>,
     envelope: mpsc::Sender<EnvelopeItem<E>>,
     gossip: mpsc::Sender<GossipQueued<E>>,
+    /// Wakes the core to read data availability again. One wake is enough.
+    data_ready: mpsc::Sender<()>,
 }
 
 /// The receiving side of the queues of the core, for [`ChainCore::spawn`].
@@ -653,6 +717,8 @@ pub struct CoreQueue<E: Preset> {
     import: mpsc::Receiver<ImportItem<E>>,
     envelope: mpsc::Receiver<EnvelopeItem<E>>,
     gossip: mpsc::Receiver<GossipQueued<E>>,
+    /// The matching side of [`CoreSender::notify_data`].
+    data_ready: mpsc::Receiver<()>,
 }
 
 /// The queues of the core, each with room for `capacity` items (at least 1).
@@ -661,16 +727,19 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
     let (import, import_rx) = mpsc::channel(capacity);
     let (envelope, envelope_rx) = mpsc::channel(capacity);
     let (gossip, gossip_rx) = mpsc::channel(capacity);
+    let (data_ready, data_ready_rx) = mpsc::channel(1);
     (
         CoreSender {
             import,
             envelope,
             gossip,
+            data_ready,
         },
         CoreQueue {
             import: import_rx,
             envelope: envelope_rx,
             gossip: gossip_rx,
+            data_ready: data_ready_rx,
         },
     )
 }
@@ -750,6 +819,44 @@ impl<E: Preset> CoreSender<E> {
         })
     }
 
+    /// Queues the gossip checks of `envelope` that need no BLS. The core writes the wire sets
+    /// into `wire` before it answers.
+    pub(crate) fn check_gossip_envelope(
+        &self,
+        envelope: SignedExecutionPayloadEnvelope<E>,
+        wire: Arc<Mutex<Vec<BlsSet>>>,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        self.submit_gossip(
+            GossipWork::Envelope {
+                envelope: Box::new(envelope),
+                wire,
+            },
+            deadline,
+        )
+    }
+
+    /// Queues the park or the import of `envelope`, whose signature is VALID.
+    pub(crate) fn admit_gossip_envelope(
+        &self,
+        seen_key: SeenKey,
+        envelope: SignedExecutionPayloadEnvelope<E>,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        self.submit_gossip(
+            GossipWork::Admit {
+                seen_key,
+                envelope: Box::new(envelope),
+            },
+            deadline,
+        )
+    }
+
+    /// Asks the core to read data availability again. A wake that is already queued is enough.
+    pub fn notify_data(&self) {
+        let _ = self.data_ready.try_send(());
+    }
+
     /// Queues an item of the gossip queue that asks nothing: the answer is IGNORE. A test seam,
     /// to see the turns of the core.
     #[cfg(feature = "test-hooks")]
@@ -784,6 +891,10 @@ enum Event<E: Preset> {
     Landed(Landed),
     /// A slot start of the wall clock passed, or the store is behind the wall clock.
     SlotStart,
+    /// An envelope accepted on gossip, imported in its own turn.
+    Deferred(Deferred<E>),
+    /// Data availability may have changed.
+    DataReady,
     Item(Item<E>),
 }
 
@@ -845,20 +956,6 @@ struct Start<E: Preset> {
     room: mpsc::OwnedPermit<Landed>,
 }
 
-impl<E: Preset> CoreQueue<E> {
-    /// The next item: import first, then envelope, then gossip. `None` once each queue is
-    /// closed and empty.
-    async fn next(&mut self) -> Option<Item<E>> {
-        tokio::select! {
-            biased;
-            Some(item) = self.import.recv() => Some(Item::Import(item)),
-            Some(item) = self.envelope.recv() => Some(Item::Envelope(item)),
-            Some(item) = self.gossip.recv() => Some(Item::Gossip(item)),
-            else => None,
-        }
-    }
-}
-
 /// The single writer of the chain state (see the module docs).
 pub struct ChainCore<E: Preset> {
     config: ChainConfig,
@@ -905,6 +1002,12 @@ pub struct ChainCore<E: Preset> {
     deposits: DepositVerdicts,
     /// `None` until [`Self::with_data_availability`]: no envelope imports without it.
     data: Option<Box<dyn DataAvailabilityCheck + Send>>,
+    /// Envelopes whose data is not available yet.
+    park: EnvelopePark<E>,
+    /// Envelopes accepted on gossip whose import has not started.
+    deferred: VecDeque<Deferred<E>>,
+    /// The status watch of [`Self::with_column_fetch`]. `None` for a static check.
+    statuses_watch: Option<watch::Receiver<DaStatuses>>,
     /// `None` until [`Self::with_engine`]: no envelope imports without it.
     engine: Option<Arc<dyn NewPayload<E>>>,
     /// The newPayload calls that are out, by `beacon_block_root` of their envelope.
@@ -920,6 +1023,9 @@ pub struct ChainCore<E: Preset> {
     /// The time that the ticks of this turn do not pass, in Unix milliseconds
     /// ([`MAX_TICK_SLOTS_PER_TURN`]).
     tick_limit: u64,
+    /// The store time of a tick that failed and did not move. While it still matches, catch-up
+    /// does not run again: a failing tick must not spin.
+    tick_stuck_at: Option<u64>,
     hooks: Hooks,
 }
 
@@ -983,6 +1089,9 @@ impl<E: Preset> ChainCore<E> {
             import_lost: false,
             deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
             data: None,
+            park: EnvelopePark::new(),
+            deferred: VecDeque::new(),
+            statuses_watch: None,
             engine: None,
             calls: HashMap::new(),
             landed,
@@ -991,6 +1100,7 @@ impl<E: Preset> ChainCore<E> {
             clock: Arc::new(system_clock),
             turns: 0,
             tick_limit: 0,
+            tick_stuck_at: None,
             hooks: Hooks::default(),
         })
     }
@@ -1033,6 +1143,18 @@ impl<E: Preset> ChainCore<E> {
         check: impl DataAvailabilityCheck + Send + 'static,
     ) -> Self {
         self.data = Some(Box::new(check));
+        // A static check has no watch. A later [`Self::with_column_fetch`] sets one.
+        self.statuses_watch = None;
+        self
+    }
+
+    /// The same core with `fetch` as the data availability check, and with its status watch.
+    /// A change of that watch releases the parked envelopes. Call it before [`Self::spawn`].
+    /// [`Self::with_data_availability`] replaces the check and drops the watch.
+    #[must_use]
+    pub fn with_column_fetch(mut self, fetch: ColumnFetch) -> Self {
+        self.statuses_watch = Some(fetch.statuses());
+        self.data = Some(Box::new(fetch));
         self
     }
 
@@ -1094,6 +1216,37 @@ impl<E: Preset> ChainCore<E> {
     pub fn with_walk_hook(mut self, hook: impl Fn(Slot) + Send + Sync + 'static) -> Self {
         self.hooks.walk = Some(Box::new(hook));
         self
+    }
+
+    /// The same core whose tick advances at most `slots` slots in one turn.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_tick_cap_slots(mut self, slots: u64) -> Self {
+        self.hooks.tick_cap_slots = Some(slots);
+        self
+    }
+
+    /// The same core whose tick fails, without moving the store, once the store time is at
+    /// least `at`. `failed` counts those failures.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_failing_tick(mut self, at: Arc<AtomicU64>, failed: Arc<AtomicU64>) -> Self {
+        self.hooks.fail_tick_at = Some(at);
+        self.hooks.failed_ticks = Some(failed);
+        self
+    }
+
+    /// Parks `envelope` with no signature check, so a test can show that a verified copy replaces
+    /// it.
+    #[cfg(feature = "test-hooks")]
+    pub fn plant_unverified_envelope(&mut self, envelope: SignedExecutionPayloadEnvelope<E>) {
+        self.park.plant_unverified(Box::new(envelope));
+    }
+
+    /// The proposer key the park would use for `envelope`.
+    #[cfg(feature = "test-hooks")]
+    pub fn parked_proposer(&self, envelope: &SignedExecutionPayloadEnvelope<E>) -> ValidatorIndex {
+        self.proposer_of(envelope)
     }
 
     /// The same core that keeps `state` as the state of a walk from the parent `parent_root` at
@@ -1187,6 +1340,21 @@ impl<E: Preset> ChainCore<E> {
         self.snapshots.contains(block_root) && is_payload_verified(&self.store, *block_root)
     }
 
+    /// How many envelopes a full park dropped.
+    pub fn envelope_park_dropped(&self) -> u64 {
+        self.park.dropped()
+    }
+
+    /// The SSZ bytes of the envelopes the park holds.
+    pub fn parked_envelope_bytes(&self) -> usize {
+        self.park.bytes()
+    }
+
+    /// How many envelopes the park holds.
+    pub fn parked_envelopes(&self) -> usize {
+        self.park.len()
+    }
+
     /// The EL's verdicts that the core recorded, and whether the EL contradicted itself.
     pub fn execution_statuses(&self) -> &ExecutionStatuses {
         &self.statuses
@@ -1226,16 +1394,16 @@ impl<E: Preset> ChainCore<E> {
         let mut slot_start = self.next_slot_start(runtime);
         // `true` while the cap on the ticks of a turn leaves the store behind the wall clock.
         let mut behind = false;
-        while open || !self.calls.is_empty() || !self.retry.is_empty() {
+        while open || !self.calls.is_empty() || !self.retry.is_empty() || !self.deferred.is_empty()
+        {
             self.shuffle_ahead(runtime);
-            let next = next_event(
-                &mut self.landing,
-                &mut self.retry,
-                &mut queue,
-                open,
-                slot_start,
-                behind,
-            );
+            let landing = &mut self.landing;
+            let mut waits = Waits {
+                retry: &mut self.retry,
+                deferred: &mut self.deferred,
+                statuses: &mut self.statuses_watch,
+            };
+            let next = next_event(landing, &mut waits, &mut queue, open, slot_start, behind);
             let Some(event) = runtime.block_on(next) else {
                 if !open {
                     // No verdict can come: the core holds a sender of them.
@@ -1258,11 +1426,12 @@ impl<E: Preset> ChainCore<E> {
                 Event::Item(Item::Import(item)) => {
                     self.answer_import(item, turn, verifier, runtime);
                 }
-                Event::Item(Item::Envelope(EnvelopeItem { envelope, reply })) => {
-                    match self.import_envelope(&envelope, verifier, runtime) {
-                        Ok(start) => self.send_new_payload(*envelope, start, reply, runtime),
-                        Err(outcome) => answer(reply, turn, outcome),
-                    }
+                Event::Deferred(deferred) => {
+                    self.import_deferred(deferred, verifier, runtime);
+                }
+                Event::DataReady => self.release_park(verifier, runtime),
+                Event::Item(Item::Envelope(item)) => {
+                    self.answer_envelope(item, turn, verifier, runtime);
                 }
                 Event::Item(Item::Gossip(GossipQueued::Item(item))) => {
                     self.serve_gossip(item, runtime);
@@ -1281,7 +1450,9 @@ impl<E: Preset> ChainCore<E> {
     /// finalized payload of the table, then an answer of the EL to a forkchoiceUpdated.
     fn begin_turn(&mut self) -> u64 {
         self.turns += 1;
-        let cap = MAX_TICK_SLOTS_PER_TURN.saturating_mul(self.config.slot_duration_ms());
+        let cap = self
+            .tick_cap_slots()
+            .saturating_mul(self.config.slot_duration_ms());
         self.tick_limit = self.store.time_ms().saturating_add(cap);
         self.note_finality();
         self.fcu_answer();
@@ -1395,6 +1566,8 @@ impl<E: Preset> ChainCore<E> {
                     }
                     Ok(verdict)
                 }
+                GossipWork::Envelope { envelope, wire } => self.check_envelope(&envelope, &wire),
+                GossipWork::Admit { seen_key, envelope } => self.admit_envelope(seen_key, envelope),
             }
         };
         // The answer first: it has a deadline.
@@ -1499,11 +1672,12 @@ impl<E: Preset> ChainCore<E> {
         // No verdict counts after the latch: not VALID, SYNCING or ACCEPTED, not INVALID, and
         // not a timeout. Nothing is recorded.
         if let Some(why) = self.halted() {
+            self.drop_waiting_envelopes();
             return Outcome::Ignored(why.into());
         }
         let import = record(&mut self.statuses, call.hash, call.parent, verdict);
         // The answer that set it is refused too. Else a payload this verdict made `Invalid`
-        // leaves the store, and the head follows.
+        // leaves the store, and the head follows. A parked envelope must not import later.
         if self.reconcile() {
             return Outcome::Ignored(EL_CONTRADICTION.into());
         }
@@ -1523,6 +1697,15 @@ impl<E: Preset> ChainCore<E> {
         if is_payload_verified(&self.store, root) {
             return Outcome::Ignored(format!("the payload of block {root} is already verified"));
         }
+        // The status can flip while BLS or newPayload is out. Pending is not available.
+        // The envelope is not here to park again: this answer is not FULL.
+        if self
+            .data
+            .as_deref()
+            .is_none_or(|data| data.is_data_available(root) != DataAvailability::Available)
+        {
+            return Outcome::Ignored("the data of the block is not available".into());
+        }
         // The store can have moved on while the call was out: a block that a prune dropped, or
         // that is no longer on the finalized chain, gets no payload.
         // Before the tick below, so that the head of that tick counts the payload.
@@ -1534,6 +1717,7 @@ impl<E: Preset> ChainCore<E> {
         self.refresh();
         // That tick can set it, and then there is no head for the payload.
         if self.statuses.el_contradiction() {
+            self.drop_waiting_envelopes();
             return Outcome::Ignored(EL_CONTRADICTION.into());
         }
         // It can also finalize a chain without the block, and then the payload does not count. The
@@ -1889,57 +2073,282 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
+    /// Answers a direct envelope import. Missing data is IGNORE, before a newPayload slot.
+    /// Parking is for gossip: a req/resp batch must name this envelope, and a later data wake
+    /// must not import it.
+    fn answer_envelope<V: BlsVerifier + 'static>(
+        &mut self,
+        item: EnvelopeItem<E>,
+        turn: u64,
+        verifier: &Arc<V>,
+        runtime: &Handle,
+    ) {
+        let EnvelopeItem { envelope, reply } = item;
+        match self.import_envelope(&envelope, false, verifier, runtime) {
+            Ok(start) => self.send_new_payload(*envelope, start, reply, runtime),
+            Err(EnvelopeFail::Park) => answer(
+                reply,
+                turn,
+                Outcome::Ignored("the data of the block is not available".into()),
+            ),
+            Err(EnvelopeFail::Done(outcome)) => answer(reply, turn, outcome),
+        }
+    }
+
+    /// Imports one envelope the core already accepted. A newPayload answer has no waiter.
+    fn import_deferred<V: BlsVerifier + 'static>(
+        &mut self,
+        deferred: Deferred<E>,
+        verifier: &Arc<V>,
+        runtime: &Handle,
+    ) {
+        self.finish_envelope(deferred.envelope, deferred.preverified, verifier, runtime);
+    }
+
+    /// Imports each parked envelope whose data is available now. One that is still pending goes
+    /// back. The core reads the status again: a published Available can flap back to Pending.
+    fn release_park<V: BlsVerifier + 'static>(&mut self, verifier: &Arc<V>, runtime: &Handle) {
+        if self.halted().is_some() {
+            self.drop_waiting_envelopes();
+            return;
+        }
+        let held = self.park.take();
+        for (envelope, preverified) in held {
+            self.finish_envelope(envelope, preverified, verifier, runtime);
+        }
+    }
+
+    /// Starts the newPayload call of `envelope`, parks it again, or drops a finished refusal.
+    fn finish_envelope<V: BlsVerifier + 'static>(
+        &mut self,
+        envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+        preverified: bool,
+        verifier: &Arc<V>,
+        runtime: &Handle,
+    ) {
+        match self.import_envelope(&envelope, preverified, verifier, runtime) {
+            Ok(start) => {
+                let (reply, _answer) = oneshot::channel();
+                self.send_new_payload(*envelope, start, reply, runtime);
+            }
+            Err(EnvelopeFail::Park) => {
+                let proposer = self.proposer_of(&envelope);
+                let _ = self.park.insert(envelope, proposer, preverified);
+            }
+            Err(EnvelopeFail::Done(_)) => {}
+        }
+    }
+
+    /// The gossip checks of `envelope` that need no BLS, and the wire sets of a pending signature.
+    fn check_envelope(
+        &mut self,
+        envelope: &SignedExecutionPayloadEnvelope<E>,
+        wire: &Mutex<Vec<BlsSet>>,
+    ) -> GossipAnswer {
+        let verdict = validate_execution_payload_envelope_gossip(&self.seen, &self.store, envelope);
+        if let Verdict::Pending { ref bls_sets, .. } = verdict {
+            self.stash_wire(envelope, bls_sets, wire)?;
+            if self.park_would_refuse(envelope) {
+                self.park.note_full();
+                return Err("the envelope park is full");
+            }
+        }
+        Ok(verdict)
+    }
+
+    /// Keeps `envelope` and then commits `seen_key`. A refusal commits nothing.
+    fn admit_envelope(
+        &mut self,
+        seen_key: SeenKey,
+        envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+    ) -> GossipAnswer {
+        if let Some(why) = self.halted() {
+            return Err(why);
+        }
+        let root = envelope.message.beacon_block_root;
+        let hash = envelope.message.payload.block_hash;
+        if !self.envelope_retained(root, hash) {
+            if self.data.is_none() {
+                return Err("no data availability check is set");
+            }
+            if self.engine.is_none() {
+                return Err("no newPayload engine is set");
+            }
+            let committed = self.committed.contains(&root);
+            if !committed || pre_state(&self.snapshots, &self.store, &root).is_none() {
+                return Err("the block of the envelope is not committed");
+            }
+            let available = self
+                .data
+                .as_deref()
+                .is_some_and(|data| data.is_data_available(root) == DataAvailability::Available);
+            if available {
+                self.deferred.push_back(Deferred {
+                    envelope,
+                    preverified: true,
+                });
+            } else {
+                let proposer = self.proposer_of(&envelope);
+                if self.park.insert(envelope, proposer, true) == Admit::Full {
+                    return Err("the envelope park is full");
+                }
+            }
+        }
+        Ok(self.seen.resolve(seen_key, Ok(true)))
+    }
+
+    /// `true` if the core already holds this block's envelope, so a copy needs no new place.
+    fn envelope_retained(&self, root: Root, hash: Hash32) -> bool {
+        is_payload_verified(&self.store, root)
+            || self.calls.contains_key(&root)
+            || self.calls.values().any(|call| call.hash == hash)
+            || self.park.contains_verified(&root)
+            || self
+                .deferred
+                .iter()
+                .any(|held| held.envelope.message.beacon_block_root == root)
+    }
+
+    /// `true` when parking `envelope` would drop it. A root the core already holds has room.
+    fn park_would_refuse(&self, envelope: &SignedExecutionPayloadEnvelope<E>) -> bool {
+        let root = envelope.message.beacon_block_root;
+        if self.envelope_retained(root, envelope.message.payload.block_hash) {
+            return false;
+        }
+        let Some(data) = self.data.as_deref() else {
+            return false;
+        };
+        if self.engine.is_none() || data.is_data_available(root) == DataAvailability::Available {
+            return false;
+        }
+        !self
+            .park
+            .has_room(envelope.ssz_bytes_len(), self.proposer_of(envelope))
+    }
+
+    /// The park key from the post-state: the bid's builder, or the proposer of a self-build.
+    /// The envelope's `builder_index` is not verified, so it is not the key.
+    fn proposer_of(&self, envelope: &SignedExecutionPayloadEnvelope<E>) -> ValidatorIndex {
+        let Some(state) = pre_state(
+            &self.snapshots,
+            &self.store,
+            &envelope.message.beacon_block_root,
+        ) else {
+            return ValidatorIndex::MAX;
+        };
+        verified_proposer(
+            state.latest_execution_payload_bid.builder_index,
+            state.latest_block_header.proposer_index,
+        )
+    }
+
+    /// Writes the verify.v1 sets of `sets` for gossip: a validator index, or a builder with an
+    /// empty inline key.
+    fn stash_wire(
+        &self,
+        envelope: &SignedExecutionPayloadEnvelope<E>,
+        sets: &[SignatureSet],
+        wire: &Mutex<Vec<BlsSet>>,
+    ) -> Result<(), &'static str> {
+        let Some(state) = pre_state(
+            &self.snapshots,
+            &self.store,
+            &envelope.message.beacon_block_root,
+        ) else {
+            return Err("the block of the envelope has no post-state");
+        };
+        let feed = BuilderFeed::new();
+        let mut built = Vec::with_capacity(sets.len());
+        for set in sets {
+            let mut signers = Vec::with_capacity(set.signers().len());
+            for signer in set.signers() {
+                signers.push(gossip_envelope_signer(state, signer, &feed)?);
+            }
+            built.push(BlsSet {
+                signers,
+                signing_root: set.signing_root().to_vec(),
+                signature: set.signature().to_vec(),
+            });
+        }
+        if built.is_empty() {
+            return Err("the envelope has no signature set");
+        }
+        *wire.lock().unwrap_or_else(PoisonError::into_inner) = built;
+        Ok(())
+    }
+
     /// Checks `signed` up to the engine (see the module docs). `Ok` if its newPayload call is to
-    /// start; else the answer to the envelope.
+    /// start. `Err(Park)` means the data is not available: gossip parks the envelope, and a
+    /// direct import answers IGNORE. A gossip envelope that was already verified passes
+    /// `preverified`, so this turn does not ask cl-verify again.
     fn import_envelope<V: BlsVerifier + 'static>(
         &mut self,
         signed: &SignedExecutionPayloadEnvelope<E>,
+        preverified: bool,
         verifier: &Arc<V>,
         runtime: &Handle,
-    ) -> Result<Start<E>, Outcome> {
+    ) -> Result<Start<E>, EnvelopeFail> {
         let deadline = self.deadline(runtime);
         if let Some(why) = self.halted() {
-            return Err(Outcome::Ignored(why.into()));
+            return Err(EnvelopeFail::Done(Outcome::Ignored(why.into())));
         }
         let root = signed.message.beacon_block_root;
         // An optimistic payload too: its envelope sent again does not check it again. The store
         // alone: `payload_verified` is `false` for a block that the LRU dropped.
         if is_payload_verified(&self.store, root) {
-            return Err(Outcome::AlreadyImported { block_root: root });
+            return Err(EnvelopeFail::Done(Outcome::AlreadyImported {
+                block_root: root,
+            }));
         }
         // No second VerifyBls call and no second newPayload for a block or a payload whose call
         // is out.
         let hash = signed.message.payload.block_hash;
         if self.calls.contains_key(&root) || self.calls.values().any(|call| call.hash == hash) {
-            return Err(Outcome::Ignored(format!(
+            return Err(EnvelopeFail::Done(Outcome::Ignored(format!(
                 "a newPayload call for block {root} or payload {hash} is out"
-            )));
+            ))));
         }
-        // Given back if the import stops before its call starts.
-        let Ok(room) = self.landed.clone().try_reserve_owned() else {
-            return Err(Outcome::Ignored(format!(
-                "{MAX_NEW_PAYLOAD_CALLS} newPayload calls are out"
-            )));
-        };
         let committed = self.committed.contains(&root);
         let state = pre_state(&self.snapshots, &self.store, &root).filter(|_| committed);
         let Some(state) = state else {
             if !committed {
-                return Err(Outcome::UnknownBlock { block_root: root });
+                return Err(EnvelopeFail::Done(Outcome::UnknownBlock {
+                    block_root: root,
+                }));
             }
-            return Err(Outcome::Ignored(format!(
+            return Err(EnvelopeFail::Done(Outcome::Ignored(format!(
                 "no pre-state for the block {root} of the envelope"
-            )));
+            ))));
         };
         // A copy: the state can be the store's, which the envelope check below changes.
         let bid = state.latest_execution_payload_bid.clone();
         let Some(data) = self.data.as_deref() else {
-            return Err(Outcome::Ignored("no data availability check is set".into()));
+            return Err(EnvelopeFail::Done(Outcome::Ignored(
+                "no data availability check is set".into(),
+            )));
         };
         let Some(engine) = self.engine.clone() else {
-            return Err(Outcome::Ignored("no newPayload engine is set".into()));
+            return Err(EnvelopeFail::Done(Outcome::Ignored(
+                "no newPayload engine is set".into(),
+            )));
         };
-        let verdict = |sets: Vec<BlsSet>| verify(runtime, verifier, sets, deadline);
+        // Before a newPayload slot and before the signature. Pending is not available.
+        if data.is_data_available(root) != DataAvailability::Available {
+            return Err(EnvelopeFail::Park);
+        }
+        // Given back if the import stops before its call starts.
+        let Ok(room) = self.landed.clone().try_reserve_owned() else {
+            return Err(EnvelopeFail::Done(Outcome::Ignored(format!(
+                "{MAX_NEW_PAYLOAD_CALLS} newPayload calls are out"
+            ))));
+        };
+        let verdict = |sets: Vec<BlsSet>| {
+            if preverified {
+                BlsOutcome::Valid
+            } else {
+                verify(runtime, verifier, sets, deadline)
+            }
+        };
         let (clock, genesis_time) = (&self.clock, self.genesis_time);
         let slot_ms = self.config.slot_duration_ms();
         // cl-engine can still send a call that starts now before the next slot start.
@@ -1956,20 +2365,24 @@ impl<E: Preset> ChainCore<E> {
         match (hooks.send.get(), checked) {
             // Each check before the engine passed.
             (Some(true), _) => Ok(Start { bid, engine, room }),
-            (Some(false), _) => Err(Outcome::Ignored(TIMEOUT_UNSENT.into())),
+            (Some(false), _) => Err(EnvelopeFail::Done(Outcome::Ignored(TIMEOUT_UNSENT.into()))),
+            // The status can flap while the signature is checked. The permit is dropped.
+            (None, Err(fork_choice::Error::DataUnavailable(_))) => Err(EnvelopeFail::Park),
             // A block that fork choice no longer holds: no proof about the envelope.
             (
                 None,
                 Err(fork_choice::Error::InvalidEnvelope(EnvelopeError::UnknownBeaconBlock(_))),
-            ) => Err(Outcome::Ignored(format!(
+            ) => Err(EnvelopeFail::Done(Outcome::Ignored(format!(
                 "fork choice does not hold block {root}"
-            ))),
+            )))),
             (None, Err(fork_choice::Error::InvalidEnvelope(e))) => {
-                Err(Outcome::InvalidEnvelope(e.to_string()))
+                Err(EnvelopeFail::Done(Outcome::InvalidEnvelope(e.to_string())))
             }
-            (None, Err(e)) => Err(Outcome::Ignored(e.to_string())),
+            (None, Err(e)) => Err(EnvelopeFail::Done(Outcome::Ignored(e.to_string()))),
             // The handler asks the engine before it imports a payload.
-            (None, Ok(())) => Err(Outcome::Ignored("the engine was not asked".into())),
+            (None, Ok(())) => Err(EnvelopeFail::Done(Outcome::Ignored(
+                "the engine was not asked".into(),
+            ))),
         }
     }
 
@@ -2015,6 +2428,26 @@ impl<E: Preset> ChainCore<E> {
     /// moved the justified checkpoint onto an invalid payload ([`check_justified`]). The caller
     /// keeps the state of a justified checkpoint that moved ([`keep_justified_state`]).
     fn tick(&mut self) -> Result<(), String> {
+        let before = self.store.time_ms();
+        let result = self.tick_once();
+        match &result {
+            Err(_) if self.store.time_ms() == before => self.tick_stuck_at = Some(before),
+            _ => self.tick_stuck_at = None,
+        }
+        result
+    }
+
+    fn tick_once(&mut self) -> Result<(), String> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(at) = &self.hooks.fail_tick_at {
+            let at = at.load(Ordering::Relaxed);
+            if at != 0 && self.store.time_ms() >= at {
+                if let Some(failed) = &self.hooks.failed_ticks {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err("the tick fails".into());
+            }
+        }
         // The time of the store never goes back.
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
         let now = now.min(self.tick_limit).max(self.store.time_ms());
@@ -2025,6 +2458,7 @@ impl<E: Preset> ChainCore<E> {
         // Before the prune of the tick, which can drop a block below the new finalized block.
         check_justified(&self.store, &mut self.statuses, sink, &justified, finalized)?;
         prune_after_tick(&mut self.store);
+        self.prune_park();
         Ok(())
     }
 
@@ -2101,6 +2535,13 @@ impl<E: Preset> ChainCore<E> {
             }
             self.finalized = finalized.clone();
         }
+        self.prune_park();
+    }
+
+    /// Drops parked envelopes that finality or age has passed.
+    fn prune_park(&mut self) {
+        let finalized = E::start_slot_at_epoch(self.store.finalized_checkpoint().epoch);
+        self.park.expire(finalized, get_current_slot(&self.store));
     }
 
     /// The sink's next answer to a forkchoiceUpdated, once (see [Fork choice](#fork-choice)).
@@ -2150,12 +2591,19 @@ impl<E: Preset> ChainCore<E> {
             }
         }
         if self.statuses.el_contradiction() {
+            self.drop_waiting_envelopes();
             if let Some(sink) = self.sink.as_deref() {
                 sink.halt();
             }
             return true;
         }
         false
+    }
+
+    /// Drops every envelope that is waiting for data or for its import turn.
+    fn drop_waiting_envelopes(&mut self) {
+        self.park.clear();
+        self.deferred.clear();
     }
 
     /// Why the core imports nothing any more, if it halted: the EL contradicted itself, or an
@@ -2200,6 +2648,15 @@ impl<E: Preset> ChainCore<E> {
             .unwrap_or(now)
     }
 
+    /// The most slots one turn ticks. A test can lower it.
+    fn tick_cap_slots(&self) -> u64 {
+        #[cfg(feature = "test-hooks")]
+        if let Some(slots) = self.hooks.tick_cap_slots {
+            return slots;
+        }
+        MAX_TICK_SLOTS_PER_TURN
+    }
+
     /// `true` if the wall clock is in a later slot than the store: a slot to tick to.
     fn has_new_slot(&self) -> bool {
         self.check_slot(get_current_slot(&self.store).saturating_add(1))
@@ -2210,6 +2667,10 @@ impl<E: Preset> ChainCore<E> {
     /// is still before the slot of the wall clock: it ticks on in a later turn. Never once the core
     /// halted, as the store does not tick then.
     fn is_behind(&self, before: bool) -> bool {
+        // A tick that failed and did not move the store must not be run again at once.
+        if self.tick_stuck_at == Some(self.store.time_ms()) {
+            return false;
+        }
         (before || self.store.time_ms() >= self.tick_limit)
             && self.halted().is_none()
             && self.has_new_slot()
@@ -2238,6 +2699,19 @@ impl<E: Preset> ChainCore<E> {
             ));
         }
         Ok(wall_slot)
+    }
+}
+
+/// The park key of a post-state bid: its builder, or the block proposer when the bid is a
+/// self-build.
+fn verified_proposer(
+    bid_builder: ValidatorIndex,
+    header_proposer: ValidatorIndex,
+) -> ValidatorIndex {
+    if bid_builder == BUILDER_INDEX_SELF_BUILD {
+        header_proposer
+    } else {
+        bid_builder
     }
 }
 
@@ -2488,12 +2962,20 @@ fn to_next_slot(now_ms: u128, genesis_time: u64, slot_ms: u64) -> Duration {
     Duration::from_millis(u64::try_from(next - now_ms).unwrap_or(u64::MAX))
 }
 
+/// The queues the core polls besides the three item queues.
+struct Waits<'a, E: Preset> {
+    retry: &'a mut VecDeque<ImportItem<E>>,
+    deferred: &'a mut VecDeque<Deferred<E>>,
+    statuses: &'a mut Option<watch::Receiver<DaStatuses>>,
+}
+
 /// The next event of the core: the verdict of a newPayload call first, then `slot_start` if it
-/// passed, then a block of `retry`, then an item of `queue` while it is `open`, then at once the next
-/// tick of a store that is `behind` the wall clock. `None` once the queues are closed and empty.
-async fn next_event<E: Preset>(
+/// passed, then a block of `retry`, then an accepted envelope, then a data-availability wake,
+/// then an item of `queue` while it is `open`, then at once the next tick of a store that is
+/// `behind` the wall clock. `None` once the queues are closed and empty and nothing is waiting.
+async fn next_event<'a, E: Preset>(
     landing: &mut mpsc::Receiver<Landed>,
-    retry: &mut VecDeque<ImportItem<E>>,
+    waits: &mut Waits<'a, E>,
     queue: &mut CoreQueue<E>,
     open: bool,
     slot_start: Instant,
@@ -2511,12 +2993,73 @@ async fn next_event<E: Preset>(
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
         () = passed => Some(Event::SlotStart),
         // Polled, and so popped, only if no verdict landed.
-        Some(item) = async { retry.pop_front() } => Some(Event::Item(Item::Import(item))),
-        item = queue.next(), if open => item.map(Event::Item),
+        Some(item) = async { waits.retry.pop_front() } => Some(Event::Item(Item::Import(item))),
+        Some(item) = async { waits.deferred.pop_front() } => Some(Event::Deferred(item)),
+        () = data_changed(waits.statuses) => Some(Event::DataReady),
+        // `None` once every sender is gone. That is the core's exit, not a disabled arm:
+        // a closed channel that only disables its arm would leave the slot timer running.
+        event = queued(queue), if open => event,
         () = ready(()), if behind => Some(Event::SlotStart),
         // Wakes an idle core: polled only if there is nothing to serve.
         Some(()) = wake_at(slot_start) => Some(Event::SlotStart),
         else => None,
+    }
+}
+
+/// The next item of `queue`, or a data wake on its channel. `None` once every sender is gone
+/// and the queues are empty. A closed data channel is not a wake.
+async fn queued<E: Preset>(queue: &mut CoreQueue<E>) -> Option<Event<E>> {
+    tokio::select! {
+        biased;
+        Some(()) = queue.data_ready.recv() => Some(Event::DataReady),
+        Some(item) = queue.import.recv() => Some(Event::Item(Item::Import(item))),
+        Some(item) = queue.envelope.recv() => Some(Event::Item(Item::Envelope(item))),
+        Some(item) = queue.gossip.recv() => Some(Event::Item(Item::Gossip(item))),
+        else => None,
+    }
+}
+
+/// The next change of `statuses`, or a future that never wakes when there is no watch or the
+/// sender is gone. A gone sender must not spin.
+async fn data_changed(statuses: &mut Option<watch::Receiver<DaStatuses>>) {
+    let Some(watch) = statuses.as_mut() else {
+        pending::<()>().await;
+        return;
+    };
+    if watch.changed().await.is_err() {
+        pending::<()>().await;
+    }
+}
+
+/// The verify.v1 signer of an envelope on gossip. A validator is an index. A builder carries
+/// its key version and the 48-byte key, and is never inline.
+fn gossip_envelope_signer<E: Preset>(
+    state: &BeaconState<E>,
+    signer: &SignerRef,
+    feed: &BuilderFeed,
+) -> Result<Signer, &'static str> {
+    match *signer {
+        SignerRef::Validator(validator_index) => Ok(Signer {
+            validator_index,
+            namespace: KeyNamespace::Validator as i32,
+            ..Default::default()
+        }),
+        SignerRef::Builder { index, version } => {
+            let built = builder_signer(state, index, VerifyOrigin::Gossip, feed)
+                .map_err(|_| "the builder of the envelope has no key")?;
+            let builder = built
+                .builder
+                .as_ref()
+                .ok_or("the builder signer has no builder")?;
+            if builder.key_version != version {
+                return Err("the builder key version does not match the post-state");
+            }
+            if builder.inline || builder.pubkey.len() != 48 {
+                return Err("a gossip builder signer is not the index form");
+            }
+            Ok(built)
+        }
+        SignerRef::Inline(_) => Err("a gossip signer carries its key"),
     }
 }
 
@@ -2609,6 +3152,12 @@ mod tests {
 
     /// The slots count from genesis, in milliseconds. A genesis 5 s after a multiple of the slot
     /// length moves each slot start by 5 s.
+    #[test]
+    fn the_park_key_is_the_bid_builder_or_the_self_build_proposer() {
+        assert_eq!(verified_proposer(7, 3), 7);
+        assert_eq!(verified_proposer(BUILDER_INDEX_SELF_BUILD, 3), 3);
+    }
+
     #[test]
     fn the_next_slot_start_counts_from_genesis() {
         let genesis_time = 1_000_001;

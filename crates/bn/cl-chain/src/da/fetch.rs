@@ -520,6 +520,21 @@ impl ColumnFetch {
     }
 }
 
+/// Fork choice's binary availability. Only [`DaStatus::Available`] is available.
+/// Pending and Unavailable are not, including a root the fetcher does not know.
+pub(crate) fn availability_of(status: DaStatus) -> fork_choice::DataAvailability {
+    match status {
+        DaStatus::Available => fork_choice::DataAvailability::Available,
+        DaStatus::Pending | DaStatus::Unavailable => fork_choice::DataAvailability::Unavailable,
+    }
+}
+
+impl fork_choice::DataAvailabilityCheck for ColumnFetch {
+    fn is_data_available(&self, beacon_block_root: Root) -> fork_choice::DataAvailability {
+        availability_of(ColumnFetch::is_data_available(self, beacon_block_root))
+    }
+}
+
 /// Whether [`Fetcher::on_gossip`] starts a write for a column.
 enum Admit {
     Write,
@@ -1407,6 +1422,22 @@ mod tests {
     use consensus_types::Minimal;
     use ssz::Encode;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pending_and_unavailable_are_not_available() {
+        assert_eq!(
+            availability_of(DaStatus::Available),
+            fork_choice::DataAvailability::Available
+        );
+        assert_eq!(
+            availability_of(DaStatus::Pending),
+            fork_choice::DataAvailability::Unavailable
+        );
+        assert_eq!(
+            availability_of(DaStatus::Unavailable),
+            fork_choice::DataAvailability::Unavailable
+        );
+    }
 
     const ROOT: Root = Root::repeat_byte(7);
     const SLOT: Slot = 9;

@@ -32,11 +32,14 @@
 //! post-state root equal to `block.state_root` and its fork choice store taking the block. It
 //! verifies an envelope's payload through cl-verify and the EL's newPayload verdict, sends
 //! forkchoiceUpdated for its fork choice head, and imports and sends nothing once the EL
-//! contradicts itself. Nothing in the service runs it yet.
+//! contradicts itself. Nothing in the service runs it yet. A core that should read column
+//! availability is given that fetcher with
+//! [`ChainCore::with_column_fetch`](core::ChainCore::with_column_fetch) before it is spawned.
 //!
 //! [`gossip`] validates gossip messages for `GossipService/Validate`: the checks on the `Seen` set
-//! and the fork choice store of the chain core, then the signature through cl-verify. Only
-//! `beacon_block` has a validation. Nothing in the service mounts it yet.
+//! and the fork choice store of the chain core, then the signature through cl-verify.
+//! `beacon_block` is validated and not imported. An `execution_payload` envelope is validated
+//! and handed to envelope import. Nothing in the service mounts gossip yet.
 //!
 //! [`engine`] is cl-chain's side of `ethswarm.engine.v1`: the forkchoiceUpdated arguments and
 //! their ordered, latest-wins sender, and the newPayload client and the execution statuses that

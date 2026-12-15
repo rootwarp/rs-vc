@@ -347,7 +347,8 @@ async fn each_message_gets_its_own_verdict_in_order() {
         expected.push((verdict, why));
     };
     let mut other_topic = served.message(&block);
-    other_topic.topic = pb::Topic::ExecutionPayload as i32;
+    // execution_payload is judged. This topic still has no rule.
+    other_topic.topic = pb::Topic::ExecutionPayloadBid as i32;
     add(other_topic, Verdict::Ignore, "no validation");
     let mut unknown_topic = served.message(&block);
     unknown_topic.topic = 99;
