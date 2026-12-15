@@ -37,8 +37,9 @@
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
-//! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`, the
-//!   rest still a stub), behind the method ACL of its config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
+//! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`,
+//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers` and `ReportPeer`; every other
+//!   RPC is still a stub), behind the method ACL of its config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
 //!   `topic_msg_*`, `p2p_peers`, `p2p_goodbye_received_total`, and the rest.
 //!
 //! On SIGTERM the swarm sends Goodbye 1 (client shutdown) to every peer and gives the Goodbyes
@@ -821,7 +822,12 @@ impl<E: EthSpec> Owner<E> {
                 }
                 event = self.swarm.select_next_some() => self.on_event(event),
                 Some(call) = self.calls.recv() => {
-                    network::answer(&mut self.swarm.behaviour_mut().req_resp, call);
+                    let SpecBehaviour {
+                        req_resp,
+                        gossipsub,
+                        ..
+                    } = self.swarm.behaviour_mut();
+                    network::answer(req_resp, gossipsub.as_mut(), call);
                 }
                 Some(candidate) = candidates.recv() => self.dialer.add(candidate),
                 Some(body) = subscriptions.recv() => {
@@ -839,6 +845,7 @@ impl<E: EthSpec> Owner<E> {
                     if let Err(e) = self.follow_digests() {
                         break Err(e);
                     }
+                    self.decay_scores();
                     self.dial();
                 }
             }
@@ -951,6 +958,17 @@ impl<E: EthSpec> Owner<E> {
             );
         }
         Ok(())
+    }
+
+    /// Decays application scores once per score interval. The dial tick is 2 s; the
+    /// interval is one slot, so a tick that is early does nothing.
+    fn decay_scores(&mut self) {
+        let SpecBehaviour {
+            req_resp,
+            gossipsub,
+            ..
+        } = self.swarm.behaviour_mut();
+        req_resp.decay_penalties(gossipsub.as_mut());
     }
 
     /// Dials the peers the dialer says are due, once we have a Status.

@@ -33,8 +33,9 @@
 //! decoded, hashed once, and dropped. A batch stays until a later non-empty batch links, so an empty
 //! lie is not given away. Empties sit outside [`MAX_BATCHES`](scheduler::MAX_BATCHES). At the end of
 //! the range, blocks that link from the anchor are accepted. A fault is one `ReportPeer`
-//! ([`p2p::PENALTY_DELTA`] or [`p2p::DISCONNECT_DELTA`]). A timeout, an error chunk, a non-block, and
-//! our byte limit are retries. Only a checked batch is sent on. cl-chain is not called from here.
+//! ([`p2p::PENALTY_DELTA`] or [`p2p::DISCONNECT_DELTA`]). An `INVALID` error chunk is a fault,
+//! one penalty. A timeout, any other error chunk, a non-block, and our byte limit are retries.
+//! Only a checked batch is sent on. cl-chain is not called from here.
 
 pub mod batch;
 pub mod budget;

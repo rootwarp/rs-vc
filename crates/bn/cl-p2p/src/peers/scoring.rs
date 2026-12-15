@@ -18,9 +18,9 @@
 //!   what a quiet topic does not have ([`topic_params`]).
 //! - **P4** (invalid messages): an honest peer sends none. A message that is late for a topic
 //!   that we left is not one ([`IgnoreAll::unsubscribe`], [`IgnoreAll::retire_digest`]).
-//! - **P5** (application score): 0 until the peer manager reports a penalty. Nothing reports one
-//!   yet. A withheld response chunk (`rpc_rate_limited_total`) is pacing that a syncing peer
-//!   meets in normal use, so it is not a penalty.
+//! - **P5** (application score): 0 until `ReportPeer` records a penalty. A withheld response
+//!   chunk (`rpc_rate_limited_total`) is pacing that a syncing peer meets in normal use, so it
+//!   is not a penalty.
 //! - **P6** (peers on one IP address): 0 up to [`max_peers_per_ip`], every connection that the
 //!   caps can admit from one address.
 //! - **P7** (GRAFT within the backoff): 0 up to [`REGRAFT_TOLERANCE`]. A peer that restarts
@@ -194,6 +194,12 @@ pub const REGRAFT_TOLERANCE: usize = 2 * MAX_TOPICS;
 /// `accept_px` (100), which topics alone must not reach.
 pub const TOPIC_SCORE_CAP: f64 = 50.0;
 
+/// One `ReportPeer` penalty. One more point than [`TOPIC_SCORE_CAP`], so the peer's score goes
+/// below 0 and gossipsub drops it from every mesh. The connection stays up. gossipsub keeps a
+/// score at or below 0 after the peer leaves (`retain_score`), so a later connection comes back
+/// with it until [`PeerPenalties::decay`]. Nothing refuses the dial.
+pub const REPORT_PENALTY_POINTS: f64 = TOPIC_SCORE_CAP + 1.0;
+
 /// A counter below it is 0 (v1.1: "should be close to 0.0"; #1549 sets 0.01).
 pub const DECAY_TO_ZERO: f64 = 0.01;
 
@@ -325,17 +331,51 @@ impl PeerPenalties {
     /// one: `points` are for a broken rule, not for load. Topics can give up to
     /// [`TOPIC_SCORE_CAP`], so only more points than that always do it.
     pub fn penalize(&mut self, gossip: &mut IgnoreAll, peer: PeerId, points: f64) -> f64 {
+        self.record(peer, points, Some(gossip))
+    }
+
+    /// [`Self::penalize`] without a gossipsub slot: the points are kept, and the score is
+    /// published when `gossip` is set.
+    pub(crate) fn record(
+        &mut self,
+        peer: PeerId,
+        points: f64,
+        mut gossip: Option<&mut IgnoreAll>,
+    ) -> f64 {
         let held = self.points.get(&peer).copied();
         if !(points.is_finite() && points > 0.0) {
             return -held.unwrap_or(0.0);
         }
         if held.is_none() && self.points.len() >= MAX_PENALISED_PEERS {
-            self.forget_least(gossip);
+            let least = self.least();
+            if let Some(least) = least {
+                self.points.remove(&least);
+                if let Some(gossip) = gossip.as_deref_mut() {
+                    gossip.set_application_score(&least, 0.0);
+                }
+            }
         }
-        let total = (held.unwrap_or(0.0) + points).min(MAX_PENALTY_POINTS);
+        let held_now = self.points.get(&peer).copied().unwrap_or(0.0);
+        let total = (held_now + points).min(MAX_PENALTY_POINTS);
         self.points.insert(peer, total);
-        gossip.set_application_score(&peer, -total);
+        if let Some(gossip) = gossip {
+            gossip.set_application_score(&peer, -total);
+        }
         -total
+    }
+
+    /// The application score of `peer`: 0 when it has no points.
+    #[must_use]
+    pub(crate) fn application_score(&self, peer: &PeerId) -> f64 {
+        -self.points.get(peer).copied().unwrap_or(0.0)
+    }
+
+    /// The peer with the fewest points.
+    fn least(&self) -> Option<PeerId> {
+        self.points
+            .iter()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(peer, _)| *peer)
     }
 
     /// Decays every penalty by one [`PeerScoreParams::decay_interval`] and sets the scores. The
@@ -360,15 +400,6 @@ impl PeerPenalties {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
-    }
-
-    /// Forgives the peer with the fewest points.
-    fn forget_least(&mut self, gossip: &mut IgnoreAll) {
-        let least = self.points.iter().min_by(|a, b| a.1.total_cmp(b.1));
-        if let Some(peer) = least.map(|(peer, _)| *peer) {
-            self.points.remove(&peer);
-            gossip.set_application_score(&peer, 0.0);
-        }
     }
 }
 

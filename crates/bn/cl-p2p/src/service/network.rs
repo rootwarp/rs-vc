@@ -1,18 +1,21 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
-//! `RequestDataColumnsByRoot`, `RequestBlocksByRoot` and `RequestBlocksByRange` are served: the
-//! call goes over a bounded queue to the owner of the swarm ([`answer`]), which asks one peer,
-//! and its answer comes back as one stream. The answer keeps to the request
-//! ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks are
-//! unverified: `network.proto` lists what the caller must check. A full queue is
-//! `ERROR_CODE_OVERLOADED`, never a wait. A caller that hangs up gives its request up. A column
-//! caller that does not read its answer in [`READ_TIME`] loses the rest: until then the answer
-//! holds its bytes of [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). A block answer
-//! is a [`HeldAnswer`]: it holds its frames, its share and its deadline, and the share stays
-//! until the stream is dropped, including when nobody reads it. A range answer holds one of
+//! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers` and
+//! `ReportPeer` are served. A request goes over a bounded queue to the owner of the swarm
+//! ([`answer`]). A fetch asks one peer and its answer comes back as one stream. The answer keeps
+//! to the request ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks
+//! are unverified: `network.proto` lists what the caller must check. `ListPeers` and `ReportPeer`
+//! are unary: the owner copies the peer list, or applies one penalty or one Goodbye, and does not
+//! wait inside its loop. A full queue is `ERROR_CODE_OVERLOADED`, never a wait. A caller that
+//! hangs up gives its request up. A column caller that does not read its answer in [`READ_TIME`]
+//! loses the rest: until then the answer holds its bytes of
+//! [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). A block answer is a [`HeldAnswer`]:
+//! it holds its frames, its share and its deadline, and the share stays until the stream is
+//! dropped, including when nobody reads it. A range answer holds one of
 //! [`MAX_RANGE_STREAMS`](crate::rpc::by_range::MAX_RANGE_STREAMS) permits the same way. Every
 //! other RPC is a stub: it runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
 
+use crate::gossip::IgnoreAll;
 use crate::rpc::by_range::{fetched_range, RangeAsk, RangeAsked, RangeBytes, RangeNotAsked};
 use crate::rpc::by_root::{
     fetched, fetched_blocks, unique_roots, Asked, BlockBytes, BlockNotAsked, BlocksAsk,
@@ -20,6 +23,7 @@ use crate::rpc::by_root::{
 };
 use crate::rpc::codec::ReadError;
 use crate::rpc::inbound::Control;
+use crate::rpc::inbound::{ListedPeer, PeerReport, ReportMiss, DISCONNECT_DELTA, PENALTY_DELTA};
 use crate::rpc::outbound::OutboundError;
 use crate::rpc::REQUEST_TIMEOUT;
 use consensus_types::das::NUMBER_OF_COLUMNS;
@@ -77,6 +81,22 @@ pub struct RangeCall<E: EthSpec> {
     asked: oneshot::Sender<Result<RangeAsked<E>, RangeNotAsked>>,
 }
 
+/// One `ListPeers` call. The owner fills it from the peer map and does not wait.
+#[derive(Debug)]
+pub struct ListCall {
+    listed: oneshot::Sender<Vec<ListedPeer>>,
+}
+
+/// One `ReportPeer` call. The owner applies it once, or refuses it.
+#[derive(Debug)]
+pub struct ReportCall {
+    peer: PeerId,
+    action: PeerReport,
+    /// A rule id, already cut to 256 bytes. Logged, never sent to the peer.
+    reason: String,
+    done: oneshot::Sender<Result<(), ReportMiss>>,
+}
+
 /// A call waiting for the owner of the swarm.
 #[derive(Debug)]
 pub enum OutboundCall<E: EthSpec> {
@@ -86,10 +106,19 @@ pub enum OutboundCall<E: EthSpec> {
     Blocks(BlocksCall<E>),
     /// `RequestBlocksByRange`.
     Range(RangeCall<E>),
+    /// `ListPeers`.
+    List(ListCall),
+    /// `ReportPeer`.
+    Report(ReportCall),
 }
 
-/// Asks a peer for `call` on `control`.
-pub fn answer<E: EthSpec>(control: &mut Control<E>, call: OutboundCall<E>) {
+/// Asks a peer for `call` on `control`, or applies a report. `gossip` publishes a penalty when
+/// the slot is set. Neither arm waits.
+pub fn answer<E: EthSpec>(
+    control: &mut Control<E>,
+    gossip: Option<&mut IgnoreAll>,
+    call: OutboundCall<E>,
+) {
     match call {
         OutboundCall::Columns(call) => {
             if !call.asked.is_closed() {
@@ -104,6 +133,17 @@ pub fn answer<E: EthSpec>(control: &mut Control<E>, call: OutboundCall<E>) {
         OutboundCall::Range(call) => {
             if !call.asked.is_closed() {
                 let _ = call.asked.send(control.ask_range(&call.ask));
+            }
+        }
+        OutboundCall::List(call) => {
+            if !call.listed.is_closed() {
+                let _ = call.listed.send(control.listed_peers());
+            }
+        }
+        OutboundCall::Report(call) => {
+            if !call.done.is_closed() {
+                let outcome = control.report_peer(gossip, call.peer, call.action, &call.reason);
+                let _ = call.done.send(outcome);
             }
         }
     }
@@ -594,7 +634,8 @@ fn parse_range(
 }
 
 /// The code a failed range exchange is reported with. A block past our share, or a response
-/// past [`crate::rpc::codec::MAX_RESPONSE_BYTES`], is not a fault.
+/// past [`crate::rpc::codec::MAX_RESPONSE_BYTES`], is not a fault. An `INVALID` answer is not
+/// scored here: cl-sync reports that peer once.
 fn range_fault(error: &OutboundError) -> (ErrorCode, String) {
     match error {
         OutboundError::InvalidResponse(ReadError::ResponseTooLarge { .. }) => (
@@ -720,6 +761,81 @@ fn range_items(
         .collect()
 }
 
+/// `ReportPeer.reason`, cut at 256 bytes on a char boundary. Logged, never sent to the peer.
+fn short_reason(reason: &str) -> String {
+    const MAX_REASON_BYTES: usize = 256;
+    if reason.len() <= MAX_REASON_BYTES {
+        return reason.to_owned();
+    }
+    let mut end = MAX_REASON_BYTES;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason[..end].to_owned()
+}
+
+/// The peer a report names.
+///
+/// # Errors
+///
+/// A contract violation: no peer, or a peer id that does not parse.
+fn named_peer(peer: Option<&common::PeerId>) -> Result<PeerId, ContractError> {
+    let Some(peer) = peer else {
+        return Err(ContractError::violation("a report names its peer"));
+    };
+    peer.id
+        .parse()
+        .map_err(|e| ContractError::violation(format!("a peer ID: {e}")))
+}
+
+/// The action of `delta`. `-1` is one penalty. `i32::MIN` is one Goodbye.
+///
+/// # Errors
+///
+/// A contract violation: `0` or any other delta. Nothing is applied.
+fn report_action(delta: i32) -> Result<PeerReport, ContractError> {
+    match delta {
+        PENALTY_DELTA => Ok(PeerReport::Penalty),
+        DISCONNECT_DELTA => Ok(PeerReport::Disconnect),
+        other => Err(ContractError::violation(format!("report delta {other}"))),
+    }
+}
+
+/// One listed peer, as `PeerInfo`. `custody_group_count` is 0: it is not stored, and the
+/// range scheduler does not read it.
+fn peer_info(listed: ListedPeer) -> pb::PeerInfo {
+    let status = listed.status;
+    pb::PeerInfo {
+        peer: wire_peer(Some(listed.peer)),
+        status: Some(pb::PeerStatus {
+            fork_digest: status.fork_digest.to_vec(),
+            finalized: Some(common::Checkpoint {
+                epoch: status.finalized_epoch,
+                root: status.finalized_root.to_vec(),
+            }),
+            head_root: status.head_root.to_vec(),
+            head_slot: status.head_slot,
+            earliest_available_slot: status.earliest_available_slot,
+        }),
+        custody_group_count: 0,
+        score: listed.score,
+    }
+}
+
+/// A full queue is overloaded. A dropped queue is the owner stopping.
+fn queue_status<T>(error: TrySendError<T>) -> Status {
+    let (code, why) = match error {
+        TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
+        TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
+    };
+    ContractError::new(code, why).to_status()
+}
+
+/// The owner dropped the call before it answered.
+fn stopping() -> Status {
+    ContractError::new(ErrorCode::ResourceUnavailable, "stopping").to_status()
+}
+
 /// The answer of a stub RPC.
 type Stubbed<T> = Result<Response<StubStream<T>>, Status>;
 
@@ -750,14 +866,49 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
         &self,
         _: Request<pb::ListPeersRequest>,
     ) -> Result<Response<pb::ListPeersResponse>, Status> {
-        stub::unary(&self.link, "list_peers", &[])
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let (listed, reply) = oneshot::channel();
+        if let Err(e) = self.calls.try_send(OutboundCall::List(ListCall { listed })) {
+            return Err(queue_status(e));
+        }
+        let peers = reply
+            .await
+            .map_err(|_| stopping())?
+            .into_iter()
+            .map(peer_info)
+            .collect();
+        Ok(Response::new(pb::ListPeersResponse { peers }))
     }
 
     async fn report_peer(
         &self,
-        _: Request<pb::ReportPeerRequest>,
+        request: Request<pb::ReportPeerRequest>,
     ) -> Result<Response<pb::ReportPeerResponse>, Status> {
-        stub::unary(&self.link, "report_peer", &[])
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let request = request.into_inner();
+        let peer = named_peer(request.peer.as_ref()).map_err(|e| e.to_status())?;
+        let action = report_action(request.delta).map_err(|e| e.to_status())?;
+        let (done, reply) = oneshot::channel();
+        let call = ReportCall {
+            peer,
+            action,
+            reason: short_reason(&request.reason),
+            done,
+        };
+        if let Err(e) = self.calls.try_send(OutboundCall::Report(call)) {
+            return Err(queue_status(e));
+        }
+        match reply.await.map_err(|_| stopping())? {
+            Ok(()) => Ok(Response::new(pb::ReportPeerResponse {})),
+            Err(ReportMiss::Unknown) => Err(ContractError::new(
+                ErrorCode::NotFound,
+                "the peer is not connected",
+            )
+            .to_status()),
+            Err(ReportMiss::Overloaded) => {
+                Err(ContractError::new(ErrorCode::Overloaded, "too many peer reports").to_status())
+            }
+        }
     }
 
     type RequestBlocksByRangeStream = HeldAnswer<pb::RequestBlocksByRangeResponse, RangeBytes>;
@@ -861,9 +1012,16 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
 mod tests {
     use super::*;
     use crate::rpc::by_root::{ColumnPool, MAX_COLUMN_BYTES};
+    use crate::rpc::inbound::Control;
+    use crate::rpc::metrics::RpcMetrics;
+    use crate::testkit;
     use consensus_types::caps::NetworkCaps;
     use futures::StreamExt as _;
+    use ipc::envelope::DigestTable;
+    use network_config::{ForkName, ForkSchedule, ScheduledFork};
     use p2p_wire::rpc::codec::ContextTable;
+    use p2p_wire::rpc::messages::ForkDigest;
+    use p2p_wire::testkit as wire;
 
     /// A caller that stays but does not read gives the bytes back after [`READ_TIME`], and one
     /// that goes away gives them back at once.
@@ -1007,5 +1165,143 @@ mod tests {
             },
             asked,
         })
+    }
+
+    #[test]
+    fn an_unspecified_delta_is_a_contract_violation() {
+        assert_eq!(
+            report_action(0).unwrap_err().code(),
+            ErrorCode::ContractViolation
+        );
+        assert_eq!(
+            report_action(4).unwrap_err().code(),
+            ErrorCode::ContractViolation
+        );
+        assert!(matches!(
+            report_action(PENALTY_DELTA).unwrap(),
+            PeerReport::Penalty
+        ));
+        assert!(matches!(
+            report_action(DISCONNECT_DELTA).unwrap(),
+            PeerReport::Disconnect
+        ));
+        assert!(named_peer(None).is_err());
+        assert_eq!(short_reason(&"a".repeat(300)).len(), 256);
+        let cut = short_reason(&format!("{}é", "a".repeat(255)));
+        assert_eq!(cut.len(), 255);
+        assert!(!cut.contains('é'));
+    }
+
+    fn report_link() -> Link {
+        const GLOAS: ForkDigest = [0x61, 0x0a, 0x50, 0x01];
+        let at = |epoch| ScheduledFork {
+            version: [0; 4],
+            epoch,
+        };
+        let digests = DigestTable::new(vec![(0, ForkName::Gloas, GLOAS)]).unwrap();
+        let hello = common::Hello {
+            api_version: 1,
+            min_api_version: 1,
+            max_api_version: 1,
+            ..Default::default()
+        };
+        Link::new::<consensus_types::Minimal>(
+            hello,
+            1,
+            ForkSchedule::new(at(0), at(0)).unwrap(),
+            digests,
+        )
+    }
+
+    /// A missing peer and delta 0 never reach the swarm. An unknown peer is not found.
+    /// The list carries the Status fields the scheduler reads, and custody stays 0.
+    #[tokio::test]
+    async fn a_report_names_a_connected_peer_or_it_is_not_found() {
+        let (server, mut calls) = NetworkServer::<consensus_types::Minimal>::new(report_link());
+        let mut control = Control::<consensus_types::Minimal>::new(
+            testkit::control_config(Some(wire::status())),
+            RpcMetrics::register(&mut prometheus_client::registry::Registry::default()),
+        );
+        let peer = PeerId::random();
+        control.testing_connect(peer, Some(wire::status()));
+        let drive = tokio::spawn(async move {
+            while let Some(call) = calls.recv().await {
+                answer(&mut control, None, call);
+            }
+        });
+
+        let missing = named(&peer);
+        let zero = server
+            .report_peer(Request::new(pb::ReportPeerRequest {
+                peer: Some(missing),
+                delta: 0,
+                reason: "invalid".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&zero).code(),
+            ErrorCode::ContractViolation
+        );
+
+        let absent = server
+            .report_peer(Request::new(pb::ReportPeerRequest {
+                peer: Some(common::PeerId {
+                    id: PeerId::random().to_base58(),
+                }),
+                delta: PENALTY_DELTA,
+                reason: "invalid".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&absent).code(),
+            ErrorCode::NotFound
+        );
+
+        server
+            .report_peer(Request::new(pb::ReportPeerRequest {
+                peer: Some(named(&peer)),
+                delta: PENALTY_DELTA,
+                reason: "é".repeat(200),
+            }))
+            .await
+            .expect("a long reason is cut");
+
+        let listed = server
+            .list_peers(Request::new(pb::ListPeersRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.peers.len(), 1);
+        let info = &listed.peers[0];
+        assert_eq!(info.custody_group_count, 0);
+        assert_eq!(
+            info.score,
+            -crate::peers::scoring::REPORT_PENALTY_POINTS as i32
+        );
+        let id = peer.to_base58();
+        assert_eq!(
+            info.peer.as_ref().map(|peer| peer.id.as_str()),
+            Some(id.as_str())
+        );
+        let got = info.status.as_ref().unwrap();
+        let expect = wire::status();
+        assert_eq!(got.fork_digest, expect.fork_digest.to_vec());
+        assert_eq!(got.head_root, expect.head_root.to_vec());
+        assert_eq!(got.head_slot, expect.head_slot);
+        assert_eq!(got.earliest_available_slot, expect.earliest_available_slot);
+        let finalized = got.finalized.as_ref().unwrap();
+        assert_eq!(finalized.epoch, expect.finalized_epoch);
+        assert_eq!(finalized.root, expect.finalized_root.to_vec());
+
+        drop(server);
+        drive.await.unwrap();
+    }
+
+    fn named(peer: &PeerId) -> common::PeerId {
+        common::PeerId {
+            id: peer.to_base58(),
+        }
     }
 }

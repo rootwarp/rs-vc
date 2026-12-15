@@ -452,8 +452,11 @@ What else moves a score:
   on a public network (below) and 32 elsewhere; static peers come on top. Each peer of the address
   then loses 100 × surplus². This is a backstop for the caps, not a lower limit.
 - **GRAFTs within a PRUNE backoff**: past 836 counts, which decay to 1 % in an epoch.
-- **The application score**: `PeerPenalties`, for the peer manager. Nothing reports a penalty yet.
-  A response chunk withheld over a quota is not one, because a syncing peer meets that in normal use.
+- **The application score**: `PeerPenalties`. `ReportPeer` with delta `-1` records one penalty:
+  the peer leaves every mesh, the connection stays, and a later dial is allowed. The score is
+  kept until it decays. The minimum `int32` sends Goodbye 3 once and leaves the score as it was.
+  There is no ban list, so a later dial is allowed. A response chunk withheld over a quota is
+  not a penalty, because a syncing peer meets that in normal use.
 
 `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh peers' scores at each heartbeat,
 one per topic, with the thresholds as bounds and no peer label.

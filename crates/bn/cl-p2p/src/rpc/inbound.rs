@@ -293,6 +293,8 @@ use super::metrics::{RpcMetrics, StatusValidity};
 use super::outbound::{check_request, outbound_failure, OutboundError, RangeError};
 use super::responder::{PeerBytes, Responder, StreamedAnswer};
 use super::{MAX_CONCURRENT_REQUESTS, REQUEST_TIMEOUT};
+use crate::gossip::IgnoreAll;
+use crate::peers::scoring::{self, PeerPenalties, REPORT_PENALTY_POINTS};
 use crate::transport::Direction;
 use consensus_types::EthSpec;
 use ethswarm_proto::chain as pb;
@@ -389,6 +391,68 @@ pub const GOODBYE_CLIENT_SHUTDOWN: u64 = 1;
 pub const GOODBYE_IRRELEVANT_NETWORK: u64 = 2;
 /// Goodbye reason 3: fault/error.
 pub const GOODBYE_FAULT: u64 = 3;
+
+/// `ReportPeer.delta` for one penalty. Any other delta, including 0, is not this and not
+/// [`DISCONNECT_DELTA`].
+pub const PENALTY_DELTA: i32 = -1;
+
+/// `ReportPeer.delta` for one disconnect: Goodbye [`GOODBYE_FAULT`], then the connection closes.
+/// Once per connection. There is no ban list, so a later dial is allowed, and the application
+/// score is left as it was.
+pub const DISCONNECT_DELTA: i32 = i32::MIN;
+
+/// Reports one caller may have applied in [`PEER_REPORT_WINDOW`]. One more is overloaded and
+/// does nothing.
+pub const MAX_PEER_REPORTS: u32 = 8;
+
+/// Disconnects inside [`MAX_PEER_REPORTS`]. One more is overloaded and does not close a peer.
+pub const MAX_PEER_DISCONNECTS: u32 = 2;
+
+/// How long [`MAX_PEER_REPORTS`] and [`MAX_PEER_DISCONNECTS`] last.
+pub const PEER_REPORT_WINDOW: Duration = Duration::from_secs(1);
+
+/// Peers one `ListPeers` returns, the lowest peer ids first.
+pub const MAX_LISTED_PEERS: usize = 256;
+
+/// One peer `ListPeers` can return: a connected peer whose last Status was valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListedPeer {
+    /// Its libp2p id.
+    pub peer: PeerId,
+    /// That Status.
+    pub status: StatusV2,
+    /// Its application score, 0 or negative.
+    pub score: i32,
+}
+
+/// What one `ReportPeer` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerReport {
+    /// [`PENALTY_DELTA`]: one [`crate::peers::scoring::REPORT_PENALTY_POINTS`] penalty. The
+    /// connection stays.
+    Penalty,
+    /// [`DISCONNECT_DELTA`]: one Goodbye [`GOODBYE_FAULT`].
+    Disconnect,
+}
+
+/// The application score as the `int32` `PeerInfo.score` carries.
+fn score_bits(score: f64) -> i32 {
+    if !score.is_finite() {
+        return 0;
+    }
+    score
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Why a report changed nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReportMiss {
+    /// The peer is not connected. Nothing is recorded against it.
+    Unknown,
+    /// The window already took [`MAX_PEER_REPORTS`] or [`MAX_PEER_DISCONNECTS`].
+    Overloaded,
+}
 
 /// The Status we send and answer with.
 ///
@@ -1095,6 +1159,18 @@ pub struct Control<E: EthSpec> {
     /// A smaller range-answer cap for one test. Unset, the codec uses `MAX_RESPONSE_BYTES`.
     #[cfg(feature = "testkit")]
     range_byte_cap: Option<usize>,
+    /// Application scores of reported peers.
+    penalties: PeerPenalties,
+    /// When the open report window started.
+    report_window: Instant,
+    /// Reports still allowed in it.
+    reports_left: u32,
+    /// Disconnects still allowed in it.
+    disconnects_left: u32,
+    /// When penalties last decayed.
+    penalty_decayed: Instant,
+    /// How often they decay: one slot of the score parameters.
+    penalty_every: Duration,
 }
 
 /// The `ErrorMessage` of `text`, cut at 256 bytes.
@@ -1212,6 +1288,129 @@ impl<E: EthSpec> Control<E> {
             streams,
             #[cfg(feature = "testkit")]
             range_byte_cap: None,
+            penalties: PeerPenalties::new(&scoring::global_params(12_000, 32)),
+            report_window: Instant::now(),
+            reports_left: MAX_PEER_REPORTS,
+            disconnects_left: MAX_PEER_DISCONNECTS,
+            penalty_decayed: Instant::now(),
+            penalty_every: scoring::global_params(12_000, 32).decay_interval,
+        }
+    }
+
+    /// Scores with the same parameters as gossipsub. Called once, before any report.
+    pub(crate) fn set_score_params(&mut self, params: &libp2p::gossipsub::PeerScoreParams) {
+        self.penalties = PeerPenalties::new(params);
+        self.penalty_every = params.decay_interval;
+        self.penalty_decayed = Instant::now();
+    }
+
+    /// Decays penalties once per score interval. No gossip slot means nothing is decayed:
+    /// the points stay, and the interval is not consumed.
+    pub(crate) fn decay_penalties(&mut self, gossip: Option<&mut IgnoreAll>) {
+        let Some(gossip) = gossip else {
+            return;
+        };
+        let now = Instant::now();
+        if now.saturating_duration_since(self.penalty_decayed) < self.penalty_every {
+            return;
+        }
+        self.penalty_decayed = now;
+        self.penalties.decay(gossip);
+    }
+
+    /// Connected peers with a valid Status, at most [`MAX_LISTED_PEERS`], lowest peer id first.
+    /// The snapshot is the map as it is: this does not wait.
+    pub(crate) fn listed_peers(&self) -> Vec<ListedPeer> {
+        self.status_valid_peers()
+            .into_iter()
+            .take(MAX_LISTED_PEERS)
+            .map(|(peer, status)| ListedPeer {
+                score: score_bits(self.penalties.application_score(&peer)),
+                peer,
+                status,
+            })
+            .collect()
+    }
+
+    /// Applies `action` to a connected `peer`, once. `reason` is logged and not sent to the peer.
+    ///
+    /// # Errors
+    ///
+    /// [`ReportMiss::Unknown`] when `peer` is not connected, before any score or Goodbye.
+    /// [`ReportMiss::Overloaded`] when this window already took its reports or its disconnects:
+    /// nothing is applied.
+    pub(crate) fn report_peer(
+        &mut self,
+        gossip: Option<&mut IgnoreAll>,
+        peer: PeerId,
+        action: PeerReport,
+        reason: &str,
+    ) -> Result<(), ReportMiss> {
+        self.open_report_window();
+        if self.reports_left == 0 {
+            return Err(ReportMiss::Overloaded);
+        }
+        if action == PeerReport::Disconnect && self.disconnects_left == 0 {
+            return Err(ReportMiss::Overloaded);
+        }
+        if !self.peers.contains_key(&peer) {
+            self.reports_left -= 1;
+            return Err(ReportMiss::Unknown);
+        }
+        match action {
+            PeerReport::Penalty => {
+                self.penalties.record(peer, REPORT_PENALTY_POINTS, gossip);
+            }
+            PeerReport::Disconnect => {
+                self.goodbye(peer, GOODBYE_FAULT);
+                self.disconnects_left -= 1;
+            }
+        }
+        self.reports_left -= 1;
+        tracing::info!(%peer, ?action, %reason, "peer reported");
+        Ok(())
+    }
+
+    /// Starts a new window when the last one has lasted [`PEER_REPORT_WINDOW`].
+    fn open_report_window(&mut self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.report_window) >= PEER_REPORT_WINDOW {
+            self.report_window = now;
+            self.reports_left = MAX_PEER_REPORTS;
+            self.disconnects_left = MAX_PEER_DISCONNECTS;
+        }
+    }
+
+    /// A connected peer, for tests of reports and of the list. `status` is judged when set.
+    #[cfg(test)]
+    pub(crate) fn testing_connect(&mut self, peer: PeerId, status: Option<StatusV2>) {
+        self.peers.insert(
+            peer,
+            PeerState {
+                session: libp2p::swarm::ConnectionId::new_unchecked(0),
+                direction: crate::transport::Direction::Inbound,
+                ip: None,
+                remote_ip: None,
+                status_valid: None,
+                status: None,
+                metadata_seq: None,
+                custody: None,
+                columns_asked: 0,
+                blocks_asked: 0,
+                metadata_open: false,
+                metadata_announced: None,
+                goodbye_sent: false,
+                goodbye_received: false,
+                close_at: None,
+                ping: None,
+                next_ping: Instant::now(),
+                status_retry: None,
+                status_waits: HashMap::new(),
+                queued_bytes: PeerBytes::new(self.cfg.limits.max_queued_bytes_per_peer),
+            },
+        );
+        if let Some(status) = status {
+            self.judge(peer, status, StatusVia::Response);
         }
     }
 
@@ -3820,6 +4019,182 @@ mod tests {
         assert_eq!(control.status_valid_peers(), [(valid, theirs)]);
         connection(&mut control, valid, 0, false);
         assert!(control.status_valid_peers().is_empty());
+    }
+
+    fn fresh() -> Control<consensus_types::Minimal> {
+        Control::new(
+            crate::testkit::control_config(Some(testkit::status())),
+            RpcMetrics::register(&mut prometheus_client::registry::Registry::default()),
+        )
+    }
+
+    /// One penalty takes the peer below 0 and leaves the connection up. A second stacks.
+    #[test]
+    fn one_penalty_drops_the_score_and_keeps_the_connection() {
+        let mut control = fresh();
+        let peer = PeerId::random();
+        control.testing_connect(peer, Some(testkit::status()));
+        control
+            .report_peer(None, peer, PeerReport::Penalty, "invalid")
+            .unwrap();
+        assert_eq!(
+            control.penalties.application_score(&peer),
+            -REPORT_PENALTY_POINTS
+        );
+        assert!(!control.peers[&peer].goodbye_sent);
+        assert!(control.goodbyes.is_empty());
+        control
+            .report_peer(None, peer, PeerReport::Penalty, "invalid")
+            .unwrap();
+        assert_eq!(
+            control.penalties.application_score(&peer),
+            -2.0 * REPORT_PENALTY_POINTS
+        );
+        assert!(!control.peers[&peer].goodbye_sent);
+    }
+
+    /// One disconnect is one Goodbye 3. The score is unchanged. A second does not send another.
+    #[test]
+    fn one_disconnect_is_one_goodbye_and_leaves_the_score() {
+        let mut control = fresh();
+        let peer = PeerId::random();
+        control.testing_connect(peer, Some(testkit::status()));
+        control
+            .report_peer(None, peer, PeerReport::Disconnect, "wrong_parent")
+            .unwrap();
+        assert!(control.peers[&peer].goodbye_sent);
+        assert_eq!(control.goodbyes.len(), 1);
+        assert_eq!(control.penalties.application_score(&peer), 0.0);
+        assert_eq!(control.penalties.len(), 0);
+        control
+            .report_peer(None, peer, PeerReport::Disconnect, "wrong_parent")
+            .unwrap();
+        assert_eq!(control.goodbyes.len(), 1);
+        assert_eq!(control.penalties.len(), 0);
+    }
+
+    /// A peer we never connected is not scored and not said Goodbye to.
+    #[test]
+    fn an_unknown_peer_is_not_recorded() {
+        let mut control = fresh();
+        let peer = PeerId::random();
+        let missed = control
+            .report_peer(None, peer, PeerReport::Penalty, "invalid")
+            .unwrap_err();
+        assert_eq!(missed, ReportMiss::Unknown);
+        assert_eq!(control.penalties.len(), 0);
+        assert!(!control.peers.contains_key(&peer));
+        let missed = control
+            .report_peer(None, peer, PeerReport::Disconnect, "wrong_parent")
+            .unwrap_err();
+        assert_eq!(missed, ReportMiss::Unknown);
+        assert!(control.goodbyes.is_empty());
+        assert_eq!(control.penalties.len(), 0);
+    }
+
+    /// The third disconnect in the window is refused, and it does not use a report slot.
+    /// The ninth report, counting unknown peers, is refused.
+    #[test]
+    fn a_third_disconnect_in_the_window_is_overloaded() {
+        let mut control = fresh();
+        let peers: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
+        for peer in &peers {
+            control.testing_connect(*peer, Some(testkit::status()));
+        }
+        control
+            .report_peer(None, peers[0], PeerReport::Disconnect, "a")
+            .unwrap();
+        control
+            .report_peer(None, peers[1], PeerReport::Disconnect, "b")
+            .unwrap();
+        let refused = control
+            .report_peer(None, peers[2], PeerReport::Disconnect, "c")
+            .unwrap_err();
+        assert_eq!(refused, ReportMiss::Overloaded);
+        assert!(!control.peers[&peers[2]].goodbye_sent);
+        // Two reports were used. Six more still fit, because the refusal took none.
+        for _ in 0..(MAX_PEER_REPORTS - 2) {
+            let peer = PeerId::random();
+            let missed = control
+                .report_peer(None, peer, PeerReport::Penalty, "no")
+                .unwrap_err();
+            assert_eq!(missed, ReportMiss::Unknown);
+        }
+        let extra = control
+            .report_peer(None, PeerId::random(), PeerReport::Penalty, "no")
+            .unwrap_err();
+        assert_eq!(extra, ReportMiss::Overloaded);
+        assert_eq!(control.penalties.len(), 0);
+        assert!(!control.peers[&peers[2]].goodbye_sent);
+    }
+
+    /// Eight unknown reports fill the window. The ninth changes nothing.
+    #[test]
+    fn the_ninth_report_in_the_window_is_overloaded() {
+        let mut control = fresh();
+        for _ in 0..MAX_PEER_REPORTS {
+            let missed = control
+                .report_peer(None, PeerId::random(), PeerReport::Penalty, "no")
+                .unwrap_err();
+            assert_eq!(missed, ReportMiss::Unknown);
+        }
+        let missed = control
+            .report_peer(None, PeerId::random(), PeerReport::Disconnect, "no")
+            .unwrap_err();
+        assert_eq!(missed, ReportMiss::Overloaded);
+        assert_eq!(control.penalties.len(), 0);
+        assert!(control.goodbyes.is_empty());
+    }
+
+    /// The list is the valid peers, lowest id first, with the Status the scheduler reads.
+    #[test]
+    fn listed_peers_carry_status_and_stop_at_the_cap() {
+        let mut control = fresh();
+        let invalid = PeerId::random();
+        let bare = PeerId::random();
+        control.testing_connect(invalid, None);
+        control.testing_connect(bare, None);
+        control.judge(
+            invalid,
+            StatusV2 {
+                fork_digest: [9; 4],
+                ..testkit::status()
+            },
+            StatusVia::Response,
+        );
+        let mut ids: Vec<PeerId> = (0..MAX_LISTED_PEERS + 1)
+            .map(|_| PeerId::random())
+            .collect();
+        let status = StatusV2 {
+            head_slot: 99,
+            earliest_available_slot: 64,
+            finalized_epoch: 7,
+            ..testkit::status()
+        };
+        for peer in &ids {
+            control.testing_connect(*peer, Some(status.clone()));
+        }
+        ids.sort_unstable();
+        let listed = control.listed_peers();
+        assert_eq!(listed.len(), MAX_LISTED_PEERS);
+        assert_eq!(
+            listed.iter().map(|peer| peer.peer).collect::<Vec<_>>(),
+            ids[..MAX_LISTED_PEERS]
+        );
+        assert_eq!(listed[0].status, status);
+        assert_eq!(listed[0].score, 0);
+        assert!(listed
+            .iter()
+            .all(|peer| peer.peer != invalid && peer.peer != bare));
+        control
+            .report_peer(None, ids[0], PeerReport::Penalty, "invalid")
+            .unwrap();
+        let listed = control.listed_peers();
+        let scored = listed.iter().find(|peer| peer.peer == ids[0]).unwrap();
+        assert_eq!(scored.score, score_bits(-REPORT_PENALTY_POINTS));
+        assert_eq!(scored.status.head_slot, 99);
+        assert_eq!(scored.status.earliest_available_slot, 64);
+        assert_eq!(scored.status.finalized_epoch, 7);
     }
 
     /// A source whose MetaData changes on every read: `seq_number` and `custody_group_count`

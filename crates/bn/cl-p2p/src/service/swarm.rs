@@ -204,6 +204,7 @@ pub fn serving_swarm_in<E: EthSpec>(
             // The caps do not hold a bypassed peer, so each can be one more on an IP address.
             gossip_cfg.scoring.params.ip_colocation_factor_threshold =
                 (scoring::max_peers_per_ip(mode) + cfg.bypass.len()) as f64;
+            control.set_score_params(&gossip_cfg.scoring.params);
             let mut ignore_all =
                 IgnoreAll::new(&gossip_cfg, registry).map_err(|e| format!("gossipsub: {e}"))?;
             if let Some(tap) = gossip.tap {

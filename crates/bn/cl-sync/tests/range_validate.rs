@@ -208,7 +208,11 @@ async fn five_failures_pause_until_a_new_peer() {
         sync.batches.recv().await.expect("the batch").blocks.len(),
         1
     );
-    assert!(sync.reports().is_empty(), "an error chunk is not a fault");
+    let reports = sync.reports();
+    assert_eq!(reports.len(), 5, "each INVALID answer is one penalty");
+    assert!(reports
+        .iter()
+        .all(|(_, delta, reason)| *delta == PENALTY_DELTA && reason == "invalid"));
     assert!(sync.run.await.unwrap().is_ok());
 }
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -223,7 +227,21 @@ async fn one_hostile_peer_cannot_pause_the_batch() {
     sync.answer(call, 1).await;
     let got = sync.batches.recv().await.expect("the batch");
     assert_eq!(got.batch.failures().len(), 1);
-    assert!(sync.reports().is_empty());
+    assert_eq!(sync.reports(), blamed("a", PENALTY_DELTA, "invalid"));
+    assert!(sync.run.await.unwrap().is_ok());
+}
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_overloaded_answer_is_not_a_fault() {
+    let mut sync = Sync::start(START + 9).await;
+    sync.update(peers(&["a", "b"])).await;
+    let call = sync.call().await;
+    let status = ContractError::new(ErrorCode::Overloaded, "scripted").to_status();
+    call.frames.send(Err(status)).await.unwrap();
+    let retry = sync.call().await;
+    assert_ne!(retry.peer.as_str(), "a");
+    sync.answer(retry, 1).await;
+    let _ = sync.batches.recv().await.expect("the batch");
+    assert!(sync.reports().is_empty(), "overload is not a peer fault");
     assert!(sync.run.await.unwrap().is_ok());
 }
 #[tokio::test(flavor = "current_thread", start_paused = true)]

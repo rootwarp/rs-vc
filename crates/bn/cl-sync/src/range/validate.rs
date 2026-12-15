@@ -14,6 +14,8 @@ pub enum RangeFault {
     Excess,
     Duplicate,
     WrongContext,
+    /// cl-p2p refused the answer (`ERROR_CODE_INVALID`). One penalty, from here only.
+    Invalid,
 }
 impl RangeFault {
     #[must_use]
@@ -37,6 +39,7 @@ impl RangeFault {
             Self::Excess => "excess",
             Self::Duplicate => "duplicate",
             Self::WrongContext => "wrong_context",
+            Self::Invalid => "invalid",
         }
     }
 }

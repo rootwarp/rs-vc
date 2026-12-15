@@ -213,7 +213,9 @@ impl Node {
             loop {
                 tokio::select! {
                     _ = swarm.select_next_some() => {}
-                    Some(call) = calls.recv() => answer(swarm.behaviour_mut().control_mut(), call),
+                    Some(call) = calls.recv() => {
+                        answer(swarm.behaviour_mut().control_mut(), None, call)
+                    }
                 }
             }
         });

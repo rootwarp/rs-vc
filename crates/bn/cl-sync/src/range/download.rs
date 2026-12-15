@@ -303,6 +303,10 @@ fn on_answer<E: EthSpec>(
             request_id,
             Some(RangeFault::WrongContext),
         )),
+        // cl-p2p does not score an INVALID range answer. One report from here.
+        Err(AnswerError::Bad(why)) if why.code() == ErrorCode::Invalid => {
+            Ok(punish(scheduler, request_id, Some(RangeFault::Invalid)))
+        }
         Err(AnswerError::Bad(why)) => {
             if scheduler.serving(request_id).is_some() {
                 let peer = scheduler.serving(request_id).cloned();
