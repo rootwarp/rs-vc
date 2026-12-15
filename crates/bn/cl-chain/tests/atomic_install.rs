@@ -20,6 +20,7 @@ use cl_chain::core::ChainCore;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts, Stage};
 use cl_chain::import::store::ImportStore;
+use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::{Base, BaseKind, FileSet, Step};
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
@@ -196,6 +197,7 @@ impl<'a> Node<'a> {
                 watch::channel(false).1,
             ),
             runtime: runtime.handle().clone(),
+            disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
         };
         let stamp = stamp_of(&env);
         let cores = Arc::<Mutex<Vec<_>>>::default();

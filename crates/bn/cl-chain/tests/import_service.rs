@@ -20,14 +20,19 @@ use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::import::block::PermitAll;
+use cl_chain::import::bootstrap::InstallAnchor;
+use cl_chain::import::install::{arm_core, Installer, Parts};
 use cl_chain::import::service::{ImportServer, MAX_BATCH_BLOCKS};
 use cl_chain::import::store::{ImportStore, StoreError};
+use cl_chain::persist::budget::{Branch, Budget, Caps, DiskBudget, Kind, Usage};
 use cl_chain::persist::durable::{
     AppendFault, ElStatus, FileSet, ImportRecord, PayloadStatus as Recorded, Step,
 };
+use cl_chain::persist::state_snapshot::{self, Outcome as Snap};
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, KzgOutcome, KzgVerifier, UnixClock};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
+use cl_chain::verify::key_feeds::KeyFeeds;
 use cl_chain_columns::ColumnWriter;
 use consensus_types::common::PendingDeposit;
 use consensus_types::gloas::{
@@ -35,7 +40,7 @@ use consensus_types::gloas::{
     SignedExecutionPayloadEnvelope,
 };
 use consensus_types::primitives::{BLSPubkey, BLSSignature, Bytes32, Root};
-use consensus_types::Minimal;
+use consensus_types::{EthSpec, Minimal};
 use crypto_bls::{Error as BlsError, PublicKey, Signature};
 use el::{
     block_item, commit_all, empty_child, envelope, full_child, full_child_at, hash, invalid_on,
@@ -44,6 +49,7 @@ use el::{
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope as Wire, ErrorCode, PayloadType};
 use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadStatusKind};
+use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ethswarm_proto::verify::{BlsSet, KzgCellProof};
 use fork_choice::testing::{
     remove_checkpoint_state, set_finalized_checkpoint, set_justified_checkpoint,
@@ -52,6 +58,7 @@ use fork_choice::DataAvailability;
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
+use ipc::testkit::fixture::v1_link;
 use ipc::testkit::{Connection, Mode, Server};
 use ipc::{ContractError, Link};
 use network_config::{ChainConfig, Genesis};
@@ -74,7 +81,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
+use store_schema::keys::decode_epoch_state_key;
 use store_schema::stamp::Stamp;
+use store_schema::tables::STATES;
 use store_schema::txn::{self, Update};
 use support::{
     anchored, envelope_of, export_block, fixture, import_with, slot_start, slot_start_clock,
@@ -87,6 +96,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::Endpoint;
 use tonic::Status;
 use tree_hash::TreeHash;
 
@@ -792,6 +802,234 @@ async fn no_import_store_commits_nothing() {
     let (files, _) = FileSet::open(dir.path()).unwrap();
     let refused = ImportStore::new(env, files, *config.fork_schedule());
     assert!(matches!(refused, Err(StoreError::NoStamp)), "{refused:?}");
+}
+
+/// The epochs of the snapshots in `env`, in order.
+fn state_epochs(env: &WriterEnv) -> Vec<(u64, [u8; 32])> {
+    let txn = env.begin_ro_txn().unwrap();
+    let table = txn.open_table(Some(STATES)).unwrap();
+    let mut rows = Vec::new();
+    for row in txn.cursor(&table).unwrap().iter::<Vec<u8>, Vec<u8>>() {
+        let (key, _) = row.unwrap();
+        rows.push(decode_epoch_state_key(&key).unwrap());
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// The core `arm_core` starts, which is the core `Installer::install` hands to its start
+/// callback, writes the snapshot of an epoch's first imported block. Without the disk budget
+/// on that core the block is stored and the states table stays empty.
+#[tokio::test]
+async fn epoch_first_import_writes_a_snapshot() {
+    let chain = Chain::new(|_| ());
+    let slot = Minimal::slots_per_epoch();
+    let block = chain.block(slot, requests(vec![]), true);
+    let dir = tempfile::tempdir().unwrap();
+    let (files, _) = FileSet::open(dir.path()).unwrap();
+    let env = open_env(dir.path());
+    let store = chain.store(&env, files);
+    let genesis_ms = u128::from(chain.state.genesis_time) * 1000;
+    let slot_ms = u128::from(chain.config.slot_duration_ms());
+    let clock = SetClock::at(genesis_ms + u128::from(block.message.slot) * slot_ms);
+    let verify = Verify::new(Deposit::Valid);
+    let core = ChainCore::from_anchor(
+        chain.state.clone(),
+        chain.anchor.clone(),
+        chain.config.clone(),
+    )
+    .unwrap()
+    .with_verify_timeout(VERIFY_TIMEOUT)
+    .with_clock(clock.clock())
+    .with_payload_gate(PermitAll)
+    .with_payload_verified(chain.root())
+    .with_deposit_verifier(Arc::clone(&verify) as Arc<dyn DepositVerifier>);
+    let budget = Arc::new(Budget::new(DiskBudget::default().caps()));
+    let core = arm_core(core, store, &env, budget).unwrap();
+    let (outcome, core) = import_with(core, block.clone(), verify).await;
+    assert_eq!(outcome, committed(&block));
+    drop(core);
+    let root = block.message.tree_hash_root();
+    assert_eq!(stored(&env, root), Some(block.as_ssz_bytes()));
+    let epoch = Minimal::epoch_at_slot(block.message.slot);
+    assert_eq!(
+        state_epochs(&env),
+        vec![(epoch, block.message.state_root.0)],
+        "an epoch-first import must store that epoch's snapshot"
+    );
+}
+
+/// The anchor as [`Installer::install`] takes it.
+fn anchor_request(chain: &Chain) -> pb::BootstrapRequest {
+    let wire = |slot, payload_type: PayloadType, ssz| Wire {
+        slot,
+        payload_type: payload_type as i32,
+        ssz,
+        ..Default::default()
+    };
+    pb::BootstrapRequest {
+        state: Some(wire(
+            chain.state.slot,
+            PayloadType::BeaconState,
+            chain.state.as_ssz_bytes(),
+        )),
+        block: Some(wire(
+            chain.anchor.message.slot,
+            PayloadType::SignedBeaconBlock,
+            chain.anchor.as_ssz_bytes(),
+        )),
+        payload_envelope: None,
+    }
+}
+
+/// Installs `chain`'s anchor the way production does, with the caller's `budget`.
+async fn install_armed(
+    chain: &Chain,
+    dir: &Path,
+    env: Arc<WriterEnv>,
+    budget: Arc<Budget>,
+) -> Core {
+    let (files, loaded) = FileSet::open(dir).unwrap();
+    let deposits = Verify::new(Deposit::Valid);
+    let parts = Parts {
+        config: chain.config.clone(),
+        genesis: Genesis {
+            genesis_time: chain.state.genesis_time,
+            genesis_validators_root: chain.state.genesis_validators_root.0,
+        },
+        env,
+        deposits: Arc::clone(&deposits) as Arc<dyn DepositVerifier>,
+        feeds: KeyFeeds::new(
+            VerifyServiceClient::new(Endpoint::from_static("http://[::1]:1").connect_lazy()),
+            v1_link(),
+            watch::channel(false).1,
+        ),
+        runtime: Handle::current(),
+        disk_budget: budget,
+    };
+    let cores = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::clone(&cores);
+    let installer = Arc::new(
+        Installer::new(parts, files, &loaded, move |core| {
+            started.lock().unwrap().push(core);
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let request = anchor_request(chain);
+    tokio::task::spawn_blocking(move || installer.install(request))
+        .await
+        .unwrap()
+        .expect("the anchor installs");
+    let started = cores.lock().unwrap().pop();
+    started.expect("the install starts a core")
+}
+
+/// The anchor block, one states row, and its counter, charged to an account the caller does not hold.
+fn seed_states(env: &WriterEnv, chain: &Chain) -> Usage {
+    let schedule = *chain.config.fork_schedule();
+    let txn = txn::begin(env).unwrap();
+    let (slot, root) =
+        store_schema::blocks::put::<Minimal>(&txn, &schedule, &chain.anchor.as_ssz_bytes())
+            .unwrap();
+    let account = Budget::new(Caps::unlimited());
+    let mut state = chain.state.clone();
+    let written = state_snapshot::write(&txn, 0, &mut state, Branch::Canonical, &account).unwrap();
+    let Snap::Stored {
+        bytes,
+        charged: true,
+        ..
+    } = written
+    else {
+        panic!("the seeded snapshot must be stored and charged, got {written:?}");
+    };
+    txn::commit(
+        txn,
+        Update::New(Stamp {
+            head_seq: 1,
+            head_root: root,
+            head_slot: slot,
+            finalized_root: root,
+            finalized_slot: slot,
+        }),
+    )
+    .unwrap();
+    Usage { bytes, items: 1 }
+}
+
+fn states_usage(env: &WriterEnv) -> Usage {
+    let txn = env.begin_ro_txn().unwrap();
+    cl_chain::persist::budget::stored(&txn, Kind::States)
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// After `Installer::install` arms a core on an env that already holds states, the caller's
+/// account mirrors the MDBX counter before any further write.
+#[tokio::test(flavor = "multi_thread")]
+async fn arming_loads_the_states_counter() {
+    let chain = Chain::new(|_| ());
+    let dir = tempfile::tempdir().unwrap();
+    let env = open_env(dir.path());
+    let seeded = seed_states(&env, &chain);
+    assert!(
+        seeded.bytes > 0,
+        "the env must already hold a states counter"
+    );
+    assert!(
+        !state_epochs(&env).is_empty(),
+        "the env must already hold a states row"
+    );
+    let budget = Arc::new(Budget::new(DiskBudget::default().caps()));
+    let core = install_armed(&chain, dir.path(), Arc::clone(&env), Arc::clone(&budget)).await;
+    assert_eq!(
+        budget.used(Kind::States),
+        states_usage(&env),
+        "arming must load the states counter before any write"
+    );
+    assert_eq!(budget.used(Kind::States), seeded);
+    drop(core);
+}
+
+/// A snapshot the armed core refuses is counted on the same account the caller passed in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_refusal_is_on_the_callers_budget() {
+    let chain = Chain::new(|_| ());
+    let dir = tempfile::tempdir().unwrap();
+    let env = open_env(dir.path());
+    let mut caps = Caps {
+        aggregate: 0,
+        headroom_percent: 0,
+        ..Caps::unlimited()
+    };
+    caps.bytes[Kind::States as usize] = Some(0);
+    let budget = Arc::new(Budget::new(caps));
+    let core = install_armed(&chain, dir.path(), Arc::clone(&env), Arc::clone(&budget)).await;
+    let slot = Minimal::slots_per_epoch();
+    let block = chain.block(slot, requests(vec![]), true);
+    let genesis_ms = u128::from(chain.state.genesis_time) * 1000;
+    let slot_ms = u128::from(chain.config.slot_duration_ms());
+    let clock = SetClock::at(genesis_ms + u128::from(block.message.slot) * slot_ms);
+    let core = core
+        .with_verify_timeout(VERIFY_TIMEOUT)
+        .with_clock(clock.clock())
+        .with_payload_gate(PermitAll)
+        .with_payload_verified(chain.root());
+    let (outcome, core) = import_with(core, block.clone(), Verify::new(Deposit::Valid)).await;
+    assert_eq!(outcome, committed(&block));
+    assert_eq!(budget.refusals(Kind::States, Branch::Canonical), 1);
+    assert!(
+        budget.reached(),
+        "a refusal marks the caller's account reached"
+    );
+    drop(core);
+    let root = block.message.tree_hash_root();
+    assert_eq!(stored(&env, root), Some(block.as_ssz_bytes()));
+    let epoch = Minimal::epoch_at_slot(block.message.slot);
+    assert!(
+        !state_epochs(&env).iter().any(|row| row.0 == epoch),
+        "a refusal stores the block and no snapshot"
+    );
 }
 
 /// The blocks of the pinned minimal devnet export, slots 1 to 16, through the import

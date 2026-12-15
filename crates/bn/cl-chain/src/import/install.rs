@@ -17,7 +17,9 @@
 //! 7. **The deposit verdicts** of the pending deposits, for [`MAX_PREFETCH_EPOCHS`] epochs and in
 //!    [`PREFETCH_TIMEOUT`]. A missing verdict does not stop the install: the import that needs it asks
 //!    again.
-//! 8. **The write** (`write`), and then the core starts, and the key feeds of the anchor ([`KeyFeeds`]).
+//! 8. **The write** (`write`), and then the core starts with its import store and the caller's
+//!    `[chain.disk_budget]` account ([`arm_core`] loads it from the env), and the key feeds of the
+//!    anchor ([`KeyFeeds`]).
 //!    cl-verify can be away: the install does not wait for them.
 //!
 //! Before step 8 nothing is written.
@@ -60,6 +62,7 @@ use crate::core::{AnchorError, ChainCore};
 use crate::import::block::process_empty_slots;
 use crate::import::bootstrap::{BootstrapError, InstallAnchor};
 use crate::import::store::{ImportStore, StoreError};
+use crate::persist::budget::Budget;
 use crate::persist::durable::{self, BaseFiles, BaseKind, Checkpoint, FileSet, Loaded};
 use crate::verify::client::BlsOutcome;
 use crate::verify::deposits::{DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
@@ -116,6 +119,31 @@ pub struct Parts {
     pub feeds: KeyFeeds,
     /// Runs the calls to cl-verify.
     pub runtime: Handle,
+    /// The shared account of [`Self::env`]. The caller builds it with [`Budget::new`] from the
+    /// `[chain.disk_budget]` caps ([`crate::persist::budget::DiskBudget::caps`]) and may register
+    /// this same [`Arc`] with [`crate::persist::budget::BudgetMetrics`]. [`arm_core`] loads the
+    /// counters from the env and charges epoch snapshots to this account.
+    pub disk_budget: Arc<Budget>,
+}
+
+/// The core an install starts: each import is kept in `store`, and an import that opens an epoch
+/// writes that epoch's snapshot, charged to `budget`.
+///
+/// `budget` is the caller's account of `env`, one [`Arc`] shared with whoever registers metrics.
+/// This loads its counters from a read transaction of `env` before the core runs, so a restart
+/// mirrors the rows MDBX already holds.
+///
+/// # Errors
+///
+/// The counters could not be read.
+pub fn arm_core<E: Preset>(
+    core: ChainCore<E>,
+    store: ImportStore,
+    env: &WriterEnv,
+    budget: Arc<Budget>,
+) -> Result<ChainCore<E>, StoreError> {
+    budget.load(&env.begin_ro_txn()?)?;
+    Ok(core.with_import_store(store).with_disk_budget(budget))
 }
 
 /// Starts the core of an anchor: adds what else it needs, and spawns it.
@@ -166,9 +194,9 @@ pub struct Installer<E: Preset> {
 
 impl<E: Preset> Installer<E> {
     /// An installer on the datadir of `files`, which `loaded` describes. `start` gets the core of
-    /// the anchor, with its import store and deposit verifier. If the datadir has an anchor, `start`
-    /// is not called: the restart builds that core, and it does so after this call. A crash can leave
-    /// an anchor with no part in MDBX, which this call writes.
+    /// the anchor, with its import store, its disk-budget account and its deposit verifier. If the
+    /// datadir has an anchor, `start` is not called: the restart builds that core, and it does so
+    /// after this call. A crash can leave an anchor with no part in MDBX, which this call writes.
     ///
     /// # Errors
     ///
@@ -528,8 +556,14 @@ impl<E: Preset> InstallAnchor for Installer<E> {
         let schedule = *self.parts.config.fork_schedule();
         let store = ImportStore::new(Arc::clone(&self.parts.env), files, schedule)
             .map_err(|e| unavailable(&e))?;
-        start(core.with_import_store(store))
-            .map_err(|e| unavailable(&format!("the core did not start: {e}")))?;
+        let armed = arm_core(
+            core,
+            store,
+            &self.parts.env,
+            Arc::clone(&self.parts.disk_budget),
+        )
+        .map_err(|e| unavailable(&e))?;
+        start(armed).map_err(|e| unavailable(&format!("the core did not start: {e}")))?;
         *chain = Chain::Anchored(root);
         self.parts
             .feeds

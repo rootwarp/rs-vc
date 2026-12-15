@@ -16,6 +16,7 @@ use cl_chain::import::bootstrap::{
 use cl_chain::import::install::{Installer, Parts, MAX_PREFETCH_EPOCHS};
 use cl_chain::import::service::ImportServer;
 use cl_chain::import::store::ImportStore;
+use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::{BaseKind, FileSet, Step};
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::{BlsClient, BlsOutcome, BlsVerifier};
@@ -830,6 +831,7 @@ impl Node {
             deposits: Arc::clone(&self.verifier),
             feeds: self.feeds.clone(),
             runtime: Handle::current(),
+            disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
         };
         let cores = Arc::clone(&self.cores);
         let installer = Installer::new(parts, files, &loaded, move |core| {

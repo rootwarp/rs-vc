@@ -18,6 +18,7 @@ use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::import::store::ImportStore;
+use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
@@ -194,6 +195,7 @@ impl Node {
                 watch::channel(false).1,
             ),
             runtime: Handle::current(),
+            disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
         };
         let cores = Arc::clone(&self.cores);
         let installer = Installer::new(parts, files, &loaded, move |core| {

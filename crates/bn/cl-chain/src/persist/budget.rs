@@ -5,10 +5,12 @@
 //!   counters ([`Kind`]) as `meta` rows written in the transaction of the write they count, and
 //!   the decision at the budget ([`decide`], [`Budget::admit`]): over a cap a side-branch write
 //!   is IGNOREd, a canonical one admitted up to the canonical headroom. The column writer
-//!   (`cl_chain_columns::ColumnWriter::open_with_budget`) enforces it for columns; blocks,
-//!   states, pending queues and fork-choice snapshots call [`Budget::admit`],
-//!   [`Budget::charge`] and [`Budget::release`] in their own write transactions. Finalized data
-//!   ([`Branch::Finalized`]) is never charged, never refused, and the budget never deletes.
+//!   (`cl_chain_columns::ColumnWriter::open_with_budget`) enforces it for columns. A core that
+//!   [`crate::import::install::arm_core`] starts loads the caller's account and charges epoch
+//!   snapshots to states. Blocks,
+//!   pending queues and fork-choice snapshots call [`Budget::admit`] when their writers land.
+//!   Finalized data ([`Branch::Finalized`]) is never charged, never refused, and the budget
+//!   never deletes.
 //! - **Config** ([`DiskBudget`]): the `[chain.disk_budget]` table of `/etc/ethswarm/cl-chain.toml`
 //!   (a table of `[chain]`, cl-chain's own). A missing key is its compiled-in default; an
 //!   unknown key, or a per-type cap above the aggregate, fails the start.

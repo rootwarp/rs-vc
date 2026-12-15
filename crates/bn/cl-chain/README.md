@@ -54,6 +54,7 @@ What the values bound:
   older ones are prunable, except the anchor's.
 - **The budget never deletes.** Pruning stays with each table's finality prune.
 
-Only the column store enforces the budget today. Blocks, states, pending queues and fork-choice
-snapshots get the same admit and charge API when their writers land. The load test that
-validates these numbers waits for the review.
+The column store enforces the budget for columns. A chain core the installer starts enforces it
+for epoch snapshots. Blocks, pending queues and fork-choice snapshots get the same admit and
+charge API when their writers land. The load test that validates these numbers waits for the
+review.

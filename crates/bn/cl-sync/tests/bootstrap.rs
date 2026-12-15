@@ -5,6 +5,7 @@ use cl_chain::core::queue;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::import::service::ImportServer;
+use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::BlsOutcome;
@@ -194,6 +195,7 @@ async fn starts_the_core(honest: checkpoint_server::Mode, slot: u64) {
             watch::channel(false).1,
         ),
         runtime: Handle::current(),
+        disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
     };
     let (files, loaded) = FileSet::open(data.path()).unwrap();
     let (started, cores) = std::sync::mpsc::channel();

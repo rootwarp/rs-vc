@@ -48,7 +48,8 @@
 //!   that only the probe and the reference share (the Kurtosis enclave network).
 //! - **`[chain.disk_budget]`** is the non-finality disk budget ([`crate::persist::budget`]): a
 //!   missing key is its default, an unknown key or a per-type cap above the aggregate is
-//!   refused.
+//!   refused. The column store uses this table. A chain core the installer starts uses the same
+//!   table ([`crate::import::install::arm_core`]). This process is probe mode and starts no core.
 //! - **`[chain.engine] socket`** is cl-engine's socket ([`DEFAULT_ENGINE_SOCKET`]), an absolute
 //!   path, for the forkchoiceUpdated sender ([`crate::engine::client`]). Nothing connects to it
 //!   yet.

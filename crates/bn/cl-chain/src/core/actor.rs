@@ -1132,8 +1132,8 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// The same core that charges epoch snapshots to `budget` and prunes them when the store's
-    /// finalized epoch moves. The service does not call this yet: until it does, an import writes
-    /// the block only.
+    /// finalized epoch moves. [`crate::import::install::arm_core`] loads the caller's account
+    /// from the chain env and shares that [`Arc`]. Without it, an import writes the block only.
     #[must_use]
     pub fn with_disk_budget(mut self, budget: Arc<DiskAccount>) -> Self {
         self.disk_budget = Some(budget);
