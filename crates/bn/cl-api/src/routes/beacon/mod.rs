@@ -1,6 +1,6 @@
 //! `/eth/v1/beacon/genesis`, `/eth/v1/beacon/headers`, `/eth/v1/beacon/headers/{block_id}`,
-//! `/eth/v2/beacon/blocks/{block_id}` and `/eth/v1/beacon/blocks/{block_id}/root`
-//! (beacon-APIs `01e99a6`).
+//! `/eth/v2/beacon/blocks/{block_id}`, `/eth/v1/beacon/blocks/{block_id}/root` and
+//! `/eth/v1/beacon/states/{state_id}` (beacon-APIs `01e99a6`).
 //!
 //! The v1 routes are JSON only and set no `Eth-Consensus-Version`. The v2 block route sets
 //! that header and also answers `Accept: application/octet-stream` with the stored SSZ.
@@ -10,6 +10,7 @@ mod header;
 mod id;
 mod json;
 mod source;
+mod states;
 
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
@@ -31,6 +32,7 @@ use json::signed_json;
 pub use blocks::execution_optimistic;
 pub use header::{Preset, SignedHeader};
 pub use source::{BeaconBlocks, BlockError, BlockView, Catalog, ChainCtx, HEADER_READ_BOUND};
+pub use states::{BeaconStates, GeneratedState, LiveProbe, StateCatalog};
 
 use id::{parse_block_id, parse_root};
 use source::STORE_BAD;
@@ -43,6 +45,11 @@ pub const PATHS: &[&str] = &[
     "/eth/v1/beacon/headers/{block_id}",
     "/eth/v2/beacon/blocks/{block_id}",
     "/eth/v1/beacon/blocks/{block_id}/root",
+    "/eth/v1/beacon/states/{state_id}/root",
+    "/eth/v1/beacon/states/{state_id}/finality_checkpoints",
+    "/eth/v1/beacon/states/{state_id}/fork",
+    "/eth/v1/beacon/states/{state_id}/validators",
+    "/eth/v1/beacon/states/{state_id}/validators/{validator_id}",
 ];
 
 /// 404 when the process has no genesis record.
@@ -66,6 +73,7 @@ pub fn routes() -> Router<ApiState> {
         .route("/eth/v1/beacon/headers/{block_id}", get(header))
         .route("/eth/v2/beacon/blocks/{block_id}", get(block_v2))
         .route("/eth/v1/beacon/blocks/{block_id}/root", get(block_root))
+        .merge(states::routes())
 }
 
 async fn genesis(_: JsonOnly, State(state): State<ApiState>) -> Response {

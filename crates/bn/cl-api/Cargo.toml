@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-api: the Beacon API on HTTP (node, config, beacon genesis/headers/v2 blocks/block root, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
+description = "cl-api: the Beacon API on HTTP (node, config, beacon genesis/headers/v2 blocks/block root/state, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
 
 [lints]
 workspace = true
@@ -60,6 +60,8 @@ ssz_types = { workspace = true }
 # A Unix socket served behind a method ACL (tonic's incoming stream).
 tokio-stream = { workspace = true, features = ["net"] }
 tower = { workspace = true, features = ["util"] }
+# `ru_maxrss` for the Hoodi list test. The workspace entry is libc 0.2.
+libc = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.

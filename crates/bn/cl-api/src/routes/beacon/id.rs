@@ -1,5 +1,8 @@
 //! `head`, `genesis`, `finalized`, `justified`, a slot, or `0x` plus 64 hex digits.
-//! The schema omits `justified`. This server accepts it and does not send it to the store.
+//!
+//! Block ids and state ids share this grammar. The block schema omits `justified`: a block
+//! read accepts it and does not send it to the store. A state id includes `justified`, and
+//! [`parse_state_id`] keeps it so the state read can send it.
 
 use http::StatusCode;
 
@@ -18,6 +21,15 @@ pub enum BlockId {
 
 /// Parses `raw`. Anything else is 400 `Invalid block ID: <raw>`.
 pub fn parse_block_id(raw: &str) -> Result<BlockId, ApiError> {
+    parse_id(raw, "block")
+}
+
+/// Parses `raw`. Anything else is 400 `Invalid state ID: <raw>`.
+pub(crate) fn parse_state_id(raw: &str) -> Result<BlockId, ApiError> {
+    parse_id(raw, "state")
+}
+
+fn parse_id(raw: &str, kind: &str) -> Result<BlockId, ApiError> {
     match raw {
         "head" => return Ok(BlockId::Head),
         "genesis" => return Ok(BlockId::Genesis),
@@ -28,15 +40,15 @@ pub fn parse_block_id(raw: &str) -> Result<BlockId, ApiError> {
     if raw.starts_with("0x") {
         return parse_root(raw)
             .map(BlockId::Root)
-            .ok_or_else(|| invalid(raw));
+            .ok_or_else(|| invalid(kind, raw));
     }
     if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
         return raw
             .parse::<u64>()
             .map(BlockId::Slot)
-            .map_err(|_| invalid(raw));
+            .map_err(|_| invalid(kind, raw));
     }
-    Err(invalid(raw))
+    Err(invalid(kind, raw))
 }
 
 /// `0x` and 64 hex digits. The prefix is lowercase, the digits are not.
@@ -52,8 +64,8 @@ pub(crate) fn parse_root(raw: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn invalid(raw: &str) -> ApiError {
-    ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid block ID: {raw}"))
+fn invalid(kind: &str, raw: &str) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, format!("Invalid {kind} ID: {raw}"))
 }
 
 #[cfg(test)]
@@ -85,5 +97,13 @@ mod tests {
             assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
             assert_eq!(err.message.as_ref(), format!("Invalid block ID: {bad}"));
         }
+    }
+
+    #[test]
+    fn state_ids_name_the_state() {
+        assert_eq!(parse_state_id("justified").unwrap(), BlockId::Justified);
+        let err = parse_state_id("current").unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message.as_ref(), "Invalid state ID: current");
     }
 }

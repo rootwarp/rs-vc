@@ -29,7 +29,9 @@ use tonic::{Status, Streaming};
 use tower::ServiceExt;
 
 use crate::node_state::{NodeState, SlotClock};
-use crate::routes::beacon::{BeaconBlocks, Catalog, GenesisInfo, Preset};
+use crate::routes::beacon::{
+    BeaconBlocks, BeaconStates, Catalog, GenesisInfo, Preset, StateCatalog,
+};
 use crate::routes::config::ConfigData;
 use crate::server::ApiState;
 use crate::sse::EventHub;
@@ -62,6 +64,7 @@ pub fn api_state(node: NodeState) -> ApiState {
         config: Arc::new(ConfigData::new(&chain).unwrap()),
         events: EventHub::new(),
         blocks: BeaconBlocks::Catalog(Catalog::new()),
+        states: BeaconStates::Catalog(StateCatalog::new()),
         genesis: Some(GenesisInfo {
             genesis_time: pinned.genesis_time,
             genesis_validators_root: pinned.genesis_validators_root,

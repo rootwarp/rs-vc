@@ -1,7 +1,7 @@
 //! The beacon-APIs `01e99a6` schemas these types follow.
 //!
 //! The response-schema fixture is the part 1 routes plus beacon genesis, headers, the block
-//! root and block v2. The checker walks the JSON
+//! root, block v2 and the five state reads. The checker walks the JSON
 //! Schema keywords those schemas use. A keyword, type, or pattern it does not
 //! know fails the caller, so the fixture cannot gain a rule that is silently
 //! skipped.

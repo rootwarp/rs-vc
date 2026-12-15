@@ -46,9 +46,10 @@
 //!   `EventsService/Subscribe` (`/eth/v1/events`, one subscription for every client:
 //!   [`crate::sse`]). Without the subscription, `/eth/v1/events` answers 503.
 //! - **cl-store** (`store_socket` and `store_uid`, both or neither). With them the beacon
-//!   block routes call `StoreService.GetBlock` ([`STORE_METHODS`]). Without them those routes
-//!   answer 503 and `/eth/v1/beacon/genesis` still answers. cl-store opens MDBX read-only; this
-//!   process never opens it and never sees the JWT secret.
+//!   block routes call `StoreService.GetBlock` and the state routes call `StoreService.GetState`
+//!   ([`STORE_METHODS`]). Without them those routes answer 503 and `/eth/v1/beacon/genesis`
+//!   still answers. cl-store opens MDBX read-only; this process never opens it and never sees
+//!   the JWT secret.
 //! - **Shutdown.** At SIGTERM, the gRPC socket drains (svc-runtime), and the HTTP server stops
 //!   accepting and lets its open requests finish. Every `/eth/v1/events` stream ends then, so
 //!   none holds up the drain.
@@ -73,7 +74,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 
 use crate::node_state::{poll_chain, NodeState, SlotClock};
-use crate::routes::beacon::{BeaconBlocks, GenesisInfo, Preset};
+use crate::routes::beacon::{BeaconBlocks, BeaconStates, GenesisInfo, Preset};
 use crate::routes::config::{ConfigData, ConfigDataError};
 use crate::server::{is_bare_host, router, ApiState, BindError, HttpBind, HttpLimits};
 use crate::sse::EventHub;
@@ -98,7 +99,10 @@ pub const CHAIN_METHODS: [&str; 2] = [
 ];
 
 /// The store.v1 methods cl-api calls. cl-store's method ACL must give each of them to cl-api.
-pub const STORE_METHODS: [&str; 1] = ["/ethswarm.store.v1.StoreService/GetBlock"];
+pub const STORE_METHODS: [&str; 2] = [
+    "/ethswarm.store.v1.StoreService/GetBlock",
+    "/ethswarm.store.v1.StoreService/GetState",
+];
 
 /// The socket operators set for cl-store. Leaving it out of the table connects nothing.
 pub const DEFAULT_STORE_SOCKET: &str = "/run/ethswarm/cl-store/cl-store.sock";
@@ -364,9 +368,12 @@ pub async fn start_http(
         stopped(stop.clone()),
     ));
     let limits = settings.limits();
-    let blocks = match settings.store() {
-        Some((socket, uid)) => BeaconBlocks::connect(socket, uid),
-        None => BeaconBlocks::Absent,
+    let (blocks, states) = match settings.store() {
+        Some((socket, uid)) => (
+            BeaconBlocks::connect(socket, uid),
+            BeaconStates::connect(socket, uid),
+        ),
+        None => (BeaconBlocks::Absent, BeaconStates::Absent),
     };
     let app = router(
         ApiState {
@@ -374,6 +381,7 @@ pub async fn start_http(
             config,
             events,
             blocks,
+            states,
             genesis: Some(GenesisInfo {
                 genesis_time: genesis.genesis_time,
                 genesis_validators_root: genesis.genesis_validators_root,
@@ -641,7 +649,13 @@ mod tests {
         let with_store = "[api]\nchain_uid = 1\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\nstore_uid = 4\n";
         let settings = ApiSettings::load(&config(root, with_store)).unwrap();
         assert_eq!(settings.store(), Some((Path::new(DEFAULT_STORE_SOCKET), 4)));
-        assert_eq!(STORE_METHODS, ["/ethswarm.store.v1.StoreService/GetBlock"]);
+        assert_eq!(
+            STORE_METHODS,
+            [
+                "/ethswarm.store.v1.StoreService/GetBlock",
+                "/ethswarm.store.v1.StoreService/GetState",
+            ]
+        );
     }
 
     /// `GET path` over TCP: the status and the body; `None` if nothing listens yet.

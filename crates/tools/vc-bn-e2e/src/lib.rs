@@ -314,9 +314,11 @@ mod tests {
             genesis.data.genesis_fork_version,
             format!("0x{}", hex::encode(chain.genesis_fork_version()))
         );
+        // No cl-store in this process, and GetState is not served, so the
+        // fork route answers 503. Part 2 serves GetState and changes this again.
         assert!(matches!(
             client.get_fork("head").await,
-            Err(BeaconError::ApiError { status: 404, .. })
+            Err(BeaconError::ApiError { status: 503, .. })
         ));
 
         let deposit =

@@ -2467,6 +2467,7 @@ mod unit_tests {
             "tempfile = { workspace = true }",
             "tokio-stream = { workspace = true, features = [\"net\"] }",
             "tower = { workspace = true, features = [\"util\"] }",
+            "libc = { workspace = true }",
         ] {
             assert!(text.contains(dep), "cl-api must use the workspace {dep}");
         }

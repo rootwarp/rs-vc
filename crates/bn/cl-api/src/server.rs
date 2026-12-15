@@ -61,7 +61,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, Sleep};
 
 use crate::node_state::NodeState;
-use crate::routes::beacon::{BeaconBlocks, GenesisInfo, Preset};
+use crate::routes::beacon::{BeaconBlocks, BeaconStates, GenesisInfo, Preset};
 use crate::routes::config::ConfigData;
 use crate::sse::EventHub;
 
@@ -307,6 +307,8 @@ pub struct ApiState {
     pub events: EventHub,
     /// Beacon block headers and roots. [`BeaconBlocks::Absent`] answers 503 on those routes.
     pub blocks: BeaconBlocks,
+    /// Beacon state routes. [`BeaconStates::Absent`] answers 503 on those routes.
+    pub states: BeaconStates,
     /// `None` makes `/eth/v1/beacon/genesis` answer 404. The process sets it from the network.
     pub genesis: Option<GenesisInfo>,
     /// `PRESET_BASE`. Block SSZ is decoded with it.
