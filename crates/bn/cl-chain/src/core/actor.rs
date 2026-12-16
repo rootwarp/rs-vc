@@ -407,8 +407,9 @@ use crate::import::block::{
     check_proposer_signature, check_proposer_signature_in, import_block, process_empty_slots,
     schedule_proposer_domain, NotImported, PayloadImportGate,
 };
-use crate::import::store::{EpochSnap, ImportStore};
+use crate::import::store::{EpochSnap, FcSnap, ImportStore};
 use crate::persist::budget::{Branch as DiskBranch, Budget as DiskAccount};
+use crate::persist::fc_snapshot;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
@@ -2448,8 +2449,9 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// Writes `block` and its import record to disk, and the epoch snapshot when this core has a
-    /// disk budget and `block` opens its epoch. `Err` says why the import is not on disk. A budget
-    /// IGNORE still stores the block.
+    /// disk budget and `block` opens its epoch. The same transaction writes the fork-choice
+    /// snapshot of the epoch that just ended, when this block is the first of a later epoch.
+    /// `Err` says why the import is not on disk. A budget IGNORE still stores the block.
     fn keep(
         &mut self,
         block: &SignedBeaconBlock<E>,
@@ -2474,6 +2476,16 @@ impl<E: Preset> ChainCore<E> {
             .block_or_dropped(checkpoint_root)
             .map(|block| block.slot / spe)
             .unwrap_or(finalized_epoch);
+        // Encode before `imports` is borrowed. No disk budget means no fork-choice snapshot.
+        // `fail_before_commit` arms the hook that runs after these rows and before the commit.
+        let fc_bytes = budget.as_ref().and_then(|_| {
+            fc_snapshot::boundary_epoch(parent_slot / spe, block.message.slot / spe).map(|epoch| {
+                let mut bytes = fork_choice::persist::encode_snapshot(&self.store);
+                fork_choice::persist::set_header_epoch(&mut bytes, epoch)
+                    .expect("encoded snapshot has a header");
+                (epoch, bytes)
+            })
+        });
         let imports = self.imports.as_mut().ok_or(NO_IMPORT_STORE)?;
         let Some(budget) = budget else {
             return imports
@@ -2485,6 +2497,10 @@ impl<E: Preset> ChainCore<E> {
         } else {
             DiskBranch::Side
         };
+        let fc = fc_bytes.as_ref().map(|(epoch, bytes)| FcSnap {
+            epoch: *epoch,
+            bytes,
+        });
         imports
             .write_block_with(
                 block,
@@ -2497,9 +2513,36 @@ impl<E: Preset> ChainCore<E> {
                     budget: &budget,
                     finalized_epoch,
                     checkpoint_epoch,
+                    fc,
                 }),
             )
             .map_err(|e| e.to_string())
+    }
+
+    /// Arms `hook` so the next import stops after its rows are in the transaction and before
+    /// the commit. `hook` returns `true` to stop. The hook is the `test-hooks` seam.
+    #[cfg(test)]
+    pub(crate) fn fail_before_commit(&mut self, hook: impl Fn() -> bool + Send + 'static) {
+        #[cfg(feature = "test-hooks")]
+        if let Some(imports) = self.imports.as_mut() {
+            imports.set_before_commit(hook);
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            let _ = hook;
+        }
+    }
+
+    /// [`Self::keep`], for the fork-choice snapshot tests.
+    #[cfg(test)]
+    pub(crate) fn keep_for_test(
+        &mut self,
+        block: &SignedBeaconBlock<E>,
+        block_root: Root,
+        post: &mut BeaconState<E>,
+        parent_slot: Slot,
+    ) -> Result<(), String> {
+        self.keep(block, block_root, post, parent_slot)
     }
 
     /// Fork choice of `block`, which passed each check of the core, with its post-state `post`:

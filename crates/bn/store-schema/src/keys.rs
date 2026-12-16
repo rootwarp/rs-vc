@@ -45,6 +45,22 @@ pub fn decode_epoch_state_key(key: &[u8]) -> Option<(u64, Root)> {
     Some((u64::from_be_bytes(epoch.try_into().ok()?), root.try_into().ok()?))
 }
 
+/// Length of an [`epoch_key`].
+pub const EPOCH_KEY_LEN: usize = 8;
+
+/// `epoch (u64 BE)`: the key of `fc_snapshot`. One row per epoch boundary.
+#[must_use]
+pub fn epoch_key(epoch: u64) -> [u8; EPOCH_KEY_LEN] {
+    epoch.to_be_bytes()
+}
+
+/// The epoch of an [`epoch_key`]; `None` for any other length.
+#[must_use]
+pub fn decode_epoch_key(key: &[u8]) -> Option<u64> {
+    let key: [u8; EPOCH_KEY_LEN] = key.try_into().ok()?;
+    Some(u64::from_be_bytes(key))
+}
+
 /// `meta` row of the schema version, `u64 BE` ([`crate::version`]).
 pub const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
 
@@ -94,6 +110,17 @@ mod tests {
         assert_eq!(decode_epoch_state_key(&key), Some((0x0102_0304_0506_0708, root)));
         assert_eq!(decode_epoch_state_key(&key[..39]), None);
         assert_eq!(decode_epoch_state_key(&[0; 41]), None);
+    }
+
+    #[test]
+    fn epoch_key_is_epoch_big_endian() {
+        // kat_exempt: byte layout of an epoch key, not a container hash
+        let key = epoch_key(0x0102_0304_0506_0708);
+        assert_eq!(key.len(), EPOCH_KEY_LEN);
+        assert_eq!(&key, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(decode_epoch_key(&key), Some(0x0102_0304_0506_0708));
+        assert_eq!(decode_epoch_key(&key[..7]), None);
+        assert_eq!(decode_epoch_key(&[0; 9]), None);
     }
 
     proptest! {

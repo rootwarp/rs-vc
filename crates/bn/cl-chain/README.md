@@ -23,7 +23,7 @@ aggregate, fails the start.
 | Execution payload envelopes | 4 GiB | `envelopes_mib = 4096` | proposed |
 | Pending queues | 1 GiB | `pending_mib = 1024` | proposed |
 | Pending items | 4,096 | `pending_items = 4096` | proposed |
-| Fork-choice snapshots kept | last 2 | `fc_snapshots_kept = 2` | proposed |
+| Fork-choice snapshots kept | last 2 above finality, plus the finalized epoch | `fc_snapshots_kept = 2` | proposed |
 | States kept | last 2 per epoch per branch head, plus the finalized state | `states_kept_per_epoch = 2` | proposed |
 | Canonical headroom | 10% over the aggregate | `canonical_headroom_percent = 10` | proposed |
 | Reserved free floor | max(10 GiB, 5% of the volume) | `floor_min_mib = 10240`, `floor_percent = 5` | proposed |

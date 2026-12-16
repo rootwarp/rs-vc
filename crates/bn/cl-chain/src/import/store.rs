@@ -3,6 +3,7 @@
 
 use crate::persist::budget::{Branch, Budget};
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
+use crate::persist::fc_snapshot;
 use crate::persist::state_snapshot::{self, Retain, KEPT_EPOCHS};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::Root;
@@ -37,6 +38,10 @@ pub enum StoreError {
     /// The epoch snapshot could not be encoded or stored. Nothing of this import is committed.
     #[error("the state snapshot: {0}")]
     Snapshot(#[from] crate::persist::state_snapshot::Error),
+    /// The fork-choice snapshot could not be checked or stored. Nothing of this import is
+    /// committed. A budget IGNORE is not this error: the block still commits.
+    #[error("the fork-choice snapshot: {0}")]
+    ForkChoice(#[from] crate::persist::fc_snapshot::Error),
     /// A test stopped the import before its `blocks` commit.
     #[cfg(feature = "test-hooks")]
     #[error("a test stopped the import before the blocks commit")]
@@ -46,6 +51,15 @@ pub enum StoreError {
 /// A hook before the `blocks` commit; `true` stops the import there.
 #[cfg(feature = "test-hooks")]
 type BeforeCommit = Box<dyn Fn() -> bool + Send>;
+
+/// One fork-choice snapshot for the epoch that just ended.
+#[derive(Clone, Copy)]
+pub(crate) struct FcSnap<'a> {
+    /// The boundary epoch (`block_epoch - 1`).
+    pub epoch: u64,
+    /// [`fork_choice::persist::encode_snapshot`], with the header epoch set to [`Self::epoch`].
+    pub bytes: &'a [u8],
+}
 
 /// The post-state of one import, when the core has a disk budget.
 ///
@@ -68,6 +82,11 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     /// Below `finalized_epoch` when that epoch's boundary slot, or the whole epoch, is empty.
     /// Prune keeps the newest stored snapshot at or before this epoch.
     pub checkpoint_epoch: u64,
+    /// The fork-choice snapshot of the epoch that just ended.
+    ///
+    /// `None` when this block stays in its parent's epoch. The fork-choice prune still runs
+    /// when the core passed a budget.
+    pub fc: Option<FcSnap<'a>>,
 }
 
 /// Where the chain core keeps its imports.
@@ -131,10 +150,16 @@ impl ImportStore {
     #[cfg(feature = "test-hooks")]
     #[must_use]
     pub fn with_before_commit(mut self, hook: impl Fn() -> bool + Send + 'static) -> Self {
+        self.set_before_commit(hook);
+        self
+    }
+
+    /// Arms `hook` on a store the caller already holds. See [`Self::with_before_commit`].
+    #[cfg(feature = "test-hooks")]
+    pub fn set_before_commit(&mut self, hook: impl Fn() -> bool + Send + 'static) {
         if let Some(disk) = &mut self.disk {
             disk.before_commit = Some(Box::new(hook));
         }
-        self
     }
 
     /// Writes `block`, whose root is `block_root`, and then its import record. Both are durable
@@ -199,6 +224,24 @@ impl ImportStore {
                     )?;
                     prune_at = Some(snap.finalized_epoch);
                 }
+            }
+            // Copied out of `snap`: the bytes and the budget outlive this borrow.
+            let fc = snap
+                .as_ref()
+                .map(|snap| (snap.fc, snap.branch, snap.budget, snap.finalized_epoch));
+            if let Some((incoming, branch, budget, finalized_epoch)) = fc {
+                if let Some(incoming) = incoming {
+                    // Stored and Ignored both keep the block. A bad header aborts the import.
+                    let _outcome = fc_snapshot::write(
+                        &txn,
+                        incoming.epoch,
+                        incoming.bytes,
+                        branch,
+                        budget,
+                        finalized_epoch,
+                    )?;
+                }
+                fc_snapshot::prune(&txn, budget, finalized_epoch)?;
             }
             #[cfg(feature = "test-hooks")]
             if disk.before_commit.as_ref().is_some_and(|stop| stop()) {

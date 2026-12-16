@@ -22,7 +22,9 @@ pub const STATES: &str = "states";
 pub const BLOCK_INDEX: &str = "block_index";
 /// Execution payload envelopes (Gloas). Created empty; its writer comes with [5.14a].
 pub const ENVELOPES: &str = "envelopes";
-/// The fork-choice snapshot. Created empty; its writer comes with #128.
+/// Fork-choice snapshot by [`crate::keys::epoch_key`] (`epoch` u64 BE). One row per epoch
+/// boundary. The value is the little-endian header and body, written by cl-chain in the
+/// import transaction.
 pub const FC_SNAPSHOT: &str = "fc_snapshot";
 /// Slot (`u64 BE`) → the root of the stamp's finalized chain's block there
 /// ([`crate::finalized`]), written with the stamp that finalizes it.

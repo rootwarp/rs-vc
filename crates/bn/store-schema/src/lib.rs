@@ -14,7 +14,7 @@
 //! | `block_index`       | `block_root (32)`                               | `slot (u64 BE)` ([`blocks::put`]) |
 //! | `states`            | [`keys::epoch_state_key`]: `epoch (u64 BE) ‖ state_root (32)` | snappy-compressed SSZ `BeaconState` |
 //! | `envelopes`         | not written yet ([5.14a])                       |                             |
-//! | `fc_snapshot`       | not written yet (#128)                          |                             |
+//! | `fc_snapshot`       | [`keys::epoch_key`]: `epoch (u64 BE)`           | header and body, one row per epoch boundary |
 //! | `finalized_slots`   | `slot (u64 BE)`                                 | the root of the stamp's finalized chain's block there ([`finalized`]) |
 //!
 //! `meta` rows: [`keys::SCHEMA_VERSION_KEY`] (`u64 BE`, [`version`]); [`keys::STAMP_KEY`], the

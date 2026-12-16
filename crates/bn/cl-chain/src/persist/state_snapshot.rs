@@ -801,6 +801,7 @@ mod tests {
             budget,
             finalized_epoch,
             checkpoint_epoch: finalized_epoch,
+            fc: None,
         }
     }
 

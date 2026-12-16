@@ -116,6 +116,14 @@ impl Votes {
         self.index.add(validator, &message);
     }
 
+    /// `store.latest_messages[validator] = message`, without the vote index.
+    ///
+    /// A snapshot fill of a full registry uses this. [`Self::set`] also updates the tallies.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn fill_unchecked(&mut self, validator: ValidatorIndex, message: LatestMessage) {
+        self.messages.insert(validator, message);
+    }
+
     /// `store.equivocating_indices.add(validator)`. Its message stays and loses its weight.
     pub(crate) fn equivocate(&mut self, validator: ValidatorIndex) {
         if !self.equivocating.insert(validator) || !ENABLED {

@@ -38,7 +38,7 @@
 //! |---|---|
 //! | aggregate unfinalized | 48 GiB |
 //! | columns / states / fc_snapshots / envelopes / pending | 32 GiB / 8 GiB / 512 MiB / 4 GiB / 1 GiB |
-//! | item caps | states: last 2 per epoch per branch head, plus finalized; fc_snapshots: last 2; pending: 4,096 |
+//! | item caps | states: last 2 per epoch per branch head, plus finalized; fc_snapshots: last 2 above finality (finalized is not charged); pending: 4,096 |
 //! | canonical headroom | 10% over the aggregate |
 //! | reserved free floor | max(10 GiB, 5% of the volume), reopening 1 GiB above it |
 //! | synchronous `statvfs` | before writes over 16 MiB, else once per slot |

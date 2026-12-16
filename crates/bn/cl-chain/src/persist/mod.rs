@@ -9,11 +9,15 @@
 //! reserved free-space floor and its import gate, the envelope window and their metrics.
 //! [`state_snapshot`] writes one snappy-compressed post-state per epoch into the MDBX `states`
 //! table, in the import transaction, and prunes it when finality moves.
+//! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot` in
+//! that same transaction, and prunes it there to the last two epochs above finality plus the
+//! finalized epoch.
 
 mod atomic;
 mod base;
 pub mod budget;
 mod crc32c;
 pub mod durable;
+pub mod fc_snapshot;
 mod import_log;
 pub mod state_snapshot;

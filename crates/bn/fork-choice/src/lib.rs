@@ -14,6 +14,7 @@
 //! - [`proposer_head`]: [`get_proposer_head`], the node that a proposer builds on.
 //! - [`literal`]: the same queries without the vote index of the feature `fc-index`, the oracle
 //!   of its tests.
+//! - [`persist`]: the bytes of one fork-choice snapshot. This crate does no I/O.
 //!
 //! The crate does no I/O and links no BLS library. The state transition of a block comes
 //! from the caller through a [`StateProvider`], and the BLS verdicts of an attestation, an
@@ -49,6 +50,7 @@ pub mod handlers;
 mod index;
 pub mod literal;
 pub mod payload_attestation;
+pub mod persist;
 pub mod proposer_head;
 pub mod store;
 pub mod weights;
@@ -551,6 +553,18 @@ pub mod testing {
         message: LatestMessage,
     ) {
         store.votes.set(validator_index, message);
+    }
+
+    /// Inserts `message` at `validator_index` and does not update the vote index.
+    ///
+    /// A fill of every validator goes through here. [`set_latest_message`] also updates the
+    /// tallies, which a Hoodi-sized registry does not need for a snapshot.
+    pub fn fill_latest_messages<E: Preset>(
+        store: &mut Store<E>,
+        validator_index: ValidatorIndex,
+        message: LatestMessage,
+    ) {
+        store.votes.fill_unchecked(validator_index, message);
     }
 
     /// Puts `validator_index` in `store.equivocating_indices`, as `on_attester_slashing` does
