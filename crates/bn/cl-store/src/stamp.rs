@@ -47,6 +47,7 @@ stamped!(
     GetDataColumnsByRangeResponseBody,
     GetBlocksByHeadResponseBody,
     GetBlocksByRootResponseBody,
+    GetValidatorsResponseBody,
 );
 
 /// The stamp of `response`, or the contract violation of a missing one.
@@ -155,6 +156,7 @@ store_items!(
     GetDataColumnsByRangeResponseBody => column,
     GetBlocksByHeadResponseBody => block,
     GetBlocksByRootResponseBody => block,
+    GetValidatorsResponseBody => chunk,
 );
 
 impl StoreItem for pb::GetChainHeadResponse {
@@ -282,6 +284,23 @@ where
     ) -> Result<pb::GetStateResponse, ContractError> {
         let r = self.inner.get_state(request).await;
         self.unary(r)
+    }
+
+    /// The stream after its hello. Bodies are pulled one at a time: this does not collect them.
+    pub async fn open_validators(
+        &mut self,
+        request: pb::GetValidatorsRequest,
+    ) -> Result<ipc::link::Guarded<tonic::Streaming<pb::GetValidatorsResponse>>, ContractError>
+    {
+        let request = self.with_hello(request);
+        let response = self
+            .inner
+            .get_validators(request)
+            .await
+            .map_err(|status| ContractError::from_status(&status))?;
+        self.link
+            .open(Inbound::from_server(response.into_inner()))
+            .await
     }
 
     pub async fn get_payload_envelope(

@@ -66,7 +66,7 @@ message GetStateRequest {
 message GetStateResponse {
   // PAYLOAD_TYPE_BEACON_STATE when path is empty. SSZ max 1 GiB (1073741824 bytes), operational and configurable; same bound and rationale as chain.v1.BootstrapRequest.state (4.58x the measured Hoodi state of 234,500,681 B, 1,664,885 validators). Streamed in chunks of <= MAX_PAYLOAD_SIZE (10485760 bytes).
   ethswarm.common.v1.Envelope state = 1;
-  // Sub-resource result as beacon-APIs JSON. Max 16 MiB (16777216 bytes), operational; same as chain.v1.QueryResult.json. Larger sub-resources (e.g. all validators) require pagination or SSZ.
+  // Sub-resource result as beacon-APIs JSON. Max 16 MiB (16777216 bytes), operational; same as chain.v1.QueryResult.json. An unfiltered validator list past this is GetValidators, not a bigger unary body.
   bytes json = 2;
   ReadMeta meta = 3;
   ethswarm.common.v1.Error error = 4;
@@ -263,9 +263,44 @@ message GetDataColumnsByRangeResponseBody {
   ethswarm.common.v1.Error error = 3;
 }
 
+// Unfiltered beacon-API validator rows for one stored snapshot, a chunk at a time. A filter stays
+// on GetState. The read that opens the snapshot stamps every body. A failure before the first
+// chunk fails the call. A failure after a chunk is an error body: the bytes already sent are not
+// a finished list.
+message GetValidatorsRequest {
+  // Root here is a state root, or a block root when by_block_root is set.
+  BlockId id = 1;
+  bool by_block_root = 2;
+  // JSON-encoded query params. Max 64 KiB (65536 bytes). Empty is the whole list. Non-empty is
+  // INVALID_ARGUMENT: filters use GetState.
+  bytes params_json = 3;
+  // Required: the client's handshake. This server-streaming request is the client's only frame,
+  // so it carries hello in-line; missing hello is ERROR_CODE_CONTRACT_VIOLATION.
+  ethswarm.common.v1.Hello hello = 4;
+}
+
+message GetValidatorsResponse {
+  // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
+  // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    GetValidatorsResponseBody body = 2;
+  }
+}
+
+message GetValidatorsResponseBody {
+  // PAYLOAD_TYPE_JSON. `ssz` is a UTF-8 fragment of the beacon-API `data` array (row JSON,
+  // comma-separated). The first chunk has no leading comma; every later chunk does. Max 65536 bytes.
+  ethswarm.common.v1.Envelope chunk = 1;
+  // The stamp of the read that opened the snapshot. The same on every body.
+  ReadMeta meta = 2;
+  ethswarm.common.v1.Error error = 3;
+}
+
 service StoreService {
   rpc GetBlock(GetBlockRequest) returns (GetBlockResponse);
   rpc GetState(GetStateRequest) returns (GetStateResponse);
+  rpc GetValidators(GetValidatorsRequest) returns (stream GetValidatorsResponse);
   rpc GetDataColumns(GetDataColumnsRequest) returns (stream GetDataColumnsResponse);
   rpc GetPayloadEnvelope(GetPayloadEnvelopeRequest) returns (GetPayloadEnvelopeResponse);
   rpc GetBlocksByRange(GetBlocksByRangeRequest) returns (stream GetBlocksByRangeResponse);

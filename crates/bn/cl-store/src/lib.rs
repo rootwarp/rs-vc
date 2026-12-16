@@ -12,7 +12,8 @@
 //!   contract layer and the method ACL ([`server::store_acl`]: cl-api, cl-sync, cl-p2p). The
 //!   other RPCs run the contract checks and answer `UNIMPLEMENTED`. `GetState` serves a stored
 //!   epoch snapshot as JSON; a snapshot the table does not hold is `NOT_FOUND`, and full SSZ is
-//!   not a unary response. cl-chain keeps serving columns for the running node; this binary
+//!   not a unary response. `GetValidators` streams an unfiltered validator list one chunk at a
+//!   time from that snapshot. cl-chain keeps serving columns for the running node; this binary
 //!   still does not. `tests/contract.rs` runs the contract suite against the server, in process
 //!   and over a Unix socket.
 //! - [`stamp`]: the client side every caller of cl-store uses: a response without its full

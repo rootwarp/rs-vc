@@ -56,8 +56,9 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 ipc = { workspace = true, features = ["testkit"] }
 tempfile = { workspace = true }
-# `io-util` is part of the workspace `full` feature set.
-tokio = { workspace = true }
+# `io-util` is part of the workspace `full` feature set. `test-util` is not: the stalled
+# validator reader pauses time instead of sleeping out the chunk send timeout.
+tokio = { workspace = true, features = ["test-util"] }
 ssz_types = { workspace = true }
 # A Unix socket served behind a method ACL (tonic's incoming stream).
 tokio-stream = { workspace = true, features = ["net"] }

@@ -395,6 +395,205 @@ fn unfiltered_exceeds(count: usize) -> bool {
     count.saturating_mul(ROW_JSON_CEILING) > MAX_JSON_BYTES
 }
 
+/// One JSON chunk of an unfiltered validator list. 32 rows at the 640-byte ceiling is 20480.
+pub(crate) const VALIDATOR_CHUNK_ROWS: usize = 32;
+/// `GetValidatorsResponseBody.chunk` max. A chunk past this is an internal error, not a split.
+pub(crate) const VALIDATOR_CHUNK_MAX: usize = 65_536;
+
+/// The stamp and the state a validator stream was opened from.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatorHead {
+    pub stamp: Stamp,
+    pub finalized: bool,
+    pub slot: u64,
+    pub root: Root,
+}
+
+enum Held {
+    Minimal(Box<BeaconState<Minimal>>),
+    Mainnet(Box<BeaconState<Mainnet>>),
+}
+
+/// A decoded snapshot, after the compressed bytes and the raw SSZ are dropped.
+pub(crate) struct OpenedValidators {
+    head: ValidatorHead,
+    state: Held,
+}
+
+impl OpenedValidators {
+    pub(crate) fn head(&self) -> ValidatorHead {
+        self.head
+    }
+
+    /// Emits the list, one chunk at a time. `stop_after` of `Some(0)` fails before a chunk.
+    /// `Some(n)` fails once `n` chunks have been emitted and validators remain.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Overloaded`] at the stop, [`ReadError::DeadlineExceeded`] before a chunk
+    /// (the stream bound, not the 2 s open), [`ReadError::Internal`] when a chunk would pass
+    /// [`VALIDATOR_CHUNK_MAX`].
+    pub(crate) fn write(
+        &self,
+        deadline: &Deadline,
+        stop_after: Option<usize>,
+        emit: impl FnMut(Vec<u8>) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        if stop_after == Some(0) {
+            return Err(ReadError::Overloaded);
+        }
+        match &self.state {
+            Held::Minimal(state) => emit_rows(
+                state,
+                self.head.slot,
+                Minimal::slots_per_epoch(),
+                deadline,
+                stop_after,
+                emit,
+            ),
+            Held::Mainnet(state) => emit_rows(
+                state,
+                self.head.slot,
+                Mainnet::slots_per_epoch(),
+                deadline,
+                stop_after,
+                emit,
+            ),
+        }
+    }
+}
+
+/// The snapshot `ask` names, decoded once. The read transaction ends before the caller emits.
+///
+/// # Errors
+///
+/// [`ReadError::NotFound`] when the snapshot is not stored, and [`ReadError::Internal`] when a
+/// stored row is corrupt.
+pub(crate) fn open_validators(
+    reader: &Reader,
+    ask: &Ask,
+    deadline: &Deadline,
+) -> Result<OpenedValidators, ReadError> {
+    match preset_len(ask.spe)? {
+        8 => Ok(pack(
+            load_validators::<Minimal>(reader, ask, deadline)?,
+            |state| Held::Minimal(Box::new(state)),
+        )),
+        _ => Ok(pack(
+            load_validators::<Mainnet>(reader, ask, deadline)?,
+            |state| Held::Mainnet(Box::new(state)),
+        )),
+    }
+}
+
+type LoadedValidators<E> = crate::reader::Stamped<(BeaconState<E>, Root, u64, bool)>;
+
+fn pack<E: EthSpec>(
+    loaded: LoadedValidators<E>,
+    hold: impl FnOnce(BeaconState<E>) -> Held,
+) -> OpenedValidators {
+    let (state, root, slot, finalized) = loaded.value;
+    OpenedValidators {
+        head: ValidatorHead {
+            stamp: loaded.stamp,
+            finalized,
+            slot,
+            root,
+        },
+        state: hold(state),
+    }
+}
+
+fn load_validators<E: EthSpec>(
+    reader: &Reader,
+    ask: &Ask,
+    deadline: &Deadline,
+) -> Result<LoadedValidators<E>, ReadError> {
+    reader.read(deadline, |snap, stamp| {
+        let Loaded {
+            epoch,
+            root,
+            block_slot,
+            compressed,
+        } = locate(snap, stamp, ask, E::slots_per_epoch())?;
+        let raw = inflate(&compressed)?;
+        drop(compressed);
+        let state = open_state::<E>(raw, root, &ask.schedule)?;
+        let slot = state.slot();
+        if block_slot.is_some_and(|block_slot| block_slot != slot)
+            || slot / E::slots_per_epoch() != epoch
+        {
+            return Err(ReadError::Internal);
+        }
+        let finalized = proven(snap, stamp, slot, root)?;
+        Ok((state, root, slot, finalized))
+    })
+}
+
+fn emit_rows<E: EthSpec>(
+    state: &BeaconState<E>,
+    slot: u64,
+    spe: u64,
+    deadline: &Deadline,
+    stop_after: Option<usize>,
+    mut emit: impl FnMut(Vec<u8>) -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    let count = on_state!(state, |inner| inner.validators.len());
+    if count == 0 {
+        // One empty chunk so the body still carries ReadMeta. A stream of only hello is not
+        // an empty list.
+        deadline.check()?;
+        return emit(Vec::new());
+    }
+    let epoch = slot / spe.max(1);
+    let mut index = 0;
+    let mut sent = 0usize;
+    let mut lead = false;
+    while index < count {
+        deadline.check()?;
+        if stop_after.is_some_and(|stop| sent >= stop) {
+            return Err(ReadError::Overloaded);
+        }
+        let end = (index + VALIDATOR_CHUNK_ROWS).min(count);
+        let bytes = validator_chunk(state, index, end, epoch, lead)?;
+        if bytes.len() > VALIDATOR_CHUNK_MAX {
+            return Err(ReadError::Internal);
+        }
+        emit(bytes)?;
+        sent += 1;
+        lead = true;
+        index = end;
+    }
+    Ok(())
+}
+
+/// Rows `[start, end)` as one JSON fragment. `lead` puts a comma before the first row.
+fn validator_chunk<E: EthSpec>(
+    state: &BeaconState<E>,
+    start: usize,
+    end: usize,
+    epoch: u64,
+    lead: bool,
+) -> Result<Vec<u8>, ReadError> {
+    on_state!(state, |inner| {
+        let mut out = Vec::with_capacity((end - start) * ROW_JSON_CEILING);
+        for index in start..end {
+            if lead || index > start {
+                out.push(b',');
+            }
+            let validator = inner.validators.get(index).ok_or(ReadError::Internal)?;
+            let balance = inner
+                .balances
+                .get(index)
+                .copied()
+                .ok_or(ReadError::Internal)?;
+            let status = status_of(validator, balance, epoch);
+            push_row(&mut out, index, balance, status, validator);
+        }
+        Ok(out)
+    })
+}
+
 fn index_of<'v>(
     count: usize,
     validator_at: &impl Fn(usize) -> Option<&'v Validator>,

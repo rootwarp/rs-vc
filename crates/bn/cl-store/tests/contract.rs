@@ -148,6 +148,7 @@ impl StoreService for FakeStore {
     type GetDataColumnsByRangeStream = StubStream<pb::GetDataColumnsByRangeResponse>;
     type GetBlocksByHeadStream = StubStream<pb::GetBlocksByHeadResponse>;
     type GetBlocksByRootStream = StubStream<pb::GetBlocksByRootResponse>;
+    type GetValidatorsStream = StubStream<pb::GetValidatorsResponse>;
 
     async fn get_block(
         &self,
@@ -236,6 +237,16 @@ impl StoreService for FakeStore {
             block,
             meta: self.meta.clone(),
             ..Default::default()
+        }))
+    }
+    async fn get_validators(
+        &self,
+        _: Request<pb::GetValidatorsRequest>,
+    ) -> Result<Response<Self::GetValidatorsStream>, Status> {
+        Ok(self.stream(|chunk| pb::GetValidatorsResponseBody {
+            chunk,
+            meta: self.meta.clone(),
+            error: None,
         }))
     }
 }

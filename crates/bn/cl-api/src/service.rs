@@ -99,9 +99,10 @@ pub const CHAIN_METHODS: [&str; 2] = [
 ];
 
 /// The store.v1 methods cl-api calls. cl-store's method ACL must give each of them to cl-api.
-pub const STORE_METHODS: [&str; 2] = [
+pub const STORE_METHODS: [&str; 3] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
     "/ethswarm.store.v1.StoreService/GetState",
+    "/ethswarm.store.v1.StoreService/GetValidators",
 ];
 
 /// The socket operators set for cl-store. Leaving it out of the table connects nothing.
@@ -362,6 +363,7 @@ pub async fn start_http(
         stopped(stop.clone()),
     ));
     let events = EventHub::new();
+    let states_link = link.clone();
     let follower = tokio::spawn(events.clone().follow(
         EventsServiceClient::new(channel),
         link,
@@ -371,7 +373,7 @@ pub async fn start_http(
     let (blocks, states) = match settings.store() {
         Some((socket, uid)) => (
             BeaconBlocks::connect(socket, uid),
-            BeaconStates::connect(socket, uid),
+            BeaconStates::connect(socket, uid, states_link),
         ),
         None => (BeaconBlocks::Absent, BeaconStates::Absent),
     };
@@ -654,6 +656,7 @@ mod tests {
             [
                 "/ethswarm.store.v1.StoreService/GetBlock",
                 "/ethswarm.store.v1.StoreService/GetState",
+                "/ethswarm.store.v1.StoreService/GetValidators",
             ]
         );
     }

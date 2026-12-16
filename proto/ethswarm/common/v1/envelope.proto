@@ -14,6 +14,8 @@ message Envelope {
   // 32 bytes (Root). hash_tree_root of the object, or the block root for sidecars/envelopes. Empty if not yet computed.
   bytes root = 3;
   // Uncompressed SSZ. Max MAX_PAYLOAD_SIZE = 10485760 bytes (configs/mainnet.yaml); per-type caps are tighter.
+  // PAYLOAD_TYPE_JSON is UTF-8 in this field, not SSZ. Its max is the field that carries the envelope
+  // (65536 bytes on store.v1 GetValidatorsResponseBody.chunk).
   bytes ssz = 4;
   reserved 5;
   reserved "type_name";
@@ -53,6 +55,10 @@ enum PayloadType {
   PAYLOAD_TYPE_SIGNED_BLS_TO_EXECUTION_CHANGE = 16;
   PAYLOAD_TYPE_LIGHT_CLIENT_FINALITY_UPDATE = 17;
   PAYLOAD_TYPE_LIGHT_CLIENT_OPTIMISTIC_UPDATE = 18;
+  // UTF-8, not an SSZ container. `ssz` holds the bytes. No decoder in this crate: a matching fork
+  // digest keeps them. The max is the field that carries the envelope (65536 bytes on
+  // store.v1 GetValidatorsResponseBody.chunk).
+  PAYLOAD_TYPE_JSON = 19;
 }
 
 // Read stamp of a non-finalized read: the chain event the read was served after.

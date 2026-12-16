@@ -3,7 +3,8 @@
 //! cl-store `GetState` is the read. A snapshot the table does not hold is 404, and these
 //! routes do not invent a body. A validator id list over 64 is 414. Unknown ids are omitted.
 //! The catalog answers 413 when a list is past its byte budget, and sends no array.
-//! A stored unfiltered list past 16 MiB answers 503, and sends no array.
+//! A stored unfiltered list is streamed. Overload or a timeout before the first byte is 503
+//! and sends no array. A failure after that byte does not close the JSON.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,7 +21,9 @@ use ethswarm_proto::store::{self as store_pb, block_id};
 use futures_util::stream;
 use http::header::CONTENT_TYPE;
 use http::{HeaderValue, StatusCode};
+use ipc::frame::Inbound;
 use ipc::uds::PeerCheckedConnector;
+use ipc::Link;
 use serde_json::{json, Value};
 use tonic::transport::{Channel, Endpoint};
 
@@ -352,6 +355,7 @@ impl Default for StateCatalog {
 #[derive(Clone)]
 pub struct StateClient {
     client: StoreServiceClient<Channel>,
+    link: Link,
 }
 
 impl StateClient {
@@ -370,10 +374,9 @@ impl StateClient {
             .await
             .map_err(status_error)?;
         let body = response.into_inner();
-        let Some(read) = body.meta else {
+        let Some(read) = body.meta.as_ref() else {
             return Err(StateError::Server(STATE_BAD));
         };
-        let stamp = stamp_of(&read)?;
         // A json field over the proto's 16 MiB is not buffered, even after the frame cap.
         if body.json.len() > STATE_JSON_LIMIT {
             return Err(StateError::Server(STATE_BAD));
@@ -382,15 +385,51 @@ impl StateClient {
         if body.json.is_empty() {
             return Err(StateError::NotFound);
         }
-        // ReadMeta has no state slot. `covers(as_of, as_of)` is the only slot this stamp serves.
-        Ok((
-            body.json,
-            StateMeta {
-                slot: stamp.slot,
-                stamp_slot: stamp.slot,
-                finalized: read.finalized,
-                store_optimistic: read.execution_optimistic,
-            },
+        Ok((body.json, state_meta(read)?))
+    }
+
+    /// Unfiltered validator rows, one store chunk at a time. The first body decides the status:
+    /// no body, an error, or a dropped envelope is 503 and sends no array. A later failure
+    /// aborts the HTTP body. The flags come from the same `ReadMeta` as [`Self::fetch`].
+    async fn stream_unfiltered(
+        &self,
+        id: BlockId,
+        node: &NodeState,
+    ) -> Result<Response, StateError> {
+        let request = store_pb::GetValidatorsRequest {
+            id: Some(wire_state_id(id)),
+            by_block_root: false,
+            params_json: Vec::new(),
+            hello: Some(self.link.local()),
+        };
+        let mut client = self.client.clone();
+        let response = client.get_validators(request).await.map_err(status_error)?;
+        let mut guarded = self
+            .link
+            .open(Inbound::from_server(response.into_inner()))
+            .await
+            .map_err(|_| StateError::Unavailable(STORE_DOWN))?;
+        let Some(first) = guarded
+            .body()
+            .await
+            .map_err(|_| StateError::Unavailable(STORE_DOWN))?
+        else {
+            // Hello and then nothing is not an empty list. An empty list is one chunk.
+            return Err(StateError::Unavailable(STORE_DOWN));
+        };
+        if first.body.error.is_some() || !first.dropped.is_empty() {
+            return Err(StateError::Unavailable(STORE_DOWN));
+        }
+        let Some(read) = first.body.meta.as_ref() else {
+            return Err(StateError::Server(STATE_BAD));
+        };
+        let meta = state_meta(read)?;
+        let Some(chunk) = first.body.chunk else {
+            return Err(StateError::Server(STATE_BAD));
+        };
+        let (optimistic, finalized) = flags(node, &meta);
+        Ok(open_validator_body(
+            optimistic, finalized, chunk.ssz, guarded,
         ))
     }
 }
@@ -405,14 +444,30 @@ pub enum BeaconStates {
 
 impl BeaconStates {
     /// Decode limit is 16 MiB of JSON plus 64 KiB. A larger frame becomes 503.
+    /// `link` is the hello the validator stream negotiates with cl-store.
     #[must_use]
-    pub fn connect(socket: &Path, uid: u32) -> Self {
+    pub fn connect(socket: &Path, uid: u32, link: Link) -> Self {
         let connector = PeerCheckedConnector::new(socket, uid);
         let channel =
             Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector);
         Self::Store(StateClient {
             client: StoreServiceClient::new(channel).max_decoding_message_size(STATE_DECODE_LIMIT),
+            link,
         })
+    }
+
+    /// `Some` is the HTTP body of an unfiltered store list. `None` is the catalog, which streams
+    /// its own rows. A failure here is before any body byte.
+    async fn stream_validators(
+        &self,
+        id: BlockId,
+        node: &NodeState,
+    ) -> Result<Option<Response>, StateError> {
+        match self {
+            Self::Catalog(_) => Ok(None),
+            Self::Absent => Err(StateError::Unavailable(STORE_ABSENT)),
+            Self::Store(store) => store.stream_unfiltered(id, node).await.map(Some),
+        }
     }
 
     async fn read<T>(
@@ -685,6 +740,18 @@ fn wire_state_id(id: BlockId) -> store_pb::BlockId {
     store_pb::BlockId { id: Some(inner) }
 }
 
+/// The same `StateMeta` [`StateClient::fetch`] builds. `ReadMeta` has no state slot, so
+/// `covers(as_of, as_of)` is the only slot this stamp serves.
+fn state_meta(read: &store_pb::ReadMeta) -> Result<StateMeta, StateError> {
+    let stamp = stamp_of(read)?;
+    Ok(StateMeta {
+        slot: stamp.slot,
+        stamp_slot: stamp.slot,
+        finalized: read.finalized,
+        store_optimistic: read.execution_optimistic,
+    })
+}
+
 fn stamp_of(meta: &store_pb::ReadMeta) -> Result<Stamp, StateError> {
     if meta.as_of_seq == 0 || meta.as_of_root.len() != 32 || meta.as_of_slot == 0 {
         return Err(StateError::Server(STATE_BAD));
@@ -843,6 +910,102 @@ fn write_row(out: &mut Vec<u8>, row: &ValidatorRow) {
 fn prefix(optimistic: bool, finalized: bool) -> Vec<u8> {
     format!(r#"{{"execution_optimistic":{optimistic},"finalized":{finalized},"data":["#)
         .into_bytes()
+}
+
+type ValidatorGuard = ipc::link::Guarded<tonic::Streaming<store_pb::GetValidatorsResponse>>;
+
+enum ValidatorFeed {
+    First {
+        bytes: Vec<u8>,
+        rest: ValidatorGuard,
+    },
+    Rest(ValidatorGuard),
+    Done,
+}
+
+fn open_validator_body(
+    optimistic: bool,
+    finalized: bool,
+    first: Vec<u8>,
+    rest: ValidatorGuard,
+) -> Response {
+    let body = Body::from_stream(stream::unfold(
+        ValidatorFeed::First { bytes: first, rest },
+        move |feed| async move { validator_piece(feed, optimistic, finalized).await },
+    ));
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+        body,
+    )
+        .into_response()
+}
+
+async fn validator_piece(
+    feed: ValidatorFeed,
+    optimistic: bool,
+    finalized: bool,
+) -> Option<(Result<Bytes, std::io::Error>, ValidatorFeed)> {
+    match feed {
+        ValidatorFeed::Done => None,
+        ValidatorFeed::First { bytes, rest } => {
+            let mut out = prefix(optimistic, finalized);
+            out.extend_from_slice(&bytes);
+            Some((Ok(Bytes::from(out)), ValidatorFeed::Rest(rest)))
+        }
+        ValidatorFeed::Rest(rest) => Some(next_validator_piece(rest).await),
+    }
+}
+
+async fn next_validator_piece(
+    mut rest: ValidatorGuard,
+) -> (Result<Bytes, std::io::Error>, ValidatorFeed) {
+    let (bytes, stop) = match rest.body().await {
+        Ok(None) => (Ok(Bytes::from_static(b"]}")), true),
+        Ok(Some(accepted)) => match validator_piece_of(accepted) {
+            Ok(bytes) => (Ok(bytes), false),
+            Err(err) => (Err(err), true),
+        },
+        Err(err) => {
+            tracing::warn!(error = %err, "validator list stopped");
+            (Err(body_abort()), true)
+        }
+    };
+    let feed = if stop {
+        ValidatorFeed::Done
+    } else {
+        ValidatorFeed::Rest(rest)
+    };
+    (bytes, feed)
+}
+
+fn validator_piece_of(
+    accepted: ipc::link::Accepted<store_pb::GetValidatorsResponseBody>,
+) -> Result<Bytes, std::io::Error> {
+    if !accepted.dropped.is_empty() {
+        tracing::warn!(
+            dropped = accepted.dropped.len(),
+            "validator list dropped a frame"
+        );
+        return Err(body_abort());
+    }
+    let store_pb::GetValidatorsResponseBody { chunk, error, .. } = accepted.body;
+    if let Some(error) = error {
+        tracing::warn!(detail = %error.detail, "validator list stopped");
+        return Err(body_abort());
+    }
+    match chunk {
+        Some(chunk) => Ok(Bytes::from(chunk.ssz)),
+        None => {
+            tracing::warn!("validator list body has no chunk");
+            Err(body_abort())
+        }
+    }
+}
+
+/// The HTTP body stops here. The detail stays in the log, not in the response.
+fn body_abort() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "validator list stopped")
 }
 
 fn one_body(optimistic: bool, finalized: bool, row: &ValidatorRow) -> Vec<u8> {
@@ -1055,6 +1218,13 @@ async fn validators(
     // even when the state is missing or the store is absent.
     let id = parse_state_id(&raw)?;
     let query = parse_validator_query(query.as_deref())?;
+    if query.ids.is_empty() && query.statuses.is_empty() {
+        match state.states.stream_validators(id, &state.node).await {
+            Ok(Some(response)) => return Ok(response),
+            Ok(None) => {}
+            Err(err) => return Err(fail(err)),
+        }
+    }
     match state.states.validators(id, &query).await {
         Ok((meta, source)) => {
             let (optimistic, finalized) = flags(&state.node, &meta);

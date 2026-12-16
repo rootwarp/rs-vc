@@ -49,13 +49,28 @@
 //!   no row is `NOT_FOUND`. An empty path (full SSZ) is `UNIMPLEMENTED`: a beacon state does
 //!   not fit one unary envelope. `params_json` over 64 KiB is `INVALID_ARGUMENT`
 //!   (`ERROR_CODE_CONTRACT_VIOLATION`). At most [`MAX_STATE_READS`] of these reads run at
-//!   once; a call past them is `UNAVAILABLE`, unread.
+//!   once; a call past them is `UNAVAILABLE`, unread. `GetValidators` is the unfiltered list:
+//!   one JSON chunk at a time. The open and the decode use the call deadline. Emitting uses
+//!   [`VALIDATOR_STREAM_TIMEOUT`], and a chunk the reader does not take within
+//!   [`VALIDATOR_CHUNK_SEND_TIMEOUT`] drops the permit and the decoded state. Either
+//!   wait ends the gRPC stream with `DEADLINE_EXCEEDED`, not a clean close. A failure
+//!   before the first chunk fails the call. A failure after a chunk is an error body.
+//!   An empty list is one empty chunk, so the body still carries `ReadMeta`.
 //! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
 //!   and answer `UNIMPLEMENTED`.
 //! - The method ACL is [`store_acl`]: the server's owner puts it in front as an
 //!   [`ipc::acl::AclLayer`].
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use cl_chain_columns::ColumnReader;
 use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
@@ -75,6 +90,7 @@ use pb::{
 use prost::Message;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::Stream;
 use tonic::{service::Routes, Code, Request, Response, Status};
 
 use crate::{
@@ -90,9 +106,10 @@ use crate::{
 const CALLERS: [&str; 3] = ["cl-api", "cl-sync", "cl-p2p"];
 
 /// Every `StoreService` method.
-const METHODS: [&str; 9] = [
+const METHODS: [&str; 10] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
     "/ethswarm.store.v1.StoreService/GetState",
+    "/ethswarm.store.v1.StoreService/GetValidators",
     "/ethswarm.store.v1.StoreService/GetDataColumns",
     "/ethswarm.store.v1.StoreService/GetPayloadEnvelope",
     "/ethswarm.store.v1.StoreService/GetBlocksByRange",
@@ -162,6 +179,23 @@ pub const MAX_COLUMN_READS: usize = 8;
 /// `UNAVAILABLE` before any read.
 pub const MAX_STATE_READS: usize = 2;
 
+/// How long one unread validator chunk may wait.
+///
+/// The decoded Hoodi state is about 234 MB and this stream holds one of [`MAX_STATE_READS`].
+/// A reader that does not take the next frame within this time is stalled: the forwarder
+/// marks the stream aborted and returns, the blocking task sees the closed channel, and
+/// the permit and the state drop. The response then ends `DEADLINE_EXCEEDED`.
+pub const VALIDATOR_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long `GetValidators` may emit after the snapshot is decoded.
+///
+/// Hoodi has 1,664,885 validators in chunks of 32 rows, so that list is 52,028 chunks,
+/// about 774 MB of beacon-API JSON. The open and the decode stay on [`DEFAULT_TIMEOUT`].
+/// A millisecond a chunk finishes that JSON in under a minute; three minutes also covers
+/// a reader taking the body. A generator past this drops the state and ends the stream
+/// `DEADLINE_EXCEEDED`.
+pub const VALIDATOR_STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// The `StoreService`.
 #[derive(Clone)]
 pub struct StoreServer {
@@ -179,6 +213,9 @@ pub struct StoreServer {
     state_reads: Arc<Semaphore>,
     /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
     columns: Option<Arc<ColumnReader>>,
+    /// Fail `GetValidators` after this many chunks. `Some(0)` fails before any chunk.
+    #[cfg(any(test, feature = "test-hooks"))]
+    validator_stop: Option<usize>,
 }
 
 impl StoreServer {
@@ -201,6 +238,8 @@ impl StoreServer {
             column_reads: Arc::new(Semaphore::new(MAX_COLUMN_READS)),
             state_reads: Arc::new(Semaphore::new(MAX_STATE_READS)),
             columns: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            validator_stop: None,
         }
     }
 
@@ -222,8 +261,9 @@ impl StoreServer {
         self
     }
 
-    #[cfg(test)]
-    fn with_clock(mut self, clock: Clock) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
     }
@@ -249,6 +289,14 @@ impl StoreServer {
     #[cfg(test)]
     fn with_state_reads(mut self, reads: usize) -> Self {
         self.state_reads = Arc::new(Semaphore::new(reads));
+        self
+    }
+
+    /// The validator stream fails after `chunks` chunks. `0` fails before the snapshot is read.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[must_use]
+    pub fn with_validator_stop(mut self, chunks: usize) -> Self {
+        self.validator_stop = Some(chunks);
         self
     }
 
@@ -375,6 +423,178 @@ impl StoreServer {
     }
 }
 
+enum ValidatorNote {
+    Head(crate::state::ValidatorHead),
+    Chunk(Vec<u8>),
+    Failed(ReadError),
+}
+
+/// Opens the snapshot, then emits chunks. The permit stays with the caller until this returns.
+fn drive_validators(
+    store: Arc<Recovering>,
+    ask: crate::state::Ask,
+    deadline: Deadline,
+    stop_after: Option<usize>,
+    tx: mpsc::Sender<ValidatorNote>,
+) {
+    if stop_after == Some(0) {
+        let _ = tx.blocking_send(ValidatorNote::Failed(ReadError::Overloaded));
+        return;
+    }
+    let opened = match store.read(|reader| crate::state::open_validators(reader, &ask, &deadline)) {
+        Ok(opened) => opened,
+        Err(err) => {
+            let _ = tx.blocking_send(ValidatorNote::Failed(err));
+            return;
+        }
+    };
+    if tx
+        .blocking_send(ValidatorNote::Head(opened.head()))
+        .is_err()
+    {
+        return;
+    }
+    // The 2 s call deadline covered the open. The list has its own bound.
+    let streaming = deadline.restart(VALIDATOR_STREAM_TIMEOUT);
+    if let Err(err) = opened.write(&streaming, stop_after, |chunk| {
+        tx.blocking_send(ValidatorNote::Chunk(chunk))
+            .map_err(|_| ReadError::Unavailable)
+    }) {
+        let _ = tx.blocking_send(ValidatorNote::Failed(err));
+    }
+}
+
+async fn forward_validators(
+    tx: mpsc::Sender<Result<pb::GetValidatorsResponse, Status>>,
+    mut notes: mpsc::Receiver<ValidatorNote>,
+    link: Link,
+    hello: Hello,
+    head: crate::state::ValidatorHead,
+    aborted: Arc<AtomicBool>,
+) {
+    let stream_end = tokio::time::Instant::now() + VALIDATOR_STREAM_TIMEOUT;
+    // Set before `tx` drops. A clean end of `notes` leaves the flag clear, so the
+    // caller still sees a finished list. A timeout must not look like that end.
+    let abort = || aborted.store(true, Ordering::Release);
+    if !send_chunk(&tx, Ok(pb::GetValidatorsResponse::hello(hello)), stream_end).await {
+        abort();
+        return;
+    }
+    let mut seq = 0u64;
+    while let Some(note) = notes.recv().await {
+        if tokio::time::Instant::now() >= stream_end {
+            abort();
+            return;
+        }
+        let (frame, stop) = match note {
+            ValidatorNote::Chunk(bytes) => match validator_envelope(&link, &head, seq + 1, bytes) {
+                Ok(chunk) => {
+                    seq += 1;
+                    (
+                        Ok(pb::GetValidatorsResponse::body(
+                            pb::GetValidatorsResponseBody {
+                                chunk: Some(chunk),
+                                meta: Some(read_meta(&head.stamp, head.finalized)),
+                                error: None,
+                            },
+                        )),
+                        false,
+                    )
+                }
+                Err(err) => (Err(err), true),
+            },
+            ValidatorNote::Failed(err) => (
+                Ok(pb::GetValidatorsResponse::body(validator_error(&head, err))),
+                true,
+            ),
+            ValidatorNote::Head(_) => (Err(status(ReadError::Internal)), true),
+        };
+        // A send that times out sets the flag and drops `notes` on return, so the
+        // blocking task releases the decoded state and the state-read permit. The
+        // response stream then ends `DEADLINE_EXCEEDED` once the queued frame is taken.
+        if !send_chunk(&tx, frame, stream_end).await {
+            abort();
+            return;
+        }
+        if stop {
+            return;
+        }
+    }
+}
+
+/// `GetValidators` frames. When the forwarder aborted, the end is `DEADLINE_EXCEEDED`
+/// rather than a clean close: a cut list must not look finished.
+struct ValidatorStream {
+    inner: ReceiverStream<Result<pb::GetValidatorsResponse, Status>>,
+    aborted: Arc<AtomicBool>,
+    reported: bool,
+}
+
+impl Stream for ValidatorStream {
+    type Item = Result<pb::GetValidatorsResponse, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.reported {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut this.inner).poll_next(cx) {
+            Poll::Ready(None) if this.aborted.load(Ordering::Acquire) => {
+                this.reported = true;
+                Poll::Ready(Some(Err(status(ReadError::DeadlineExceeded))))
+            }
+            other => other,
+        }
+    }
+}
+
+/// One frame, or give up. The chunk wait and the stream bound both end the forwarder.
+async fn send_chunk<T>(tx: &mpsc::Sender<T>, frame: T, stream_end: tokio::time::Instant) -> bool {
+    let chunk_end = tokio::time::Instant::now() + VALIDATOR_CHUNK_SEND_TIMEOUT;
+    send_by(tx, frame, chunk_end.min(stream_end)).await
+}
+
+fn validator_envelope(
+    link: &Link,
+    head: &crate::state::ValidatorHead,
+    seq: u64,
+    ssz: Vec<u8>,
+) -> Result<Envelope, Status> {
+    if ssz.len() > crate::state::VALIDATOR_CHUNK_MAX {
+        return Err(status(ReadError::Internal));
+    }
+    let digest = link
+        .fork_digest_at_slot(head.slot)
+        .ok_or_else(|| status(ReadError::Internal))?;
+    Ok(Envelope {
+        fork_digest: digest.to_vec(),
+        slot: head.slot,
+        root: head.root.to_vec(),
+        ssz,
+        payload_type: PayloadType::Json as i32,
+        trace_id: Vec::new(),
+        seq,
+    })
+}
+
+fn validator_error(
+    head: &crate::state::ValidatorHead,
+    err: ReadError,
+) -> pb::GetValidatorsResponseBody {
+    let code = match err {
+        ReadError::Unavailable => ErrorCode::ResourceUnavailable,
+        ReadError::NotFound => ErrorCode::NotFound,
+        ReadError::DeadlineExceeded => ErrorCode::DeadlineExceeded,
+        ReadError::Overloaded => ErrorCode::Overloaded,
+        ReadError::Internal => ErrorCode::Invalid,
+    };
+    pb::GetValidatorsResponseBody {
+        chunk: None,
+        meta: Some(read_meta(&head.stamp, head.finalized)),
+        error: Some(wire_error(code, err.to_string())),
+    }
+}
+
 /// The status a failed read fails its call with.
 fn status(err: ReadError) -> Status {
     let (code, error) = match err {
@@ -435,13 +655,16 @@ fn state_view(path: &str) -> Result<crate::state::View, Status> {
 }
 
 fn state_id(req: &pb::GetStateRequest) -> Result<crate::state::StateRef, Status> {
-    let id = req
-        .id
-        .as_ref()
-        .and_then(|id| id.id.as_ref())
-        .ok_or_else(|| {
-            invalid("state id: head, finalized, justified, genesis, a slot or a root")
-        })?;
+    state_ref(req.id.as_ref(), req.by_block_root)
+}
+
+fn state_ref(
+    id: Option<&pb::BlockId>,
+    by_block_root: bool,
+) -> Result<crate::state::StateRef, Status> {
+    let id = id.and_then(|id| id.id.as_ref()).ok_or_else(|| {
+        invalid("state id: head, finalized, justified, genesis, a slot or a root")
+    })?;
     Ok(match id {
         Id::Named(name) if name == "head" => crate::state::StateRef::Head,
         Id::Named(name) if name == "finalized" => crate::state::StateRef::Finalized,
@@ -450,7 +673,7 @@ fn state_id(req: &pb::GetStateRequest) -> Result<crate::state::StateRef, Status>
         Id::Slot(slot) => crate::state::StateRef::Slot(*slot),
         Id::Root(bytes) => {
             let root = root_of(bytes)?;
-            if req.by_block_root {
+            if by_block_root {
                 crate::state::StateRef::BlockRoot(root)
             } else {
                 crate::state::StateRef::StateRoot(root)
@@ -606,6 +829,7 @@ impl StoreService for StoreServer {
     type GetDataColumnsByRangeStream = StubStream<pb::GetDataColumnsByRangeResponse>;
     type GetBlocksByHeadStream = StubStream<pb::GetBlocksByHeadResponse>;
     type GetBlocksByRootStream = StubStream<pb::GetBlocksByRootResponse>;
+    type GetValidatorsStream = StubStream<pb::GetValidatorsResponse>;
 
     async fn get_block(
         &self,
@@ -673,6 +897,69 @@ impl StoreService for StoreServer {
             meta: Some(read_meta(&read.stamp, read.value.finalized)),
             error: None,
         }))
+    }
+
+    async fn get_validators(
+        &self,
+        request: Request<pb::GetValidatorsRequest>,
+    ) -> Result<Response<Self::GetValidatorsStream>, Status> {
+        let req = request.into_inner();
+        self.link
+            .accept_hello_field(req.hello.as_ref())
+            .map_err(|err| err.to_status())?;
+        if req.params_json.len() > 65_536 {
+            return Err(failed(
+                Code::InvalidArgument,
+                ErrorCode::ContractViolation,
+                "params_json is at most 65536 bytes",
+            ));
+        }
+        if !req.params_json.is_empty() {
+            return Err(invalid("filters use GetState"));
+        }
+        let id = state_ref(req.id.as_ref(), req.by_block_root)?;
+        let permit = Arc::clone(&self.state_reads)
+            .try_acquire_owned()
+            .map_err(|_| status(ReadError::Unavailable))?;
+        let ask = crate::state::Ask {
+            id,
+            view: crate::state::View::Validators,
+            filter: crate::state::Filter {
+                ids: Vec::new(),
+                statuses: Vec::new(),
+            },
+            spe: self.link.slots_per_epoch().max(1),
+            schedule: *self.link.schedule(),
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let stop_after = self.validator_stop;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let stop_after = None;
+        let (notes_tx, mut notes_rx) = mpsc::channel(1);
+        let store = Arc::clone(&self.store);
+        let deadline = self.deadline();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            drive_validators(store, ask, deadline, stop_after, notes_tx);
+        });
+        let head = match notes_rx.recv().await {
+            Some(ValidatorNote::Head(head)) => head,
+            Some(ValidatorNote::Failed(err)) => return Err(status(err)),
+            Some(ValidatorNote::Chunk(_)) | None => return Err(status(ReadError::Internal)),
+        };
+        let hello = self.hello()?;
+        let (tx, rx) = mpsc::channel(1);
+        let link = self.link.clone();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&aborted);
+        ipc::spawn_in_span(async move {
+            forward_validators(tx, notes_rx, link, hello, head, flag).await;
+        });
+        Ok(Response::new(Box::pin(ValidatorStream {
+            inner: ReceiverStream::new(rx),
+            aborted,
+            reported: false,
+        })))
     }
 
     async fn get_data_columns(
@@ -993,6 +1280,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert_eq!(err.message(), "a block root is 32 bytes");
+    }
+
+    /// `open_validators` returns after the hello. The bodies are pulled one at a time.
+    #[tokio::test]
+    async fn open_validators_returns_after_hello() {
+        let dir = tempfile::tempdir().expect("dir");
+        let chain = crate::fixture::Chain::open_with(dir.path(), false, 40);
+        let link = crate::fixture::minimal_link();
+        let server = StoreServer::new(link.clone(), std::sync::Arc::new(chain.reader()));
+        let conn = Mode::InProcess.connect(Server::new(server.routes())).await;
+        let mut reader = StoreReader::new(conn.transport.clone(), link);
+        let mut opened = reader
+            .open_validators(pb::GetValidatorsRequest {
+                id: Some(pb::BlockId {
+                    id: Some(pb::block_id::Id::Slot(8)),
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("open");
+        let first = opened.body().await.expect("first").expect("a chunk");
+        assert!(first.dropped.is_empty());
+        let first_bytes = first.body.chunk.expect("envelope");
+        assert_eq!(first_bytes.seq, 1);
+        assert_ne!(first_bytes.ssz.first(), Some(&b','));
+        let second = opened.body().await.expect("second").expect("a chunk");
+        let second_bytes = second.body.chunk.expect("envelope");
+        assert_eq!(second_bytes.seq, 2);
+        assert_eq!(second_bytes.ssz.first(), Some(&b','));
     }
 
     /// The contract-checking client of `server`, in process.

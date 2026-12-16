@@ -240,7 +240,8 @@ pub fn object_kind(payload_type: PayloadType) -> Option<ObjectKind> {
         | P::DataColumnSidecar
         | P::Attestation
         | P::LightClientFinalityUpdate
-        | P::LightClientOptimisticUpdate => return None,
+        | P::LightClientOptimisticUpdate
+        | P::Json => return None,
     })
 }
 
@@ -450,6 +451,32 @@ impl Envelopes for store::GetBlocksByHeadResponseBody {
 impl Envelopes for store::GetBlocksByRootResponseBody {
     fn envelopes(&self) -> Vec<&Envelope> {
         self.block.iter().collect()
+    }
+}
+
+impl Envelopes for store::GetValidatorsResponseBody {
+    fn envelopes(&self) -> Vec<&Envelope> {
+        self.chunk.iter().collect()
+    }
+
+    /// A chunk or an error. Neither, or an error whose code is 0, is a contract violation.
+    /// An error carries no envelope, so its seq is not checked.
+    fn check_shape(&self) -> Result<(), ContractError> {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == ErrorCode::Unspecified as i32)
+        {
+            return Err(ContractError::violation(
+                "GetValidatorsResponseBody carries error code 0",
+            ));
+        }
+        if self.chunk.is_none() && self.error.is_none() {
+            return Err(ContractError::violation(
+                "GetValidatorsResponseBody has neither chunk nor error",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -773,7 +800,7 @@ mod tests {
     #[test]
     fn every_known_type_but_the_external_ones_has_a_decoder() {
         let mut without = Vec::new();
-        for v in 1..=18 {
+        for v in 1..=19 {
             let t = PayloadType::try_from(v).unwrap();
             if object_kind(t).is_none() {
                 without.push(t);
@@ -785,7 +812,8 @@ mod tests {
                 PayloadType::DataColumnSidecar,
                 PayloadType::Attestation,
                 PayloadType::LightClientFinalityUpdate,
-                PayloadType::LightClientOptimisticUpdate
+                PayloadType::LightClientOptimisticUpdate,
+                PayloadType::Json
             ]
         );
         assert_eq!(object_kind(PayloadType::Unspecified), None);

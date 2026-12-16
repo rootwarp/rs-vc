@@ -53,7 +53,12 @@ pub fn minimal_link() -> Link {
         max_api_version: 1,
         ..Default::default()
     };
-    let digests = DigestTable::new(vec![(0, ForkName::Gloas, [1, 2, 3, 4])]).expect("one digest");
+    // Fulu at epoch 0, so a Fulu snapshot's slot has a digest. Gloas stays at the far epoch.
+    let digests = DigestTable::new(vec![
+        (0, ForkName::Fulu, [6, 0, 0, 1]),
+        (FAR_FUTURE_EPOCH, ForkName::Gloas, [1, 2, 3, 4]),
+    ])
+    .expect("fulu then gloas");
     Link::new::<Minimal>(hello, 1, schedule(), digests)
 }
 
@@ -92,13 +97,9 @@ impl Chain {
     }
 
     /// [`Self::open`], with `validators` on the slot-8 snapshot. `1` is that constructor.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `validators` is 0. A snapshot in this fixture has at least one validator.
+    /// `0` is an empty list: the snapshot is still stored, and the stream has one empty chunk.
     #[must_use]
     pub fn open_with(dir: &std::path::Path, head_on_epoch: bool, validators: usize) -> Self {
-        assert!(validators >= 1, "a snapshot has a validator");
         let writer = Arc::new(store_schema::env::test_writer(dir).expect("writer env"));
         let epoch_pubkey = [0x22; 48];
         let epoch_credentials = [0xab; 32];

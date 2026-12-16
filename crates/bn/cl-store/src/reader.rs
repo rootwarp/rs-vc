@@ -76,6 +76,15 @@ impl Deadline {
         Self { at, clock }
     }
 
+    /// A new deadline of `timeout` on this clock, measured from now.
+    ///
+    /// The open of a validator list uses the call deadline. Emitting the list uses a fresh
+    /// one, so a Hoodi-sized stream is not cut by the 2 s the decode was given.
+    #[must_use]
+    pub(crate) fn restart(&self, timeout: Duration) -> Self {
+        Self::after(Arc::clone(&self.clock), timeout)
+    }
+
     /// This deadline, or `timeout` from now on its clock if that is sooner.
     #[must_use]
     pub(crate) fn within(&self, timeout: Duration) -> Self {
