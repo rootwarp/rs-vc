@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use cl_discv5::enr::{build_local_enr, fork_id, CombinedKey, Enr, LocalAddr};
+use cl_discv5::enr::{build_local_enr, fork_id, CombinedKey, Enr, LocalAddr, DEFAULT_QUIC_PORT};
 use cl_discv5::server::{peer_id_text, DiscoveryServer, PeerFeed, PeerSource};
 use cl_discv5::service::ServiceError;
 use cl_discv5::subnet_query::SubnetQuery;
@@ -39,6 +39,7 @@ fn key_and_record(ip: Ipv4Addr, tcp: u16) -> (Keypair, Enr) {
         ip,
         tcp_port: tcp,
         udp_port: 9000,
+        quic_port: DEFAULT_QUIC_PORT,
     };
     (key, build_local_enr(&combined, &fork, 4, &addr).unwrap())
 }
@@ -152,7 +153,16 @@ async fn cl_p2p_gets_cl_discv5s_peers_over_the_socket() {
         .unwrap()
         .unwrap();
     assert_eq!(first.peer, known_key.public().to_peer_id());
-    assert_eq!(first.addrs[0].to_string(), "/ip4/10.0.0.3/tcp/9001");
+    // QUIC first, then TCP. The QUIC port is the record default (9001), and this
+    // record's TCP port is the 9001 passed to `key_and_record`.
+    assert_eq!(
+        first
+            .addrs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["/ip4/10.0.0.3/udp/9001/quic-v1", "/ip4/10.0.0.3/tcp/9001",]
+    );
     // Then each record discv5 reports, once the stream is open.
     let (found_key, found) = key_and_record(Ipv4Addr::new(10, 0, 0, 4), 9002);
     let got = tokio::time::timeout(Duration::from_secs(30), async {
@@ -167,6 +177,13 @@ async fn cl_p2p_gets_cl_discv5s_peers_over_the_socket() {
     .await
     .unwrap();
     assert_eq!(got.peer, found_key.public().to_peer_id());
+    assert_eq!(
+        got.addrs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["/ip4/10.0.0.4/udp/9001/quic-v1", "/ip4/10.0.0.4/tcp/9002",]
+    );
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), watching)
         .await

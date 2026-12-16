@@ -503,13 +503,14 @@ pub async fn discv5_node_on(
     (cl_discv5::service::Discovery, cl_discv5::service::Events),
     cl_discv5::service::ServiceError,
 > {
-    use cl_discv5::enr::{build_local_enr, CombinedKey, LocalAddr};
+    use cl_discv5::enr::{build_local_enr, CombinedKey, LocalAddr, DEFAULT_QUIC_PORT};
     use cl_discv5::service::{Discovery, DiscoveryConfig, NetworkMode};
     let key = CombinedKey::generate_secp256k1();
     let addr = LocalAddr {
         ip: std::net::Ipv4Addr::LOCALHOST,
         tcp_port: port,
         udp_port: port,
+        quic_port: DEFAULT_QUIC_PORT,
     };
     let enr = build_local_enr(&key, fork, 4, &addr).unwrap();
     let mut config =

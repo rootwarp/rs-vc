@@ -149,7 +149,11 @@ async fn the_metric_names_the_reports_read() {
         assert!(text.contains(name), "{name} missing:\n{text}");
     }
     assert!(
-        text.contains("p2p_peers{direction=\"inbound\"} 0"),
+        text.contains("p2p_peers{direction=\"inbound\",transport=\"tcp\"} 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("p2p_peers{direction=\"inbound\",transport=\"quic\"} 0"),
         "{text}"
     );
     assert!(!text.contains("ethswarm_"), "{text}");
@@ -301,6 +305,7 @@ fn sepolia_owner(
         attnets: watch::channel(0).0,
         node,
         groups: CUSTODY_REQUIREMENT,
+        fallbacks: Fallback::new(),
     };
     (owner, feed_rx)
 }
@@ -443,7 +448,10 @@ async fn the_owner_dials_feeds_the_ledger_and_says_goodbye() {
         .filter(|l| l.starts_with("p2p_goodbye_sent_total{reason=\"1\""))
         .any(|l| l.ends_with(" 1"));
     assert!(sent, "{text}");
-    assert!(text.contains("p2p_peers{direction=\"outbound\"}"), "{text}");
+    assert!(
+        text.contains("p2p_peers{direction=\"outbound\",transport=\"tcp\"}"),
+        "{text}"
+    );
 }
 
 /// The owner loop takes a column request of `ethswarm.p2p.v1`: with no peer it is answered at

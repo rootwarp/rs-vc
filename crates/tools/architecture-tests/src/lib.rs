@@ -2515,7 +2515,7 @@ mod unit_tests {
             "consensus-types = { workspace = true }",
             "tree_hash = { workspace = true }",
             "network-config = { workspace = true }",
-            "libp2p = { workspace = true, features = [\"secp256k1\"] }",
+            "libp2p = { workspace = true, features = [\"quic\", \"secp256k1\"] }",
             "libp2p-mplex = { workspace = true }",
             "prometheus-client = { workspace = true }",
             "tonic = { workspace = true }",

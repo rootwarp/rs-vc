@@ -1,16 +1,19 @@
-//! The probe swarm: TCP, Noise XX and [`muxers`], listening and dialing, with the peer and
-//! dial-failure metrics. A connection whose graceful close has not finished
+//! The probe swarm: TCP (Noise XX and [`muxers`]) and QUIC v1 (TLS 1.3), listening and dialing,
+//! with the peer and dial-failure metrics. A connection whose graceful close has not finished
 //! [`CLOSE_DEADLINE`] after it began is dropped ([`CloseDeadline`]).
 //!
 //! Every supported transport MUST be enabled for both dialing and listening
-//! (`phase0/p2p-interface.md`), so [`build_swarm`] starts a listener on every
-//! [`SwarmConfig::listen_addrs`] address (TCP 9000 by default) and the swarm dials over the same
-//! transport. QUIC is not built: see the crate README, §Deviations.
+//! (`phase0/p2p-interface.md`). [`build_swarm`] starts a listener on every
+//! [`SwarmConfig::listen_addrs`] address (TCP 9000 and QUIC on UDP 9001 by default) and dials
+//! over the same two transports. QUIC is the one to try first ([`DialSteps`]): a failed QUIC
+//! handshake is followed by a separate TCP dial. QUIC brings its own encryption and stream mux, so the TCP
+//! muxer budget does not apply to it. The connection caps count both transports together,
+//! because both are connections of this one swarm.
 //!
 //! The swarm's owner runs its event loop and hands every event to [`PeerMetrics::observe`],
-//! which keeps `p2p_peers{direction}` and `p2p_dial_failures_total{reason}` and logs each
-//! connection. [`LogNegotiated`] logs the muxer each connection negotiated, and tells it to the
-//! [`MuxerObserver`] of [`SwarmConfig::muxer_observer`] if there is one.
+//! which keeps `p2p_peers{direction,transport}` and `p2p_dial_failures_total{reason}` and logs
+//! each connection. [`LogNegotiated`] logs the muxer each TCP connection negotiated, and tells
+//! it to the [`MuxerObserver`] of [`SwarmConfig::muxer_observer`] if there is one.
 
 use super::{
     muxers, with_negotiating_inbound_streams, Budgeted, CloseDeadline, MuxerBudget,
@@ -24,7 +27,10 @@ use libp2p::core::transport::TransportError;
 use libp2p::core::upgrade::{
     InboundConnectionUpgrade, NegotiationError, OutboundConnectionUpgrade, UpgradeInfo,
 };
+use libp2p::core::ConnectedPoint;
 use libp2p::identity::Keypair;
+use libp2p::multiaddr::Protocol;
+use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{DialError, SwarmEvent};
 use libp2p::{noise, tcp, Multiaddr, PeerId, Swarm, SwarmBuilder};
 use prometheus_client::encoding::{EncodeLabelSet, EncodeLabelValue, LabelValueEncoder};
@@ -32,6 +38,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io;
@@ -40,6 +47,12 @@ use std::time::Duration;
 
 /// The TCP port a consensus-layer client listens and is dialed on.
 pub const DEFAULT_TCP_PORT: u16 = 9000;
+
+/// The QUIC (UDP) port a consensus-layer client listens and is dialed on.
+///
+/// The architecture's system context: TCP 9000, QUIC on UDP 9001. The ENR `quic` key carries
+/// this port. A deployment overrides it by listing another listen address.
+pub const DEFAULT_QUIC_PORT: u16 = 9001;
 
 /// Inbound streams one connection may have negotiating at once.
 ///
@@ -66,13 +79,13 @@ const _: () = assert!(
     "a quiet connection would idle out between two Pings"
 );
 
-/// How long a connection may take from TCP connect through Noise and the muxer.
+/// How long one dial may take: TCP through Noise and the muxer, or the QUIC handshake.
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What [`build_swarm`] builds.
 #[derive(Clone, Debug)]
 pub struct SwarmConfig {
-    /// Where the swarm listens; `/ip4/0.0.0.0/tcp/9000` by default.
+    /// Where the swarm listens. TCP 9000 and QUIC on UDP 9001, both on `0.0.0.0`, by default.
     pub listen_addrs: Vec<Multiaddr>,
     pub idle_connection_timeout: Duration,
     pub connection_timeout: Duration,
@@ -118,14 +131,8 @@ impl SwarmConfig {
     /// The defaults, with mplex under `budget`.
     #[must_use]
     pub fn new(budget: MuxerBudget) -> Self {
-        let any_ipv4: Multiaddr = [
-            libp2p::multiaddr::Protocol::Ip4(std::net::Ipv4Addr::UNSPECIFIED),
-            libp2p::multiaddr::Protocol::Tcp(DEFAULT_TCP_PORT),
-        ]
-        .into_iter()
-        .collect();
         Self {
-            listen_addrs: vec![any_ipv4],
+            listen_addrs: default_listen_addrs(),
             idle_connection_timeout: DEFAULT_IDLE_CONNECTION_TIMEOUT,
             connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
             agent_version: concat!("ethswarm/", env!("CARGO_PKG_VERSION")).to_owned(),
@@ -172,9 +179,9 @@ fn listen_cause(err: &TransportError<io::Error>) -> String {
 }
 
 /// The probe swarm for the node key `keypair`: TCP (no Nagle), Noise XX, then yamux or mplex
-/// ([`muxers`], yamux first, mplex under `cfg.budget`), [`SpecBehaviour`] with `req_resp` (of
-/// any preset) in its req/resp slot and its gossipsub slot empty, listening on every
-/// `cfg.listen_addrs` address.
+/// ([`muxers`], yamux first, mplex under `cfg.budget`), and QUIC v1 with TLS 1.3.
+/// [`SpecBehaviour`] has `req_resp` (of any preset) in its req/resp slot and its gossipsub slot
+/// empty. It listens on every `cfg.listen_addrs` address.
 ///
 /// Must be called within a tokio runtime, which the listeners register with.
 ///
@@ -217,6 +224,7 @@ fn build<E: EthSpec>(
             noise::Config::new,
             muxer_upgrades(cfg),
         )?
+        .with_quic_config(quic_config(cfg))
         .with_behaviour(|key| {
             let behaviour = SpecBehaviour::with_caps(
                 key.public(),
@@ -250,6 +258,197 @@ fn build<E: EthSpec>(
             })?;
     }
     Ok(swarm)
+}
+
+/// TCP 9000 and QUIC on UDP 9001, both on every IPv4 address.
+fn default_listen_addrs() -> Vec<Multiaddr> {
+    let tcp = Multiaddr::empty()
+        .with(Protocol::Ip4(std::net::Ipv4Addr::UNSPECIFIED))
+        .with(Protocol::Tcp(DEFAULT_TCP_PORT));
+    let quic = Multiaddr::empty()
+        .with(Protocol::Ip4(std::net::Ipv4Addr::UNSPECIFIED))
+        .with(Protocol::Udp(DEFAULT_QUIC_PORT))
+        .with(Protocol::QuicV1);
+    vec![tcp, quic]
+}
+
+/// QUIC's handshake and idle bounds follow the swarm's, so one timeout config covers both
+/// transports. The keep-alive stays under the idle timeout: Quinn drops a connection whose
+/// keep-alive is not shorter than it.
+fn quic_config(
+    cfg: &SwarmConfig,
+) -> impl FnOnce(libp2p::quic::Config) -> libp2p::quic::Config + '_ {
+    |mut config| {
+        config.handshake_timeout = cfg.connection_timeout;
+        let idle_ms = u32::try_from(cfg.idle_connection_timeout.as_millis()).unwrap_or(u32::MAX);
+        config.max_idle_timeout = idle_ms.max(1);
+        let keep_alive = cfg.idle_connection_timeout / 3;
+        config.keep_alive_interval = if keep_alive.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            keep_alive
+        };
+        config
+    }
+}
+
+/// Whether `addr` is a QUIC listen or dial address (`/quic-v1`, or the older `/quic`).
+#[must_use]
+pub fn is_quic(addr: &Multiaddr) -> bool {
+    addr.iter()
+        .any(|protocol| matches!(protocol, Protocol::QuicV1 | Protocol::Quic))
+}
+
+/// `addrs` with every QUIC address before every other one, order otherwise kept.
+///
+/// QUIC is the primary transport (`phase0/p2p-interface.md`): a peer reachable both ways is
+/// dialed on QUIC first.
+#[must_use]
+pub fn order_dials(addrs: Vec<Multiaddr>) -> Vec<Multiaddr> {
+    let (mut quic, mut other) = split_transports(addrs);
+    quic.append(&mut other);
+    quic
+}
+
+/// QUIC addresses, then the others. An empty group is left out, so a TCP-only peer is one
+/// batch and a QUIC peer is a QUIC batch plus a TCP batch.
+///
+/// libp2p builds a dial future, and starts its connection timeout, for every address before it
+/// polls any of them. A second address inside one dial therefore shares the first address's
+/// clock and can already be expired when it is first polled. Each batch is its own dial
+/// ([`DialSteps`]), so the TCP attempt starts only after the QUIC handshake has failed.
+#[must_use]
+pub fn dial_batches(addrs: Vec<Multiaddr>) -> Vec<Vec<Multiaddr>> {
+    let (quic, other) = split_transports(addrs);
+    let mut batches = Vec::new();
+    if !quic.is_empty() {
+        batches.push(quic);
+    }
+    if !other.is_empty() {
+        batches.push(other);
+    }
+    batches
+}
+
+fn split_transports(addrs: Vec<Multiaddr>) -> (Vec<Multiaddr>, Vec<Multiaddr>) {
+    let mut quic = Vec::with_capacity(addrs.len());
+    let mut other = Vec::new();
+    for addr in addrs {
+        if is_quic(&addr) {
+            quic.push(addr);
+        } else {
+            other.push(addr);
+        }
+    }
+    (quic, other)
+}
+
+/// The dial of `peer` at `addrs`.
+///
+/// [`order_dials`] puts QUIC first. This is one libp2p dial: a later address does not get its
+/// own handshake window. [`DialSteps`] is the dial that falls back from QUIC to TCP.
+#[must_use]
+pub fn dial_opts(peer: PeerId, addrs: Vec<Multiaddr>) -> DialOpts {
+    DialOpts::peer_id(peer)
+        .addresses(order_dials(addrs))
+        .build()
+}
+
+/// One dial per transport, QUIC first.
+///
+/// [`Fallback`] holds a [`DialSteps`] until its dial fails, then takes the next transport.
+#[derive(Debug)]
+pub struct DialSteps {
+    peer: PeerId,
+    batches: std::iter::Peekable<std::vec::IntoIter<Vec<Multiaddr>>>,
+}
+
+impl DialSteps {
+    /// `addrs` split into one batch per transport ([`dial_batches`]).
+    #[must_use]
+    pub fn new(peer: PeerId, addrs: Vec<Multiaddr>) -> Self {
+        Self {
+            peer,
+            batches: dial_batches(addrs).into_iter().peekable(),
+        }
+    }
+
+    /// The peer these steps dial.
+    #[must_use]
+    pub fn peer(&self) -> PeerId {
+        self.peer
+    }
+
+    /// The next transport's dial. `None` when every batch has been taken.
+    #[must_use]
+    pub fn next_dial(&mut self) -> Option<DialOpts> {
+        let addrs = self.batches.next()?;
+        Some(dial_opts(self.peer, addrs))
+    }
+
+    /// Whether [`Self::next_dial`] would return another dial.
+    #[must_use]
+    pub fn has_more(&mut self) -> bool {
+        self.batches.peek().is_some()
+    }
+}
+
+/// The TCP addresses still to dial after a peer's QUIC dial fails.
+///
+/// A successful dial drops them ([`Self::established`]). A failed dial takes the next one
+/// ([`Self::failed`]). The owner calls [`Self::failed`] again when that dial fails too, and
+/// that returns `None`: the peer's attempts are over.
+#[derive(Debug, Default)]
+pub struct Fallback {
+    waiting: HashMap<PeerId, DialSteps>,
+}
+
+impl Fallback {
+    /// No peer is waiting on a second transport.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            waiting: HashMap::new(),
+        }
+    }
+
+    /// The first dial of `steps`. Remembers `steps` when another transport remains after it.
+    #[must_use]
+    pub fn begin(&mut self, mut steps: DialSteps) -> Option<DialOpts> {
+        let opts = steps.next_dial()?;
+        let peer = steps.peer();
+        if steps.has_more() {
+            self.waiting.insert(peer, steps);
+        } else {
+            self.waiting.remove(&peer);
+        }
+        Some(opts)
+    }
+
+    /// The next transport after `peer`'s current dial failed, if one was waiting.
+    #[must_use]
+    pub fn failed(&mut self, peer: PeerId) -> Option<DialOpts> {
+        let (opts, more) = {
+            let steps = self.waiting.get_mut(&peer)?;
+            let opts = steps.next_dial()?;
+            (opts, steps.has_more())
+        };
+        if !more {
+            self.waiting.remove(&peer);
+        }
+        Some(opts)
+    }
+
+    /// `peer` still has a transport to try.
+    #[must_use]
+    pub fn pending(&self, peer: PeerId) -> bool {
+        self.waiting.contains_key(&peer)
+    }
+
+    /// `peer`'s dial connected, so the remaining transports are not tried.
+    pub fn established(&mut self, peer: PeerId) {
+        self.waiting.remove(&peer);
+    }
 }
 
 /// The probe swarm's yamux upgrade ([`muxer_upgrades`]).
@@ -362,6 +561,59 @@ impl Direction {
 }
 
 impl EncodeLabelValue for Direction {
+    fn encode(&self, encoder: &mut LabelValueEncoder) -> std::fmt::Result {
+        encoder.write_str(self.as_str())
+    }
+}
+
+/// Which transport a connection uses. The `transport` label of `p2p_peers`.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Transport {
+    /// TCP, then Noise and a stream muxer.
+    Tcp,
+    /// QUIC v1, which carries TLS 1.3 and its own streams.
+    Quic,
+}
+
+impl Transport {
+    pub const ALL: [Self; 2] = [Self::Tcp, Self::Quic];
+
+    /// The transport of `addr`: QUIC when it names `/quic-v1` or `/quic`, TCP otherwise.
+    #[must_use]
+    pub fn of_addr(addr: &Multiaddr) -> Self {
+        if is_quic(addr) {
+            Self::Quic
+        } else {
+            Self::Tcp
+        }
+    }
+
+    /// The transport of an established connection.
+    ///
+    /// The remote address carries the protocol. A listener's remote address sometimes does not,
+    /// and the address we listened on does.
+    #[must_use]
+    pub fn of_endpoint(endpoint: &ConnectedPoint) -> Self {
+        if is_quic(endpoint.get_remote_address()) {
+            return Self::Quic;
+        }
+        match endpoint {
+            ConnectedPoint::Listener { local_addr, .. } if is_quic(local_addr) => Self::Quic,
+            ConnectedPoint::Dialer { .. } | ConnectedPoint::Listener { .. } => Self::Tcp,
+        }
+    }
+
+    /// The `transport` label value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+impl EncodeLabelValue for Transport {
     fn encode(&self, encoder: &mut LabelValueEncoder) -> std::fmt::Result {
         encoder.write_str(self.as_str())
     }
@@ -499,8 +751,9 @@ impl EncodeLabelValue for DialFailure {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct DirectionLabel {
+struct PeerLabel {
     direction: Direction,
+    transport: Transport,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -508,14 +761,15 @@ struct ReasonLabel {
     reason: DialFailure,
 }
 
-/// `p2p_peers{direction}` and `p2p_dial_failures_total{reason}`, on the service's
+/// `p2p_peers{direction,transport}` and `p2p_dial_failures_total{reason}`, on the service's
 /// prometheus-client [`Registry`].
 ///
-/// `p2p_peers` counts established connections by who dialed. The behaviour allows one per
-/// peer, so it is the peer count.
+/// `p2p_peers` counts established connections by who dialed and by which transport. The
+/// behaviour allows one per peer, so a direction's two transports together are the peer count.
+/// TCP and QUIC share that one cap: both increments land on this gauge.
 #[derive(Clone, Debug)]
 pub struct PeerMetrics {
-    peers: Family<DirectionLabel, Gauge>,
+    peers: Family<PeerLabel, Gauge>,
     dial_failures: Family<ReasonLabel, Counter>,
 }
 
@@ -527,14 +781,19 @@ impl PeerMetrics {
             dial_failures: Family::default(),
         };
         for direction in Direction::ALL {
-            drop(metrics.peers.get_or_create(&DirectionLabel { direction }));
+            for transport in Transport::ALL {
+                drop(metrics.peers.get_or_create(&PeerLabel {
+                    direction,
+                    transport,
+                }));
+            }
         }
         for reason in DialFailure::ALL {
             drop(metrics.dial_failures.get_or_create(&ReasonLabel { reason }));
         }
         registry.register(
             "p2p_peers",
-            "Connected peers, by who dialed",
+            "Connected peers, by who dialed and by transport",
             metrics.peers.clone(),
         );
         registry.register(
@@ -552,12 +811,17 @@ impl PeerMetrics {
                 peer_id, endpoint, ..
             } => {
                 let direction = Direction::of(endpoint.is_dialer());
+                let transport = Transport::of_endpoint(endpoint);
                 self.peers
-                    .get_or_create(&DirectionLabel { direction })
+                    .get_or_create(&PeerLabel {
+                        direction,
+                        transport,
+                    })
                     .inc();
                 tracing::info!(
                     peer = %peer_id,
                     direction = direction.as_str(),
+                    transport = transport.as_str(),
                     addr = %endpoint.get_remote_address(),
                     "connection established"
                 );
@@ -569,12 +833,17 @@ impl PeerMetrics {
                 ..
             } => {
                 let direction = Direction::of(endpoint.is_dialer());
+                let transport = Transport::of_endpoint(endpoint);
                 self.peers
-                    .get_or_create(&DirectionLabel { direction })
+                    .get_or_create(&PeerLabel {
+                        direction,
+                        transport,
+                    })
                     .dec();
                 tracing::info!(
                     peer = %peer_id,
                     direction = direction.as_str(),
+                    transport = transport.as_str(),
                     cause = ?cause,
                     "connection closed"
                 );
@@ -593,11 +862,14 @@ impl PeerMetrics {
         tracing::debug!(reason = reason.as_str(), %error, "dial failed");
     }
 
-    /// The current `p2p_peers{direction}`.
+    /// The current `p2p_peers{direction,transport}`.
     #[must_use]
-    pub fn peers(&self, direction: Direction) -> i64 {
+    pub fn peers(&self, direction: Direction, transport: Transport) -> i64 {
         self.peers
-            .get_or_create(&DirectionLabel { direction })
+            .get_or_create(&PeerLabel {
+                direction,
+                transport,
+            })
             .get()
     }
 

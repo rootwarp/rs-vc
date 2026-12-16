@@ -23,6 +23,7 @@ except the Keymanager API's. Set each `metrics_port` of the eight services in it
 | cl-verify | tcp | 9107 | metrics | its config file |
 | cl-sync | tcp | 9108 | metrics | its config file |
 | cl-p2p | tcp | 9000 | libp2p | its default |
+| cl-p2p | udp | 9001 | quic | its default |
 | cl-discv5 | udp | 9000 | discv5 | its default |
 | cl-api | tcp | 5052 | Beacon API | its default |
 | rvc-signer | tcp | 50052 | gRPC | `--rvc-signer-port` |
@@ -33,8 +34,8 @@ except the Keymanager API's. Set each `metrics_port` of the eight services in it
 
 rvc-signer's own defaults collide on one host: metrics 9101 is cl-p2p's, HTTP 9000 is libp2p's.
 The eight services may use 9100 to 9199 for metrics only, so `cl-node` refuses those ports, and
-each port of this table, for rvc and rvc-signer. Only 9000 (TCP and UDP) needs to be reachable
-from outside. The execution client is not in the table: its usual ports (8545, 8551, 30303) are
+each port of this table, for rvc and rvc-signer. Only 9000 (TCP and UDP) and 9001 (UDP,
+QUIC) need to be reachable from outside. The execution client is not in the table: its usual ports (8545, 8551, 30303) are
 free.
 
 ## Set up

@@ -1206,8 +1206,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // The probe swarm over these muxers lives in its own module.
 mod swarm;
 pub use swarm::{
-    build_swarm, build_swarm_with_gossip, muxer_upgrades, BuildError, DialFailure, Direction,
-    LogNegotiated, MplexUpgrade, MuxerObserver, PeerMetrics, SwarmConfig, YamuxUpgrade,
-    DEFAULT_CONNECTION_TIMEOUT, DEFAULT_IDLE_CONNECTION_TIMEOUT, DEFAULT_TCP_PORT,
-    MAX_NEGOTIATING_INBOUND_STREAMS,
+    build_swarm, build_swarm_with_gossip, dial_batches, dial_opts, is_quic, muxer_upgrades,
+    order_dials, BuildError, DialFailure, DialSteps, Direction, Fallback, LogNegotiated,
+    MplexUpgrade, MuxerObserver, PeerMetrics, SwarmConfig, Transport, YamuxUpgrade,
+    DEFAULT_CONNECTION_TIMEOUT, DEFAULT_IDLE_CONNECTION_TIMEOUT, DEFAULT_QUIC_PORT,
+    DEFAULT_TCP_PORT, MAX_NEGOTIATING_INBOUND_STREAMS,
 };

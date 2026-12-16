@@ -7,8 +7,10 @@ dials one pinned reference node and nothing else.
 ## Probe swarm
 
 `transport::build_swarm(keypair, &cfg, req_resp)` builds the swarm on TCP (`nodelay`), Noise XX
-and the muxers yamux then mplex (mplex under the per-connection budget), and listens on every
-`cfg.listen_addrs` address, `/ip4/0.0.0.0/tcp/9000` by default; it dials over the same transport.
+and the muxers yamux then mplex (mplex under the per-connection budget), and on QUIC v1 (TLS 1.3,
+its own streams). It listens on every `cfg.listen_addrs` address, TCP 9000 and QUIC on UDP 9001,
+both on `0.0.0.0`, by default, and dials over the same two transports. QUIC is tried first, one
+address at a time, and a failed QUIC handshake is followed by TCP (`transport::dial_opts`).
 The behaviour is `connection_limits`, `peer_caps::PeerCaps`, identify (`eth2/1.0.0`, no address
 cache: nothing dials an address a peer advertised), the req/resp control protocols (`req_resp`,
 an `rpc::inbound::Control`), and gossipsub, which is off here and on in
@@ -27,15 +29,16 @@ them (the reference node): `connection_limits::Behaviour::bypass_peer_id` and th
 The owner's event loop passes every swarm event to `PeerMetrics::observe` and every identify
 event to `behaviour::log_identify`. Metrics, on the registry the service passes in:
 
-- `p2p_peers{direction="inbound"|"outbound"}`: established connections by who dialed (one per
-  peer, so the peer count).
+- `p2p_peers{direction="inbound"|"outbound",transport="tcp"|"quic"}`: established connections
+  by who dialed and by transport (one per peer, so a direction's two series are the peer count).
+  The connection caps count TCP and QUIC together.
 - `p2p_dial_failures_total{reason}`: `negotiation` (no common security or muxer protocol, or
   any Noise failure but a timeout), `wrong_peer_id`, `denied`, `refused`, `timeout`,
   `transport`, `other`.
 
 Log lines: `negotiated a stream muxer` (`muxer="/yamux/1.0.0"` or `"/mplex/6.7.0"`, `role`) per
 connection (`SwarmConfig::muxer_observer`, if set, is told the same muxer and our side),
-`connection established` with `peer`, `direction` and `addr`, and identify's
+`connection established` with `peer`, `direction`, `transport` and `addr`, and identify's
 `observed_addr`, the address the peer sees us on (a NAT'd host shows its public address there,
 or an address nobody can dial). The peer's identify strings are logged escaped and cut at 128
 chars.
@@ -472,21 +475,6 @@ again keeps its place in the list. Static peers are neither limited nor counted.
 With `mode = "devnet"` or `"local"` there is no such limit, because all peers can share one address.
 
 ## Deviations
-
-### TCP only, no QUIC
-
-`phase0/p2p-interface.md` (consensus-specs v1.7.0-beta.4, §Transport, L154–161): "All
-implementations MUST support the QUIC (UDP) libp2p transport and the TCP libp2p transport. Any
-supported transport MUST be enabled for both dialing and listening", and "QUIC is the primary
-transport. When a peer is reachable over both TCP and QUIC, clients SHOULD prioritise peer's QUIC
-addresses."
-
-The probe swarm builds TCP only: it neither dials nor listens on QUIC, and it does not prefer a
-peer's QUIC addresses. TCP is enabled both ways, so the "dialing and listening" MUST holds for
-the one transport we support. Peers we reach are those with a TCP address, which every client
-must have; a QUIC-only peer is out of reach. Closed by
-[#154](https://github.com/rootwarp/eth-swarm/issues/154): QUIC dial and listen next to TCP on
-IPv4, with at least one peer each way.
 
 ### Invalid snappy has no message-id
 

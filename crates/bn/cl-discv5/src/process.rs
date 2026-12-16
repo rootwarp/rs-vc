@@ -27,6 +27,7 @@
 //! listen_ip = "0.0.0.0"            # optional, this default: the UDP address
 //! udp_port = 9000                  # optional, this default
 //! tcp_port = 9000                  # optional, this default: cl-p2p's port, in our record
+//! quic_port = 9001                 # optional, this default: cl-p2p's QUIC port, in our record
 //! enr_ip = "203.0.113.7"           # optional: the IPv4 address in our record
 //! cgc = 4                          # optional, this default: the record's custody group count
 //! lookup_interval_ms = 30000       # optional, this default: one lookup this often
@@ -48,7 +49,10 @@
 //! bind, an ACL of unserved methods); 2 a refused config; 64 an argument; 70 a fault of the run
 //! that a restart can fix (restarted); 71 no log writer (restarted).
 
-use crate::enr::{build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr, NodeId, DEFAULT_PORT};
+use crate::enr::{
+    build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr, NodeId, DEFAULT_PORT,
+    DEFAULT_QUIC_PORT,
+};
 use crate::metrics::EvictionMetrics;
 use crate::server::{DiscoveryServer, PeerFeed};
 use crate::service::{Discovery, DiscoveryConfig, Events, NetworkMode, PeerEvent, SWEEP_INTERVAL};
@@ -126,6 +130,7 @@ struct Discv5Table {
     listen_ip: Option<IpAddr>,
     udp_port: Option<u16>,
     tcp_port: Option<u16>,
+    quic_port: Option<u16>,
     enr_ip: Option<Ipv4Addr>,
     cgc: Option<u64>,
     lookup_interval_ms: Option<u64>,
@@ -147,6 +152,8 @@ pub struct Discv5Settings {
     pub udp_port: u16,
     /// cl-p2p's TCP port, in our record.
     pub tcp_port: u16,
+    /// cl-p2p's QUIC port, in our record.
+    pub quic_port: u16,
     /// The IPv4 address in our record; unspecified leaves it to what peers observe.
     pub enr_ip: Ipv4Addr,
     /// Our record's `cgc`.
@@ -237,6 +244,7 @@ pub fn settings(config: &Config) -> Result<Discv5Settings, String> {
         listen_ip: table.listen_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         udp_port: table.udp_port.unwrap_or(DEFAULT_PORT),
         tcp_port: table.tcp_port.unwrap_or(DEFAULT_PORT),
+        quic_port: table.quic_port.unwrap_or(DEFAULT_QUIC_PORT),
         enr_ip: table.enr_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
         cgc,
         lookup_interval,
@@ -329,6 +337,7 @@ pub async fn serve(
         ip: settings.enr_ip,
         tcp_port: settings.tcp_port,
         udp_port: settings.udp_port,
+        quic_port: settings.quic_port,
     };
     let enr = build_local_enr(&key, &fork, settings.cgc, &addr)
         .map_err(|e| ServeError::Failed(e.to_string()))?;
@@ -632,7 +641,10 @@ mod tests {
         assert_eq!(s.mode, NetworkMode::Public);
         assert!(s.bootnodes.is_empty());
         assert_eq!(s.listen_ip, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!((s.udp_port, s.tcp_port), (DEFAULT_PORT, DEFAULT_PORT));
+        assert_eq!(
+            (s.udp_port, s.tcp_port, s.quic_port),
+            (DEFAULT_PORT, DEFAULT_PORT, DEFAULT_QUIC_PORT)
+        );
         assert_eq!(s.enr_ip, Ipv4Addr::UNSPECIFIED);
         assert_eq!(s.cgc, DEFAULT_CGC);
         assert_eq!(s.lookup_interval, DEFAULT_LOOKUP_INTERVAL);
@@ -640,14 +652,17 @@ mod tests {
         assert_eq!(s.caller_uid, 991);
         let table = format!(
             "mode = \"local\"\nbootnodes = [\"{}\"]\nlisten_ip = \"127.0.0.1\"\nudp_port = 9100\n\
-             tcp_port = 9200\nenr_ip = \"10.0.0.9\"\ncgc = 8\nlookup_interval_ms = 500\n\
-             lookup_peers = 4\n",
+             tcp_port = 9200\nquic_port = 9300\nenr_ip = \"10.0.0.9\"\ncgc = 8\n\
+             lookup_interval_ms = 500\nlookup_peers = 4\n",
             bootnode()
         );
         let s = parse(&text(&DISCV5_METHODS, &table)).unwrap();
         assert_eq!(s.mode, NetworkMode::Local);
         assert_eq!(s.bootnodes.len(), 1);
-        assert_eq!((s.udp_port, s.tcp_port, s.cgc), (9100, 9200, 8));
+        assert_eq!(
+            (s.udp_port, s.tcp_port, s.quic_port, s.cgc),
+            (9100, 9200, 9300, 8)
+        );
         assert_eq!(s.enr_ip, Ipv4Addr::new(10, 0, 0, 9));
         assert_eq!(s.lookup_interval, Duration::from_millis(500));
         assert_eq!(s.lookup_peers, 4);

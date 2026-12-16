@@ -2294,12 +2294,13 @@ async fn wait_for<T>(
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
-/// The production swarm: `with_tcp` with [`muxers`].
+/// The production swarm: `with_tcp` with [`muxers`], then QUIC. Muxer tests still listen on TCP.
 fn production_swarm<B: NetworkBehaviour>(budget: MuxerBudget, behaviour: B) -> Swarm<B> {
     SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
         .with_tokio()
         .with_tcp(tcp::Config::default(), noise::Config::new, muxers(budget))
         .expect("tcp transport")
+        .with_quic()
         .with_behaviour(|_| behaviour)
         .expect("behaviour")
         .with_swarm_config(|c| {
@@ -2368,6 +2369,32 @@ fn peer_transport(key: &Keypair, offer: Offer, negotiated: Negotiated) -> PeerTr
     })
 }
 
+fn quic_swarm<B: NetworkBehaviour>(behaviour: B) -> Swarm<B> {
+    SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
+        .with_tokio()
+        .with_quic()
+        .with_behaviour(|_| behaviour)
+        .expect("behaviour")
+        .with_swarm_config(|c| c.with_idle_connection_timeout(WAIT))
+        .build()
+}
+
+fn tcp_and_quic_swarm<B: NetworkBehaviour>(behaviour: B) -> Swarm<B> {
+    SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            libp2p::yamux::Config::default,
+        )
+        .expect("tcp")
+        .with_quic()
+        .with_behaviour(|_| behaviour)
+        .expect("behaviour")
+        .with_swarm_config(|c| c.with_idle_connection_timeout(WAIT))
+        .build()
+}
+
 fn peer_swarm<B: NetworkBehaviour>(offer: Offer, negotiated: Negotiated, behaviour: B) -> Swarm<B> {
     SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
         .with_tokio()
@@ -2383,15 +2410,20 @@ fn loopback() -> Multiaddr {
     "/ip4/127.0.0.1/tcp/0".parse().unwrap()
 }
 
-/// Starts `swarm` listening on 127.0.0.1 and returns its events and address.
-async fn listen<B>(
+fn loopback_quic() -> Multiaddr {
+    "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap()
+}
+
+/// Starts `swarm` listening on `addr` and returns its events and the bound address.
+async fn listen_at<B>(
     mut swarm: Swarm<B>,
+    addr: Multiaddr,
     map: fn(B::ToSwarm) -> Seen,
 ) -> (UnboundedReceiver<Seen>, Multiaddr)
 where
     B: NetworkBehaviour + Send + 'static,
 {
-    swarm.listen_on(loopback()).unwrap();
+    swarm.listen_on(addr).unwrap();
     let mut rx = run(swarm, map);
     let addr = wait_for(&mut rx, "a listen address", |seen| match seen {
         Seen::Listening(addr) => Some(addr),
@@ -2399,6 +2431,17 @@ where
     })
     .await;
     (rx, addr)
+}
+
+/// Starts `swarm` listening on 127.0.0.1 TCP and returns its events and address.
+async fn listen<B>(
+    swarm: Swarm<B>,
+    map: fn(B::ToSwarm) -> Seen,
+) -> (UnboundedReceiver<Seen>, Multiaddr)
+where
+    B: NetworkBehaviour + Send + 'static,
+{
+    listen_at(swarm, loopback(), map).await
 }
 
 fn no_event(event: Infallible) -> Seen {
@@ -3134,6 +3177,8 @@ use libp2p::{identify, yamux as yamux_};
 /// What a test asks a running probe swarm to do.
 enum Cmd {
     Dial(DialOpts),
+    /// QUIC first, then TCP if that dial fails ([`DialSteps`]).
+    Steps(DialSteps),
     Disconnect(PeerId),
 }
 
@@ -3176,6 +3221,32 @@ fn probe_config() -> (Registry, PeerMetrics, SwarmConfig) {
     (registry, peers, cfg)
 }
 
+/// Dials `next`, and the following transports if the swarm refuses the dial at once.
+///
+/// A refusal that still has a transport left is not reported: the caller dials that one.
+/// `Err` is the last refusal, when nothing remains.
+fn dial_until_started(
+    swarm: &mut Swarm<impl NetworkBehaviour>,
+    fallbacks: &mut Fallback,
+    metrics: &PeerMetrics,
+    peer: PeerId,
+    mut next: Option<DialOpts>,
+) -> Result<(), DialError> {
+    while let Some(opts) = next {
+        match swarm.dial(opts) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                metrics.observe_dial_error(&e);
+                match fallbacks.failed(peer) {
+                    Some(opts) => next = Some(opts),
+                    None => return Err(e),
+                }
+            }
+        }
+    }
+    Err(DialError::NoAddresses)
+}
+
 fn chain(error: &dyn std::error::Error) -> String {
     let mut out = error.to_string();
     let mut next = error.source();
@@ -3199,6 +3270,7 @@ async fn start_probe(cfg: &SwarmConfig, metrics: PeerMetrics) -> Running {
     let (cmds, mut cmd_rx) = mpsc::unbounded::<Cmd>();
     let (tx, mut events) = mpsc::unbounded();
     tokio::spawn(async move {
+        let mut fallbacks = Fallback::new();
         loop {
             let event = tokio::select! {
                 cmd = cmd_rx.next() => {
@@ -3206,6 +3278,15 @@ async fn start_probe(cfg: &SwarmConfig, metrics: PeerMetrics) -> Running {
                         Some(Cmd::Dial(opts)) => {
                             if let Err(e) = swarm.dial(opts) {
                                 metrics.observe_dial_error(&e);
+                                let _ = tx.unbounded_send(Probe::DialFailed(chain(&e)));
+                            }
+                        }
+                        Some(Cmd::Steps(steps)) => {
+                            let peer = steps.peer();
+                            let started = fallbacks.begin(steps);
+                            if let Err(e) =
+                                dial_until_started(&mut swarm, &mut fallbacks, &metrics, peer, started)
+                            {
                                 let _ = tx.unbounded_send(Probe::DialFailed(chain(&e)));
                             }
                         }
@@ -3223,21 +3304,36 @@ async fn start_probe(cfg: &SwarmConfig, metrics: PeerMetrics) -> Running {
                 SwarmEvent::NewListenAddr { address, .. } => Probe::Listening(address),
                 SwarmEvent::ConnectionEstablished {
                     peer_id, endpoint, ..
-                } => Probe::Established {
-                    peer: peer_id,
-                    dialer: endpoint.is_dialer(),
-                },
+                } => {
+                    if endpoint.is_dialer() {
+                        fallbacks.established(peer_id);
+                    }
+                    Probe::Established {
+                        peer: peer_id,
+                        dialer: endpoint.is_dialer(),
+                    }
+                }
                 SwarmEvent::ConnectionClosed { peer_id, .. } => Probe::Closed(peer_id),
-                SwarmEvent::OutgoingConnectionError { error, .. } => {
+                SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                    if let Some(peer) = peer_id {
+                        let started = fallbacks.failed(peer);
+                        if started.is_some()
+                            && dial_until_started(
+                                &mut swarm,
+                                &mut fallbacks,
+                                &metrics,
+                                peer,
+                                started,
+                            )
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                    }
                     Probe::DialFailed(chain(&error))
                 }
                 SwarmEvent::IncomingConnectionError { error, .. } => {
-                    Probe::IncomingRefused(match &error {
-                        ListenError::Denied { cause } => {
-                            cause.downcast_ref::<Exceeded>().map(Exceeded::limit)
-                        }
-                        _ => None,
-                    })
+                    Probe::IncomingRefused(refused_limit(&error))
                 }
                 SwarmEvent::Behaviour(BehaviourEvent::Identify(event)) => {
                     log_identify(&event);
@@ -3297,6 +3393,17 @@ impl Running {
         self.cmds.unbounded_send(Cmd::Dial(addr.into())).unwrap();
     }
 
+    fn dial_peer(&self, opts: DialOpts) {
+        self.cmds.unbounded_send(Cmd::Dial(opts)).unwrap();
+    }
+
+    /// QUIC first. TCP is dialed only after that handshake fails.
+    fn dial_steps(&self, peer: PeerId, addrs: Vec<Multiaddr>) {
+        self.cmds
+            .unbounded_send(Cmd::Steps(DialSteps::new(peer, addrs)))
+            .unwrap();
+    }
+
     fn redial(&self, peer: PeerId, addr: Multiaddr) {
         let opts = DialOpts::peer_id(peer)
             .addresses(vec![addr])
@@ -3339,6 +3446,19 @@ impl Running {
     }
 }
 
+/// The limit a behaviour quoted when it refused an inbound connection.
+fn refused_limit(error: &ListenError) -> Option<u32> {
+    let ListenError::Denied { cause } = error else {
+        return None;
+    };
+    if let Some(exceeded) = cause.downcast_ref::<Exceeded>() {
+        return Some(Exceeded::limit(exceeded));
+    }
+    cause
+        .downcast_ref::<crate::peer_caps::CapExceeded>()
+        .map(crate::peer_caps::CapExceeded::limit)
+}
+
 fn metrics_text(registry: &Registry) -> String {
     let mut text = String::new();
     encode(&mut text, registry).unwrap();
@@ -3346,13 +3466,19 @@ fn metrics_text(registry: &Registry) -> String {
 }
 
 #[test]
-fn default_config_listens_on_tcp_9000() {
+fn default_config_listens_on_tcp_and_quic() {
     let (_, metrics) = registered();
     let cfg = SwarmConfig::new(MuxerBudget::with_defaults(&metrics));
     assert_eq!(DEFAULT_TCP_PORT, 9000);
+    assert_eq!(DEFAULT_QUIC_PORT, 9001);
     assert_eq!(
         cfg.listen_addrs,
-        vec!["/ip4/0.0.0.0/tcp/9000".parse::<Multiaddr>().unwrap()]
+        vec![
+            "/ip4/0.0.0.0/tcp/9000".parse::<Multiaddr>().unwrap(),
+            "/ip4/0.0.0.0/udp/9001/quic-v1"
+                .parse::<Multiaddr>()
+                .unwrap(),
+        ]
     );
 }
 
@@ -3524,15 +3650,15 @@ async fn build_swarm_takes_any_preset() {
 async fn peer_counts_follow_direction() {
     let (registry, metrics, cfg) = probe_config();
     let mut ours = start_probe(&cfg, metrics.clone()).await;
-    assert_eq!(metrics.peers(Direction::Inbound), 0);
-    assert_eq!(metrics.peers(Direction::Outbound), 0);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 0);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
     let text = metrics_text(&registry);
     assert!(
-        text.contains("p2p_peers{direction=\"inbound\"} 0"),
+        text.contains("p2p_peers{direction=\"inbound\",transport=\"tcp\"} 0"),
         "{text}"
     );
     assert!(
-        text.contains("p2p_peers{direction=\"outbound\"} 0"),
+        text.contains("p2p_peers{direction=\"outbound\",transport=\"tcp\"} 0"),
         "{text}"
     );
 
@@ -3546,8 +3672,8 @@ async fn peer_counts_follow_direction() {
     inbound.dial(ours.addr.clone()).unwrap();
     let _inbound = run(inbound, no_event);
     assert!(!ours.established(inbound_peer).await);
-    assert_eq!(metrics.peers(Direction::Inbound), 1);
-    assert_eq!(metrics.peers(Direction::Outbound), 0);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
 
     // Outbound: we dial a peer.
     let outbound = peer_swarm(
@@ -3559,25 +3685,25 @@ async fn peer_counts_follow_direction() {
     let (_outbound, addr) = listen(outbound, no_event).await;
     ours.dial(addr);
     assert!(ours.established(outbound_peer).await);
-    assert_eq!(metrics.peers(Direction::Inbound), 1);
-    assert_eq!(metrics.peers(Direction::Outbound), 1);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 1);
     let text = metrics_text(&registry);
     assert!(
-        text.contains("p2p_peers{direction=\"inbound\"} 1"),
+        text.contains("p2p_peers{direction=\"inbound\",transport=\"tcp\"} 1"),
         "{text}"
     );
     assert!(
-        text.contains("p2p_peers{direction=\"outbound\"} 1"),
+        text.contains("p2p_peers{direction=\"outbound\",transport=\"tcp\"} 1"),
         "{text}"
     );
 
     ours.disconnect(inbound_peer);
     ours.closed(inbound_peer).await;
-    assert_eq!(metrics.peers(Direction::Inbound), 0);
-    assert_eq!(metrics.peers(Direction::Outbound), 1);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 0);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 1);
     ours.disconnect(outbound_peer);
     ours.closed(outbound_peer).await;
-    assert_eq!(metrics.peers(Direction::Outbound), 0);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
 }
 
 #[tokio::test]
@@ -3633,14 +3759,14 @@ async fn second_connection_same_peer_refused() {
     }
     assert_eq!(established, 1);
     assert_eq!(refused, vec![Some(1)]);
-    assert_eq!(metrics.peers(Direction::Inbound), 1);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
 
     // Our own second dial to the peer is refused the same way, and counted.
     ours.redial(peer, theirs_addr);
     let error = ours.dial_failed().await;
     assert!(error.contains("connection limit"), "{error}");
     assert_eq!(metrics.dial_failures(DialFailure::Denied), 1);
-    assert_eq!(metrics.peers(Direction::Outbound), 0);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
     let text = metrics_text(&registry);
     assert!(
         text.contains("p2p_dial_failures_total{reason=\"denied\"} 1"),
@@ -3705,7 +3831,7 @@ async fn security_mismatch_fails() {
     let error = ours.dial_failed().await;
     assert!(error.contains("negotiation failed"), "{error}");
     assert_eq!(metrics.dial_failures(DialFailure::Negotiation), 1);
-    assert_eq!(metrics.peers(Direction::Outbound), 0);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
     let text = metrics_text(&registry);
     assert!(
         text.contains("p2p_dial_failures_total{reason=\"negotiation\"} 1"),
@@ -3761,24 +3887,256 @@ impl std::fmt::Display for Hidden {
 
 impl std::error::Error for Hidden {}
 
+/// The probe's TCP and QUIC listen addresses. [`Running::addr`] is the TCP one.
+async fn both_listen_addrs(cfg: &SwarmConfig, metrics: PeerMetrics) -> (Running, Multiaddr) {
+    let mut ours = start_probe(cfg, metrics).await;
+    let first = ours.addr.clone();
+    let second = probe_wait(
+        &mut ours.events,
+        "the other listen address",
+        |seen| match seen {
+            Probe::Listening(addr) => Some(addr.clone()),
+            _ => None,
+        },
+    )
+    .await;
+    let (tcp, quic) = if is_quic(&first) {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    assert!(is_quic(&quic), "{quic}");
+    assert!(!is_quic(&tcp), "{tcp}");
+    ours.addr = tcp;
+    (ours, quic)
+}
+
 #[tokio::test]
-async fn quic_listen_address_is_refused() {
-    // TCP only: a QUIC listen address is not one the transport supports.
-    let (_registry, _metrics, mut cfg) = probe_config();
-    let quic: Multiaddr = "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap();
-    cfg.listen_addrs = vec![quic.clone()];
-    let (req_resp, _) = crate::testkit::control(
-        &mut Registry::default(),
-        crate::testkit::control_config(None),
+async fn each_transport_has_a_peer_each_way() {
+    let (registry, metrics, mut cfg) = probe_config();
+    cfg.listen_addrs = vec![loopback(), loopback_quic()];
+    let (mut ours, quic_listen) = both_listen_addrs(&cfg, metrics.clone()).await;
+
+    let mut inbound_tcp = peer_swarm(
+        Offer::YamuxThenMplex,
+        Negotiated::default(),
+        dummy::Behaviour,
     );
-    match build_swarm(Keypair::generate_secp256k1(), &cfg, req_resp) {
-        Err(BuildError::Listen {
-            addr,
-            source: TransportError::MultiaddrNotSupported(_),
-        }) => assert_eq!(addr, quic),
-        Err(e) => panic!("{e}"),
-        Ok(_) => panic!("listening on {quic}"),
+    let inbound_tcp_peer = *inbound_tcp.local_peer_id();
+    inbound_tcp.dial(ours.addr.clone()).unwrap();
+    let _inbound_tcp = run(inbound_tcp, no_event);
+    assert!(!ours.established(inbound_tcp_peer).await);
+
+    let mut inbound_quic = quic_swarm(dummy::Behaviour);
+    let inbound_quic_peer = *inbound_quic.local_peer_id();
+    inbound_quic.dial(quic_listen.clone()).unwrap();
+    let _inbound_quic = run(inbound_quic, no_event);
+    assert!(!ours.established(inbound_quic_peer).await);
+
+    let outbound_tcp = peer_swarm(
+        Offer::YamuxThenMplex,
+        Negotiated::default(),
+        dummy::Behaviour,
+    );
+    let outbound_tcp_peer = *outbound_tcp.local_peer_id();
+    let (_outbound_tcp, tcp_addr) = listen(outbound_tcp, no_event).await;
+    ours.dial(tcp_addr);
+    assert!(ours.established(outbound_tcp_peer).await);
+
+    let outbound_quic = quic_swarm(dummy::Behaviour);
+    let outbound_quic_peer = *outbound_quic.local_peer_id();
+    let (_outbound_quic, quic_addr) = listen_at(outbound_quic, loopback_quic(), no_event).await;
+    ours.dial(quic_addr);
+    assert!(ours.established(outbound_quic_peer).await);
+
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Quic), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Quic), 1);
+    let text = metrics_text(&registry);
+    for (direction, transport) in [
+        ("inbound", "tcp"),
+        ("inbound", "quic"),
+        ("outbound", "tcp"),
+        ("outbound", "quic"),
+    ] {
+        let line = format!("p2p_peers{{direction=\"{direction}\",transport=\"{transport}\"}} 1");
+        assert!(text.contains(&line), "{line}:\n{text}");
     }
+}
+
+/// A peer reachable on both transports is dialed on QUIC, and TCP is not opened beside it.
+#[tokio::test]
+async fn a_peer_on_both_transports_is_dialed_on_quic() {
+    let (_registry, metrics, cfg) = probe_config();
+    let mut ours = start_probe(&cfg, metrics.clone()).await;
+    let mut peer = tcp_and_quic_swarm(dummy::Behaviour);
+    let id = *peer.local_peer_id();
+    peer.listen_on(loopback()).unwrap();
+    peer.listen_on(loopback_quic()).unwrap();
+    let mut rx = run(peer, no_event);
+    let mut tcp = None;
+    let mut quic = None;
+    while tcp.is_none() || quic.is_none() {
+        let addr = wait_for(&mut rx, "a listen address", |seen| match seen {
+            Seen::Listening(addr) => Some(addr),
+            _ => None,
+        })
+        .await;
+        if is_quic(&addr) {
+            quic = Some(addr);
+        } else {
+            tcp = Some(addr);
+        }
+    }
+    let tcp = tcp.unwrap();
+    ours.dial_steps(id, vec![tcp.clone(), quic.unwrap()]);
+    assert!(ours.established(id).await);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Quic), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
+    assert_eq!(metrics.dial_failures(DialFailure::Denied), 0);
+    // The QUIC connection counts toward the one connection this peer may have.
+    ours.dial_peer(
+        DialOpts::peer_id(id)
+            .addresses(vec![tcp])
+            .condition(PeerCondition::Always)
+            .build(),
+    );
+    let error = ours.dial_failed().await;
+    assert!(error.contains("connection limit"), "{error}");
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
+    assert_eq!(metrics.dial_failures(DialFailure::Denied), 1);
+}
+
+/// A QUIC handshake that never answers is followed by the peer's TCP address.
+#[tokio::test]
+async fn a_failed_quic_handshake_falls_back_to_tcp() {
+    let (_registry, metrics, mut cfg) = probe_config();
+    cfg.connection_timeout = Duration::from_millis(400);
+    let mut ours = start_probe(&cfg, metrics.clone()).await;
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let quic: Multiaddr = format!(
+        "/ip4/127.0.0.1/udp/{}/quic-v1",
+        blackhole.local_addr().unwrap().port()
+    )
+    .parse()
+    .unwrap();
+    let tcp_peer = peer_swarm(
+        Offer::YamuxThenMplex,
+        Negotiated::default(),
+        dummy::Behaviour,
+    );
+    let id = *tcp_peer.local_peer_id();
+    let (_tcp, tcp_addr) = listen(tcp_peer, no_event).await;
+    let started = std::time::Instant::now();
+    ours.dial_steps(id, vec![tcp_addr, quic]);
+    assert!(ours.established(id).await);
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "TCP was dialed before the QUIC handshake could fail"
+    );
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Quic), 0);
+    // The failed QUIC dial is its own attempt, so it counts. The TCP dial then connects.
+    assert_eq!(metrics.dial_failures(DialFailure::Timeout), 1);
+    drop(blackhole);
+}
+
+/// QUIC is one dial and TCP is the next, and a success drops the TCP dial.
+#[test]
+fn a_failed_quic_dial_is_followed_by_tcp() {
+    let peer = PeerId::random();
+    let tcp: Multiaddr = "/ip4/10.0.0.2/tcp/9000".parse().unwrap();
+    let quic: Multiaddr = "/ip4/10.0.0.2/udp/9001/quic-v1".parse().unwrap();
+    assert_eq!(
+        dial_batches(vec![tcp.clone(), quic.clone()]),
+        vec![vec![quic.clone()], vec![tcp.clone()]]
+    );
+    assert_eq!(dial_batches(vec![tcp.clone()]), vec![vec![tcp.clone()]]);
+    let mut fallbacks = Fallback::new();
+    assert!(fallbacks
+        .begin(DialSteps::new(peer, vec![tcp.clone(), quic.clone()]))
+        .is_some());
+    assert!(fallbacks.pending(peer));
+    fallbacks.established(peer);
+    assert!(!fallbacks.pending(peer));
+    assert!(fallbacks.failed(peer).is_none());
+
+    assert!(fallbacks
+        .begin(DialSteps::new(peer, vec![tcp, quic]))
+        .is_some());
+    assert!(fallbacks.failed(peer).is_some());
+    assert!(!fallbacks.pending(peer), "the last transport is in flight");
+    assert!(fallbacks.failed(peer).is_none());
+}
+
+/// The inbound cap and the per-IP cap count a QUIC connection with the TCP ones.
+#[tokio::test]
+async fn both_transports_share_the_inbound_caps() {
+    let (_registry, metrics, mut cfg) = probe_config();
+    cfg.caps.max_established_incoming = 1;
+    cfg.listen_addrs = vec![loopback(), loopback_quic()];
+    let (mut ours, quic_listen) = both_listen_addrs(&cfg, metrics.clone()).await;
+
+    let mut tcp = peer_swarm(
+        Offer::YamuxThenMplex,
+        Negotiated::default(),
+        dummy::Behaviour,
+    );
+    let tcp_peer = *tcp.local_peer_id();
+    tcp.dial(ours.addr.clone()).unwrap();
+    let _tcp = run(tcp, no_event);
+    assert!(!ours.established(tcp_peer).await);
+
+    let mut quic = quic_swarm(dummy::Behaviour);
+    quic.dial(quic_listen).unwrap();
+    let _quic = run(quic, no_event);
+    let limit = probe_wait(
+        &mut ours.events,
+        "the QUIC inbound to be refused",
+        |seen| match seen {
+            Probe::IncomingRefused(limit) => Some(*limit),
+            _ => None,
+        },
+    )
+    .await;
+    assert_eq!(limit, Some(1));
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Quic), 0);
+
+    let (_registry, metrics, mut cfg) = probe_config();
+    cfg.caps.max_established_incoming_per_ip = 1;
+    cfg.listen_addrs = vec![loopback(), loopback_quic()];
+    let (mut ours, quic_listen) = both_listen_addrs(&cfg, metrics.clone()).await;
+    let mut tcp = peer_swarm(
+        Offer::YamuxThenMplex,
+        Negotiated::default(),
+        dummy::Behaviour,
+    );
+    let tcp_peer = *tcp.local_peer_id();
+    tcp.dial(ours.addr.clone()).unwrap();
+    let _tcp = run(tcp, no_event);
+    assert!(!ours.established(tcp_peer).await);
+    let mut quic = quic_swarm(dummy::Behaviour);
+    quic.dial(quic_listen).unwrap();
+    let _quic = run(quic, no_event);
+    let limit = probe_wait(&mut ours.events, "the per-IP cap", |seen| match seen {
+        Probe::IncomingRefused(limit) => Some(*limit),
+        _ => None,
+    })
+    .await;
+    assert_eq!(limit, Some(1));
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Quic), 0);
+}
+
+/// Kurtosis against QUIC-capable Lighthouse peers. This host has no such devnet.
+#[tokio::test]
+#[ignore = "needs a Kurtosis devnet with QUIC-capable Lighthouse peers (RVC_QUIC_MATRIX)"]
+async fn matrix() {
+    let _facts = std::env::var("RVC_QUIC_MATRIX").expect(
+        "RVC_QUIC_MATRIX names the Kurtosis devnet; this host has none, so the test stays ignored",
+    );
+    panic!("dialling Lighthouse peers in Kurtosis is not run from this checkout");
 }
 
 /// A listen error names its cause: libp2p's `TransportError::Other` prints nothing of its own,
@@ -4111,8 +4469,8 @@ async fn established_caps_refuse_extra_connections() {
     let error = ours.dial_failed().await;
     assert!(error.contains("connection limit"), "{error}");
     assert_eq!(metrics.dial_failures(DialFailure::Denied), 1);
-    assert_eq!(metrics.peers(Direction::Inbound), 1);
-    assert_eq!(metrics.peers(Direction::Outbound), 0);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 0);
 }
 
 #[test]

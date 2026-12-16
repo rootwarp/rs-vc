@@ -252,7 +252,7 @@ cl-sync = 994
 [p2p]
 chain_uid = 990                         # the UID of ethswarm-chain
 discv5_uid = 992                        # the UID of ethswarm-discv5
-# listen = ["/ip4/0.0.0.0/tcp/9000"]
+# listen = ["/ip4/0.0.0.0/tcp/9000", "/ip4/0.0.0.0/udp/9001/quic-v1"]
 # chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"
 # discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"
 # gossip_topics = "/etc/ethswarm/gossip-topics.toml"   (read only if root owns it)

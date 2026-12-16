@@ -1138,6 +1138,7 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             tcp_port: port,
             udp_port: port,
+            quic_port: crate::enr::DEFAULT_QUIC_PORT,
         };
         build_local_enr(key, fork, 4, &addr).unwrap()
     }
@@ -2050,6 +2051,7 @@ mod tests {
             ip: Ipv4Addr::new(192, 0, 2, 1),
             tcp_port: 9000,
             udp_port: 9000,
+            quic_port: crate::enr::DEFAULT_QUIC_PORT,
         };
         let far = build_local_enr(&key, &ours, 4, &remote).unwrap();
         let far_id = far.node_id();

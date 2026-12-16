@@ -34,7 +34,7 @@
 //!   `data_column_sidecar_*` message, and they go to cl-chain's `GossipService/Validate`, from
 //!   which cl-chain stores its custody columns. Every message is reported IGNORE before that,
 //!   so cl-chain's verdicts change nothing.
-//! - **The owner loop** ([`Owner`]): `p2p_peers{direction}` and `p2p_dial_failures_total`
+//! - **The owner loop** ([`Owner`]): `p2p_peers{direction,transport}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
 //! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`,
@@ -75,7 +75,7 @@ use crate::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_RE
 use crate::rpc::columns::ChainColumns;
 use crate::rpc::inbound::{MetaDataSource as _, SharedMetaData, StatusSource};
 use crate::rpc::limits::{RpcLimits, MAX_COLUMN_RESPONSE_BYTES};
-use crate::transport::PeerMetrics;
+use crate::transport::{DialSteps, Fallback, PeerMetrics};
 use config::P2pSettings;
 use consensus_types::das::{
     custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
@@ -89,9 +89,8 @@ use ipc::frame::Inbound;
 use ipc::hello::{NetworkHello, Preset};
 use ipc::Link;
 use libp2p::identity::Keypair;
-use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{identify, Swarm};
+use libp2p::{identify, PeerId, Swarm};
 use pb::gossip_service_client::GossipServiceClient;
 use std::path::Path;
 use std::sync::Arc;
@@ -612,6 +611,7 @@ pub async fn serve<E: EthSpec>(
         attnets,
         node,
         groups,
+        fallbacks: Fallback::new(),
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
@@ -794,6 +794,8 @@ pub struct Owner<E: EthSpec> {
     node: U256,
     /// The custody group count of our MetaData: each body must name as many groups.
     groups: u64,
+    /// TCP addresses to dial after a peer's QUIC dial fails.
+    fallbacks: Fallback,
 }
 
 impl<E: EthSpec> Owner<E> {
@@ -899,7 +901,12 @@ impl<E: EthSpec> Owner<E> {
         match event {
             SwarmEvent::ConnectionEstablished {
                 peer_id, endpoint, ..
-            } => self.dialer.connected(peer_id, endpoint.is_dialer()),
+            } => {
+                if endpoint.is_dialer() {
+                    self.fallbacks.established(peer_id);
+                }
+                self.dialer.connected(peer_id, endpoint.is_dialer());
+            }
             SwarmEvent::ConnectionClosed {
                 peer_id,
                 num_established: 0,
@@ -911,7 +918,7 @@ impl<E: EthSpec> Owner<E> {
             SwarmEvent::OutgoingConnectionError {
                 peer_id: Some(peer),
                 ..
-            } => self.dialer.failed(&peer),
+            } => self.after_failure(peer),
             SwarmEvent::NewListenAddr { address, .. } => {
                 tracing::info!(%address, "listening");
             }
@@ -972,15 +979,41 @@ impl<E: EthSpec> Owner<E> {
     }
 
     /// Dials the peers the dialer says are due, once we have a Status.
+    ///
+    /// QUIC is dialed first. Its TCP addresses stay in [`Fallback`] and are dialed only if that
+    /// handshake fails ([`Self::after_failure`]).
     fn dial(&mut self) {
         if self.status.status().is_none() {
             return;
         }
         for (peer, addrs) in self.dialer.due(tokio::time::Instant::now()) {
-            let opts = DialOpts::peer_id(peer).addresses(addrs).build();
-            if let Err(e) = self.swarm.dial(opts) {
-                self.peer_metrics.observe_dial_error(&e);
+            self.spawn(DialSteps::new(peer, addrs));
+        }
+    }
+
+    /// Starts the first transport of `steps`. An immediate refusal tries the next transport.
+    fn spawn(&mut self, steps: DialSteps) {
+        let peer = steps.peer();
+        let Some(opts) = self.fallbacks.begin(steps) else {
+            self.dialer.failed(&peer);
+            return;
+        };
+        if let Err(e) = self.swarm.dial(opts) {
+            self.peer_metrics.observe_dial_error(&e);
+            self.after_failure(peer);
+        }
+    }
+
+    /// A dial of `peer` failed: try its next transport, or count the dial as failed.
+    fn after_failure(&mut self, peer: PeerId) {
+        loop {
+            let Some(opts) = self.fallbacks.failed(peer) else {
                 self.dialer.failed(&peer);
+                return;
+            };
+            match self.swarm.dial(opts) {
+                Ok(()) => return,
+                Err(e) => self.peer_metrics.observe_dial_error(&e),
             }
         }
     }

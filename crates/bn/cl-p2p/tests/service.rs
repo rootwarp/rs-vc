@@ -349,7 +349,7 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     );
     let metrics = scrape(&addr).await;
     for name in [
-        "p2p_peers{direction=\"inbound\"} 0",
+        "p2p_peers{direction=\"inbound\",transport=\"tcp\"} 0",
         "# TYPE p2p_goodbye_received counter",
         "# TYPE mesh_peer_counts gauge",
         "ethswarm_rpc_inflight 0",

@@ -15,7 +15,9 @@
 
 use super::api::hex0x;
 use super::report::Check;
-use cl_discv5::enr::{build_local_enr, fork_id, CombinedKey, Enr, LocalAddr, NodeId};
+use cl_discv5::enr::{
+    build_local_enr, fork_id, CombinedKey, Enr, LocalAddr, NodeId, DEFAULT_QUIC_PORT,
+};
 use cl_discv5::service::{Discovery, DiscoveryConfig, NetworkMode, PeerEvent};
 use consensus_types::das::CUSTODY_REQUIREMENT;
 use p2p_wire::enr::ForkFields;
@@ -85,6 +87,7 @@ pub async fn discover(plan: &DiscoverPlan) -> Check {
         ip,
         tcp_port: plan.listen.port(),
         udp_port: plan.listen.port(),
+        quic_port: DEFAULT_QUIC_PORT,
     };
     let enr = match build_local_enr(&key, &plan.fork, CUSTODY_REQUIREMENT, &addr) {
         Ok(enr) => enr,

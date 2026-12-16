@@ -2,7 +2,7 @@
 //!
 //! ```toml
 //! [p2p]
-//! listen = ["/ip4/0.0.0.0/tcp/9000"]                     # optional, this default
+//! listen = ["/ip4/0.0.0.0/tcp/9000", "/ip4/0.0.0.0/udp/9001/quic-v1"]  # optional, this default
 //! chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"  # optional, this default
 //! chain_uid = 990                                        # the UID of ethswarm-chain
 //! discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"   # optional, this default
@@ -59,8 +59,11 @@ pub const DEFAULT_DISCV5_SOCKET: &str = "/run/ethswarm/cl-discv5/cl-discv5.sock"
 /// The topic list unless `gossip_topics` says otherwise.
 pub const DEFAULT_GOSSIP_TOPICS: &str = "/etc/ethswarm/gossip-topics.toml";
 
-/// Where the swarm listens unless `listen` says otherwise.
-pub const DEFAULT_LISTEN: &str = "/ip4/0.0.0.0/tcp/9000";
+/// The TCP listen address unless `listen` says otherwise.
+pub const DEFAULT_TCP_LISTEN: &str = "/ip4/0.0.0.0/tcp/9000";
+
+/// The QUIC listen address unless `listen` says otherwise.
+pub const DEFAULT_QUIC_LISTEN: &str = "/ip4/0.0.0.0/udp/9001/quic-v1";
 
 /// The most peers the dialer keeps: the outbound slots of the connection caps
 /// (`ConnectionCaps::max_established` less `max_established_incoming`), which inbound peers
@@ -185,7 +188,12 @@ impl P2pSettings {
         };
         let listen = raw
             .listen
-            .unwrap_or_else(|| vec![DEFAULT_LISTEN.to_owned()])
+            .unwrap_or_else(|| {
+                vec![
+                    DEFAULT_TCP_LISTEN.to_owned(),
+                    DEFAULT_QUIC_LISTEN.to_owned(),
+                ]
+            })
             .iter()
             .map(|a| a.parse::<Multiaddr>())
             .collect::<Result<Vec<_>, _>>()
@@ -350,7 +358,13 @@ mod tests {
     fn the_defaults() {
         let t = topics(TOPICS);
         let s = settings("", &t).unwrap();
-        assert_eq!(s.listen, [DEFAULT_LISTEN.parse::<Multiaddr>().unwrap()]);
+        assert_eq!(
+            s.listen,
+            [
+                DEFAULT_TCP_LISTEN.parse::<Multiaddr>().unwrap(),
+                DEFAULT_QUIC_LISTEN.parse::<Multiaddr>().unwrap(),
+            ]
+        );
         assert_eq!(s.chain_socket, Path::new(DEFAULT_CHAIN_SOCKET));
         assert_eq!(s.discv5_socket, Path::new(DEFAULT_DISCV5_SOCKET));
         assert_eq!((s.chain_uid, s.discv5_uid), (990, 992));

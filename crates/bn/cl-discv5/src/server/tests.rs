@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use crate::enr::{build_local_enr, CombinedKey, LocalAddr};
+use crate::enr::{build_local_enr, quic4, CombinedKey, Enr, LocalAddr, DEFAULT_QUIC_PORT};
 use crate::service::ServiceError;
 use crate::subnet_query::SubnetQuery;
 use ethswarm_proto::common::ErrorCode;
@@ -29,6 +29,7 @@ fn signed(key: &CombinedKey, ip: Ipv4Addr, tcp: u16, attnets: Option<u64>) -> En
         ip,
         tcp_port: tcp,
         udp_port: 9000,
+        quic_port: DEFAULT_QUIC_PORT,
     };
     let mut enr = build_local_enr(key, &fork(), 4, &addr).unwrap();
     if let Some(attnets) = attnets {
@@ -49,20 +50,53 @@ fn base58btc_matches_its_vectors() {
     );
 }
 
-/// A candidate is the record, its peer ID, its TCP address, `cgc` and `nfd`; a record without a
-/// TCP address is none. (devnet-probe checks the peer ID against libp2p's own.)
+/// A candidate is the record, its peer ID, its QUIC address then its TCP address, `cgc` and
+/// `nfd`. QUIC is what cl-p2p dials first. A record with no IP is none. (devnet-probe checks
+/// the peer ID against libp2p's own.)
 #[test]
 fn a_candidate_carries_what_cl_p2p_dials() {
     let enr = record(Ipv4Addr::new(10, 0, 0, 2), 9001);
     let c = candidate(&enr).unwrap();
     assert!(c.peer_id.starts_with("16Uiu2"), "{}", c.peer_id);
     assert_eq!(c.peer_id.len(), 53);
-    assert_eq!(c.multiaddrs, ["/ip4/10.0.0.2/tcp/9001"]);
+    assert_eq!(
+        c.multiaddrs,
+        ["/ip4/10.0.0.2/udp/9001/quic-v1", "/ip4/10.0.0.2/tcp/9001",]
+    );
+    assert_eq!(quic4(&enr), Some(DEFAULT_QUIC_PORT));
     assert_eq!(c.custody_group_count, 4);
     assert_eq!(c.next_fork_digest, fork().nfd.to_vec());
     assert_eq!(c.enr.unwrap().text, enr.to_base64());
     // No IP in the record (unspecified): nothing to dial.
     assert!(candidate(&record(Ipv4Addr::UNSPECIFIED, 9001)).is_none());
+}
+
+/// A record that names only QUIC is still a candidate, and an IPv6 `quic6` address leads.
+#[test]
+fn a_quic_only_record_and_quic6_are_dialable() {
+    let key = CombinedKey::generate_secp256k1();
+    let v4 = Enr::builder()
+        .ip4(Ipv4Addr::new(10, 0, 0, 2))
+        .add_value(crate::enr::QUIC_KEY, &9001_u16)
+        .build(&key)
+        .unwrap();
+    assert_eq!(
+        candidate(&v4).unwrap().multiaddrs,
+        ["/ip4/10.0.0.2/udp/9001/quic-v1"]
+    );
+    let v6 = Enr::builder()
+        .ip6("2001:db8::2".parse().unwrap())
+        .tcp6(9000)
+        .add_value(crate::enr::QUIC6_KEY, &9001_u16)
+        .build(&key)
+        .unwrap();
+    assert_eq!(
+        candidate(&v6).unwrap().multiaddrs,
+        [
+            "/ip6/2001:db8::2/udp/9001/quic-v1",
+            "/ip6/2001:db8::2/tcp/9000",
+        ]
+    );
 }
 
 /// A fixed table and local record; a lookup finds the table, or fails while `fail` is set.

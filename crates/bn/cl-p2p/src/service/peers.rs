@@ -2,11 +2,12 @@
 //! [`watch_peers`]) and the static peers of the config, through the [`Dialer`].
 //!
 //! - **Candidates** ([`Candidate::from_wire`]): a `PeerCandidate` with a peer ID and at least
-//!   one `/ip4|ip6/<addr>/tcp/<port>` address that passes the IP rule of the `mode`
-//!   (`p2p_wire::ip::ip_rule`, the rule of cl-discv5's routing table). A candidate without them
-//!   cannot be dialled and is dropped. cl-discv5 sends only records on our fork digest that pass
-//!   its IP rules, but cl-p2p does not trust that: the rule is applied again before each dial.
-//!   Noise proves the peer ID at the dial.
+//!   one `/ip4|ip6/<addr>/udp/<port>/quic-v1` or `/ip4|ip6/<addr>/tcp/<port>` address that
+//!   passes the IP rule of the `mode` (`p2p_wire::ip::ip_rule`, the rule of cl-discv5's routing
+//!   table). QUIC addresses are kept first. A candidate without them cannot be dialled and is
+//!   dropped. cl-discv5 sends only records on our fork digest that pass its IP rules, but
+//!   cl-p2p does not trust that: the rule is applied again before each dial. Noise proves the
+//!   peer ID at the dial.
 //! - **The stream** ([`watch_peers`]): connected to cl-discv5's socket with the peer check (its
 //!   server must run as cl-discv5's UID), our hello in the request, read through the contract
 //!   layer. When it ends or fails, it is opened again after a backoff (1 s, doubled to 30 s,
@@ -71,7 +72,7 @@ pub const REDIAL_AFTER: Duration = Duration::from_secs(60);
 /// How many addresses of one candidate are kept.
 pub const MAX_ADDRS: usize = 4;
 
-/// A peer to dial: its ID and its TCP addresses, without `/p2p`.
+/// A peer to dial: its ID and its QUIC and TCP addresses, without `/p2p`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// The peer ID that Noise must prove.
@@ -81,39 +82,49 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// The candidate of a `PeerCandidate`, with only its TCP addresses that pass the IP rule
-    /// of `mode`; `None` without a peer ID or such an address.
+    /// The candidate of a `PeerCandidate`, with its QUIC and TCP addresses that pass the IP
+    /// rule of `mode`, QUIC first, at most [`MAX_ADDRS`]; `None` without a peer ID or such an
+    /// address.
     #[must_use]
     pub fn from_wire(wire: &pb::PeerCandidate, mode: NetworkMode) -> Option<Self> {
         let peer: PeerId = wire.peer_id.parse().ok()?;
         let allowed = ip_rule(mode);
-        let addrs: Vec<Multiaddr> = wire
-            .multiaddrs
-            .iter()
-            .filter_map(|a| a.parse::<Multiaddr>().ok())
-            .filter(|a| tcp_ip(a).is_some_and(allowed))
-            .take(MAX_ADDRS)
-            .collect();
+        let addrs: Vec<Multiaddr> = crate::transport::order_dials(
+            wire.multiaddrs
+                .iter()
+                .filter_map(|a| a.parse::<Multiaddr>().ok())
+                .filter(|a| dial_ip(a).is_some_and(allowed))
+                .collect(),
+        )
+        .into_iter()
+        .take(MAX_ADDRS)
+        .collect();
         (!addrs.is_empty()).then_some(Self { peer, addrs })
     }
 }
 
-/// The IP of `/ip4|ip6/<addr>/tcp/<port>` (and nothing else), if the address can be dialled.
-fn tcp_ip(addr: &Multiaddr) -> Option<IpAddr> {
+/// The IP of a dialable `/ip4|ip6/<addr>/tcp/<port>` or `/udp/<port>/quic-v1` address.
+fn dial_ip(addr: &Multiaddr) -> Option<IpAddr> {
     let parts: Vec<Protocol<'_>> = addr.iter().collect();
     match parts.as_slice() {
-        [Protocol::Ip4(ip), Protocol::Tcp(port)]
-            if *port != 0 && !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast() =>
-        {
+        [Protocol::Ip4(ip), Protocol::Tcp(port)] if dialable_v4(ip, *port) => Some(IpAddr::V4(*ip)),
+        [Protocol::Ip6(ip), Protocol::Tcp(port)] if dialable_v6(ip, *port) => Some(IpAddr::V6(*ip)),
+        [Protocol::Ip4(ip), Protocol::Udp(port), Protocol::QuicV1] if dialable_v4(ip, *port) => {
             Some(IpAddr::V4(*ip))
         }
-        [Protocol::Ip6(ip), Protocol::Tcp(port)]
-            if *port != 0 && !ip.is_unspecified() && !ip.is_multicast() =>
-        {
+        [Protocol::Ip6(ip), Protocol::Udp(port), Protocol::QuicV1] if dialable_v6(ip, *port) => {
             Some(IpAddr::V6(*ip))
         }
         _ => None,
     }
+}
+
+fn dialable_v4(ip: &std::net::Ipv4Addr, port: u16) -> bool {
+    port != 0 && !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+}
+
+fn dialable_v6(ip: &std::net::Ipv6Addr, port: u16) -> bool {
+    port != 0 && !ip.is_unspecified() && !ip.is_multicast()
 }
 
 /// A remembered candidate.
@@ -494,9 +505,7 @@ async fn read_stream(
             .as_ref()
             .and_then(|c| Candidate::from_wire(c, discv5.mode))
         else {
-            tracing::debug!(
-                "a peer candidate without a peer ID or an allowed TCP address: dropped"
-            );
+            tracing::debug!("a peer candidate without a peer ID or an allowed address: dropped");
             continue;
         };
         got += 1;
@@ -550,6 +559,34 @@ mod tests {
         let devnet = |w: &pb::PeerCandidate| Candidate::from_wire(w, NetworkMode::Devnet);
         assert!(devnet(&wire("x", &["/ip4/10.0.0.2/tcp/9000"])).is_none());
         assert!(devnet(&wire(&p.to_string(), &["/ip4/10.0.0.2/udp/9"])).is_none());
+        // QUIC before TCP, including when the record lists TCP first. A bare UDP port is not a dial.
+        let quic = devnet(&wire(
+            &p.to_string(),
+            &[
+                "/ip4/10.0.0.2/tcp/9000",
+                "/ip4/10.0.0.2/udp/9001/quic-v1",
+                "/ip6/fd00::2/udp/9001/quic-v1",
+                "/ip4/10.0.0.3/udp/9001/quic",
+            ],
+        ))
+        .unwrap();
+        let quic_addrs: Vec<String> = quic.addrs.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            quic_addrs,
+            [
+                "/ip4/10.0.0.2/udp/9001/quic-v1",
+                "/ip6/fd00::2/udp/9001/quic-v1",
+                "/ip4/10.0.0.2/tcp/9000",
+            ]
+        );
+        let only = devnet(&wire(&p.to_string(), &["/ip4/10.0.0.2/udp/9001/quic-v1"])).unwrap();
+        assert_eq!(
+            only.addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["/ip4/10.0.0.2/udp/9001/quic-v1"]
+        );
     }
 
     /// The addresses of a candidate pass the IP rule of the network mode, as cl-discv5's

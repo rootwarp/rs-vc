@@ -28,6 +28,16 @@ pub use enr::{CombinedKey, CombinedPublicKey, NodeId};
 /// client defaults to it).
 pub const DEFAULT_PORT: u16 = 9000;
 
+/// The ENR key of the IPv4 QUIC port (`phase0/p2p-interface.md`).
+pub const QUIC_KEY: &str = "quic";
+
+/// The ENR key of the IPv6 QUIC port. Read from a remote record. The local record is IPv4, so
+/// it is never written.
+pub const QUIC6_KEY: &str = "quic6";
+
+/// The default QUIC port: UDP 9001, beside TCP [`DEFAULT_PORT`].
+pub const DEFAULT_QUIC_PORT: u16 = 9001;
+
 /// The addresses the local record advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalAddr {
@@ -38,15 +48,18 @@ pub struct LocalAddr {
     pub tcp_port: u16,
     /// The discv5 UDP port (`udp`).
     pub udp_port: u16,
+    /// The QUIC port (`quic`), carried on UDP.
+    pub quic_port: u16,
 }
 
 impl LocalAddr {
-    /// `ip` on [`DEFAULT_PORT`] for both TCP and UDP.
+    /// `ip` on [`DEFAULT_PORT`] for TCP and UDP, and [`DEFAULT_QUIC_PORT`] for QUIC.
     pub const fn new(ip: Ipv4Addr) -> Self {
         Self {
             ip,
             tcp_port: DEFAULT_PORT,
             udp_port: DEFAULT_PORT,
+            quic_port: DEFAULT_QUIC_PORT,
         }
     }
 }
@@ -79,7 +92,8 @@ pub fn signing_key(mut secret: node_key::NodeKeySecret) -> Result<CombinedKey, K
         .map_err(|_| KeyError::NotSecp256k1)
 }
 
-/// The signed local record: `ip` (unless unspecified), `tcp`, `udp`, `eth2`, `cgc` and `nfd`.
+/// The signed local record: `ip` (unless unspecified), `tcp`, `udp`, `quic`, `eth2`, `cgc` and
+/// `nfd`.
 pub fn build_local_enr(
     key: &CombinedKey,
     fork: &ForkFields,
@@ -93,6 +107,7 @@ pub fn build_local_enr(
     builder
         .tcp4(addr.tcp_port)
         .udp4(addr.udp_port)
+        .add_value(QUIC_KEY, &addr.quic_port)
         .add_value(ETH2_KEY, &Bytes::from(fork.eth2.to_bytes().to_vec()))
         .add_value(CGC_KEY, &Bytes::from(encode_cgc(custody_group_count)))
         .add_value(NFD_KEY, &Bytes::from(fork.nfd.to_vec()))
@@ -164,6 +179,18 @@ fn set_value(
         .map_err(|e| BuildError::Enr(e.to_string()))?;
     *enr = updated;
     Ok(true)
+}
+
+/// The IPv4 QUIC port of `enr`, if the `quic` key decodes as a port.
+#[must_use]
+pub fn quic4(enr: &Enr) -> Option<u16> {
+    enr.get_decodable(QUIC_KEY).and_then(Result::ok)
+}
+
+/// The IPv6 QUIC port of `enr`, if the `quic6` key decodes as a port.
+#[must_use]
+pub fn quic6(enr: &Enr) -> Option<u16> {
+    enr.get_decodable(QUIC6_KEY).and_then(Result::ok)
 }
 
 /// Whether the record holds exactly `want` under `key`.
@@ -318,11 +345,13 @@ mod tests {
             ip: Ipv4Addr::new(192, 0, 2, 7),
             tcp_port: 9000,
             udp_port: 9001,
+            quic_port: 9100,
         };
         let enr = build_local_enr(&key, &fields, 4, &addr).unwrap();
         assert_eq!(enr.ip4(), Some(addr.ip));
         assert_eq!(enr.tcp4(), Some(9000));
         assert_eq!(enr.udp4(), Some(9001));
+        assert_eq!(quic4(&enr), Some(9100));
 
         let want = EnrFields {
             eth2: fields.eth2,
@@ -343,6 +372,29 @@ mod tests {
         assert_eq!(raw(&enr, "eth2"), fields.eth2.to_bytes().to_vec());
         assert_eq!(raw(&enr, "cgc"), vec![0x04]);
         assert_eq!(raw(&enr, "nfd"), fields.nfd.to_vec());
+    }
+
+    /// The local record advertises `quic`, and the enr crate encodes that port as it encodes `tcp`.
+    #[test]
+    fn quic_port_advertised() {
+        let key = CombinedKey::generate_secp256k1();
+        let fields = sepolia_fields(274_175);
+        let same = LocalAddr {
+            ip: Ipv4Addr::new(192, 0, 2, 7),
+            tcp_port: 9001,
+            udp_port: 9000,
+            quic_port: 9001,
+        };
+        let enr = build_local_enr(&key, &fields, 4, &same).unwrap();
+        assert_eq!(quic4(&enr), Some(DEFAULT_QUIC_PORT));
+        assert_eq!(raw(&enr, QUIC_KEY), raw(&enr, "tcp"));
+        let other = LocalAddr {
+            quic_port: 9002,
+            ..same
+        };
+        let enr = build_local_enr(&key, &fields, 4, &other).unwrap();
+        assert_eq!(quic4(&enr), Some(9002));
+        assert_ne!(raw(&enr, QUIC_KEY), raw(&enr, "tcp"));
     }
 
     fn raw(enr: &Enr, key: &str) -> Vec<u8> {

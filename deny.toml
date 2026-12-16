@@ -192,6 +192,9 @@ skip = [
     { crate = "windows-sys@0.52.0", reason = "ring 0.17 (latest) needs windows-sys 0.52 (Windows only); tokio and mio need 0.61" },
     { crate = "windows-sys@0.61.2", reason = "tokio, mio and rustix need windows-sys below 0.62 (Windows only); polling 3.12 needs 0.101" },
     { crate = "windows-link@0.2.1", reason = "windows-sys 0.61 needs it (Windows only); windows-sys 0.101 needs windows-link 0.101" },
+    # ASN.1. libp2p-tls 0.7 depends on yasna 0.6 itself and on rcgen 0.13.2,
+    # which depends on yasna 0.5. The majors do not unify.
+    { crate = "yasna@0.5.2", reason = "rcgen 0.13.2 (libp2p-tls 0.7, rvc, rvc-test-support) needs yasna 0.5; libp2p-tls 0.7 under libp2p-quic needs yasna 0.6" },
 ]
 
 [sources]

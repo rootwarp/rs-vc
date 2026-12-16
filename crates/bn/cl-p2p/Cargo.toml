@@ -56,7 +56,8 @@ tree_hash = { workspace = true }
 # compute_fork_digest and the pinned Sepolia config, for the Status the session sends.
 network-config = { workspace = true }
 # secp256k1: Ethereum node keys are secp256k1 (the peer ID must map to a discv5 node ID).
-libp2p = { workspace = true, features = ["secp256k1"] }
+# quic: QUIC v1 (TLS 1.3) beside TCP, libp2p's own feature at the pinned rev.
+libp2p = { workspace = true, features = ["quic", "secp256k1"] }
 libp2p-mplex = { workspace = true }
 # `p2p_conn_budget_exceeded_total`; the version cl-verify and svc-runtime use, already in the
 # tree through libp2p's `metrics` feature.

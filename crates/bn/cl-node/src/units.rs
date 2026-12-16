@@ -475,6 +475,7 @@ impl Config {
             (Verify, "tcp", 9107, "metrics"),
             (Sync, "tcp", 9108, "metrics"),
             (P2p, "tcp", 9000, "libp2p"),
+            (P2p, "udp", 9001, "quic"),
             (Discv5, "udp", 9000, "discv5"),
             (Api, "tcp", 5052, "Beacon API"),
             (RvcSigner, "tcp", signer_grpc, "gRPC"),

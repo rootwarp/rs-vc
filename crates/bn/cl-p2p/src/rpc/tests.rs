@@ -1716,6 +1716,10 @@ fn unsupported_ids_stay_unregistered() {
         !deviations.contains(by_head),
         "README §Deviations: BeaconBlocksByHead is served, its deviation closed"
     );
+    assert!(
+        !deviations.contains("TCP only"),
+        "README §Deviations: the TCP-only entry is closed"
+    );
 }
 
 /// A peer requesting the [`Unsupported`] protocols, one behaviour each (a behaviour offers all

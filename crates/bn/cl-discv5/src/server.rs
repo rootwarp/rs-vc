@@ -19,10 +19,11 @@
 //!
 //! A candidate ([`candidate`]) carries the record, its libp2p peer ID ([`peer_id_text`]: the
 //! identity multihash of the protobuf-encoded secp256k1 key, base58btc, as libp2p prints it),
-//! its `/ip4|ip6/<addr>/tcp/<port>` addresses, its `cgc` and its `nfd`. A record without a TCP
+//! its QUIC addresses (`/ip4|ip6/<addr>/udp/<port>/quic-v1`, from `quic` and `quic6`) and its
+//! TCP addresses, QUIC first, its `cgc` and its `nfd`. A record with neither a QUIC nor a TCP
 //! address cannot be dialled and is not sent.
 
-use crate::enr::{CombinedPublicKey, Enr, EnrFields, NodeId};
+use crate::enr::{quic4, quic6, CombinedPublicKey, Enr, EnrFields, NodeId};
 use crate::service::{Discovery, ServiceError};
 use crate::subnet_query::{Finder, SlotClock, SubnetQuery, MAX_TARGET};
 use ethswarm_proto::discv5 as pb;
@@ -167,17 +168,27 @@ fn base58btc(bytes: &[u8]) -> String {
     out
 }
 
-/// The candidate of `enr` (see the module docs); `None` without a secp256k1 key or a TCP
-/// address.
+/// The candidate of `enr` (see the module docs); `None` without a secp256k1 key or a dialable
+/// QUIC or TCP address. QUIC addresses come first: cl-p2p dials that one before TCP.
 #[must_use]
 pub fn candidate(enr: &Enr) -> Option<pb::PeerCandidate> {
     let peer_id = peer_id_text(enr)?;
     let mut multiaddrs = Vec::new();
-    if let (Some(ip), Some(port)) = (enr.ip4(), enr.tcp4()) {
-        multiaddrs.push(format!("/ip4/{ip}/tcp/{port}"));
+    if let Some(ip) = enr.ip4() {
+        if let Some(port) = quic4(enr) {
+            multiaddrs.push(format!("/ip4/{ip}/udp/{port}/quic-v1"));
+        }
+        if let Some(port) = enr.tcp4() {
+            multiaddrs.push(format!("/ip4/{ip}/tcp/{port}"));
+        }
     }
-    if let (Some(ip), Some(port)) = (enr.ip6(), enr.tcp6()) {
-        multiaddrs.push(format!("/ip6/{ip}/tcp/{port}"));
+    if let Some(ip) = enr.ip6() {
+        if let Some(port) = quic6(enr) {
+            multiaddrs.push(format!("/ip6/{ip}/udp/{port}/quic-v1"));
+        }
+        if let Some(port) = enr.tcp6() {
+            multiaddrs.push(format!("/ip6/{ip}/tcp/{port}"));
+        }
     }
     if multiaddrs.is_empty() {
         return None;
