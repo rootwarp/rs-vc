@@ -7568,6 +7568,7 @@ dependencies = [
  "bytes",
  "consensus-types",
  "crypto-bls",
+ "crypto-kzg",
  "engine-api",
  "ethereum_ssz",
  "ethswarm-proto",

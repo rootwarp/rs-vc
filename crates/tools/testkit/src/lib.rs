@@ -25,6 +25,8 @@
 //!   loader.
 //! - `checkpoint_server` (feature `checkpoint-server`): loopback checkpoint providers for tests,
 //!   honest or with one fault.
+//! - `da_peers` (feature `da-peers`): in-process data-availability peers. Each one serves
+//!   p2p.v1 `RequestDataColumnsByRoot` and column gossip. Tests opt in.
 //!
 //! The crate never links `cl-sync`: replay reads `anchor-fetch`'s output directory instead.
 
@@ -42,6 +44,10 @@ pub mod mock_el;
 
 #[cfg(feature = "checkpoint-server")]
 pub mod checkpoint_server;
+
+/// In-process data-availability peers (feature `da-peers`).
+#[cfg(feature = "da-peers")]
+pub mod da_peers;
 
 /// Epoch-aligned checkpoint comparison and soak records.
 #[cfg(feature = "soak")]
