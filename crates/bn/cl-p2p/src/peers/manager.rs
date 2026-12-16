@@ -85,6 +85,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use super::da::{rotate_invalid_kzg, DaCandidates, DA_CANDIDATE_COOLDOWN};
+
 /// Goodbye reason 3, "Fault/error" (`phase0/p2p-interface.md` L1474).
 pub const GOODBYE_FAULT: u64 = 3;
 

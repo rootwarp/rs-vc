@@ -550,4 +550,11 @@ impl<E: EthSpec> NetworkService for DaPeer<E> {
     ) -> Result<Response<pb::ReportPeerResponse>, Status> {
         Err(not_implemented("NetworkService/ReportPeer"))
     }
+
+    async fn disconnect_peer(
+        &self,
+        _: Request<pb::DisconnectPeerRequest>,
+    ) -> Result<Response<pb::DisconnectPeerResponse>, Status> {
+        Err(not_implemented("NetworkService/DisconnectPeer"))
+    }
 }

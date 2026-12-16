@@ -11,7 +11,8 @@
 //!
 //! - **`AwaitGossip`** lasts until the payload of the slot is due ([`until_payload_due`]). The
 //!   builder sends the columns with the payload, so before that time no peer has them and a request
-//!   only uses up a peer. A block of an earlier slot does not wait.
+//!   only uses up a peer. A bad gossip column in this wait disconnects its sender and does not
+//!   start a request. A block of an earlier slot does not wait.
 //! - **`ByRoot`** asks one peer after the other for the columns still missing, at most
 //!   [`FetchLimits::max_attempts`] (3), each another peer. A timeout, a short answer and a bad
 //!   column all go to the next peer.
@@ -38,8 +39,10 @@
 //! - cl-verify says that its KZG proofs are valid for the commitments of the bid.
 //!
 //! The header and the inclusion proof are of Fulu, and no Fulu block is imported. A gossip column
-//! passed all of it already ([`ColumnFetch::gossip`]). It counts during a request too: the next
-//! request leaves it out, a copy from the peer is dropped, and the last one ends the job at once.
+//! with no [`GossipColumn::source`] passed all of it already ([`ColumnFetch::gossip`]). A column
+//! that names its publisher is checked here, and an invalid KZG proof disconnects that peer. The
+//! gossipsub verdict stays [`Verdict::Ignore`]. It counts during a request too: the next request
+//! leaves it out, a copy from the peer is dropped, and the last one ends the job at once.
 //!
 //! # The result
 //!
@@ -103,7 +106,8 @@
 //!
 //! [`ImportServer::with_column_fetch`](crate::import::service::ImportServer::with_column_fetch)
 //! tells it of each imported block: `ImportBatch` is the only way a block reaches the core today.
-//! No gossip column comes yet: the validation of that topic calls [`ColumnFetch::gossip`].
+//! Gossip of a data column calls [`ColumnFetch::gossip`]. A column that still names its publisher
+//! is checked here. The gossipsub verdict for that topic stays Ignore.
 
 use crate::da::sampling::DaStatus;
 use crate::da::source::{ColumnSource, Fetched};
@@ -113,6 +117,7 @@ use cl_chain_columns::{BlockLink, Column, ColumnWriter, Error as StoreError};
 use consensus_types::gloas::{DataColumnSidecar, SignedBeaconBlock};
 use consensus_types::primitives::{ColumnIndex, KZGCommitment, Root, Slot};
 use consensus_types::EthSpec;
+use ethswarm_proto::common::Verdict;
 use ethswarm_proto::verify::KzgCellProof;
 use fork_choice::PAYLOAD_ATTESTATION_DUE_BPS;
 use prometheus_client::metrics::counter::Counter;
@@ -368,8 +373,19 @@ pub struct BadColumn {
     pub peer: String,
     /// The block it was asked for.
     pub block_root: Root,
+    /// The column index, when the sidecar decoded.
+    pub index: ColumnIndex,
     /// Why, for the log.
     pub why: String,
+    /// Set when the column arrived on gossip. The gossipsub verdict stays [`Verdict::Ignore`].
+    pub gossip_verdict: Option<Verdict>,
+}
+
+/// Gossipsub's verdict for a data-column sidecar. Invalid KZG still disconnects the sender.
+/// REJECT waits for a later issue.
+#[must_use]
+pub fn column_gossip_verdict() -> Verdict {
+    Verdict::Ignore
 }
 
 /// A committed block, as far as the fetcher needs it.
@@ -409,6 +425,9 @@ pub struct GossipColumn {
     pub index: ColumnIndex,
     /// The SSZ of the sidecar.
     pub ssz: Vec<u8>,
+    /// The peer that published it, when this column still has to be checked.
+    /// `None` means the checks already passed.
+    pub source: Option<String>,
 }
 
 /// The status of each block the fetcher knows, by root.
@@ -457,7 +476,9 @@ impl ColumnFetch {
         }
     }
 
-    /// Gossip brought `column`, and it is valid. Never waits: past the queue, or past
+    /// Gossip brought `column`. [`GossipColumn::source`] `None` means the checks already passed.
+    /// A named source is checked before the column is stored: invalid KZG disconnects that peer
+    /// and the gossipsub verdict stays [`Verdict::Ignore`]. Never waits: past the queue, or past
     /// [`RETAINED_COLUMN_BYTES`], it is dropped. Early columns are dropped oldest first when this
     /// column needs their bytes. A second copy of a column already being written is dropped once
     /// the fetcher reads it.
@@ -621,6 +642,8 @@ enum Done {
     Answer(Root, u64, Option<Fetched>),
     /// The columns stored, for the attempt of this job, or `None` for a gossip column.
     Stored(Root, Option<u64>, Vec<ColumnIndex>, Option<StoreError>),
+    /// A gossip column failed KZG. Ask another peer unless a ByRoot request is already in flight.
+    BadGossip(Root),
 }
 
 /// The task that owns every job and the clock.
@@ -754,6 +777,7 @@ where
                     match done {
                         Ok(Done::Answer(root, job, answer)) => self.on_answer(root, job, answer),
                         Ok(Done::Stored(root, job, new, e)) => self.on_stored(root, job, &new, e),
+                        Ok(Done::BadGossip(root)) => self.ask_after_bad_gossip(root),
                         Err(e) if e.is_cancelled() => {}
                         Err(e) => tracing::error!(error = %e, "a column fetch task failed"),
                     }
@@ -1059,7 +1083,7 @@ where
 
     fn on_gossip(&mut self, column: GossipColumn) {
         let root = column.block_root;
-        let block_slot = {
+        let (block_slot, commitments) = {
             let Some(block) = self.blocks.get(&root) else {
                 self.buffer_early(column);
                 return;
@@ -1070,7 +1094,7 @@ where
                 self.release_column(&column);
                 return;
             }
-            block.slot
+            (block.slot, Arc::clone(&block.commitments))
         };
         let key = (root, column.index);
         let admit = {
@@ -1104,17 +1128,101 @@ where
             columns: Arc::clone(&self.writing),
             key,
         };
-        #[cfg(test)]
-        self.writes.fetch_add(1, Ordering::Relaxed);
+        let Some(peer) = column.source.clone() else {
+            #[cfg(test)]
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            let hold = self.write_hold();
+            let place = self.place(root);
+            let store = Arc::clone(&self.store);
+            let columns = vec![(column.index, column.ssz)];
+            self.tasks.spawn(async move {
+                let _slot = slot;
+                let _held = held;
+                write(store, block_slot, root, None, place, columns, hold).await
+            });
+            return;
+        };
+        let index = column.index;
+        let ssz = column.ssz;
+        let verifier = Arc::clone(&self.verifier);
+        let source = Arc::clone(&self.source);
+        let on_bad = Arc::clone(&self.on_bad_column);
         let hold = self.write_hold();
         let place = self.place(root);
         let store = Arc::clone(&self.store);
-        let columns = vec![(column.index, column.ssz)];
+        #[cfg(test)]
+        let writes = Arc::clone(&self.writes);
         self.tasks.spawn(async move {
             let _slot = slot;
             let _held = held;
-            write(store, block_slot, root, None, place, columns, hold).await
+            let open = BTreeSet::from([index]);
+            let verdict = column_gossip_verdict();
+            match check::<E>(root, block_slot, &commitments, &open, &ssz) {
+                Ok(None) => Done::Stored(root, None, Vec::new(), None),
+                Err(why) => {
+                    on_bad(BadColumn {
+                        peer,
+                        block_root: root,
+                        index,
+                        why,
+                        gossip_verdict: Some(verdict),
+                    });
+                    Done::Stored(root, None, Vec::new(), None)
+                }
+                Ok(Some((index, cells))) => match verifier.verify_cells(cells, VERIFY_TIME).await {
+                    KzgOutcome::Valid => {
+                        #[cfg(test)]
+                        writes.fetch_add(1, Ordering::Relaxed);
+                        write(
+                            store,
+                            block_slot,
+                            root,
+                            None,
+                            place,
+                            vec![(index, ssz)],
+                            hold,
+                        )
+                        .await
+                    }
+                    KzgOutcome::Invalid => {
+                        source.invalid_kzg(peer.clone()).await;
+                        on_bad(BadColumn {
+                            peer,
+                            block_root: root,
+                            index,
+                            why: format!("column {index}: invalid KZG"),
+                            gossip_verdict: Some(verdict),
+                        });
+                        Done::BadGossip(root)
+                    }
+                    KzgOutcome::NoVerdict(why) => {
+                        tracing::warn!(index, why, "no KZG verdict for a gossip column");
+                        Done::Stored(root, None, Vec::new(), None)
+                    }
+                },
+            }
         });
+    }
+
+    /// Asks again after a gossip column failed KZG, unless the payload is not due yet or a
+    /// ByRoot request is already in flight.
+    fn ask_after_bad_gossip(&mut self, root: Root) {
+        let waiting = self
+            .blocks
+            .get(&root)
+            .and_then(|block| block.job.as_ref())
+            .is_some_and(|job| matches!(job.phase, Phase::AwaitGossip(_)));
+        if waiting {
+            return;
+        }
+        let busy = self
+            .blocks
+            .get(&root)
+            .and_then(|block| block.job.as_ref())
+            .is_some_and(|job| matches!(job.phase, Phase::ByRoot) && job.task.is_some());
+        if !busy {
+            self.ask(root);
+        }
     }
 
     /// The sampling set changed. Running jobs want the new columns. A block whose fetch ended
@@ -1258,6 +1366,7 @@ where
         let (mut wanted, have) = (job.wanted.clone(), block.have.clone());
         let commitments = Arc::clone(&block.commitments);
         let (verifier, store) = (Arc::clone(&self.verifier), Arc::clone(&self.store));
+        let source = Arc::clone(&self.source);
         let on_bad = Arc::clone(&self.on_bad_column);
         let hold = self.write_hold();
         let columns = bounded_answer(columns);
@@ -1268,30 +1377,38 @@ where
                     break;
                 }
                 let open = have.missing(&wanted);
-                let checked = match check::<E>(root, slot, &commitments, &open, &ssz) {
+                let (index, cells) = match check::<E>(root, slot, &commitments, &open, &ssz) {
                     Ok(None) => continue,
-                    Ok(Some((index, cells))) => {
-                        match verifier.verify_cells(cells, VERIFY_TIME).await {
-                            KzgOutcome::Valid => Ok(index),
-                            KzgOutcome::Invalid => Err(format!("column {index}: invalid KZG")),
-                            KzgOutcome::NoVerdict(why) => {
-                                tracing::warn!(index, why, "no KZG verdict for a column");
-                                continue;
-                            }
-                        }
+                    Ok(Some(checked)) => checked,
+                    Err(why) => {
+                        on_bad(BadColumn {
+                            peer: peer.clone(),
+                            block_root: root,
+                            index: 0,
+                            why,
+                            gossip_verdict: None,
+                        });
+                        continue;
                     }
-                    Err(why) => Err(why),
                 };
-                match checked {
-                    Ok(index) => {
+                match verifier.verify_cells(cells, VERIFY_TIME).await {
+                    KzgOutcome::Valid => {
                         wanted.remove(&index);
                         valid.push((index, ssz));
                     }
-                    Err(why) => on_bad(BadColumn {
-                        peer: peer.clone(),
-                        block_root: root,
-                        why,
-                    }),
+                    KzgOutcome::Invalid => {
+                        source.invalid_kzg(peer.clone()).await;
+                        on_bad(BadColumn {
+                            peer: peer.clone(),
+                            block_root: root,
+                            index,
+                            why: format!("column {index}: invalid KZG"),
+                            gossip_verdict: None,
+                        });
+                    }
+                    KzgOutcome::NoVerdict(why) => {
+                        tracing::warn!(index, why, "no KZG verdict for a column");
+                    }
                 }
             }
             write(store, slot, root, Some(id), place, valid, hold).await
@@ -1729,6 +1846,7 @@ mod tests {
                 block_root: ROOT,
                 index,
                 ssz: vec![index as u8; 32],
+                source: None,
             });
         }
         until(|| fetch.gossip_writes_started() == 2).await;
@@ -1763,6 +1881,7 @@ mod tests {
                 block_root: ROOT,
                 index: 3,
                 ssz: vec![9; 32],
+                source: None,
             });
         }
         until(|| fetch.gossip_writes_started() == 1).await;
@@ -1894,6 +2013,7 @@ mod tests {
                 block_root: ROOT,
                 index,
                 ssz,
+                source: None,
             });
             let after = held(&fetch);
             assert!(after <= RETAINED_COLUMN_BYTES, "retained {after}");
@@ -1937,6 +2057,7 @@ mod tests {
                 block_root: ROOT,
                 index,
                 ssz: one_blob(ROOT, index, SLOT),
+                source: None,
             });
         }
         until(|| fetch.gossip_writes_started() == 2).await;
@@ -1945,6 +2066,7 @@ mod tests {
                 block_root: ROOT,
                 index: 0,
                 ssz: one_blob(ROOT, 0, SLOT),
+                source: None,
             });
         }
         let full = held(&fetch);
@@ -1953,6 +2075,7 @@ mod tests {
             block_root: ROOT,
             index: 1,
             ssz: one_blob(ROOT, 1, SLOT),
+            source: None,
         });
         assert_eq!(held(&fetch), full, "a column past a full channel is kept");
         hold_tx.send_replace(true);
@@ -1974,6 +2097,7 @@ mod tests {
                 block_root: early_root,
                 index,
                 ssz: one_blob(early_root, index, SLOT),
+                source: None,
             });
         }
         until(|| held(&fetch) == super::MAX_EARLY_COLUMNS * n).await;
@@ -2001,11 +2125,13 @@ mod tests {
             block_root: ROOT,
             index: 3,
             ssz: column.clone(),
+            source: None,
         });
         fetch.gossip(GossipColumn {
             block_root: ROOT,
             index: 3,
             ssz: column,
+            source: None,
         });
         until(|| fetch.gossip_writes_started() == 1 && held(&fetch) == n).await;
         hold_tx.send_replace(true);
@@ -2028,6 +2154,7 @@ mod tests {
             block_root: ROOT,
             index: 3,
             ssz: one_blob(ROOT, 3, SLOT),
+            source: None,
         });
         until(|| fetch.gossip_writes_started() == 1 && retained.load(Ordering::Acquire) == n).await;
         drop(fetch);
@@ -2055,6 +2182,7 @@ mod tests {
                 block_root: unknown,
                 index,
                 ssz,
+                source: None,
             });
             let after = held(&fetch);
             assert!(after <= RETAINED_COLUMN_BYTES, "retained {after}");
@@ -2078,6 +2206,7 @@ mod tests {
             block_root: ROOT,
             index: 1,
             ssz: preset_column(ROOT, 1, SLOT),
+            source: None,
         });
         until_for(8, || {
             store.reader().columns_for_root(&ROOT.0).unwrap().len() == 1
@@ -2098,6 +2227,7 @@ mod tests {
             block_root: root,
             index: 1,
             ssz,
+            source: None,
         });
         until(|| {
             fetch

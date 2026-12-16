@@ -366,7 +366,7 @@ impl PeerPenalties {
 
     /// The application score of `peer`: 0 when it has no points.
     #[must_use]
-    pub(crate) fn application_score(&self, peer: &PeerId) -> f64 {
+    pub fn application_score(&self, peer: &PeerId) -> f64 {
         -self.points.get(peer).copied().unwrap_or(0.0)
     }
 

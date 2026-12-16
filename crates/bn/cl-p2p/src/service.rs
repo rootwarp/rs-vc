@@ -38,7 +38,8 @@
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
 //! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`,
-//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers` and `ReportPeer`; every other
+//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers`, `ReportPeer` and
+//!   `DisconnectPeer`; every other
 //!   RPC is still a stub), behind the method ACL of its config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
 //!   `topic_msg_*`, `p2p_peers`, `p2p_goodbye_received_total`, and the rest.
 //!

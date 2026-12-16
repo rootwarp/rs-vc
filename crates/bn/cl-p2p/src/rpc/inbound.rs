@@ -298,6 +298,7 @@ use super::outbound::{check_request, outbound_failure, OutboundError, RangeError
 use super::responder::{PeerBytes, Responder, StreamedAnswer};
 use super::{MAX_CONCURRENT_REQUESTS, REQUEST_TIMEOUT};
 use crate::gossip::IgnoreAll;
+use crate::peers::manager::DaCandidates;
 use crate::peers::scoring::{self, PeerPenalties, REPORT_PENALTY_POINTS};
 use crate::transport::Direction;
 use consensus_types::EthSpec;
@@ -1177,6 +1178,8 @@ pub struct Control<E: EthSpec> {
     range_byte_cap: Option<usize>,
     /// Application scores of reported peers.
     penalties: PeerPenalties,
+    /// Peers resting after an invalid KZG column. Not a score.
+    da: DaCandidates,
     /// When the open report window started.
     report_window: Instant,
     /// Reports still allowed in it.
@@ -1307,6 +1310,7 @@ impl<E: EthSpec> Control<E> {
             #[cfg(feature = "testkit")]
             range_byte_cap: None,
             penalties: PeerPenalties::new(&scoring::global_params(12_000, 32)),
+            da: DaCandidates::default(),
             report_window: Instant::now(),
             reports_left: MAX_PEER_REPORTS,
             disconnects_left: MAX_PEER_DISCONNECTS,
@@ -1387,6 +1391,56 @@ impl<E: EthSpec> Control<E> {
         self.reports_left -= 1;
         tracing::info!(%peer, ?action, %reason, "peer reported");
         Ok(())
+    }
+
+    /// Rests a connected `peer` out of the DA candidate set and sends Goodbye [`GOODBYE_FAULT`].
+    /// The score is not touched.
+    ///
+    /// # Errors
+    ///
+    /// [`ReportMiss::Unknown`] when `peer` is not connected. Nothing is recorded.
+    /// [`ReportMiss::Overloaded`] when this window already took [`MAX_PEER_DISCONNECTS`].
+    /// Nothing is recorded. The same window as [`Self::report_peer`].
+    ///
+    /// `Ok(())` without a Goodbye when `peer` is the last Status-valid peer that is not already
+    /// leaving or resting: a column request still has someone to ask. A second call while the
+    /// peer already rests is success and does not use another disconnect.
+    pub(crate) fn disconnect_invalid_kzg(&mut self, peer: PeerId) -> Result<(), ReportMiss> {
+        self.open_report_window();
+        if !self.peers.contains_key(&peer) {
+            return Err(ReportMiss::Unknown);
+        }
+        if self.da.resting(&peer, Instant::now()) {
+            return Ok(());
+        }
+        if self.disconnects_left == 0 {
+            return Err(ReportMiss::Overloaded);
+        }
+        if !self.another_column_candidate(peer) {
+            return Ok(());
+        }
+        self.disconnects_left -= 1;
+        self.goodbye(peer, GOODBYE_FAULT);
+        self.da.disconnect_invalid_kzg(peer, Instant::now());
+        Ok(())
+    }
+
+    /// Whether some other Status-valid peer can still be asked for columns.
+    ///
+    /// `false` when `peer` itself is that last peer. A peer that is already leaving or resting
+    /// is not that last peer.
+    fn another_column_candidate(&self, peer: PeerId) -> bool {
+        let now = Instant::now();
+        let usable = |id: &PeerId, state: &PeerState<E>| {
+            state.status_valid == Some(true) && !state.leaving() && !self.da.resting(id, now)
+        };
+        match self.peers.get(&peer) {
+            Some(state) if usable(&peer, state) => self
+                .peers
+                .iter()
+                .any(|(id, state)| *id != peer && usable(id, state)),
+            _ => true,
+        }
     }
 
     /// Starts a new window when the last one has lasted [`PEER_REPORT_WINDOW`].
@@ -1744,6 +1798,8 @@ impl<E: EthSpec> Control<E> {
         }
         let mut unknown = Vec::new();
         let mut best = None;
+        let mut rested = None;
+        let now = Instant::now();
         for (peer, state) in &self.peers {
             let named = ask
                 .target
@@ -1756,24 +1812,35 @@ impl<E: EthSpec> Control<E> {
             {
                 continue;
             }
+            let resting = self.da.resting(peer, now);
             let (part, count) = match (&ask.target, &state.custody) {
                 (Some(_), _) => (ask.wanted.clone(), usize::MAX),
                 (None, Some(custody)) => covered(&ask.wanted, custody),
                 (None, None) => {
-                    unknown.push(*peer);
+                    if !resting {
+                        unknown.push(*peer);
+                    }
                     continue;
                 }
             };
             let rank = (count, Reverse(open), Reverse(state.columns_asked));
-            if count > 0 && best.as_ref().is_none_or(|(_, _, top)| rank > *top) {
-                best = Some((*peer, part, rank));
+            if count == 0 {
+                continue;
+            }
+            if !resting && best.as_ref().is_none_or(|(_, _, top)| rank > *top) {
+                best = Some((*peer, part.clone(), rank));
+            }
+            // A named peer who is resting stays refused. An unnamed request uses a resting
+            // peer only when every other candidate is resting.
+            if ask.target.is_none() && rested.as_ref().is_none_or(|(_, _, top)| rank > *top) {
+                rested = Some((*peer, part, rank));
             }
         }
         // Their custody is known for the next request.
         for peer in unknown {
             self.request_metadata(peer);
         }
-        let (peer, part, _) = best.ok_or(NotAsked::NoPeer)?;
+        let (peer, part, _) = best.or(rested).ok_or(NotAsked::NoPeer)?;
         let part = self.column_pool.fitting(&part);
         let request = request_of(&part).ok_or(NotAsked::NoPeer)?;
         let columns = part.values().map(|columns| columns.len()).sum();
@@ -3893,6 +3960,23 @@ mod tests {
         assert!(!control.in_flight.contains(&(p, id)));
         assert_eq!(control.ask_columns(&to(peers[16])).unwrap().peer, peers[16]);
 
+        // The table is full, so the next ask would be Overloaded before it looked at the peer.
+        // Free this request. An invalid-KZG rest still refuses the peer once Goodbye is cleared.
+        let open_id = *control
+            .columns_in_flight
+            .iter()
+            .find(|(_, (peer, _, _))| *peer == peers[16])
+            .expect("the column request of peers[16]")
+            .0;
+        control.on_outbound_failure(peers[16], p, open_id, OutboundFailure::ConnectionClosed);
+        assert_eq!(control.disconnect_invalid_kzg(peers[16]), Ok(()));
+        control.peers.get_mut(&peers[16]).unwrap().goodbye_sent = false;
+        assert_eq!(
+            control.ask_columns(&to(peers[16])).unwrap_err(),
+            NotAsked::NoPeer
+        );
+        assert!(control.penalties.is_empty());
+
         // Each deadline gives the place back too.
         let ids: Vec<_> = control.columns_in_flight.keys().copied().collect();
         let late = ReadError::Deadline(Deadline::Ttfb);
@@ -3912,6 +3996,67 @@ mod tests {
         let left = control.column_pool.left();
         control.columns_done(id, Ok(Vec::new()));
         assert!(control.column_pool.left() > left);
+    }
+
+    /// More invalid-KZG senders than [`MAX_PEER_DISCONNECTS`] in one window rest only that many.
+    /// Across later windows the last Status-valid peer stays connected, so a column can still be asked.
+    #[tokio::test(start_paused = true)]
+    async fn invalid_kzg_disconnects_stay_bounded_and_one_peer_stays_askable() {
+        let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        let caps = consensus_types::caps::NetworkCaps::from_blob_schedule(21, &[]);
+        cfg.contexts = Arc::new(testkit::context_table().with_network_caps(caps));
+        let (mut control, _, peers) = control_with(cfg, MAX_PEER_DISCONNECTS as usize + 3);
+        for peer in &peers {
+            control.judge(*peer, testkit::status(), StatusVia::Response);
+        }
+        let to = |peer: PeerId| ColumnsAsk {
+            target: Some(peer),
+            wanted: [([1; 32].into(), [3].into())].into(),
+            ..Default::default()
+        };
+        let stranger = PeerId::random();
+        assert_eq!(
+            control.disconnect_invalid_kzg(stranger),
+            Err(ReportMiss::Unknown)
+        );
+        assert!(
+            !control.da.resting(&stranger, Instant::now()),
+            "an unconnected peer was rested"
+        );
+
+        for peer in &peers {
+            let _ = control.disconnect_invalid_kzg(*peer);
+        }
+        let rested = peers
+            .iter()
+            .filter(|peer| control.da.resting(peer, Instant::now()))
+            .count();
+        assert!(
+            rested <= MAX_PEER_DISCONNECTS as usize,
+            "a flood rested {rested} peers in one window"
+        );
+        assert!(rested < peers.len(), "every custody peer was rested");
+
+        for _ in 0..peers.len() {
+            for peer in &peers {
+                let _ = control.disconnect_invalid_kzg(*peer);
+            }
+            tokio::time::advance(PEER_REPORT_WINDOW).await;
+        }
+        let open: Vec<_> = peers
+            .iter()
+            .copied()
+            .filter(|peer| {
+                control
+                    .peers
+                    .get(peer)
+                    .is_some_and(|state| !state.leaving())
+                    && !control.da.resting(peer, Instant::now())
+            })
+            .collect();
+        assert_eq!(open.len(), 1, "the last candidate was rested: {open:?}");
+        assert_eq!(control.ask_columns(&to(open[0])).unwrap().peer, open[0]);
+        assert!(control.penalties.is_empty());
     }
 
     /// Two envelope requests fill the pool. A third is refused, and it does not wait. Ending the

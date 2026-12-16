@@ -33,6 +33,11 @@ pub trait ColumnSource: Send + Sync {
         exclude: Vec<String>,
         time: Duration,
     ) -> impl Future<Output = Fetched> + Send;
+
+    /// Disconnects `peer` for an invalid KZG column. The default does nothing.
+    fn invalid_kzg(&self, _peer: String) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 /// The client of `NetworkService/RequestDataColumnsByRoot`.
@@ -118,5 +123,16 @@ where
             tracing::debug!(error = %e, "RequestDataColumnsByRoot failed");
         }
         got
+    }
+
+    async fn invalid_kzg(&self, peer: String) {
+        let request = pb::DisconnectPeerRequest {
+            peer: Some(PeerId { id: peer }),
+            reason: pb::DisconnectReason::InvalidKzg as i32,
+        };
+        let mut client = self.client.clone();
+        if let Err(error) = client.disconnect_peer(request).await {
+            tracing::debug!(%error, "DisconnectPeer failed");
+        }
     }
 }

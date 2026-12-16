@@ -458,7 +458,11 @@ What else moves a score:
 - **The application score**: `PeerPenalties`. `ReportPeer` with delta `-1` records one penalty:
   the peer leaves every mesh, the connection stays, and a later dial is allowed. The score is
   kept until it decays. The minimum `int32` sends Goodbye 3 once and leaves the score as it was.
-  There is no ban list, so a later dial is allowed. A response chunk withheld over a quota is
+  There is no ban list, so a later dial is allowed. `DisconnectPeer` with reason `INVALID_KZG`
+  sends that same Goodbye and rests the peer out of the column candidate set for one epoch.
+  It does not change the score. At most 2 such disconnects a second. A peer that is not
+  connected is not recorded. The last peer a column request can still ask is left connected.
+  The cooldown table holds at most 1024 peers. A response chunk withheld over a quota is
   not a penalty, because a syncing peer meets that in normal use.
 
 `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh peers' scores at each heartbeat,

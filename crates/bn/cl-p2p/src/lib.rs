@@ -5,10 +5,10 @@
 //! cl-chain's Status, columns and custody subscriptions over its socket, cl-discv5's peers, the
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
 //! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot`,
-//! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `ListPeers` and `ReportPeer`.
-//! Every other RPC is a stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
-//! `RequestPayloadEnvelopesByRoot` dials `execution_payload_envelopes_by_root/1` and does not
-//! listen for it.
+//! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer` and
+//! `DisconnectPeer`. Every other RPC is a stub that runs the `ipc` contract layer and then
+//! answers `UNIMPLEMENTED`. `RequestPayloadEnvelopesByRoot` dials
+//! `execution_payload_envelopes_by_root/1` and does not listen for it.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.
 //!
@@ -22,7 +22,8 @@
 //! none; [`custody`] subscribes it to exactly the custody column subnets cl-chain names.
 //! [`enr_text`] reads one field of a textual node record.
 //! [`peers`] records what the probe learns of its peers: the Goodbye ledger
-//! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour. It
+//! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour,
+//! and the DA candidate cooldown ([`peers::manager::DaCandidates`]). It
 //! also sets how gossipsub scores them ([`peers::scoring`]).
 
 pub mod behaviour;

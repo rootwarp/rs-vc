@@ -480,6 +480,7 @@ async fn late_columns_recover() {
         block_root: root,
         index: WITHHELD,
         ssz: gloas(root, 1, WITHHELD),
+        source: None,
     });
     until_status(&scene.fetch, root, DaStatus::Available).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);

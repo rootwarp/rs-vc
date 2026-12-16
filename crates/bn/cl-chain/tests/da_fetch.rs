@@ -112,6 +112,7 @@ mock_p2p! {
     request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest) -> RequestPayloadEnvelopesByRootResponse as RequestPayloadEnvelopesByRootStream,]
     list_peers(ListPeersRequest) -> ListPeersResponse;
     report_peer(ReportPeerRequest) -> ReportPeerResponse;
+    disconnect_peer(DisconnectPeerRequest) -> DisconnectPeerResponse;
 }
 
 impl MockP2p {
@@ -334,6 +335,7 @@ impl Node {
             block_root: root(n),
             index,
             ssz: sidecar(root(n), index, 1),
+            source: None,
         });
     }
 

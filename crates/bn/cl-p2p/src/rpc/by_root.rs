@@ -3,7 +3,10 @@
 //! must hold ([`ColumnsCheck`]).
 //!
 //! **The peer.** The one the caller names, for everything it wants, or the Status-valid peer whose
-//! custody holds the most of it, for the part in its custody. A peer's custody is that of its node
+//! custody holds the most of it, for the part in its custody. A peer resting after `DisconnectPeer`
+//! reason `InvalidKzg` is skipped when the caller names it, and when another candidate is free.
+//! An unnamed ask uses a resting peer when every other candidate rests, so the fetch is not
+//! stalled for the cooldown. A peer's custody is that of its node
 //! ID, read from the secp256k1 key inside its peer ID, for the `custody_group_count` of its
 //! MetaData. Between equal peers the one asked less often goes first.
 //!

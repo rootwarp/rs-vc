@@ -292,6 +292,36 @@ message ReportPeerRequest {
 
 message ReportPeerResponse {}
 
+// Why cl-chain cuts a peer out of the data-availability candidate set.
+// 0 is ERROR_CODE_CONTRACT_VIOLATION. An unknown non-zero value is ignored:
+// the call succeeds and changes nothing.
+enum DisconnectReason {
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  // The peer sent a column whose KZG proof is invalid. Goodbye 3 when the peer
+  // is connected, unless it is the last Status-valid peer a column request can
+  // still ask: that peer stays connected and is not rested. The gossipsub score
+  // is unchanged. A peer that is rested is not a candidate for an unnamed
+  // DataColumnSidecarsByRoot until the cooldown ends, including after a later
+  // dial, except when every other candidate is resting: then that request asks
+  // one of them. A request that names the peer does not. At most 2 such
+  // disconnects in one second, the same window as ReportPeer; one more is
+  // ERROR_CODE_OVERLOADED and changes nothing. The cooldown table holds at most
+  // 1024 peers.
+  DISCONNECT_REASON_INVALID_KZG = 1;
+}
+
+message DisconnectPeerRequest {
+  ethswarm.common.v1.PeerId peer = 1;
+  // See DisconnectReason. A missing peer, a peer id that does not parse, or a
+  // reason of 0 is ERROR_CODE_CONTRACT_VIOLATION and changes nothing. A peer that
+  // is not connected is ERROR_CODE_NOT_FOUND and is not recorded. The last
+  // Status-valid peer that can still be asked is left connected, and that call
+  // succeeds.
+  DisconnectReason reason = 2;
+}
+
+message DisconnectPeerResponse {}
+
 service NetworkService {
   rpc ListPeers(ListPeersRequest) returns (ListPeersResponse);
   rpc RequestBlocksByRange(RequestBlocksByRangeRequest) returns (stream RequestBlocksByRangeResponse);
@@ -301,4 +331,6 @@ service NetworkService {
   rpc RequestPayloadEnvelopesByRange(RequestPayloadEnvelopesByRangeRequest) returns (stream RequestPayloadEnvelopesByRangeResponse);
   rpc RequestPayloadEnvelopesByRoot(RequestPayloadEnvelopesByRootRequest) returns (stream RequestPayloadEnvelopesByRootResponse);
   rpc ReportPeer(ReportPeerRequest) returns (ReportPeerResponse);
+  // Unary. No Hello. Cuts the peer out of the DA candidate set for the reason given.
+  rpc DisconnectPeer(DisconnectPeerRequest) returns (DisconnectPeerResponse);
 }

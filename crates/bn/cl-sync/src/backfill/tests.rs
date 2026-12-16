@@ -297,6 +297,13 @@ impl NetworkService for Net {
         ));
         Ok(Response::new(pb::ReportPeerResponse {}))
     }
+
+    async fn disconnect_peer(
+        &self,
+        _: Request<pb::DisconnectPeerRequest>,
+    ) -> Result<Response<pb::DisconnectPeerResponse>, Status> {
+        Err(Status::unimplemented("disconnect"))
+    }
 }
 
 #[tonic::async_trait]

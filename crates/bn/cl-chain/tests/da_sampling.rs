@@ -346,6 +346,7 @@ async fn late_gossip_after_gave_up_becomes_available() {
             block_root: block_root(),
             index: *index,
             ssz: sidecar(block_root(), *index, 1),
+            source: None,
         });
     }
     status(&lab.fetch, DaStatus::Available).await;

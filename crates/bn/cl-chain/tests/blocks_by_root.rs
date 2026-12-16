@@ -45,6 +45,7 @@ impl NetworkService for Script {
         request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest) -> Self::RequestPayloadEnvelopesByRangeStream;
         request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest) -> Self::RequestPayloadEnvelopesByRootStream;
         report_peer(ReportPeerRequest) -> pb::ReportPeerResponse;
+        disconnect_peer(DisconnectPeerRequest) -> pb::DisconnectPeerResponse;
     }
     async fn request_blocks_by_root(
         &self, request: Request<pb::RequestBlocksByRootRequest>,

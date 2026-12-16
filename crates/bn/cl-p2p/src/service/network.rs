@@ -1,8 +1,8 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
 //! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`,
-//! `RequestPayloadEnvelopesByRoot`, `ListPeers` and
-//! `ReportPeer` are served. A request goes over a bounded queue to the owner of the swarm
+//! `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer` and `DisconnectPeer` are served.
+//! A request goes over a bounded queue to the owner of the swarm
 //! ([`answer`]). A fetch asks one peer and its answer comes back as one stream. The answer keeps
 //! to the request ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks
 //! are unverified: `network.proto` lists what the caller must check. `ListPeers` and `ReportPeer`
@@ -110,6 +110,15 @@ pub struct ReportCall {
     done: oneshot::Sender<Result<(), ReportMiss>>,
 }
 
+/// One `DisconnectPeer` for an invalid KZG column. The owner rests a connected peer and sends
+/// Goodbye, within the disconnect window, unless that peer is the last one a column request
+/// can still ask. The score is unchanged.
+#[derive(Debug)]
+pub struct DisconnectCall {
+    peer: PeerId,
+    done: oneshot::Sender<Result<(), ReportMiss>>,
+}
+
 /// A call waiting for the owner of the swarm.
 #[derive(Debug)]
 pub enum OutboundCall<E: EthSpec> {
@@ -125,6 +134,8 @@ pub enum OutboundCall<E: EthSpec> {
     List(ListCall),
     /// `ReportPeer`.
     Report(ReportCall),
+    /// `DisconnectPeer` for an invalid KZG column.
+    Disconnect(DisconnectCall),
 }
 
 /// Asks a peer for `call` on `control`, or applies a report. `gossip` publishes a penalty when
@@ -165,6 +176,10 @@ pub fn answer<E: EthSpec>(
                 let outcome = control.report_peer(gossip, call.peer, call.action, &call.reason);
                 let _ = call.done.send(outcome);
             }
+        }
+        OutboundCall::Disconnect(call) => {
+            let outcome = control.disconnect_invalid_kzg(call.peer);
+            let _ = call.done.send(outcome);
         }
     }
 }
@@ -921,9 +936,9 @@ fn short_reason(reason: &str) -> String {
 /// # Errors
 ///
 /// A contract violation: no peer, or a peer id that does not parse.
-fn named_peer(peer: Option<&common::PeerId>) -> Result<PeerId, ContractError> {
+fn named_peer(peer: Option<&common::PeerId>, what: &str) -> Result<PeerId, ContractError> {
     let Some(peer) = peer else {
-        return Err(ContractError::violation("a report names its peer"));
+        return Err(ContractError::violation(format!("{what} names its peer")));
     };
     peer.id
         .parse()
@@ -940,6 +955,21 @@ fn report_action(delta: i32) -> Result<PeerReport, ContractError> {
         PENALTY_DELTA => Ok(PeerReport::Penalty),
         DISCONNECT_DELTA => Ok(PeerReport::Disconnect),
         other => Err(ContractError::violation(format!("report delta {other}"))),
+    }
+}
+
+/// `Some` applies `InvalidKzg`. `None` is an unknown non-zero reason: success, no effect.
+///
+/// # Errors
+///
+/// A contract violation: reason 0. Nothing is applied.
+fn disconnect_reason(reason: i32) -> Result<Option<()>, ContractError> {
+    match pb::DisconnectReason::try_from(reason) {
+        Ok(pb::DisconnectReason::InvalidKzg) => Ok(Some(())),
+        Ok(pb::DisconnectReason::Unspecified) => {
+            Err(ContractError::violation("DisconnectPeer reason 0"))
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -1028,7 +1058,7 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
     ) -> Result<Response<pb::ReportPeerResponse>, Status> {
         self.link.check_unary(&[]).map_err(|e| e.to_status())?;
         let request = request.into_inner();
-        let peer = named_peer(request.peer.as_ref()).map_err(|e| e.to_status())?;
+        let peer = named_peer(request.peer.as_ref(), "a report").map_err(|e| e.to_status())?;
         let action = report_action(request.delta).map_err(|e| e.to_status())?;
         let (done, reply) = oneshot::channel();
         let call = ReportCall {
@@ -1050,6 +1080,42 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
             Err(ReportMiss::Overloaded) => {
                 Err(ContractError::new(ErrorCode::Overloaded, "too many peer reports").to_status())
             }
+        }
+    }
+
+    async fn disconnect_peer(
+        &self,
+        request: Request<pb::DisconnectPeerRequest>,
+    ) -> Result<Response<pb::DisconnectPeerResponse>, Status> {
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let request = request.into_inner();
+        let peer =
+            named_peer(request.peer.as_ref(), "DisconnectPeer").map_err(|e| e.to_status())?;
+        if disconnect_reason(request.reason)
+            .map_err(|e| e.to_status())?
+            .is_none()
+        {
+            return Ok(Response::new(pb::DisconnectPeerResponse {}));
+        }
+        let (done, reply) = oneshot::channel();
+        if let Err(e) = self
+            .calls
+            .try_send(OutboundCall::Disconnect(DisconnectCall { peer, done }))
+        {
+            return Err(queue_status(e));
+        }
+        match reply.await.map_err(|_| stopping())? {
+            Ok(()) => Ok(Response::new(pb::DisconnectPeerResponse {})),
+            Err(ReportMiss::Unknown) => Err(ContractError::new(
+                ErrorCode::NotFound,
+                "the peer is not connected",
+            )
+            .to_status()),
+            Err(ReportMiss::Overloaded) => Err(ContractError::new(
+                ErrorCode::Overloaded,
+                "too many peer disconnects",
+            )
+            .to_status()),
         }
     }
 
@@ -1318,6 +1384,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_disconnect_reason_is_ignored_and_zero_is_a_violation() {
+        assert_eq!(
+            disconnect_reason(0).unwrap_err().code(),
+            ErrorCode::ContractViolation
+        );
+        assert!(disconnect_reason(pb::DisconnectReason::InvalidKzg as i32)
+            .unwrap()
+            .is_some());
+        assert!(disconnect_reason(99).unwrap().is_none());
+    }
+
+    #[test]
     fn an_unspecified_delta_is_a_contract_violation() {
         assert_eq!(
             report_action(0).unwrap_err().code(),
@@ -1335,7 +1413,7 @@ mod tests {
             report_action(DISCONNECT_DELTA).unwrap(),
             PeerReport::Disconnect
         ));
-        assert!(named_peer(None).is_err());
+        assert!(named_peer(None, "a report").is_err());
         assert_eq!(short_reason(&"a".repeat(300)).len(), 256);
         let cut = short_reason(&format!("{}é", "a".repeat(255)));
         assert_eq!(cut.len(), 255);
