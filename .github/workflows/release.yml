@@ -5,14 +5,26 @@ on:
     branches: [main, develop]
   push:
     branches: [develop, main]
+    tags: ['v*']
+  schedule:
+    # 06:45 UTC. GitHub fires schedule only from the default branch (main).
+    # The double-build jobs check out develop. A v* tag builds that tag.
+    - cron: "45 6 * * *"
   workflow_dispatch:
+    inputs:
+      double_build:
+        description: Build the release binaries twice and compare sha256
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A branch push cancels an older branch push. A tag build and the nightly do not
+# share that group, and a later push does not cancel them.
 concurrency:
-  group: release-inputs-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: release-inputs-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v')) }}"
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -21,6 +33,7 @@ env:
 jobs:
   inputs:
     name: Pinned release inputs
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -50,3 +63,129 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
         run: bash scripts/release-repro-build.sh
+
+  # One clean builder stage, as builder-left, with no layer cache.
+  # The image pins the compiler, --locked, the path remap, and SOURCE_DATE_EPOCH.
+  double-build-left:
+    name: Double build (left)
+    if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BUILD_HOME: /var/lib/double-build-left
+      BUILD_USER: builder-left
+      OUT_DIR: ${{ runner.temp }}/double-build-left
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          path: src
+
+      - name: Commit time
+        id: epoch
+        working-directory: src
+        run: bash scripts/source-date-epoch.sh
+
+      - name: Build release binaries in a clean workspace
+        working-directory: src
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
+        run: bash scripts/double-build-one.sh
+
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: double-build-left
+          path: ${{ runner.temp }}/double-build-left
+          if-no-files-found: error
+          retention-days: 7
+
+  # The same commit, on another runner, as builder-right, at another path.
+  double-build-right:
+    name: Double build (right)
+    if: "github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      BUILD_HOME: /var/lib/double-build-right
+      BUILD_USER: builder-right
+      OUT_DIR: ${{ runner.temp }}/double-build-right
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          path: src
+
+      - name: Commit time
+        id: epoch
+        working-directory: src
+        run: bash scripts/source-date-epoch.sh
+
+      - name: Build release binaries in a clean workspace
+        working-directory: src
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
+        run: bash scripts/double-build-one.sh
+
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: double-build-right
+          path: ${{ runner.temp }}/double-build-right
+          if-no-files-found: error
+          retention-days: 7
+
+  double-build-compare:
+    name: Compare double build
+    needs: [double-build-left, double-build-right]
+    if: "always() && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.double_build)) && needs.double-build-left.result == 'success' && needs.double-build-right.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'develop' || github.ref }}
+          path: src
+
+      - name: Download the left binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: double-build-left
+          path: left
+
+      - name: Download the right binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: double-build-right
+          path: right
+
+      - name: Install diffoscope
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends diffoscope
+
+      - name: Compare release binaries
+        working-directory: src
+        run: bash scripts/compare-build-artifacts.sh --require-files --report ../mismatch/diffoscope.txt ../left ../right
+
+      - name: Upload both binaries and the diffoscope report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: double-build-mismatch-${{ github.run_id }}
+          path: |
+            left
+            right
+            mismatch/diffoscope.txt
+          if-no-files-found: error
+          retention-days: 14
