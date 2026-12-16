@@ -126,8 +126,8 @@ fn invalid_invalidates_the_payload_and_its_descendants() {
 }
 
 /// INVALID with the all-zero `latestValidHash`: `invalidBlock` is the first execution payload of
-/// the chain, so every Optimistic ancestor must become Invalid too. The Valid payload 1 must stay
-/// Valid, and the table must report the EL contradiction: the EL calls 1 invalid now.
+/// the chain. Every ancestor becomes Invalid, including the non-finalized Valid payload 1.
+/// INVALID wins, so this is not an EL contradiction.
 #[test]
 fn invalid_with_the_zero_hash_invalidates_the_optimistic_run() {
     let mut statuses = ExecutionStatuses::new();
@@ -136,11 +136,9 @@ fn invalid_with_the_zero_hash_invalidates_the_optimistic_run() {
         &[(1, 0, VALID), (2, 1, OPT), (3, 2, OPT), (4, 3, OPT)],
     );
     statuses.record(hash(4), hash(3), &invalid(Some(Hash32::ZERO)));
-    assert_eq!(
-        statuses_of(&statuses, [1, 2, 3, 4]),
-        [Some(Valid), Some(Invalid), Some(Invalid), Some(Invalid)]
-    );
-    assert!(statuses.el_contradiction());
+    assert_eq!(statuses_of(&statuses, [1, 2, 3, 4]), [Some(Invalid); 4]);
+    assert!(!statuses.el_contradiction());
+    assert!(statuses.invalid_won_alerts() >= 1);
 }
 
 /// A `latestValidHash` that is not in the chain of the payload invalidates only the payload (and
@@ -1073,17 +1071,12 @@ fn an_evicted_invalid_payload_stays_invalid_until_finality_prunes_it() {
     assert_eq!(statuses_of(&statuses, [1, 2, 3, 4]), [None; 4]);
 }
 
-/// consensus-specs v1.7.0-beta.4, `specs/bellatrix/optimistic-sync.md`. "How to optimistically
-/// import blocks": a payload moves only from `NOT_VALIDATED` to `VALID` or to `INVALIDATED`.
-/// "Transitioning from VALID -> INVALIDATED or INVALIDATED -> VALID": the specification omits
-/// these two transitions, because only a faulty execution engine can cause them, and they need
-/// manual intervention.
-///
-/// 1, 2 and 3 are Valid. INVALID for 1 (with a `latestValidHash` the table does not know) must not
-/// change them, and the table must report the EL contradiction. 4 on 3 is Optimistic and descends
-/// from 1, so it moves to Invalid.
+/// ARCH §8a: a later INVALID overrides a non-finalized VALID payload. 1, 2 and 3 are Valid.
+/// INVALID for 1 (with a `latestValidHash` the table does not know) makes 1 and its descendants
+/// Invalid, counts an alert, and does not set the EL contradiction. 4 on 3 was Optimistic and
+/// becomes Invalid too.
 #[test]
-fn invalid_never_changes_a_valid_payload_and_reports_the_contradiction() {
+fn invalid_overrides_a_non_finalized_valid_payload_and_counts_an_alert() {
     let mut statuses = ExecutionStatuses::new();
     chain(
         &mut statuses,
@@ -1092,21 +1085,22 @@ fn invalid_never_changes_a_valid_payload_and_reports_the_contradiction() {
     assert!(!statuses.el_contradiction());
     assert_eq!(
         statuses.record(hash(1), hash(0), &invalid(Some(hash(9)))),
-        Some(Valid)
+        Some(Invalid)
     );
     assert_eq!(
         statuses_of(&statuses, [1, 2, 3, 4]),
-        [Some(Valid), Some(Valid), Some(Valid), Some(Invalid)],
-        "1, 2 and 3 must stay Valid"
+        [Some(Invalid); 4],
+        "1, 2, 3 and 4 become Invalid"
     );
-    assert!(statuses.el_contradiction());
+    assert!(!statuses.el_contradiction());
+    assert!(statuses.invalid_won_alerts() >= 1);
 }
 
-/// The same rules for an INVALID that reaches a Valid payload from above. 13 and 15 on 12 come
-/// before 12, and VALID for 15 makes 13 Valid. INVALID for 12 must not change 13 or 15, and the
-/// table must report the EL contradiction. 14 on 13 is Optimistic, so it moves to Invalid.
+/// The same rule for an INVALID that reaches a Valid payload from above. 13 and 15 on 12 come
+/// before 12, and VALID for 15 makes 13 Valid. INVALID for 12 makes 12, 13, 14 and 15 Invalid
+/// and does not set the EL contradiction.
 #[test]
-fn invalid_for_a_late_parent_never_changes_a_valid_child() {
+fn invalid_for_a_late_parent_overrides_a_valid_child() {
     let mut statuses = ExecutionStatuses::new();
     chain(
         &mut statuses,
@@ -1116,17 +1110,18 @@ fn invalid_for_a_late_parent_never_changes_a_valid_child() {
     statuses.record(hash(12), hash(11), &invalid(Some(hash(11))));
     assert_eq!(
         statuses_of(&statuses, [12, 13, 14, 15]),
-        [Some(Invalid), Some(Valid), Some(Invalid), Some(Valid)],
-        "13 and 15 must stay Valid"
+        [Some(Invalid); 4],
+        "12, 13, 14 and 15 become Invalid"
     );
-    assert!(statuses.el_contradiction());
+    assert!(!statuses.el_contradiction());
+    assert!(statuses.invalid_won_alerts() >= 1);
 }
 
-/// The same rules for a `latestValidHash` boundary above a Valid payload. 11, 12 and 13 are Valid,
+/// The same rule for a `latestValidHash` boundary above a Valid payload. 11, 12 and 13 are Valid,
 /// and 14 on 13 is Optimistic. INVALID for 14 with `latestValidHash` 11 sets `invalidBlock` to 12.
-/// 12 and 13 must stay Valid, 14 is Invalid, and the table must report the EL contradiction.
+/// 11 stays Valid. 12 and 13 become Invalid, 14 is Invalid, and this is not an EL contradiction.
 #[test]
-fn a_boundary_above_a_valid_payload_never_changes_it() {
+fn a_boundary_above_a_valid_payload_overrides_it() {
     let mut statuses = ExecutionStatuses::new();
     chain(
         &mut statuses,
@@ -1141,10 +1136,11 @@ fn a_boundary_above_a_valid_payload_never_changes_it() {
     statuses.record(hash(14), hash(13), &invalid(Some(hash(11))));
     assert_eq!(
         statuses_of(&statuses, [11, 12, 13, 14]),
-        [Some(Valid), Some(Valid), Some(Valid), Some(Invalid)],
-        "11, 12 and 13 must stay Valid"
+        [Some(Valid), Some(Invalid), Some(Invalid), Some(Invalid)],
+        "11 stays Valid; 12 and 13 become Invalid"
     );
-    assert!(statuses.el_contradiction());
+    assert!(!statuses.el_contradiction());
+    assert!(statuses.invalid_won_alerts() >= 1);
 }
 
 /// The same rules for VALID (see above). 2 is Invalid. VALID for 3 on 2 must not make 3 Valid: 3

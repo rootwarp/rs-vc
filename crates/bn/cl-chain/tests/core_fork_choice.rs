@@ -465,10 +465,9 @@ struct Contradicting {
     child: Block,
 }
 
-/// Three committed siblings, two with the same payload hash, and the first's payload verified
-/// (VALID). The mock EL has the latest forkchoiceUpdated. It will answer INVALID with a
-/// `latestValidHash` to the same payload, through the envelope of the second sibling: it calls a
-/// VALID payload INVALID.
+/// Three committed siblings, two with the same payload hash. The EL answers INVALID to the
+/// first envelope, so that payload is Invalid and not verified. It will answer VALID to the
+/// same payload through the envelope of the second sibling: it calls an INVALID payload VALID.
 async fn contradicting() -> Contradicting {
     let el = El::start().await;
     let f = fixture();
@@ -481,20 +480,20 @@ async fn contradicting() -> Contradicting {
     let verify = FakeVerify::new(Answer::Valid);
     let core = ready(core, &el).with_forkchoice_sink(sink.clone(), CUSTODY);
     let core = commit_all(core, &[&first, &second.0, &pending.0], &verify).await;
+    el.answer(hash(0x71), invalid_on(&first_post));
     let (outcome, core) = step(core, envelope(&config, &first, &first_post), &verify).await;
-    assert_eq!(
-        outcome,
-        Outcome::PayloadVerified {
-            block_root: root(&first)
-        }
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
     );
+    assert!(!core.execution_statuses().el_contradiction());
     let last = *sink
         .sent()
         .last()
         .expect("the commits send forkchoiceUpdated");
     assert_eq!(core.forkchoice_sent(), Some(last));
     el_sees(&el, &last).await;
-    el.answer(hash(0x71), invalid_on(&second.1));
+    el.answer(hash(0x71), Reply::Valid);
     Contradicting {
         el,
         sink,
@@ -534,7 +533,7 @@ async fn the_answer_that_sets_the_el_contradiction_sends_no_forkchoice_update() 
     let (outcome, core) = step(t.core, envelope(&t.config, block, post), &t.verify).await;
     assert!(
         core.execution_statuses().el_contradiction(),
-        "the EL called a VALID payload INVALID"
+        "the EL called an INVALID payload VALID"
     );
     assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
     assert_eq!(
@@ -578,16 +577,16 @@ async fn after_the_el_contradiction_nothing_reaches_fork_choice_and_no_forkchoic
 }
 
 /// The forkchoiceUpdated of the FULL head `p` is lost on its way to the EL (the mock EL drops the
-/// connection), so the sender tries it again after each backoff. The envelope of `second`, a
-/// sibling of `p` with the same payload, sets the EL contradiction: the EL calls that VALID
-/// payload INVALID. That answer halts the sender, and no later try reaches the EL.
+/// connection), so the sender tries it again after each backoff. The next answer the core takes
+/// is INVALID_BLOCK_HASH, a protocol fault. That answer halts the sender, and no later try
+/// reaches the EL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retrying_forkchoice_update_does_not_reach_the_el_after_the_contradiction_latch() {
     let el = El::start().await;
     let f = fixture();
     let (p, p_post) = payload_block(&f, 0x71, 1);
     // It loses the root tiebreak to `p`, so the head stays on `p`.
-    let (second, second_post) = (2..=40)
+    let (second, _) = (2..=40)
         .map(|graffiti| payload_block(&f, 0x71, graffiti))
         .find(|(sibling, _)| root(sibling) < root(&p))
         .expect("a sibling with a lower root");
@@ -619,9 +618,19 @@ async fn a_retrying_forkchoice_update_does_not_reach_the_el_after_the_contradict
     .await
     .expect("the sender must try the lost call again");
 
-    el.answer(hash(0x71), invalid_on(&second_post));
+    sink.script(FcuOutcome {
+        seq: 1,
+        args: lost,
+        response: pb::ForkchoiceUpdatedResponse {
+            status: Some(pb::PayloadStatus {
+                status: pb::PayloadStatusKind::InvalidBlockHash as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    });
     let before = seen(&core, &sink);
-    let (outcome, core) = step(core, envelope(&config, &second, &second_post), &verify).await;
+    let (outcome, core) = step(core, Item::Gossip, &verify).await;
     assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
     assert!(core.execution_statuses().el_contradiction());
     assert!(
@@ -825,26 +834,31 @@ async fn an_fcu_invalid_with_a_latest_valid_hash_moves_the_head_off_its_payload(
     el_sees(&t.el, &empty).await;
 }
 
-/// The same INVALID answer to the forkchoiceUpdated of `p`, but the EL found that payload
-/// VALID: it contradicts itself. The core halts the sender and changes nothing: the store still
-/// has the payload verified, the head stays, and no forkchoiceUpdated is sent.
+/// The same INVALID answer to the forkchoiceUpdated of `p`, and the EL had found that payload
+/// VALID. INVALID wins: the payload becomes Invalid, the head moves to the EMPTY node of `p`,
+/// the core sends one forkchoiceUpdated, and the sink does not halt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_fcu_invalid_that_contradicts_the_el_moves_nothing_and_halts_the_sender() {
+async fn an_fcu_invalid_after_valid_moves_the_head_off_its_payload() {
     let t = later(Reply::Valid, invalid_on).await;
     let (p, _) = &t.p;
-    let full = *t.sink.sent().last().unwrap();
-    el_sees(&t.el, &full).await;
-    let updates = t.el.forkchoice_updates().len();
-    let before = seen(&t.core, &t.sink);
+    let sent = t.sink.sent();
+    let [empty, full] = sent[..] else {
+        panic!("{sent:?}")
+    };
 
     let (outcome, core) = step(t.core, Item::Gossip, &t.verify).await;
     assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
-    assert!(core.execution_statuses().el_contradiction());
-    assert!(t.sink.halted(), "the contradiction halts the sender");
-    assert_eq!(seen(&core, &t.sink), before);
-    assert!(is_payload_verified(core.fork_choice(), root(p)));
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(t.el.forkchoice_updates().len(), updates);
+    assert!(!core.execution_statuses().el_contradiction());
+    assert!(!t.sink.halted());
+    assert!(core.execution_statuses().invalid_won_alerts() >= 1);
+    assert_eq!(
+        core.execution_statuses().status(&hash(0x31)),
+        Some(ExecutionStatus::Invalid)
+    );
+    assert!(!is_payload_verified(core.fork_choice(), root(p)));
+    assert_eq!(core.head(), head_of(p, PayloadStatus::Empty));
+    assert_eq!(t.sink.sent(), vec![empty, full, empty]);
+    el_sees(&t.el, &empty).await;
 }
 
 /// The EL took the payload of `p` optimistically (SYNCING, also for its forkchoiceUpdated), and
@@ -893,31 +907,42 @@ async fn a_later_new_payload_invalid_moves_the_head_off_the_full_node() {
     el_sees(&t.el, &empty).await;
 }
 
-/// The same newPayload INVALID for `c`, but the EL found the payload of `p` VALID: the INVALID
-/// contradicts it. The core halts the sender and changes nothing: the store still has the
-/// payload of `p` verified, the head stays on `c`, and no forkchoiceUpdated is sent.
+/// The same newPayload INVALID for `c`, and the EL had found the payload of `p` VALID. INVALID
+/// wins: both payloads become Invalid, the head moves to the EMPTY node of `p`, and the sink
+/// does not halt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_later_new_payload_invalid_that_contradicts_the_el_moves_nothing() {
+async fn a_later_new_payload_invalid_after_valid_moves_the_head_off_the_full_node() {
     let t = later(Reply::Valid, |_| Reply::Valid).await;
     let (p, p_post) = &t.p;
     let (c, c_post) = &t.c;
     let core = commit_all(t.core, &[c], &t.verify).await;
-    el_sees(&t.el, t.sink.sent().last().unwrap()).await;
-    let updates = t.el.forkchoice_updates().len();
-    let before = seen(&core, &t.sink);
+    assert_eq!(core.head(), head_of(c, PayloadStatus::Empty));
+    let sent = t.sink.sent();
+    let [empty, full] = sent[..] else {
+        panic!("the EL head is still the payload of p: {sent:?}")
+    };
 
     t.el.answer(hash(0x32), invalid_on(p_post));
     let (outcome, core) = step(core, envelope(&t.config, c, c_post), &t.verify).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
-    assert!(core.execution_statuses().el_contradiction());
     assert!(
-        t.sink.halted(),
-        "the answer that sets the contradiction halts the sender"
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
     );
-    assert_eq!(seen(&core, &t.sink), before, "the head and the store stay");
-    assert!(is_payload_verified(core.fork_choice(), root(p)));
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(t.el.forkchoice_updates().len(), updates);
+    let statuses = core.execution_statuses();
+    assert!(!statuses.el_contradiction());
+    assert!(!t.sink.halted());
+    assert!(statuses.invalid_won_alerts() >= 1);
+    for n in [0x31, 0x32] {
+        assert_eq!(
+            statuses.status(&hash(n)),
+            Some(ExecutionStatus::Invalid),
+            "{n:#x}"
+        );
+    }
+    assert!(!is_payload_verified(core.fork_choice(), root(p)));
+    assert_eq!(core.head(), head_of(p, PayloadStatus::Empty));
+    assert_eq!(t.sink.sent(), vec![empty, full, empty]);
+    el_sees(&t.el, &empty).await;
 }
 
 /// Fork choice finalizes `c`, on the FULL payload of `p` (a test seam stands for a finalizing

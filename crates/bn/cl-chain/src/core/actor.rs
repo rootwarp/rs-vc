@@ -168,10 +168,17 @@
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes one answer of the sink at the start of each
 //! turn, [`ForkchoiceSink::take_outcome`]: an unread INVALID first, else the latest), can make
-//! payloads `Invalid` that the store has verified. They leave the store (`invalidate_payloads`),
-//! so `get_head` offers no FULL node of their blocks and `get_weight` no vote or boost on them,
-//! and the head moves at once, with its forkchoiceUpdated. A verdict that makes no payload
-//! `Invalid`, such as an INVALID for payloads that are `Invalid` already, does not scan the store.
+//! payloads `Invalid` that the store has verified, including a non-finalized payload the EL had
+//! called VALID (INVALID wins; [`ExecutionStatuses::invalid_won_alerts`]). They leave the store
+//! (`invalidate_after_latest_valid_hash` walks the FULL ancestors by bid `block_hash` and drops
+//! those after a `latestValidHash` only when that hash is on the chain. The walk stops at the
+//! finalized checkpoint, and a justified or finalized payload stays. `invalidate_payloads` drops
+//! every block whose bid hash is now `Invalid`), so `get_head`
+//! offers no FULL node of their blocks and `get_weight` no vote or boost on them, and the head
+//! moves at once, with its forkchoiceUpdated. An INVALID with a null `latestValidHash` that
+//! answers the forkchoiceUpdated of the FULL head removes only that block's payload and records
+//! no status. A verdict that makes no payload `Invalid`, such as an INVALID for payloads that
+//! are `Invalid` already, does not scan the store.
 //! [`ChainCore::payload_verified`] is `true` while the store has the payload and the LRU holds
 //! the pre-state of its block; the checks of an import read the store alone
 //! (`is_payload_verified`).
@@ -413,10 +420,10 @@ use consensus_types::signing::{
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer, VerifyOrigin};
 use fork_choice::{
     get_checkpoint_block, get_current_slot, get_current_store_epoch, get_forkchoice_store,
-    get_head, insert_verified_payload, invalidate_payloads, is_justified_on_invalid_payload,
-    is_payload_verified, on_block, on_execution_payload_envelope, on_tick_unpruned,
-    prune_after_tick, store_target_checkpoint_state, DataAvailability, DataAvailabilityCheck,
-    EnvelopeError, PayloadImport, StateProvider, Store,
+    get_head, insert_verified_payload, invalidate_after_latest_valid_hash, invalidate_payloads,
+    is_justified_on_invalid_payload, is_payload_verified, on_block, on_execution_payload_envelope,
+    on_tick_unpruned, prune_after_tick, store_target_checkpoint_state, DataAvailability,
+    DataAvailabilityCheck, EnvelopeError, PayloadImport, StateProvider, Store,
 };
 use gossip_validation::{
     validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, Seen, SeenKey,
@@ -1688,10 +1695,16 @@ impl<E: Preset> ChainCore<E> {
             self.drop_waiting_envelopes();
             return Outcome::Ignored(why.into());
         }
+        let walk = match verdict {
+            ElVerdict::Invalid {
+                latest_valid_hash: Some(lvh),
+            } => Some((root, *lvh)),
+            _ => None,
+        };
         let import = record(&mut self.statuses, call.hash, call.parent, verdict);
         // The answer that set it is refused too. Else a payload this verdict made `Invalid`
         // leaves the store, and the head follows. A parked envelope must not import later.
-        if self.reconcile() {
+        if self.reconcile(walk) {
             return Outcome::Ignored(EL_CONTRADICTION.into());
         }
         if import == PayloadImport::Refused {
@@ -2607,10 +2620,11 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// The sink's next answer to a forkchoiceUpdated, once (see [Fork choice](#fork-choice)).
-    /// Only INVALID with a `latestValidHash` for the head hash sent counts, and
-    /// INVALID_BLOCK_HASH, a protocol fault that sets the EL contradiction
-    /// ([`ExecutionStatuses::record_head`]). Nothing once the core halted: a call already on its
-    /// way when the sink halted moves nothing.
+    /// INVALID with a `latestValidHash` for the head hash sent counts, and so does INVALID with
+    /// a null `latestValidHash` for the FULL head: only that block's payload leaves the store,
+    /// and the execution status is not recorded. INVALID_BLOCK_HASH is a protocol fault that
+    /// sets the EL contradiction ([`ExecutionStatuses::record_head`]). Nothing once the core
+    /// halted: a call already on its way when the sink halted moves nothing.
     fn fcu_answer(&mut self) {
         if self.halted().is_some() {
             return;
@@ -2623,13 +2637,44 @@ impl<E: Preset> ChainCore<E> {
             return;
         };
         let verdict = map_proto(status, head);
-        if let ElVerdict::Invalid {
-            latest_valid_hash: Some(_),
+        match verdict {
+            ElVerdict::Invalid {
+                latest_valid_hash: None,
+            } => self.drop_head_payload(head),
+            ElVerdict::Invalid {
+                latest_valid_hash: Some(lvh),
+            } => {
+                let walk = self.head_root_for_hash(head).map(|root| (root, lvh));
+                self.statuses.record_head(head, &verdict);
+                self.reconcile(walk);
+            }
+            ElVerdict::NotVerified(Reason::InvalidBlockHash) => {
+                self.statuses.record_head(head, &verdict);
+                self.reconcile(None);
+            }
+            ElVerdict::Valid | ElVerdict::Optimistic | ElVerdict::NotVerified(_) => {}
         }
-        | ElVerdict::NotVerified(Reason::InvalidBlockHash) = verdict
-        {
-            self.statuses.record_head(head, &verdict);
-            self.reconcile();
+    }
+
+    /// The head block when its bid `block_hash` is `hash`.
+    fn head_root_for_hash(&self, hash: Hash32) -> Option<Root> {
+        let root = self.head.block_root;
+        self.store.block(root).and_then(|block| {
+            (block.body.signed_execution_payload_bid.message.block_hash == hash).then_some(root)
+        })
+    }
+
+    /// A null `latestValidHash` for the FULL head `hash`: only that block leaves `store.payloads`.
+    /// The execution status stays as it was, and this is not an EL contradiction.
+    fn drop_head_payload(&mut self, hash: Hash32) {
+        if self.head.payload_status != PayloadStatus::Full {
+            return;
+        }
+        let Some(root) = self.head_root_for_hash(hash) else {
+            return;
+        };
+        if invalidate_after_latest_valid_hash(&mut self.store, root, None) {
+            self.refresh();
         }
     }
 
@@ -2640,15 +2685,20 @@ impl<E: Preset> ChainCore<E> {
     /// justified block builds on a payload that would leave (or left) the store, that is a
     /// contradiction too: the store and the head stay as they were (see
     /// [Fork choice](#fork-choice)).
-    fn reconcile(&mut self) -> bool {
+    fn reconcile(&mut self, walk: Option<(Root, Hash32)>) -> bool {
         let finalized = self.store.finalized_checkpoint().root;
         if !self.statuses.el_contradiction()
             && self.statuses.take_invalidated()
             && !latch_justified(&self.store, finalized, &mut self.statuses)
         {
+            let mut removed = false;
+            if let Some((root, lvh)) = walk {
+                removed |= invalidate_after_latest_valid_hash(&mut self.store, root, Some(lvh));
+            }
             let statuses = &self.statuses;
             let invalid = |hash: &Hash32| statuses.status(hash) == Some(ExecutionStatus::Invalid);
-            if invalidate_payloads(&mut self.store, invalid) {
+            removed |= invalidate_payloads(&mut self.store, invalid);
+            if removed {
                 self.refresh();
             }
         }

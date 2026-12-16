@@ -828,8 +828,8 @@ struct Contradicted {
 }
 
 /// Two committed siblings with the same payload hash, and a third committed block with another.
-/// The EL answers VALID to the envelope of the first, and then INVALID with a `latestValidHash` to
-/// the same payload, through the envelope of the second: it calls a VALID payload INVALID.
+/// The EL answers INVALID to the envelope of the first, and then VALID to the same payload,
+/// through the envelope of the second: it calls an INVALID payload VALID.
 async fn contradicted() -> Contradicted {
     let el = El::start().await;
     let f = fixture();
@@ -840,17 +840,20 @@ async fn contradicted() -> Contradicted {
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
     let core = commit_all(ready(core, &el), &[&first, &second, &pending.0], &verify).await;
+    el.answer(hash(0x71), invalid_on(&first_post));
     let (outcome, core) = step(core, envelope(&config, &first, &first_post), &verify).await;
-    assert_eq!(
-        outcome,
-        Outcome::PayloadVerified {
-            block_root: root(&first)
-        }
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
     );
     assert!(!core.execution_statuses().el_contradiction());
+    assert_eq!(
+        core.execution_statuses().status(&hash(0x71)),
+        Some(ExecutionStatus::Invalid)
+    );
     let roots = vec![root(&first), root(&second), root(&pending.0), root(&child)];
     let before = observe(&core, &roots);
-    el.answer(hash(0x71), invalid_on(&second_post));
+    el.answer(hash(0x71), Reply::Valid);
     let (outcome, core) = step(core, envelope(&config, &second, &second_post), &verify).await;
     Contradicted {
         el,
@@ -872,7 +875,7 @@ async fn the_answer_that_sets_the_el_contradiction_is_refused() {
     let statuses = t.core.execution_statuses();
     assert!(
         statuses.el_contradiction(),
-        "the EL called a VALID payload INVALID"
+        "the EL called an INVALID payload VALID"
     );
     assert!(
         matches!(t.outcome, Outcome::Ignored(_)),
@@ -890,7 +893,7 @@ async fn the_answer_that_sets_the_el_contradiction_is_refused() {
     );
     assert_eq!(
         statuses.status(&hash(0x71)),
-        Some(ExecutionStatus::Valid),
+        Some(ExecutionStatus::Invalid),
         "the table keeps the status it had"
     );
     assert_eq!(observe(&t.core, &t.roots), t.before, "nothing else changes");
@@ -944,7 +947,7 @@ async fn each_refused_path_leaves_the_core_state_as_it_was() {
     let el = El::start().await;
     let f = fixture();
     let (first, first_post) = payload_block(&f, 0xa1, 1);
-    let (second, second_post) = payload_block(&f, 0xa1, 2);
+    let (second, _) = payload_block(&f, 0xa1, 2);
     let (bad, bad_post) = payload_block(&f, 0xa3, 3);
     let (unknown, unknown_post) = payload_block(&f, 0xa5, 5);
     let (child, _) = full_child(&f, &first, &first_post, 0xa4);
@@ -994,9 +997,9 @@ async fn each_refused_path_leaves_the_core_state_as_it_was() {
         ),
         (
             "the answer that sets the EL contradiction",
-            envelope(&config, &second, &second_post),
+            envelope(&config, &bad, &bad_post),
             Answer::Valid,
-            Some((hash(0xa1), invalid_on(&second_post))),
+            Some((hash(0xa3), Reply::Valid)),
         ),
         (
             "an envelope after the EL contradiction",
@@ -1329,14 +1332,15 @@ async fn the_answer_that_sets_the_el_contradiction_drops_the_park() {
         .unwrap();
     assert_eq!(core.parked_envelopes(), 1);
     let core = core.with_data_availability(Data(DataAvailability::Available));
-    el.answer(hash(0xe1), Reply::Valid);
+    el.answer(hash(0xe1), invalid_on(&first_post));
     let (outcome, core) = step(core, envelope(&config, &first, &first_post), &verify).await;
     assert!(
-        matches!(outcome, Outcome::PayloadVerified { .. }),
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
         "{outcome:?}"
     );
     assert_eq!(core.parked_envelopes(), 1, "no release without a data wake");
-    el.answer(hash(0xe1), invalid_on(&second_post));
+    assert!(!core.execution_statuses().el_contradiction());
+    el.answer(hash(0xe1), Reply::Valid);
     let (outcome, core) = step(core, envelope(&config, &second, &second_post), &verify).await;
     assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
     assert!(core.execution_statuses().el_contradiction());

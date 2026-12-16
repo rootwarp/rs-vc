@@ -663,7 +663,7 @@ async fn a_second_envelope_while_its_call_is_out_starts_no_second_call() {
 // Late verdicts, fail closed.
 
 /// A late INVALID that comes before the EL contradiction is recorded and rejects its envelope.
-/// Then the EL calls a VALID payload INVALID, through the late answer to the envelope of a
+/// Then the EL calls that INVALID payload VALID, through the late answer to the envelope of a
 /// sibling: the latch. The latch stays. The verdicts of the calls still out (VALID, SYNCING,
 /// INVALID and a timeout) are each IGNORE and record nothing. A later envelope or block is
 /// IGNORE, with no VerifyBls call and no newPayload.
@@ -671,13 +671,13 @@ async fn a_second_envelope_while_its_call_is_out_starts_no_second_call() {
 async fn late_verdicts_fail_closed_and_the_latch_stays() {
     let f = fixture();
     let (first, first_post) = payload_block(&f, 0xe1, 1);
-    let (second, second_post) = payload_block(&f, 0xe1, 2);
     let (bad, bad_post) = payload_block(&f, 0xe2, 3);
+    let (bad_sibling, bad_sibling_post) = payload_block(&f, 0xe2, 2);
     let out: Vec<(Block, State)> = (4..=7).map(|g| payload_block(&f, 0xe0 + g, g)).collect();
     let (child, _) = full_child(&f, &first, &first_post, 0xe8);
     let Fixture { core, config, .. } = f;
     let verify = FakeVerify::new(Answer::Valid);
-    let mut blocks = vec![&first, &second, &bad];
+    let mut blocks = vec![&first, &bad, &bad_sibling];
     blocks.extend(out.iter().map(|(block, _)| block));
     let core = commit_all(core, &blocks, &verify).await;
     let mut live = Live::start(core, &verify);
@@ -707,8 +707,8 @@ async fn late_verdicts_fail_closed_and_the_latch_stays() {
         answers.push(live.envelope(envelope_of(block, post, &config)));
         calls.push(live.call().await);
     }
-    let mut latch = live.envelope(envelope_of(&second, &second_post, &config));
-    live.call().await.answer(invalid_on(&second_post));
+    let mut latch = live.envelope(envelope_of(&bad_sibling, &bad_sibling_post, &config));
+    live.call().await.answer(ElVerdict::Valid);
     let outcome = due(&mut latch, "the answer that sets the latch").await;
     assert!(ignored(&outcome), "{outcome:?}");
 
@@ -749,7 +749,7 @@ async fn late_verdicts_fail_closed_and_the_latch_stays() {
         assert_eq!(statuses.status(&hash), None, "{hash}: nothing recorded");
         assert!(!core.payload_verified(&root(block)), "{hash}");
     }
-    assert!(!core.payload_verified(&root(&second)));
+    assert!(!core.payload_verified(&root(&bad_sibling)));
     assert!(!core.payload_verified(&root(&bad)));
     assert!(!core.is_committed(&root(&child)));
 }
@@ -1433,7 +1433,7 @@ async fn a_slot_start_that_changes_nothing_sends_no_forkchoice_updated() {
 }
 
 /// A slot start after the EL contradiction changes nothing. The core ticks at the start of slot 2.
-/// Then the EL answers VALID and INVALID for the same payload, through the envelopes of two
+/// Then the EL answers INVALID and then VALID for the same payload, through the envelopes of two
 /// siblings. At the start of slot 3 the store stays in slot 2, and the core sends no
 /// forkchoiceUpdated.
 #[tokio::test(start_paused = true)]
@@ -1456,7 +1456,7 @@ async fn a_slot_start_after_the_el_contradiction_changes_nothing() {
     tokio::time::advance(secs(5)).await;
     ticks(&read, starts[0]).await;
 
-    let verdicts = [ElVerdict::Valid, invalid_on(&siblings[1].1)];
+    let verdicts = [invalid_on(&siblings[0].1), ElVerdict::Valid];
     for ((block, post), verdict) in siblings.iter().zip(verdicts) {
         let mut answer = live.envelope(envelope_of(block, post, &config));
         live.call().await.answer(verdict);

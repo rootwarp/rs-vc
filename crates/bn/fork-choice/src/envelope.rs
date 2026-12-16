@@ -31,14 +31,15 @@
 
 use crate::attestations::SignatureVerifier;
 use crate::store::{
-    compute_time_at_slot_ms, get_checkpoint_block, milliseconds_to_seconds, seconds_to_milliseconds,
+    compute_time_at_slot_ms, get_checkpoint_block, milliseconds_to_seconds,
+    seconds_to_milliseconds, ForkChoiceNode, PayloadStatus,
 };
 use crate::{EnvelopeError, Error, Store};
 use consensus_types::gloas::{
     BeaconState, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests,
     SignedExecutionPayloadEnvelope,
 };
-use consensus_types::primitives::{KZGCommitment, Root, VersionedHash};
+use consensus_types::primitives::{Hash32, KZGCommitment, Root, VersionedHash};
 use consensus_types::signing::{
     compute_signing_root, envelope_signer, SignatureSet, BUILDER_INDEX_SELF_BUILD,
     DOMAIN_BEACON_BUILDER,
@@ -47,6 +48,7 @@ use consensus_types::EthSpec;
 use sha2::{Digest, Sha256};
 use state_transition::accessors::{builder_key_version, get_domain};
 use state_transition::{state_root, Preset};
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 use tree_hash::TreeHash;
 
@@ -354,4 +356,145 @@ pub fn insert_verified_payload<E: Preset>(store: &mut Store<E>, root: Root) -> R
     }
     store.payloads.insert(root);
     Ok(())
+}
+
+/// Takes payloads out of `store` after an `INVALID` from the execution layer.
+///
+/// `None` is a null `latestValidHash`: only `root` leaves `store.payloads`. A sibling that
+/// shares its bid `block_hash`, and every ancestor, stay. `Some(latest_valid_hash)` walks the
+/// FULL ancestors of `root` by bid `block_hash` and stops at the finalized checkpoint, so an
+/// unknown hash or the zero hash does not walk past finality. A FULL link is a bid
+/// `parent_block_hash` equal to the parent bid `block_hash`. Ancestors leave the store only
+/// when that walk finds `latest_valid_hash`: then `root`, each FULL ancestor strictly after the
+/// hash, and every FULL descendant of those blocks leave. The block whose bid `block_hash` is
+/// the hash stays. A hash the walk does not find removes only `root` and its FULL descendants.
+///
+/// A payload at or before the finalized checkpoint, and a FULL parent of the justified
+/// checkpoint down to that block, never leaves the store.
+///
+/// Returns whether any payload left the store. A root that is not in `store.payloads` changes
+/// nothing.
+pub fn invalidate_after_latest_valid_hash<E: Preset>(
+    store: &mut Store<E>,
+    root: Root,
+    latest_valid_hash: Option<Hash32>,
+) -> bool {
+    let kept = payloads_kept(store);
+    let doomed = match latest_valid_hash {
+        None => vec![root],
+        Some(lvh) => full_payloads_after(store, root, lvh),
+    };
+    let before = store.payloads.len();
+    for doomed_root in doomed {
+        if !kept.contains(&doomed_root) {
+            store.payloads.remove(&doomed_root);
+        }
+    }
+    store.payloads.len() != before
+}
+
+/// Blocks at or before the finalized checkpoint, and each FULL parent of the justified
+/// checkpoint on the way down to that block.
+fn payloads_kept<E: Preset>(store: &Store<E>) -> HashSet<Root> {
+    let finalized = store.finalized_checkpoint.root;
+    let mut kept = blocks_through(store, finalized);
+    let mut at = store.justified_checkpoint.root;
+    let mut seen = HashSet::new();
+    while at != finalized && at != store.anchor_root && seen.insert(at) {
+        let Some(block) = store.block_or_dropped(at) else {
+            break;
+        };
+        let parent = block.parent_root;
+        if full_parent_link(store, block) {
+            kept.insert(parent);
+        }
+        at = parent;
+    }
+    kept
+}
+
+/// `start` and each ancestor the store still has.
+fn blocks_through<E: Preset>(store: &Store<E>, start: Root) -> HashSet<Root> {
+    let mut roots = HashSet::new();
+    let mut at = start;
+    while roots.insert(at) {
+        let Some(block) = store.block_or_dropped(at) else {
+            break;
+        };
+        if block.parent_root == at {
+            break;
+        }
+        at = block.parent_root;
+    }
+    roots
+}
+
+/// The bid of `block` builds on the bid `block_hash` of its parent.
+fn full_parent_link<E: Preset>(
+    store: &Store<E>,
+    block: &consensus_types::gloas::BeaconBlock<E>,
+) -> bool {
+    let Some(parent) = store.block_or_dropped(block.parent_root) else {
+        return false;
+    };
+    let bid = &block.body.signed_execution_payload_bid.message;
+    bid.parent_block_hash == parent.body.signed_execution_payload_bid.message.block_hash
+}
+
+/// `root` and, when `lvh` is on the FULL ancestor chain, the FULL payloads strictly after it.
+/// The walk stops at the finalized checkpoint. Descendants of the doomed blocks are included.
+fn full_payloads_after<E: Preset>(store: &Store<E>, root: Root, lvh: Hash32) -> Vec<Root> {
+    let at_finality = blocks_through(store, store.finalized_checkpoint.root);
+    let mut ancestors = Vec::new();
+    let mut found = false;
+    let mut at = root;
+    let mut seen = HashSet::new();
+    loop {
+        if !seen.insert(at) {
+            break;
+        }
+        let Some(block) = store.block_or_dropped(at) else {
+            break;
+        };
+        let bid = &block.body.signed_execution_payload_bid.message;
+        if bid.block_hash == lvh {
+            found = true;
+            break;
+        }
+        // An unknown hash, or the zero hash, must not walk past finality.
+        if at_finality.contains(&at) {
+            break;
+        }
+        ancestors.push(at);
+        if bid.parent_block_hash == lvh {
+            found = true;
+            break;
+        }
+        if !full_parent_link(store, block) {
+            break;
+        }
+        at = block.parent_root;
+    }
+    let mut doomed = if found {
+        ancestors
+    } else if at_finality.contains(&root) {
+        Vec::new()
+    } else {
+        vec![root]
+    };
+    let mut queue = VecDeque::from(doomed.clone());
+    let mut descended = HashSet::new();
+    while let Some(node_root) = queue.pop_front() {
+        let node = ForkChoiceNode::new(node_root, PayloadStatus::Full);
+        let Some(children) = store.children.get(&node) else {
+            continue;
+        };
+        for &child in children {
+            if descended.insert(child) && seen.insert(child) && !at_finality.contains(&child) {
+                doomed.push(child);
+                queue.push_back(child);
+            }
+        }
+    }
+    doomed
 }

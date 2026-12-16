@@ -58,8 +58,9 @@ pub use attestations::{
 };
 pub use envelope::{
     execution_payload_envelope_signature_set, insert_verified_payload,
-    on_execution_payload_envelope, verify_execution_payload_envelope, DataAvailability,
-    DataAvailabilityCheck, ExecutionEngine, NewPayloadRequestRef, PayloadImport,
+    invalidate_after_latest_valid_hash, on_execution_payload_envelope,
+    verify_execution_payload_envelope, DataAvailability, DataAvailabilityCheck, ExecutionEngine,
+    NewPayloadRequestRef, PayloadImport,
 };
 pub use handlers::{
     on_block, on_tick, on_tick_unpruned, prune_after_tick, store_target_checkpoint_state,

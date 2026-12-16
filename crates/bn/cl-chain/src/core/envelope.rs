@@ -192,14 +192,17 @@ mod tests {
         record(statuses, hash(n), hash(parent), &verdict)
     }
 
-    /// A table whose EL has contradicted itself: it called the VALID payload `hash(1)` INVALID.
+    /// A table whose EL has contradicted itself: it called the INVALID payload `hash(1)` VALID.
+    /// The other direction, VALID then INVALID, makes the payload Invalid and does not latch.
     fn contradicted() -> ExecutionStatuses {
         let mut statuses = ExecutionStatuses::new();
-        statuses.record(hash(1), hash(0), &ElVerdict::Valid);
+        statuses.record(hash(1), hash(0), &ElVerdict::Optimistic);
         let invalid = ElVerdict::Invalid {
             latest_valid_hash: Some(hash(0)),
         };
         statuses.record(hash(1), hash(0), &invalid);
+        assert!(!statuses.el_contradiction());
+        statuses.record(hash(1), hash(0), &ElVerdict::Valid);
         assert!(statuses.el_contradiction());
         statuses
     }
@@ -236,15 +239,13 @@ mod tests {
         assert!(statuses.el_contradiction());
     }
 
-    /// The answer itself sets the latch, and the table's gate would still permit it. The EL
-    /// first answered INVALID for `hash(3)` with the `latestValidHash` `hash(1)`. The walk up
-    /// from `hash(3)` stopped at `hash(2)`, which the table did not have, and waits for it. Now
+    /// The EL first answered INVALID for `hash(3)` with the `latestValidHash` `hash(1)`. The walk
+    /// up from `hash(3)` stopped at `hash(2)`, which the table did not have, and waits for it. Now
     /// the EL answers VALID for `hash(2)` on `hash(1)`. Recording it applies the waiting walk,
-    /// which makes `hash(2)` the first invalid payload: a VALID payload called INVALID. The
-    /// payload `hash(2)` stays `Valid` and its parent has no status, so only the latch refuses
-    /// it.
+    /// which makes `hash(2)` Invalid: INVALID wins over the VALID just recorded. The import is
+    /// refused because the payload is Invalid. This is not an EL contradiction.
     #[test]
-    fn a_valid_answer_that_sets_the_latch_is_refused() {
+    fn a_valid_answer_that_an_invalid_boundary_overrides_is_refused() {
         let mut statuses = ExecutionStatuses::new();
         let invalid = ElVerdict::Invalid {
             latest_valid_hash: Some(hash(1)),
@@ -255,9 +256,10 @@ mod tests {
             recorded(&mut statuses, 2, 1, ElVerdict::Valid),
             PayloadImport::Refused
         );
-        assert!(statuses.el_contradiction(), "the VALID set the latch");
-        assert_eq!(statuses.status(&hash(2)), Some(ExecutionStatus::Valid));
-        assert!(statuses.permits_payload_import(&hash(2), &hash(1), &ElVerdict::Valid));
+        assert!(!statuses.el_contradiction());
+        assert_eq!(statuses.status(&hash(2)), Some(ExecutionStatus::Invalid));
+        assert!(statuses.invalid_won_alerts() >= 1);
+        assert!(!statuses.permits_payload_import(&hash(2), &hash(1), &ElVerdict::Valid));
     }
 
     /// After the latch, [`record`] alone refuses each answer and writes nothing to the table:

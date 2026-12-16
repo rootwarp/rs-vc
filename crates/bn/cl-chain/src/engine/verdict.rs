@@ -250,22 +250,26 @@ enum Walk {
 /// The [`ExecutionStatus`] of each payload cl-chain has a verdict for, by its `block_hash`,
 /// with its `parent_hash`. The chain core keeps one and gates block and envelope import on it;
 /// it will also give `execution_optimistic` and the confirmed and safe hashes. The rules are
-/// those of consensus-specs v1.7.0-beta.4, `specs/bellatrix/optimistic-sync.md`. A payload
-/// moves only from `Optimistic` (`NOT_VALIDATED`) to `Valid` or to `Invalid` ("How to
-/// optimistically import blocks"). The spec leaves out `Valid` to `Invalid` and `Invalid` to
-/// `Valid` ("Transitioning from VALID -> INVALIDATED or INVALIDATED -> VALID"): only a faulty EL
-/// asks for them, and they need manual intervention. So the table keeps both as they are and
-/// records the contradiction ([`ExecutionStatuses::el_contradiction`]).
+/// those of consensus-specs v1.7.0-beta.4, `specs/bellatrix/optimistic-sync.md`, and ARCH §8a
+/// for a later `INVALID`. A payload moves from `Optimistic` (`NOT_VALIDATED`) to `Valid` or to
+/// `Invalid`. A later `INVALID` also moves a non-finalized `Valid` payload to `Invalid`:
+/// INVALID wins, [`ExecutionStatuses::invalid_won_alerts`] counts it, and it is not an EL
+/// contradiction. A finalized payload stays as finality left it. An `INVALID` that names one
+/// is an EL contradiction and a critical alert
+/// ([`ExecutionStatuses::critical_finality_alerts`]). `Invalid` never moves to `Valid`: a
+/// later `VALID` is an EL contradiction ([`ExecutionStatuses::el_contradiction`]).
 ///
 /// - `Valid` makes the payload `Valid`, and every ancestor still `Optimistic` too, walking the
 ///   recorded parent hashes up to the first ancestor that is not recorded or not `Optimistic`.
 ///   An `Invalid` payload, or an `Invalid` ancestor on that walk, stays `Invalid`: an EL
 ///   contradiction.
 /// - `Optimistic` makes a payload with no status `Optimistic`, and leaves `Valid` alone.
-/// - `Invalid` with a `latestValidHash` makes the payload and every recorded `Optimistic`
-///   descendant `Invalid`. A `Valid` one stays `Valid`: an EL contradiction. `INVALID` is final
-///   (`paris.md` L114): a later `Valid` or `Optimistic` leaves it `Invalid`. A payload recorded
-///   on an `Invalid` one is `Invalid` whatever its verdict: its parent MUST NOT be `INVALIDATED`.
+/// - `Invalid` with a `latestValidHash` makes the payload and every recorded descendant
+///   `Invalid`, including a non-finalized `Valid` one (INVALID wins, and an alert is counted).
+///   A finalized `Valid` one stays `Valid`: an EL contradiction and a critical alert. `INVALID`
+///   is final (`paris.md` L114): a later `Valid` or `Optimistic` leaves it `Invalid`. A payload
+///   recorded on an `Invalid` one is `Invalid` whatever its verdict: its parent MUST NOT be
+///   `INVALIDATED`.
 /// - `Invalid` with a `null` `latestValidHash` records nothing and sets no EL contradiction,
 ///   like `NotVerified` below. The Engine API gives it for a payload that does not hash to the
 ///   `block_hash` it claims (`shanghai.md`, from `engine_newPayloadV2`), and a tampered envelope
@@ -273,7 +277,8 @@ enum Walk {
 /// - The `latestValidHash` of an `Invalid` sets a boundary ("How to apply `latestValidHash`
 ///   when payload status is `INVALID`"). The walk goes up every recorded ancestor: an `Invalid`
 ///   one (an earlier walk of the same boundary, or evicted) does not hide a boundary above it,
-///   and a `Valid` one only makes the boundary an EL contradiction. For a hash, if the next hash
+///   and a non-finalized `Valid` one becomes `Invalid` (INVALID wins). A finalized `Valid` one
+///   makes the boundary an EL contradiction. For a hash, if the next hash
 ///   up is the `latestValidHash`, the topmost payload of the walk is `invalidBlock`: it and its
 ///   descendants become `Invalid` as above, and the `latestValidHash` payload and its
 ///   `Optimistic` ancestors become `Valid`. For the zero hash, `invalidBlock` is the first
@@ -322,6 +327,10 @@ pub struct ExecutionStatuses {
     contradiction: bool,
     /// A payload became `Invalid` since the last [`ExecutionStatuses::take_invalidated`].
     invalidated: bool,
+    /// Times a non-finalized `Valid` payload became `Invalid`.
+    invalid_won: u64,
+    /// Times an `INVALID` named a finalized payload.
+    critical_finality: u64,
 }
 
 impl ExecutionStatuses {
@@ -361,7 +370,7 @@ impl ExecutionStatuses {
                 .or_default()
                 .push(block_hash);
             // A payload on an Invalid parent is Invalid. This comes before the verdict, so that
-            // a VALID cannot make it Valid first: Valid never turns Invalid.
+            // a VALID cannot make it Valid first: Invalid never turns Valid.
             if self.status(&parent_hash) == Some(ExecutionStatus::Invalid) {
                 self.invalidate(block_hash);
             }
@@ -420,7 +429,9 @@ impl ExecutionStatuses {
                 latest_valid_hash: Some(_)
             }
         ) && self.at_finality(hash);
-        self.contradiction |= contradicts;
+        if contradicts {
+            self.note_critical_finality(*hash);
+        }
         contradicts
     }
 
@@ -510,18 +521,29 @@ impl ExecutionStatuses {
         doomed.len()
     }
 
-    /// Whether the EL has contradicted itself since the table was made: it called a `Valid`
-    /// payload invalid (an `INVALID` for it, or a boundary or a descendant cascade that reaches
-    /// it), a finalized one invalid (see the type docs), or an `Invalid` payload valid (a `VALID`
-    /// for it or a descendant, or a `latestValidHash` that names it), or it answered a
-    /// forkchoiceUpdated with `INVALID_BLOCK_HASH` ([`Self::record_head`]). The chain core also
-    /// sets it when the justified checkpoint builds on an `Invalid` payload
-    /// (`Self::set_contradiction`). The statuses stay as they were (see the type docs). It stays
-    /// `true`: the spec asks for manual intervention, and how cl-chain reacts is the caller's to
-    /// decide.
+    /// Whether the EL has contradicted itself since the table was made: it called a finalized
+    /// payload invalid (see the type docs), or an `Invalid` payload valid (a `VALID` for it or a
+    /// descendant, or a `latestValidHash` that names it), or it answered a forkchoiceUpdated
+    /// with `INVALID_BLOCK_HASH` ([`Self::record_head`]). A later `INVALID` for a non-finalized
+    /// `Valid` payload is not one: that payload becomes `Invalid`. The chain core also sets it
+    /// when the justified checkpoint builds on an `Invalid` payload (`Self::set_contradiction`).
+    /// It stays `true`: the spec asks for manual intervention, and how cl-chain reacts is the
+    /// caller's to decide.
     #[must_use]
     pub fn el_contradiction(&self) -> bool {
         self.contradiction
+    }
+
+    /// Times a later `INVALID` overrode a non-finalized `Valid` payload.
+    #[must_use]
+    pub fn invalid_won_alerts(&self) -> u64 {
+        self.invalid_won
+    }
+
+    /// Times an `INVALID` named a finalized payload.
+    #[must_use]
+    pub fn critical_finality_alerts(&self) -> u64 {
+        self.critical_finality
     }
 
     /// Sets [`Self::el_contradiction`] for a contradiction that the caller found between the
@@ -530,9 +552,9 @@ impl ExecutionStatuses {
         self.contradiction = true;
     }
 
-    /// Whether a payload became `Invalid` since the last call, and clears it. Only a new
-    /// `Invalid` payload can make a payload that the caller holds verified invalid: a status
-    /// never leaves `Invalid` (see the type docs).
+    /// Whether a payload became `Invalid` since the last call, and clears it. A status never
+    /// leaves `Invalid` (see the type docs). A non-finalized `Valid` payload can become
+    /// `Invalid`.
     pub(crate) fn take_invalidated(&mut self) -> bool {
         std::mem::take(&mut self.invalidated)
     }
@@ -585,9 +607,10 @@ impl ExecutionStatuses {
         }
     }
 
-    /// `hash` and every recorded descendant that is `Optimistic` become `Invalid`. A `Valid` one
-    /// stays `Valid` (an EL contradiction), and the walk goes on below it and below an `Invalid`
-    /// one: the spec moves every `NOT_VALIDATED` descendant.
+    /// `hash` and every recorded descendant become `Invalid`. A non-finalized `Valid` one
+    /// becomes `Invalid` too (INVALID wins) and counts an alert. A finalized `Valid` one stays
+    /// `Valid` and counts a critical alert. The walk goes on below either, and below an
+    /// `Invalid` one.
     fn invalidate(&mut self, hash: Hash32) {
         let mut seen = HashSet::new();
         let mut queue = VecDeque::from([hash]);
@@ -597,24 +620,52 @@ impl ExecutionStatuses {
             }
             match self.status(&at) {
                 None => continue,
-                Some(ExecutionStatus::Valid) => self.contradiction = true,
-                Some(ExecutionStatus::Invalid) => {}
-                Some(ExecutionStatus::Optimistic) => {
-                    if let Some(entry) = self.blocks.get_mut(&at) {
-                        entry.state = State::Invalid {
-                            order: self.next_order,
-                            pending: None,
-                        };
-                        self.invalid.insert(self.next_order, at);
-                        self.next_order += 1;
-                        self.invalidated = true;
-                    }
+                Some(ExecutionStatus::Valid) if self.at_finality(&at) => {
+                    self.note_critical_finality(at);
                 }
+                Some(ExecutionStatus::Valid) => self.override_valid(at),
+                Some(ExecutionStatus::Invalid) => {}
+                Some(ExecutionStatus::Optimistic) => self.mark_invalid(at),
             }
             if let Some(children) = self.children.get(&at) {
                 queue.extend(children.iter().copied());
             }
         }
+    }
+
+    /// A non-finalized `Valid` payload becomes `Invalid`. INVALID wins, and an alert is counted.
+    fn override_valid(&mut self, hash: Hash32) {
+        self.mark_invalid(hash);
+        if self.status(&hash) == Some(ExecutionStatus::Invalid) {
+            self.invalid_won = self.invalid_won.saturating_add(1);
+            tracing::error!(
+                payload = ?hash,
+                "engine verdict: INVALID overrode a non-finalized VALID payload"
+            );
+        }
+    }
+
+    /// `hash` becomes `Invalid` when the table still holds a full entry for it.
+    fn mark_invalid(&mut self, hash: Hash32) {
+        if let Some(entry) = self.blocks.get_mut(&hash) {
+            entry.state = State::Invalid {
+                order: self.next_order,
+                pending: None,
+            };
+            self.invalid.insert(self.next_order, hash);
+            self.next_order += 1;
+            self.invalidated = true;
+        }
+    }
+
+    /// An `INVALID` named the finalized payload `hash`. The payload stays as it is.
+    fn note_critical_finality(&mut self, hash: Hash32) {
+        self.contradiction = true;
+        self.critical_finality = self.critical_finality.saturating_add(1);
+        tracing::error!(
+            payload = ?hash,
+            "engine verdict: INVALID named a finalized payload"
+        );
     }
 
     /// Applies `boundary`, the `latestValidHash` of an `INVALID` for the payload `hash` (see the
@@ -625,7 +676,7 @@ impl ExecutionStatuses {
         };
         // An INVALID for the finalized payload, whatever its boundary.
         if self.finalized == Some(hash) {
-            self.contradiction = true;
+            self.note_critical_finality(hash);
             return;
         }
         let zero = boundary == Hash32::ZERO;
@@ -639,7 +690,7 @@ impl ExecutionStatuses {
                 break Walk::Found;
             }
             if self.at_finality(&at) {
-                self.contradiction = true;
+                self.note_critical_finality(at);
                 return;
             }
             match self.get(&at) {
