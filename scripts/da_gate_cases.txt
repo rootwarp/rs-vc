@@ -1,0 +1,15 @@
+# Expected da-gate tests. One row is `kind<TAB>name<TAB>label`.
+# Exit 6 (ARCH section 6a; gloas/fork-choice.md L291-308, L1120-1133).
+# withhold: cl-chain tests/da_withholding.rs. The envelope is never accepted and the block stays EMPTY-only.
+# invalid-kzg: cl-chain tests/da_invalid_kzg.rs and cl-p2p tests/peers.rs. Disconnect, rotate, retry elsewhere.
+# timeout: cl-chain tests/da_withholding.rs. A deadline never promotes availability.
+# ptc: fork-choice tests/payload_attestation.rs. PTC votes alone never mark the block available.
+# The checker rejects a file that is not this set.
+withhold	withheld_column_envelope_never_accepted	withheld columns, EMPTY-only
+invalid-kzg	sender_disconnected	invalid KZG: disconnect
+invalid-kzg	rotated_out	invalid KZG: rotation
+invalid-kzg	retried_elsewhere	invalid KZG: retry elsewhere
+invalid-kzg	da_candidate_cooldown	invalid KZG: cooldown
+invalid-kzg	no_scoring_change	invalid KZG: score unchanged
+timeout	timeout_never_promotes	timeout never available
+ptc	ptc_votes_do_not_mark_available	PTC votes never available
