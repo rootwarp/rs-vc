@@ -5,6 +5,10 @@
 //! does not fit is not a peer fault. Each lookup asks at most [`MAX_ATTEMPTS`] peers. Depth
 //! [`MAX_DEPTH`] and a parent at or below the finalized slot end the walk.
 //! `chain_parent_fetch_range_sync` is only a count. Nothing reads it, and range sync does not start.
+//!
+//! Missing execution payload envelopes are [`envelopes`].
+
+pub mod envelopes;
 
 use crate::core::{CoreSender, Outcome};
 use consensus_types::forked::SignedBeaconBlock;

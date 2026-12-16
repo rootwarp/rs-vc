@@ -55,10 +55,12 @@
 //! [`compiled_config`] is the startup check of the config values that the state transition
 //! compiles in: a network config with another value stops the start.
 //!
-//! [`fetch`] asks cl-p2p for a block whose parent import does not have. It holds at most 32 MiB
+//! [`fetch`] asks cl-p2p for a block whose parent import does not have, and for a missing
+//! execution payload envelope by beacon block root. It holds at most 32 MiB
 //! of those blocks and imports a parent before its child. A walk past depth 32, or a block that
 //! does not fit, increments `chain_parent_fetch_range_sync`. Nothing reads that count, and range
-//! sync does not start.
+//! sync does not start. An envelope that passes the root, duplicate and context checks is queued
+//! with [`core::CoreSender::envelope`].
 //!
 //! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
 //! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml`, the
