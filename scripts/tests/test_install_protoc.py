@@ -37,6 +37,7 @@ PROTOC_JOBS = {
     ("ci.yml", "bn-check"),
     ("ci.yml", "fuzz-build"),
     ("devnet-nightly.yml", "build"),
+    ("engine-gate.yml", "engine-gate"),
     ("fuzz-nightly.yml", "fuzz-gate1"),
     ("fuzz-nightly.yml", "fuzz-gate2a"),
     ("fuzz-nightly.yml", "fuzz-gate2b"),

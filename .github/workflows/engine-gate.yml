@@ -1,0 +1,88 @@
+# Exit-5 mocked-EL gate. The script fails when an expected case is missing.
+name: engine-gate
+
+on:
+  pull_request:
+    paths:
+      - 'crates/bn/cl-engine/**'
+      - 'crates/bn/engine-api/**'
+      - 'crates/bn/cl-chain/**'
+      - 'crates/tools/testkit/**'
+      - 'scripts/engine_gate.sh'
+      - 'scripts/engine_gate_check.py'
+      - 'scripts/engine_gate_cases.txt'
+      - 'scripts/tests/test_engine_gate_missing.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/engine-gate.yml'
+  push:
+    branches: [develop]
+    paths:
+      - 'crates/bn/cl-engine/**'
+      - 'crates/bn/engine-api/**'
+      - 'crates/bn/cl-chain/**'
+      - 'crates/tools/testkit/**'
+      - 'scripts/engine_gate.sh'
+      - 'scripts/engine_gate_check.py'
+      - 'scripts/engine_gate_cases.txt'
+      - 'scripts/tests/test_engine_gate_missing.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/engine-gate.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  engine-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: engine-gate
+          cache-all-crates: "false"
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+
+      - name: Run the engine gate
+        run: bash scripts/engine_gate.sh
+
+      - name: Upload the engine-gate table
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-gate
+          path: target/engine-gate/summary.md
+          if-no-files-found: error
+          retention-days: 14

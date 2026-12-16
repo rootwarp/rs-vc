@@ -1,5 +1,12 @@
 //! Engine verdicts on fork choice (ARCH §8a). The mock EL and the block builders are those of
 //! `support/el.rs`. A [`Sink`] records each forkchoiceUpdated and forwards it to the mock EL.
+//!
+//! The exit-5 matrix is `{VALID, INVALID, SYNCING, ACCEPTED}` × `{head FULL, head EMPTY}`.
+//! INVALID, SYNCING and ACCEPTED on a FULL head are
+//! [`invalid_moves_head_to_empty`], [`syncing_stays_optimistic`] and
+//! [`accepted_stays_optimistic`]. [`valid_full_head`] and the four `*_empty_head` tests are the
+//! cells those three do not cover. Each cell asserts the head, its `payload_status`, the
+//! optimistic flag and the forkchoiceUpdated hashes.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[allow(dead_code)]
@@ -151,6 +158,49 @@ async fn el_sees_head(el: &El, head: Hash32) {
     });
 }
 
+/// `true` when the payload `hash` is recorded optimistic (`SYNCING` or `ACCEPTED`).
+fn is_optimistic(core: &ChainCore<Minimal>, hash: Hash32) -> bool {
+    core.execution_statuses().status(&hash) == Some(ExecutionStatus::Optimistic)
+}
+
+/// The execution hash fork choice sends for the justified or finalized block `root`: its bid
+/// `parent_block_hash`, or the zero hash when the store has no bid.
+fn checkpoint_parent(core: &ChainCore<Minimal>, root: consensus_types::primitives::Root) -> Hash32 {
+    core.fork_choice()
+        .block(root)
+        .map(|block| {
+            block
+                .body
+                .signed_execution_payload_bid
+                .message
+                .parent_block_hash
+        })
+        .unwrap_or(Hash32::ZERO)
+}
+
+/// The last forkchoiceUpdated has head `head`, the safe and finalized hashes of the store, and
+/// the custody set. The mock EL has that same triple.
+async fn assert_fcu_hashes(core: &ChainCore<Minimal>, el: &El, sink: &Sink, head: Hash32) {
+    let safe = checkpoint_parent(core, core.fork_choice().justified_checkpoint().root);
+    let finalized = checkpoint_parent(core, core.fork_choice().finalized_checkpoint().root);
+    let sent = *sink.sent().last().expect("an FCU was sent");
+    assert_eq!(
+        (
+            sent.head_block_hash,
+            sent.safe_block_hash,
+            sent.finalized_block_hash,
+            sent.custody_columns,
+        ),
+        (head, safe, finalized, CUSTODY)
+    );
+    assert_eq!(core.forkchoice_sent(), Some(sent));
+    el_sees_head(el, head).await;
+    assert_eq!(
+        el.forkchoice_updates().last().copied(),
+        Some([head, safe, finalized])
+    );
+}
+
 /// The payload of `block` imported on `reply`, and the forkchoiceUpdated of its FULL head answered.
 struct Imported {
     el: El,
@@ -209,11 +259,8 @@ async fn invalid_moves_head_to_empty() {
     );
     assert!(!is_payload_verified(core.fork_choice(), root(&t.block)));
     assert_eq!(core.head(), head_of(&t.block, PayloadStatus::Empty));
-    assert_eq!(
-        t.sink.sent().last().unwrap().head_block_hash,
-        parent,
-        "the new forkchoiceUpdated head is the EMPTY hash"
-    );
+    assert!(!is_optimistic(&core, hash(0x31)));
+    assert_fcu_hashes(&core, &t.el, &t.sink, parent).await;
 }
 
 /// Three FULL payloads. INVALID for the last, with the first as `latestValidHash`, drops the
@@ -369,16 +416,121 @@ async fn stays_optimistic(
     fcu: impl FnOnce(&consensus_types::gloas::BeaconState<Minimal>) -> Reply,
 ) {
     let t = import_answered(0x51, reply, fcu).await;
-    let statuses = t.core.execution_statuses();
+    let (outcome, core) = step(t.core, Item::Gossip, &t.verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    let statuses = core.execution_statuses();
     assert_eq!(
         statuses.status(&hash(0x51)),
         Some(ExecutionStatus::Optimistic)
     );
+    assert!(is_optimistic(&core, hash(0x51)));
     assert!(!statuses.el_contradiction());
     assert_eq!(statuses.invalid_won_alerts(), 0);
-    assert!(is_payload_verified(t.core.fork_choice(), root(&t.block)));
-    assert_eq!(t.core.head(), head_of(&t.block, PayloadStatus::Full));
+    assert!(is_payload_verified(core.fork_choice(), root(&t.block)));
+    assert_eq!(core.head(), head_of(&t.block, PayloadStatus::Full));
     assert!(!t.sink.halted());
+    assert_fcu_hashes(&core, &t.el, &t.sink, hash(0x51)).await;
+}
+
+/// VALID on a FULL head leaves that head FULL, records the payload Valid, and keeps the
+/// forkchoiceUpdated head on the payload hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn valid_full_head() {
+    let t = import_answered(0x91, Reply::Valid, |_| Reply::Valid).await;
+    let (outcome, core) = step(t.core, Item::Gossip, &t.verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert_eq!(
+        core.execution_statuses().status(&hash(0x91)),
+        Some(ExecutionStatus::Valid)
+    );
+    assert!(!is_optimistic(&core, hash(0x91)));
+    assert!(!core.execution_statuses().el_contradiction());
+    assert_eq!(core.execution_statuses().invalid_won_alerts(), 0);
+    assert!(is_payload_verified(core.fork_choice(), root(&t.block)));
+    assert_eq!(core.head(), head_of(&t.block, PayloadStatus::Full));
+    assert!(!t.sink.halted());
+    assert!(
+        t.sink.take_fcu().is_none(),
+        "the forkchoiceUpdated answer was applied"
+    );
+    assert_fcu_hashes(&core, &t.el, &t.sink, hash(0x91)).await;
+}
+
+/// An EMPTY head has no imported payload. Each Engine status on its forkchoiceUpdated leaves
+/// the head EMPTY, records nothing, and does not move the forkchoiceUpdated head hash.
+///
+/// INVALID names a `latestValidHash` this store does not have. That call's head hash is the
+/// bid's parent, which this fixture does not put in the execution table, so the answer records
+/// nothing and is not a finality contradiction. VALID, SYNCING and ACCEPTED are ignored.
+async fn empty_head_keeps(n: u8, reply: Reply) {
+    let el = El::start().await;
+    let f = fixture();
+    let (block, _) = payload_block(&f, n, 1);
+    let support::Fixture { core, .. } = f;
+    let sink = Sink::to(&el);
+    let verify = FakeVerify::new(Answer::Valid);
+    let parent = parent_hash(&block);
+    el.mock.on_forkchoice_updated(parent.0, reply);
+    let core = ready(core, &el).with_forkchoice_sink(sink.clone(), CUSTODY);
+    let core = commit_all(core, &[&block], &verify).await;
+    assert_eq!(core.head(), head_of(&block, PayloadStatus::Empty));
+    let sent = *sink.sent().last().expect("the EMPTY forkchoiceUpdated");
+    assert_eq!(sent.head_block_hash, parent);
+    sink.answered(&sent).await;
+    let (outcome, core) = step(core, Item::Gossip, &verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert_eq!(core.head(), head_of(&block, PayloadStatus::Empty));
+    assert!(core.execution_statuses().status(&hash(n)).is_none());
+    assert!(core.execution_statuses().status(&parent).is_none());
+    assert!(!is_optimistic(&core, hash(n)));
+    assert!(!is_optimistic(&core, parent));
+    assert!(!core.execution_statuses().el_contradiction());
+    assert!(!sink.halted());
+    assert!(
+        el.new_payloads().is_empty(),
+        "an EMPTY head sends no newPayload"
+    );
+    assert!(
+        sink.sent()
+            .iter()
+            .all(|args| args.head_block_hash == parent),
+        "the forkchoiceUpdated head stays the EMPTY hash"
+    );
+    assert!(
+        sink.take_fcu().is_none(),
+        "the forkchoiceUpdated answer was applied"
+    );
+    assert_fcu_hashes(&core, &el, &sink, parent).await;
+}
+
+/// VALID on an EMPTY head leaves that head EMPTY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn valid_empty_head() {
+    empty_head_keeps(0xa1, Reply::Valid).await;
+}
+
+/// INVALID on an EMPTY head leaves that head EMPTY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_empty_head() {
+    empty_head_keeps(
+        0xa2,
+        Reply::Invalid {
+            lvh: Some(hash(0xee).0),
+        },
+    )
+    .await;
+}
+
+/// SYNCING on an EMPTY head leaves that head EMPTY and does not mark a payload optimistic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syncing_empty_head() {
+    empty_head_keeps(0xa3, Reply::Syncing).await;
+}
+
+/// ACCEPTED on an EMPTY head leaves that head EMPTY and does not mark a payload optimistic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_empty_head() {
+    empty_head_keeps(0xa4, Reply::Accepted).await;
 }
 
 /// Malformed JSON is not a verdict: the envelope is not imported and nothing is recorded.

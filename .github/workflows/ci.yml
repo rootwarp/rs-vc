@@ -827,6 +827,7 @@ jobs:
           shellcheck scripts/buf-breaking.sh scripts/check-proto-baseline.sh
           shellcheck scripts/tests/check-proto-baseline-test.sh scripts/tests/buf-breaking-test.sh
           shellcheck scripts/check-locked.sh scripts/check-workflows.sh
+          shellcheck scripts/engine_gate.sh
           shellcheck scripts/check-release-inputs.sh scripts/check-release-strings.sh scripts/release-repro-build.sh scripts/source-date-epoch.sh
           shellcheck scripts/compare-build-artifacts.sh
           shellcheck scripts/double-build-one.sh

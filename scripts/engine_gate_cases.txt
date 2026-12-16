@@ -1,0 +1,29 @@
+# Expected engine-gate tests. One row is `kind<TAB>name<TAB>label`.
+# `cell` is one entry of {VALID, INVALID, SYNCING, ACCEPTED} x {head FULL, head EMPTY}.
+# `fault` is a 5.21a or 5.21b test that is not itself a cell. A cell that is also a 5.21b
+# test is listed once, as a cell. The checker rejects a file that is not this set.
+cell	valid_full_head	VALID x head FULL
+cell	invalid_moves_head_to_empty	INVALID x head FULL
+cell	syncing_stays_optimistic	SYNCING x head FULL
+cell	accepted_stays_optimistic	ACCEPTED x head FULL
+cell	valid_empty_head	VALID x head EMPTY
+cell	invalid_empty_head	INVALID x head EMPTY
+cell	syncing_empty_head	SYNCING x head EMPTY
+cell	accepted_empty_head	ACCEPTED x head EMPTY
+fault	minus_38005_no_downgrade	5.21a
+fault	jwt_skew_59s_ok_61s_rejected	5.21a
+fault	jwt_bad_key_fails	5.21a
+fault	timeout_waits_full	5.21a
+fault	el_offline_sets_flag_and_206	5.21a
+fault	only_ok_counts_as_an_answer	5.21a
+fault	status_and_error_are_exclusive	5.21a
+fault	stale_generation_dropped	5.21a
+fault	capability_gate_refuses_missing_methods	5.21a
+fault	lvh_prunes_descendants	5.21b
+fault	lvh_null_invalidates_only_block	5.21b
+fault	malformed_not_verified	5.21b
+fault	contradictory_invalid_wins	5.21b
+fault	finalized_never_invalidated	5.21b
+fault	fcu_resent_after_invalidation	5.21b
+fault	unknown_lvh_keeps_the_justified_ancestor	5.21b
+fault	unknown_or_zero_lvh_stops_at_finality	5.21b
