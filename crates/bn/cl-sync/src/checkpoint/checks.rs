@@ -348,24 +348,21 @@ mod tests {
         assert_eq!(period_of(60_922), 256 + 23);
     }
 
-    /// The arithmetic on the total of a real, large registry. This is a **Fulu** state, not an
-    /// anchor: the bootstrap refuses it, because Hoodi has Gloas from epoch 143,616 only.
+    /// The registry of a finalized Hoodi anchor, by hand with the steps above.
     ///
-    /// - Slot 4,582,912 (epoch 143,216), a Fulu state.
-    /// - Block root 0x1d3ca81e00ad76091b959b9891d6bc0dbc0ca78c4ced79cf73a1b43f1877f00c.
-    /// - State root 0x646210f797ae584c7cdbd6c60ddae1b2f93e475b5eed5e6472aedfc0cb8f7835.
-    /// - Both roots the same at ethpandaops, ChainSafe, Attestant and Stakely on 2026-12-14, and
-    ///   recomputed from the block and the state.
-    /// - 1,089,358 active validators of 1,736,852, with 43,001,393 ETH in total, here in one
-    ///   validator.
+    /// - Slot 4,600,544 (epoch 143,767), a Gloas state.
+    /// - Block root 0x0186e1e3db5377e24f19f7c43e7c7767e4d53d22d322f7133c5a581f5ec18c86.
+    /// - State root 0x506e09594f5045de9590fbb5ccbb815429525aa131ba447a69c8605a3410cb0d.
+    /// - Both roots the same at ethpandaops and ChainSafe on 2026-12-16, and recomputed from the
+    ///   block and the state.
+    /// - 1,089,050 active validators of 1,736,921, with 43,130,683 ETH in total. The test has that
+    ///   total in one validator: the period reads nothing else of the registry.
     ///
-    /// e = 43,001,393 / 32,768 = 1,312, a = 256, c = 43,001,393 / 65,536 = 656: delta = 874.67 +
-    /// 85.33 + 656 = 1,616. 430,013,930 / 323,200 = 1,330.
+    /// e = 43,130,683 / 32,768 = 1,316, a = 256, c = 43,130,683 / 65,536 = 658: delta = 2,632/3 +
+    /// 256/3 + 658 = 4,862/3. 431,306,830 * 3 / 972,400 = 1,330.
     #[test]
-    fn ws_period_arithmetic_on_the_hoodi_fulu_registry_at_epoch_143216_which_is_no_anchor() {
-        assert_eq!(period_of(43_001_393), 256 + 1_330);
-        let hoodi = ChainConfig::load(Network::Hoodi).unwrap();
-        assert_eq!(hoodi.fork_schedule().fork_at(143_216), Some(ForkName::Fulu));
+    fn ws_period_of_the_hoodi_anchor_registry_at_epoch_143767() {
+        assert_eq!(period_of(43_130_683), 256 + 1_330);
     }
 
     #[test]
