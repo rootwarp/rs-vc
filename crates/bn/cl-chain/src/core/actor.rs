@@ -381,7 +381,9 @@
 //! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. A block is not
 //! imported. An execution payload envelope is: after a VALID signature the core parks it, or
 //! queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or the EL.
-//! A full park is IGNORE and `Seen` does not change, so a later copy can be accepted. The gossip
+//! A park that refuses the envelope (the proposer already holds its cap, or the envelope is past
+//! a byte cap) is IGNORE and `Seen` does not change, so a later copy can be accepted. At the
+//! global count cap the oldest parked envelope is dropped and the new one is held. The gossip
 //! turn does not tick the store.
 
 use super::advance::{
@@ -430,6 +432,7 @@ use gossip_validation::{
     Verdict,
 };
 use network_config::ChainConfig;
+use prometheus_client::registry::Registry;
 use ssz::Encode;
 use state_transition::accessors::{get_current_epoch, get_domain};
 use state_transition::caches::TransitionCaches;
@@ -1263,6 +1266,31 @@ impl<E: Preset> ChainCore<E> {
         self.park.plant_unverified(Box::new(envelope));
     }
 
+    /// The same core whose park drops the oldest envelope once `cap` are held.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_park_cap(mut self, cap: usize) -> Self {
+        self.park.set_cap(cap);
+        self
+    }
+
+    /// Parks a verified `envelope` for `proposer`. `false` when a cap refuses it.
+    #[cfg(feature = "test-hooks")]
+    pub fn park_verified(
+        &mut self,
+        envelope: SignedExecutionPayloadEnvelope<E>,
+        proposer: ValidatorIndex,
+    ) -> bool {
+        self.park.insert(Box::new(envelope), proposer, true) == Admit::Take
+    }
+
+    /// `true` when a verified envelope of `root` is parked.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn envelope_is_parked(&self, root: &Root) -> bool {
+        self.park.contains_verified(root)
+    }
+
     /// The proposer key the park would use for `envelope`.
     #[cfg(feature = "test-hooks")]
     pub fn parked_proposer(&self, envelope: &SignedExecutionPayloadEnvelope<E>) -> ValidatorIndex {
@@ -1373,6 +1401,11 @@ impl<E: Preset> ChainCore<E> {
     /// How many envelopes the park holds.
     pub fn parked_envelopes(&self) -> usize {
         self.park.len()
+    }
+
+    /// Registers `da_envelopes_parked` in `registry`.
+    pub fn register_da_metrics(&self, registry: &mut Registry) {
+        self.park.register(registry);
     }
 
     /// The EL's verdicts that the core recorded, and whether the EL contradicted itself.

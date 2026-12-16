@@ -1,0 +1,518 @@
+//! #1523: withheld columns never accept an envelope, and a timeout never promotes availability.
+//!
+//! Peers are `testkit::da_peers` in `Withhold` mode. The peer serves Fulu sidecars; the fetcher
+//! checks Gloas sidecars, so the source keeps the indices the peer actually returned and rebuilds
+//! those columns in the Gloas container. A withheld index is absent. `timeout_never_promotes`
+//! runs on a paused clock. The envelope tests use a multi-thread runtime, because the core
+//! thread blocks on it, and the peers answer without a wait.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[allow(dead_code)]
+#[path = "support/el.rs"]
+mod el;
+#[allow(dead_code)]
+mod support;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cl_chain::core::Head;
+use cl_chain::da::fetch::{
+    ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs,
+};
+use cl_chain::da::sampling::DaStatus;
+use cl_chain::da::source::{ColumnSource, Fetched, P2pColumns};
+use cl_chain::engine::fcu::PayloadStatus;
+use cl_chain::gossip::Dispatch;
+use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
+use cl_chain_columns::ColumnWriter;
+use consensus_types::gloas::{
+    DataColumnSidecar, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests,
+    SignedExecutionPayloadEnvelope, Transaction,
+};
+use consensus_types::primitives::{Address, Bytes32, ColumnIndex, Hash32, Root, Slot, U256};
+use consensus_types::{ForkName, Minimal};
+use el::{commit_all, hash, root, sealed, Block, El, State, ENGINE_TIMEOUT};
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{PayloadType, Verdict as Wire};
+use ethswarm_proto::p2p::network_service_server::NetworkServiceServer;
+use ethswarm_proto::verify::KzgCellProof;
+use ipc::testkit::fixture::{digest_epochs, v1_link};
+use ipc::testkit::{Mode as TransportMode, Server};
+use ipc::Link;
+use p2p_wire::testkit::fulu_sidecar;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::registry::Registry;
+use ssz::{Decode, Encode};
+use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
+use support::{clock_at, envelope_of, fixture, Answer, FakeVerify, Fixture, QUEUE};
+use testkit::da_peers::{Custody, DaPeer, Mode};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tree_hash::TreeHash;
+
+const SAMPLE: [ColumnIndex; 3] = [1, 2, 3];
+const WITHHELD: ColumnIndex = 2;
+const JOB: Duration = Duration::from_secs(30);
+
+fn sampling() -> BTreeSet<ColumnIndex> {
+    SAMPLE.into_iter().collect()
+}
+
+fn limits() -> FetchLimits {
+    FetchLimits {
+        max_jobs: 4,
+        max_blocks: 8,
+        max_attempts: 3,
+        request_time: Duration::from_secs(3_600),
+        job_time: JOB,
+        retry_every: Duration::from_millis(10),
+    }
+}
+
+fn fulu_slot(link: &Link) -> Slot {
+    let epoch = digest_epochs()
+        .iter()
+        .find(|row| row.fork == ForkName::Fulu)
+        .expect("the fixture schedule has a Fulu epoch")
+        .epoch;
+    epoch * link.slots_per_epoch()
+}
+
+fn gloas(root: Root, slot: Slot, index: ColumnIndex) -> Vec<u8> {
+    DataColumnSidecar::<Minimal> {
+        index,
+        column: vec![vec![0u8; 2048].try_into().unwrap()]
+            .try_into()
+            .unwrap(),
+        kzg_proofs: vec![[0x11; 48]].try_into().unwrap(),
+        slot,
+        beacon_block_root: root,
+    }
+    .as_ssz_bytes()
+}
+
+/// The indices `peer` actually served for `root`. A withheld index is not among them.
+async fn served(
+    peer: &DaPeer<Minimal>,
+    link: &Link,
+    root: Root,
+    columns: BTreeSet<ColumnIndex>,
+) -> Vec<ColumnIndex> {
+    let routes = tonic::service::Routes::new(NetworkServiceServer::new(peer.clone()));
+    let conn = TransportMode::InProcess.connect(Server::new(routes)).await;
+    let source = P2pColumns::new(conn.transport.clone(), link.clone());
+    let fetched = source
+        .by_root(root, columns, Vec::new(), Duration::from_secs(5))
+        .await;
+    let mut indices = Vec::new();
+    for ssz in fetched.columns {
+        let Ok(sidecar) = consensus_types::fulu::DataColumnSidecar::<Minimal>::from_ssz_bytes(&ssz)
+        else {
+            continue;
+        };
+        indices.push(sidecar.index);
+    }
+    indices
+}
+
+struct AnyKzg;
+
+impl KzgVerifier for AnyKzg {
+    async fn verify_cells(&self, _: Vec<KzgCellProof>, _: Duration) -> KzgOutcome {
+        KzgOutcome::Valid
+    }
+}
+
+/// Three peers, each withholding [`WITHHELD`]. `hold` blocks the answer so a deadline can pass
+/// while the request is in flight. After the hold, `complete_after_hold` returns every requested
+/// index, which is what a late answer would do if the deadline had promoted it.
+struct Peers {
+    peers: Vec<(String, DaPeer<Minimal>)>,
+    link: Link,
+    chain_slot: Slot,
+    hold: Option<watch::Receiver<bool>>,
+    complete_after_hold: bool,
+}
+
+impl Peers {
+    fn withhold(root: Root, chain_slot: Slot, names: &[&str]) -> Self {
+        let link = v1_link();
+        let slot = fulu_slot(&link);
+        let peers = names
+            .iter()
+            .map(|name| {
+                let held = SAMPLE
+                    .into_iter()
+                    .map(|index| Custody {
+                        block_root: root,
+                        sidecar: fulu_sidecar::<Minimal>(slot, index),
+                    })
+                    .collect();
+                let peer = DaPeer::new(Mode::Withhold {
+                    columns: BTreeSet::from([WITHHELD]),
+                })
+                .hold(held)
+                .on(link.clone());
+                ((*name).to_owned(), peer)
+            })
+            .collect();
+        Self {
+            peers,
+            link,
+            chain_slot,
+            hold: None,
+            complete_after_hold: false,
+        }
+    }
+}
+
+impl ColumnSource for Peers {
+    async fn by_root(
+        &self,
+        root: Root,
+        columns: BTreeSet<ColumnIndex>,
+        exclude: Vec<String>,
+        _: Duration,
+    ) -> Fetched {
+        let Some((name, peer)) = self
+            .peers
+            .iter()
+            .find(|(name, _)| !exclude.iter().any(|id| id == name))
+        else {
+            return Fetched {
+                peer: None,
+                columns: Vec::new(),
+            };
+        };
+        let got = served(peer, &self.link, root, columns.clone()).await;
+        if let Some(hold) = &self.hold {
+            let mut hold = hold.clone();
+            let _ = hold.wait_for(|go| *go).await;
+        }
+        let indices = if self.complete_after_hold {
+            columns.into_iter().collect::<Vec<_>>()
+        } else {
+            got
+        };
+        Fetched {
+            peer: Some(name.clone()),
+            columns: indices
+                .into_iter()
+                .map(|index| gloas(root, self.chain_slot, index))
+                .collect(),
+        }
+    }
+}
+
+fn open_fetch(peers: Peers) -> (ColumnFetch, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+    let (_sampling, sampling_rx) = watch::channel(sampling());
+    let fetch = Fetcher::<Minimal, _, _>::new(
+        Arc::new(peers),
+        Arc::new(AnyKzg),
+        store,
+        Inputs {
+            sampling: sampling_rx,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        },
+        Arc::new(|_| Duration::ZERO),
+    )
+    .with_limits(limits())
+    .spawn();
+    (fetch, dir)
+}
+
+async fn until_status(fetch: &ColumnFetch, root: Root, want: DaStatus) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if fetch.is_data_available(root) == want {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "status stayed {:?}",
+            fetch.is_data_available(root)
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+fn blob_block(f: &Fixture, n: u8, graffiti: u8) -> (Block, State) {
+    let mut block = f.block.clone();
+    let requests_root = block
+        .message
+        .body
+        .parent_execution_requests
+        .tree_hash_root();
+    block.message.body.graffiti = Bytes32::repeat_byte(graffiti);
+    let bid = &mut block.message.body.signed_execution_payload_bid.message;
+    bid.block_hash = hash(n);
+    bid.execution_requests_root = requests_root;
+    bid.blob_kzg_commitments = vec![[0xc0; 48]].try_into().unwrap();
+    let anchor = f.core.state(&f.anchor.block_root).unwrap().clone();
+    sealed(&anchor, block, &f.config)
+}
+
+fn execution_payload_gossip(slot: u64, ssz: Vec<u8>) -> pb::GossipMessage {
+    pb::GossipMessage {
+        topic: pb::Topic::ExecutionPayload as i32,
+        payload: Some(ethswarm_proto::common::Envelope {
+            slot,
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            ssz,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn signed(byte: u8) -> SignedExecutionPayloadEnvelope<Minimal> {
+    let transactions =
+        ProgressiveVariableList::new(vec![Transaction::new(vec![0]).unwrap()]).unwrap();
+    SignedExecutionPayloadEnvelope {
+        message: ExecutionPayloadEnvelope {
+            payload: ExecutionPayload {
+                parent_hash: Hash32::ZERO,
+                fee_recipient: Address::ZERO,
+                state_root: Hash32::ZERO,
+                receipts_root: Hash32::ZERO,
+                logs_bloom: FixedVector::from_elem(0),
+                prev_randao: Hash32::ZERO,
+                block_number: 1,
+                gas_limit: 1,
+                gas_used: 0,
+                timestamp: 1,
+                extra_data: VariableList::empty(),
+                base_fee_per_gas: U256::from(0u64),
+                block_hash: Hash32::ZERO,
+                transactions,
+                withdrawals: ProgressiveVariableList::new(vec![]).unwrap(),
+                blob_gas_used: 0,
+                excess_blob_gas: 0,
+                block_access_list: ProgressiveVariableList::new(vec![]).unwrap(),
+                slot_number: 1,
+            },
+            execution_requests: ExecutionRequests {
+                deposits: ProgressiveVariableList::new(vec![]).unwrap(),
+                withdrawals: ProgressiveVariableList::new(vec![]).unwrap(),
+                consolidations: ProgressiveVariableList::new(vec![]).unwrap(),
+                builder_deposits: ProgressiveVariableList::new(vec![]).unwrap(),
+                builder_exits: ProgressiveVariableList::new(vec![]).unwrap(),
+            },
+            builder_index: 0,
+            beacon_block_root: Root::repeat_byte(byte),
+            parent_beacon_block_root: Root::ZERO,
+        },
+        signature: [0; 96],
+    }
+}
+
+struct Scene {
+    fetch: ColumnFetch,
+    el: El,
+    root: Root,
+    payload: Hash32,
+    sender: cl_chain::core::CoreSender<Minimal>,
+    dispatch: Dispatch<Minimal, FakeVerify>,
+    writer: std::thread::JoinHandle<cl_chain::core::ChainCore<Minimal>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Scene {
+    async fn join(self) -> cl_chain::core::ChainCore<Minimal> {
+        let Scene {
+            dispatch,
+            sender,
+            writer,
+            ..
+        } = self;
+        drop(dispatch);
+        drop(sender);
+        tokio::task::spawn_blocking(move || writer.join().unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+/// A committed blob block whose columns are withheld, and its gossip envelope parked.
+async fn parked_envelope() -> Scene {
+    // The core thread blocks on this runtime, so the flavor is multi-thread and
+    // `tokio::time::pause` is not available. The peers answer at once, and the job
+    // gives up by attempts; `timeout_never_promotes` is the paused-clock case.
+    let el = El::start().await;
+    let f = fixture();
+    let (block, post) = blob_block(&f, 0xb1, 1);
+    let block_root = root(&block);
+    let Fixture {
+        core,
+        config,
+        anchor,
+        ..
+    } = f;
+    let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+    let slot_ms = u128::from(config.slot_duration_ms());
+    let core = core.with_clock(clock_at(genesis_ms + slot_ms));
+    let peers = Peers::withhold(block_root, block.message.slot, &["a", "b", "c"]);
+    let (fetch, dir) = open_fetch(peers);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&block], &verify).await;
+    fetch.committed(CommittedBlock::new(block_root, &block));
+    until_status(&fetch, block_root, DaStatus::Unavailable).await;
+    assert!(
+        fetch.gave_up_total() >= 1,
+        "withholding ends the job as gave up"
+    );
+    let envelope = envelope_of(&block, &post, &config);
+    let payload = envelope.message.payload.block_hash;
+    let slot = envelope.message.payload.slot_number;
+    let bytes = envelope.as_ssz_bytes();
+    let core = core
+        .with_column_fetch(fetch.clone())
+        .with_engine(el.client())
+        .with_engine_timeout(ENGINE_TIMEOUT);
+    let (sender, queue) = cl_chain::core::queue::<Minimal>(QUEUE);
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&verify), *config.fork_schedule());
+    let writer = core
+        .spawn(queue, Arc::clone(&verify), Handle::current())
+        .unwrap();
+    let (wire, why) = dispatch
+        .verdict(execution_payload_gossip(slot, bytes))
+        .await;
+    assert_eq!(wire, Wire::Accept, "{why}");
+    sender.gossip().unwrap().await.unwrap();
+    assert!(
+        el.new_payloads().is_empty(),
+        "a withheld envelope is not sent to the EL"
+    );
+    Scene {
+        fetch,
+        el,
+        root: block_root,
+        payload,
+        sender,
+        dispatch,
+        writer,
+        _dir: dir,
+    }
+}
+
+fn metric_text(fetch: &ColumnFetch, core: &cl_chain::core::ChainCore<Minimal>) -> String {
+    let mut registry = Registry::default();
+    fetch.register_metrics(&mut registry);
+    core.register_da_metrics(&mut registry);
+    let mut text = String::new();
+    encode(&mut text, &registry).unwrap();
+    text
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withheld_column_envelope_never_accepted() {
+    let scene = parked_envelope().await;
+    let fetch = scene.fetch.clone();
+    let root = scene.root;
+    let core = scene.join().await;
+    assert!(!core.payload_verified(&root), "the envelope never imports");
+    assert_eq!(core.parked_envelopes(), 1);
+    assert!(core.envelope_is_parked(&root));
+    assert_eq!(
+        core.head(),
+        Head {
+            block_root: root,
+            slot: 1,
+            state_root: core.head().state_root,
+            payload_status: PayloadStatus::Empty,
+        }
+    );
+    assert_eq!(fetch.is_data_available(root), DaStatus::Unavailable);
+    let text = metric_text(&fetch, &core);
+    assert!(text.contains("da_jobs_gave_up_total"), "{text}");
+    assert!(text.contains("da_envelopes_parked 1"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_never_promotes() {
+    let root = Root::repeat_byte(0x52);
+    let mut peers = Peers::withhold(root, 1, &["a"]);
+    let (go, hold) = watch::channel(false);
+    peers.hold = Some(hold);
+    peers.complete_after_hold = true;
+    let (fetch, _dir) = open_fetch(peers);
+    fetch.committed(CommittedBlock {
+        root,
+        parent: Root::ZERO,
+        slot: 1,
+        commitments: Arc::from(vec![[0xc0; 48]]),
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fetch.is_data_available(root), DaStatus::Pending);
+    tokio::time::sleep(JOB + Duration::from_secs(1)).await;
+    assert_eq!(fetch.is_data_available(root), DaStatus::Unavailable);
+    let gave_up = fetch.gave_up_total();
+    assert!(gave_up >= 1, "the deadline gives the job up");
+    go.send_replace(true);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        fetch.is_data_available(root),
+        DaStatus::Unavailable,
+        "a late answer after the deadline does not promote availability"
+    );
+    assert_eq!(fetch.gave_up_total(), gave_up);
+    let mut registry = Registry::default();
+    fetch.register_metrics(&mut registry);
+    let mut text = String::new();
+    encode(&mut text, &registry).unwrap();
+    assert!(
+        text.contains(&format!("da_jobs_gave_up_total {gave_up}")),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_columns_recover() {
+    let scene = parked_envelope().await;
+    let root = scene.root;
+    let payload = scene.payload;
+    scene.fetch.gossip(GossipColumn {
+        block_root: root,
+        index: WITHHELD,
+        ssz: gloas(root, 1, WITHHELD),
+    });
+    until_status(&scene.fetch, root, DaStatus::Available).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !scene.el.new_payloads().contains(&payload) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parked envelope was not imported"
+        );
+        tokio::task::yield_now().await;
+    }
+    let fetch = scene.fetch.clone();
+    let core = scene.join().await;
+    assert!(core.payload_verified(&root), "the parked envelope imports");
+    assert_eq!(core.parked_envelopes(), 0);
+    assert_eq!(core.head().block_root, root);
+    assert_eq!(core.head().payload_status, PayloadStatus::Full);
+    assert_eq!(fetch.is_data_available(root), DaStatus::Available);
+}
+
+#[test]
+fn park_queue_bounded() {
+    let mut core = fixture().core.with_park_cap(2);
+    assert!(core.park_verified(signed(1), 1));
+    assert!(core.park_verified(signed(2), 2));
+    assert!(core.park_verified(signed(3), 3));
+    assert!(!core.envelope_is_parked(&Root::repeat_byte(1)));
+    assert!(core.envelope_is_parked(&Root::repeat_byte(2)));
+    assert!(core.envelope_is_parked(&Root::repeat_byte(3)));
+    assert_eq!(core.envelope_park_dropped(), 1);
+    assert_eq!(core.parked_envelopes(), 2);
+    let mut registry = Registry::default();
+    core.register_da_metrics(&mut registry);
+    let mut text = String::new();
+    encode(&mut text, &registry).unwrap();
+    assert!(text.contains("da_envelopes_parked 2"), "{text}");
+}

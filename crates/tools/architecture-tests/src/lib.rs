@@ -2248,7 +2248,7 @@ mod unit_tests {
             "cl-verify = { workspace = true }",
             "crypto-kzg = { workspace = true }",
             "fork-choice = { workspace = true, features = [\"testing\"] }",
-            "testkit = { workspace = true, features = [\"test-support\", \"mock-el\"] }",
+            "testkit = { workspace = true, features = [\"test-support\", \"mock-el\", \"da-peers\"] }",
             "cl-engine = { workspace = true, features = [\"test-support\"] }",
             "tokio-stream = { workspace = true, features = [\"net\"] }",
             "milhouse = { workspace = true }",

@@ -115,6 +115,8 @@ use consensus_types::primitives::{ColumnIndex, KZGCommitment, Root, Slot};
 use consensus_types::EthSpec;
 use ethswarm_proto::verify::KzgCellProof;
 use fork_choice::PAYLOAD_ATTESTATION_DUE_BPS;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::registry::Registry;
 use ssz::Decode;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
@@ -439,6 +441,8 @@ pub struct ColumnFetch {
     statuses: watch::Receiver<DaStatuses>,
     retained: Arc<AtomicUsize>,
     early: EarlyColumns,
+    /// `da_jobs_gave_up_total`: jobs that ended with a sampling column still missing.
+    gave_up: Counter,
     #[cfg(test)]
     writes: Arc<AtomicUsize>,
 }
@@ -517,6 +521,21 @@ impl ColumnFetch {
     #[cfg(test)]
     fn gossip_writes_started(&self) -> usize {
         self.writes.load(Ordering::Relaxed)
+    }
+
+    /// Registers `da_jobs_gave_up_total` in `registry`.
+    pub fn register_metrics(&self, registry: &mut Registry) {
+        registry.register(
+            "da_jobs_gave_up",
+            "Column fetch jobs that ended with a sampling column still missing",
+            self.gave_up.clone(),
+        );
+    }
+
+    /// How many jobs have given up.
+    #[must_use]
+    pub fn gave_up_total(&self) -> u64 {
+        self.gave_up.get()
     }
 }
 
@@ -622,6 +641,7 @@ pub struct Fetcher<E, S, V> {
     retained: Arc<AtomicUsize>,
     /// `(root, index)` of a gossip column whose write has not finished.
     writing: Arc<Mutex<HashSet<(Root, ColumnIndex)>>>,
+    gave_up: Counter,
     #[cfg(test)]
     hold_writes: Option<watch::Receiver<bool>>,
     #[cfg(test)]
@@ -660,6 +680,7 @@ where
             statuses: watch::channel(DaStatuses::new()).0,
             retained: Arc::new(AtomicUsize::new(0)),
             writing: Arc::new(Mutex::new(HashSet::new())),
+            gave_up: Counter::default(),
             #[cfg(test)]
             hold_writes: None,
             #[cfg(test)]
@@ -700,6 +721,7 @@ where
         let statuses = self.statuses.subscribe();
         let retained = Arc::clone(&self.retained);
         let early = Arc::clone(&self.early);
+        let gave_up = self.gave_up.clone();
         #[cfg(test)]
         let writes = Arc::clone(&self.writes);
         ipc::spawn_in_span(self.run(blocks_rx, columns_rx));
@@ -710,6 +732,7 @@ where
             statuses,
             retained,
             early,
+            gave_up,
             #[cfg(test)]
             writes,
         }
@@ -956,6 +979,7 @@ where
             let is_head = *self.inputs.head.borrow() == Some(root);
             let Some(oldest) = oldest.filter(|_| is_head) else {
                 tracing::debug!(%root, "the column fetch table is full: a block is ignored");
+                self.gave_up.inc();
                 self.publish(root, Some(FetchResult::GaveUp));
                 self.note(root, Some(DaStatus::Unavailable));
                 return;
@@ -964,6 +988,7 @@ where
                 // Not closed: a later head can start this block again.
                 Self::abort_job(block);
             }
+            self.gave_up.inc();
             self.publish(oldest, Some(FetchResult::GaveUp));
             self.note(oldest, Some(DaStatus::Unavailable));
         }
@@ -999,7 +1024,10 @@ where
         }
         let status = match result {
             FetchResult::Complete => DaStatus::Available,
-            FetchResult::GaveUp => DaStatus::Unavailable,
+            FetchResult::GaveUp => {
+                self.gave_up.inc();
+                DaStatus::Unavailable
+            }
         };
         self.publish(root, Some(result));
         self.note(root, Some(status));

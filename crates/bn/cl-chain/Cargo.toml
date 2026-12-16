@@ -131,7 +131,7 @@ fork-choice = { workspace = true, features = ["testing"] }
 state-transition = { workspace = true, features = ["testing"] }
 # The reference-API fixture server (testkit::collector::testing::FixtureServer), and the
 # scriptable mock EL behind an in-process cl-engine (tests/envelope_import.rs).
-testkit = { workspace = true, features = ["test-support", "mock-el"] }
+testkit = { workspace = true, features = ["test-support", "mock-el", "da-peers"] }
 cl-engine = { workspace = true, features = ["test-support"] }
 tokio-stream = { workspace = true, features = ["net"] }
 # verify::pubkey_feed tests and tests/builders.rs build Gloas states with builders; the versions

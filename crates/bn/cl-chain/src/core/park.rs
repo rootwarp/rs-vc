@@ -1,18 +1,25 @@
 //! Envelopes whose data is not available yet.
 //!
 //! The core holds a verified envelope until the data of its block is available, then imports
-//! it. An unverified envelope is not held. A full park drops the new envelope and counts the
-//! drop. It does not evict one that is already held: a peer cannot push out another proposer's
-//! envelope. One block root takes one place. An envelope at or before the finalized slot, or
-//! older than [`MAX_PARKED_AGE_SLOTS`], is dropped. The core drops what is still held when it
-//! stops; it does not stay up to wait for data.
+//! it. An unverified envelope is not held. One block root takes one place. A per-proposer cap,
+//! or an envelope past a byte cap, drops the new envelope and counts the drop: a peer cannot
+//! push out another proposer's envelope by filling its own share. At the global count cap, or
+//! when the new envelope would pass the global byte cap, the oldest parked envelope is dropped
+//! and the new one is held. An envelope at or before the finalized slot, or older than
+//! [`MAX_PARKED_AGE_SLOTS`], is dropped. The core drops what is still held when it stops; it
+//! does not stay up to wait for data.
 
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Root, Slot, ValidatorIndex};
 use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
 use ssz::Encode;
 use state_transition::Preset;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
+
+type ParkedGauge = Gauge<u64, AtomicU64>;
 
 /// The most parked envelopes of one proposer. An honest proposer has one block in flight.
 /// Two keep a duplicate, and a third proposer still has room.
@@ -54,7 +61,11 @@ struct Held<E: Preset> {
 pub(super) struct EnvelopePark<E: Preset> {
     held: VecDeque<Held<E>>,
     bytes: usize,
+    /// The global count cap. The default is [`MAX_PARKED_ENVELOPES`]. A test lowers it.
+    cap: usize,
     dropped: Counter,
+    /// `da_envelopes_parked`: how many envelopes are held.
+    parked: ParkedGauge,
 }
 
 impl<E: Preset> EnvelopePark<E> {
@@ -62,8 +73,32 @@ impl<E: Preset> EnvelopePark<E> {
         Self {
             held: VecDeque::new(),
             bytes: 0,
+            cap: MAX_PARKED_ENVELOPES,
             dropped: Counter::default(),
+            parked: ParkedGauge::default(),
         }
+    }
+
+    /// Registers `da_envelopes_parked` in `registry`.
+    pub(super) fn register(&self, registry: &mut Registry) {
+        registry.register(
+            "da_envelopes_parked",
+            "Execution payload envelopes parked until the block data is available",
+            self.parked.clone(),
+        );
+    }
+
+    /// The global count cap. At this many, the oldest envelope is dropped.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+        self.evict_until_fits(0);
+        self.sync_parked();
+    }
+
+    fn sync_parked(&self) {
+        self.parked
+            .set(u64::try_from(self.held.len()).unwrap_or(u64::MAX));
     }
 
     /// `true` if a verified envelope of `root` is held.
@@ -82,7 +117,15 @@ impl<E: Preset> EnvelopePark<E> {
     }
 
     /// `true` if `bytes` of `proposer` fit. A root that is already held needs no room.
+    ///
+    /// The per-proposer caps refuse it. The global count and byte caps do not: those drop the
+    /// oldest parked envelope, so gossip can accept an envelope [`Self::insert`] will hold.
     pub(super) fn has_room(&self, bytes: usize, proposer: ValidatorIndex) -> bool {
+        self.cap > 0 && self.proposer_allows(bytes, proposer)
+    }
+
+    /// `true` when `proposer` may hold another envelope of `bytes`. The global caps are separate.
+    fn proposer_allows(&self, bytes: usize, proposer: ValidatorIndex) -> bool {
         if bytes > MAX_PARKED_BYTES || bytes > MAX_PARKED_BYTES_PER_PROPOSER {
             return false;
         }
@@ -92,15 +135,43 @@ impl<E: Preset> EnvelopePark<E> {
             .filter(|held| held.proposer == proposer)
             .count();
         of_proposer < MAX_PARKED_PER_PROPOSER
-            && self.held.len() < MAX_PARKED_ENVELOPES
-            && self.bytes.saturating_add(bytes) <= MAX_PARKED_BYTES
             && self.proposer_bytes(proposer).saturating_add(bytes) <= MAX_PARKED_BYTES_PER_PROPOSER
+    }
+
+    /// Drops the oldest envelope.
+    fn drop_oldest(&mut self) {
+        let Some(old) = self.held.pop_front() else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_sub(old.envelope.ssz_bytes_len());
+        self.dropped.inc();
+    }
+
+    /// Drops the oldest envelopes until `extra` bytes fit under the global caps.
+    fn evict_until_fits(&mut self, extra: usize) {
+        while !self.held.is_empty()
+            && (self.held.len() >= self.cap || self.bytes.saturating_add(extra) > MAX_PARKED_BYTES)
+        {
+            self.drop_oldest();
+        }
     }
 
     /// Holds a verified `envelope` for `proposer`, or drops it when a cap refuses it.
     /// An unverified envelope is not held: it must not take the place of a verified one.
-    /// A verified envelope replaces an unverified one of the same block.
+    /// A verified envelope replaces an unverified one of the same block. At the global cap the
+    /// oldest held envelope is dropped so this one fits.
     pub(super) fn insert(
+        &mut self,
+        envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+        proposer: ValidatorIndex,
+        preverified: bool,
+    ) -> Admit {
+        let admit = self.admit(envelope, proposer, preverified);
+        self.sync_parked();
+        admit
+    }
+
+    fn admit(
         &mut self,
         envelope: Box<SignedExecutionPayloadEnvelope<E>>,
         proposer: ValidatorIndex,
@@ -152,6 +223,11 @@ impl<E: Preset> EnvelopePark<E> {
             );
             return Admit::Full;
         }
+        self.evict_until_fits(bytes);
+        if self.held.len() >= self.cap || self.bytes.saturating_add(bytes) > MAX_PARKED_BYTES {
+            self.dropped.inc();
+            return Admit::Full;
+        }
         self.bytes = self.bytes.saturating_add(bytes);
         self.held.push_back(Held {
             slot: envelope.message.payload.slot_number,
@@ -165,16 +241,20 @@ impl<E: Preset> EnvelopePark<E> {
     /// Takes every held envelope, in arrival order. The park is empty afterwards.
     pub(super) fn take(&mut self) -> Vec<(Box<SignedExecutionPayloadEnvelope<E>>, bool)> {
         self.bytes = 0;
-        self.held
+        let taken = self
+            .held
             .drain(..)
             .map(|held| (held.envelope, held.preverified))
-            .collect()
+            .collect();
+        self.sync_parked();
+        taken
     }
 
     /// Drops every held envelope. Not a cap drop: the metric does not move.
     pub(super) fn clear(&mut self) {
         self.held.clear();
         self.bytes = 0;
+        self.sync_parked();
     }
 
     /// Drops an envelope at or before `finalized_slot`, or more than [`MAX_PARKED_AGE_SLOTS`]
@@ -190,6 +270,7 @@ impl<E: Preset> EnvelopePark<E> {
             keep
         });
         self.bytes = bytes;
+        self.sync_parked();
     }
 
     /// Holds `envelope` with no signature check. A test plants the copy a verified envelope must
@@ -204,6 +285,7 @@ impl<E: Preset> EnvelopePark<E> {
             preverified: false,
             envelope,
         });
+        self.sync_parked();
     }
 
     pub(super) fn dropped(&self) -> u64 {
@@ -349,6 +431,31 @@ mod tests {
         assert!(big.ssz_bytes_len() <= MAX_PARKED_BYTES);
         assert_eq!(park.insert(big, 3, true), Admit::Full);
         assert_eq!(park.insert(signed(4, 1), 4, true), Admit::Take);
+    }
+
+    #[test]
+    fn the_global_cap_drops_the_oldest() {
+        let mut park = EnvelopePark::<Minimal>::new();
+        park.set_cap(2);
+        assert_eq!(park.insert(signed(1, 1), 1, true), Admit::Take);
+        assert_eq!(park.insert(signed(2, 1), 2, true), Admit::Take);
+        assert!(park.has_room(signed(3, 1).ssz_bytes_len(), 3));
+        assert_eq!(park.insert(signed(3, 1), 3, true), Admit::Take);
+        assert_eq!(park.len(), 2);
+        assert_eq!(park.dropped(), 1);
+        assert_eq!(park.parked.get(), 2);
+        let roots: Vec<_> = park
+            .take()
+            .into_iter()
+            .map(|(envelope, _)| envelope.message.beacon_block_root)
+            .collect();
+        assert_eq!(roots, vec![Root::repeat_byte(2), Root::repeat_byte(3)]);
+        assert_eq!(park.parked.get(), 0);
+        // A proposer already at its own cap is still refused, and nothing else is evicted.
+        assert_eq!(park.insert(signed(4, 1), 7, true), Admit::Take);
+        assert_eq!(park.insert(signed(5, 1), 7, true), Admit::Take);
+        assert_eq!(park.insert(signed(6, 1), 7, true), Admit::Full);
+        assert_eq!(park.len(), 2);
     }
 
     #[test]
