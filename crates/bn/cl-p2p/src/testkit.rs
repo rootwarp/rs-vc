@@ -8,14 +8,16 @@
 //! `/eth2/beacon_chain/req/ping/1/ssz_snappy`, given a [`BlocksResponder`]
 //! `/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy`, given a [`ColumnsResponder`]
 //! `/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy`, given a
-//! [`BlockRootsResponder`] `/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy`, and answers each request
-//! with whatever its responder returns. Nothing here leaves the host.
+//! [`BlockRootsResponder`] `/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy`, and, given an
+//! envelope responder, `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy`.
+//! It answers each request with whatever its responder returns. Nothing here leaves the host.
 
 use crate::behaviour::ReqRespSlot;
 use crate::m2a_session::PinnedPeer;
 use crate::rpc::codec::Deadlines;
 use crate::rpc::inbound::{ControlConfig, SharedMetaData, SharedStatus};
 use crate::rpc::metrics::RpcMetrics;
+use crate::rpc::unsupported::Unsupported;
 use ethswarm_proto::discv5 as dpb;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use ipc::stub::StubStream;
@@ -262,6 +264,14 @@ pub type ColumnsResponder =
 pub type BlockRootsResponder =
     Box<dyn Fn(&BlocksByRootV2Request, usize) -> Option<BlocksReply> + Send + Sync>;
 
+/// The envelope listener and the disconnect count of [`StatusPeer::spawn_with_envelopes`].
+pub struct EnvelopeSpawn {
+    /// ExecutionPayloadEnvelopesByRoot v1, when the fixture should listen for it.
+    pub answer: Option<BlockRootsResponder>,
+    /// Close every connection after this many answers.
+    pub disconnect_after: Option<usize>,
+}
+
 /// One answer of the fixture, by protocol.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // see `MetaDataReply`
@@ -272,8 +282,33 @@ enum Reply {
     Blocks(BlocksReply),
 }
 
-/// The responder side of the Status, MetaData, Ping and BlocksByRange protocols, for the
-/// fixture only.
+/// A protocol the fixture listens for. Envelopes stay off [`Protocol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spoken {
+    /// One of the served req/resp ids.
+    Spec(Protocol),
+    /// `execution_payload_envelopes_by_root/1`, inbound on this fixture only.
+    Envelopes,
+}
+
+impl AsRef<str> for Spoken {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Spec(protocol) => protocol.id(),
+            Self::Envelopes => Unsupported::EnvelopesByRootV1.id(),
+        }
+    }
+}
+
+/// A request the fixture decoded.
+enum Incoming {
+    /// A request of a served protocol.
+    Spec(Request),
+    /// An envelope request, the same SSZ list as blocks by root.
+    Envelopes(BlocksByRootV2Request),
+}
+
+/// The responder side of the fixture's protocols.
 #[derive(Clone, Default)]
 struct ResponderCodec;
 
@@ -313,37 +348,46 @@ fn ping_ssz(seq_number: u64) -> Vec<u8> {
 }
 
 impl request_response::Codec for ResponderCodec {
-    type Protocol = Protocol;
-    type Request = Request;
+    type Protocol = Spoken;
+    type Request = Incoming;
     type Response = Reply;
 
-    async fn read_request<T>(&mut self, protocol: &Protocol, io: &mut T) -> io::Result<Request>
+    async fn read_request<T>(&mut self, protocol: &Spoken, io: &mut T) -> io::Result<Incoming>
     where
         T: AsyncRead + Unpin + Send,
     {
         let mut buf = Vec::new();
         io.take(MAX_REQUEST_BYTES).read_to_end(&mut buf).await?;
-        match decode_request(*protocol, &buf) {
-            Ok(r) => Ok(r),
-            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+        let refuse = |error: &dyn std::fmt::Display| {
+            io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+        };
+        match protocol {
+            Spoken::Spec(protocol) => decode_request(*protocol, &buf)
+                .map(Incoming::Spec)
+                .map_err(|error| refuse(&error)),
+            Spoken::Envelopes => match decode_request(Protocol::BlocksByRootV2, &buf) {
+                Ok(Request::BlocksByRoot(roots)) => Ok(Incoming::Envelopes(roots)),
+                Ok(_) => Err(refuse(&"an envelope request that is not a root list")),
+                Err(error) => Err(refuse(&error)),
+            },
         }
     }
 
-    async fn read_response<T>(&mut self, _: &Protocol, _: &mut T) -> io::Result<Reply>
+    async fn read_response<T>(&mut self, _: &Spoken, _: &mut T) -> io::Result<Reply>
     where
         T: AsyncRead + Unpin + Send,
     {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    async fn write_request<T>(&mut self, _: &Protocol, _: &mut T, _: Request) -> io::Result<()>
+    async fn write_request<T>(&mut self, _: &Spoken, _: &mut T, _: Incoming) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    async fn write_response<T>(&mut self, _: &Protocol, io: &mut T, reply: Reply) -> io::Result<()>
+    async fn write_response<T>(&mut self, _: &Spoken, io: &mut T, reply: Reply) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
@@ -408,6 +452,7 @@ pub struct StatusPeer {
     blocks_requests: Arc<Mutex<Vec<BlocksByRangeV2Request>>>,
     columns_requests: Arc<Mutex<Vec<DataColumnsByRootV1Request>>>,
     block_root_requests: Arc<Mutex<Vec<BlocksByRootV2Request>>>,
+    envelope_requests: Arc<Mutex<Vec<BlocksByRootV2Request>>>,
     connections: Arc<AtomicU32>,
 }
 
@@ -482,28 +527,71 @@ impl StatusPeer {
         block_roots: Option<BlockRootsResponder>,
         disconnect_after: Option<usize>,
     ) -> Self {
+        Self::spawn_with_envelopes(
+            respond,
+            metadata,
+            ping,
+            blocks,
+            columns,
+            block_roots,
+            EnvelopeSpawn {
+                answer: None,
+                disconnect_after,
+            },
+        )
+        .await
+    }
+
+    /// [`Self::spawn_with_block_roots`], and ExecutionPayloadEnvelopesByRoot v1 when
+    /// `tail.answer` is given. The fixture listens for that id. The probe does not.
+    pub async fn spawn_with_envelopes(
+        respond: Responder,
+        metadata: Option<MetaDataResponder>,
+        ping: Option<PingResponder>,
+        blocks: Option<BlocksResponder>,
+        columns: Option<ColumnsResponder>,
+        block_roots: Option<BlockRootsResponder>,
+        tail: EnvelopeSpawn,
+    ) -> Self {
+        let EnvelopeSpawn {
+            answer: envelopes,
+            disconnect_after,
+        } = tail;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let metadata_requests = Arc::new(AtomicU32::new(0));
         let pings = Arc::new(Mutex::new(Vec::new()));
         let blocks_requests = Arc::new(Mutex::new(Vec::new()));
         let columns_requests = Arc::new(Mutex::new(Vec::new()));
         let block_root_requests = Arc::new(Mutex::new(Vec::new()));
+        let envelope_requests = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicU32::new(0));
-        let mut protocols = vec![(Protocol::StatusV2, ProtocolSupport::Inbound)];
+        let mut protocols = vec![(Spoken::Spec(Protocol::StatusV2), ProtocolSupport::Inbound)];
         if metadata.is_some() {
-            protocols.push((Protocol::MetaDataV3, ProtocolSupport::Inbound));
+            protocols.push((Spoken::Spec(Protocol::MetaDataV3), ProtocolSupport::Inbound));
         }
         if ping.is_some() {
-            protocols.push((Protocol::PingV1, ProtocolSupport::Inbound));
+            protocols.push((Spoken::Spec(Protocol::PingV1), ProtocolSupport::Inbound));
         }
         if blocks.is_some() {
-            protocols.push((Protocol::BlocksByRangeV2, ProtocolSupport::Inbound));
+            protocols.push((
+                Spoken::Spec(Protocol::BlocksByRangeV2),
+                ProtocolSupport::Inbound,
+            ));
         }
         if columns.is_some() {
-            protocols.push((Protocol::DataColumnsByRootV1, ProtocolSupport::Inbound));
+            protocols.push((
+                Spoken::Spec(Protocol::DataColumnsByRootV1),
+                ProtocolSupport::Inbound,
+            ));
         }
         if block_roots.is_some() {
-            protocols.push((Protocol::BlocksByRootV2, ProtocolSupport::Inbound));
+            protocols.push((
+                Spoken::Spec(Protocol::BlocksByRootV2),
+                ProtocolSupport::Inbound,
+            ));
+        }
+        if envelopes.is_some() {
+            protocols.push((Spoken::Envelopes, ProtocolSupport::Inbound));
         }
         let mut swarm = SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
             .with_tokio()
@@ -538,6 +626,7 @@ impl StatusPeer {
         let blocks_seen = Arc::clone(&blocks_requests);
         let columns_seen = Arc::clone(&columns_requests);
         let roots_seen = Arc::clone(&block_root_requests);
+        let envelopes_seen = Arc::clone(&envelope_requests);
         let established = Arc::clone(&connections);
         tokio::spawn(async move {
             let mut answered = 0usize;
@@ -569,7 +658,20 @@ impl StatusPeer {
                         ..
                     }) => {
                         let reply = match (&request, &metadata, &ping) {
-                            (Request::BlocksByRange(range), _, _) => {
+                            (Incoming::Envelopes(asked), _, _) => {
+                                let Some(answer) = &envelopes else { continue };
+                                let n = {
+                                    let mut seen = envelopes_seen.lock().expect("not poisoned");
+                                    seen.push(asked.clone());
+                                    seen.len() - 1
+                                };
+                                let Some(reply) = answer(asked, n) else {
+                                    unanswered.push(channel);
+                                    continue;
+                                };
+                                Reply::Blocks(reply)
+                            }
+                            (Incoming::Spec(Request::BlocksByRange(range)), _, _) => {
                                 let Some(answer) = &blocks else { continue };
                                 let n = {
                                     let mut seen = blocks_seen.lock().expect("not poisoned");
@@ -584,7 +686,7 @@ impl StatusPeer {
                                     reply => Reply::Blocks(reply),
                                 }
                             }
-                            (Request::DataColumnsByRoot(asked), _, _) => {
+                            (Incoming::Spec(Request::DataColumnsByRoot(asked)), _, _) => {
                                 let Some(answer) = &columns else { continue };
                                 let n = {
                                     let mut seen = columns_seen.lock().expect("not poisoned");
@@ -597,7 +699,7 @@ impl StatusPeer {
                                 };
                                 Reply::Blocks(reply)
                             }
-                            (Request::BlocksByRoot(asked), _, _) => {
+                            (Incoming::Spec(Request::BlocksByRoot(asked)), _, _) => {
                                 let Some(answer) = &block_roots else { continue };
                                 let n = {
                                     let mut seen = roots_seen.lock().expect("not poisoned");
@@ -610,7 +712,7 @@ impl StatusPeer {
                                 };
                                 Reply::Blocks(reply)
                             }
-                            (Request::Status(status), _, _) => {
+                            (Incoming::Spec(Request::Status(status)), _, _) => {
                                 let n = {
                                     let mut seen = seen.lock().expect("not poisoned");
                                     seen.push(status.clone());
@@ -618,11 +720,11 @@ impl StatusPeer {
                                 };
                                 Reply::Status(respond(status, n))
                             }
-                            (Request::MetaData, Some(answer), _) => {
+                            (Incoming::Spec(Request::MetaData), Some(answer), _) => {
                                 let n = metadata_seen.fetch_add(1, Ordering::SeqCst);
                                 Reply::MetaData(answer(n as usize))
                             }
-                            (Request::Ping(Ping(seq)), _, Some(answer)) => {
+                            (Incoming::Spec(Request::Ping(Ping(seq))), _, Some(answer)) => {
                                 let n = {
                                     let mut seen = pings_seen.lock().expect("not poisoned");
                                     seen.push(*seq);
@@ -656,6 +758,7 @@ impl StatusPeer {
             blocks_requests,
             columns_requests,
             block_root_requests,
+            envelope_requests,
             connections,
         }
     }
@@ -705,6 +808,11 @@ impl StatusPeer {
     /// Every DataColumnSidecarsByRoot request received, in order.
     pub fn columns_requests(&self) -> Vec<DataColumnsByRootV1Request> {
         self.columns_requests.lock().expect("not poisoned").clone()
+    }
+
+    /// Every ExecutionPayloadEnvelopesByRoot request received, in order.
+    pub fn envelope_requests(&self) -> Vec<BlocksByRootV2Request> {
+        self.envelope_requests.lock().expect("not poisoned").clone()
     }
 
     /// Every BeaconBlocksByRoot request received, in order.

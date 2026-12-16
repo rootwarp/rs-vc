@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-p2p: the ethswarm.p2p.v1 service (RequestDataColumnsByRoot, RequestBlocksByRoot, RequestBlocksByRange, ListPeers and ReportPeer; every other RPC is a stub that answers UNIMPLEMENTED), the outbound req/resp codec and the pinned-peer m2a-session."
+description = "cl-p2p: the ethswarm.p2p.v1 service (RequestDataColumnsByRoot, RequestBlocksByRoot, RequestBlocksByRange, RequestPayloadEnvelopesByRoot, ListPeers and ReportPeer; every other RPC is a stub that answers UNIMPLEMENTED), the outbound req/resp codec and the pinned-peer m2a-session."
 # build.rs embeds what the m2a fuzz gate must hold for the decoders it is built from.
 build = "build.rs"
 
@@ -106,6 +106,9 @@ serde_json = { workspace = true }
 # base64url of the reference node's ENR (`/eth/v1/node/identity`); already in the tree through
 # multiaddr.
 data-encoding = { workspace = true }
+# `SignedExecutionPayloadEnvelope::from_ssz_bytes` on an outbound envelope chunk.
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ethereum_ssz = { workspace = true }
 
 [dev-dependencies]
 # test-run-as: the integration tests run the test binary m2a-session-test.
@@ -142,5 +145,4 @@ prost = { workspace = true }
 
 [package.metadata.cargo-machete]
 # The package name is ethereum_ssz. The Rust library name is ssz.
-# Tests call ssz::Encode.
 ignored = ["ethereum_ssz"]

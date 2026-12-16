@@ -5,8 +5,10 @@
 //! cl-chain's Status, columns and custody subscriptions over its socket, cl-discv5's peers, the
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
 //! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot`,
-//! `RequestBlocksByRange`, `ListPeers` and `ReportPeer`. Every other RPC is a stub that runs
-//! the `ipc` contract layer and then answers `UNIMPLEMENTED`.
+//! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `ListPeers` and `ReportPeer`.
+//! Every other RPC is a stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
+//! `RequestPayloadEnvelopesByRoot` dials `execution_payload_envelopes_by_root/1` and does not
+//! listen for it.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.
 //!

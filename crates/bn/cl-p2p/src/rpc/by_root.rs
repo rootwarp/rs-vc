@@ -77,11 +77,12 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// | our answers to column requests ([`DEFAULT_MAX_COLUMN_ANSWERS`](super::limits::DEFAULT_MAX_COLUMN_ANSWERS)) | 68 MiB |
 /// | our column requests | 64 MiB |
 /// | our block requests ([`MAX_BLOCK_BYTES`]) | 64 MiB |
+/// | our envelope requests ([`MAX_ENVELOPE_BYTES`](super::envelopes::MAX_ENVELOPE_BYTES)) | 32 MiB |
 /// | their unread stream windows: 32 × 256 KiB of yamux | 8 MiB |
-/// | sum | 716 MiB |
+/// | sum | 748 MiB |
 ///
 /// The blocks by range are the service's RequestBlocksByRange: two streams, each capped here.
-/// The other 52 MiB are for the rest of the process. The muxer has its own budget for each
+/// The other 20 MiB are for the rest of the process. The muxer has its own budget for each
 /// connection ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
 ///
 /// It is enough for 32 requests of 4 columns, or 10 of 128, at 21 blobs.
@@ -443,7 +444,7 @@ pub fn fetched<E: EthSpec>(chunks: Vec<ReceivedChunk<E>>) -> FetchedColumns {
 /// [`ROOTS_PER_REQUEST`] roots. A Fulu block is charged from its declared length before the body
 /// is read, at [`PER_TRANSACTION_HEAP`] for every four bytes, which is what an empty transaction
 /// costs. That model makes one honest Fulu block of [`MAX_PAYLOAD_SIZE`] about 210 MiB, which does
-/// not fit in the 52 MiB left under `MemoryMax=768M` once the table above is counted. A declared
+/// not fit in the 20 MiB left under `MemoryMax=768M` once the table above is counted. A declared
 /// length whose model is past [`BLOCK_UNIT`] is not read and is not a fault of the peer. The caller
 /// asks for fewer roots instead; one root always fits.
 pub const MAX_BLOCK_BYTES: usize = 64 << 20;

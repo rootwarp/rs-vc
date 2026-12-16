@@ -525,11 +525,12 @@ serves neither of them:
   requests of these payload envelopes" (L1489–1491), and "MUST respond with at least one
   payload envelope, if they have it" (L1493).
 
-The probe registers neither id, so a peer's request fails multistream-select negotiation
+The probe listens for neither id, so a peer's request fails multistream-select negotiation
 (`phase0` L187–196): the probe answers the proposal `na`, no handler sees a stream, and the
-connection stays up. No error chunk is sent: `3: ResourceUnavailable` is only valid where a
-protocol specifies it, not as a generic "unsupported" answer. The probe stores no envelopes, so
-it has nothing to serve on them anyway.
+connection stays up. It dials `execution_payload_envelopes_by_root/1` and does not listen for
+it. By-range stays unoffered. No error chunk is sent for a peer's request: `3: ResourceUnavailable`
+is only valid where a protocol specifies it, not as a generic "unsupported" answer. The probe
+stores no envelopes, so it has nothing to serve on them anyway.
 
 Each refused proposal of one of the two ids counts in
 `rpc_inbound_unsupported_total{protocol}` (`execution_payload_envelopes_by_range`,

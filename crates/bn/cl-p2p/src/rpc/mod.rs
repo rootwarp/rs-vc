@@ -26,9 +26,11 @@
 //! - [`inbound`]: the probe swarm's behaviour, answering and initiating Status, MetaData, Ping
 //!   and Goodbye, serving the custody columns, and BlocksByRange, BlocksByHead and BlocksByRoot
 //!   through responders ([`inbound::Control`]). [`inbound::Control::ask_blocks`] asks a peer for
-//!   blocks by root.
+//!   blocks by root. [`inbound::Control::ask_envelopes`] asks for execution payload envelopes
+//!   by root, outbound only.
 //! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
 //!   ([`by_root::BlocksAsk`]).
+//! - [`envelopes`]: outbound `ExecutionPayloadEnvelopesByRoot` v1. Inbound stays unregistered.
 //! - [`by_range`]: the two-answer cap and the slot, order and fork-digest checks of our
 //!   BeaconBlocksByRange requests ([`by_range::RangeAsk`]).
 //! - [`limits`]: the per-peer rate limit, the outbound semaphore, the bounded IGNORE queues and
@@ -60,6 +62,7 @@ pub mod by_root;
 pub mod chain_status;
 pub mod codec;
 pub mod columns;
+pub mod envelopes;
 pub mod inbound;
 pub mod limits;
 pub mod metrics;

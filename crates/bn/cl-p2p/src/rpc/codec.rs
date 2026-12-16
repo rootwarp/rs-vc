@@ -89,6 +89,7 @@ use super::inbound::STATUS_ANSWER_SLACK;
 use super::limits::{AnswerPermit, BookedChunks, ChunkPacer, Reservation};
 use super::metrics::RpcMetrics;
 use super::responder::{Queued, StreamedAnswer};
+use consensus_types::primitives::Root;
 use consensus_types::EthSpec;
 use consensus_types::{caps, forked};
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -180,6 +181,36 @@ pub enum ReadError {
         /// [`BLOCK_UNIT`].
         share: usize,
     },
+    /// An envelope answer does not fit the bytes reserved for it. The rest of the body is not
+    /// read. This is our limit, not a fault of the peer.
+    #[error("an envelope response of {len} bytes does not fit a share of {share}")]
+    EnvelopeShare {
+        /// The bytes the answer would hold.
+        len: usize,
+        /// The response cap.
+        share: usize,
+    },
+    /// An envelope root that the request did not name.
+    #[error("envelope {root} was not requested")]
+    EnvelopeUnrequested {
+        /// `beacon_block_root`.
+        root: Root,
+    },
+    /// An envelope root that already came.
+    #[error("envelope {root} came twice")]
+    EnvelopeDuplicate {
+        /// `beacon_block_root`.
+        root: Root,
+    },
+    /// Context bytes other than the fork digest of the envelope slot's epoch.
+    #[error("an envelope at slot {slot} whose context is not its epoch")]
+    EnvelopeContext {
+        /// `payload.slot_number`.
+        slot: u64,
+    },
+    /// A known fork digest other than Gloas.
+    #[error("envelope context is not gloas")]
+    EnvelopeNotGloas,
     /// A single-response protocol's stream ended without a chunk.
     #[error("the stream ended without a response chunk")]
     NoResponse,

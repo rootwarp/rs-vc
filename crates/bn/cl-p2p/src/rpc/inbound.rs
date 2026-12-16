@@ -285,6 +285,10 @@ use super::columns::{
     column_chunks, error_answer, lookup_cost, AnswerBudget, ColumnLookup, ColumnReply,
     ColumnSource, Requested,
 };
+use super::envelopes::{
+    behaviour as envelope_behaviour, EnvelopeNotAsked, EnvelopePool, EnvelopesAsk, EnvelopesAsked,
+    FetchedEnvelope, OpenEnvelopes,
+};
 use super::limits::{
     shared_limiter, Admit, AnswerPermit, BookedChunks, ChunkPacer, ColumnPlaces, OutboundSemaphore,
     Reservation, RpcLimits, SharedLimiter,
@@ -840,6 +844,8 @@ pub struct Protocols<E: EthSpec> {
     pub data_columns_by_root: Duplex<E>,
     pub blocks_by_head: Duplex<E>,
     pub blocks_by_root: Duplex<E>,
+    /// Outbound only. A peer's request for this id is still refused.
+    pub envelopes_by_root: request_response::Behaviour<super::envelopes::EnvelopeCodec<E>>,
 }
 
 impl<E: EthSpec> Protocols<E> {
@@ -851,6 +857,7 @@ impl<E: EthSpec> Protocols<E> {
         deadlines: Deadlines,
         metrics: Option<RpcMetrics>,
     ) -> Self {
+        let envelopes_by_root = envelope_behaviour(Arc::clone(&contexts), deadlines);
         let codec = RpcCodec::new(contexts, deadlines);
         let codec = match metrics {
             Some(m) => codec.with_metrics(m),
@@ -866,6 +873,7 @@ impl<E: EthSpec> Protocols<E> {
             data_columns_by_root: Duplex::new(Protocol::DataColumnsByRootV1, &codec),
             blocks_by_head: Duplex::new(Protocol::BlocksByHeadV1, &codec),
             blocks_by_root: Duplex::new(Protocol::BlocksByRootV2, &codec),
+            envelopes_by_root,
         }
     }
 
@@ -991,6 +999,8 @@ struct PeerState<E: EthSpec> {
     columns_asked: u64,
     /// How many block-by-root requests of ours it got.
     blocks_asked: u64,
+    /// How many envelope-by-root requests of ours it got.
+    envelopes_asked: u64,
     /// Whether our GetMetaData request is open (in flight or waiting for a slot).
     metadata_open: bool,
     /// The highest `seq_number` the peer announced while our request was open, if above the
@@ -1120,6 +1130,12 @@ pub struct Control<E: EthSpec> {
     /// Our block-by-root requests in flight, by that behaviour's request ID. Not the
     /// BlocksByRange map [`Self::blocks_in_flight`]. They hold no slot of [`Self::outbound`].
     blocks_by_root_in_flight: HashMap<OutboundRequestId, OpenBlocks<E>>,
+    /// Our envelope requests in flight, by that behaviour's request ID. Not in [`Self::in_flight`]:
+    /// request IDs repeat across behaviours, and this request holds no outbound-semaphore slot.
+    envelopes_in_flight: HashMap<OutboundRequestId, OpenEnvelopes>,
+    /// At most [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) answers, each
+    /// holding [`MAX_ENVELOPE_RESPONSE_BYTES`](super::envelopes::MAX_ENVELOPE_RESPONSE_BYTES).
+    envelope_pool: EnvelopePool,
     /// The bytes that they and their answers hold.
     block_pool: BlockPool,
     /// Our range requests in flight, by the BlocksByRange behaviour's request ID. Not the
@@ -1262,6 +1278,8 @@ impl<E: EthSpec> Control<E> {
             column_pool: ColumnPool::new::<E>(&cfg.contexts),
             block_pool: BlockPool::new(),
             blocks_by_root_in_flight: HashMap::new(),
+            envelopes_in_flight: HashMap::new(),
+            envelope_pool: EnvelopePool::new(),
             range_pool: RangePool::new(),
             range_in_flight: HashMap::new(),
             cfg,
@@ -1397,6 +1415,7 @@ impl<E: EthSpec> Control<E> {
                 custody: None,
                 columns_asked: 0,
                 blocks_asked: 0,
+                envelopes_asked: 0,
                 metadata_open: false,
                 metadata_announced: None,
                 goodbye_sent: false,
@@ -1862,6 +1881,88 @@ impl<E: EthSpec> Control<E> {
             answer,
             bytes,
         })
+    }
+
+    /// Asks one peer for the envelopes of `ask`.
+    ///
+    /// At most [`MAX_CONCURRENT_REQUESTS`] of these are open to one peer, and at most
+    /// [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) over every peer. Each
+    /// holds [`MAX_ENVELOPE_RESPONSE_BYTES`](super::envelopes::MAX_ENVELOPE_RESPONSE_BYTES) until
+    /// the answer is dropped. Past that the request is refused. It holds no
+    /// outbound-semaphore slot and is not recorded in the protocol in-flight set: its behaviour
+    /// numbers requests on its own. Inbound stays unregistered.
+    ///
+    /// # Errors
+    ///
+    /// [`EnvelopeNotAsked`]: nothing was sent.
+    pub fn ask_envelopes(
+        &mut self,
+        ask: &EnvelopesAsk,
+    ) -> Result<EnvelopesAsked, EnvelopeNotAsked> {
+        let roots = unique_roots(&ask.roots);
+        if roots.is_empty() {
+            return Err(EnvelopeNotAsked::NoPeer);
+        }
+        let request = blocks_request_of(&roots).ok_or(EnvelopeNotAsked::Overloaded)?;
+        let mut best: Option<(PeerId, u64)> = None;
+        for (peer, state) in &self.peers {
+            let named = ask
+                .target
+                .map_or(!ask.exclude.contains(peer), |target| target == *peer);
+            if !named
+                || state.status_valid != Some(true)
+                || state.leaving()
+                || self.envelopes_open(*peer) >= MAX_CONCURRENT_REQUESTS
+            {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, asked)| state.envelopes_asked < *asked)
+            {
+                best = Some((*peer, state.envelopes_asked));
+            }
+        }
+        let (peer, _) = best.ok_or(EnvelopeNotAsked::NoPeer)?;
+        let bytes = self
+            .envelope_pool
+            .reserve()
+            .ok_or(EnvelopeNotAsked::Overloaded)?;
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.envelopes_asked += 1;
+        }
+        let id = self
+            .inner
+            .envelopes_by_root
+            .send_request(&peer, request.clone());
+        let (reply, answer) = oneshot::channel();
+        self.envelopes_in_flight
+            .insert(id, (peer, reply, bytes.clone()));
+        Ok(EnvelopesAsked {
+            peer,
+            request,
+            answer,
+            bytes,
+        })
+    }
+
+    /// Our envelope requests in flight to `peer`.
+    fn envelopes_open(&self, peer: PeerId) -> usize {
+        self.envelopes_in_flight
+            .values()
+            .filter(|(to, ..)| *to == peer)
+            .count()
+    }
+
+    /// Envelope request `id` ended. The caller's [`EnvelopesAsked`] keeps its own permit.
+    fn envelopes_done(
+        &mut self,
+        id: OutboundRequestId,
+        outcome: Result<Vec<FetchedEnvelope>, OutboundError>,
+    ) {
+        if let Some((_, reply, _held)) = self.envelopes_in_flight.remove(&id) {
+            let _ = reply.send(outcome);
+        }
     }
 
     /// Our block-by-root requests in flight to `peer`.
@@ -3026,7 +3127,12 @@ impl<E: EthSpec> Control<E> {
         match &error {
             OutboundFailure::Timeout => self.metrics.timed_out(Deadline::Total),
             OutboundFailure::Io(e) => match codec_error(e) {
-                Some(ReadError::Deadline(_) | ReadError::Io(_) | ReadError::BlockShare { .. })
+                Some(
+                    ReadError::Deadline(_)
+                    | ReadError::Io(_)
+                    | ReadError::BlockShare { .. }
+                    | ReadError::EnvelopeShare { .. },
+                )
                 | None => {}
                 Some(_) => self.metrics.invalid_data(Direction::Outbound),
             },
@@ -3066,9 +3172,51 @@ impl<E: EthSpec> Control<E> {
         tracing::debug!(%peer, %protocol, %error, "inbound request failed");
     }
 
+    fn on_envelope_event(
+        &mut self,
+        event: request_response::Event<
+            p2p_wire::rpc::messages::BlocksByRootV2Request,
+            Vec<FetchedEnvelope>,
+        >,
+    ) {
+        use request_response::{Event, Message, OutboundFailure};
+        match event {
+            Event::Message {
+                message:
+                    Message::Response {
+                        request_id,
+                        response,
+                        ..
+                    },
+                ..
+            } => self.envelopes_done(request_id, Ok(response)),
+            Event::OutboundFailure {
+                request_id, error, ..
+            } => {
+                match &error {
+                    OutboundFailure::Timeout => self.metrics.timed_out(Deadline::Total),
+                    OutboundFailure::Io(e) => match codec_error(e) {
+                        Some(
+                            ReadError::Deadline(_)
+                            | ReadError::Io(_)
+                            | ReadError::BlockShare { .. }
+                            | ReadError::EnvelopeShare { .. },
+                        )
+                        | None => {}
+                        Some(_) => self.metrics.invalid_data(Direction::Outbound),
+                    },
+                    _ => {}
+                }
+                self.envelopes_done(request_id, Err(outbound_failure(error)));
+            }
+            Event::Message { .. } | Event::InboundFailure { .. } | Event::ResponseSent { .. } => {}
+        }
+    }
+
     fn on_protocol_event(&mut self, event: ProtocolsEvent<E>) {
         use request_response::{Event, Message};
         let (protocol, event) = match event {
+            ProtocolsEvent::EnvelopesByRoot(event) => return self.on_envelope_event(event),
             ProtocolsEvent::Status(e) => (Protocol::StatusV2, e),
             ProtocolsEvent::Metadata(e) => (Protocol::MetaDataV3, e),
             ProtocolsEvent::Ping(e) => (Protocol::PingV1, e),
@@ -3233,6 +3381,7 @@ impl<E: EthSpec> NetworkBehaviour for Control<E> {
                         custody: None,
                         columns_asked: 0,
                         blocks_asked: 0,
+                        envelopes_asked: 0,
                         metadata_open: false,
                         metadata_announced: None,
                         goodbye_sent: false,
@@ -3763,6 +3912,38 @@ mod tests {
         let left = control.column_pool.left();
         control.columns_done(id, Ok(Vec::new()));
         assert!(control.column_pool.left() > left);
+    }
+
+    /// Two envelope requests fill the pool. A third is refused, and it does not wait. Ending the
+    /// request while its caller still holds the answer does not free the place.
+    #[test]
+    fn envelope_requests_past_the_pool_are_refused() {
+        let (mut control, _, peers) =
+            control_with(crate::testkit::control_config(Some(testkit::status())), 3);
+        for peer in &peers {
+            control.judge(*peer, testkit::status(), StatusVia::Response);
+        }
+        let ask = |peer: PeerId| EnvelopesAsk {
+            target: Some(peer),
+            roots: vec![consensus_types::primitives::Root::repeat_byte(1)],
+            ..Default::default()
+        };
+        let first = control.ask_envelopes(&ask(peers[0])).unwrap();
+        let _second = control.ask_envelopes(&ask(peers[1])).unwrap();
+        let third = control.ask_envelopes(&ask(peers[2])).unwrap_err();
+        assert_eq!(third, EnvelopeNotAsked::Overloaded);
+
+        let id = *control
+            .envelopes_in_flight
+            .iter()
+            .find(|(_, (peer, ..))| *peer == first.peer)
+            .unwrap()
+            .0;
+        control.envelopes_done(id, Ok(Vec::new()));
+        let still = control.ask_envelopes(&ask(peers[2])).unwrap_err();
+        assert_eq!(still, EnvelopeNotAsked::Overloaded);
+        drop(first);
+        assert!(control.ask_envelopes(&ask(peers[2])).is_ok());
     }
 
     #[test]

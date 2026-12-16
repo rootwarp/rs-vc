@@ -1,6 +1,7 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
-//! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers` and
+//! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`,
+//! `RequestPayloadEnvelopesByRoot`, `ListPeers` and
 //! `ReportPeer` are served. A request goes over a bounded queue to the owner of the swarm
 //! ([`answer`]). A fetch asks one peer and its answer comes back as one stream. The answer keeps
 //! to the request ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks
@@ -12,8 +13,10 @@
 //! [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). A block answer is a [`HeldAnswer`]:
 //! it holds its frames, its share and its deadline, and the share stays until the stream is
 //! dropped, including when nobody reads it. A range answer holds one of
-//! [`MAX_RANGE_STREAMS`](crate::rpc::by_range::MAX_RANGE_STREAMS) permits the same way. Every
-//! other RPC is a stub: it runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
+//! [`MAX_RANGE_STREAMS`](crate::rpc::by_range::MAX_RANGE_STREAMS) permits the same way. An
+//! envelope answer holds its share of
+//! [`MAX_ENVELOPE_BYTES`](crate::rpc::envelopes::MAX_ENVELOPE_BYTES) until the stream is dropped.
+//! Every other RPC is a stub: it runs the `ipc` contract layer and then answers `UNIMPLEMENTED`.
 
 use crate::gossip::IgnoreAll;
 use crate::rpc::by_range::{fetched_range, RangeAsk, RangeAsked, RangeBytes, RangeNotAsked};
@@ -22,6 +25,7 @@ use crate::rpc::by_root::{
     BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked,
 };
 use crate::rpc::codec::ReadError;
+use crate::rpc::envelopes::{EnvelopeBytes, EnvelopeNotAsked, EnvelopesAsk, EnvelopesAsked};
 use crate::rpc::inbound::Control;
 use crate::rpc::inbound::{ListedPeer, PeerReport, ReportMiss, DISCONNECT_DELTA, PENALTY_DELTA};
 use crate::rpc::outbound::OutboundError;
@@ -38,7 +42,9 @@ use ipc::hello::stream_hello;
 use ipc::stub::{self, StubStream};
 use ipc::{ContractError, Link};
 use libp2p::PeerId;
-use p2p_wire::rpc::protocols::{MAX_REQUEST_BLOCKS_DENEB, MAX_REQUEST_DATA_COLUMN_SIDECARS};
+use p2p_wire::rpc::protocols::{
+    MAX_REQUEST_BLOCKS_DENEB, MAX_REQUEST_DATA_COLUMN_SIDECARS, MAX_REQUEST_PAYLOADS,
+};
 use pb::network_service_server::{NetworkService, NetworkServiceServer};
 use pb::response_chunk::Result as Item;
 use std::collections::HashSet;
@@ -74,6 +80,13 @@ pub struct BlocksCall<E: EthSpec> {
     asked: oneshot::Sender<Result<BlocksAsked<E>, BlockNotAsked>>,
 }
 
+/// One envelope call on its way to the owner of the swarm.
+#[derive(Debug)]
+pub struct EnvelopesCall {
+    ask: EnvelopesAsk,
+    asked: oneshot::Sender<Result<EnvelopesAsked, EnvelopeNotAsked>>,
+}
+
 /// One range call on its way to the owner of the swarm.
 #[derive(Debug)]
 pub struct RangeCall<E: EthSpec> {
@@ -106,6 +119,8 @@ pub enum OutboundCall<E: EthSpec> {
     Blocks(BlocksCall<E>),
     /// `RequestBlocksByRange`.
     Range(RangeCall<E>),
+    /// `RequestPayloadEnvelopesByRoot`.
+    Envelopes(EnvelopesCall),
     /// `ListPeers`.
     List(ListCall),
     /// `ReportPeer`.
@@ -133,6 +148,11 @@ pub fn answer<E: EthSpec>(
         OutboundCall::Range(call) => {
             if !call.asked.is_closed() {
                 let _ = call.asked.send(control.ask_range(&call.ask));
+            }
+        }
+        OutboundCall::Envelopes(call) => {
+            if !call.asked.is_closed() {
+                let _ = call.asked.send(control.ask_envelopes(&call.ask));
             }
         }
         OutboundCall::List(call) => {
@@ -180,7 +200,9 @@ impl<E: EthSpec> Service<http::Request<tonic::body::Body>> for BlockAnswerServic
     #[rustfmt::skip]
     fn call(&mut self, request: http::Request<tonic::body::Body>) -> Self::Future {
         let path = request.uri().path();
-        let limit = path.ends_with("/RequestBlocksByRoot") || path.ends_with("/RequestBlocksByRange");
+        let limit = path.ends_with("/RequestBlocksByRoot")
+            || path.ends_with("/RequestBlocksByRange")
+            || path.ends_with("/RequestPayloadEnvelopesByRoot");
         let response = self.inner.call(request);
         Box::pin(async move {
             let response = response.await?;
@@ -412,6 +434,97 @@ impl<E: EthSpec> NetworkServer<E> {
         }
         (items, bytes)
     }
+
+    /// The envelopes of the answer to `ask`, within `wait`, and the bytes to hold with them.
+    ///
+    /// A peer that sends fewer than it was asked is `C of N envelopes came`. That is not a fault.
+    /// A peer that breaks the wire format is `ERROR_CODE_INVALID` and no envelope is returned.
+    /// `peer` stays inside the exchange, so a deadline still reports no peer.
+    async fn envelopes(
+        &self,
+        ask: EnvelopesAsk,
+        wait: Duration,
+    ) -> (Vec<pb::ResponseChunk>, Option<EnvelopeBytes>) {
+        if unique_roots(&ask.roots).is_empty() {
+            return (Vec::new(), None);
+        }
+        let (tx, reply) = oneshot::channel();
+        if let Err(e) = self
+            .calls
+            .try_send(OutboundCall::Envelopes(EnvelopesCall { ask, asked: tx }))
+        {
+            let (code, why) = match e {
+                TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
+                TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
+            };
+            return (vec![error(None, code, why)], None);
+        }
+        // The permit moves out only on success. A deadline drops it with this future, and the
+        // peer stays unnamed: it is not stored outside the exchange.
+        let mut held = None;
+        let exchange = async {
+            let asked = match reply.await {
+                Ok(Ok(asked)) => asked,
+                Ok(Err(e @ EnvelopeNotAsked::NoPeer)) => {
+                    return Err((ErrorCode::ResourceUnavailable, e.to_string(), None))
+                }
+                Ok(Err(e @ EnvelopeNotAsked::Overloaded)) => {
+                    return Err((ErrorCode::Overloaded, e.to_string(), None))
+                }
+                Err(_) => return Err((ErrorCode::ResourceUnavailable, "stopping".into(), None)),
+            };
+            let peer = asked.peer;
+            let asked_n = asked.request.0.len();
+            held = Some(asked.bytes);
+            let outcome = asked
+                .answer
+                .await
+                .unwrap_or(Err(OutboundError::Disconnected));
+            outcome
+                .map(|envelopes| (peer, asked_n, envelopes))
+                .map_err(|e| {
+                    let code = if e.is_peer_fault() {
+                        ErrorCode::Invalid
+                    } else {
+                        ErrorCode::ResourceUnavailable
+                    };
+                    (code, e.to_string(), Some(peer))
+                })
+        };
+        let fetched = tokio::time::timeout(wait, exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"), None))
+            });
+        let (peer, asked_n, envelopes) = match fetched {
+            Ok(fetched) => fetched,
+            Err((code, why, peer)) => {
+                tracing::debug!(?peer, ?code, %why, "no envelopes by root");
+                return (vec![error(peer, code, &why)], None);
+            }
+        };
+        let came = envelopes.len();
+        let mut items: Vec<_> = (1..)
+            .zip(envelopes)
+            .map(|(seq, envelope)| pb::ResponseChunk {
+                peer: wire_peer(Some(peer)),
+                result: Some(Item::Chunk(Envelope {
+                    fork_digest: envelope.context.to_vec(),
+                    slot: envelope.slot,
+                    root: envelope.root.to_vec(),
+                    ssz: envelope.ssz,
+                    payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+                    trace_id: Vec::new(),
+                    seq,
+                })),
+            })
+            .collect();
+        if came < asked_n {
+            let why = format!("{came} of {asked_n} envelopes came");
+            items.push(error(Some(peer), ErrorCode::ResourceUnavailable, &why));
+        }
+        (items, held)
+    }
 }
 
 /// One block or range answer: its frames, the share they were reserved under, and the deadline
@@ -590,6 +703,35 @@ fn parse_blocks(
     }
     Ok((
         BlocksAsk {
+            target,
+            exclude,
+            roots,
+        },
+        wait,
+    ))
+}
+
+/// What `request` asks, and the time it gives.
+///
+/// # Errors
+///
+/// A contract violation: a peer ID or a root that is none, or more roots than the protocol allows.
+fn parse_envelopes(
+    request: &pb::RequestPayloadEnvelopesByRootRequest,
+) -> Result<(EnvelopesAsk, Duration), ContractError> {
+    let (target, exclude, wait) = peer_target(request.target.as_ref())?;
+    if request.roots.len() as u64 > MAX_REQUEST_PAYLOADS {
+        let n = request.roots.len();
+        return Err(ContractError::violation(format!("{n} roots")));
+    }
+    let mut roots = Vec::with_capacity(request.roots.len());
+    for root in &request.roots {
+        let root = Root::try_from(root.as_slice())
+            .map_err(|_| ContractError::violation("a block root that is not 32 bytes"))?;
+        roots.push(root);
+    }
+    Ok((
+        EnvelopesAsk {
             target,
             exclude,
             roots,
@@ -994,17 +1136,25 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
     }
 
     type RequestPayloadEnvelopesByRootStream =
-        StubStream<pb::RequestPayloadEnvelopesByRootResponse>;
+        HeldAnswer<pb::RequestPayloadEnvelopesByRootResponse, EnvelopeBytes>;
 
     async fn request_payload_envelopes_by_root(
         &self,
         request: Request<pb::RequestPayloadEnvelopesByRootRequest>,
-    ) -> Stubbed<pb::RequestPayloadEnvelopesByRootResponse> {
-        stub::server_stream(
-            &self.link,
-            "request_payload_envelopes_by_root",
-            request.get_ref(),
-        )
+    ) -> Result<Response<Self::RequestPayloadEnvelopesByRootStream>, Status> {
+        let request = request.into_inner();
+        self.link
+            .accept_hello_field(request.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        let (ask, wait) = parse_envelopes(&request).map_err(|e| self.link.fail(&e))?;
+        let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
+        let (items, bytes) = self.envelopes(ask, wait).await;
+        let mut frames = vec![pb::RequestPayloadEnvelopesByRootResponse::hello(ours)];
+        frames.extend(items.into_iter().map(|item| {
+            let body = pb::RequestPayloadEnvelopesByRootResponseBody { item: Some(item) };
+            pb::RequestPayloadEnvelopesByRootResponse::body(body)
+        }));
+        Ok(Response::new(hold(frames, bytes)))
     }
 }
 

@@ -1134,7 +1134,9 @@ pub(crate) fn outbound_failure(error: request_response::OutboundFailure) -> Outb
         OutboundFailure::ConnectionClosed => OutboundError::Disconnected,
         OutboundFailure::Io(e) => match refused_response(e) {
             // A block past the share we reserved is our limit. The body was not read.
-            Ok(read @ ReadError::BlockShare { .. }) => OutboundError::Failure(read.to_string()),
+            Ok(read @ (ReadError::BlockShare { .. } | ReadError::EnvelopeShare { .. })) => {
+                OutboundError::Failure(read.to_string())
+            }
             Ok(read) => OutboundError::InvalidResponse(read),
             Err(e) => OutboundError::Failure(error_chain(&OutboundFailure::Io(e))),
         },

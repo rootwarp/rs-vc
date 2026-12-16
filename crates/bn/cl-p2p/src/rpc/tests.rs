@@ -497,6 +497,7 @@ impl RawPeer {
             return None;
         };
         let event = match event {
+            ProtocolsEvent::EnvelopesByRoot(_) => return None,
             ProtocolsEvent::Status(e)
             | ProtocolsEvent::Metadata(e)
             | ProtocolsEvent::Ping(e)

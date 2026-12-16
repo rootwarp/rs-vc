@@ -1,4 +1,4 @@
-//! The req/resp protocols the spec makes MUST-support that the probe does not register:
+//! The req/resp protocols the spec makes MUST-support that the probe does not listen for:
 //! `ExecutionPayloadEnvelopesByRange` v1 and `ExecutionPayloadEnvelopesByRoot` v1
 //! (`gloas/p2p-interface.md` L1396, L1446). Written probe deviations (the README's
 //! §Deviations), closed by [6.19b]. `BeaconBlocksByHead` v1 was one until [6.42] (#230)
@@ -6,8 +6,10 @@
 //!
 //! # Rejection
 //!
-//! No behaviour of the probe swarm offers these ids, so multistream-select answers the
-//! peer's proposal `na` and the negotiation fails (`phase0/p2p-interface.md` L187–196): no
+//! No inbound behaviour offers these ids. The probe dials
+//! `execution_payload_envelopes_by_root/1` and does not listen for it; by-range stays
+//! unoffered. A peer's proposal of either id still gets `na` from multistream-select
+//! (`phase0/p2p-interface.md` L187–196): no
 //! handler sees a stream, nothing is read or written past the negotiation, and the connection
 //! stays up. No error chunk goes out: `3: ResourceUnavailable` is valid only where a protocol
 //! specifies it, never as a generic "unsupported" answer.
@@ -48,7 +50,7 @@ const REJECTING: &str = "Listener: rejecting protocol";
 /// message, so a longer value cannot be one of them.
 const MAX_FIELD_LEN: usize = 96;
 
-/// A protocol the probe leaves unregistered.
+/// A protocol the probe does not listen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unsupported {
     /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas).
