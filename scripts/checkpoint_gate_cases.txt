@@ -1,0 +1,23 @@
+# Expected checkpoint-gate tests. One row is `kind<TAB>name<TAB>label`.
+# Exit 3 (phase0/weak-subjectivity.md L156-198; gloas/weak-subjectivity.md L28-47).
+# stale, bound, network, digest, mismatch, oversize: cl-sync tests/checkpoint_refusals.rs.
+# boundary: cl-chain tests/bootstrap_boundary.rs. Empty and non-empty epoch boundary.
+# interrupt: cl-chain tests/atomic_install.rs. A kill at each point leaves one whole anchor.
+# quarantine: cl-sync tests/quarantine.rs. A byte, time or disk abort installs nothing.
+# The checker rejects a file that is not this set.
+stale	stale_plus_one_epoch	stale (+1 epoch)
+bound	inclusive_bound_passes	inclusive bound
+network	wrong_genesis_root	wrong network
+digest	wrong_fork_digest	wrong fork digest
+mismatch	provider_mismatch	provider mismatch
+oversize	over_1gib	> 1 GiB
+boundary	empty_boundary_starts	empty boundary
+boundary	non_empty_boundary_starts	non-empty boundary
+interrupt	crash_at_download	interrupted install: download
+interrupt	crash_at_verify	interrupted install: verify
+interrupt	crash_at_write	interrupted install: write
+interrupt	crash_at_before_swap	interrupted install: before swap
+interrupt	crash_at_after_swap	interrupted install: after swap
+quarantine	byte_budget	quarantine byte budget
+quarantine	time_budget	quarantine time budget
+quarantine	disk_floor	quarantine disk budget

@@ -11,8 +11,9 @@ still exits 0, so the names have to be compared.
 reads JUnit and a nextest list document. A list entry is not a pass: the
 test was named, and it has no result.
 
-``--gate`` selects the list. The engine-gate and da-gate commands use it, and
-the next exit gate adds its own catalog entry rather than another checker.
+``--gate`` selects the list. The engine gate, the da gate and the checkpoint
+gate use it. A later exit gate adds its own catalog entry rather than another
+checker.
 
 Works with the Python 3 standard library.
 """
@@ -100,12 +101,48 @@ _DA_REQUIRED: tuple[tuple[str, str, str], ...] = (
     ("ptc", "ptc_votes_do_not_mark_available", "PTC votes never available"),
 )
 
+# Exit 3 (phase0/weak-subjectivity.md L156-198; gloas/weak-subjectivity.md L28-47).
+# The cases file must list these rows, in order.
+_CHECKPOINT_REQUIRED: tuple[tuple[str, str, str], ...] = (
+    ("stale", "stale_plus_one_epoch", "stale (+1 epoch)"),
+    ("bound", "inclusive_bound_passes", "inclusive bound"),
+    ("network", "wrong_genesis_root", "wrong network"),
+    ("digest", "wrong_fork_digest", "wrong fork digest"),
+    ("mismatch", "provider_mismatch", "provider mismatch"),
+    ("oversize", "over_1gib", "> 1 GiB"),
+    ("boundary", "empty_boundary_starts", "empty boundary"),
+    ("boundary", "non_empty_boundary_starts", "non-empty boundary"),
+    ("interrupt", "crash_at_download", "interrupted install: download"),
+    ("interrupt", "crash_at_verify", "interrupted install: verify"),
+    ("interrupt", "crash_at_write", "interrupted install: write"),
+    ("interrupt", "crash_at_before_swap", "interrupted install: before swap"),
+    ("interrupt", "crash_at_after_swap", "interrupted install: after swap"),
+    ("quarantine", "byte_budget", "quarantine byte budget"),
+    ("quarantine", "time_budget", "quarantine time budget"),
+    ("quarantine", "disk_floor", "quarantine disk budget"),
+)
+
 _CATALOGS: dict[str, Catalog] = {
     "engine-gate": Catalog("engine-gate", ("cell", "fault"), _ENGINE_REQUIRED),
     "da-gate": Catalog(
         "da-gate",
         ("withhold", "invalid-kzg", "timeout", "ptc"),
         _DA_REQUIRED,
+    ),
+    "checkpoint-gate": Catalog(
+        "checkpoint-gate",
+        (
+            "stale",
+            "bound",
+            "network",
+            "digest",
+            "mismatch",
+            "oversize",
+            "boundary",
+            "interrupt",
+            "quarantine",
+        ),
+        _CHECKPOINT_REQUIRED,
     ),
 }
 

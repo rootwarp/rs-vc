@@ -68,7 +68,7 @@ def _run_check(tmp_path: Path, events: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_cases_are_the_exit_6_tests() -> None:
-    assert set(gate_check.gates()) == {"engine-gate", "da-gate"}
+    assert set(gate_check.gates()) == {"engine-gate", "da-gate", "checkpoint-gate"}
     assert gate_check.catalog("da-gate").required == ROWS
     rows = gate_check.load_cases(CASES, gate="da-gate")
     assert [row.row() for row in rows] == list(ROWS)
@@ -160,7 +160,7 @@ def test_unknown_gate_is_rejected() -> None:
             sys.executable,
             str(ROOT / "scripts" / "gate_check.py"),
             "--gate",
-            "checkpoint-gate",
+            "not-a-gate",
             "--cases",
             str(CASES),
             "--filter",
@@ -171,6 +171,7 @@ def test_unknown_gate_is_rejected() -> None:
         check=False,
     )
     assert proc.returncode != 0
+    assert "not-a-gate" in proc.stderr
 
 
 def test_script_locks_cargo_and_leaves_the_job_count_unset() -> None:
