@@ -138,6 +138,13 @@ impl ImportStore {
         })
     }
 
+    /// The env, the durable files and the fork schedule, when this store has a disk.
+    #[cfg(test)]
+    pub(crate) fn disk_mut(&mut self) -> Option<(&Arc<WriterEnv>, &mut FileSet, &ForkSchedule)> {
+        let disk = self.disk.as_mut()?;
+        Some((&disk.env, &mut disk.files, &disk.schedule))
+    }
+
     /// A store that keeps nothing, for the tests of a core whose imports need no disk.
     #[cfg(feature = "test-hooks")]
     #[must_use]
@@ -269,12 +276,33 @@ impl ImportStore {
         if let Some(epoch) = wrote.prune_at {
             disk.pruned_through = epoch;
         }
-        // The payload comes later, in its envelope.
+        // The payload comes later, in its envelope. That verdict is a second frame
+        // ([`Self::record_payload`]), not a row in this transaction: the envelope is not stored.
         disk.files.record_import(&ImportRecord {
             root: wrote.root,
             slot: wrote.slot,
             payload_status: PayloadStatus::Pending,
             el_status: ElStatus::NotVerified,
+        })?;
+        Ok(())
+    }
+
+    /// Appends the payload verdict of block `root`. Call it when the envelope's verdict is
+    /// applied, after the block's own frame. A second frame does not import the block again.
+    pub(crate) fn record_payload(
+        &mut self,
+        root: Root,
+        slot: u64,
+        el_status: ElStatus,
+    ) -> Result<(), StoreError> {
+        let Some(disk) = &mut self.disk else {
+            return Ok(());
+        };
+        disk.files.record_import(&ImportRecord {
+            root: root.0,
+            slot,
+            payload_status: PayloadStatus::Full,
+            el_status,
         })?;
         Ok(())
     }

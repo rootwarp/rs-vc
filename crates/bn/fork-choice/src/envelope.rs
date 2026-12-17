@@ -358,6 +358,11 @@ pub fn insert_verified_payload<E: Preset>(store: &mut Store<E>, root: Root) -> R
     Ok(())
 }
 
+/// Drops `root` from `store.payloads` after [`insert_verified_payload`].
+pub fn remove_verified_payload<E: Preset>(store: &mut Store<E>, root: Root) {
+    store.payloads.remove(&root);
+}
+
 /// Takes payloads out of `store` after an `INVALID` from the execution layer.
 ///
 /// `None` is a null `latestValidHash`: only `root` leaves `store.payloads`. A sibling that

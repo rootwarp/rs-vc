@@ -15,7 +15,7 @@
 //!     state.ssz          its post-state, SSZ
 //!     envelope.ssz       optional: its Gloas payload envelope, SSZ
 //!     anchor             the operator anchor checkpoint: root (32) ‖ epoch (u64 BE)
-//!   import.log           one frame per imported block (see import_log)
+//!   import.log           one frame per imported block, plus a later payload-verdict frame (see import_log)
 //! ```
 //!
 //! `<root>` is exactly the 64 lowercase hex characters of the 32-byte block root, always

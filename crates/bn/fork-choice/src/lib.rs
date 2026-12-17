@@ -60,7 +60,7 @@ pub use attestations::{
 };
 pub use envelope::{
     execution_payload_envelope_signature_set, insert_verified_payload,
-    invalidate_after_latest_valid_hash, on_execution_payload_envelope,
+    invalidate_after_latest_valid_hash, on_execution_payload_envelope, remove_verified_payload,
     verify_execution_payload_envelope, DataAvailability, DataAvailabilityCheck, ExecutionEngine,
     NewPayloadRequestRef, PayloadImport,
 };

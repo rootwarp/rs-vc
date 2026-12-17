@@ -1,5 +1,6 @@
 //! `import.log`: one frame per imported block, appended and fsync'd by
-//! [`FileSet::record_import`](super::durable::FileSet::record_import).
+//! [`FileSet::record_import`](super::durable::FileSet::record_import). A later frame for the
+//! same root records the payload verdict. The block is imported once either frame is present.
 //!
 //! A frame is `len (u32 LE) ‖ crc32c(record) (u32 LE) ‖ record`, and a record is
 //! `root (32) ‖ slot (u64 BE) ‖ payload_status (u8) ‖ el_status (u8)`: [`RECORD_LEN`] = 42,

@@ -295,12 +295,14 @@
 //!   on the finalized chain: IGNORE, and the store gets no payload (`insert_verified_payload`).
 //!   The verdict stays recorded.
 //!
-//! Then the payload is verified, the store ticks to the wall clock, the head and its
-//! forkchoiceUpdated follow in the same turn, and only then does the envelope get its answer. If
-//! that tick sets the EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE.
-//! If it finalizes a checkpoint that the block does not descend from, the envelope is IGNORE too,
-//! also while the store still holds the block, and the verdict stays recorded. The caller of the
-//! envelope can have stopped waiting: the verdict is applied all the same.
+//! Then the payload is verified and the store ticks to the wall clock. The post-tick checks run
+//! before the verdict frame. The head and its forkchoiceUpdated follow only after that frame is
+//! durable, and only then does the envelope get its answer. A failed write drops the payload and
+//! recomputes the head without it, so no FULL forkchoiceUpdated was sent. If that tick sets the
+//! EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE. If it finalizes a
+//! checkpoint that the block does not descend from, the envelope is IGNORE too, also while the
+//! store still holds the block, and the verdict stays recorded. The caller of the envelope can
+//! have stopped waiting: the verdict is applied all the same.
 //!
 //! A block whose bid builds on the FULL payload of a block whose call is out (the bid
 //! `parent_block_hash` is the payload of that call) waits for that verdict, as parent payload
@@ -1772,20 +1774,58 @@ impl<E: Preset> ChainCore<E> {
         if let Err(e) = insert_verified_payload(&mut self.store, root) {
             return Outcome::Ignored(refused(e));
         }
-        // The store ticks to the wall clock, and the head and its forkchoiceUpdated follow, in this
-        // turn, before any later item.
-        self.refresh();
+        // Tick and the post-tick checks before the verdict frame. The head and its
+        // forkchoiceUpdated follow only after that frame is durable.
+        let prepared = self.prepare_fork_choice();
         // That tick can set it, and then there is no head for the payload.
         if self.statuses.el_contradiction() {
             self.drop_waiting_envelopes();
+            fork_choice::remove_verified_payload(&mut self.store, root);
             return Outcome::Ignored(EL_CONTRADICTION.into());
         }
         // It can also finalize a chain without the block, and then the payload does not count. The
         // store can still hold the block: its prune can wait.
         if !on_finalized_chain(&self.store, root) {
+            fork_choice::remove_verified_payload(&mut self.store, root);
+            if prepared {
+                self.publish_head();
+            }
             return Outcome::Ignored(format!("block {root} is not on the finalized chain"));
         }
+        // The envelope is not an MDBX row. The verdict is the next `import.log` frame.
+        if let Err(err) = self.persist_payload_verdict(root, verdict) {
+            fork_choice::remove_verified_payload(&mut self.store, root);
+            // The tick already ran. The head it would have published counted this payload.
+            if prepared {
+                self.publish_head();
+            }
+            return Outcome::Ignored(err);
+        }
+        if prepared {
+            self.publish_head();
+        }
         Outcome::PayloadVerified { block_root: root }
+    }
+
+    /// Appends a `Full` verdict frame for `root`. `Valid` and `Optimistic` only. No disk is a
+    /// no-op. The block frame is already in the log; this one does not import it again.
+    fn persist_payload_verdict(&mut self, root: Root, verdict: &ElVerdict) -> Result<(), String> {
+        let el = match verdict {
+            ElVerdict::Valid => crate::persist::durable::ElStatus::Valid,
+            ElVerdict::Optimistic => crate::persist::durable::ElStatus::Optimistic,
+            _ => return Ok(()),
+        };
+        let slot = self
+            .store
+            .block(root)
+            .map(|block| block.slot)
+            .ok_or_else(|| format!("block {root} is not in fork choice"))?;
+        let Some(imports) = self.imports.as_mut() else {
+            return Ok(());
+        };
+        imports
+            .record_payload(root, slot, el)
+            .map_err(|err| err.to_string())
     }
 
     /// [`Outcome::ParentPayloadUnverified`] if `block` builds on the FULL payload of its parent and
@@ -2545,6 +2585,137 @@ impl<E: Preset> ChainCore<E> {
         self.keep(block, block_root, post, parent_slot)
     }
 
+    /// Imports a block whose post-state the test already computed.
+    ///
+    /// `on_tick` uses the test clock, then `on_block` copies `post` instead of running the
+    /// transition again. The payload stays out of the snapshot: [`Self::keep`] runs before
+    /// [`Self::note_payload_for_test`]. The anchor is not replaced in the pre-state cache.
+    #[cfg(test)]
+    pub(crate) fn import_prepared_for_test(
+        &mut self,
+        block: &SignedBeaconBlock<E>,
+        post: &BeaconState<E>,
+        parent_slot: Slot,
+    ) -> Result<(), String> {
+        let now = u64::try_from((self.clock)())
+            .unwrap_or(u64::MAX)
+            .max(self.store.time_ms());
+        fork_choice::on_tick(&mut self.store, now).map_err(|err| err.to_string())?;
+        on_block(&mut self.store, &CopyPost { post }, block).map_err(|err| err.to_string())?;
+        let root = block.message.tree_hash_root();
+        self.head = store_head(&self.store).map_err(|err| err.to_string())?;
+        self.finalized = self.store.finalized_checkpoint().clone();
+        self.committed.insert(root);
+        self.snapshots.insert(root, post.clone());
+        let mut saved = post.clone();
+        self.keep(block, root, &mut saved, parent_slot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_forkchoice_sink_for_test(&mut self, sink: impl ForkchoiceSink + 'static) {
+        self.sink = Some(Box::new(sink));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_verdict_for_test(&mut self, root: Root) -> Outcome {
+        self.data = Some(Box::new(OpenData));
+        let Some(block) = self.store.block(root) else {
+            return Outcome::Ignored("no block".into());
+        };
+        let bid = &block.body.signed_execution_payload_bid.message;
+        let (reply, _) = oneshot::channel();
+        self.apply(
+            root,
+            &Call {
+                hash: bid.block_hash,
+                parent: bid.parent_block_hash,
+                reply,
+                held: Vec::new(),
+            },
+            &ElVerdict::Valid,
+        )
+    }
+
+    #[cfg(test)]
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fail_next_verdict_for_test(&mut self) {
+        if let Some((_, files, _)) = self.imports.as_mut().and_then(ImportStore::disk_mut) {
+            files.fail_next_append(crate::persist::durable::AppendFault {
+                sync: true,
+                ..Default::default()
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_turn_for_test(&mut self) {
+        self.begin_turn();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pull_unrealized_for_test(&mut self, checkpoint: Checkpoint) {
+        fork_choice::testing::set_unrealized_justified_checkpoint(
+            &mut self.store,
+            checkpoint.clone(),
+        );
+        fork_choice::testing::set_unrealized_finalized_checkpoint(&mut self.store, checkpoint);
+    }
+
+    /// Marks `root` verified and appends its payload-verdict frame, as [`Self::apply`] does
+    /// once the execution layer has answered. `optimistic` records `ElStatus::Optimistic`.
+    #[cfg(test)]
+    pub(crate) fn note_payload_for_test(
+        &mut self,
+        root: Root,
+        optimistic: bool,
+    ) -> Result<(), String> {
+        fork_choice::testing::mark_payload_verified(&mut self.store, root);
+        let verdict = if optimistic {
+            ElVerdict::Optimistic
+        } else {
+            ElVerdict::Valid
+        };
+        if let Some(block) = self.store.block(root) {
+            let bid = &block.body.signed_execution_payload_bid.message;
+            self.statuses
+                .record(bid.block_hash, bid.parent_block_hash, &verdict);
+        }
+        self.persist_payload_verdict(root, &verdict)
+    }
+
+    /// Moves finality to `checkpoint` and prunes, as a tick does after the checkpoints move.
+    /// The boost is left in place: the caller names a descendant, or the prune does not run.
+    #[cfg(test)]
+    pub(crate) fn finalize_for_test(&mut self, checkpoint: Checkpoint) -> Result<(), String> {
+        fork_choice::testing::set_justified_checkpoint(&mut self.store, checkpoint.clone());
+        fork_choice::testing::set_unrealized_justified_checkpoint(
+            &mut self.store,
+            checkpoint.clone(),
+        );
+        fork_choice::testing::set_unrealized_finalized_checkpoint(
+            &mut self.store,
+            checkpoint.clone(),
+        );
+        fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint);
+        prune_after_tick(&mut self.store);
+        self.head = store_head(&self.store).map_err(|err| err.to_string())?;
+        self.finalized = self.store.finalized_checkpoint().clone();
+        Ok(())
+    }
+
+    /// The fork-choice store, for a test that compares it after a restart.
+    #[cfg(test)]
+    pub(crate) fn fork_choice_store(&self) -> &Store<E> {
+        &self.store
+    }
+
+    /// Marks the anchor payload verified. A child that builds on a full anchor bid needs it.
+    #[cfg(test)]
+    pub(crate) fn mark_anchor_payload_for_test(&mut self) {
+        let root = self.store.anchor_root();
+        fork_choice::testing::mark_payload_verified(&mut self.store, root);
+    }
+
     /// Fork choice of `block`, which passed each check of the core, with its post-state `post`:
     /// `on_tick` with the wall clock, then `on_block` (see [Fork choice](#fork-choice)). `Err`
     /// is why the import is IGNORE: a refusal of the store, or the EL contradiction if either
@@ -2618,15 +2789,25 @@ impl<E: Preset> ChainCore<E> {
     /// the turn ([`Self::tick`]), the prune at finality, the head and the forkchoiceUpdated (see
     /// [Fork choice](#fork-choice)). Also for a store that catches up ([`Self::is_behind`]).
     /// Nothing, no tick either, while the EL contradiction is set, and no new head and no
-    /// forkchoiceUpdated while the tick or `get_head` fails.
+    /// forkchoiceUpdated while the tick or `get_head` fails. [`Self::apply`] runs the tick and
+    /// the post-tick checks, writes the verdict frame, and only then publishes the head.
     fn refresh(&mut self) {
+        if self.prepare_fork_choice() {
+            self.publish_head();
+        }
+    }
+
+    /// The tick, the justified state, the votes and finality. `false` when the head stays: the
+    /// core is halted, or the tick failed. No forkchoiceUpdated either way until
+    /// [`Self::publish_head`].
+    fn prepare_fork_choice(&mut self) -> bool {
         if self.halted().is_some() {
-            return;
+            return false;
         }
         let justified = self.store.justified_checkpoint().clone();
         if let Err(why) = self.tick() {
             tracing::warn!(%why, "fork choice did not tick: the head stays, no forkchoiceUpdated");
-            return;
+            return false;
         }
         if *self.store.justified_checkpoint() != justified {
             // The epoch boundaries of `process_slots` need a verdict only for a deposit of a key
@@ -2645,6 +2826,13 @@ impl<E: Preset> ChainCore<E> {
         self.votes.apply(&mut self.store, &self.committees);
         // It reads only the finalized checkpoint, so it does not wait for a head.
         self.note_finality();
+        true
+    }
+
+    /// Writes `get_head` into [`Self::head`] and sends forkchoiceUpdated when the arguments
+    /// differ from the last ones sent. A FULL head is published only while its payload is still
+    /// in the store, which [`Self::apply`] keeps aligned with the verdict frame.
+    fn publish_head(&mut self) {
         match store_head(&self.store) {
             Ok(head) => self.head = head,
             // The old head with the safe and finalized hashes of the store now is no fork choice
@@ -3333,6 +3521,41 @@ const CALLER_GONE: &str = "the caller stopped waiting for the answer";
 /// next slot start: no call is made, and the envelope can come again.
 const TIMEOUT_UNSENT: &str =
     "TIMEOUT unsent: cl-engine cannot send the newPayload call before the next slot start";
+
+#[cfg(test)]
+struct OpenData;
+
+#[cfg(test)]
+impl DataAvailabilityCheck for OpenData {
+    fn is_data_available(&self, _root: Root) -> DataAvailability {
+        DataAvailability::Available
+    }
+}
+
+/// A [`StateProvider`] that installs a post-state the test already computed.
+#[cfg(test)]
+struct CopyPost<'a, E: Preset> {
+    post: &'a BeaconState<E>,
+}
+
+#[cfg(test)]
+impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
+    fn state_transition(
+        &self,
+        state: &mut BeaconState<E>,
+        _block: &SignedBeaconBlock<E>,
+    ) -> Result<(), StfError> {
+        *state = self.post.clone();
+        Ok(())
+    }
+
+    fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
+        Err(StfError::SlotNotLater {
+            state_slot: state.slot,
+            slot,
+        })
+    }
+}
 
 #[cfg(test)]
 mod tests {

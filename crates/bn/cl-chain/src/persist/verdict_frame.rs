@@ -1,0 +1,447 @@
+//! Payload-verdict frames on `import.log`, and the chain a test drives to write one.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use consensus_types::primitives::{Epoch, Root};
+use consensus_types::EthSpec;
+use fork_choice::is_payload_verified;
+use network_config::{ChainConfig, ForkName, Network, ScheduledFork};
+use ssz::Encode;
+use state_transition::caches::TransitionCaches;
+use state_transition::per_slot::process_slots_with;
+use state_transition::preset::BUILDER_INDEX_SELF_BUILD;
+use state_transition::testing::{
+    bid_for_state, block_at_state_slot, genesis_state, signed_block, XorAggregator,
+};
+use state_transition::{
+    state_root, state_transition_with, BackendError, BlsContext, SignatureBackend, SignatureSet,
+};
+use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
+use store_schema::stamp::Stamp;
+use store_schema::txn::{self, Update};
+use tree_hash::TreeHash;
+
+use crate::core::ChainCore;
+use crate::core::Outcome;
+use crate::engine::client::FcuOutcome;
+use crate::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
+use crate::import::store::ImportStore;
+use crate::persist::budget::{Budget, Caps};
+use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, PayloadStatus};
+use crate::testing::Spec;
+use crate::verify::client::UnixClock;
+
+const VALIDATORS: usize = 64;
+const BALANCE: u64 = 32_000_000_000;
+const GENESIS_TIME: u64 = 1_700_000_000;
+
+struct Accepting;
+
+impl SignatureBackend for Accepting {
+    fn verify_signature_sets(&self, _sets: &[SignatureSet]) -> Result<bool, BackendError> {
+        Ok(true)
+    }
+}
+
+pub(crate) struct Driven {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) live: fork_choice::Store<Spec>,
+}
+
+#[derive(Clone, Default)]
+struct Sent(Arc<Mutex<Vec<ForkchoiceArgs>>>);
+
+impl Sent {
+    fn args(&self) -> Vec<ForkchoiceArgs> {
+        self.0.lock().expect("sent").clone()
+    }
+}
+
+impl ForkchoiceSink for Sent {
+    fn send(&self, args: ForkchoiceArgs) {
+        self.0.lock().expect("sent").push(args);
+    }
+
+    fn take_outcome(&self) -> Option<FcuOutcome> {
+        None
+    }
+
+    fn halt(&self) {}
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn verdict_io_error_drops_the_full_mark() {
+    let chain = drive_and(chained(&[8, 9], true, None), |core, _, dir| {
+        let sent = Sent::default();
+        core.set_forkchoice_sink_for_test(sent.clone());
+        core.fail_next_verdict_for_test();
+        let root = tip_root(core.fork_choice_store());
+        let full_hash = core
+            .fork_choice_store()
+            .block(root)
+            .expect("block")
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash;
+        let outcome = core.apply_verdict_for_test(root);
+        assert_not_full(core, dir, root, outcome);
+        assert_ne!(core.head().payload_status, PayloadStatus::Full);
+        assert!(
+            sent.args()
+                .iter()
+                .all(|args| args.head_block_hash != full_hash),
+            "a FULL forkchoiceUpdated was sent: {:?}",
+            sent.args()
+        );
+    });
+    assert!(chain
+        .dir
+        .path()
+        .join("durable")
+        .join("import.log")
+        .is_file());
+    assert!(chain.live.block(chain.live.anchor_root()).is_some());
+}
+
+#[test]
+fn off_chain_verdict_is_not_durable() {
+    let chain = drive_and(chained(&[8], false, None), |core, millis, dir| {
+        let config = clock_at(millis, 9);
+        let (kept, post) = child(core, 9, 8, &config);
+        let (mut other, _) = child(core, 9, 8, &config);
+        other
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash = Root::from([9u8; 32]);
+        core.import_prepared_for_test(&kept, &post, 8).unwrap();
+        core.import_prepared_for_test(&other, &post, 8).unwrap();
+        core.pull_unrealized_for_test(consensus_types::gloas::Checkpoint {
+            epoch: 1,
+            root: kept.message.tree_hash_root(),
+        });
+        clock_at(millis, 16);
+        core.begin_turn_for_test();
+        let root = other.message.tree_hash_root();
+        let outcome = core.apply_verdict_for_test(root);
+        assert_not_full(core, dir, root, outcome);
+    });
+    assert!(chain
+        .dir
+        .path()
+        .join("durable")
+        .join("import.log")
+        .is_file());
+    assert!(chain.live.block(chain.live.anchor_root()).is_some());
+}
+
+pub(crate) struct Drive<'a> {
+    pub(crate) slots: &'a [u64],
+    pub(crate) skip_last: bool,
+    pub(crate) optimistic: bool,
+    pub(crate) chain: bool,
+    pub(crate) finalize: Option<(u64, u64)>,
+}
+
+pub(crate) fn chained<'a>(
+    slots: &'a [u64],
+    skip_last: bool,
+    finalize: Option<(u64, u64)>,
+) -> Drive<'a> {
+    Drive {
+        slots,
+        skip_last,
+        optimistic: false,
+        chain: true,
+        finalize,
+    }
+}
+
+pub(crate) fn clock_at(millis: &AtomicU64, slot: u64) -> ChainConfig {
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    millis.store(
+        GENESIS_TIME * 1000 + slot * config.slot_duration_ms(),
+        Ordering::Relaxed,
+    );
+    config
+}
+
+pub(crate) fn child(
+    core: &ChainCore<Spec>,
+    slot: u64,
+    parent_slot: u64,
+    config: &ChainConfig,
+) -> (
+    consensus_types::gloas::SignedBeaconBlock<Spec>,
+    consensus_types::gloas::BeaconState<Spec>,
+) {
+    let parent = root_at(core.fork_choice_store(), parent_slot);
+    let state = core
+        .fork_choice_store()
+        .block_state(parent)
+        .unwrap()
+        .clone();
+    let hash = state.latest_execution_payload_bid.block_hash;
+    produce(&state, slot, config, hash)
+}
+
+fn assert_not_full(core: &ChainCore<Spec>, dir: &std::path::Path, root: Root, outcome: Outcome) {
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(!is_payload_verified(core.fork_choice_store(), root));
+    assert!(!logged_full(dir, root));
+}
+
+pub(crate) fn drive_and(
+    spec: Drive<'_>,
+    and: impl FnOnce(&mut ChainCore<Spec>, &AtomicU64, &std::path::Path),
+) -> Driven {
+    let config = ChainConfig::load(Network::Sepolia).expect("sepolia config");
+    let schedule = gloas_at_genesis(&config);
+    let mut state = genesis_state::<Spec>(&[BALANCE; VALIDATORS]);
+    state.genesis_time = GENESIS_TIME;
+    let mut anchor = signed_block::<Spec>(0, 0);
+    bind_anchor_bid(&mut anchor, &mut state, spec.chain);
+    anchor.message.state_root = state_root(&mut state).expect("anchor state root");
+    let anchor_state = state.clone();
+    let anchor_root = anchor.message.tree_hash_root();
+
+    let dir = tempfile::tempdir().unwrap();
+    let env = Arc::new(
+        open_writer(
+            &dir.path().join("env"),
+            WriterOptions {
+                max_size: MIN_MAX_SIZE,
+            },
+        )
+        .unwrap(),
+    );
+    stamp_anchor(&env, &schedule, &anchor);
+    let mut files = FileSet::open(dir.path()).unwrap().0;
+    let state_ssz = anchor_state.as_ssz_bytes();
+    let block_ssz = anchor.as_ssz_bytes();
+    files
+        .install_anchor(
+            Checkpoint {
+                root: anchor_root.0,
+                epoch: 0,
+            },
+            &BaseFiles {
+                block: &block_ssz,
+                state: &state_ssz,
+                envelope: None,
+            },
+        )
+        .unwrap();
+    let imports = ImportStore::new(Arc::clone(&env), files, schedule).unwrap();
+    let genesis_ms = GENESIS_TIME.saturating_mul(1000);
+    let slot_ms = config.slot_duration_ms();
+    let millis = Arc::new(AtomicU64::new(genesis_ms));
+    let clock = clock_of(Arc::clone(&millis));
+    let budget = Arc::new(Budget::new(Caps::unlimited()));
+    let mut core = ChainCore::from_anchor(anchor_state.clone(), anchor.clone(), config.clone())
+        .expect("anchor")
+        .with_clock(Arc::clone(&clock))
+        .with_import_store(imports)
+        .with_disk_budget(Arc::clone(&budget));
+    // A chained child builds on the anchor bid, so that payload is verified first.
+    if spec.chain {
+        core.mark_anchor_payload_for_test();
+    }
+    let mut parent_slot = 0u64;
+    let mut previous = anchor
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .block_hash;
+    let mut post = anchor_state;
+    for (index, slot) in spec.slots.iter().copied().enumerate() {
+        millis.store(genesis_ms + slot * slot_ms, Ordering::Relaxed);
+        let parent_hash = if spec.chain { previous } else { Root::ZERO };
+        let (block, next) = produce(&post, slot, &config, parent_hash);
+        core.import_prepared_for_test(&block, &next, parent_slot)
+            .unwrap_or_else(|err| panic!("slot {slot}: {err}"));
+        let root = block.message.tree_hash_root();
+        let last = index + 1 == spec.slots.len();
+        if !(spec.skip_last && last) {
+            core.note_payload_for_test(root, spec.optimistic)
+                .unwrap_or_else(|err| panic!("verdict {slot}: {err}"));
+        }
+        if let Some((after, at)) = spec.finalize {
+            if slot == after {
+                finalize_at(&mut core, at);
+            }
+        }
+        previous = block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .block_hash;
+        parent_slot = slot;
+        post = next;
+    }
+    and(&mut core, &millis, dir.path());
+    let live = core.fork_choice_store().clone();
+    drop(core);
+    Driven { dir, live }
+}
+
+fn clock_of(millis: Arc<AtomicU64>) -> UnixClock {
+    Arc::new(move || u128::from(millis.load(Ordering::Relaxed)))
+}
+
+pub(crate) fn gloas_at_genesis(config: &ChainConfig) -> consensus_types::ForkSchedule {
+    let schedule = config.fork_schedule();
+    consensus_types::ForkSchedule::new(
+        ScheduledFork {
+            version: schedule.fork_version(ForkName::Fulu),
+            epoch: 0,
+        },
+        ScheduledFork {
+            version: schedule.fork_version(ForkName::Gloas),
+            epoch: 0,
+        },
+    )
+    .unwrap()
+}
+
+fn stamp_anchor(
+    env: &WriterEnv,
+    schedule: &consensus_types::ForkSchedule,
+    anchor: &consensus_types::gloas::SignedBeaconBlock<Spec>,
+) {
+    let txn = txn::begin(env).unwrap();
+    let (slot, root) =
+        store_schema::blocks::put::<Spec>(&txn, schedule, &anchor.as_ssz_bytes()).unwrap();
+    assert_eq!(slot, 0);
+    txn::commit(
+        txn,
+        Update::New(Stamp {
+            head_seq: 1,
+            head_root: root,
+            head_slot: 0,
+            finalized_root: root,
+            finalized_slot: 0,
+        }),
+    )
+    .unwrap();
+}
+
+fn bind_anchor_bid(
+    anchor: &mut consensus_types::gloas::SignedBeaconBlock<Spec>,
+    state: &mut consensus_types::gloas::BeaconState<Spec>,
+    chain: bool,
+) {
+    let mut hash = [0u8; 32];
+    hash[8] = 0xbb;
+    let requests = anchor
+        .message
+        .body
+        .parent_execution_requests
+        .tree_hash_root();
+    let bid = &mut anchor.message.body.signed_execution_payload_bid.message;
+    bid.block_hash = Root::from(hash);
+    bid.execution_requests_root = requests;
+    let payload = bid.clone();
+    state.latest_block_header.body_root = anchor.message.body.tree_hash_root();
+    if chain {
+        state.latest_block_hash = payload.block_hash;
+        state.latest_execution_payload_bid = payload;
+    } else {
+        state.latest_block_hash = Root::ZERO;
+        state.latest_execution_payload_bid.block_hash = Root::from(hash);
+    }
+}
+
+fn finalize_at(core: &mut ChainCore<Spec>, slot: u64) {
+    let root = root_at(core.fork_choice_store(), slot);
+    let epoch = slot / Spec::slots_per_epoch();
+    core.finalize_for_test(consensus_types::gloas::Checkpoint { epoch, root })
+        .unwrap_or_else(|err| panic!("finalize slot {slot}: {err}"));
+}
+
+fn produce(
+    state: &consensus_types::gloas::BeaconState<Spec>,
+    slot: u64,
+    config: &ChainConfig,
+    parent_hash: Root,
+) -> (
+    consensus_types::gloas::SignedBeaconBlock<Spec>,
+    consensus_types::gloas::BeaconState<Spec>,
+) {
+    let mut at = state.clone();
+    with_xor(config, |bls| {
+        process_slots_with(&mut at, slot, bls, &mut TransitionCaches::default())
+            .unwrap_or_else(|err| panic!("process_slots to {slot}: {err}"));
+    });
+    let mut block = block_at_state_slot(&at);
+    let mut bid = bid_for_state(&at, BUILDER_INDEX_SELF_BUILD, 0);
+    let mut hash = [0u8; 32];
+    hash[..8].copy_from_slice(&slot.to_le_bytes());
+    hash[8] = 0xbb;
+    bid.message.parent_block_hash = parent_hash;
+    bid.message.block_hash = Root::from(hash);
+    bid.message.execution_requests_root = block
+        .message
+        .body
+        .parent_execution_requests
+        .tree_hash_root();
+    block.message.body.signed_execution_payload_bid = bid;
+    let mut post = state.clone();
+    with_xor(config, |bls| {
+        state_transition_with(
+            &mut post,
+            &block,
+            false,
+            bls,
+            &mut TransitionCaches::default(),
+        )
+        .unwrap_or_else(|err| panic!("slot {slot} produce: {err}"));
+    });
+    block.message.state_root = state_root(&mut post).expect("post-state root");
+    (block, post)
+}
+
+fn with_xor<R>(config: &ChainConfig, body: impl FnOnce(&BlsContext<'_>) -> R) -> R {
+    let backend = Accepting;
+    let aggregator = XorAggregator;
+    let capella = config.capella_fork_version().expect("capella");
+    let blobs = |epoch: Epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
+    let bls = BlsContext {
+        backend: &backend,
+        aggregator: &aggregator,
+        genesis_fork_version: config.genesis_fork_version(),
+        capella_fork_version: capella,
+        blob_schedule: &blobs,
+    };
+    body(&bls)
+}
+
+pub(crate) fn root_at(store: &fork_choice::Store<Spec>, slot: u64) -> Root {
+    store
+        .block_roots()
+        .find(|root| store.block(*root).is_some_and(|block| block.slot == slot))
+        .unwrap_or_else(|| panic!("slot {slot}"))
+}
+
+pub(crate) fn tip_root(store: &fork_choice::Store<Spec>) -> Root {
+    store
+        .block_roots()
+        .filter_map(|root| store.block(root).map(|block| (block.slot, root)))
+        .max_by_key(|(slot, root)| (*slot, *root))
+        .map(|(_, root)| root)
+        .expect("a block")
+}
+
+fn logged_full(dir: &std::path::Path, root: Root) -> bool {
+    let bytes = std::fs::read(dir.join("durable").join("import.log")).unwrap_or_default();
+    bytes.chunks(50).any(|frame| {
+        frame.len() == 50 && frame[8..40] == root.0[..] && frame[48] == PayloadStatus::Full as u8
+    })
+}

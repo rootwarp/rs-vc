@@ -21,3 +21,5 @@ pub mod durable;
 pub mod fc_snapshot;
 mod import_log;
 pub mod state_snapshot;
+#[cfg(test)]
+mod verdict_frame;
