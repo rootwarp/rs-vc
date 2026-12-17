@@ -11,13 +11,14 @@
 //! table, in the import transaction, and prunes it when finality moves.
 //! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot` in
 //! that same transaction, and prunes it there to the last two epochs above finality plus the
-//! finalized epoch.
+//! finalized epoch. [`fc_restore`] reads those rows back at startup.
 
 mod atomic;
 mod base;
 pub mod budget;
 mod crc32c;
 pub mod durable;
+pub mod fc_restore;
 pub mod fc_snapshot;
 mod import_log;
 pub mod state_snapshot;

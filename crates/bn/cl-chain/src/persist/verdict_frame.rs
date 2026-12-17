@@ -35,7 +35,7 @@ use crate::verify::client::UnixClock;
 
 const VALIDATORS: usize = 64;
 const BALANCE: u64 = 32_000_000_000;
-const GENESIS_TIME: u64 = 1_700_000_000;
+pub(crate) const GENESIS_TIME: u64 = 1_700_000_000;
 
 struct Accepting;
 
@@ -47,6 +47,7 @@ impl SignatureBackend for Accepting {
 
 pub(crate) struct Driven {
     pub(crate) dir: tempfile::TempDir,
+    pub(crate) env: Arc<store_schema::env::WriterEnv>,
     pub(crate) live: fork_choice::Store<Spec>,
 }
 
@@ -119,8 +120,10 @@ fn off_chain_verdict_is_not_durable() {
             .signed_execution_payload_bid
             .message
             .block_hash = Root::from([9u8; 32]);
-        core.import_prepared_for_test(&kept, &post, 8).unwrap();
-        core.import_prepared_for_test(&other, &post, 8).unwrap();
+        core.import_prepared_for_test(&kept, &post, 8, None)
+            .unwrap();
+        core.import_prepared_for_test(&other, &post, 8, None)
+            .unwrap();
         core.pull_unrealized_for_test(consensus_types::gloas::Checkpoint {
             epoch: 1,
             root: kept.message.tree_hash_root(),
@@ -264,7 +267,7 @@ pub(crate) fn drive_and(
         millis.store(genesis_ms + slot * slot_ms, Ordering::Relaxed);
         let parent_hash = if spec.chain { previous } else { Root::ZERO };
         let (block, next) = produce(&post, slot, &config, parent_hash);
-        core.import_prepared_for_test(&block, &next, parent_slot)
+        core.import_prepared_for_test(&block, &next, parent_slot, None)
             .unwrap_or_else(|err| panic!("slot {slot}: {err}"));
         let root = block.message.tree_hash_root();
         let last = index + 1 == spec.slots.len();
@@ -289,10 +292,10 @@ pub(crate) fn drive_and(
     and(&mut core, &millis, dir.path());
     let live = core.fork_choice_store().clone();
     drop(core);
-    Driven { dir, live }
+    Driven { dir, env, live }
 }
 
-fn clock_of(millis: Arc<AtomicU64>) -> UnixClock {
+pub(crate) fn clock_of(millis: Arc<AtomicU64>) -> UnixClock {
     Arc::new(move || u128::from(millis.load(Ordering::Relaxed)))
 }
 

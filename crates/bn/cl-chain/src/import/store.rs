@@ -42,6 +42,10 @@ pub enum StoreError {
     /// committed. A budget IGNORE is not this error: the block still commits.
     #[error("the fork-choice snapshot: {0}")]
     ForkChoice(#[from] crate::persist::fc_snapshot::Error),
+    /// Startup could not restore fork choice. A snapshot that fails its checks is not
+    /// this error: startup replays onto the anchor store. No durable anchor is this error.
+    #[error("fork choice was not restored: {0}")]
+    Restore(String),
     /// A test stopped the import before its `blocks` commit.
     #[cfg(feature = "test-hooks")]
     #[error("a test stopped the import before the blocks commit")]
@@ -87,6 +91,10 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     /// `None` when this block stays in its parent's epoch. The fork-choice prune still runs
     /// when the core passed a budget.
     pub fc: Option<FcSnap<'a>>,
+    /// Fork-choice anchor `(epoch, state_root)` that state prune must keep.
+    ///
+    /// Finality can move the kept epochs past that anchor. `None` keeps no extra key.
+    pub trusted: Option<(u64, [u8; 32])>,
 }
 
 /// Where the chain core keeps its imports.
@@ -139,7 +147,6 @@ impl ImportStore {
     }
 
     /// The env, the durable files and the fork schedule, when this store has a disk.
-    #[cfg(test)]
     pub(crate) fn disk_mut(&mut self) -> Option<(&Arc<WriterEnv>, &mut FileSet, &ForkSchedule)> {
         let disk = self.disk.as_mut()?;
         Some((&disk.env, &mut disk.files, &disk.schedule))
@@ -226,7 +233,7 @@ impl ImportStore {
                             finalized_epoch: snap.finalized_epoch,
                             checkpoint_epoch: snap.checkpoint_epoch,
                             keep_newest: KEPT_EPOCHS,
-                            trusted: None,
+                            trusted: snap.trusted,
                         },
                     )?;
                     prune_at = Some(snap.finalized_epoch);

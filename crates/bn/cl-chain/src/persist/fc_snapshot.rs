@@ -1,9 +1,9 @@
 //! One fork-choice snapshot per epoch boundary, in the import transaction.
 //!
-//! The bytes come from [`fork_choice::persist`]. This module only writes them. A full decode
-//! back into a store is a later issue. [`fork_choice::persist::read_header`] refuses a bad
-//! schema version or a bad body hash before any row changes, so a bad snapshot aborts the
-//! import.
+//! The bytes come from [`fork_choice::persist`]. This module writes them.
+//! [`super::fc_restore`] decodes the newest good row back into a store.
+//! [`fork_choice::persist::read_header`] refuses a bad schema version or a bad body hash
+//! before any row changes, so a bad snapshot aborts the import.
 //!
 //! The tag is the epoch that just ended (`block_epoch - 1`), written by the first import of
 //! the next epoch. A gap writes one row, for the epoch immediately before the new block.

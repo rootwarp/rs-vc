@@ -179,6 +179,15 @@ impl Node {
 
     /// An installer on the files as they are, as after a start of cl-chain.
     fn installer(&self, config: &ChainConfig) -> Arc<Installer<Minimal>> {
+        self.installer_with(config, None)
+    }
+
+    /// [`Self::installer`] whose startup tick uses `clock`.
+    fn installer_with(
+        &self,
+        config: &ChainConfig,
+        clock: Option<cl_chain::verify::client::UnixClock>,
+    ) -> Arc<Installer<Minimal>> {
         let (files, loaded) = FileSet::open(self.dir.path()).unwrap();
         let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
         let parts = Parts {
@@ -201,8 +210,13 @@ impl Node {
         let installer = Installer::new(parts, files, &loaded, move |core| {
             cores.lock().unwrap().push(core);
             Ok(())
-        });
-        Arc::new(installer.unwrap())
+        })
+        .unwrap();
+        let installer = match clock {
+            Some(clock) => installer.with_clock(clock),
+            None => installer,
+        };
+        Arc::new(installer)
     }
 
     /// Nothing of an anchor is on disk, and no core started.
@@ -244,9 +258,16 @@ async fn imports_the_next_block(core: ChainCore<Minimal>, anchor: &Anchor) {
 /// Installs `anchor`, imports a block on it, and does the same again after a restart.
 async fn starts(anchor: Anchor) {
     let node = Node::valid();
-    let status = install(&node.installer(&anchor.config), &anchor)
-        .await
-        .unwrap();
+    // The startup tick uses this clock. Setting it after `arm_core` cannot move the store back.
+    let genesis_ms = u128::from(anchor.state.genesis_time) * 1000;
+    let slot_ms = u128::from(anchor.config.slot_duration_ms());
+    let at_child = clock_at(genesis_ms + u128::from(BOUNDARY + 1) * slot_ms);
+    let status = install(
+        &node.installer_with(&anchor.config, Some(at_child)),
+        &anchor,
+    )
+    .await
+    .unwrap();
     let (slot, root) = (anchor.block.message.slot, anchor.root());
     assert_eq!((status.anchor_slot, status.head_slot), (slot, slot));
     assert_eq!(status.head_root, root.0);

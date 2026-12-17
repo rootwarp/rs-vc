@@ -65,6 +65,8 @@ use crate::import::store::{ImportStore, StoreError};
 use crate::persist::budget::Budget;
 use crate::persist::durable::{self, BaseFiles, BaseKind, Checkpoint, FileSet, Loaded};
 use crate::verify::client::BlsOutcome;
+#[cfg(feature = "test-hooks")]
+use crate::verify::client::UnixClock;
 use crate::verify::deposits::{DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::key_feeds::KeyFeeds;
 use consensus_types::forked;
@@ -143,7 +145,9 @@ pub fn arm_core<E: Preset>(
     budget: Arc<Budget>,
 ) -> Result<ChainCore<E>, StoreError> {
     budget.load(&env.begin_ro_txn()?)?;
-    Ok(core.with_import_store(store).with_disk_budget(budget))
+    let mut core = core.with_import_store(store).with_disk_budget(budget);
+    core.restore_fork_choice()?;
+    Ok(core)
 }
 
 /// Starts the core of an anchor: adds what else it needs, and spawns it.
@@ -190,6 +194,11 @@ pub struct Installer<E: Preset> {
     chain: Mutex<Chain<E>>,
     #[cfg(feature = "test-hooks")]
     stop_at: Option<StopAt>,
+    /// Wall clock for the startup tick. The store does not move backward, so a caller that
+    /// replaces [`ChainCore::with_clock`] after [`arm_core`] cannot undo a tick to the system
+    /// clock. Production leaves this unset and ticks to the system clock.
+    #[cfg(feature = "test-hooks")]
+    clock: Option<UnixClock>,
 }
 
 impl<E: Preset> Installer<E> {
@@ -227,7 +236,20 @@ impl<E: Preset> Installer<E> {
             chain: Mutex::new(chain),
             #[cfg(feature = "test-hooks")]
             stop_at: None,
+            #[cfg(feature = "test-hooks")]
+            clock: None,
         })
+    }
+
+    /// The same installer, whose startup tick uses `clock` instead of the system clock.
+    ///
+    /// [`arm_core`] ticks before [`Self::install`] returns the core. The store time does not
+    /// move backward, so the clock the node will run with has to be this one.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_clock(mut self, clock: UnixClock) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// The same installer that stops, as if it failed there, at each stage where `stop_at` is `true`.
@@ -556,6 +578,11 @@ impl<E: Preset> InstallAnchor for Installer<E> {
         let schedule = *self.parts.config.fork_schedule();
         let store = ImportStore::new(Arc::clone(&self.parts.env), files, schedule)
             .map_err(|e| unavailable(&e))?;
+        #[cfg(feature = "test-hooks")]
+        let core = match &self.clock {
+            Some(clock) => core.with_clock(Arc::clone(clock)),
+            None => core,
+        };
         let armed = arm_core(
             core,
             store,

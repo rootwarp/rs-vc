@@ -411,6 +411,7 @@ use crate::import::block::{
 };
 use crate::import::store::{EpochSnap, FcSnap, ImportStore};
 use crate::persist::budget::{Branch as DiskBranch, Budget as DiskAccount};
+use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
@@ -1042,6 +1043,8 @@ pub struct ChainCore<E: Preset> {
     /// The store time of a tick that failed and did not move. While it still matches, catch-up
     /// does not run again: a failing tick must not spin.
     tick_stuck_at: Option<u64>,
+    /// Fork-choice restore at startup. [`Self::register_restore_metrics`] exports this copy.
+    restore_stats: RestoreStats,
     hooks: Hooks,
 }
 
@@ -1118,6 +1121,7 @@ impl<E: Preset> ChainCore<E> {
             turns: 0,
             tick_limit: 0,
             tick_stuck_at: None,
+            restore_stats: RestoreStats::default(),
             hooks: Hooks::default(),
         })
     }
@@ -1151,6 +1155,103 @@ impl<E: Preset> ChainCore<E> {
     pub fn with_disk_budget(mut self, budget: Arc<DiskAccount>) -> Self {
         self.disk_budget = Some(budget);
         self
+    }
+
+    /// Replaces the anchor store with the newest snapshot that checks out, then replays
+    /// later imports. No usable snapshot still replays `import.log` onto the anchor store
+    /// and ticks it to the wall clock. No durable anchor fails startup.
+    ///
+    /// # Errors
+    ///
+    /// The disk could not be read, a tick or a replay failed, or there is no durable anchor.
+    pub(crate) fn restore_fork_choice(&mut self) -> Result<(), crate::import::store::StoreError> {
+        let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+        let outcome = {
+            let Some(imports) = self.imports.as_mut() else {
+                return Ok(());
+            };
+            let Some((env, files, schedule)) = imports.disk_mut() else {
+                return Ok(());
+            };
+            fc_restore::restore_latest(env, files, schedule, &self.config, now)
+                .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
+        };
+        self.restore_stats = outcome.stats;
+        if let Some(store) = outcome.store {
+            return self
+                .adopt_store(store, &outcome.payloads)
+                .map_err(crate::import::store::StoreError::Restore);
+        }
+        let caught = {
+            let Some(imports) = self.imports.as_mut() else {
+                return Ok(());
+            };
+            let Some((env, files, schedule)) = imports.disk_mut() else {
+                return Ok(());
+            };
+            fc_restore::catch_up(env, files, schedule, &self.config, &mut self.store, now)
+                .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
+        };
+        // A snapshot that was used already filled these. The anchor path leaves them unset.
+        if self.restore_stats.replayed_from_slot.is_none() {
+            self.restore_stats.replayed_from_slot = caught.replayed_from;
+        }
+        if self.restore_stats.replayed_to_slot.is_none() {
+            self.restore_stats.replayed_to_slot = caught.replayed_to;
+        }
+        self.bind_store(&caught.payloads)
+            .map_err(crate::import::store::StoreError::Restore)
+    }
+
+    fn adopt_store(
+        &mut self,
+        store: Store<E>,
+        notes: &[fc_restore::PayloadNote],
+    ) -> Result<(), String> {
+        self.store = store;
+        self.bind_store(notes)
+    }
+
+    /// Copies the head, the anchor state, and the committed roots out of `self.store`, and
+    /// records each replayed payload verdict. `Optimistic` does not replace a `Valid` status.
+    fn bind_store(&mut self, notes: &[fc_restore::PayloadNote]) -> Result<(), String> {
+        let head = store_head(&self.store).map_err(|err| err.to_string())?;
+        let anchor = self.store.anchor_root();
+        let anchor_state = self.store.block_state(anchor).cloned();
+        let head_state = (head.block_root != anchor)
+            .then(|| self.store.block_state(head.block_root).cloned())
+            .flatten();
+        if let Some(state) = anchor_state {
+            self.snapshots = Snapshots::new(anchor, state, max_pre_states::<E>());
+        }
+        if let Some(state) = head_state {
+            self.snapshots.insert(head.block_root, state);
+        }
+        let committed = self.store.block_roots().collect();
+        let finalized = self.store.finalized_checkpoint().clone();
+        self.committed = committed;
+        self.finalized = finalized;
+        self.head = head;
+        for note in notes {
+            let verdict = if note.optimistic {
+                ElVerdict::Optimistic
+            } else {
+                ElVerdict::Valid
+            };
+            self.statuses.record(note.hash, note.parent, &verdict);
+        }
+        Ok(())
+    }
+
+    /// The restore gauges. A startup with no snapshot leaves them unset and the counter at 0.
+    #[must_use]
+    pub fn restore_stats(&self) -> RestoreStats {
+        self.restore_stats
+    }
+
+    /// Registers [`Self::restore_stats`] in `registry`.
+    pub fn register_restore_metrics(&self, registry: &mut Registry) {
+        self.restore_stats.register(registry);
     }
 
     /// The same core that gets the deposit verdicts of each import from `verifier`. Without one,
@@ -2516,6 +2617,8 @@ impl<E: Preset> ChainCore<E> {
             .block_or_dropped(checkpoint_root)
             .map(|block| block.slot / spe)
             .unwrap_or(finalized_epoch);
+        let anchor = self.store.block(self.store.anchor_root());
+        let trusted = anchor.map(|b| (b.slot / spe, b.state_root.0));
         // Encode before `imports` is borrowed. No disk budget means no fork-choice snapshot.
         // `fail_before_commit` arms the hook that runs after these rows and before the commit.
         let fc_bytes = budget.as_ref().and_then(|_| {
@@ -2554,6 +2657,7 @@ impl<E: Preset> ChainCore<E> {
                     finalized_epoch,
                     checkpoint_epoch,
                     fc,
+                    trusted,
                 }),
             )
             .map_err(|e| e.to_string())
@@ -2590,18 +2694,25 @@ impl<E: Preset> ChainCore<E> {
     /// `on_tick` uses the test clock, then `on_block` copies `post` instead of running the
     /// transition again. The payload stays out of the snapshot: [`Self::keep`] runs before
     /// [`Self::note_payload_for_test`]. The anchor is not replaced in the pre-state cache.
+    /// `finalized_unpruned` is stored after `on_block` and before `keep`, with no prune.
     #[cfg(test)]
     pub(crate) fn import_prepared_for_test(
         &mut self,
         block: &SignedBeaconBlock<E>,
         post: &BeaconState<E>,
         parent_slot: Slot,
+        finalized_unpruned: Option<Checkpoint>,
     ) -> Result<(), String> {
         let now = u64::try_from((self.clock)())
             .unwrap_or(u64::MAX)
             .max(self.store.time_ms());
         fork_choice::on_tick(&mut self.store, now).map_err(|err| err.to_string())?;
         on_block(&mut self.store, &CopyPost { post }, block).map_err(|err| err.to_string())?;
+        if let Some(checkpoint) = finalized_unpruned {
+            fork_choice::testing::set_justified_checkpoint(&mut self.store, checkpoint.clone());
+            fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint.clone());
+            self.pull_unrealized_for_test(checkpoint);
+        }
         let root = block.message.tree_hash_root();
         self.head = store_head(&self.store).map_err(|err| err.to_string())?;
         self.finalized = self.store.finalized_checkpoint().clone();

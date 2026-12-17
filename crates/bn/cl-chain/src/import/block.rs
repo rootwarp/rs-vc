@@ -371,7 +371,9 @@ impl<E: Preset> SignatureBackend for Prefetched<'_, E> {
 }
 
 /// `eth_aggregate_pubkeys` on `crypto-bls` (feature `aggregate`), for the next sync committee.
-struct Aggregator;
+///
+/// Fork-choice replay uses the same aggregator. It does not link `crypto-bls/verify`.
+pub(crate) struct Aggregator;
 
 impl PubkeyAggregator for Aggregator {
     fn aggregate_pubkeys(&self, pubkeys: &[BLSPubkey]) -> Result<BLSPubkey, AggregationError> {

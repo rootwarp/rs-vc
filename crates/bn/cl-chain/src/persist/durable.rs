@@ -350,6 +350,16 @@ impl FileSet {
             .write_file(VERSION, format!("{FORMAT_VERSION}\n").as_bytes())
     }
 
+    /// The base CURRENT names, or `None` before the first anchor.
+    pub(crate) fn current_base(&self) -> Result<Option<Base>> {
+        self.current()?.map(|name| self.read_base(name)).transpose()
+    }
+
+    /// `import.log` in append order. A torn tail is cut, as on open.
+    pub(crate) fn read_imports(&mut self) -> Result<Vec<ImportRecord>> {
+        self.load_log()
+    }
+
     /// The base CURRENT names, `None` without a CURRENT.
     fn current(&self) -> Result<Option<BaseName>> {
         let bytes = match fs::read(self.dir.join(CURRENT)) {

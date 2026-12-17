@@ -10,9 +10,9 @@
 //!
 //! The stamp of that transaction stays `Update::Carry`. Finality is whatever the caller passes
 //! to [`prune`]: the import store runs it in the same transaction when the fork-choice finalized
-//! epoch moves. The trusted checkpoint is a key [`prune`] refuses to delete. The anchor state is
-//! not a `states` row yet, so the import passes no trusted key; the durable anchor file is
-//! untouched.
+//! epoch moves. The trusted checkpoint is a key [`prune`] refuses to delete. The import
+//! passes the fork-choice anchor state, so a later finality does not drop it. The durable
+//! anchor file is untouched.
 
 use std::collections::HashSet;
 
@@ -802,6 +802,7 @@ mod tests {
             finalized_epoch,
             checkpoint_epoch: finalized_epoch,
             fc: None,
+            trusted: None,
         }
     }
 

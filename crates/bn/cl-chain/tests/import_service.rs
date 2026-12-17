@@ -26,7 +26,8 @@ use cl_chain::import::service::{ImportServer, MAX_BATCH_BLOCKS};
 use cl_chain::import::store::{ImportStore, StoreError};
 use cl_chain::persist::budget::{Branch, Budget, Caps, DiskBudget, Kind, Usage};
 use cl_chain::persist::durable::{
-    AppendFault, ElStatus, FileSet, ImportRecord, PayloadStatus as Recorded, Step,
+    AppendFault, BaseFiles, Checkpoint as AnchorCheckpoint, ElStatus, FileSet, ImportRecord,
+    PayloadStatus as Recorded, Step,
 };
 use cl_chain::persist::state_snapshot::{self, Outcome as Snap};
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
@@ -826,8 +827,24 @@ async fn epoch_first_import_writes_a_snapshot() {
     let slot = Minimal::slots_per_epoch();
     let block = chain.block(slot, requests(vec![]), true);
     let dir = tempfile::tempdir().unwrap();
-    let (files, _) = FileSet::open(dir.path()).unwrap();
+    let (mut files, _) = FileSet::open(dir.path()).unwrap();
     let env = open_env(dir.path());
+    // `arm_core` restores from the durable anchor. Installer writes that anchor first.
+    let state_ssz = chain.state.as_ssz_bytes();
+    let block_ssz = chain.anchor.as_ssz_bytes();
+    files
+        .install_anchor(
+            AnchorCheckpoint {
+                root: chain.root().0,
+                epoch: 0,
+            },
+            &BaseFiles {
+                block: &block_ssz,
+                state: &state_ssz,
+                envelope: None,
+            },
+        )
+        .unwrap();
     let store = chain.store(&env, files);
     let genesis_ms = u128::from(chain.state.genesis_time) * 1000;
     let slot_ms = u128::from(chain.config.slot_duration_ms());
