@@ -663,16 +663,129 @@ issue   = "none"
 expires = "2027-07-01"
 
 # ---------------------------------------------------------------------------------------
-# consensus-specs comptests.tar.gz (fetched by the nightly with INCLUDE_OPTIONAL=1): the
-# fork_choice_compliance vectors and the pyspec/generator Python sources shipped with them.
+# consensus-specs comptests.tar.gz (fetched by the nightly with INCLUDE_OPTIONAL=1).
+# Gloas minimal fork_choice_compliance runs through crates/tools/spec-tests/src/fork_choice.rs.
+# Each Fulu handler directory is skipped on its own: every Fulu case applies blocks and needs
+# the Fulu state transition. Each pre-Fulu fork is skipped whole. A new Fulu or Gloas directory
+# is not covered. The Python sources shipped in the archive stay skipped, one entry per tree.
 
 [[skip]]
 source  = "comptests"
-fork    = "*"
+fork    = "fulu"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "attester_slashing_test"
+reason  = "No Fulu state transition: every attester_slashing_test case applies blocks, and the fork-choice runner is Gloas only"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "fulu"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "block_cover_test"
+reason  = "No Fulu state transition: every block_cover_test case applies blocks, and the fork-choice runner is Gloas only"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "fulu"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "block_tree_test"
+reason  = "No Fulu state transition: every block_tree_test case applies blocks, and the fork-choice runner is Gloas only"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "fulu"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "block_weight_test"
+reason  = "No Fulu state transition: every block_weight_test case applies blocks, and the fork-choice runner is Gloas only"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "fulu"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "invalid_message_test"
+reason  = "No Fulu state transition: every invalid_message_test case applies blocks, and the fork-choice runner is Gloas only"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "fulu"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "shuffling_test"
+reason  = "No Fulu state transition: every shuffling_test case applies blocks, and the fork-choice runner is Gloas only"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "altair"
 preset  = "minimal"
 runner  = "fork_choice_compliance"
 handler = "*"
-reason  = "No fork-choice-compliance runner yet; it lands with cl-chain's state transition and fork choice"
+reason  = "No altair fork choice: the fork-choice runner is Gloas only, and these cases need the altair state transition"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "bellatrix"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "*"
+reason  = "No bellatrix fork choice: the fork-choice runner is Gloas only, and these cases need the bellatrix state transition"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "capella"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "*"
+reason  = "No capella fork choice: the fork-choice runner is Gloas only, and these cases need the capella state transition"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "deneb"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "*"
+reason  = "No deneb fork choice: the fork-choice runner is Gloas only, and these cases need the deneb state transition"
+owner   = "ian"
+issue   = "none"
+expires = "2027-07-01"
+
+[[skip]]
+source  = "comptests"
+fork    = "electra"
+preset  = "minimal"
+runner  = "fork_choice_compliance"
+handler = "*"
+reason  = "No electra fork choice: the fork-choice runner is Gloas only, and these cases need the electra state transition"
 owner   = "ian"
 issue   = "none"
 expires = "2027-07-01"

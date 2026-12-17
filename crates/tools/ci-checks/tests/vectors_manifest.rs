@@ -27,6 +27,13 @@ const PINS: &[(&str, &str, &str, &str, &str)] = &[
         "67762986572372a08d3b182535aa760433c86e174e14e0bbd756f350dd19398c",
     ),
     (
+        "consensus-specs",
+        "v1.7.0-beta.4",
+        "aa16bb4c156184e9548a997d53efaf2a228a6304",
+        "comptests.tar.gz",
+        "ccb3149d29e4179e852499f1a3d121424dbac22745375908cd9059350aece746",
+    ),
+    (
         "ssz-specs",
         "v0.1.0",
         "7bce07ff7d51b1a3c66ff4e2bd3233ac248ede70",

@@ -92,6 +92,7 @@ def test_spec_vectors_nightly_covers_all_seven_sets_and_policy_job() -> None:
         "cryptography-specs",
         "bls12-381-tests",
     }
+    assert spec_step["env"]["FORK_CHOICE_ROUNDTRIP"] == "1"
     runs = _runs(vectors)
     assert "bash testing/fetch-vectors.sh" in runs
     assert "make spec-vectors-regen" in runs

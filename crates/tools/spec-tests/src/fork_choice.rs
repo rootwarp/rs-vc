@@ -44,6 +44,28 @@
 //!
 //! Each other step, step key or check key fails the case. Thus a case that needs a handler
 //! or a check that is not here cannot pass because the runner does less.
+//!
+//! `comptests` `fork_choice_compliance` (consensus-specs `comptests.tar.gz` at v1.7.0-beta.4,
+//! preset `minimal`) uses this step map. Checked on that tarball: the step keys are `tick`,
+//! `block`, `attestation`, `attester_slashing`, `execution_payload`,
+//! `payload_attestation_message` and `checks`. A `block` step has only `block` and `valid`
+//! (no `blobs`, `columns` or `proofs`). Every `meta.yaml` sets `bls_setting: 2`. Every
+//! `manifest.yaml` names its directory. Gloas cases also have `execution_payload` and
+//! `payload_attestation_message` steps. The compliance runner ignores a spec assert on an
+//! attestation taken from a valid block. The generator suppresses that `AssertionError` at
+//! `tests/generators/compliance_runners/fork_choice/runner/test_run.py` lines 101-102,
+//! around `on_attestation(..., is_from_block=True)`. The asserts are
+//! `validate_on_attestation` (`specs/gloas/fork-choice.md` lines 923-953, consensus-specs
+//! aa16bb4c), including `assert target.root in store.blocks` at line 927. A refusal of an
+//! attester slashing or a payload attestation from that block still fails, and so does
+//! every refusal on the official runner.
+//! Some Gloas directories contain
+//! `execution_payload_envelope_*.ssz_snappy` files that no step names; the generator loads
+//! every object in the directory, and [`run`] decodes those leftovers so the coverage guard
+//! sees them. Every Fulu case has a `block` step, so it needs the Fulu state transition and
+//! does not run. `FORK_CHOICE_ROUNDTRIP` applies on each `checks` step, as for the official
+//! vectors. A name filter reruns one case:
+//! `comptests_gloas_fork_choice_compliance_minimal::<handler>::pyspec_tests::<case>`.
 
 use crate::bls_backend::{backend_for, bls_context, bls_setting, Bls, StateKeys};
 use crate::config::{self, fork_epoch_differs, ForkEpoch};
@@ -98,6 +120,22 @@ pub const RUNNABLE: [&str; 14] = [
 /// `testing/skip.toml` must skip. At v1.7.0-beta.4 it runs each of them.
 pub const NOT_RUN: [&str; 0] = [];
 
+/// The `fork_choice_compliance` handler directories of `comptests.tar.gz` at v1.7.0-beta.4.
+/// They share the step map of [`RUNNABLE`]. They are not official `fork_choice` handlers.
+pub const COMPLIANCE: [&str; 6] = [
+    "attester_slashing_test",
+    "block_cover_test",
+    "block_tree_test",
+    "block_weight_test",
+    "invalid_message_test",
+    "shuffling_test",
+];
+
+/// Whether `handler` is a comptests `fork_choice_compliance` directory this runner runs.
+pub fn compliance_handler(handler: &str) -> bool {
+    COMPLIANCE.contains(&handler)
+}
+
 /// Whether this runner runs a Gloas handler directory. `Err` for a directory that it does
 /// not know: the suite fails setup on it, so a new handler gets a decision.
 pub fn handler_runs(handler: &str) -> Result<bool, String> {
@@ -125,8 +163,12 @@ pub(crate) const MAINNET_SLOT_DURATION_MS: u64 = 12_000;
 /// Runs one case. `Err` describes a failure.
 pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
     let handler = &case.key.handler;
-    if handler_runs(handler) != Ok(true) {
+    let compliance = case.key.source == "comptests" && compliance_handler(handler);
+    if handler_runs(handler) != Ok(true) && !compliance {
         return Err(format!("no fork_choice runner for handler {handler}"));
+    }
+    if compliance && case.key.fork != "gloas" {
+        return Err(format!("no fork_choice runner for fork {}", case.key.fork));
     }
     match case.key.preset.as_str() {
         "minimal" => run_case::<Minimal>(reads, case, MINIMAL_SLOT_DURATION_MS),
@@ -156,6 +198,40 @@ fn run_case<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Res
     // A case with no check would pass for any store.
     if checks == 0 {
         return Err("steps.yaml runs no check".into());
+    }
+    // The compliance generator loads every SSZ object in the directory, including envelopes
+    // that no step names. Decode them so the coverage guard sees the read.
+    if case.key.source == "comptests" {
+        read_leftovers::<E>(reads, case)?;
+    }
+    Ok(())
+}
+
+/// Decodes each `.ssz_snappy` file the steps did not name. Any other unread file fails.
+fn read_leftovers<E: Preset>(reads: &Reads, case: &Case) -> Result<(), String> {
+    for file in &case.files {
+        if reads.contains(&file.path) {
+            continue;
+        }
+        let name = file.name.as_str();
+        let decoded = if let Some(rest) = name.strip_suffix(".ssz_snappy") {
+            if rest.starts_with("execution_payload_envelope_") {
+                decode::<SignedExecutionPayloadEnvelope<E>>(reads, &file.path).map(|_| ())
+            } else if rest.starts_with("payload_attestation_message_") {
+                decode::<PayloadAttestationMessage>(reads, &file.path).map(|_| ())
+            } else if rest.starts_with("attester_slashing_") {
+                decode::<AttesterSlashing<E>>(reads, &file.path).map(|_| ())
+            } else if rest.starts_with("attestation_") {
+                decode::<Attestation<E>>(reads, &file.path).map(|_| ())
+            } else if rest.starts_with("block_") {
+                decode::<SignedBeaconBlock<E>>(reads, &file.path).map(|_| ())
+            } else {
+                Err(format!("no decoder for {name}"))
+            }
+        } else {
+            Err(format!("unread file {name}"))
+        };
+        decoded.map_err(|err| format!("{name}: {err}"))?;
     }
     Ok(())
 }
@@ -445,18 +521,26 @@ fn block<E: Preset>(
         &signed_block,
         name.as_str().unwrap_or_default(),
         valid,
+        case.key.source == "comptests",
     )
 }
 
 /// `on_block` for a block with the flag `valid`, and after a valid block each attestation,
 /// attester slashing and payload attestation of the block, as `add_block` of the pyspec
 /// helpers gives them. `name` names the block in an error.
+///
+/// `ignore_block_attestation_asserts` ignores a spec assert on an attestation from that
+/// block. The compliance generator suppresses that `AssertionError` at
+/// `tests/generators/compliance_runners/fork_choice/runner/test_run.py` lines 101-102.
+/// The asserts are `validate_on_attestation` (`specs/gloas/fork-choice.md` lines 923-953,
+/// consensus-specs aa16bb4c). Official vectors pass false.
 pub(crate) fn import_block<E: Preset>(
     store: &mut Store<E>,
     provider: &Transition<'_>,
     signed_block: &SignedBeaconBlock<E>,
     name: &str,
     valid: bool,
+    ignore_block_attestation_asserts: bool,
 ) -> Result<(), String> {
     let body = &signed_block.message.body;
     run_handler(store, "on_block", valid, |store| {
@@ -468,13 +552,25 @@ pub(crate) fn import_block<E: Preset>(
     // `add_block` of the pyspec helpers: the attestations of the block, then its attester
     // slashings.
     for attestation in body.attestations.iter() {
-        on_attestation(store, provider, attestation, true)
-            .map_err(|e| format!("on_attestation refused an attestation of {name}: {e}"))?;
+        if let Err(err) = on_attestation(store, provider, attestation, true) {
+            // `suppress(AssertionError)` around `on_attestation(..., is_from_block=True)`
+            // at `tests/generators/compliance_runners/fork_choice/runner/test_run.py`
+            // lines 101-102. The asserts are `validate_on_attestation`
+            // (`specs/gloas/fork-choice.md` lines 923-953, consensus-specs aa16bb4c).
+            if ignore_block_attestation_asserts && matches!(err, Error::InvalidAttestation(_)) {
+                continue;
+            }
+            return Err(format!(
+                "on_attestation refused an attestation of {name}: {err}"
+            ));
+        }
     }
     for slashing in body.attester_slashings.iter() {
-        on_attester_slashing(store, provider, slashing).map_err(|e| {
-            format!("on_attester_slashing refused an attester slashing of {name}: {e}")
-        })?;
+        if let Err(err) = on_attester_slashing(store, provider, slashing) {
+            return Err(format!(
+                "on_attester_slashing refused an attester slashing of {name}: {err}"
+            ));
+        }
     }
     if body.payload_attestations.is_empty() {
         return Ok(());
@@ -484,9 +580,11 @@ pub(crate) fn import_block<E: Preset>(
         .block_state_or_dropped(root)
         .ok_or_else(|| format!("{name} has no post-state in the store"))?;
     for message in ptc_messages(state, &body.payload_attestations)? {
-        on_payload_attestation_message(store, provider, &message, true).map_err(|e| {
-            format!("on_payload_attestation_message refused a payload attestation of {name}: {e}")
-        })?;
+        if let Err(err) = on_payload_attestation_message(store, provider, &message, true) {
+            return Err(format!(
+                "on_payload_attestation_message refused a payload attestation of {name}: {err}"
+            ));
+        }
     }
     Ok(())
 }

@@ -5,12 +5,17 @@ vector file was read.
 
 ```bash
 INCLUDE_OPTIONAL=1 PRESETS="general minimal" testing/fetch-vectors.sh   # sha256-verified into target/spec-vectors
+INCLUDE_OPTIONAL=1 PRESETS="comptests" testing/fetch-vectors.sh         # the comptests stem; PRESETS="general minimal" skips it
 cargo test -p spec-tests --release --test vectors
 SPEC_SETS="ssz-specs minimal" cargo test -p spec-tests --release --test vectors
+# A name filter reruns one case. Harness flags such as --test-threads go before the filter.
+cargo test -p spec-tests --locked --test vectors -- comptests_gloas_fork_choice_compliance_minimal::shuffling_test::pyspec_tests::shuffling_test_2_120594810_12
 ```
 
 - **Sets** (`src/suite.rs`): ssz-specs v0.1.0, consensus-spec-tests v1.7.0-beta.4 `general`,
-  `minimal`, `mainnet` and `comptests` (scanned by the guard, skipped: no runner yet),
+  `minimal`, `mainnet` and `comptests` (Gloas minimal `fork_choice_compliance` runs through
+  `fork_choice`, with `FORK_CHOICE_ROUNDTRIP` on each checks step; each Fulu handler directory
+  has its own skip; pre-Fulu forks and the Python trees stay skipped),
   cryptography-specs v0.1.0 `tests.zip`, bls12-381-tests v0.1.2. Tags
   come from `testing/vectors.manifest.toml`. `SPEC_SETS` (space or comma separated) picks the
   sets, each then required; unset, ssz-specs and minimal are required and the others run when

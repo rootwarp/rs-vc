@@ -453,7 +453,7 @@ fn comptests_tree() -> TempDir {
     tree
 }
 
-/// The comptests entries of `testing/skip.toml`: compliance vectors plus each Python tree.
+/// A fixture skip of the whole compliance runner plus each Python tree.
 fn comptests_skips() -> String {
     entry(
         "comptests",
@@ -471,17 +471,25 @@ fn comptests_skips() -> String {
 fn comptests_are_scanned_and_a_narrowed_skip_flags_strays() {
     let tree = comptests_tree();
 
-    // Nothing runs comptests: without an entry every case is unaccounted.
+    // The Gloas compliance case runs. The Python trees have no runner.
     let suite = build(tree.path(), "", "comptests").unwrap();
     assert_eq!(suite.scanned, ["comptests"]);
+    let running: Vec<_> = suite
+        .trials
+        .iter()
+        .filter(|t| matches!(t.outcome, Outcome::Run(_)))
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(
+        running,
+        ["comptests_gloas_fork_choice_compliance_minimal::block_tree_test::small::case_0"]
+    );
     assert!(suite
         .trials
         .iter()
-        .all(|t| matches!(t.outcome, Outcome::Unaccounted)));
-    assert!(suite.trials.iter().any(|t| t.name
-        == "comptests_gloas_fork_choice_compliance_minimal::block_tree_test::small::case_0"));
+        .any(|t| matches!(t.outcome, Outcome::Unaccounted)));
 
-    // The committed entries skip it all.
+    // The fixture skip covers the compliance case and each Python tree.
     let suite = build(tree.path(), &comptests_skips(), "comptests").unwrap();
     assert!(suite
         .trials

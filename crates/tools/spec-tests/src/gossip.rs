@@ -610,7 +610,7 @@ fn add_block<E: Preset>(
         let name = entry.block.as_str().unwrap_or_default();
         on_block(fc, provider, &signed).map_err(|e| format!("on_block refused {name}: {e}"))?;
         // The store has the block now, so this adds only its attestations, slashings and votes.
-        import_block(fc, &provider.transition, &signed, name, true)?;
+        import_block(fc, &provider.transition, &signed, name, true, false)?;
     }
     if let Some(payload) = entry.payload {
         let envelope: SignedExecutionPayloadEnvelope<E> = object(reads, case, payload)?;

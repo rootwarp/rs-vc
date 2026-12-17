@@ -5,6 +5,7 @@
 # and running sha256sum; each matched GitHub's release-asset digest, and for ssz-specs also the
 # upstream .sha256 file. Tag commits, cryptography-specs and bls12-381-tests were verified the same
 # way on 2026-10-17 (bls12-381-tests v0.1.2 predates GitHub's asset digests; download only).
+# The comptests sha256 was verified on 2026-12-17 by testing/fetch-vectors.sh.
 
 [[source]]
 name   = "consensus-specs"
@@ -25,7 +26,7 @@ commit = "aa16bb4c156184e9548a997d53efaf2a228a6304"
   sha256 = "67762986572372a08d3b182535aa760433c86e174e14e0bbd756f350dd19398c"
 
   [[source.asset]]
-  file     = "comptests.tar.gz"   # 313,252,208 bytes; fork_choice_compliance vectors + pyspec sources; no runner, skipped in skip.toml
+  file     = "comptests.tar.gz"   # 313,252,208 bytes; sha256 verified 2026-12-17; Gloas minimal fork_choice_compliance runs through fork_choice; optional so only INCLUDE_OPTIONAL=1 fetches it
   sha256   = "ccb3149d29e4179e852499f1a3d121424dbac22745375908cd9059350aece746"
   optional = true
 

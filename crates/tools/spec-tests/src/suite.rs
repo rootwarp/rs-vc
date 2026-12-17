@@ -98,9 +98,9 @@ const fn consensus(
 ///
 /// `comptests` is consensus-specs `comptests.tar.gz`: the `fork_choice_compliance` vectors
 /// under `tests/minimal/<fork>/` plus the pyspec and generator Python sources that ship with
-/// them. Nothing runs it yet; it is scanned so the guard covers every extracted file. Its keys
-/// use source `comptests` and the consensus layout, so `tests/core/pyspec/...` has preset
-/// `core` and fork `pyspec`.
+/// them. Gloas minimal cases run through [`fork_choice`]. Fulu cases are skipped per handler
+/// directory, and pre-Fulu forks are skipped whole. Its keys use source `comptests` and the
+/// consensus layout, so `tests/core/pyspec/...` has preset `core` and fork `pyspec`.
 pub const SETS: [VectorSet; 7] = [
     VectorSet {
         name: "ssz-specs",
@@ -498,6 +498,16 @@ fn handler_check(k: &CaseKey) -> Result<(), String> {
                 .map(drop)
                 .map_err(|e| e + &at())
         }
+        "fork_choice_compliance" if k.source == "comptests" && k.fork == "gloas" => {
+            fork_choice::compliance_handler(&k.handler)
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "unknown fork_choice_compliance handler directory `{}`: classify it in crates/tools/spec-tests/src/fork_choice.rs",
+                        k.handler
+                    ) + &at()
+                })
+        }
         "networking" if k.source == "consensus-specs" && k.fork == "gloas" => {
             networking::handler_runs(&k.fork, &k.handler)
                 .map(drop)
@@ -590,6 +600,13 @@ fn kind(case: &Case) -> Option<Kind> {
         {
             Some(Kind::ForkChoice)
         }
+        ("comptests", "fork_choice_compliance")
+            if k.fork == "gloas"
+                && k.preset == "minimal"
+                && fork_choice::compliance_handler(&k.handler) =>
+        {
+            Some(Kind::ForkChoice)
+        }
         _ => None,
     }
 }
@@ -659,10 +676,39 @@ fn data<'c>(case: &'c Case, name: &str) -> Result<&'c Path, String> {
 
 /// consensus-spec-tests cases carry a `manifest.yaml`; it must name the case's directory.
 fn consensus_manifest(reads: &Reads, case: &Case) -> Result<(), String> {
-    if case.key.source != "consensus-specs" {
+    if !matches!(case.key.source.as_str(), "consensus-specs" | "comptests") {
         return Ok(());
     }
     fixture::check_manifest(reads, data(case, "manifest.yaml")?, &case.key)
+}
+
+/// Appends failing trial names to a job summary. An empty list appends nothing.
+pub fn append_failing_cases(summary: &mut String, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    summary.push_str("### Failing spec-vector cases\n");
+    for name in names {
+        summary.push_str("- `");
+        summary.push_str(name);
+        summary.push_str("`\n");
+    }
+}
+
+/// Appends [`append_failing_cases`] to `path`, creating the file when it is missing.
+/// An empty list leaves the file untouched.
+pub fn write_failing_cases(path: &Path, names: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut text = String::new();
+    append_failing_cases(&mut text, names);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())
 }
 
 /// The libtest name of a case.
@@ -922,6 +968,65 @@ mod tests {
             handler: handler.into(),
             case: "pyspec_tests/case_0".into(),
         }
+    }
+
+    /// Gloas `fork_choice_compliance` uses the fork-choice step map. Fulu does not: those
+    /// cases need the Fulu state transition. An unknown Gloas compliance handler fails setup.
+    #[test]
+    fn gloas_comptests_use_the_fork_choice_runner() {
+        let case = Case {
+            key: CaseKey {
+                source: "comptests".into(),
+                fork: "gloas".into(),
+                preset: "minimal".into(),
+                runner: "fork_choice_compliance".into(),
+                handler: "block_tree_test".into(),
+                case: "pyspec_tests/case_0".into(),
+            },
+            files: Vec::new(),
+        };
+        assert!(
+            matches!(kind(&case), Some(Kind::ForkChoice)),
+            "a Gloas compliance case is not run"
+        );
+        let fulu = Case {
+            key: CaseKey {
+                fork: "fulu".into(),
+                ..case.key.clone()
+            },
+            files: Vec::new(),
+        };
+        assert!(kind(&fulu).is_none(), "a Fulu compliance case must not run");
+        let unknown = CaseKey {
+            handler: "new_handler".into(),
+            ..case.key
+        };
+        let err = handler_check(&unknown).unwrap_err();
+        assert!(err.contains("new_handler"), "{err}");
+    }
+
+    #[test]
+    fn failing_case_summary_lists_each_name_and_skips_an_empty_run() {
+        let mut empty = String::new();
+        append_failing_cases(&mut empty, &[]);
+        assert!(empty.is_empty());
+        let name =
+            "comptests_gloas_fork_choice_compliance_minimal::block_tree_test::pyspec_tests::one";
+        let mut summary = String::new();
+        append_failing_cases(&mut summary, &[name.to_owned()]);
+        assert_eq!(
+            summary,
+            format!("### Failing spec-vector cases\n- `{name}`\n")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.md");
+        std::fs::write(&path, "existing\n").unwrap();
+        write_failing_cases(&path, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing\n");
+        write_failing_cases(&path, &["case_a".into()]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("existing\n"), "{text}");
+        assert!(text.contains("- `case_a`\n"), "{text}");
     }
 
     #[test]

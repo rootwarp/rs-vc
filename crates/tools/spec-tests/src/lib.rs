@@ -21,7 +21,8 @@
 //!   `state_transition::per_epoch`), [`rewards`] (`<preset>/gloas/rewards` through the delta
 //!   functions of `state_transition::per_epoch`), [`random`] (`<preset>/gloas/random` with
 //!   the blocks runner of [`sanity`]) and [`fork_choice`] (`<preset>/gloas/fork_choice`
-//!   through the `fork-choice` crate, with the tick and block steps only).
+//!   through the `fork-choice` crate). Gloas minimal `comptests` `fork_choice_compliance`
+//!   uses that same step map.
 //! - [`config`]: the one check of the `config.yaml` of a state-transition case.
 //! - [`bls_backend`]: the one in-process BLS context (signature verdicts, pubkey aggregation
 //!   and the genesis fork version) of the operations, epoch processing and sanity runners.

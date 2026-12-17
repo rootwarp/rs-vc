@@ -923,6 +923,91 @@ const GOSSIP_ISSUES: [(&str, &str, &str); 6] = [
     ),
 ];
 
+/// The compliance handler directories of `comptests.tar.gz` at v1.7.0-beta.4.
+const COMPLIANCE_HANDLERS: [&str; 6] = [
+    "attester_slashing_test",
+    "block_cover_test",
+    "block_tree_test",
+    "block_weight_test",
+    "invalid_message_test",
+    "shuffling_test",
+];
+
+/// Gloas compliance cases run. Each Fulu directory has its own entry, so a new Fulu
+/// directory is not skipped. Each pre-Fulu fork is skipped whole.
+#[test]
+fn gloas_comptests_run_and_fulu_directories_are_skipped() {
+    assert_eq!(COMPLIANCE_HANDLERS, spec_tests::fork_choice::COMPLIANCE);
+    let skips = committed();
+    for handler in COMPLIANCE_HANDLERS {
+        let gloas = key(
+            "comptests",
+            "gloas",
+            "minimal",
+            "fork_choice_compliance",
+            handler,
+        );
+        assert!(
+            skips.skipped_by(&gloas).is_none(),
+            "{gloas} is skipped: {:?}",
+            skips.skipped_by(&gloas)
+        );
+        let fulu = key(
+            "comptests",
+            "fulu",
+            "minimal",
+            "fork_choice_compliance",
+            handler,
+        );
+        let entry = skips
+            .skipped_by(&fulu)
+            .unwrap_or_else(|| panic!("{fulu} is not skipped"));
+        assert_eq!(entry.issue, "none", "{fulu}: {entry:?}");
+        assert!(
+            entry.reason.contains(handler) && entry.reason.contains("Fulu"),
+            "{fulu}: {entry:?}"
+        );
+    }
+    let new_fulu = key(
+        "comptests",
+        "fulu",
+        "minimal",
+        "fork_choice_compliance",
+        "new_handler",
+    );
+    assert!(
+        skips.skipped_by(&new_fulu).is_none(),
+        "a new Fulu directory must not be covered by a wildcard: {new_fulu}"
+    );
+    let new_gloas = key(
+        "comptests",
+        "gloas",
+        "minimal",
+        "fork_choice_compliance",
+        "new_handler",
+    );
+    assert!(
+        skips.skipped_by(&new_gloas).is_none(),
+        "a new Gloas directory must run or fail, not be skipped: {new_gloas}"
+    );
+    for fork in ["altair", "bellatrix", "capella", "deneb", "electra"] {
+        let k = key(
+            "comptests",
+            fork,
+            "minimal",
+            "fork_choice_compliance",
+            "block_tree_test",
+        );
+        let entry = skips
+            .skipped_by(&k)
+            .unwrap_or_else(|| panic!("{k} is not skipped"));
+        assert!(
+            entry.reason.contains(fork),
+            "{k} reason must name the fork: {entry:?}"
+        );
+    }
+}
+
 /// Each Gloas gossip handler that does not run is skipped by its own entry, whose reason names
 /// its topic and its issue, and each Fulu gossip handler is skipped as Fulu.
 #[test]

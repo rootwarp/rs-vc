@@ -292,6 +292,61 @@ fn checks_of_the_anchor_store_pass_and_every_file_is_read() {
     assert_eq!(case.run(), Ok(()));
 }
 
+/// A comptests case decodes an envelope that no step names. An official case leaves it unread.
+/// An unknown `.ssz_snappy` prefix, and any other unread file, fail the comptests case.
+#[test]
+fn a_comptests_case_decodes_an_unnamed_envelope() {
+    let (state, anchor_block) = anchor();
+    let root = anchor_block.tree_hash_root();
+    let (signed, post) = block_and_post(&state, 1);
+    let envelope = envelope_of(&signed, &post);
+
+    let mut dir = CaseDir::new(BLS_OFF);
+    dir.steps(&checks(GENESIS_TIME, root, root, 0, Root::ZERO));
+    dir.object("execution_payload_envelope", &envelope);
+
+    let mut compliance = dir.case("block_tree_test");
+    compliance.key.source = "comptests".into();
+    compliance.key.runner = "fork_choice_compliance".into();
+    let reads = Reads::default();
+    assert_eq!(run(&reads, &compliance), Ok(()));
+    for file in &compliance.files {
+        assert!(reads.contains(&file.path), "{} is not read", file.name);
+    }
+
+    let official = dir.case("on_block");
+    let reads = Reads::default();
+    assert_eq!(run(&reads, &official), Ok(()));
+    let leftover = official
+        .files
+        .iter()
+        .find(|file| file.name.starts_with("execution_payload_envelope_"))
+        .expect("envelope file");
+    assert!(
+        !reads.contains(&leftover.path),
+        "an official case leaves an unnamed envelope unread"
+    );
+
+    dir.put("mystery_0x00.ssz_snappy", b"not-snappy");
+    let mut unknown = dir.case("block_tree_test");
+    unknown.key.source = "comptests".into();
+    unknown.key.runner = "fork_choice_compliance".into();
+    let err = run(&Reads::default(), &unknown).unwrap_err();
+    assert!(
+        err.contains("no decoder for mystery_0x00.ssz_snappy"),
+        "{err}"
+    );
+
+    let mut notes = CaseDir::new(BLS_OFF);
+    notes.steps(&checks(GENESIS_TIME, root, root, 0, Root::ZERO));
+    notes.put("notes.txt", b"x\n");
+    let mut other = notes.case("block_tree_test");
+    other.key.source = "comptests".into();
+    other.key.runner = "fork_choice_compliance".into();
+    let err = run(&Reads::default(), &other).unwrap_err();
+    assert!(err.contains("unread file notes.txt"), "{err}");
+}
+
 #[test]
 fn a_tick_and_a_block_move_the_head_and_the_boost() {
     let (state, anchor_block) = anchor();
@@ -1181,6 +1236,100 @@ fn a_valid_block_applies_its_attestations_and_then_its_attester_slashings() {
     );
     let err = case.run().unwrap_err();
     assert!(err.contains("on_attestation"), "{err}");
+}
+
+/// The compliance runner ignores a spec assert on an attestation taken from a valid block.
+/// The official runner does not.
+#[test]
+fn a_comptests_case_ignores_an_attestation_taken_from_a_block() {
+    let (state, _) = anchor();
+    let x = block_on(&state, 1);
+    let rx = x.message.tree_hash_root();
+    let unknown = Root::repeat_byte(0x09);
+    let w = block_with_operations(&state, 3, vec![vote(&state, 2, rx, unknown, &[0])], vec![]);
+    let rw = w.message.tree_hash_root();
+    let mut dir = CaseDir::new(BLS_OFF);
+    dir.block(&x);
+    dir.block(&w);
+    dir.steps(
+        &(format!(
+            "- tick: {}\n- block: {}\n- block: {}\n",
+            time_at(3),
+            block_name(&x),
+            block_name(&w)
+        ) + &viable(&[(rx, 0), (rw, 0)])),
+    );
+    let mut compliance = dir.case("block_tree_test");
+    compliance.key.source = "comptests".into();
+    compliance.key.runner = "fork_choice_compliance".into();
+    assert_eq!(run(&Reads::default(), &compliance), Ok(()));
+    let err = run(&Reads::default(), &dir.case("on_block")).unwrap_err();
+    assert!(err.contains("on_attestation"), "{err}");
+}
+
+/// An attestation step is not an attestation taken from a block. Comptests still fails it.
+/// The official runner fails it too.
+#[test]
+fn a_comptests_case_still_fails_an_attestation_that_is_not_from_a_block() {
+    let (state, _) = anchor();
+    let x = block_on(&state, 1);
+    let rx = x.message.tree_hash_root();
+    let unknown = Root::repeat_byte(0x0b);
+    let attestation = vote(&state, 2, rx, unknown, &[0]);
+    let mut dir = CaseDir::new(BLS_OFF);
+    dir.block(&x);
+    let name = dir.object("attestation", &attestation);
+    dir.steps(&format!(
+        "- tick: {}\n- block: {}\n- attestation: {name}\n  valid: true\n",
+        time_at(3),
+        block_name(&x)
+    ));
+    let mut compliance = dir.case("block_tree_test");
+    compliance.key.source = "comptests".into();
+    compliance.key.runner = "fork_choice_compliance".into();
+    let err = run(&Reads::default(), &compliance).unwrap_err();
+    assert!(err.contains("on_attestation"), "{err}");
+    assert!(err.contains("target block"), "{err}");
+    let official = run(&Reads::default(), &dir.case("on_block")).unwrap_err();
+    assert!(official.contains("on_attestation"), "{official}");
+    assert!(official.contains("target block"), "{official}");
+}
+
+/// A block attestation whose attested block is missing is the same spec assert as a
+/// missing target (`validate_on_attestation`). Comptests ignores it. The official runner
+/// does not.
+#[test]
+fn a_comptests_case_ignores_an_attestation_of_an_unknown_block() {
+    let (state, anchor_block) = anchor();
+    let anchor = anchor_block.tree_hash_root();
+    let x = block_on(&state, 1);
+    let rx = x.message.tree_hash_root();
+    let unknown = Root::repeat_byte(0x0a);
+    let w = block_with_operations(
+        &state,
+        3,
+        vec![vote(&state, 2, unknown, anchor, &[0])],
+        vec![],
+    );
+    let rw = w.message.tree_hash_root();
+    let mut dir = CaseDir::new(BLS_OFF);
+    dir.block(&x);
+    dir.block(&w);
+    dir.steps(
+        &(format!(
+            "- tick: {}\n- block: {}\n- block: {}\n",
+            time_at(3),
+            block_name(&x),
+            block_name(&w)
+        ) + &viable(&[(rx, 0), (rw, 0)])),
+    );
+    let mut compliance = dir.case("block_tree_test");
+    compliance.key.source = "comptests".into();
+    compliance.key.runner = "fork_choice_compliance".into();
+    assert_eq!(run(&Reads::default(), &compliance), Ok(()));
+    let err = run(&Reads::default(), &dir.case("on_block")).unwrap_err();
+    assert!(err.contains("on_attestation"), "{err}");
+    assert!(err.contains("attested block"), "{err}");
 }
 
 #[test]

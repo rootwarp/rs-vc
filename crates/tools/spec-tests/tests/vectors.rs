@@ -14,11 +14,15 @@
 //! - An unfiltered run also fails if a scanned preset set has fewer official gossip cases to run
 //!   than `suite::MIN_OFFICIAL_GOSSIP_RUNS`.
 //! - Setup and skip-list errors exit 101 before any trial runs, whatever the filter.
+//! - When `GITHUB_STEP_SUMMARY` is set, the names of failing trials are appended to that
+//!   file. A name filter reruns one case; the filter is the last argument (`-- <trial name>`).
+//!   Harness flags such as `--test-threads` go before the filter.
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use spec_tests::plan::Date;
 use spec_tests::suite::{self, Config, Outcome, SuiteError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -115,20 +119,49 @@ fn main() {
     eprintln!("official gossip cases: {run} to run, {skipped} skipped, {unaccounted} unaccounted");
     let gossip_short = suite::gossip_shortfall(&suite.trials, &suite.scanned);
 
+    let failed = Arc::new(Mutex::new(Vec::<String>::new()));
     let trials = suite
         .trials
         .into_iter()
         .map(|t| match t.outcome {
-            Outcome::Run(r) => Trial::test(t.name, move || r().map_err(Failed::from)),
+            Outcome::Run(r) => {
+                let name = t.name.clone();
+                let failed = Arc::clone(&failed);
+                Trial::test(t.name, move || {
+                    r().map_err(|err| {
+                        failed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(name);
+                        Failed::from(err)
+                    })
+                })
+            }
             Outcome::Skip(_) => Trial::test(t.name, || Ok(()))
                 .with_ignored_flag(true)
                 .with_kind("skip"),
-            Outcome::Unaccounted => Trial::test(t.name, || {
-                Err("unaccounted: no runner for this case and no skip entry".into())
-            }),
+            Outcome::Unaccounted => {
+                let name = t.name.clone();
+                let failed = Arc::clone(&failed);
+                Trial::test(t.name, move || {
+                    failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(name);
+                    Err("unaccounted: no runner for this case and no skip entry".into())
+                })
+            }
         })
         .collect();
     let conclusion = libtest_mimic::run(&args, trials);
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let names = failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(err) = suite::write_failing_cases(Path::new(&path), &names) {
+            eprintln!("job summary: {err}");
+        }
+    }
 
     if let Some(why) = guard_off {
         eprintln!("coverage guard: off ({why})");

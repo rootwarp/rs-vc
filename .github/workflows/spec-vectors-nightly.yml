@@ -91,8 +91,11 @@ jobs:
       - name: Run spec-tests vectors
         env:
           # Every set is required: mainnet ssz_static, bls (bls12-381-tests,
-          # cryptography-specs, general) and kzg (cryptography-specs) run, and
-          # comptests is scanned, with the coverage guard on.
+          # cryptography-specs, general) and kzg (cryptography-specs) run.
+          # Gloas comptests run through the fork_choice step map. Each Fulu
+          # handler directory is skipped. FORK_CHOICE_ROUNDTRIP encodes and
+          # decodes the store at each checks step. Failing trial names are
+          # appended to the job summary. The coverage guard stays on.
           SPEC_SETS: ssz-specs general minimal mainnet comptests cryptography-specs bls12-381-tests
           # At each fork_choice checks step, encode and decode the store, then graft bodies.
           FORK_CHOICE_ROUNDTRIP: "1"
