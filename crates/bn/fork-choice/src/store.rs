@@ -177,6 +177,11 @@ impl<E: Preset> Store<E> {
         self.proposer_boost_root
     }
 
+    /// The root of the anchor block. The ancestor walk stops there.
+    pub fn anchor_root(&self) -> Root {
+        self.anchor_root
+    }
+
     /// `store.blocks[root]`, of the blocks that the store keeps after a prune. A block that a
     /// prune dropped is not here, also while the store retains it: see
     /// [`Store::block_or_dropped`].

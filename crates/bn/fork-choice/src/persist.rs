@@ -10,15 +10,27 @@
 //! adds no root. `store.payloads` is a set of block roots, so each payload entry is 32 bytes.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroU64;
 
-use consensus_types::gloas::Checkpoint;
-use consensus_types::primitives::Root;
+use consensus_types::gloas::{
+    BeaconBlock, BeaconBlockBody, BeaconState, Checkpoint, Eth1Data, ExecutionPayloadBid,
+    ExecutionRequests, SignedExecutionPayloadBid, SyncAggregate,
+};
+use consensus_types::primitives::{Bytes32, Epoch, Root, Slot, ValidatorIndex};
+use consensus_types::signing::BUILDER_INDEX_SELF_BUILD;
 use sha2::{Digest, Sha256};
+use ssz::BitVector;
+use state_transition::signatures::G2_POINT_AT_INFINITY;
 use state_transition::Preset;
+use tree_hash::TreeHash;
 
-use crate::store::{get_current_store_epoch, ATTESTATION_TIMELINESS_INDEX, PTC_TIMELINESS_INDEX};
-use crate::Store;
+use crate::index::Votes;
+use crate::store::{
+    get_current_store_epoch, get_parent_payload_status, ATTESTATION_TIMELINESS_INDEX,
+    PTC_TIMELINESS_INDEX,
+};
+use crate::{ForkChoiceNode, LatestMessage, Store};
 
 /// The store schema these bytes belong to. [`read_header`] refuses any other value.
 pub const SCHEMA_VERSION: u64 = 3;
@@ -45,7 +57,7 @@ pub struct SnapshotHeader {
     pub body_sha256: [u8; 32],
 }
 
-/// Why a snapshot header was refused. The body is not decoded.
+/// Why a snapshot was refused. A length error is decided before any vote array is allocated.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PersistError {
     /// Fewer than [`HEADER_LEN`] bytes.
@@ -62,6 +74,32 @@ pub enum PersistError {
     /// The header hash is not the SHA-256 of the body.
     #[error("fork-choice snapshot body hash does not match the header")]
     BodyHash,
+    /// A length prefix does not fit in the body, overflows, or disagrees with its section.
+    ///
+    /// Checked before any vote array is allocated, so a hostile `u64` length returns here.
+    #[error("fork-choice snapshot length prefix does not fit the body")]
+    Length,
+    /// `slot_duration_ms` is zero.
+    #[error("fork-choice snapshot slot duration is zero")]
+    SlotDuration,
+    /// The body has bytes after the last section.
+    #[error("fork-choice snapshot body has trailing bytes")]
+    Trailing,
+    /// A latest message names a root index the intern table does not have.
+    #[error("fork-choice snapshot root index is outside the intern table")]
+    RootIndex,
+    /// The anchor block is not in the body, or a block does not match the bytes that named it.
+    #[error("fork-choice snapshot block {root:?} is missing or does not match")]
+    MissingBlock {
+        /// The root the snapshot or the caller named.
+        root: Root,
+    },
+    /// A block's parent chain does not reach the anchor.
+    #[error("fork-choice snapshot block {root:?} does not descend from the anchor")]
+    Ancestry {
+        /// The block whose walk failed.
+        root: Root,
+    },
 }
 
 /// Encodes `store` and tags the header with [`get_current_store_epoch`].
@@ -123,6 +161,599 @@ pub fn read_header(bytes: &[u8]) -> Result<SnapshotHeader, PersistError> {
         anchor_root: Root::from(anchor),
         body_sha256,
     })
+}
+
+/// Decodes a snapshot into a store.
+///
+/// Block bodies are shells: the snapshot stores the root, the slot, the parent, the proposer
+/// and the state root. Block states and checkpoint states are empty until
+/// [`install_block`], [`install_block_state`], [`install_checkpoint_state`] or [`graft`].
+/// `children` and the PTC index are empty until [`rebuild_indexes`] or [`graft`].
+///
+/// Length prefixes are checked against the bytes still left, and against overflow, before a
+/// vote array or a block map is allocated.
+///
+/// # Errors
+///
+/// A bad header, a length that does not fit, a zero slot duration, or a body that is not the
+/// snapshot layout.
+pub fn decode_snapshot<E: Preset>(bytes: &[u8]) -> Result<Store<E>, PersistError> {
+    let header = read_header(bytes)?;
+    let mut cur = Cur::new(&bytes[HEADER_LEN..]);
+    let slot_duration_ms = NonZeroU64::new(cur.u64()?).ok_or(PersistError::SlotDuration)?;
+    let time_ms = cur.u64()?;
+    let genesis_time_ms = cur.u64()?;
+    let justified_checkpoint = cur.checkpoint()?;
+    let finalized_checkpoint = cur.checkpoint()?;
+    let unrealized_justified_checkpoint = cur.checkpoint()?;
+    let unrealized_finalized_checkpoint = cur.checkpoint()?;
+    let proposer_boost_root = cur.root()?;
+
+    let registry = cur.u64()?;
+    let floor = vote_floor(registry)?;
+    if floor > cur.rest() {
+        return Err(PersistError::Length);
+    }
+    let votes = read_votes(&mut cur, registry, floor)?;
+    let blocks = read_blocks(&mut cur)?;
+    if !blocks.contains_key(&header.anchor_root) {
+        return Err(PersistError::MissingBlock {
+            root: header.anchor_root,
+        });
+    }
+    let unrealized_justifications = read_justifications(&mut cur)?;
+    let block_timeliness = read_timeliness(&mut cur)?;
+    let payloads = read_payloads(&mut cur)?;
+    let (payload_timeliness_vote, payload_data_availability_vote) = read_ptc(&mut cur)?;
+    skip_checkpoint_keys(&mut cur)?;
+    cur.finish()?;
+
+    Ok(Store {
+        slot_duration_ms,
+        anchor_root: header.anchor_root,
+        time_ms,
+        genesis_time_ms,
+        justified_checkpoint,
+        finalized_checkpoint,
+        unrealized_justified_checkpoint,
+        unrealized_finalized_checkpoint,
+        proposer_boost_root,
+        votes,
+        blocks,
+        block_states: HashMap::new(),
+        block_timeliness,
+        checkpoint_states: HashMap::new(),
+        unrealized_justifications,
+        payloads,
+        payload_timeliness_vote,
+        payload_data_availability_vote,
+        children: HashMap::new(),
+        ptc_timely_proposals: BTreeMap::new(),
+        dropped: HashMap::new(),
+        forgotten: HashSet::new(),
+    })
+}
+
+/// Copies the bodies, states and indexes that [`encode_snapshot`] omits from `live` onto
+/// `decoded`. `decoded` and `live` must name the same anchor and the same block metadata.
+///
+/// # Errors
+///
+/// [`PersistError::MissingBlock`] when a decoded root is absent from `live`, or its slot,
+/// parent, proposer or state root differs.
+pub fn graft<E: Preset>(decoded: &mut Store<E>, live: &Store<E>) -> Result<(), PersistError> {
+    if decoded.anchor_root != live.anchor_root {
+        return Err(PersistError::MissingBlock {
+            root: decoded.anchor_root,
+        });
+    }
+    let roots: Vec<Root> = decoded.blocks.keys().copied().collect();
+    for root in roots {
+        let shell = &decoded.blocks[&root];
+        let Some(block) = live.blocks.get(&root) else {
+            return Err(PersistError::MissingBlock { root });
+        };
+        if block.slot != shell.slot
+            || block.parent_root != shell.parent_root
+            || block.proposer_index != shell.proposer_index
+            || block.state_root != shell.state_root
+        {
+            return Err(PersistError::MissingBlock { root });
+        }
+        decoded.blocks.insert(root, block.clone());
+        if let Some(state) = live.block_states.get(&root) {
+            decoded.block_states.insert(root, state.clone());
+        }
+    }
+    decoded
+        .checkpoint_states
+        .clone_from(&live.checkpoint_states);
+    decoded.children.clone_from(&live.children);
+    decoded
+        .ptc_timely_proposals
+        .clone_from(&live.ptc_timely_proposals);
+    decoded.dropped.clone_from(&live.dropped);
+    decoded.forgotten.clone_from(&live.forgotten);
+    decoded.sync_votes();
+    Ok(())
+}
+
+/// [`encode_snapshot`] then [`decode_snapshot`] then [`graft`] of the bodies the snapshot omits.
+///
+/// # Errors
+///
+/// [`decode_snapshot`] or [`graft`].
+pub fn round_trip<E: Preset>(store: &Store<E>) -> Result<Store<E>, PersistError> {
+    let mut decoded = decode_snapshot(&encode_snapshot(store))?;
+    graft(&mut decoded, store)?;
+    Ok(decoded)
+}
+
+/// Clears `store.proposer_boost_root`. A restart does not restore a boost: it is current-slot
+/// only. [`decode_snapshot`] keeps the encoded boost so a round trip can check it.
+pub fn clear_proposer_boost<E: Preset>(store: &mut Store<E>) {
+    store.proposer_boost_root = Root::ZERO;
+}
+
+/// Replaces the shell at `root` with `block`.
+///
+/// `block`'s tree hash must be `root`, and its slot, parent, proposer and state root must
+/// match the shell.
+///
+/// # Errors
+///
+/// [`PersistError::MissingBlock`] when `root` is absent or `block` does not match it.
+pub fn install_block<E: Preset>(
+    store: &mut Store<E>,
+    root: Root,
+    block: BeaconBlock<E>,
+) -> Result<(), PersistError> {
+    let Some(shell) = store.blocks.get(&root) else {
+        return Err(PersistError::MissingBlock { root });
+    };
+    if block.tree_hash_root() != root
+        || block.slot != shell.slot
+        || block.parent_root != shell.parent_root
+        || block.proposer_index != shell.proposer_index
+        || block.state_root != shell.state_root
+    {
+        return Err(PersistError::MissingBlock { root });
+    }
+    store.blocks.insert(root, block);
+    Ok(())
+}
+
+/// Stores the post-state of a block the snapshot named.
+///
+/// # Errors
+///
+/// [`PersistError::MissingBlock`] when `root` is not in the store.
+pub fn install_block_state<E: Preset>(
+    store: &mut Store<E>,
+    root: Root,
+    state: BeaconState<E>,
+) -> Result<(), PersistError> {
+    if !store.blocks.contains_key(&root) {
+        return Err(PersistError::MissingBlock { root });
+    }
+    store.block_states.insert(root, state);
+    Ok(())
+}
+
+/// Stores a checkpoint state and refreshes the vote balances when it is the justified one.
+pub fn install_checkpoint_state<E: Preset>(
+    store: &mut Store<E>,
+    epoch: Epoch,
+    root: Root,
+    state: BeaconState<E>,
+) {
+    store.insert_checkpoint_state(&Checkpoint { epoch, root }, state);
+}
+
+/// Rebuilds `children` and `ptc_timely_proposals` from the real blocks, then refreshes votes.
+///
+/// Call this after [`install_block`] has replaced the shells. A shell bid does not carry the
+/// parent payload link, so a child index built from shells is wrong.
+///
+/// # Errors
+///
+/// [`PersistError::Ancestry`] when a block's parent is not in the store.
+pub fn rebuild_indexes<E: Preset>(store: &mut Store<E>) -> Result<(), PersistError> {
+    store.children.clear();
+    store.ptc_timely_proposals.clear();
+    let mut rows: Vec<(Root, Slot, ValidatorIndex)> = store
+        .blocks
+        .iter()
+        .map(|(root, block)| (*root, block.slot, block.proposer_index))
+        .collect();
+    rows.sort_unstable_by_key(|(root, slot, _)| (*slot, *root));
+    let mut links = Vec::with_capacity(rows.len());
+    for (root, slot, proposer) in rows {
+        if store
+            .block_timeliness
+            .get(&root)
+            .is_some_and(|flags| flags[PTC_TIMELINESS_INDEX])
+        {
+            store
+                .ptc_timely_proposals
+                .entry((slot, proposer))
+                .or_default()
+                .push(root);
+        }
+        if root == store.anchor_root {
+            continue;
+        }
+        let block = store
+            .blocks
+            .get(&root)
+            .ok_or(PersistError::MissingBlock { root })?
+            .clone();
+        let status = get_parent_payload_status(store, &block)
+            .map_err(|_| PersistError::Ancestry { root })?;
+        links.push((ForkChoiceNode::new(block.parent_root, status), root));
+    }
+    for (node, root) in links {
+        store.children.entry(node).or_default().push(root);
+    }
+    store.sync_votes();
+    Ok(())
+}
+
+/// Every block's parent walk reaches [`Store::anchor_root`]. A missing parent or a cycle fails.
+///
+/// # Errors
+///
+/// [`PersistError::Ancestry`] for the block whose walk failed.
+pub fn check_ancestry<E: Preset>(store: &Store<E>) -> Result<(), PersistError> {
+    let mut seen = HashSet::new();
+    for root in store.blocks.keys().copied() {
+        seen.clear();
+        let mut current = root;
+        loop {
+            if current == store.anchor_root {
+                break;
+            }
+            if !seen.insert(current) {
+                return Err(PersistError::Ancestry { root });
+            }
+            let Some(block) = store.blocks.get(&current) else {
+                return Err(PersistError::Ancestry { root });
+            };
+            current = block.parent_root;
+        }
+    }
+    Ok(())
+}
+
+/// Bytes of one block row: root, state root, slot, parent root, proposer index.
+const BLOCK_ROW: usize = 112;
+/// Bytes of one unrealized-justification row: root and a checkpoint.
+const JUSTIFICATION_ROW: usize = 72;
+/// Bytes of one timeliness row: root and one flag byte.
+const TIMELINESS_ROW: usize = 33;
+/// Bytes of one payload root.
+const PAYLOAD_ROW: usize = 32;
+/// Bytes of one checkpoint key: epoch and root. The state body is not in the snapshot.
+const CHECKPOINT_KEY_ROW: usize = 40;
+/// Minimum bytes of one PTC entry before its packed votes: root and two length prefixes.
+const PTC_ENTRY_MIN: usize = 48;
+
+struct Cur<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    fn rest(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], PersistError> {
+        let end = self.at.checked_add(len).ok_or(PersistError::Truncated)?;
+        let slice = self
+            .bytes
+            .get(self.at..end)
+            .ok_or(PersistError::Truncated)?;
+        self.at = end;
+        Ok(slice)
+    }
+
+    fn u64(&mut self) -> Result<u64, PersistError> {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn u32(&mut self) -> Result<u32, PersistError> {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn u8(&mut self) -> Result<u8, PersistError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn root(&mut self) -> Result<Root, PersistError> {
+        let mut buf = [0u8; 32];
+        buf.copy_from_slice(self.take(32)?);
+        Ok(Root::from(buf))
+    }
+
+    fn checkpoint(&mut self) -> Result<Checkpoint, PersistError> {
+        Ok(Checkpoint {
+            epoch: self.u64()?,
+            root: self.root()?,
+        })
+    }
+
+    fn finish(self) -> Result<(), PersistError> {
+        if self.at == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(PersistError::Trailing)
+        }
+    }
+}
+
+/// Minimum vote-section size after the registry length: intern count, messages, bitmap.
+///
+/// `u64::MAX` validators overflow `registry * 13` here, before any allocation.
+fn vote_floor(registry: u64) -> Result<usize, PersistError> {
+    let registry = usize::try_from(registry).map_err(|_| PersistError::Length)?;
+    let messages = registry.checked_mul(13).ok_or(PersistError::Length)?;
+    let bitmap = registry.div_ceil(8);
+    8usize
+        .checked_add(8)
+        .and_then(|n| n.checked_add(messages))
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(bitmap))
+        .ok_or(PersistError::Length)
+}
+
+fn read_votes(cur: &mut Cur<'_>, registry: u64, floor: usize) -> Result<Votes, PersistError> {
+    let intern_count = cur.u64()?;
+    if intern_count >= u64::from(u32::MAX) {
+        return Err(PersistError::Length);
+    }
+    let intern_len = usize::try_from(intern_count).map_err(|_| PersistError::Length)?;
+    let intern_bytes = intern_len.checked_mul(32).ok_or(PersistError::Length)?;
+    let after_intern = floor.checked_sub(8).ok_or(PersistError::Length)?;
+    let needed = intern_bytes
+        .checked_add(after_intern)
+        .ok_or(PersistError::Length)?;
+    if needed > cur.rest() {
+        return Err(PersistError::Length);
+    }
+    let mut roots = Vec::with_capacity(intern_len);
+    for _ in 0..intern_len {
+        roots.push(cur.root()?);
+    }
+    if cur.u64()? != registry {
+        return Err(PersistError::Length);
+    }
+    let mut votes = Votes::default();
+    for index in 0..registry {
+        let slot = cur.u64()?;
+        let root_index = cur.u32()?;
+        let flag = cur.u8()?;
+        if root_index == u32::MAX {
+            if flag != 0 {
+                return Err(PersistError::Length);
+            }
+            continue;
+        }
+        if flag > 1 {
+            return Err(PersistError::Length);
+        }
+        let root = roots
+            .get(usize::try_from(root_index).map_err(|_| PersistError::RootIndex)?)
+            .copied()
+            .ok_or(PersistError::RootIndex)?;
+        votes.set(
+            index,
+            LatestMessage {
+                slot,
+                root,
+                payload_present: flag == 1,
+            },
+        );
+    }
+    let registry_usize = usize::try_from(registry).map_err(|_| PersistError::Length)?;
+    let bitmap_len = usize::try_from(cur.u64()?).map_err(|_| PersistError::Length)?;
+    if bitmap_len != registry_usize.div_ceil(8) {
+        return Err(PersistError::Length);
+    }
+    let bitmap = cur.take(bitmap_len)?;
+    for index in 0..registry_usize {
+        let shift = u32::try_from(index % 8).map_err(|_| PersistError::Length)?;
+        if bitmap[index / 8] & (1u8 << shift) != 0 {
+            votes.equivocate(u64::try_from(index).map_err(|_| PersistError::Length)?);
+        }
+    }
+    Ok(votes)
+}
+
+/// `count * each` must fit in the bytes still left, before `with_capacity(count)`.
+fn read_count(cur: &mut Cur<'_>, each: usize) -> Result<usize, PersistError> {
+    let count = usize::try_from(cur.u64()?).map_err(|_| PersistError::Length)?;
+    let bytes = count.checked_mul(each).ok_or(PersistError::Length)?;
+    if bytes > cur.rest() {
+        return Err(PersistError::Length);
+    }
+    Ok(count)
+}
+
+fn read_blocks<E: Preset>(
+    cur: &mut Cur<'_>,
+) -> Result<HashMap<Root, BeaconBlock<E>>, PersistError> {
+    let count = read_count(cur, BLOCK_ROW)?;
+    let mut blocks = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let root = cur.root()?;
+        let state_root = cur.root()?;
+        let slot = cur.u64()?;
+        let parent = cur.root()?;
+        let proposer = cur.u64()?;
+        if blocks
+            .insert(root, shell_block(slot, proposer, parent, state_root))
+            .is_some()
+        {
+            return Err(PersistError::Length);
+        }
+    }
+    Ok(blocks)
+}
+
+fn read_justifications(cur: &mut Cur<'_>) -> Result<HashMap<Root, Checkpoint>, PersistError> {
+    let count = read_count(cur, JUSTIFICATION_ROW)?;
+    let mut rows = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let root = cur.root()?;
+        if rows.insert(root, cur.checkpoint()?).is_some() {
+            return Err(PersistError::Length);
+        }
+    }
+    Ok(rows)
+}
+
+fn read_timeliness(cur: &mut Cur<'_>) -> Result<HashMap<Root, [bool; 2]>, PersistError> {
+    let count = read_count(cur, TIMELINESS_ROW)?;
+    let mut rows = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let root = cur.root()?;
+        let flags = cur.u8()?;
+        if flags > 0b11 {
+            return Err(PersistError::Length);
+        }
+        if rows
+            .insert(root, [flags & 1 != 0, flags & 2 != 0])
+            .is_some()
+        {
+            return Err(PersistError::Length);
+        }
+    }
+    Ok(rows)
+}
+
+fn read_payloads(cur: &mut Cur<'_>) -> Result<HashSet<Root>, PersistError> {
+    let count = read_count(cur, PAYLOAD_ROW)?;
+    let mut roots = HashSet::with_capacity(count);
+    for _ in 0..count {
+        if !roots.insert(cur.root()?) {
+            return Err(PersistError::Length);
+        }
+    }
+    Ok(roots)
+}
+
+type VoteMap = HashMap<Root, Vec<Option<bool>>>;
+
+fn read_ptc(cur: &mut Cur<'_>) -> Result<(VoteMap, VoteMap), PersistError> {
+    let count = usize::try_from(cur.u64()?).map_err(|_| PersistError::Length)?;
+    let min = count
+        .checked_mul(PTC_ENTRY_MIN)
+        .ok_or(PersistError::Length)?;
+    if min > cur.rest() {
+        return Err(PersistError::Length);
+    }
+    let mut timely = HashMap::with_capacity(count);
+    let mut availability = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let root = cur.root()?;
+        let timely_votes = unpack_votes(cur)?;
+        let availability_votes = unpack_votes(cur)?;
+        if timely.insert(root, timely_votes).is_some() {
+            return Err(PersistError::Length);
+        }
+        availability.insert(root, availability_votes);
+    }
+    Ok((timely, availability))
+}
+
+fn unpack_votes(cur: &mut Cur<'_>) -> Result<Vec<Option<bool>>, PersistError> {
+    let len = usize::try_from(cur.u64()?).map_err(|_| PersistError::Length)?;
+    let nbytes = len.div_ceil(4);
+    if nbytes > cur.rest() {
+        return Err(PersistError::Length);
+    }
+    let packed = cur.take(nbytes)?;
+    let mut votes = Vec::with_capacity(len);
+    for index in 0..len {
+        let shift = u32::try_from((index % 4) * 2).map_err(|_| PersistError::Length)?;
+        let bits = (packed[index / 4] >> shift) & 0b11;
+        votes.push(match bits {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return Err(PersistError::Length),
+        });
+    }
+    Ok(votes)
+}
+
+fn skip_checkpoint_keys(cur: &mut Cur<'_>) -> Result<(), PersistError> {
+    let count = read_count(cur, CHECKPOINT_KEY_ROW)?;
+    let bytes = count
+        .checked_mul(CHECKPOINT_KEY_ROW)
+        .ok_or(PersistError::Length)?;
+    cur.take(bytes)?;
+    Ok(())
+}
+
+/// A placeholder block. Its own tree hash is not the snapshot key: [`install_block`] replaces
+/// it with the block whose hash is that key.
+fn shell_block<E: Preset>(
+    slot: Slot,
+    proposer: ValidatorIndex,
+    parent: Root,
+    state_root: Root,
+) -> BeaconBlock<E> {
+    BeaconBlock {
+        slot,
+        proposer_index: proposer,
+        parent_root: parent,
+        state_root,
+        body: BeaconBlockBody {
+            randao_reveal: [0; 96],
+            eth1_data: Eth1Data {
+                deposit_root: Root::ZERO,
+                deposit_count: 0,
+                block_hash: Root::ZERO,
+            },
+            graffiti: Bytes32::ZERO,
+            proposer_slashings: Default::default(),
+            attester_slashings: Default::default(),
+            attestations: Default::default(),
+            deposits: Default::default(),
+            voluntary_exits: Default::default(),
+            sync_aggregate: SyncAggregate {
+                sync_committee_bits: BitVector::new(),
+                sync_committee_signature: G2_POINT_AT_INFINITY,
+            },
+            bls_to_execution_changes: Default::default(),
+            signed_execution_payload_bid: SignedExecutionPayloadBid {
+                message: ExecutionPayloadBid {
+                    slot,
+                    builder_index: BUILDER_INDEX_SELF_BUILD,
+                    ..Default::default()
+                },
+                signature: G2_POINT_AT_INFINITY,
+            },
+            payload_attestations: Default::default(),
+            parent_execution_requests: ExecutionRequests {
+                deposits: Default::default(),
+                withdrawals: Default::default(),
+                consolidations: Default::default(),
+                builder_deposits: Default::default(),
+                builder_exits: Default::default(),
+            },
+        },
+    }
 }
 
 fn encode_body<E: Preset>(store: &Store<E>) -> Vec<u8> {
@@ -440,5 +1071,81 @@ mod tests {
         assert_eq!(encode_snapshot(&store), first);
         store.blocks.get_mut(&root).unwrap().state_root = Root::repeat_byte(0xab);
         assert_ne!(encode_snapshot(&store), first);
+    }
+
+    #[test]
+    fn hostile_registry_is_refused_before_allocation() {
+        let bytes = encode_snapshot(&anchor_store());
+        let mut hostile = bytes.clone();
+        let at = HEADER_LEN + BODY_PREFIX_LEN;
+        hostile[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let digest = Sha256::digest(&hostile[HEADER_LEN..]);
+        hostile[48..HEADER_LEN].copy_from_slice(&digest);
+        assert_eq!(
+            decode_snapshot::<Minimal>(&hostile).unwrap_err(),
+            PersistError::Length
+        );
+    }
+
+    fn rehash(bytes: &mut [u8]) {
+        let digest = Sha256::digest(&bytes[HEADER_LEN..]);
+        bytes[48..HEADER_LEN].copy_from_slice(&digest);
+    }
+
+    #[test]
+    fn slot_duration_zero_and_trailing_bytes_are_refused() {
+        let bytes = encode_snapshot(&anchor_store());
+        let mut zero = bytes.clone();
+        zero[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(&0u64.to_le_bytes());
+        rehash(&mut zero);
+        assert_eq!(
+            decode_snapshot::<Minimal>(&zero).unwrap_err(),
+            PersistError::SlotDuration
+        );
+
+        let mut trailing = bytes;
+        trailing.push(0xab);
+        rehash(&mut trailing);
+        assert_eq!(
+            decode_snapshot::<Minimal>(&trailing).unwrap_err(),
+            PersistError::Trailing
+        );
+    }
+
+    #[test]
+    fn round_trip_keeps_head_and_checkpoints() {
+        let mut store = anchor_store();
+        let root = store.anchor_root;
+        store.proposer_boost_root = root;
+        set_latest_message(
+            &mut store,
+            1,
+            LatestMessage {
+                slot: 3,
+                root,
+                payload_present: true,
+            },
+        );
+        let restored = round_trip(&store).unwrap();
+        assert_eq!(restored.proposer_boost_root(), store.proposer_boost_root());
+        // The anchor's parent is not in the store, so a boost on the anchor cannot be weighed.
+        // A restart clears the boost. Compare heads after that clear.
+        clear_proposer_boost(&mut store);
+        let mut weighed = restored;
+        clear_proposer_boost(&mut weighed);
+        assert_eq!(
+            crate::get_head(&weighed).unwrap(),
+            crate::get_head(&store).unwrap()
+        );
+        assert_eq!(weighed.justified_checkpoint(), store.justified_checkpoint());
+        assert_eq!(weighed.finalized_checkpoint(), store.finalized_checkpoint());
+        assert_eq!(weighed.proposer_boost_root(), Root::ZERO);
+        assert_eq!(weighed.latest_message(1), store.latest_message(1));
+        assert_eq!(weighed.time_ms(), store.time_ms());
+        assert_eq!(weighed.genesis_time_ms(), store.genesis_time_ms());
+        assert_eq!(
+            weighed.block_state(root).unwrap().genesis_time,
+            store.block_state(root).unwrap().genesis_time
+        );
     }
 }

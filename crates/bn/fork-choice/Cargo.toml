@@ -32,6 +32,9 @@ tree_hash.workspace = true
 thiserror = { workspace = true }
 # kzg_commitment_to_versioned_hash of verify_execution_payload_envelope.
 sha2 = { workspace = true }
+# Shell blocks in a decoded snapshot use `ssz::BitVector` for the sync aggregate.
+# The package name is `ethereum_ssz`; the library name is `ssz`.
+ethereum_ssz.workspace = true
 
 [dev-dependencies]
 # No default features, so that `--no-default-features` tests the store without `fc-index`.
@@ -45,10 +48,13 @@ network-config = { workspace = true }
 milhouse.workspace = true
 # The sequences of tests/differential.rs.
 proptest = { workspace = true }
-ethereum_ssz.workspace = true
 toml = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+
+[package.metadata.cargo-machete]
+# The package name is ethereum_ssz. The Rust library name is ssz.
+ignored = ["ethereum_ssz"]
 
 [[bench]]
 name = "get_head"

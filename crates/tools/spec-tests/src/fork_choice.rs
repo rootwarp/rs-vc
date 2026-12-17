@@ -393,6 +393,12 @@ fn apply_step<E: Preset>(
         })
         .map(|()| 0)
     } else if keys == ["checks"] {
+        // Nightly sets this. The snapshot omits bodies, so the live store grafts them back.
+        // Children are rebuilt in root order; `get_head` still names the same block.
+        if std::env::var_os("FORK_CHOICE_ROUNDTRIP").is_some() {
+            *store = ::fork_choice::persist::round_trip(store)
+                .map_err(|err| format!("roundtrip: {err}"))?;
+        }
         let checks = step["checks"]
             .as_hash()
             .ok_or("checks: expected a mapping")?;

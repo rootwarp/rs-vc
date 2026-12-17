@@ -94,6 +94,8 @@ jobs:
           # cryptography-specs, general) and kzg (cryptography-specs) run, and
           # comptests is scanned, with the coverage guard on.
           SPEC_SETS: ssz-specs general minimal mainnet comptests cryptography-specs bls12-381-tests
+          # At each fork_choice checks step, encode and decode the store, then graft bodies.
+          FORK_CHOICE_ROUNDTRIP: "1"
         run: cargo test -p spec-tests --release --locked --test vectors
 
       - name: Run rvc-spec-vectors

@@ -1902,6 +1902,7 @@ name = "fork-choice"
 version = "0.9.0"
 dependencies = [
  "consensus-types",
+ "ethereum_ssz",
  "sha2 0.10.9",
  "ssz_types",
  "state-transition",
