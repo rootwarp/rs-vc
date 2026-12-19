@@ -99,6 +99,13 @@ pub const CONTIGUOUS_FROM_KEY: &[u8] = b"contiguous_from";
 /// cl-chain writes and reads it. None before the first confirmed block.
 pub const CONFIRMED_ROOT_KEY: &[u8] = b"confirmed_root";
 
+/// `meta` row of the slot (`u64 BE`) of the block that the prune of `envelopes` goes on from. Only
+/// cl-chain writes and reads it. It is a block of the finalized slot index
+/// ([`crate::finalized`]), so it is never above the finalized slot of the stamp. Below it, and from
+/// the floor of that index up, each row of `envelopes` is the one of a FULL block of the finalized
+/// chain. The payload of the block at this slot is not settled yet.
+pub const ENVELOPES_SETTLED_KEY: &[u8] = b"envelopes_settled";
+
 #[cfg(test)]
 mod tests {
     use super::*;

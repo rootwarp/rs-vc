@@ -67,8 +67,9 @@ use crate::events::{ChainEvents, EventsServer};
 use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
 use crate::import::service::ImportServer;
-use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs};
+use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs, GIB};
 use crate::persist::durable::FileSet;
+use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
 use crate::probe::service::{chain_link, open_own_dir, system_ms, NoEnr, ProbeNetwork};
 use crate::query::QueryServer;
@@ -162,11 +163,16 @@ pub async fn serve<E: Preset>(
     let Mode::Node {
         data_dir,
         engine_uid,
+        store_map_gib,
     } = &settings.mode
     else {
         return Err(ServeError::Config("the settings are of probe mode".into()));
     };
     let net = &settings.network;
+    let options = WriterOptions {
+        max_size: usize::try_from(u64::from(*store_map_gib) * GIB)
+            .map_err(|e| ServeError::Config(format!("store_map_gib: {e}")))?,
+    };
     let link = chain_link::<E>(net, system_ms()).map_err(ServeError::Unavailable)?;
     let custody = Custody::open(NoColumns, NoEnr, settings.node_id, Advertise::Custody, 0)
         .map_err(|e| ServeError::Failed(format!("the custody: {e}")))?;
@@ -199,6 +205,8 @@ pub async fn serve<E: Preset>(
         FcuMetrics::register(metrics),
     );
 
+    let envelopes = EnvelopeMetrics::register(metrics);
+
     let runtime = Handle::current();
     let (core, items) = queue::<E>(CORE_QUEUE);
     // Until the core serves them, each item is IGNORE.
@@ -215,6 +223,7 @@ pub async fn serve<E: Preset>(
         move |core: ChainCore<E>| {
             let core = core
                 .with_payload_gate(PermitAll)
+                .with_envelope_metrics(envelopes)
                 .with_floor(floor)
                 .with_verify_timeout(verify_timeout)
                 .with_engine(payloads)
@@ -245,7 +254,7 @@ pub async fn serve<E: Preset>(
         let step = extend_start(Arc::clone(&hooks.notifier));
         // The load of the anchor comes before the first step.
         extend(&*hooks.notifier);
-        move || open_chain(&data_dir, owner, floor, parts, step, start)
+        move || open_chain(&data_dir, owner, options, floor, parts, step, start)
     };
     let opened = tokio::select! {
         () = &mut hooks.shutdown => {
@@ -297,6 +306,7 @@ pub async fn serve<E: Preset>(
 fn open_chain<E: Preset>(
     data_dir: &Path,
     owner: Ownership,
+    options: WriterOptions,
     floor: Arc<FloorWatcher>,
     parts: impl FnOnce(Arc<WriterEnv>) -> Parts,
     step: Progress,
@@ -318,8 +328,8 @@ fn open_chain<E: Preset>(
     if store.exists() {
         out_of_reach()?;
     }
-    let env = open_writer(&store, WriterOptions::default())
-        .map_err(|e| format!("the store {}: {e}", store.display()))?;
+    let env =
+        open_writer(&store, options).map_err(|e| format!("the store {}: {e}", store.display()))?;
     out_of_reach()?;
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;

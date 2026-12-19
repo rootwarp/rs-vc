@@ -12,7 +12,8 @@
 //! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot` in
 //! that same transaction, and prunes it there to the last two epochs above finality plus the
 //! finalized epoch. `deposit_verdicts` keeps the verdict of each deposit signature of an import,
-//! in that same transaction. [`fc_restore`] reads those rows back at startup.
+//! in that same transaction. [`envelopes`] keeps the execution payload envelope of each imported
+//! payload, and prunes it in the import transaction that moves finality. [`fc_restore`] reads those rows back at startup.
 //! [`confirmed_root`] keeps the latest confirmed block of the fast confirmation rule.
 
 mod atomic;
@@ -22,6 +23,7 @@ pub mod confirmed_root;
 mod crc32c;
 pub(crate) mod deposit_verdicts;
 pub mod durable;
+pub mod envelopes;
 pub mod fc_restore;
 pub mod fc_snapshot;
 mod import_log;

@@ -107,6 +107,29 @@ pub fn put<E: EthSpec>(
     Ok((slot, root))
 }
 
+/// The `block_hash` and the `parent_block_hash` of the bid in a Gloas signed block, read from its SSZ
+/// with no decode. `None` for bytes without that layout. The caller knows the fork: a block of another
+/// fork gives wrong hashes or `None`.
+#[must_use]
+pub fn bid_hashes(ssz: &[u8]) -> Option<(Root, Root)> {
+    let offset = |at: usize| {
+        let bytes = ssz.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        usize::try_from(u32::from_le_bytes(bytes)).ok()
+    };
+    let hash = |at: usize| ssz.get(at..at.checked_add(32)?)?.try_into().ok();
+    // `slot`, `proposer_index`, two roots, then the offset of `body`: the last field.
+    let message = offset(0)?;
+    let body = message.checked_add(offset(message.checked_add(80)?)?)?;
+    // `randao_reveal`, `eth1_data` and `graffiti`, then the offset of the first list, which is the
+    // length of the fixed part. The offset of the bid is the third from the end of that part: the
+    // size of the sync aggregate before it is one of the preset.
+    let fixed = offset(body.checked_add(200)?)?;
+    let signed = body.checked_add(offset(body.checked_add(fixed.checked_sub(12)?)?)?)?;
+    // `parent_block_hash`, `parent_block_root`, `block_hash`.
+    let bid = signed.checked_add(offset(signed)?)?;
+    Some((hash(bid.checked_add(64)?)?, hash(bid)?))
+}
+
 /// Fills `block_index` from the keys of every `blocks` row: the upgrade to schema 2, in the
 /// transaction that creates the table. No `blocks` row is read beyond its key or rewritten.
 pub(crate) fn fill_index(txn: &RwTxn<'_>) -> Result<()> {

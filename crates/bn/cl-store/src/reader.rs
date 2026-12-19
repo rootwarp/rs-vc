@@ -435,7 +435,7 @@ impl Snapshot<'_> {
         finalized::range(&self.txn, start, end, |slot, root, ssz| {
             self.step()?;
             visit(slot, root, ssz);
-            Ok::<_, ReadError>(())
+            Ok::<_, ReadError>(ControlFlow::Continue(()))
         })
     }
 

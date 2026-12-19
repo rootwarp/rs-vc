@@ -622,6 +622,7 @@ async fn node_mode_installs_an_anchor_and_restarts_on_it() {
     ] {
         assert_eq!(mode(&path), want, "{}", path.display());
     }
+    assert_eq!(node::map_size(&store), 6 << 40);
     assert_eq!(verify.validators(), 0);
     // No anchor: an import gets its IGNORE at once.
     let (block, _) = network.child(7);

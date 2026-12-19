@@ -13,7 +13,7 @@
 //! | `blocks`            | [`keys::slot_root_key`]: `slot (u64 BE) ‖ block_root (32)` | SSZ `SignedBeaconBlock` ([`blocks::put`]) |
 //! | `block_index`       | `block_root (32)`                               | `slot (u64 BE)` ([`blocks::put`]) |
 //! | `states`            | [`keys::epoch_state_key`]: `epoch (u64 BE) ‖ state_root (32)` | snappy-compressed SSZ `BeaconState` |
-//! | `envelopes`         | not written yet ([5.14a])                       |                             |
+//! | `envelopes`         | [`keys::slot_root_key`] of its block            | SSZ `SignedExecutionPayloadEnvelope` ([`envelopes::put`]) |
 //! | `fc_snapshot`       | [`keys::epoch_key`]: `epoch (u64 BE)`           | header and body, one row per epoch boundary |
 //! | `finalized_slots`   | `slot (u64 BE)`                                 | the root of the stamp's finalized chain's block there ([`finalized`]) |
 //! | `deposit_verdicts`  | [`keys::deposit_verdict_key`]: `signing_root (32) ‖ signature (96)` | 1 valid, 0 invalid (`u8`) |
@@ -22,6 +22,7 @@
 //! head/finalized [`stamp`], 88 bytes, that every write transaction commits ([`txn::commit`]);
 //! [`keys::FINALIZED_INDEX_FROM_KEY`], the lowest slot `finalized_slots` covers (`u64 BE`);
 //! [`keys::CONFIRMED_ROOT_KEY`], the root of the latest confirmed block (32 bytes);
+//! [`keys::ENVELOPES_SETTLED_KEY`], the slot that the prune of `envelopes` goes on from (`u64 BE`);
 //! cl-chain-columns' custody and watermark rows (`cgc`, `finalized_slot`, ...); the
 //! non-finality disk budget's counters ([`budget`]: `budget_<kind>`, 16 bytes). The version
 //! check reads only its own row, so a new row never needs a migration.
@@ -56,6 +57,7 @@
 pub mod blocks;
 pub mod budget;
 pub mod env;
+pub mod envelopes;
 mod error;
 pub mod finalized;
 pub mod keys;

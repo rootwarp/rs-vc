@@ -6,10 +6,10 @@
 #![allow(dead_code)]
 
 use alloy_primitives::{Address, B256, U256};
-use consensus_types::{fulu, ForkSchedule, Minimal};
+use consensus_types::{fulu, gloas, EthSpec, ForkSchedule, Minimal};
 use network_config::{ScheduledFork, FAR_FUTURE_EPOCH};
 use ssz::Encode;
-use ssz_types::{BitVector, FixedVector};
+use ssz_types::{BitVector, FixedVector, ProgressiveVariableList, VariableList};
 use tree_hash::TreeHash;
 
 /// The preset of every test block.
@@ -114,4 +114,56 @@ pub fn fulu_sidecar(block: &fulu::SignedBeaconBlock<E>, index: u64) -> Vec<u8> {
         kzg_commitments_inclusion_proof: Default::default(),
     }
     .as_ssz_bytes()
+}
+
+/// An envelope of the block `root` at `slot`, with `transactions` empty transactions.
+pub fn envelope<P: EthSpec>(
+    slot: u64,
+    root: [u8; 32],
+    transactions: usize,
+) -> gloas::SignedExecutionPayloadEnvelope<P> {
+    let word = |b: u8| B256::repeat_byte(b);
+    gloas::SignedExecutionPayloadEnvelope {
+        message: gloas::ExecutionPayloadEnvelope {
+            payload: gloas::ExecutionPayload {
+                parent_hash: word(1),
+                fee_recipient: Address::repeat_byte(2),
+                state_root: word(3),
+                receipts_root: word(4),
+                logs_bloom: FixedVector::default(),
+                prev_randao: word(5),
+                block_number: 6,
+                gas_limit: 7,
+                gas_used: 8,
+                timestamp: 9,
+                extra_data: VariableList::empty(),
+                base_fee_per_gas: U256::from(10),
+                block_hash: word(11),
+                transactions: ProgressiveVariableList::new(vec![
+                    ProgressiveVariableList::new(
+                        vec![]
+                    )
+                    .expect("empty");
+                    transactions
+                ])
+                .expect("a few transactions"),
+                withdrawals: ProgressiveVariableList::new(vec![]).expect("empty"),
+                blob_gas_used: 12,
+                excess_blob_gas: 13,
+                block_access_list: ProgressiveVariableList::new(vec![]).expect("empty"),
+                slot_number: slot,
+            },
+            execution_requests: gloas::ExecutionRequests {
+                deposits: ProgressiveVariableList::new(vec![]).expect("empty"),
+                withdrawals: ProgressiveVariableList::new(vec![]).expect("empty"),
+                consolidations: ProgressiveVariableList::new(vec![]).expect("empty"),
+                builder_deposits: ProgressiveVariableList::new(vec![]).expect("empty"),
+                builder_exits: ProgressiveVariableList::new(vec![]).expect("empty"),
+            },
+            builder_index: 14,
+            beacon_block_root: B256::from(root),
+            parent_beacon_block_root: word(15),
+        },
+        signature: [0x33; 96],
+    }
 }

@@ -744,8 +744,9 @@ async fn a_lost_import_halts_the_sink_and_the_el_verdicts_stay() {
     let (files, _) = FileSet::open(dir.path()).unwrap();
     let env = open_env(dir.path());
     let commits = AtomicUsize::new(0);
+    // The parent, its envelope, then the child.
     let store = store_with_anchor(&env, files, &export_block(0), &f.config)
-        .with_before_commit(move || commits.fetch_add(1, Ordering::SeqCst) == 1);
+        .with_before_commit(move || commits.fetch_add(1, Ordering::SeqCst) == 2);
     let sink = Sink::default();
     let verify = FakeVerify::new(Answer::Valid);
     let core = ready(f.core, &el)
@@ -781,6 +782,36 @@ async fn a_lost_import_halts_the_sink_and_the_el_verdicts_stay() {
     let (_, core) = step(core, Item::Gossip, &verify).await;
     assert_eq!(format!("{:?}", core.execution_statuses()), before);
     assert!(sink.answer.lock().unwrap().is_some(), "no answer is taken");
+}
+
+/// The envelope of a payload that the EL accepts is in the env, with the bytes that came. One that
+/// the EL refuses is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_is_stored_only_after_the_el_accepts_its_payload() {
+    for valid in [true, false] {
+        let el = El::start().await;
+        let f = fixture();
+        let (parent, post) = payload_block(&f, 0x31, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let (files, _) = FileSet::open(dir.path()).unwrap();
+        let env = open_env(dir.path());
+        let store = store_with_anchor(&env, files, &export_block(0), &f.config);
+        let verify = FakeVerify::new(Answer::Valid);
+        let core = ready(f.core, &el).with_import_store(store);
+        let core = commit_all(core, &[&parent], &verify).await;
+        if !valid {
+            let bid = &parent.message.body.signed_execution_payload_bid;
+            el.answer(bid.message.block_hash, invalid_on(&post));
+        }
+        let (outcome, _) = step(core, envelope(&f.config, &parent, &post), &verify).await;
+        let block_root = parent.message.tree_hash_root();
+        let verified = outcome == Outcome::PayloadVerified { block_root };
+        assert_eq!(verified, valid, "{outcome:?}");
+        let want = envelope_of(&parent, &post, &f.config).as_ssz_bytes();
+        let txn = env.begin_ro_txn().unwrap();
+        let row = store_schema::envelopes::stored(&txn, &block_root.0).unwrap();
+        assert_eq!(row.map(|row| row.ssz.into_owned()), valid.then_some(want));
+    }
 }
 
 /// A core that nobody gave an import store commits nothing, and an env with no anchor is no

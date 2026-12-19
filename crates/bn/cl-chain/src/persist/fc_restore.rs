@@ -23,7 +23,8 @@
 //! invalid, so the replay skips the same deposits as the live import: it reads the verdicts that the
 //! import stored with its block. The state root of a block proves them.
 //!
-//! Envelopes are not stored. A later `import.log` frame records the payload verdict. `Valid` and
+//! The replay reads no envelope ([`crate::persist::envelopes`] stores them). A later `import.log`
+//! frame records the payload verdict. `Valid` and
 //! `Optimistic` both mark the payload verified, and the notes say which verdict it was. The anchor
 //! payload can have no frame: a recorded import on it makes it `Optimistic`. The
 //! proposer boost in the bytes is dropped. The clock is applied before replay, so a block after

@@ -51,6 +51,10 @@
 //!   - `data_dir` is a key of node mode only: the directory of all that the node stores
 //!     ([`DEFAULT_DATA_DIR`] unless given), an absolute path. [`crate::node`] has its layout and
 //!     what cl-store needs to read it.
+//!   - `store_map_gib` is a key of node mode only: the size that the store can grow to, in GiB
+//!     ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
+//!     before a start with another value: MDBX cannot change it while a reader has the store open,
+//!     and then cl-chain does not start.
 //!   - Node mode must have `[chain.engine] uid`.
 //!
 //!   A key of the other mode is refused.
@@ -128,6 +132,10 @@ pub const DEFAULT_COLUMNS_DIR: &str = "/var/lib/ethswarm-chain/columns";
 /// Where node mode stores its data unless `data_dir` says otherwise: the unit's
 /// `StateDirectory=ethswarm-chain`.
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/ethswarm-chain";
+/// The default `store_map_gib`: 6 TiB. A serve window of payload envelopes of the largest size takes
+/// 4.4 TiB (the `README.md` of the crate has the arithmetic). MDBX has a limit of 2^31 pages: 8 TiB
+/// with pages of 4 KiB.
+pub const DEFAULT_STORE_MAP_GIB: u32 = 6 * 1024;
 
 const SUBSCRIBE: &str = "/ethswarm.chain.v1.EventsService/Subscribe";
 
@@ -207,6 +215,7 @@ struct ChainTable {
     verify_socket: PathBuf,
     verify_uid: u32,
     columns_dir: Option<PathBuf>,
+    store_map_gib: Option<u32>,
     verify_timeout_ms: Option<u64>,
     verify_wait_ms: Option<u64>,
     #[serde(default)]
@@ -248,6 +257,8 @@ pub enum Mode {
         data_dir: PathBuf,
         /// The UID cl-engine runs as.
         engine_uid: u32,
+        /// The upper limit of the memory map of the store, in GiB (`store_map_gib`).
+        store_map_gib: u32,
     },
 }
 
@@ -343,6 +354,9 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
             if table.data_dir.is_some() {
                 return Err(key("data_dir", "is only for mode = \"node\""));
             }
+            if table.store_map_gib.is_some() {
+                return Err(key("store_map_gib", "is only for mode = \"node\""));
+            }
             let url = table
                 .reference_api_url
                 .ok_or_else(|| key("reference_api_url", "missing: mode = \"probe\" needs it"))?;
@@ -365,6 +379,10 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
                     .engine
                     .uid
                     .ok_or_else(|| key("engine.uid", "missing: mode = \"node\" needs it"))?,
+                store_map_gib: match table.store_map_gib.unwrap_or(DEFAULT_STORE_MAP_GIB) {
+                    0 => return Err(key("store_map_gib", "want 1 or more")),
+                    gib => gib,
+                },
             }
         }
     };
@@ -1175,25 +1193,32 @@ mod tests {
                 Mode::Node {
                     data_dir,
                     engine_uid,
-                } => Ok((data_dir, engine_uid, s.engine_socket)),
+                    store_map_gib,
+                } => Ok((data_dir, engine_uid, s.engine_socket, store_map_gib)),
                 Mode::Probe { .. } => panic!("node mode, got {:?}", s.mode),
             }
         };
         assert_eq!(
             node("", "uid = 994\n").unwrap(),
-            (DEFAULT_DATA_DIR.into(), 994, DEFAULT_ENGINE_SOCKET.into())
+            (
+                DEFAULT_DATA_DIR.into(),
+                994,
+                DEFAULT_ENGINE_SOCKET.into(),
+                6144
+            )
         );
         assert_eq!(
             node(
-                "data_dir = \"/srv/chain\"\n",
+                "data_dir = \"/srv/chain\"\nstore_map_gib = 1\n",
                 "uid = 7\nsocket = \"/srv/engine.sock\"\n"
             )
             .unwrap(),
-            ("/srv/chain".into(), 7, "/srv/engine.sock".into())
+            ("/srv/chain".into(), 7, "/srv/engine.sock".into(), 1)
         );
         assert!(Path::new(DEFAULT_COLUMNS_DIR).starts_with(DEFAULT_DATA_DIR));
         for (extra, engine, want) in [
             ("", "", "engine.uid"),
+            ("store_map_gib = 0\n", "uid = 994\n", "store_map_gib"),
             ("data_dir = \"chain\"\n", "uid = 994\n", "data_dir"),
             ("columns_dir = \"/srv/c\"\n", "uid = 994\n", "columns_dir"),
             (

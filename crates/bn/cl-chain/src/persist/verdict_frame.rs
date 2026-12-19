@@ -517,7 +517,7 @@ fn finalize_at(core: &mut ChainCore<Spec>, slot: u64) {
         .unwrap_or_else(|err| panic!("finalize slot {slot}: {err}"));
 }
 
-fn produce(
+pub(crate) fn produce(
     state: &consensus_types::gloas::BeaconState<Spec>,
     slot: u64,
     config: &ChainConfig,

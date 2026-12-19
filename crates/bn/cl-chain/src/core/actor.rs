@@ -301,9 +301,11 @@
 //!   The verdict stays recorded.
 //!
 //! Then the payload is verified and the store ticks to the wall clock. The post-tick checks run
-//! before the verdict frame. The head and its forkchoiceUpdated follow only after that frame is
-//! durable, and only then does the envelope get its answer. A failed write drops the payload and
-//! recomputes the head without it, so no FULL forkchoiceUpdated was sent. If that tick sets the
+//! before the two writes: the envelope goes to the `envelopes` table ([`envelopes`]), and the
+//! verdict to its frame. The head and its forkchoiceUpdated follow only after that frame is
+//! durable, and only then does the envelope get its answer. A failed write, or no free space for the
+//! envelope, drops the payload and recomputes the head without it, so no FULL forkchoiceUpdated was
+//! sent. An envelope that the disk budget refuses is not stored, and its payload counts. If that tick sets the
 //! EL contradiction (see [Fork choice](#fork-choice)), the envelope is IGNORE. If it finalizes a
 //! checkpoint that the block does not descend from, the envelope is IGNORE too, also while the
 //! store still holds the block, and the verdict stays recorded. The caller of the envelope can
@@ -437,7 +439,10 @@ use crate::import::block::{
     schedule_proposer_domain, NotImported, PayloadImportGate,
 };
 use crate::import::store::{EpochSnap, FcSnap, ImportStore};
-use crate::persist::budget::{Branch as DiskBranch, Budget as DiskAccount, FloorWatcher};
+use crate::persist::budget::{
+    Branch as DiskBranch, Budget as DiskAccount, EnvelopeWindow, FloorWatcher,
+};
+use crate::persist::envelopes;
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
 use crate::persist::state_snapshot::opens_epoch;
@@ -453,11 +458,12 @@ use consensus_types::signing::{
 };
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer, VerifyOrigin};
 use fork_choice::{
-    get_checkpoint_block, get_current_slot, get_current_store_epoch, get_forkchoice_store,
-    get_head, insert_verified_payload, invalidate_after_latest_valid_hash, invalidate_payloads,
-    is_justified_on_invalid_payload, is_payload_verified, on_block, on_execution_payload_envelope,
-    on_tick_unpruned, prune_after_tick, store_target_checkpoint_state, DataAvailability,
-    DataAvailabilityCheck, EnvelopeError, PayloadImport, StateProvider, Store,
+    get_ancestor, get_checkpoint_block, get_current_slot, get_current_store_epoch,
+    get_forkchoice_store, get_head, insert_verified_payload, invalidate_after_latest_valid_hash,
+    invalidate_payloads, is_justified_on_invalid_payload, is_payload_verified, on_block,
+    on_execution_payload_envelope, on_tick_unpruned, prune_after_tick,
+    store_target_checkpoint_state, DataAvailability, DataAvailabilityCheck, EnvelopeError,
+    ForkChoiceNode, PayloadImport, StateProvider, Store,
 };
 use gossip_validation::{
     validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, Seen, SeenKey,
@@ -1001,6 +1007,8 @@ enum Event<E: Preset> {
 
 /// A newPayload call that is out, off the core thread (see [Envelope import](#envelope-import)).
 struct Call<E: Preset> {
+    /// The envelope, to store it once the EL permits the payload. The task of the call has it too.
+    envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
     /// `payload.block_hash` of the envelope.
     hash: Hash32,
     /// `payload.parent_hash` of the envelope.
@@ -1097,6 +1105,8 @@ pub struct ChainCore<E: Preset> {
     finalized_optimistic: bool,
     /// The slot of the block of [`Self::from_anchor`].
     anchor_slot: Slot,
+    /// Which finalized payload envelopes the disk keeps.
+    envelope_window: EnvelopeWindow,
     /// `None` until [`Self::with_publisher`]: no status, no events, and the stamp stays.
     publisher: Option<Publisher>,
     /// `None` until [`Self::with_forkchoice_sink`]: no forkchoiceUpdated without it.
@@ -1172,6 +1182,7 @@ impl<E: Preset> ChainCore<E> {
         let Some(slot_ms) = NonZeroU64::new(config.slot_duration_ms()) else {
             return Err(AnchorError::Config("SLOT_DURATION_MS is 0".into()));
         };
+        let envelope_window = envelopes::window(&config, E::slots_per_epoch(), block.message.slot);
         let computed = state_root(&mut state).map_err(AnchorError::State)?;
         if computed != block.message.state_root {
             return Err(AnchorError::State(StfError::StateRootMismatch {
@@ -1205,6 +1216,7 @@ impl<E: Preset> ChainCore<E> {
             finalized: store.finalized_checkpoint().clone(),
             finalized_optimistic: true,
             anchor_slot: head.slot,
+            envelope_window,
             publisher: None,
             store,
             sink: None,
@@ -1269,13 +1281,24 @@ impl<E: Preset> ChainCore<E> {
         self
     }
 
+    /// The same core, whose envelope writes count in `metrics`. Call it after
+    /// [`Self::with_import_store`].
+    #[must_use]
+    pub fn with_envelope_metrics(mut self, metrics: envelopes::EnvelopeMetrics) -> Self {
+        if let Some(imports) = &mut self.imports {
+            imports.set_envelope_metrics(metrics);
+        }
+        self
+    }
+
     /// The same core that takes no new block, and no envelope of [`CoreSender::envelope`], while
     /// `floor` has no room: each one is IGNORE. The core asks for the bytes of each import, so a block
     /// that opens an epoch, with a state to store, looks at the free space itself
     /// ([`FloorWatcher::before_write`]). Without it, no floor binds.
     ///
-    /// An envelope of gossip is not checked: not at its admission, and not when it waited for its data
-    /// or its turn. #1654 connects gossip to the core, and it must add that check.
+    /// An envelope of gossip is not checked at its admission, and not when it waited for its data
+    /// or its turn. #1654 connects gossip to the core, and it must add that check. The gate of
+    /// the last look is checked before the row of each envelope is written.
     #[must_use]
     pub fn with_floor(mut self, floor: Arc<FloorWatcher>) -> Self {
         self.floor = Some(floor);
@@ -1966,6 +1989,7 @@ impl<E: Preset> ChainCore<E> {
         let envelope = &signed.message;
         let root = envelope.beacon_block_root;
         let call = Call {
+            envelope: Arc::clone(&signed),
             hash: envelope.payload.block_hash,
             parent: envelope.payload.parent_hash,
             owner,
@@ -2100,8 +2124,12 @@ impl<E: Preset> ChainCore<E> {
                 "block {root} is not on the finalized chain"
             ))));
         }
-        // The envelope is not an MDBX row. The verdict is the next `import.log` frame.
-        if let Err(err) = self.persist_payload_verdict(root, verdict) {
+        // The row of the envelope, then the verdict as the next `import.log` frame: a frame names no
+        // payload that the disk refused.
+        let kept = self
+            .store_envelope(&call.envelope)
+            .and_then(|()| self.persist_payload_verdict(root, verdict));
+        if let Err(err) = kept {
             fork_choice::remove_verified_payload(&mut self.store, root);
             // The tick already ran. The head it would have published counted this payload.
             if prepared {
@@ -2113,6 +2141,56 @@ impl<E: Preset> ChainCore<E> {
             self.publish_head();
         }
         Ok(Outcome::PayloadVerified { block_root: root })
+    }
+
+    /// Stores `signed`, whose payload the EL permits, with the branch that its payload is on, if the
+    /// free space has room for it (see [`envelopes`]). `Err` says why it is not on disk. A refusal of
+    /// the disk budget is `Ok`: the payload counts, and its envelope is not stored.
+    fn store_envelope(&mut self, signed: &SignedExecutionPayloadEnvelope<E>) -> Result<(), String> {
+        let ssz = signed.as_ssz_bytes();
+        if let Some(floor) = &self.floor {
+            floor
+                .before_write(ssz.len() as u64)
+                .map_err(|e| e.to_string())?;
+        }
+        let root = signed.message.beacon_block_root;
+        let branch = self.payload_branch(root, signed.message.payload.slot_number);
+        let Some(imports) = self.imports.as_mut() else {
+            return Ok(());
+        };
+        imports
+            .write_envelope(&ssz, branch, self.disk_budget.as_deref())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The branch of the payload of block `root` at `slot`, for the disk budget. It is canonical if
+    /// the chain of the head has the block and does not build on its EMPTY node. The head is the one
+    /// before this payload: its own payload does not move it off its block.
+    fn payload_branch(&self, root: Root, slot: Slot) -> DiskBranch {
+        let finalized = self.finalized_block().map(|(slot, _)| slot);
+        if finalized.is_some_and(|finalized| slot <= finalized) {
+            return DiskBranch::Finalized;
+        }
+        let head = ForkChoiceNode {
+            root: self.head.block_root,
+            payload_status: fork_choice::PayloadStatus::Pending,
+        };
+        match get_ancestor(&self.store, head, slot) {
+            Ok(node)
+                if node.root == root
+                    && node.payload_status != fork_choice::PayloadStatus::Empty =>
+            {
+                DiskBranch::Canonical
+            }
+            _ => DiskBranch::Side,
+        }
+    }
+
+    /// The slot and the root of the block of the finalized checkpoint. `None` if the store has
+    /// forgotten it.
+    fn finalized_block(&self) -> Option<(Slot, Root)> {
+        let root = self.store.finalized_checkpoint().root;
+        Some((self.store.block_or_dropped(root)?.slot, root))
     }
 
     /// Appends a `Full` verdict frame for `root`. `Valid` and `Optimistic` only. No disk is a
@@ -2907,6 +2985,14 @@ impl<E: Preset> ChainCore<E> {
             .unwrap_or_default();
         let anchor = self.store.block(self.store.anchor_root());
         let trusted = anchor.map(|b| (b.slot / spe, b.state_root.0));
+        let window = self.envelope_window;
+        let envelopes = self
+            .finalized_block()
+            .map(|(finalized_slot, _)| envelopes::Retain {
+                finalized_slot,
+                current_epoch: get_current_slot(&self.store) / spe,
+                window: &window,
+            });
         // Encode before `imports` is borrowed. No disk budget means no fork-choice snapshot.
         // `fail_before_commit` arms the hook that runs after these rows and before the commit.
         let fc_bytes = budget.as_ref().and_then(|_| {
@@ -2947,6 +3033,7 @@ impl<E: Preset> ChainCore<E> {
                     checkpoint_epoch,
                     fc,
                     trusted,
+                    envelopes,
                 }),
             )
             .map_err(|e| e.to_string())
@@ -3025,6 +3112,44 @@ impl<E: Preset> ChainCore<E> {
         self.keep(block, root, &mut saved, parent_slot)
     }
 
+    /// The account of [`Self::with_disk_budget`].
+    #[cfg(test)]
+    pub(crate) fn disk_budget_for_test(&self) -> &DiskAccount {
+        self.disk_budget.as_deref().expect("a disk budget")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disk_budget_for_test(&mut self, budget: Arc<DiskAccount>) {
+        self.disk_budget = Some(budget);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_envelope_metrics_for_test(&mut self, metrics: envelopes::EnvelopeMetrics) {
+        if let Some(imports) = &mut self.imports {
+            imports.set_envelope_metrics(metrics);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_envelope_for_test(
+        &mut self,
+        signed: &SignedExecutionPayloadEnvelope<E>,
+    ) -> Result<(), String> {
+        self.store_envelope(signed)
+    }
+
+    /// Replaces the window of the network, where Gloas is far from the genesis of a test chain.
+    #[cfg(test)]
+    pub(crate) fn set_envelope_window_for_test(&mut self, window: EnvelopeWindow) {
+        self.envelope_window = window;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_env_for_test(&mut self) -> Arc<store_schema::env::WriterEnv> {
+        let disk = self.imports.as_mut().and_then(ImportStore::disk_mut);
+        Arc::clone(disk.expect("a store on disk").0)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_forkchoice_sink_for_test(&mut self, sink: impl ForkchoiceSink + 'static) {
         self.sink = Some(Box::new(sink));
@@ -3037,10 +3162,12 @@ impl<E: Preset> ChainCore<E> {
             return Outcome::Ignored("no block".into());
         };
         let bid = &block.body.signed_execution_payload_bid.message;
+        let envelope = Arc::new(envelopes::envelope_of(block, root, 0));
         let (reply, _) = oneshot::channel();
         self.apply(
             root,
             &Call {
+                envelope,
                 hash: bid.block_hash,
                 parent: bid.parent_block_hash,
                 owner: Owner::Caller(reply),
@@ -3088,8 +3215,8 @@ impl<E: Preset> ChainCore<E> {
         fork_choice::testing::set_unrealized_finalized_checkpoint(&mut self.store, checkpoint);
     }
 
-    /// Marks `root` verified and appends its payload-verdict frame, as [`Self::apply`] does
-    /// once the execution layer has answered. `optimistic` records `ElStatus::Optimistic`.
+    /// Marks `root` verified, stores an envelope of it and appends its payload-verdict frame, as
+    /// [`Self::apply`] does once the execution layer has answered. `optimistic` records `ElStatus::Optimistic`.
     #[cfg(test)]
     pub(crate) fn note_payload_for_test(
         &mut self,
@@ -3106,6 +3233,7 @@ impl<E: Preset> ChainCore<E> {
             let bid = &block.body.signed_execution_payload_bid.message;
             self.statuses
                 .record(bid.block_hash, bid.parent_block_hash, &verdict);
+            self.store_envelope(&envelopes::envelope_of(block, root, 0))?;
         }
         self.persist_payload_verdict(root, &verdict)
     }

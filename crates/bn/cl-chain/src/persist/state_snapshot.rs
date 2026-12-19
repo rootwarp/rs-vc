@@ -1148,6 +1148,7 @@ mod tests {
             checkpoint_epoch: finalized_epoch,
             fc: None,
             trusted: None,
+            envelopes: None,
         }
     }
 

@@ -157,6 +157,9 @@ pub enum Error {
     /// Block bytes that do not decode as a block of their slot's fork. Nothing was written.
     #[error("block: {0}")]
     Block(consensus_types::codec::DecodeError),
+    /// Bytes that are no execution payload envelope of a stored block. Nothing was written.
+    #[error("envelope: {0}")]
+    Envelope(&'static str),
     /// A row whose key does not have its table's layout ([`crate::keys`]).
     #[error("corrupt row in table {table}")]
     Corrupt {

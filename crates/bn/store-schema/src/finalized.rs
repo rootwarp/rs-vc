@@ -18,7 +18,7 @@
 //!
 //! [`Update::New`]: crate::txn::Update::New
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::ControlFlow};
 
 use libmdbx::WriteFlags;
 
@@ -49,8 +49,8 @@ pub fn root_at(txn: &impl ReadTxn, slot: u64) -> Result<Option<Root>> {
     Ok(txn.get::<Root>(&table, &slot.to_be_bytes())?)
 }
 
-/// The indexed blocks of `start..end`, ascending: `visit` sees each `(slot, root, ssz)`. One
-/// seek, then a row and its block per block, however far below the finalized slot `start` is.
+/// The indexed blocks of `start..end`, ascending, until `visit` breaks: it sees each
+/// `(slot, root, ssz)`. One seek, then a row and its block per block, however far below the finalized slot `start` is.
 /// A row whose block is not stored is [`Error::Corrupt`].
 ///
 /// # Errors
@@ -60,7 +60,7 @@ pub fn range<T: ReadTxn, E: From<Error>>(
     txn: &T,
     start: u64,
     end: u64,
-    mut visit: impl FnMut(u64, Root, &[u8]) -> std::result::Result<(), E>,
+    mut visit: impl FnMut(u64, Root, &[u8]) -> std::result::Result<ControlFlow<()>, E>,
 ) -> std::result::Result<(), E> {
     let table = txn.open_table(Some(FINALIZED_SLOTS)).map_err(Error::from)?;
     let blocks = txn.open_table(Some(BLOCKS)).map_err(Error::from)?;
@@ -73,7 +73,9 @@ pub fn range<T: ReadTxn, E: From<Error>>(
         }
         let key = slot_root_key(slot, &root);
         let ssz = txn.get::<Cow<'_, [u8]>>(&blocks, &key).map_err(Error::from)?;
-        visit(slot, root, &ssz.ok_or(Error::Corrupt { table: BLOCKS })?)?;
+        if visit(slot, root, &ssz.ok_or(Error::Corrupt { table: BLOCKS })?)?.is_break() {
+            break;
+        }
     }
     Ok(())
 }

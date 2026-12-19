@@ -7,7 +7,8 @@
 //!   is IGNOREd, a canonical one admitted up to the canonical headroom. The column writer
 //!   (`cl_chain_columns::ColumnWriter::open_with_budget`) enforces it for columns. A core that
 //!   [`crate::import::install::arm_core`] starts loads the caller's account and charges epoch
-//!   snapshots to states and fork-choice snapshots. Blocks and pending queues call
+//!   snapshots to states and fork-choice snapshots, and payload envelopes to envelopes. Blocks
+//!   and pending queues call
 //!   [`Budget::admit`] when their writers land. Finalized data ([`Branch::Finalized`]) is never
 //!   refused and [`Budget::admit`] never charges it; the column writer counts each row above its
 //!   watermark, finalized or not, until the watermark passes it. The budget never deletes.
@@ -25,7 +26,7 @@
 //!   no floor metric is exported.
 //! - **Envelopes** ([`keep_envelope`]): every unfinalized one is kept, a finalized one inside
 //!   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`; older
-//!   ones are prunable, the anchor's never. It binds once the `envelopes` table has a writer.
+//!   ones are prunable, the anchor's never ([`crate::persist::envelopes`]).
 //! - **Metrics** ([`BudgetMetrics`]): `chain_disk_budget_bytes{kind}`,
 //!   `chain_disk_budget_cap_bytes{kind}`, `chain_disk_budget_refusals_total{kind,branch}`,
 //!   `chain_disk_budget_reached`, `chain_disk_free_bytes`, `chain_disk_floor_reached`. Reaching

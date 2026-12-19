@@ -20,7 +20,8 @@ pub const BLOCKS: &str = "blocks";
 pub const STATES: &str = "states";
 /// Block root → its slot (`u64 BE`), written with its `blocks` row ([`crate::blocks::put`]).
 pub const BLOCK_INDEX: &str = "block_index";
-/// Execution payload envelopes (Gloas). Created empty; its writer comes with [5.14a].
+/// Execution payload envelopes (Gloas) by [`crate::keys::slot_root_key`] of their block
+/// ([`crate::envelopes`]), written by cl-chain once the payload is verified.
 pub const ENVELOPES: &str = "envelopes";
 /// Fork-choice snapshot by [`crate::keys::epoch_key`] (`epoch` u64 BE). One row per epoch
 /// boundary. The value is the little-endian header and body, written by cl-chain in the

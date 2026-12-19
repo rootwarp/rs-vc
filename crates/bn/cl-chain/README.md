@@ -79,13 +79,35 @@ What the values bound:
   `chain_disk_floor_reached` is 1 and `chain_disk_free_bytes` shows the free space. The check
   before a large write reserves nothing: it looks at the free space as it is, without the
   writes under way. Node mode looks once per slot, and before a block that opens an epoch, whose
-  state goes to the disk too. **Probe mode has no floor watcher**, so there no floor binds and
-  neither metric is exported.
+  state goes to the disk too. An envelope is at most 10 MiB, less than the 16 MiB of
+  `sync_check_over_mib`: its write asks for no look of its own at the default, and takes the
+  result of the last one. The floor of 10 GiB or more has the room for the rows of one slot.
+  **Probe mode has no floor watcher**, so there no floor binds and neither metric is exported.
 - **Envelopes**: every unfinalized one is kept; a finalized one is kept inside
   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`, and
-  older ones are prunable, except the anchor's.
+  older ones are prunable, except the anchor's. Each import deletes at most 1,024 old ones, and
+  the unused ones of the next 256 blocks of the finalized chain.
+  An envelope that the budget refuses is not stored, but its payload is imported: the node
+  follows the chain and has a gap in what it can serve.
 - **The budget never deletes.** Pruning stays with each table's finality prune.
 
 The column store enforces the budget for columns. A chain core the installer starts enforces it
-for epoch snapshots and fork-choice snapshots. Blocks and pending queues get the same admit and
-charge API when their writers land. No load test has validated these numbers yet.
+for epoch snapshots, fork-choice snapshots and payload envelopes. Blocks and pending queues get the
+same admit and charge API when their writers land. No load test has validated these numbers yet.
+
+## Map size of the store
+
+`store_map_gib` in `[chain]`, node mode only, default 6,144 (6 TiB). It is the size that the MDBX
+file can grow to. It reserves address space, not disk.
+
+| Part | Arithmetic | Size |
+|---|---|---|
+| Rows in the serve window | 14,299 epochs of 32 slots | 457,568 envelopes |
+| Realistic mean | 250 kB each \[est\] | 107 GiB |
+| Worst mean | 10 MiB each, the largest payload | 4.4 TiB |
+| Left for blocks, states and the rest | 6 TiB less the worst case | 1.6 TiB |
+
+- **A full map.** The payload is imported, and its envelope is not stored. The log has an error, and
+  `chain_envelope_map_full_total` counts it. A block that does not fit is not imported.
+- **A change of the value.** Stop cl-store first. MDBX cannot change the size while another process
+  has the file open, and then cl-chain does not start. cl-store takes the size from the file.

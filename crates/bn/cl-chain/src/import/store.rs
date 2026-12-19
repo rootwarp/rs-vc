@@ -5,6 +5,7 @@ use crate::persist::budget::{Branch, Budget};
 use crate::persist::confirmed_root;
 use crate::persist::deposit_verdicts;
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
+use crate::persist::envelopes;
 use crate::persist::fc_snapshot;
 use crate::persist::state_snapshot::{self, Retain, KEPT_EPOCHS};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
@@ -102,6 +103,9 @@ pub(crate) struct EpochSnap<'a, E: EthSpec> {
     ///
     /// Finality can move the kept epochs past that anchor. `None` keeps no extra key.
     pub trusted: Option<(u64, [u8; 32])>,
+    /// Which payload envelopes a prune keeps. `None` prunes none: the store does not know the
+    /// finalized block.
+    pub envelopes: Option<envelopes::Retain<'a>>,
 }
 
 /// Where the chain core keeps its imports.
@@ -120,6 +124,17 @@ struct Disk {
     stamped: Option<Stamp>,
     #[cfg(feature = "test-hooks")]
     before_commit: Option<BeforeCommit>,
+    metrics: envelopes::EnvelopeMetrics,
+}
+
+impl Disk {
+    /// Sets the counters of `budget` to what is on disk, after a transaction that did not commit:
+    /// `admit` mirrors a charge before the commit.
+    fn reload(&self, budget: &Budget) {
+        if let Ok(seen) = self.env.begin_ro_txn() {
+            let _ = budget.load(&seen);
+        }
+    }
 }
 
 impl fmt::Debug for ImportStore {
@@ -152,6 +167,7 @@ impl ImportStore {
                 stamped: None,
                 #[cfg(feature = "test-hooks")]
                 before_commit: None,
+                metrics: envelopes::EnvelopeMetrics::default(),
             }),
         })
     }
@@ -160,6 +176,13 @@ impl ImportStore {
     pub(crate) fn disk_mut(&mut self) -> Option<(&Arc<WriterEnv>, &mut FileSet, &ForkSchedule)> {
         let disk = self.disk.as_mut()?;
         Some((&disk.env, &mut disk.files, &disk.schedule))
+    }
+
+    /// Counts the envelope writes in `metrics`.
+    pub(crate) fn set_envelope_metrics(&mut self, metrics: envelopes::EnvelopeMetrics) {
+        if let Some(disk) = &mut self.disk {
+            disk.metrics = metrics;
+        }
     }
 
     /// The head stamp on disk.
@@ -262,7 +285,8 @@ impl ImportStore {
                     let _outcome =
                         state_snapshot::write(&txn, epoch, snap.state, snap.branch, snap.budget)?;
                 }
-                if snap.finalized_epoch > disk.pruned_through {
+                let finality_moved = snap.finalized_epoch > disk.pruned_through;
+                if finality_moved {
                     state_snapshot::prune(
                         &txn,
                         snap.budget,
@@ -274,6 +298,10 @@ impl ImportStore {
                         },
                     )?;
                     prune_at = Some(snap.finalized_epoch);
+                }
+                if let Some(retain) = &snap.envelopes {
+                    let (schedule, budget) = (&disk.schedule, snap.budget);
+                    envelopes::prune::<E>(&txn, schedule, budget, retain, finality_moved)?;
                 }
             }
             // Copied out of `snap`: the bytes and the budget outlive this borrow.
@@ -308,11 +336,8 @@ impl ImportStore {
         let wrote = match wrote {
             Ok(wrote) => wrote,
             Err(error) => {
-                // `admit` mirrors the charge before the commit. An abort leaves the row unwritten.
                 if let Some(snap) = snap.as_ref() {
-                    if let Ok(seen) = disk.env.begin_ro_txn() {
-                        let _ = snap.budget.load(&seen);
-                    }
+                    disk.reload(snap.budget);
                 }
                 return Err(error);
             }
@@ -321,7 +346,7 @@ impl ImportStore {
             disk.pruned_through = epoch;
         }
         // The payload comes later, in its envelope. That verdict is a second frame
-        // ([`Self::record_payload`]), not a row in this transaction: the envelope is not stored.
+        // ([`Self::record_payload`]), after the row of the envelope ([`Self::write_envelope`]).
         disk.files.record_import(&ImportRecord {
             root: wrote.root,
             slot: wrote.slot,
@@ -329,6 +354,48 @@ impl ImportStore {
             el_status: ElStatus::NotVerified,
         })?;
         Ok(())
+    }
+
+    /// Stores the envelope `ssz`, whose payload the EL permits, in a transaction of its own. It is
+    /// durable once this returns. Call it before [`Self::record_payload`]. A refusal of `budget` is
+    /// no error, and neither is a full map: the payload counts, and its envelope is not stored
+    /// ([`envelopes`]).
+    pub(crate) fn write_envelope(
+        &mut self,
+        ssz: &[u8],
+        branch: Branch,
+        budget: Option<&Budget>,
+    ) -> Result<(), StoreError> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let start = std::time::Instant::now();
+        let wrote = (|| {
+            let txn = txn::begin(&disk.env)?;
+            envelopes::write(&txn, ssz, branch, budget)?;
+            #[cfg(feature = "test-hooks")]
+            if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
+                return Err(StoreError::Stopped);
+            }
+            txn::commit(txn, Update::Carry)?;
+            Ok(())
+        })();
+        disk.metrics
+            .write_seconds
+            .observe(start.elapsed().as_secs_f64());
+        if let (Err(_), Some(budget)) = (&wrote, budget) {
+            disk.reload(budget);
+        }
+        if let Err(StoreError::Blocks(store_schema::Error::Mdbx(libmdbx::Error::MapFull))) = wrote {
+            disk.metrics.map_full.inc();
+            tracing::error!(
+                bytes = ssz.len(),
+                "the map of the store is full: the payload envelope is not stored, and soon no block \
+                 can be. Raise [chain] store_map_gib, stop cl-store, and restart cl-chain"
+            );
+            return Ok(());
+        }
+        wrote
     }
 
     /// Appends the payload verdict of block `root`. Call it when the envelope's verdict is

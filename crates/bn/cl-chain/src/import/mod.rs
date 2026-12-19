@@ -52,6 +52,12 @@
 //! I/O errors) and restarts cl-chain. A restart is safe: the block of the log line was not
 //! acknowledged, and each acknowledged import is on disk.
 //!
+//! **The payload.** The envelope of the block comes later, in an import of its own
+//! ([`crate::core::actor`]): its row in a transaction, then the frame of its verdict. A crash between
+//! the two leaves a row whose payload is not imported. The envelope comes again, and the same row is
+//! written over itself. An error in one of the two is IGNORE and the core does not halt: the payload
+//! leaves the fork choice store again.
+//!
 //! **The stamp.** `Stamp::head_seq` is the `seq` of a HEAD event. The head is known only after step 4:
 //! the votes of the block count for it, and a slot start or an envelope moves it too. So step 4 uses
 //! `Update::Carry`, and [`crate::core::publish`] commits the stamp of each new head.

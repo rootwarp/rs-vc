@@ -176,6 +176,11 @@ pub fn data_dir(host: &Host) -> PathBuf {
     host.columns.clone()
 }
 
+/// The map size of the env at `store`, as a reader beside its writer sees it.
+pub fn map_size(store: &Path) -> usize {
+    open_reader(store).unwrap().info().unwrap().map_size()
+}
+
 /// The head of the stamp in the env at `store`, as a reader beside its writer sees it.
 pub fn stamped_head(store: &Path) -> Option<[u8; 32]> {
     let env = open_reader(store).unwrap();

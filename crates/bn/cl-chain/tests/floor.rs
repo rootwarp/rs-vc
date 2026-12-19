@@ -126,3 +126,32 @@ async fn a_block_that_opens_an_epoch_looks_at_the_volume() {
     fake.free.store(20 * GIB, Ordering::SeqCst);
     commit_all(core, &[&opens], &verify).await;
 }
+
+/// The free space goes while the EL has the payload: the core looks at the volume before it writes
+/// the envelope. Without room the payload is not verified, and the envelope can come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_with_no_room_on_the_volume_does_not_verify_its_payload() {
+    let f = fixture();
+    let clock = SetClock::at(slot_start(&f, 2));
+    let (block, post) = payload_block(&f, 1, 0);
+    let (fake, watcher) = floor(100);
+    let el = El::start().await;
+    let core = el::ready(f.core, &el)
+        .with_clock(clock.clock())
+        .with_floor(Arc::clone(&watcher));
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&block], &verify).await;
+    let looks = fake.looks.swap(0, Ordering::SeqCst);
+    assert_eq!(looks, 1, "the block");
+    fake.free.store(GIB, Ordering::SeqCst);
+    let (outcome, core) = step(core, envelope(&f.config, &block, &post), &verify).await;
+    assert_below_the_floor(&outcome);
+    assert_eq!(el.new_payloads().len(), 1);
+    assert_eq!(fake.looks.load(Ordering::SeqCst), 1);
+
+    fake.free.store(20 * GIB, Ordering::SeqCst);
+    assert!(watcher.tick().unwrap());
+    let (outcome, _) = step(core, envelope(&f.config, &block, &post), &verify).await;
+    let block_root = root(&block);
+    assert_eq!(outcome, Outcome::PayloadVerified { block_root });
+}
