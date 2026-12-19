@@ -38,9 +38,12 @@
 //!   an idle keep-alive connection. `http_request_timeout_ms` bounds a non-streaming handler
 //!   (503). `http_write_timeout_ms` closes a connection whose writes have made no progress for
 //!   that long (a client that stopped reading), so it frees its slot and does not hold up
-//!   shutdown. `http_max_connections` caps open connections. A request whose `Host` is not one of
-//!   `http_allowed_hosts` (any port) answers 421. A non-loopback `http_listen` needs the names
-//!   its clients use added here.
+//!   shutdown. `http_max_connections` caps open connections, at 4096 or less. Each one
+//!   holds a file descriptor, so keep the file limit of the process (`LimitNOFILE` of its systemd
+//!   unit) well above the cap. At that limit cl-api can accept no connection, and can open none
+//!   to the other services. A request for a host that is not one of `http_allowed_hosts` (any
+//!   port) answers 421. A non-loopback `http_listen` needs the names its clients use added here.
+//!   An IPv6 address is in brackets.
 //! - **cl-chain** is reached on `chain_socket` only if its server runs as `chain_uid`
 //!   (`ipc::uds::PeerCheckedConnector`). The channel connects lazily, so cl-api starts, and
 //!   answers 503 from `node/health`, while cl-chain is still down. cl-chain's ACL must give
@@ -82,7 +85,7 @@ use ipc::Link;
 use network_config::{ChainConfig, Genesis};
 use serde::Deserialize;
 use svc_runtime::{Config, Hooks, Services};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 
@@ -90,7 +93,9 @@ use crate::network::NodeNetwork;
 use crate::node_state::{poll_chain, NodeState, SlotClock};
 use crate::routes::beacon::{BeaconBlocks, BeaconStates, GenesisInfo, Preset};
 use crate::routes::config::{ConfigData, ConfigDataError};
-use crate::server::{is_bare_host, router, ApiState, BindError, HttpBind, HttpLimits};
+use crate::server::{
+    is_bare_host, router, ApiState, BindError, HttpBind, HttpLimits, MAX_CONNECTIONS,
+};
 use crate::sse::EventHub;
 use crate::ApiStub;
 
@@ -235,7 +240,7 @@ impl ApiSettings {
     ///
     /// The table does not parse, has no `chain_uid`, or has a zero poll interval or a relative
     /// `chain_socket`. Or an HTTP limit is out of range: a zero timeout, a connection cap outside
-    /// `1..=Semaphore::MAX_PERMITS`, no allowed host, or an allowed host that is not a bare host.
+    /// `1..=`[`MAX_CONNECTIONS`], no allowed host, or an allowed host that is not a bare host.
     pub fn load(config: &Config) -> Result<Self, ServiceError> {
         let settings: Self = config
             .section()
@@ -261,10 +266,10 @@ impl ApiSettings {
                 return Err(ServiceError::Config(format!("[api] {key} is 0")));
             }
         }
-        let (max, cap) = (Semaphore::MAX_PERMITS, settings.http_max_connections);
-        if !(1..=max).contains(&cap) {
+        let cap = settings.http_max_connections;
+        if !(1..=MAX_CONNECTIONS).contains(&cap) {
             return Err(ServiceError::Config(format!(
-                "[api] http_max_connections {cap} is outside 1..={max}"
+                "[api] http_max_connections {cap} is outside 1..={MAX_CONNECTIONS}"
             )));
         }
         if settings.http_allowed_hosts.is_empty() {
@@ -385,7 +390,11 @@ pub async fn start_http(
         source,
     })?;
     if !addr.ip().is_loopback() {
-        tracing::warn!(%addr, "the Beacon API listens beyond loopback (http_allow_non_loopback)");
+        tracing::warn!(
+            %addr,
+            "the Beacon API listens beyond loopback (http_allow_non_loopback): a request for a \
+             host that is not in http_allowed_hosts answers 421"
+        );
     }
     let node = NodeState::new(SlotClock::new(
         genesis.genesis_time,
@@ -676,10 +685,6 @@ mod tests {
         );
         // Refused: no table or no chain_uid, an unknown key, a zero interval, a relative socket,
         // a zero timeout or cap, no allowed host, or an allowed host that is not a bare host.
-        let too_many = format!(
-            "[api]\nchain_uid = 1\nhttp_max_connections = {}\n",
-            tokio::sync::Semaphore::MAX_PERMITS + 1
-        );
         for bad in [
             "",
             "[api]\n",
@@ -691,12 +696,14 @@ mod tests {
             "[api]\nchain_uid = 1\nhttp_request_timeout_ms = 0\n",
             "[api]\nchain_uid = 1\nhttp_write_timeout_ms = 0\n",
             "[api]\nchain_uid = 1\nhttp_max_connections = 0\n",
-            &too_many,
+            "[api]\nchain_uid = 1\nhttp_max_connections = 4097\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = []\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"localhost:5052\"]\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"user@localhost\"]\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"\"]\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"::1\"]\n",
+            "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"[garbage]\"]\n",
+            "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"[::1]:5052\"]\n",
             "[api]\nchain_uid = 1\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\n",
             "[api]\nchain_uid = 1\nstore_uid = 1\n",
             "[api]\nchain_uid = 1\nstore_socket = \"run/store.sock\"\nstore_uid = 1\n",
@@ -707,6 +714,9 @@ mod tests {
             let err = ApiSettings::load(&config(root, bad)).unwrap_err();
             assert!(matches!(err, ServiceError::Config(_)), "{bad:?}: {err}");
         }
+        let most = "[api]\nchain_uid = 1\nhttp_max_connections = 4096\n";
+        let settings = ApiSettings::load(&config(root, most)).unwrap();
+        assert_eq!(settings.limits().max_connections, 4096);
         let with_p2p =
             format!("[api]\nchain_uid = 1\np2p_socket = \"{DEFAULT_P2P_SOCKET}\"\np2p_uid = 5\n");
         let settings = ApiSettings::load(&config(root, &with_p2p)).unwrap();
