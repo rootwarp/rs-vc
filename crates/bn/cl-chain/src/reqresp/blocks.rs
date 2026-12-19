@@ -12,8 +12,11 @@
 //! above the start of the range: without its first blocks, the answer would say that these slots have
 //! no block. cl-p2p asks only for slots above
 //! cl-store's finalized slot, so the walk is bounded by non-finality (and one write of the
-//! store's lag). It shares the column reads' places ([`super::DEFAULT_MAX_READS`]) and stops at
-//! [`super::READ_DEADLINE`].
+//! store's lag). It also visits at most [`MAX_WALK_VISITS`] blocks: `count` limits the blocks of the
+//! answer, not the blocks above them. A range that needs more is `ERROR_CODE_OVERLOADED`, which
+//! cl-p2p answers `2: ServerError`. It is never `3: ResourceUnavailable`: we hold these blocks, and a
+//! peer can ban a node for that code. The walk shares the column reads' places
+//! ([`super::DEFAULT_MAX_READS`]) and stops at [`super::READ_DEADLINE`].
 //!
 //! `ReqRespService/BlocksByRoot` ([`unfinalized_blocks`]): the requested blocks cl-p2p serves a
 //! peer's BeaconBlocksByRoot v2 request from before it asks cl-store for the rest. Every block
@@ -34,6 +37,11 @@ use std::ops::ControlFlow;
 use std::time::Instant;
 use store_schema::env::{RoTxn, WriterEnv};
 use store_schema::keys::Root;
+
+/// The blocks that the parent walk of one answer visits at most \[est\]: 32,768, so 1,024 epochs of 32
+/// with no skipped slot. It limits what one request for an old range costs while finality stalls. The
+/// walks of `BlocksByRange` and of `PayloadEnvelopesByRange` have it.
+pub const MAX_WALK_VISITS: usize = 32_768;
 
 /// The blocks env as the req/resp server reads it: cl-chain's own, the column store's.
 pub trait BlockStore: Send + Sync + 'static {
@@ -105,6 +113,13 @@ pub(super) fn in_time(deadline: Instant) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Counts one block of a parent walk that may visit `left` more. A spent budget is
+/// [`Refusal::Overloaded`] and not [`Refusal::Unavailable`]: the blocks are there.
+pub(super) fn visit(left: &mut usize) -> Result<(), Refusal> {
+    *left = left.checked_sub(1).ok_or(Refusal::Overloaded)?;
+    Ok(())
+}
+
 /// The canonical blocks of `[start, start + count)`, ascending: those on the parent walk down
 /// from the stamp's head, read in one transaction, stopping at `deadline`.
 ///
@@ -112,12 +127,24 @@ pub(super) fn in_time(deadline: Instant) -> Result<(), Refusal> {
 ///
 /// [`Refusal::Invalid`] for a `count` over `MAX_REQUEST_BLOCKS_DENEB`;
 /// [`Refusal::Unavailable`] with no stamp, or if the stored chain does not come down to `start`;
+/// [`Refusal::Overloaded`] if the walk to `start` visits more than [`MAX_WALK_VISITS`] blocks;
 /// [`Refusal::Store`] for a failed read or one past `deadline`.
 pub fn canonical_blocks(
     store: &dyn BlockStore,
     start: u64,
     count: u64,
     deadline: Instant,
+) -> Result<Vec<StoredBlock>, Refusal> {
+    canonical_within(store, start, count, deadline, MAX_WALK_VISITS)
+}
+
+/// [`canonical_blocks`], with a walk of at most `visits` blocks.
+pub(super) fn canonical_within(
+    store: &dyn BlockStore,
+    start: u64,
+    count: u64,
+    deadline: Instant,
+    mut visits: usize,
 ) -> Result<Vec<StoredBlock>, Refusal> {
     if count > MAX_REQUEST_BLOCKS_DENEB as u64 {
         return Err(Refusal::Invalid(format!("count {count} is over 128")));
@@ -135,6 +162,7 @@ pub fn canonical_blocks(
     let (mut chain, mut covered) = (Vec::new(), false);
     store_schema::blocks::walk(&txn, stamp.head_root, 0, |slot, root, _| {
         in_time(deadline)?;
+        visit(&mut visits)?;
         if (start..end).contains(&slot) {
             chain.push(root);
         }

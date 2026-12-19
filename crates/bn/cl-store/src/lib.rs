@@ -2,7 +2,8 @@
 //!
 //! - [`reader`]: the env opened read-only (`MDBX_RDONLY`). Every read is one read transaction
 //!   that reads the stamp row with its data, under a per-call deadline; no stamp, no data.
-//! - `ranges`: finalized block ranges ([`Reader::finalized_blocks`]), under the same rules,
+//! - `ranges`: finalized block ranges ([`Reader::finalized_rows`], then
+//!   [`Reader::finalized_block`] for each), under the same rules,
 //!   from the finalized slot index cl-chain writes: any depth in one seek; and finalized blocks
 //!   by root ([`Reader::blocks_by_root`]). Finalized column ranges (`ranges::columns`) read the
 //!   column env the same way: at or below its watermark, refused below the custody claim.
@@ -49,7 +50,7 @@ pub use backoff::Backoff;
 pub use columns::Columns;
 pub use envelopes::{Envelopes, StoredEnvelope};
 pub use follow::{Followed, Follower, CHAIN_METHODS};
-pub use ranges::AtRoot;
+pub use ranges::{AtRoot, FinalizedRow};
 pub use reader::{BlockRef, Deadline, ReadError, Reader};
 pub use recover::{Handle, Recovering};
 pub use server::{store_acl, Callers, StoreServer};

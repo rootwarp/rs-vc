@@ -291,7 +291,8 @@ fn open_state<E: EthSpec>(
 }
 
 /// True only when the finalized slot index proves this state is the canonical post-state at
-/// `slot`. Below the index floor the walk can still find the block, and the flag stays false.
+/// `slot`. Below the index floor nothing is proven and the flag is false: only a lookup by block root
+/// or by state root comes here with such a slot, because one by slot is `Unavailable`.
 fn proven(snap: &Snapshot<'_>, stamp: &Stamp, slot: u64, root: Root) -> Result<bool, ReadError> {
     if slot > stamp.finalized_slot || !snap.indexed(slot)? {
         return Ok(false);

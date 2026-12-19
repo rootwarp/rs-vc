@@ -166,6 +166,34 @@ fn the_index_starts_at_the_lowest_stored_block() {
     assert_eq!(above, want(&other, 107, 108));
 }
 
+/// A finalized block on a chain that ends above the finalized block before it (no writer path does
+/// that) deletes no row of the other chain in its commit: the from slot hides them. Backfill then
+/// deletes them, at most `slots` slots per batch, and comes to 0 only when none is left.
+#[test]
+fn rows_of_another_chain_are_deleted_in_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = env::open_writer(dir.path(), opts()).unwrap();
+    let blocks = chain([0x77; 32], 100..=110, 0);
+    import(&writer, &blocks, stamp(1, at(&blocks, 110), at(&blocks, 104))).unwrap();
+    let other = chain([0x55; 32], [120, 121], 5);
+    import(&writer, &other, stamp(2, at(&other, 121), at(&other, 121))).unwrap();
+    // The rows of both chains, those of the first one below `from`.
+    let held = |from: u64| {
+        let mut rows = want(&other, 120, 121);
+        rows.extend(want(&blocks, 100, 104).into_iter().filter(|(slot, _)| *slot < from));
+        rows
+    };
+    assert_eq!(index(&writer), (held(120), Some(120)), "hidden, not deleted");
+
+    for (floor, want_froms) in [(110, &[117, 114, 111, 110][..]), (0, &[107, 104, 101, 0][..])] {
+        for &from in want_froms {
+            assert_eq!(batch(&writer, floor, 3), Some(from));
+            assert_eq!(index(&writer), (held(from), Some(from)));
+        }
+        assert_eq!(batch(&writer, floor, 3), None, "floor {floor}");
+    }
+}
+
 /// Turns the env at `path` into the version-2 layout this index came with: no
 /// `finalized_slots` table, no from row, version 2. Raw, as no writer path may.
 fn downgrade_to_v2(writer: WriterEnv) {

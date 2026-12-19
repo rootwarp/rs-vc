@@ -53,7 +53,7 @@ fn index_from(store: &Store, slot: u64) {
 }
 
 fn slots(reader: &Reader, start: u64, count: u64) -> Result<Vec<u64>, ReadError> {
-    let read = reader.finalized_blocks(start, count, &deadline())?;
+    let read = reader.finalized_rows(start, count, &deadline())?;
     Ok(read.value.iter().map(|b| b.slot).collect())
 }
 
@@ -120,13 +120,39 @@ fn range_work_is_flat_across_depth() {
         .iter()
         .map(|&start| {
             let before = reader.touched.load(Ordering::SeqCst);
-            let read = reader.finalized_blocks(start, 4, &deadline()).unwrap();
+            let read = reader.finalized_rows(start, 4, &deadline()).unwrap();
             let got: Vec<u64> = read.value.iter().map(|b| b.slot).collect();
             assert_eq!(got, (start..start + 4).collect::<Vec<_>>());
             reader.touched.load(Ordering::SeqCst) - before
         })
         .collect();
     assert_eq!(work, [4, 4, 4], "rows touched at depth 10, 10,000, 999,990");
+}
+
+/// A block by slot below the index's floor is `Unavailable`, with no walk down to it from the
+/// finalized block. At the floor and up it is the index's, and a skipped slot there is `NotFound`.
+#[test]
+fn a_slot_below_the_index_floor_is_unavailable() {
+    let store = Store::new();
+    let blocks = chain([0; 32], &[1, 2, 4, 6, 7], 0);
+    let ssz: Vec<&[u8]> = blocks.iter().map(|b| b.2.as_slice()).collect();
+    let at = |i: usize| (blocks[i].0, blocks[i].1);
+    store.import(&ssz, stamp(1, at(4), at(3)));
+    index_from(&store, 4);
+    let reader = store.reader();
+    let by_slot = |slot| {
+        let before = reader.touched.load(Ordering::SeqCst);
+        let read = reader.block(BlockRef::Slot(slot), &deadline());
+        let walked = reader.touched.load(Ordering::SeqCst) - before;
+        (read.map(|b| b.value.root), walked)
+    };
+    for slot in [0, 1, 2, 3] {
+        assert_eq!(by_slot(slot), (Err(ReadError::Unavailable), 0), "{slot}");
+    }
+    assert_eq!(by_slot(4), (Ok(blocks[2].1), 0), "at the floor");
+    assert_eq!(by_slot(5), (Err(ReadError::NotFound), 0), "skipped");
+    assert_eq!(by_slot(6), (Ok(blocks[3].1), 0), "the finalized slot");
+    assert_eq!(by_slot(7), (Ok(blocks[4].1), 1), "above it: from the head");
 }
 
 /// D3a: a parent walk's `finalized` is a point lookup in the index, at any depth: a

@@ -11,11 +11,15 @@
 //!   reader slot, or no place for an envelope read); a malformed request is `INVALID_ARGUMENT`
 //!   (`ERROR_CODE_INVALID`); anything else is `INTERNAL`.
 //! - `GetBlock` (a root, a slot, `head` or `finalized`) and `GetChainHead` answer from one read
-//!   transaction and its stamp. `GetBlocksByRange` serves finalized blocks only, at most
-//!   [`MAX_BLOCKS`], read in one transaction before its stream opens, from the finalized slot
-//!   index at any depth; a range that starts below the index's floor (what cl-chain has not
-//!   indexed yet) is `UNAVAILABLE` (`ERROR_CODE_RESOURCE_UNAVAILABLE`), unread. Envelope
-//!   `root`s are block roots. `GetBlocksByRoot` is read the same way, at most [`MAX_BLOCKS`]
+//!   transaction and its stamp. A slot below the floor of the finalized slot index (what cl-chain
+//!   has not indexed yet) is `UNAVAILABLE` (`ERROR_CODE_RESOURCE_UNAVAILABLE`).
+//! - `GetBlocksByRange` serves finalized blocks only, at most [`MAX_BLOCKS`], from that index at
+//!   any depth; a range that starts below its floor is `UNAVAILABLE`, unread. One transaction
+//!   reads the stamp and the index rows before the stream opens. Each block is then read when the
+//!   client has room for it, in a transaction of its own under a call timeout of its own: a stalled
+//!   client holds the one block on its way, no transaction and no reader. A read that fails ends
+//!   the stream with its status. Envelope `root`s are block roots.
+//! - `GetBlocksByRoot` is read in one transaction before its stream opens, at most [`MAX_BLOCKS`]
 //!   roots: a body per requested root it holds, its block if the stamp finalizes it
 //!   ([`AtRoot`]).
 //! - `GetBlocksByHead` is a [`ParentWalk`]: `count` capped at [`MAX_BLOCKS`], stamped by its
@@ -100,7 +104,7 @@ use prost::Message;
 use svc_runtime::Services;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::Stream;
+use tokio_stream::{Stream, StreamExt as _};
 #[cfg(any(test, feature = "test-hooks"))]
 use tonic::service::Routes;
 use tonic::{Code, Request, Response, Status};
@@ -1083,19 +1087,27 @@ impl StoreService for Rpc {
         }
         let (start, count) = (req.start_slot, req.count);
         let read = self
-            .blocking(move |r, d| r.finalized_blocks(start, count, d))
+            .blocking(move |r, d| r.finalized_rows(start, count, d))
             .await?;
-        let meta = read_meta(&read.stamp, true);
-        let mut frames = vec![Ok(pb::GetBlocksByRangeResponse::hello(self.hello()?))];
-        for (seq, block) in (1..).zip(read.value) {
-            let body = pb::GetBlocksByRangeResponseBody {
-                item: Some(self.envelope(block, seq)?),
-                meta: Some(meta.clone()),
-                error: None,
-            };
-            frames.push(Ok(pb::GetBlocksByRangeResponse::body(body)));
-        }
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        let hello = pb::GetBlocksByRangeResponse::hello(self.hello()?);
+        let (server, meta) = (self.clone(), read_meta(&read.stamp, true));
+        // Each block is read when the client takes it. tonic ends the stream at the first error.
+        let bodies = tokio_stream::iter((1..).zip(read.value)).then(move |(seq, row)| {
+            let (server, meta) = (server.clone(), meta.clone());
+            async move {
+                let block = server
+                    .blocking(move |r, d| r.finalized_block(row, d))
+                    .await?;
+                let body = pb::GetBlocksByRangeResponseBody {
+                    item: Some(server.envelope(block, seq)?),
+                    meta: Some(meta),
+                    error: None,
+                };
+                Ok::<_, Status>(pb::GetBlocksByRangeResponse::body(body))
+            }
+        });
+        let hello = tokio_stream::once(Ok(hello));
+        Ok(Response::new(Box::pin(hello.chain(bodies))))
     }
 
     async fn get_data_columns_by_range(
@@ -1580,6 +1592,93 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::ResourceUnavailable);
+    }
+
+    /// `GetBlocksByRange` reads a block only when the client takes it, in a transaction of its own:
+    /// each one looks at the clock three times (its start, and twice in the transaction), and none
+    /// does before its frame is polled.
+    #[tokio::test]
+    async fn a_range_reads_each_block_as_the_client_takes_it() {
+        let store = Store::new();
+        let blocks = chain(8);
+        let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+        let stamped = stamp_of(1, &blocks[7], &blocks[3]);
+        store.import(&all, stamped);
+        let looks = Arc::new(AtomicUsize::new(0));
+        let clock: Clock = {
+            let (looks, t0) = (Arc::clone(&looks), Instant::now());
+            Arc::new(move || {
+                looks.fetch_add(1, Ordering::SeqCst);
+                t0
+            })
+        };
+        let mut stream = Rpc(server(&store).with_clock(clock))
+            .get_blocks_by_range(Request::new(range_of(&blocks[0], 128)))
+            .await
+            .unwrap()
+            .into_inner();
+        let hello = stream.next().await.unwrap().unwrap();
+        assert!(matches!(
+            hello.frame,
+            Some(pb::get_blocks_by_range_response::Frame::Hello(_))
+        ));
+        assert_eq!(looks.load(Ordering::SeqCst), 3, "the rows alone");
+        for (block, seq) in blocks[..4].iter().zip(1..) {
+            let frame = stream.next().await.unwrap().unwrap().frame;
+            let Some(pb::get_blocks_by_range_response::Frame::Body(body)) = frame else {
+                panic!("not a body");
+            };
+            let item = body.item.expect("a block per body");
+            assert_eq!(
+                (item.slot, &item.root, &item.ssz, item.seq),
+                (block.slot, &block.root.to_vec(), &block.ssz, seq)
+            );
+            assert_eq!(body.meta, meta(&stamped, true));
+            let seq = usize::try_from(seq).unwrap();
+            assert_eq!(looks.load(Ordering::SeqCst), 3 + 3 * seq, "block {seq}");
+        }
+        assert!(stream.next().await.is_none());
+    }
+
+    /// A block read that passes its own deadline ends a `GetBlocksByRange` stream with that status,
+    /// after the blocks before it: the clock jumps inside the read of the second block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_ends_at_a_block_read_that_fails() {
+        let store = Store::new();
+        let blocks = chain(4);
+        let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+        store.import(&all, stamp_of(1, &blocks[3], &blocks[3]));
+        // Three looks for the rows, three for the first block, one as the second read starts.
+        let late = server(&store).with_clock(late_after(7));
+        let conn = Mode::InProcess.connect(Server::new(late.routes())).await;
+        let mut stream = StoreServiceClient::new(conn.transport.clone())
+            .get_blocks_by_range(range_of(&blocks[0], 4))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut slots = Vec::new();
+        let end = loop {
+            match stream.next().await {
+                Some(Ok(frame)) => {
+                    if let Some(pb::get_blocks_by_range_response::Frame::Body(body)) = frame.frame {
+                        slots.push(body.item.unwrap().slot);
+                    }
+                }
+                other => break other.map(|end| end.unwrap_err().code()),
+            }
+        };
+        assert_eq!(slots, [blocks[0].slot]);
+        assert_eq!(end, Some(Code::DeadlineExceeded));
+        assert!(stream.next().await.is_none(), "nothing after the failure");
+    }
+
+    fn range_of(from: &Stored, count: u64) -> pb::GetBlocksByRangeRequest {
+        pb::GetBlocksByRangeRequest {
+            start_slot: from.slot,
+            count,
+            include_envelopes: false,
+            hello: Some(fixture::v1_link().local()),
+        }
     }
 
     /// The envelope calls over the wire: one stamped body for each envelope with its slot's digest,

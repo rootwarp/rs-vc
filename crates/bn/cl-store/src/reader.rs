@@ -3,7 +3,7 @@
 //!
 //! cl-store opens the env with `MDBX_RDONLY` ([`Reader::open`], through store-schema's
 //! [`open_reader`](store_schema::env::open_reader)), so it has no write transaction at all. A
-//! read ([`Reader::block`], [`Reader::head`], [`Reader::finalized_blocks`]) opens one read
+//! read ([`Reader::block`], [`Reader::head`], [`Reader::finalized_rows`]) opens one read
 //! transaction and reads the stamp row ([`store_schema::stamp`]) in it with its data: the stamp
 //! names the head the data was committed with. A snapshot with no stamp row serves nothing
 //! ([`ReadError::Unavailable`]), whatever rows it holds: the stamp covers the whole env, and rows
@@ -11,9 +11,9 @@
 //!
 //! The canonical chain is the stamp's: a block by slot is the one on the parent walk down from
 //! the stamp's head; for a slot at or below its finalized slot, the one the finalized slot index
-//! holds ([`store_schema::finalized`], written with the stamp), or below the index's floor the
-//! one on the walk down from its finalized block. A skipped slot, or a slot whose only blocks
-//! are off that chain, is [`ReadError::NotFound`].
+//! holds ([`store_schema::finalized`], written with the stamp), or below the index's floor
+//! [`ReadError::Unavailable`], with no walk. A skipped slot, or a slot whose only blocks are off
+//! that chain, is [`ReadError::NotFound`].
 //!
 //! Every transaction runs under its call's [`Deadline`], checked when it opens, every 64 blocks
 //! it walks and once more before its data is returned, with the transaction open, so a slow read
@@ -117,8 +117,9 @@ impl Deadline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     /// The snapshot has no stamp row (nothing is stamped yet, so nothing is served), or the
-    /// env cannot be read now (wants recovery, or down until it reopens: [`crate::recover`]), or a range starts below the floor of the finalized slot
-    /// index (what cl-chain has not indexed yet).
+    /// env cannot be read now (wants recovery, or down until it reopens: [`crate::recover`]), or a
+    /// slot, or the start of a range, is below the floor of the finalized slot index (what cl-chain
+    /// has not indexed yet).
     #[error("store unavailable")]
     Unavailable,
     /// No such block in the snapshot, none on the stamp's chain at that slot, or no stored
@@ -267,7 +268,7 @@ impl Reader {
 
     /// One read transaction: `f` runs in it, and the deadline is checked when it opens and
     /// again, with the transaction still open, before `f`'s value is returned.
-    fn view<T>(
+    pub(crate) fn view<T>(
         &self,
         deadline: &Deadline,
         f: impl FnOnce(&Snapshot<'_>) -> Result<T, ReadError>,
@@ -444,23 +445,21 @@ impl Snapshot<'_> {
     }
 
     /// The stamp's canonical block at `slot`: the one on the walk down from its head; at or
-    /// below its finalized slot the index's, or below the index's floor the one on the walk
-    /// down from its finalized block. `None` for a skipped slot, a slot above the head and one
-    /// below what is stored.
+    /// below its finalized slot the index's, or below the index's floor
+    /// [`ReadError::Unavailable`]. `None` for a skipped slot, a slot above the head and one below
+    /// what is stored.
     pub(crate) fn canonical_at(&self, stamp: &Stamp, slot: u64) -> Result<Option<Root>, ReadError> {
         if slot > stamp.head_slot {
             return Ok(None);
         }
-        if slot <= stamp.finalized_slot && self.indexed(slot)? {
+        if slot <= stamp.finalized_slot {
+            if !self.indexed(slot)? {
+                return Err(ReadError::Unavailable);
+            }
             return Ok(finalized::root_at(&self.txn, slot)?);
         }
-        let from = if slot <= stamp.finalized_slot {
-            stamp.finalized_root
-        } else {
-            stamp.head_root
-        };
         let mut found = None;
-        self.walk(from, slot, |at, root, _| {
+        self.walk(stamp.head_root, slot, |at, root, _| {
             if at == slot {
                 found = Some(root);
                 return ControlFlow::Break(());
@@ -1269,7 +1268,7 @@ mod tests {
                 }
 
                 let start = head.stamp.finalized_slot.saturating_sub(63);
-                let range = reader.finalized_blocks(start, 128, &dl).unwrap();
+                let range = reader.finalized_rows(start, 128, &dl).unwrap();
                 assert_eq!(range.stamp, committed(range.stamp.head_seq));
                 let want: Vec<Block> = chain
                     .iter()
@@ -1277,7 +1276,12 @@ mod tests {
                     .filter(|b| b.slot <= range.stamp.finalized_slot)
                     .cloned()
                     .collect();
-                assert_eq!(range.value, want, "range from {start} at {:?}", range.stamp);
+                let got: Vec<Block> = range
+                    .value
+                    .iter()
+                    .map(|row| reader.finalized_block(*row, &dl).unwrap())
+                    .collect();
+                assert_eq!(got, want, "range from {start} at {:?}", range.stamp);
                 reads += 1;
             }
         });
@@ -1324,7 +1328,7 @@ mod tests {
         }
         assert_eq!(reader.head(&dl), Err(ReadError::Unavailable));
         assert_eq!(
-            reader.finalized_blocks(0, 128, &dl),
+            reader.finalized_rows(0, 128, &dl),
             Err(ReadError::Unavailable)
         );
         let walk: Vec<_> = ParentWalk::new(Arc::new(reader), root, 8, dl).collect();

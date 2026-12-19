@@ -1815,6 +1815,28 @@ pub(super) mod by_range {
         }
     }
 
+    /// The walk from the head down to the start of a range has a budget of visits, whatever the
+    /// count. One visit short of it, the answer is an overload: cl-p2p makes `2: ServerError` of it
+    /// (its `chain_error_codes_map`). `ResourceUnavailable` would be `3`, for blocks that we hold.
+    #[test]
+    fn a_range_past_the_visit_budget_is_overloaded() {
+        let (_dir, env, ..) = seeded();
+        let visits = canonical(30, HEAD + 1).len();
+        let range = |visits| blocks::canonical_within(env.as_ref(), 30, 1, soon(), visits);
+        assert_eq!(slots(range(visits)), [30]);
+        let code = wire_code(&range(visits - 1).unwrap_err());
+        assert_eq!(code, ErrorCode::Overloaded);
+        assert_ne!(code, ErrorCode::ResourceUnavailable);
+    }
+
+    /// The code of the chunk that `refusal` ends an answer with.
+    pub(crate) fn wire_code(refusal: &Refusal) -> ErrorCode {
+        match refusal_chunk(refusal).unwrap().result {
+            Some(pb::response_chunk::Result::Error(e)) => ErrorCode::try_from(e.code).unwrap(),
+            other => panic!("not an error chunk: {other:?}"),
+        }
+    }
+
     #[test]
     fn an_answer_of_blocks_ends_at_its_budget() {
         // Two fit in one answer, and three do not.

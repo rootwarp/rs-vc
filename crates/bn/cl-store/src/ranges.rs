@@ -1,6 +1,9 @@
 //! Finalized ranges: blocks of a slot range at or below the stamp's finalized slot, and
 //! columns of a slot range at or below the column env's finalized-slot watermark. Each is one
-//! read transaction under the call's deadline.
+//! read transaction under the call's deadline. For the blocks, that one reads the index rows only
+//! ([`Reader::finalized_rows`]). Each block is then read in a transaction of its own
+//! ([`Reader::finalized_block`]), so an answer does not hold the 128 blocks of a range: a finalized
+//! block does not change, and nothing deletes it.
 //!
 //! The blocks are the stamp's finalized chain, found in the finalized slot index that cl-chain
 //! writes with the stamp that finalizes them ([`store_schema::finalized`]): a fork block the
@@ -41,6 +44,14 @@ pub struct FinalizedColumn {
     pub ssz: Vec<u8>,
 }
 
+/// Where the finalized slot index has a block of the stamp's finalized chain
+/// ([`Reader::finalized_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalizedRow {
+    pub(crate) slot: u64,
+    pub(crate) root: Root,
+}
+
 /// What the store holds at one requested root ([`Reader::blocks_by_root`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AtRoot {
@@ -53,39 +64,55 @@ pub enum AtRoot {
 }
 
 impl Reader {
-    /// The canonical blocks with a slot in `start..start + count` and at or below the stamp's
-    /// finalized slot, ascending; skipped slots have none.
+    /// The rows of the canonical blocks with a slot in `start..start + count` and at or below the
+    /// stamp's finalized slot, ascending; skipped slots have none. No block is copied.
     ///
     /// # Errors
     ///
     /// [`ReadError`]: [`ReadError::Unavailable`] too for a range that starts below the floor of
     /// the finalized slot index, before any block is read.
-    pub fn finalized_blocks(
+    pub fn finalized_rows(
         &self,
         start: u64,
         count: u64,
         deadline: &Deadline,
-    ) -> Result<Stamped<Vec<Block>>, ReadError> {
+    ) -> Result<Stamped<Vec<FinalizedRow>>, ReadError> {
         self.read(deadline, |snap, stamp| {
             let end = start
                 .saturating_add(count)
                 .min(stamp.finalized_slot.saturating_add(1));
-            let mut blocks = Vec::new();
+            let mut rows = Vec::new();
             if start < end {
                 if !snap.indexed(start)? {
                     return Err(ReadError::Unavailable);
                 }
-                snap.finalized_range(start, end, |slot, root, ssz| {
-                    blocks.push(Block {
-                        slot,
-                        root,
-                        ssz: ssz.to_vec(),
-                        finalized: true,
-                    });
+                snap.finalized_range(start, end, |slot, root, _| {
+                    rows.push(FinalizedRow { slot, root });
                     Ok(ControlFlow::Continue(()))
                 })?;
             }
-            Ok(blocks)
+            Ok(rows)
+        })
+    }
+
+    /// The block of `row`, in a read transaction of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError`]: [`ReadError::Internal`] if the block is not stored.
+    pub fn finalized_block(
+        &self,
+        row: FinalizedRow,
+        deadline: &Deadline,
+    ) -> Result<Block, ReadError> {
+        self.view(deadline, |snap| {
+            let stored = snap.stored(&row.root)?.ok_or(ReadError::Internal)?;
+            Ok(Block {
+                slot: stored.slot,
+                root: row.root,
+                ssz: stored.ssz.into_owned(),
+                finalized: true,
+            })
         })
     }
 

@@ -234,7 +234,8 @@ pub enum Refusal {
     /// `3: ResourceUnavailable`.
     #[error("unavailable: {0}")]
     Unavailable(String),
-    /// Too many reads at once: `ERROR_CODE_OVERLOADED`.
+    /// Too many reads at once, or a parent walk past [`MAX_WALK_VISITS`]: `ERROR_CODE_OVERLOADED`,
+    /// which cl-p2p answers `2: ServerError`.
     #[error("overloaded")]
     Overloaded,
     /// The store failed, or the read ran past its deadline: `2: ServerError`.
@@ -1460,7 +1461,7 @@ mod blocks;
 mod envelopes;
 mod status;
 
-pub use blocks::{canonical_blocks, unfinalized_blocks, BlockStore, StoredBlock};
+pub use blocks::{canonical_blocks, unfinalized_blocks, BlockStore, StoredBlock, MAX_WALK_VISITS};
 pub use envelopes::{full_envelopes, unfinalized_envelopes};
 pub use status::ViewStatus;
 

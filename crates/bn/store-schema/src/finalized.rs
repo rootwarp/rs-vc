@@ -2,19 +2,25 @@
 //! [`FINALIZED_INDEX_FROM_KEY`] up to the stamp's finalized slot, the root of the block of the
 //! stamp's finalized chain at that slot, if stored; a skipped slot has no row. The from slot is
 //! 0 once the index reaches the bottom of the stored chain (genesis, or a block whose parent is
-//! not stored: a checkpoint anchor). Only those rows prove anything: below the from slot (a
-//! part no backfill has reached yet, or all of it with no row) a reader refuses, never guesses.
+//! not stored: a checkpoint anchor) and holds no row of another chain below it. Only those rows
+//! prove anything: below the from slot (a part no backfill has reached yet, or all of it with no
+//! row) a reader refuses, never guesses.
 //!
 //! - [`txn::commit`](crate::txn::commit) writes it with every [`Update::New`] that moves the
 //!   finalized block, in the same transaction (`advance`): the new finalized block and its
 //!   parents down to the one before it. A store's first stamp indexes its chain down to its
 //!   bottom: only its own transaction's blocks, since nothing commits before it. A new
 //!   finalized block whose chain does not lead to the one before (no writer path does that)
-//!   raises the from slot to its own lowest row, so no row of the other chain is trusted.
+//!   raises the from slot to its own lowest row, so no row of the other chain is trusted. It
+//!   deletes none of them: they can be many.
 //! - [`backfill`] lowers the from slot by one bounded batch per write transaction: what the
-//!   writer runs after it opens a store the index came after (version 2).
+//!   writer runs after it opens a store the index came after (version 2). Each batch deletes the
+//!   rows of another chain in its own slots only.
 //! - [`indexed_from`], [`root_at`] and [`range`] read it (cl-store): a point lookup, and a range
 //!   in one seek and a row per block, at any depth below the finalized slot.
+//!
+//! Nothing deletes a finalized block today. A prune of `blocks` must raise the from slot above the
+//! blocks it deletes, in the same transaction: the rows below it would still read as indexed.
 //!
 //! [`Update::New`]: crate::txn::Update::New
 
@@ -31,8 +37,9 @@ use crate::{
     Error, Result,
 };
 
-/// Slots one [`backfill`] batch covers at most \[est\]: 8,192 (256 epochs of 32), so its write
-/// transaction reads and writes at most that many blocks and rows.
+/// Slots one [`backfill`] batch newly covers at most \[est\]: 8,192 (256 epochs of 32). Its write
+/// transaction deletes at most that many rows. It reads and writes at most one block and row more:
+/// a batch goes on from the lowest block that the index has already.
 pub const BACKFILL_BATCH: u64 = 8_192;
 
 /// The lowest slot the index covers without gaps, up to the stamp's finalized slot; `None`
@@ -83,8 +90,9 @@ pub fn range<T: ReadTxn, E: From<Error>>(
 /// Indexes `new`'s finalized block in `txn`, `stored` the stamp before it (`None` for a store's
 /// first): the block and its parents down to `stored`'s finalized block, whose own row stays
 /// (or is written, with no from row yet); else down to the bottom of the stored chain (from
-/// slot 0), or to a parent below `stored`'s finalized slot (from the lowest row written).
-/// Nothing if the finalized block did not move.
+/// slot 0, or from the lowest row written if the index has a row below it), or to a parent below
+/// `stored`'s finalized slot (from the lowest row written). Nothing if the finalized block did not
+/// move. It reads no block below `stored`'s finalized slot and deletes no row.
 pub(crate) fn advance(txn: &RwTxn<'_>, stored: Option<&Stamp>, new: &Stamp) -> Result<()> {
     let top = (new.finalized_slot, new.finalized_root);
     let old = stored.map(|stamp| (stamp.finalized_slot, stamp.finalized_root));
@@ -98,7 +106,7 @@ pub(crate) fn advance(txn: &RwTxn<'_>, stored: Option<&Stamp>, new: &Stamp) -> R
             put(txn, old)?;
             old.0
         }
-        (End::Bottom, ..) => bottom(txn, lowest)?,
+        (End::Bottom, ..) => bottom(txn, lowest, lowest)?,
         _ => lowest,
     };
     set_from(txn, from)
@@ -108,7 +116,8 @@ pub(crate) fn advance(txn: &RwTxn<'_>, stored: Option<&Stamp>, new: &Stamp) -> R
 /// finalized block, with no from row) by at most `batch` slots and never below `floor`, any row
 /// the batch's slots held before cleared first, and the from row written. The new from slot; or
 /// `None` with no batch due: no stamp yet, the from slot at `floor` or below (0 once the bottom
-/// of the stored chain is reached), or `batch` 0. Drop `txn` then: it holds no progress.
+/// of the stored chain is reached and no row is left below it), or `batch` 0. Drop `txn` then: it
+/// holds no progress.
 ///
 /// # Errors
 ///
@@ -136,7 +145,7 @@ pub fn backfill(txn: &RwTxn<'_>, floor: u64, batch: u64) -> Result<Option<u64>> 
     let (lowest, end) = index_down(txn, top, low, None)?;
     let new = match end {
         End::Below => low,
-        End::Joined | End::Bottom => bottom(txn, lowest)?,
+        End::Joined | End::Bottom => bottom(txn, lowest, low)?,
     };
     if from.is_some_and(|from| new >= from) {
         return Ok(None);
@@ -191,11 +200,14 @@ fn index_down(
     }
 }
 
-/// The from slot at the bottom of the stored chain, `lowest` its lowest row: 0, every row below
-/// `lowest` cleared (none of them is of this chain).
-fn bottom(txn: &RwTxn<'_>, lowest: u64) -> Result<u64> {
-    clear(txn, 0, lowest)?;
-    Ok(0)
+/// The from slot at the bottom of the stored chain, `lowest` its lowest row: 0, or `covered` while
+/// the index has a row below `lowest`. Such a row is of another chain, and [`backfill`] clears it
+/// when it comes to its slot.
+fn bottom(txn: &RwTxn<'_>, lowest: u64, covered: u64) -> Result<u64> {
+    let table = txn.open_table(Some(FINALIZED_SLOTS))?;
+    let first = txn.cursor(&table)?.first::<[u8; 8], ()>()?;
+    let stale = first.is_some_and(|(slot, ())| u64::from_be_bytes(slot) < lowest);
+    Ok(if stale { covered } else { 0 })
 }
 
 /// Deletes the rows of `low..high`.

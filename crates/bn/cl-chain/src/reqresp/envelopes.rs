@@ -5,7 +5,9 @@
 //! ([`crate::core::publish::ChainView`]): the parent walk down from its block. A block is FULL if the next block builds
 //! on its payload, and the head block if its node is FULL. A FULL block can have no row: the disk
 //! budget refused it. The answer ends before such a block: past it, it would look like a block with
-//! no payload. A walk that does not come down to the start of the range is `Unavailable`.
+//! no payload. A walk that does not come down to the start of the range is `Unavailable`. One that
+//! needs more than [`MAX_WALK_VISITS`] blocks is `Overloaded`, so `2: ServerError` for the peer and
+//! never `3: ResourceUnavailable`.
 //!
 //! **By root** ([`unfinalized_envelopes`]). The stored envelopes of the blocks above the stamp's
 //! finalized slot, on any branch. The core deletes a row whose payload the EL finds INVALID later
@@ -14,7 +16,7 @@
 //! Each is one read transaction, holds at most [`super::DEFAULT_MAX_RESPONSE_BYTES`] (but at least
 //! one envelope), and stops at its deadline.
 
-use super::blocks::{in_time, Answer, BlockStore, StoredBlock};
+use super::blocks::{in_time, visit, Answer, BlockStore, StoredBlock, MAX_WALK_VISITS};
 use super::{Refusal, MAX_REQUEST_BLOCKS_DENEB};
 use std::ops::ControlFlow;
 use std::time::Instant;
@@ -28,13 +30,26 @@ use store_schema::{blocks, envelopes};
 /// # Errors
 ///
 /// [`Refusal::Invalid`] for a `count` over 128; [`Refusal::Unavailable`] if the stored chain does not
-/// come down to `start`; [`Refusal::Store`] for a failed read or one past `deadline`.
+/// come down to `start`; [`Refusal::Overloaded`] if the walk to `start` visits more than
+/// [`MAX_WALK_VISITS`] blocks; [`Refusal::Store`] for a failed read or one past `deadline`.
 pub fn full_envelopes(
+    store: &dyn BlockStore,
+    head: (Root, bool),
+    gloas_from: u64,
+    range: (u64, u64),
+    deadline: Instant,
+) -> Result<(Vec<StoredBlock>, u64), Refusal> {
+    full_within(store, head, gloas_from, range, deadline, MAX_WALK_VISITS)
+}
+
+/// [`full_envelopes`], with a walk of at most `visits` blocks.
+fn full_within(
     store: &dyn BlockStore,
     (head, head_is_full): (Root, bool),
     gloas_from: u64,
     (start, count): (u64, u64),
     deadline: Instant,
+    mut visits: usize,
 ) -> Result<(Vec<StoredBlock>, u64), Refusal> {
     if count > MAX_REQUEST_BLOCKS_DENEB as u64 {
         return Err(Refusal::Invalid(format!("count {count} is over 128")));
@@ -46,6 +61,7 @@ pub fn full_envelopes(
     let mut builds_on = None;
     blocks::walk(&txn, head, 0, |slot, root, ssz| {
         in_time(deadline)?;
+        visit(&mut visits)?;
         if slot < low {
             covered = true;
             return Ok(ControlFlow::Break(()));

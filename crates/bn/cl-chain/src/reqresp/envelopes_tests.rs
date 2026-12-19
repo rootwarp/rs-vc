@@ -5,7 +5,7 @@ use crate::core::publish::ChainView;
 use crate::core::Head;
 use crate::persist::durable::PayloadStatus;
 use crate::persist::envelopes::envelope_of;
-use crate::reqresp::tests::by_range::{digest, link, schedule, server};
+use crate::reqresp::tests::by_range::{digest, link, schedule, server, wire_code};
 use crate::reqresp::{DEFAULT_MAX_READS, MAX_ENVELOPE_ANSWERS};
 use consensus_types::common::Fork;
 use consensus_types::gloas::Checkpoint;
@@ -184,6 +184,23 @@ fn a_range_below_the_stored_chain_is_unavailable() {
         matches!(refused, Err(Refusal::Unavailable(_))),
         "{refused:?}"
     );
+}
+
+/// The walk from the head down to the start of a range has a budget of visits: the blocks at 40, 38,
+/// 36 and 35 here. One visit short of it, the answer is an overload and not `ResourceUnavailable`,
+/// which the peer would get as `3`.
+#[test]
+fn a_range_past_the_visit_budget_is_overloaded() {
+    let chain = Chain::new(None, 0);
+    let (env, head) = (chain.env.as_ref(), (chain.root(HEAD), true));
+    let range = |visits| {
+        let answer = full_within(env, head, GLOAS, (35, 2), soon(), visits);
+        answer.map(|(rows, next)| (chain.slots(&rows), next))
+    };
+    assert_eq!(range(4), Ok((vec![36], 37)));
+    let code = wire_code(&range(3).unwrap_err());
+    assert_eq!(code, ErrorCode::Overloaded);
+    assert_ne!(code, ErrorCode::ResourceUnavailable);
 }
 
 #[test]
