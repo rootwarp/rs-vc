@@ -343,8 +343,8 @@ async fn km2_window_elapsed_prunes_own_cancel_token() {
     assert!(!vm.is_enabled(&pubkey));
 
     tokio::time::advance(window + Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
+    // The paused clock stands still during the blocking work of the enable task.
+    tokio::time::sleep(Duration::from_millis(1)).await;
 
     assert!(vm.is_enabled(&pubkey), "validator enabled after window elapses");
     assert!(
@@ -377,8 +377,8 @@ async fn km2_stale_timer_cannot_enable_after_displacement() {
     assert!(!vm.is_enabled(&pubkey));
     assert!(!monitor.is_doppelganger_safe(&pubkey));
 
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
+    // The paused clock stands still during the blocking work of the enable task.
+    tokio::time::sleep(Duration::from_millis(1)).await;
 
     assert!(!vm.is_enabled(&pubkey), "Finding 1: stale task must not enable a displaced key",);
     assert!(

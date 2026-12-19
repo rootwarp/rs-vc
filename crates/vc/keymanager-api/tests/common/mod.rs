@@ -638,7 +638,8 @@ impl TestApp {
             body_limit: self.body_limit,
             allow_insecure_remote_signer: self.allow_insecure_remote_signer,
             attesting_enabled: self.attesting_enabled.clone(),
-            doppelganger_window: Duration::ZERO,
+            // The enable task must not end a hold while a test looks at it.
+            doppelganger_window: Duration::from_secs(3600),
         }
     }
 

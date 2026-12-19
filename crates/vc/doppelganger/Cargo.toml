@@ -25,6 +25,8 @@ slashing = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 parking_lot = { workspace = true }
+# The clock that goes on while the computer sleeps, without unsafe code.
+rustix = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

@@ -223,12 +223,25 @@ pub async fn import_keystores(
                     // again, so epoch 0 and slashing history cannot skip the
                     // window. The sidecar is removed only after this process
                     // observes the forward window to Safe.
-                    if let Err(e) = state.doppelganger.on_import(pubkey, ImportKind::Local) {
-                        error!(
-                            pubkey = %TruncatedPubkey::new(&pubkey_hex),
-                            error = %e,
-                            "imported key stays disabled; validators file update failed and a retry is a duplicate"
-                        );
+                    // It waits for a lock and writes a file, so it runs on the
+                    // blocking pool. It runs to its end after a disconnect, so
+                    // it also logs its error there.
+                    let doppelganger = Arc::clone(&state.doppelganger);
+                    let span = tracing::Span::current();
+                    let armed = tokio::task::spawn_blocking(move || {
+                        span.in_scope(|| {
+                            doppelganger
+                                .on_import(pubkey, ImportKind::Local)
+                                .inspect_err(|e| log_key_stays_disabled(&pubkey, e))
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        let failure = task_failure("keystore import lifecycle", &e);
+                        log_key_stays_disabled(&pubkey, &failure);
+                        Err(failure)
+                    });
+                    if armed.is_err() {
                         results.push(ImportKeystoreResult {
                             status: ImportStatus::Error,
                             message: "imported key stays disabled; validators file update failed and a retry is a duplicate".into(),
@@ -1197,6 +1210,15 @@ async fn run_key_set_call<T: Send + 'static>(
         out
     })
     .await
+}
+
+/// Log that the lifecycle step of a keystore import failed.
+fn log_key_stays_disabled(pubkey: &Pubkey, error: &str) {
+    error!(
+        pubkey = %TruncatedPubkey::new(&format!("0x{}", hex::encode(pubkey))),
+        error = %error,
+        "imported key stays disabled; validators file update failed and a retry is a duplicate"
+    );
 }
 
 /// `"<what> task <id> <kind>"` for a blocking task that did not finish, where

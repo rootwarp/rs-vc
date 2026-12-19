@@ -121,10 +121,19 @@ struct RemoteAndKeystore {
     pubkey_map: PubkeyMap,
     store: Arc<ValidatorStore>,
     keystore_dir: TempDir,
-    _validators_dir: TempDir,
+    validators_dir: TempDir,
 }
 
 fn remote_and_keystore_fixture() -> RemoteAndKeystore {
+    remote_and_keystore_fixture_with(doppelganger::MemoryWindowRecord {
+        complete: Some(Vec::new()),
+        ..Default::default()
+    })
+}
+
+fn remote_and_keystore_fixture_with(
+    record: impl doppelganger::WindowRecord + 'static,
+) -> RemoteAndKeystore {
     let composite = create_empty_composite_signer();
     let pubkey_map = create_pubkey_map();
     let (key_gen_tx, _) = watch::channel(0u64);
@@ -132,7 +141,9 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
     let reader: Arc<dyn slashing::SlashingDbReader> =
         Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
     // Two closed not-live epochs take an imported key to `Safe`.
-    let machine = Arc::new(ForwardWindowMachine::new(reader, 1, [0x11; 32]));
+    let machine = Arc::new(
+        ForwardWindowMachine::new(reader, 1, [0x11; 32]).with_window_record(Arc::new(record)),
+    );
 
     let keystore_dir = TempDir::new().unwrap();
     let validators_dir = TempDir::new().unwrap();
@@ -208,7 +219,7 @@ fn remote_and_keystore_fixture() -> RemoteAndKeystore {
         pubkey_map,
         store,
         keystore_dir,
-        _validators_dir: validators_dir,
+        validators_dir,
     }
 }
 
@@ -248,6 +259,7 @@ mod grpc_delete;
 mod import_budget;
 mod import_window;
 mod keystore;
+mod late_release;
 mod misc_adapters;
 mod pubkey_map;
 mod quiesce;

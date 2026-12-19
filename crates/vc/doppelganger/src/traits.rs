@@ -20,9 +20,26 @@ pub trait WindowRecord: Send + Sync {
     /// takes, so a forgotten key cannot come back.
     fn save(&self, current_epoch: Epoch, completed: &dyn Fn() -> Vec<String>);
 
-    /// Remove one key from the record before this returns.
-    fn forget(&self, pubkey_hex: &str);
+    /// Remove one key from the record before this returns. `false` when the
+    /// removal failed, so a restart can still read the key in the record.
+    fn forget(&self, pubkey_hex: &str) -> bool;
 }
+
+/// [`crate::ForwardWindowMachine::forget_for_import`] could not take a key out
+/// of the [`WindowRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyStaysInWindowRecord;
+
+impl std::fmt::Display for KeyStaysInWindowRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the key cannot leave the record of completed doppelganger windows, so a later start \
+             could skip its window; make the record writable or remove it, then import the key again",
+        )
+    }
+}
+
+impl std::error::Error for KeyStaysInWindowRecord {}
 
 /// A [`WindowRecord`] in memory, for tests.
 #[cfg(any(test, feature = "test-utils"))]
@@ -35,6 +52,8 @@ pub struct MemoryWindowRecord {
     pub saved: parking_lot::Mutex<Option<(Epoch, Vec<String>)>>,
     /// Each call of [`WindowRecord::forget`].
     pub forgotten: parking_lot::Mutex<Vec<String>>,
+    /// Each [`WindowRecord::forget`] fails.
+    pub forget_fails: bool,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -47,8 +66,9 @@ impl WindowRecord for MemoryWindowRecord {
         *self.saved.lock() = Some((current_epoch, completed()));
     }
 
-    fn forget(&self, pubkey_hex: &str) {
+    fn forget(&self, pubkey_hex: &str) -> bool {
         self.forgotten.lock().push(pubkey_hex.to_string());
+        !self.forget_fails
     }
 }
 

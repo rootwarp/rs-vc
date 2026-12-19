@@ -25,7 +25,8 @@ use crate::enablement::SigningEnablement;
 use crate::marker_file::{self, MarkerFile};
 use crate::restart_skip::should_skip_restart_monitoring;
 use crate::state::{ForwardWindowStatus, PendingKey, ValidatorState};
-use crate::traits::{ValidatorLivenessData, WindowRecord};
+use crate::traits::{KeyStaysInWindowRecord, ValidatorLivenessData, WindowRecord};
+use crate::window_clock::{ClockReading, WindowAge};
 use crate::CLOSED_EPOCH_SLOT;
 
 /// One epoch's liveness answer, collected before the machine changes state.
@@ -76,6 +77,10 @@ type LatchHook = Arc<dyn Fn() + Send + Sync>;
 /// Invoked under the states lock with the `is_signing_enabled` decision.
 type AdmissionHook = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Reads the clocks that measure the age of a completed window. `None` when a
+/// clock cannot be read.
+type WindowClock = Arc<dyn Fn() -> Option<ClockReading> + Send + Sync>;
+
 /// Per-key status and the process-wide detection latch.
 ///
 /// Both live under [`ForwardWindowMachine`]'s states mutex. The latch is set in
@@ -101,6 +106,13 @@ struct MachineStates {
     /// [`ForwardWindowMachine::save_completed_windows`] found without the right
     /// to sign leaves it.
     window_complete: HashSet<String>,
+    /// When the window of a key completed in this process. A key that is `Safe`
+    /// without a window in this process has no entry. A window whose end the
+    /// clock could not give has none either.
+    window_completed_at: HashMap<String, ClockReading>,
+    /// How many [`ForwardWindowMachine::release_hold`] calls run for a key.
+    /// While one runs, the key cannot sign and no save records its window.
+    releasing_hold: HashMap<String, usize>,
 }
 
 impl MachineStates {
@@ -112,6 +124,8 @@ impl MachineStates {
             force_window_keys: HashSet::new(),
             force_window_owed: false,
             window_complete: HashSet::new(),
+            window_completed_at: HashMap::new(),
+            releasing_hold: HashMap::new(),
         }
     }
 }
@@ -139,6 +153,8 @@ pub struct ForwardWindowMachine {
     /// process. A rename also requires the directory fsync. Never inferred
     /// from a later read. The next process still reads the files at boot.
     detection_persisted: AtomicBool,
+    /// [`ClockReading::now`], except in a test.
+    window_clock: WindowClock,
     /// Called under the states lock when the latch is stored. Must not re-enter
     /// the machine or block. Test builds only.
     #[cfg(any(test, feature = "test-utils"))]
@@ -171,6 +187,7 @@ impl ForwardWindowMachine {
             force_window_path: None,
             window_record: None,
             detection_persisted: AtomicBool::new(false),
+            window_clock: Arc::new(ClockReading::now),
             #[cfg(any(test, feature = "test-utils"))]
             latch_hook: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
@@ -301,6 +318,21 @@ impl ForwardWindowMachine {
         self
     }
 
+    /// Measure the age of a completed window with `clock`. `None` is a failed
+    /// read.
+    ///
+    /// `clock` runs under the states lock. It must not call back into this
+    /// machine and must not block.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn with_window_clock(
+        mut self,
+        clock: Arc<dyn Fn() -> Option<ClockReading> + Send + Sync>,
+    ) -> Self {
+        self.window_clock = clock;
+        self
+    }
+
     /// Save the keys that completed a window to the [`WindowRecord`], with
     /// `current_epoch` as the last epoch in which this process had the right to
     /// sign for them.
@@ -320,8 +352,14 @@ impl ForwardWindowMachine {
 
     /// Pubkey hexes of the completed windows, sorted. This drops each key that
     /// `may_sign` refuses. It does not call `may_sign` under the states lock.
+    /// A key whose hold is being released stays out until its age was checked.
     fn completed_windows(&self, may_sign: &dyn Fn(&str) -> bool) -> Vec<String> {
-        let complete: Vec<String> = self.states.lock().window_complete.iter().cloned().collect();
+        let complete: Vec<String> = {
+            let states = self.states.lock();
+            let releasing = &states.releasing_hold;
+            let complete = states.window_complete.iter();
+            complete.filter(|pubkey_hex| !releasing.contains_key(*pubkey_hex)).cloned().collect()
+        };
         let (mut kept, refused): (Vec<String>, Vec<String>) =
             complete.into_iter().partition(|pubkey_hex| may_sign(pubkey_hex));
         if !refused.is_empty() {
@@ -507,6 +545,23 @@ impl ForwardWindowMachine {
         );
     }
 
+    /// Take `pubkey` out of the [`WindowRecord`] before an import loads the key.
+    ///
+    /// An import calls this before its first change, and it must not load the
+    /// key on an error. The record can then still name the key, so a later
+    /// start could skip the window. After a success, the key comes back into
+    /// the record only after a window of this process.
+    pub fn forget_for_import(
+        &self,
+        pubkey: &crypto::PublicKey,
+    ) -> Result<(), KeyStaysInWindowRecord> {
+        if self.forget_window(&hex::encode(pubkey.to_bytes())) {
+            Ok(())
+        } else {
+            Err(KeyStaysInWindowRecord)
+        }
+    }
+
     /// Register a **keymanager-imported** (or dynamically discovered) key.
     ///
     /// Unlike [`Self::register`], this path **never** applies:
@@ -529,7 +584,10 @@ impl ForwardWindowMachine {
     /// [`Self::with_force_window_path`].
     ///
     /// A new registration removes the key from the [`WindowRecord`] before it
-    /// returns. An earlier window says nothing about a key that was away.
+    /// returns. An earlier window says nothing about a key that was away. A
+    /// failed removal is only logged here: an import calls
+    /// [`Self::forget_for_import`] first, and an unfinished import at boot is
+    /// strict again at each start until its window completes.
     pub fn register_for_import(&self, pubkey: &crypto::PublicKey, current_epoch: Epoch) {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let mut states = self.states.lock();
@@ -556,16 +614,106 @@ impl ForwardWindowMachine {
         self.forget_window(&pubkey_hex);
     }
 
+    /// Run `release`, the write that ends the import hold of `pubkey`, and give
+    /// the key a new window when the release came too late.
+    ///
+    /// `release` returns `Ok(true)` when the hold ended. The release is too
+    /// late when the key is `Safe` and its window completed more than
+    /// [`crate::MAX_HOLD_RELEASE_DELAY`] ago: nothing looked for another client
+    /// since then. The time that the computer sleeps counts. An age that cannot
+    /// be known is too late, also for a key that is `Safe` without a window in
+    /// this process. So is a wall clock that moved further than that limit, or
+    /// back. `current_epoch` is read after `release`, and the new window starts
+    /// as in [`Self::register_for_import`].
+    ///
+    /// The key cannot sign from before `release` starts until its age is
+    /// checked. Thus the key does not sign between the end of the hold and the
+    /// start of the new window, also when `release` takes a long time. `release`
+    /// runs without the states lock and can write a file.
+    ///
+    /// A crash at any step leaves the key held, or without an entry in the
+    /// [`WindowRecord`], so the next start gives it a window:
+    ///
+    /// 1. The key is blocked. From here no save records it.
+    /// 2. The key leaves the record. This waits for a save that started before
+    ///    step 1. When the removal fails, `release` does not run and the result
+    ///    is `Ok(false)`: the hold stays, and the caller tries again.
+    /// 3. `release` runs.
+    /// 4. The age is checked, and the block ends in the same critical section.
+    ///
+    /// When the hold did not end, the window does not change.
+    pub fn release_hold<E>(
+        &self,
+        pubkey: &crypto::PublicKey,
+        current_epoch: &dyn Fn() -> Epoch,
+        release: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let pubkey_hex = hex::encode(pubkey.to_bytes());
+        *self.states.lock().releasing_hold.entry(pubkey_hex.clone()).or_default() += 1;
+        let released = if self.forget_window(&pubkey_hex) {
+            release()
+        } else {
+            tracing::error!(
+                pubkey = %observability::logging::TruncatedPubkey::new(&pubkey_hex),
+                "doppelganger: the import hold stays, because the key cannot leave the \
+                 record of completed windows"
+            );
+            Ok(false)
+        };
+        let next_check_epoch = current_epoch().saturating_add(1);
+
+        let mut states = self.states.lock();
+        let late_age = if matches!(released, Ok(true)) {
+            self.too_long_safe(&states, &pubkey_hex)
+        } else {
+            None
+        };
+        if late_age.is_some() {
+            let remaining = self.initial_remaining();
+            Self::insert_pending(&mut states, pubkey_hex.clone(), next_check_epoch, remaining);
+            states.window_complete.remove(&pubkey_hex);
+            states.window_completed_at.remove(&pubkey_hex);
+        }
+        if let Some(running) = states.releasing_hold.get_mut(&pubkey_hex) {
+            *running -= 1;
+            if *running == 0 {
+                states.releasing_hold.remove(&pubkey_hex);
+            }
+        }
+        drop(states);
+
+        if let Some(window_age) = late_age {
+            tracing::warn!(
+                pubkey = %observability::logging::TruncatedPubkey::new(&pubkey_hex),
+                %window_age,
+                next_check_epoch,
+                "doppelganger: the import hold ended long after the window of the key; \
+                 the key runs a new window before it signs"
+            );
+        }
+        released
+    }
+
+    /// The age of the window of a `Safe` key, when that age is too long.
+    fn too_long_safe(&self, states: &MachineStates, pubkey_hex: &str) -> Option<WindowAge> {
+        if !matches!(states.by_pubkey.get(pubkey_hex), Some(ValidatorState::Safe)) {
+            return None;
+        }
+        let completed_at = states.window_completed_at.get(pubkey_hex).copied();
+        let age = WindowAge::between(completed_at, (self.window_clock)());
+        age.is_too_long().then_some(age)
+    }
+
     /// Remove `pubkey_hex` from the [`WindowRecord`]. The caller holds no
     /// states lock: the record can write a file.
     ///
-    /// The caller first removed the key from `window_complete`. Thus a save
-    /// that runs at the same time either reads the set without the key, or
-    /// finishes before this removal.
-    fn forget_window(&self, pubkey_hex: &str) {
-        if let Some(record) = &self.window_record {
-            record.forget(pubkey_hex);
-        }
+    /// The caller first removed the key from `window_complete`, or put it in
+    /// `releasing_hold`. Thus a save that runs at the same time either leaves the
+    /// key out, or finishes before this removal.
+    ///
+    /// `false` when the record can still name the key.
+    fn forget_window(&self, pubkey_hex: &str) -> bool {
+        self.window_record.as_ref().is_none_or(|record| record.forget(pubkey_hex))
     }
 
     /// Snapshot every registered validator's status. Does not open the gate.
@@ -691,7 +839,7 @@ impl ForwardWindowMachine {
             states.window_skip_blocked = true;
             Self::fire_latch_hook(&latch_hook);
         }
-        let clear_force = Self::settle_finished_keys(&mut states, &finished, window_completed);
+        let clear_force = self.settle_finished_keys(&mut states, &finished, window_completed);
         drop(states);
         if clear_force {
             self.consume_force_window();
@@ -877,7 +1025,7 @@ impl ForwardWindowMachine {
             states.window_skip_blocked = true;
             Self::fire_latch_hook(&latch_hook);
         }
-        let clear_force = Self::settle_finished_keys(&mut states, &finished, window_completed);
+        let clear_force = self.settle_finished_keys(&mut states, &finished, window_completed);
         drop(states);
         if clear_force {
             self.consume_force_window();
@@ -907,6 +1055,7 @@ impl ForwardWindowMachine {
         let monitored = states.by_pubkey.remove(&pubkey_hex).is_some();
         states.force_window_keys.remove(&pubkey_hex);
         states.window_complete.remove(&pubkey_hex);
+        states.window_completed_at.remove(&pubkey_hex);
         drop(states);
         // A DELETE cancels two times, and the second time under the lifecycle
         // lock. Only the first one can write.
@@ -919,6 +1068,7 @@ impl ForwardWindowMachine {
     /// force-window set. `true` when that set is now empty and the file may be
     /// removed.
     fn settle_finished_keys(
+        &self,
         states: &mut MachineStates,
         finished: &[String],
         window_completed: bool,
@@ -926,6 +1076,10 @@ impl ForwardWindowMachine {
         for key in finished {
             states.force_window_keys.remove(key);
             states.window_complete.insert(key.clone());
+            match (self.window_clock)() {
+                Some(now) => states.window_completed_at.insert(key.clone(), now),
+                None => states.window_completed_at.remove(key),
+            };
         }
         window_completed
             && states.force_window_owed
@@ -958,7 +1112,8 @@ impl SigningEnablement for ForwardWindowMachine {
     ///
     /// The latch is read first, under the same states lock as the per-key status.
     /// While it is set, every key returns `false`, including keys that are still
-    /// `Safe`. `Pending`, `Detected`, and `Unmonitored` also return `false`.
+    /// `Safe`. `Pending`, `Detected`, and `Unmonitored` also return `false`, and
+    /// so does a key whose hold [`Self::release_hold`] is releasing.
     ///
     /// A check that runs after the latch was stored is refused. A non-slashable
     /// sign whose check already returned `true` may finish. A slashable sign
@@ -968,6 +1123,7 @@ impl SigningEnablement for ForwardWindowMachine {
         let admission = self.admission_hook_snapshot();
         let states = self.states.lock();
         let enabled = !states.detected_latch
+            && !states.releasing_hold.contains_key(&pubkey_hex)
             && matches!(states.by_pubkey.get(&pubkey_hex), Some(ValidatorState::Safe));
         if let Some(hook) = admission {
             hook(enabled);
@@ -987,7 +1143,9 @@ impl SigningEnablement for ForwardWindowMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemoryWindowRecord;
+    use std::time::Duration;
+
+    use crate::{MemoryWindowRecord, MAX_HOLD_RELEASE_DELAY};
 
     thread_local! {
         /// The next [`sync_parent_dir`] on this thread fsyncs this handle in
@@ -1452,6 +1610,280 @@ mod tests {
 
         machine.register_for_import(&key, 100);
         assert_eq!(*record.forgotten.lock(), vec![hex_of(&key), hex_of(&key)]);
+    }
+
+    /// The clocks of a test. `None` is a failed read.
+    type TestClock = Arc<parking_lot::Mutex<Option<ClockReading>>>;
+
+    /// A machine with clocks that the test moves.
+    fn machine_with_clock() -> (ForwardWindowMachine, TestClock) {
+        let clock: TestClock = Arc::new(parking_lot::Mutex::new(Some(ClockReading {
+            monotonic: Duration::from_secs(1_000_000),
+            wall: Duration::from_secs(1_800_000_000),
+        })));
+        let read = Arc::clone(&clock);
+        (machine().with_window_clock(Arc::new(move || *read.lock())), clock)
+    }
+
+    /// Move both clocks. A sleep of the computer looks the same.
+    fn pass(clock: &TestClock, time: Duration) {
+        let mut clock = clock.lock();
+        let now = clock.as_mut().expect("the clock works");
+        now.monotonic += time;
+        now.wall += time;
+    }
+
+    /// End the hold of `key` at `epoch`. The key must not sign during the write.
+    fn end_hold(machine: &ForwardWindowMachine, key: &crypto::PublicKey, epoch: Epoch) {
+        let released = machine.release_hold(key, &|| epoch, || {
+            assert!(!machine.is_signing_enabled(key), "the key must not sign during the release");
+            Ok::<_, String>(true)
+        });
+        assert_eq!(released, Ok(true));
+    }
+
+    /// #1824: the key waits for a full new window, and that window opens the
+    /// gate again.
+    #[test]
+    fn a_hold_that_ends_long_after_the_window_starts_a_new_window() {
+        let (machine, clock) = machine_with_clock();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        complete_window(&machine, &key, 10);
+        pass(&clock, MAX_HOLD_RELEASE_DELAY + Duration::from_millis(1));
+
+        end_hold(&machine, &key, 20);
+        assert_eq!(
+            machine.pending_keys(),
+            [PendingKey { pubkey_hex: hex_of(&key), next_check_epoch: 21 }]
+        );
+        assert!(!machine.is_signing_enabled(&key));
+        for (current, safe) in [(21, false), (22, false), (23, true)] {
+            let _ = machine.apply_liveness_tick(
+                &not_live_tick(&key, current),
+                current,
+                CLOSED_EPOCH_SLOT,
+            );
+            assert_eq!(machine.is_signing_enabled(&key), safe, "epoch {current}");
+        }
+    }
+
+    /// A hold that ends in the normal course ends before the window. A short
+    /// delay after the window is permitted too.
+    #[test]
+    fn a_hold_that_ends_on_time_starts_no_second_window() {
+        let (machine, clock) = machine_with_clock();
+        let (before, after) = (pubkey(), pubkey());
+        for key in [&before, &after] {
+            machine.register_for_import(key, 10);
+        }
+        end_hold(&machine, &before, 12);
+        assert!(!machine.is_signing_enabled(&before), "the first window still runs");
+        assert!(machine.pending_keys().iter().all(|key| key.next_check_epoch == 11));
+        complete_window(&machine, &before, 10);
+        assert!(machine.is_signing_enabled(&before));
+
+        complete_window(&machine, &after, 10);
+        pass(&clock, MAX_HOLD_RELEASE_DELAY);
+        end_hold(&machine, &after, 14);
+        assert!(machine.is_signing_enabled(&after), "the limit itself is not too late");
+    }
+
+    /// The write starts before the window ends and returns long after it.
+    #[test]
+    fn a_release_write_that_outlasts_the_window_starts_a_new_window() {
+        let (machine, clock) = machine_with_clock();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        let released = machine.release_hold(&key, &|| 20, || {
+            complete_window(&machine, &key, 10);
+            pass(&clock, MAX_HOLD_RELEASE_DELAY * 2);
+            Ok::<_, String>(true)
+        });
+        assert_eq!(released, Ok(true));
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Pending);
+    }
+
+    /// A failed write and an early wake leave the hold in place, so the store
+    /// still keeps the key from its duties. The next release checks the age.
+    #[test]
+    fn a_hold_that_did_not_end_keeps_the_window() {
+        let (machine, clock) = machine_with_clock();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        complete_window(&machine, &key, 10);
+        pass(&clock, MAX_HOLD_RELEASE_DELAY * 2);
+        for refused in [Err("disk full"), Ok(false)] {
+            assert_eq!(machine.release_hold(&key, &|| 20, || refused), refused);
+            assert_eq!(machine.status(&key), ForwardWindowStatus::Safe, "{refused:?}");
+            assert!(machine.is_signing_enabled(&key), "{refused:?}: the release block must end");
+        }
+        end_hold(&machine, &key, 20);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Pending);
+    }
+
+    /// #1824 review: the computer sleeps for two hours between the end of the
+    /// window and the release, and another client can sign in that time. The
+    /// warning names the age.
+    #[tracing_test::traced_test]
+    #[test]
+    fn a_sleep_of_two_hours_before_the_release_starts_a_new_window() {
+        let (machine, clock) = machine_with_clock();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        complete_window(&machine, &key, 10);
+        pass(&clock, Duration::from_secs(10));
+        pass(&clock, Duration::from_secs(2 * 60 * 60));
+        end_hold(&machine, &key, 20);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Pending);
+        assert!(logs_contain("window_age=7210s (wall clock: 7210s)"));
+    }
+
+    /// The clock can fail when the window ends, or at the release. There is no
+    /// other clock to use, so each one starts a new window.
+    #[tracing_test::traced_test]
+    #[test]
+    fn a_clock_that_cannot_be_read_starts_a_new_window() {
+        for fails_at_the_end_of_the_window in [true, false] {
+            let (machine, clock) = machine_with_clock();
+            let key = pubkey();
+            let works = *clock.lock();
+            machine.register_for_import(&key, 10);
+            *clock.lock() = if fails_at_the_end_of_the_window { None } else { works };
+            complete_window(&machine, &key, 10);
+            *clock.lock() = if fails_at_the_end_of_the_window { works } else { None };
+            end_hold(&machine, &key, 20);
+            assert_eq!(
+                machine.status(&key),
+                ForwardWindowStatus::Pending,
+                "fails at the end of the window: {fails_at_the_end_of_the_window}"
+            );
+        }
+        assert!(logs_contain("window_age=not known"));
+    }
+
+    /// Two releases of one key overlap. The end of the first one must not open
+    /// the gate for the second one.
+    #[test]
+    fn the_block_lasts_until_the_last_release_of_the_key_ends() {
+        let (machine, _clock) = machine_with_clock();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        complete_window(&machine, &key, 10);
+        let released = machine.release_hold(&key, &|| 14, || {
+            assert_eq!(machine.release_hold(&key, &|| 14, || Ok::<_, String>(false)), Ok(false));
+            assert!(!machine.is_signing_enabled(&key), "the outer release still runs");
+            Ok::<_, String>(true)
+        });
+        assert_eq!(released, Ok(true));
+        assert!(machine.is_signing_enabled(&key));
+        assert!(machine.states.lock().releasing_hold.is_empty());
+    }
+
+    /// #1824 review: the store already enables the key, and the age is not
+    /// checked. A save at this moment must not record the key, because a crash
+    /// would then skip the new window. Another key stays in the record.
+    #[test]
+    fn a_save_during_the_release_leaves_the_key_out() {
+        let record = record_naming(&[]);
+        let (machine, clock) = machine_with_clock();
+        let machine = machine.with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+        let (key, other) = (pubkey(), pubkey());
+        for key in [&key, &other] {
+            machine.register_for_import(key, 10);
+            complete_window(&machine, key, 10);
+        }
+        record.forgotten.lock().clear();
+        let saved = |epoch| {
+            machine.save_completed_windows(epoch, &|_| true);
+            record.saved.lock().clone()
+        };
+        pass(&clock, MAX_HOLD_RELEASE_DELAY * 2);
+        let released = machine.release_hold(&key, &|| 20, || {
+            assert_eq!(*record.forgotten.lock(), vec![hex_of(&key)], "out before the write");
+            assert_eq!(saved(20), Some((20, vec![hex_of(&other)])));
+            Ok::<_, String>(true)
+        });
+        assert_eq!(released, Ok(true));
+        assert_eq!(saved(21), Some((21, vec![hex_of(&other)])), "the new window still runs");
+        complete_window(&machine, &key, 20);
+        let mut both = vec![hex_of(&key), hex_of(&other)];
+        both.sort();
+        assert_eq!(saved(24), Some((24, both)), "the new window is recorded");
+    }
+
+    /// The caller must see that the record can still name the key.
+    #[test]
+    fn an_import_sees_whether_the_key_left_the_record() {
+        let key = pubkey();
+        for (forget_fails, expected) in [(false, Ok(())), (true, Err(KeyStaysInWindowRecord))] {
+            let record = Arc::new(MemoryWindowRecord { forget_fails, ..Default::default() });
+            let machine =
+                machine().with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+            assert_eq!(machine.forget_for_import(&key), expected);
+            assert_eq!(*record.forgotten.lock(), vec![hex_of(&key)]);
+            assert_eq!(machine.status(&key), ForwardWindowStatus::Unmonitored);
+        }
+        assert_eq!(machine().forget_for_import(&key), Ok(()), "no record names no key");
+    }
+
+    /// The record still names the key, so a crash after the write would skip the
+    /// window. The hold must stay.
+    #[test]
+    fn a_key_that_cannot_leave_the_record_keeps_its_hold() {
+        let record = Arc::new(MemoryWindowRecord { forget_fails: true, ..Default::default() });
+        let machine = machine().with_window_record(record);
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        let mut wrote = false;
+        let released = machine.release_hold(&key, &|| 12, || {
+            wrote = true;
+            Ok::<_, String>(true)
+        });
+        assert_eq!((released, wrote), (Ok(false), false));
+        assert!(machine.states.lock().releasing_hold.is_empty());
+    }
+
+    /// The boot skip gives no time for the window. The new window also takes
+    /// the key out of the record, so a restart does not skip it.
+    #[test]
+    fn a_safe_key_without_a_window_time_starts_a_new_window_and_leaves_the_record() {
+        let key = pubkey();
+        let record = record_naming(&[&key]);
+        let machine = machine_with_recent_history()
+            .with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+        machine.register(&key, 100);
+        assert!(machine.is_signing_enabled(&key), "fixture: the boot skip");
+
+        end_hold(&machine, &key, 100);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Pending);
+        assert_eq!(*record.forgotten.lock(), vec![hex_of(&key)]);
+        machine.save_completed_windows(100, &|_| true);
+        assert_eq!(*record.saved.lock(), Some((100, Vec::new())));
+    }
+
+    #[test]
+    fn the_end_of_a_hold_keeps_a_detected_key_detected() {
+        let (machine, clock) = machine_with_clock();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        detect(&machine, &key, 11);
+        pass(&clock, MAX_HOLD_RELEASE_DELAY * 2);
+        end_hold(&machine, &key, 20);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Detected);
+    }
+
+    /// A key that comes and goes leaves no entry behind.
+    #[test]
+    fn a_cancel_drops_the_window_time() {
+        let machine = machine();
+        let key = pubkey();
+        machine.register_for_import(&key, 10);
+        complete_window(&machine, &key, 10);
+        assert_eq!(machine.states.lock().window_completed_at.len(), 1);
+        machine.cancel(&key);
+        let states = machine.states.lock();
+        assert!(states.window_completed_at.is_empty() && states.releasing_hold.is_empty());
     }
 
     fn machine_with_recent_history() -> ForwardWindowMachine {

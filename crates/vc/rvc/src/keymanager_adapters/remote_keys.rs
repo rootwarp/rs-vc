@@ -61,7 +61,8 @@ pub struct RemoteKeyManagerAdapter {
     warned_no_allowlist: AtomicBool,
     /// Shared pubkey map + generation notifier for the orchestrator (RF1-06 / RF1-07).
     notifier: KeyChangeNotifier,
-    /// Cancels a deleted key's forward window inside the delete section.
+    /// Cancels a deleted key's forward window inside the delete section. An
+    /// import takes its key out of the record of completed windows with it.
     window_cancel: Option<Arc<KeyAdmissionService>>,
     /// Runs inside import and delete with both locks held, at
     /// `"before_change"` and at `"after_change"`. Delete also runs it around
@@ -123,7 +124,9 @@ impl RemoteKeyManagerAdapter {
     /// unless another backend still holds the key.
     ///
     /// Production passes the keystore adapter's [`KeyAdmissionService`], so a
-    /// remote DELETE cancels in its section as the keystore DELETE does.
+    /// remote DELETE cancels in its section as the keystore DELETE does. With
+    /// it, an import is also refused while the record of completed windows can
+    /// still name the key, as a keystore import is.
     #[must_use]
     pub fn with_window_cancel(mut self, admissions: Arc<KeyAdmissionService>) -> Self {
         self.window_cancel = Some(admissions);
@@ -213,6 +216,13 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
         let remote_signer = RemoteSigner::new(config, vec![pubkey])
             .map_err(|e| ImportRemoteKeyError::Backend(e.to_string()))?;
 
+        let public_key = PublicKey::from_bytes(&pubkey).ok();
+        if let (Some(admissions), Some(public_key)) = (&self.window_cancel, &public_key) {
+            admissions
+                .forget_completed_window(public_key)
+                .map_err(|_| ImportRemoteKeyError::WindowRecord)?;
+        }
+
         #[cfg(test)]
         self.run_section_hook("before_change");
         self.composite_signer.add_remote_key(pubkey, Arc::new(remote_signer));
@@ -223,7 +233,7 @@ impl RemoteKeyManager for RemoteKeyManagerAdapter {
         // registry mutation. Invalid BLS bytes skip the map entry but still
         // advance the generation counter; RF1-07 wires the orchestrator receiver
         // that will clear the duty cache on this notification.
-        if let Ok(pk) = PublicKey::from_bytes(&pubkey) {
+        if let Some(pk) = public_key {
             self.notifier.pubkey_map().write().insert(pubkey, pk);
         }
         self.notifier.notify();

@@ -446,6 +446,97 @@ fn import_remote_only(f: &RemoteAndKeystore, pk: Pubkey) {
     block_on(async { f.lifecycle.on_import(pk, ImportKind::Remote) }).expect("on_import");
 }
 
+/// #1824: the record of completed windows can still name K, so a later start
+/// could skip the window of K. Both kinds of import fail, and nothing of K
+/// stays.
+#[test]
+fn an_import_is_refused_while_the_window_record_keeps_the_key() {
+    let f = remote_and_keystore_fixture_with(doppelganger::MemoryWindowRecord {
+        forget_fails: true,
+        ..Default::default()
+    });
+    let secret = SecretKey::generate();
+    let public = secret.public_key();
+    let pk = public.to_bytes();
+    let json = Keystore::encrypt(
+        &secret,
+        PASSWORD.as_bytes(),
+        "m/12381/3600/0/0/0",
+        crypto::EncryptionKdf::scrypt_cheap_for_tests(),
+    )
+    .and_then(|keystore| keystore.to_json())
+    .expect("keystore json");
+    let assert_absent = |kind: &str| {
+        assert!(!f.composite.has_any_backend(&pk), "{kind}");
+        assert!(!f.pubkey_map.read().contains_key(&pk), "{kind}");
+        assert!(!f.store.has_validator(&pk), "{kind}");
+        assert_eq!(f.machine.status(&public), ForwardWindowStatus::Unmonitored, "{kind}");
+    };
+
+    let remote = f.remote.import_remote_key(pk, REMOTE_URL.to_string());
+    assert!(matches!(remote, Err(ImportRemoteKeyError::WindowRecord)), "got {remote:?}");
+    assert!(f.remote.list_remote_keys().is_empty());
+    assert_absent("remote");
+
+    let local = block_on(f.keystore.import_keystore(&json, PASSWORD));
+    assert!(matches!(local, Err(ImportKeystoreError::WindowRecord)), "got {local:?}");
+    assert_absent("keystore");
+
+    // An enabled row of an earlier import: the refusal must not disable it.
+    f.store.add_validator_durable(validator_store::ValidatorConfig::new(pk)).expect("row");
+    assert!(f.store.is_signing_enabled(&pk), "fixture");
+    let validators = f.validators_dir.path().join("validators.toml");
+    let rows = std::fs::read(&validators).expect("validators file");
+    let local = block_on(f.keystore.import_keystore(&json, PASSWORD));
+    assert!(matches!(local, Err(ImportKeystoreError::WindowRecord)), "got {local:?}");
+    assert!(f.store.is_signing_enabled(&pk), "the row must stay enabled");
+    assert_eq!(std::fs::read(&validators).expect("validators file"), rows);
+
+    // No key file, no secret and no denylist.
+    let left: Vec<_> = std::fs::read_dir(f.keystore_dir.path())
+        .expect("keystore dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "a refused import must write nothing: {left:?}");
+}
+
+/// #1824: the key leaves the record before the first change, and a save that
+/// fails then makes the second check, in `admit`, fail. The import is rolled
+/// back, and its error still names the record.
+#[test]
+fn an_import_whose_second_record_check_fails_names_the_record() {
+    #[derive(Default)]
+    struct FailsFromTheSecond(std::sync::atomic::AtomicU32);
+    impl doppelganger::WindowRecord for FailsFromTheSecond {
+        fn is_complete(&self, _pubkey_hex: &str) -> bool {
+            false
+        }
+        fn save(&self, _current_epoch: Epoch, _completed: &dyn Fn() -> Vec<String>) {}
+        fn forget(&self, _pubkey_hex: &str) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+        }
+    }
+
+    let f = remote_and_keystore_fixture_with(FailsFromTheSecond::default());
+    let secret = SecretKey::generate();
+    let pk = secret.public_key().to_bytes();
+    let json = Keystore::encrypt(
+        &secret,
+        PASSWORD.as_bytes(),
+        "m/12381/3600/0/0/0",
+        crypto::EncryptionKdf::scrypt_cheap_for_tests(),
+    )
+    .and_then(|keystore| keystore.to_json())
+    .expect("keystore json");
+
+    let local = block_on(f.keystore.import_keystore(&json, PASSWORD));
+
+    assert!(matches!(local, Err(ImportKeystoreError::WindowRecord)), "got {local:?}");
+    assert!(!f.composite.has_any_backend(&pk));
+    let keystore = f.keystore_dir.path().join(format!("{}.json", pubkey_hex(pk)));
+    assert!(!keystore.exists(), "the rollback must remove the key file");
+}
+
 /// Two closed not-live epochs after the import epoch (5) finish K's window.
 fn finish_window(machine: &ForwardWindowMachine, public: &crypto::PublicKey) {
     let index = hex::encode(public.to_bytes());
@@ -492,7 +583,7 @@ fn remote_delete(
     remote_delete_parked(lifecycle, remote, pk, || {})
 }
 
-/// The sidecar cleanup of `LivenessLoop::record_completed_imports`: unlink
+/// The sidecar cleanup of `LivenessObservationLoop::key_file_update`: unlink
 /// the import sidecar of each key in the `PubkeyMap` whose window is Safe.
 fn record_completed_imports(
     keystore_dir: &std::path::Path,

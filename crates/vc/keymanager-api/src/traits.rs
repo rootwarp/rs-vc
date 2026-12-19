@@ -32,7 +32,17 @@ pub enum ImportKeystoreError {
     /// The key is not present. This is not [`Self::Duplicate`].
     #[error("delete in progress")]
     DeleteInProgress,
+    /// A later start could skip the doppelganger window of the key. Nothing was
+    /// changed.
+    #[error("{}", KEY_STAYS_IN_WINDOW_RECORD)]
+    WindowRecord,
 }
+
+/// The refusal of an import whose key cannot leave the record of completed
+/// doppelganger windows. It names no path.
+const KEY_STAYS_IN_WINDOW_RECORD: &str = "the key cannot leave the record of completed \
+     doppelganger windows, so a later start could skip its window; the log of the validator \
+     client names the file; make it writable or remove it, then import the key again";
 
 /// The refusal of a key that rvc loaded from the Web3Signer of
 /// `--remote-signer-url`. Both DELETE endpoints use it.
@@ -297,6 +307,21 @@ pub trait DoppelgangerMonitor: Send + Sync {
     fn cancel_monitoring(&self, pubkey: &Pubkey) {
         self.stop_monitoring(pubkey);
     }
+    /// Run `release`, the [`ValidatorManager::release_doppelganger_hold`] call
+    /// that ends the import hold of `pubkey`, and return its result.
+    ///
+    /// A monitor with a liveness window must not let the key sign while
+    /// `release` runs. When the hold ended long after that window, the monitor
+    /// starts a new window before the key can sign. The default only calls
+    /// `release`, for monitors without such a window.
+    fn release_hold(
+        &self,
+        pubkey: &Pubkey,
+        release: &dyn Fn() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let _ = pubkey;
+        release()
+    }
     /// Returns `true` if the doppelganger window for this key has elapsed.
     ///
     /// Keys that are not under active monitoring (e.g. existing keys loaded at
@@ -328,7 +353,8 @@ pub trait DoppelgangerMonitor: Send + Sync {
 /// Errors from remote-key import.
 ///
 /// Client exposure is decided by the central mapper in [`crate::error`]:
-/// * [`Self::Duplicate`], [`Self::InvalidUrl`], [`Self::HostNotAllowed`] — safe
+/// * [`Self::Duplicate`], [`Self::InvalidUrl`], [`Self::HostNotAllowed`],
+///   [`Self::WindowRecord`] — safe
 /// * [`Self::Backend`] — logged server-side only
 #[derive(Debug, Error)]
 pub enum ImportRemoteKeyError {
@@ -338,6 +364,10 @@ pub enum ImportRemoteKeyError {
     InvalidUrl(String),
     #[error("remote signer host '{0}' is not in the allowed hosts list")]
     HostNotAllowed(String),
+    /// A later start could skip the doppelganger window of the key. Nothing was
+    /// changed.
+    #[error("{}", KEY_STAYS_IN_WINDOW_RECORD)]
+    WindowRecord,
     /// Internal/backend failure. Detail is never echoed to HTTP clients.
     #[error("{0}")]
     Backend(String),

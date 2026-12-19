@@ -151,6 +151,7 @@ pub type BackingPredicate = Arc<dyn Fn(&Pubkey) -> bool + Send + Sync>;
 /// |------|----------------|
 /// | `start_monitoring` | [`ForwardWindowMachine::register_for_import`] (always Pending) |
 /// | `stop_monitoring` | **no-op** — M-12 wall-clock elapsed must not cancel machine state |
+/// | `release_hold` | [`ForwardWindowMachine::release_hold`] — a late end of the import hold starts a new window |
 /// | `cancel_monitoring` | [`ForwardWindowMachine::cancel`] — DELETE drops `Pending`/`Safe`; `Detected` stays. Skipped while [`Self::with_backing`] reports the key held |
 ///
 /// Safety is the machine's `SigningEnablement` status (fail-closed for
@@ -241,6 +242,18 @@ impl DoppelgangerMonitor for ForwardWindowMonitor {
             "ForwardWindowMonitor: stop_monitoring is a no-op for machine state \
              (M-12 wall-clock ≠ forward-window cancel; use cancel_monitoring on DELETE)"
         );
+    }
+
+    fn release_hold(
+        &self,
+        pubkey: &Pubkey,
+        release: &dyn Fn() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        match PublicKey::from_bytes(pubkey) {
+            Ok(pk) => self.machine.release_hold(&pk, &*self.epoch_provider, release),
+            // The machine holds no such key, so the signing gate stays closed.
+            Err(_) => release(),
+        }
     }
 
     fn cancel_monitoring(&self, pubkey: &Pubkey) {

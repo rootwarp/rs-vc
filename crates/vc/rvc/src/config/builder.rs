@@ -5183,6 +5183,11 @@ mod tests {
         /// its boot steps: a row for each loaded key, and the elapsed holds.
         fn boot(&self, rows: &str, epoch: u64) -> (Arc<ForwardWindowMachine>, Arc<ValidatorStore>) {
             write_validators(&self.paths.validators, rows);
+            self.boot_from_files(epoch)
+        }
+
+        /// Start at `epoch` with the files that the last run left.
+        fn boot_from_files(&self, epoch: u64) -> (Arc<ForwardWindowMachine>, Arc<ValidatorStore>) {
             let builder = builder_for(&self.paths, true);
             let machine = builder
                 .build_signing_enablement(Arc::clone(&self.db), Self::GVR, epoch, &self.keys, false)
@@ -5261,6 +5266,46 @@ mod tests {
         assert_eq!(status(&failed), ForwardWindowStatus::Pending);
         assert_eq!(status(&deleted), ForwardWindowStatus::Pending, "no save after the DELETE");
         assert_eq!(status(&other), ForwardWindowStatus::Safe, "its record must stay");
+    }
+
+    /// #1824 review: rvc stops at each step of a release that comes too late,
+    /// and the liveness loop saves just before the stop. The next start reads
+    /// the files that are there. The key must run a window, whether its hold
+    /// ended before the stop or ends at that start. The other key skips, so the
+    /// record is valid each time.
+    #[test]
+    fn a_stop_at_any_step_of_a_late_release_gives_the_key_a_window() {
+        use doppelganger::ForwardWindowStatus::{Pending, Safe};
+
+        let (key, other) = (restart_keypair().1, restart_keypair().1);
+        let install = Installation::recorded(&[&key, &other]);
+        // The key is Safe with no time for its window, so its age is too long.
+        let (machine, store) = install.boot("", RESTART_EPOCH);
+        assert_eq!(machine.status(&key), Safe, "fixture");
+        assert!(store.begin_doppelganger_hold(&key.to_bytes(), 1).expect("hold"));
+
+        let stop_and_restart = |step: &str| {
+            save_completed(&machine, &store, RESTART_EPOCH);
+            let (next, next_store) = install.boot_from_files(RESTART_EPOCH);
+            assert!(next_store.is_signing_enabled(&key.to_bytes()), "{step}: the hold is over");
+            assert_eq!(next.status(&key), Pending, "{step}");
+            assert!(!next.is_signing_enabled(&key), "{step}");
+            assert_eq!(next.status(&other), Safe, "{step}: the record must be valid");
+        };
+        let validators = || std::fs::read(&install.paths.validators).expect("validators file");
+        let released = machine.release_hold(&key, &|| RESTART_EPOCH, || {
+            let held = validators();
+            stop_and_restart("before the write");
+            // That start ended the hold in the file. Put the held file back.
+            std::fs::write(&install.paths.validators, held).expect("validators file");
+            let released = store.release_doppelganger_hold(&key.to_bytes());
+            assert!(store.is_signing_enabled(&key.to_bytes()), "the hold ended");
+            stop_and_restart("after the write, before the check of the age");
+            released
+        });
+        assert!(released.expect("release"));
+        assert_eq!(machine.status(&key), Pending, "the release was too late");
+        stop_and_restart("in the new window");
     }
 
     /// #628 review: the client of an import disconnects, and the window

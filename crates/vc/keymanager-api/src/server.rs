@@ -664,13 +664,15 @@ mod tests {
         finished.expect("server task must not panic").expect("server must exit cleanly");
     }
 
-    /// Yield until `done` holds, at most a bounded number of times.
+    /// Wait until `done` holds, for a bounded real time. An enable task works
+    /// on the blocking pool. A nap there does not move the paused clock.
     async fn settles(done: impl Fn() -> bool) -> bool {
         for _ in 0..200 {
             if done() {
                 return true;
             }
-            tokio::task::yield_now().await;
+            let nap = || std::thread::sleep(Duration::from_millis(1));
+            tokio::task::spawn_blocking(nap).await.expect("nap");
         }
         done()
     }

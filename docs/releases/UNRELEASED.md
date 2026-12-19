@@ -1074,3 +1074,11 @@ Do not copy this file to another host. Do not copy the slashing database togethe
 When the client of `POST /eth/v1/keystores` disconnects during an import with doppelganger detection on, the key is loaded but stays disabled until a restart (#628). This behavior does not change. rvc now logs a warning that names the key: `imported key is disabled: the client disconnected before the import finished; restart rvc to enable the key`.
 
 Operator action: on this warning, restart rvc, and send the later keystores of the same request again. See "A key import whose client disconnects" in `docs/running-guide.md`.
+
+## Doppelganger: an import hold that ends late starts a new window
+
+An imported key stays disabled until rvc writes its release to the validators file. When these writes failed for a long time, or when the wall clock stepped back, the release could come long after the doppelganger window of the key. The key then signed at once (#1824).
+
+Now the key runs a new window when the release comes more than 60 seconds after its window completed. It signs nothing until that window ends, also no voluntary exit. The time that the computer sleeps counts. A wall clock that stepped back, or that moved more than 60 seconds, also starts a new window, and so does a time that rvc cannot measure. rvc logs a warning that names the key and the time. While rvc cannot take the key out of the record of completed windows (`.rvc.doppelganger_windows`), the hold stays. An import or a refresh is refused in that case, before the key is loaded, because a later start could skip its window. An import in the normal course does not change: its release comes before the window ends.
+
+Operator action: none for the key. If the log shows `doppelganger re-enable was not persisted; retrying`, make the validators file writable. If an import answers `the key cannot leave the record of completed doppelganger windows`, or the log shows it for a refreshed key, make the keystore directory writable and import the key again. See "An import hold that ends late" in `docs/running-guide.md`.

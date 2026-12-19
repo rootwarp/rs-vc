@@ -69,7 +69,8 @@ struct Contents {
     epoch: Epoch,
     pubkeys: BTreeSet<String>,
     /// The file can differ from `epoch` and `pubkeys`: it was not valid at
-    /// boot, or a write failed. The next save or removal writes it again.
+    /// boot, or a write, a removal or the sync of the directory failed. The
+    /// next save or removal writes it again.
     unknown: bool,
     /// The last save failed and its warning is in the log.
     save_failed: bool,
@@ -117,17 +118,32 @@ impl WindowRecordFile {
             }),
         };
         let path = record.path();
-        match record.read_valid(current_epoch) {
+        let read = record.read_valid(current_epoch);
+        // The last process can have changed the file and then failed to sync
+        // the directory. After a power loss, the old file could come back.
+        let unknown = match sync_existing_dir(keystore_dir) {
+            Ok(()) => false,
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "cannot sync the directory of the record of completed doppelganger windows; \
+                     each key runs a full window"
+                );
+                true
+            }
+        };
+        match read {
             Ok(Some(document)) => {
                 *record.contents.lock() = Contents {
                     epoch: document.epoch,
                     pubkeys: document.pubkeys,
-                    unknown: false,
+                    unknown,
                     save_failed: false,
                 };
             }
             Ok(None) => {
-                record.contents.lock().unknown = false;
+                record.contents.lock().unknown = unknown;
                 info!(
                     path = %path.display(),
                     "no record of completed doppelganger windows; each key runs a full window"
@@ -228,15 +244,15 @@ impl WindowRecord for WindowRecordFile {
 
     /// When the file cannot be written again without the key, remove the file.
     /// Each key then runs a full window at the next boot.
-    fn forget(&self, pubkey_hex: &str) {
+    fn forget(&self, pubkey_hex: &str) -> bool {
         let mut contents = self.contents.lock();
         let named = contents.pubkeys.remove(pubkey_hex);
         if !named && !contents.unknown {
-            return;
+            return true;
         }
         let Err(write_err) = self.write(contents.epoch, &contents.pubkeys) else {
             contents.unknown = false;
-            return;
+            return true;
         };
         match discard(&self.keystore_dir) {
             Ok(()) => {
@@ -247,6 +263,7 @@ impl WindowRecord for WindowRecordFile {
                     error = %write_err,
                     "cannot write the record of completed doppelganger windows; removed it"
                 );
+                true
             }
             Err(remove_err) => {
                 contents.unknown = true;
@@ -258,17 +275,36 @@ impl WindowRecord for WindowRecordFile {
                     "cannot remove the key from the record of completed doppelganger windows; \
                      remove the file before you load this key again"
                 );
+                false
             }
         }
     }
 }
 
-/// Remove the record. A missing file is success.
+/// Remove the record. `Ok` only when the removal is durable: a missing file can
+/// be an earlier removal that was not synced, so the directory is synced also
+/// then.
 pub fn discard(keystore_dir: &Path) -> io::Result<()> {
-    match std::fs::remove_file(keystore_dir.join(WINDOW_RECORD_FILENAME)) {
-        Ok(()) => sync_dir(keystore_dir),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+    let path = keystore_dir.join(WINDOW_RECORD_FILENAME);
+    let is_missing = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
+    match std::fs::remove_file(&path) {
+        Ok(()) => sync_existing_dir(keystore_dir),
+        // A read-only file system refuses the removal also for a missing file.
+        Err(err)
+            if is_missing(&err)
+                || std::fs::symlink_metadata(&path).is_err_and(|e| is_missing(&e)) =>
+        {
+            sync_existing_dir(keystore_dir)
+        }
         Err(err) => Err(err),
+    }
+}
+
+/// Sync the entries of `dir`. A missing directory has none.
+fn sync_existing_dir(dir: &Path) -> io::Result<()> {
+    match sync_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -433,6 +469,65 @@ mod tests {
         assert!(!file(dir.path()).exists());
         record.save(101, &|| hexes(&["bb"]));
         assert!(open_at(dir.path(), 101).is_complete(&"bb".repeat(48)), "the next save repairs it");
+    }
+
+    /// The rewrite fails, and an operator already deleted the file. The key is
+    /// out of the record, so the removal is a success and the next save works.
+    #[test]
+    fn a_missing_record_counts_as_a_successful_removal() {
+        let dir = saved_at_100(&["aa", "bb"]);
+        let record = open_at(dir.path(), 101);
+        std::fs::remove_file(file(dir.path())).expect("unlink");
+        discard(dir.path()).expect("a missing record is already removed");
+
+        let _fault = crate::detection_marker::arm_fsync_failures(1);
+        assert!(record.forget(&"aa".repeat(48)), "the removal must count as a success");
+        assert!(!file(dir.path()).exists());
+    }
+
+    /// The old file cannot be replaced or removed, so it still names the key.
+    #[test]
+    fn a_record_that_cannot_be_removed_reports_the_failure() {
+        let dir = saved_at_100(&["aa"]);
+        let record = open_at(dir.path(), 101);
+        let path = file(dir.path());
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::create_dir(&path).expect("a directory stays in the place of the file");
+        assert!(!record.forget(&"aa".repeat(48)));
+        std::fs::remove_dir(&path).expect("rmdir");
+        assert!(record.forget(&"aa".repeat(48)), "the next removal tries again");
+    }
+
+    /// The file is removed, and then the fsync of the directory fails. After a
+    /// power loss the old file could come back, so this is not a removal. The
+    /// next removal finds no file, and it must still sync the directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_counts_only_after_the_directory_is_synced() {
+        use crate::detection_marker::{arm_fsync_failure_for, arm_fsync_failures};
+
+        let key = "aa".repeat(48);
+        let dir = saved_at_100(&["aa"]);
+        let record = open_at(dir.path(), 101);
+        // The first fsync of each removal is that of the new file. It fails, so
+        // no removal can succeed with a write.
+        let forget = |record: &WindowRecordFile| {
+            let _no_write = arm_fsync_failures(1);
+            record.forget(&key)
+        };
+
+        let no_sync = arm_fsync_failure_for(dir.path(), 0);
+        assert!(!forget(&record), "the unlink is not durable");
+        assert!(!file(dir.path()).exists(), "fixture: the unlink itself succeeded");
+        assert!(!forget(&record), "a missing file does not prove a durable removal");
+        assert!(discard(dir.path()).is_err(), "also not for a run without detection");
+        let restarted = open_at(dir.path(), 101);
+        assert!(!forget(&restarted), "a restart must not lose the open removal");
+
+        drop(no_sync);
+        assert!(forget(&record), "the sync succeeded");
+        assert!(forget(&restarted));
+        assert!(forget(&open_at(dir.path(), 101)), "the start synced the directory");
     }
 
     /// The save replaces the file, and then the fsync of the directory fails.

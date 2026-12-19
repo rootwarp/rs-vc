@@ -11,6 +11,7 @@ pub mod marker_file;
 mod restart_skip;
 mod state;
 mod traits;
+mod window_clock;
 
 pub use enablement::{
     duty_requires_beacon_admission, signing_allowed, DoppelgangerDisabledByOperator, SigningDuty,
@@ -22,7 +23,9 @@ pub use restart_skip::should_skip_restart_monitoring;
 pub use state::{ForwardWindowStatus, PendingKey, ValidatorState};
 #[cfg(any(test, feature = "test-utils"))]
 pub use traits::MemoryWindowRecord;
-pub use traits::{ValidatorLivenessData, WindowRecord};
+pub use traits::{KeyStaysInWindowRecord, ValidatorLivenessData, WindowRecord};
+#[cfg(any(test, feature = "test-utils"))]
+pub use window_clock::ClockReading;
 
 /// Default forward-window length in epochs.
 ///
@@ -30,6 +33,24 @@ pub use traits::{ValidatorLivenessData, WindowRecord};
 /// ([`CLOSED_EPOCH_SLOT`] answers). Shared by [`crate::ForwardWindowMachine`]
 /// production wiring (SEC-2b).
 pub const DEFAULT_MONITORING_EPOCHS: u64 = 2;
+
+/// The longest time between the end of a forward window and the release of the
+/// import hold of that key. After a later release, the key runs a new window
+/// ([`ForwardWindowMachine::release_hold`]).
+///
+/// A release in the normal course comes more than 56 slots before the window
+/// ends, so it starts no second window at any slot duration:
+///
+/// - The hold of an import in epoch `E` is 2 epochs. An import at the end of
+///   the last slot of `E` is the worst case. Its hold ends at the end of epoch
+///   `E + 2`, which is 96 slots after the start of `E`.
+/// - The window counts the epochs `E + 1` to `E + 3`. The last count is not
+///   before slot [`CLOSED_EPOCH_SLOT`] of epoch `E + 4`, which is 4 * 32 + 24 =
+///   152 slots after the start of `E`.
+///
+/// The minute is only for a release that a few failed writes delay. It is
+/// shorter than the 2 epochs that a restart may skip.
+pub const MAX_HOLD_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Slot of epoch `e + 1` at which an answer for epoch `e` counts as closed.
 ///

@@ -25,7 +25,7 @@
 //!   mutates doppelganger state.
 //! - `state_lock` is NEVER held across an `.await`; every guarded section is
 //!   synchronous (the spawned enable task acquires it AFTER its `sleep_until`
-//!   future resolves).
+//!   future resolves, on the blocking pool).
 //! - Code that runs under `state_lock` (the [`KeyLoaded`] check, the
 //!   [`ValidatorManager`] and [`DoppelgangerMonitor`] calls) must not take the
 //!   key-set lock.
@@ -50,8 +50,8 @@
 //!   removal and the teardown.
 //! - **spawned enable task** (timer branch): acquires the lock after
 //!   `sleep_until` resolves, re-checks `is_cancelled()` under the lock before
-//!   enabling, then holds it across `set_validator_enabled` (Local) +
-//!   `stop_monitoring` + cancel-token self-prune (PRD §KM-2 (c)+(Finding 1+2)).
+//!   enabling, then holds it across `release_hold` (Local) + `stop_monitoring` +
+//!   cancel-token self-prune (PRD §KM-2 (c)+(Finding 1+2)).
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -437,7 +437,10 @@ impl DoppelgangerLifecycle {
     }
 
     /// Enable after the window, retrying a failed local persist until it lands
-    /// or the token is cancelled. `state_lock` is never held across `.await`.
+    /// or the token is cancelled.
+    ///
+    /// Each attempt runs on the blocking pool: it waits for `state_lock`, and it
+    /// writes files that can be on a hung disk.
     async fn finish_enable(
         self: Arc<Self>,
         pubkey: Pubkey,
@@ -446,72 +449,17 @@ impl DoppelgangerLifecycle {
         pubkey_hex: String,
     ) {
         loop {
-            {
-                // KM-2 (Finding 1+2): re-check cancellation under `state_lock`.
-                let _g = self.lock_state();
-                if token.is_cancelled() {
-                    return;
-                }
-                if kind == ImportKind::Local {
-                    // Re-check the hold under `state_lock` before any enable write.
-                    // `release_doppelganger_hold` checks again under the store lock.
-                    if !self.validator_manager.is_doppelganger_hold(&pubkey) {
-                        if self.monitor.signing_closed_by_detection(&pubkey) {
-                            if self.rollback_if_detection_closed(&pubkey, &pubkey_hex) {
-                                // Rollback drops the token only for a Detected
-                                // key. This task is finished either way.
-                                self.cancel_enable_token(&pubkey);
-                                return;
-                            }
-                        } else {
-                            self.cancel_enable_token(&pubkey);
-                            return;
-                        }
-                    } else {
-                        #[cfg(test)]
-                        self.fire_before_enable_write();
-                        match self.validator_manager.release_doppelganger_hold(&pubkey) {
-                            Ok(true) => {
-                                if self.complete_enable(&pubkey, &pubkey_hex) {
-                                    return;
-                                }
-                            }
-                            Ok(false) => {
-                                if self.validator_manager.is_doppelganger_hold(&pubkey) {
-                                    let residual =
-                                        self.hold_residual(&pubkey, kind).max(MIN_REARM_RESIDUAL);
-                                    // Spawn from a sync helper. Building that future
-                                    // inside this async fn, while `state_lock` is
-                                    // held, makes the enable task `!Send`.
-                                    self.spawn_enable_task(pubkey, kind, residual);
-                                    return;
-                                }
-                                if self.monitor.signing_closed_by_detection(&pubkey) {
-                                    if self.rollback_if_detection_closed(&pubkey, &pubkey_hex) {
-                                        self.cancel_enable_token(&pubkey);
-                                        return;
-                                    }
-                                } else {
-                                    self.cancel_enable_token(&pubkey);
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                error!(
-                                    pubkey = %TruncatedPubkey::new(&pubkey_hex),
-                                    error = %e,
-                                    "doppelganger re-enable was not persisted; retrying"
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    #[cfg(test)]
-                    self.fire_before_enable_write();
-                    if self.complete_enable(&pubkey, &pubkey_hex) {
-                        return;
-                    }
-                }
+            let this = Arc::clone(&self);
+            let (attempt_token, attempt_hex) = (token.clone(), pubkey_hex.clone());
+            let attempt = tokio::task::spawn_blocking(move || {
+                this.try_finish_enable(pubkey, kind, &attempt_token, &attempt_hex)
+            });
+            match attempt.await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+                // The runtime stops. The hold stays on disk.
+                Err(_) => return,
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
@@ -524,6 +472,72 @@ impl DoppelgangerLifecycle {
                 }
             }
         }
+    }
+
+    /// One attempt of [`Self::finish_enable`]. `false`: a write failed, and the
+    /// caller must retry. This blocks.
+    fn try_finish_enable(
+        self: &Arc<Self>,
+        pubkey: Pubkey,
+        kind: ImportKind,
+        token: &CancellationToken,
+        pubkey_hex: &str,
+    ) -> bool {
+        // KM-2 (Finding 1+2): re-check cancellation under `state_lock`.
+        let _g = self.lock_state();
+        if token.is_cancelled() {
+            return true;
+        }
+        if kind == ImportKind::Remote {
+            #[cfg(test)]
+            self.fire_before_enable_write();
+            return self.complete_enable(&pubkey, pubkey_hex);
+        }
+        // Re-check the hold under `state_lock` before any enable write.
+        // `release_doppelganger_hold` checks again under the store lock.
+        if !self.validator_manager.is_doppelganger_hold(&pubkey) {
+            return self.finish_without_hold(&pubkey, pubkey_hex);
+        }
+        #[cfg(test)]
+        self.fire_before_enable_write();
+        // The monitor blocks the key during the write, and starts a new window
+        // when the hold ends too late.
+        let released = self
+            .monitor
+            .release_hold(&pubkey, &|| self.validator_manager.release_doppelganger_hold(&pubkey));
+        match released {
+            Ok(true) => self.complete_enable(&pubkey, pubkey_hex),
+            Ok(false) if self.validator_manager.is_doppelganger_hold(&pubkey) => {
+                let residual = self.hold_residual(&pubkey, kind).max(MIN_REARM_RESIDUAL);
+                self.spawn_enable_task(pubkey, kind, residual);
+                true
+            }
+            Ok(false) => self.finish_without_hold(&pubkey, pubkey_hex),
+            Err(e) => {
+                error!(
+                    pubkey = %TruncatedPubkey::new(pubkey_hex),
+                    error = %e,
+                    "doppelganger re-enable was not persisted; retrying"
+                );
+                false
+            }
+        }
+    }
+
+    /// End the task of a key that has no hold. Caller holds `state_lock`.
+    ///
+    /// Returns `false` when a detection rollback could not be persisted, so the
+    /// caller retries.
+    fn finish_without_hold(&self, pubkey: &Pubkey, pubkey_hex: &str) -> bool {
+        if self.monitor.signing_closed_by_detection(pubkey)
+            && !self.rollback_if_detection_closed(pubkey, pubkey_hex)
+        {
+            return false;
+        }
+        // Rollback drops the token only for a Detected key. This task is
+        // finished either way.
+        self.cancel_enable_token(pubkey);
+        true
     }
 
     /// Stop monitoring and prune this task's cancel token. Caller holds `state_lock`.
@@ -779,6 +793,12 @@ mod tests {
         (life, monitor)
     }
 
+    /// Let each enable task that is due run to its end. The paused clock stands
+    /// still during their blocking work, so this timer fires after it.
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
     #[tokio::test]
     async fn test_remote_import_registers_with_lifecycle_like_local() {
         let vm = Arc::new(SpyValidatorManager::new());
@@ -877,8 +897,7 @@ mod tests {
         );
         life.on_import(pk, ImportKind::Local).expect("import");
 
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
 
         assert!(
             !vm.is_enabled(&pk),
@@ -898,8 +917,7 @@ mod tests {
 
         life.on_import(pk, ImportKind::Local).expect("import");
         // Zero window: sleep_until(now) is immediately ready.
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
 
         assert!(vm.is_enabled(&pk), "zero window enables immediately");
         assert!(gate.is_doppelganger_safe(&pk));
@@ -921,8 +939,7 @@ mod tests {
         assert!(life.current_cancel_token(&pk).is_some());
 
         tokio::time::advance(window + Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
 
         assert!(vm.is_enabled(&pk));
         assert!(life.current_cancel_token(&pk).is_none());
@@ -985,11 +1002,9 @@ mod tests {
         let pk = test_pubkey(9);
         life.on_import(pk, ImportKind::Local).expect("import");
         tokio::time::advance(window + Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(vm.is_enabled(&pk), "a failed re-enable must be retried");
     }
 
@@ -1002,7 +1017,7 @@ mod tests {
         vm.add_validator(pk, false).expect("row survived the restart");
 
         life.rearm_persisted_hold(pk, Duration::from_secs(30));
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(
             !vm.is_enabled(&pk),
             "re-arming inside the window must not enable the key immediately"
@@ -1011,12 +1026,11 @@ mod tests {
         assert!(!gate.is_doppelganger_safe(&pk));
 
         tokio::time::advance(Duration::from_secs(29)).await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(!vm.is_enabled(&pk), "the key stays disabled until the residual elapses");
 
         tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(
             vm.is_enabled(&pk),
             "a re-armed hold must enable the key when the residual window elapses"
@@ -1047,8 +1061,7 @@ mod tests {
         assert!(token.is_cancelled(), "any disable must cancel the doppelganger enable task");
 
         tokio::time::advance(window + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(
             !vm.is_enabled(&pk),
             "the enable task must not persist enabled=true after the hold was cleared"
@@ -1068,8 +1081,7 @@ mod tests {
         let pk = test_pubkey(14);
         life.on_import(pk, ImportKind::Local).expect("import");
         tokio::time::advance(Duration::from_secs(5)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(vm.release_calls() >= 1, "the wait must be clamped to the window");
         assert!(!vm.is_enabled(&pk), "an early release must not enable the key");
         assert!(
@@ -1091,11 +1103,10 @@ mod tests {
         let pk = test_pubkey(13);
         life.on_import(pk, ImportKind::Local).expect("import");
         tokio::time::advance(Duration::from_secs(4)).await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(!vm.is_enabled(&pk), "the enable task must wait for the persisted hold deadline");
         tokio::time::advance(Duration::from_secs(8)).await;
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        settle().await;
         assert!(vm.is_enabled(&pk), "the enable task must use the persisted hold deadline");
     }
 
@@ -1399,7 +1410,7 @@ mod tests {
                 finished = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            settle().await;
         }
         assert!(finished, "enable task must observe detection and finish");
         assert!(!vm.is_enabled(&pk), "store must not end enabled");
@@ -1452,7 +1463,7 @@ mod tests {
                 finished = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            settle().await;
         }
         assert!(finished, "both enable tasks must finish");
         assert!(!vm.is_enabled(&detected), "the detected key is rolled back");
@@ -1525,7 +1536,7 @@ mod tests {
                 saw_failure = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            settle().await;
         }
         assert!(saw_failure, "the first rollback write must run");
         assert!(
@@ -1541,7 +1552,7 @@ mod tests {
                 persisted = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            settle().await;
             tokio::time::advance(Duration::from_millis(200)).await;
         }
         assert!(persisted, "the retry must persist enabled=false");
@@ -1584,7 +1595,7 @@ mod tests {
                 finished = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            settle().await;
         }
         assert!(finished, "the re-armed task must reach its write, see detection and finish");
         assert!(!vm.is_enabled(&pk), "a re-armed Detected key must not end enabled");
@@ -1669,19 +1680,15 @@ mod tests {
         ));
         let pk = test_pubkey(51);
         life.rearm_persisted_hold(pk, Duration::ZERO);
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert_eq!(vm.release_calls(), 1, "a zero residual must not re-arm at once");
-        tokio::time::sleep(Duration::from_millis(999)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::sleep(Duration::from_millis(998)).await;
+        // Real time for blocking work. It does not move the paused clock.
+        let nap = || std::thread::sleep(Duration::from_millis(50));
+        tokio::task::spawn_blocking(nap).await.expect("nap");
         assert_eq!(vm.release_calls(), 1, "the re-arm waits at least 1 s");
         tokio::time::sleep(Duration::from_millis(1)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert_eq!(vm.release_calls(), 2, "the re-armed task wakes after 1 s");
         assert!(!vm.is_enabled(&pk), "an early release must not enable the key");
     }
@@ -1861,9 +1868,7 @@ mod tests {
             let token = life.current_cancel_token(&pk).expect("the re-armed task holds a token");
             // The deadline, and no retry interval after it.
             tokio::time::sleep(Duration::from_secs(30)).await;
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-            }
+            settle().await;
             let rollbacks = vm.writes.lock().unwrap().iter().filter(|&&w| !w).count();
             assert_eq!(rollbacks, 1, "fail_from {fail_from}: one rollback write per attempt");
             life.finish_delete(&pk, ImportKind::Local, ConfigTouch::Skip);
@@ -1915,9 +1920,7 @@ mod tests {
         life.rearm_persisted_hold(pk, Duration::MAX);
         let token = life.current_cancel_token(&pk).expect("the re-armed task holds a token");
         tokio::time::advance(Duration::from_secs(FAR_OFF_SECS)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert!(!vm.is_enabled(&pk), "the hold must not end before its stored deadline");
         assert!(!gate.is_doppelganger_safe(&pk), "the key stays monitored");
         life.finish_delete(&pk, ImportKind::Local, ConfigTouch::Skip);
@@ -2078,7 +2081,8 @@ mod tests {
     /// included file or `unsafe` code could reach the private items unseen,
     /// and these map writes and blocking runs are not counted as arming.
     /// Every `spawn*` name other than `spawn` and `spawn_enable_task` is
-    /// reported too.
+    /// reported too, except the `spawn_blocking` of `finish_enable`, whose
+    /// calls the arming rules still read.
     const FORBIDDEN: [&str; 9] = [
         "mod",
         "include",
@@ -2259,11 +2263,15 @@ mod tests {
     /// and each macro, attribute or derive that is not on its list.
     fn scope_violations(code: &str) -> Vec<String> {
         let mut found = Vec::new();
+        let items = fn_items(code);
         for (at, ident) in idents(code) {
             let line = line_of(code, at);
             let after = code[at + ident.len()..].trim_start();
-            let spawn =
-                ident.starts_with("spawn") && !["spawn", "spawn_enable_task"].contains(&ident);
+            let attempt =
+                ident == "spawn_blocking" && owner_of(&items, at) == Some("finish_enable");
+            let spawn = ident.starts_with("spawn")
+                && !["spawn", "spawn_enable_task"].contains(&ident)
+                && !attempt;
             let keyword = NEGATING_KEYWORDS.contains(&ident) && !code[..at].ends_with('#');
             let macro_call = after.starts_with('!') && !after.starts_with("!=") && !keyword;
             if spawn || FORBIDDEN.contains(&ident) {

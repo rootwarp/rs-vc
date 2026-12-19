@@ -960,6 +960,41 @@ It is safe to delete the file while rvc is stopped. Do not write or copy it.
 If you copy the slashing database together with the keystore directory, the copy
 also skips the window. Stop the first client before you start the copy.
 
+### An import hold that ends late
+
+An imported key stays disabled for 2 epochs (`doppelganger_hold_until` in the
+validators file). Its doppelganger window is longer, so the key usually waits for
+the window and not for this hold. The hold can end later than the window when rvc
+cannot write the validators file, or when the wall clock steps back.
+
+When the hold ends more than 60 seconds after the window, rvc starts a new window
+for the key and logs this warning with the public key and the time since the window
+(`window_age`):
+
+`doppelganger: the import hold ended long after the window of the key; the key runs a new window before it signs`
+
+The time that the computer sleeps counts. rvc also starts a new window when it
+cannot measure the time, and when the wall clock stepped back or moved more than 60
+seconds since the end of the window.
+
+The key signs nothing until the new window ends, also no voluntary exit. No action
+is necessary for the key. Repair the cause: the error
+`doppelganger re-enable was not persisted; retrying` shows that rvc cannot write
+the validators file. The error
+`doppelganger: the import hold stays, because the key cannot leave the record of completed windows`
+shows that rvc cannot write or remove `.rvc.doppelganger_windows` in the keystore
+directory. rvc tries again each second.
+
+rvc also takes the key out of that record before it loads an imported or refreshed
+key. When it cannot, it refuses the key, because a later start could skip the window.
+It then changes no file and no row of the key. The answer of the import, or the log for
+a refreshed key, says
+`the key cannot leave the record of completed doppelganger windows`. The log also names
+the file in the error
+`cannot remove the key from the record of completed doppelganger windows`. Make the
+keystore directory writable, or remove the file, and import the key again. A key from a
+secret provider or from the Web3Signer is tried again at the next refresh.
+
 ### A key import whose client disconnects
 
 `POST /eth/v1/keystores` can lose its client (a timeout, a closed connection)

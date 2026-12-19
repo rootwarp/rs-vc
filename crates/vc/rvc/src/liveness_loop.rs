@@ -350,7 +350,7 @@ impl LivenessObservationLoop {
         );
 
         let mut shutdown_requested = false;
-        let mut window_save = None;
+        let mut key_files = None;
         self.metrics.doppelganger_detection_latch.set(0);
         self.metrics.doppelganger_detection_durable.set(0);
 
@@ -425,11 +425,9 @@ impl LivenessObservationLoop {
                 }
 
                 // A latched process exits 12 and the next boot refuses, so the
-                // sidecars stay. A cleanup that blocks on a hung keystore
-                // directory or on `TrackedKeys` could hold the exit.
+                // sidecars stay.
                 if !self.machine.detected_latch() {
-                    self.record_completed_imports();
-                    self.start_window_save(current_epoch, &mut window_save);
+                    self.start_key_file_update(current_epoch, &mut key_files);
                 }
 
                 tokio::select! {
@@ -790,51 +788,53 @@ impl LivenessObservationLoop {
         } else {
             self.tick(epoch, slot_in_epoch, &|| true).await
         };
-        self.record_completed_imports();
-        if let Some(store) = &self.validator_store {
-            crate::window_record::save_completed(&self.machine, store, epoch);
-        }
+        self.key_file_update(epoch)();
         outcome.statuses
     }
 
-    /// Save the completed windows on the blocking pool. The loop does not wait:
-    /// a hung keystore directory must not stop the ticks or the shutdown. While
-    /// one save runs, the next slots start no second one.
-    fn start_window_save(
+    /// Run [`Self::key_file_update`] on the blocking pool. The loop does not
+    /// wait: a hung keystore directory, or an import that holds `TrackedKeys`
+    /// while it waits for one, must not stop the ticks or the shutdown. While
+    /// one update runs, the next slots start no second one.
+    fn start_key_file_update(
         &self,
         current_epoch: Epoch,
         in_flight: &mut Option<tokio::task::JoinHandle<()>>,
     ) {
-        let Some(store) = self.validator_store.clone() else {
-            return;
-        };
-        if in_flight.as_ref().is_some_and(|save| !save.is_finished()) {
+        if self.import_sidecar_dir.is_none() && self.validator_store.is_none() {
             return;
         }
-        let machine = Arc::clone(&self.machine);
-        *in_flight = Some(tokio::task::spawn_blocking(move || {
-            crate::window_record::save_completed(&machine, &store, current_epoch);
-        }));
+        if in_flight.as_ref().is_some_and(|update| !update.is_finished()) {
+            return;
+        }
+        *in_flight = Some(tokio::task::spawn_blocking(self.key_file_update(current_epoch)));
     }
 
-    /// Drop import sidecars for loaded keys that are Safe.
+    /// The work on the keystore directory after a tick. It can block.
     ///
-    /// Called after every tick. A failed delete leaves the sidecar, so the
-    /// next boot stays Pending. Keys that are not Safe are left alone.
-    fn record_completed_imports(&self) {
-        let (Some(dir), Some(map), Some(tracked)) =
-            (&self.import_sidecar_dir, &self.pubkey_map, &self.tracked_keys)
-        else {
-            return;
-        };
-        let map = Arc::clone(map);
+    /// First, drop the import sidecars of loaded keys that are Safe. A failed
+    /// delete leaves the sidecar, so the next boot stays Pending. Keys that are
+    /// not Safe are left alone. Then save the completed windows.
+    fn key_file_update(&self, current_epoch: Epoch) -> impl FnOnce() + Send + 'static {
         let machine = Arc::clone(&self.machine);
-        crate::config::clear_completed_import_sidecars(dir, tracked.as_ref(), move |pk| {
-            let Some(public) = map.read().get(pk).cloned() else {
-                return false;
-            };
-            machine.status(&public) == ForwardWindowStatus::Safe
-        });
+        let sidecars = self
+            .import_sidecar_dir
+            .clone()
+            .zip(self.pubkey_map.clone())
+            .zip(self.tracked_keys.clone());
+        let store = self.validator_store.clone();
+        move || {
+            if let Some(((dir, map), tracked)) = sidecars {
+                crate::config::clear_completed_import_sidecars(&dir, &tracked, |pk| {
+                    let public = map.read().get(pk).cloned();
+                    public
+                        .is_some_and(|public| machine.status(&public) == ForwardWindowStatus::Safe)
+                });
+            }
+            if let Some(store) = store {
+                crate::window_record::save_completed(&machine, &store, current_epoch);
+            }
+        }
     }
 
     /// Test helper: run one index refresh from the attached pubkey map.
@@ -1622,7 +1622,9 @@ mod tests {
                 self.saves.fetch_add(1, Ordering::SeqCst);
                 self.gate.wait_open(|| {});
             }
-            fn forget(&self, _pubkey_hex: &str) {}
+            fn forget(&self, _pubkey_hex: &str) -> bool {
+                true
+            }
         }
 
         let gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
@@ -1658,6 +1660,77 @@ mod tests {
         finish_within(task, WAIT_LIMIT).await;
         assert!(!gate.watchdog_fired(), "The loop must stop before the gate opens.");
         gate.open();
+    }
+
+    /// #1824: an import holds `TrackedKeys` while it waits for a hung save. The
+    /// sidecar cleanup needs that lock. The loop must go on with its ticks and
+    /// stop on a cancel, and the cleanup ends when the lock is free.
+    #[tokio::test]
+    async fn a_held_key_set_lock_does_not_hold_the_loop() {
+        let dir = tempfile::TempDir::new().expect("keystore dir");
+        let db: Arc<dyn slashing::SlashingDbReader> =
+            Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
+        let m = Arc::new(
+            ForwardWindowMachine::new(db, DEFAULT_MONITORING_EPOCHS, gvr())
+                .with_confirmed_genesis(),
+        );
+        // A Safe key with a sidecar, and a Pending key that the loop asks about.
+        let (pk, pending) = (new_pk(), new_pk());
+        m.register(&pk, 0);
+        m.register_for_import(&pending, 0);
+        assert_eq!(m.status(&pk), ForwardWindowStatus::Safe, "fixture");
+        let sidecar = dir.path().join(format!("0x{}.import_meta.json", hex::encode(pk.to_bytes())));
+        std::fs::write(&sidecar, "{\"imported_unix_seconds\":1}").expect("sidecar");
+        let map: PubkeyMap =
+            Arc::new(parking_lot::RwLock::new(HashMap::from([(pk.to_bytes(), pk.clone())])));
+        let reg = PubkeyIndexRegistry::shared();
+        reg.write().insert(pending.to_bytes(), "1".to_string());
+
+        let tracked = Arc::new(TrackedKeys::new());
+        let gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
+        let holder = {
+            let (tracked, gate) = (Arc::clone(&tracked), Arc::clone(&gate));
+            std::thread::spawn(move || {
+                let _held = tracked.lock();
+                gate.wait_open(|| {});
+            })
+        };
+        wait_until(|| gate.blocked() == 1).await;
+
+        let (beacon, mut requests) = counted_liveness(false);
+        let cancel = CancellationToken::new();
+        let loop_ = LivenessObservationLoop::new(
+            m,
+            beacon,
+            reg,
+            // Epoch 1, the first epoch that the loop asks about for `pending`.
+            Arc::new(MonotonicEpochClock::with_start_time(
+                0,
+                std::time::Instant::now(),
+                400,
+                12_000,
+            )),
+            cancel.clone(),
+            RvcMetrics::for_test(),
+        )
+        .with_slot_duration(Duration::from_millis(1))
+        .with_pubkey_map(map)
+        .with_import_sidecar_dir(dir.path().to_path_buf(), Arc::clone(&tracked));
+        let task = tokio::spawn(loop_.run());
+        wait_until(|| tracked.contended() == 1).await;
+        let before = *requests.borrow();
+        let _ = tokio::time::timeout(WAIT_LIMIT, requests.wait_for(|n| *n >= before + 5)).await;
+        assert!(*requests.borrow() >= before + 5, "The loop must tick while the lock is held.");
+        assert_eq!(tracked.contended(), 1, "One cleanup must run at a time.");
+        cancel.cancel();
+        finish_within(task, WAIT_LIMIT).await;
+        assert!(!gate.watchdog_fired(), "The loop must stop before the gate opens.");
+        assert!(sidecar.exists(), "The cleanup needs the lock.");
+
+        gate.open();
+        holder.join().expect("The lock holder must not panic.");
+        wait_until(|| !sidecar.exists()).await;
+        assert!(!sidecar.exists(), "The cleanup must end when the lock is free.");
     }
 
     #[tokio::test]

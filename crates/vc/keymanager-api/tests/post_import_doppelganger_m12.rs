@@ -278,6 +278,8 @@ async fn test_imported_key_runs_doppelganger() {
 
     // Advance one slot — still inside the window
     tokio::time::advance(ONE_SLOT).await;
+    // The paused clock stands still during the blocking work of an enable task.
+    tokio::time::sleep(Duration::from_millis(1)).await;
 
     // GET keystores: doppelganger_safe must be false
     let resp = app.clone().oneshot(list_request()).await.unwrap();
@@ -321,8 +323,8 @@ async fn test_imported_key_attesting_after_window() {
     // Advance past the full doppelganger window
     tokio::time::advance(DOPPELGANGER_WINDOW + Duration::from_secs(1)).await;
 
-    // Yield control so the background task (tokio::spawn) can run
-    tokio::task::yield_now().await;
+    // The paused clock stands still during the blocking work of the enable task.
+    tokio::time::sleep(Duration::from_millis(1)).await;
 
     // GET keystores: doppelganger_safe must now be true
     let resp = app.clone().oneshot(list_request()).await.unwrap();

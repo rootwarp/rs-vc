@@ -20,7 +20,9 @@ use tracing::{error, info, warn};
 use crate::deletion_denylist::DeletionDenylist;
 #[cfg(unix)]
 use crate::dir_handle::DirHandle;
-use crate::key_admission::{AdmissionOutcome, AdmissionSource, KeyAdmissionService};
+use crate::key_admission::{
+    AdmissionError, AdmissionOutcome, AdmissionSource, KeyAdmissionService,
+};
 use crate::orchestrator::PubkeyMap;
 use crate::quiesce::{QuiesceRegistry, TrackedKeys};
 
@@ -1440,6 +1442,11 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
     if delete_inflight.lock().per_key.get(&pubkey_bytes).copied().unwrap_or(0) > 0 {
         return Err(ImportKeystoreError::DeleteInProgress);
     }
+    // `admit` makes this check too, but then the secret, the key files and the
+    // hold row are written, and a row of an earlier import stays disabled.
+    admissions
+        .forget_completed_window(&secret_key.public_key())
+        .map_err(|_| ImportKeystoreError::WindowRecord)?;
 
     // A rollback can then deny the key, also if the directory becomes read-only.
     if let Some(denylist) = &denylist {
@@ -1618,7 +1625,10 @@ fn import_keystore_blocking(job: ImportJob) -> Result<Pubkey, ImportKeystoreErro
                 #[cfg(test)]
                 &before_discard,
             ));
-            fail_import!(ImportKeystoreError::Io(e.to_string()));
+            fail_import!(match e {
+                AdmissionError::WindowRecord(_) => ImportKeystoreError::WindowRecord,
+                e => ImportKeystoreError::Io(e.to_string()),
+            });
         }
     };
 

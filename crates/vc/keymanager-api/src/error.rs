@@ -192,13 +192,14 @@ pub fn map_slashing_export_error(err: SlashingProtectionError) -> ApiError {
 /// Map a keystore-import per-item error to a client-safe message.
 ///
 /// Backend variants may embed paths or errno, so they are sanitized.
-/// [`ImportKeystoreError::PubkeyField`] and [`ImportKeystoreError::PasswordTooLarge`]
-/// are fixed phrases.
+/// [`ImportKeystoreError::PubkeyField`], [`ImportKeystoreError::PasswordTooLarge`]
+/// and [`ImportKeystoreError::WindowRecord`] are fixed phrases.
 pub fn map_import_keystore_item_error(err: ImportKeystoreError) -> String {
     match err {
         ImportKeystoreError::DeleteInProgress => "delete in progress".into(),
         ImportKeystoreError::PubkeyField(message) => message.to_string(),
         ImportKeystoreError::PasswordTooLarge => "import password exceeds 4096 bytes".into(),
+        ImportKeystoreError::WindowRecord => err.to_string(),
         other => map_backend_to_item_message(&other.to_string(), "keystore import failed"),
     }
 }
@@ -218,14 +219,14 @@ pub fn map_delete_keystore_item_error(err: &DeleteKeystoreError) -> String {
 
 /// Map a remote-key import per-item error by variant.
 ///
-/// Client-safe variants (`InvalidUrl`, `HostNotAllowed`) surface their
-/// Display; `Backend` is sanitized.
+/// Client-safe variants (`InvalidUrl`, `HostNotAllowed`, `WindowRecord`)
+/// surface their Display; `Backend` is sanitized.
 pub fn map_import_remote_key_item_error(err: ImportRemoteKeyError) -> String {
     match err {
         ImportRemoteKeyError::Duplicate => "key already exists".into(),
-        ImportRemoteKeyError::InvalidUrl(_) | ImportRemoteKeyError::HostNotAllowed(_) => {
-            err.to_string()
-        }
+        ImportRemoteKeyError::InvalidUrl(_)
+        | ImportRemoteKeyError::HostNotAllowed(_)
+        | ImportRemoteKeyError::WindowRecord => err.to_string(),
         ImportRemoteKeyError::Backend(detail) => {
             map_backend_to_item_message(&detail, "remote key import failed")
         }
@@ -336,6 +337,19 @@ mod tests {
         ));
         assert!(host_msg.contains("evil.example"), "msg={host_msg}");
         assert!(host_msg.contains("allowed hosts"), "msg={host_msg}");
+    }
+
+    /// The operator must see why both kinds of import are refused, and the
+    /// answer names no path.
+    #[test]
+    fn a_key_that_stays_in_the_window_record_is_named_to_the_client() {
+        for msg in [
+            map_import_keystore_item_error(ImportKeystoreError::WindowRecord),
+            map_import_remote_key_item_error(ImportRemoteKeyError::WindowRecord),
+        ] {
+            assert!(msg.contains("record of completed doppelganger windows"), "msg={msg}");
+            assert!(!msg.contains("request_id=") && !msg.contains('/'), "msg={msg}");
+        }
     }
 
     #[test]

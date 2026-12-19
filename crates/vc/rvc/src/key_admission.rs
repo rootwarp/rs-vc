@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crypto::{CompositeSigner, PublicKey, SecretKey, Signer, TypedSigner};
-use doppelganger::{ForwardWindowMachine, MonotonicEpochClock};
+use doppelganger::{ForwardWindowMachine, KeyStaysInWindowRecord, MonotonicEpochClock};
 use observability::logging::TruncatedPubkey;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -73,6 +73,9 @@ pub enum AdmissionError {
     /// The validators file could not be updated. Memory was rolled back.
     #[error("validator config persist failed: {0}")]
     Persist(String),
+    /// A later start could skip the window of the key. Nothing was changed.
+    #[error(transparent)]
+    WindowRecord(#[from] KeyStaysInWindowRecord),
 }
 
 /// Single multi-store key admission path (ADR-007).
@@ -184,6 +187,15 @@ impl KeyAdmissionService {
         }
     }
 
+    /// Take a key out of the record of completed windows before an import
+    /// changes anything. On an error, the import must stop.
+    pub(crate) fn forget_completed_window(
+        &self,
+        pubkey: &PublicKey,
+    ) -> Result<(), KeyStaysInWindowRecord> {
+        self.machine.as_ref().map_or(Ok(()), |machine| machine.forget_for_import(pubkey))
+    }
+
     pub fn cancel_forward_window(&self, pubkey: &[u8; 48]) {
         let Some(machine) = &self.machine else {
             return;
@@ -198,7 +210,8 @@ impl KeyAdmissionService {
     ///
     /// Order (generation bump **last** so no orchestrator wake sees a
     /// half-populated set):
-    /// 1. denylist re-check (`RawSecret` only — DELETE-races-refresh)
+    /// 1. denylist re-check (`RawSecret` only — DELETE-races-refresh), then the
+    ///    key leaves the record of completed windows, or the admit fails
     /// 2. for a windowed keystore import, the disabled hold row
     /// 3. composite signer (`add_local_key`)
     /// 4. `PubkeyMap`
@@ -267,6 +280,8 @@ impl KeyAdmissionService {
         if enforce_denylist && self.denylist.contains(&pubkey) {
             return Ok(Self::skipped_denylisted(pubkey, source_label));
         }
+
+        self.forget_completed_window(&public_key)?;
 
         let hold_until = match &source {
             AdmissionSource::Keystore { doppelganger_hold_until, .. } => *doppelganger_hold_until,
@@ -359,7 +374,8 @@ impl KeyAdmissionService {
     /// The Web3Signer key refresh calls this for a key that the Web3Signer
     /// lists and no backend holds. The key gets the checks of a
     /// [`AdmissionSource::RawSecret`] admit, in the same order: the denylist
-    /// check before and after the change, the signer, `PubkeyMap`, the
+    /// check before and after the change, the removal from the record of
+    /// completed windows before the change, the signer, `PubkeyMap`, the
     /// validators row, the forward window (when doppelganger detection is on),
     /// and the generation bump last. Slashing protection applies to the key
     /// on the typed request path, as to a boot key.
@@ -391,6 +407,8 @@ impl KeyAdmissionService {
         if self.composite_signer.has_any_backend(&pubkey) || self.pubkey_is_present(&pubkey) {
             return Ok(AdmissionOutcome::AlreadyPresent { pubkey });
         }
+
+        self.forget_completed_window(&public_key)?;
 
         self.composite_signer.add_remote_key(pubkey, signer);
         web3signer.insert(pubkey);
@@ -604,6 +622,21 @@ mod tests {
         }
 
         fn with_machine(enable_machine: bool) -> Self {
+            let db: Arc<dyn slashing::SlashingDbReader> =
+                Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
+            let machine = ForwardWindowMachine::new(db, 2, [0xabu8; 32]);
+            Self::with(enable_machine.then(|| Arc::new(machine)))
+        }
+
+        /// A machine with `record` as its record of completed windows.
+        fn with_record(record: Arc<dyn doppelganger::WindowRecord>) -> Self {
+            let db: Arc<dyn slashing::SlashingDbReader> =
+                Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
+            let machine = ForwardWindowMachine::new(db, 2, [0xabu8; 32]).with_window_record(record);
+            Self::with(Some(Arc::new(machine)))
+        }
+
+        fn with(machine: Option<Arc<ForwardWindowMachine>>) -> Self {
             let denylist_dir = TempDir::new().expect("denylist tempdir");
             let denylist =
                 Arc::new(DeletionDenylist::empty_at(denylist_dir.path().join(".rvc.deleted_keys")));
@@ -613,13 +646,6 @@ mod tests {
                 Arc::new(CompositeSigner::new(LocalSigner::new(KeyManager::new())));
             let validator_store = Arc::new(ValidatorStore::new([0u8; 20], 30_000_000));
             let epoch_clock = Arc::new(MonotonicEpochClock::new(0, 12_000));
-            let machine = if enable_machine {
-                let db: Arc<dyn slashing::SlashingDbReader> =
-                    Arc::new(SlashingDb::open_in_memory().expect("in-memory slashing db"));
-                Some(Arc::new(ForwardWindowMachine::new(db, 2, [0xabu8; 32])))
-            } else {
-                None
-            };
             let service = KeyAdmissionService::new(
                 Arc::clone(&pubkey_map),
                 key_gen_tx,
@@ -789,6 +815,92 @@ mod tests {
             ForwardWindowStatus::Pending,
             "import path must enter Pending"
         );
+    }
+
+    /// #1824: the record of completed windows still names the key, so a later
+    /// start could skip its window. Each kind of admit fails before its first
+    /// change.
+    #[test]
+    fn admit_is_refused_when_the_key_cannot_leave_the_window_record() {
+        use remote_signer_client::{RemoteSigner, RemoteSignerConfig};
+
+        let record = doppelganger::MemoryWindowRecord { forget_fails: true, ..Default::default() };
+        let h = Harness::with_record(Arc::new(record));
+        let machine = h.machine.as_ref().expect("machine");
+        let web3signer = Web3SignerKeys::default();
+        let before = *h.key_gen_rx.borrow();
+        let keystore = |doppelganger_hold_until| AdmissionSource::Keystore {
+            keystore_path: PathBuf::from("/nonexistent/keystore.json"),
+            doppelganger_hold_until,
+        };
+        for source in [
+            Some(AdmissionSource::RawSecret),
+            Some(keystore(None)),
+            Some(keystore(Some(1_700_000_100))),
+            None,
+        ] {
+            let label = format!("{source:?}");
+            let secret = SecretKey::generate();
+            let public = secret.public_key();
+            let pk = public.to_bytes();
+            let outcome = match source {
+                Some(source) => h.service.admit(secret, source),
+                None => {
+                    let config = RemoteSignerConfig::new("https://web3signer.example".to_string());
+                    let signer = RemoteSigner::new(config, vec![pk]).expect("signer");
+                    h.service.admit_web3signer_key(public.clone(), Arc::new(signer), &web3signer)
+                }
+            };
+            assert!(
+                matches!(outcome, Err(AdmissionError::WindowRecord(_))),
+                "{label}: {outcome:?}"
+            );
+            assert!(!h.composite_signer.has_any_backend(&pk), "{label}");
+            assert!(!web3signer.contains(&pk), "{label}");
+            assert!(!h.pubkey_map.read().contains_key(&pk), "{label}");
+            assert!(!h.validator_store.has_validator(&pk), "{label}");
+            assert_eq!(machine.status(&public), ForwardWindowStatus::Unmonitored, "{label}");
+        }
+        assert_eq!(*h.key_gen_rx.borrow(), before, "a refused admit must not bump key_gen");
+    }
+
+    /// #1824: with the real record file. The admit is refused while the file
+    /// names the key and cannot change. The retry takes the key out of the file
+    /// before the key is loaded.
+    #[test]
+    fn a_refused_admit_succeeds_after_the_window_record_can_change() {
+        use doppelganger::WindowRecord as _;
+
+        use crate::window_record::{WindowRecordFile, WINDOW_RECORD_FILENAME};
+
+        const EPOCH: u64 = 100;
+        let dir = TempDir::new().expect("keystore dir");
+        let open = || WindowRecordFile::open(dir.path(), &[0xab; 32], "db".into(), EPOCH);
+        let sk = SecretKey::generate();
+        let pk = sk.public_key().to_bytes();
+        let pk_hex = hex::encode(pk);
+        // Test-only: the retry needs the same key. Never log these bytes.
+        #[allow(clippy::disallowed_methods)]
+        let secret_bytes = sk.to_bytes();
+        open().save(EPOCH, &|| vec![pk_hex.clone()]);
+        assert!(open().is_complete(&pk_hex), "fixture");
+        let h = Harness::with_record(Arc::new(open()));
+        // A directory in the place of the file refuses the write and the
+        // removal, also for root.
+        let (file, aside) = (dir.path().join(WINDOW_RECORD_FILENAME), dir.path().join("aside"));
+        std::fs::rename(&file, &aside).expect("move the file away");
+        std::fs::create_dir(&file).expect("block the path");
+        let refused = h.service.admit(sk, AdmissionSource::RawSecret);
+        std::fs::remove_dir(&file).expect("free the path");
+        std::fs::rename(&aside, &file).expect("move the file back");
+        assert!(matches!(refused, Err(AdmissionError::WindowRecord(_))), "{refused:?}");
+        assert!(!h.composite_signer.has_local_key(&pk));
+        assert!(open().is_complete(&pk_hex), "a later start could still skip the window");
+
+        let secret = SecretKey::from_bytes(&secret_bytes).expect("secret");
+        let retried = h.service.admit(secret, AdmissionSource::RawSecret);
+        assert!(matches!(retried, Ok(AdmissionOutcome::Admitted { .. })), "{retried:?}");
+        assert!(!open().is_complete(&pk_hex), "a later start must run the window");
     }
 
     #[test]
