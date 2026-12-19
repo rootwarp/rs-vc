@@ -35,9 +35,14 @@
 //!   address: the peers of a devnet can share one host, public address included, and on a public
 //!   network the IP rule lets no private address through. The static peers are the operator's
 //!   choice: they are neither limited nor counted.
+//! - **AS**: with an `asn_table`, a candidate of an AS that holds its share of the dials
+//!   ([`crate::peers::ip_asn`]) is passed over ([`Dialer::due_where`]). It takes no slot, so the
+//!   peers of other AS get the dials. The candidates of one AS hold at most
+//!   [`MAX_CANDIDATES_PER_ASN`] places, so they push out only each other.
 
 use crate::enr_text::{self, custody_group_count, EnrError};
 use crate::m2a_session::PinnedPeer;
+use crate::peers::ip_asn::AsnBucket;
 use crate::rpc::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use crate::service::backoff::Backoff;
 use crate::service::ServeError;
@@ -62,6 +67,10 @@ pub const MAX_CANDIDATES: usize = 1024;
 /// The candidates of one subnet the dialer remembers at most on a public network \[est\]: it
 /// takes 128 subnets to fill [`MAX_CANDIDATES`]. The newest ones stay.
 pub const MAX_CANDIDATES_PER_SUBNET: usize = 8;
+
+/// The candidates of one AS the dialer remembers at most \[est\], if there is a table of the AS
+/// numbers: a quarter of [`MAX_CANDIDATES`], as the share of the dials. The newest ones stay.
+pub const MAX_CANDIDATES_PER_ASN: usize = MAX_CANDIDATES / 4;
 
 /// The dial slots that candidates of one subnet hold at most on a public network \[est\]: it
 /// takes 16 subnets to fill the 32 slots. The column answers have the same limit.
@@ -140,6 +149,8 @@ struct Known {
     enr: Option<Arc<str>>,
     /// The subnets it counts in.
     subnets: Vec<AnswerBucket>,
+    /// The AS it counts in.
+    asns: Vec<AsnBucket>,
 }
 
 /// The last dial of a peer.
@@ -205,27 +216,30 @@ impl Dialer {
     /// The oldest candidate of a subnet past [`MAX_CANDIDATES_PER_SUBNET`] goes, and the oldest of
     /// all past [`MAX_CANDIDATES`].
     pub fn add(&mut self, candidate: Candidate) {
+        self.add_in(candidate, Vec::new());
+    }
+
+    /// [`Self::add`] for a candidate that counts in `asns`. The oldest candidate of one of them past
+    /// [`MAX_CANDIDATES_PER_ASN`] goes.
+    pub fn add_in(&mut self, candidate: Candidate, asns: Vec<AsnBucket>) {
         let Candidate { peer, addrs, enr } = candidate;
         if self.statics.iter().any(|s| s.peer_id == peer) {
             return;
         }
         let subnets = self.subnets(&addrs);
         for subnet in &subnets {
-            let others: Vec<PeerId> = self
-                .order
-                .iter()
-                .filter(|p| **p != peer && self.candidates[*p].subnets.contains(subnet))
-                .copied()
-                .collect();
-            let over = (others.len() + 1).saturating_sub(MAX_CANDIDATES_PER_SUBNET);
-            for old in &others[..over] {
-                self.forget(old);
-            }
+            let shares = |known: &Known| known.subnets.contains(subnet);
+            self.make_room(&peer, MAX_CANDIDATES_PER_SUBNET, shares);
+        }
+        for asn in &asns {
+            let shares = |known: &Known| known.asns.contains(asn);
+            self.make_room(&peer, MAX_CANDIDATES_PER_ASN, shares);
         }
         let known = Known {
             addrs,
             enr,
             subnets,
+            asns,
         };
         if self.candidates.insert(peer, known).is_none() {
             self.order.push_back(peer);
@@ -234,6 +248,21 @@ impl Dialer {
             if let Some(old) = self.order.pop_front() {
                 self.candidates.remove(&old);
             }
+        }
+    }
+
+    /// Drops the oldest candidates of which `shares` is true, until there are at most `most` with
+    /// `new`.
+    fn make_room(&mut self, new: &PeerId, most: usize, shares: impl Fn(&Known) -> bool) {
+        let others: Vec<PeerId> = self
+            .order
+            .iter()
+            .filter(|p| *p != new && shares(&self.candidates[*p]))
+            .copied()
+            .collect();
+        let over = (others.len() + 1).saturating_sub(most);
+        for old in &others[..over] {
+            self.forget(old);
         }
     }
 
@@ -292,6 +321,16 @@ impl Dialer {
     /// [`REDIAL_AFTER`], and none of a subnet whose slots are all held. Each one returned counts
     /// as dialling until it connects or fails.
     pub fn due(&mut self, now: Instant) -> Vec<(PeerId, Vec<Multiaddr>)> {
+        self.due_where(now, |_| true)
+    }
+
+    /// [`Self::due`] without the candidates whose addresses `allows` refuses. It is asked last, once
+    /// for each candidate that would be returned, and never for a static peer.
+    pub fn due_where(
+        &mut self,
+        now: Instant,
+        mut allows: impl FnMut(&[Multiaddr]) -> bool,
+    ) -> Vec<(PeerId, Vec<Multiaddr>)> {
         let (outbound, dialling) = (&self.outbound, &self.dialling);
         self.slots.retain(|peer, slot| {
             outbound.contains(peer)
@@ -322,6 +361,7 @@ impl Dialer {
                 || subnets
                     .iter()
                     .any(|s| held.get(s).is_some_and(|n| *n >= MAX_DIALS_PER_SUBNET))
+                || (!is_static && !allows(&addrs))
             {
                 continue;
             }
@@ -938,6 +978,25 @@ mod tests {
         }
     }
 
+    /// The candidates of one AS, each in a subnet of its own, take the places of each other. The
+    /// newest ones stay.
+    #[test]
+    fn the_candidates_of_an_as_are_bounded() {
+        let mut d = Dialer::new(8, Vec::new(), NetworkMode::Public);
+        let honest = at(&["/ip4/9.9.9.9/tcp/9000"]);
+        d.add_in(honest.clone(), vec![AsnBucket::Asn(64501)]);
+        let sybils: Vec<_> = (0..=MAX_CANDIDATES)
+            .map(|n| at(&[&format!("/ip4/8.{}.{}.1/tcp/9000", n / 256, n % 256)]))
+            .collect();
+        for sybil in &sybils {
+            d.add_in(sybil.clone(), vec![AsnBucket::Asn(64500)]);
+        }
+        assert!(d.candidates.contains_key(&honest.peer));
+        assert_eq!(d.candidates.len(), 1 + MAX_CANDIDATES_PER_ASN);
+        assert_eq!(d.order.len(), d.candidates.len());
+        assert_eq!(d.order.back(), Some(&sybils[MAX_CANDIDATES].peer));
+    }
+
     /// Outside a public network the peers can share one address or one private range, so nothing
     /// is counted: a whole target's worth is dialled at once.
     #[test]
@@ -957,6 +1016,36 @@ mod tests {
                 assert_eq!(dialled, 32, "{mode:?}, one address: {shared}");
             }
         }
+    }
+
+    /// A candidate that the caller does not allow takes no dial slot and does not rest: the next
+    /// one is dialled in its place, and it is due again when the caller allows it. Static peers are
+    /// not asked about.
+    #[test]
+    fn a_candidate_that_is_not_allowed_takes_no_slot() {
+        let fixed = PinnedPeer {
+            peer_id: peer(),
+            addr: "/ip4/8.8.1.9/tcp/9000".parse().unwrap(),
+        };
+        let mut d = Dialer::new(3, vec![fixed.clone()], NetworkMode::Public);
+        let other = at(&["/ip4/9.9.9.9/tcp/9000"]);
+        d.add(other.clone());
+        let full: Vec<_> = (1..=4)
+            .map(|n| at(&[&format!("/ip4/8.8.{n}.1/tcp/9000")]))
+            .collect();
+        for candidate in &full {
+            d.add(candidate.clone());
+        }
+        let now = Instant::now();
+        let mut asked = 0;
+        let first = d.due_where(now, |addrs| {
+            asked += 1;
+            *addrs == other.addrs[..]
+        });
+        let first: Vec<PeerId> = first.into_iter().map(|(peer, _)| peer).collect();
+        assert_eq!(first, [fixed.peer_id, other.peer]);
+        assert_eq!(asked, 5);
+        assert_eq!(due(&mut d, now), [full[3].peer]);
     }
 
     /// Static peers are dialled whatever their subnet holds, and take none of its slots.

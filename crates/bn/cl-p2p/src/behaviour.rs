@@ -1,5 +1,5 @@
 //! The probe swarm's [`NetworkBehaviour`]: connection limits (`connection_limits` and
-//! [`PeerCaps`]), the bans ([`Bans`]), identify, the req/resp control protocols ([`crate::rpc::inbound::Control`]),
+//! [`PeerCaps`]), the bans ([`Bans`]), the cap per AS ([`AsnCaps`]), identify, the req/resp control protocols ([`crate::rpc::inbound::Control`]),
 //! and gossipsub ([`crate::gossip::IgnoreAll`], off unless [`Behaviour::with_gossip`] turns it
 //! on).
 //!
@@ -16,6 +16,7 @@
 use crate::gossip::IgnoreAll;
 use crate::peer_caps::{PeerCaps, PeerCapsConfig};
 use crate::peers::bans::Bans;
+use crate::peers::ip_asn::AsnCaps;
 use crate::rpc::inbound::{Control, ControlEvent};
 use crate::rpc::outbound::ControlRpc;
 use consensus_types::EthSpec;
@@ -82,7 +83,7 @@ pub type Behaviour = SpecBehaviour<ProbeSpec>;
 /// The events of [`Behaviour`].
 pub type BehaviourEvent = SpecBehaviourEvent<ProbeSpec>;
 
-/// Connection limits, bans, identify, req/resp and gossipsub, consulted in that order; req/resp
+/// Connection limits, bans, the cap per AS, identify, req/resp and gossipsub, consulted in that order; req/resp
 /// decodes blocks under the preset `E`.
 #[derive(NetworkBehaviour)]
 pub struct SpecBehaviour<E: EthSpec> {
@@ -92,6 +93,8 @@ pub struct SpecBehaviour<E: EthSpec> {
     pub peer_caps: PeerCaps,
     /// Refuses the connections of banned peers. Empty until the service gives it its list.
     pub bans: Bans,
+    /// Refuses the peers of an AS that holds its share. Off until the service gives it its table.
+    pub asn: AsnCaps,
     /// Tells each peer who we are and what address we see it on, and tells us the same.
     pub identify: identify::Behaviour,
     pub req_resp: Control<E>,
@@ -130,6 +133,7 @@ impl<E: EthSpec> SpecBehaviour<E> {
                 max_established_incoming_per_ip: caps.max_established_incoming_per_ip,
             }),
             bans: Bans::default(),
+            asn: AsnCaps::default(),
             identify: identify::Behaviour::new(identify),
             req_resp,
             gossipsub: Toggle::from(None),

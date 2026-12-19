@@ -592,6 +592,21 @@ again keeps its place in the list. Static peers are neither limited nor counted.
 
 With `mode = "devnet"` or `"local"` there is no such limit, because all peers can share one address.
 
+With `asn_table` and `asn_table_sha256` in `[p2p]`, the peers of one autonomous system (AS) hold at
+most 25 % of the 160 connections (40) and 25 % of `target_peers` (8 of 32) \[est\]
+(`peers::ip_asn`). These are shares of the slots, not of the peers connected now. An inbound
+connection is checked when it is established, and a dial before it starts. A dial counts until it
+fails. The dialer remembers at most 256 candidates of one AS. The table is a prefix-to-AS file in the
+RouteViews pfx2as format (`<prefix> <length> <origin>`, IPv4 and IPv6 in one file), and the longest
+prefix counts. cl-p2p reads it at the start, and refuses it (exit 2) if it is not a regular file or
+its sha256 is not the configured one. It looks nothing up over the network. A file of more
+than 64 MiB, 1,830,000 IPv4 prefixes or 550,000 IPv6 prefixes is refused. The table takes at most
+49 MiB, and 84 MiB while it is read, before the swarm starts (`rpc::by_root::MAX_COLUMN_BYTES`). Keep
+the file where only root can write: a user who can replace it can stop the start.
+An address without an AS counts in its own /24 or /48. Static peers are neither limited nor counted.
+The repository has no such file yet. The two keys need `mode = "public"`. Without them this cap is
+off, and on a public network the start logs one warning.
+
 ## Deviations
 
 ### Invalid snappy has no message-id

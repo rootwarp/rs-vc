@@ -964,6 +964,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "svc-runtime",
  "thiserror 2.0.21",
  "tokio",

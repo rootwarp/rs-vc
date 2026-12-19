@@ -19,6 +19,8 @@
 //! answer_prefix_v6 = 48                                  # optional: 1 to 128
 //! chain_wait_ms = 30000                                  # optional: cl-chain's start
 //! mode = "public"                                        # optional: public, devnet or local
+//! asn_table = "/etc/ethswarm/pfx2as.txt"                 # optional, with asn_table_sha256
+//! asn_table_sha256 = "<64 hex digits>"                   # the sha256 of that file
 //!
 //! [p2p.goodbye_ledger]                                   # optional: GoodbyeLedgerConfig
 //! goodbye3_threshold_pct = 2.0
@@ -52,12 +54,21 @@
 //!   is forwarded, as the probe needs.
 //! - **`mode`** is the IP rule of the candidates' addresses (`p2p_wire::ip::ip_rule`), the
 //!   rule of cl-discv5's `mode`: give both the same value. The static peers do not obey it.
+//! - **`asn_table`** and **`asn_table_sha256`** (both or neither): the pinned prefix-to-AS file
+//!   ([`PinnedTable`]) and its sha256, in hex. With them one autonomous system holds at most 25 % of
+//!   the connections and of `target_peers` ([`crate::peers::ip_asn`]). The start reads the file after
+//!   the logs are on, and refuses one that is not a regular file or has another sha256. The sha256
+//!   protects the content, not the start: a user who can replace the file can stop the start, so
+//!   keep it where only root can write. Only with the mode `public`: the peers of a devnet share one
+//!   network. On a public network without the two keys this cap is off, and the start logs a warning.
 
 use crate::gossip::TopicList;
 use crate::m2a_session::PinnedPeer;
+use crate::peers::ip_asn::PinnedTable;
 use crate::peers::manager::{GoodbyeLedger, GoodbyeLedgerConfig};
 use crate::peers::scoring::{self, ScoreThresholds};
 use crate::rpc::answer_bucket::AnswerPrefixes;
+use data_encoding::HEXLOWER_PERMISSIVE;
 use libp2p::Multiaddr;
 use p2p_wire::ip::NetworkMode;
 use serde::Deserialize;
@@ -121,6 +132,8 @@ struct P2pTable {
     answer_prefix_v6: Option<u8>,
     chain_wait_ms: Option<u64>,
     mode: Option<String>,
+    asn_table: Option<PathBuf>,
+    asn_table_sha256: Option<String>,
     #[serde(default)]
     goodbye_ledger: GoodbyeLedgerConfig,
     #[serde(default)]
@@ -162,6 +175,9 @@ pub struct P2pSettings {
     pub score_thresholds: ScoreThresholds,
     /// The IP rule of the candidates' addresses.
     pub mode: NetworkMode,
+    /// The file of the AS numbers for the cap on the peers of one AS; `None` turns that cap off. The
+    /// start reads it ([`crate::service::serve`]).
+    pub asn_table: Option<PinnedTable>,
     /// cl-store's socket and the UID its server must run as; `None` serves no blocks.
     pub store: Option<(PathBuf, u32)>,
 }
@@ -295,6 +311,22 @@ impl P2pSettings {
             .map_err(|e| key("goodbye_ledger", &e.to_string()))?;
         scoring::thresholds(&raw.score_thresholds)
             .map_err(|e| key("score_thresholds", &e.to_string()))?;
+        let together = "give asn_table and asn_table_sha256 together";
+        let asn_table = match (raw.asn_table, raw.asn_table_sha256) {
+            (None, None) => None,
+            (Some(_), _) if mode != NetworkMode::Public => {
+                return Err(key("asn_table", "needs mode = \"public\""));
+            }
+            (Some(path), Some(sha256)) => {
+                let sha256 = HEXLOWER_PERMISSIVE.decode(sha256.as_bytes()).ok();
+                let sha256 = sha256.and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+                let sha256 = sha256.ok_or_else(|| key("asn_table_sha256", "want 64 hex digits"))?;
+                let path = absolute("asn_table", Some(path), "")?;
+                Some(PinnedTable { path, sha256 })
+            }
+            (Some(_), None) => return Err(key("asn_table_sha256", together)),
+            (None, Some(_)) => return Err(key("asn_table", together)),
+        };
         let topics = read_topics(&topics_path, euid, accepted_owner)?;
         Ok(Self {
             listen,
@@ -313,6 +345,7 @@ impl P2pSettings {
             goodbye_ledger: raw.goodbye_ledger,
             score_thresholds: raw.score_thresholds,
             mode,
+            asn_table,
             store,
         })
     }
@@ -412,6 +445,7 @@ mod tests {
         assert_eq!(s.topics.kinds().len(), 11);
         assert_eq!(s.state_dir, Path::new(DEFAULT_STATE_DIR));
         assert_eq!(s.mode, NetworkMode::Public);
+        assert_eq!(s.asn_table, None);
     }
 
     #[test]
@@ -548,6 +582,47 @@ mod tests {
                 matches!(&err, P2pConfigError::Key { key, .. } if *key == want),
                 "{text}: {err}"
             );
+        }
+    }
+
+    /// The table and its sha256 come together, on a public network only.
+    #[test]
+    fn the_asn_table_comes_with_its_sha256() {
+        let t = topics(TOPICS);
+        let path = "asn_table = \"/etc/ethswarm/pfx2as.txt\"\n";
+        let pin = |sha256: &str| format!("{path}asn_table_sha256 = \"{sha256}\"\n");
+        let good = "0a".repeat(32);
+        let want = PinnedTable {
+            path: PathBuf::from("/etc/ethswarm/pfx2as.txt"),
+            sha256: [10; 32],
+        };
+        for sha256 in [good.clone(), good.to_uppercase()] {
+            let s = settings(&pin(&sha256), &t).unwrap();
+            assert_eq!(s.asn_table.as_ref(), Some(&want));
+        }
+        let relative = pin(&good).replace("/etc/ethswarm/", "");
+        for (text, want, why) in [
+            (path.to_owned(), "asn_table_sha256", "together"),
+            (
+                format!("asn_table_sha256 = \"{good}\""),
+                "asn_table",
+                "together",
+            ),
+            (pin("abcd"), "asn_table_sha256", "64 hex digits"),
+            (pin(&"x".repeat(64)), "asn_table_sha256", "64 hex digits"),
+            (
+                format!("mode = \"devnet\"\n{}", pin(&good)),
+                "asn_table",
+                "public",
+            ),
+            (relative, "asn_table", "absolute"),
+        ] {
+            let err = settings(&text, &t).unwrap_err();
+            assert!(
+                matches!(&err, P2pConfigError::Key { key, .. } if *key == want),
+                "{text}: {err}"
+            );
+            assert!(err.to_string().contains(why), "{text}: {err}");
         }
     }
 

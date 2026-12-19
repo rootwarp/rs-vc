@@ -830,6 +830,114 @@ async fn graylisted_peers_are_banned_with_their_address() {
     assert!(!banned.has_changed().unwrap());
 }
 
+/// The table of `text`.
+fn asn_table(text: &str) -> Arc<AsnTable> {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    let sha256 = <sha2::Sha256 as sha2::Digest>::digest(text).into();
+    Arc::new(AsnTable::load(file.path(), &sha256).unwrap())
+}
+
+/// One AS gets a quarter of the 160 connections and of `target_peers`. A static peer is dialled past
+/// that. Without a table there is no limit.
+#[test]
+fn the_cap_of_an_as_follows_the_settings() {
+    use libp2p::core::Endpoint;
+    use libp2p::swarm::{ConnectionId, NetworkBehaviour as _};
+    let table = asn_table("198.51.100.0 24 64500\n");
+    let fixed = PinnedPeer {
+        peer_id: libp2p::PeerId::random(),
+        addr: "/ip4/198.51.100.1/tcp/9000".parse().unwrap(),
+    };
+    let statics = [fixed.clone()];
+    assert_eq!(asn_caps(None, 32, &statics).limits(), None);
+    let limits = asn_caps(Some(Arc::clone(&table)), 32, &statics).limits();
+    let (total, outbound) = (40, 8);
+    assert_eq!(limits, Some(AsnLimits { total, outbound }));
+
+    let mut caps = asn_caps(Some(table), 4, &statics);
+    let mut dials = |n, peer| {
+        let addrs = [fixed.addr.clone()];
+        let id = ConnectionId::new_unchecked(n);
+        caps.handle_pending_outbound_connection(id, Some(peer), &addrs, Endpoint::Dialer)
+            .is_ok()
+    };
+    assert!(dials(1, libp2p::PeerId::random()));
+    assert!(!dials(2, libp2p::PeerId::random()));
+    assert!(dials(3, fixed.peer_id));
+}
+
+/// The owner dials one peer of an AS that has room for one, and passes over the others for a peer of
+/// another AS. The swarm refuses a dial over the limit also when the dialer did not ask. Nothing is
+/// polled here, so no dial leaves the host.
+#[tokio::test]
+async fn the_owner_dials_within_the_cap_of_an_as() {
+    use crate::peers::ip_asn::AsnCapExceeded;
+    use crate::transport::dial_opts;
+    use libp2p::swarm::DialError;
+    use std::collections::HashSet;
+    let table = asn_table("198.51.100.0 24 64500\n203.0.113.0 24 64500\n");
+    let status: Arc<dyn StatusSource> =
+        Arc::new(SharedStatus::new(Some(p2p_wire::testkit::status())));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let limits = AsnLimits {
+        total: 8,
+        outbound: 1,
+    };
+    owner.swarm.behaviour_mut().asn = AsnCaps::new(table, limits, Default::default());
+    owner.dialer = peers::Dialer::new(3, Vec::new(), p2p_wire::ip::NetworkMode::Public);
+    let candidate = |addr: &str| peers::Candidate {
+        peer: libp2p::PeerId::random(),
+        addrs: vec![addr.parse().unwrap()],
+        enr: None,
+    };
+    let other = candidate("/ip4/192.0.2.1/tcp/9000");
+    let old = candidate("/ip4/198.51.100.1/tcp/9000");
+    let new = candidate("/ip4/203.0.113.1/tcp/9000");
+    for known in [&other, &old, &new] {
+        owner.add_candidate(known.clone());
+    }
+    for _ in 0..2 {
+        owner.dial();
+        let dialling: HashSet<_> = owner.dialer.dialling().map(|(peer, _)| *peer).collect();
+        assert_eq!(dialling, HashSet::from([other.peer, new.peer]));
+    }
+    let refused = owner.swarm.dial(dial_opts(old.peer, old.addrs));
+    let Err(DialError::Denied { cause }) = refused else {
+        panic!("{refused:?}");
+    };
+    let over = cause.downcast::<AsnCapExceeded>().unwrap();
+    assert_eq!(over, AsnCapExceeded::Outbound(1));
+}
+
+/// As many candidates of one AS as the dialer remembers do not push out an older one of another AS.
+#[tokio::test]
+async fn the_candidates_of_an_as_do_not_push_out_the_others() {
+    let status: Arc<dyn StatusSource> =
+        Arc::new(SharedStatus::new(Some(p2p_wire::testkit::status())));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let limits = AsnLimits::share_of(160, 4);
+    let table = asn_table("198.18.0.0 15 64500\n");
+    owner.swarm.behaviour_mut().asn = AsnCaps::new(table, limits, Default::default());
+    owner.dialer = peers::Dialer::new(4, Vec::new(), NetworkMode::Public);
+    let candidate = |ip: [u8; 4]| peers::Candidate {
+        peer: libp2p::PeerId::random(),
+        addrs: vec![libp2p::Multiaddr::from(std::net::IpAddr::from(ip))
+            .with(libp2p::multiaddr::Protocol::Tcp(9000))],
+        enr: None,
+    };
+    let other = candidate([192, 0, 2, 1]);
+    owner.add_candidate(other.clone());
+    for n in 0..peers::MAX_CANDIDATES {
+        let [high, low] = u16::try_from(n % 512).unwrap().to_be_bytes();
+        owner.add_candidate(candidate([198, 18 + high, low, 1]));
+    }
+    owner.dial();
+    let dialling: Vec<_> = owner.dialer.dialling().map(|(peer, _)| *peer).collect();
+    assert_eq!(dialling.len(), 2);
+    assert!(dialling.contains(&other.peer));
+}
+
 /// cl-chain's socket that is not there yet is a restart (69); a server of another user is a
 /// refusal that a restart cannot fix (1).
 #[tokio::test]

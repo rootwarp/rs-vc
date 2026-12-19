@@ -103,9 +103,11 @@ http-body-util = { workspace = true }
 bytes = { workspace = true }
 # Beacon API JSON, the m2a fuzz gate file and the session's JSON log line.
 serde_json = { workspace = true }
-# base64url of the reference node's ENR (`/eth/v1/node/identity`); already in the tree through
-# multiaddr.
+# base64url of the reference node's ENR (`/eth/v1/node/identity`), and the hex of
+# `asn_table_sha256`; already in the tree through multiaddr.
 data-encoding = { workspace = true }
+# sha256 of the pinned prefix-to-AS file (`peers::ip_asn`); the version ipc and p2p-wire use.
+sha2 = { workspace = true }
 # `SignedExecutionPayloadEnvelope::from_ssz_bytes` on an outbound envelope chunk.
 # The package name is ethereum_ssz. The Rust library name is ssz.
 ethereum_ssz = { workspace = true }

@@ -11,6 +11,8 @@
 //! It takes our attestation subnets from `UpdateEnr`.
 //!
 //! - `cl-p2p` itself: an argument is a usage error (exit 64).
+//! - An `asn_table` with another sha256 than the configured one: exit 2. With the right one the
+//!   swarm has the cap per AS, and on a devnet it has none and no warning.
 //! - `cl-p2p-test` with cl-chain's custody of our key and cl-discv5's record of its group count:
 //!   it starts, reads the record and watches the peers, `/metrics` shows the swarm's names
 //!   without a prefix, and SIGTERM ends it with Goodbye to every peer, exit 0 and no socket
@@ -496,6 +498,8 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     );
     assert!(log.contains("Goodbye sent to every peer"), "{log}");
     assert!(log.contains(r#""message":"stopped""#), "{log}");
+    let uncapped = log.matches("no asn_table in [p2p]").count();
+    assert_eq!(uncapped, 1, "{log}");
     // The drain took none of its 60 s to speak of, and the tasks get the rest.
     let limit = tasks_limit_ms(&log).unwrap_or_else(|| panic!("no limit:\n{log}"));
     assert!((30_000..=60_000).contains(&limit), "{limit}:\n{log}");
@@ -945,6 +949,63 @@ fn a_config_that_gives_a_node_read_to_another_caller_is_refused() {
         let log = child.log();
         assert!(log.contains(why), "{log}");
         assert!(std::fs::symlink_metadata(&host.p2p_socket).is_err());
+    }
+}
+
+/// A prefix-to-AS file that is not the pinned one is refused with exit 2, and nothing is served.
+#[test]
+fn an_asn_table_with_another_sha256_is_refused() {
+    let table = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(table.path(), "198.51.100.0 24 64500\n").unwrap();
+    let keys = format!(
+        "[p2p]\nasn_table = \"{}\"\nasn_table_sha256 = \"{}\"\n",
+        table.path().display(),
+        "00".repeat(32)
+    );
+    let host = Host::with_config("[p2p]\n", &keys);
+    let mut child = host.start();
+    assert_eq!(child.wait(), Some(2), "{}", child.log());
+    let log = child.log();
+    assert!(log.contains("[p2p] asn_table: the sha256"), "{log}");
+    assert!(std::fs::symlink_metadata(&host.p2p_socket).is_err());
+}
+
+/// The swarm of the process gets the cap with the table of the config: the line comes from the swarm's
+/// own cap. On a devnet there is no cap, and no warning about a key that it cannot have.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_swarm_has_the_cap_of_the_config() {
+    use sha2::{Digest, Sha256};
+    let text = "127.0.0.0 8 64500\n";
+    let table = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(table.path(), text).unwrap();
+    let capped = format!(
+        "[p2p]\nasn_table = \"{}\"\nasn_table_sha256 = \"{}\"\n",
+        table.path().display(),
+        data_encoding::HEXLOWER.encode(&Sha256::digest(text))
+    );
+    for (keys, has_cap) in [
+        (capped.as_str(), true),
+        ("[p2p]\nmode = \"devnet\"\n", false),
+    ] {
+        let host = Host::with_config("[p2p]\n", keys);
+        let chain = host.chain(our_node_id());
+        let discv5 = host.discv5(CUSTODY_REQUIREMENT);
+        let mut child = host.start();
+        let by = Instant::now() + WAIT;
+        while metrics_addr(&child.log()).is_none() {
+            assert!(Instant::now() < by, "never ready:\n{}", child.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        child.terminate();
+        let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(0), "{log}");
+        let line = log.contains("the peers of one AS are capped");
+        assert_eq!(line, has_cap, "{keys}:\n{log}");
+        assert!(!log.contains("no asn_table in [p2p]"), "{keys}:\n{log}");
+        chain.abort();
+        discv5.abort();
     }
 }
 

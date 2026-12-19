@@ -30,8 +30,10 @@
 //! - **cl-discv5** ([`peers::watch_peers`]): its record's `cgc` (`GetLocalEnr`) must be our
 //!   custody group count. The candidates it finds, their addresses held to the `mode`'s IP
 //!   rule, are dialled by the [`peers::Dialer`] up to `target_peers` of our own dials (inbound
-//!   peers come in addition), with the static peers first and always. A dial waits for our
-//!   first Status: a reference CL drops a peer that sends none.
+//!   peers come in addition), with the static peers first and always. With an `asn_table` one
+//!   autonomous system gets at most 25 % of the dials and of the connections
+//!   ([`crate::peers::ip_asn`]); on a public network without one the start logs a warning. A dial
+//!   waits for our first Status: a reference CL drops a peer that sends none.
 //! - **The column hand-off** ([`validate`]): the gossipsub's capture tap gives a copy of each
 //!   `data_column_sidecar_*` message, and they go to cl-chain's `GossipService/Validate`, from
 //!   which cl-chain stores its custody columns. Every message is reported IGNORE before that,
@@ -82,9 +84,11 @@ pub mod record;
 pub mod swarm;
 pub mod validate;
 
-use crate::behaviour::{log_identify, SpecBehaviour, SpecBehaviourEvent};
+use crate::behaviour::{log_identify, ConnectionCaps, SpecBehaviour, SpecBehaviourEvent};
 use crate::custody::CustodySubscriptions;
+use crate::m2a_session::PinnedPeer;
 use crate::peers::bans::{Ban, BanFile};
+use crate::peers::ip_asn::{AsnCaps, AsnLimits, AsnTable, PinnedTable};
 use crate::peers::manager::{CutOff, GoodbyeLedger, GraylistWatch, GRAYLISTED};
 use crate::rpc::blocks::BlockSource;
 use crate::rpc::blocks_ipc::IpcBlocks;
@@ -109,6 +113,7 @@ use ipc::Link;
 use libp2p::identity::Keypair;
 use libp2p::swarm::SwarmEvent;
 use libp2p::{identify, PeerId, Swarm};
+use p2p_wire::ip::NetworkMode;
 use pb::gossip_service_client::GossipServiceClient;
 use std::path::Path;
 use std::sync::Arc;
@@ -455,6 +460,9 @@ pub async fn serve<E: EthSpec>(
         return Err(ServeError::Unavailable(format!("our fork digest: {e}")));
     }
     let drain = config.drain_timeout;
+    // Before everything that takes memory: the read of the table needs more than the table.
+    let asn_table = settings.asn_table.as_ref().map(load_asn_table);
+    let asn_table = asn_table.transpose()?;
     let link = Link::network(Arc::clone(&network), 1)
         .map_err(|e| ServeError::Failed(format!("the digest schedule: {e}")))?;
     let node = node_id(&key).ok_or_else(|| ServeError::Failed("not a secp256k1 key".into()))?;
@@ -608,6 +616,8 @@ pub async fn serve<E: EthSpec>(
     .map_err(ServeError::Failed)?;
     let (banned, banned_rx) = watch::channel(bans.active());
     swarm.behaviour_mut().bans = bans;
+    swarm.behaviour_mut().asn = asn_caps(asn_table, settings.target_peers, &settings.static_peers);
+    log_asn_cap(&swarm.behaviour().asn, settings.mode);
     for addr in &settings.listen {
         let listening = swarm.listen_on(addr.clone());
         let addr = addr.clone();
@@ -726,6 +736,38 @@ pub async fn serve<E: EthSpec>(
     }
     result.map_err(ServeError::from)?;
     ended
+}
+
+/// The cap on the peers of one AS, off without a `table`: its share of the connection slots and of
+/// the `target_peers` dial slots. It does not hold the `statics`.
+fn asn_caps(table: Option<Arc<AsnTable>>, target_peers: usize, statics: &[PinnedPeer]) -> AsnCaps {
+    let Some(table) = table else {
+        return AsnCaps::default();
+    };
+    let slots = ConnectionCaps::default().max_established as usize;
+    let limits = AsnLimits::share_of(slots, target_peers);
+    let exempt = statics.iter().map(|p| p.peer_id).collect();
+    AsnCaps::new(table, limits, exempt)
+}
+
+/// The table of the AS numbers in the file of the config.
+fn load_asn_table(pinned: &PinnedTable) -> Result<Arc<AsnTable>, ServeError> {
+    let table = AsnTable::load(&pinned.path, &pinned.sha256)
+        .map_err(|e| ServeError::Config(format!("[p2p] asn_table: {e}")))?;
+    tracing::info!(?table, "the AS numbers are read");
+    Ok(Arc::new(table))
+}
+
+/// Logs the cap that the swarm has, `caps`, and not the one that the config asks for. Only a public
+/// network can have one, so only there its absence is a warning.
+fn log_asn_cap(caps: &AsnCaps, mode: NetworkMode) {
+    match caps.limits() {
+        Some(limits) => tracing::info!(?limits, "the peers of one AS are capped"),
+        None if mode == NetworkMode::Public => {
+            tracing::warn!("no asn_table in [p2p]: the cap on the peers of one AS is off");
+        }
+        None => {}
+    }
 }
 
 /// The slot of the wall clock on `network`: 0 before genesis.
@@ -1006,7 +1048,8 @@ impl<E: EthSpec> Owner<E> {
             if let Some(enr) = &candidate.enr {
                 self.connected.learned(&candidate.peer, enr);
             }
-            self.dialer.add(candidate);
+            let asns = self.swarm.behaviour().asn.buckets(&candidate.addrs);
+            self.dialer.add_in(candidate, asns);
         }
     }
 
@@ -1178,7 +1221,10 @@ impl<E: EthSpec> Owner<E> {
         if self.status.status().is_none() {
             return;
         }
-        for (peer, addrs) in self.dialer.due(tokio::time::Instant::now()) {
+        let mut room = self.swarm.behaviour().asn.room();
+        let now = tokio::time::Instant::now();
+        let due = self.dialer.due_where(now, |addrs| room.take(addrs));
+        for (peer, addrs) in due {
             self.spawn(DialSteps::new(peer, addrs));
         }
     }

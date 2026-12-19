@@ -274,6 +274,8 @@ discv5_uid = 992                        # the UID of ethswarm-discv5
 # target_peers = 32  (1 to 32: our own dials)  static_peers = []
 # answer_prefix_v4 = 24  answer_prefix_v6 = 48  chain_wait_ms = 30000
 # mode = "public"                       # public, devnet or local: as cl-discv5's mode
+# asn_table = "/etc/ethswarm/pfx2as.txt"   # with its sha256: at most 25 % of the peers of one AS
+# asn_table_sha256 = "<64 hex digits>"     # without the two keys that cap is off, with a WARN
 # [p2p.goodbye_ledger]  goodbye3_threshold_pct = 2.0
 # [p2p.score_thresholds]                # gossipsub's peer score: these defaults
 # gossip = -4000.0  publish = -8000.0  graylist = -16000.0
