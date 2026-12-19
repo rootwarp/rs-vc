@@ -1,12 +1,12 @@
-//! `cl-store` binary. The service (see the library) is not wired to a service runtime yet, so
-//! there is nothing to run.
+//! `cl-store` binary: the read side of the store env as its unit runs it. It takes no argument
+//! and reads `/etc/ethswarm/cl-store.toml`. See [`cl_store::service`] for the config and the
+//! exit codes.
+//!
+//! Logs are svc-runtime's JSON lines on stderr through its bounded writer. If that writer cannot
+//! start, the binary exits at once with `EXIT_NO_LOG_WRITER` (71) and writes nothing.
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    eprintln!(
-        "cl-store {}: the ethswarm.store.v1 service has no runtime wiring yet; not runnable",
-        env!("CARGO_PKG_VERSION")
-    );
-    ExitCode::from(2)
+    ExitCode::from(cl_store::service::main(cl_store::service::Build::Deployed))
 }

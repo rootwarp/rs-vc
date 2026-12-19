@@ -36,14 +36,14 @@
 //!   fields stay empty. `earliest_available_slot` here is blocks, not columns: cl-p2p reads the
 //!   column floor from cl-chain's `GetStatus`.
 //! - `GetDataColumnsByRange` is served when [`StoreServer::with_columns`] attached the column
-//!   env: sidecars at or below that env's finalized watermark, each body stamped with the chain
-//!   env's head. One answer holds at most 8 MiB and 756 sidecars, cut before a later block that
-//!   would pass that budget (the first block is read whole), and those frames are built before
-//!   the first is sent. A start below the custody claim, or a finalized range with nothing
+//!   env (`UNAVAILABLE` while that env is down, as for the store env): sidecars at or below that
+//!   env's finalized watermark, each body stamped with the chain env's head. One answer holds at
+//!   most 8 MiB and 756 sidecars, cut before a later block that would pass that budget (the
+//!   first block is read whole), and those frames are built before the first is sent. A start below the custody claim, or a finalized range with nothing
 //!   stored, is `UNAVAILABLE`. At most [`MAX_COLUMN_READS`] of these reads run at once; a call
 //!   past them is `UNAVAILABLE`, unread.
-//!   Without that reader the call stays `UNIMPLEMENTED`. cl-chain keeps serving columns,
-//!   finalized and not, for the running node; this binary does not open the column env.
+//!   Without that env the call stays `UNIMPLEMENTED`. cl-chain keeps serving columns, finalized
+//!   and not, for the running node.
 //! - `GetState` answers `root`, `fork`, `finality_checkpoints` and `validators` from a stored
 //!   epoch snapshot, decoded as the fork of that state's slot. A slot, a name or a root with
 //!   no row is `NOT_FOUND`. An empty path (full SSZ) is `UNIMPLEMENTED`: a beacon state does
@@ -58,8 +58,8 @@
 //!   An empty list is one empty chunk, so the body still carries `ReadMeta`.
 //! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
 //!   and answer `UNIMPLEMENTED`.
-//! - The method ACL is [`store_acl`]: the server's owner puts it in front as an
-//!   [`ipc::acl::AclLayer`].
+//! - The method ACL is [`store_acl`]. [`crate::service::serve`] is the one way to serve a
+//!   [`StoreServer`] outside the tests, and it puts the ACL in front.
 
 use std::{
     collections::BTreeSet,
@@ -87,10 +87,13 @@ use pb::{
     store_service_server::{StoreService, StoreServiceServer},
 };
 use prost::Message;
+use svc_runtime::Services;
 use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
-use tonic::{service::Routes, Code, Request, Response, Status};
+#[cfg(any(test, feature = "test-hooks"))]
+use tonic::service::Routes;
+use tonic::{Code, Request, Response, Status};
 
 use crate::{
     columns::Columns,
@@ -105,8 +108,9 @@ use crate::{
 /// The callers of every `StoreService` method.
 const CALLERS: [&str; 3] = ["cl-api", "cl-sync", "cl-p2p"];
 
-/// Every `StoreService` method.
-const METHODS: [&str; 10] = [
+/// Every `StoreService` method: cl-store's config gives each of them to its three callers
+/// ([`store_acl`]).
+pub const METHODS: [&str; 10] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
     "/ethswarm.store.v1.StoreService/GetState",
     "/ethswarm.store.v1.StoreService/GetValidators",
@@ -196,7 +200,25 @@ pub const VALIDATOR_CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// `DEADLINE_EXCEEDED`.
 pub const VALIDATOR_STREAM_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The `StoreService`.
+/// The `StoreService`, as [`crate::service::serve`] serves it: behind the method ACL.
+///
+/// It does not implement the generated `StoreService` trait, so another crate cannot put it on a
+/// socket without the ACL:
+///
+/// ```compile_fail,E0277
+/// use ethswarm_proto::store::store_service_server::StoreService;
+/// fn servable<T: StoreService>() {}
+/// servable::<cl_store::StoreServer>();
+/// ```
+///
+/// The same names without that bound compile:
+///
+/// ```
+/// use ethswarm_proto::store::store_service_server::StoreService;
+/// fn servable<T: StoreService>() {}
+/// fn named<T>() {}
+/// named::<cl_store::StoreServer>();
+/// ```
 #[derive(Clone)]
 pub struct StoreServer {
     link: Link,
@@ -300,10 +322,18 @@ impl StoreServer {
         self
     }
 
-    /// Every `ethswarm.store.v1` service, ready to serve.
+    /// The service for svc-runtime, which puts the config's method ACL in front. Only
+    /// [`crate::service::serve`] serves it.
+    pub(crate) fn into_services(self) -> Services {
+        Services::new().add_service(StoreServiceServer::new(Rpc(self)))
+    }
+
+    /// Every `ethswarm.store.v1` service with no ACL in front, for the tests that serve cl-store
+    /// themselves. Only with the `test-hooks` feature, which only dev-dependencies enable.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[must_use]
     pub fn routes(self) -> Routes {
-        Routes::new(StoreServiceServer::new(self))
+        Routes::new(StoreServiceServer::new(Rpc(self)))
     }
 
     /// The deadline of a call starting now.
@@ -822,8 +852,20 @@ async fn step(mut walk: ParentWalk) -> Result<(ParentWalk, Option<Stamped<Block>
     Ok((walk, next.transpose().map_err(status)?))
 }
 
+/// The RPCs of a [`StoreServer`]. Private, so that no other crate can serve them past the ACL.
+#[derive(Clone)]
+struct Rpc(StoreServer);
+
+impl std::ops::Deref for Rpc {
+    type Target = StoreServer;
+
+    fn deref(&self) -> &StoreServer {
+        &self.0
+    }
+}
+
 #[tonic::async_trait]
-impl StoreService for StoreServer {
+impl StoreService for Rpc {
     type GetDataColumnsStream = StubStream<pb::GetDataColumnsResponse>;
     type GetBlocksByRangeStream = StubStream<pb::GetBlocksByRangeResponse>;
     type GetDataColumnsByRangeStream = StubStream<pb::GetDataColumnsByRangeResponse>;
@@ -1240,7 +1282,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_state_is_not_a_unary_response() {
         let store = Store::new();
-        let err = server(&store)
+        let err = Rpc(server(&store))
             .get_state(Request::new(pb::GetStateRequest::default()))
             .await
             .unwrap_err();
@@ -1252,7 +1294,7 @@ mod tests {
                 ipc::stub::NOT_IMPLEMENTED_SUFFIX
             )
         );
-        let err = server(&store)
+        let err = Rpc(server(&store))
             .get_state(Request::new(pb::GetStateRequest {
                 path: "root".into(),
                 params_json: vec![0; 65_537],
@@ -1262,7 +1304,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
         assert_eq!(err.message(), "params_json is at most 65536 bytes");
-        let err = server(&store)
+        let err = Rpc(server(&store))
             .get_state(Request::new(pb::GetStateRequest {
                 path: "committees".into(),
                 ..Default::default()
@@ -1270,7 +1312,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument);
-        let err = server(&store)
+        let err = Rpc(server(&store))
             .get_state(Request::new(pb::GetStateRequest {
                 id: Some(pb::BlockId {
                     id: Some(Id::Root(vec![1, 2, 3])),
@@ -1389,7 +1431,7 @@ mod tests {
         let short = by_root(vec![vec![1; 31]]);
         let err = reader.get_blocks_by_root(short).await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::Invalid);
-        let no_hello = server(&store)
+        let no_hello = Rpc(server(&store))
             .get_blocks_by_root(Request::new(by_root(vec![blocks[2].root.to_vec()])))
             .await
             .err()
@@ -1638,7 +1680,7 @@ mod tests {
         let read = drain(&mut paced, &ms, 50).await;
         assert_eq!(read, (128, None), "every body, read over 6.4 s");
 
-        let mut late = server
+        let mut late = Rpc(server.clone())
             .get_blocks_by_head(Request::new(request()))
             .await
             .unwrap()
@@ -1726,7 +1768,7 @@ mod tests {
         let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
         store.import(&all, stamp_of(1, &blocks[7], &blocks[0]));
         let lives = Duration::from_millis(300);
-        let server = server(&store).with_walk_timeout(lives).with_head_streams(1);
+        let server = Rpc(server(&store).with_walk_timeout(lives).with_head_streams(1));
         let request = || {
             Request::new(pb::GetBlocksByHeadRequest {
                 root: blocks[7].root.to_vec(),
@@ -1811,7 +1853,7 @@ mod tests {
             let start = tokio::time::Instant::now();
             let soon = HEAD_WALK_TIMEOUT / 10;
             // Never read: its one-frame queue holds the hello, and its first body waits.
-            let stalled = server
+            let stalled = Rpc(server.clone())
                 .get_blocks_by_head(head_request(&blocks[7].root, 8))
                 .await
                 .unwrap()
@@ -1861,7 +1903,7 @@ mod tests {
         store.import(&all, stamp_of(1, &blocks[7], &blocks[0]));
         let reader = Arc::new(store.reader());
         let server = StoreServer::new(fixture::v1_link(), Arc::clone(&reader));
-        let mut stream = server
+        let mut stream = Rpc(server.clone())
             .get_blocks_by_head(head_request(&blocks[7].root, 8))
             .await
             .unwrap()
@@ -2088,7 +2130,7 @@ mod tests {
             "a column above the watermark is not served"
         );
 
-        let bare = server(&store);
+        let bare = Rpc(server(&store));
         let mut stream = bare
             .get_data_columns_by_range(Request::new(pb::GetDataColumnsByRangeRequest {
                 start_slot: slot,
@@ -2180,17 +2222,15 @@ mod tests {
                 hello: Some(fixture::v1_link().local()),
             })
         };
-        let refused = server(&store)
+        let capped = server(&store)
             .with_columns(Arc::clone(&columns))
-            .with_column_reads(0)
-            .get_data_columns_by_range(request())
-            .await;
+            .with_column_reads(0);
+        let refused = Rpc(capped).get_data_columns_by_range(request()).await;
         let Err(refused) = refused else {
             panic!("past the cap the call is served");
         };
         assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
-        let served = server(&store)
-            .with_columns(columns)
+        let served = Rpc(server(&store).with_columns(columns))
             .get_data_columns_by_range(request())
             .await
             .expect("a place serves the column");
@@ -2224,8 +2264,8 @@ mod tests {
                 ..Default::default()
             })
         };
-        let refused = StoreServer::new(crate::fixture::minimal_link(), Arc::clone(&reader))
-            .with_state_reads(0)
+        let capped = StoreServer::new(crate::fixture::minimal_link(), Arc::clone(&reader));
+        let refused = Rpc(capped.with_state_reads(0))
             .get_state(request())
             .await
             .expect_err("past the cap");
@@ -2234,7 +2274,7 @@ mod tests {
             ipc::error::error_from_status(&refused).code,
             ErrorCode::ResourceUnavailable as i32
         );
-        let served = StoreServer::new(crate::fixture::minimal_link(), reader)
+        let served = Rpc(StoreServer::new(crate::fixture::minimal_link(), reader))
             .get_state(request())
             .await
             .expect("a place serves the state");

@@ -14,6 +14,18 @@ workspace = true
 # Seam for other crates' tests: `Reader::over`, and [`crate::fixture`] which writes the rows
 # cl-chain would. Only dev-dependencies enable it, so a normal build of the service leaves it off.
 test-hooks = ["dep:network-config", "dep:ssz_types", "store-schema/test-hooks"]
+# Builds the test binary cl-store-test (below): the same code as cl-store, but it reads its
+# config from $CL_STORE_TEST_CONFIG, accepts a config that the test user owns and lets the OS
+# pick the /metrics port, so the integration tests can run it as the developer's user. Only
+# cl-store's own dev-dependency turns it on; the cl-store binary never reads the variable.
+test-config = []
+
+# The test binary of the service, built only with test-config. Its unit tests are cl-store's.
+[[bin]]
+name = "cl-store-test"
+path = "src/bin/cl-store-test.rs"
+required-features = ["test-config"]
+test = false
 
 [dependencies]
 ethswarm-proto = { workspace = true }
@@ -40,7 +52,8 @@ serde_json = { workspace = true }
 # The test-hooks fixture builds a Minimal state. Production reads do not name these crates.
 network-config = { workspace = true, optional = true }
 ssz_types = { workspace = true, optional = true }
-# The `[store]` table through the service config (`Config::section`).
+# The binary: the config from /etc/ethswarm/cl-store.toml with its `[store]` table, the socket,
+# the method ACL, /metrics, JSON logs and the SIGTERM drain.
 svc-runtime = { workspace = true }
 thiserror = { workspace = true }
 # `spawn_blocking` for every MDBX read, the channel of a streamed walk, and the follower's
@@ -53,6 +66,14 @@ prost = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# test-config: tests/service.rs runs the test binary cl-store-test. test-hooks: tests/contract.rs
+# serves `StoreServer::routes`, which a normal build does not have.
+cl-store = { path = ".", features = ["test-config", "test-hooks"] }
+# owned::testkit: temp directories with no symlink on their path, for the owner walk.
+svc-runtime = { workspace = true, features = ["testkit"] }
+# tests/service.rs sends SIGTERM to the child. The workspace rustix entry already enables
+# `process`.
+rustix = { workspace = true }
 # The follower's tests subscribe to cl-chain's own EventsService (its `events` source) over a
 # Unix socket. A workspace crate: it adds no crate to Cargo.lock.
 cl-chain = { workspace = true }
