@@ -85,7 +85,7 @@ use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::store as pb;
 use ipc::{
     acl::{AclError, AclTables, MethodAcl},
-    answer::bounded,
+    answer::{bounded, AnswerPlace, AnswerPlaces},
     error::wire_error,
     frame::OutFrame,
     hello::stream_hello,
@@ -98,7 +98,7 @@ use pb::{
 };
 use prost::Message;
 use svc_runtime::Services;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -191,9 +191,10 @@ pub const MAX_HEAD_STREAMS: usize = 32;
 /// `UNAVAILABLE` before any read.
 pub const MAX_COLUMN_READS: usize = 8;
 
-/// Envelope answers at once: 4. Each holds its place until its stream ends, by
-/// [`ipc::answer::ANSWER_TIMEOUT`] at the latest, and at most 10 MiB, the size of the largest
-/// envelope: 40 MiB in all. A call past them is `RESOURCE_EXHAUSTED` before any read: an overload,
+/// Envelope answers at once: 4. Each holds its place until its last frame is on its way, by
+/// [`ipc::answer::ANSWER_TIMEOUT`] at the latest. An answer has at most 10 MiB, the size of the
+/// largest envelope, and stays in memory until the client has it. At most
+/// [`ipc::answer::MAX_UNSENT_ANSWERS`] do: 160 MiB in all. A call past them is `RESOURCE_EXHAUSTED` before any read: an overload,
 /// which cl-p2p does not answer as a missing envelope.
 pub const MAX_ENVELOPE_READS: usize = 4;
 
@@ -251,7 +252,7 @@ pub struct StoreServer {
     /// Column range reads in flight ([`MAX_COLUMN_READS`]).
     column_reads: Arc<Semaphore>,
     /// Envelope answers that are open ([`MAX_ENVELOPE_READS`]).
-    envelope_reads: Arc<Semaphore>,
+    envelope_reads: AnswerPlaces,
     /// State reads in flight ([`MAX_STATE_READS`]).
     state_reads: Arc<Semaphore>,
     /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
@@ -279,7 +280,7 @@ impl StoreServer {
             walk: HEAD_WALK_TIMEOUT,
             head_streams: Arc::new(Semaphore::new(MAX_HEAD_STREAMS)),
             column_reads: Arc::new(Semaphore::new(MAX_COLUMN_READS)),
-            envelope_reads: Arc::new(Semaphore::new(MAX_ENVELOPE_READS)),
+            envelope_reads: AnswerPlaces::new(MAX_ENVELOPE_READS),
             state_reads: Arc::new(Semaphore::new(MAX_STATE_READS)),
             columns: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -411,10 +412,9 @@ impl StoreServer {
     }
 
     /// A place for one envelope answer.
-    fn envelope_place(&self) -> Result<OwnedSemaphorePermit, Status> {
-        Arc::clone(&self.envelope_reads)
-            .try_acquire_owned()
-            .map_err(|_| status(ReadError::Overloaded))
+    fn envelope_place(&self) -> Result<AnswerPlace, Status> {
+        let place = self.envelope_reads.try_take();
+        place.ok_or_else(|| status(ReadError::Overloaded))
     }
 
     /// `block` as an envelope at `seq` (0 in a unary response), with its slot's fork digest.
@@ -1264,9 +1264,13 @@ impl StoreService for Rpc {
             .schedule()
             .fork_epoch(ForkName::Gloas)
             .map_or(u64::MAX, |e| e.saturating_mul(self.link.slots_per_epoch()));
-        let (start, count) = (req.start_slot, req.count);
+        let (start, count, held) = (req.start_slot, req.count, place.clone());
         let read = self
-            .blocking(move |r, d| r.finalized_envelopes(start, count, gloas_from, d))
+            .blocking(move |r, d| {
+                // Held until the read ends, even if the caller is gone.
+                let _held = held;
+                r.finalized_envelopes(start, count, gloas_from, d)
+            })
             .await?;
         let meta = Some(read_meta(&read.stamp, true));
         let mut frames = vec![Ok(pb::GetEnvelopesByRangeResponse::hello(self.hello()?))];
@@ -1284,7 +1288,7 @@ impl StoreService for Rpc {
             ..Default::default()
         };
         frames.push(Ok(pb::GetEnvelopesByRangeResponse::body(last)));
-        Ok(Response::new(bounded(frames, place)))
+        Ok(Response::new(bounded(frames, Some(place))))
     }
 
     async fn get_envelopes_by_root(
@@ -1304,8 +1308,12 @@ impl StoreService for Rpc {
             .map(|root| root_of(root))
             .collect::<Result<Vec<_>, _>>()?;
         let place = self.envelope_place()?;
+        let held = place.clone();
         let read = self
-            .blocking(move |r, d| r.envelopes_by_root(&roots, d))
+            .blocking(move |r, d| {
+                let _held = held;
+                r.envelopes_by_root(&roots, d)
+            })
             .await?;
         let meta = Some(read_meta(&read.stamp, true));
         let mut frames = vec![Ok(pb::GetEnvelopesByRootResponse::hello(self.hello()?))];
@@ -1323,7 +1331,7 @@ impl StoreService for Rpc {
             ..Default::default()
         };
         frames.push(Ok(pb::GetEnvelopesByRootResponse::body(last)));
-        Ok(Response::new(bounded(frames, place)))
+        Ok(Response::new(bounded(frames, Some(place))))
     }
 }
 

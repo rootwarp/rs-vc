@@ -11,14 +11,17 @@ use consensus_types::common::Fork;
 use consensus_types::gloas::Checkpoint;
 use consensus_types::{forked, Minimal};
 use ethswarm_proto::chain as pb;
+use ethswarm_proto::chain::req_resp_service_client::ReqRespServiceClient;
 use ethswarm_proto::chain::req_resp_service_server::ReqRespService;
 use ethswarm_proto::common::{ErrorCode, PayloadType};
+use ipc::answer::MAX_UNSENT_ANSWERS;
 use ipc::stub::StubStream;
 use p2p_wire::testkit::{fulu_block, gloas_block};
 use ssz::Encode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use store_schema::env::{test_writer, WriterEnv};
+use store_schema::env::{test_writer, RoTxn, WriterEnv};
 use store_schema::stamp::Stamp;
 use store_schema::txn::{self, Update};
 use tokio::sync::watch;
@@ -351,13 +354,33 @@ async fn the_calls_stream_the_envelopes_and_close_with_the_next_one() {
     assert_eq!(got, (vec![], None, Some(ErrorCode::Invalid as i32)));
 }
 
+/// The env of a chain, whose reads wait while it is shut.
+struct Gated {
+    env: Arc<WriterEnv>,
+    shut: AtomicBool,
+}
+
+impl BlockStore for Gated {
+    fn read_txn(&self) -> Result<RoTxn<'_>, String> {
+        while self.shut.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.env.read_txn()
+    }
+}
+
 /// An answer that is open holds its place, and a call past the last place is refused with no read.
+/// So does a read whose caller is gone.
 #[tokio::test]
 async fn an_open_envelope_answer_holds_its_place() {
     let chain = Chain::new(None, 0);
+    let store = Arc::new(Gated {
+        env: Arc::clone(&chain.env),
+        shut: AtomicBool::new(false),
+    });
     let (_dir, server) = server(None, DEFAULT_MAX_READS);
     let (_views, watched) = watch::channel(None);
-    let server = server.serving_envelopes(Arc::clone(&chain.env) as Arc<dyn BlockStore>, watched);
+    let server = server.serving_envelopes(Arc::clone(&store) as Arc<dyn BlockStore>, watched);
     let ask = || async {
         let request = pb::PayloadEnvelopesByRootRequest {
             roots: vec![chain.root(38).to_vec()],
@@ -390,4 +413,59 @@ async fn an_open_envelope_answer_holds_its_place() {
     })
     .await
     .expect("the place of the closed answer");
+
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    store.shut.store(true, Ordering::SeqCst);
+    for _ in 0..MAX_ENVELOPE_ANSWERS {
+        let gone = tokio::time::timeout(Duration::from_millis(20), ask()).await;
+        assert!(gone.is_err(), "a read that waits");
+    }
+    let last = tokio::time::timeout(Duration::from_secs(1), ask()).await;
+    store.shut.store(false, Ordering::SeqCst);
+    assert_eq!(read(last.expect("no read")).await, refused);
+}
+
+/// The HTTP/2 layer keeps the bytes of an answer that its client does not read, after the last frame
+/// is on its way. Such answers are bounded too. A client that goes away makes room.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answers_that_clients_do_not_read_are_bounded() {
+    let chain = Chain::new(None, 4 << 20);
+    let (_dir, server) = server(None, DEFAULT_MAX_READS);
+    let (_views, watched) = watch::channel(None);
+    let server = server.serving_envelopes(Arc::clone(&chain.env) as Arc<dyn BlockStore>, watched);
+    let places = server.answers.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cl-chain.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let routes = tonic::service::Routes::new(server.into_service());
+    let end = std::future::pending();
+    tokio::spawn(ipc::stub::serve_uds(listener, routes, end));
+    let free = |within| {
+        let places = places.clone();
+        let free = async move {
+            while places.try_take().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(within, free)
+    };
+    let mut unread = Vec::new();
+    for n in 0..MAX_UNSENT_ANSWERS {
+        let place = free(Duration::from_secs(10)).await;
+        assert!(place.is_ok(), "no place after {n} answers");
+        let uid = ipc::peercred::effective_uid();
+        let channel = ipc::uds::connect_path(&path, uid).await.unwrap();
+        let mut client = ReqRespServiceClient::new(channel);
+        let request = pb::PayloadEnvelopesByRootRequest {
+            roots: vec![chain.root(38).to_vec()],
+            hello: Some(link().local()),
+        };
+        let answer = client.payload_envelopes_by_root(request).await.unwrap();
+        unread.push((client, answer));
+    }
+    assert!(free(Duration::from_secs(1)).await.is_err(), "a place more");
+    unread.pop();
+    let place = free(Duration::from_secs(10)).await;
+    place.expect("the place of the client that is gone");
 }
