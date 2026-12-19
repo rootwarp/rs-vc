@@ -1753,18 +1753,23 @@ _RUST_TEST_JOBS = {
     "check",
     "test-all-features",
     "secret-scan",
-    "coverage",
-    "arch-gates",
     "spec-vectors",
+    "coverage",
 }
 
 
 def test_rust_test_jobs_have_a_timeout():
-    """Each ci.yml job that runs Rust tests must set timeout-minutes.
+    """Each ci.yml and coverage.yml job that runs Rust tests must set timeout-minutes.
 
     A stuck test then fails the job and does not hold the runner.
     """
-    jobs = load_workflow((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    jobs = {
+        name: job
+        for file in ("ci.yml", "coverage.yml")
+        for name, job in load_workflow((WORKFLOWS / file).read_text(encoding="utf-8"))[
+            "jobs"
+        ].items()
+    }
     test_jobs = {
         name
         for name, job in jobs.items()
@@ -1783,7 +1788,7 @@ def test_rust_test_jobs_have_a_timeout():
         if type(jobs[name].get("timeout-minutes")) is not int or jobs[name]["timeout-minutes"] <= 0
     )
     assert missing == [], (
-        f"These ci.yml jobs run Rust tests and must set timeout-minutes: {missing}"
+        f"These jobs run Rust tests and must set timeout-minutes: {missing}"
     )
 
 

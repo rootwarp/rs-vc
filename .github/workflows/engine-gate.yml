@@ -49,11 +49,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -68,6 +63,7 @@ jobs:
         with:
           shared-key: engine-gate
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -88,3 +84,8 @@ jobs:
           path: target/engine-gate/summary.md
           if-no-files-found: error
           retention-days: 14
+
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /

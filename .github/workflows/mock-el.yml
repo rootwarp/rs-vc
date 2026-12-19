@@ -38,8 +38,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: mock-el
+          shared-key: engine-gate
           cache-all-crates: "false"
+          save-if: "false"
       - name: Install protoc
         uses: ./.github/actions/install-protoc
       - name: Scripted Engine API self-tests (loopback only)

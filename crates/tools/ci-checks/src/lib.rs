@@ -83,13 +83,6 @@ pub struct JobPermission {
 /// Reviewed write permissions. Each entry is one scope of one job of one workflow.
 pub const JOB_PERMISSIONS: &[JobPermission] = &[
     JobPermission {
-        file: "ci.yml",
-        job: "coverage",
-        scope: "pull-requests",
-        access: "write",
-        reason: "The coverage job posts a sticky comment on the pull request.",
-    },
-    JobPermission {
         file: "docker.yml",
         job: "scan",
         scope: "security-events",
