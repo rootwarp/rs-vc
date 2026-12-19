@@ -40,12 +40,27 @@ pub(crate) fn put(txn: &RwTxn<'_>, verdicts: &[(SignatureSet, bool)]) -> Result<
 /// before this table was there, or its transition did not need the verdict.
 pub(crate) fn get(txn: &impl ReadTxn, set: &SignatureSet) -> Result<Option<bool>, Error> {
     let table = txn.open_table(Some(DEPOSIT_VERDICTS))?;
-    match txn.get::<Vec<u8>>(&table, &key(set))? {
-        None => Ok(None),
-        Some(value) if value == VALID => Ok(Some(true)),
-        Some(value) if value == INVALID => Ok(Some(false)),
-        Some(_) => Err(Error::Corrupt {
+    txn.get::<Vec<u8>>(&table, &key(set))?
+        .map(|value| decode(&value))
+        .transpose()
+}
+
+/// The verdict that a `deposit_verdicts` value holds: one byte, 1 for valid and 0 for invalid.
+///
+/// It is public only for the fuzz target `store_values`. No other crate calls it. It is not behind
+/// `test-hooks`, because that feature also has the crash points of the writer.
+///
+/// # Errors
+///
+/// [`Error::Corrupt`] for any other value.
+pub fn decode(value: &[u8]) -> Result<bool, Error> {
+    if value == VALID {
+        Ok(true)
+    } else if value == INVALID {
+        Ok(false)
+    } else {
+        Err(Error::Corrupt {
             table: DEPOSIT_VERDICTS,
-        }),
+        })
     }
 }

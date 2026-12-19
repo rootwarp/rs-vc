@@ -22,6 +22,9 @@ use crate::stamp::MAX_JSON_BYTES;
 pub(crate) const ROW_JSON_CEILING: usize = 640;
 /// Snappy must not claim more uncompressed bytes than the proto's 1 GiB state bound.
 const MAX_STATE_SSZ: usize = 1 << 30;
+/// The most bytes that one compressed byte can stand for, rounded up: the densest snappy element is
+/// a 3-byte copy of 64 bytes. The same bound as cl-chain's `persist::state_snapshot`.
+const MAX_SNAPPY_RATIO: usize = 22;
 /// `SignedBeaconBlock` SSZ: message offset 100, then slot, proposer, parent, state root.
 const STATE_ROOT_AT: usize = 148;
 
@@ -225,14 +228,36 @@ fn block_state_root(ssz: &[u8]) -> Result<Root, ReadError> {
     bytes.try_into().map_err(|_| ReadError::Internal)
 }
 
-fn inflate(compressed: &[u8]) -> Result<Vec<u8>, ReadError> {
+/// The declared length of a row, which is what [`inflate`] allocates. A length that the row cannot
+/// hold is refused, so a short corrupt row does not allocate up to [`MAX_STATE_SSZ`].
+fn inflated_len(compressed: &[u8]) -> Result<usize, ReadError> {
     let len = snap::raw::decompress_len(compressed).map_err(|_| ReadError::Internal)?;
-    if len > MAX_STATE_SSZ {
+    if len > MAX_STATE_SSZ.min(compressed.len().saturating_mul(MAX_SNAPPY_RATIO)) {
         return Err(ReadError::Internal);
     }
-    snap::raw::Decoder::new()
-        .decompress_vec(compressed)
-        .map_err(|_| ReadError::Internal)
+    Ok(len)
+}
+
+fn inflate(compressed: &[u8]) -> Result<Vec<u8>, ReadError> {
+    let mut ssz = zeroed(inflated_len(compressed)?)?;
+    let len = snap::raw::Decoder::new()
+        .decompress(compressed, &mut ssz)
+        .map_err(|_| ReadError::Internal)?;
+    // A short output would leave zero bytes at the end of the state.
+    if len != ssz.len() {
+        return Err(ReadError::Internal);
+    }
+    Ok(ssz)
+}
+
+/// `len` zero bytes. With no memory for them it is an error, not an abort of the process.
+fn zeroed(len: usize) -> Result<Vec<u8>, ReadError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| ReadError::Internal)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
 }
 
 fn render(raw: Vec<u8>, root: Root, ask: &Ask) -> Result<(Vec<u8>, u64), ReadError> {
@@ -719,6 +744,31 @@ mod tests {
             fetch(&chain, StateRef::StateRoot(root), View::Root).unwrap_err(),
             ReadError::Internal
         );
+    }
+
+    #[test]
+    fn a_state_with_no_memory_for_it_is_an_error() {
+        assert_eq!(zeroed(3), Ok(vec![0; 3]));
+        // More than an allocation can have, so it fails on each host.
+        assert_eq!(zeroed(usize::MAX), Err(ReadError::Internal));
+    }
+
+    #[test]
+    fn a_length_that_the_row_cannot_hold_is_refused_before_the_allocation() {
+        // One varint byte of length: 22 bytes is the most that a one-byte row can declare.
+        assert_eq!(inflated_len(&[22]), Ok(22));
+        assert_eq!(inflated_len(&[23]), Err(ReadError::Internal));
+        // 1 GiB, the bound of the type, from a 5-byte row.
+        let one_gib = [0x80, 0x80, 0x80, 0x80, 0x04];
+        assert_eq!(snap::raw::decompress_len(&one_gib), Ok(MAX_STATE_SSZ));
+        assert_eq!(inflated_len(&one_gib), Err(ReadError::Internal));
+        // The densest row that the encoder makes is still under the bound.
+        let zeros = vec![0; 1 << 20];
+        let dense = snap::raw::Encoder::new()
+            .compress_vec(&zeros)
+            .expect("snappy");
+        assert_eq!(inflated_len(&dense), Ok(zeros.len()));
+        assert_eq!(inflate(&dense), Ok(zeros));
     }
 
     fn fetch(chain: &Chain, id: StateRef, view: View) -> Result<StateBody, ReadError> {

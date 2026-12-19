@@ -978,6 +978,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-store"
+version = "0.9.0"
+dependencies = [
+ "cl-chain-columns",
+ "consensus-types",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "ipc",
+ "libmdbx",
+ "network-config",
+ "prometheus-client",
+ "prost",
+ "serde",
+ "serde_json",
+ "snap",
+ "ssz_types",
+ "store-schema",
+ "svc-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tree_hash",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1776,10 +1803,12 @@ dependencies = [
  "cl-chain-columns",
  "cl-discv5",
  "cl-p2p",
+ "cl-store",
  "consensus-types",
  "enr",
  "ethereum_ssz",
  "ethswarm-proto",
+ "fork-choice",
  "futures",
  "gossip-validation",
  "ipc",
@@ -1792,6 +1821,7 @@ dependencies = [
  "snap",
  "ssz_types",
  "state-transition",
+ "store-schema",
  "tempfile",
  "tokio",
  "tonic",

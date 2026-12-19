@@ -10,7 +10,9 @@
 # (fuzz/run-prefilter-gate.sh) it runs the nine gossip prefilter targets of PREFILTER_TARGETS into
 # fuzz/artifacts/prefilter-gate.json, which fuzz/check-prefilter-gate.sh verifies, and with
 # --gate requests (fuzz/run-requests-gate.sh) the two targets of REQUESTS_TARGETS into
-# fuzz/artifacts/requests-gate.json, which fuzz/check-requests-gate.sh verifies. Everything below holds for
+# fuzz/artifacts/requests-gate.json, which fuzz/check-requests-gate.sh verifies. With --gate store
+# (fuzz/run-store-gate.sh) it runs the one target of STORE_TARGETS into
+# fuzz/artifacts/store-gate.json, which fuzz/check-store-gate.sh verifies. Everything below holds for
 # every gate; the target lists, keys, file names and work directories are gate_select's.
 #
 # Builds with fuzz/build-m2a.sh, then runs every target (in parallel unless --sequential) as
@@ -40,7 +42,7 @@
 # with .log) keeps libFuzzer's seed-corpus and final stats lines and any error report; each
 # run's full output is in run.log beside the target's work corpus.
 #
-# Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests] [--seconds N] [--out FILE] [--log FILE]
+# Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store] [--seconds N] [--out FILE] [--log FILE]
 #                             [--sequential] [--allow-dirty]
 #   --gate NAME    the gate to run (default m2a; fuzz/run-gate1.sh passes gate1,
 #                  fuzz/run-gate2a.sh gate2a, fuzz/run-gate2b.sh gate2b)
@@ -67,7 +69,7 @@ set -euo pipefail
 . "$(dirname "$0")/m2a-common.sh"
 
 usage() {
-  echo "Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests] [--seconds N] [--out FILE] [--log FILE] [--sequential] [--allow-dirty]"
+  echo "Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store] [--seconds N] [--out FILE] [--log FILE] [--sequential] [--allow-dirty]"
   exit 2
 }
 
@@ -89,7 +91,7 @@ while (($#)); do
   esac
 done
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --seconds wants a positive integer"; usage; }
-gate_select "${gate:-m2a}" || { echo "ERROR: --gate wants requests, prefilter, m2a, gate1, gate2a or gate2b, not '$gate'"; usage; }
+gate_select "${gate:-m2a}" || { echo "ERROR: --gate wants store, requests, prefilter, m2a, gate1, gate2a or gate2b, not '$gate'"; usage; }
 [[ -n $out ]] || out="$fuzz_dir/artifacts/$GATE_FILE"
 
 m2a_require_clean_env

@@ -31,3 +31,5 @@ pub(crate) mod state_file;
 pub mod state_snapshot;
 #[cfg(test)]
 pub(crate) mod verdict_frame;
+
+pub use deposit_verdicts::decode as decode_deposit_verdict;

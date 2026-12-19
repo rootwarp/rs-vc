@@ -17,3 +17,6 @@ artifacts/*
 !artifacts/requests-gate.json
 !artifacts/requests-gate.log
 !artifacts/requests-coverage.txt
+!artifacts/store-gate.json
+!artifacts/store-gate.log
+!artifacts/store-coverage.txt

@@ -1281,6 +1281,7 @@ jobs:
           scripts/tests/run-gate2b.test.sh
           scripts/tests/prefilter-gate.test.sh
           scripts/tests/requests-gate.test.sh
+          scripts/tests/store-gate.test.sh
 
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use

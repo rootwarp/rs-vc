@@ -13,8 +13,8 @@ workspace = true
 [features]
 # Seam for tests only: `WriterEnv::raw_env`, the env itself, so a test can write a store no
 # writer path may (rows committed raw, with no stamp), plus `txn::seed_unstamped` and
-# `env::test_writer` for a reader crate's tests. Only dev-dependencies enable it (this crate's
-# own, below, cl-chain's and cl-store's), so a normal build of a service leaves it off.
+# `env::test_writer` for a reader crate's tests. Only dev-dependencies (this crate's own,
+# below, cl-chain's and cl-store's) and fuzz/ enable it, so a normal build of a service leaves it off.
 test-hooks = []
 
 # Normal dependencies are libmdbx and thiserror only (consensus-types is also allowed):

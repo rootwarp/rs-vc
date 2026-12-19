@@ -13,7 +13,7 @@
 //! requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a
 //! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`],
 //! the gate-2b `column_contract` operation sequences in [`contract`], the `responder` requests in
-//! [`responder`] and the `api_params` requests in [`params`].
+//! [`responder`], the `api_params` requests in [`params`] and the `store_values` rows in [`store`].
 //!
 //! Everything here is deterministic, so `tests/corpus.rs` can check the committed corpus is
 //! exactly what this module builds.
@@ -24,8 +24,10 @@ mod gossip;
 mod params;
 mod record;
 mod responder;
+mod store;
 
 pub use params::API_CASES;
+pub use store::{valid_store_rows, STORE_CASES, STORE_ROWS};
 
 use crate::{E, GOODBYE_BIT, REQUEST_BIT, REQUEST_SELECTOR};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
@@ -118,6 +120,7 @@ pub fn all(vector_blocks: &[VectorBlock]) -> Vec<Seed> {
     contract::all(&mut seeds);
     responder::all(&mut seeds);
     params::all(&mut seeds);
+    store::all(&mut seeds);
     seeds
 }
 

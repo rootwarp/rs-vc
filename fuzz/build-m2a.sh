@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the fuzz targets exactly as fuzz/run-m2a-gate.sh runs them, for every gate (m2a, gate 1
 # through fuzz/run-gate1.sh, gate 2a through fuzz/run-gate2a.sh, gate 2b through
-# fuzz/run-gate2b.sh, the prefilter gate through fuzz/run-prefilter-gate.sh and the requests gate
-# through fuzz/run-requests-gate.sh): release, with debug assertions and overflow checks,
+# fuzz/run-gate2b.sh, the prefilter gate through fuzz/run-prefilter-gate.sh, the requests gate
+# through fuzz/run-requests-gate.sh and the store gate through fuzz/run-store-gate.sh): release, with debug assertions and overflow checks,
 # AddressSanitizer, from the committed fuzz/Cargo.lock, with the rustc commit and cargo-fuzz
 # release pinned in fuzz/m2a-common.sh.
 #

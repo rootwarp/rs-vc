@@ -7,8 +7,8 @@ use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
     api_params, contexts, gossip_digests, gossip_prefilter, prefilter_message, responder,
-    rpc_chunk, split_message, structured_record, topic_caps, E, PREFILTER_TOPICS, REQUEST_SELECTOR,
-    ROUTES,
+    rpc_chunk, split_message, store_kind, store_rows, store_values, structured_record, topic_caps,
+    E, PREFILTER_TOPICS, REQUEST_SELECTOR, ROUTES, STORE_KINDS, STORE_PATCH_BIT,
 };
 use futures::executor::block_on;
 use futures::io::Cursor;
@@ -1528,5 +1528,43 @@ fn api_params_seeds() {
     }
     for path in cl_api::routes::beacon::PATHS {
         assert!(ROUTES.iter().any(|(route, _)| route == path), "{path}");
+    }
+}
+
+/// `store_values`: each valid row and file is read, and each other seed has the outcome of its case.
+/// The valid rows are read again at the end, which shows that a bad row does not stay in the env.
+#[test]
+fn store_values_seeds() {
+    for (name, kind, _) in seeds::valid_store_rows() {
+        let outcome = store_values(&seed("store_values", &name));
+        assert_eq!(outcome, Some(true), "{name} of {kind}");
+    }
+    for (name, _, _, _, _, accepted) in seeds::STORE_CASES {
+        let outcome = store_values(&seed("store_values", name));
+        assert_eq!(outcome, Some(*accepted), "{name}");
+    }
+    for (name, _, _) in seeds::valid_store_rows() {
+        let outcome = store_values(&seed("store_values", &name));
+        assert_eq!(outcome, Some(true), "{name} after the bad rows");
+    }
+    assert_eq!(store_values(&[]), None);
+    assert_eq!(store_values(&[0]), None, "a table needs a key byte");
+}
+
+/// The selector names the tables of the schema, then the files, and the seeds hold each valid row.
+#[test]
+fn store_values_reads_each_table() {
+    let kinds: Vec<_> = (0..).take(STORE_KINDS).map(store_kind).collect();
+    let (tables, files) = kinds.split_at(store_schema::tables::TABLES.len());
+    assert_eq!(tables, store_schema::tables::TABLES);
+    assert_eq!(files, ["import.log", "anchor"]);
+    for (at, rows) in (0u8..).zip(seeds::STORE_ROWS).take(tables.len()) {
+        assert_eq!(
+            store_rows(store_kind(at)),
+            usize::from(rows),
+            "{}",
+            store_kind(at)
+        );
+        assert_eq!(store_values(&[at | STORE_PATCH_BIT, rows]), Some(true));
     }
 }

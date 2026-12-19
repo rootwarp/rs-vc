@@ -26,7 +26,10 @@
 # With --gate requests, the entry of each req/resp handler, which responder must execute, and of each
 # parameter parser of cl-api, which api_params must execute.
 #
-# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests] [--out FILE]
+# With --gate store, each decoder of a row of the store env and of a durable file, which store_values
+# must execute.
+#
+# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store] [--out FILE]
 #   (default fuzz/artifacts/<gate>-coverage.txt)
 # Exit: 0 every required line ran, 1 one did not, 2 setup error (including an environment or
 # cargo config m2a_require_clean_env refuses).
@@ -37,10 +40,10 @@ set -euo pipefail
 
 gate=m2a
 out=""
-usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests] [--out FILE]"
+usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store] [--out FILE]"
 while (($#)); do
   case $1 in
-    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
+    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests || $2 == store ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
     --out) (($# >= 2)) || { echo "$usage"; exit 2; }; out=$2; shift 2 ;;
     *) echo "$usage"; exit 2 ;;
   esac
@@ -103,6 +106,41 @@ if [[ $gate == requests ]]; then
     "validator IDs|$api/routes/beacon/states.rs|fn parse_validator_id(raw: &str) -> Result<ValidatorKey, ApiError> {|1|api_params"
     "syncing_status|$api/routes/node.rs|let pairs = form_urlencoded::parse(query.unwrap_or_default().as_bytes());|0|api_params"
     "event topics|$api/sse.rs|let pairs = form_urlencoded::parse(query.unwrap_or_default().as_bytes());|0|api_params"
+  )
+fi
+
+if [[ $gate == store ]]; then
+  schema=crates/bn/store-schema/src
+  reads=crates/bn/cl-store/src
+  cols=crates/bn/cl-chain-columns/src
+  persist=crates/bn/cl-chain/src/persist
+  choice=crates/bn/fork-choice/src
+  CHECKS=(
+    "schema_version: reader|$schema/version.rs|Some(found) if UPGRADED_FROM.contains(&found) => Err(Error::NeedsUpgrade { found }),|0|store_values"
+    "schema_version: writer|$schema/version.rs|Some(found) if UPGRADED_FROM.contains(&found) => Ok(true),|0|store_values"
+    "stamp: decode|$schema/stamp.rs|let bytes: &[u8; STAMP_LEN] =|1|store_values"
+    "stamp: block not stored|$schema/stamp.rs|return Err(Error::StampBlockMissing { slot, root });|0|store_values"
+    "budget counters|$schema/budget.rs|let (bytes, items) = row.split_at(8);|0|store_values"
+    "confirmed_root|$persist/confirmed_root.rs|let root: [u8; 32] = row.try_into()|0|store_values"
+    "envelopes_settled|$persist/envelopes.rs|let from = settled(txn)?.unwrap_or(0).max(floor);|0|store_values"
+    "blocks, block_index|$schema/blocks.rs|Some((own, parent)) if own == slot => Ok(Some(Stored { slot, parent, ssz })),|0|store_values"
+    "blocks: bid hashes|$schema/blocks.rs|let message = offset(0)?;|0|store_values"
+    "envelopes|$schema/envelopes.rs|if slot_and_root(&ssz) != Some((slot, *root)) {|0|store_values"
+    "finalized_slots|$schema/finalized.rs|let (slot, root) = row.map_err(Error::from)?;|0|store_values"
+    "states: key|$reads/reader.rs|keys::decode_epoch_state_key(&key).ok_or(ReadError::Internal)?;|0|store_values"
+    "states: declared length|$reads/state.rs|if len > MAX_STATE_SSZ.min(compressed.len().saturating_mul(MAX_SNAPPY_RATIO)) {|1|store_values"
+    "states: cl-store decode|$reads/state.rs|let mut state = BeaconState::<E>::from_ssz_bytes_by_slot(&raw, schedule)|0|store_values"
+    "states: cl-chain decode|$persist/state_snapshot.rs|let mut state = BeaconState::<E>::from_ssz_bytes(ssz)|0|store_values"
+    "fc_snapshot: body|$choice/persist.rs|let slot_duration_ms = NonZeroU64::new(cur.u64()?).ok_or(PersistError::SlotDuration)?;|0|store_values"
+    "fc_snapshot: last section|$choice/persist.rs|skip_checkpoint_keys(&mut cur)?;|0|store_values"
+    "deposit_verdicts|$persist/deposit_verdicts.rs|if value == VALID {|0|store_values"
+    "columns|$cols/reader.rs|let (slot, block_root, index) = decode_column_key(&key).ok_or_else(corrupt)?;|0|store_values"
+    "column_roots, column meta rows|$cols/reader.rs|match txn.get::<[u8; 8]>(&handle, key) {|0|store_values"
+    "column_links|$cols/reader.rs|match BlockLink::decode(&bytes) {|0|store_values"
+    "columns: finalized range|$reads/ranges.rs|served.extend(got.into_iter().map(|0|store_values"
+    "custody_columns|$cols/reader.rs|let (chunks, rest) = bytes.as_chunks::<8>();|0|store_values"
+    "import.log|$persist/import_log.rs|let bytes: &[u8; RECORD_LEN] = bytes.try_into().ok()?;|0|store_values"
+    "anchor|$persist/base.rs|let bytes: &[u8; 40] = bytes.try_into().ok()?;|0|store_values"
   )
 fi
 

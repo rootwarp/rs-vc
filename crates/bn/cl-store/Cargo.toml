@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 # Seam for other crates' tests: `Reader::over`, and [`crate::fixture`] which writes the rows
-# cl-chain would. Only dev-dependencies enable it, so a normal build of the service leaves it off.
+# cl-chain would. Only dev-dependencies and fuzz/ enable it, so a normal build of the service leaves it off.
 test-hooks = ["dep:network-config", "dep:ssz_types", "store-schema/test-hooks"]
 # Builds the test binary cl-store-test (below): the same code as cl-store, but it reads its
 # config from $CL_STORE_TEST_CONFIG, accepts a config that the test user owns and lets the OS

@@ -3,7 +3,8 @@
 # scripts with --gate gate1, fuzz/run-gate2a.sh and fuzz/check-gate2a.sh, with --gate gate2a, and
 # fuzz/run-gate2b.sh and fuzz/check-gate2b.sh, with --gate gate2b, and fuzz/run-prefilter-gate.sh
 # and fuzz/check-prefilter-gate.sh, with --gate prefilter, and fuzz/run-requests-gate.sh and
-# fuzz/check-requests-gate.sh, with --gate requests).
+# fuzz/check-requests-gate.sh, with --gate requests, and fuzz/run-store-gate.sh and
+# fuzz/check-store-gate.sh, with --gate store).
 # Source it; it sets `repo` and `fuzz_dir` from its own location, and
 # selects the m2a gate (gate_select below). Every git call goes through m2a_git (a scrubbed
 # environment and config).
@@ -44,6 +45,10 @@ PREFILTER_TARGETS=(prefilter_beacon_block prefilter_execution_payload
 # cl-p2p's codec, checks and responders over a fixture chain, and the path and query parameters of a
 # Beacon API request through cl-api's router.
 REQUESTS_TARGETS=(responder api_params)
+
+# The store gate: the node's own disk. One hostile row of any table of the store env (store-schema's
+# TABLES), or a hostile import.log or anchor file, through the readers of cl-store and cl-chain.
+STORE_TARGETS=(store_values)
 
 # Release, with debug assertions and overflow checks (an overflow is a crash, not a wrap), and
 # AddressSanitizer (cargo-fuzz's default). The gate runs exactly what build-m2a.sh builds.
@@ -100,6 +105,7 @@ M2A_KEY_PATHS=(
   crates/bn/cl-chain-columns
   crates/bn/cl-discv5
   crates/bn/cl-p2p
+  crates/bn/cl-store
   crates/common/beacon-api-types
   crates/common/consensus-types
   crates/common/crypto-bls
@@ -165,7 +171,14 @@ REQUESTS_KEY_PATHS=(
   fuzz/run-requests-gate.sh
 )
 
-# gate_select <m2a|gate1|gate2a|gate2b|prefilter|requests>: the gate the scripts run and check. Sets GATE_ID (the gate file's
+# The store gate's key: the m2a key (the closure holds store-schema, cl-store, cl-chain,
+# cl-chain-columns and fork-choice), plus fuzz/run-store-gate.sh. Both lockfiles are keyed as for m2a.
+STORE_KEY_PATHS=(
+  "${M2A_KEY_PATHS[@]}"
+  fuzz/run-store-gate.sh
+)
+
+# gate_select <m2a|gate1|gate2a|gate2b|prefilter|requests|store>: the gate the scripts run and check. Sets GATE_ID (the gate file's
 # "gate"), GATE_LABEL (for messages), GATE_TARGETS, GATE_KEY_PATHS (the files are M2A_KEY_FILES
 # for every gate), GATE_FILE (the default gate file under fuzz/artifacts/), GATE_WORK (the run's work
 # directory under fuzz/target/), and GATE_RUNNER and GATE_CHECKER (the scripts, for messages).
@@ -209,6 +222,13 @@ gate_select() {
       GATE_RUNNER=fuzz/run-requests-gate.sh GATE_CHECKER=fuzz/check-requests-gate.sh
       GATE_TARGETS=("${REQUESTS_TARGETS[@]}")
       GATE_KEY_PATHS=("${REQUESTS_KEY_PATHS[@]}")
+      ;;
+    store)
+      GATE_ID=store-fuzz GATE_LABEL="store gate" GATE_FILE=store-gate.json
+      GATE_WORK=store-gate
+      GATE_RUNNER=fuzz/run-store-gate.sh GATE_CHECKER=fuzz/check-store-gate.sh
+      GATE_TARGETS=("${STORE_TARGETS[@]}")
+      GATE_KEY_PATHS=("${STORE_KEY_PATHS[@]}")
       ;;
     *) return 1 ;;
   esac
@@ -265,6 +285,7 @@ M2A_REQUIRED_SECONDS=3600
 # at most 52,975 B compressed) get 64 KiB. The fixed-size messages (at most 416 B) get 4096 B.
 # responder gets 256 KiB, as columns_by_root_req: the largest request of any protocol is that one.
 # api_params gets 4096 B: room for more than the 64 validator indices that one query may hold.
+# store_values gets 64 KiB: most inputs are an edit of a valid value that the target holds.
 M2A_RSS_LIMIT_MB=2048
 M2A_MALLOC_LIMIT_MB=128
 M2A_TIMEOUT_S=10
@@ -272,7 +293,7 @@ m2a_max_len() {
   case $1 in
     blocks_by_range_resp | gossip_transform | message_id) echo 2097152 ;;
     prefilter_beacon_block | prefilter_execution_payload | prefilter_attester_slashing) echo 2097152 ;;
-    prefilter_beacon_aggregate_and_proof | prefilter_data_column_sidecar) echo 65536 ;;
+    prefilter_beacon_aggregate_and_proof | prefilter_data_column_sidecar | store_values) echo 65536 ;;
     rpc_chunk | data_column_sidecar) echo 1048576 ;;
     columns_by_root_req | column_contract | responder) echo 262144 ;;
     *) echo 4096 ;;
@@ -288,8 +309,8 @@ m2a_max_len() {
 # column store and RPCs past the decoders), prefilter_beacon_block 3,340, and the one-topic prefilter
 # targets 1,676 (prefilter_voluntary_exit) to 2,267; a target that returns at once
 # (RUST_LIBFUZZER_DEBUG_PATH set) has 66-103. The floors sit at well under half of the real
-# values and well over the no-op ones. responder and api_params are not measured yet, so they have
-# the default floor, which is over the no-op values only.
+# values and well over the no-op ones. responder, api_params and store_values are not measured yet, so they
+# have the default floor, which is over the no-op values only.
 m2a_min_seed_ft() {
   case $1 in
     column_contract) echo 5000 ;;

@@ -70,8 +70,8 @@ mkdir -p "$fx/crates/bn/cl-p2p/src/m2a_session" "$fx/crates/bn/cl-p2p/src/peers"
 echo 'pub struct ChainConfig;' > "$fx/crates/common/network-config/src/lib.rs"
 echo 'pub mod rpc;' > "$fx/crates/bn/cl-p2p/src/lib.rs"
 echo 'fn main() {}' > "$fx/crates/bn/cl-p2p/src/main.rs"
-mkdir -p "$fx/crates/bn/cl-store/src"
-echo '// not in the closure' > "$fx/crates/bn/cl-store/src/lib.rs"
+mkdir -p "$fx/crates/vc/slashing/src"
+echo '// not in the closure' > "$fx/crates/vc/slashing/src/lib.rs"
 for f in custody.rs identity.rs m2a_session.rs m2a_session/config.rs peers/mod.rs testkit.rs; do
   echo "// $f" > "$fx/crates/bn/cl-p2p/src/$f"
 done
@@ -382,8 +382,10 @@ g reset -q --hard HEAD~1
 rm -rf "$fx/elsewhere"
 check pass "valid again without the symlinks" "" bash "$checker" "$ok"
 
-# A change outside the key does not: a workspace crate outside the closure of the harness.
-echo '// changed' >> "$fx/crates/bn/cl-store/src/lib.rs"
+# A change outside the key does not. The crate is one of the validator client: the harness has only
+# beacon-node and common crates, and those do not depend on crates/vc/ (the layer rule in CLAUDE.md).
+# So a new fuzz target does not bring it into the key, as one did with a crate of crates/bn/.
+echo '// changed' >> "$fx/crates/vc/slashing/src/lib.rs"
 g commit -q -am "outside the key"
 check pass "a commit outside the key keeps the gate" "" bash "$checker" "$ok"
 

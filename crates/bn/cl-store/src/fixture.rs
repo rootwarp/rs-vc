@@ -24,7 +24,9 @@ use store_schema::tables::STATES;
 use store_schema::txn::{self, Update};
 use tree_hash::TreeHash;
 
-use crate::reader::Reader;
+use crate::ranges::{self, FinalizedColumn};
+use crate::reader::{Deadline, ReadError, Reader};
+use crate::state::{self, Ask, Filter, StateRef, View};
 
 const SPE: u64 = 8;
 /// One more validator than the 16 MiB JSON ceiling allows, at 640 bytes a row.
@@ -60,6 +62,17 @@ pub fn minimal_link() -> Link {
     ])
     .expect("fulu then gloas");
     Link::new::<Minimal>(hello, 1, schedule(), digests)
+}
+
+/// The finalized columns of a slot range, read from `snap` as [`crate::Columns`] reads them.
+pub fn finalized_columns(
+    snap: &cl_chain_columns::Snapshot<'_>,
+    start: u64,
+    count: u64,
+    indices: &[u64],
+    deadline: &Deadline,
+) -> Result<Vec<FinalizedColumn>, ReadError> {
+    ranges::columns(snap, start, count, indices, u64::MAX, deadline).map_err(ReadError::from)
 }
 
 /// Stored snapshots and the blocks that point at them.
@@ -209,6 +222,36 @@ impl Chain {
     #[must_use]
     pub fn reader(&self) -> Reader {
         Reader::over(Shared(Arc::clone(&self.writer)))
+    }
+
+    /// The env that the chain is in, for a test that puts rows of its own.
+    #[must_use]
+    pub fn writer(&self) -> &WriterEnv {
+        &self.writer
+    }
+
+    /// What `GetState` reads: the finality checkpoints of the stored state `root`, then of the
+    /// justified and of the finalized state.
+    pub fn finality(&self, root: [u8; 32], deadline: &Deadline) -> [Result<Vec<u8>, ReadError>; 3] {
+        let reader = self.reader();
+        [
+            StateRef::StateRoot(root),
+            StateRef::Justified,
+            StateRef::Finalized,
+        ]
+        .map(|id| {
+            let ask = Ask {
+                id,
+                view: View::Finality,
+                filter: Filter {
+                    ids: Vec::new(),
+                    statuses: Vec::new(),
+                },
+                spe: SPE,
+                schedule: schedule(),
+            };
+            Ok(state::read(&reader, &ask, deadline)?.value.json)
+        })
     }
 
     /// A Gloas state whose slot is 8, under epoch 1. The schedule says that slot is Fulu.

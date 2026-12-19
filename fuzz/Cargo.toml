@@ -11,8 +11,9 @@
 # Build: fuzz/build-m2a.sh. Gates: fuzz/run-m2a-gate.sh (the m2a-session decoders),
 # fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
 # column sidecar and the two column requests) and fuzz/run-gate2b.sh (cl-chain's column
-# handlers), fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic), and
-# fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters).
+# handlers), fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic),
+# fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters), and
+# fuzz/run-store-gate.sh (the values of the store env and cl-chain's durable files).
 # Seeds: fuzz/gen-seeds.sh.
 # Lock: fuzz/regen-lock.sh.
 [package]
@@ -65,6 +66,11 @@ tokio = { version = "1", features = ["rt", "time", "test-util"] }
 # versions cl-chain and its tests link.
 cl-chain = { path = "../crates/bn/cl-chain" }
 cl-chain-columns = { path = "../crates/bn/cl-chain-columns" }
+# store_values: the readers of the store env, over cl-store's fixture chain. test-hooks puts rows
+# that no writer path leaves; the decoders are the same code without it.
+cl-store = { path = "../crates/bn/cl-store", features = ["test-hooks"] }
+store-schema = { path = "../crates/bn/store-schema", features = ["test-hooks"] }
+fork-choice = { path = "../crates/bn/fork-choice" }
 ethswarm-proto = { path = "../crates/bn/ethswarm-proto" }
 ipc = { path = "../crates/bn/ipc" }
 tonic = "0.14.6"
@@ -282,6 +288,13 @@ bench = false
 [[bin]]
 name = "api_params"
 path = "fuzz_targets/api_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_values"
+path = "fuzz_targets/store_values.rs"
 test = false
 doc = false
 bench = false

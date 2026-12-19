@@ -254,9 +254,18 @@ pub fn begin(writer: &WriterEnv) -> Result<RwTxn<'_>> {
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn seed_unstamped(writer: &WriterEnv, table: &str, rows: &[(&[u8], &[u8])]) -> Result<()> {
+    let rows: Vec<_> = rows.iter().map(|&(key, value)| (table, key, value)).collect();
+    seed_unstamped_rows(writer, &rows)
+}
+
+/// [`seed_unstamped`] for the rows of more than one table, each `(table, key, value)`, in one
+/// transaction.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn seed_unstamped_rows(writer: &WriterEnv, rows: &[(&str, &[u8], &[u8])]) -> Result<()> {
     let txn = begin(writer)?;
-    let handle = txn.open_table(Some(table))?;
-    for (key, value) in rows {
+    for &(table, key, value) in rows {
+        let handle = txn.open_table(Some(table))?;
         txn.put(&handle, key, value, WriteFlags::UPSERT)?;
     }
     txn.0.commit()?;
