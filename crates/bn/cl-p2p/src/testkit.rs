@@ -880,7 +880,8 @@ fn refused(addr: std::net::SocketAddr) -> Result<std::net::SocketAddr, String> {
 }
 
 /// cl-discv5 as cl-p2p uses it: its record from `GetLocalEnr`, the subnets it takes from
-/// `UpdateEnr`, the bans it takes from `SetBannedNodes`, and a `WatchPeers` stream that sends its hello and fails. `FindPeers` is a stub.
+/// `UpdateEnr`
+/// (which answers with its last record), the bans it takes from `SetBannedNodes`, and a `WatchPeers` stream that sends its hello and fails. `FindPeers` is a stub.
 #[derive(Debug, Clone)]
 pub struct FakeDiscovery {
     link: ipc::Link,
@@ -974,7 +975,8 @@ impl dpb::discovery_service_server::DiscoveryService for FakeDiscovery {
         let attnets = p2p_wire::enr::decode_attnets(&request.get_ref().attnets)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         self.attnets.send_replace(Some(attnets));
-        Ok(Response::new(dpb::UpdateEnrResponse::default()))
+        let enr = self.records.last().cloned().map(|text| dpb::Enr { text });
+        Ok(Response::new(dpb::UpdateEnrResponse { enr }))
     }
 
     async fn set_banned_nodes(

@@ -248,13 +248,18 @@ metrics_port = 9101
 [socket]
 group = 991                             # the GID of ethswarm-p2p
 
-[callers]                               # the ACL of p2p.v1; cl-sync is a future caller
+[callers]                               # the ACL of p2p.v1; cl-sync and cl-api are future callers
 cl-chain = 990
 cl-sync = 994
+# cl-api = 995                          # the UID of ethswarm-api
 
 [methods]
 "/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]
+# The Beacon API's node/identity and node/peers: to cl-api only, and no second caller has the UID of
+# cl-api, or cl-p2p exits 2.
+# "/ethswarm.p2p.v1.NetworkService/GetNodeIdentity" = ["cl-api"]
+# "/ethswarm.p2p.v1.NetworkService/ListNodePeers" = ["cl-api"]
 
 [p2p]
 chain_uid = 990                         # the UID of ethswarm-chain

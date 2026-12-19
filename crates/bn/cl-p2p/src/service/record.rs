@@ -6,7 +6,10 @@
 //! cl-discv5 forgets them when it starts again. So the same subnets are told again each
 //! [`TELL_EVERY`], which changes nothing in a record that has them. A call that fails is tried
 //! again at that time too; it stops nothing else, as the node only becomes harder to find.
+//!
+//! cl-discv5 answers with its record, which the Beacon API shows ([`LocalRecord`]).
 
+use crate::service::node::LocalRecord;
 use crate::service::peers::Discv5Peer;
 use ethswarm_proto::discv5 as pb;
 use futures::future::BoxFuture;
@@ -32,11 +35,13 @@ const WARN_EVERY: Duration = Duration::from_secs(3600);
 pub(crate) type Client = DiscoveryServiceClient<Channel>;
 
 /// Tells the cl-discv5 at `discv5` each value of `attnets` (bit `i` is subnet `i`) at once and then
-/// each `every` ([`TELL_EVERY`] in production), until `stop` turns true or either sender goes.
+/// each `every` ([`TELL_EVERY`] in production), until `stop` turns true or either sender goes. The
+/// record of each answer goes to `record`; an answer without a readable one changes nothing there.
 pub async fn keep_attnets(
     discv5: Discv5Peer,
     every: Duration,
     attnets: watch::Receiver<u64>,
+    record: watch::Sender<Option<LocalRecord>>,
     stop: watch::Receiver<bool>,
 ) {
     let call = |mut client: Client, attnets: u64| -> BoxFuture<'static, Result<(), Status>> {
@@ -44,7 +49,16 @@ pub async fn keep_attnets(
             attnets: attnets.to_le_bytes().to_vec(),
             ..Default::default()
         };
-        async move { client.update_enr(request).await.map(drop) }.boxed()
+        let record = record.clone();
+        async move {
+            let answer = client.update_enr(request).await?.into_inner();
+            match LocalRecord::read(answer.enr.unwrap_or_default().text) {
+                Ok(read) => drop(record.send_replace(Some(read))),
+                Err(e) => tracing::debug!(error = %e, "cl-discv5 answered without our record"),
+            }
+            Ok(())
+        }
+        .boxed()
     };
     let (what, live) = ("attestation subnets", |_: &u64| true);
     keep_told(discv5, every, what, attnets, stop, live, call).await;
@@ -127,6 +141,7 @@ mod tests {
     use p2p_wire::ip::NetworkMode;
 
     const EVERY: Duration = Duration::from_millis(50);
+    const WAIT: Duration = Duration::from_secs(60);
 
     fn link() -> ipc::Link {
         ipc::Link::network(
@@ -137,7 +152,8 @@ mod tests {
     }
 
     /// cl-discv5 gets the subnets once it is there, each change, and the same ones again after it
-    /// started again with a record that has none.
+    /// started again with a record that has none. The record it answers with is the one shown, and
+    /// an answer without a record changes nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn cl_discv5_is_told_again_until_its_record_has_the_subnets() {
         let dir = tempfile::tempdir().unwrap();
@@ -149,20 +165,40 @@ mod tests {
         };
         let (attnets, attnets_rx) = watch::channel(0b11);
         let (stop, stopped) = watch::channel(false);
-        let telling = tokio::spawn(keep_attnets(discv5.clone(), EVERY, attnets_rx, stopped));
+        let (record_tx, mut record) = watch::channel(None);
+        let telling = keep_attnets(discv5.clone(), EVERY, attnets_rx, record_tx, stopped);
+        let telling = tokio::spawn(telling);
+        let text = |n: u8| crate::testkit::record_text(&[(b"cgc", &[n])]);
+        let read = |n| LocalRecord::read(text(n)).unwrap();
 
-        let first = FakeDiscovery::new(link(), Vec::new());
+        let first = FakeDiscovery::new(link(), vec![text(4)]);
         let serving = first.serve(&discv5.socket);
         first.wait_for_attnets(0b11).await;
         attnets.send_replace(0b1100);
         first.wait_for_attnets(0b1100).await;
+        let shown = tokio::time::timeout(WAIT, record.wait_for(Option::is_some)).await;
+        assert_eq!(*shown.unwrap().unwrap(), Some(read(4)));
         serving.abort();
         let _ = serving.await;
         std::fs::remove_file(&discv5.socket).unwrap();
 
+        // It answers without a record: the last one stays.
         let second = FakeDiscovery::new(link(), Vec::new());
         let serving = second.serve(&discv5.socket);
         second.wait_for_attnets(0b1100).await;
+        attnets.send_replace(0b1);
+        second.wait_for_attnets(0b1).await;
+        assert_eq!(*record.borrow(), Some(read(4)));
+        serving.abort();
+        let _ = serving.await;
+        std::fs::remove_file(&discv5.socket).unwrap();
+
+        // The record of a later answer takes its place.
+        let third = FakeDiscovery::new(link(), vec![text(5)]);
+        let serving = third.serve(&discv5.socket);
+        let is_new = |shown: &Option<LocalRecord>| *shown == Some(read(5));
+        let shown = tokio::time::timeout(WAIT, record.wait_for(is_new)).await;
+        shown.expect("the new record").unwrap();
         stop.send_replace(true);
         let ended = tokio::time::timeout(Duration::from_secs(5), telling).await;
         ended.expect("ended at the stop").unwrap();

@@ -1288,6 +1288,7 @@ dependencies = [
  "prometheus-client",
  "proptest",
  "prost",
+ "prost-types",
  "rustix",
  "serde",
  "serde_json",

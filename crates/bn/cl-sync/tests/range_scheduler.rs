@@ -177,6 +177,8 @@ impl NetworkService for Script {
         request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest)
             -> Self::RequestPayloadEnvelopesByRootStream;
         disconnect_peer(DisconnectPeerRequest) -> pb::DisconnectPeerResponse;
+        get_node_identity(GetNodeIdentityRequest) -> pb::GetNodeIdentityResponse;
+        list_node_peers(ListNodePeersRequest) -> pb::ListNodePeersResponse;
     }
 
     async fn report_peer(

@@ -43,9 +43,11 @@
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction,transport}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
+//! - **The reads of cl-api** ([`node`]): the node identity and the peer list of the Beacon API,
+//!   from a queue of their own. A config that gives them to another caller is refused.
 //! - **Its own socket**: `ethswarm.p2p.v1` ([`network`]: `RequestDataColumnsByRoot`,
-//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers`, `ReportPeer` and
-//!   `DisconnectPeer`; every other
+//!   `RequestBlocksByRoot`, `RequestBlocksByRange`, `ListPeers`, `ReportPeer`,
+//!   `DisconnectPeer`, `GetNodeIdentity` and `ListNodePeers`; every other
 //!   RPC is still a stub), behind the method ACL of its config, with `/metrics`. The swarm's metrics keep their names (`Hooks::unprefixed`):
 //!   `topic_msg_*`, `p2p_peers`, `p2p_goodbye_received_total`, and the rest.
 //!
@@ -69,6 +71,7 @@ pub mod config;
 pub mod digests;
 pub mod feed;
 pub mod network;
+pub mod node;
 pub mod peers;
 pub mod record;
 pub mod swarm;
@@ -85,7 +88,7 @@ use crate::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_RE
 use crate::rpc::inbound::{MetaDataSource as _, SharedMetaData, StatusSource};
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::store_columns::column_source;
-use crate::transport::{BuildError, DialSteps, Fallback, PeerMetrics};
+use crate::transport::{BuildError, DialSteps, Direction, Fallback, PeerMetrics};
 use config::P2pSettings;
 use consensus_types::das::{
     custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
@@ -308,7 +311,7 @@ pub enum Build {
 ///
 /// # Errors
 ///
-/// The config, its `[p2p]` table or its topic list is refused; the text names why.
+/// The config, its ACL, its `[p2p]` table or its topic list is refused; the text names why.
 pub fn load(build: Build) -> Result<Loaded, String> {
     let euid = ipc::peercred::effective_uid();
     let (config, accepted) = match build {
@@ -326,6 +329,7 @@ pub fn load(build: Build) -> Result<Loaded, String> {
             (config, euid)
         }
     };
+    node::check_acl(&config.acl, &config.callers)?;
     let table: toml::Table = config.section().map_err(|e| e.to_string())?;
     let settings = P2pSettings::from_table(table, euid, accepted).map_err(|e| e.to_string())?;
     let genesis = config.genesis.ok_or_else(|| {
@@ -606,10 +610,12 @@ pub async fn serve<E: EthSpec>(
         mode: settings.mode,
         groups,
     };
+    let (record_tx, record) = watch::channel(None);
     let telling_attnets = tokio::spawn(record::keep_attnets(
         discv5.clone(),
         record::TELL_EVERY,
         attnets_rx,
+        record_tx,
         stop.clone(),
     ));
     let telling_bans = tokio::spawn(bans::keep_told(
@@ -625,9 +631,13 @@ pub async fn serve<E: EthSpec>(
         peers::watch_peers(discv5, link.clone(), candidates_tx, stop.clone()),
     ));
     let (network, calls) = network::NetworkServer::new(link);
+    let (network, node_calls) = network.with_node_calls();
     let owner = Owner {
         swarm,
         calls,
+        node_calls,
+        connected: node::ConnectedPeers::default(),
+        record,
         peer_metrics,
         dialer: peers::Dialer::new(
             settings.target_peers,
@@ -813,6 +823,12 @@ pub struct Owner<E: EthSpec> {
     swarm: Swarm<SpecBehaviour<E>>,
     /// The column requests that callers of `ethswarm.p2p.v1` want sent.
     calls: mpsc::Receiver<network::OutboundCall<E>>,
+    /// The reads of cl-api.
+    node_calls: mpsc::Receiver<node::NodeCall>,
+    /// The connections, for [`Self::node_calls`].
+    connected: node::ConnectedPeers,
+    /// Our record, as cl-discv5 last gave it ([`record::keep_attnets`]).
+    record: watch::Receiver<Option<node::LocalRecord>>,
     peer_metrics: PeerMetrics,
     dialer: peers::Dialer,
     feed: FeedSender,
@@ -871,6 +887,7 @@ impl<E: EthSpec> Owner<E> {
                         self.ban(fault);
                     }
                 }
+                Some(call) = self.node_calls.recv() => self.tell_api(call),
                 Some(candidate) = candidates.recv() => self.add_candidate(candidate),
                 Some(body) = subscriptions.recv() => {
                     if let Err(e) = self.check(&body) {
@@ -896,9 +913,32 @@ impl<E: EthSpec> Owner<E> {
         ended
     }
 
+    /// Answers a read of cl-api with a copy of what the owner has now. The handler of the read
+    /// writes the texts, not this task.
+    fn tell_api(&self, call: node::NodeCall) {
+        match call {
+            node::NodeCall::Identity(reply) => {
+                let record = self.record.borrow().clone();
+                let identity = record.map(|record| node::Identity {
+                    local: *self.swarm.local_peer_id(),
+                    record,
+                    listeners: self.swarm.listeners().cloned().collect(),
+                    metadata: self.metadata.metadata(),
+                });
+                let _ = reply.send(identity);
+            }
+            node::NodeCall::Peers(reply) => {
+                let _ = reply.send(node::peers(&self.connected, &self.dialer));
+            }
+        }
+    }
+
     /// Gives `candidate` to the dialer, unless it is banned: cl-discv5 can learn a ban late.
     fn add_candidate(&mut self, candidate: peers::Candidate) {
         if !self.swarm.behaviour().bans.is_banned(&candidate.peer) {
+            if let Some(enr) = &candidate.enr {
+                self.connected.learned(&candidate.peer, enr);
+            }
             self.dialer.add(candidate);
         }
     }
@@ -971,6 +1011,10 @@ impl<E: EthSpec> Owner<E> {
                     self.fallbacks.established(peer_id);
                 }
                 self.dialer.connected(peer_id, endpoint.is_dialer());
+                let address = endpoint.get_remote_address().clone();
+                let direction = Direction::of(endpoint.is_dialer());
+                let enr = self.dialer.enr(&peer_id).cloned();
+                self.connected.opened(peer_id, address, direction, enr);
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
@@ -978,6 +1022,7 @@ impl<E: EthSpec> Owner<E> {
                 ..
             } => {
                 self.dialer.disconnected(&peer_id);
+                self.connected.closed(&peer_id);
                 self.feed.disconnected(peer_id);
             }
             SwarmEvent::OutgoingConnectionError {

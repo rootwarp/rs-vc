@@ -5,7 +5,8 @@ package ethswarm.p2p.v1;
 import "ethswarm/common/v1/envelope.proto";
 import "ethswarm/common/v1/error.proto";
 
-// Served by cl-p2p; called by cl-sync and cl-chain for outbound peer requests.
+// Served by cl-p2p; called by cl-sync and cl-chain for outbound peer requests, and by cl-api for
+// the Beacon API's node/identity and node/peers.
 
 message PeerTarget {
   // Empty => p2p picks a suitable peer.
@@ -324,6 +325,80 @@ message DisconnectPeerRequest {
 
 message DisconnectPeerResponse {}
 
+// GetNodeIdentity and ListNodePeers are for cl-api only. cl-p2p refuses a config that gives either
+// method to another caller, or that gives the UID of cl-api to a second caller. Each field is a field of the Beacon API (beacon-APIs 01e99a6,
+// apis/node/identity.yaml and apis/node/peers.yaml) with the same name, and there is no other field:
+// no score, no Status and no key material.
+
+// The node's MetaData, as its peers read it.
+message NodeMetaData {
+  uint64 seq_number = 1;
+  // SSZ Bitvector[ATTESTATION_SUBNET_COUNT=64], 8 bytes.
+  bytes attnets = 2;
+  // SSZ Bitvector[SYNC_COMMITTEE_SUBNET_COUNT=4], 1 byte.
+  bytes syncnets = 3;
+  uint64 custody_group_count = 4;
+}
+
+message GetNodeIdentityRequest {}
+
+// No record of cl-discv5 yet is ERROR_CODE_RESOURCE_UNAVAILABLE: the API has no identity without
+// an ENR.
+message GetNodeIdentityResponse {
+  // The libp2p peer id, base58btc, at most 64 bytes.
+  string peer_id = 1;
+  // "enr:..." text form, at most 512 bytes. cl-p2p has it from cl-discv5 and reads it again every
+  // 12 s, so it can be that much behind. When cl-discv5 is gone, it is the last one.
+  string enr = 2;
+  // The addresses that the swarm listens on, with /p2p/<peer_id>. At most 32, each at most 512
+  // bytes: a longer one is left out.
+  repeated string p2p_addresses = 3;
+  // The UDP addresses of `enr`, with /p2p/<peer_id>. At most 2, each at most 512 bytes:
+  // IPv4, then IPv6. Empty for a record without an IP address.
+  repeated string discovery_addresses = 4;
+  NodeMetaData metadata = 5;
+}
+
+// 0 is ERROR_CODE_CONTRACT_VIOLATION.
+enum PeerConnectionState {
+  PEER_CONNECTION_STATE_UNSPECIFIED = 0;
+  // cl-p2p does not send it: it does not remember a peer that left.
+  PEER_CONNECTION_STATE_DISCONNECTED = 1;
+  // Our dial of the peer did not end yet.
+  PEER_CONNECTION_STATE_CONNECTING = 2;
+  PEER_CONNECTION_STATE_CONNECTED = 3;
+  // cl-p2p does not send it: a peer is connected until its connection closed.
+  PEER_CONNECTION_STATE_DISCONNECTING = 4;
+}
+
+// 0 is ERROR_CODE_CONTRACT_VIOLATION.
+enum PeerConnectionDirection {
+  PEER_CONNECTION_DIRECTION_UNSPECIFIED = 0;
+  PEER_CONNECTION_DIRECTION_INBOUND = 1;
+  PEER_CONNECTION_DIRECTION_OUTBOUND = 2;
+}
+
+message NodePeer {
+  // The libp2p peer id, base58btc, at most 64 bytes: a peer with a longer one is not in the list.
+  string peer_id = 1;
+  // "enr:..." text form, at most 512 bytes. Empty is the API's null: cl-discv5 gave no record of
+  // the peer, as for most peers that dialled us. A connected peer keeps its last record.
+  string enr = 2;
+  // The remote address of the connection, or the first address of the dial, with /p2p/<peer_id>. At
+  // most 512 bytes: a peer with a longer one is not in the list.
+  string last_seen_p2p_address = 3;
+  PeerConnectionState state = 4;
+  PeerConnectionDirection direction = 5;
+}
+
+message ListNodePeersRequest {}
+
+message ListNodePeersResponse {
+  // At most 256: the connected peers, then the ones that we dial, lowest libp2p peer id first in
+  // each. The API's meta.count is the length of this list.
+  repeated NodePeer peers = 1;
+}
+
 service NetworkService {
   rpc ListPeers(ListPeersRequest) returns (ListPeersResponse);
   rpc RequestBlocksByRange(RequestBlocksByRangeRequest) returns (stream RequestBlocksByRangeResponse);
@@ -335,4 +410,8 @@ service NetworkService {
   rpc ReportPeer(ReportPeerRequest) returns (ReportPeerResponse);
   // Unary. No Hello. Cuts the peer out of the DA candidate set for the reason given.
   rpc DisconnectPeer(DisconnectPeerRequest) returns (DisconnectPeerResponse);
+  // Unary. No Hello. For cl-api only: what the Beacon API's node/identity gives.
+  rpc GetNodeIdentity(GetNodeIdentityRequest) returns (GetNodeIdentityResponse);
+  // Unary. No Hello. For cl-api only: what the Beacon API's node/peers gives.
+  rpc ListNodePeers(ListNodePeersRequest) returns (ListNodePeersResponse);
 }

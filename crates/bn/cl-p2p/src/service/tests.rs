@@ -292,6 +292,9 @@ fn sepolia_owner(
     let owner = Owner {
         swarm,
         calls: mpsc::channel(1).1,
+        node_calls: mpsc::channel(1).1,
+        connected: node::ConnectedPeers::default(),
+        record: watch::channel(None).1,
         peer_metrics: PeerMetrics::register(registry),
         dialer: peers::Dialer::new(1, Vec::new(), p2p_wire::ip::NetworkMode::Public),
         feed: FeedSender::new(feed_tx, registry),
@@ -415,6 +418,7 @@ async fn the_owner_dials_feeds_the_ledger_and_says_goodbye() {
         .send(peers::Candidate {
             peer: pinned.peer_id,
             addrs: vec![pinned.addr.clone()],
+            enr: None,
         })
         .await
         .unwrap();
@@ -501,6 +505,110 @@ async fn the_owner_takes_the_column_requests() {
     }
 }
 
+/// The owner answers cl-api: our identity with the record that cl-discv5 gave, and no identity
+/// before that; the peer that it dialled, with the address and the side of the connection and with
+/// its record, also after the dialer forgot the candidate, or a newer one; and not the peer after it left.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_answers_the_reads_of_cl_api() {
+    use crate::testkit::{record_text, StatusPeer};
+    use ethswarm_proto::p2p as p2p_pb;
+    use p2p_pb::network_service_server::NetworkService as _;
+    let peer = StatusPeer::echoing(p2p_wire::testkit::status()).await;
+    let (id, addr) = (peer.id, peer.addr.clone());
+    let status: Arc<dyn StatusSource> =
+        Arc::new(SharedStatus::new(Some(p2p_wire::testkit::status())));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let hello = ipc::testkit::devnet::devnet_hello("test");
+    let link = Link::network(Arc::new(hello), 1).unwrap();
+    let (server, calls) = network::NetworkServer::<Mainnet>::new(link);
+    let (server, node_calls) = server.with_node_calls();
+    let (record_tx, record) = watch::channel(None);
+    (owner.calls, owner.node_calls, owner.record) = (calls, node_calls, record);
+    let local = owner.swarm.local_peer_id().to_base58();
+    let (candidates, candidates_rx) = mpsc::channel(1);
+    let (_subscriptions, subscriptions_rx) = mpsc::channel(1);
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(owner.drive(candidates_rx, subscriptions_rx, stopped));
+
+    let who = || server.get_node_identity(tonic::Request::new(p2p_pb::GetNodeIdentityRequest {}));
+    assert!(who().await.is_err(), "no record yet");
+    let text = record_text(&[(b"id", b"v4")]);
+    let read = node::LocalRecord::read(text.clone()).unwrap();
+    record_tx.send_replace(Some(read));
+    let identity = who().await.unwrap().into_inner();
+    assert_eq!((identity.peer_id, identity.enr), (local, text));
+    let groups = identity.metadata.unwrap().custody_group_count;
+    assert_eq!(groups, CUSTODY_REQUIREMENT);
+
+    let connected = p2p_pb::PeerConnectionState::Connected as i32;
+    let listed = |wanted: bool| {
+        let server = server.clone();
+        async move {
+            let by = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let request = tonic::Request::new(p2p_pb::ListNodePeersRequest {});
+                let list = server.list_node_peers(request).await.unwrap();
+                let list = list.into_inner().peers;
+                if list.iter().any(|p| p.state == connected) == wanted {
+                    return list;
+                }
+                assert!(tokio::time::Instant::now() < by, "{list:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let enr = record_text(&[(b"cgc", &[4])]);
+    let candidate = |peer, addr, enr: Option<&str>| peers::Candidate {
+        peer,
+        addrs: vec![addr],
+        enr: enr.map(Arc::from),
+    };
+    let first = candidate(id, addr.clone(), Some(&enr));
+    candidates.send(first).await.unwrap();
+    let expected = p2p_pb::NodePeer {
+        peer_id: id.to_base58(),
+        enr,
+        last_seen_p2p_address: format!("{addr}/p2p/{id}"),
+        state: connected,
+        direction: p2p_pb::PeerConnectionDirection::Outbound as i32,
+    };
+    assert_eq!(listed(true).await, std::slice::from_ref(&expected));
+    // Newer candidates of its subnet take its place in the dialer. The last two sends show that the
+    // owner took all the others.
+    for _ in 0..peers::MAX_CANDIDATES_PER_SUBNET + 2 {
+        let newer = candidate(
+            PeerId::random(),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            None,
+        );
+        candidates.send(newer).await.unwrap();
+    }
+    let list = listed(true).await;
+    let kept: Vec<_> = list.iter().filter(|p| p.state == connected).collect();
+    assert_eq!(kept, [&expected], "the record stays");
+    // A newer record of the peer is shown while it is connected.
+    let text = record_text(&[(b"cgc", &[8])]);
+    let again = candidate(id, addr.clone(), Some(&text));
+    candidates.send(again).await.unwrap();
+    let by = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !listed(true).await.iter().any(|p| p.enr == text) {
+        assert!(tokio::time::Instant::now() < by, "the newer record");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cut_off = p2p_pb::ReportPeerRequest {
+        peer: Some(ethswarm_proto::common::PeerId { id: id.to_base58() }),
+        delta: i32::MIN,
+        reason: String::new(),
+    };
+    let reported = server.report_peer(tonic::Request::new(cut_off)).await;
+    reported.unwrap();
+    let left = listed(false).await;
+    assert!(
+        left.iter().all(|p| p.peer_id != expected.peer_id),
+        "{left:?}"
+    );
+}
+
 /// The owner bans the peer that a fatal report cuts off: the list goes to the disk and to
 /// cl-discv5, the call waits for the disk, the peer is no longer a candidate, and it does not
 /// become one again. A static peer is cut off and its call answered, with no ban.
@@ -519,6 +627,7 @@ async fn the_owner_bans_a_cut_off_peer() {
     let candidate = |peer| peers::Candidate {
         peer,
         addrs: vec!["/ip4/203.0.113.7/tcp/9000".parse().unwrap()],
+        enr: None,
     };
     owner.add_candidate(candidate(peer));
 

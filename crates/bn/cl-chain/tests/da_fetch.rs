@@ -113,6 +113,8 @@ mock_p2p! {
     list_peers(ListPeersRequest) -> ListPeersResponse;
     report_peer(ReportPeerRequest) -> ReportPeerResponse;
     disconnect_peer(DisconnectPeerRequest) -> DisconnectPeerResponse;
+    get_node_identity(GetNodeIdentityRequest) -> GetNodeIdentityResponse;
+    list_node_peers(ListNodePeersRequest) -> ListNodePeersResponse;
 }
 
 impl MockP2p {

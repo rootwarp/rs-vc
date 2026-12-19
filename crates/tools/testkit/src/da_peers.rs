@@ -557,4 +557,18 @@ impl<E: EthSpec> NetworkService for DaPeer<E> {
     ) -> Result<Response<pb::DisconnectPeerResponse>, Status> {
         Err(not_implemented("NetworkService/DisconnectPeer"))
     }
+
+    async fn get_node_identity(
+        &self,
+        _: Request<pb::GetNodeIdentityRequest>,
+    ) -> Result<Response<pb::GetNodeIdentityResponse>, Status> {
+        Err(not_implemented("NetworkService/GetNodeIdentity"))
+    }
+
+    async fn list_node_peers(
+        &self,
+        _: Request<pb::ListNodePeersRequest>,
+    ) -> Result<Response<pb::ListNodePeersResponse>, Status> {
+        Err(not_implemented("NetworkService/ListNodePeers"))
+    }
 }

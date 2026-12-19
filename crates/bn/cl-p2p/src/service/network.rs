@@ -1,7 +1,8 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
 //! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`,
-//! `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer` and `DisconnectPeer` are served.
+//! `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer`, `DisconnectPeer`, and the two reads
+//! of cl-api, `GetNodeIdentity` and `ListNodePeers` ([`crate::service::node`]), are served.
 //! A request goes over a bounded queue to the owner of the swarm
 //! ([`answer`]). A fetch asks one peer and its answer comes back as one stream. The answer keeps
 //! to the request ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks
@@ -30,6 +31,7 @@ use crate::rpc::inbound::Control;
 use crate::rpc::inbound::{ListedPeer, PeerReport, ReportMiss, DISCONNECT_DELTA, PENALTY_DELTA};
 use crate::rpc::outbound::OutboundError;
 use crate::rpc::REQUEST_TIMEOUT;
+use crate::service::node::{NodeCall, Peer, NODE_QUEUE};
 use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::primitives::Root;
 use consensus_types::EthSpec;
@@ -245,6 +247,7 @@ pub fn answer<E: EthSpec>(
 pub struct NetworkServer<E: EthSpec> {
     link: Link,
     calls: mpsc::Sender<OutboundCall<E>>,
+    node: mpsc::Sender<NodeCall>,
 }
 
 // `send_data` keeps a whole chunk after one reserved byte. 16 KiB fills the buffer first.
@@ -315,11 +318,23 @@ fn limit_block_frames(body: tonic::body::Body) -> tonic::body::Body {
 }
 
 impl<E: EthSpec> NetworkServer<E> {
-    /// The service, and the calls for [`answer`].
+    /// The service, and the calls for [`answer`]. Until [`Self::with_node_calls`], the reads of
+    /// cl-api are `ERROR_CODE_RESOURCE_UNAVAILABLE`.
     #[must_use]
     pub fn new(link: Link) -> (Self, mpsc::Receiver<OutboundCall<E>>) {
         let (calls, queue) = mpsc::channel(CALL_QUEUE);
-        (Self { link, calls }, queue)
+        let (node, _) = mpsc::channel(1);
+        (Self { link, calls, node }, queue)
+    }
+
+    /// The service with a queue of its own for the reads of cl-api, and their calls. The Beacon
+    /// API is open to more callers than `ethswarm.p2p.v1`, so its reads must not fill the queue of
+    /// cl-chain and cl-sync.
+    #[must_use]
+    pub fn with_node_calls(mut self) -> (Self, mpsc::Receiver<NodeCall>) {
+        let (node, queue) = mpsc::channel(NODE_QUEUE);
+        self.node = node;
+        (self, queue)
     }
 
     /// The service, ready to serve.
@@ -1173,6 +1188,37 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
             )
             .to_status()),
         }
+    }
+
+    async fn get_node_identity(
+        &self,
+        _: Request<pb::GetNodeIdentityRequest>,
+    ) -> Result<Response<pb::GetNodeIdentityResponse>, Status> {
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let (reply, identity) = oneshot::channel();
+        let call = NodeCall::Identity(reply);
+        self.node.try_send(call).map_err(queue_status)?;
+        match identity.await.map_err(|_| stopping())? {
+            Some(identity) => Ok(Response::new(identity.answer())),
+            None => Err(ContractError::new(
+                ErrorCode::ResourceUnavailable,
+                "no node record from cl-discv5 yet",
+            )
+            .to_status()),
+        }
+    }
+
+    async fn list_node_peers(
+        &self,
+        _: Request<pb::ListNodePeersRequest>,
+    ) -> Result<Response<pb::ListNodePeersResponse>, Status> {
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let (reply, peers) = oneshot::channel();
+        let call = NodeCall::Peers(reply);
+        self.node.try_send(call).map_err(queue_status)?;
+        let peers = peers.await.map_err(|_| stopping())?;
+        let peers = peers.into_iter().filter_map(Peer::answer).collect();
+        Ok(Response::new(pb::ListNodePeersResponse { peers }))
     }
 
     type RequestBlocksByRangeStream = HeldAnswer<pb::RequestBlocksByRangeResponse, RangeBytes>;

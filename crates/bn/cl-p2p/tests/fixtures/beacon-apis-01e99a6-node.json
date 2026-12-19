@@ -1,0 +1,118 @@
+{
+  "source": {
+    "repository": "https://github.com/ethereum/beacon-APIs",
+    "commit": "01e99a6530b22941f619bde525cbf8bb61991d42",
+    "files": [
+      "apis/node/identity.yaml",
+      "apis/node/peers.yaml",
+      "types/p2p.yaml"
+    ],
+    "note": "The schemas of node/identity and node/peers, converted by hand from YAML to JSON. A $ref names a schema of this file, or a primitive of types/ (PeerId, ENR, Multiaddr, Uint64, Bitvector). Descriptions, examples and the response envelopes (data, and meta.count of node/peers) are dropped."
+  },
+  "schemas": {
+    "NetworkIdentity": {
+      "type": "object",
+      "required": [
+        "peer_id",
+        "enr",
+        "p2p_addresses",
+        "discovery_addresses",
+        "metadata"
+      ],
+      "properties": {
+        "peer_id": {
+          "$ref": "PeerId"
+        },
+        "enr": {
+          "$ref": "ENR"
+        },
+        "p2p_addresses": {
+          "type": "array",
+          "items": {
+            "$ref": "Multiaddr"
+          }
+        },
+        "discovery_addresses": {
+          "type": "array",
+          "items": {
+            "$ref": "Multiaddr"
+          }
+        },
+        "metadata": {
+          "$ref": "MetaData"
+        }
+      }
+    },
+    "MetaData": {
+      "type": "object",
+      "required": [
+        "seq_number",
+        "attnets"
+      ],
+      "properties": {
+        "seq_number": {
+          "$ref": "Uint64"
+        },
+        "attnets": {
+          "$ref": "Bitvector"
+        },
+        "syncnets": {
+          "$ref": "Bitvector"
+        },
+        "custody_group_count": {
+          "$ref": "Uint64"
+        }
+      }
+    },
+    "Peer": {
+      "type": "object",
+      "required": [
+        "peer_id",
+        "enr",
+        "last_seen_p2p_address",
+        "state",
+        "direction"
+      ],
+      "properties": {
+        "peer_id": {
+          "$ref": "PeerId"
+        },
+        "enr": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "ENR"
+            }
+          ]
+        },
+        "last_seen_p2p_address": {
+          "$ref": "Multiaddr"
+        },
+        "state": {
+          "$ref": "PeerConnectionState"
+        },
+        "direction": {
+          "$ref": "PeerConnectionDirection"
+        }
+      }
+    },
+    "PeerConnectionState": {
+      "type": "string",
+      "enum": [
+        "disconnected",
+        "connecting",
+        "connected",
+        "disconnecting"
+      ]
+    },
+    "PeerConnectionDirection": {
+      "type": "string",
+      "enum": [
+        "inbound",
+        "outbound"
+      ]
+    }
+  }
+}

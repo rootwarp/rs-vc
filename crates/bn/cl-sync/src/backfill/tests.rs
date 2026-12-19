@@ -304,6 +304,20 @@ impl NetworkService for Net {
     ) -> Result<Response<pb::DisconnectPeerResponse>, Status> {
         Err(Status::unimplemented("disconnect"))
     }
+
+    async fn get_node_identity(
+        &self,
+        _: Request<pb::GetNodeIdentityRequest>,
+    ) -> Result<Response<pb::GetNodeIdentityResponse>, Status> {
+        Err(Status::unimplemented("node reads"))
+    }
+
+    async fn list_node_peers(
+        &self,
+        _: Request<pb::ListNodePeersRequest>,
+    ) -> Result<Response<pb::ListNodePeersResponse>, Status> {
+        Err(Status::unimplemented("node reads"))
+    }
 }
 
 #[tonic::async_trait]

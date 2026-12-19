@@ -36,7 +36,7 @@
 //!   network the IP rule lets no private address through. The static peers are the operator's
 //!   choice: they are neither limited nor counted.
 
-use crate::enr_text::{custody_group_count, EnrError};
+use crate::enr_text::{self, custody_group_count, EnrError};
 use crate::m2a_session::PinnedPeer;
 use crate::rpc::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use crate::service::backoff::Backoff;
@@ -51,6 +51,7 @@ use pb::discovery_service_client::DiscoveryServiceClient;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -79,6 +80,8 @@ pub struct Candidate {
     pub peer: PeerId,
     /// Where to dial it.
     pub addrs: Vec<Multiaddr>,
+    /// Its node record as text, for the Beacon API. Not read for the dial.
+    pub enr: Option<Arc<str>>,
 }
 
 impl Candidate {
@@ -99,7 +102,10 @@ impl Candidate {
         .into_iter()
         .take(MAX_ADDRS)
         .collect();
-        (!addrs.is_empty()).then_some(Self { peer, addrs })
+        let enr = wire.enr.as_ref().map(|enr| enr.text.as_str());
+        let enr = enr.filter(|text| enr_text::field(text, b"id").is_ok());
+        let enr = enr.map(Arc::from);
+        (!addrs.is_empty()).then_some(Self { peer, addrs, enr })
     }
 }
 
@@ -131,6 +137,7 @@ fn dialable_v6(ip: &std::net::Ipv6Addr, port: u16) -> bool {
 #[derive(Debug)]
 struct Known {
     addrs: Vec<Multiaddr>,
+    enr: Option<Arc<str>>,
     /// The subnets it counts in.
     subnets: Vec<AnswerBucket>,
 }
@@ -157,7 +164,8 @@ pub struct Dialer {
     connected: HashSet<PeerId>,
     /// Peers connected through a dial of ours: what counts toward the target.
     outbound: HashSet<PeerId>,
-    dialling: HashSet<PeerId>,
+    /// The peers our dials did not reach yet, with the first address of each dial.
+    dialling: HashMap<PeerId, Multiaddr>,
     /// The peers dialled within [`REDIAL_AFTER`], and those that our dials hold.
     slots: HashMap<PeerId, Slot>,
 }
@@ -175,7 +183,7 @@ impl Dialer {
             order: VecDeque::new(),
             connected: HashSet::new(),
             outbound: HashSet::new(),
-            dialling: HashSet::new(),
+            dialling: HashMap::new(),
             slots: HashMap::new(),
         }
     }
@@ -197,7 +205,7 @@ impl Dialer {
     /// The oldest candidate of a subnet past [`MAX_CANDIDATES_PER_SUBNET`] goes, and the oldest of
     /// all past [`MAX_CANDIDATES`].
     pub fn add(&mut self, candidate: Candidate) {
-        let Candidate { peer, addrs } = candidate;
+        let Candidate { peer, addrs, enr } = candidate;
         if self.statics.iter().any(|s| s.peer_id == peer) {
             return;
         }
@@ -214,7 +222,11 @@ impl Dialer {
                 self.forget(old);
             }
         }
-        let known = Known { addrs, subnets };
+        let known = Known {
+            addrs,
+            enr,
+            subnets,
+        };
         if self.candidates.insert(peer, known).is_none() {
             self.order.push_back(peer);
         }
@@ -252,6 +264,17 @@ impl Dialer {
         self.dialling.remove(peer);
     }
 
+    /// The peers our dials did not reach yet, with the first address of each dial.
+    pub fn dialling(&self) -> impl Iterator<Item = (&PeerId, &Multiaddr)> {
+        self.dialling.iter()
+    }
+
+    /// The node record of `peer` as text, while it is a candidate.
+    #[must_use]
+    pub fn enr(&self, peer: &PeerId) -> Option<&Arc<str>> {
+        self.candidates.get(peer)?.enr.as_ref()
+    }
+
     /// Peers connected now, either way.
     #[must_use]
     pub fn connected_count(&self) -> usize {
@@ -271,7 +294,9 @@ impl Dialer {
     pub fn due(&mut self, now: Instant) -> Vec<(PeerId, Vec<Multiaddr>)> {
         let (outbound, dialling) = (&self.outbound, &self.dialling);
         self.slots.retain(|peer, slot| {
-            outbound.contains(peer) || dialling.contains(peer) || now < slot.dialled + REDIAL_AFTER
+            outbound.contains(peer)
+                || dialling.contains_key(peer)
+                || now < slot.dialled + REDIAL_AFTER
         });
         let mut held: HashMap<AnswerBucket, usize> = HashMap::new();
         for subnet in self.slots.values().flat_map(|s| &s.subnets) {
@@ -303,7 +328,9 @@ impl Dialer {
             for subnet in &subnets {
                 *held.entry(*subnet).or_default() += 1;
             }
-            self.dialling.insert(peer);
+            if let Some(first) = addrs.first() {
+                self.dialling.insert(peer, first.clone());
+            }
             let dialled = now;
             self.slots.insert(peer, Slot { dialled, subnets });
             out.push((peer, addrs));
@@ -590,6 +617,35 @@ mod tests {
         );
     }
 
+    /// The text of a candidate's record is kept for the Beacon API while the peer is a candidate. A
+    /// text that is no record, or is too long, is none, and the peer is dialled all the same.
+    #[test]
+    fn a_candidate_keeps_a_readable_record() {
+        use crate::testkit::{record_text, ENR_GLOAS};
+        let mut wire = wire(&peer().to_string(), &["/ip4/10.0.0.2/tcp/9000"]);
+        let mut read = |text: &str| {
+            wire.enr = Some(pb::Enr { text: text.into() });
+            Candidate::from_wire(&wire, NetworkMode::Devnet)
+                .unwrap()
+                .enr
+        };
+        assert_eq!(read(ENR_GLOAS).as_deref(), Some(ENR_GLOAS));
+        let long = record_text(&[(b"x", &[0; 400])]);
+        assert!(long.len() > enr_text::MAX_TEXT_LEN);
+        for bad in ["", "enr:", "<script>", &long] {
+            assert_eq!(read(bad), None, "{bad}");
+        }
+        let mut d = Dialer::new(1, Vec::new(), NetworkMode::Devnet);
+        let known = Candidate {
+            enr: Some(ENR_GLOAS.into()),
+            ..candidate(1)
+        };
+        d.add(known.clone());
+        assert_eq!(d.enr(&known.peer), known.enr.as_ref());
+        d.forget(&known.peer);
+        assert_eq!(d.enr(&known.peer), None);
+    }
+
     /// The addresses of a candidate pass the IP rule of the network mode, as cl-discv5's
     /// routing table does: a public network dials no private or loopback address, and a local
     /// one no public address, whatever the record says.
@@ -662,6 +718,7 @@ mod tests {
         Candidate {
             peer: peer(),
             addrs: vec![format!("/ip4/10.0.0.{n}/tcp/9000").parse().unwrap()],
+            enr: None,
         }
     }
 
@@ -750,6 +807,7 @@ mod tests {
         d.add(Candidate {
             peer: s.peer_id,
             addrs: vec![s.addr.clone()],
+            enr: None,
         });
         assert_eq!(d.candidates.len(), 1);
     }
@@ -770,6 +828,7 @@ mod tests {
         Candidate {
             peer: peer(),
             addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+            enr: None,
         }
     }
 

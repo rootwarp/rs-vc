@@ -35,7 +35,10 @@ use consensus_types::das::{compute_subscribed_subnets, custody_columns, CUSTODY_
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
 use ethswarm_proto::common::ErrorCode;
-use ethswarm_proto::p2p::{network_service_client::NetworkServiceClient, ReportPeerRequest};
+use ethswarm_proto::p2p::network_service_client::NetworkServiceClient;
+use ethswarm_proto::p2p::{
+    GetNodeIdentityRequest, ListNodePeersRequest, ListPeersRequest, ReportPeerRequest,
+};
 use ethswarm_proto::verify::KzgCellProof;
 use futures::StreamExt as _;
 use ipc::testkit::devnet::{
@@ -48,6 +51,7 @@ use libp2p::{gossipsub, noise, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use network_config::ChainConfig;
 use p2p_wire::rpc::messages::DataColumnsByRangeV1Request;
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk};
+use prost::Message as _;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -172,6 +176,12 @@ fn an_argument_is_a_usage_error() {
     assert!(child.log().contains("takes no argument"), "{}", child.log());
 }
 
+/// `[callers]` of a host: this user is cl-sync, and cl-api is another UID.
+fn callers() -> String {
+    let (uid, _) = me();
+    format!("cl-sync = {uid}\ncl-api = {}\n", uid + 1)
+}
+
 /// The files of one cl-p2p, and cl-chain's socket, on a path the owner walk accepts.
 struct Host {
     dir: tempfile::TempDir,
@@ -189,18 +199,35 @@ impl Host {
         Self::with_chain_dir("chain", 10_000)
     }
 
+    /// A host whose config has the text `to` in place of `from`.
+    fn with_config(from: &str, to: &str) -> Self {
+        Self::build("chain", 10_000, false, Some((from, to)))
+    }
+
+    /// A host where this user is cl-api, and not cl-sync.
+    fn for_api() -> Self {
+        let (uid, _) = me();
+        let [sync, api] = [uid + 1, uid].map(|uid| format!("{uid}\n"));
+        Self::with_config(&callers(), &format!("cl-sync = {sync}cl-api = {api}"))
+    }
+
     /// A host whose cl-chain socket is in `<root>/<chain_dir>` (made only if it is `chain`),
     /// waited for `chain_wait_ms`.
     fn with_chain_dir(chain_dir: &str, chain_wait_ms: u64) -> Self {
-        Self::build(chain_dir, chain_wait_ms, false)
+        Self::build(chain_dir, chain_wait_ms, false, None)
     }
 
     /// A host whose config names cl-store's socket too.
     fn with_store() -> Self {
-        Self::build("chain", 10_000, true)
+        Self::build("chain", 10_000, true, None)
     }
 
-    fn build(chain_dir: &str, chain_wait_ms: u64, with_store: bool) -> Self {
+    fn build(
+        chain_dir: &str,
+        chain_wait_ms: u64,
+        with_store: bool,
+        change: Option<(&str, &str)>,
+    ) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
@@ -232,9 +259,11 @@ impl Host {
         } else {
             String::new()
         };
-        let text = format!(
+        let mut text = format!(
             "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = 5000\n\n\
-             [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-sync = {uid}\n\n[methods]\n\
+             [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\n{}\n[methods]\n\
+             \"/ethswarm.p2p.v1.NetworkService/GetNodeIdentity\" = [\"cl-api\"]\n\
+             \"/ethswarm.p2p.v1.NetworkService/ListNodePeers\" = [\"cl-api\"]\n\
              \"/ethswarm.p2p.v1.NetworkService/ListPeers\" = [\"cl-sync\"]\n\
              \"/ethswarm.p2p.v1.NetworkService/ReportPeer\" = [\"cl-sync\"]\n\n\
              [p2p]\nlisten = [\"/ip4/127.0.0.1/tcp/0\"]\nchain_socket = \"{}\"\n\
@@ -243,11 +272,16 @@ impl Host {
              [p2p.score_thresholds]\ngossip = -51\npublish = -52\ngraylist = -53\n",
             net.display(),
             root.join("run").display(),
+            callers(),
             chain_socket.display(),
             root.join("discv5/cl-discv5.sock").display(),
             topics.display(),
             root.join("p2p").display()
         );
+        if let Some((from, to)) = change {
+            assert!(text.contains(from), "{from}");
+            text = text.replace(from, to);
+        }
         let config = root.join("cl-p2p.toml");
         write_read_only(&config, &text);
         let sealed = Sealed::new(root);
@@ -349,7 +383,7 @@ async fn scrape(addr: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_service_runs_and_stops_cleanly_on_sigterm() {
-    let host = Host::new();
+    let host = Host::for_api();
     let chain = host.chain(our_node_id());
     let (fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
     let mut child = host.start();
@@ -383,6 +417,32 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
         std::fs::symlink_metadata(&host.p2p_socket).is_ok(),
         "our socket"
     );
+    // cl-api reads who we are, with the record that cl-discv5 gave.
+    let mut client = network_client(&host).await;
+    let identity = loop {
+        match client.get_node_identity(GetNodeIdentityRequest {}).await {
+            Ok(identity) => break identity.into_inner(),
+            Err(e) => assert!(Instant::now() < by, "{e:?}:\n{}", child.log()),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!shows_secret(&identity.encode_to_vec()), "{identity:?}");
+    let cgc = p2p_wire::enr::encode_cgc(CUSTODY_REQUIREMENT);
+    let record = cl_p2p::testkit::record_text(&[(b"cgc", &cgc), (b"eth2", &[0; 16])]);
+    assert_eq!(identity.enr, record);
+    assert!(child.log().contains(&identity.peer_id), "our peer ID");
+    let metadata = identity.metadata.as_ref().unwrap();
+    assert_eq!(metadata.attnets, bits.to_le_bytes());
+    assert_eq!(metadata.custody_group_count, CUSTODY_REQUIREMENT);
+    let [listening] = &identity.p2p_addresses[..] else {
+        panic!("{:?}", identity.p2p_addresses);
+    };
+    let ours = format!("/p2p/{}", identity.peer_id);
+    assert!(listening.starts_with("/ip4/127.0.0.1/tcp/") && listening.ends_with(&ours));
+    let list = client.list_node_peers(ListNodePeersRequest {}).await;
+    let list = list.unwrap().into_inner();
+    assert_eq!(list.peers, []);
+    assert!(!shows_secret(&list.encode_to_vec()), "{list:?}");
     let metrics = scrape(&addr).await;
     for name in [
         "p2p_peers{direction=\"inbound\",transport=\"tcp\"} 0",
@@ -685,13 +745,55 @@ async fn listen_addr(child: &Owned) -> Multiaddr {
     }
 }
 
+/// `wire` holds [`SECRET`] as bytes, as hex or as base64, also inside a longer encoded value.
+fn shows_secret(wire: &[u8]) -> bool {
+    use data_encoding::{BASE64URL_NOPAD, BASE64_NOPAD, HEXLOWER, HEXUPPER};
+    let mut forms = vec![
+        SECRET.to_vec(),
+        HEXLOWER.encode(&SECRET).into_bytes(),
+        HEXUPPER.encode(&SECRET).into_bytes(),
+    ];
+    for before in 0..3 {
+        let value = [&[0; 2][..before], &SECRET].concat();
+        for base64 in [BASE64_NOPAD, BASE64URL_NOPAD] {
+            // Without the characters that also hold bits of the value around the secret.
+            let text = base64.encode(&value).into_bytes();
+            forms.push(text[(before * 8).div_ceil(6)..text.len() - 1].to_vec());
+        }
+    }
+    let mut forms = forms.iter();
+    forms.any(|form| wire.windows(form.len()).any(|w| w == form))
+}
+
+/// The search finds each form of the key, so that its absence in an answer has a meaning.
+#[test]
+fn the_secret_is_found_in_each_form() {
+    use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+    let long = [&[0xfb][..], &SECRET, &[0xff; 5]].concat();
+    for text in [
+        HEXLOWER.encode(&long),
+        HEXUPPER.encode(&SECRET),
+        BASE64.encode(&SECRET),
+        BASE64.encode(&long),
+        BASE64URL_NOPAD.encode(&long[1..]),
+        BASE64URL_NOPAD.encode(&[&[7], &long[..]].concat()),
+    ] {
+        assert!(shows_secret(format!("enr:{text}").as_bytes()), "{text}");
+    }
+    assert!(shows_secret(&long));
+    assert!(!shows_secret(&SECRET[1..]));
+}
+
+/// A client on cl-p2p's socket, as this user.
+async fn network_client(host: &Host) -> NetworkServiceClient<tonic::transport::Channel> {
+    let channel = ipc::uds::connect_path(&host.p2p_socket, me().0).await;
+    NetworkServiceClient::new(channel.unwrap())
+}
+
 /// `ReportPeer` of `peer` with `delta`, again while the peer is not connected, until `by`; whether
 /// it was.
 async fn report(host: &Host, peer: PeerId, delta: i32, by: Instant) -> bool {
-    let channel = ipc::uds::connect_path(&host.p2p_socket, me().0)
-        .await
-        .unwrap();
-    let mut client = NetworkServiceClient::new(channel);
+    let mut client = network_client(host).await;
     loop {
         let request = ReportPeerRequest {
             peer: Some(ethswarm_proto::common::PeerId {
@@ -771,6 +873,47 @@ async fn a_record_of_another_cgc_is_refused() {
     assert!(!log.contains("watching cl-discv5's peers"), "{log}");
     chain.abort();
     discv5.abort();
+}
+
+/// The identity and the peer list are for the UID of cl-api only. Over the socket, another allowed
+/// caller is refused both, and its own method still answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_other_than_cl_api_is_refused_the_node_reads() {
+    let host = Host::new();
+    let chain = host.chain(our_node_id());
+    let discv5 = host.discv5(CUSTODY_REQUIREMENT);
+    let child = host.start();
+    listen_addr(&child).await;
+    let mut client = network_client(&host).await;
+    let identity = client.get_node_identity(GetNodeIdentityRequest {}).await;
+    let peers = client.list_node_peers(ListNodePeersRequest {}).await;
+    for status in [identity.unwrap_err(), peers.unwrap_err()] {
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status:?}");
+    }
+    client.list_peers(ListPeersRequest {}).await.unwrap();
+    chain.abort();
+    discv5.abort();
+}
+
+/// A config that gives a read of cl-api to another caller, or the UID of cl-api to a second caller,
+/// is refused with exit 2, and nothing is served.
+#[test]
+fn a_config_that_gives_a_node_read_to_another_caller_is_refused() {
+    let (uid, _) = me();
+    let shared = format!("cl-sync = {uid}\ncl-api = {uid}\n");
+    let api_only = "ListNodePeers\" = [\"cl-api\"]";
+    let with_sync = "ListNodePeers\" = [\"cl-api\", \"cl-sync\"]";
+    for (from, to, why) in [
+        (api_only, with_sync, "only cl-api may call it"),
+        (&callers(), &shared, "[callers] cl-sync"),
+    ] {
+        let host = Host::with_config(from, to);
+        let mut child = host.start();
+        assert_eq!(child.wait(), Some(2), "{}", child.log());
+        let log = child.log();
+        assert!(log.contains(why), "{log}");
+        assert!(std::fs::symlink_metadata(&host.p2p_socket).is_err());
+    }
 }
 
 /// cl-discv5's record changes its custody group count after the start: cl-p2p logs an ERROR
