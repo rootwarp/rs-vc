@@ -6,8 +6,9 @@
 //! The env's layout on disk is the writer's ([`open_writer`]): the directory [`DIR_MODE`] (a
 //! setgid bit there kept), `mdbx.dat` [`DATA_MODE`] and `mdbx.lck` [`LOCK_MODE`], whatever
 //! the umask (the units run `UMask=0077`), set when the writer creates the env and again on
-//! every writer open. The writer never changes a group: the files take the directory's,
-//! which cl-node provisions as the store group, setgid (`2750`).
+//! every writer open. The writer never changes a group. cl-chain's unit (cl-node) gives the
+//! directory to the store group. The files are in the writer's group, or in the directory's if
+//! that is setgid (`2750`). A reader is in both.
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;

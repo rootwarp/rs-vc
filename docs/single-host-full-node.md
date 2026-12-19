@@ -41,9 +41,11 @@ free.
 ## Set up
 
 It needs systemd 247 or later. Create the eight services' users and groups as their units name
-them, then:
+them. The group `ethswarm-chain-store` is of no service: cl-chain and cl-store do not start without
+it. Then:
 
 ```bash
+groupadd --system ethswarm-chain-store
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin rvc
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin rvc-signer
 install -d -m 0700 -o rvc -g rvc /var/lib/rvc /var/lib/rvc/keystores

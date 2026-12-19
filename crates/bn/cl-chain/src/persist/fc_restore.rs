@@ -144,7 +144,8 @@ pub enum Error {
 /// The newest snapshot that checks out, with imports after it replayed to `now_ms`.
 ///
 /// `now_ms` is Unix milliseconds. The store clock does not move backward. No snapshot
-/// rows, and every row failing its checks, returns [`Outcome::store`] `None`. The caller
+/// rows, and every row failing its checks, returns [`Outcome::store`] `None`. `progress` runs at
+/// each read of a block or of a state, so it stops when the restore hangs. The caller
 /// replays the anchor store with `catch_up`. No durable anchor is [`Error::NoAnchor`].
 ///
 /// # Errors
@@ -157,6 +158,7 @@ pub fn restore_latest<E: Preset>(
     schedule: &ForkSchedule,
     config: &ChainConfig,
     now_ms: u64,
+    progress: &dyn Fn(),
 ) -> Result<Outcome<E>, Error> {
     let Some(base) = files.current_base()? else {
         return Err(Error::NoAnchor);
@@ -177,6 +179,7 @@ pub fn restore_latest<E: Preset>(
         schedule,
         config,
         base: Some(&base),
+        progress,
     };
     for (epoch, bytes) in rows {
         match apply_snapshot::<E, _>(&disk, files, now_ms, &base, &bytes) {
@@ -229,6 +232,7 @@ pub(crate) fn catch_up<E: Preset>(
     config: &ChainConfig,
     store: &mut Store<E>,
     now_ms: u64,
+    progress: &dyn Fn(),
 ) -> Result<CaughtUp, Error> {
     let tip = tip_slot(store);
     let now = now_ms.max(store.time_ms());
@@ -238,6 +242,7 @@ pub(crate) fn catch_up<E: Preset>(
         schedule,
         config,
         base: None,
+        progress,
     };
     let (replayed, payloads) =
         tick_and_replay(&disk, store, files, now, tip).map_err(|refusal| match refusal {
@@ -270,9 +275,11 @@ fn descends<E: Preset>(store: &Store<E>, mut current: Root, ancestor: Root) -> b
     }
 }
 
+/// `current` descends from the anchor `operator`. Each block of the walk is a step: the walk gets longer
+/// with the age of the node.
 fn from_operator<E: Preset>(
+    disk: &Disk<'_, impl ReadTxn>,
     store: &Store<E>,
-    txn: &impl ReadTxn,
     mut current: Root,
     operator: Root,
 ) -> Result<bool, Error> {
@@ -281,9 +288,10 @@ fn from_operator<E: Preset>(
         if current == operator {
             return Ok(true);
         }
+        (disk.progress)();
         let next = match store.block(current) {
             Some(block) => Some((block.parent_root, block.slot)),
-            None => store_schema::blocks::stored(txn, &current.0)?
+            None => store_schema::blocks::stored(disk.txn, &current.0)?
                 .map(|row| (Root::from(row.parent), row.slot)),
         };
         let Some((parent, at)) = next else {
@@ -333,7 +341,7 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
     let anchor = store.anchor_root();
     if !descends(&store, store.finalized_checkpoint().root, anchor)
         || persist::check_ancestry(&store).is_err()
-        || !from_operator(&store, disk.txn, anchor, Root::from(base.anchor.root))?
+        || !from_operator(disk, &store, anchor, Root::from(base.anchor.root))?
     {
         return Err(Refusal::Unusable);
     }
@@ -381,11 +389,14 @@ struct Disk<'a, T> {
     config: &'a ChainConfig,
     /// The restart base: its state is a file, not a `states` row.
     base: Option<&'a Base>,
+    /// Told of each read.
+    progress: &'a dyn Fn(),
 }
 
 impl<T: ReadTxn> Disk<'_, T> {
     /// A block that is not stored, or is not a Gloas block, makes the snapshot unusable.
     fn block<E: Preset>(&self, root: Root) -> Result<SignedBeaconBlock<E>, Refusal> {
+        (self.progress)();
         let stored = store_schema::blocks::stored(self.txn, &root.0)?.ok_or(Refusal::Unusable)?;
         match ForkedBlock::<E>::from_ssz_bytes_by_slot(&stored.ssz, self.schedule) {
             Ok(ForkedBlock::Gloas(signed)) => Ok(signed),
@@ -399,6 +410,7 @@ impl<T: ReadTxn> Disk<'_, T> {
         root: Root,
         block: &BeaconBlock<E>,
     ) -> Result<Option<BeaconState<E>>, Refusal> {
+        (self.progress)();
         let state_root = &block.state_root.0;
         if let Some(base) = self.base.filter(|base| base.root == root.0) {
             return state_snapshot::decode_ssz(state_root, &base.state)
@@ -909,7 +921,7 @@ impl Collector for RestoreStats {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use consensus_types::common::PendingDeposit;
@@ -932,7 +944,7 @@ mod tests {
     use crate::engine::verdict::ExecutionStatus;
     use crate::persist::durable::{self, BaseFiles, ElStatus, ImportRecord, PayloadStatus};
     use crate::persist::verdict_frame::{
-        advanced, arm_at, chained, child, clock_at, drive_and, drive_with_deposits,
+        advanced, arm_at, arm_told, chained, child, clock_at, drive_and, drive_with_deposits,
         gloas_at_genesis, import_voting, restart, root_at, tip_root, Drive, Driven, GENESIS_TIME,
         INVALID_SIGNATURE,
     };
@@ -1048,6 +1060,49 @@ mod tests {
         assert_eq!(stats.replayed_to_slot, Some(1));
     }
 
+    /// Each replayed block is a step, from a snapshot and from the anchor, so a long replay is never
+    /// silent.
+    #[test]
+    fn each_replayed_block_is_a_step() {
+        let steps = |slots: &[u64]| {
+            let chain = drive(slots);
+            let steps = Arc::new(AtomicU64::new(0));
+            let told = Arc::clone(&steps);
+            let progress = Arc::new(move || {
+                told.fetch_add(1, Ordering::Relaxed);
+            });
+            let restored = arm_told(&chain, *slots.last().unwrap(), progress).unwrap();
+            let epoch = restored.restore_stats().snapshot_epoch;
+            (steps.load(Ordering::Relaxed), epoch)
+        };
+        for (one, two, epoch) in [
+            (&[1][..], &[1, 2][..], None),
+            (&[8, 9], &[8, 9, 10], Some(0)),
+        ] {
+            let ((few, from), (more, also_from)) = (steps(one), steps(two));
+            assert_eq!((from, also_from), (epoch, epoch));
+            assert!(0 < few && few < more, "{few} and {more} steps");
+        }
+    }
+
+    /// The walk from a snapshot down to the anchor of the operator tells each block.
+    #[test]
+    fn each_block_down_to_the_operator_is_a_step() {
+        let chain = drive(&[1, 2, 3]);
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let steps = std::cell::Cell::new(0);
+        let disk = super::Disk {
+            txn: &chain.env.begin_ro_txn().unwrap(),
+            schedule: &gloas_at_genesis(&config),
+            config: &config,
+            base: None,
+            progress: &|| steps.set(steps.get() + 1),
+        };
+        let (tip, operator) = (tip_root(&chain.live), chain.live.anchor_root());
+        assert!(super::from_operator(&disk, &chain.live, tip, operator).unwrap());
+        assert_eq!(steps.get(), 3);
+    }
+
     #[test]
     fn foreign_anchor_is_refused() {
         let chain = drive_with(chained(&[8, 16, 24], true, Some((16, 8))));
@@ -1073,6 +1128,7 @@ mod tests {
             &gloas_at_genesis(&config),
             &config,
             now,
+            &|| (),
         )
         .unwrap();
         assert!(outcome.store.is_none());
@@ -1530,7 +1586,7 @@ mod tests {
         let mut files = FileSet::open(dir.path()).unwrap().0;
         let config = ChainConfig::load(Network::Sepolia).unwrap();
         let schedule = gloas_at_genesis(&config);
-        let err = super::restore_latest::<Spec>(&env, &mut files, &schedule, &config, 1)
+        let err = super::restore_latest::<Spec>(&env, &mut files, &schedule, &config, 1, &|| ())
             .expect_err("a missing anchor");
         assert!(err.to_string().contains("no durable anchor"), "{err}");
     }

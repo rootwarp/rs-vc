@@ -35,8 +35,8 @@ wiring (cl-verify's command-line flags included) comes with the service mains.
 |---|---|---|---|---|---|---|
 | cl-verify | ethswarm-verify | – | 512M | AF_UNIX AF_INET, loopback | – | ethswarm-verify |
 | cl-engine | ethswarm-engine | – | 256M | AF_UNIX AF_INET AF_INET6 | jwt | – |
-| cl-chain | ethswarm-chain | engine p2p verify | 3G, `MemoryHigh=2G`, `MemorySwapMax=0` | AF_UNIX AF_INET, loopback | – | ethswarm-chain |
-| cl-store | ethswarm-store | chain | 512M | AF_UNIX AF_INET, loopback | – | – |
+| cl-chain | ethswarm-chain | chain-store engine p2p verify | 3G, `MemoryHigh=2G`, `MemorySwapMax=0` | AF_UNIX AF_INET, loopback | – | ethswarm-chain |
+| cl-store | ethswarm-store | chain chain-store | 512M | AF_UNIX AF_INET, loopback | – | – |
 | cl-discv5 | ethswarm-discv5 | – | 128M | AF_UNIX AF_INET AF_INET6 | nodekey | ethswarm-discv5 |
 | cl-p2p | ethswarm-p2p | chain discv5 store | 768M (supernode: 1536M, `MemoryHigh=1G`) | AF_UNIX AF_INET AF_INET6 AF_NETLINK | nodekey | ethswarm-p2p |
 | cl-sync | ethswarm-sync | chain p2p store | 1G | AF_UNIX AF_INET, loopback | – | ethswarm-sync |
@@ -49,7 +49,8 @@ hand.
 
 Every unit also has: `Type=notify`, `NotifyAccess=main`, `TimeoutStartSec=90s`,
 `TimeoutStopSec=30s`, `Restart=on-failure`, `RestartSec=5s`, `RuntimeDirectory=ethswarm/cl-<svc>`
-with `RuntimeDirectoryMode=0750`, `StateDirectoryMode=0700` where it has state, `PartOf=` and
+with `RuntimeDirectoryMode=0750`, `StateDirectoryMode=0700` where it has state (0710 for cl-chain),
+`PartOf=` and
 `[Install] WantedBy=ethswarm.target`, and the ops/probe hardening block: `UMask=0077`,
 `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
 `PrivateDevices=yes`, empty `CapabilityBoundingSet=` and `AmbientCapabilities=`,
@@ -82,10 +83,31 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
   explicitly, store-schema's writer (cl-chain) sets the store env's (directory 0750, a setgid
   bit kept; `mdbx.dat` 0640; `mdbx.lck` 0660) on every open and never changes a group, and
   systemd sets the runtime and state directory modes, so nothing needs 0007. The store env's
-  directory is provisioned once: the writer's, in the store group, setgid (2750), so its files
-  are in that group (`scripts/store-two-users.sh` does the same).
+  directory is in a group of its own, see below.
 - **StateDirectory** only where ARCH lists state (chain, verify, p2p, discv5, sync), 0700,
-  named `ethswarm-<svc>` as in ops/probe (cl-chain's default columns dir is under it).
+  named `ethswarm-<svc>` as in ops/probe (cl-chain's default data and columns dirs are under it).
+- **cl-store reads cl-chain's store.** `/var/lib/ethswarm-chain` is 0710, so its group can pass to
+  `store/` and cannot list the directory. `store/` is 0750 in the group `ethswarm-chain-store`, which
+  only cl-chain and cl-store are in. The files in it stay in `ethswarm-chain`, and cl-store is in that
+  group for the socket. cl-p2p, cl-sync and cl-api are in it too, but they cannot pass `store/`. So
+  they cannot open the env, and they cannot hold a lock that stops cl-chain's next start.
+  cl-chain cannot set the group itself (`~@privileged`). Two `ExecStartPre=` lines of its unit do it:
+  `mkdir` as `ethswarm-chain`, and `chgrp -h` as root, which does not follow a symlink. Make the group
+  once: `groupadd --system ethswarm-chain-store`. Without it neither unit starts.
+  cl-store also has `ReadWritePaths=/var/lib/ethswarm-chain/store`: an MDBX reader writes `mdbx.lck`
+  (0660), and on a read-only mount it would read without the lock. The unit of cl-chain makes the
+  directory first; until it is there, cl-store does not start and systemd tries again.
+  A `data_dir` in another place needs a drop-in for both units: cl-chain makes it 0700, and it
+  refuses one that the group can pass while `store/` is in the socket's group. `launch` as root does
+  not run the two lines: make the directory by hand first, with that owner and group.
+- **Trust cl-store like cl-chain.** Each live MDBX reader can write all of `mdbx.lck`, not only its
+  own slot. A hostile cl-store can hold the writer's lock, so that a commit or the next start of
+  cl-chain hangs or fails. It can stop the reuse of pages until the map is full. It can crash
+  cl-chain with a cut lock file, and possibly corrupt its memory through the mutexes in that file. It
+  cannot write `mdbx.dat` (0640).
+- **A long restart.** cl-chain replays its imports before READY=1, and asks systemd for more time
+  while that goes forward (`EXTEND_TIMEOUT_USEC`). `launch` does not read that: raise
+  `--ready-timeout`.
 - **READY=1 only.** Readiness is `sd_notify` READY=1 from the main process. The Hello check
   (cl-node may only call cl-api's `GetHealth`, V-9) is #281.
 - **After= only, PartOf= the target.** cl-chain is `After=` cl-verify and cl-engine; cl-store,
@@ -147,7 +169,8 @@ command adds the other arguments. `--network` is required, so the image has no d
 - **Mounts.** `/etc/ethswarm/cl-<svc>.toml`, owned by root and readable by uid 10002 (a service
   refuses a file it can change); `/etc/ethswarm/credentials/{jwt,nodekey}`, readable by uid 10002.
 - **State.** One volume for each `StateDirectory=` of the units (`/var/lib/ethswarm-chain` and so
-  on), 0700. `/run/ethswarm` is the runtime directory and needs no volume.
+  on), 0700, also for cl-chain: there each service is in one group, so cl-chain refuses 0710.
+  `/run/ethswarm` is the runtime directory and needs no volume.
 - **Health check.** BusyBox `wget` on cl-api's `/eth/v1/node/health?syncing_status=200` at its
   default address, 127.0.0.1:5052: healthy while the node syncs, unhealthy before the first chain
   status. Override `HEALTHCHECK` if `http_listen` has another port.
@@ -197,6 +220,4 @@ the command lines, the exit status and the port table against the real programs.
 - #84: the Kurtosis run logs (reaching head through `cl-node launch`).
 - Per-service config wiring: `ExecStart=` arguments (cl-verify's flags), config files, and
   `STATE_DIRECTORY` in launch mode.
-- cl-store reads cl-chain's MDBX, but `StateDirectory=ethswarm-chain` is 0700: the read path
-  for cl-store needs a decision (a group-readable store directory and `ReadOnlyPaths=`).
 - cl-sync's outbound HTTPS once it fetches its checkpoint (#283, above).

@@ -35,7 +35,8 @@ pub enum Step {
     Renamed,
     /// CURRENT names the new base (named here), durably; the old base is not deleted.
     Swapped,
-    /// `durable/` (named here) fsync'd for `import.log`: the log's entry in it is durable.
+    /// `durable/` (named here) fsync'd for `import.log`: the log's entry in it is durable. Or fsync'd
+    /// again for CURRENT (then named here), which was there before.
     DirSynced,
 }
 

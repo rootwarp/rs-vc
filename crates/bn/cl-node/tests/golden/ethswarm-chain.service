@@ -11,15 +11,19 @@ TimeoutStartSec=90s
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=5s
+# The store's own group: only cl-chain and cl-store pass its directory.
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/store
+ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/store
 ExecStart=/usr/local/bin/cl-chain
 User=ethswarm-chain
 Group=ethswarm-chain
 # The groups of the sockets it calls (ARCH V-9).
-SupplementaryGroups=ethswarm-engine ethswarm-p2p ethswarm-verify
+# And the group of cl-chain's store.
+SupplementaryGroups=ethswarm-chain-store ethswarm-engine ethswarm-p2p ethswarm-verify
 RuntimeDirectory=ethswarm/cl-chain
 RuntimeDirectoryMode=0750
 StateDirectory=ethswarm-chain
-StateDirectoryMode=0700
+StateDirectoryMode=0710
 MemoryHigh=2G
 MemoryMax=3G
 MemorySwapMax=0

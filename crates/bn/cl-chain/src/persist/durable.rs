@@ -234,6 +234,9 @@ impl FileSet {
             .flat_map(|base| kept(BaseName::of(base), base.anchor))
             .collect();
         set.clean(&keep)?;
+        if base.is_some() {
+            set.sync_current()?;
+        }
         let imports = set.load_log()?;
         Ok((set, Loaded { base, imports }))
     }
@@ -314,6 +317,19 @@ impl FileSet {
         sync_dir(self.dir.path())?;
         self.log_synced = true;
         self.dir.at(Step::DirSynced, DIR)
+    }
+
+    /// fsyncs `durable/` again. The fsync after the rename of CURRENT can have failed, and the caller
+    /// is about to commit to MDBX what needs that CURRENT.
+    fn sync_current(&self) -> Result<()> {
+        sync_dir(self.dir.path())?;
+        self.dir.at(Step::DirSynced, CURRENT)
+    }
+
+    /// Whether a restart can find the base `root`: CURRENT names it, or CURRENT does not read.
+    pub(crate) fn may_name(&self, root: [u8; 32]) -> bool {
+        self.current()
+            .map_or(true, |base| base.is_some_and(|base| base.root == root))
     }
 
     /// [`Error::Poisoned`] once a failed append could not be rolled back.
@@ -459,6 +475,7 @@ impl FileSet {
     ) -> Result<()> {
         let name = new.to_string();
         if old == Some(new) {
+            self.sync_current()?;
             return Err(Error::BaseIsCurrent { name });
         }
         let encoded = anchor.encode();

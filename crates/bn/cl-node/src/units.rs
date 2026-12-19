@@ -137,7 +137,7 @@ impl Service {
         }
     }
 
-    /// The groups this service joins to call others (`SupplementaryGroups=`), sorted.
+    /// The groups this service joins to call others, sorted.
     pub fn caller_groups(self) -> Vec<String> {
         let mut groups: Vec<String> = Self::START_ORDER
             .into_iter()
@@ -145,6 +145,17 @@ impl Service {
             .map(Service::user)
             .collect();
         groups.sort();
+        groups
+    }
+
+    /// `SupplementaryGroups=`, sorted: [`Self::caller_groups`], and [`STORE_GROUP`] for cl-chain and
+    /// cl-store.
+    pub fn groups(self) -> Vec<String> {
+        let mut groups = self.caller_groups();
+        if matches!(self, Chain | Store) {
+            groups.push(STORE_GROUP.to_owned());
+            groups.sort();
+        }
         groups
     }
 
@@ -164,7 +175,8 @@ impl Service {
         }
     }
 
-    /// ARCH: the services that keep state (`StateDirectory=ethswarm-<svc>`, 0700). rvc and
+    /// ARCH: the services that keep state (`StateDirectory=ethswarm-<svc>`, 0700, and 0710 for
+    /// cl-chain, whose store cl-store reads). rvc and
     /// rvc-signer keep their keystores and slashing databases there, rvc its doppelganger
     /// markers too.
     const fn stateful(self) -> bool {
@@ -579,6 +591,29 @@ fn lifecycle() -> String {
     )
 }
 
+/// The group of the store env's directory. Only cl-chain, which writes the env, and cl-store are in it.
+/// The other callers of cl-chain are in its socket's group, which also owns the files. They cannot
+/// pass the directory (0750), so they can neither read the env nor hold a lock on it: a lock would
+/// stop the writer's next open.
+pub const STORE_GROUP: &str = "ethswarm-chain-store";
+
+/// cl-chain cannot give its directory to another group itself (`~@privileged`). `mkdir` makes it
+/// closed, as cl-chain's user. `chgrp -h` runs as root and follows no symlink in place of it.
+const STORE_PROVISION: &str = "\
+# The store's own group: only cl-chain and cl-store pass its directory.
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/store
+ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/store
+";
+
+/// cl-store's way into the store env of cl-chain. `ProtectSystem=strict` makes the directory
+/// read-only, and MDBX then reads without its lock file. The modes of the files still let cl-store
+/// write `mdbx.lck` only. No `-` before the path: cl-store does not start without the directory,
+/// which the unit of cl-chain makes before ([`STORE_PROVISION`]).
+const STORE_PATHS: &str = "\
+# MDBX readers write mdbx.lck. The file modes keep mdbx.dat read-only.
+ReadWritePaths=/var/lib/ethswarm-chain/store
+";
+
 /// The ops/probe hardening block (Vera, M4). UMask=0077: ipc sets the socket (0660), its
 /// directory (0750) and lock (0600) modes explicitly, store-schema's writer the store env's
 /// (directory 0750, `mdbx.dat` 0640, `mdbx.lck` 0660), and systemd sets RuntimeDirectoryMode=
@@ -648,6 +683,9 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
         lifecycle()
     };
     let _ = write!(t, "PartOf={TARGET}\n\n[Service]\n{lifecycle}");
+    if matches!(svc, Chain) {
+        t.push_str(STORE_PROVISION);
+    }
     let _ = write!(t, "ExecStart={}/{bin}", config.bin_dir);
     // The subcommand, then one `--flag value` per line.
     for arg in config.args(svc, "${CREDENTIALS_DIRECTORY}") {
@@ -661,9 +699,12 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
     t.push('\n');
     let user = svc.user();
     let _ = write!(t, "User={user}\nGroup={user}\n");
-    let groups = svc.caller_groups();
+    let groups = svc.groups();
     if !groups.is_empty() {
         t.push_str("# The groups of the sockets it calls (ARCH V-9).\n");
+        if matches!(svc, Chain | Store) {
+            t.push_str("# And the group of cl-chain's store.\n");
+        }
         let _ = writeln!(t, "SupplementaryGroups={}", groups.join(" "));
     }
     let _ = write!(
@@ -671,7 +712,12 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
         "RuntimeDirectory=ethswarm/{bin}\nRuntimeDirectoryMode=0750\n"
     );
     if svc.stateful() {
-        let _ = write!(t, "StateDirectory={user}\nStateDirectoryMode=0700\n");
+        // cl-store passes through cl-chain's directory to the store env, as a member of its group.
+        let mode = if matches!(svc, Chain) { "0710" } else { "0700" };
+        let _ = write!(t, "StateDirectory={user}\nStateDirectoryMode={mode}\n");
+    }
+    if matches!(svc, Store) {
+        t.push_str(STORE_PATHS);
     }
     for name in config.credentials(svc) {
         let _ = writeln!(t, "LoadCredential={name}:{CREDENTIALS_DIR}/{name}");

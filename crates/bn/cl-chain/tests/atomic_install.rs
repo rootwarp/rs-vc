@@ -226,7 +226,7 @@ impl<'a> Node<'a> {
         // As `cl_chain::node` does.
         let base = loaded.base.clone();
         let installer = if base.is_some() {
-            Installer::resume(parts, files, loaded, start).map(|(one, _)| one)
+            Installer::resume(parts, files, loaded, Arc::new(|| ()), start).map(|(one, _)| one)
         } else {
             Installer::new(parts, files, &loaded, start)
         };
@@ -489,6 +489,58 @@ fn a_failed_stamp_is_completed_by_the_same_anchor_only() {
     assert_eq!(dead.load(Ordering::SeqCst), 2, "the success is no failure");
 }
 
+/// An I/O error after the rename of `CURRENT`, as of the fsync that follows it, is told: only a restart
+/// completes that install. One before the rename leaves no anchor. The fsync is done again before MDBX
+/// gets the anchor.
+#[test]
+fn an_error_after_the_rename_is_told() {
+    let (anchor, older) = (Anchor::at(SLOT), Anchor::at(OLDER));
+    let synced_again = |steps: &Mutex<Vec<(Step, String)>>| {
+        let synced = (Step::DirSynced, "CURRENT".to_owned());
+        steps.lock().unwrap().contains(&synced)
+    };
+    for (fault, named) in [
+        (Step::Synced, false),
+        (Step::Renamed, true),
+        (Step::Swapped, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = Arc::<Mutex<Vec<_>>>::default();
+        let (seen, failed) = (Arc::clone(&steps), AtomicBool::new(false));
+        let mut node = Node::start_with(dir.path(), move |step, name| {
+            seen.lock().unwrap().push((step, name.to_owned()));
+            let here = step == fault && (name == "CURRENT" || step == Step::Swapped);
+            here && !failed.swap(true, Ordering::SeqCst)
+        });
+        let dead = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&dead);
+        node.installer = node
+            .installer
+            .with_on_dead(move || told.store(true, Ordering::SeqCst));
+        let err = node.install(&anchor).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ResourceUnavailable, "{err}");
+        assert_eq!(dead.load(Ordering::SeqCst), named, "{fault:?}");
+        assert_eq!(stamp_of(&node.env), None, "{fault:?}");
+        assert!(!synced_again(&steps), "{fault:?}");
+        if !named {
+            node.assert_installs(&older, 1, "no anchor is there");
+            continue;
+        }
+        node.assert_refuses(&older, anchor.root, "after the error");
+        node.assert_installs(&anchor, 1, "again");
+        assert!(synced_again(&steps), "{fault:?}: the same process");
+        drop(node);
+
+        let steps = Arc::<Mutex<Vec<_>>>::default();
+        let seen = Arc::clone(&steps);
+        Node::start_with(dir.path(), move |step, name| {
+            seen.lock().unwrap().push((step, name.to_owned()));
+            false
+        });
+        assert!(synced_again(&steps), "{fault:?}: a restart");
+    }
+}
+
 /// A core that does not start, and a panic in the install, leave a chain that only a restart completes.
 #[test]
 fn an_install_without_a_core_is_told() {
@@ -533,7 +585,7 @@ fn a_restart_refuses_an_anchor_that_an_install_refuses() {
         let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
         let parts = parts(config, &env, &runtime);
         let start = |_: ChainCore<Minimal>| panic!("no core starts");
-        Installer::resume(parts, files, loaded, start)
+        Installer::resume(parts, files, loaded, Arc::new(|| ()), start)
             .err()
             .map(|e| e.to_string())
             .expect("a refusal")

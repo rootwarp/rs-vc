@@ -11,9 +11,10 @@
 //!   ([`Service::credentials`]), `CREDENTIALS_DIRECTORY`: a 0700 directory holding copies (0400)
 //!   of its own credentials only, removed when cl-node exits. Its working directory is `/`, its
 //!   umask 0077 (the units' `UMask=`): what a child shares sets its modes itself, as the store
-//!   env's writer does (store-schema's env layout: 0750, 0640, 0660).
-//! - **Users.** As root, each child drops to its unit's user, group and caller groups (looked up
-//!   by name) before exec; a missing name, or one that is root, refuses the launch before
+//!   env's writer does (store-schema's env layout: 0750, 0640, 0660). Nothing makes cl-chain's store
+//!   directory here as its unit does: as root, the operator makes it once (README, "cl-store reads").
+//! - **Users.** As root, each child drops to its unit's user, group and supplementary groups (looked
+//!   up by name) before exec; a missing name, or one that is root, refuses the launch before
 //!   anything starts. Never as root: a failed drop fails the spawn. As any other user, the
 //!   children run as that user.
 //! - **Stopping.** Each child leads its own process group. Once one exits (before or after
@@ -102,7 +103,7 @@ fn resolve(
             uid: need(user(&svc.user()), "user", &svc.user()),
             gid: need(group(&svc.user()), "group", &svc.user()),
             groups: svc
-                .caller_groups()
+                .groups()
                 .iter()
                 .map(|g| need(group(g), "group", g))
                 .collect(),
@@ -644,7 +645,7 @@ pub fn run(launch: &Launch) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::units::Config;
+    use crate::units::{Config, STORE_GROUP};
     use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -653,12 +654,13 @@ mod tests {
         |name| table.iter().find(|(n, _)| *n == name).map(|(_, id)| *id)
     }
 
-    /// Every unit user and group, ids 1000 + start position.
+    /// Every unit user and group, ids 1000 + start position, and then the store group.
     fn all() -> Vec<(String, u32)> {
         Service::START_ORDER
             .iter()
             .zip(1000..)
             .map(|(s, id)| (s.user(), id))
+            .chain([(STORE_GROUP.to_owned(), 1008)])
             .collect()
     }
 
@@ -672,15 +674,17 @@ mod tests {
         let t = table(&names);
         let ids = identities(lookup(&t), lookup(&t)).unwrap();
         assert_eq!(ids.len(), 8);
-        // cl-chain (third): its own ids, and the groups of cl-engine, cl-p2p and cl-verify.
+        // cl-chain (third): its own ids, and the groups of its store, cl-engine, cl-p2p and cl-verify.
         assert_eq!(
             ids[2],
             Identity {
                 uid: 1002,
                 gid: 1002,
-                groups: vec![1001, 1005, 1000],
+                groups: vec![1008, 1001, 1005, 1000],
             }
         );
+        // cl-store: the groups of cl-chain's socket and store.
+        assert_eq!(ids[3].groups, [1002, 1008]);
         // cl-verify calls no one.
         assert_eq!(ids[0].groups, Vec::<u32>::new());
     }

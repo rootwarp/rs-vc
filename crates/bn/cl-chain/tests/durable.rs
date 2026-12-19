@@ -89,10 +89,12 @@ fn steps_of(datadir: &Path, op: impl FnOnce(&mut FileSet)) -> Vec<(Step, String)
     steps
 }
 
-/// A hook that crashes at its `nth` step (0-based).
+/// A hook that crashes at its `nth` step (0-based), not counting the fsync of an open that finds a base.
 fn crash_at(nth: usize) -> impl Fn(Step, &str) -> bool + Send + Sync + 'static {
     let calls = AtomicUsize::new(0);
-    move |_, _| calls.fetch_add(1, Ordering::SeqCst) == nth
+    move |step, name| {
+        (step, name) != (Step::DirSynced, "CURRENT") && calls.fetch_add(1, Ordering::SeqCst) == nth
+    }
 }
 
 fn assert_crashed<T: std::fmt::Debug>(result: Result<T, Error>, step: Step, name: &str) {

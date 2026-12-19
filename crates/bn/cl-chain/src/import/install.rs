@@ -35,6 +35,9 @@
 //! | before the rename of `CURRENT` | no anchor, and MDBX knows of none. The next bootstrap can be any anchor, also an older one |
 //! | after it | the new anchor. [`Installer::new`] writes the part in MDBX if it is missing. The same bootstrap is a success, and another anchor is refused |
 //!
+//! An error after the rename, also one of the fsync that follows it, is the second case. Only a restart
+//! completes it ([`Installer::with_on_dead`]), and the restart does that fsync again before MDBX.
+//!
 //! MDBX is second because a stamp never goes back: with the stamp of an anchor that was not installed,
 //! each older anchor would be refused for ever. If only the second part fails and the process lives, the
 //! same rules hold without a restart.
@@ -58,7 +61,7 @@
 //! which needs the verdicts of at most [`MAX_PENDING_DEPOSITS_PER_EPOCH`] pending deposits. Without
 //! one of them the anchor is not judged, and it can come again.
 
-use crate::core::{AnchorError, ChainCore};
+use crate::core::{AnchorError, ChainCore, Progress};
 use crate::import::block::process_empty_slots;
 use crate::import::bootstrap::{BootstrapError, InstallAnchor};
 use crate::import::store::{ImportStore, StoreError};
@@ -243,6 +246,7 @@ impl<E: Preset> Installer<E> {
     /// The installer of a chain that has an anchor, after a restart. It builds the core of the restart
     /// base in `loaded`, gets its fork choice back from the disk ([`arm_core`]), gives it to `start`
     /// as an install does, and starts the key feeds with the registries of the finalized state.
+    /// `progress` runs at each step of the replay.
     ///
     /// # Errors
     ///
@@ -253,6 +257,7 @@ impl<E: Preset> Installer<E> {
         parts: Parts,
         files: FileSet,
         loaded: Loaded,
+        progress: Progress,
         start: impl FnOnce(ChainCore<E>) -> std::io::Result<()>,
     ) -> Result<(Self, RestoreStats), StoreError> {
         let failed = |why: String| StoreError::Restore(why);
@@ -276,7 +281,8 @@ impl<E: Preset> Installer<E> {
         drop((base.block, base.state));
         let core = ChainCore::from_anchor(state.clone(), block, parts.config.clone())
             .map_err(|e| failed(e.to_string()))?
-            .with_deposit_verifier(Arc::clone(&parts.deposits));
+            .with_deposit_verifier(Arc::clone(&parts.deposits))
+            .with_restore_progress(progress);
         let store = ImportStore::new(Arc::clone(&parts.env), files, schedule)?;
         let core = arm_core(core, store, &parts.env, Arc::clone(&parts.disk_budget))?;
         let (head, stats) = (core.head(), core.restore_stats());
@@ -506,7 +512,13 @@ impl<E: Preset> Installer<E> {
         match files.install_anchor(anchor, bytes) {
             // The second one is of an earlier call that failed after the rename.
             Ok(()) | Err(durable::Error::BaseIsCurrent { .. }) => *written = Some(root),
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                // It can fail after the rename too.
+                if files.may_name(anchor.root) {
+                    *written = Some(root);
+                }
+                return Err(e.into());
+            }
         }
         #[cfg(feature = "test-hooks")]
         self.at(Stage::Swapped)?;

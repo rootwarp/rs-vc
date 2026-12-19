@@ -629,6 +629,9 @@ pub enum AnchorError {
 /// The answer channel of an item.
 type Reply = oneshot::Sender<Served>;
 
+/// Called at each step of a long start, so that the service manager can wait for it.
+pub type Progress = Arc<dyn Fn() + Send + Sync>;
+
 /// The answer of the core to a gossip item: the verdict, or why there is none (IGNORE).
 pub(crate) type GossipAnswer = Result<Verdict, &'static str>;
 
@@ -1056,6 +1059,8 @@ pub struct ChainCore<E: Preset> {
     disk_budget: Option<Arc<DiskAccount>>,
     /// `None` until [`Self::with_floor`]: the free space stops no import.
     floor: Option<Arc<FloorWatcher>>,
+    /// Told of each step of [`Self::restore_fork_choice`].
+    restore_progress: Option<Progress>,
     /// An import reached fork choice and not the disk: the core halts (see [`crate::import`]).
     import_lost: bool,
     /// The deposit verdicts of the imports.
@@ -1150,6 +1155,7 @@ impl<E: Preset> ChainCore<E> {
             imports: None,
             disk_budget: None,
             floor: None,
+            restore_progress: None,
             import_lost: false,
             deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
             data: None,
@@ -1214,6 +1220,13 @@ impl<E: Preset> ChainCore<E> {
         self
     }
 
+    /// The same core that tells `progress` of each step of its restore.
+    #[must_use]
+    pub(crate) fn with_restore_progress(mut self, progress: Progress) -> Self {
+        self.restore_progress = Some(progress);
+        self
+    }
+
     /// Replaces the anchor store with the newest snapshot that checks out, then replays
     /// later imports. No usable snapshot still replays `import.log` onto the anchor store
     /// and ticks it to the wall clock. No durable anchor fails startup.
@@ -1223,6 +1236,8 @@ impl<E: Preset> ChainCore<E> {
     /// The disk could not be read, a tick or a replay failed, or there is no durable anchor.
     pub(crate) fn restore_fork_choice(&mut self) -> Result<(), crate::import::store::StoreError> {
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+        let progress = self.restore_progress.take();
+        let progress = progress.unwrap_or_else(|| Arc::new(|| ()));
         let outcome = {
             let Some(imports) = self.imports.as_mut() else {
                 return Ok(());
@@ -1230,7 +1245,7 @@ impl<E: Preset> ChainCore<E> {
             let Some((env, files, schedule)) = imports.disk_mut() else {
                 return Ok(());
             };
-            fc_restore::restore_latest(env, files, schedule, &self.config, now)
+            fc_restore::restore_latest(env, files, schedule, &self.config, now, &*progress)
                 .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
         };
         self.restore_stats = outcome.stats;
@@ -1246,7 +1261,8 @@ impl<E: Preset> ChainCore<E> {
             let Some((env, files, schedule)) = imports.disk_mut() else {
                 return Ok(());
             };
-            fc_restore::catch_up(env, files, schedule, &self.config, &mut self.store, now)
+            let store = &mut self.store;
+            fc_restore::catch_up(env, files, schedule, &self.config, store, now, &*progress)
                 .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
         };
         // A snapshot that was used already filled these. The anchor path leaves them unset.

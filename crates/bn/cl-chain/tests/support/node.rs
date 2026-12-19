@@ -36,6 +36,7 @@ use pb::import_service_client::ImportServiceClient;
 use ssz::Encode;
 use state_transition::{state_root, SignatureSet};
 use std::collections::BTreeMap;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -378,7 +379,7 @@ impl DepositVerifier for AllValid {
 /// What an earlier cl-chain leaves in `data`: the anchor of `network`, and a block at slot 1 whose
 /// payload `hash(n)` the EL of `el` found VALID. Returns the block.
 pub async fn import_before(data: &Path, network: &Net, el: &El, n: u8) -> Block {
-    std::fs::create_dir(data).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(data).unwrap();
     let config = network.config();
     let env = Arc::new(open_writer(&data.join("store"), WriterOptions::default()).unwrap());
     let (files, loaded) = FileSet::open(data).unwrap();

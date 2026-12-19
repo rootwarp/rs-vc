@@ -9,9 +9,16 @@
 //! | `durable` | the restart base and the import log ([`crate::persist::durable`]) | by the umask |
 //! | `columns` | nothing yet: the place of the column env | |
 //!
-//! No other user reaches the directory, so cl-store cannot read the env yet. The units give it that
-//! access in the next part of #1503, through a group that no other caller of cl-chain is in. There a
-//! long step 4 also asks systemd for more time.
+//! cl-store opens [`STORE_DIR`] read-only, as another user. It needs three things:
+//!
+//! - It must reach the directory. Its user is in the group of cl-chain's socket, which is also the
+//!   group of `data_dir`. cl-chain's unit makes that 0710, so the group can pass and not list it. The
+//!   other callers are in that group too, so the unit also gives [`STORE_DIR`] a group that only
+//!   cl-store shares. A start on an open `data_dir` is refused if the store is in the socket's group.
+//! - It must read the env. The files are in the group of cl-chain, or in the directory's if that is
+//!   setgid, and [`open_writer`] sets their modes.
+//! - It must write the reader table, `mdbx.lck`. So the directory must not be on a read-only mount
+//!   for cl-store: MDBX then reads without the lock, and the writer can reuse a page that is read.
 //!
 //! # The start
 //!
@@ -24,6 +31,10 @@
 //!    IGNORE. **An anchor**: the core of the anchor gets its fork choice back from the disk, and the
 //!    key feeds start with the registries of the finalized state ([`Installer::resume`]).
 //! 5. The socket serves.
+//!
+//! Step 4 replays the imports since the anchor or since the last snapshot, so it has no bound. While
+//! it goes forward it asks systemd for more time (`EXTEND_TIMEOUT_USEC`). `cl-node launch` does not
+//! read that: there `--ready-timeout` is the bound.
 //!
 //! A stop during step 2 to 4 ends the process at once. The files are safe at each point of a write.
 //!
@@ -44,7 +55,7 @@
 //!   nothing publishes to them. The other methods check the contract and answer `UNIMPLEMENTED`.
 
 use crate::compiled_config::check_compiled_config;
-use crate::core::{queue, ChainCore};
+use crate::core::{queue, ChainCore, Progress};
 use crate::da::custody::{Advertise, Custody, CustodyStore};
 use crate::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
@@ -65,13 +76,16 @@ use cl_chain_columns::{CustodyRecord, Error as ColumnError};
 use consensus_types::{Mainnet, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::hello::Preset as PresetBase;
+use ipc::uds::Ownership;
 use state_transition::Preset;
 use std::fmt::Display;
 use std::future::{pending, Future};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use store_schema::env::{open_writer, WriterEnv, WriterOptions};
+use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
@@ -81,7 +95,7 @@ use tonic::transport::Channel;
 /// The store env under `data_dir`: cl-store's `store_dir`.
 pub const STORE_DIR: &str = "store";
 
-/// The mode of a new `data_dir`: only its user passes through it.
+/// The mode of a new `data_dir`: only its user passes through it. The unit opens its own to the group.
 pub const DATA_DIR_MODE: u32 = 0o700;
 
 /// The room in each queue of the core \[est\]. Each import stream waits for its block, so more than
@@ -100,6 +114,13 @@ pub fn check_config(net: &ProbeNetwork) -> Result<(), ServeError> {
     }
     .map_err(|e| ServeError::Config(format!("the network config: {e}")))
 }
+
+/// How long systemd waits for the next step of a restore \[est\]: more than one step takes, which is
+/// the load of a state or the replay of one block.
+const STEP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The time between two messages to systemd in a restore.
+const STEP_EVERY: Duration = Duration::from_secs(1);
 
 /// The end of the core: `Err` says what went wrong. `None` while it runs, or before it starts.
 type End = Option<Result<(), &'static str>>;
@@ -211,9 +232,12 @@ pub async fn serve<E: Preset>(
         disk_budget: budget,
     };
     let open = {
-        let (data_dir, uid) = (data_dir.clone(), config.ownership.uid);
+        let (data_dir, owner) = (data_dir.clone(), config.ownership);
         let floor = Arc::clone(&floor);
-        move || open_chain(&data_dir, uid, floor, parts, start)
+        let step = extend_start(Arc::clone(&hooks.notifier));
+        // The load of the anchor comes before the first step.
+        extend(&*hooks.notifier);
+        move || open_chain(&data_dir, owner, floor, parts, step, start)
     };
     let opened = tokio::select! {
         () = &mut hooks.shutdown => {
@@ -257,27 +281,43 @@ pub async fn serve<E: Preset>(
     closed
 }
 
-/// Opens the files of `data_dir` for the user `uid`, and the chain on them (steps 2 to 4 of the
-/// module docs). `start` gets the core. Returns the installer, and what the restore did if there was
-/// an anchor. It blocks. The error says what does not open.
+/// Opens the files of `data_dir` for `owner`, whose group is the one of the socket, and the chain on
+/// them (steps 2 to 4 of the module docs). `start` gets the core. Returns the installer, and what the
+/// restore did if there was an anchor. It blocks. The error says what does not open.
 fn open_chain<E: Preset>(
     data_dir: &Path,
-    uid: u32,
+    owner: Ownership,
     floor: Arc<FloorWatcher>,
     parts: impl FnOnce(Arc<WriterEnv>) -> Parts,
+    step: Progress,
     start: impl FnOnce(ChainCore<E>) -> std::io::Result<()> + Send + 'static,
 ) -> Result<(Installer<E>, Option<RestoreStats>), String> {
-    open_own_dir("data directory", data_dir, DATA_DIR_MODE, uid)?;
+    open_own_dir("data directory", data_dir, DATA_DIR_MODE, owner.uid)?;
     let store = data_dir.join(STORE_DIR);
+    let failed = |what: &str, e: &dyn Display| format!("{what} of {}: {e}", data_dir.display());
+    let out_of_reach = || {
+        let meta = |path: &Path| std::fs::metadata(path).map_err(|e| failed("the modes", &e));
+        if callers_reach_store(meta(data_dir)?.mode(), meta(&store)?.gid(), owner.gid) {
+            let why = "its group is the one of the socket, so each caller can open and lock it: \
+                       close data_dir (0700), or give the store a group of its own";
+            return Err(failed("the store", &why));
+        }
+        Ok(())
+    };
+    // Also before the open, which fails without this reason while a caller holds a lock.
+    if store.exists() {
+        out_of_reach()?;
+    }
     let env = open_writer(&store, WriterOptions::default())
         .map_err(|e| format!("the store {}: {e}", store.display()))?;
-    let failed = |what: &str, e: &dyn Display| format!("{what} of {}: {e}", data_dir.display());
+    out_of_reach()?;
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;
     let parts = parts(Arc::new(env));
     let chain = |e| failed("the chain", &e);
     let (installer, restored) = if loaded.base.is_some() {
-        let (installer, stats) = Installer::resume(parts, files, loaded, start).map_err(chain)?;
+        let resumed = Installer::resume(parts, files, loaded, step, start);
+        let (installer, stats) = resumed.map_err(chain)?;
         (installer, Some(stats))
     } else {
         let installer = Installer::new(parts, files, &loaded, start).map_err(chain)?;
@@ -290,6 +330,33 @@ fn open_chain<E: Preset>(
         "node mode: the chain is open"
     );
     Ok((installer.with_floor(floor), restored))
+}
+
+/// The callers of the socket, whose group is `callers`, can open the env: `data_dir` of mode `data_dir`
+/// lets them pass, and the store directory is in their group.
+fn callers_reach_store(data_dir: u32, store: u32, callers: u32) -> bool {
+    data_dir & 0o011 != 0 && store == callers
+}
+
+/// Asks systemd to wait [`STEP_TIMEOUT`] more for READY, from now.
+fn extend(notifier: &dyn Notifier) {
+    let state = format!("EXTEND_TIMEOUT_USEC={}", STEP_TIMEOUT.as_micros());
+    if let Err(e) = notifier.notify(&state) {
+        tracing::warn!(error = %e, "cannot ask systemd for more time");
+    }
+}
+
+/// Calls [`extend`] at a step of the restore, once in [`STEP_EVERY`]. With no more steps the messages
+/// stop, and then systemd stops the start.
+fn extend_start(notifier: Arc<dyn Notifier>) -> Progress {
+    let last = Mutex::new(None::<Instant>);
+    Arc::new(move || {
+        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|at| at.elapsed() >= STEP_EVERY) {
+            *last = Some(Instant::now());
+            extend(&*notifier);
+        }
+    })
 }
 
 /// Joins the thread of the core, drops the core, which closes its store, and then tells the end.
@@ -360,10 +427,49 @@ mod tests {
         assert!(core_closed(ended, LIMIT).await.is_ok());
     }
 
+    /// A caller of the socket reaches the store through an open `data_dir` only in its own group.
+    #[test]
+    fn only_a_store_in_another_group_is_behind_an_open_directory() {
+        const CALLERS: u32 = 7;
+        for (mode, store, reached) in [
+            (0o700, CALLERS, false),
+            (0o740, CALLERS, false),
+            (0o710, CALLERS, true),
+            (0o701, CALLERS, true),
+            (0o755, CALLERS, true),
+            (0o710, CALLERS + 1, false),
+        ] {
+            let got = callers_reach_store(mode, store, CALLERS);
+            assert_eq!(got, reached, "{mode:o} {store}");
+        }
+    }
+
+    /// Each message gives the start more time. There is one in a second, however many steps there are,
+    /// and none without a step.
+    #[test]
+    fn a_step_asks_systemd_for_more_time() {
+        #[derive(Default)]
+        struct Sent(Mutex<Vec<String>>);
+        impl Notifier for Sent {
+            fn notify(&self, state: &str) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(state.to_owned());
+                Ok(())
+            }
+        }
+        let sent = Arc::new(Sent::default());
+        let step = extend_start(Arc::clone(&sent) as Arc<dyn Notifier>);
+        assert!(sent.0.lock().unwrap().is_empty());
+        (0..100).for_each(|_| step());
+        assert_eq!(*sent.0.lock().unwrap(), ["EXTEND_TIMEOUT_USEC=120000000"]);
+        std::thread::sleep(STEP_EVERY);
+        step();
+        assert_eq!(sent.0.lock().unwrap().len(), 2);
+    }
+
     /// The store of the core is closed before the end is told: the process exits after that.
     #[test]
     fn the_core_drops_before_its_end_is_told() {
-        struct Core(CoreEnd, Arc<std::sync::Mutex<Option<End>>>);
+        struct Core(CoreEnd, Arc<Mutex<Option<End>>>);
         impl Drop for Core {
             fn drop(&mut self) {
                 *self.1.lock().unwrap() = Some(*self.0.borrow());

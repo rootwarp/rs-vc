@@ -255,6 +255,13 @@ impl El {
             .collect()
     }
 
+    /// The `custodyColumns` of the last forkchoiceUpdated.
+    pub fn custody(&self) -> Option<String> {
+        let mut requests = self.mock.requests().into_iter();
+        let last = requests.rfind(|r| r.method == FORKCHOICE_UPDATED)?;
+        Some(last.params[2].as_str()?.to_owned())
+    }
+
     /// The mock EL answers `reply` to each later newPayload of payload `hash`.
     pub fn answer(&self, hash: Hash32, reply: Reply) {
         self.mock.on_new_payload(hash.0, reply);

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cl_node::units::{generate, Config, LOOPBACK_ADDRESS_FAMILIES};
+use cl_node::units::{generate, Config, LOOPBACK_ADDRESS_FAMILIES, STORE_GROUP};
 
 /// The services in start order (issue #205): the oracle for names and order.
 const SERVICES: [&str; 8] = [
@@ -108,6 +108,13 @@ const CREDENTIALS: [(&str, &str); 3] = [
 
 /// ARCH: the services that keep state on disk.
 const STATEFUL: [&str; 5] = ["chain", "verify", "p2p", "discv5", "sync"];
+
+/// What cl-chain's unit does before the service: the directory of the store is closed to all but its
+/// group, and only cl-chain and cl-store are in that group.
+const STORE_PROVISION: [&str; 2] = [
+    "/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/store",
+    "+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/store",
+];
 
 const TARGET: &str = "ethswarm.target";
 
@@ -397,6 +404,10 @@ fn caller_group_findings(units: &Units) -> Vec<String> {
             ));
         }
     }
+    let got = members.remove(STORE_GROUP).unwrap_or_default();
+    if got != BTreeSet::from(["chain", "store"].map(str::to_owned)) {
+        out.push(format!("group {STORE_GROUP}: members {got:?}"));
+    }
     for (group, who) in members {
         out.push(format!(
             "{who:?} in group {group}, which is no service's group"
@@ -509,15 +520,31 @@ fn directory_findings(units: &Units) -> Vec<String> {
     for svc in SERVICES {
         let text = service_unit(units, svc);
         let stateful = STATEFUL.contains(&svc);
-        let want: [(&str, Option<String>); 4] = [
+        // cl-store enters cl-chain's directory through its group, and cannot list it.
+        let state_mode = if svc == "chain" { "0710" } else { "0700" };
+        let want: [(&str, Option<String>); 5] = [
             ("RuntimeDirectory", Some(format!("ethswarm/cl-{svc}"))),
             ("RuntimeDirectoryMode", Some("0750".into())),
             (
                 "StateDirectory",
                 stateful.then(|| format!("ethswarm-{svc}")),
             ),
-            ("StateDirectoryMode", stateful.then(|| "0700".into())),
+            ("StateDirectoryMode", stateful.then(|| state_mode.into())),
+            // MDBX readers write `mdbx.lck`. On a read-only mount they would run without it.
+            (
+                "ReadWritePaths",
+                (svc == "store").then(|| "/var/lib/ethswarm-chain/store".into()),
+            ),
         ];
+        let before = values(text, "Service", "ExecStartPre");
+        let provision: &[&str] = if svc == "chain" {
+            &STORE_PROVISION
+        } else {
+            &[]
+        };
+        if before != provision {
+            out.push(format!("{svc}: ExecStartPre={before:?}"));
+        }
         for (key, want) in want {
             let got = values(text, "Service", key);
             let want: Vec<String> = want.into_iter().collect();
@@ -834,6 +861,29 @@ fn caller_groups_match_arch_table() {
             &format!("{profile}: cl-p2p in ethswarm-engine"),
             caller_group_findings(&p2p_engine),
         );
+        for (svc, from, to) in [
+            (
+                "p2p",
+                "=ethswarm-chain ",
+                "=ethswarm-chain ethswarm-chain-store ",
+            ),
+            (
+                "sync",
+                "=ethswarm-chain ",
+                "=ethswarm-chain ethswarm-chain-store ",
+            ),
+            (
+                "api",
+                "=ethswarm-chain ",
+                "=ethswarm-chain ethswarm-chain-store ",
+            ),
+            ("store", " ethswarm-chain-store", ""),
+        ] {
+            assert_caught(
+                &format!("{profile}: {svc} and the group of the store"),
+                caller_group_findings(&mutate(&units, svc, |t| t.replace(from, to))),
+            );
+        }
         let foreign = mutate(&units, "api", |t| {
             t.replace(
                 "SupplementaryGroups=ethswarm-chain",
@@ -1046,6 +1096,27 @@ fn runtime_and_state_directories() {
         assert_caught(
             &format!("{profile}: a group-readable state directory"),
             directory_findings(&loose),
+        );
+        let closed = mutate(&units, "chain", |t| {
+            t.replace("StateDirectoryMode=0710", "StateDirectoryMode=0700")
+        });
+        assert_caught(
+            &format!("{profile}: cl-store cannot reach the store"),
+            directory_findings(&closed),
+        );
+        // Without one of the two, the callers of cl-chain's socket pass the directory of the store.
+        for line in STORE_PROVISION {
+            let open = mutate(&units, "chain", |t| {
+                without(t, &format!("ExecStartPre={line}"))
+            });
+            assert_caught(&format!("{profile}: no {line}"), directory_findings(&open));
+        }
+        let no_lock = mutate(&units, "store", |t| {
+            without(t, "ReadWritePaths=/var/lib/ethswarm-chain/store")
+        });
+        assert_caught(
+            &format!("{profile}: cl-store cannot lock the store"),
+            directory_findings(&no_lock),
         );
         let extra = mutate(&units, "api", |t| {
             with(t, "Service", "StateDirectory=ethswarm-api")

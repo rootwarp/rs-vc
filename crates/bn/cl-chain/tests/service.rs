@@ -28,8 +28,11 @@ mod node;
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::engine::fcu::custody_column_bits;
 use cl_chain::probe::service::{chain_link, ProbeNetwork, BLOCKS_BY_ROOT, CHAIN_METHODS};
 use cl_chain::ChainStub;
+use consensus_types::das;
+use consensus_types::primitives::U256;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::ErrorCode;
@@ -267,12 +270,17 @@ impl Host {
         }
     }
 
-    /// Under the umask of the units.
     fn start(&self) -> Owned {
+        self.start_notifying(Path::new(""))
+    }
+
+    /// Under the umask of the units, with the socket of the service manager at `notify`.
+    fn start_notifying(&self, notify: &Path) -> Owned {
         let mut command = Command::new("/bin/sh");
         let binary = env!("CARGO_BIN_EXE_cl-chain-test");
         command.args(["-c", "umask 077 && exec \"$0\"", binary]);
         command.env(cl_chain::service::TEST_CONFIG_ENV, &self.config);
+        command.env("NOTIFY_SOCKET", notify);
         Owned::spawn(command)
     }
 }
@@ -673,13 +681,29 @@ async fn node_mode_restarts_on_the_head_of_its_imports() {
     );
 
     let _verify = node::ClVerify::start(&host.verify, &network);
-    let child = host.start();
+    let dir = tempfile::tempdir().unwrap();
+    let manager = std::os::unix::net::UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    let child = host.start_notifying(&dir.path().join("notify"));
     let channel = connect(&host.socket, &child).await;
+    // One at the load of the anchor, and one at the replay.
+    manager.set_read_timeout(Some(WAIT)).unwrap();
+    let mut states = (0..3).map(|_| {
+        let mut state = [0; 512];
+        let len = manager.recv(&mut state).unwrap();
+        String::from_utf8(state[..len].to_vec()).unwrap()
+    });
+    for _ in 0..2 {
+        assert_eq!(states.next().unwrap(), "EXTEND_TIMEOUT_USEC=120000000");
+    }
+    assert!(states.next().unwrap().starts_with("READY=1"));
     let by = Instant::now() + WAIT;
     while el.forkchoice_updates().last().map(|sent| sent[0]) != Some(el::hash(7)) {
         assert!(Instant::now() < by, "no head sent:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let columns = das::custody_columns(U256::from(7), das::CUSTODY_REQUIREMENT).unwrap();
+    let custody = format!("0x{}", hex::encode(custody_column_bits(&columns)));
+    assert_eq!(el.custody(), Some(custody));
     let answer = node::import(&channel, &network, &block).await;
     assert_eq!(answer, (1, None), "{}", child.log());
     let metrics = node::metrics(&child.log()).await;
@@ -783,6 +807,25 @@ async fn node_mode_refuses_a_data_directory_that_it_cannot_trust() {
     assert_eq!(code, Some(1), "{log}");
     assert!(log.contains("data directory"), "{log}");
     assert!(!node::data_dir(&host).join("store").exists(), "{log}");
+    // Each caller of the socket could pass it, and the store is in their group.
+    let open = std::fs::Permissions::from_mode(0o750);
+    std::fs::set_permissions(node::data_dir(&host), open).unwrap();
+    // A new store gets the group of the process, or of the directory.
+    let grant = |path: &Path| std::os::unix::fs::chown(path, None, Some(me().1)).unwrap();
+    grant(&node::data_dir(&host));
+    let store = node::data_dir(&host).join("store");
+    let mut held = None;
+    for held_by_a_caller in [false, true] {
+        assert_eq!(store.exists(), held_by_a_caller);
+        if held_by_a_caller {
+            let options = store_schema::env::WriterOptions::default();
+            held = Some(store_schema::env::open_writer(&store, options).unwrap());
+        }
+        let (code, log) = ended(&mut host.start()).await;
+        assert_eq!(code, Some(1), "{log}");
+        assert!(log.contains("its group is the one of the socket"), "{log}");
+    }
+    drop(held);
 
     let mut other = node::Net::new();
     other.genesis[0] ^= 1;

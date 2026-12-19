@@ -389,7 +389,8 @@ fn a_restart_replays_a_sepolia_epoch_to_the_same_head() {
     let restore = |files: &mut FileSet, slot: Slot| {
         let now = genesis_ms + slot * slot_ms.get();
         let started = Instant::now();
-        let outcome = restore_latest::<Mainnet>(&env, files, &schedule, &config, now).unwrap();
+        let outcome =
+            restore_latest::<Mainnet>(&env, files, &schedule, &config, now, &|| ()).unwrap();
         (outcome, started.elapsed())
     };
     let (outcome, all) = restore(&mut files, LAST_SLOT + 1);

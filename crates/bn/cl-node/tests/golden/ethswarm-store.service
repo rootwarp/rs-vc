@@ -15,9 +15,12 @@ ExecStart=/usr/local/bin/cl-store
 User=ethswarm-store
 Group=ethswarm-store
 # The groups of the sockets it calls (ARCH V-9).
-SupplementaryGroups=ethswarm-chain
+# And the group of cl-chain's store.
+SupplementaryGroups=ethswarm-chain ethswarm-chain-store
 RuntimeDirectory=ethswarm/cl-store
 RuntimeDirectoryMode=0750
+# MDBX readers write mdbx.lck. The file modes keep mdbx.dat read-only.
+ReadWritePaths=/var/lib/ethswarm-chain/store
 MemoryMax=512M
 RestrictAddressFamilies=AF_UNIX AF_INET
 # IP only for /metrics on 127.0.0.1 (crates/bn/cl-node/README.md).

@@ -28,7 +28,7 @@ use store_schema::txn::{self, Update};
 use tree_hash::TreeHash;
 
 use crate::core::ChainCore;
-use crate::core::Outcome;
+use crate::core::{Outcome, Progress};
 use crate::engine::client::FcuOutcome;
 use crate::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use crate::import::install::arm_core;
@@ -415,6 +415,15 @@ pub(crate) fn restart(chain: &Driven) -> ChainCore<Spec> {
 
 /// The core a new process arms on `chain`'s disk, at the wall clock of `slot`.
 pub(crate) fn arm_at(chain: &Driven, slot: u64) -> Result<ChainCore<Spec>, String> {
+    arm_told(chain, slot, Arc::new(|| ()))
+}
+
+/// [`arm_at`] that tells `progress` of each step.
+pub(crate) fn arm_told(
+    chain: &Driven,
+    slot: u64,
+    progress: Progress,
+) -> Result<ChainCore<Spec>, String> {
     let config = ChainConfig::load(Network::Sepolia).unwrap();
     let schedule = gloas_at_genesis(&config);
     let (files, loaded) = FileSet::open(chain.dir.path()).unwrap();
@@ -427,6 +436,7 @@ pub(crate) fn arm_at(chain: &Driven, slot: u64) -> Result<ChainCore<Spec>, Strin
     let millis = Arc::new(AtomicU64::new(genesis_ms + slot * slot_ms));
     let core = ChainCore::from_anchor(state, anchor, config)
         .unwrap()
+        .with_restore_progress(progress)
         .with_clock(clock_of(millis));
     let budget = Arc::new(Budget::new(Caps::unlimited()));
     arm_core(core, imports, &chain.env, budget).map_err(|err| err.to_string())
