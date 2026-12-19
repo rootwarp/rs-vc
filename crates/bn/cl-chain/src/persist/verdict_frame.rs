@@ -4,12 +4,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use consensus_types::common::{AttestationData, PendingDeposit};
+use consensus_types::gloas::{Attestation, BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{Epoch, Root};
 use consensus_types::EthSpec;
 use fork_choice::is_payload_verified;
 use network_config::{ChainConfig, ForkName, Network, ScheduledFork};
-use ssz::Encode;
-use state_transition::caches::TransitionCaches;
+use ssz::{BitVector, Decode, Encode, ProgressiveBitList};
+
+use state_transition::accessors::{get_block_root, get_block_root_at_slot};
+use state_transition::caches::{CommitteeCache, TransitionCaches};
 use state_transition::per_slot::process_slots_with;
 use state_transition::preset::BUILDER_INDEX_SELF_BUILD;
 use state_transition::testing::{
@@ -27,6 +31,7 @@ use crate::core::ChainCore;
 use crate::core::Outcome;
 use crate::engine::client::FcuOutcome;
 use crate::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
+use crate::import::install::arm_core;
 use crate::import::store::ImportStore;
 use crate::persist::budget::{Budget, Caps};
 use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, PayloadStatus};
@@ -37,11 +42,14 @@ const VALIDATORS: usize = 64;
 const BALANCE: u64 = 32_000_000_000;
 pub(crate) const GENESIS_TIME: u64 = 1_700_000_000;
 
+/// The one signature that the chain of a test finds invalid.
+pub(crate) const INVALID_SIGNATURE: [u8; 96] = [0xee; 96];
+
 struct Accepting;
 
 impl SignatureBackend for Accepting {
-    fn verify_signature_sets(&self, _sets: &[SignatureSet]) -> Result<bool, BackendError> {
-        Ok(true)
+    fn verify_signature_sets(&self, sets: &[SignatureSet]) -> Result<bool, BackendError> {
+        Ok(sets.iter().all(|set| *set.signature() != INVALID_SIGNATURE))
     }
 }
 
@@ -190,7 +198,73 @@ pub(crate) fn child(
         .unwrap()
         .clone();
     let hash = state.latest_execution_payload_bid.block_hash;
-    produce(&state, slot, config, hash)
+    produce(&state, slot, config, hash, false)
+}
+
+/// Imports a block at `slot` on the FULL payload of the tip, with the votes of each validator of
+/// the slot before, then its payload.
+pub(crate) fn import_voting(core: &mut ChainCore<Spec>, millis: &AtomicU64, slot: u64) {
+    let config = clock_at(millis, slot);
+    let store = core.fork_choice_store();
+    let tip = tip_root(store);
+    let parent_slot = store.block(tip).unwrap().slot;
+    let state = store.block_state(tip).unwrap();
+    let hash = state.latest_execution_payload_bid.block_hash;
+    let (block, post) = produce(state, slot, &config, hash, true);
+    core.import_prepared_for_test(&block, &post, parent_slot, None)
+        .unwrap();
+    core.note_payload_for_test(block.message.tree_hash_root(), false)
+        .unwrap();
+}
+
+/// The vote of each validator of the slot before `state.slot`, for the chain of `state`.
+fn votes(state: &BeaconState<Spec>) -> Attestation<Spec> {
+    let slot = state.slot - 1;
+    let epoch = Spec::epoch_at_slot(slot);
+    let cache = CommitteeCache::new(state, epoch).unwrap();
+    let mut committee_bits = BitVector::new();
+    let mut voters = 0;
+    for index in 0..cache.committees_per_slot() {
+        committee_bits
+            .set(usize::try_from(index).unwrap(), true)
+            .unwrap();
+        voters += cache.committee(slot, index).unwrap().len();
+    }
+    let mut aggregation_bits = ProgressiveBitList::with_capacity(voters);
+    for voter in 0..voters {
+        aggregation_bits.set(voter, true).unwrap();
+    }
+    let source = if epoch == Spec::epoch_at_slot(state.slot) {
+        &state.current_justified_checkpoint
+    } else {
+        &state.previous_justified_checkpoint
+    };
+    Attestation {
+        aggregation_bits,
+        data: AttestationData {
+            slot,
+            index: 0,
+            beacon_block_root: get_block_root_at_slot(state, slot).unwrap(),
+            source: source.clone(),
+            target: consensus_types::gloas::Checkpoint {
+                epoch,
+                root: get_block_root(state, epoch).unwrap(),
+            },
+        },
+        signature: [0x33; 96],
+        committee_bits,
+    }
+}
+
+/// `state` at `slot`, over empty slots.
+pub(crate) fn advanced(state: &BeaconState<Spec>, slot: u64) -> BeaconState<Spec> {
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let mut state = state.clone();
+    with_xor(&config, |bls| {
+        process_slots_with(&mut state, slot, bls, &mut TransitionCaches::default())
+            .unwrap_or_else(|err| panic!("process_slots to {slot}: {err}"));
+    });
+    state
 }
 
 fn assert_not_full(core: &ChainCore<Spec>, dir: &std::path::Path, root: Root, outcome: Outcome) {
@@ -203,9 +277,21 @@ pub(crate) fn drive_and(
     spec: Drive<'_>,
     and: impl FnOnce(&mut ChainCore<Spec>, &AtomicU64, &std::path::Path),
 ) -> Driven {
+    drive_with_deposits(Vec::new(), spec, and)
+}
+
+/// [`drive_and`] from an anchor state whose queue holds `deposits`.
+pub(crate) fn drive_with_deposits(
+    deposits: Vec<PendingDeposit>,
+    spec: Drive<'_>,
+    and: impl FnOnce(&mut ChainCore<Spec>, &AtomicU64, &std::path::Path),
+) -> Driven {
     let config = ChainConfig::load(Network::Sepolia).expect("sepolia config");
     let schedule = gloas_at_genesis(&config);
     let mut state = genesis_state::<Spec>(&[BALANCE; VALIDATORS]);
+    for deposit in deposits {
+        state.pending_deposits.push(deposit).unwrap();
+    }
     state.genesis_time = GENESIS_TIME;
     let mut anchor = signed_block::<Spec>(0, 0);
     bind_anchor_bid(&mut anchor, &mut state, spec.chain);
@@ -266,7 +352,7 @@ pub(crate) fn drive_and(
     for (index, slot) in spec.slots.iter().copied().enumerate() {
         millis.store(genesis_ms + slot * slot_ms, Ordering::Relaxed);
         let parent_hash = if spec.chain { previous } else { Root::ZERO };
-        let (block, next) = produce(&post, slot, &config, parent_hash);
+        let (block, next) = produce(&post, slot, &config, parent_hash, false);
         core.import_prepared_for_test(&block, &next, parent_slot, None)
             .unwrap_or_else(|err| panic!("slot {slot}: {err}"));
         let root = block.message.tree_hash_root();
@@ -293,6 +379,33 @@ pub(crate) fn drive_and(
     let live = core.fork_choice_store().clone();
     drop(core);
     Driven { dir, env, live }
+}
+
+/// The core a new process arms on `chain`'s disk, at the wall clock of the live tip.
+pub(crate) fn restart(chain: &Driven) -> ChainCore<Spec> {
+    let tip = chain.live.block(tip_root(&chain.live)).unwrap().slot;
+    let restored = arm_at(chain, tip);
+    assert_eq!(restored.as_ref().err(), None);
+    restored.unwrap()
+}
+
+/// The core a new process arms on `chain`'s disk, at the wall clock of `slot`.
+pub(crate) fn arm_at(chain: &Driven, slot: u64) -> Result<ChainCore<Spec>, String> {
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let schedule = gloas_at_genesis(&config);
+    let (files, loaded) = FileSet::open(chain.dir.path()).unwrap();
+    let base = loaded.base.expect("anchor base");
+    let anchor = SignedBeaconBlock::<Spec>::from_ssz_bytes(&base.block).expect("anchor block");
+    let state = BeaconState::<Spec>::from_ssz_bytes(&base.state).expect("anchor state");
+    let imports = ImportStore::new(Arc::clone(&chain.env), files, schedule).unwrap();
+    let genesis_ms = GENESIS_TIME.saturating_mul(1000);
+    let slot_ms = config.slot_duration_ms();
+    let millis = Arc::new(AtomicU64::new(genesis_ms + slot * slot_ms));
+    let core = ChainCore::from_anchor(state, anchor, config)
+        .unwrap()
+        .with_clock(clock_of(millis));
+    let budget = Arc::new(Budget::new(Caps::unlimited()));
+    arm_core(core, imports, &chain.env, budget).map_err(|err| err.to_string())
 }
 
 pub(crate) fn clock_of(millis: Arc<AtomicU64>) -> UnixClock {
@@ -364,7 +477,8 @@ fn bind_anchor_bid(
 
 fn finalize_at(core: &mut ChainCore<Spec>, slot: u64) {
     let root = root_at(core.fork_choice_store(), slot);
-    let epoch = slot / Spec::slots_per_epoch();
+    // A block before an empty boundary is the checkpoint of the next epoch.
+    let epoch = slot.div_ceil(Spec::slots_per_epoch());
     core.finalize_for_test(consensus_types::gloas::Checkpoint { epoch, root })
         .unwrap_or_else(|err| panic!("finalize slot {slot}: {err}"));
 }
@@ -374,6 +488,7 @@ fn produce(
     slot: u64,
     config: &ChainConfig,
     parent_hash: Root,
+    voting: bool,
 ) -> (
     consensus_types::gloas::SignedBeaconBlock<Spec>,
     consensus_types::gloas::BeaconState<Spec>,
@@ -396,6 +511,9 @@ fn produce(
         .parent_execution_requests
         .tree_hash_root();
     block.message.body.signed_execution_payload_bid = bid;
+    if voting {
+        block.message.body.attestations.push(votes(&at)).unwrap();
+    }
     let mut post = state.clone();
     with_xor(config, |bls| {
         state_transition_with(

@@ -1243,7 +1243,7 @@ impl<E: Preset> ChainCore<E> {
         Ok(())
     }
 
-    /// The restore gauges. A startup with no snapshot leaves them unset and the counter at 0.
+    /// The restore gauges. A startup with no snapshot leaves them unset and the counters at 0.
     #[must_use]
     pub fn restore_stats(&self) -> RestoreStats {
         self.restore_stats
@@ -2707,8 +2707,15 @@ impl<E: Preset> ChainCore<E> {
         let now = u64::try_from((self.clock)())
             .unwrap_or(u64::MAX)
             .max(self.store.time_ms());
+        let keep_justified = |store: &mut Store<E>| {
+            let justified = store.justified_checkpoint().clone();
+            store_target_checkpoint_state(store, &CopyPost { post }, &justified)
+                .map_err(|err| err.to_string())
+        };
         fork_choice::on_tick(&mut self.store, now).map_err(|err| err.to_string())?;
+        keep_justified(&mut self.store)?;
         on_block(&mut self.store, &CopyPost { post }, block).map_err(|err| err.to_string())?;
+        keep_justified(&mut self.store)?;
         if let Some(checkpoint) = finalized_unpruned {
             fork_choice::testing::set_justified_checkpoint(&mut self.store, checkpoint.clone());
             fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint.clone());
@@ -3661,11 +3668,10 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
         Ok(())
     }
 
+    /// Only the slot: the weights of the justified state need no more.
     fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
-        Err(StfError::SlotNotLater {
-            state_slot: state.slot,
-            slot,
-        })
+        state.slot = slot;
+        Ok(())
     }
 }
 

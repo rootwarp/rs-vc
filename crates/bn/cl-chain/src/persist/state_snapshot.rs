@@ -13,11 +13,13 @@
 //! epoch moves. The trusted checkpoint is a key [`prune`] refuses to delete. The import
 //! passes the fork-choice anchor state, so a later finality does not drop it. The durable
 //! anchor file is untouched.
+//!
+//! [`decode()`] reads a row back. The root of the decoded state must be the root in the key.
 
 use std::collections::HashSet;
 
 use libmdbx::WriteFlags;
-use ssz::Encode;
+use ssz::{Decode, Encode};
 use store_schema::keys::{decode_epoch_state_key, epoch_state_key};
 use store_schema::tables::STATES;
 use store_schema::txn::RwTxn;
@@ -45,6 +47,48 @@ pub enum Error {
     /// The env rejected a read or a write.
     #[error(transparent)]
     Store(#[from] store_schema::Error),
+}
+
+/// The most bytes one compressed byte can stand for, rounded up.
+///
+/// The densest snappy element is a 3-byte copy of 64 bytes.
+const MAX_SNAPPY_RATIO: usize = 22;
+
+/// The most bytes of SSZ that a stored state has \[est\]: four times a Hoodi state of 234,500,681
+/// bytes. The cap of the type is 4 GiB, which one flipped byte of a large row can declare.
+const MAX_STATE_BYTES: usize = 1 << 30;
+
+/// Why a stored state was refused. The row, or the file, is corrupt.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The value is not one raw snappy block.
+    #[error("snappy: {0}")]
+    Snappy(String),
+    /// The declared length is over the limit. Nothing of that length was allocated.
+    #[error("declared length {declared} is over the limit {limit}")]
+    TooLong {
+        /// The length in the snappy header.
+        declared: usize,
+        /// The lower of the cap of a stored state and what the compressed length can hold.
+        limit: usize,
+    },
+    /// There is no memory for the declared length.
+    #[error("no memory for {0} bytes")]
+    Memory(usize),
+    /// The bytes are not the SSZ of a state.
+    #[error("ssz: {0}")]
+    Ssz(String),
+    /// The decoded state could not be hashed.
+    #[error("state: {0}")]
+    State(String),
+    /// The state has another root than the one it was stored under.
+    #[error("state root {}, stored as {}", hex::encode(.computed), hex::encode(.stored))]
+    Root {
+        /// The root of the decoded state.
+        computed: [u8; 32],
+        /// The root in the key, or in the block.
+        stored: [u8; 32],
+    },
 }
 
 /// What [`write()`] did with the snapshot. The block import goes on in either case.
@@ -147,6 +191,51 @@ pub fn write<E: EthSpec>(
         bytes,
         charged: branch != Branch::Finalized,
     })
+}
+
+/// The state of one `states` row: `value` is stored under `state_root`.
+///
+/// The declared length is checked before the output is allocated, against 1 GiB and against what
+/// `value` can decompress to.
+///
+/// # Errors
+///
+/// `value` is corrupt: see [`DecodeError`].
+pub fn decode<E: EthSpec>(
+    state_root: &[u8; 32],
+    value: &[u8],
+) -> Result<BeaconState<E>, DecodeError> {
+    let snappy = |err: snap::Error| DecodeError::Snappy(err.to_string());
+    let declared = snap::raw::decompress_len(value).map_err(snappy)?;
+    let limit = MAX_STATE_BYTES.min(value.len().saturating_mul(MAX_SNAPPY_RATIO));
+    if declared > limit {
+        return Err(DecodeError::TooLong { declared, limit });
+    }
+    let mut ssz = Vec::new();
+    ssz.try_reserve_exact(declared)
+        .map_err(|_| DecodeError::Memory(declared))?;
+    ssz.resize(declared, 0);
+    snap::raw::Decoder::new()
+        .decompress(value, &mut ssz)
+        .map_err(snappy)?;
+    decode_ssz(state_root, &ssz)
+}
+
+/// The state in `ssz`, whose root must be `state_root`.
+pub(crate) fn decode_ssz<E: EthSpec>(
+    state_root: &[u8; 32],
+    ssz: &[u8],
+) -> Result<BeaconState<E>, DecodeError> {
+    let mut state = BeaconState::<E>::from_ssz_bytes(ssz)
+        .map_err(|err| DecodeError::Ssz(format!("{err:?}")))?;
+    let computed = hashed(&mut state).map_err(|err| DecodeError::State(err.to_string()))?;
+    if computed != *state_root {
+        return Err(DecodeError::Root {
+            computed,
+            stored: *state_root,
+        });
+    }
+    Ok(state)
 }
 
 /// Deletes `states` rows outside [`Retain`], then sets the states counter to the compressed
@@ -316,9 +405,11 @@ mod tests {
     use tree_hash::TreeHash;
 
     use super::*;
+    use crate::core::ChainCore;
     use crate::import::store::{EpochSnap, ImportStore};
     use crate::persist::budget::{Branch, Budget, Caps, DiskBudget, Kind, Usage};
     use crate::persist::durable::FileSet;
+    use crate::persist::verdict_frame::{chained, child, clock_at, drive_and, restart, Drive};
     use crate::testing::{self, Spec};
     use crate::verify::pubkey_feed::test_state::state_with_builders;
     use consensus_types::primitives::Root;
@@ -714,6 +805,91 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_state_decodes_to_its_key() {
+        let (_dir, env) = open_stamped(MIN_MAX_SIZE);
+        let written = write_epochs(
+            &env,
+            &Budget::new(Caps::unlimited()),
+            1..4,
+            Branch::Canonical,
+        );
+        for (epoch, root, _) in written {
+            let state = decode::<Spec>(&root, &value_at(&env, epoch)).unwrap();
+            assert_eq!(state.genesis_time, epoch);
+            let again = BeaconState::<Spec>::from_ssz_bytes(&state.as_ssz_bytes()).unwrap();
+            assert_eq!(again.tree_hash_root().0, root);
+        }
+    }
+
+    #[test]
+    fn a_corrupt_row_is_refused() {
+        let mut state = state_at(1);
+        let root = hashed(&mut state).unwrap();
+        let value = compress(&state).unwrap();
+        assert!(decode::<Spec>(&root, &value).is_ok());
+
+        let other = [7u8; 32];
+        assert_eq!(
+            decode::<Spec>(&other, &value).err(),
+            Some(DecodeError::Root {
+                computed: root,
+                stored: other
+            })
+        );
+        let ssz = state.as_ssz_bytes();
+        let short = snap::raw::Encoder::new()
+            .compress_vec(&ssz[..ssz.len() - 1])
+            .unwrap();
+        assert!(matches!(
+            decode::<Spec>(&root, &short),
+            Err(DecodeError::Ssz(_))
+        ));
+        assert!(matches!(
+            decode::<Spec>(&root, &value[..value.len() - 1]),
+            Err(DecodeError::Snappy(_))
+        ));
+        assert!(matches!(
+            decode::<Spec>(&root, &[]),
+            Err(DecodeError::Snappy(_))
+        ));
+    }
+
+    /// The densest snappy block passes the length check. One byte more than a value can hold does
+    /// not, and neither does the 4 GiB that 5 bytes can declare.
+    #[test]
+    fn the_declared_length_is_bounded_by_the_compressed_length() {
+        let zeros = snap::raw::Encoder::new()
+            .compress_vec(&vec![0u8; 1 << 20])
+            .unwrap();
+        assert!((1 << 20) / zeros.len() >= 20, "{}", zeros.len());
+        assert!(matches!(
+            decode::<Spec>(&[0; 32], &zeros),
+            Err(DecodeError::Ssz(_) | DecodeError::Root { .. })
+        ));
+
+        let huge = [0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert_eq!(
+            decode::<Spec>(&[0; 32], &huge).unwrap_err(),
+            DecodeError::TooLong {
+                declared: u32::MAX as usize,
+                limit: 5 * MAX_SNAPPY_RATIO
+            }
+        );
+        // One varint byte: 23 from one byte, then 22.
+        assert_eq!(
+            decode::<Spec>(&[0; 32], &[23]).unwrap_err(),
+            DecodeError::TooLong {
+                declared: 23,
+                limit: 22
+            }
+        );
+        assert!(matches!(
+            decode::<Spec>(&[0; 32], &[22]),
+            Err(DecodeError::Snappy(_))
+        ));
+    }
+
+    #[test]
     fn stored_hash_follows_apply_updates() {
         let (_dir, env) = open_stamped(MIN_MAX_SIZE);
         let budget = Budget::new(Caps::unlimited());
@@ -741,6 +917,111 @@ mod tests {
         assert_eq!(state.tree_hash_root().0, expected);
         txn::commit(txn, Update::Carry).unwrap();
         assert_eq!(state_rows(&env), vec![(1, expected, bytes)]);
+    }
+
+    /// A kill at a random slot, before or after the commit of the next import, over random empty
+    /// slots. The restart has the head, and the head state, of the last committed import.
+    #[test]
+    fn replay_to_head() {
+        let (mut cuts, mut early, mut empty_boundaries) = (0, 0, 0);
+        for seed in 1..=24u64 {
+            let mut rng = Lcg(seed);
+            let last = 1 + rng.below(26);
+            let mut slots: Vec<u64> = (1..=last)
+                .filter(|slot| *slot == last || rng.below(4) != 0)
+                .collect();
+            // The checkpoint block of epoch 1, and the first block of epoch 2 finalizes it. Half of
+            // the time slot 8 is empty, so that block is of epoch 0.
+            if rng.below(2) == 0 && last != 8 {
+                slots.retain(|slot| *slot != 8);
+            }
+            let finalize = slots
+                .iter()
+                .find(|slot| **slot >= 16)
+                .zip(slots.iter().rfind(|slot| **slot <= 8))
+                .map(|(after, at)| (*after, *at));
+            empty_boundaries += u64::from(finalize.is_some_and(|(_, at)| at < 8));
+            early += u64::from(last < 8);
+            let cut_next = cfg!(feature = "test-hooks") && rng.below(2) == 0;
+            cuts += u64::from(cut_next);
+            let mut at_kill = None;
+            let chain = drive_and(
+                Drive {
+                    slots: &slots,
+                    skip_last: !cut_next,
+                    optimistic: false,
+                    chain: true,
+                    finalize,
+                },
+                |core, millis, _| {
+                    at_kill = Some(head_state(core));
+                    if cut_next {
+                        let config = clock_at(millis, last + 1);
+                        let (block, post) = child(core, last + 1, last, &config);
+                        core.fail_before_commit(|| true);
+                        core.import_prepared_for_test(&block, &post, last, None)
+                            .unwrap_err();
+                    }
+                },
+            );
+            let restored = restart(&chain);
+            assert_eq!(
+                Some(head_state(&restored)),
+                at_kill,
+                "seed {seed}, slots {slots:?}, cut_next {cut_next}"
+            );
+            let stats = restored.restore_stats();
+            let newest = (last / Spec::slots_per_epoch()).checked_sub(1);
+            assert_eq!(stats.snapshot_epoch, newest, "seed {seed}");
+            let state = restored.fork_choice_store().anchor_root();
+            assert!(restored.fork_choice_store().block_state(state).is_some());
+            assert_eq!(stats.replayed_to_slot, Some(last), "seed {seed}");
+            assert_eq!(stats.fallbacks, 0, "seed {seed}");
+        }
+        assert!(
+            !cfg!(feature = "test-hooks") || (1..24).contains(&cuts),
+            "{cuts} of 24 kills cut an import"
+        );
+        assert!(
+            early > 0 && empty_boundaries > 0,
+            "{early} early, {empty_boundaries} empty"
+        );
+    }
+
+    /// The flipped byte leaves a row that decompresses and decodes, so only its root shows it.
+    #[test]
+    fn corrupt_falls_back() {
+        let slots: Vec<u64> = (1..=20).collect();
+        let mut live = None;
+        let chain = drive_and(chained(&slots, true, None), |core, _, _| {
+            live = Some(head_state(core));
+        });
+        let intact = restart(&chain).restore_stats();
+        assert_eq!(intact.snapshot_epoch, Some(1));
+        assert_eq!((intact.fallbacks, intact.corrupt_states), (0, 0));
+        flip_a_quiet_byte(&chain.env, 2);
+
+        let restored = restart(&chain);
+        let stats = restored.restore_stats();
+        assert_eq!(stats.snapshot_epoch, Some(0));
+        assert_eq!((stats.fallbacks, stats.corrupt_states), (1, 1));
+        assert_eq!(stats.replayed_from_slot, Some(9));
+        assert_eq!(stats.replayed_to_slot, Some(20));
+        assert_eq!(Some(head_state(&restored)), live);
+    }
+
+    /// A large row with a flipped header: the length is refused before any allocation.
+    #[test]
+    fn a_large_row_cannot_declare_gigabytes() {
+        let mut row = vec![0; 200 << 20];
+        row[..5].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        assert_eq!(
+            decode::<Spec>(&[0; 32], &row).unwrap_err(),
+            DecodeError::TooLong {
+                declared: u32::MAX as usize,
+                limit: MAX_STATE_BYTES
+            }
+        );
     }
 
     /// One put of an incompressible buffer the size of a Hoodi state.
@@ -776,6 +1057,68 @@ mod tests {
             "hoodi_size_value_put_time uncompressed={uncompressed} compressed={} put_us={put_us} commit_us={commit_us}",
             compressed.len()
         );
+    }
+
+    /// Knuth's 64-bit LCG: the runs of a seed are the same on each host.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % limit
+        }
+    }
+
+    /// The head block and the root of its state, hashed from its SSZ so no cached hash counts.
+    fn head_state(core: &ChainCore<Spec>) -> (Root, Root) {
+        let store = core.fork_choice_store();
+        let head = fork_choice::get_head(store).unwrap().root;
+        let state = store.block_state(head).expect("the head has a state");
+        let state = BeaconState::<Spec>::from_ssz_bytes(&state.as_ssz_bytes()).unwrap();
+        assert_eq!(
+            state.tree_hash_root(),
+            store.block(head).unwrap().state_root
+        );
+        (head, state.tree_hash_root())
+    }
+
+    /// Flips the first byte of the epoch's row that still decompresses to a state.
+    fn flip_a_quiet_byte(env: &WriterEnv, epoch: u64) {
+        let mut value = value_at(env, epoch);
+        let quiet = (8..value.len())
+            .find(|at| {
+                value[*at] ^= 1;
+                let decodes = snap::raw::Decoder::new()
+                    .decompress_vec(&value)
+                    .is_ok_and(|raw| BeaconState::<Spec>::from_ssz_bytes(&raw).is_ok());
+                value[*at] ^= 1;
+                decodes
+            })
+            .expect("a byte that only the root covers");
+        value[quiet] ^= 1;
+        put_value(env, epoch, &value);
+    }
+
+    /// Replaces the value of the one row of `epoch`.
+    fn put_value(env: &WriterEnv, epoch: u64, value: &[u8]) {
+        let root = state_rows(env)
+            .into_iter()
+            .find(|row| row.0 == epoch)
+            .expect("a row")
+            .1;
+        let txn = txn::begin(env).unwrap();
+        let table = txn.open_table(Some(STATES)).unwrap();
+        txn.put(
+            &table,
+            epoch_state_key(epoch, &root),
+            value,
+            WriteFlags::UPSERT,
+        )
+        .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
     }
 
     fn state_at(mark: u64) -> BeaconState<Spec> {

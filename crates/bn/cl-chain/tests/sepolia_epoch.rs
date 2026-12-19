@@ -30,15 +30,24 @@ use cl_chain::core::{queue, ChainCore};
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::service::ImportServer;
 use cl_chain::import::store::ImportStore;
+use cl_chain::persist::budget::{Branch, Budget, Caps};
+use cl_chain::persist::durable::{
+    BaseFiles, Checkpoint, ElStatus, FileSet, ImportRecord, PayloadStatus,
+};
+use cl_chain::persist::fc_restore::restore_latest;
+use cl_chain::persist::{fc_snapshot, state_snapshot};
 use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 use consensus_types::primitives::Slot;
-use consensus_types::Mainnet;
+use consensus_types::{EthSpec, Mainnet};
 use el::{Data, El, ENGINE_TIMEOUT};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope as Wire, PayloadType};
 use flate2::read::GzDecoder;
-use fork_choice::{DataAvailability, LatestMessage};
+use fork_choice::persist::{encode_snapshot, set_header_epoch};
+use fork_choice::{
+    get_forkchoice_store, get_head, insert_verified_payload, DataAvailability, LatestMessage,
+};
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
@@ -52,9 +61,14 @@ use state_transition::accessors::get_attesting_indices_with;
 use state_transition::caches::CommitteeCache;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use store_schema::blocks;
+use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
+use store_schema::stamp::Stamp;
+use store_schema::txn::{self, Update};
 use support::{SetClock, QUEUE};
 use testing::ClVerify;
 use tokio::runtime::Handle;
@@ -76,6 +90,8 @@ const EMPTY_SLOT: Slot = 11_790_340;
 const ANCHOR_ROOT: &str = "0xc0326f36828a572701aea34382b2bba93b4237dff0f32861bec886f51286c7ef";
 /// The checkpoint root of epoch 368449 at both checkpoint providers: the last block.
 const LAST_ROOT: &str = "0xed2e6e28caefa37b65bce61616ad553996d3c1a7a049ed1d1fef562f4a184a67";
+/// The `state_root` of the last block on Sepolia.
+const LAST_STATE_ROOT: &str = "0x9deb6df717c9ff2f061f60626f3c7d305a586a2ea1499dfcb60525a4bb6f3c1d";
 
 /// A gzip file of the fixture: its name, its sha256, and its size without gzip.
 struct Pinned(&'static str, &'static str, usize);
@@ -304,4 +320,99 @@ async fn each_post_state_of_a_sepolia_epoch_has_the_state_root_of_its_block() {
     assert_eq!(el.new_payloads(), hashes);
     let verified = |p: &Payload| core.payload_verified(&p.message.beacon_block_root);
     assert!(payloads.iter().all(verified));
+}
+
+/// A restart on the disk of a node that imported the segment and was killed: the newest snapshot
+/// has only the anchor, so the restore reads its state from the `states` row and replays one whole
+/// epoch and its transition. The head has the state root that Sepolia has for the last block. The times are printed for the record:
+/// `cargo test --release --locked -p cl-chain --test sepolia_epoch restart -- --nocapture`
+#[test]
+fn a_restart_replays_a_sepolia_epoch_to_the_same_head() {
+    let ssz = read(STATE);
+    let mut state = BeaconState::<Mainnet>::from_ssz_bytes(&ssz).unwrap();
+    let (blocks, _) = segment();
+    let anchor = &blocks[0];
+    let config = ChainConfig::load(Network::Sepolia).unwrap();
+    let schedule = *config.fork_schedule();
+    let epoch = Mainnet::epoch_at_slot(ANCHOR_SLOT);
+
+    let dir = tempfile::tempdir().unwrap();
+    let max_size = MIN_MAX_SIZE;
+    let env = open_writer(&dir.path().join("env"), WriterOptions { max_size }).unwrap();
+    let (mut files, _) = FileSet::open(dir.path()).unwrap();
+    let root = anchor.message.tree_hash_root();
+    // The operator anchor is the parent, so the state of `anchor` can only come from its row.
+    let operator = Checkpoint {
+        root: anchor.message.parent_root.0,
+        epoch: epoch - 1,
+    };
+    let base = BaseFiles {
+        block: &[],
+        state: &[],
+        envelope: None,
+    };
+    files.install_anchor(operator, &base).unwrap();
+    let slot_ms = NonZeroU64::new(config.slot_duration_ms()).unwrap();
+    let mut store = get_forkchoice_store(state.clone(), anchor.message.clone(), slot_ms).unwrap();
+    insert_verified_payload(&mut store, root).unwrap();
+    let mut snapshot = encode_snapshot(&store);
+    set_header_epoch(&mut snapshot, epoch - 1).unwrap();
+
+    let budget = Budget::new(Caps::unlimited());
+    let txn = txn::begin(&env).unwrap();
+    for block in &blocks {
+        blocks::put::<Mainnet>(&txn, &schedule, &block.as_ssz_bytes()).unwrap();
+    }
+    let _ = state_snapshot::write(&txn, epoch, &mut state, Branch::Canonical, &budget).unwrap();
+    let _ = fc_snapshot::write(&txn, epoch - 1, &snapshot, Branch::Canonical, &budget, 0).unwrap();
+    let stamp = Stamp {
+        head_seq: 1,
+        head_root: root.0,
+        head_slot: ANCHOR_SLOT,
+        finalized_root: root.0,
+        finalized_slot: ANCHOR_SLOT,
+    };
+    txn::commit(txn, Update::New(stamp)).unwrap();
+    for block in &blocks[1..] {
+        let record = ImportRecord {
+            root: block.message.tree_hash_root().0,
+            slot: block.message.slot,
+            payload_status: PayloadStatus::Full,
+            el_status: ElStatus::Valid,
+        };
+        files.record_import(&record).unwrap();
+    }
+    let genesis_ms = state.genesis_time * 1000;
+    drop((store, files));
+
+    let (mut files, _) = FileSet::open(dir.path()).unwrap();
+    let restore = |files: &mut FileSet, slot: Slot| {
+        let now = genesis_ms + slot * slot_ms.get();
+        let started = Instant::now();
+        let outcome = restore_latest::<Mainnet>(&env, files, &schedule, &config, now).unwrap();
+        (outcome, started.elapsed())
+    };
+    let (outcome, all) = restore(&mut files, LAST_SLOT + 1);
+    let stats = outcome.stats;
+    assert_eq!(
+        (stats.snapshot_epoch, stats.fallbacks),
+        (Some(epoch - 1), 0)
+    );
+    assert_eq!(stats.replayed_from_slot, Some(ANCHOR_SLOT + 1));
+    assert_eq!(stats.replayed_to_slot, Some(LAST_SLOT));
+    let store = outcome.store.unwrap();
+    let head = get_head(&store).unwrap().root;
+    assert_eq!(format!("{head:#x}"), LAST_ROOT);
+    let state = store.block_state(head).unwrap();
+    let state = BeaconState::<Mainnet>::from_ssz_bytes(&state.as_ssz_bytes()).unwrap();
+    assert_eq!(format!("{:#x}", state.tree_hash_root()), LAST_STATE_ROOT);
+
+    // The same disk with an empty log: what the restore costs without the replay.
+    std::fs::remove_file(dir.path().join("durable/import.log")).unwrap();
+    let (outcome, load) = restore(&mut files, ANCHOR_SLOT);
+    assert!(outcome.store.is_some());
+    println!(
+        "state={} B, restore without replay={load:?}, with a replay of 31 blocks={all:?}",
+        ssz.len()
+    );
 }
