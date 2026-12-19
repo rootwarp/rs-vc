@@ -152,9 +152,10 @@ use consensus_types::das;
 use consensus_types::primitives::{Slot, U256};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{self, Envelope, ErrorCode, PayloadType};
-use ipc::answer::{bounded, AnswerPlaces};
+use ipc::answer::{bounded, AnswerPlace, AnswerPlaces, MAX_UNSENT_ANSWERS};
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
+use ipc::peercred::peer_uid;
 use ipc::stub::StubStream;
 use ipc::Link;
 use network_config::digest::{compute_fork_digest, current_epoch};
@@ -197,15 +198,22 @@ pub const DEFAULT_MAX_READS: usize = 8;
 
 /// Payload envelope answers at once: 4, as in cl-store. Each holds its place until its last frame is
 /// on its way. An answer has at most 10 MiB, the size of the largest envelope, and at most
-/// [`ipc::answer::MAX_UNSENT_ANSWERS`] stay in memory until their clients have them
-/// ([`ipc::answer::bounded`]).
+/// [`MAX_UNSENT_ANSWERS`] stay in memory until their clients have them ([`ipc::answer::bounded`]).
 pub const MAX_ENVELOPE_ANSWERS: usize = 4;
+
+/// The unsent payload envelope answers of one caller UID: 8, half of the [`MAX_UNSENT_ANSWERS`]. cl-p2p
+/// is the only caller today, and a second one would have the other half. The share must be at least the
+/// calls that cl-p2p makes at once, 2 (`cl_p2p::rpc::envelopes_range::MAX_ENVELOPE_CALLS`): such
+/// a call lasts until cl-p2p has read its answer. Services with one UID have one share together. The share
+/// does not cover the [`MAX_ENVELOPE_ANSWERS`] open places: one caller can have all of them.
+pub const MAX_CALLER_ENVELOPE_ANSWERS: usize = MAX_UNSENT_ANSWERS / 2;
 
 /// Block answers at once: 16, the block lookups of cl-p2p
 /// (`cl_p2p::rpc::limits::DEFAULT_MAX_BLOCK_LOOKUPS`). They have the limits of the envelope answers, in
 /// places of their own. But a block answer has no small last body, so its place is back when its last
 /// block is on its way: that block stays in memory until the client has it. cl-p2p keeps a lookup until
-/// it has read or dropped the answer, so it leaves 16 blocks at most, 160 MiB in all.
+/// it has read or dropped the answer, so it leaves 16 blocks at most, 160 MiB in all. It is the only
+/// caller in the method ACL and can have all the places: a second caller needs a share of its own.
 pub const MAX_BLOCK_ANSWERS: usize = 16;
 
 /// How long one read may run \[est\]: 2 s, cl-p2p's `COLUMN_LOOKUP_TIMEOUT`, after which the
@@ -1025,7 +1033,7 @@ pub struct ReqRespServer {
     status: Option<Arc<dyn ChainStatus>>,
     blocks: Option<Arc<dyn BlockStore>>,
     envelopes: Option<(Arc<dyn BlockStore>, ChainViews)>,
-    /// The places of the envelope answers ([`MAX_ENVELOPE_ANSWERS`]).
+    /// The places of the envelope answers ([`MAX_ENVELOPE_ANSWERS`], [`MAX_CALLER_ENVELOPE_ANSWERS`]).
     answers: AnswerPlaces,
     /// The places of the block answers ([`MAX_BLOCK_ANSWERS`]).
     block_answers: AnswerPlaces,
@@ -1071,8 +1079,8 @@ impl ReqRespServer {
             status: None,
             blocks: None,
             envelopes: None,
-            answers: AnswerPlaces::new(MAX_ENVELOPE_ANSWERS),
-            block_answers: AnswerPlaces::new(MAX_BLOCK_ANSWERS),
+            answers: AnswerPlaces::new(MAX_ENVELOPE_ANSWERS, MAX_CALLER_ENVELOPE_ANSWERS),
+            block_answers: AnswerPlaces::new(MAX_BLOCK_ANSWERS, MAX_BLOCK_ANSWERS),
             stop: None,
         }
     }
@@ -1135,11 +1143,11 @@ impl ReqRespServer {
         ))
     }
 
-    /// [`Self::stream`] with a last body if `read` gives one, under one of `places` until the stream
-    /// ends, and with the time limits of [`bounded`].
+    /// [`Self::stream`] with a last body if `read` gives one, under `place` until the stream ends, and
+    /// with the time limits of [`bounded`]. Without a place the call is refused, unread.
     async fn bounded_stream<R, B>(
         &self,
-        places: &AnswerPlaces,
+        place: Option<AnswerPlace>,
         hello: Option<&common::Hello>,
         read: impl FnOnce(Instant) -> Result<(Vec<Envelope>, Option<B>), Refusal> + Send + 'static,
         body: fn(pb::ResponseChunk) -> B,
@@ -1148,7 +1156,6 @@ impl ReqRespServer {
         R: OutFrame<Body = B> + Send + 'static,
         B: Send + 'static,
     {
-        let place = places.try_take();
         let held = place.clone();
         let read = move |by| {
             // Held until the read ends, even if the caller is gone.
@@ -1300,10 +1307,11 @@ impl ReqRespService for ReqRespServer {
         let Some(store) = self.blocks.clone() else {
             return ipc::stub::server_stream(&self.link, "blocks_by_range", request.get_ref());
         };
+        let place = self.block_answers.try_take(peer_uid(request.extensions()));
         let request = request.into_inner();
         let (start, count, link) = (request.start_slot, request.count, self.link.clone());
         self.bounded_stream(
-            &self.block_answers,
+            place,
             request.hello.as_ref(),
             move |deadline| {
                 let blocks = canonical_blocks(store.as_ref(), start, count, deadline)?;
@@ -1324,11 +1332,12 @@ impl ReqRespService for ReqRespServer {
         let Some(store) = self.blocks.clone() else {
             return ipc::stub::server_stream(&self.link, "blocks_by_root", request.get_ref());
         };
+        let place = self.block_answers.try_take(peer_uid(request.extensions()));
         let request = request.into_inner();
         let roots = block_roots(&request.roots);
         let link = self.link.clone();
         self.bounded_stream(
-            &self.block_answers,
+            place,
             request.hello.as_ref(),
             move |deadline| {
                 let blocks = unfinalized_blocks(store.as_ref(), &roots?, deadline)?;
@@ -1350,10 +1359,11 @@ impl ReqRespService for ReqRespServer {
             let name = "payload_envelopes_by_range";
             return ipc::stub::server_stream(&self.link, name, request.get_ref());
         };
+        let place = self.answers.try_take(peer_uid(request.extensions()));
         let request = request.into_inner();
         let (range, link) = ((request.start_slot, request.count), self.link.clone());
         self.bounded_stream(
-            &self.answers,
+            place,
             request.hello.as_ref(),
             move |deadline| {
                 let view = views.borrow().clone();
@@ -1393,10 +1403,11 @@ impl ReqRespService for ReqRespServer {
             let name = "payload_envelopes_by_root";
             return ipc::stub::server_stream(&self.link, name, request.get_ref());
         };
+        let place = self.answers.try_take(peer_uid(request.extensions()));
         let request = request.into_inner();
         let (roots, link) = (block_roots(&request.roots), self.link.clone());
         self.bounded_stream(
-            &self.answers,
+            place,
             request.hello.as_ref(),
             move |deadline| {
                 let (rows, next) = unfinalized_envelopes(store.as_ref(), &roots?, deadline)?;

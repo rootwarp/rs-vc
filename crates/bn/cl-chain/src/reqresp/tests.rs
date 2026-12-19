@@ -1875,7 +1875,7 @@ pub(super) mod by_range {
         assert_eq!(refused, overloaded);
         let refused = root_answer(&served, roots_request(&[])).await.unwrap();
         assert_eq!(refused, overloaded);
-        assert!(served.answers.try_take().is_some());
+        assert!(served.answers.try_take(None).is_some());
         open.pop();
         let again = async {
             while answer(&served, request(1, 8)).await.unwrap() == overloaded {
@@ -1909,7 +1909,7 @@ pub(super) mod by_range {
             assert_eq!(end.code(), tonic::Code::Unavailable, "{end}");
             assert!(open.next().await.is_none());
             let free = async {
-                let place = |_| served.block_answers.try_take();
+                let place = |_| served.block_answers.try_take(None);
                 while (0..MAX_BLOCK_ANSWERS)
                     .map(place)
                     .collect::<Option<Vec<_>>>()
@@ -1943,7 +1943,7 @@ pub(super) mod by_range {
         let free = |within| {
             let places = places.clone();
             let free = async move {
-                while places.try_take().is_none() {
+                while places.try_take(None).is_none() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             };

@@ -69,7 +69,8 @@
 //!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
 //!   envelope). Their last body says where the next call goes on. A range ends before a block whose
 //!   payload is on the chain and whose envelope is not stored. At most [`MAX_ENVELOPE_READS`] of
-//!   these answers are open at once; a call past them is `RESOURCE_EXHAUSTED`, unread.
+//!   these answers are open at once, and one caller has at most [`MAX_CALLER_ENVELOPE_ANSWERS`]
+//!   that it did not read yet; a call past either limit is `RESOURCE_EXHAUSTED`, unread.
 //! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
 //!   and answer `UNIMPLEMENTED`.
 //! - The method ACL is [`store_acl`]. [`crate::service::serve`] is the one way to serve a
@@ -91,10 +92,11 @@ use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::store as pb;
 use ipc::{
     acl::{AclError, AclTables, MethodAcl},
-    answer::{bounded, AnswerPlace, AnswerPlaces},
+    answer::{bounded, AnswerPlace, AnswerPlaces, MAX_UNSENT_ANSWERS},
     error::wire_error,
     frame::OutFrame,
     hello::stream_hello,
+    peercred::peer_uid,
     stub::{self, StubStream},
     Link,
 };
@@ -199,10 +201,21 @@ pub const MAX_COLUMN_READS: usize = 8;
 
 /// Envelope answers at once: 4. Each holds its place until its last frame is on its way, by
 /// [`ipc::answer::ANSWER_TIMEOUT`] at the latest. An answer has at most 10 MiB, the size of the
-/// largest envelope, and stays in memory until the client has it. At most
-/// [`ipc::answer::MAX_UNSENT_ANSWERS`] do: 160 MiB in all. A call past them is `RESOURCE_EXHAUSTED` before any read: an overload,
-/// which cl-p2p does not answer as a missing envelope.
+/// largest envelope, and stays in memory until the client has it. At most [`MAX_UNSENT_ANSWERS`]
+/// do: 160 MiB in all. A call past them is `RESOURCE_EXHAUSTED` before any read: an overload, which
+/// cl-p2p does not answer as a missing envelope.
 pub const MAX_ENVELOPE_READS: usize = 4;
+
+/// The [`MAX_UNSENT_ANSWERS`] places in equal shares for the three callers of the method ACL: 5
+/// envelope answers for each caller UID. So the answers that a caller does not read take no unsent
+/// place of another one. The share does not cover the [`MAX_ENVELOPE_READS`] open places: it is more
+/// than that, so one caller can have all of them, and the calls of the others are refused meanwhile.
+///
+/// Services with one UID (`allow_shared_uid_without_caller_separation`) have one share together. In
+/// the image all services have one UID, so this share is the whole pool there: 5 answers, not 16.
+/// cl-p2p makes 2 envelope calls at once (`cl_p2p::rpc::envelopes_range::MAX_ENVELOPE_CALLS`).
+pub const MAX_CALLER_ENVELOPE_ANSWERS: usize = MAX_UNSENT_ANSWERS / CALLERS.len();
+const _: () = assert!(MAX_CALLER_ENVELOPE_ANSWERS > MAX_ENVELOPE_READS);
 
 /// State reads at once. A Hoodi `BeaconState` is about 234 MB. cl-store's `MemoryMax` is 512M.
 /// Two of those copies fit (468 MB). Three do not (702 MB). A call past the two is
@@ -257,7 +270,7 @@ pub struct StoreServer {
     head_streams: Arc<Semaphore>,
     /// Column range reads in flight ([`MAX_COLUMN_READS`]).
     column_reads: Arc<Semaphore>,
-    /// Envelope answers that are open ([`MAX_ENVELOPE_READS`]).
+    /// The places of the envelope answers ([`MAX_ENVELOPE_READS`], [`MAX_CALLER_ENVELOPE_ANSWERS`]).
     envelope_reads: AnswerPlaces,
     /// State reads in flight ([`MAX_STATE_READS`]).
     state_reads: Arc<Semaphore>,
@@ -286,7 +299,7 @@ impl StoreServer {
             walk: HEAD_WALK_TIMEOUT,
             head_streams: Arc::new(Semaphore::new(MAX_HEAD_STREAMS)),
             column_reads: Arc::new(Semaphore::new(MAX_COLUMN_READS)),
-            envelope_reads: AnswerPlaces::new(MAX_ENVELOPE_READS),
+            envelope_reads: AnswerPlaces::new(MAX_ENVELOPE_READS, MAX_CALLER_ENVELOPE_ANSWERS),
             state_reads: Arc::new(Semaphore::new(MAX_STATE_READS)),
             columns: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -417,9 +430,9 @@ impl StoreServer {
         })
     }
 
-    /// A place for one envelope answer.
-    fn envelope_place(&self) -> Result<AnswerPlace, Status> {
-        let place = self.envelope_reads.try_take();
+    /// A place for one envelope answer to the UID `caller`.
+    fn envelope_place(&self, caller: Option<u32>) -> Result<AnswerPlace, Status> {
+        let place = self.envelope_reads.try_take(caller);
         place.ok_or_else(|| status(ReadError::Overloaded))
     }
 
@@ -1266,6 +1279,7 @@ impl StoreService for Rpc {
         &self,
         request: Request<pb::GetEnvelopesByRangeRequest>,
     ) -> Result<Response<Self::GetEnvelopesByRangeStream>, Status> {
+        let caller = peer_uid(request.extensions());
         let req = request.into_inner();
         self.link
             .accept_hello_field(req.hello.as_ref())
@@ -1273,7 +1287,7 @@ impl StoreService for Rpc {
         if req.count > MAX_BLOCKS {
             return Err(invalid("count is at most 128"));
         }
-        let place = self.envelope_place()?;
+        let place = self.envelope_place(caller)?;
         let gloas_from = self
             .link
             .schedule()
@@ -1310,6 +1324,7 @@ impl StoreService for Rpc {
         &self,
         request: Request<pb::GetEnvelopesByRootRequest>,
     ) -> Result<Response<Self::GetEnvelopesByRootStream>, Status> {
+        let caller = peer_uid(request.extensions());
         let req = request.into_inner();
         self.link
             .accept_hello_field(req.hello.as_ref())
@@ -1322,7 +1337,7 @@ impl StoreService for Rpc {
             .iter()
             .map(|root| root_of(root))
             .collect::<Result<Vec<_>, _>>()?;
-        let place = self.envelope_place()?;
+        let place = self.envelope_place(caller)?;
         let held = place.clone();
         let read = self
             .blocking(move |r, d| {
@@ -1365,11 +1380,13 @@ mod tests {
     };
     use pb::{store_service_client::StoreServiceClient, ReadMeta};
     use std::{
+        any::Any,
         collections::BTreeSet,
         sync::atomic::{AtomicU64, AtomicUsize, Ordering},
         time::Instant,
     };
-    use tonic::Code;
+    use tokio::net::unix::UCred;
+    use tonic::{transport::server::UdsConnectInfo, Code};
 
     /// One stored block of a test chain.
     #[derive(Clone)]
@@ -1790,6 +1807,122 @@ mod tests {
         })
         .await
         .expect("the place of the closed answer");
+    }
+
+    /// One of the two envelope calls from `caller`, and its answer read to the end. The answer holds
+    /// its unsent place until it is dropped.
+    async fn envelope_call(
+        rpc: &Rpc,
+        by_range: bool,
+        caller: Option<UCred>,
+    ) -> Result<Box<dyn Any>, Status> {
+        fn from<T>(message: T, peer_cred: Option<UCred>) -> Request<T> {
+            let mut request = Request::new(message);
+            request.extensions_mut().insert(UdsConnectInfo {
+                peer_addr: None,
+                peer_cred,
+            });
+            request
+        }
+        async fn whole<T: 'static>(
+            answer: Response<StubStream<T>>,
+        ) -> Result<Box<dyn Any>, Status> {
+            use tokio_stream::StreamExt as _;
+
+            let mut answer = answer.into_inner();
+            while let Some(frame) = answer.next().await {
+                frame?;
+            }
+            Ok(Box::new(answer))
+        }
+        let (_, hello) = stream_hello(&rpc.link.local()).unwrap();
+        let hello = Some(hello);
+        if by_range {
+            let request = pb::GetEnvelopesByRangeRequest {
+                start_slot: fulu_start(),
+                count: 1,
+                hello,
+            };
+            whole(rpc.get_envelopes_by_range(from(request, caller)).await?).await
+        } else {
+            let request = pb::GetEnvelopesByRootRequest {
+                roots: Vec::new(),
+                hello,
+            };
+            whole(rpc.get_envelopes_by_root(from(request, caller)).await?).await
+        }
+    }
+
+    /// A store with two blocks, the second one finalized.
+    fn two_blocks() -> Store {
+        let store = Store::new();
+        let blocks = chain(2);
+        let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+        store.import(&all, stamp_of(1, &blocks[1], &blocks[1]));
+        store
+    }
+
+    /// A caller whose unsent answers are its whole share is refused, in both calls. Another caller
+    /// is served. The callers are the UIDs that the kernel reports.
+    #[tokio::test]
+    async fn each_caller_has_its_own_envelope_answers() {
+        let store = two_blocks();
+        let rpc = Rpc(server(&store));
+        let me = Some(own_cred());
+        let mut unsent = Vec::new();
+        for n in 0..MAX_CALLER_ENVELOPE_ANSWERS {
+            let answer = envelope_call(&rpc, n % 2 == 0, me).await;
+            unsent.push(answer.unwrap_or_else(|e| panic!("answer {n}: {e}")));
+        }
+        for by_range in [true, false] {
+            let refused = envelope_call(&rpc, by_range, me).await.err();
+            let code = refused.map(|status| status.code());
+            assert_eq!(code, Some(Code::ResourceExhausted), "{by_range}");
+            let other = envelope_call(&rpc, by_range, None).await.err();
+            assert!(other.is_none(), "{by_range}: {other:?}");
+        }
+        unsent.pop();
+        let again = envelope_call(&rpc, true, me).await.err();
+        assert!(again.is_none(), "{again:?}");
+    }
+
+    /// A call whose client is gone holds its place until its read ends. So calls that are opened and
+    /// cancelled start no more reads than there are places.
+    #[tokio::test]
+    async fn a_cancelled_envelope_call_holds_its_place() {
+        let store = two_blocks();
+        for by_range in [true, false] {
+            let shut = Arc::new(AtomicBool::new(true));
+            let (gate, calls) = (Arc::clone(&shut), std::thread::current().id());
+            // A read looks at the clock on a thread of its own. There it waits.
+            let clock = Arc::new(move || {
+                while std::thread::current().id() != calls && gate.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Instant::now()
+            });
+            let rpc = Rpc(server(&store).with_clock(clock));
+            let mut gone = Vec::new();
+            for _ in 0..MAX_ENVELOPE_READS {
+                let call = envelope_call(&rpc, by_range, None);
+                let call = tokio::time::timeout(Duration::from_millis(20), call).await;
+                gone.push(call.is_err());
+            }
+            let last = envelope_call(&rpc, by_range, None);
+            let last = tokio::time::timeout(Duration::from_secs(1), last).await;
+            // Before the asserts: the runtime waits for the reads when the test ends.
+            shut.store(false, Ordering::SeqCst);
+            assert_eq!(gone, [true; MAX_ENVELOPE_READS], "reads that wait");
+            let code = last.ok().and_then(Result::err).map(|status| status.code());
+            assert_eq!(code, Some(Code::ResourceExhausted), "{by_range}");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while envelope_call(&rpc, by_range, None).await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the place of a read that ended");
+        }
     }
 
     /// `GetBlocksByHead`: newest first along the parents, every body stamped with the stamp of

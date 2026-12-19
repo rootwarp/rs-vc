@@ -565,6 +565,11 @@ async fn only_a_range_below_the_store_is_resource_unavailable() {
             .await,
         4
     );
+    let below = source.envelopes(Half::Store, FLOOR - 1, 4).await.err();
+    assert_eq!(below.unwrap().code, ResultCode::ResourceUnavailable);
+    // Blocks of Fulu have no envelope, and the part decides the whole range.
+    let served = source.envelopes(Half::Store, FLOOR, 4).await.ok().unwrap();
+    assert_eq!((served.envelopes.len(), served.next_slot), (0, FLOOR + 4));
 
     let empty_dir = tempfile::tempdir().unwrap();
     let empty = Shared(Arc::new(test_writer(empty_dir.path()).unwrap()));
@@ -579,6 +584,17 @@ async fn only_a_range_below_the_store_is_resource_unavailable() {
         (
             "by root",
             source.by_root(Half::Store, vec![root]).await.err(),
+        ),
+        (
+            "envelopes",
+            source.envelopes(Half::Store, FLOOR, 4).await.err(),
+        ),
+        (
+            "envelopes by root",
+            source
+                .envelopes_by_root(Half::Store, vec![root])
+                .await
+                .err(),
         ),
     ] {
         assert_eq!(failed.unwrap().code, ResultCode::ServerError, "{call}");

@@ -130,6 +130,15 @@ form_urlencoded = "1"
 # stream::unfold for the Beacon API event body. eth-swarm a0b8f25 sets
 # default features off on crates/cl-api. The root workspace there has none.
 futures-util = { version = "0.3", default-features = false }
+# `ipc::answer::bounded` pauses after each frame, so that an answer keeps its place until its client
+# has the bytes. That depends on three crates. At an update of one of them, read its part again:
+# - hyper 1.13.0, `PipeToSendStream::poll`: it takes the next frame of a body first, and then waits
+#   with that frame in hand until the stream has room.
+# - h2 0.4.19, `Stream::capacity`: there is room when less than the send buffer (400 KiB, set by
+#   hyper) and less than the window of the client is not sent.
+# - tonic 0.14.6, `EncodedBytes::poll_next`: at a pause it gives hyper the frames that it has. It
+#   does not look for the end of the answer first.
+# The test `the_answers_that_clients_do_not_read_are_bounded` of cl-chain covers it.
 hyper = "1"
 http-body-util = "0.1"
 # The ipc ACL is a tower layer over http. hyper-util hands tonic a peer-checked Unix stream.

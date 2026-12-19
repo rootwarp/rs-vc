@@ -6,7 +6,7 @@ use crate::core::Head;
 use crate::persist::durable::PayloadStatus;
 use crate::persist::envelopes::envelope_of;
 use crate::reqresp::tests::by_range::{digest, link, schedule, server, wire_code};
-use crate::reqresp::{DEFAULT_MAX_READS, MAX_ENVELOPE_ANSWERS};
+use crate::reqresp::{DEFAULT_MAX_READS, MAX_CALLER_ENVELOPE_ANSWERS, MAX_ENVELOPE_ANSWERS};
 use consensus_types::common::Fork;
 use consensus_types::gloas::Checkpoint;
 use consensus_types::{forked, Minimal};
@@ -14,7 +14,6 @@ use ethswarm_proto::chain as pb;
 use ethswarm_proto::chain::req_resp_service_client::ReqRespServiceClient;
 use ethswarm_proto::chain::req_resp_service_server::ReqRespService;
 use ethswarm_proto::common::{ErrorCode, PayloadType};
-use ipc::answer::MAX_UNSENT_ANSWERS;
 use ipc::stub::StubStream;
 use p2p_wire::testkit::{fulu_block, gloas_block};
 use ssz::Encode;
@@ -447,14 +446,16 @@ async fn an_open_envelope_answer_holds_its_place() {
 }
 
 /// The HTTP/2 layer keeps the bytes of an answer that its client does not read, after the last frame
-/// is on its way. Such answers are bounded too. A client that goes away makes room.
+/// is on its way. Such answers are bounded too, by range and by root together, for each caller UID:
+/// another one still has a place. A client that goes away makes room.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_answers_that_clients_do_not_read_are_bounded() {
     let chain = Chain::new(None, 4 << 20);
     let (_dir, server) = server(None, DEFAULT_MAX_READS);
-    let (_views, watched) = watch::channel(None);
+    let (_views, watched) = watch::channel(Some(view(&chain, PayloadStatus::Full)));
     let server = server.serving_envelopes(Arc::clone(&chain.env) as Arc<dyn BlockStore>, watched);
     let places = server.answers.clone();
+    let uid = ipc::peercred::effective_uid();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cl-chain.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -464,27 +465,38 @@ async fn the_answers_that_clients_do_not_read_are_bounded() {
     let free = |within| {
         let places = places.clone();
         let free = async move {
-            while places.try_take().is_none() {
+            while places.try_take(Some(uid)).is_none() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
         tokio::time::timeout(within, free)
     };
-    let mut unread = Vec::new();
-    for n in 0..MAX_UNSENT_ANSWERS {
+    let mut unread: Vec<Box<dyn std::any::Any>> = Vec::new();
+    for n in 0..MAX_CALLER_ENVELOPE_ANSWERS {
         let place = free(Duration::from_secs(10)).await;
         assert!(place.is_ok(), "no place after {n} answers");
-        let uid = ipc::peercred::effective_uid();
         let channel = ipc::uds::connect_path(&path, uid).await.unwrap();
         let mut client = ReqRespServiceClient::new(channel);
-        let request = pb::PayloadEnvelopesByRootRequest {
-            roots: vec![chain.root(38).to_vec()],
-            hello: Some(link().local()),
-        };
-        let answer = client.payload_envelopes_by_root(request).await.unwrap();
-        unread.push((client, answer));
+        let hello = Some(link().local());
+        if n % 2 == 0 {
+            let request = pb::PayloadEnvelopesByRangeRequest {
+                start_slot: 38,
+                count: 1,
+                hello,
+            };
+            let answer = client.payload_envelopes_by_range(request).await.unwrap();
+            unread.push(Box::new((client, answer)));
+        } else {
+            let request = pb::PayloadEnvelopesByRootRequest {
+                roots: vec![chain.root(38).to_vec()],
+                hello,
+            };
+            let answer = client.payload_envelopes_by_root(request).await.unwrap();
+            unread.push(Box::new((client, answer)));
+        }
     }
     assert!(free(Duration::from_secs(1)).await.is_err(), "a place more");
+    assert!(places.try_take(None).is_some(), "the share of another one");
     unread.pop();
     let place = free(Duration::from_secs(10)).await;
     place.expect("the place of the client that is gone");

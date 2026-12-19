@@ -1,8 +1,9 @@
 //! A server-streaming answer of big frames with limits on its time and on its memory ([`bounded`]).
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -26,46 +27,115 @@ pub const MAX_UNSENT_ANSWERS: usize = 16;
 /// The places of a server's big answers. A place has two parts. An answer is open until its last
 /// frame is on its way. It is unsent until the client has the bytes: the HTTP/2 layer takes a frame
 /// whole, and keeps it as long as the client does not read.
+///
+/// Each caller UID has only a share of the unsent places, so the answers that a caller does not read
+/// take no unsent place of another one. The share does not cover the open places, which all callers
+/// have together: a caller that reads slowly, or opens a new call for each one that ends, can hold all
+/// of them. Services with one UID are one caller, with one share.
 #[derive(Clone, Debug)]
 pub struct AnswerPlaces {
     open: Arc<Semaphore>,
-    unsent: Arc<Semaphore>,
+    unsent: UnsentPlaces,
 }
 
 /// The place of one answer ([`AnswerPlaces::try_take`]), held until its last clone is gone.
 #[derive(Clone, Debug)]
 pub struct AnswerPlace {
     open: Arc<OwnedSemaphorePermit>,
-    unsent: Arc<OwnedSemaphorePermit>,
+    unsent: Arc<UnsentPlace>,
 }
 
 impl AnswerPlaces {
-    /// Places for `open` open answers, and for [`MAX_UNSENT_ANSWERS`] unsent ones.
+    /// Places for `open` open answers, and for [`MAX_UNSENT_ANSWERS`] unsent ones, at most
+    /// `per_caller` of them for one caller UID. No caller can take the share of another one if the
+    /// shares of all callers together are at most [`MAX_UNSENT_ANSWERS`].
     #[must_use]
-    pub fn new(open: usize) -> Self {
+    pub fn new(open: usize, per_caller: usize) -> Self {
         Self {
             open: Arc::new(Semaphore::new(open)),
-            unsent: Arc::new(Semaphore::new(MAX_UNSENT_ANSWERS)),
+            unsent: UnsentPlaces {
+                held: Arc::default(),
+                per_caller,
+            },
         }
     }
 
-    /// A place, if one is free.
+    /// A place for `caller` ([`crate::peercred::peer_uid`]), if one is free and `caller` does not
+    /// have its whole share.
     #[must_use]
-    pub fn try_take(&self) -> Option<AnswerPlace> {
-        let take = |places: &Arc<Semaphore>| Arc::clone(places).try_acquire_owned().ok();
+    pub fn try_take(&self, caller: Option<u32>) -> Option<AnswerPlace> {
         Some(AnswerPlace {
-            open: Arc::new(take(&self.open)?),
-            unsent: Arc::new(take(&self.unsent)?),
+            open: Arc::new(Arc::clone(&self.open).try_acquire_owned().ok()?),
+            unsent: Arc::new(self.unsent.take(caller)?),
         })
     }
 }
 
+/// The unsent answers of each caller UID, `None` for a caller that is not on a Unix socket. A
+/// caller without one has no entry.
+#[derive(Clone, Debug)]
+struct UnsentPlaces {
+    held: Arc<Mutex<HashMap<Option<u32>, usize>>>,
+    per_caller: usize,
+}
+
+impl UnsentPlaces {
+    fn take(&self, caller: Option<u32>) -> Option<UnsentPlace> {
+        let mut held = self.lock();
+        let of_caller = held.get(&caller).copied().unwrap_or(0);
+        if of_caller >= self.per_caller || held.values().sum::<usize>() >= MAX_UNSENT_ANSWERS {
+            return None;
+        }
+        held.insert(caller, of_caller + 1);
+        Some(UnsentPlace {
+            places: self.clone(),
+            caller,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Option<u32>, usize>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The unsent part of one place. The drop gives it back.
+#[derive(Debug)]
+struct UnsentPlace {
+    places: UnsentPlaces,
+    caller: Option<u32>,
+}
+
+impl Drop for UnsentPlace {
+    fn drop(&mut self) {
+        let mut held = self.places.lock();
+        if let Some(of_caller) = held.get_mut(&self.caller) {
+            *of_caller -= 1;
+            if *of_caller == 0 {
+                held.remove(&self.caller);
+            }
+        }
+    }
+}
+
 /// `frames` as a stream that holds `place`: its open part until the last frame is on its way, and the
-/// other until the stream is dropped, which is after the client has the bytes or is gone. For that, a
-/// small last frame must follow the big ones, as in each answer of payload envelopes. A client
-/// that does not take a frame for [`FRAME_TIMEOUT`], or the whole answer in [`ANSWER_TIMEOUT`], loses
-/// the rest: the frames and the open part are free then, but for the one frame on its way, and the
-/// stream ends with `DEADLINE_EXCEEDED`.
+/// unsent part until the stream is dropped. That is when the client is gone, or when the HTTP/2 layer
+/// takes the end of the stream.
+///
+/// - If a small last frame follows the big ones, as in each answer of payload envelopes, the HTTP/2
+///   layer takes the end only when less than 400 KiB (hyper's send buffer) of the big frames is not
+///   sent. But a frame that is sent in part keeps its whole buffer. So after the place is back, one
+///   big frame can stay in memory until the client takes those last bytes or its connection ends. If
+///   the process of the client hangs, the HTTP/2 keepalive of `svc_runtime` ends it after 30 s.
+/// - An answer that ends with an error, from `frames` or from the limits below, has no such last
+///   frame. The HTTP/2 layer takes the error directly after the frame before it, and the place is
+///   back then. That frame can be unsent as a whole.
+///
+/// A client that does not take a frame for [`FRAME_TIMEOUT`], or the whole answer in
+/// [`ANSWER_TIMEOUT`], loses the rest, and the stream ends with `DEADLINE_EXCEEDED`. The open part and
+/// the frames are free then, but not the frames on their way: one in the channel and at most two in
+/// the HTTP/2 layer. These stay until the client reads them or is gone. The unsent part does not stay
+/// as long: if the client reads again, the HTTP/2 layer takes the last of these frames and then the
+/// error, and the place is back while that frame can be unsent as a whole.
 pub fn bounded<T: Send + 'static>(
     frames: Vec<Result<T, Status>>,
     place: Option<AnswerPlace>,
@@ -98,12 +168,14 @@ pub fn bounded<T: Send + 'static>(
 }
 
 /// `frames`, with a pause after each one. tonic drops a stream when it sees the end, and without the
-/// pause it looks for the end together with the last frame. With it, the HTTP/2 layer first waits
-/// until it has sent the frames before that one, but for its send buffer (400 KiB).
+/// pause it looks for the end together with a small last frame. With it, tonic gives that frame to
+/// hyper first. hyper waits with the frame in hand until it has room, which is when less than 400 KiB
+/// of the frames before is not sent, and only then looks for the end. This depends on the versions of
+/// hyper, tonic and h2: see the entry of hyper in the root `Cargo.toml`.
 struct Unsent<T> {
     frames: StubStream<T>,
     pause: bool,
-    _place: Option<Arc<OwnedSemaphorePermit>>,
+    _place: Option<Arc<UnsentPlace>>,
 }
 
 impl<T> Stream for Unsent<T> {
@@ -128,8 +200,8 @@ mod tests {
     /// Reads an answer of `frames` frames, each after `wait`: the frames that came, the code of the
     /// end, and how long the place was held.
     async fn read(frames: u64, wait: Duration) -> (u64, Option<tonic::Code>, Duration) {
-        let places = AnswerPlaces::new(1);
-        let place = places.try_take();
+        let places = AnswerPlaces::new(1, MAX_UNSENT_ANSWERS);
+        let place = places.try_take(None);
         let start = Instant::now();
         let mut answer = bounded((0..frames).map(Ok).collect(), place);
         let free = tokio::spawn(async move {
@@ -179,24 +251,47 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_is_unsent_until_its_stream_is_gone() {
-        let places = AnswerPlaces::new(1);
+        let places = AnswerPlaces::new(1, MAX_UNSENT_ANSWERS);
         let mut held = Vec::new();
         for _ in 0..MAX_UNSENT_ANSWERS {
-            let mut answer = bounded(vec![Ok(0)], places.try_take());
+            let mut answer = bounded(vec![Ok(0)], places.try_take(None));
             assert!(matches!(answer.next().await, Some(Ok(0))));
             assert!(answer.next().await.is_none());
             held.push(answer);
         }
         assert_eq!(places.open.available_permits(), 1);
-        assert!(places.try_take().is_none());
+        assert!(places.try_take(None).is_none());
         held.pop();
-        assert!(places.try_take().is_some());
+        assert!(places.try_take(None).is_some());
+    }
+
+    /// A caller with its whole share gets no place, and the others still have theirs. All callers
+    /// together have [`MAX_UNSENT_ANSWERS`]. A caller that gave its places back leaves no entry.
+    #[test]
+    fn each_caller_has_its_own_share() {
+        const SHARE: usize = 5;
+        let places = AnswerPlaces::new(2 * MAX_UNSENT_ANSWERS, SHARE);
+        let take_all = |caller| -> Vec<AnswerPlace> {
+            std::iter::from_fn(|| places.try_take(caller)).collect()
+        };
+        let mut held: Vec<_> = [None, Some(1), Some(2)].map(take_all).into();
+        assert!(held.iter().all(|of_caller| of_caller.len() == SHARE));
+        held.push(take_all(Some(3)));
+        assert_eq!(held[3].len(), MAX_UNSENT_ANSWERS - 3 * SHARE);
+        assert!(places.try_take(Some(4)).is_none());
+
+        held[1].pop();
+        assert!(places.try_take(Some(2)).is_none(), "its share is taken");
+        assert!(places.try_take(Some(1)).is_some());
+        drop(held);
+        assert!(places.unsent.lock().is_empty());
+        assert_eq!(places.open.available_permits(), 2 * MAX_UNSENT_ANSWERS);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_client_that_is_gone_frees_the_place_at_once() {
-        let places = AnswerPlaces::new(1);
-        let place = places.try_take();
+        let places = AnswerPlaces::new(1, MAX_UNSENT_ANSWERS);
+        let place = places.try_take(None);
         let start = Instant::now();
         drop(bounded((0..20).map(Ok).collect(), place));
         let _free = places.open.acquire().await.unwrap();
