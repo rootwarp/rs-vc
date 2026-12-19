@@ -55,8 +55,9 @@
 //! The header and the inclusion proof are of Fulu, and no Fulu block is imported. A gossip column
 //! with no [`GossipColumn::source`] passed all of it already ([`ColumnFetch::gossip`]). A column
 //! that names its publisher is checked here, and a bad one disconnects that peer. The gossipsub
-//! verdict stays [`Verdict::Ignore`]. It counts during a request too: the next request leaves it
-//! out, and the last one ends the job at once. A copy from the peer is checked too, but not stored.
+//! verdict of that column was [`Verdict::Ignore`] already. It counts during a request too: the next
+//! request leaves it out, and the last one ends the job at once. A copy from the peer is checked too,
+//! but not stored.
 //!
 //! # The result
 //!
@@ -136,7 +137,7 @@
 //! |---|---|
 //! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut. |
 //! | Those answers at once | [`FetchLimits::max_jobs`] (12), so 192 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
-//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (96 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
+//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (32 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
 //! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
 //!
@@ -146,8 +147,10 @@
 //! [`crate::node`] have the sum with the other caps of node mode.
 //!
 //! Columns whose block is not known yet sit in an early buffer, inside the same byte cap: at most
-//! 128 of them. A new column drops the oldest until it fits. A column older than the job time, and
-//! a column whose slot is already final, is dropped. An unknown root cannot hold the cap.
+//! 128 of them. A peer has at most a quarter of the places and of the bytes for columns that are not
+//! checked yet, and past it drops its own oldest one. In a full buffer a new column drops the oldest one
+//! of the peer that has the most. A column older than the job time, and a column whose slot is already
+//! final, is dropped. An unknown root cannot hold the cap.
 //!
 //! # What calls it
 //!
@@ -156,8 +159,8 @@
 //! verified payload.
 //! [`ImportServer::with_column_fetch`](crate::import::service::ImportServer::with_column_fetch) tells it
 //! of the blocks of `ImportBatch` for a core without that fetch. A block told twice changes nothing.
-//! Gossip of a data column calls [`ColumnFetch::gossip`]. A column that still names its publisher
-//! is checked here. The gossipsub verdict for that topic stays Ignore.
+//! Gossip of a data column calls [`ColumnFetch::gossip`] ([`crate::gossip::dispatch`]): for a column
+//! that is valid, and with its publisher for one that had no verdict in time. That one is checked here.
 
 use crate::da::sampling::DaStatus;
 use crate::da::source::{ColumnSource, Fetched};
@@ -188,9 +191,16 @@ const QUEUE: usize = 256;
 
 /// Gossip columns kept for a block that the fetcher does not know yet \[est\]: the column can pass
 /// the block on its way from the core. At most this many, and at most [`RETAINED_COLUMN_BYTES`]
-/// of them. The oldest is dropped when a new column needs the room. A column older than the job
+/// of them. When a new column needs the room, [`early_victim`] is dropped. A column older than the job
 /// time, or whose slot is already final, is dropped.
 const MAX_EARLY_COLUMNS: usize = 128;
+
+/// Those of them from one peer that are not checked yet \[est\]: the custody columns of 8 blocks with the
+/// least custody. Past it, or past [`MAX_EARLY_PEER_BYTES`], the oldest column of that peer is dropped.
+const MAX_EARLY_PER_PEER: usize = MAX_EARLY_COLUMNS / 4;
+
+/// The bytes of [`MAX_EARLY_PER_PEER`] \[est\].
+const MAX_EARLY_PEER_BYTES: usize = RETAINED_COLUMN_BYTES / 4;
 
 /// Slot in the fixed part of a Gloas `DataColumnSidecar`: `index`, two list offsets, then `slot`.
 const SIDECAR_SLOT_AT: usize = 16;
@@ -257,8 +267,8 @@ pub const CHAIN_MEMORY_MAX: usize = 3 << 30;
 /// is the same 16 MiB: a request reserves no more, and an answer past this is cut here.
 pub const MAX_ANSWER_BYTES: usize = 16 << 20;
 
-/// Gossip column SSZ the fetcher retains at once: queued, waiting for a block, and writing.
-pub const RETAINED_COLUMN_BYTES: usize = 96 << 20;
+/// Gossip column SSZ the fetcher retains at once \[est\]: queued, waiting for a block, and writing.
+pub const RETAINED_COLUMN_BYTES: usize = 32 << 20;
 
 /// Gossip column writes in flight. The rest wait in the channel (256), which is what
 /// pushes back on [`ColumnFetch::gossip`].
@@ -460,12 +470,12 @@ pub struct BadColumn {
     pub index: ColumnIndex,
     /// Why, for the log.
     pub why: String,
-    /// Set when the column arrived on gossip. The gossipsub verdict stays [`Verdict::Ignore`].
+    /// Set when the column arrived on gossip. The gossipsub verdict was [`Verdict::Ignore`].
     pub gossip_verdict: Option<Verdict>,
 }
 
-/// Gossipsub's verdict for a data-column sidecar. Invalid KZG still disconnects the sender.
-/// REJECT waits for a later issue.
+/// Gossipsub's verdict for a column that the fetcher has to check: no check had a verdict in time. A bad
+/// one disconnects its sender.
 #[must_use]
 pub fn column_gossip_verdict() -> Verdict {
     Verdict::Ignore
@@ -504,7 +514,7 @@ impl CommittedBlock {
     }
 }
 
-/// A column from gossip that passed each check, its KZG proofs included.
+/// A column from gossip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GossipColumn {
     /// `sidecar.beacon_block_root`.
@@ -537,6 +547,35 @@ fn early_bytes(early: &VecDeque<EarlyColumn>) -> usize {
     early
         .iter()
         .fold(0, |sum, entry| sum.saturating_add(entry.column.ssz.len()))
+}
+
+/// The column of `early` that leaves for `new`: the oldest one of the peer that has the most, measured by
+/// `size` with `new` in it. So a peer does not push out the columns of a peer that has fewer. If the peer of
+/// `new` has as many as another one, the column of the other one leaves: many peers with one column each
+/// cannot keep `new` out. `None` if `new` must not come in. A column that is checked already leaves only for
+/// another one like it.
+fn early_victim(
+    early: &VecDeque<EarlyColumn>,
+    new: &GossipColumn,
+    size: fn(&GossipColumn) -> usize,
+) -> Option<usize> {
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for column in early.iter().map(|entry| &entry.column).chain([new]) {
+        if let Some(peer) = column.source.as_deref() {
+            *held.entry(peer).or_default() += size(column);
+        }
+    }
+    let Some(most) = held.values().copied().max() else {
+        return (!early.is_empty()).then_some(0);
+    };
+    let own = new.source.as_deref();
+    let oldest = |of_own: bool| {
+        early.iter().position(|entry| {
+            let peer = entry.column.source.as_deref();
+            (peer == own) == of_own && peer.is_some_and(|peer| held.get(peer) == Some(&most))
+        })
+    };
+    oldest(false).or_else(|| oldest(true))
 }
 
 /// What the core tells of a block, apart from its import.
@@ -589,14 +628,14 @@ impl ColumnFetch {
     }
 
     /// Gossip brought `column`. [`GossipColumn::source`] `None` means the checks already passed.
-    /// A named source is checked before the column is stored: a bad column disconnects that peer
-    /// and the gossipsub verdict stays [`Verdict::Ignore`]. Never waits: past the queue, or past
-    /// [`RETAINED_COLUMN_BYTES`], it is dropped. Early columns are dropped oldest first when this
-    /// column needs their bytes. A second copy of a column already being written is dropped once
-    /// the fetcher reads it.
+    /// A named source is checked before the column is stored: a bad column disconnects that peer,
+    /// and the gossipsub verdict was [`Verdict::Ignore`] already. Never waits: past the queue, or past
+    /// [`RETAINED_COLUMN_BYTES`], it is dropped. Early columns are dropped when this column needs their
+    /// bytes, first those of the peer that has the most. A second copy of a column already being written is
+    /// dropped once the fetcher reads it.
     pub fn gossip(&self, column: GossipColumn) {
         let n = column.ssz.len();
-        self.evict_early_for(n);
+        self.evict_early_for(&column);
         if !try_retain(&self.retained, n) {
             tracing::debug!(
                 bytes = n,
@@ -610,8 +649,9 @@ impl ColumnFetch {
         }
     }
 
-    /// Drops the oldest early columns until `n` more bytes fit in [`RETAINED_COLUMN_BYTES`].
-    fn evict_early_for(&self, n: usize) {
+    /// Drops early columns ([`early_victim`]) until `column` fits in [`RETAINED_COLUMN_BYTES`].
+    fn evict_early_for(&self, column: &GossipColumn) {
+        let n = column.ssz.len();
         if n == 0 || n > RETAINED_COLUMN_BYTES {
             return;
         }
@@ -621,7 +661,8 @@ impl ColumnFetch {
             if held.saturating_add(n) <= RETAINED_COLUMN_BYTES {
                 return;
             }
-            let Some(old) = early.pop_front() else {
+            let victim = early_victim(&early, column, |column| column.ssz.len());
+            let Some(old) = victim.and_then(|at| early.remove(at)) else {
                 return;
             };
             release_bytes(&self.retained, old.column.ssz.len());
@@ -1083,23 +1124,38 @@ where
         release_bytes(&self.retained, column.ssz.len());
     }
 
-    /// Keeps `column` until its block is known. The oldest is dropped, and its bytes with it,
-    /// once [`MAX_EARLY_COLUMNS`] are waiting or the retained bytes would pass the cap.
+    /// Keeps `column` until its block is known. Others are dropped, and their bytes with them: those of its
+    /// peer past the share of one peer, and [`early_victim`] once [`MAX_EARLY_COLUMNS`] are waiting or the
+    /// retained bytes would pass the cap.
     fn buffer_early(&mut self, column: GossipColumn) {
         let n = column.ssz.len();
         let slot = sidecar_slot(&column.ssz);
         let mut early = self.early.lock().unwrap_or_else(PoisonError::into_inner);
-        while !early.is_empty()
-            && (early.len() >= MAX_EARLY_COLUMNS
-                || early_bytes(&early).saturating_add(n) > RETAINED_COLUMN_BYTES)
-        {
-            if let Some(old) = early.pop_front() {
-                release_bytes(&self.retained, old.column.ssz.len());
-            }
-        }
-        if early_bytes(&early).saturating_add(n) > RETAINED_COLUMN_BYTES {
-            release_bytes(&self.retained, n);
-            return;
+        loop {
+            let of_peer = || {
+                let same = early.iter().filter(|e| e.column.source == column.source);
+                same.fold((0, n), |(count, bytes), e| {
+                    (count + 1, bytes + e.column.ssz.len())
+                })
+            };
+            let is_past_share = column.source.is_some() && {
+                let (count, bytes) = of_peer();
+                count >= MAX_EARLY_PER_PEER || bytes > MAX_EARLY_PEER_BYTES
+            };
+            let victim = if is_past_share {
+                early.iter().position(|e| e.column.source == column.source)
+            } else if early.len() >= MAX_EARLY_COLUMNS {
+                early_victim(&early, &column, |_| 1)
+            } else if early_bytes(&early).saturating_add(n) > RETAINED_COLUMN_BYTES {
+                early_victim(&early, &column, |column| column.ssz.len())
+            } else {
+                break;
+            };
+            let Some(old) = victim.and_then(|at| early.remove(at)) else {
+                release_bytes(&self.retained, n);
+                return;
+            };
+            release_bytes(&self.retained, old.column.ssz.len());
         }
         early.push_back(EarlyColumn {
             column,
@@ -1854,15 +1910,23 @@ fn check<E: EthSpec>(
             "column {index}: {have:?} cells and proofs, not {n}"
         ));
     }
-    let contents = cells.iter().zip(proofs.iter());
+    Ok(Some((index, kzg_rows(commitments, &sidecar))))
+}
+
+/// The cells of `sidecar` for verify.v1, which has as many cells and proofs as `commitments`.
+pub(crate) fn kzg_rows<E: EthSpec>(
+    commitments: &[KZGCommitment],
+    sidecar: &DataColumnSidecar<E>,
+) -> Vec<KzgCellProof> {
+    let contents = sidecar.column.iter().zip(sidecar.kzg_proofs.iter());
     let rows = commitments.iter().zip(contents);
     let rows = rows.map(|(commitment, (cell, proof))| KzgCellProof {
         commitment: commitment.to_vec(),
-        cell_index: index,
+        cell_index: sidecar.index,
         cell: cell.to_vec(),
         proof: proof.to_vec(),
     });
-    Ok(Some((index, rows.collect())))
+    rows.collect()
 }
 
 /// Writes `columns` at the low priority, in transactions of at most 16, off the async threads.
@@ -2506,6 +2570,99 @@ mod tests {
         until(|| fetch.gossip_writes_started() == 1 && retained.load(Ordering::Acquire) == n).await;
         drop(fetch);
         until_for(10, || retained.load(Ordering::Acquire) == 0).await;
+    }
+
+    /// A peer keeps its newest columns up to its share. A full buffer drops one of the peer that has the
+    /// most, and no column that is checked already.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn one_peer_does_not_push_out_the_early_columns_of_the_others() {
+        let limits = FetchLimits::default();
+        let (fetch, _store, _dir, _, _) =
+            open_fetch(Empty, BTreeSet::from([1]), limits, None, None);
+        let unknown = Root::repeat_byte(9);
+        let send = |peer: Option<&str>, index| {
+            fetch.gossip(GossipColumn {
+                block_root: unknown,
+                index,
+                ssz: one_blob(unknown, index, SLOT),
+                source: peer.map(str::to_owned),
+            });
+        };
+        let kept = |peer: Option<&str>| -> Vec<ColumnIndex> {
+            let early = fetch.early.lock().unwrap_or_else(PoisonError::into_inner);
+            let of = early.iter().filter(|e| e.column.source.as_deref() == peer);
+            of.map(|e| e.column.index).collect()
+        };
+        let share = super::MAX_EARLY_PER_PEER as ColumnIndex;
+        let queued = || fetch.columns.max_capacity() - fetch.columns.capacity();
+        send(None, 0);
+        send(Some("honest"), 0);
+        for index in 0..2 * share {
+            send(Some("a"), index);
+        }
+        until(|| queued() == 0 && kept(Some("a")).last() == Some(&(2 * share - 1))).await;
+        let newest: Vec<_> = (share..2 * share).collect();
+        assert_eq!(kept(Some("a")), newest);
+
+        for peer in ["b", "c", "d"] {
+            (0..share).for_each(|index| send(Some(peer), index));
+        }
+        until(|| queued() == 0 && kept(Some("d")).last() == Some(&(share - 1))).await;
+        // Four shares, the column of the honest peer and the checked one: two are too many.
+        assert_eq!(kept(Some("honest")), [0]);
+        assert_eq!(kept(None), [0]);
+        let all = fetch.early.lock().unwrap().len();
+        assert_eq!(all, super::MAX_EARLY_COLUMNS);
+        send(Some("honest"), 1);
+        until(|| kept(Some("honest")) == [0, 1]).await;
+        assert_eq!(kept(None), [0]);
+
+        // By bytes, a column that is not checked cannot take the place of one that is.
+        let early = VecDeque::from([super::EarlyColumn {
+            column: GossipColumn {
+                block_root: unknown,
+                index: 0,
+                ssz: vec![0; 8],
+                source: None,
+            },
+            at: Instant::now(),
+            slot: None,
+        }]);
+        let mut new = early[0].column.clone();
+        let size = |column: &GossipColumn| column.ssz.len();
+        assert_eq!(super::early_victim(&early, &new, size), Some(0));
+        new.source = Some("a".into());
+        assert_eq!(super::early_victim(&early, &new, size), None);
+    }
+
+    #[test]
+    fn a_tie_drops_the_oldest_early_column_of_another_peer() {
+        let column = |peer: &str, index| GossipColumn {
+            block_root: Root::repeat_byte(9),
+            index,
+            ssz: vec![0; 8],
+            source: Some(peer.to_owned()),
+        };
+        let early = |peers: &[&str]| -> VecDeque<_> {
+            let columns = peers
+                .iter()
+                .zip(0..)
+                .map(|(&peer, index)| column(peer, index));
+            let entry = |column| super::EarlyColumn {
+                column,
+                at: Instant::now(),
+                slot: None,
+            };
+            columns.map(entry).collect()
+        };
+        let victim =
+            |peers: &[&str], new| super::early_victim(&early(peers), &column(new, 9), |_| 1);
+        // The peer of the new column has none yet, as many as another one with it, and the most.
+        assert_eq!(victim(&["a", "b", "c"], "honest"), Some(0));
+        assert_eq!(victim(&["a", "b", "b", "c"], "a"), Some(1));
+        assert_eq!(victim(&["b", "a", "a", "c"], "a"), Some(1));
+        // Another peer has more.
+        assert_eq!(victim(&["a", "b", "b", "b"], "a"), Some(1));
     }
 
     /// Unknown columns may fill the early buffer up to the byte cap. A column of a block the

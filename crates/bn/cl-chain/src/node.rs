@@ -50,13 +50,15 @@
 //!   `WatchSubscriptions`, with the custody columns of the node ID and the fork digests. Its
 //!   signatures have streams of their own to cl-verify, so a late one closes no stream of an import.
 //! - The req/resp of cl-p2p ([`crate::reqresp`]): our Status from the head of the core
-//!   ([`ViewStatus`]), and the stored blocks and payload envelopes.
+//!   ([`ViewStatus`]), and the stored blocks, payload envelopes and custody columns. The columns are of the
+//!   chain of that head, and `earliest_available_slot` is the first slot from which each one is there.
 //! - The fetch of the blocks that are missing ([`crate::fetch`]), from peers through the socket of
 //!   cl-p2p: the parent that a block of cl-sync needs, and a gossip block whose parent is not known, with
 //!   its ancestors. cl-p2p waits for cl-chain at its start, so the channel connects at its first call,
 //!   and again after a break. While cl-p2p is away each lookup waits.
 //! - The fetch of the sampling columns of each imported block ([`crate::da::fetch`]). It is the data
-//!   availability check of the core. The columns go to the column env, and the old ones leave it.
+//!   availability check of the core. The columns come from gossip, and by root if gossip did not bring them.
+//!   They go to the column env, and the old ones leave it.
 //! - The fetch of the payload envelopes that a block needs and gossip did not bring
 //!   ([`crate::fetch::envelopes`]).
 //!
@@ -68,10 +70,10 @@
 //! | What | Parts | MiB |
 //! |---|---|---|
 //! | Accepted envelopes and their newPayload calls (`core/park.rs`) | 20 of SSZ, 80 decoded, 80 of JSON, 4 of requests, 10 for the store | 194 |
-//! | Column fetch ([`crate::da::fetch`]) | 16 answers of 16, 96 of gossip, 2 for the block table | 354 |
+//! | Column fetch ([`crate::da::fetch`]) | 16 answers of 16, 32 of gossip, 2 for the block table | 290 |
 //! | Envelope fetch ([`crate::fetch::envelopes`]) | 62 of SSZ, 210 for the one that this fetch or `ImportBatch` decodes, 20 for the queue | 292 |
 //! | Block fetch ([`crate::fetch`]) | 32 of SSZ, 20 for the answer that comes, 20 for one block that is decoded | 72 |
-//! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10 | 200 |
+//! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10, 8 column answers of 8 | 264 |
 //! | `Validate` ([`crate::gossip`]) | 5 frames of 10.1, 102 for their decoded votes, 64 for the decoded blocks and envelopes | 216 |
 //! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block | 168 |
 //! | Blocks that wait for the payload of the anchor (`core/anchor.rs`) | 20 of SSZ, kept decoded | 40 |
@@ -83,9 +85,7 @@
 //!
 //! # Not here yet (#1503)
 //!
-//! - The node serves no data column, so its Status claims no slot before the head, and no peer syncs a
-//!   range from it.
-//! - A data column from gossip is IGNORE and is not stored. Each column comes by root.
+//! - Gossip brings the custody columns only. The other sampling columns come by root.
 //! - A peer that sends a block that is not valid is only logged, and not asked again for that block.
 //! - `WatchSubscriptions` names no attestation subnet. They go with a MetaData `seq_number` that a
 //!   restart must not take back.
@@ -93,8 +93,8 @@
 //!   again. A later copy is IGNORE, so it comes from cl-sync.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
 //!   `WatchSubscriptions`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`, `PayloadEnvelopesByRange`,
-//!   `PayloadEnvelopesByRoot` and the head of `GetStateSummary` do their work. The column calls are
-//!   refused. The other methods check the contract and answer `UNIMPLEMENTED`.
+//!   `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot` and the head of `GetStateSummary`
+//!   do their work. The other methods check the contract and answer `UNIMPLEMENTED`.
 //! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
 mod columns;
@@ -124,15 +124,18 @@ use crate::persist::fc_restore::RestoreStats;
 use crate::probe::service::{
     chain_link, open_own_dir, system_ms, verify_client, ProbeNetwork, Subscriptions,
 };
+use crate::probe::CanonicalChain;
 use crate::query::QueryServer;
-use crate::reqresp::{BlockStore, ReqRespServer, ViewStatus, WallClock};
+use crate::reqresp::{
+    BlockStore, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ViewStatus, WallClock,
+};
 use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
 use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
 use crate::ChainStub;
-use columns::{Columns, Pruner, Source};
+use columns::{Claim, Columns, Follower, Pruner, Source};
 use consensus_types::primitives::{Root, Slot};
-use consensus_types::{Mainnet, Minimal};
+use consensus_types::{ForkName, Mainnet, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::hello::Preset as PresetBase;
 use ipc::uds::{Ownership, PeerCheckedConnector};
@@ -255,6 +258,8 @@ pub async fn serve<E: Preset>(
         }
     };
 
+    // A client of its own: a late verdict closes no stream of the fetch.
+    let kzg = Arc::new(verify_client(net, verify.clone()));
     let verify = VerifyServiceClient::new(verify);
     // Not the stop of the streams: the imports of the drain still need the keys.
     let (_feeding, fed) = watch::channel(false);
@@ -377,9 +382,24 @@ pub async fn serve<E: Preset>(
     let pruner = Pruner {
         writer: Arc::clone(&columns.writer),
         env: Arc::clone(&env),
-        clock,
+        clock: clock.clone(),
     };
     tasks.spawn(pruner.run::<E>(views.clone()));
+    let chain = Arc::new(CanonicalChain::default());
+    let gloas = schedule.fork_epoch(ForkName::Gloas).unwrap_or(u64::MAX);
+    let follower = Follower {
+        env: Arc::clone(&env),
+        writer: Arc::clone(&columns.writer),
+        chain: Arc::clone(&chain),
+        gloas_from: gloas.saturating_mul(link.slots_per_epoch()),
+    };
+    tasks.spawn(follower.run(views.clone()));
+    let served = {
+        let store = Arc::clone(&columns.writer) as Arc<dyn ColumnStore>;
+        let budget = ServeBudget::default();
+        let served = ColumnServer::new(store, settings.node_id, Arc::new(clock), budget);
+        Arc::new(served.following(Arc::clone(&chain)))
+    };
     let peers = P2pBlocks::new(p2p, link.clone());
     // One envelope that did not come from gossip is decoded at a time (see Memory above).
     let decoding = Arc::new(Semaphore::new(1));
@@ -417,8 +437,9 @@ pub async fn serve<E: Preset>(
     }
 
     let (stop, stopped) = watch::channel(false);
-    let dispatch =
-        Dispatch::new(core.clone(), Arc::new(judge), schedule).with_parent_fetch(parents.clone());
+    let dispatch = Dispatch::new(core.clone(), Arc::new(judge), schedule)
+        .with_parent_fetch(parents.clone())
+        .with_columns(kzg, columns.fetch.clone());
     let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone()).with_subscriptions(
         Subscriptions::new(net, columns.custody().custody_columns()),
         Arc::new(system_ms),
@@ -434,8 +455,13 @@ pub async fn serve<E: Preset>(
         .with_status(views.clone());
     let events = EventsServer::new(link.clone(), bus).stopping(stopped.clone());
     let env: Arc<dyn BlockStore> = env;
-    let status = ViewStatus::new(net, views.clone(), steady());
-    let req_resp = ReqRespServer::without_columns(link.clone())
+    let claim = Claim {
+        served: Arc::clone(&served),
+        chain,
+        views: views.clone(),
+    };
+    let status = ViewStatus::new(net, views.clone(), steady(), Arc::new(claim));
+    let req_resp = ReqRespServer::new(link.clone(), served)
         .serving_status(Arc::new(status))
         .serving_blocks(Arc::clone(&env))
         .serving_envelopes(env, views.clone())
@@ -673,6 +699,7 @@ mod tests {
         use crate::gossip::MAX_ENVELOPE_DECODED_PER_BYTE;
         use crate::import::service::MAX_IMPORT_REQUEST_BYTES;
         use crate::probe::service::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
+        use crate::reqresp::{DEFAULT_MAX_RESPONSE_BYTES, MAX_COLUMN_ANSWERS};
         use crate::reqresp::{MAX_BLOCK_ANSWERS, MAX_ENVELOPE_ANSWERS};
         use consensus_types::caps::{
             BLOCK_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE as BLOCK_DECODED,
@@ -691,7 +718,8 @@ mod tests {
             + 20 * MIB;
         /// cl-p2p asks for two blocks at once.
         const BLOCKS: usize = MAX_PENDING_BYTES + (2 + BLOCK_DECODED) * MAX_PAYLOAD_SIZE;
-        const ANSWERS: usize = (MAX_ENVELOPE_ANSWERS + MAX_BLOCK_ANSWERS) * MAX_PAYLOAD_SIZE;
+        const ANSWERS: usize = (MAX_ENVELOPE_ANSWERS + MAX_BLOCK_ANSWERS) * MAX_PAYLOAD_SIZE
+            + MAX_COLUMN_ANSWERS * DEFAULT_MAX_RESPONSE_BYTES;
         /// Only the decoded form is kept.
         const ON_ANCHOR: usize = MAX_HELD_ANCHOR_BYTES * BLOCK_DECODED;
         /// The peers in the block table of the column fetch.
@@ -707,7 +735,7 @@ mod tests {
             PARK, columns, ENVELOPES, BLOCKS, ANSWERS, VALIDATE, IMPORT, ON_ANCHOR,
         ];
         let mib = all.map(|bytes| bytes.div_ceil(MIB));
-        assert_eq!(mib, [194, 354, 292, 72, 200, 216, 168, 40]);
+        assert_eq!(mib, [194, 290, 292, 72, 264, 216, 168, 40]);
         assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
     }
 

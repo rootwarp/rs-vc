@@ -23,6 +23,7 @@ use cl_chain::import::store::ImportStore;
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
 use cl_chain::probe::service::ProbeNetwork;
+use cl_chain::probe::ServedColumns;
 use cl_chain::reqresp::{ChainStatus, ViewStatus};
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
@@ -244,6 +245,15 @@ async fn install(
         .unwrap()
 }
 
+/// A column store that claims each slot.
+struct NoColumns;
+
+impl ServedColumns for NoColumns {
+    fn status_floor(&self) -> Result<u64, String> {
+        Ok(0)
+    }
+}
+
 /// Imports a block at slot 17 on `core`, a core on `anchor`: its first block.
 async fn imports_the_next_block(core: ChainCore<Minimal>, anchor: &Anchor) {
     let slot = BOUNDARY + 1;
@@ -290,7 +300,7 @@ async fn starts(anchor: Anchor) {
     };
     let net = ProbeNetwork::new("test", anchor.config.clone(), genesis).unwrap();
     let at_child = move || genesis_ms + u128::from(BOUNDARY + 1) * slot_ms;
-    let told = ViewStatus::new(&net, views, Arc::new(at_child));
+    let told = ViewStatus::new(&net, views, Arc::new(at_child), Arc::new(NoColumns));
     let told = told.status().await.unwrap();
     assert_eq!(told.head_slot, BOUNDARY + 1);
     let want = Checkpoint {

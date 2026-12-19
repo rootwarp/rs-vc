@@ -1,9 +1,9 @@
 //! The validation of gossip messages, by topic.
 //!
 //! `beacon_block`, `beacon_aggregate_and_proof`, `beacon_attestation_{subnet_id}`,
-//! `payload_attestation_message`, `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
-//! `execution_payload` have a validation. Each other
-//! topic is IGNORE, and its payload is not decoded. A validation goes like this:
+//! `payload_attestation_message`, `voluntary_exit`, `proposer_slashing`, `attester_slashing`,
+//! `execution_payload` and `data_column_sidecar_{subnet_id}` have a validation. Each other topic is
+//! IGNORE, and its payload is not decoded. A validation goes like this:
 //!
 //! 1. The payload is decoded by the fork of the slot of its envelope, for which the contract layer
 //!    checked the fork digest. The slot in a block must be that slot: a block of another slot is
@@ -26,6 +26,11 @@
 //! already is. ACCEPT does not wait for the data or the EL. A core without a data availability check
 //! accepts no envelope: each one is IGNORE. No other message goes to a pool.
 //!
+//! A data column has KZG proofs in place of signatures. After its ACCEPT, and also after an IGNORE because its
+//! block is not known or a service was late, it goes to the column fetch ([`Dispatch::with_columns`],
+//! `gossip/columns.rs`). A message that has no time left before its validation starts is IGNORE and goes
+//! nowhere, a column too.
+//!
 //! A block whose parent is not known is IGNORE, and goes to the parent fetch
 //! ([`Dispatch::with_parent_fetch`]).
 //! A block, an attester slashing, an aggregate, an attestation, a payload attestation and that envelope have
@@ -45,6 +50,7 @@
 //! IGNORE. REJECT is only for bytes that are not the object, an INVALID signature and any other
 //! [`RejectReason`].
 
+use super::columns::Columns;
 use super::decoded::decoded_bytes;
 use super::imports::Imports;
 use super::server::{Judge, Judged};
@@ -52,8 +58,9 @@ use crate::core::actor::verdict_by;
 use crate::core::{
     CoreSender, Effect, GossipAnswer, Operation, PeerKey, Place, Source, SubmitError,
 };
+use crate::da::fetch::ColumnFetch;
 use crate::fetch::ParentHandle;
-use crate::verify::client::{BlsOutcome, BlsVerifier};
+use crate::verify::client::{BlsOutcome, BlsVerifier, KzgVerifier};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
 use consensus_types::das::ATTESTATION_SUBNET_COUNT;
@@ -133,31 +140,38 @@ fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
             PayloadType::SignedExecutionPayloadEnvelope,
             ObjectKind::SignedExecutionPayloadEnvelope,
         ),
+        pb::Topic::DataColumnSidecar => (
+            "gloas/data_column_sidecar",
+            PayloadType::DataColumnSidecar,
+            ObjectKind::DataColumnSidecar,
+        ),
         _ => return None,
     })
 }
 
 /// Why a message is not ACCEPT.
-enum Refusal {
+pub(super) enum Refusal {
     /// No verdict and no proof.
     Ignore(String),
     /// A proven spec violation.
     Reject(String),
 }
 
-fn ignore(why: impl ToString) -> Refusal {
+pub(super) fn ignore(why: impl ToString) -> Refusal {
     Refusal::Ignore(why.to_string())
 }
 
 /// Validates gossip messages on a chain core, with the signature checks of `V`.
 pub struct Dispatch<E: Preset, V> {
-    core: CoreSender<E>,
+    pub(super) core: CoreSender<E>,
     verifier: Arc<V>,
-    schedule: ForkSchedule,
+    pub(super) schedule: ForkSchedule,
     timeout: Duration,
     imports: Imports,
     /// `None` until [`Self::with_parent_fetch`].
     parents: Option<ParentHandle>,
+    /// `None` until [`Self::with_columns`].
+    pub(super) columns: Option<Columns>,
 }
 
 impl<E: Preset, V> Clone for Dispatch<E, V> {
@@ -169,6 +183,7 @@ impl<E: Preset, V> Clone for Dispatch<E, V> {
             timeout: self.timeout,
             imports: self.imports.clone(),
             parents: self.parents.clone(),
+            columns: self.columns.clone(),
         }
     }
 }
@@ -184,6 +199,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             timeout: VALIDATE_TIMEOUT,
             imports: Imports::new(),
             parents: None,
+            columns: None,
         }
     }
 
@@ -192,6 +208,18 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     #[must_use]
     pub fn with_parent_fetch(mut self, parents: ParentHandle) -> Self {
         self.parents = Some(parents);
+        self
+    }
+
+    /// The same dispatch with a validation for the data columns. `kzg` checks their proofs, and `fetch`
+    /// stores them.
+    #[must_use]
+    pub fn with_columns<K: KzgVerifier + 'static>(
+        mut self,
+        kzg: Arc<K>,
+        fetch: ColumnFetch,
+    ) -> Self {
+        self.columns = Some(Columns::new(kzg, fetch));
         self
     }
 
@@ -282,6 +310,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     ) -> Result<(), Refusal> {
         if Instant::now() >= deadline {
             return Err(ignore("the deadline passed before the validation"));
+        }
+        if kind == ObjectKind::DataColumnSidecar {
+            return self.data_column(envelope, message, deadline).await;
         }
         // Before the decode, and until the verdict: the place of the peer, and room for the decoded
         // form.
@@ -407,8 +438,13 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
 
 /// The peer that cl-p2p got `message` from.
 fn peer(message: &pb::GossipMessage) -> PeerKey {
+    PeerKey::new(peer_id(message))
+}
+
+/// The ID of that peer, empty if `message` names none.
+pub(super) fn peer_id(message: &pb::GossipMessage) -> &str {
     let peer = message.propagation_source.as_ref();
-    PeerKey::new(peer.map_or("", |peer| &peer.id))
+    peer.map_or("", |peer| &peer.id)
 }
 
 /// The Gloas envelope of `envelope`, decoded by the fork of its slot. A payload slot that is
@@ -497,7 +533,7 @@ impl From<DecodeError> for Refusal {
 }
 
 /// The verdict of the core on an item that it took, by `deadline`. Each failure is IGNORE.
-async fn core_answer(
+pub(super) async fn core_answer(
     answer: Result<oneshot::Receiver<GossipAnswer>, SubmitError>,
     deadline: Instant,
 ) -> Result<Verdict, Refusal> {
@@ -509,7 +545,7 @@ async fn core_answer(
 }
 
 /// `Ok` only for ACCEPT.
-fn settled(verdict: Verdict) -> Result<(), Refusal> {
+pub(super) fn settled(verdict: Verdict) -> Result<(), Refusal> {
     match verdict {
         Verdict::Accept => Ok(()),
         Verdict::Ignore(why) => Err(Refusal::Ignore(format!("{why:?}"))),

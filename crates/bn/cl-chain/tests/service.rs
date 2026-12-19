@@ -567,8 +567,8 @@ async fn node_mode_tells_its_head_to_its_callers() {
         }),
         head_root: root.to_vec(),
         head_slot: slot,
-        // It serves no column.
-        earliest_available_slot: slot,
+        // No payload of the chain has a blob.
+        earliest_available_slot: 0,
     };
     let status = node::p2p_status(&channel).await.unwrap();
     assert_eq!(status, want(0, network.anchor_root()));
@@ -587,8 +587,12 @@ async fn node_mode_tells_its_head_to_its_callers() {
     let root = el::root(&block);
     let status = node::status(&channel).await.unwrap();
     assert_eq!((status.head_slot, status.head_root), (1, root.to_vec()));
-    let status = node::p2p_status(&channel).await.unwrap();
-    assert_eq!(status, want(1, root));
+    let by = Instant::now() + WAIT;
+    // Until the columns follow the head, the Status claims the head only.
+    while node::p2p_status(&channel).await.unwrap() != want(1, root) {
+        assert!(Instant::now() < by, "another Status:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let summary = node::head_summary(&channel).await.unwrap();
     assert_eq!(summary.block_root, root.to_vec());
     let fork = summary.fork.unwrap();
@@ -823,6 +827,21 @@ async fn node_mode_gets_the_columns_and_the_envelope_of_a_payload() {
     let mut confirmed = confirmed.lock().unwrap().clone();
     confirmed.sort_unstable();
     assert_eq!(confirmed, sampled);
+
+    let custody = &told.custody_columns;
+    let root = el::root(&parent);
+    let rows = vec![(1, root.to_vec()); custody.len()];
+    let by = Instant::now() + WAIT;
+    // The chain of the columns follows the head.
+    while node::columns_served(&channel, &network, root, custody).await
+        != [Ok(rows.clone()), Ok(rows.clone())]
+    {
+        assert!(Instant::now() < by, "not served:\n{}", process.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = node::p2p_status(&channel).await.unwrap();
+    let claim = (status.earliest_available_slot, status.head_slot);
+    assert_eq!(claim, (0, 2));
     let (code, log) = stop(process).await;
     assert_eq!(code, Some(0), "{log}");
 
@@ -835,6 +854,52 @@ async fn node_mode_gets_the_columns_and_the_envelope_of_a_payload() {
     let snapshot = store.snapshot().unwrap();
     assert_eq!(snapshot.custody().unwrap().unwrap().cgc, 4);
     assert_eq!(snapshot.custody_columns().unwrap(), told.custody_columns);
+}
+
+/// A custody column from gossip is ACCEPT after the real cl-verify found its proofs VALID, and REJECT with
+/// another cell. No peer is there to ask, and the node stores the column and serves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_stores_the_columns_that_gossip_accepts() {
+    use ethswarm_proto::common::Verdict;
+    let network = node::Net::new();
+    let floor = "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let host = node::host(&network, floor);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let (_open, told) = node::subscriptions(&channel, &network).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+    let (block, _) = network.signed_child_with_blob(7);
+    let by = Instant::now() + WAIT;
+    while node::import(&channel, &network, &block).await.0 != 1 {
+        assert!(Instant::now() < by, "no import:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut gossip = node::Validate::open(&channel, &network).await;
+    let index = told.custody_columns[0];
+    let mut forged = node::zero_column(&block, index);
+    // Another field element, which is in range.
+    forged.column[0][31] = 1;
+    let (verdict, why) = gossip.column(&forged).await;
+    assert_eq!(verdict, Verdict::Reject, "{why}\n{}", child.log());
+    let column = node::zero_column(&block, index);
+    let (verdict, why) = gossip.column(&column).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}\n{}", child.log());
+    let root = el::root(&block);
+    let by = Instant::now() + WAIT;
+    loop {
+        let [_, by_root] = node::columns_served(&channel, &network, root, &[index]).await;
+        if by_root == Ok(vec![(1, root.to_vec())]) {
+            break;
+        }
+        assert!(Instant::now() < by, "{by_root:?}:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
 }
 
 /// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it

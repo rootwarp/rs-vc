@@ -10,24 +10,25 @@ use crate::engine::verdict::{ExecutionStatus, ExecutionStatuses};
 use crate::verify::client::UnixClock;
 use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit, SingleAttestation};
 use consensus_types::gloas::{
-    AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, PayloadAttestationMessage,
-    SignedAggregateAndProof,
+    AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, DataColumnSidecar,
+    PayloadAttestationMessage, SignedAggregateAndProof,
 };
-use consensus_types::primitives::{Epoch, Root, Slot};
+use consensus_types::primitives::{Epoch, KZGCommitment, Root, Slot};
 use consensus_types::ForkName;
 use fork_choice::{on_attester_slashing, on_payload_attestation_message, SignatureVerifier, Store};
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
-    validate_beacon_attestation_gossip, validate_payload_attestation_message_gossip,
-    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, PayloadValidationStatus,
-    RejectReason, Seen, StoreView, Verdict,
+    validate_beacon_attestation_gossip, validate_data_column_sidecar_gossip,
+    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
+    validate_voluntary_exit_gossip, PayloadValidationStatus, PendingColumn, RejectReason, Seen,
+    StoreView, Verdict,
 };
 use network_config::ChainConfig;
 use state_transition::caches::CommitteeCache;
 use state_transition::{BackendError, Preset, SignatureSet};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -110,6 +111,28 @@ pub(super) fn missing_state_ignores(answer: GossipAnswer) -> GossipAnswer {
             Err("the core has no state of the block that the message names")
         }
         answer => answer,
+    }
+}
+
+/// The checks of `sidecar`, which came on `subnet_id`, but the one of its KZG proofs. If they are all that is
+/// left, the answer is Pending, and `commitments` gets the commitments of the bid.
+pub(super) fn check_column<E: Preset>(
+    seen: &Seen,
+    store: &HeadView<'_, E>,
+    sidecar: &DataColumnSidecar<E>,
+    (now_ms, subnet_id): (u64, u64),
+    commitments: &Mutex<Vec<KZGCommitment>>,
+) -> Verdict {
+    match validate_data_column_sidecar_gossip(seen, store, sidecar, now_ms, subnet_id) {
+        Ok(PendingColumn { kzg_set, seen_key }) => {
+            let mut commitments = commitments.lock().unwrap_or_else(PoisonError::into_inner);
+            *commitments = kzg_set.commitments().to_vec();
+            Verdict::Pending {
+                bls_sets: Vec::new(),
+                seen_key,
+            }
+        }
+        Err(failure) => failure.into(),
     }
 }
 

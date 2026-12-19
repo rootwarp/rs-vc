@@ -37,9 +37,9 @@
 //!
 //! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`],
 //! [`validate_beacon_aggregate_and_proof_gossip`], [`validate_beacon_attestation_gossip`],
-//! [`validate_payload_attestation_message_gossip`] and the three functions of [`ops`]. Nothing
-//! calls [`validate_execution_payload_envelope_gossip`], [`validate_execution_payload_bid_gossip`]
-//! and the two functions of [`data_column_sidecar`] yet.
+//! [`validate_payload_attestation_message_gossip`], [`validate_execution_payload_envelope_gossip`],
+//! [`validate_data_column_sidecar_gossip`] and the three functions of [`ops`]. Nothing calls
+//! [`validate_execution_payload_bid_gossip`] and [`validate_data_column_sidecar_response`] yet.
 
 pub mod aggregate_and_proof;
 pub mod attestation;

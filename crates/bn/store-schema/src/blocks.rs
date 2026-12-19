@@ -21,6 +21,9 @@ const MESSAGE_OFFSET: u32 = 100;
 const SLOT_AT: usize = MESSAGE_OFFSET as usize;
 const PARENT_ROOT_AT: usize = SLOT_AT + 16;
 
+/// Where an `ExecutionPayloadBid` has the offset of `blob_kzg_commitments`.
+const BID_COMMITMENTS_AT: usize = 188;
+
 /// The slot and parent root of a block's SSZ; `None` for bytes without that layout.
 fn slot_and_parent(ssz: &[u8]) -> Option<(u64, Root)> {
     let offset = ssz.get(..4)?.try_into().ok().map(u32::from_le_bytes)?;
@@ -112,11 +115,30 @@ pub fn put<E: EthSpec>(
 /// fork gives wrong hashes or `None`.
 #[must_use]
 pub fn bid_hashes(ssz: &[u8]) -> Option<(Root, Root)> {
-    let offset = |at: usize| {
-        let bytes = ssz.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        usize::try_from(u32::from_le_bytes(bytes)).ok()
-    };
+    let (bid, _) = bid_at(ssz)?;
     let hash = |at: usize| ssz.get(at..at.checked_add(32)?)?.try_into().ok();
+    // `parent_block_hash`, `parent_block_root`, `block_hash`.
+    Some((hash(bid.checked_add(64)?)?, hash(bid)?))
+}
+
+/// Whether the bid in a Gloas signed block has blob commitments, read as [`bid_hashes`] does.
+#[must_use]
+pub fn bid_has_blobs(ssz: &[u8]) -> Option<bool> {
+    let (bid, end) = bid_at(ssz)?;
+    // The only list of the bid, so it ends with the bid.
+    let commitments = bid.checked_add(offset(ssz, bid.checked_add(BID_COMMITMENTS_AT)?)?)?;
+    Some(commitments < end)
+}
+
+/// The offset at `at` of `ssz`.
+fn offset(ssz: &[u8], at: usize) -> Option<usize> {
+    let bytes = ssz.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    usize::try_from(u32::from_le_bytes(bytes)).ok()
+}
+
+/// Where the bid in a Gloas signed block starts and ends.
+fn bid_at(ssz: &[u8]) -> Option<(usize, usize)> {
+    let offset = |at: usize| offset(ssz, at);
     // `slot`, `proposer_index`, two roots, then the offset of `body`: the last field.
     let message = offset(0)?;
     let body = message.checked_add(offset(message.checked_add(80)?)?)?;
@@ -125,9 +147,10 @@ pub fn bid_hashes(ssz: &[u8]) -> Option<(Root, Root)> {
     // size of the sync aggregate before it is one of the preset.
     let fixed = offset(body.checked_add(200)?)?;
     let signed = body.checked_add(offset(body.checked_add(fixed.checked_sub(12)?)?)?)?;
-    // `parent_block_hash`, `parent_block_root`, `block_hash`.
     let bid = signed.checked_add(offset(signed)?)?;
-    Some((hash(bid.checked_add(64)?)?, hash(bid)?))
+    // The bid is the last field of the signed bid, which ends where the next field of the body starts.
+    let end = body.checked_add(offset(body.checked_add(fixed.checked_sub(8)?)?)?)?;
+    Some((bid, end))
 }
 
 /// Fills `block_index` from the keys of every `blocks` row: the upgrade to schema 2, in the

@@ -78,10 +78,14 @@ message RequestBlocksByRangeResponse {
 //   the request names one peer, and the step on the wire is 1;
 // - each block's slot is in [start_slot, start_slot + count) and strictly above the previous;
 // - the context bytes are the fork digest of the epoch of the block's own slot;
-// - at most count chunks, and the answer's estimated size is at most 256 MiB.
-// A declared block length that does not fit one block share, or an answer past that byte budget,
+// - at most count chunks, and the wire bytes and the decoded blocks of the answer are at most
+//   192 MiB.
+// A declared block length that does not fit one block share, or an answer past that byte cap,
 // is not a fault of the peer. The stream ends with ERROR_CODE_RESOURCE_UNAVAILABLE, the detail
-// says it does not fit, and no chunk of that answer is given.
+// says it does not fit, and no chunk of that answer is given. The two have different details:
+// - an answer past the byte cap: the detail starts with exactly
+//   `the whole answer does not fit the byte cap`. An answer for fewer slots can fit;
+// - a block that does not fit its share: the detail starts with other text. Fewer slots do not help.
 // A short or empty answer is not an error: the blocks that came are given, and nothing follows.
 // Before the caller trusts a block, or imports it, it MUST check:
 // - the proposer signature;

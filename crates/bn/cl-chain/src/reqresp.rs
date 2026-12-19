@@ -12,10 +12,10 @@
 //! and `BlocksByRoot`: the requested blocks above it on any branch ([`unfinalized_blocks`]).
 //! Given the env and the views of a chain core ([`ReqRespServer::serving_envelopes`]), it serves
 //! `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` (`envelopes`).
-//! Node mode serves the last three from its chain core ([`ViewStatus`]), and has no column store yet
-//! ([`ReqRespServer::without_columns`]). Block answers and envelope answers have places and time limits
-//! ([`MAX_BLOCK_ANSWERS`], [`MAX_ENVELOPE_ANSWERS`]), and each answer ends at the stop
-//! ([`ReqRespServer::stopping`]).
+//! Node mode serves them from its chain core ([`ViewStatus`]), and the columns from the store of its column
+//! fetch ([`crate::da::fetch`]), on the chain of the core (below). The answers have places and time limits
+//! ([`MAX_COLUMN_ANSWERS`], [`MAX_BLOCK_ANSWERS`], [`MAX_ENVELOPE_ANSWERS`]), and each one ends at the
+//! stop ([`ReqRespServer::stopping`]).
 //! The other RPCs of the service are still stubs. [`crate::ChainStub::serving`] mounts it.
 //!
 //! # What is served
@@ -99,6 +99,23 @@
 //! whose parent is before the range. A pending link of a store no writer has migrated yet names
 //! no slot, so any slot below its block may be the missing one: a range starting below that
 //! block is `3: ResourceUnavailable`.
+//!
+//! # The chain of node mode
+//!
+//! The chain core knows which of its blocks have blobs in their bid, and which have that payload
+//! ([`ChainView::with_blobs`]). That chain begins at the finalized block, or at the anchor. From there on an
+//! answer does not read the links of the store:
+//!
+//! - it ends before the first block with blobs and its payload that the store does not hold, and with
+//!   nothing before it the range is `3: ResourceUnavailable`;
+//! - a range without such a block is an empty success, also while nothing is stored;
+//! - a block whose payload did not come ends no answer.
+//!
+//! The Status claims no slot at or below a block that the node lacks, or a block with blobs that lacks a
+//! custody column, also if the payload of that block did not come ([`ChainView::promised_from`]). Only the
+//! head can lack its columns while its payload can still come: a Status always has the slot of its head. When
+//! finality passes such a block, the contiguous-from slot of the store rises past it, so a restart forgets
+//! nothing. Where the store notes a gap by itself, the claim can be smaller than what the node has.
 //!
 //! # Order and completeness
 //!
@@ -215,6 +232,12 @@ pub const MAX_CALLER_ENVELOPE_ANSWERS: usize = MAX_UNSENT_ANSWERS / 2;
 /// it has read or dropped the answer, so it leaves 16 blocks at most, 160 MiB in all. It is the only
 /// caller in the method ACL and can have all the places: a second caller needs a share of its own.
 pub const MAX_BLOCK_ANSWERS: usize = 16;
+
+/// Column answers at once: 8, the column lookups of cl-p2p
+/// (`cl_p2p::rpc::limits::DEFAULT_MAX_COLUMN_ANSWERS`). They have the limits of the block answers, in
+/// places of their own. An answer has at most [`DEFAULT_MAX_RESPONSE_BYTES`], or one block. cl-p2p is
+/// the only caller in the method ACL here too, and can have all the unsent places.
+pub const MAX_COLUMN_ANSWERS: usize = 8;
 
 /// How long one read may run \[est\]: 2 s, cl-p2p's `COLUMN_LOOKUP_TIMEOUT`, after which the
 /// caller has given up.
@@ -486,6 +509,23 @@ fn one_chain(blocks: &[ReadBlock]) -> Vec<usize> {
     chain
 }
 
+/// The slot of the first of `blocks` that has no column in the store.
+fn first_unheld(
+    snapshot: &Snapshot<'_>,
+    blocks: impl Iterator<Item = (Slot, Root)>,
+    deadline: Option<Instant>,
+) -> Result<Option<Slot>, Refusal> {
+    for (slot, root) in blocks {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Refusal::Store("the read ran past its deadline".into()));
+        }
+        if snapshot.slot_of(&root)?.is_none() {
+            return Ok(Some(slot));
+        }
+    }
+    Ok(None)
+}
+
 /// `DataColumnSidecarsByRange` v1 from `reader` (see the module docs).
 ///
 /// # Errors
@@ -519,15 +559,26 @@ pub fn columns_by_range(
     let end = start_slot.saturating_add(count).min(last.saturating_add(1));
     // A blob-carrying block the store lacks though a stored block waits for it: the answer
     // ends before it, and with nothing before it the range is unavailable.
-    let missing = snapshot.first_pending_target(start_slot, end, view.deadline)?;
+    let chain = view.chain.as_deref();
+    let blobs = chain.and_then(|chain| chain.blobs_from(start_slot));
+    // Every block that must have columns, if the chain knows them: then no link of the store counts.
+    let blobs: Option<Vec<_>> =
+        blobs.map(|blobs| blobs.take_while(|(slot, _)| *slot < end).collect());
+    let missing = match &blobs {
+        Some(blobs) => first_unheld(snapshot, blobs.iter().copied(), view.deadline)?,
+        None => snapshot.first_pending_target(start_slot, end, view.deadline)?,
+    };
     let read = snapshot.columns_in_range(
         start_slot,
         missing.unwrap_or(end),
         |i| wanted.contains(&i),
         view.range_budget(),
     )?;
-    let finalized = snapshot.finalized_slot()?;
-    let (mut blocks, unknown) = on_the_chain(&read.blocks, finalized, view.chain.as_deref());
+    let finalized = match &blobs {
+        Some(_) => None,
+        None => snapshot.finalized_slot()?,
+    };
+    let (mut blocks, unknown) = on_the_chain(&read.blocks, finalized, chain);
     for column in read.columns {
         if let Some(b) = blocks
             .iter_mut()
@@ -536,7 +587,10 @@ pub fn columns_by_range(
             b.columns.push(column);
         }
     }
-    let chain = one_chain(&blocks);
+    let chain = match &blobs {
+        Some(_) => (0..blocks.len()).collect(),
+        None => one_chain(&blocks),
+    };
     let Some(&first) = chain.first() else {
         return match (blocks.is_empty(), unknown, missing) {
             (true, Some(why), _) => Err(Refusal::Unavailable(why)),
@@ -556,7 +610,7 @@ pub fn columns_by_range(
         BlockLink::Gap => blocks[first].slot > start_slot,
         BlockLink::Start => false,
     };
-    if unservable_start {
+    if blobs.is_none() && unservable_start {
         return Err(Refusal::Unavailable(format!(
             "a block before slot {} in the range lacks requested columns",
             blocks[first].slot
@@ -584,6 +638,11 @@ pub fn columns_by_range(
             break;
         }
         if block.columns.len() != wanted.len() {
+            let at = (block.slot, block.root);
+            if blobs.as_ref().is_some_and(|blobs| !blobs.contains(&at)) {
+                // Its payload did not come.
+                continue;
+            }
             ended = Some(format!(
                 "the block at slot {} lacks requested columns",
                 block.slot
@@ -599,14 +658,12 @@ pub fn columns_by_range(
     }
     // The chain holds a blob-carrying block: an empty answer would claim it holds none.
     if served.is_empty() {
-        return Err(Refusal::Unavailable(ended.or(unknown).unwrap_or_else(
-            || {
-                format!(
-                    "the budget cut the first block, at slot {}",
-                    blocks[first].slot
-                )
-            },
-        )));
+        let missing = missing.map(|slot| format!("the block at slot {slot} is not held"));
+        let cut = read.cut;
+        let cut = cut.map(|(slot, _)| format!("the budget cut the first block, at slot {slot}"));
+        if let Some(why) = ended.or(unknown).or(cut).or(missing) {
+            return Err(Refusal::Unavailable(why));
+        }
     }
     Ok(served)
 }
@@ -761,6 +818,29 @@ impl ColumnStore for ColumnReader {
     }
 }
 
+/// The first stored slot of `reader` and its contiguous-from slot, both as low as `chain` proves: if it
+/// knows its blocks with blobs, the store has no gap where each of them is held.
+fn known_range(
+    reader: &Snapshot<'_>,
+    chain: Option<&ChainView>,
+) -> Result<(Option<Slot>, Option<Slot>), Refusal> {
+    let (first, contiguous) = (reader.first_stored_slot()?, reader.contiguous_from()?);
+    let floor = chain.map_or(0, ChainView::floor);
+    let Some(blobs) = chain.and_then(|chain| chain.blobs_from(floor)) else {
+        return Ok((first, contiguous));
+    };
+    let first = first.map_or(floor, |slot| slot.min(floor));
+    let contiguous = match contiguous {
+        Some(slot) if slot > floor => {
+            let below = blobs.rev().skip_while(|(blob, _)| *blob >= slot);
+            let unheld = first_unheld(reader, below, None)?;
+            Some(unheld.map_or(floor, |slot| slot.saturating_add(1)))
+        }
+        contiguous => contiguous,
+    };
+    Ok((Some(first), contiguous))
+}
+
 /// The custody columns served from one store (see the module docs).
 pub struct ColumnServer {
     store: Arc<dyn ColumnStore>,
@@ -824,11 +904,12 @@ impl ColumnServer {
             Some(record) => {
                 let custody = das::custody_columns(self.node_id, record.cgc)
                     .map_err(|e| Refusal::Store(format!("custody: {e:?}")))?;
+                let (first, contiguous) = known_range(reader, chain.as_deref())?;
                 let floor = earliest_servable_slot(
-                    reader.first_stored_slot()?,
+                    first,
                     reader.retained_from()?,
                     record.cgc_set_slot,
-                    reader.contiguous_from()?,
+                    contiguous,
                 );
                 // The floor slot is not claimed while a stored block there lacks a custody column.
                 let earliest = claim_from(floor, reader.incomplete_slot()?);
@@ -865,7 +946,8 @@ impl ColumnServer {
 
     /// The Status `earliest_available_slot`: [`status_claim`] of
     /// [`Self::earliest_available_slot`] and the highest incomplete slot, so it is never at or
-    /// below a stored block that lacks a custody column. The known-chain raise is already in
+    /// below a stored block that lacks a custody column, or a block of
+    /// [`ChainView::promised_from`] that is not stored. The known-chain raise is already in
     /// that serving floor, and this claim is applied after it. Before anything is stored, the
     /// higher of `cgc_set_slot` and the retained-from slot. Never below what
     /// [`columns_by_range`] serves from, so a peer asking from the Status slot is never refused
@@ -880,7 +962,11 @@ impl ColumnServer {
         let view = self.view_in(&snapshot).map_err(|e| e.to_string())?;
         let incomplete = snapshot.incomplete_slot().map_err(|e| e.to_string())?;
         if let Some(earliest) = status_claim(view.earliest, incomplete) {
-            return Ok(earliest);
+            let chain = view.chain.as_deref();
+            let blobs = chain.and_then(|c| c.promised_from(earliest.max(c.floor())));
+            let unheld = blobs.map(|blobs| first_unheld(&snapshot, blobs.rev(), None));
+            let unheld = unheld.transpose().map_err(|e| e.to_string())?.flatten();
+            return Ok(unheld.map_or(earliest, |slot| slot.saturating_add(1)));
         }
         let record = snapshot
             .custody()
@@ -1019,8 +1105,8 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
 }
 
 /// `ethswarm.chain.v1.ReqRespService` with the column RPCs served from a [`ColumnServer`]
-/// (`ERROR_CODE_RESOURCE_UNAVAILABLE` without one: [`Self::without_columns`]),
-/// `GetStatus` from a [`ChainStatus`] once it is given one ([`Self::serving_status`]),
+/// under [`MAX_COLUMN_ANSWERS`] places, `GetStatus` from a [`ChainStatus`] once it is given one
+/// ([`Self::serving_status`]),
 /// `BlocksByRange` and `BlocksByRoot` from a [`BlockStore`] once it is given one
 /// ([`Self::serving_blocks`]), `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` of a chain core
 /// ([`Self::serving_envelopes`]), and
@@ -1028,11 +1114,13 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
 #[derive(Clone)]
 pub struct ReqRespServer {
     link: Link,
-    columns: Option<Arc<ColumnServer>>,
+    columns: Arc<ColumnServer>,
     reads: Arc<Semaphore>,
     status: Option<Arc<dyn ChainStatus>>,
     blocks: Option<Arc<dyn BlockStore>>,
     envelopes: Option<(Arc<dyn BlockStore>, ChainViews)>,
+    /// The places of the column answers ([`MAX_COLUMN_ANSWERS`]).
+    column_answers: AnswerPlaces,
     /// The places of the envelope answers ([`MAX_ENVELOPE_ANSWERS`], [`MAX_CALLER_ENVELOPE_ANSWERS`]).
     answers: AnswerPlaces,
     /// The places of the block answers ([`MAX_BLOCK_ANSWERS`]).
@@ -1059,19 +1147,9 @@ impl ReqRespServer {
         Self::with_max_reads(link, columns, DEFAULT_MAX_READS)
     }
 
-    /// [`Self::new`] for a node that stores no column: each column call is refused.
-    #[must_use]
-    pub fn without_columns(link: Link) -> Self {
-        Self::build(link, None, DEFAULT_MAX_READS)
-    }
-
     /// [`Self::new`] with at most `max_reads` reads at once.
     #[must_use]
     pub fn with_max_reads(link: Link, columns: Arc<ColumnServer>, max_reads: usize) -> Self {
-        Self::build(link, Some(columns), max_reads)
-    }
-
-    fn build(link: Link, columns: Option<Arc<ColumnServer>>, max_reads: usize) -> Self {
         Self {
             link,
             columns,
@@ -1079,6 +1157,7 @@ impl ReqRespServer {
             status: None,
             blocks: None,
             envelopes: None,
+            column_answers: AnswerPlaces::new(MAX_COLUMN_ANSWERS, MAX_UNSENT_ANSWERS),
             answers: AnswerPlaces::new(MAX_ENVELOPE_ANSWERS, MAX_CALLER_ENVELOPE_ANSWERS),
             block_answers: AnswerPlaces::new(MAX_BLOCK_ANSWERS, MAX_BLOCK_ANSWERS),
             stop: None,
@@ -1124,27 +1203,9 @@ impl ReqRespServer {
     }
 
     /// Checks the in-line hello, reads the answer off the async runtime under a read place and
-    /// [`READ_DEADLINE`], and streams our hello, then one chunk per envelope (sidecar or block),
-    /// then the refusal if there is one.
-    async fn stream<R, B>(
-        &self,
-        hello: Option<&common::Hello>,
-        read: impl FnOnce(Instant) -> Result<Vec<Envelope>, Refusal> + Send + 'static,
-        body: fn(pb::ResponseChunk) -> B,
-    ) -> Result<Response<StubStream<R>>, Status>
-    where
-        R: OutFrame<Body = B> + Send + 'static,
-        B: Send + 'static,
-    {
-        let read = move |by| Ok((read(by)?, None));
-        let frames = self.frames(hello, read, body).await?;
-        Ok(Response::new(
-            self.until_stop(Box::pin(tokio_stream::iter(frames))),
-        ))
-    }
-
-    /// [`Self::stream`] with a last body if `read` gives one, under `place` until the stream ends, and
-    /// with the time limits of [`bounded`]. Without a place the call is refused, unread.
+    /// [`READ_DEADLINE`], and streams our hello, then one chunk per envelope (sidecar, block or payload
+    /// envelope), then the last body if `read` gives one, or the refusal. It holds `place` until the
+    /// stream ends, and has the time limits of [`bounded`]. Without a place the call is refused, unread.
     async fn bounded_stream<R, B>(
         &self,
         place: Option<AnswerPlace>,
@@ -1245,11 +1306,6 @@ impl<T> Stream for UntilStop<T> {
             None => Poll::Ready(None),
         }
     }
-}
-
-/// The refusal of a column call to a server without a column store.
-fn no_columns() -> Refusal {
-    Refusal::Unavailable("no column store".into())
 }
 
 /// The roots of a chain.v1 by-root request; one that is not 32 bytes is invalid.
@@ -1433,15 +1489,16 @@ impl ReqRespService for ReqRespServer {
         &self,
         request: Request<pb::DataColumnsByRangeRequest>,
     ) -> Result<Response<Self::DataColumnsByRangeStream>, Status> {
+        let place = self.column_answers.try_take(peer_uid(request.extensions()));
         let request = request.into_inner();
         let (start, count, wanted) = (request.start_slot, request.count, request.columns);
-        let columns = self.columns.clone();
-        self.stream(
+        let columns = Arc::clone(&self.columns);
+        self.bounded_stream(
+            place,
             request.hello.as_ref(),
             move |deadline| {
-                let columns = columns.ok_or_else(no_columns)?;
                 let served = columns.by_range(start, count, &wanted, Some(deadline))?;
-                columns.envelopes(served)
+                Ok((columns.envelopes(served)?, None))
             },
             |item| pb::DataColumnsByRangeResponseBody { item: Some(item) },
         )
@@ -1454,14 +1511,16 @@ impl ReqRespService for ReqRespServer {
         &self,
         request: Request<pb::DataColumnsByRootRequest>,
     ) -> Result<Response<Self::DataColumnsByRootStream>, Status> {
+        let place = self.column_answers.try_take(peer_uid(request.extensions()));
         let request = request.into_inner();
         let ids = identifiers(&request);
-        let columns = self.columns.clone();
-        self.stream(
+        let columns = Arc::clone(&self.columns);
+        self.bounded_stream(
+            place,
             request.hello.as_ref(),
             move |deadline| {
-                let (ids, columns) = (ids?, columns.ok_or_else(no_columns)?);
-                columns.envelopes(columns.by_root(&ids, Some(deadline))?)
+                let served = columns.by_root(&ids?, Some(deadline))?;
+                Ok((columns.envelopes(served)?, None))
             },
             |item| pb::DataColumnsByRootResponseBody { item: Some(item) },
         )

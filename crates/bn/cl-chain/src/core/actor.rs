@@ -432,6 +432,9 @@
 //!   weight of the equivocating validators from the store. The head moves with the next head of
 //!   the core, at the latest at the next slot start.
 //!
+//! The check of a data column gives the commitments of the bid of its block, for the KZG proofs that
+//! cl-verify checks. Its commit has no effect on fork choice: the column goes to the column fetch.
+//!
 //! The check of an aggregate or of a single attestation reads the committees of its target. The
 //! core keeps those of the epochs of its head, and a blocking thread of the runtime makes them,
 //! never the core thread (`core/committees.rs`). A vote whose committees are not there is IGNORE.
@@ -476,7 +479,9 @@ use super::clock::steady;
 use super::committees::{Committees, For};
 use super::da_metrics::DaMetrics;
 use super::envelope::{record, EnvelopeHooks};
-use super::gossip::{missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart};
+use super::gossip::{
+    check_column, missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart,
+};
 use super::park::{Admit, EnvelopePark, Kept, Wait, MAX_PARKED_BYTES};
 use super::publish::{Publisher, Turn};
 use super::seen::Refused;
@@ -509,9 +514,12 @@ use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
 use consensus_types::gloas::{
-    BeaconState, Checkpoint, ExecutionPayloadBid, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+    BeaconState, Checkpoint, DataColumnSidecar, ExecutionPayloadBid, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope,
 };
-use consensus_types::primitives::{BLSPubkey, Epoch, Hash32, Root, Slot, ValidatorIndex};
+use consensus_types::primitives::{
+    BLSPubkey, Epoch, Hash32, KZGCommitment, Root, Slot, ValidatorIndex,
+};
 use consensus_types::signing::{
     SignatureSet, SignerRef, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
 };
@@ -770,6 +778,15 @@ enum GossipWork<E: Preset> {
         envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
         /// Filled with the verify.v1 sets of the post-state. One request, one mutex.
         wire: Arc<Mutex<Vec<BlsSet>>>,
+    },
+    /// The checks of a data column but the one of its KZG proofs.
+    Column {
+        /// The column.
+        sidecar: Arc<DataColumnSidecar<E>>,
+        /// The subnet that it came on.
+        subnet_id: u64,
+        /// Filled with the commitments of the bid, if the proofs are all that is left to check.
+        commitments: Arc<Mutex<Vec<KZGCommitment>>>,
     },
     /// Park or queue an envelope whose signature is VALID. `Seen` changes only when it is kept.
     Admit {
@@ -1104,6 +1121,24 @@ impl<E: Preset> CoreSender<E> {
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
         let work = GossipWork::Envelope { envelope, wire };
         submit_gossip(&self.block, work, deadline, Some(place))
+    }
+
+    /// Queues the gossip checks of `sidecar`, which came on subnet `subnet_id`, but the one of its KZG
+    /// proofs. If the answer is Pending, the core wrote the commitments of the bid into `commitments` before
+    /// it. Waits for a place until `deadline`.
+    pub(crate) async fn check_gossip_column(
+        &self,
+        sidecar: Arc<DataColumnSidecar<E>>,
+        subnet_id: u64,
+        commitments: Arc<Mutex<Vec<KZGCommitment>>>,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+        let work = GossipWork::Column {
+            sidecar,
+            subnet_id,
+            commitments,
+        };
+        wait_gossip(&self.gossip, work, deadline, None).await
     }
 
     /// Queues the park or the import of `envelope`, whose signature is VALID. `place` is that of
@@ -2318,6 +2353,17 @@ impl<E: Preset> ChainCore<E> {
                     Ok(verdict)
                 }
                 GossipWork::Envelope { envelope, wire } => self.check_envelope(&envelope, &wire),
+                GossipWork::Column {
+                    sidecar,
+                    subnet_id,
+                    commitments,
+                } => Ok(check_column(
+                    seen,
+                    &view,
+                    &sidecar,
+                    (now_ms, subnet_id),
+                    &commitments,
+                )),
                 GossipWork::Admit { seen_key, envelope } => self.admit_envelope(seen_key, envelope),
             }
         };

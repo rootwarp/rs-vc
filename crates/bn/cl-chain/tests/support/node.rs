@@ -289,7 +289,7 @@ const INFINITY: [u8; 48] = {
 };
 
 /// The column `index` of `block`, which has one zero blob.
-fn zero_column(block: &Block, index: u64) -> DataColumnSidecar<Minimal> {
+pub fn zero_column(block: &Block, index: u64) -> DataColumnSidecar<Minimal> {
     DataColumnSidecar {
         index,
         column: vec![vec![0; 2048].try_into().unwrap()].try_into().unwrap(),
@@ -710,11 +710,40 @@ impl Validate {
         payload_type: PayloadType,
         ssz: Vec<u8>,
     ) -> (Verdict, String) {
+        let payload = wire(&self.link, payload_type, slot, self.seq + 1, ssz);
+        self.ask(topic, 0, payload).await
+    }
+
+    /// The verdict and the reason of `sidecar`, on its subnet. A late verdict is IGNORE, so it asks again
+    /// for a time.
+    pub async fn column(&mut self, sidecar: &DataColumnSidecar<Minimal>) -> (Verdict, String) {
+        let by = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let (kind, ssz) = (PayloadType::DataColumnSidecar, sidecar.as_ssz_bytes());
+            let payload = wire(&self.link, kind, sidecar.slot, self.seq + 1, ssz);
+            let subnet = u32::try_from(sidecar.index).unwrap();
+            let told = self
+                .ask(pb::Topic::DataColumnSidecar, subnet, payload)
+                .await;
+            if told.0 != Verdict::Ignore || tokio::time::Instant::now() > by {
+                return told;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn ask(
+        &mut self,
+        topic: pb::Topic,
+        subnet_id: u32,
+        payload: Envelope,
+    ) -> (Verdict, String) {
         self.seq += 1;
         let message = pb::GossipMessage {
             message_id: vec![u8::try_from(self.seq).unwrap(); 20],
             topic: topic as i32,
-            payload: Some(wire(&self.link, payload_type, slot, self.seq, ssz)),
+            subnet_id,
+            payload: Some(payload),
             received_unix_ms: u64::try_from(system_ms()).unwrap(),
             ..Default::default()
         };
@@ -854,6 +883,40 @@ pub async fn served(channel: &Channel, network: &Net, root: Root) -> [Rows; 5] {
         served!(
             client.data_columns_by_range(columns),
             data_columns_by_range_response
+        ),
+    ]
+}
+
+/// The columns `columns` that the node serves: by range of slots 0 to 2, and by root of the block `root`.
+pub async fn columns_served(
+    channel: &Channel,
+    network: &Net,
+    root: Root,
+    columns: &[u64],
+) -> [Rows; 2] {
+    let mut client = ReqRespServiceClient::new(channel.clone());
+    let hello = Some(network.link().local());
+    let by_range = pb::DataColumnsByRangeRequest {
+        start_slot: 0,
+        count: 3,
+        columns: columns.to_vec(),
+        hello: hello.clone(),
+    };
+    let by_root = pb::DataColumnsByRootRequest {
+        ids: vec![pb::DataColumnsByRootIdentifier {
+            block_root: root.to_vec(),
+            columns: columns.to_vec(),
+        }],
+        hello,
+    };
+    [
+        served!(
+            client.data_columns_by_range(by_range),
+            data_columns_by_range_response
+        ),
+        served!(
+            client.data_columns_by_root(by_root),
+            data_columns_by_root_response
         ),
     ]
 }

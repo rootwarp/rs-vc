@@ -34,6 +34,19 @@
 //! - The columns before `data_column_serve_range` leave.
 //!
 //! A step that fails is a warning, and is done again at the next view.
+//!
+//! # What is served
+//!
+//! [`Follower`] tells the column server the chain of the head ([`ChainView`]), which of its blocks have blobs
+//! in their bid, and which have that payload. It reads the blocks from the store env, where the core puts them before it tells
+//! their view. A block has its payload on the chain if the next block builds on it, and the head block if its
+//! node is FULL. The record begins at the last block that is final in the column store, or at the anchor, and
+//! has at most [`MAX_CANON_BLOCKS`] blocks. If a read fails the chain is unknown until the next view, and the
+//! server gives no block above finality.
+//!
+//! [`Claim`] is the slot of our Status. It covers no slot for which the node lacks a block or a custody column
+//! ([`crate::reqresp`]). While the chain of the head is not followed yet, it covers the head only. The
+//! pruner writes the slot into the store when finality passes it.
 
 use crate::core::publish::ChainViews;
 use crate::da::custody::{Advertise, Custody, CustodyStore};
@@ -41,8 +54,10 @@ use crate::da::fetch::{ColumnFetch, Fetcher, GossipWait, Inputs, Window};
 use crate::da::sampling::sampling_columns;
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
+use crate::persist::durable::PayloadStatus;
 use crate::probe::service::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor, NoEnr};
-use crate::reqresp::{ServeClock, WallClock};
+use crate::probe::{Canonical, CanonicalChain, ChainView, ServedColumns, MAX_CANON_BLOCKS};
+use crate::reqresp::{ColumnServer, ServeClock, WallClock};
 use crate::verify::client::KzgClient;
 use cl_chain_columns::{
     BlockRoot, ColumnWriter, CustodyRecord, Error as ColumnError, WriterOptions,
@@ -50,7 +65,7 @@ use cl_chain_columns::{
 use consensus_types::primitives::{Epoch, Root, Slot, U256};
 use consensus_types::ForkSchedule;
 use state_transition::Preset;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -261,12 +276,7 @@ impl Pruner {
 
     fn prune(&self, (finality, keep_from): Work) -> Result<(), Failure> {
         if let Some((slot, root)) = finality {
-            let pruned = self.writer.reader().finalized_slot()?;
-            let from = pruned.map_or(0, |slot| slot.saturating_add(1));
-            if from <= slot {
-                let (chain, known_from) = chain_down_to(&self.env.begin_ro_txn()?, root, from)?;
-                self.writer.finalize(slot, &chain, known_from)?;
-            }
+            finalize(&self.writer, &self.env, slot, root)?;
         }
         if let Some(from) = keep_from {
             self.writer.prune_before(from)?;
@@ -275,24 +285,190 @@ impl Pruner {
     }
 }
 
-/// The blocks from `root` down to slot `low`, and the first slot from which they are the whole chain:
-/// `low`, or the slot of the lowest block if the one before it is not stored.
+type ChainDown = (HashSet<BlockRoot>, Slot, Vec<(Slot, BlockRoot)>);
+
+/// Finality at `slot`, with the chain of the block `root` in `env`. The claim of `writer` rises past the last
+/// block of that chain that the node lacks, or whose columns it lacks.
+fn finalize(writer: &ColumnWriter, env: &WriterEnv, slot: Slot, root: Root) -> Result<(), Failure> {
+    let pruned = writer.reader().finalized_slot()?;
+    let from = pruned.map_or(0, |slot| slot.saturating_add(1));
+    if from > slot {
+        return Ok(());
+    }
+    let (chain, known_from, blobs) = chain_down_to(&env.begin_ro_txn()?, root, from)?;
+    let mut held_from = if known_from > from { known_from } else { 0 };
+    let held = writer.reader().snapshot()?;
+    // Newest first.
+    for (slot, root) in blobs {
+        if held.slot_of(&root)?.is_none() {
+            held_from = held_from.max(slot.saturating_add(1));
+            break;
+        }
+    }
+    drop(held);
+    let held_from = held_from.min(slot.saturating_add(1));
+    writer.finalize_held(slot, &chain, known_from, held_from)?;
+    Ok(())
+}
+
+/// The blocks from `root` down to slot `low`, the first slot from which they are the whole chain, and those
+/// that can have blobs in their bid, newest first. That slot is `low`, or the slot of the lowest block if
+/// the one before it is not stored.
 fn chain_down_to(
     txn: &impl ReadTxn,
     root: Root,
     low: Slot,
-) -> Result<(HashSet<BlockRoot>, Slot), store_schema::Error> {
-    let (mut chain, mut known_from) = (HashSet::new(), Slot::MAX);
-    blocks::walk(txn, root.0, 0, |slot, root, _| {
+) -> Result<ChainDown, store_schema::Error> {
+    let (mut chain, mut known_from, mut blobs) = (HashSet::new(), Slot::MAX, Vec::new());
+    blocks::walk(txn, root.0, 0, |slot, root, ssz| {
         if slot < low {
             known_from = low;
             return Ok::<_, store_schema::Error>(ControlFlow::Break(()));
         }
         chain.insert(root);
+        if blocks::bid_has_blobs(ssz) != Some(false) {
+            blobs.push((slot, root));
+        }
         known_from = slot;
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok((chain, known_from))
+    Ok((chain, known_from, blobs))
+}
+
+/// A block of the chain of the head.
+#[derive(Clone, Copy)]
+struct OnChain {
+    root: BlockRoot,
+    has_blobs: bool,
+    /// `block_hash` and `parent_block_hash` of its bid.
+    payload: [u8; 32],
+    builds_on: [u8; 32],
+}
+
+/// The chain of the head by slot.
+type Record = BTreeMap<Slot, OnChain>;
+
+/// Tells the column server the chain of the core (see the module docs).
+pub(super) struct Follower {
+    pub env: Arc<WriterEnv>,
+    pub writer: Arc<ColumnWriter>,
+    pub chain: Arc<CanonicalChain>,
+    /// The first slot of Gloas: a block before it has no bid.
+    pub gloas_from: Slot,
+}
+
+impl Follower {
+    /// Runs until the core ends.
+    pub(super) async fn run(self, mut views: ChainViews) {
+        let follower = Arc::new(self);
+        let mut record = Record::new();
+        loop {
+            let head = views.borrow_and_update().as_ref().map(|view| {
+                let head = &view.head;
+                (head.block_root, head.payload_status == PayloadStatus::Full)
+            });
+            if let Some(head) = head {
+                let (this, old) = (Arc::clone(&follower), std::mem::take(&mut record));
+                let followed = tokio::task::spawn_blocking(move || this.follow(old, head)).await;
+                let view = match followed.unwrap_or_else(|e| Err(e.into())) {
+                    Ok((new, view)) => {
+                        record = new;
+                        Some(view)
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "the chain of the columns is unknown");
+                        None
+                    }
+                };
+                follower.chain.set(view);
+            }
+            if views.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// `record` moved to the chain of `head`, whose node is FULL or not, and its view. It walks down from
+    /// `head` until a block of `record`.
+    fn follow(
+        &self,
+        mut record: Record,
+        (head, is_full): (Root, bool),
+    ) -> Result<(Record, ChainView), Failure> {
+        let finalized = self.writer.reader().finalized_slot()?;
+        let (mut new, mut met) = (Record::new(), None);
+        let txn = self.env.begin_ro_txn()?;
+        blocks::walk(&txn, head.0, self.gloas_from, |slot, root, ssz| {
+            if record.get(&slot).is_some_and(|block| block.root == root) {
+                met = Some(slot);
+                return Ok::<_, Failure>(ControlFlow::Break(()));
+            }
+            let bid = blocks::bid_hashes(ssz).zip(blocks::bid_has_blobs(ssz));
+            let ((payload, builds_on), has_blobs) = bid.ok_or("a stored block has no bid")?;
+            let block = OnChain {
+                root,
+                has_blobs,
+                payload,
+                builds_on,
+            };
+            new.insert(slot, block);
+            let is_last = finalized.is_some_and(|f| slot <= f) || new.len() == MAX_CANON_BLOCKS;
+            Ok(if is_last {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        record.retain(|slot, _| met.is_some_and(|met| *slot <= met));
+        record.append(&mut new);
+        let last_final = finalized.and_then(|f| record.range(..=f).next_back());
+        if let Some(first) = last_final.map(|(slot, _)| *slot) {
+            record = record.split_off(&first);
+        }
+        while record.len() > MAX_CANON_BLOCKS {
+            record.pop_first();
+        }
+
+        let mut blobs = Vec::new();
+        let mut builds_on: Option<[u8; 32]> = None;
+        for (slot, block) in record.iter().rev() {
+            let is_full = builds_on.map_or(is_full, |hash| hash == block.payload);
+            if block.has_blobs {
+                blobs.push((*slot, block.root, is_full));
+            }
+            builds_on = Some(block.builds_on);
+        }
+        let view = ChainView::new(record.iter().map(|(slot, block)| (*slot, block.root)));
+        let view = view.ok_or("the store has no block of the head")?;
+        Ok((record, view.with_blobs(blobs)))
+    }
+}
+
+/// What our Status says of the columns (see the module docs).
+pub(super) struct Claim {
+    pub served: Arc<ColumnServer>,
+    pub chain: Arc<CanonicalChain>,
+    pub views: ChainViews,
+}
+
+impl ServedColumns for Claim {
+    fn status_floor(&self) -> Result<Slot, String> {
+        let head = self.views.borrow().as_ref().map(|view| {
+            let head = &view.head;
+            (head.slot, head.block_root.0)
+        });
+        let is_followed = head
+            .zip(self.chain.view())
+            .is_some_and(|((slot, root), chain)| {
+                chain.head_slot() == slot && chain.status(slot, &root) == Canonical::Yes
+            });
+        if is_followed {
+            self.served.status_floor()
+        } else {
+            // The Status takes the slot of its head.
+            Ok(Slot::MAX)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -339,14 +515,104 @@ mod tests {
         assert_eq!(window(At(None))(), 0);
     }
 
+    /// Gloas from epoch 4 on, at slot 32.
+    fn schedule() -> ForkSchedule {
+        let fork = |version, epoch| ScheduledFork { version, epoch };
+        ForkSchedule::new(fork([6, 0, 0, 1], 0), fork([7, 0, 0, 1], 4)).unwrap()
+    }
+
+    /// A block has its payload on the chain if the next one builds on it, and the head by its status. After
+    /// a re-org the record is the same as a new one. It begins at the last final block.
+    #[test]
+    fn the_follower_tells_the_payloads_with_blobs_of_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_writer(&dir.path().join("store")).unwrap();
+        let schedule = schedule();
+        let txn = txn::begin(&env).unwrap();
+        let put = |slot, parent: Root, payload: u8, builds_on: u8, blobs: usize| {
+            let mut block = gloas_block::<Minimal>(slot);
+            block.message.parent_root = parent;
+            let bid = &mut block.message.body.signed_execution_payload_bid.message;
+            bid.block_hash = [payload; 32].into();
+            bid.parent_block_hash = [builds_on; 32].into();
+            bid.blob_kzg_commitments = vec![[7; 48]; blobs].try_into().unwrap();
+            let root = block.message.tree_hash_root();
+            blocks::put::<Minimal>(&txn, &schedule, &block.as_ssz_bytes()).unwrap();
+            root
+        };
+        let anchor = put(33, Root::repeat_byte(1), 1, 0, 0);
+        let first = put(34, anchor, 2, 1, 1);
+        let fork = put(35, first, 3, 2, 2);
+        let on_empty = put(36, fork, 4, 2, 1);
+        let on_full = put(37, fork, 5, 3, 0);
+        let stamp = Stamp {
+            head_seq: 1,
+            head_root: on_full.0,
+            head_slot: 37,
+            finalized_root: anchor.0,
+            finalized_slot: 33,
+        };
+        txn::commit(txn, Update::New(stamp)).unwrap();
+        let writer = Arc::new(ColumnWriter::open_seeded(dir.path().join(COLUMNS_DIR)).unwrap());
+        let follower = Follower {
+            env: Arc::new(env),
+            writer: Arc::clone(&writer),
+            chain: Arc::default(),
+            gloas_from: 32,
+        };
+        let blobs = |view: &ChainView| -> Vec<(Slot, Root)> {
+            let blobs = view.blobs_from(view.floor()).unwrap();
+            blobs.map(|(slot, root)| (slot, root.into())).collect()
+        };
+        let promised = |view: &ChainView| -> Vec<Slot> {
+            let promised = view.promised_from(view.floor()).unwrap();
+            promised.map(|(slot, _)| slot).collect()
+        };
+
+        let (record, view) = follower.follow(Record::new(), (on_empty, false)).unwrap();
+        assert_eq!((view.floor(), record.len()), (33, 4));
+        assert_eq!(blobs(&view), [(34, first)]);
+        assert_eq!(
+            promised(&view),
+            [34, 35],
+            "not the head without its payload"
+        );
+        let (record, view) = follower.follow(record, (on_empty, true)).unwrap();
+        assert_eq!(blobs(&view), [(34, first), (36, on_empty)]);
+        assert_eq!(promised(&view), [34, 35, 36]);
+        let (record, view) = follower.follow(record, (on_full, true)).unwrap();
+        let slots: Vec<Slot> = record.keys().copied().collect();
+        assert_eq!(slots, [33, 34, 35, 37]);
+        assert_eq!(blobs(&view), [(34, first), (35, fork)]);
+
+        // The block at 34 has its columns, and the one at 35 does not.
+        let column = cl_chain_columns::Column {
+            index: 1,
+            ssz: &[7],
+        };
+        let link = cl_chain_columns::BlockLink::Start;
+        (writer.write_block_columns(34, &first.0, link, &[column])).unwrap();
+        finalize(&writer, &follower.env, 34, first).unwrap();
+        // The chain begins at the anchor.
+        assert_eq!(writer.reader().contiguous_from().unwrap(), Some(33));
+        finalize(&writer, &follower.env, 36, fork).unwrap();
+        assert_eq!(writer.reader().contiguous_from().unwrap(), Some(36));
+        for old in [record, Record::new()] {
+            let (record, view) = follower.follow(old, (on_full, true)).unwrap();
+            assert_eq!((view.floor(), record.len()), (35, 2));
+            assert_eq!(blobs(&view), [(35, fork)]);
+        }
+        let unknown = follower.follow(Record::new(), (Root::repeat_byte(9), true));
+        assert!(unknown.is_err(), "the head is not in the store");
+    }
+
     /// Finality removes the columns off the finalized chain, and the serve range those before it. The
     /// columns above finality stay.
     #[test]
     fn the_pruner_keeps_the_finalized_chain() {
         let dir = tempfile::tempdir().unwrap();
         let env = test_writer(&dir.path().join("store")).unwrap();
-        let fork = |version, epoch| ScheduledFork { version, epoch };
-        let schedule = ForkSchedule::new(fork([6, 0, 0, 1], 0), fork([7, 0, 0, 1], 4)).unwrap();
+        let schedule = schedule();
         let txn = txn::begin(&env).unwrap();
         let put = |slot, parent: Root| {
             let mut block = gloas_block::<Minimal>(slot);

@@ -801,6 +801,13 @@ mod tests {
             let want = (hash(9, 1).0, hash(8, 2).0);
             assert_eq!(blocks::bid_hashes(&ssz), Some(want));
             assert_eq!(blocks::bid_hashes(&ssz[..400]), None);
+            for commitments in [0, 1, 3] {
+                let bid = &mut block.message.body.signed_execution_payload_bid.message;
+                bid.blob_kzg_commitments = vec![[7; 48]; commitments].try_into().unwrap();
+                let ssz = block.as_ssz_bytes();
+                assert_eq!(blocks::bid_has_blobs(&ssz), Some(commitments > 0));
+            }
+            assert_eq!(blocks::bid_has_blobs(&ssz[..400]), None);
         }
         check::<consensus_types::Minimal>();
         check::<consensus_types::Mainnet>();

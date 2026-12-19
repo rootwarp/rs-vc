@@ -639,6 +639,18 @@ impl ColumnWriter {
         canonical: &HashSet<BlockRoot>,
         known_from: u64,
     ) -> Result<PruneReport> {
+        self.finalize_held(finalized_slot, canonical, known_from, 0)
+    }
+
+    /// [`Self::finalize`] for a caller that knows each block that must have columns: the store holds
+    /// them from slot `held_from` on. The contiguous-from slot rises to it together with the watermark.
+    pub fn finalize_held(
+        &self,
+        finalized_slot: u64,
+        canonical: &HashSet<BlockRoot>,
+        known_from: u64,
+        held_from: u64,
+    ) -> Result<PruneReport> {
         let mut orphans = lock(&self.column_ops);
         let watermark = self.reader.finalized_slot()?;
         if watermark.is_some_and(|w| w >= finalized_slot) {
@@ -692,6 +704,9 @@ impl ColumnWriter {
             keep_retained(txn)?;
             if unplaced {
                 raise_contiguous(txn, placed_from)?;
+            }
+            if held_from > 0 {
+                raise_contiguous(txn, held_from)?;
             }
             raise_watermark(txn, &self.budget, finalized_slot)?;
             Ok(Commit::Yes(()))
@@ -2172,6 +2187,23 @@ mod tests {
         assert_eq!(reader.slot_of(&root(0x33)).unwrap(), None, "off the chain");
         assert_eq!(reader.slot_of(&root(0x35)).unwrap(), Some(35));
         assert_eq!(reader.contiguous_from().unwrap(), None);
+    }
+
+    /// A block that was never stored leaves no trace here. The caller says from where each one is held.
+    #[test]
+    fn finalize_takes_the_slot_from_which_the_caller_holds_each_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let reader = writer.reader();
+        let root = |n: u8| [n; 32];
+        write_linked(&writer, 3, &root(3), BlockLink::Start);
+        writer.finalize_held(5, &HashSet::from([root(3)]), 3, 0).unwrap();
+        assert_eq!(reader.contiguous_from().unwrap(), None);
+        // The block at 6 is not stored.
+        writer.finalize_held(8, &HashSet::from([root(6)]), 6, 7).unwrap();
+        assert_eq!(reader.contiguous_from().unwrap(), Some(7));
+        writer.finalize_held(9, &HashSet::new(), 9, 2).unwrap();
+        assert_eq!(reader.contiguous_from().unwrap(), Some(7), "it never goes down");
     }
 
     /// Each way the stored links end, with nothing placed by the caller: a block waiting for

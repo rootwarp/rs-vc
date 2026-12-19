@@ -11,16 +11,17 @@
 //!   block. Our peers finalized another block for the epoch before, so the Status has the epoch of the
 //!   checkpoint until finality moves.
 //! - `head_root`, `head_slot`: the head of fork choice, also while it is optimistic.
-//! - `earliest_available_slot`: `head_slot`. The node stores no data column yet, and a node that cannot
-//!   serve each sidecar of the retention period advertises the first slot from which it can. The blocks
-//!   below are in the store, but a lower slot would also promise their columns. So no peer syncs a range
-//!   from this node. The slot comes from the column store as soon as node mode has one (#1503).
+//! - `earliest_available_slot`: the first slot from which the node has the blocks and can serve each sidecar.
+//!   It has the blocks from the anchor on. The slot of the columns is [`ServedColumns::status_floor`]. It is
+//!   `head_slot` at most. If the column store cannot be read, or does not know the chain of the head, it is
+//!   `head_slot`, which promises no more than the head.
 //!
 //! While the chain has no anchor, or before genesis, there is no Status: `UNAVAILABLE`.
 
 use super::{ChainStatus, StatusLookup};
 use crate::core::publish::ChainViews;
 use crate::probe::service::{ProbeNetwork, WallMs};
+use crate::probe::ServedColumns;
 use crate::query::last_view;
 use consensus_types::primitives::Root;
 use ethswarm_proto::chain as pb;
@@ -34,21 +35,37 @@ pub struct ViewStatus {
     network: Arc<NetworkHello>,
     views: ChainViews,
     clock: WallMs,
+    columns: Arc<dyn ServedColumns>,
 }
 
 impl ViewStatus {
-    /// The Status of the chain of `views` on `network`, at the time of `clock`.
+    /// The Status of the chain of `views` on `network`, at the time of `clock`, for a node that serves
+    /// `columns`.
     #[must_use]
-    pub fn new(network: &ProbeNetwork, views: ChainViews, clock: WallMs) -> Self {
+    pub fn new(
+        network: &ProbeNetwork,
+        views: ChainViews,
+        clock: WallMs,
+        columns: Arc<dyn ServedColumns>,
+    ) -> Self {
         Self {
             network: Arc::clone(network.hello()),
             views,
             clock,
+            columns,
         }
     }
 
-    fn now(&self) -> Result<pb::GetStatusResponse, Status> {
+    async fn now(&self) -> Result<pb::GetStatusResponse, Status> {
+        // Read before the claim of the columns, which is of this head or of a later one.
         let view = last_view(&self.views)?;
+        let columns = Arc::clone(&self.columns);
+        let floor = tokio::task::spawn_blocking(move || columns.status_floor()).await;
+        let floor = floor.unwrap_or_else(|e| Err(e.to_string()));
+        let floor = floor.unwrap_or_else(|error| {
+            tracing::warn!(%error, "the column store gives no slot: our Status claims the head only");
+            view.head.slot
+        });
         let hello = (self.network.at((self.clock)()))
             .map_err(|e| Status::unavailable(format!("no fork digest at the wall clock: {e}")))?;
         let anchor = view.anchor_slot.div_ceil(self.network.slots_per_epoch());
@@ -66,14 +83,14 @@ impl ViewStatus {
             }),
             head_root: view.head.block_root.to_vec(),
             head_slot: view.head.slot,
-            earliest_available_slot: view.head.slot,
+            earliest_available_slot: floor.max(view.anchor_slot).min(view.head.slot),
         })
     }
 }
 
 impl ChainStatus for ViewStatus {
     fn status(&self) -> StatusLookup<'_> {
-        Box::pin(std::future::ready(self.now()))
+        Box::pin(self.now())
     }
 }
 
@@ -93,6 +110,15 @@ mod tests {
     use tonic::Code;
 
     const HEAD: u64 = 21;
+
+    /// The slot that the column store gives, or `None` if it cannot be read.
+    struct Floor(Mutex<Option<u64>>);
+
+    impl ServedColumns for Floor {
+        fn status_floor(&self) -> Result<u64, String> {
+            self.0.lock().unwrap().ok_or_else(|| "no store".into())
+        }
+    }
 
     /// The view of a core on the anchor at `anchor_slot`, whose fork choice finalized `epoch`.
     fn view(anchor_slot: u64, epoch: u64) -> ChainView {
@@ -136,7 +162,10 @@ mod tests {
         let (tell, views) = watch::channel(None);
         let now = Arc::new(Mutex::new(net.epoch_start_ms(1)));
         let clock = Arc::clone(&now);
-        let source = ViewStatus::new(&net, views, Arc::new(move || *clock.lock().unwrap()));
+        let floor = Arc::new(Floor(Mutex::new(Some(HEAD))));
+        let columns = Arc::clone(&floor) as Arc<dyn ServedColumns>;
+        let clock = Arc::new(move || *clock.lock().unwrap());
+        let source = ViewStatus::new(&net, views, clock, columns);
 
         let none = source.status().await.unwrap_err();
         assert_eq!(none.code(), Code::Unavailable, "no anchor: {none}");
@@ -165,6 +194,18 @@ mod tests {
             tell.send_replace(Some(view(anchor, epoch)));
             let got = source.status().await.unwrap();
             assert_eq!(got, want(told, [0xaa; 32], 2), "{anchor} {epoch}");
+        }
+
+        // The node has no block before its anchor, and claims nothing after its head.
+        for (held_from, earliest) in [
+            (Some(3), 15),
+            (Some(18), 18),
+            (Some(30), HEAD),
+            (None, HEAD),
+        ] {
+            *floor.0.lock().unwrap() = held_from;
+            let got = source.status().await.unwrap();
+            assert_eq!(got.earliest_available_slot, earliest, "{held_from:?}");
         }
 
         *now.lock().unwrap() = net.epoch_start_ms(0) - 1;

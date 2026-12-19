@@ -101,6 +101,8 @@ pub struct ChainView {
     floor: Slot,
     head: Slot,
     roots: HashMap<Root, Slot>,
+    /// `None` if the source of the chain does not say it ([`Self::with_blobs`]).
+    blobs: Option<BTreeMap<Slot, (Root, bool)>>,
 }
 
 impl ChainView {
@@ -113,7 +115,51 @@ impl ChainView {
             .collect();
         let floor = roots.values().copied().min()?;
         let head = roots.values().copied().max()?;
-        Some(Self { floor, head, roots })
+        Some(Self {
+            floor,
+            head,
+            roots,
+            blobs: None,
+        })
+    }
+
+    /// The same chain, where `blobs` are all its blocks whose bid has blobs, and whether the payload of that
+    /// bid is on the chain. Node mode knows them, and the reference does not tell them.
+    #[must_use]
+    pub fn with_blobs(mut self, blobs: impl IntoIterator<Item = (Slot, Root, bool)>) -> Self {
+        let blobs = blobs.into_iter();
+        self.blobs = Some(
+            blobs
+                .map(|(slot, root, full)| (slot, (root, full)))
+                .collect(),
+        );
+        self
+    }
+
+    /// The blocks from slot `from` on whose columns the Status promises: each one of [`Self::with_blobs`],
+    /// also without its payload. The head is one only with its payload, whose columns can still come. `None`
+    /// if they are not known from there on.
+    #[must_use]
+    pub fn promised_from(
+        &self,
+        from: Slot,
+    ) -> Option<impl DoubleEndedIterator<Item = (Slot, Root)> + '_> {
+        let blobs = self.blobs.as_ref().filter(|_| from >= self.floor)?;
+        let (head, promised) = (self.head, blobs.range(from..));
+        let promised = promised.filter(move |(slot, (_, full))| *full || **slot < head);
+        Some(promised.map(|(slot, (root, _))| (*slot, *root)))
+    }
+
+    /// The blocks of [`Self::with_blobs`] from slot `from` on that have their payload on the chain. `None`
+    /// if they are not known from there on.
+    #[must_use]
+    pub fn blobs_from(
+        &self,
+        from: Slot,
+    ) -> Option<impl DoubleEndedIterator<Item = (Slot, Root)> + '_> {
+        let blobs = self.blobs.as_ref().filter(|_| from >= self.floor)?;
+        let full = blobs.range(from..).filter(|(_, (_, full))| *full);
+        Some(full.map(|(slot, (root, _))| (*slot, *root)))
     }
 
     /// The slot of its first block.

@@ -311,6 +311,79 @@ fn finalized_blocks_are_served_without_the_chain() {
     assert!(why.contains("not known"), "{why}");
 }
 
+/// A chain of blocks at `blocks`, of which those at `blobs` have a payload with blobs.
+fn known(blocks: &[u64], blobs: &[u64]) -> ChainView {
+    let blocks = blocks.iter().map(|&slot| (slot, root(slot)));
+    let blobs = blobs.iter().map(|&slot| (slot, root(slot), true));
+    ChainView::new(blocks).unwrap().with_blobs(blobs)
+}
+
+/// The chain core knows which blocks have blobs. The answer ends before one that the store does not
+/// hold, whatever the links of the store say, and a range without such a block is empty.
+#[test]
+fn by_range_follows_the_blobs_of_the_known_chain() {
+    let (_dir, writer) = store();
+    let with = |blocks: &[u64], blobs: &[u64]| ServeView {
+        chain: Some(Arc::new(known(blocks, blobs))),
+        ..view(Some(10))
+    };
+    let all = [10, 11, 12, 13, 14];
+    let none = columns_by_range(&snap(&writer), 10, 5, &CUSTODY, &with(&all, &[])).unwrap();
+    assert!(none.is_empty(), "nothing is stored, and no block has blobs");
+    let why = columns_by_range(&snap(&writer), 10, 5, &CUSTODY, &with(&all, &[12]));
+    assert!(unavailable(why).contains("slot 12 is not held"));
+
+    // The store knows no parent of the block at 12, and has one column of the one at 13.
+    put_root(&writer, 11, root(11), BlockLink::Start, &[1]);
+    put_root(&writer, 12, root(12), BlockLink::Gap, &[1]);
+    put_root(&writer, 13, root(13), BlockLink::Gap, &[47]);
+    put_root(&writer, 14, root(14), BlockLink::Parent(root(13)), &[1]);
+    let snapshot = snap(&writer);
+    let slots = |blobs: &[u64], start: u64| {
+        let served = columns_by_range(&snapshot, start, 5, &[1], &with(&all, blobs));
+        served.map(|s| s.iter().map(|s| s.slot).collect::<Vec<_>>())
+    };
+    assert_eq!(slots(&[11, 12, 14], 10).unwrap(), [11, 12, 14]);
+    assert_eq!(slots(&[11, 12, 13, 14], 10).unwrap(), [11, 12]);
+    assert!(slots(&[11, 12, 13, 14], 13).is_err(), "nothing before 13");
+    // The block at 10 is not held.
+    assert!(slots(&[10, 11], 10).is_err());
+    assert_eq!(slots(&[10, 11, 12], 11).unwrap(), [11, 12, 14]);
+}
+
+/// The Status claims each slot of the known chain after the last block with blobs that is not held. The
+/// first stored block and a gap of the store do not raise it.
+#[test]
+fn the_status_claims_the_known_chain_past_the_last_block_that_is_not_held() {
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    open_custody(&writer, 5);
+    let chain = Arc::new(CanonicalChain::default());
+    let server = column_server(Arc::clone(&writer), Arc::clone(&chain));
+    let blocks = [5, 6, 7, 8, 9];
+    let claim = |blobs: &[u64]| {
+        chain.set(Some(known(&blocks, blobs)));
+        server.status_floor().unwrap()
+    };
+    assert_eq!(claim(&[]), 5, "nothing is stored");
+    assert_eq!(claim(&[6]), 7);
+    put_root(&writer, 6, root(6), BlockLink::Start, &CUSTODY);
+    put_root(&writer, 8, root(8), BlockLink::Gap, &CUSTODY);
+    assert_eq!(claim(&[6, 8]), 5);
+    let served = server.by_range(5, 5, &[1], None).unwrap();
+    assert_eq!(keys(&served), [(6, 1), (8, 1)]);
+    assert_eq!(claim(&[6, 7, 8]), 8);
+    assert_eq!(claim(&[6, 8, 9]), 10);
+
+    // The payloads of 7 and of the head did not come. A range has no block at 7, but the Status is past it.
+    let blobs = [(6, true), (7, false), (8, true), (9, false)];
+    let blobs = blobs.map(|(slot, full)| (slot, root(slot), full));
+    chain.set(Some(known(&blocks, &[]).with_blobs(blobs)));
+    assert_eq!(server.status_floor(), Ok(8));
+    let served = server.by_range(5, 5, &[1], None).unwrap();
+    assert_eq!(keys(&served), [(6, 1), (8, 1)]);
+}
+
 /// The custody record of node `U256::MAX` in `writer`, set at `slot`.
 fn open_custody(writer: &Arc<ColumnWriter>, slot: Slot) {
     use crate::da::custody::{Advertise, Custody, EnrCgc, EnrError};
