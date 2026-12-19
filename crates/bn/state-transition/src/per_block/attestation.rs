@@ -251,7 +251,7 @@ pub(crate) fn check_attestation<E: Preset>(
             participants: committee_offset,
         });
     }
-    get_indexed_attestation_with(state, cache, attestation)
+    get_indexed_attestation_with(state, &cache, attestation)
 }
 
 /// `get_attestation_participation_flag_indices` (G L1339-1386, Modified in Gloas): the

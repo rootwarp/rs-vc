@@ -847,8 +847,6 @@ fn gloas_fast_confirmation_handlers_run_or_name_their_plan_item() {
         assert!(skip.is_none(), "{handler} is skipped: {skip:?}");
     }
     let items = [
-        ("basic", "5.17b"),
-        ("empty_slots", "5.17b"),
         ("is_one_confirmed", "5.17c"),
         ("ffg", "5.17c"),
         ("current_epoch", "5.17c"),

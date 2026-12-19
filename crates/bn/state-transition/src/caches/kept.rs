@@ -1,6 +1,7 @@
 //! What a caller keeps from one state transition to the next ([`TransitionCaches`]).
 
 use crate::accessors::{shuffling_decision_root, TotalActiveBalanceCache};
+use crate::caches::committee::fixed_decision_root;
 use crate::caches::CommitteeCache;
 use crate::per_block::sync_aggregate;
 use crate::preset::GENESIS_EPOCH;
@@ -77,27 +78,41 @@ impl TransitionCaches {
         &mut self,
         state: &BeaconState<E>,
         epoch: Epoch,
-    ) -> Result<&CommitteeCache, StfError> {
-        self.committees_after(state, epoch, shuffling_decision_root(state, epoch))
+    ) -> Result<Arc<CommitteeCache>, StfError> {
+        self.fitting(state, epoch, shuffling_decision_root(state, epoch))
     }
 
-    /// [`Self::committees`] for a state that cannot give its shuffling decision block yet: the
-    /// caller gives the root of it.
-    pub(crate) fn committees_after<E: Preset>(
+    /// The committees of `epoch` on `state`, also for an epoch that comes after the one of `state`:
+    /// kept ones that fit, else of a new shuffle, which it keeps.
+    ///
+    /// It keeps none for an epoch more than `MAX_SEED_LOOKAHEAD` after that of `state`, whose active
+    /// set can still change. Each call for such an epoch shuffles.
+    pub fn committees_after<E: Preset>(
+        &mut self,
+        state: &BeaconState<E>,
+        epoch: Epoch,
+    ) -> Result<Arc<CommitteeCache>, StfError> {
+        self.fitting(state, epoch, fixed_decision_root(state, epoch)?)
+    }
+
+    /// The committees of `epoch` on `state`, whose shuffling decision block is `decision_root`.
+    fn fitting<E: Preset>(
         &mut self,
         state: &BeaconState<E>,
         epoch: Epoch,
         decision_root: Option<Root>,
-    ) -> Result<&CommitteeCache, StfError> {
+    ) -> Result<Arc<CommitteeCache>, StfError> {
         let committees = match self.position(state, epoch, decision_root) {
             Some(at) => self.committees.remove(at),
             None => {
                 self.shuffles += 1;
-                Arc::new(CommitteeCache::new_after(state, epoch, decision_root)?)
+                Arc::new(CommitteeCache::shuffled(state, epoch, decision_root)?)
             }
         };
-        self.offer(committees);
-        Ok(&self.committees[self.committees.len() - 1])
+        if is_decided(epoch, decision_root) {
+            self.offer(Arc::clone(&committees));
+        }
+        Ok(committees)
     }
 
     /// Where the committees of `epoch` are that fit `state`. `None` if nobody knows the decision
@@ -108,7 +123,7 @@ impl TransitionCaches {
         epoch: Epoch,
         decision_root: Option<Root>,
     ) -> Option<usize> {
-        if decision_root.is_none() && epoch > GENESIS_EPOCH + 1 {
+        if !is_decided(epoch, decision_root) {
             return None;
         }
         self.committees.iter().position(|kept| {
@@ -156,6 +171,11 @@ impl TransitionCaches {
     pub(crate) fn total_active_balance(&mut self) -> &mut TotalActiveBalanceCache {
         &mut self.total_active_balance
     }
+}
+
+/// Whether the committees of `epoch` can be used for another state with the same `decision_root`.
+fn is_decided(epoch: Epoch, decision_root: Option<Root>) -> bool {
+    decision_root.is_some() || epoch <= GENESIS_EPOCH + 1
 }
 
 /// Whether the members of `state.current_sync_committee` are the validators `indices`.
@@ -346,7 +366,7 @@ mod tests {
         assert_eq!(caches.kept(&state, 3), None);
         let want = CommitteeCache::new(&state, 3).unwrap();
         for _ in 0..2 {
-            assert_eq!(caches.committees(&state, 3), Ok(&want));
+            assert_eq!(caches.committees(&state, 3).as_deref(), Ok(&want));
             assert_eq!(caches.shuffles, 1);
         }
         assert_eq!(caches.kept(&state, 3).map(|kept| &**kept), Some(&want));
@@ -364,7 +384,7 @@ mod tests {
         for state in [&state, &other, &state] {
             let want = CommitteeCache::new(state, 3).unwrap();
             assert_eq!(shuffling_decision_root(state, 3), None);
-            assert_eq!(caches.committees(state, 3), Ok(&want));
+            assert_eq!(caches.committees(state, 3).as_deref(), Ok(&want));
         }
         assert_eq!(caches.shuffles, 3);
         // Genesis decides epochs 0 and 1, so those are kept.
@@ -404,6 +424,65 @@ mod tests {
             assert_eq!(caches.shuffles, shuffles);
             assert!(caches.kept(&got, 3).is_some());
         }
+    }
+
+    /// The root of the last block of `state`, whose post-state it is.
+    fn head_root(state: &State) -> Root {
+        let mut header = state.latest_block_header.clone();
+        header.state_root = state_root(&mut state.clone()).unwrap();
+        tree_hash::TreeHash::tree_hash_root(&header)
+    }
+
+    /// Nobody can make committees with the decision block of another chain, or with one for an epoch
+    /// whose active set is not final.
+    #[test]
+    fn committees_with_a_wrong_decision_block_are_refused() {
+        let state = next(&genesis(), SPE + 2, 1).1;
+        let (root, other) = (head_root(&state), Root::repeat_byte(9));
+        let known = shuffling_decision_root(&state, 2);
+        assert!(known.is_some());
+        let new = |epoch, root| CommitteeCache::new_after(&state, epoch, root).map(|_| ());
+        let refused = |epoch, cache_root, state_root| {
+            Err(StfError::CacheDecisionMismatch {
+                epoch,
+                cache_root,
+                state_root,
+            })
+        };
+        // Epoch 1 is the current one: epochs 3 to 5 have the head as the decision block so far.
+        for (epoch, right) in [(2, known), (3, Some(root)), (5, Some(root))] {
+            assert_eq!(new(epoch, right), Ok(()), "{epoch}");
+            let got = new(epoch, Some(other));
+            assert_eq!(got, refused(epoch, Some(other), right), "{epoch}");
+        }
+        // Genesis decides epoch 1, and no block decides epoch 6 yet.
+        for epoch in [0, 1, 6] {
+            assert_eq!(new(epoch, None), Ok(()), "{epoch}");
+            let got = new(epoch, Some(root));
+            assert_eq!(got, refused(epoch, Some(root), None), "{epoch}");
+        }
+    }
+
+    /// The committees of an epoch that the state decides are kept with the root that the block roots
+    /// have later. Those past the look-ahead are made for each call and never kept.
+    #[test]
+    fn committees_past_the_lookahead_are_not_kept() {
+        let state = next(&genesis(), SPE + 2, 1).1;
+        let mut later = state.clone();
+        process_slots(&mut later, 5 * SPE, &bls_context(&ContractBackend::new([]))).unwrap();
+        let mut caches = TransitionCaches::default();
+        for epoch in [5, 6, 5, 6] {
+            let want = CommitteeCache::new(&state, epoch).unwrap();
+            let got = caches.committees_after(&state, epoch).unwrap();
+            for slot in epoch * SPE..(epoch + 1) * SPE {
+                assert_eq!(got.committee(slot, 0), want.committee(slot, 0));
+            }
+        }
+        assert_eq!(caches.shuffles, 3);
+        let kept = caches.committees.iter().map(|kept| kept.shuffled_from());
+        let (epochs, roots): (Vec<_>, Vec<_>) = kept.map(|(e, _, root, _)| (e, root)).unzip();
+        assert_eq!((epochs, roots), (vec![5], vec![Some(head_root(&state))]));
+        assert_eq!(shuffling_decision_root(&later, 5), Some(head_root(&state)));
     }
 
     #[test]

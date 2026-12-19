@@ -4,6 +4,8 @@
 //!
 //! - [`store`]: [`FastConfirmationStore`], [`get_fast_confirmation_store`], the misc helpers and
 //!   the state helpers.
+//! - [`support`]: the support of a node between two slots, and the weight that an adversary can have
+//!   in the committees of those slots.
 //! - [`update`]: the function [`update_fast_confirmation_variables`].
 //!
 //! The rule itself (`get_latest_confirmed`) is not ported yet, so
@@ -16,13 +18,19 @@
 //! `gloas/fast-confirmation.md`.
 
 pub mod store;
+pub mod support;
 pub mod update;
 
 pub use store::{
     get_ancestor_roots, get_block_epoch, get_block_slot, get_checkpoint_for_block,
     get_current_balance_source, get_current_target, get_fast_confirmation_store, get_node_for_root,
     get_previous_balance_source, get_pulled_up_head_state, get_slot_committee,
-    is_start_slot_at_epoch, FastConfirmationStore,
+    is_start_slot_at_epoch, BalanceSources, FastConfirmationStore,
+};
+pub use support::{
+    adjust_committee_weight_estimate_to_ensure_safety, compute_adversarial_weight,
+    estimate_committee_weight_between_slots, get_adversarial_weight, get_equivocation_score,
+    get_node_support_between_slots, is_full_validator_set_covered,
 };
 pub use update::update_fast_confirmation_variables;
 

@@ -12,7 +12,6 @@ use crate::{Preset, StfError};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Epoch, Gwei, ValidatorIndex};
 use milhouse::Vector;
-use ssz_types::typenum::Unsigned;
 
 /// `get_builder_payment_quorum_threshold` (G L1433-1439, New in Gloas) for a total active
 /// balance of `total_active_balance`: 6/10 of the balance of one slot.
@@ -134,7 +133,7 @@ pub fn process_ptc_window<E: Preset>(state: &mut BeaconState<E>) -> Result<(), S
 /// `caches`.
 ///
 /// The step runs in the last slot of an epoch, and that slot has the shuffling decision block of
-/// the epoch that it adds. `process_slot` ran before and wrote the root of it.
+/// the epoch that it adds. `process_slot` ran before and completed the header of it.
 pub(crate) fn process_ptc_window_with<E: Preset>(
     state: &mut BeaconState<E>,
     participation: &ParticipationCache,
@@ -143,9 +142,7 @@ pub(crate) fn process_ptc_window_with<E: Preset>(
     let spe = E::slots_per_epoch();
     // Fill in the last epoch
     let next_epoch = last_window_epoch(state)?;
-    let history = E::SlotsPerHistoricalRoot::to_u64();
-    let decision_root = state.block_roots.get((state.slot % history) as usize);
-    let cache = caches.committees_after(state, next_epoch, decision_root.copied())?;
+    let cache = caches.committees_after(state, next_epoch)?;
     // The epoch comes from the slot of our own state, so a slot past `u64::MAX` is
     // `StateArithmetic`, not a proof.
     let window_slot = || StfError::StateArithmetic {
@@ -155,7 +152,7 @@ pub(crate) fn process_ptc_window_with<E: Preset>(
     let end_slot = start_slot.checked_add(spe).ok_or_else(window_slot)?;
     let last_epoch = compute_ptcs(
         state,
-        cache,
+        &cache,
         start_slot..end_slot,
         participation.effective_balance(),
     )?;

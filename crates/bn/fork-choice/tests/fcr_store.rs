@@ -12,8 +12,9 @@ use fork_choice::fcr::{
     get_ancestor_roots, get_block_epoch, get_block_slot, get_checkpoint_for_block,
     get_current_balance_source, get_current_target, get_fast_confirmation_store, get_node_for_root,
     get_previous_balance_source, get_pulled_up_head_state, get_slot_committee,
-    is_start_slot_at_epoch, update_fast_confirmation_variables, FastConfirmationStore,
-    COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR, CONFIRMATION_BYZANTINE_THRESHOLD,
+    is_start_slot_at_epoch, update_fast_confirmation_variables, BalanceSources,
+    FastConfirmationStore, COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR,
+    CONFIRMATION_BYZANTINE_THRESHOLD,
 };
 use fork_choice::testing::{
     remove_checkpoint_state, set_finalized_checkpoint, set_justified_checkpoint,
@@ -27,6 +28,7 @@ use state_transition::caches::CommitteeCache;
 use state_transition::testing::{genesis_state, signed_block};
 use state_transition::{state_root, StfError};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use tree_hash::TreeHash;
@@ -339,6 +341,69 @@ fn a_prune_keeps_the_previous_balance_source_and_the_slot_of_a_dropped_block() {
         get_ancestor_roots(&store, a_root, previous.root),
         Ok(vec![a_root])
     );
+}
+
+/// `process_slots` of [`PLAIN`], and the number of calls.
+struct Counted(Cell<usize>);
+
+impl StateProvider<E> for Counted {
+    fn state_transition(
+        &self,
+        state: &mut BeaconState<E>,
+        block: &SignedBeaconBlock<E>,
+    ) -> Result<(), StfError> {
+        PLAIN.state_transition(state, block)
+    }
+
+    fn process_slots(&self, state: &mut BeaconState<E>, slot: Slot) -> Result<(), StfError> {
+        self.0.set(self.0.get() + 1);
+        PLAIN.process_slots(state, slot)
+    }
+}
+
+/// [`BalanceSources`] makes the state of a checkpoint that a prune dropped one time, and lets it go
+/// when the checkpoint is no longer an observed one.
+#[test]
+fn a_dropped_balance_source_is_made_one_time_and_leaves_with_its_checkpoint() {
+    let (mut store, anchor) = new_store();
+    let mut fcr = get_fast_confirmation_store(&store);
+    let mut sources = BalanceSources::default();
+    let provider = Counted(Cell::new(0));
+    // The checkpoints of epochs 1 to 4. Each block is before its epoch, so the state needs
+    // `process_slots`.
+    let mut parent = anchor;
+    for epoch in 1..=4 {
+        let (block, root) = extend(&mut store, &PLAIN, &parent, epoch * 8 - 2, 1);
+        parent = block;
+        let target = checkpoint(epoch, root);
+        tick(&mut store, epoch * 8);
+        store_target_checkpoint_state(&mut store, &PLAIN, &target).unwrap();
+        set_unrealized_justified_checkpoint(&mut store, target.clone());
+        for slot in [epoch * 8 + 7, epoch * 8 + 8] {
+            tick(&mut store, slot);
+            update_fast_confirmation_variables(&store, &mut fcr).unwrap();
+        }
+        // Finality reaches the current observed checkpoint: the previous one is before it.
+        set_justified_checkpoint(&mut store, target.clone());
+        set_finalized_checkpoint(&mut store, target.clone());
+        tick(&mut store, epoch * 8 + 9);
+        let previous = fcr.previous_epoch_observed_justified_checkpoint().clone();
+        assert_eq!(previous.epoch, epoch - 1);
+        assert!(store.checkpoint_state(&previous).is_none());
+
+        let want = get_previous_balance_source(&store, &fcr, &PLAIN).unwrap();
+        provider.0.set(0);
+        for _ in 0..3 {
+            let got = sources.previous(&store, &fcr, &provider).unwrap();
+            assert_eq!(got, want.as_ref());
+            let current = sources.current(&store, &fcr, &provider).unwrap();
+            assert_eq!(Some(current), store.checkpoint_state(&target));
+            assert_eq!(sources.made(), 1, "epoch {epoch}");
+        }
+        // The genesis state is already at the start of its epoch.
+        let calls = usize::from(epoch > 1);
+        assert_eq!(provider.0.get(), calls, "epoch {epoch}");
+    }
 }
 
 /// The spec's store keeps each block, so the walk to a checkpoint block goes below the finalized

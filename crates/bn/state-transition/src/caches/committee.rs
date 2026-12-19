@@ -1,13 +1,15 @@
 //! Swap-or-not shuffling and the beacon committees.
 
 use crate::accessors::{
-    attester_seed, bytes_to_uint64, committee_count_per_slot, get_active_validator_indices, hash,
-    is_active_validator, shuffling_decision_root,
+    attester_seed, bytes_to_uint64, committee_count_per_slot, get_active_validator_indices,
+    get_current_epoch, hash, is_active_validator, shuffling_decision_root,
 };
-use crate::{Preset, StfError};
+use crate::preset::{GENESIS_EPOCH, MAX_SEED_LOOKAHEAD};
+use crate::{state_root, Preset, StfError};
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Bytes32, CommitteeIndex, Epoch, Root, Slot, ValidatorIndex};
 use std::collections::{BTreeSet, HashMap};
+use tree_hash::TreeHash;
 
 /// `compute_shuffled_index` (P0 L1240-1245, [`consensus_types::shuffling`]), as the per-index
 /// swap-or-not loop. The spec text at the pin defines it through `compute_shuffled_permutation`;
@@ -178,6 +180,35 @@ pub fn same_active_set<E: Preset>(
     added.is_ok_and(|mut added| !added.any(|validator| is_active_validator(validator, epoch)))
 }
 
+/// The shuffling decision block of `epoch` on `state` ([`shuffling_decision_root`]), also if its slot
+/// is not before `state.slot`: then it is the last block of `state`, until a later block comes. A
+/// later one changes the root.
+///
+/// `None` for an epoch past `MAX_SEED_LOOKAHEAD`. The next start of an epoch can still change its
+/// active set, so no block decides it yet, and committees of it must not be used for another state.
+/// `None` also for epochs 0 and 1, which genesis decides, and for a slot that left
+/// `state.block_roots`.
+pub(crate) fn fixed_decision_root<E: Preset>(
+    state: &BeaconState<E>,
+    epoch: Epoch,
+) -> Result<Option<Root>, StfError> {
+    let known = shuffling_decision_root(state, epoch);
+    if known.is_some() || epoch <= GENESIS_EPOCH + 1 {
+        return Ok(known);
+    }
+    // The decision slot is the last one of the epoch `epoch - 2`.
+    let is_ahead = get_current_epoch(state) <= epoch - 2;
+    if !is_ahead || epoch - get_current_epoch(state) > MAX_SEED_LOOKAHEAD {
+        return Ok(None);
+    }
+    let mut header = state.latest_block_header.clone();
+    if header.state_root == Root::ZERO {
+        // As `process_slot` does. The clone shares the trees and their hashes.
+        header.state_root = state_root(&mut state.clone())?;
+    }
+    Ok(Some(header.tree_hash_root()))
+}
+
 /// The beacon committees of one epoch: the active validators shuffled once by the epoch's
 /// attester seed, which fixes them for that `(epoch, seed)`.
 ///
@@ -201,16 +232,37 @@ impl CommitteeCache {
     /// Shuffles the active validators of `epoch` with
     /// `get_seed(state, epoch, DOMAIN_BEACON_ATTESTER)`.
     pub fn new<E: Preset>(state: &BeaconState<E>, epoch: Epoch) -> Result<Self, StfError> {
-        Self::new_after(state, epoch, shuffling_decision_root(state, epoch))
+        Self::shuffled(state, epoch, shuffling_decision_root(state, epoch))
     }
 
     /// [`CommitteeCache::new`] for a state that cannot give the shuffling decision block of `epoch`
-    /// yet: `decision_root` is the root of that block.
+    /// yet: `decision_root` is the root of that block. `Err(CacheDecisionMismatch)` if it is not the
+    /// one of `state`, or if `epoch` is more than `MAX_SEED_LOOKAHEAD` after that of `state`, so nobody
+    /// can label committees with another branch.
     ///
     /// For a head whose epoch `e` has no more blocks, that is the root of the head, and `epoch` is
     /// `e + 2`: so the committees that the start of `e + 1` needs can be shuffled before it. A
     /// later block of `e` changes the root, and then [`CommitteeCache::check_state`] refuses them.
     pub fn new_after<E: Preset>(
+        state: &BeaconState<E>,
+        epoch: Epoch,
+        decision_root: Option<Root>,
+    ) -> Result<Self, StfError> {
+        if decision_root.is_some() {
+            let state_root = fixed_decision_root(state, epoch)?;
+            if state_root != decision_root {
+                return Err(StfError::CacheDecisionMismatch {
+                    epoch,
+                    cache_root: decision_root,
+                    state_root,
+                });
+            }
+        }
+        Self::shuffled(state, epoch, decision_root)
+    }
+
+    /// The committees of `epoch` on `state`, where the caller checked `decision_root`.
+    pub(super) fn shuffled<E: Preset>(
         state: &BeaconState<E>,
         epoch: Epoch,
         decision_root: Option<Root>,

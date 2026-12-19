@@ -92,7 +92,7 @@ const fn consensus(
 /// `ssz_static`, `phase0/shuffling`, the Gloas state-transition runners, Gloas `fork_choice`,
 /// whose tick and block cases run, and Gloas `networking`, whose custody and gossip cases run,
 /// with each gossip handler directory that runs (`gossip::RUNNABLE`). Without these subtrees, a
-/// missing tree would pass setup and run no trial. `minimal` must also hold the Gloas
+/// missing tree would pass setup and run no trial. `minimal` must also hold each Gloas
 /// `fast_confirmation` handler that runs, which `mainnet` does not have.
 ///
 /// `general` at v1.7.0-beta.4 holds only `altair/bls`, which is its scope.
@@ -152,6 +152,8 @@ pub const SETS: [VectorSet; 7] = [
             "tests/minimal/gloas/random",
             "tests/minimal/gloas/fork_choice",
             "tests/minimal/gloas/fast_confirmation/variables",
+            "tests/minimal/gloas/fast_confirmation/basic",
+            "tests/minimal/gloas/fast_confirmation/empty_slots",
             "tests/minimal/gloas/networking",
             "tests/minimal/gloas/networking/gossip_attester_slashing",
             "tests/minimal/gloas/networking/gossip_beacon_aggregate_and_proof",

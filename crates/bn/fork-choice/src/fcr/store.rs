@@ -82,7 +82,7 @@ pub fn get_node_for_root(block_root: Root) -> ForkChoiceNode {
 
 /// `store.blocks[root]` as the spec's store has it. A confirmed or an observed block can be
 /// below a new finalized block, and a prune then drops it.
-fn block<E: Preset>(store: &Store<E>, root: Root) -> Result<&BeaconBlock<E>, Error> {
+pub(super) fn block<E: Preset>(store: &Store<E>, root: Root) -> Result<&BeaconBlock<E>, Error> {
     store
         .block_or_dropped(root)
         .ok_or(Error::UnknownBlock(root))
@@ -157,7 +157,8 @@ pub fn get_ancestor_roots<E: Preset>(
 /// `get_slot_committee` (FC L235-245): the members of each committee of `slot`, from the state
 /// of the head.
 ///
-/// Each call shuffles the registry for the epoch of `slot`.
+/// Each call shuffles the registry for the epoch of `slot`. The functions of
+/// [`support`](super::support) read the same committees from kept ones.
 pub fn get_slot_committee<E: Preset>(
     store: &Store<E>,
     slot: Slot,
@@ -215,6 +216,74 @@ pub fn get_current_balance_source<'s, E: Preset, P: StateProvider<E> + ?Sized>(
 ) -> Result<Cow<'s, BeaconState<E>>, Error> {
     let checkpoint = &fcr_store.current_epoch_observed_justified_checkpoint;
     checkpoint_state(store, checkpoint, provider)
+}
+
+/// The balance sources for a caller that reads them many times. [`get_previous_balance_source`] and
+/// [`get_current_balance_source`] make a state that a prune dropped again on each call. This keeps
+/// such a state while its checkpoint is one of the two observed checkpoints, so it has at most two.
+#[derive(Debug, Clone)]
+pub struct BalanceSources<E: Preset> {
+    made: Vec<(Checkpoint, BeaconState<E>)>,
+}
+
+impl<E: Preset> Default for BalanceSources<E> {
+    fn default() -> Self {
+        Self { made: Vec::new() }
+    }
+}
+
+impl<E: Preset> BalanceSources<E> {
+    /// The number of states that it keeps.
+    pub fn made(&self) -> usize {
+        self.made.len()
+    }
+
+    /// [`get_previous_balance_source`].
+    pub fn previous<'s, P: StateProvider<E> + ?Sized>(
+        &'s mut self,
+        store: &'s Store<E>,
+        fcr_store: &FastConfirmationStore,
+        provider: &P,
+    ) -> Result<&'s BeaconState<E>, Error> {
+        let checkpoint = &fcr_store.previous_epoch_observed_justified_checkpoint;
+        self.state(store, fcr_store, checkpoint, provider)
+    }
+
+    /// [`get_current_balance_source`].
+    pub fn current<'s, P: StateProvider<E> + ?Sized>(
+        &'s mut self,
+        store: &'s Store<E>,
+        fcr_store: &FastConfirmationStore,
+        provider: &P,
+    ) -> Result<&'s BeaconState<E>, Error> {
+        let checkpoint = &fcr_store.current_epoch_observed_justified_checkpoint;
+        self.state(store, fcr_store, checkpoint, provider)
+    }
+
+    fn state<'s, P: StateProvider<E> + ?Sized>(
+        &'s mut self,
+        store: &'s Store<E>,
+        fcr_store: &FastConfirmationStore,
+        checkpoint: &Checkpoint,
+        provider: &P,
+    ) -> Result<&'s BeaconState<E>, Error> {
+        self.made.retain(|(made, _)| {
+            *made == fcr_store.previous_epoch_observed_justified_checkpoint
+                || *made == fcr_store.current_epoch_observed_justified_checkpoint
+        });
+        if let Some(state) = store.checkpoint_state(checkpoint) {
+            return Ok(state);
+        }
+        let at = match self.made.iter().position(|(made, _)| made == checkpoint) {
+            Some(at) => at,
+            None => {
+                let state = checkpoint_state(store, checkpoint, provider)?.into_owned();
+                self.made.push((checkpoint.clone(), state));
+                self.made.len() - 1
+            }
+        };
+        Ok(&self.made[at].1)
+    }
 }
 
 /// `store.checkpoint_states[checkpoint]` as the spec's store has it.

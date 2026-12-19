@@ -56,6 +56,7 @@ use crate::{Preset, SignatureBackend, StfError};
 use consensus_types::gloas::{BeaconBlock, BeaconState};
 use consensus_types::primitives::{Epoch, Slot, ValidatorIndex, Version};
 use std::fmt;
+use std::sync::Arc;
 
 /// A step of `process_block`, in the order of G L1754-1771.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,7 +191,7 @@ impl BlockContext<'_> {
         &mut self,
         state: &BeaconState<E>,
         epoch: Epoch,
-    ) -> Result<&CommitteeCache, StfError> {
+    ) -> Result<Arc<CommitteeCache>, StfError> {
         self.caches().committees(state, epoch)
     }
 
@@ -541,14 +542,14 @@ mod tests {
             want
         );
         assert_eq!(
-            ctx.committee_cache(&short, 0).unwrap(),
-            &CommitteeCache::new(&short, 0).unwrap()
+            *ctx.committee_cache(&short, 0).unwrap(),
+            CommitteeCache::new(&short, 0).unwrap()
         );
         assert_eq!(ctx.committee_shuffles(), 2);
         // The first state still reads its own committees, with no new shuffle.
         assert_eq!(
-            ctx.committee_cache(&long, 0).unwrap(),
-            &CommitteeCache::new(&long, 0).unwrap()
+            *ctx.committee_cache(&long, 0).unwrap(),
+            CommitteeCache::new(&long, 0).unwrap()
         );
         assert_eq!(ctx.committee_shuffles(), 2);
     }

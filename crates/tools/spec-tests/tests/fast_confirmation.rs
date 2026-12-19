@@ -6,7 +6,9 @@ use consensus_types::gloas::BeaconBlock;
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::Minimal;
 use spec_tests::coverage::Reads;
-use spec_tests::fast_confirmation::{handler_runs, run, supported, NOT_CHECKED, NOT_RUN, RUNNABLE};
+use spec_tests::fast_confirmation::{
+    handler_runs, run, supported, NOT_CHECKED, NOT_RUN, RUNNABLE, WITH_SUPPORT,
+};
 use spec_tests::plan::{Case, CaseFile, CaseKey};
 use ssz::Encode;
 use state_transition::state_root;
@@ -116,9 +118,11 @@ fn failure(case: &CaseDir) -> String {
 
 #[test]
 fn the_runner_classifies_each_gloas_handler() {
-    assert_eq!(RUNNABLE, ["variables"]);
-    assert_eq!(handler_runs("variables"), Ok(true));
-    assert!(supported("gloas", "minimal", "variables"));
+    assert_eq!(RUNNABLE, ["variables", "basic", "empty_slots"]);
+    for handler in RUNNABLE {
+        assert_eq!(handler_runs(handler), Ok(true), "{handler}");
+        assert!(supported("gloas", "minimal", handler), "{handler}");
+    }
     // The vectors are minimal only, and fork choice is Gloas only.
     assert!(!supported("gloas", "mainnet", "variables"));
     assert!(!supported("fulu", "minimal", "variables"));
@@ -207,4 +211,24 @@ fn a_case_without_fast_confirmation_checks_fails() {
         case.run(),
         Err("steps.yaml runs no fast confirmation check".into())
     );
+}
+
+/// The cases of the handlers with support rows fail if an update has no row, or a row no update.
+#[test]
+fn a_case_with_support_rows_compares_each_of_them() {
+    assert_eq!(WITH_SUPPORT, ["basic", "empty_slots"]);
+    let dir = CaseDir::new(|anchor| slot_steps(1, anchor));
+    let error = |handler: &str, name: &str| {
+        let mut case = dir.case();
+        case.key.handler = handler.into();
+        case.key.case = format!("pyspec_tests/{name}");
+        run(&Reads::default(), &case).unwrap_err()
+    };
+    // The case of the anchor has no block, so it compares no row.
+    let err = error("basic", "fast_confirm_an_epoch");
+    assert_eq!(err, "7 support rows are not compared");
+    for handler in WITH_SUPPORT {
+        let err = error(handler, "new_case");
+        assert!(err.contains("has no row for"), "{err}");
+    }
 }

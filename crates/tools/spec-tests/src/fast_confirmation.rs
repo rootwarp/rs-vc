@@ -11,27 +11,38 @@
 //!
 //! The runner does not compare the keys of [`NOT_CHECKED`]: they are results of
 //! `get_latest_confirmed`, which is not ported.
+//!
+//! The vectors do not have the support between slots or the adversarial weight, which only
+//! `get_latest_confirmed` reads. So for the handlers [`WITH_SUPPORT`], each update also compares them
+//! for the block of the head with `fast_confirmation_support.txt`: the values that the pyspec of the
+//! same tag gives when it makes these cases (`scripts/gen_fcr_support.py`).
 
 use crate::coverage::Reads;
 use crate::fixture;
 use crate::fork_choice::{apply_step, checkpoint, equal, root, Start, MINIMAL_SLOT_DURATION_MS};
-use crate::plan::Case;
+use crate::plan::{Case, CaseKey};
 use ::fork_choice::fcr::{
-    get_fast_confirmation_store, update_fast_confirmation_variables, FastConfirmationStore,
+    estimate_committee_weight_between_slots, get_adversarial_weight, get_block_slot,
+    get_fast_confirmation_store, get_node_for_root, get_node_support_between_slots,
+    update_fast_confirmation_variables, BalanceSources, FastConfirmationStore,
 };
-use ::fork_choice::{get_current_slot, Store};
+use ::fork_choice::{get_ancestor, get_current_slot, get_head, Error, StateProvider, Store};
+use consensus_types::gloas::BeaconState;
 use consensus_types::Minimal;
+use state_transition::accessors::get_total_active_balance;
+use state_transition::caches::TransitionCaches;
 use state_transition::Preset;
 use yaml_rust2::Yaml;
 
 /// The Gloas handler directories that this runner runs.
-pub const RUNNABLE: [&str; 1] = ["variables"];
+pub const RUNNABLE: [&str; 3] = ["variables", "basic", "empty_slots"];
+
+/// The handlers whose cases have rows in `fast_confirmation_support.txt`.
+pub const WITH_SUPPORT: [&str; 2] = ["basic", "empty_slots"];
 
 /// The known Gloas handler directories that this runner does not run, and that
 /// `testing/skip.toml` must skip.
-pub const NOT_RUN: [&str; 9] = [
-    "basic",
-    "empty_slots",
+pub const NOT_RUN: [&str; 7] = [
     "is_one_confirmed",
     "ffg",
     "current_epoch",
@@ -87,6 +98,7 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
     } = Start::<Minimal>::new(reads, case, MINIMAL_SLOT_DURATION_MS)?;
     let mut fcr_store = get_fast_confirmation_store(&store);
     let mut last_update = None;
+    let mut support = Support::of(key)?;
     for (i, step) in steps.iter().enumerate() {
         let at = |e: String| format!("steps.yaml step {i}: {e}");
         let (step, variables) = split(step);
@@ -97,12 +109,137 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
                 return Err(at(format!("second update in slot {slot}")));
             }
             check_update(&store, &mut fcr_store, &variables).map_err(at)?;
+            if let Some(support) = &mut support {
+                support.check(&store, &fcr_store, &provider).map_err(at)?;
+            }
         }
     }
-    match last_update {
-        Some(_) => Ok(()),
-        None => Err("steps.yaml runs no fast confirmation check".into()),
+    if last_update.is_none() {
+        return Err("steps.yaml runs no fast confirmation check".into());
     }
+    support.map_or(Ok(()), |support| support.finish())
+}
+
+/// The support and the weights of the block of the head after one update.
+#[derive(Debug, PartialEq)]
+struct Row {
+    current_slot: u64,
+    block_slot: u64,
+    parent_slot: u64,
+    /// `get_node_support_between_slots` of the block, from its slot.
+    support: u64,
+    /// The same of the node that the block builds on, for the empty slots before the block.
+    parent_support_in_empty_slots: u64,
+    /// `estimate_committee_weight_between_slots` from the slot after the parent.
+    maximum_support: u64,
+    adversarial_weight: u64,
+}
+
+/// The rows of one case that no update compared yet, and the caches of the case.
+struct Support {
+    rows: std::vec::IntoIter<Row>,
+    caches: TransitionCaches,
+    sources: BalanceSources<Minimal>,
+}
+
+impl Support {
+    /// `None` for a handler that is not one of [`WITH_SUPPORT`]. `Err` for a case without a row.
+    fn of(key: &CaseKey) -> Result<Option<Self>, String> {
+        if !WITH_SUPPORT.contains(&key.handler.as_str()) {
+            return Ok(None);
+        }
+        let case = key.case.trim_start_matches("pyspec_tests/");
+        let rows = rows(&format!("{}/{case}", key.handler))?;
+        if rows.is_empty() {
+            return Err(format!(
+                "fast_confirmation_support.txt has no row for {key}"
+            ));
+        }
+        Ok(Some(Self {
+            rows: rows.into_iter(),
+            caches: TransitionCaches::default(),
+            sources: BalanceSources::default(),
+        }))
+    }
+
+    /// Compares the next row. The anchor has no parent in the store and no row.
+    fn check(
+        &mut self,
+        store: &Store<Minimal>,
+        fcr_store: &FastConfirmationStore,
+        provider: &impl StateProvider<Minimal>,
+    ) -> Result<(), String> {
+        if fcr_store.current_slot_head() == store.anchor_root() {
+            return Ok(());
+        }
+        let source = self.sources.current(store, fcr_store, provider);
+        let source = source.map_err(|e| format!("get_current_balance_source: {e}"))?;
+        let got = row(store, &mut self.caches, source).map_err(|e| format!("support: {e}"))?;
+        match self.rows.next() {
+            Some(want) if got == want => Ok(()),
+            want => Err(format!("support: got {got:?}, want {want:?}")),
+        }
+    }
+
+    fn finish(self) -> Result<(), String> {
+        match self.rows.len() {
+            0 => Ok(()),
+            left => Err(format!("{left} support rows are not compared")),
+        }
+    }
+}
+
+/// The rows of `case` (`<handler>/<case>`) in `fast_confirmation_support.txt`.
+fn rows(case: &str) -> Result<Vec<Row>, String> {
+    include_str!("fast_confirmation_support.txt")
+        .lines()
+        .filter_map(|line| line.strip_prefix(case)?.strip_prefix(' '))
+        .map(|line| {
+            let values: Result<Vec<u64>, _> = line.split(' ').map(str::parse).collect();
+            let values = values.map_err(|e| format!("{case} {line}: {e}"))?;
+            let &[current_slot, block_slot, parent_slot, support, empty, maximum, adversarial] =
+                values.as_slice()
+            else {
+                return Err(format!("{case} {line}: not 7 numbers"));
+            };
+            Ok(Row {
+                current_slot,
+                block_slot,
+                parent_slot,
+                support,
+                parent_support_in_empty_slots: empty,
+                maximum_support: maximum,
+                adversarial_weight: adversarial,
+            })
+        })
+        .collect()
+}
+
+/// The values of the block of the head, as `scripts/gen_fcr_support.py` computes them.
+fn row<E: Preset>(
+    store: &Store<E>,
+    caches: &mut TransitionCaches,
+    source: &BeaconState<E>,
+) -> Result<Row, Error> {
+    let root = get_head(store)?.root;
+    let block = store.block(root).ok_or(Error::UnknownBlock(root))?;
+    let parent_slot = get_block_slot(store, block.parent_root)?;
+    let node = get_node_for_root(root);
+    let parent = get_ancestor(store, node, parent_slot)?;
+    let current_slot = get_current_slot(store);
+    let (last, first_empty) = (current_slot - 1, parent_slot + 1);
+    let total = get_total_active_balance(source).map_err(Error::Stf)?;
+    let mut support =
+        |node, start, end| get_node_support_between_slots(store, caches, source, node, start, end);
+    Ok(Row {
+        current_slot,
+        block_slot: block.slot,
+        parent_slot,
+        support: support(&node, block.slot, last)?,
+        parent_support_in_empty_slots: support(&parent, first_empty, block.slot - 1)?,
+        maximum_support: estimate_committee_weight_between_slots::<E>(total, first_empty, last)?,
+        adversarial_weight: get_adversarial_weight(store, caches, source, root)?,
+    })
 }
 
 /// `step` without the keys of the fast confirmation store, and those keys of a `checks` step that

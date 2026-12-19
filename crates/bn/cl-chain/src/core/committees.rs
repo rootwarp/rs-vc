@@ -304,7 +304,9 @@ impl Committees {
 mod tests {
     use super::*;
     use consensus_types::Minimal;
+    use state_transition::state_root;
     use state_transition::testing::genesis_state;
+    use tree_hash::TreeHash;
 
     /// A state of epoch 1 whose seed of epoch 1 comes from `mix`: a branch.
     fn branch(mix: u8) -> BeaconState<Minimal> {
@@ -446,7 +448,9 @@ mod tests {
     #[test]
     fn an_import_gets_the_ready_committees_of_its_chain() {
         let (mut w, [head, _], [other, _]) = (World::default(), grown(1), grown(2));
-        let root = Root::repeat_byte(9);
+        let mut header = head.latest_block_header.clone();
+        header.state_root = state_root(&mut head.clone()).unwrap();
+        let root = header.tree_hash_root();
         for epoch in [1, 2, 3] {
             w.get(&head, epoch, For::Head);
             w.run();
