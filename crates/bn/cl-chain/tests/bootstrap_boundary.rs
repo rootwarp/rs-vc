@@ -13,13 +13,17 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::core::publish::Publisher;
 use cl_chain::core::{ChainCore, Outcome};
+use cl_chain::events::ChainEvents;
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::import::store::ImportStore;
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
+use cl_chain::probe::service::ProbeNetwork;
+use cl_chain::reqresp::{ChainStatus, ViewStatus};
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
@@ -28,7 +32,7 @@ use consensus_types::primitives::{Bytes32, Root};
 use consensus_types::Minimal;
 use el::{advanced, empty_child, sealed, Block, State};
 use ethswarm_proto::chain as pb;
-use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
+use ethswarm_proto::common::{Checkpoint, Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::testkit::fixture::v1_link;
 use network_config::{ChainConfig, Genesis};
@@ -276,7 +280,24 @@ async fn starts(anchor: Anchor) {
     let finalized = core.fork_choice().finalized_checkpoint().clone();
     assert_eq!((finalized.epoch, finalized.root), (slot / 8, root));
     assert_eq!(status.finalized.unwrap().epoch, finalized.epoch);
+    let (publisher, views) = Publisher::new(ChainEvents::new(8));
+    let core = core.with_publisher(publisher).unwrap();
     imports_the_next_block(core, &anchor).await;
+    // The peers of the node finalized this block for epoch 2 in both cases.
+    let genesis = Genesis {
+        genesis_time: anchor.state.genesis_time,
+        genesis_validators_root: [0x42; 32],
+    };
+    let net = ProbeNetwork::new("test", anchor.config.clone(), genesis).unwrap();
+    let at_child = move || genesis_ms + u128::from(BOUNDARY + 1) * slot_ms;
+    let told = ViewStatus::new(&net, views, Arc::new(at_child));
+    let told = told.status().await.unwrap();
+    assert_eq!(told.head_slot, BOUNDARY + 1);
+    let want = Checkpoint {
+        epoch: 2,
+        root: root.0.to_vec(),
+    };
+    assert_eq!(told.finalized, Some(want));
 
     let again = install(&node.installer(&anchor.config), &anchor).await;
     assert_eq!(again.unwrap().anchor_slot, slot, "after a restart");

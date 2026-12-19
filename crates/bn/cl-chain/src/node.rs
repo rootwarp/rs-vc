@@ -49,9 +49,13 @@
 //! - The gossip of cl-p2p ([`crate::gossip`]): `Validate`, which imports a block after its ACCEPT, and
 //!   `WatchSubscriptions`, with the custody columns of the node ID and the fork digests. Its
 //!   signatures have streams of their own to cl-verify, so a late one closes no stream of an import.
+//! - The req/resp of cl-p2p ([`crate::reqresp`]): our Status from the head of the core
+//!   ([`ViewStatus`]), and the stored blocks and payload envelopes.
 //!
 //! # Not here yet (#1503)
 //!
+//! - There is no column store. The node serves no data column, so its Status claims no slot before the
+//!   head, and no peer syncs a range from it.
 //! - The core has no data availability check, so each payload envelope is IGNORE, from gossip too. The
 //!   column fetch needs the socket of cl-p2p, which the config does not have.
 //! - `WatchSubscriptions` names no attestation subnet. They go with a MetaData `seq_number` that a
@@ -59,8 +63,9 @@
 //! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
 //!   again. A later copy is IGNORE, so it comes from cl-sync.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
-//!   `WatchSubscriptions` and the head of `GetStateSummary` do their work. The other methods check the contract and answer
-//!   `UNIMPLEMENTED`.
+//!   `WatchSubscriptions`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`, `PayloadEnvelopesByRange`,
+//!   `PayloadEnvelopesByRoot` and the head of `GetStateSummary` do their work. The column calls are
+//!   refused. The other methods check the contract and answer `UNIMPLEMENTED`.
 //! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
 use crate::compiled_config::check_compiled_config;
@@ -83,6 +88,7 @@ use crate::probe::service::{
     chain_link, open_own_dir, system_ms, NoEnr, ProbeNetwork, Subscriptions,
 };
 use crate::query::QueryServer;
+use crate::reqresp::{BlockStore, ReqRespServer, ViewStatus};
 use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
 use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
@@ -120,7 +126,7 @@ pub const DATA_DIR_MODE: u32 = 0o700;
 const CORE_QUEUE: usize = 64;
 const _: () = assert!(MAX_GOSSIP_IMPORTS + MAX_IMPORT_STREAMS < CORE_QUEUE);
 const _: () = assert!(MAX_GOSSIP_IMPORTS <= CORE_QUEUE / 2);
-const _: () = assert!(MAX_BLOCK_CHECKS_PER_PEER < CORE_QUEUE - MAX_GOSSIP_IMPORTS);
+const _: () = assert!(8 * MAX_BLOCK_CHECKS_PER_PEER <= CORE_QUEUE - MAX_GOSSIP_IMPORTS);
 
 /// The network of `net` has the config values that the state transition compiles in.
 ///
@@ -281,7 +287,11 @@ pub async fn serve<E: Preset>(
         opened = tokio::task::spawn_blocking(open) => opened,
     };
     let opened = opened.map_err(|e| ServeError::Software(format!("the start panicked: {e}")))?;
-    let (installer, restored) = opened.map_err(ServeError::Failed)?;
+    let Opened {
+        installer,
+        restored,
+        env,
+    } = opened.map_err(ServeError::Failed)?;
     if let Some(restored) = restored {
         restored.register(&mut hooks.unprefixed);
     }
@@ -297,8 +307,16 @@ pub async fn serve<E: Preset>(
     let imports = imports
         .with_anchor_install(Arc::new(installer))
         .with_status(views.clone());
-    let events = EventsServer::new(link.clone(), bus).stopping(stopped);
+    let events = EventsServer::new(link.clone(), bus).stopping(stopped.clone());
+    let env: Arc<dyn BlockStore> = env;
+    let status = ViewStatus::new(net, views.clone(), Arc::new(system_ms));
+    let req_resp = ReqRespServer::without_columns(link.clone())
+        .serving_status(Arc::new(status))
+        .serving_blocks(Arc::clone(&env))
+        .serving_envelopes(env, views.clone())
+        .stopping(stopped);
     let services = ChainStub::new(link.clone())
+        .serving(req_resp)
         .serving_events(events)
         .serving_queries(QueryServer::new(link, views))
         .services_of_node(imports, gossip);
@@ -320,9 +338,17 @@ pub async fn serve<E: Preset>(
     closed
 }
 
+/// The chain on an open data directory.
+struct Opened<E: Preset> {
+    installer: Installer<E>,
+    /// What the restore did, if there was an anchor.
+    restored: Option<RestoreStats>,
+    env: Arc<WriterEnv>,
+}
+
 /// Opens the files of `data_dir` for `owner`, whose group is the one of the socket, and the chain on
-/// them (steps 2 to 4 of the module docs). `start` gets the core. Returns the installer, and what the
-/// restore did if there was an anchor. It blocks. The error says what does not open.
+/// them (steps 2 to 4 of the module docs). `start` gets the core. It blocks. The error says what
+/// does not open.
 fn open_chain<E: Preset>(
     data_dir: &Path,
     owner: Ownership,
@@ -331,7 +357,7 @@ fn open_chain<E: Preset>(
     parts: impl FnOnce(Arc<WriterEnv>) -> Parts,
     step: Progress,
     start: impl FnOnce(ChainCore<E>) -> std::io::Result<()> + Send + 'static,
-) -> Result<(Installer<E>, Option<RestoreStats>), String> {
+) -> Result<Opened<E>, String> {
     open_own_dir("data directory", data_dir, DATA_DIR_MODE, owner.uid)?;
     let store = data_dir.join(STORE_DIR);
     let failed = |what: &str, e: &dyn Display| format!("{what} of {}: {e}", data_dir.display());
@@ -353,7 +379,8 @@ fn open_chain<E: Preset>(
     out_of_reach()?;
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;
-    let parts = parts(Arc::new(env));
+    let env = Arc::new(env);
+    let parts = parts(Arc::clone(&env));
     let chain = |e| failed("the chain", &e);
     let (installer, restored) = if loaded.base.is_some() {
         let resumed = Installer::resume(parts, files, loaded, step, start);
@@ -369,7 +396,11 @@ fn open_chain<E: Preset>(
         room,
         "node mode: the chain is open"
     );
-    Ok((installer.with_floor(floor), restored))
+    Ok(Opened {
+        installer: installer.with_floor(floor),
+        restored,
+        env,
+    })
 }
 
 /// The callers of the socket, whose group is `callers`, can open the env: `data_dir` of mode `data_dir`

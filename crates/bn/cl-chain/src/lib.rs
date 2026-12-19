@@ -103,7 +103,7 @@ use svc_runtime::Services;
 use tonic::service::Routes;
 
 /// The `cl-chain` service: contract checks, then `UNIMPLEMENTED`, except `ReqRespService`
-/// once it is given the probe's column server ([`Self::serving`]), `GossipService` once it
+/// once it is given its server ([`Self::serving`]), `GossipService` once it
 /// is given the probe's custody subscriptions and column hand-off ([`Self::serving_gossip`]) or the
 /// gossip of node mode ([`Self::services_of_node`]), and `EventsService`, always served from its event bus ([`Self::events`]).
 #[derive(Clone, Debug)]
@@ -131,7 +131,7 @@ impl ChainStub {
     }
 
     /// The same service with `ReqRespService` served by `req_resp` (the column RPCs from the
-    /// probe's column store, and `GetStatus` if it serves one) instead of the stub.
+    /// probe's column store, and the calls of each source that it is given) instead of the stub.
     #[must_use]
     pub fn serving(mut self, req_resp: reqresp::ReqRespServer) -> Self {
         self.req_resp = Some(req_resp);
@@ -161,9 +161,9 @@ impl ChainStub {
         self
     }
 
-    /// Whether `ReqRespService` is served by the column server.
+    /// Whether `ReqRespService` is served ([`Self::serving`]), not the stub.
     #[must_use]
-    pub fn serves_columns(&self) -> bool {
+    pub fn serves_req_resp(&self) -> bool {
         self.req_resp.is_some()
     }
 
@@ -468,7 +468,7 @@ mod tests {
     async fn the_stub_routes_answer_unimplemented() {
         use tokio_stream::StreamExt;
         let stub = ChainStub::new(link());
-        assert!(!stub.serves_columns());
+        assert!(!stub.serves_req_resp());
         let request = pb::DataColumnsByRangeRequest {
             start_slot: 0,
             count: 1,

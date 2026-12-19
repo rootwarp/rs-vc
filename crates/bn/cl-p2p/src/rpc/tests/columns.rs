@@ -415,6 +415,8 @@ async fn answers_are_cut_at_a_whole_block_by_count_and_bytes() {
         crate::rpc::limits::DEFAULT_MAX_COLUMN_ANSWERS,
         cl_chain::reqresp::DEFAULT_MAX_READS
     );
+    // The block lookups have a place for each of their answers there too.
+    assert!(limits.max_block_lookups <= cl_chain::reqresp::MAX_BLOCK_ANSWERS);
 }
 
 /// BUG-002: two answers of the most sidecars at once, as a peer may have two streams open,

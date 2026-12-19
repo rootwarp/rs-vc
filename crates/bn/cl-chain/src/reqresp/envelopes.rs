@@ -11,43 +11,15 @@
 //! finalized slot, on any branch. The core deletes a row whose payload the EL finds INVALID later
 //! ([`crate::persist::envelopes::drop_unverified`]).
 //!
-//! Each is one read transaction, holds at most [`DEFAULT_MAX_RESPONSE_BYTES`] (but at least one
-//! envelope), and stops at its deadline.
+//! Each is one read transaction, holds at most [`super::DEFAULT_MAX_RESPONSE_BYTES`] (but at least
+//! one envelope), and stops at its deadline.
 
-use super::blocks::{BlockStore, StoredBlock};
-use super::{Refusal, DEFAULT_MAX_RESPONSE_BYTES, MAX_REQUEST_BLOCKS_DENEB};
+use super::blocks::{in_time, Answer, BlockStore, StoredBlock};
+use super::{Refusal, MAX_REQUEST_BLOCKS_DENEB};
 use std::ops::ControlFlow;
 use std::time::Instant;
 use store_schema::keys::Root;
 use store_schema::{blocks, envelopes};
-
-/// The envelopes of an answer, with the slot and the root of their blocks.
-#[derive(Debug, Default)]
-struct Answer(Vec<StoredBlock>);
-
-impl Answer {
-    /// Takes the envelope unless it passes the budget of one answer. `false`: it does not fit.
-    fn take(&mut self, root: Root, row: envelopes::Stored<'_>) -> bool {
-        let held: usize = self.0.iter().map(|e| e.ssz.len()).sum();
-        if !self.0.is_empty() && held + row.ssz.len() > DEFAULT_MAX_RESPONSE_BYTES {
-            return false;
-        }
-        self.0.push(StoredBlock {
-            slot: row.slot,
-            root,
-            ssz: row.ssz.into_owned(),
-        });
-        true
-    }
-}
-
-fn in_time(deadline: Instant) -> Result<(), Refusal> {
-    if Instant::now() >= deadline {
-        let why = "the envelope read passed its deadline";
-        return Err(Refusal::Store(why.into()));
-    }
-    Ok(())
-}
 
 /// The envelopes of the FULL blocks of `[start, start + count)` on the chain down from `head`, whose
 /// node is FULL or not, ascending, and the first slot of the range that they do not cover. Blocks are
@@ -99,7 +71,7 @@ pub fn full_envelopes(
     for (slot, root) in full.into_iter().rev() {
         in_time(deadline)?;
         let row = envelopes::stored(&txn, &root)?;
-        if !row.is_some_and(|row| answer.take(root, row)) {
+        if !row.is_some_and(|row| answer.take(row.slot, root, row.ssz)) {
             return Ok((answer.0, slot));
         }
     }
@@ -131,7 +103,7 @@ pub fn unfinalized_envelopes(
             continue;
         }
         let row = envelopes::stored(&txn, root)?.filter(|row| row.slot > stamp.finalized_slot);
-        if row.is_some_and(|row| !answer.take(*root, row)) {
+        if row.is_some_and(|row| !answer.take(row.slot, *root, row.ssz)) {
             return Ok((answer.0, i));
         }
     }

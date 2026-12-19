@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The most checks of blocks from one gossip peer that wait in the queue of the core \[est\]. A peer
-/// normally has one or two blocks for each slot.
-pub const MAX_BLOCK_CHECKS_PER_PEER: usize = 8;
+/// normally has one or two blocks for each slot. In node mode eight peers with this many fill the
+/// places.
+pub const MAX_BLOCK_CHECKS_PER_PEER: usize = 4;
 
 /// The checks in the queue, by peer. A peer without one has no entry, so the queue bounds the map.
 #[derive(Clone)]

@@ -38,7 +38,8 @@ use pb::events_service_client::EventsServiceClient;
 use pb::gossip_service_client::GossipServiceClient;
 use pb::import_service_client::ImportServiceClient;
 use pb::query_service_client::QueryServiceClient;
-use ssz::Encode;
+use pb::req_resp_service_client::ReqRespServiceClient;
+use ssz::{Decode, Encode};
 use state_transition::signatures::randao_signature_set;
 use state_transition::{state_root, SignatureSet};
 use std::collections::BTreeMap;
@@ -112,6 +113,28 @@ impl Net {
             anchor,
             key,
         }
+    }
+
+    /// The network of the export as it is, whose anchor is the block at `slot`.
+    pub fn at_checkpoint(slot: u64) -> Self {
+        let pinned = pinned_export().unwrap();
+        let genesis = AnchorFiles::genesis(&pinned.export).unwrap().state_ssz;
+        let mut state = State::from_ssz_bytes(&genesis).unwrap();
+        for entry in pinned.export.manifest().blocks.iter().skip(1) {
+            let block = pinned.export.block_ssz(entry).unwrap();
+            let block = Block::from_ssz_bytes(&block).unwrap();
+            let (anchor, post) = el::sealed(&state, block, &pinned.config);
+            state = post;
+            if entry.slot == slot {
+                return Self {
+                    genesis,
+                    state,
+                    anchor,
+                    ..Self::new()
+                };
+            }
+        }
+        panic!("the export has no block at slot {slot}");
     }
 
     fn config(&self) -> ChainConfig {
@@ -344,7 +367,7 @@ pub async fn try_bootstrap(
         Some(pb::bootstrap_stream_response::Frame::Hello(hello)) => hello,
         other => panic!("a hello, got {other:?}"),
     };
-    let state = network.state.as_ssz_bytes();
+    let (state, slot) = (network.state.as_ssz_bytes(), anchor.message.slot);
     let start = Part::Start(pb::BootstrapStart {
         request_id: 1,
         generation: Generation::from_hello(&hello).unwrap().get(),
@@ -352,14 +375,14 @@ pub async fn try_bootstrap(
         block: Some(wire(
             &link,
             PayloadType::SignedBeaconBlock,
-            0,
+            slot,
             1,
             anchor.as_ssz_bytes(),
         )),
         payload_envelope: None,
     });
     let chunk = Part::StateChunk(pb::BootstrapStateChunk {
-        state: Some(wire(&link, PayloadType::BeaconState, 0, 2, state)),
+        state: Some(wire(&link, PayloadType::BeaconState, slot, 2, state)),
         offset: 0,
     });
     for part in [start, chunk] {
@@ -480,6 +503,100 @@ pub async fn status(channel: &Channel) -> Result<pb::SyncStatus, tonic::Status> 
         .get_chain_status(pb::GetChainStatusRequest::default())
         .await?;
     Ok(answer.into_inner().status.unwrap())
+}
+
+/// `GetStatus`: our Status for the peers of cl-p2p.
+pub async fn p2p_status(channel: &Channel) -> Result<pb::GetStatusResponse, tonic::Status> {
+    let mut client = ReqRespServiceClient::new(channel.clone());
+    let answer = client.get_status(pb::GetStatusRequest {}).await?;
+    Ok(answer.into_inner())
+}
+
+/// The slots and the roots of the objects in an answer of `ReqRespService`, or its error.
+macro_rules! served {
+    ($answer:expr, $frame:ident) => {{
+        let mut stream = $answer.await.unwrap().into_inner();
+        let mut rows: Rows = Ok(Vec::new());
+        while let Some(frame) = stream.message().await.unwrap() {
+            let Some(pb::$frame::Frame::Body(body)) = frame.frame else {
+                continue;
+            };
+            match body.item.and_then(|item| item.result) {
+                Some(pb::response_chunk::Result::Chunk(e)) => {
+                    rows.as_mut().unwrap().push((e.slot, e.root));
+                }
+                Some(pb::response_chunk::Result::Error(e)) => rows = Err(e.code()),
+                None => {}
+            }
+        }
+        rows
+    }};
+}
+
+/// The objects of an answer, by slot and root.
+pub type Rows = Result<Vec<(u64, Vec<u8>)>, ErrorCode>;
+
+/// What the node serves of slots 0 and 1 and of `root`: the blocks by range and by root, then the
+/// envelopes by range and by root, then the columns by range.
+pub async fn served(channel: &Channel, network: &Net, root: Root) -> [Rows; 5] {
+    let mut client = ReqRespServiceClient::new(channel.clone());
+    let hello = Some(network.link().local());
+    let roots = vec![root.to_vec()];
+    let (start_slot, count) = (0, 2);
+    let blocks = pb::BlocksByRangeRequest {
+        start_slot,
+        count,
+        hello: hello.clone(),
+    };
+    let blocks_by_root = pb::BlocksByRootRequest {
+        roots: roots.clone(),
+        hello: hello.clone(),
+    };
+    let envelopes = pb::PayloadEnvelopesByRangeRequest {
+        start_slot,
+        count,
+        hello: hello.clone(),
+    };
+    let envelopes_by_root = pb::PayloadEnvelopesByRootRequest {
+        roots,
+        hello: hello.clone(),
+    };
+    let columns = pb::DataColumnsByRangeRequest {
+        start_slot,
+        count,
+        columns: vec![1],
+        hello,
+    };
+    [
+        served!(client.blocks_by_range(blocks), blocks_by_range_response),
+        served!(
+            client.blocks_by_root(blocks_by_root),
+            blocks_by_root_response
+        ),
+        served!(
+            client.payload_envelopes_by_range(envelopes),
+            payload_envelopes_by_range_response
+        ),
+        served!(
+            client.payload_envelopes_by_root(envelopes_by_root),
+            payload_envelopes_by_root_response
+        ),
+        served!(
+            client.data_columns_by_range(columns),
+            data_columns_by_range_response
+        ),
+    ]
+}
+
+/// The blocks that the node serves of `start_slot` and the slot after it.
+pub async fn blocks_from(channel: &Channel, network: &Net, start_slot: u64) -> Rows {
+    let mut client = ReqRespServiceClient::new(channel.clone());
+    let request = pb::BlocksByRangeRequest {
+        start_slot,
+        count: 2,
+        hello: Some(network.link().local()),
+    };
+    served!(client.blocks_by_range(request), blocks_by_range_response)
 }
 
 /// `GetStateSummary` of the head.

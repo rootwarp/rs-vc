@@ -2,16 +2,18 @@
 //! request above cl-store's finalized slot from (#146; `phase0/p2p-interface.md` L1485–1575,
 //! `gloas/p2p-interface.md` L1356–1374).
 //!
-//! cl-chain runs no fork choice yet, so the canonical chain is its stamp's: one read
-//! transaction of its own env reads the stamp, then walks the parents down from the stamp's head
+//! The canonical chain is the one of the stamp, whose head is the one of fork choice in node mode. One
+//! read transaction of cl-chain's own env reads the stamp, then walks the parents down from the stamp's head
 //! to the range's start ([`store_schema::blocks::walk`], the walker cl-store reads by too). The
 //! answer is the blocks of that chain in the range, ascending (skipped slots have none, a block
 //! off the head's chain is never served), one `PAYLOAD_TYPE_SIGNED_BEACON_BLOCK` envelope per
 //! block: its root, the stored SSZ and the fork digest of its slot's epoch. With no stamp there
-//! is nothing to serve: `ERROR_CODE_RESOURCE_UNAVAILABLE`. cl-p2p asks only for slots above
+//! is nothing to serve: `ERROR_CODE_RESOURCE_UNAVAILABLE`. It is the same if the stored chain ends
+//! above the start of the range: without its first blocks, the answer would say that these slots have
+//! no block. cl-p2p asks only for slots above
 //! cl-store's finalized slot, so the walk is bounded by non-finality (and one write of the
 //! store's lag). It shares the column reads' places ([`super::DEFAULT_MAX_READS`]) and stops at
-//! [`super::READ_DEADLINE`]. When fork choice lands, the walk becomes its canonical chain.
+//! [`super::READ_DEADLINE`].
 //!
 //! `ReqRespService/BlocksByRoot` ([`unfinalized_blocks`]): the requested blocks cl-p2p serves a
 //! peer's BeaconBlocksByRoot v2 request from before it asks cl-store for the rest. Every block
@@ -19,11 +21,15 @@
 //! holds included), in request order and each once: a point lookup in `block_index` per root,
 //! in one read transaction. A root not stored, or stored at or below the finalized slot, gets
 //! nothing: cl-store serves the finalized chain.
+//!
+//! Each answer holds at most [`DEFAULT_MAX_RESPONSE_BYTES`], but at least one block. It ends before
+//! the block that passes that ("Clients MAY limit the number of blocks in the response").
 
-use super::{Refusal, MAX_REQUEST_BLOCKS_DENEB};
+use super::{Refusal, DEFAULT_MAX_RESPONSE_BYTES, MAX_REQUEST_BLOCKS_DENEB};
 use cl_chain_columns::{ColumnReader, ColumnWriter};
 use ethswarm_proto::common::{Envelope, PayloadType};
 use ipc::Link;
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::time::Instant;
 use store_schema::env::{RoTxn, WriterEnv};
@@ -74,8 +80,30 @@ pub struct StoredBlock {
     pub ssz: Vec<u8>,
 }
 
-/// How many blocks a walk reads between two looks at its deadline.
-const DEADLINE_EVERY: usize = 64;
+/// The objects of an answer, at most [`DEFAULT_MAX_RESPONSE_BYTES`] of them, but at least one.
+#[derive(Debug, Default)]
+pub(super) struct Answer(pub(super) Vec<StoredBlock>);
+
+impl Answer {
+    /// Takes the object unless it passes the budget of one answer. `false`: it does not fit.
+    pub(super) fn take(&mut self, slot: u64, root: Root, ssz: Cow<'_, [u8]>) -> bool {
+        let held: usize = self.0.iter().map(|e| e.ssz.len()).sum();
+        if !self.0.is_empty() && held + ssz.len() > DEFAULT_MAX_RESPONSE_BYTES {
+            return false;
+        }
+        let ssz = ssz.into_owned();
+        self.0.push(StoredBlock { slot, root, ssz });
+        true
+    }
+}
+
+/// A read that goes on at `deadline` fails.
+pub(super) fn in_time(deadline: Instant) -> Result<(), Refusal> {
+    if Instant::now() >= deadline {
+        return Err(Refusal::Store("the read passed its deadline".into()));
+    }
+    Ok(())
+}
 
 /// The canonical blocks of `[start, start + count)`, ascending: those on the parent walk down
 /// from the stamp's head, read in one transaction, stopping at `deadline`.
@@ -83,8 +111,8 @@ const DEADLINE_EVERY: usize = 64;
 /// # Errors
 ///
 /// [`Refusal::Invalid`] for a `count` over `MAX_REQUEST_BLOCKS_DENEB`;
-/// [`Refusal::Unavailable`] with no stamp; [`Refusal::Store`] for a failed read or one past
-/// `deadline`.
+/// [`Refusal::Unavailable`] with no stamp, or if the stored chain does not come down to `start`;
+/// [`Refusal::Store`] for a failed read or one past `deadline`.
 pub fn canonical_blocks(
     store: &dyn BlockStore,
     start: u64,
@@ -94,35 +122,41 @@ pub fn canonical_blocks(
     if count > MAX_REQUEST_BLOCKS_DENEB as u64 {
         return Err(Refusal::Invalid(format!("count {count} is over 128")));
     }
-    let late = || Refusal::Store("the block read passed its deadline".into());
     let txn = store.read_txn().map_err(Refusal::Store)?;
     let stamp = store_schema::stamp::read(&txn)?
         .ok_or_else(|| Refusal::Unavailable("nothing is stamped yet".into()))?;
     let end = start
         .saturating_add(count)
         .min(stamp.head_slot.saturating_add(1));
-    let (mut blocks, mut walked) = (Vec::new(), 0usize);
-    if start < end {
-        store_schema::blocks::walk(&txn, stamp.head_root, start, |slot, root, ssz| {
-            walked += 1;
-            if walked.is_multiple_of(DEADLINE_EVERY) && Instant::now() >= deadline {
-                return Err(late());
-            }
-            if slot < end {
-                blocks.push(StoredBlock {
-                    slot,
-                    root,
-                    ssz: ssz.to_vec(),
-                });
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
+    let mut answer = Answer::default();
+    if start >= end {
+        return Ok(answer.0);
     }
-    if Instant::now() >= deadline {
-        return Err(late());
+    let (mut chain, mut covered) = (Vec::new(), false);
+    store_schema::blocks::walk(&txn, stamp.head_root, 0, |slot, root, _| {
+        in_time(deadline)?;
+        if (start..end).contains(&slot) {
+            chain.push(root);
+        }
+        covered = slot <= start;
+        Ok::<_, Refusal>(if covered {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    if !covered {
+        let why = format!("the stored chain does not come down to slot {start}");
+        return Err(Refusal::Unavailable(why));
     }
-    blocks.reverse();
-    Ok(blocks)
+    for root in chain.iter().rev() {
+        in_time(deadline)?;
+        let block = store_schema::blocks::stored(&txn, root)?;
+        if !block.is_some_and(|b| answer.take(b.slot, *root, b.ssz)) {
+            break;
+        }
+    }
+    Ok(answer.0)
 }
 
 /// The blocks of `roots` stored above the stamp's finalized slot, in request order, each once,
@@ -144,26 +178,19 @@ pub fn unfinalized_blocks(
     let txn = store.read_txn().map_err(Refusal::Store)?;
     let stamp = store_schema::stamp::read(&txn)?
         .ok_or_else(|| Refusal::Unavailable("nothing is stamped yet".into()))?;
-    let mut blocks: Vec<StoredBlock> = Vec::new();
-    for root in roots {
-        if blocks.iter().any(|b| b.root == *root) {
+    let mut answer = Answer::default();
+    for (i, root) in roots.iter().enumerate() {
+        in_time(deadline)?;
+        if roots[..i].contains(root) {
             continue;
         }
-        if let Some(b) = store_schema::blocks::stored(&txn, root)? {
-            if b.slot > stamp.finalized_slot {
-                let ssz = b.ssz.into_owned();
-                blocks.push(StoredBlock {
-                    slot: b.slot,
-                    root: *root,
-                    ssz,
-                });
-            }
+        let block = store_schema::blocks::stored(&txn, root)?;
+        let block = block.filter(|b| b.slot > stamp.finalized_slot);
+        if block.is_some_and(|b| !answer.take(b.slot, *root, b.ssz)) {
+            break;
         }
     }
-    if Instant::now() >= deadline {
-        return Err(Refusal::Store("the block read passed its deadline".into()));
-    }
-    Ok(blocks)
+    Ok(answer.0)
 }
 
 /// `blocks`, objects of the type `kind`, as the envelopes of a chain.v1 response, `seq` from 1, each

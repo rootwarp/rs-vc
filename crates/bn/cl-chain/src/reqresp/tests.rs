@@ -1446,9 +1446,7 @@ fn status_link() -> Link {
 }
 
 /// A Status source answering from its list, one entry per call.
-struct ScriptedStatus(
-    std::sync::Mutex<Vec<Result<pb::GetStatusResponse, crate::probe::ProbeError>>>,
-);
+struct ScriptedStatus(std::sync::Mutex<Vec<Result<pb::GetStatusResponse, tonic::Status>>>);
 
 impl ChainStatus for ScriptedStatus {
     fn status(&self) -> StatusLookup<'_> {
@@ -1494,9 +1492,7 @@ async fn get_status_serves_the_status_source() {
 
     let source = ScriptedStatus(std::sync::Mutex::new(vec![
         Ok(a_status()),
-        Err(crate::probe::ProbeError::Unavailable(
-            "no sample yet".into(),
-        )),
+        Err(tonic::Status::unavailable("no sample yet")),
     ]));
     let served = ReqRespServer::new(status_link(), columns).serving_status(Arc::new(source));
     assert!(format!("{stub:?}").contains("serves_status: false"));
@@ -1518,7 +1514,10 @@ async fn get_status_serves_the_status_source() {
 
 pub(super) mod by_range {
     use super::*;
+    use consensus_types::fulu::Transaction;
     use consensus_types::{forked, Minimal};
+    use ethswarm_proto::chain::req_resp_service_client::ReqRespServiceClient;
+    use ipc::answer::MAX_UNSENT_ANSWERS;
     use ipc::envelope::DigestTable;
     use network_config::{ForkSchedule, ScheduledFork};
     use p2p_wire::testkit::{fulu_block, gloas_block, FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST};
@@ -1526,6 +1525,7 @@ pub(super) mod by_range {
     use store_schema::env::{test_writer, WriterEnv};
     use store_schema::stamp::Stamp;
     use store_schema::txn::{self, Update};
+    use tokio::sync::watch;
     use tokio_stream::StreamExt;
 
     /// The fixture's skipped slots, and its fork block's slot (off the head's chain).
@@ -1585,6 +1585,47 @@ pub(super) mod by_range {
 
     /// One stored block: slot, root, SSZ.
     type Stored = (u64, Root, Vec<u8>);
+
+    /// Blocks at `slots`, each on the one before, with a transaction of `bytes`. The parent of the first
+    /// one is not stored.
+    fn big(slots: &[u64], bytes: usize) -> Vec<Stored> {
+        let mut parent = [0xee; 32];
+        let block = |slot: &u64| {
+            let mut b = fulu_block::<Minimal>(*slot);
+            b.message.parent_root = parent.into();
+            let transaction = Transaction::<Minimal>::new(vec![7; bytes]).unwrap();
+            let payload = &mut b.message.body.execution_payload;
+            payload.transactions = vec![transaction].try_into().unwrap();
+            let block = forked::SignedBeaconBlock::Fulu(b);
+            parent = block.message_root().0;
+            (*slot, parent, block.as_ssz_bytes())
+        };
+        slots.iter().map(block).collect()
+    }
+
+    /// The env of `chain`, whose last block is the head. The finalized block is another one, at slot 0.
+    fn env_of(chain: &[Stored]) -> (tempfile::TempDir, Arc<Env>) {
+        let head = chain.last().unwrap();
+        let (root, ssz) = block(0, [0; 32], 0);
+        let stamp = Stamp {
+            head_seq: 1,
+            head_root: head.1,
+            head_slot: head.0,
+            finalized_root: root,
+            finalized_slot: 0,
+        };
+        let finalized = (0, root, ssz);
+        let all: Vec<_> = chain.iter().chain([&finalized]).collect();
+        env(&all, Some(stamp))
+    }
+
+    fn slots(read: Result<Vec<StoredBlock>, Refusal>) -> Vec<u64> {
+        read.unwrap().iter().map(|b| b.slot).collect()
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
 
     /// The canonical chain of slots 1 to [`HEAD`] but [`SKIPPED`], each on the one before, and
     /// a fork block at 36 on the block at 35 (the head's chain goes 35, 37).
@@ -1714,7 +1755,7 @@ pub(super) mod by_range {
     async fn blocks_by_range_head_chain() {
         let (_env_dir, fixture_env, chain, fork) = seeded();
         let (_dir, served) = server(Some(fixture_env), DEFAULT_MAX_READS);
-        for (start, count) in [(10, 20), (0, 128), (30, 20), (FINALIZED, 1), (36, 1)] {
+        for (start, count) in [(10, 20), (1, 128), (30, 20), (FINALIZED, 1), (36, 1)] {
             let (envelopes, code) = answer(&served, request(start, count)).await.unwrap();
             assert_eq!(code, None, "[{start}, +{count})");
             let slots: Vec<u64> = envelopes.iter().map(|e| e.slot).collect();
@@ -1746,6 +1787,158 @@ pub(super) mod by_range {
             canonical_blocks(fixture_env.as_ref(), 30, 20, Instant::now() + READ_DEADLINE).unwrap();
         let slots: Vec<u64> = read.iter().map(|b| b.slot).collect();
         assert_eq!(slots, canonical(30, 50));
+    }
+
+    /// A range is served only if the stored chain comes down to its start: the block there, one below
+    /// it, or the one at slot 0.
+    #[tokio::test]
+    async fn a_range_below_the_stored_chain_is_unavailable() {
+        let unavailable = Some(ErrorCode::ResourceUnavailable as i32);
+        let (_env_dir, anchored) = env_of(&big(&[10, 12], 1));
+        let (_dir, served) = server(Some(anchored), DEFAULT_MAX_READS);
+        for (start, count, want, code) in [
+            (9, 4, vec![], unavailable),
+            (5, 2, vec![], unavailable),
+            (10, 1, vec![10], None),
+            (11, 1, vec![], None),
+            (11, 9, vec![12], None),
+            (13, 9, vec![], None),
+        ] {
+            let (envelopes, got) = answer(&served, request(start, count)).await.unwrap();
+            let slots: Vec<u64> = envelopes.iter().map(|e| e.slot).collect();
+            assert_eq!((slots, got), (want, code), "[{start}, +{count})");
+        }
+        let (_env_dir, genesis) = env_of(&big(&[0, 2], 1));
+        for (range, want) in [((0, 9), vec![0, 2]), ((1, 1), vec![])] {
+            let read = canonical_blocks(genesis.as_ref(), range.0, range.1, soon());
+            assert_eq!(slots(read), want, "{range:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_of_blocks_ends_at_its_budget() {
+        // Two fit in one answer, and three do not.
+        let chain = big(&[1, 2, 3], 3 << 20);
+        let (_dir, env) = env_of(&chain);
+        let range = |env: &Env| slots(canonical_blocks(env, 1, 3, soon()));
+        assert_eq!(range(&env), [1, 2]);
+        let roots = [chain[2].1, chain[0].1, chain[1].1];
+        assert_eq!(
+            slots(unfinalized_blocks(env.as_ref(), &roots, soon())),
+            [3, 1]
+        );
+        // One alone is served over the budget.
+        let chain = big(&[1, 2], 9 << 20);
+        let (_dir, env) = env_of(&chain);
+        assert_eq!(range(&env), [1]);
+        let roots = [chain[1].1, chain[0].1];
+        assert_eq!(slots(unfinalized_blocks(env.as_ref(), &roots, soon())), [2]);
+    }
+
+    /// An open block answer holds its place, and a call past the last place is refused. The envelope
+    /// answers have places of their own.
+    #[tokio::test]
+    async fn an_open_block_answer_holds_its_place() {
+        let (_env_dir, fixture_env, ..) = seeded();
+        let (_dir, served) = server(Some(fixture_env), DEFAULT_MAX_READS);
+        let mut open = Vec::new();
+        for _ in 0..MAX_BLOCK_ANSWERS {
+            let request = Request::new(request(1, 8));
+            open.push(served.blocks_by_range(request).await.unwrap());
+        }
+        let overloaded = (Vec::new(), Some(ErrorCode::Overloaded as i32));
+        let refused = answer(&served, request(1, 8)).await.unwrap();
+        assert_eq!(refused, overloaded);
+        let refused = root_answer(&served, roots_request(&[])).await.unwrap();
+        assert_eq!(refused, overloaded);
+        assert!(served.answers.try_take().is_some());
+        open.pop();
+        let again = async {
+            while answer(&served, request(1, 8)).await.unwrap() == overloaded {
+                tokio::task::yield_now().await;
+            }
+        };
+        let again = tokio::time::timeout(Duration::from_secs(1), again).await;
+        again.expect("the place of the closed answer");
+    }
+
+    /// The stop ends an answer that is open with `UNAVAILABLE`, and gives its place back.
+    #[tokio::test]
+    async fn the_stop_ends_an_open_answer() {
+        for drop_sender in [false, true] {
+            let (stop, stopped) = watch::channel(false);
+            let (_env_dir, fixture_env, ..) = seeded();
+            let (_dir, served) = server(Some(fixture_env), DEFAULT_MAX_READS);
+            let served = served.stopping(stopped);
+            let open = served.blocks_by_range(Request::new(request(1, 8))).await;
+            let mut open = open.unwrap().into_inner();
+            // The hello, and one block of seven.
+            for _ in 0..2 {
+                assert!(open.next().await.unwrap().is_ok());
+            }
+            if drop_sender {
+                drop(stop);
+            } else {
+                stop.send_replace(true);
+            }
+            let end = open.next().await.unwrap().unwrap_err();
+            assert_eq!(end.code(), tonic::Code::Unavailable, "{end}");
+            assert!(open.next().await.is_none());
+            let free = async {
+                let place = |_| served.block_answers.try_take();
+                while (0..MAX_BLOCK_ANSWERS)
+                    .map(place)
+                    .collect::<Option<Vec<_>>>()
+                    .is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let free = tokio::time::timeout(Duration::from_secs(1), free).await;
+            free.expect("the place of the answer");
+        }
+    }
+
+    /// The HTTP/2 layer keeps a block that its client does not read. An answer with a block after it
+    /// holds its place, so such answers are bounded. A client that goes away makes room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_block_answers_that_clients_do_not_read_are_bounded() {
+        const _: () = assert!(MAX_BLOCK_ANSWERS == MAX_UNSENT_ANSWERS);
+        let (_env_dir, fixture_env) = env_of(&big(&[1, 2], 3 << 20));
+        let (_dir, served) = server(Some(fixture_env), DEFAULT_MAX_READS);
+        let places = served.block_answers.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cl-chain.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let routes = tonic::service::Routes::new(served.into_service());
+        tokio::spawn(ipc::stub::serve_uds(
+            listener,
+            routes,
+            std::future::pending(),
+        ));
+        let free = |within| {
+            let places = places.clone();
+            let free = async move {
+                while places.try_take().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(within, free)
+        };
+        let mut unread = Vec::new();
+        for n in 0..MAX_BLOCK_ANSWERS {
+            let place = free(Duration::from_secs(10)).await;
+            assert!(place.is_ok(), "no place after {n} answers");
+            let uid = ipc::peercred::effective_uid();
+            let channel = ipc::uds::connect_path(&path, uid).await.unwrap();
+            let mut client = ReqRespServiceClient::new(channel);
+            let answer = client.blocks_by_range(request(1, 2)).await.unwrap();
+            unread.push((client, answer));
+        }
+        assert!(free(Duration::from_secs(1)).await.is_err(), "a place more");
+        unread.pop();
+        let place = free(Duration::from_secs(10)).await;
+        place.expect("the place of the client that is gone");
     }
 
     /// #146: `count` over `MAX_REQUEST_BLOCKS_DENEB` (128) is `ERROR_CODE_INVALID` before

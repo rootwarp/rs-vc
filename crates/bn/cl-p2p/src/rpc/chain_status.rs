@@ -3,8 +3,9 @@
 //!
 //! cl-chain builds the Status (in probe mode `cl_chain::probe::StatusProvider`: the wall-clock
 //! fork digest, the reference node's finalized checkpoint and block, and the slot the custody
-//! columns are served from as `earliest_available_slot`); cl-p2p only maps it
-//! ([`status_from_chain`]). Every call has a deadline ([`DEFAULT_CALL_DEADLINE`]), so a
+//! columns are served from as `earliest_available_slot`; in node mode
+//! `cl_chain::reqresp::ViewStatus`: the head and the finality of its own chain); cl-p2p only maps
+//! it ([`status_from_chain`]). Every call has a deadline ([`DEFAULT_CALL_DEADLINE`]), so a
 //! cl-chain that never answers one costs that call only. cl-chain answers at once, from its
 //! last good reference sample and a fresh read of its store, never waiting on the reference
 //! API, so a stalled reference node does not run this deadline out.
@@ -170,7 +171,6 @@ impl StatusSource for ChainStatusSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cl_chain::probe::ProbeError;
     use cl_chain::reqresp::{
         ChainStatus as Served, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock,
         StatusLookup,
@@ -197,7 +197,7 @@ mod tests {
 
     /// cl-chain's Status, scripted: the next answer per call (`None`: a call that never
     /// ends), the last one again once drawn.
-    struct Scripted(Mutex<Vec<Option<Result<pb::GetStatusResponse, ProbeError>>>>);
+    struct Scripted(Mutex<Vec<Option<Result<pb::GetStatusResponse, tonic::Status>>>>);
 
     impl Served for Scripted {
         fn status(&self) -> StatusLookup<'_> {
@@ -251,14 +251,14 @@ mod tests {
 
     /// cl-chain's `ReqRespService` on a Unix socket, serving `answers` as its Status.
     async fn chain(
-        answers: Vec<Result<pb::GetStatusResponse, ProbeError>>,
+        answers: Vec<Result<pb::GetStatusResponse, tonic::Status>>,
     ) -> (Channel, tempfile::TempDir, tokio::sync::oneshot::Sender<()>) {
         chain_steps(answers.into_iter().map(Some).collect()).await
     }
 
     /// [`chain`], `None` a call that never ends.
     async fn chain_steps(
-        answers: Vec<Option<Result<pb::GetStatusResponse, ProbeError>>>,
+        answers: Vec<Option<Result<pb::GetStatusResponse, tonic::Status>>>,
     ) -> (Channel, tempfile::TempDir, tokio::sync::oneshot::Sender<()>) {
         let dir = tempfile::tempdir().unwrap();
         let writer =
@@ -290,7 +290,7 @@ mod tests {
     async fn the_status_is_cl_chains_mapped() {
         let (channel, _dir, _stop) = chain(vec![
             Ok(response(64)),
-            Err(ProbeError::Unavailable("no sample".into())),
+            Err(tonic::Status::unavailable("no sample")),
             Ok(pb::GetStatusResponse {
                 head_root: vec![1; 31],
                 ..response(64)
@@ -317,9 +317,9 @@ mod tests {
     #[tokio::test]
     async fn the_shared_status_follows_cl_chain_and_keeps_the_last_good_one() {
         let (channel, _dir, _stop) = chain(vec![
-            Err(ProbeError::Unavailable("no sample".into())),
+            Err(tonic::Status::unavailable("no sample")),
             Ok(response(64)),
-            Err(ProbeError::Unavailable("outage".into())),
+            Err(tonic::Status::unavailable("outage")),
             Ok(response(72)),
         ])
         .await;
@@ -374,7 +374,7 @@ mod tests {
     async fn the_source_reads_fresh_and_refuses_on_a_failed_read() {
         let (channel, _dir, _stop) = chain_steps(vec![
             Some(Ok(response(64))),
-            Some(Err(ProbeError::Unavailable("store".into()))),
+            Some(Err(tonic::Status::unavailable("store"))),
             None,
             Some(Ok(response(72))),
         ])
@@ -462,7 +462,7 @@ mod tests {
         fn status(&self) -> StatusLookup<'_> {
             let columns = std::sync::Arc::clone(&self.0);
             Box::pin(async move {
-                let earliest = columns.status_floor().map_err(ProbeError::Unavailable)?;
+                let earliest = columns.status_floor().map_err(tonic::Status::unavailable)?;
                 Ok(pb::GetStatusResponse {
                     earliest_available_slot: earliest,
                     ..response(64)

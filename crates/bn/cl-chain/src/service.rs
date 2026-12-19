@@ -141,7 +141,20 @@ const SUBSCRIBE: &str = "/ethswarm.chain.v1.EventsService/Subscribe";
 
 /// The callers of node mode, each with the `ethswarm.chain.v1` methods that it calls.
 pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
-    (P2P_CALLER, &CHAIN_METHODS),
+    (
+        P2P_CALLER,
+        &[
+            "/ethswarm.chain.v1.ReqRespService/GetStatus",
+            "/ethswarm.chain.v1.ReqRespService/BlocksByRange",
+            BLOCKS_BY_ROOT,
+            "/ethswarm.chain.v1.ReqRespService/PayloadEnvelopesByRange",
+            "/ethswarm.chain.v1.ReqRespService/PayloadEnvelopesByRoot",
+            "/ethswarm.chain.v1.ReqRespService/DataColumnsByRange",
+            "/ethswarm.chain.v1.ReqRespService/DataColumnsByRoot",
+            "/ethswarm.chain.v1.GossipService/WatchSubscriptions",
+            "/ethswarm.chain.v1.GossipService/Validate",
+        ],
+    ),
     ("cl-store", &[SUBSCRIBE]),
     (
         "cl-sync",

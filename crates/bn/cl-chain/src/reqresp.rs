@@ -12,6 +12,10 @@
 //! and `BlocksByRoot`: the requested blocks above it on any branch ([`unfinalized_blocks`]).
 //! Given the env and the views of a chain core ([`ReqRespServer::serving_envelopes`]), it serves
 //! `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` (`envelopes`).
+//! Node mode serves the last three from its chain core ([`ViewStatus`]), and has no column store yet
+//! ([`ReqRespServer::without_columns`]). Block answers and envelope answers have places and time limits
+//! ([`MAX_BLOCK_ANSWERS`], [`MAX_ENVELOPE_ANSWERS`]), and each answer ends at the stop
+//! ([`ReqRespServer::stopping`]).
 //! The other RPCs of the service are still stubs. [`crate::ChainStub::serving`] mounts it.
 //!
 //! # What is served
@@ -134,10 +138,11 @@
 //! on. Error details stay in the log: the stream carries a fixed message per code.
 
 use crate::core::publish::ChainViews;
+use crate::gossip::server::{stopped, stopping};
 use crate::persist::durable::PayloadStatus;
 use crate::probe::{
-    earliest_servable_slot, Canonical, CanonicalChain, ChainView, ProbeChain, ProbeError,
-    ReferenceApi, Root, StatusProvider,
+    earliest_servable_slot, Canonical, CanonicalChain, ChainView, ProbeChain, ReferenceApi, Root,
+    StatusProvider,
 };
 use cl_chain_columns::{
     claim_from, status_claim, BlockLink, ColumnReader, ColumnWriter, RangeBudget, Snapshot,
@@ -146,7 +151,7 @@ use consensus_types::das;
 use consensus_types::primitives::{Slot, U256};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{self, Envelope, ErrorCode, PayloadType};
-use ipc::answer::AnswerPlaces;
+use ipc::answer::{bounded, AnswerPlaces};
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
@@ -158,8 +163,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
+use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
 /// `NUMBER_OF_COLUMNS` (`fulu/das-core.md`).
@@ -192,6 +199,13 @@ pub const DEFAULT_MAX_READS: usize = 8;
 /// [`ipc::answer::MAX_UNSENT_ANSWERS`] stay in memory until their clients have them
 /// ([`ipc::answer::bounded`]).
 pub const MAX_ENVELOPE_ANSWERS: usize = 4;
+
+/// Block answers at once: 16, the block lookups of cl-p2p
+/// (`cl_p2p::rpc::limits::DEFAULT_MAX_BLOCK_LOOKUPS`). They have the limits of the envelope answers, in
+/// places of their own. But a block answer has no small last body, so its place is back when its last
+/// block is on its way: that block stays in memory until the client has it. cl-p2p keeps a lookup until
+/// it has read or dropped the answer, so it leaves 16 blocks at most, 160 MiB in all.
+pub const MAX_BLOCK_ANSWERS: usize = 16;
 
 /// How long one read may run \[est\]: 2 s, cl-p2p's `COLUMN_LOOKUP_TIMEOUT`, after which the
 /// caller has given up.
@@ -956,20 +970,22 @@ impl crate::probe::ServedColumns for ColumnServer {
 
 /// One Status lookup in flight.
 pub type StatusLookup<'a> =
-    Pin<Box<dyn Future<Output = Result<pb::GetStatusResponse, ProbeError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<pb::GetStatusResponse, Status>> + Send + 'a>>;
 
 /// The Status `ReqRespService/GetStatus` serves: in probe mode the [`StatusProvider`], whose
-/// `earliest_available_slot` is the column server's ([`StatusProvider::serving_columns`]).
+/// `earliest_available_slot` is the column server's ([`StatusProvider::serving_columns`]), and in node
+/// mode the [`ViewStatus`].
 pub trait ChainStatus: Send + Sync + 'static {
-    /// The Status now; [`ProbeError`] while there is none, which the call answers
-    /// `UNAVAILABLE` (cl-p2p then sends and judges no Status).
+    /// The Status now; `UNAVAILABLE` while there is none (cl-p2p then sends and judges no
+    /// Status).
     fn status(&self) -> StatusLookup<'_>;
 }
 
 impl<A: ReferenceApi + 'static> ChainStatus for StatusProvider<A> {
     /// At once: the provider never waits on the reference API (see [`crate::probe`]).
     fn status(&self) -> StatusLookup<'_> {
-        Box::pin(std::future::ready(StatusProvider::status(self, now_ms())))
+        let status = StatusProvider::status(self, now_ms()).map_err(Status::from);
+        Box::pin(std::future::ready(status))
     }
 }
 
@@ -997,7 +1013,8 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
     })
 }
 
-/// `ethswarm.chain.v1.ReqRespService` with the column RPCs served from a [`ColumnServer`],
+/// `ethswarm.chain.v1.ReqRespService` with the column RPCs served from a [`ColumnServer`]
+/// (`ERROR_CODE_RESOURCE_UNAVAILABLE` without one: [`Self::without_columns`]),
 /// `GetStatus` from a [`ChainStatus`] once it is given one ([`Self::serving_status`]),
 /// `BlocksByRange` and `BlocksByRoot` from a [`BlockStore`] once it is given one
 /// ([`Self::serving_blocks`]), `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` of a chain core
@@ -1006,13 +1023,17 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
 #[derive(Clone)]
 pub struct ReqRespServer {
     link: Link,
-    columns: Arc<ColumnServer>,
+    columns: Option<Arc<ColumnServer>>,
     reads: Arc<Semaphore>,
     status: Option<Arc<dyn ChainStatus>>,
     blocks: Option<Arc<dyn BlockStore>>,
     envelopes: Option<(Arc<dyn BlockStore>, ChainViews)>,
     /// The places of the envelope answers ([`MAX_ENVELOPE_ANSWERS`]).
     answers: AnswerPlaces,
+    /// The places of the block answers ([`MAX_BLOCK_ANSWERS`]).
+    block_answers: AnswerPlaces,
+    /// `None` without a service to stop.
+    stop: Option<watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for ReqRespServer {
@@ -1033,9 +1054,19 @@ impl ReqRespServer {
         Self::with_max_reads(link, columns, DEFAULT_MAX_READS)
     }
 
+    /// [`Self::new`] for a node that stores no column: each column call is refused.
+    #[must_use]
+    pub fn without_columns(link: Link) -> Self {
+        Self::build(link, None, DEFAULT_MAX_READS)
+    }
+
     /// [`Self::new`] with at most `max_reads` reads at once.
     #[must_use]
     pub fn with_max_reads(link: Link, columns: Arc<ColumnServer>, max_reads: usize) -> Self {
+        Self::build(link, Some(columns), max_reads)
+    }
+
+    fn build(link: Link, columns: Option<Arc<ColumnServer>>, max_reads: usize) -> Self {
         Self {
             link,
             columns,
@@ -1044,7 +1075,17 @@ impl ReqRespServer {
             blocks: None,
             envelopes: None,
             answers: AnswerPlaces::new(MAX_ENVELOPE_ANSWERS),
+            block_answers: AnswerPlaces::new(MAX_BLOCK_ANSWERS),
+            stop: None,
         }
+    }
+
+    /// The same server, each open answer ended with `UNAVAILABLE` when `stop` turns true or its sender
+    /// goes. The frame that is on its way stays: its connection waits for a client that does not read.
+    #[must_use]
+    pub fn stopping(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// The same server, answering `GetStatus` from `status`.
@@ -1092,13 +1133,16 @@ impl ReqRespServer {
     {
         let read = move |by| Ok((read(by)?, None));
         let frames = self.frames(hello, read, body).await?;
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        Ok(Response::new(
+            self.until_stop(Box::pin(tokio_stream::iter(frames))),
+        ))
     }
 
-    /// [`Self::stream`] with a last body, under one of the [`MAX_ENVELOPE_ANSWERS`] places until the
-    /// stream ends.
-    async fn closed_stream<R, B>(
+    /// [`Self::stream`] with a last body if `read` gives one, under one of `places` until the stream
+    /// ends, and with the time limits of [`bounded`].
+    async fn bounded_stream<R, B>(
         &self,
+        places: &AnswerPlaces,
         hello: Option<&common::Hello>,
         read: impl FnOnce(Instant) -> Result<(Vec<Envelope>, Option<B>), Refusal> + Send + 'static,
         body: fn(pb::ResponseChunk) -> B,
@@ -1107,7 +1151,7 @@ impl ReqRespServer {
         R: OutFrame<Body = B> + Send + 'static,
         B: Send + 'static,
     {
-        let place = self.answers.try_take();
+        let place = places.try_take();
         let held = place.clone();
         let read = move |by| {
             // Held until the read ends, even if the caller is gone.
@@ -1115,7 +1159,18 @@ impl ReqRespServer {
             read(by)
         };
         let frames = self.frames(hello, read, body).await?;
-        Ok(Response::new(ipc::answer::bounded(frames, place)))
+        Ok(Response::new(self.until_stop(bounded(frames, place))))
+    }
+
+    /// `answer` until the stop.
+    fn until_stop<T: 'static>(&self, answer: StubStream<T>) -> StubStream<T> {
+        let Some(mut stop) = self.stop.clone() else {
+            return answer;
+        };
+        Box::pin(UntilStop {
+            answer: Some(answer),
+            stop: Box::pin(async move { stopped(&mut stop).await }),
+        })
     }
 
     /// The frames of an answer: our hello, a body for each envelope, then the last one that `read`
@@ -1166,6 +1221,33 @@ impl ReqRespServer {
     }
 }
 
+/// An answer until the stop, and then the status of the stop.
+struct UntilStop<T> {
+    /// `None` after the stop.
+    answer: Option<StubStream<T>>,
+    stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl<T> Stream for UntilStop<T> {
+    type Item = Result<T, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.answer.is_some() && self.stop.as_mut().poll(cx).is_ready() {
+            self.answer = None;
+            return Poll::Ready(Some(Err(stopping())));
+        }
+        match &mut self.answer {
+            Some(answer) => answer.as_mut().poll_next(cx),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+/// The refusal of a column call to a server without a column store.
+fn no_columns() -> Refusal {
+    Refusal::Unavailable("no column store".into())
+}
+
 /// The roots of a chain.v1 by-root request; one that is not 32 bytes is invalid.
 fn block_roots(roots: &[Vec<u8>]) -> Result<Vec<Root>, Refusal> {
     roots
@@ -1202,11 +1284,7 @@ impl ReqRespService for ReqRespServer {
         };
         // A unary call: no hello, no envelope.
         self.link.check_unary(&[]).map_err(|e| e.to_status())?;
-        status
-            .status()
-            .await
-            .map(Response::new)
-            .map_err(Status::from)
+        status.status().await.map(Response::new)
     }
 
     async fn get_metadata(
@@ -1227,11 +1305,13 @@ impl ReqRespService for ReqRespServer {
         };
         let request = request.into_inner();
         let (start, count, link) = (request.start_slot, request.count, self.link.clone());
-        self.stream(
+        self.bounded_stream(
+            &self.block_answers,
             request.hello.as_ref(),
             move |deadline| {
                 let blocks = canonical_blocks(store.as_ref(), start, count, deadline)?;
-                blocks::envelopes(&link, blocks, PayloadType::SignedBeaconBlock)
+                let blocks = blocks::envelopes(&link, blocks, PayloadType::SignedBeaconBlock)?;
+                Ok((blocks, None))
             },
             |item| pb::BlocksByRangeResponseBody { item: Some(item) },
         )
@@ -1250,11 +1330,13 @@ impl ReqRespService for ReqRespServer {
         let request = request.into_inner();
         let roots = block_roots(&request.roots);
         let link = self.link.clone();
-        self.stream(
+        self.bounded_stream(
+            &self.block_answers,
             request.hello.as_ref(),
             move |deadline| {
                 let blocks = unfinalized_blocks(store.as_ref(), &roots?, deadline)?;
-                blocks::envelopes(&link, blocks, PayloadType::SignedBeaconBlock)
+                let blocks = blocks::envelopes(&link, blocks, PayloadType::SignedBeaconBlock)?;
+                Ok((blocks, None))
             },
             |item| pb::BlocksByRootResponseBody { item: Some(item) },
         )
@@ -1273,7 +1355,8 @@ impl ReqRespService for ReqRespServer {
         };
         let request = request.into_inner();
         let (range, link) = ((request.start_slot, request.count), self.link.clone());
-        self.closed_stream(
+        self.bounded_stream(
+            &self.answers,
             request.hello.as_ref(),
             move |deadline| {
                 let view = views.borrow().clone();
@@ -1315,7 +1398,8 @@ impl ReqRespService for ReqRespServer {
         };
         let request = request.into_inner();
         let (roots, link) = (block_roots(&request.roots), self.link.clone());
-        self.closed_stream(
+        self.bounded_stream(
+            &self.answers,
             request.hello.as_ref(),
             move |deadline| {
                 let (rows, next) = unfinalized_envelopes(store.as_ref(), &roots?, deadline)?;
@@ -1343,10 +1427,11 @@ impl ReqRespService for ReqRespServer {
     ) -> Result<Response<Self::DataColumnsByRangeStream>, Status> {
         let request = request.into_inner();
         let (start, count, wanted) = (request.start_slot, request.count, request.columns);
-        let columns = Arc::clone(&self.columns);
+        let columns = self.columns.clone();
         self.stream(
             request.hello.as_ref(),
             move |deadline| {
+                let columns = columns.ok_or_else(no_columns)?;
                 let served = columns.by_range(start, count, &wanted, Some(deadline))?;
                 columns.envelopes(served)
             },
@@ -1363,10 +1448,13 @@ impl ReqRespService for ReqRespServer {
     ) -> Result<Response<Self::DataColumnsByRootStream>, Status> {
         let request = request.into_inner();
         let ids = identifiers(&request);
-        let columns = Arc::clone(&self.columns);
+        let columns = self.columns.clone();
         self.stream(
             request.hello.as_ref(),
-            move |deadline| columns.envelopes(columns.by_root(&ids?, Some(deadline))?),
+            move |deadline| {
+                let (ids, columns) = (ids?, columns.ok_or_else(no_columns)?);
+                columns.envelopes(columns.by_root(&ids, Some(deadline))?)
+            },
             |item| pb::DataColumnsByRootResponseBody { item: Some(item) },
         )
         .await
@@ -1375,9 +1463,11 @@ impl ReqRespService for ReqRespServer {
 
 mod blocks;
 mod envelopes;
+mod status;
 
 pub use blocks::{canonical_blocks, unfinalized_blocks, BlockStore, StoredBlock};
 pub use envelopes::{full_envelopes, unfinalized_envelopes};
+pub use status::ViewStatus;
 
 #[cfg(test)]
 mod tests;

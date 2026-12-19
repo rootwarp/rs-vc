@@ -32,7 +32,7 @@ use cl_chain::engine::fcu::custody_column_bits;
 use cl_chain::probe::service::{chain_link, ProbeNetwork, BLOCKS_BY_ROOT, CHAIN_METHODS};
 use cl_chain::ChainStub;
 use consensus_types::das;
-use consensus_types::primitives::U256;
+use consensus_types::primitives::{Root, U256};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::ErrorCode;
@@ -729,6 +729,8 @@ async fn node_mode_tells_its_head_to_its_callers() {
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
     let refused = node::head_summary(&channel).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+    let refused = node::p2p_status(&channel).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
     let mut heads = node::subscribe(&channel, &network).await;
     let installed = node::bootstrap(&channel, &network, &network.anchor).await;
     let root = network.anchor_root();
@@ -742,6 +744,20 @@ async fn node_mode_tells_its_head_to_its_callers() {
     }
     let status = node::status(&channel).await.unwrap();
     assert_eq!(status.head_root, installed.unwrap().head_root);
+    let want = |slot: u64, root: Root| pb::GetStatusResponse {
+        fork_digest: network.link().local().current_fork_digest,
+        // The genesis checkpoint has a zero root in a Status.
+        finalized: Some(ethswarm_proto::common::Checkpoint {
+            epoch: 0,
+            root: vec![0; 32],
+        }),
+        head_root: root.to_vec(),
+        head_slot: slot,
+        // It serves no column.
+        earliest_available_slot: slot,
+    };
+    let status = node::p2p_status(&channel).await.unwrap();
+    assert_eq!(status, want(0, network.anchor_root()));
     // Not in the ACL.
     let refused = node::duties(&channel).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
@@ -757,6 +773,8 @@ async fn node_mode_tells_its_head_to_its_callers() {
     let root = el::root(&block);
     let status = node::status(&channel).await.unwrap();
     assert_eq!((status.head_slot, status.head_root), (1, root.to_vec()));
+    let status = node::p2p_status(&channel).await.unwrap();
+    assert_eq!(status, want(1, root));
     let summary = node::head_summary(&channel).await.unwrap();
     assert_eq!(summary.block_root, root.to_vec());
     let fork = summary.fork.unwrap();
@@ -764,6 +782,73 @@ async fn node_mode_tells_its_head_to_its_callers() {
     assert_eq!(fork.current_version, want.current_version.to_vec());
     assert_eq!(node::stamped_head(&data.join("store")), Some(root.0));
     assert_eq!(stop(child).await.0, Some(0));
+}
+
+/// The node serves the blocks of its chain, and the payload envelope of the block that has one. Without
+/// a chain, and for a column, the answer is that the resource is not available.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_serves_the_blocks_and_the_envelopes_of_its_chain() {
+    let unavailable = || Err(ErrorCode::ResourceUnavailable);
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let none = node::served(&channel, &network, network.anchor_root()).await;
+    assert_eq!(none, [(); 5].map(|()| unavailable()));
+    assert_eq!(stop(child).await.0, Some(0));
+
+    let el = el::El::start_on(network.link()).await;
+    let host = node::host(&network, "");
+    let block = node::import_before(&node::data_dir(&host), &network, &el, 7).await;
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let root = el::root(&block);
+    let one = vec![(1, root.to_vec())];
+    let both = vec![(0, network.anchor_root().to_vec()), (1, root.to_vec())];
+    let served = node::served(&channel, &network, root).await;
+    let want = [
+        Ok(both),
+        Ok(one.clone()),
+        Ok(one.clone()),
+        Ok(one),
+        unavailable(),
+    ];
+    assert_eq!(served, want);
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
+/// The anchor is the checkpoint block of epoch 2, whose first slot has no block. The Status has that
+/// epoch, as the peers have it. A range that starts below the anchor is not available.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_starts_on_a_checkpoint_block() {
+    let network = node::Net::at_checkpoint(15);
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    let by = Instant::now() + WAIT;
+    let status = loop {
+        match node::p2p_status(&channel).await {
+            Ok(status) => break status,
+            Err(none) => assert!(Instant::now() < by, "{none}:\n{}", child.log()),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let root = network.anchor_root().to_vec();
+    let finalized = status.finalized.unwrap();
+    assert_eq!((finalized.epoch, &finalized.root), (2, &root));
+    assert_eq!((status.head_slot, &status.head_root), (15, &root));
+    let below = node::blocks_from(&channel, &network, 14).await;
+    assert_eq!(below, Err(ErrorCode::ResourceUnavailable));
+    let rows = node::blocks_from(&channel, &network, 15).await;
+    assert_eq!(rows, Ok(vec![(15, root)]));
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
 }
 
 /// cl-p2p gets the subscriptions and the verdicts of node mode. A block is IGNORE without a chain, and
