@@ -22,7 +22,7 @@ import engine_gate_check  # noqa: E402
 
 CASES = ROOT / "scripts" / "engine_gate_cases.txt"
 SCRIPT = ROOT / "scripts" / "engine_gate.sh"
-WORKFLOW = ROOT / ".github" / "workflows" / "engine-gate.yml"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 CELLS = (
     ("cell", "valid_full_head", "VALID x head FULL"),
@@ -75,6 +75,8 @@ def _run_check(tmp_path: Path, events: str, *extra: str) -> subprocess.Completed
     path.write_text(events, encoding="utf-8")
     out = tmp_path / "out"
     env = os.environ.copy()
+    # The tables of these tests must not go into the summary of the CI job.
+    env.pop("GITHUB_STEP_SUMMARY", None)
     env["ENGINE_GATE_OUT"] = str(out)
     env["ENGINE_GATE_SHA"] = "deadbeef"
     return subprocess.run(
@@ -276,11 +278,9 @@ def test_script_locks_cargo_and_leaves_the_job_count_unset() -> None:
 def test_workflow_is_the_engine_gate_job() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     doc = load_workflow(text)
-    assert "secrets." not in text
     assert "CARGO_BUILD_JOBS" not in text
     assert doc["permissions"] == {"contents": "read"}
-    assert doc["name"] == "engine-gate"
-    job = doc["jobs"]["engine-gate"]
+    job = doc["jobs"]["gates"]
     assert "permissions" not in job
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] >= 45
@@ -298,7 +298,9 @@ def test_workflow_is_the_engine_gate_job() -> None:
     upload = next(
         step
         for step in job["steps"]
-        if "uses" in step and action_name(step["uses"]) == "actions/upload-artifact"
+        if "uses" in step
+        and action_name(step["uses"]) == "actions/upload-artifact"
+        and step["with"]["name"] == "engine-gate"
     )
     assert upload["if"] == "always()"
     assert "continue-on-error" not in upload

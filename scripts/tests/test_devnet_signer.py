@@ -84,6 +84,24 @@ def test_reencrypt_refuses_a_wrong_password():
         keys.reencrypt(VECTORS["pbkdf2"], "wrong", "new")
 
 
+WORKER = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
+
+
+def signer_ports(worker: str) -> range:
+    """The first ports for the signer stub. Each of eight pytest workers has its own range.
+
+    The nodes use consecutive ports, so the ranges stay below the ephemeral range.
+    """
+    start = 10000 + int(worker.removeprefix("gw")) % 8 * 2500
+    return range(start, start + 2500, 10)
+
+
+def test_no_two_workers_share_a_signer_port():
+    ports = [port for worker in range(8) for port in signer_ports(f"gw{worker}")]
+    assert len(ports) == len(set(ports)) == 2000
+    assert min(ports) >= 10000 and max(ports) < 30000
+
+
 @pytest.fixture
 def signer(tmp_path: Path):
     """Run attach-rvc.sh with a stub signer. Yields run(mode) and the data dir."""
@@ -105,8 +123,7 @@ def signer(tmp_path: Path):
     ps.write_text(PS_STUB)
     ps.chmod(0o755)
     curl, _ = write_curl_stub(tmp_path)
-    # The nodes use consecutive ports: stay below the ephemeral range.
-    port, signer_port = free_port(), random.randrange(10000, 30000, 10)
+    port, signer_port = free_port(), random.choice(signer_ports(WORKER))
     rvc, *_ = write_rvc_stub(tmp_path, port=port)
     rvc_text = rvc.read_text()
     env = {

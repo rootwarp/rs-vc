@@ -22,7 +22,7 @@ import gate_check  # noqa: E402
 
 CASES = ROOT / "scripts" / "checkpoint_gate_cases.txt"
 SCRIPT = ROOT / "scripts" / "checkpoint_gate.sh"
-WORKFLOW = ROOT / ".github" / "workflows" / "checkpoint-gate.yml"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 ROWS = (
     ("stale", "stale_plus_one_epoch", "stale (+1 epoch)"),
@@ -59,6 +59,8 @@ def _run_check(tmp_path: Path, events: str) -> subprocess.CompletedProcess[str]:
     path.write_text(events, encoding="utf-8")
     out = tmp_path / "out"
     env = os.environ.copy()
+    # The tables of these tests must not go into the summary of the CI job.
+    env.pop("GITHUB_STEP_SUMMARY", None)
     env["CHECKPOINT_GATE_OUT"] = str(out)
     env["CHECKPOINT_GATE_SHA"] = "deadbeef"
     return subprocess.run(
@@ -203,11 +205,9 @@ def test_script_locks_cargo_and_leaves_the_job_count_unset() -> None:
 def test_workflow_is_the_checkpoint_gate_job() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     doc = load_workflow(text)
-    assert "secrets." not in text
     assert "CARGO_BUILD_JOBS" not in text
     assert doc["permissions"] == {"contents": "read"}
-    assert doc["name"] == "checkpoint-gate"
-    job = doc["jobs"]["checkpoint-gate"]
+    job = doc["jobs"]["gates"]
     assert "permissions" not in job
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] >= 45
@@ -225,7 +225,9 @@ def test_workflow_is_the_checkpoint_gate_job() -> None:
     upload = next(
         step
         for step in job["steps"]
-        if "uses" in step and action_name(step["uses"]) == "actions/upload-artifact"
+        if "uses" in step
+        and action_name(step["uses"]) == "actions/upload-artifact"
+        and step["with"]["name"] == "checkpoint-gate"
     )
     assert upload["if"] == "always()"
     assert "continue-on-error" not in upload

@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Classify changed paths for the CI area filter.
+# Select the CI level of one run.
 #
-# A push runs every job. A pull request runs the validator-client jobs, the
-# beacon-node jobs, or every job. A path outside those areas runs every job.
-# A missing base, a shallow clone, or an empty diff also runs every job.
+# level=full       a push, a pull request with the label `full-ci`, and each
+#                  event that is not a pull request
+# level=fast       a pull request without that label
+# run_scripts=true the full level, and a fast run that changes a script, an ops
+#                  file or a workflow. A diff that git cannot read counts as such
+#                  a change.
+#
+# scripts/ci_result.py checks the result of each level.
 #
 # Bash 4 or newer is required. macOS /bin/bash is 3.2. When Homebrew bash
 # is installed, this script runs again with that binary.
@@ -19,13 +24,13 @@ fi
 set -euo pipefail
 
 event=${CI_EVENT_NAME:-}
+label=${CI_FULL_LABEL:-false}
 base=${CI_BASE_SHA:-}
 head=${CI_HEAD_SHA:-HEAD}
-ref=${CI_REF:-}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --event|--base|--head|--ref)
+    --event|--full-label|--base|--head)
       flag=$1
       if [ "$#" -lt 2 ]; then
         echo "ERROR: $flag needs a value" >&2
@@ -33,9 +38,9 @@ while [ "$#" -gt 0 ]; do
       fi
       case "$flag" in
         --event) event=$2 ;;
+        --full-label) label=$2 ;;
         --base) base=$2 ;;
         --head) head=$2 ;;
-        --ref) ref=$2 ;;
       esac
       shift 2
       ;;
@@ -46,18 +51,6 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [ -z "$head" ]; then
-  head=HEAD
-fi
-
-run_vc=false
-run_bn=false
-run_all=false
-reason=paths
-count=0
-list=
-trap '[ -z "$list" ] || rm -f "$list"' EXIT
-
 emit() {
   printf '%s=%s\n' "$1" "$2"
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -65,110 +58,37 @@ emit() {
   fi
 }
 
-finish() {
-  if [ "$run_all" = true ]; then
-    run_vc=true
-    run_bn=true
-  fi
-  echo "area: ${reason}" >&2
-  emit run_vc "$run_vc"
-  emit run_bn "$run_bn"
-  emit run_all "$run_all"
-  emit vc_selected "$run_vc"
-  emit bn_selected "$run_bn"
-  exit 0
-}
-
-select_all() {
-  run_all=true
-  reason=$1
-}
-
-note_path() {
-  local path=$1
-  if [ -z "$path" ]; then
+# Reads the changed paths. A rename gives the old path and the new path.
+changes_scripts() {
+  local list path found=1
+  list=$(mktemp)
+  # Git reads an empty name as HEAD, and the diff is then empty.
+  if [ -z "$base" ] || [ -z "$head" ] ||
+    ! git diff --name-only --no-renames -z "${base}...${head}" >"$list" 2>/dev/null; then
+    echo "area: git cannot read the diff, so the script tests run" >&2
+    rm -f "$list"
     return 0
   fi
-  count=$((count + 1))
-  case "$path" in
-    crates/vc | crates/vc/* | bin | bin/*)
-      run_vc=true
-      ;;
-    crates/bn | crates/bn/*)
-      run_bn=true
-      ;;
-    crates/common | crates/common/* | crates/tools | crates/tools/* | \
-      .cargo | .cargo/* | proto | proto/* | scripts | scripts/* | \
-      .github | .github/* | deny.toml | Makefile | Cargo.* | .gitleaks*.toml)
-      run_all=true
-      ;;
-    *)
-      run_all=true
-      ;;
-  esac
-}
-
-read_status() {
-  local status path
-  while IFS= read -r -d '' status; do
-    case "$status" in
-      R* | C*)
-        IFS= read -r -d '' path || true
-        note_path "$path"
-        IFS= read -r -d '' path || true
-        note_path "$path"
-        ;;
-      *)
-        IFS= read -r -d '' path || true
-        note_path "$path"
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      scripts/* | ops/* | .github/* | testing/kurtosis/*)
+        found=0
         ;;
     esac
   done <"$list"
+  rm -f "$list"
+  return "$found"
 }
 
-classify_diff() {
-  local rc
-  if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-    select_all "missing base"
-    return 0
-  fi
-  if ! git cat-file -e "${base}^{commit}" >/dev/null 2>&1; then
-    select_all "base is not in this clone"
-    return 0
-  fi
-  if ! git cat-file -e "${head}^{commit}" >/dev/null 2>&1; then
-    select_all "head is not in this clone"
-    return 0
-  fi
-  list=$(mktemp)
-  set +e
-  git diff --name-status --find-renames -z "${base}...${head}" >"$list" 2>/dev/null
-  rc=$?
-  set -e
-  if [ "$rc" -ne 0 ]; then
-    select_all "git diff failed"
-    return 0
-  fi
-  read_status
-  if [ "$count" -eq 0 ]; then
-    select_all "empty diff"
-  fi
-}
-
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  select_all "not a git checkout"
-  finish
+level=full
+if [ "$event" = pull_request ] && [ "$label" != true ]; then
+  level=fast
 fi
 
-case "$event" in
-  push)
-    select_all "push ${ref:-unknown}"
-    ;;
-  pull_request)
-    classify_diff
-    ;;
-  *)
-    select_all "event ${event:-empty}"
-    ;;
-esac
-finish
+run_scripts=true
+if [ "$level" = fast ] && ! changes_scripts; then
+  run_scripts=false
+fi
+
+emit level "$level"
+emit run_scripts "$run_scripts"

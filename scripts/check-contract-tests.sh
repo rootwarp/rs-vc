@@ -7,10 +7,14 @@
 # directory is skipped. A directory without tests/contract.rs fails. Two directories
 # for one crate fail.
 #   1. <crate>/tests/contract.rs exists and invokes `contract_suite!`.
-#   2. `cargo test --locked -p cl-<svc> --test contract -- --list` lists every rule of
+#   2. `cargo nextest list` lists for the test binary `contract` of cl-<svc> every rule of
 #      the first crates/{bn,common,vc,tools}/ipc/contract-rules.txt as both
 #      `in_process::<rule>` and `uds::<rule>`, and every other in_process test has its
 #      uds twin (and the other way round).
+#   3. No feature selects a contract test: contract.rs has no `cfg` with a feature, and the
+#      test target has no `required-features`.
+# The list is the one of the workspace with all features. CI runs this script after the
+# workspace tests, so the script builds nothing.
 # Usage: scripts/check-contract-tests.sh [repo-root]
 # Env: CARGO (default `cargo`). Works on bash 3.2.
 set -euo pipefail
@@ -88,16 +92,33 @@ for svc in $services; do
     fail=1
     continue
   fi
+  # The list below has all features. A rule that needs a feature would pass here and not run
+  # in a build with default features.
+  if grep -q 'cfg.*feature' "$file"; then
+    echo "ERROR: $crate/tests/contract.rs has a test behind a feature"
+    fail=1
+    continue
+  fi
+  if [[ -f $found/Cargo.toml ]] && awk '
+    /^\[/ { if (named && needs) bad = 1; named = needs = 0; test = /^\[\[test\]\]/ }
+    test && /^name *= *"contract"/ { named = 1 }
+    test && /^required-features/ { needs = 1 }
+    END { exit !(bad || (named && needs)) }
+  ' "$found/Cargo.toml"; then
+    echo "ERROR: the contract test of $crate has required-features"
+    fail=1
+    continue
+  fi
   rc=0
-  list=$("$cargo" test --locked --manifest-path "$root/Cargo.toml" -p "$crate" --test contract \
-    -- --list 2>&1) || rc=$?
+  list=$("$cargo" nextest list --locked --manifest-path "$root/Cargo.toml" --workspace \
+    --color never --all-features -E "package($crate) & binary(contract)" --message-format oneline 2>&1) || rc=$?
   if ((rc != 0)); then
     echo "ERROR: listing $crate contract tests failed (exit $rc):"
     printf '%s\n' "$list" | tail -20
     fail=1
     continue
   fi
-  tests=$(printf '%s\n' "$list" | sed -n 's/^\(.*\): test$/\1/p' | sort -u)
+  tests=$(printf '%s\n' "$list" | sed -n "s/^$crate::contract //p" | sort -u)
   for rule in $rules; do
     for mode in in_process uds; do
       if ! grep -qxF "$mode::$rule" <<<"$tests"; then

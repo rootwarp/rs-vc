@@ -77,7 +77,7 @@ def test_root_tests_job_runs_persist_as_root_on_stable() -> None:
     jobs = doc["jobs"]
     job = jobs["root-tests"]
     assert job["needs"] == "changes"
-    assert "bn_selected == 'true'" in job["if"]
+    assert job["if"] == "needs.changes.outputs.level == 'full'"
     assert isinstance(job["timeout-minutes"], int) and job["timeout-minutes"] > 0
     assert job["env"]["ETHSWARM_ROOT_TESTS"] == "1"
     container = job["container"]

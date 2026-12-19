@@ -46,7 +46,8 @@ def _cache_steps() -> list:
         events = _events(doc)
         push = set((events.get("push") or {}).get("branches") or [])
         for job_id, job in doc["jobs"].items():
-            only_pull_request = "github.event_name == 'pull_request'" in str(job.get("if", ""))
+            # The level of a push is `full`, so a job of the fast set never runs on one.
+            only_pull_request = "needs.changes.outputs.level == 'fast'" in str(job.get("if", ""))
             runs_on = set() if only_pull_request else set(push)
             if "schedule" in events:
                 runs_on.add("main")
@@ -64,6 +65,7 @@ CACHE_STEPS = _cache_steps()
 def test_the_cache_scan_finds_the_test_job():
     runs_on = {step[:2]: step[2] for step in CACHE_STEPS}
     assert runs_on.get(("ci.yml", "test-all-features")) == {"develop", "main", "pull request"}
+    assert runs_on.get(("ci.yml", "fast-tests")) == {"pull request"}
     assert runs_on.get(("replay-nightly.yml", "replay")) == {"main"}
 
 
@@ -107,9 +109,12 @@ def test_a_new_push_to_a_pull_request_cancels_the_old_ci_run():
 
     A push run has a group of its own: GitHub also cancels a waiting run when a
     newer run joins the group, so `cancel-in-progress: false` is not sufficient.
+    A label other than `full-ci` runs no job, so it must not cancel a run either.
     """
     assert _load("ci.yml")["concurrency"] == {
-        "group": "ci-${{ github.event.pull_request.number || github.run_id }}",
+        "group": "ci-${{ github.event.action == 'labeled'"
+        " && github.event.label.name != 'full-ci' && github.run_id"
+        " || github.event.pull_request.number || github.run_id }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
 
@@ -194,9 +199,20 @@ def test_the_test_job_has_the_architecture_gates():
     assert "cargo nextest run --workspace --all-features --locked" in steps
     assert not any("continue-on-error" in step for step in job["steps"])
 
+    contract = (
+        "bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh"
+    )
+    assert contract in steps
+    assert steps[contract].get("if") == NOT_CANCELLED
     assert "make check-fork-transition" in steps
     assert steps["make check-fork-transition"].get("if") == NOT_CANCELLED
 
+
+def test_the_check_job_has_the_signer_dvt_gate():
+    """A run of this crate alone links rvc-signer without test-utils."""
+    job = _load("ci.yml")["jobs"]["check"]
+    steps = {step["run"]: step for step in job["steps"] if "run" in step}
+    assert not any("continue-on-error" in step for step in job["steps"])
     dvt = steps[
         "cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass"
     ]

@@ -19,33 +19,6 @@ def _runs(job: dict) -> list[str]:
     return [str(step.get("run", "")).strip() for step in job.get("steps") or [] if "run" in step]
 
 
-def test_mock_el_workflow_uses_grouped_paths_stable_toolchain_and_pinned_protoc() -> None:
-    text, doc = _load("mock-el.yml")
-    assert "rustup toolchain install" not in text
-    assert "rust-toolchain.toml" not in text
-
-    triggers = doc["on"]
-    assert set(triggers) == {"pull_request"}
-    paths = triggers["pull_request"]["paths"]
-    assert paths == [
-        "crates/bn/cl-engine/**",
-        "crates/bn/engine-api/**",
-        "crates/bn/cl-chain/src/engine/**",
-        "crates/tools/testkit/**",
-        "Cargo.toml",
-        "Cargo.lock",
-        ".github/workflows/mock-el.yml",
-    ]
-    assert doc["permissions"] == {"contents": "read"}
-
-    job = doc["jobs"]["mock-el"]
-    assert "permissions" not in job
-    uses = [action_name(step["uses"]) for step in iter_use_steps(job)]
-    assert "dtolnay/rust-toolchain" in uses
-    assert "./.github/actions/install-protoc" in uses
-    assert "cargo test -p testkit --features mock-el --test mock_el --locked" in _runs(job)
-
-
 def test_replay_nightly_runs_testkit_replay_feature_against_pinned_manifest() -> None:
     text, doc = _load("replay-nightly.yml")
     assert "rustup toolchain install" not in text

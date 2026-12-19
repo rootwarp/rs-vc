@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [main, develop]
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [develop, main]
 
@@ -12,9 +12,10 @@ permissions:
 
 # A new push to a pull request cancels the run of the replaced commit. A push
 # to develop or main is never cancelled. Each push run has a group of its own,
-# because a group keeps only one waiting run.
+# because a group keeps only one waiting run. A label other than full-ci starts
+# a run without jobs. It has a group of its own too, so it cancels nothing.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.run_id || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -25,44 +26,117 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
 
 jobs:
-  # Each job that runs Rust tests sets timeout-minutes, so a wedged test fails
+  # Each job sets timeout-minutes, so a wedged test fails
   # the job instead of holding the runner for the 6-hour default (#789-6).
-  # The changes job selects an area. A required check still reports when its
-  # work job is skipped.
-  # A beacon-node pull request also runs check, test-all-features,
-  # and spec-vectors. The first two compile, lint, test, and
-  # apply the architecture gates. spec-vectors fetches one archive cache and
-  # runs spec-tests and rvc-spec-vectors. The bn-check job is the beacon-node
-  # area.
+  #
+  # There are two levels. scripts/ci-area.sh selects one in the changes job.
+  # fast: a push to a pull request. It runs fast-lint, fast-tests, proto and
+  #   secret-scan, and scripts when the change touches a script, an ops file or
+  #   a workflow.
+  # full: a pull request with the label full-ci, and a push to develop or main.
+  #   It runs each job but the two fast ones.
+  # The result jobs are "Full CI" and "Fast CI". A merge needs a "Full CI" with
+  # the conclusion success. In a fast run that job is skipped.
   changes:
     name: Changes
+    if: "github.event.action != 'labeled' || github.event.label.name == 'full-ci'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      run_vc: ${{ steps.area.outputs.run_vc }}
-      run_bn: ${{ steps.area.outputs.run_bn }}
-      run_all: ${{ steps.area.outputs.run_all }}
-      vc_selected: ${{ steps.area.outputs.vc_selected }}
-      bn_selected: ${{ steps.area.outputs.bn_selected }}
+      level: ${{ steps.area.outputs.level }}
+      run_scripts: ${{ steps.area.outputs.run_scripts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Classify changed paths
+      - name: Select the level
         id: area
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
+          CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CI_HEAD_SHA: ${{ github.sha }}
-          CI_REF: ${{ github.ref }}
         run: scripts/ci-area.sh
+
+  fast-lint:
+    name: Format and clippy (fast set)
+    needs: changes
+    if: "needs.changes.outputs.level == 'fast'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          cache-all-crates: "false"
+          save-if: "false"
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy (all features)
+        run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+
+  # The tests of the changed crates and of each crate that depends on them.
+  # A change to the lockfile, the toolchain or a workflow tests the workspace.
+  fast-tests:
+    name: Tests of the changed crates (fast set)
+    needs: changes
+    if: "needs.changes.outputs.level == 'fast'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-all-features
+          cache-all-crates: "false"
+          save-if: "false"
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: nextest
+
+      - name: Run the tests of the changed crates
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.sha }}
+        run: bash scripts/ci-fast-tests.sh
 
   check:
     name: Check (validator client)
     needs: changes
-    if: "needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -251,11 +325,6 @@ jobs:
       - name: m2a-session links no discv5 and no store crate
         run: bash scripts/tests/check-m2a-deps.test.sh && bash scripts/check-m2a-deps.sh
 
-      # A proto package with no crate directory is skipped (ethswarm-proto landed first).
-      # cargo test --list compiles each landed contract suite. Do not set CARGO_NET_OFFLINE.
-      - name: Every landed service runs the ipc contract suite
-        run: bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh
-
       # Only spec-tests may enable crypto-bls/test-vectors. spec-tests is absent,
       # so the script passes when no crate enables the feature.
       - name: Only spec-tests may enable crypto-bls/test-vectors
@@ -408,6 +477,25 @@ jobs:
           done
           exit "$fail"
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: nextest
+
+      # ARCH-7j / M5: enumeration gate under `--features dvt`. The crate is
+      # selected alone, so this run links rvc-signer without test-utils, and the
+      # production arms run. The workspace run cannot do that. The env makes
+      # tests/signer_production_arms.rs fail if test-utils is ever on here (#949).
+      # `--final-status-level pass` lists the passed names, so an empty
+      # feature-gated suite cannot hide in a green summary.
+      # The build has its own features, so the test job gives it no speed. It is
+      # here because the test job is the longest job.
+      - name: Run signer-server DVT enumeration gate
+        if: ${{ !cancelled() }}
+        env:
+          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
+        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
+
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
         if: always()
@@ -420,7 +508,7 @@ jobs:
   test-all-features:
     name: Test (validator client)
     needs: changes
-    if: "needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -461,18 +549,11 @@ jobs:
       - name: Run doctests (all features)
         run: cargo test --workspace --all-features --doc --locked
 
-      # ARCH-7j / M5: enumeration gate under `--features dvt`. The crate is
-      # selected alone, so this run links rvc-signer without test-utils, and the
-      # production arms run. The workspace run above cannot do that. The env makes
-      # tests/signer_production_arms.rs fail if test-utils is ever on here (#949).
-      # `--final-status-level pass` lists the passed names, so an empty
-      # feature-gated suite cannot hide in a green summary.
-      # A red workspace run must not hide this gate.
-      - name: Run signer-server DVT enumeration gate
+      # A proto package with no crate directory is skipped (ethswarm-proto landed first).
+      # The script lists the tests of the workspace run above, so it builds nothing.
+      - name: Every landed service runs the ipc contract suite
         if: ${{ !cancelled() }}
-        env:
-          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
-        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
+        run: bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh
 
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
@@ -482,6 +563,7 @@ jobs:
   # Runs on pull requests and on pushes to develop and main.
   secret-scan:
     name: Secret Scan
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -612,7 +694,7 @@ jobs:
   spec-vectors:
     name: Spec vectors
     needs: changes
-    if: "github.event_name == 'pull_request' && (needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true')"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -631,9 +713,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-all-features
+          shared-key: spec-vectors
           cache-all-crates: "false"
-          save-if: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
@@ -680,12 +762,13 @@ jobs:
 
   # P1-A5 / issue 1.6: no Rust toolchain. Issue 6.5 widens pytest to
   # scripts/tests/ (validator_perf + attach + devnet). No cargo, no live job.
-  # Script tests read validator-client files, so this job runs on every pull request.
+  # Script tests read files of the whole repository. The full set has each change.
   scripts:
     name: Scripts (shared)
     needs: changes
-    if: "github.event_name == 'pull_request'"
+    if: "needs.changes.outputs.run_scripts == 'true'"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -704,7 +787,7 @@ jobs:
           shellcheck scripts/devnet/00-preflight.sh scripts/devnet/01-genesis.sh scripts/devnet/02-keys.sh scripts/devnet/03-chain.sh scripts/devnet/attach-rvc.sh scripts/devnet/down.sh scripts/devnet/report.sh scripts/devnet/run.sh scripts/devnet/signer.sh scripts/devnet/soak.sh scripts/devnet/up.sh scripts/devnet/lib/common.sh
           shellcheck scripts/coverage-summary.sh scripts/docker-rustc-wrapper.sh scripts/publish-trivy-findings.sh scripts/push-images.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
-          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-area-result.sh
+          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-fast-tests.sh
           shellcheck scripts/check-kzg-loaders.sh
           shellcheck scripts/tests/check-kzg-loaders.test.sh
           shellcheck scripts/check-state-transition-deps.sh
@@ -780,8 +863,9 @@ jobs:
       - name: Double-build comparison
         run: bash scripts/tests/compare-build-artifacts.test.sh && bash scripts/tests/double-build-one.test.sh
 
+      # Each test has its own directory and its own ports, so four workers are safe.
       - name: Pytest (scripts)
-        run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pyyaml==6.0.3 pytest scripts/tests/ -q
+        run: uv run --with pytest==9.1.1 --with pytest-socket==0.8.1 --with pytest-xdist==3.8.0 --with pyyaml==6.0.3 pytest scripts/tests/ -q -n 4
 
   # ubuntu-24.04 boots systemd, so systemd-analyze verify runs on the host.
   # run-units stubs kurtosis, docker, curl, and the clock. The pin check and
@@ -789,6 +873,8 @@ jobs:
   # systemd-analyze skips units-verify unless ETHSWARM_REQUIRE_SYSTEMD_ANALYZE=1.
   kurtosis-units:
     name: Kurtosis devnet probe units under systemd (offline)
+    needs: changes
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -819,13 +905,13 @@ jobs:
           ETHSWARM_REQUIRE_SYSTEMD_ANALYZE: "1"
         run: bash crates/bn/cl-node/tests/units-verify.test.sh
 
-  # TRC-5d / #435. First docker compose job on the PR lane. Not a required check.
+  # TRC-5d / #435. A docker compose job of the full set. "Full CI" needs it.
   # 30 minutes covers a cold debug build of bin/rvc and bin/rvc-signer plus the
   # script's own slot waits. A hung fixture dies here, not at the runner default.
   trace-e2e:
     name: Trace continuity (end to end)
     needs: changes
-    if: "github.event_name == 'pull_request' && needs.changes.outputs.vc_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -843,9 +929,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-all-features
+          shared-key: trace-e2e
           cache-all-crates: "false"
-          save-if: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -884,6 +970,7 @@ jobs:
   # scripts/buf-breaking.sh compares the committed image.
   proto:
     name: Proto
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -927,7 +1014,7 @@ jobs:
     # This job does not use a rust:1.99.0 image or rust-toolchain.toml.
     name: node-key credential on a read-only tmpfs as root
     needs: changes
-    if: "needs.changes.outputs.bn_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     container:
@@ -967,7 +1054,7 @@ jobs:
   vc-bn-e2e:
     name: VC against beacon node
     needs: changes
-    if: "needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -1006,7 +1093,7 @@ jobs:
   bn-check:
     name: Check (beacon node work)
     needs: changes
-    if: "needs.changes.outputs.bn_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1053,7 +1140,7 @@ jobs:
   root-tests:
     name: multi-UID tests as root
     needs: changes
-    if: "needs.changes.outputs.bn_selected == 'true'"
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -1129,6 +1216,8 @@ jobs:
     # PROTOC. ci.yml sets a profile variable the clean-env check rejects.
     # scripts/fuzz-ci-build.sh drops that variable. A local build-m2a.sh does not.
     name: fuzz targets build, seed corpus, gate scripts
+    needs: changes
+    if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -1175,100 +1264,151 @@ jobs:
         if: always()
         run: df -h /
 
-  check-result:
-    name: Check
-    needs: [changes, check]
-    if: "always() && !cancelled()"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # The mocked-EL gate (exit 5), the checkpoint gate (exit 3) and the
+  # data-availability gate (exit 6). Each script fails when an expected case is
+  # missing. One job shares the build of cl-chain. A red gate hides no other.
+  gates:
+    name: Engine, checkpoint and data-availability gates
+    needs: changes
+    if: "needs.changes.outputs.level == 'full'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Report the required check
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.check.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
 
-  test-result:
-    name: Test (all features)
-    needs: [changes, test-all-features]
-    if: "always() && !cancelled()"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          persist-credentials: false
-      - name: Report the required check
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.test-all-features.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+          toolchain: stable
 
-  # rvc-architecture-tests, the signer DVT gate and the fork-transition check
-  # are steps of test-all-features, so this check has the result of that job.
-  arch-result:
-    name: Architecture Gates
-    needs: [changes, test-all-features]
-    if: "always() && !cancelled() && github.event_name == 'pull_request'"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          persist-credentials: false
-      - name: Report the required check
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.test-all-features.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+          shared-key: gates
+          cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
-  spec-result:
-    name: Spec Vectors
-    needs: [changes, spec-vectors]
-    if: "always() && !cancelled() && github.event_name == 'pull_request'"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Report the required check
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.spec-vectors.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
 
-  scripts-result:
-    name: Scripts
-    needs: [changes, scripts]
-    if: "always() && !cancelled() && github.event_name == 'pull_request'"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
-          persist-credentials: false
-      - name: Report the required check
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.scripts.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+          tool: nextest
 
-  bn-result:
-    name: Check (beacon node)
-    needs: [changes, bn-check]
-    if: "always() && !cancelled()"
+      - name: Run the engine gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/engine_gate.sh
+
+      - name: Upload the engine-gate table
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-gate
+          path: target/engine-gate/summary.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run the checkpoint gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/checkpoint_gate.sh
+
+      - name: Upload the checkpoint-gate table
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checkpoint-gate
+          path: target/checkpoint-gate/summary.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run the DA gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/da_gate.sh
+
+      - name: Upload the da-gate table
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: da-gate
+          path: target/da-gate/summary.md
+          if-no-files-found: error
+          retention-days: 14
+
+  # The result of each level. scripts/ci_result.py fails when a job that the
+  # level needs did not succeed, a skipped job too. The names are fixed: GitHub
+  # shows the raw expression as the name of a job in a cancelled run. A merge
+  # needs a "Full CI" with the conclusion success. In a fast run it is skipped.
+  full-result:
+    name: Full CI
+    needs:
+      - changes
+      - fast-lint
+      - fast-tests
+      - check
+      - test-all-features
+      - secret-scan
+      - spec-vectors
+      - scripts
+      - kurtosis-units
+      - trace-e2e
+      - proto
+      - credential-root-tests
+      - vc-bn-e2e
+      - bn-check
+      - root-tests
+      - fuzz-build
+      - gates
+    if: "always() && !cancelled() && needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Report the required check
+      - name: Check the result of each job
         env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.bn-check.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
+          LEVEL: full
+          RUN_SCRIPTS: ${{ needs.changes.outputs.run_scripts }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_result.py
+
+  # Without a level, the changes job failed, and this job fails too.
+  fast-result:
+    name: Fast CI
+    needs:
+      - changes
+      - fast-lint
+      - fast-tests
+      - check
+      - test-all-features
+      - secret-scan
+      - spec-vectors
+      - scripts
+      - kurtosis-units
+      - trace-e2e
+      - proto
+      - credential-root-tests
+      - vc-bn-e2e
+      - bn-check
+      - root-tests
+      - fuzz-build
+      - gates
+    if: "always() && !cancelled() && needs.changes.outputs.level != 'full' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the result of each job
+        env:
+          LEVEL: ${{ needs.changes.outputs.level }}
+          RUN_SCRIPTS: ${{ needs.changes.outputs.run_scripts }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci_result.py

@@ -1748,48 +1748,53 @@ def test_dependabot_tracks_github_actions():
     assert days >= 7, "The github-actions entry must set cooldown.default-days to 7 or more."
 
 
-_RUST_TEST_COMMANDS = ("cargo nextest", "cargo test", "cargo llvm-cov")
-_RUST_TEST_JOBS = {
-    "check",
-    "test-all-features",
-    "secret-scan",
-    "spec-vectors",
-    "coverage",
-}
+@pytest.mark.parametrize("file", ["ci.yml", "coverage.yml"])
+def test_each_ci_job_has_a_timeout(file: str):
+    """A stuck test then fails the job and does not hold the runner for six hours.
 
-
-def test_rust_test_jobs_have_a_timeout():
-    """Each ci.yml and coverage.yml job that runs Rust tests must set timeout-minutes.
-
-    A stuck test then fails the job and does not hold the runner.
+    This rule has no list of test commands: a job can start its tests through a script.
     """
-    jobs = {
-        name: job
-        for file in ("ci.yml", "coverage.yml")
-        for name, job in load_workflow((WORKFLOWS / file).read_text(encoding="utf-8"))[
-            "jobs"
-        ].items()
-    }
-    test_jobs = {
-        name
-        for name, job in jobs.items()
-        if any(
-            command in str(step.get("run", ""))
-            for step in job.get("steps") or []
-            for command in _RUST_TEST_COMMANDS
-        )
-    }
-    assert test_jobs >= _RUST_TEST_JOBS, (
-        f"The scan must find each Rust test job. It found {test_jobs}."
-    )
+    jobs = load_workflow((WORKFLOWS / file).read_text(encoding="utf-8"))["jobs"]
+    assert jobs
     missing = sorted(
         name
-        for name in test_jobs
-        if type(jobs[name].get("timeout-minutes")) is not int or jobs[name]["timeout-minutes"] <= 0
+        for name, job in jobs.items()
+        if type(job.get("timeout-minutes")) is not int or job["timeout-minutes"] <= 0
     )
-    assert missing == [], (
-        f"These jobs run Rust tests and must set timeout-minutes: {missing}"
-    )
+    assert missing == [], f"These jobs of {file} must set timeout-minutes: {missing}"
+
+
+def masked_failures(run: str) -> list[str]:
+    """The lines whose failure `bash -e` ignores: `a && b` on a line that is not the last."""
+    lines = [line.strip() for line in run.replace("\\\n", " ").splitlines()]
+    commands = [line for line in lines if line and not line.startswith("#")]
+    return [line for line in commands[:-1] if "&&" in line]
+
+
+@pytest.mark.parametrize(
+    ("run", "masked"),
+    [
+        ("a && b\nc\n", ["a && b"]),
+        ("a \\\n  && b\nc\n", ["a    && b"]),
+        ("a && b\n# the end\n", []),
+        ("a\nb && c\n", []),
+    ],
+)
+def test_masked_failures_finds_each_line_that_is_not_the_last(run: str, masked: list[str]):
+    assert masked_failures(run) == masked
+
+
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.yml")), ids=lambda path: path.name)
+def test_no_step_hides_the_failure_of_a_command(path: Path):
+    """`bash -e` does not stop at a failure on the left of `&&`. Put each command on a line."""
+    jobs = load_workflow(path.read_text(encoding="utf-8"))["jobs"]
+    masked = {
+        (job_id, line)
+        for job_id, job in jobs.items()
+        for step in job.get("steps") or []
+        for line in masked_failures(str(step.get("run", "")))
+    }
+    assert masked == set()
 
 
 def test_nextest_profile_terminates_a_stuck_test():
