@@ -16,10 +16,10 @@ mod votes;
 
 pub(crate) use actor::GossipAnswer;
 pub use actor::{
-    queue, AnchorError, ChainCore, CoreQueue, CoreSender, Head, Outcome, Progress, Served,
-    SubmitError, DEFAULT_ENGINE_TIMEOUT, DEFAULT_VERIFY_TIMEOUT, MAX_FUTURE_SLOTS, MAX_HELD_BLOCKS,
-    MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT, MAX_NEW_PAYLOAD_CALLS, MAX_REFUSED_ROOTS,
-    MAX_TICK_SLOTS_PER_TURN,
+    queue, AnchorError, BadEnvelope, ChainCore, CoreQueue, CoreSender, Head, Outcome, Progress,
+    Served, SubmitError, DEFAULT_ENGINE_TIMEOUT, DEFAULT_VERIFY_TIMEOUT, MAX_FUTURE_SLOTS,
+    MAX_HELD_BLOCKS, MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT, MAX_NEW_PAYLOAD_CALLS,
+    MAX_REFUSED_ROOTS, MAX_TICK_SLOTS_PER_TURN,
 };
 pub use advance::{
     MAX_ADVANCED_STATES, MAX_ADVANCE_BUDGET_PROPOSERS, MAX_ADVANCE_EPOCHS,

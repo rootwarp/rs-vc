@@ -603,11 +603,11 @@ pub enum Outcome {
     /// A proven invalid block (REJECT); see [`NotImported::Invalid`]. Nothing is committed.
     Invalid(StfError),
     /// A proven invalid envelope (REJECT): a failed check of `verify_execution_payload_envelope`,
-    /// or an EL verdict of INVALID. Why, for the log. Nothing is verified.
-    InvalidEnvelope(String),
-    /// No verdict on the payload, and no proof (IGNORE): the EL does not take this envelope, and the
-    /// same one gets the same answer later ([`Reason::is_permanent`]). Why, for the log. Another
-    /// envelope of the block can be valid.
+    /// or an EL verdict of INVALID. Nothing is verified.
+    InvalidEnvelope(BadEnvelope),
+    /// No proof (IGNORE): this envelope does not import, and the same one gets the same answer
+    /// later. The EL does not take it ([`Reason::is_permanent`]), or the payload that it builds on is
+    /// INVALID. Why, for the log.
     EnvelopeNotTaken(String),
     /// No verdict (IGNORE): the core never committed the parent of the block, or the block of the
     /// envelope. The item can come again after that block.
@@ -626,6 +626,21 @@ pub enum Outcome {
     },
     /// No verdict and no proof (IGNORE): why, for the log. Nothing is committed.
     Ignored(String),
+}
+
+/// What is wrong with an envelope. Each has why, for the log.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BadEnvelope {
+    /// The signature is not valid, so anyone can have made this envelope.
+    #[error("{0}")]
+    Signature(String),
+    /// The contents are not those that the block and its bid ask for. Another envelope of the block
+    /// can be valid.
+    #[error("{0}")]
+    Contents(String),
+    /// The EL called the payload of the bid INVALID. No envelope of the block is valid.
+    #[error("{0}")]
+    Payload(String),
 }
 
 /// The answer to an item.
@@ -2109,18 +2124,21 @@ impl<E: Preset> ChainCore<E> {
         if import == PayloadImport::Refused {
             let hash = call.hash;
             let why = format!("the EL's answer {verdict:?} does not import payload {hash}");
-            let invalid =
-                || Outcome::InvalidEnvelope(format!("the EL answered INVALID for payload {hash}"));
+            let invalid = format!("the EL answered INVALID for payload {hash}");
             return Err(match verdict {
                 // This payload does not hash to the `block_hash` that it claims.
                 ElVerdict::Invalid {
                     latest_valid_hash: None,
-                } => EnvelopeFail::NotThisOne(invalid()),
-                ElVerdict::Invalid { .. } => EnvelopeFail::Done(invalid()),
+                } => EnvelopeFail::NotThisOne(Outcome::InvalidEnvelope(BadEnvelope::Contents(
+                    invalid,
+                ))),
+                ElVerdict::Invalid { .. } => {
+                    EnvelopeFail::Done(Outcome::InvalidEnvelope(BadEnvelope::Payload(invalid)))
+                }
                 // After VALID or SYNCING it is the table that refuses: the payload, or the one it
                 // builds on, is `Invalid`.
                 ElVerdict::Valid | ElVerdict::Optimistic => {
-                    EnvelopeFail::Done(Outcome::Ignored(why))
+                    EnvelopeFail::Done(Outcome::EnvelopeNotTaken(why))
                 }
                 ElVerdict::NotVerified(reason) if reason.is_permanent() => {
                     tracing::warn!(%root, %why, "the EL does not take this envelope");
@@ -2993,9 +3011,14 @@ impl<E: Preset> ChainCore<E> {
             )))),
             // Gossip does not compare each field with the state. The payload of the bid can come in
             // another envelope.
-            (None, Err(fork_choice::Error::InvalidEnvelope(e))) => Err(EnvelopeFail::NotThisOne(
-                Outcome::InvalidEnvelope(e.to_string()),
-            )),
+            (None, Err(fork_choice::Error::InvalidEnvelope(e))) => {
+                let why = e.to_string();
+                let bad = match e {
+                    EnvelopeError::InvalidSignature => BadEnvelope::Signature(why),
+                    _ => BadEnvelope::Contents(why),
+                };
+                Err(EnvelopeFail::NotThisOne(Outcome::InvalidEnvelope(bad)))
+            }
             (None, Err(e)) => Err(EnvelopeFail::NoVerdict(Outcome::Ignored(e.to_string()))),
             // The handler asks the engine before it imports a payload.
             (None, Ok(())) => Err(EnvelopeFail::Done(Outcome::Ignored(

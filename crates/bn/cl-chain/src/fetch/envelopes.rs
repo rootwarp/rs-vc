@@ -1,28 +1,55 @@
 //! Missing execution payload envelopes, fetched by beacon block root.
 //!
-//! [`EnvelopeFetch`] holds the queue. One request names at most [`MAX_ROOTS`] roots and runs for
-//! [`REQUEST_TIME`]. One request is in flight at a time. Each root is asked of at most
-//! [`MAX_ATTEMPTS`] peers. At [`MAX_PENDING`] the oldest root that is not in flight is dropped.
-//! A checked envelope is ready for [`submit_envelope`], which only calls [`CoreSender::envelope`].
-//! That import does not read or write the gossip `seen` set. The context digest is the digest of
-//! the queued block's slot. `payload.slot_number` is not that slot.
+//! [`EnvelopeFetch`] holds the queue, and [`EnvelopeFetch::run`] drives it: the roots come from the
+//! hook of the core for lost envelopes ([`lost_envelopes`]), and each envelope goes to the core as a
+//! direct import. That import does not read or write the gossip `seen` set. The context digest is
+//! the digest of the queued block's slot. `payload.slot_number` is not that slot.
 //!
-//! [`disposition`] reads how `RequestPayloadEnvelopesByRoot` ended. A full pool or no free peer
-//! is [`Answer::NotSent`]: the attempt is not used, and the roots wait [`RETRY_EVERY`]. An answer
-//! that cl-p2p cut at its memory limit keeps its envelopes, and the other roots go out again at
-//! once, with no attempt used. One envelope of `MAX_PAYLOAD_SIZE` always fits alone
-//! (`cl_p2p::rpc::envelopes`), so no root is given up for its size. A checked envelope stays
-//! pending until [`EnvelopeFetch::imported`] or [`EnvelopeFetch::refuse`].
+//! # A root stays until it has its envelope
+//!
+//! One request names at most [`MAX_ROOTS`] roots, and one is out at a time. A root leaves the queue
+//! when its payload is verified, or when finality passes its slot. Until then it is asked in rounds
+//! of [`MAX_ATTEMPTS`] peers. A round with no envelope waits [`ROUND_WAIT`], twice as long after each
+//! round, up to [`MAX_ROUND_WAIT`]. A peer that was asked for a root is not asked for it again
+//! before each other peer was. At [`MAX_PENDING`] the root with the most rounds is dropped.
+//!
+//! # One bad chunk
+//!
+//! Each chunk is checked on its own. The good ones are kept, and the root of a bad one is asked of
+//! another peer. The peer that sent it rests for [`PEER_REST`].
+//!
+//! [`disposition`] reads how `RequestPayloadEnvelopesByRoot` ended. A full pool is
+//! [`Answer::NotSent`]: no attempt is used, and the roots wait [`RETRY_EVERY`]. An answer that
+//! cl-p2p ended at its memory limit or at its deadline keeps its envelopes, and the other roots go
+//! out again at once, with no attempt used. A peer that sent an error chunk rests for [`ERROR_REST`]:
+//! it can have too much to do.
+//!
+//! # An envelope that does not import
+//!
+//! Each honest peer can have the same envelope, so its peer has no fault, and the same bytes do not
+//! go to the core again. The payload of the bid can still come in another envelope. After such a one
+//! the rounds of the root are [`REFUSED_ROUND_WAIT`] apart. A signature that is not valid is the
+//! fault of the peer, which rests. If the EL calls the payload of the bid INVALID, the root leaves
+//! the queue.
+//!
+//! # An envelope that the core cannot take yet
+//!
+//! [`RefuseWhy::Later`] gives the envelope back, so it is not downloaded again. It is tried again
+//! after [`RETRY_EVERY`], twice as long after each try, up to [`MAX_HOLD_WAIT`].
 //!
 //! # Memory
 //!
-//! cl-p2p cuts an answer at 32 MiB, which holds 14.7 MiB of SSZ at most. A checked envelope is kept
-//! as SSZ, and [`ReadyEnvelope::decode`] makes the decoded form, which can take 21 times that
-//! (`consensus_types::caps`): 210 MiB for one of `MAX_PAYLOAD_SIZE`. So decode one, submit it, and
-//! only then decode the next.
+//! No request starts while the envelopes that wait have more than [`MAX_WAITING_BYTES`] of SSZ. Those
+//! that the core gave back make room first, and their roots are asked again after a round. An
+//! answer has at most 14.7 MiB of SSZ, which is what cl-p2p holds for it. So 46.7 MiB wait at most.
+//! A root remembers 64 peers at most, so a full queue has about 20 MiB of its own.
+//!
+//! An envelope is kept as SSZ, and its decoded form can take 21 times that
+//! (`consensus_types::caps`): 210 MiB for one of `MAX_PAYLOAD_SIZE`.
+//! So [`EnvelopeFetch::run`] decodes one, and no other before it has the answer of the core for it.
 
 use super::P2pBlocks;
-use crate::core::{CoreSender, Served, SubmitError};
+use crate::core::{BadEnvelope, CoreSender, Outcome, Served, SubmitError};
 use consensus_types::codec::DecodeError;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Root, Slot};
@@ -36,45 +63,77 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
 use ssz::Decode as _;
 use state_transition::Preset;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::hash::{BuildHasher as _, RandomState};
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tonic::body::Body as RequestBody;
 use tonic::client::GrpcService;
 use tonic::codegen::{Body, Bytes, StdError};
 
-/// Roots queued at once. One more drops the oldest that is not in flight.
-pub const MAX_PENDING: usize = 256;
+/// Roots queued at once. One more drops the root with the most rounds that is not in flight.
+pub const MAX_PENDING: usize = 4096;
 
-/// Peers asked for one root.
+/// Peers asked for one root in a round.
 pub const MAX_ATTEMPTS: u8 = 3;
 
 /// Roots in one request. `MAX_REQUEST_PAYLOADS`.
 pub const MAX_ROOTS: usize = 128;
 
-/// One request. The same span as cl-p2p's response deadline.
-pub const REQUEST_TIME: Duration = Duration::from_secs(10);
+/// One request. Longer than cl-p2p takes for one exchange.
+pub const REQUEST_TIME: Duration = Duration::from_secs(45);
 
-/// The wait before a request that asked no peer is tried again.
+/// The wait before a request that asked no peer is tried again, and the first wait of an envelope
+/// that the core gave back.
 pub const RETRY_EVERY: Duration = Duration::from_millis(500);
 
-/// Imported roots remembered at once. One more drops the oldest.
+/// The wait after the first round of peers with no envelope.
+pub const ROUND_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest wait after a round.
+pub const MAX_ROUND_WAIT: Duration = Duration::from_secs(32);
+
+/// The longest wait of an envelope that the core gave back.
+pub const MAX_HOLD_WAIT: Duration = Duration::from_secs(8);
+
+/// How often the core can give one envelope back. Then another peer is asked: a builder can sign
+/// two envelopes for one block.
+pub const MAX_HOLDS: u32 = 32;
+
+/// The SSZ bytes of the envelopes that wait for the core, above which no request starts.
+pub const MAX_WAITING_BYTES: usize = 32 << 20;
+
+/// How long a peer that sent a bad chunk is asked for no envelope.
+pub const PEER_REST: Duration = Duration::from_secs(60);
+
+/// How long a peer that sent an error chunk is asked for no envelope.
+pub const ERROR_REST: Duration = Duration::from_secs(5);
+
+/// The wait after a round of a root with an envelope that does not import.
+pub const REFUSED_ROUND_WAIT: Duration = Duration::from_secs(240);
+
+/// The envelopes of one root that did not import, remembered at once. One more drops the oldest.
+const MAX_REFUSED: usize = 8;
+
+/// Roots with a verdict remembered at once. One more drops the oldest.
 pub const MAX_FILLED: usize = 256;
 
-/// Bytes counted for one queued root. Dropping it drops these bytes.
-const PAD: usize = 64;
-
-/// The most peers named in `PeerTarget.exclude`.
-const MAX_EXCLUDED: usize = 128;
+/// The most peers that a root remembers, and the most that rest. Together they fit in
+/// `PeerTarget.exclude`, which has at most 128.
+const MAX_PEERS: usize = 64;
 
 /// The bounds of one fetcher.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Roots queued at once.
     pub max_pending: usize,
-    /// Peers asked for one root.
+    /// Peers asked for one root in a round.
     pub max_attempts: u8,
     /// Roots in one request.
     pub max_roots: usize,
@@ -82,8 +141,10 @@ pub struct Limits {
     pub request_time: Duration,
     /// The wait before a request that asked no peer is tried again.
     pub retry_every: Duration,
-    /// Imported roots remembered at once.
+    /// Roots with a verdict remembered at once.
     pub max_filled: usize,
+    /// The SSZ bytes that wait for the core, above which no request starts.
+    pub max_waiting_bytes: usize,
 }
 
 impl Default for Limits {
@@ -95,11 +156,12 @@ impl Default for Limits {
             request_time: REQUEST_TIME,
             retry_every: RETRY_EVERY,
             max_filled: MAX_FILLED,
+            max_waiting_bytes: MAX_WAITING_BYTES,
         }
     }
 }
 
-/// Why one answer was not imported.
+/// The rule that a chunk breaks. The peer that sent it rests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
     /// `beacon_block_root` was not in the request.
@@ -131,26 +193,42 @@ pub enum Answer {
         /// The peer, when one was asked.
         peer: Option<String>,
     },
-    /// These chunks. A chunk that breaks a rule drops the whole answer.
+    /// These chunks, each checked on its own.
     Chunks {
         /// The peer that sent them.
         peer: Option<String>,
         /// The chunks, in order.
         chunks: Vec<GotEnvelope>,
-        /// cl-p2p ended the answer at its own memory limit. The roots with no chunk are not missed.
-        cut: bool,
+        /// Why there are no more.
+        end: AnswerEnd,
     },
-    /// cl-p2p did not ask a peer, or had no memory for the first chunk. The pool is full, or no peer
-    /// was free.
+    /// cl-p2p did not ask a peer, or had no memory for the first chunk: the pool is full.
     NotSent,
+    /// No connected peer is left to ask.
+    NoPeer,
+}
+
+/// Why an answer has no more chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerEnd {
+    /// The peer has no more. The roots with no chunk are missed.
+    Short,
+    /// The memory limit or the deadline of cl-p2p. The roots with no chunk are not missed.
+    Cut,
+    /// The next chunk broke a rule that cl-p2p checks.
+    Fault,
+    /// The peer sent an error chunk. The roots with no chunk are missed.
+    Refused,
 }
 
 /// Why import did not take an envelope the wire checks had accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefuseWhy {
-    /// The envelope is invalid. The peer is not asked again.
-    Invalid,
-    /// The core queue is full, or the block's data is not available yet.
+    /// The signature is not valid, or the SSZ does not decode: the peer rests.
+    Forged,
+    /// This envelope never imports. Another one of the block can.
+    NotThisOne,
+    /// No verdict yet: the core queue is full, or the block's data is not available.
     Later,
 }
 
@@ -159,7 +237,7 @@ pub enum RefuseWhy {
 pub struct EnvelopeQuery {
     /// The roots, at most [`Limits::max_roots`].
     pub roots: Vec<Root>,
-    /// Peers already asked for this batch.
+    /// The peers not to ask: those asked before for these roots, and those that rest.
     pub exclude: Vec<String>,
     /// How long the request may run.
     pub time: Duration,
@@ -172,16 +250,19 @@ pub struct ReadyEnvelope {
     pub root: Root,
     /// The slot that was queued with that block.
     pub slot: Slot,
+    /// The peer that sent it.
+    pub peer: Option<String>,
     /// The SSZ of `SignedExecutionPayloadEnvelope`.
     pub ssz: Vec<u8>,
 }
 
 impl ReadyEnvelope {
-    /// The envelope. Decode one at a time (see the module docs).
+    /// The envelope.
     ///
     /// # Errors
     ///
-    /// The SSZ does not decode. The checks of the answer exclude it.
+    /// The SSZ does not decode. The checks of the answer exclude it. It must end in
+    /// [`EnvelopeFetch::refuse`] with [`RefuseWhy::Forged`], or the root waits with no end.
     pub fn decode<E: EthSpec>(&self) -> Result<SignedExecutionPayloadEnvelope<E>, DecodeError> {
         Ok(SignedExecutionPayloadEnvelope::from_ssz_bytes(&self.ssz)?)
     }
@@ -190,57 +271,89 @@ impl ReadyEnvelope {
 /// How cl-p2p ended `RequestPayloadEnvelopesByRoot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
-    /// A peer fault. No chunk is kept.
+    /// A peer fault. The chunks before it are kept.
     Fault,
     /// Chunks that arrived are kept. A short answer is this.
     Partial,
+    /// The chunks that arrived are kept, and an error chunk ended the answer.
+    Refused,
     /// The chunks that arrived are kept, and our limit ended the answer before the next one.
     Cut,
-    /// Our limit, or no peer was free. The attempt is not used.
+    /// Our limit. The attempt is not used.
     NotSent,
+    /// No connected peer is left to ask.
+    NoPeer,
     /// The peer was asked and did not answer.
     Miss,
 }
 
 /// The class of a terminal error on `RequestPayloadEnvelopesByRoot`.
 ///
-/// A share that does not fit is [`Disposition::Cut`] after some envelopes, else
-/// [`Disposition::NotSent`], as are a full pool and no free peer. `Invalid` and an unspecified code are a peer fault. A short answer
-/// keeps its chunks. A deadline is a miss.
+/// `Invalid` and an unspecified code are a peer fault. A share that does not fit and a deadline are
+/// [`Disposition::Cut`] after some envelopes. Before the first one, a share is
+/// [`Disposition::NotSent`], as is a full pool, and a deadline is a miss.
 #[must_use]
 pub fn disposition(code: i32, detail: &str) -> Disposition {
+    let came = detail.contains("envelopes came");
+    if code == ErrorCode::Invalid as i32 || code == ErrorCode::Unspecified as i32 {
+        return Disposition::Fault;
+    }
     if detail.contains("does not fit a share") {
-        return if detail.contains("envelopes came") {
+        return if came {
             Disposition::Cut
         } else {
             Disposition::NotSent
         };
     }
-    if code == ErrorCode::Overloaded as i32 || detail.contains("no connected peer") {
+    if detail.contains("the peer sent error") {
+        return Disposition::Refused;
+    }
+    if detail.contains("no connected peer") {
+        return Disposition::NoPeer;
+    }
+    if code == ErrorCode::Overloaded as i32 {
         return Disposition::NotSent;
     }
-    if code == ErrorCode::Invalid as i32 || code == ErrorCode::Unspecified as i32 {
-        return Disposition::Fault;
+    match (came, code == ErrorCode::DeadlineExceeded as i32) {
+        (true, true) => Disposition::Cut,
+        (true, false) => Disposition::Partial,
+        (false, _) => Disposition::Miss,
     }
-    if detail.contains("envelopes came") {
-        return Disposition::Partial;
-    }
-    if code == ErrorCode::DeadlineExceeded as i32 {
-        return Disposition::Miss;
-    }
-    Disposition::Miss
+}
+
+/// What a queued root waits for.
+enum State {
+    /// A request, not before this time.
+    Due(Option<Instant>),
+    /// The answer of the request that is out.
+    Asked,
+    /// The core, not before this time.
+    Held(ReadyEnvelope, Instant),
+    /// The answer of the core.
+    Out,
 }
 
 struct Entry {
     slot: Slot,
+    /// The place in the queue.
+    seq: u64,
+    state: State,
+    /// Peers asked in this round.
     attempts: u8,
-    inflight: bool,
-    /// The wire checks passed. Import has not answered yet.
-    awaiting: bool,
-    excluded: Vec<String>,
-    /// `None` means the root can be asked now.
-    retry_at: Option<Instant>,
-    pad: Vec<u8>,
+    /// Rounds with no envelope.
+    rounds: u32,
+    /// Peers asked before, in the order they were asked.
+    tried: VecDeque<String>,
+    /// How often the core gave this envelope back.
+    holds: u32,
+    /// The hashes of the envelopes that never import.
+    refused: VecDeque<u64>,
+}
+
+/// `first`, twice as long for each step after the first one, and at most `most`.
+fn wait(first: Duration, most: Duration, step: u32) -> Duration {
+    let times = 1u32.checked_shl(step.saturating_sub(1)).unwrap_or(u32::MAX);
+    first.saturating_mul(times).min(most)
 }
 
 struct Flight {
@@ -252,19 +365,25 @@ struct Flight {
 pub struct EnvelopeFetch<E: EthSpec> {
     limits: Limits,
     digest_at: Arc<dyn Fn(Slot) -> [u8; 4] + Send + Sync>,
-    order: VecDeque<Root>,
+    /// Hashes the envelopes of [`Entry::refused`]. Its keys are random, so no peer can choose two
+    /// envelopes with one hash.
+    hasher: RandomState,
+    queued: u64,
     pending: HashMap<Root, Entry>,
+    /// The root and the bytes of the envelope that the caller has.
+    out: Option<(Root, usize)>,
+    /// Until when a peer is not asked.
+    resting: HashMap<String, Instant>,
     flight: Option<Flight>,
     filled: HashSet<Root>,
     filled_order: VecDeque<Root>,
-    ready: Vec<ReadyEnvelope>,
     abandoned: Counter,
     _spec: PhantomData<fn() -> E>,
 }
 
 impl<E: EthSpec> EnvelopeFetch<E> {
     /// A fetcher. `digest_at` is the fork digest of the epoch of the slot.
-    /// `chain_envelope_fetch_abandoned` counts roots that used their peers.
+    /// `chain_envelope_fetch_abandoned` counts roots that left the queue with no envelope.
     #[must_use]
     pub fn new(
         digest_at: Arc<dyn Fn(Slot) -> [u8; 4] + Send + Sync>,
@@ -273,18 +392,20 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let abandoned = Counter::default();
         registry.register(
             "chain_envelope_fetch_abandoned",
-            "Roots whose envelope fetch asked its peers and stopped. The block stays empty.",
+            "Roots that left the envelope fetch with no envelope, at finality or at its cap.",
             abandoned.clone(),
         );
         Self {
             limits: Limits::default(),
             digest_at,
-            order: VecDeque::new(),
+            hasher: RandomState::new(),
+            queued: 0,
             pending: HashMap::new(),
+            out: None,
+            resting: HashMap::new(),
             flight: None,
             filled: HashSet::new(),
             filled_order: VecDeque::new(),
-            ready: Vec::new(),
             abandoned,
             _spec: PhantomData,
         }
@@ -298,74 +419,88 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     }
 
     /// Queues `root` at `slot` when it is not already queued or filled.
-    /// At the cap, the oldest root that is not in flight is dropped first.
+    ///
+    /// At the cap, the root with the most rounds is dropped first, and the oldest of those. A root
+    /// with a request or an import that is out stays.
     pub fn enqueue(&mut self, root: Root, slot: Slot) {
         if self.filled.contains(&root) || self.pending.contains_key(&root) {
             return;
         }
         while self.pending.len() >= self.limits.max_pending {
-            if !self.drop_oldest() {
+            let idle = self
+                .pending
+                .iter()
+                .filter(|(_, entry)| !matches!(entry.state, State::Asked | State::Out))
+                .max_by_key(|(_, entry)| (entry.rounds, Reverse(entry.seq)));
+            let Some((&old, _)) = idle else {
                 return;
-            }
+            };
+            self.pending.remove(&old);
+            self.abandoned.inc();
         }
-        self.order.push_back(root);
+        self.queued += 1;
         self.pending.insert(
             root,
             Entry {
                 slot,
+                seq: self.queued,
+                state: State::Due(None),
                 attempts: 0,
-                inflight: false,
-                awaiting: false,
-                excluded: Vec::new(),
-                retry_at: None,
-                pad: vec![0; PAD],
+                rounds: 0,
+                tried: VecDeque::new(),
+                holds: 0,
+                refused: VecDeque::new(),
             },
         );
     }
 
-    /// The next request, or nothing while one is out or no root is due.
-    /// Unattempted roots come before roots that already have a peer.
+    /// Finality is at `slot`. No root at or before it is asked again.
+    pub fn on_finalized(&mut self, slot: Slot) {
+        let before = self.pending.len();
+        self.pending.retain(|_, entry| entry.slot > slot);
+        self.abandoned.inc_by((before - self.pending.len()) as u64);
+    }
+
+    /// The next request, or nothing while one is out, no root is due, or too many bytes wait for
+    /// the core. Roots with fewer rounds and fewer attempts go first.
     pub fn next_query(&mut self, now: Instant) -> Option<EnvelopeQuery> {
         if self.flight.is_some() {
             return None;
         }
-        let mut due: Vec<(u8, usize, Root)> = self
-            .order
+        let mut due: Vec<_> = self
+            .pending
             .iter()
-            .enumerate()
-            .filter_map(|(index, root)| {
-                let entry = self.pending.get(root)?;
-                let waiting = entry.retry_at.is_some_and(|at| at > now);
-                let ready = entry.attempts < self.limits.max_attempts
-                    && !entry.inflight
-                    && !entry.awaiting
-                    && !waiting;
-                ready.then_some((entry.attempts, index, *root))
-            })
+            .filter(
+                |(_, entry)| matches!(entry.state, State::Due(at) if at.is_none_or(|at| at <= now)),
+            )
+            .map(|(root, entry)| ((entry.rounds, entry.attempts, entry.seq), *root))
             .collect();
-        if due.is_empty() {
+        if due.is_empty() || !self.make_room(now) {
             return None;
         }
         due.sort_unstable();
-        let first = self.pending.get(&due[0].2)?;
-        let exclude = first.excluded.clone();
+        let tried = self.pending.get(&due[0].1)?.tried.clone();
+        // A root in the same request was not asked of a peer that is not excluded.
         let roots: Vec<Root> = due
             .into_iter()
-            .map(|(_, _, root)| root)
+            .map(|(_, root)| root)
             .filter(|root| {
                 self.pending
                     .get(root)
-                    .is_some_and(|entry| entry.excluded == exclude)
+                    .is_some_and(|entry| entry.tried.iter().all(|peer| tried.contains(peer)))
             })
             .take(self.limits.max_roots.max(1))
             .collect();
-        if roots.is_empty() {
-            return None;
-        }
         for root in &roots {
             if let Some(entry) = self.pending.get_mut(root) {
-                entry.inflight = true;
-                entry.retry_at = None;
+                entry.state = State::Asked;
+            }
+        }
+        self.resting.retain(|_, until| *until > now);
+        let mut exclude: Vec<String> = tried.into();
+        for peer in self.resting.keys() {
+            if !exclude.contains(peer) {
+                exclude.push(peer.clone());
             }
         }
         let time = self.limits.request_time;
@@ -375,81 +510,109 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         });
         Some(EnvelopeQuery {
             roots,
-            exclude: exclude.into_iter().take(MAX_EXCLUDED).collect(),
+            exclude,
             time,
         })
     }
 
-    /// Applies `answer` to the request that is out.
+    /// Applies `answer` to the request that is out. Returns the first rule that a chunk broke.
     ///
-    /// A chunk whose root was not asked, a repeated root, a digest other than the queued
-    /// block's, or SSZ that is not that envelope, drops every chunk. The peers of those
-    /// roots are used up by one. An empty answer does the same and imports nothing.
-    /// [`Answer::NotSent`] waits [`RETRY_EVERY`] and does not use the attempt.
-    /// The roots that a cut answer does not have go out again at once, and no attempt is used.
-    /// A chunk that passes the wire checks waits for [`Self::imported`] or [`Self::refuse`].
+    /// Each chunk that passes the checks waits for the core. A root that was not asked,
+    /// a repeated root, a digest other than the queued block's, and SSZ that is not that envelope are
+    /// faults of the peer: it rests, and the roots with no envelope are asked of another peer.
     pub fn on_answer(&mut self, answer: Answer, now: Instant) -> Option<Reject> {
         let flight = self.flight.take()?;
         match answer {
             Answer::NotSent => {
-                self.backoff(&flight.roots, now);
+                self.release(&flight.roots, Some(now + self.limits.retry_every));
+                None
+            }
+            Answer::NoPeer => {
+                for root in &flight.roots {
+                    self.no_peer(root, now);
+                }
                 None
             }
             Answer::Missed { peer } => {
-                self.fail(&flight.roots, peer.as_deref());
+                self.fail(&flight.roots, peer.as_deref(), now);
                 None
             }
-            Answer::Chunks { peer, chunks, cut } => match self.check(&flight.roots, chunks) {
-                Ok(ready) => {
-                    let got: HashSet<Root> = ready.iter().map(|item| item.root).collect();
-                    for item in ready {
-                        if let Some(entry) = self.pending.get_mut(&item.root) {
-                            entry.inflight = false;
-                            entry.awaiting = true;
+            Answer::Chunks { peer, chunks, end } => {
+                let mut broken = None;
+                let mut came = HashSet::new();
+                let mut again = Vec::new();
+                for chunk in chunks {
+                    let root = chunk.beacon_block_root;
+                    match self.keep(&flight.roots, &mut came, chunk, &peer, now) {
+                        Ok(true) => {}
+                        Ok(false) => again.push(root),
+                        Err(why) => {
+                            broken.get_or_insert(why);
                         }
-                        self.ready.push(item);
                     }
-                    let missed: Vec<Root> = flight
-                        .roots
-                        .into_iter()
-                        .filter(|root| !got.contains(root))
-                        .collect();
-                    if cut {
-                        self.release(&missed, None);
-                    } else {
-                        self.fail(&missed, peer.as_deref());
-                    }
-                    None
                 }
-                Err(why) => {
-                    self.fail(&flight.roots, peer.as_deref());
-                    Some(why)
+                self.fail(&again, peer.as_deref(), now);
+                let mut missed = flight.roots;
+                missed.retain(|root| !came.contains(root));
+                let fault = broken.is_some() || end == AnswerEnd::Fault;
+                if fault {
+                    self.rest(peer.as_deref(), now + PEER_REST);
+                } else if end == AnswerEnd::Refused {
+                    self.rest(peer.as_deref(), now + ERROR_REST);
                 }
-            },
+                if end == AnswerEnd::Cut && !fault && !came.is_empty() {
+                    self.release(&missed, None);
+                } else {
+                    self.fail(&missed, peer.as_deref(), now);
+                }
+                broken
+            }
         }
     }
 
-    /// Ends a request that has been out since before `now`. That peer is used up.
+    /// Ends a request that is out past its time.
     pub fn on_time(&mut self, now: Instant) {
-        let Some(flight) = self.flight.take() else {
-            return;
-        };
-        if now < flight.until {
-            self.flight = Some(flight);
-            return;
+        if let Some(flight) = self.flight.take_if(|flight| now >= flight.until) {
+            self.fail(&flight.roots, None, now);
         }
-        self.fail(&flight.roots, None);
     }
 
-    /// Envelopes the checks accepted, in the order they came.
-    pub fn take_ready(&mut self) -> Vec<ReadyEnvelope> {
-        std::mem::take(&mut self.ready)
+    /// The next envelope that [`Self::run`] would give to the core. It must end in [`Self::settle`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn hooked_next_ready(&mut self, now: Instant) -> Option<ReadyEnvelope> {
+        self.next_ready(now)
     }
 
-    /// Pad bytes of the roots still queued.
+    /// The next envelope for the core, the one that waits longest. Nothing while the caller has one:
+    /// each one ends in [`Self::settle`]. [`Self::run`] sees to that, so this is private.
+    fn next_ready(&mut self, now: Instant) -> Option<ReadyEnvelope> {
+        if self.out.is_some() {
+            return None;
+        }
+        let entry = self
+            .pending
+            .values_mut()
+            .filter_map(|entry| match entry.state {
+                State::Held(_, at) if at <= now => Some((at, entry.seq, entry)),
+                _ => None,
+            })
+            .min_by_key(|(at, seq, _)| (*at, *seq))?
+            .2;
+        let State::Held(item, _) = std::mem::replace(&mut entry.state, State::Out) else {
+            return None;
+        };
+        self.out = Some((item.root, item.ssz.len()));
+        Some(item)
+    }
+
+    /// The SSZ bytes of the envelopes that wait for the core, with the one that the caller has.
     #[must_use]
-    pub fn held_bytes(&self) -> usize {
-        self.pending.values().map(|entry| entry.pad.len()).sum()
+    pub fn waiting_bytes(&self) -> usize {
+        let held = self.pending.values().map(|entry| match &entry.state {
+            State::Held(item, _) => item.ssz.len(),
+            _ => 0,
+        });
+        held.sum::<usize>() + self.out.map_or(0, |(_, bytes)| bytes)
     }
 
     /// Roots still queued.
@@ -470,120 +633,256 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         self.pending.contains_key(&root)
     }
 
-    /// `true` when import accepted `root` and it is still remembered.
+    /// `true` when there is a verdict on the payload of `root` and it is still remembered.
     #[must_use]
     pub fn filled(&self, root: Root) -> bool {
         self.filled.contains(&root)
     }
 
-    /// Roots that used their peers.
+    /// Roots that left the queue with no envelope.
     #[must_use]
     pub fn abandoned(&self) -> u64 {
         self.abandoned.get()
     }
 
-    /// Import accepted `root`. The root is not fetched again.
+    /// There is a verdict on the payload of `root`. The root is not fetched again.
     pub fn imported(&mut self, root: Root) {
-        self.ready.retain(|item| item.root != root);
-        if self.pending.remove(&root).is_none() {
-            return;
+        self.out.take_if(|(out, _)| *out == root);
+        if self.pending.remove(&root).is_some() {
+            self.remember(root);
         }
-        self.order.retain(|queued| *queued != root);
-        self.remember(root);
     }
 
-    /// Import did not take `root`.
+    /// The core did not take `item`.
     ///
-    /// [`RefuseWhy::Invalid`] uses up `peer`. [`RefuseWhy::Later`] waits [`RETRY_EVERY`] and
-    /// does not use the attempt.
-    pub fn refuse(&mut self, root: Root, peer: Option<String>, why: RefuseWhy, now: Instant) {
-        self.ready.retain(|item| item.root != root);
-        match why {
-            RefuseWhy::Invalid => self.fail(&[root], peer.as_deref()),
-            RefuseWhy::Later => self.backoff(&[root], now),
+    /// [`RefuseWhy::Later`] keeps `item` for another try, at most [`MAX_HOLDS`] times. After the
+    /// others the root is asked of another peer.
+    pub fn refuse(&mut self, item: ReadyEnvelope, why: RefuseWhy, now: Instant) {
+        let root = item.root;
+        self.out.take_if(|(out, _)| *out == root);
+        let first = self.limits.retry_every;
+        let Some(entry) = self.pending.get_mut(&root) else {
+            return;
+        };
+        if why != RefuseWhy::Later || entry.holds >= MAX_HOLDS {
+            entry.holds = 0;
+            if why == RefuseWhy::NotThisOne {
+                entry.refused.push_back(self.hasher.hash_one(&item.ssz));
+                if entry.refused.len() > MAX_REFUSED {
+                    entry.refused.pop_front();
+                }
+            }
+            if why == RefuseWhy::Forged {
+                self.rest(item.peer.as_deref(), now + PEER_REST);
+            }
+            return self.fail(&[root], item.peer.as_deref(), now);
+        }
+        entry.holds += 1;
+        entry.state = State::Held(item, now + wait(first, MAX_HOLD_WAIT, entry.holds));
+    }
+
+    /// Applies the answer of the core for `item`. `None` is an item that the core did not take.
+    pub fn settle(&mut self, item: ReadyEnvelope, outcome: Option<&Outcome>, now: Instant) {
+        match outcome {
+            Some(Outcome::PayloadVerified { .. } | Outcome::AlreadyImported { .. }) => {
+                self.imported(item.root);
+            }
+            Some(Outcome::InvalidEnvelope(BadEnvelope::Payload(_))) => self.imported(item.root),
+            Some(Outcome::InvalidEnvelope(BadEnvelope::Signature(_))) => {
+                self.refuse(item, RefuseWhy::Forged, now);
+            }
+            Some(
+                Outcome::InvalidEnvelope(BadEnvelope::Contents(_)) | Outcome::EnvelopeNotTaken(_),
+            ) => self.refuse(item, RefuseWhy::NotThisOne, now),
+            _ => self.refuse(item, RefuseWhy::Later, now),
         }
     }
 
-    fn check(
-        &self,
+    /// When the time alone changes something after `now`.
+    #[must_use]
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        let waits = self.pending.values().filter_map(|entry| match entry.state {
+            State::Due(at) => at,
+            State::Held(_, at) => Some(at),
+            State::Asked | State::Out => None,
+        });
+        let flight = self.flight.as_ref().map(|flight| flight.until);
+        waits.filter(|at| *at > now).chain(flight).min()
+    }
+
+    /// Drives the queue: `ask` sends a request, and `import` gives an envelope to the core and
+    /// waits for its answer. Ends when `lost` is closed.
+    pub async fn run<Asked, Imported>(
+        mut self,
+        ask: impl Fn(EnvelopeQuery) -> Asked,
+        import: impl Fn(SignedExecutionPayloadEnvelope<E>) -> Imported,
+        mut lost: mpsc::UnboundedReceiver<(Root, Slot)>,
+        mut finalized: watch::Receiver<Slot>,
+    ) where
+        Asked: Future<Output = Answer>,
+        Imported: Future<Output = Option<Outcome>>,
+    {
+        let mut asking: Option<Pin<Box<Asked>>> = None;
+        let mut importing = None;
+        loop {
+            let now = Instant::now();
+            let slot = *finalized.borrow_and_update();
+            self.on_finalized(slot);
+            if asking.is_none() {
+                asking = self.next_query(now).map(|query| Box::pin(ask(query)));
+            }
+            if importing.is_none() {
+                importing = self
+                    .next_ready(now)
+                    .map(|item| Box::pin(decode_and_import(item, &import)));
+            }
+            let wake = self.next_wake(now);
+            tokio::select! {
+                got = lost.recv() => match got {
+                    Some((root, slot)) => self.enqueue(root, slot),
+                    None => return,
+                },
+                Ok(()) = finalized.changed() => {}
+                answer = done(&mut asking) => {
+                    asking = None;
+                    if let Some(why) = self.on_answer(answer, Instant::now()) {
+                        tracing::debug!(?why, "an envelope chunk broke a rule");
+                    }
+                }
+                (item, outcome) = done(&mut importing) => {
+                    importing = None;
+                    self.settle(item, outcome.as_ref(), Instant::now());
+                }
+                () = tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => {
+                    self.on_time(Instant::now());
+                    if self.flight.is_none() {
+                        asking = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps `chunk` for the core when it is the envelope of a root in `asked` that is not in `came`.
+    /// `false` if it is one that never imports.
+    fn keep(
+        &mut self,
         asked: &[Root],
-        chunks: Vec<GotEnvelope>,
-    ) -> Result<Vec<ReadyEnvelope>, Reject> {
-        let asked_set: HashSet<Root> = asked.iter().copied().collect();
-        let mut seen = HashSet::new();
-        let mut ready = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            if !asked_set.contains(&chunk.beacon_block_root) {
-                return Err(Reject::Unrequested);
-            }
-            if !seen.insert(chunk.beacon_block_root) {
-                return Err(Reject::Duplicate);
-            }
-            let Some(entry) = self.pending.get(&chunk.beacon_block_root) else {
-                return Err(Reject::Unrequested);
-            };
-            let want = (self.digest_at)(entry.slot);
-            if chunk.digest != want {
-                return Err(Reject::WrongContext);
-            }
-            let key = SignedExecutionPayloadEnvelope::<E>::check_ssz(&chunk.ssz)
-                .map_err(|_| Reject::Undecoded)?;
-            if key.beacon_block_root != chunk.beacon_block_root {
-                return Err(Reject::Undecoded);
-            }
-            ready.push(ReadyEnvelope {
-                root: chunk.beacon_block_root,
-                slot: entry.slot,
-                ssz: chunk.ssz,
-            });
+        came: &mut HashSet<Root>,
+        chunk: GotEnvelope,
+        peer: &Option<String>,
+        now: Instant,
+    ) -> Result<bool, Reject> {
+        let root = chunk.beacon_block_root;
+        if !asked.contains(&root) {
+            return Err(Reject::Unrequested);
         }
-        Ok(ready)
+        if came.contains(&root) {
+            return Err(Reject::Duplicate);
+        }
+        // Finality can pass the block while the request is out.
+        let Some(entry) = self.pending.get_mut(&root) else {
+            return Ok(true);
+        };
+        if chunk.digest != (self.digest_at)(entry.slot) {
+            return Err(Reject::WrongContext);
+        }
+        let key = SignedExecutionPayloadEnvelope::<E>::check_ssz(&chunk.ssz)
+            .map_err(|_| Reject::Undecoded)?;
+        if key.beacon_block_root != root {
+            return Err(Reject::Undecoded);
+        }
+        came.insert(root);
+        let refused = &entry.refused;
+        if !refused.is_empty() && refused.contains(&self.hasher.hash_one(&chunk.ssz)) {
+            return Ok(false);
+        }
+        let item = ReadyEnvelope {
+            root,
+            slot: entry.slot,
+            peer: peer.clone(),
+            ssz: chunk.ssz,
+        };
+        entry.holds = 0;
+        entry.state = State::Held(item, now);
+        Ok(true)
     }
 
-    fn fail(&mut self, roots: &[Root], peer: Option<&str>) {
-        let mut done = Vec::new();
+    /// `peer` is not asked before `until`, or before the end of a longer rest.
+    fn rest(&mut self, peer: Option<&str>, until: Instant) {
+        let Some(peer) = peer else {
+            return;
+        };
+        let rest = self.resting.entry(peer.to_owned()).or_insert(until);
+        *rest = until.max(*rest);
+        while self.resting.len() > MAX_PEERS {
+            let first = self.resting.iter().min_by_key(|(_, until)| **until);
+            let Some(first) = first.map(|(peer, _)| peer.clone()) else {
+                return;
+            };
+            self.resting.remove(&first);
+        }
+    }
+
+    /// `peer` did not give `roots`. An attempt of each one is used.
+    fn fail(&mut self, roots: &[Root], peer: Option<&str>, now: Instant) {
         for root in roots {
             let Some(entry) = self.pending.get_mut(root) else {
                 continue;
             };
-            entry.inflight = false;
-            entry.awaiting = false;
-            if let Some(id) = peer {
-                if !entry.excluded.iter().any(|known| known == id) {
-                    entry.excluded.push(id.to_owned());
+            if let Some(peer) = peer.filter(|peer| !entry.tried.iter().any(|known| known == peer)) {
+                entry.tried.push_back(peer.to_owned());
+                if entry.tried.len() > MAX_PEERS {
+                    entry.tried.pop_front();
                 }
             }
             entry.attempts = entry.attempts.saturating_add(1);
+            entry.state = State::Due(None);
             if entry.attempts >= self.limits.max_attempts {
-                done.push(*root);
+                end_round(entry, now);
             }
         }
-        for root in done {
-            self.abandon(root);
+    }
+
+    /// No peer is left for `root`. After a round each one can be asked again. If none was asked
+    /// yet, one can connect at any time.
+    fn no_peer(&mut self, root: &Root, now: Instant) {
+        let Some(entry) = self.pending.get_mut(root) else {
+            return;
+        };
+        if entry.tried.is_empty() {
+            entry.state = State::Due(Some(now + self.limits.retry_every));
+        } else {
+            entry.tried.clear();
+            end_round(entry, now);
         }
     }
 
-    fn abandon(&mut self, root: Root) {
-        self.ready.retain(|item| item.root != root);
-        self.pending.remove(&root);
-        self.order.retain(|queued| *queued != root);
-        self.abandoned.inc();
-    }
-
-    fn backoff(&mut self, roots: &[Root], now: Instant) {
-        self.release(roots, Some(now + self.limits.retry_every));
-    }
-
-    /// `roots` can go out again at `retry_at`, or now. No attempt is used.
-    fn release(&mut self, roots: &[Root], retry_at: Option<Instant>) {
+    /// `roots` can go out again at `at`, or now. No attempt is used.
+    fn release(&mut self, roots: &[Root], at: Option<Instant>) {
         for root in roots {
-            let Some(entry) = self.pending.get_mut(root) else {
-                continue;
-            };
-            entry.inflight = false;
-            entry.awaiting = false;
-            entry.retry_at = retry_at;
+            if let Some(entry) = self.pending.get_mut(root) {
+                entry.state = State::Due(at);
+            }
         }
+    }
+
+    /// `true` when the bytes that wait for the core are within the limit. The envelopes that the core
+    /// gave back most often make room.
+    fn make_room(&mut self, now: Instant) -> bool {
+        while self.waiting_bytes() > self.limits.max_waiting_bytes {
+            let given_back = self
+                .pending
+                .values_mut()
+                .filter(|entry| entry.holds > 0 && matches!(entry.state, State::Held(..)))
+                .max_by_key(|entry| (entry.holds, Reverse(entry.seq)));
+            let Some(entry) = given_back else {
+                return false;
+            };
+            entry.holds = 0;
+            end_round(entry, now);
+        }
+        true
     }
 
     fn remember(&mut self, root: Root) {
@@ -597,21 +896,68 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             }
         }
     }
+}
 
-    fn drop_oldest(&mut self) -> bool {
-        let Some(index) = self.order.iter().position(|root| {
-            self.pending
-                .get(root)
-                .is_some_and(|entry| !entry.inflight && !entry.awaiting)
-        }) else {
-            return false;
-        };
-        let Some(root) = self.order.remove(index) else {
-            return false;
-        };
-        self.pending.remove(&root);
-        true
+/// `entry` has no envelope after a round. It waits longer after each one.
+fn end_round(entry: &mut Entry, now: Instant) {
+    entry.attempts = 0;
+    entry.rounds = entry.rounds.saturating_add(1);
+    let mut wait = wait(ROUND_WAIT, MAX_ROUND_WAIT, entry.rounds);
+    if !entry.refused.is_empty() {
+        wait = REFUSED_ROUND_WAIT;
     }
+    entry.state = State::Due(Some(now + wait));
+}
+
+/// The output of `call`, or nothing for ever while there is none.
+async fn done<F: Future>(call: &mut Option<Pin<Box<F>>>) -> F::Output {
+    match call {
+        Some(call) => call.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Decodes `item` off the async threads and gives it to `import`. SSZ that does not decode is a
+/// fault of the peer, as a signature that is not valid.
+async fn decode_and_import<E: EthSpec, Imported>(
+    item: ReadyEnvelope,
+    import: impl Fn(SignedExecutionPayloadEnvelope<E>) -> Imported,
+) -> (ReadyEnvelope, Option<Outcome>)
+where
+    Imported: Future<Output = Option<Outcome>>,
+{
+    let decoding = tokio::task::spawn_blocking(move || (item.decode::<E>(), item));
+    let (decoded, item) = decoding.await.expect("the decoder does not panic");
+    let outcome = match decoded {
+        Ok(envelope) => import(envelope).await,
+        Err(why) => Some(Outcome::InvalidEnvelope(BadEnvelope::Signature(
+            why.to_string(),
+        ))),
+    };
+    (item, outcome)
+}
+
+/// The hook of [`ChainCore::with_lost_envelopes`](crate::core::ChainCore::with_lost_envelopes), and
+/// what it is told, for [`EnvelopeFetch::run`]. The core tells each block once, so the channel has no
+/// more entries than fork choice has blocks.
+pub fn lost_envelopes() -> (
+    impl Fn(Root, Slot) + Send + 'static,
+    mpsc::UnboundedReceiver<(Root, Slot)>,
+) {
+    let (lost, told) = mpsc::unbounded_channel();
+    let hook = move |root, slot| {
+        let _ = lost.send((root, slot));
+    };
+    (hook, told)
+}
+
+/// Imports `envelope` and waits for the answer of the core. `None` when the core did not take it.
+pub async fn import_envelope<E: Preset>(
+    core: &CoreSender<E>,
+    envelope: SignedExecutionPayloadEnvelope<E>,
+) -> Option<Outcome> {
+    let served = submit_envelope(core, envelope).ok()?.await.ok()?;
+    Some(served.outcome)
 }
 
 /// Queues `envelope` for import. The gossip `seen` set is not read or written:
@@ -634,31 +980,23 @@ fn ended(
     if broken {
         return Answer::Missed { peer };
     }
+    let sender = peer.clone();
+    let chunks = move |end| Answer::Chunks {
+        peer: sender,
+        chunks,
+        end,
+    };
     if code == ErrorCode::Unspecified as i32 && detail.is_empty() {
-        if chunks.is_empty() {
-            return Answer::Missed { peer };
-        }
-        return Answer::Chunks {
-            peer,
-            chunks,
-            cut: false,
-        };
+        return chunks(AnswerEnd::Short);
     }
-    let disposition = disposition(code, detail);
-    match disposition {
+    match disposition(code, detail) {
         Disposition::NotSent => Answer::NotSent,
-        Disposition::Fault => Answer::Missed { peer },
-        Disposition::Partial | Disposition::Cut if chunks.is_empty() => Answer::Missed { peer },
-        Disposition::Partial | Disposition::Cut => Answer::Chunks {
-            peer,
-            chunks,
-            cut: disposition == Disposition::Cut,
-        },
-        Disposition::Miss
-            if chunks.is_empty()
-                && peer.is_none()
-                && code == ErrorCode::ResourceUnavailable as i32 =>
-        {
+        Disposition::NoPeer => Answer::NoPeer,
+        Disposition::Fault => chunks(AnswerEnd::Fault),
+        Disposition::Partial => chunks(AnswerEnd::Short),
+        Disposition::Refused => chunks(AnswerEnd::Refused),
+        Disposition::Cut => chunks(AnswerEnd::Cut),
+        Disposition::Miss if peer.is_none() && code == ErrorCode::ResourceUnavailable as i32 => {
             Answer::NotSent
         }
         Disposition::Miss => Answer::Missed { peer },
@@ -745,6 +1083,12 @@ where
             {
                 Answer::Missed { peer }
             }
+            // Our link failed. The peer of the chunks that came has no fault.
+            Err(_) if !chunks.is_empty() && !broken => Answer::Chunks {
+                peer,
+                chunks,
+                end: AnswerEnd::Cut,
+            },
             Err(err) => ended(err.code() as i32, err.detail(), None, Vec::new(), false),
             Ok(()) => ended(code, &detail, peer, chunks, broken),
         }
@@ -787,7 +1131,7 @@ mod tests {
                 ErrorCode::ResourceUnavailable as i32,
                 "no connected peer can be asked for these envelopes"
             ),
-            Disposition::NotSent
+            Disposition::NoPeer
         );
         assert_eq!(
             disposition(ErrorCode::Invalid as i32, "envelope context is not gloas"),
@@ -808,27 +1152,54 @@ mod tests {
             disposition(ErrorCode::DeadlineExceeded as i32, "after 10s"),
             Disposition::Miss
         );
+        assert_eq!(
+            disposition(
+                ErrorCode::DeadlineExceeded as i32,
+                "1 of 2 envelopes came, and the time is over"
+            ),
+            Disposition::Cut
+        );
     }
 
-    /// The roots that a cut answer does not have are not missed.
+    /// The chunks that came are kept, whatever ended the answer. The roots that a cut answer does not
+    /// have are not missed.
     #[test]
-    fn an_answer_cut_at_our_limit_says_so() {
+    fn an_answer_keeps_its_chunks_and_says_why_there_are_no_more() {
         let chunk = || GotEnvelope {
             digest: [1; 4],
             beacon_block_root: Root::repeat_byte(1),
             ssz: vec![1],
         };
-        let code = ErrorCode::ResourceUnavailable as i32;
-        for (detail, want) in [
-            ("1 of 2 envelopes came", false),
+        for (code, detail, want) in [
             (
+                ErrorCode::ResourceUnavailable,
+                "1 of 2 envelopes came",
+                AnswerEnd::Short,
+            ),
+            (
+                ErrorCode::ResourceUnavailable,
                 "1 of 2 envelopes came, and the next one does not fit a share",
-                true,
+                AnswerEnd::Cut,
+            ),
+            (
+                ErrorCode::DeadlineExceeded,
+                "1 of 2 envelopes came, and the time is over",
+                AnswerEnd::Cut,
+            ),
+            (
+                ErrorCode::Invalid,
+                "1 of 2 envelopes came, and the next chunk broke a rule",
+                AnswerEnd::Fault,
+            ),
+            (
+                ErrorCode::ResourceUnavailable,
+                "1 of 2 envelopes came, and the peer sent error 3",
+                AnswerEnd::Refused,
             ),
         ] {
-            match ended(code, detail, None, vec![chunk()], false) {
-                Answer::Chunks { chunks, cut, .. } => {
-                    assert_eq!((chunks, cut), (vec![chunk()], want), "{detail}");
+            match ended(code as i32, detail, None, vec![chunk()], false) {
+                Answer::Chunks { chunks, end, .. } => {
+                    assert_eq!((chunks, end), (vec![chunk()], want), "{detail}");
                 }
                 other => panic!("{detail}: {other:?}"),
             }
@@ -855,7 +1226,11 @@ mod tests {
                 Vec::new(),
                 false
             ),
-            Answer::Missed { peer: Some(_) }
+            Answer::Chunks {
+                peer: Some(_),
+                end: AnswerEnd::Fault,
+                ..
+            }
         ));
         assert!(matches!(
             ended(

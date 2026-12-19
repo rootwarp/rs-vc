@@ -275,7 +275,10 @@ async fn a_syncing_answer_is_optimistic_and_not_permitted_on_an_invalid_parent()
     let roots = [root(&p), root(&sibling), root(&c)];
     let before = observe(&core, &roots);
     let (outcome, core) = step(core, envelope(&config, &c, &c_post), &verify).await;
-    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, Outcome::EnvelopeNotTaken(_)),
+        "{outcome:?}"
+    );
     assert_eq!(el.new_payloads(), vec![hash(0x51), hash(0x51), hash(0x52)]);
     let statuses = core.execution_statuses();
     assert_eq!(

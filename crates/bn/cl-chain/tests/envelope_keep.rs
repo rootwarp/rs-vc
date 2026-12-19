@@ -13,11 +13,15 @@ mod el;
 mod support;
 
 use cl_chain::core::{
-    queue, ChainCore, CoreSender, Outcome, Served, MAX_IMPORT_TRIES, MAX_NEW_PAYLOAD_CALLS,
-    MAX_PARKED_AGE_SLOTS,
+    queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_IMPORT_TRIES,
+    MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
 };
 use cl_chain::engine::client::{NewPayload, NewPayloadFuture};
 use cl_chain::engine::verdict::{ElVerdict, ExecutionStatus, Reason};
+use cl_chain::fetch::envelopes::{
+    import_envelope, lost_envelopes, Answer as FetchAnswer, AnswerEnd, EnvelopeFetch,
+    EnvelopeQuery, GotEnvelope,
+};
 use cl_chain::gossip::Dispatch;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope, Transaction};
@@ -32,6 +36,7 @@ use ethswarm_proto::common::{PayloadType, Verdict as Wire};
 use ethswarm_proto::engine::EngineErrorKind;
 use fork_choice::{DataAvailability, DataAvailabilityCheck};
 use network_config::ChainConfig;
+use prometheus_client::registry::Registry;
 use ssz::Encode;
 use ssz_types::ProgressiveVariableList;
 use std::collections::HashSet;
@@ -40,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture, QUEUE};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// The time of a slot.
 const SLOT: Duration = Duration::from_secs(6);
@@ -632,6 +637,58 @@ async fn the_hook_gets_the_envelope_that_the_park_pushed_out() {
     assert!(core.envelope_is_parked(&root(&new.0)));
 }
 
+/// The envelope that the park pushed out comes back by root: the hook tells the fetch, and the fetch
+/// gives the envelope to the core as a direct import.
+#[tokio::test(start_paused = true)]
+async fn a_lost_envelope_comes_back_from_a_peer() {
+    let f = fixture();
+    let blocks = [payload_block(&f, 0x5d, 1), payload_block(&f, 0x5e, 2)];
+    let (hook, lost) = lost_envelopes();
+    let (mut live, [old, new]) = side_and_head(f, blocks, |core| {
+        core.with_park_cap(1).with_lost_envelopes(hook)
+    })
+    .await;
+    live.data.close(&old.0);
+    live.data.close(&new.0);
+    live.accept(&old).await;
+    live.accept(&new).await;
+
+    let wanted = root(&old.0);
+    let ssz = envelope_of(&old.0, &old.1, &live.config).as_ssz_bytes();
+    live.data.open(&old.0);
+    let ask = move |query: EnvelopeQuery| {
+        assert_eq!(query.roots, [wanted]);
+        let chunk = GotEnvelope {
+            digest: [1; 4],
+            beacon_block_root: wanted,
+            ssz: ssz.clone(),
+        };
+        async move {
+            FetchAnswer::Chunks {
+                peer: Some("p".into()),
+                chunks: vec![chunk],
+                end: AnswerEnd::Short,
+            }
+        }
+    };
+    let core = live.sender.clone();
+    let import = move |envelope| {
+        let core = core.clone();
+        async move { import_envelope(&core, envelope).await }
+    };
+    let (_finality, finalized) = watch::channel(0);
+    let fetch = EnvelopeFetch::new(Arc::new(|_| [1; 4]), &mut Registry::default());
+    let driver = tokio::spawn(fetch.run(ask, import, lost, finalized));
+    let call = live.call().await;
+    assert_eq!(call.hash, old.1.latest_execution_payload_bid.block_hash);
+    call.answer(ElVerdict::Valid).await;
+    live.settle().await;
+    driver.abort();
+    let _ = driver.await;
+    let core = live.stop().await;
+    assert!(core.payload_verified(&wanted));
+}
+
 /// An envelope past the share of its proposer is IGNORE, and the hook gets it: gossipsub does not
 /// bring a second copy soon. So it is for one that loses its place between its check and its
 /// signature verdict.
@@ -858,6 +915,41 @@ async fn a_direct_import_gets_an_outcome_of_its_own_for_a_permanent_error() {
         let served = within_wall(reply, WALL_LIMIT).await.unwrap().unwrap();
         let own = matches!(served.outcome, Outcome::EnvelopeNotTaken(_));
         assert_eq!(own, permanent, "{reason:?}: {:?}", served.outcome);
+    }
+}
+
+/// The answer to a direct import says what is wrong: the signature, the contents of this envelope, or
+/// the payload of the bid.
+#[tokio::test(start_paused = true)]
+async fn a_direct_import_says_what_is_wrong_with_the_envelope() {
+    type Want = fn(&BadEnvelope) -> bool;
+    let cases: [(u8, Answer, Option<bool>, Want); 3] = [
+        (0xab, Answer::Invalid, None, |bad| {
+            matches!(bad, BadEnvelope::Signature(_))
+        }),
+        (0xac, Answer::Valid, Some(false), |bad| {
+            matches!(bad, BadEnvelope::Contents(_))
+        }),
+        (0xad, Answer::Valid, Some(true), |bad| {
+            matches!(bad, BadEnvelope::Payload(_))
+        }),
+    ];
+    for (n, signature, known_parent, want) in cases {
+        let f = fixture();
+        let p = payload_block(&f, n, 1);
+        let mut live = Live::start_verified(f, &[&p.0], EARLY, vec![signature], |core| core).await;
+        let envelope = envelope_of(&p.0, &p.1, &live.config);
+        let reply = live.sender.envelope(envelope).unwrap();
+        if let Some(known) = known_parent {
+            let latest_valid_hash = known.then_some(p.1.latest_block_hash);
+            let invalid = ElVerdict::Invalid { latest_valid_hash };
+            live.call().await.answer(invalid).await;
+        }
+        let served = within_wall(reply, WALL_LIMIT).await.unwrap().unwrap();
+        let Outcome::InvalidEnvelope(bad) = served.outcome else {
+            panic!("{n:#x}: {:?}", served.outcome);
+        };
+        assert!(want(&bad), "{n:#x}: {bad:?}");
     }
 }
 

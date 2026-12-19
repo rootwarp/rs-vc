@@ -576,7 +576,7 @@ async fn core_answer(
                 | Outcome::PayloadVerified { .. },
             ) => return Ok(()),
             Ok(Outcome::Invalid(e)) => (ErrorCode::Invalid, e.to_string()),
-            Ok(Outcome::InvalidEnvelope(why)) => (ErrorCode::Invalid, why),
+            Ok(Outcome::InvalidEnvelope(bad)) => (ErrorCode::Invalid, bad.to_string()),
             Ok(Outcome::UnknownBlock { block_root }) => (
                 ErrorCode::NotFound,
                 format!("block {block_root} is unknown"),
