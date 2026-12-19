@@ -48,6 +48,7 @@ use axum::extract::{FromRequestParts, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use ethswarm_proto::chain::query_service_client::QueryServiceClient;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
 use http::uri::Authority;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -59,6 +60,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, Sleep};
+use tonic::transport::Channel;
 
 use crate::network::NodeNetwork;
 use crate::node_state::NodeState;
@@ -312,6 +314,8 @@ pub struct ApiState {
     pub blocks: BeaconBlocks,
     /// Beacon state routes. [`BeaconStates::Absent`] answers 503 on those routes.
     pub states: BeaconStates,
+    /// cl-chain, which answers `states/head/fork`. `None` (the tests) leaves it to [`Self::states`].
+    pub chain: Option<QueryServiceClient<Channel>>,
     /// `None` makes `/eth/v1/beacon/genesis` answer 404. The process sets it from the network.
     pub genesis: Option<GenesisInfo>,
     /// `PRESET_BASE`. Block SSZ is decoded with it.

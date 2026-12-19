@@ -266,11 +266,11 @@ mod tests {
 
     const WITHIN: Duration = Duration::from_secs(30);
 
-    /// `rvc start` still needs `GET /eth/v1/beacon/states/head/fork`. Admission
-    /// reads it, so `BnManager::start_sse` does not connect and a full
+    /// cl-chain is a stub with no chain core here, so `GET /eth/v1/beacon/states/head/fork`
+    /// is 503. Admission reads it, so `BnManager::start_sse` does not connect and a full
     /// `rvc start` cannot pass. This test drives [`BeaconClient`] and
-    /// [`subscribe_events`] on the routes that exist. When that route answers,
-    /// grow it to `start_sse`.
+    /// [`subscribe_events`] on the routes that exist. With a chain core in
+    /// this harness, grow it to `start_sse`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn beacon_client_and_sse_drive_the_beacon_node() {
         tokio::time::timeout(Duration::from_secs(60), drive())
@@ -311,8 +311,7 @@ mod tests {
             genesis.data.genesis_fork_version,
             format!("0x{}", hex::encode(chain.genesis_fork_version()))
         );
-        // No cl-store in this process, and GetState is not served, so the
-        // fork route answers 503. Part 2 serves GetState and changes this again.
+        // cl-chain has no chain core here, so it does not know its head.
         assert!(matches!(
             client.get_fork("head").await,
             Err(BeaconError::ApiError { status: 503, .. })

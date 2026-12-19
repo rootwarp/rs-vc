@@ -20,8 +20,9 @@
 //!
 //! Every event is one `SubscribeResponseBody`. `seq` is cl-chain's, not the stream's: it
 //! starts at 1 and goes up by one per event of any kind, so a stream sees a strictly
-//! increasing subsequence of it (`proto/ethswarm/chain/v1/events.proto`). It starts again at 1
-//! when cl-chain restarts, so `seq` alone does not show a missed event ([`EventsServer`]).
+//! increasing subsequence of it (`proto/ethswarm/chain/v1/events.proto`). After a restart it goes
+//! on from the last HEAD on disk ([`crate::core::publish`]), so some numbers come twice, and `seq`
+//! alone does not show a missed event ([`EventsServer`]).
 //! `slot`, `root` and `optimistic` are those of the event's block (FINALIZED_CHECKPOINT: the
 //! start slot of the checkpoint's epoch and its root; CHAIN_REORG: the new head). `data_json`
 //! is the event as the beacon APIs write it (`apis/eventstream/index.yaml` at `01e99a6`):
@@ -52,14 +53,19 @@ use consensus_types::EthSpec;
 use ethswarm_proto::chain as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
+use ipc::peercred::peer_uid;
 use ipc::stub::StubStream;
 use ipc::{ContractError, Link};
 use pb::events_service_server::{EventsService, EventsServiceServer};
 use pb::EventKind;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -70,9 +76,26 @@ pub const EVENT_CAPACITY: usize = 1024;
 /// Frames one stream holds ahead of its client.
 const STREAM_BUFFER: usize = 16;
 
-/// The `Subscribe` streams open at once at most \[est\]: each of the four services that read the
-/// events (`events.proto`) holds one, and a reconnect may briefly hold a second.
-pub const MAX_EVENT_STREAMS: usize = 8;
+/// The `Subscribe` streams of one caller UID open at once at most \[est\]. A service holds one, and
+/// a reconnect may briefly hold a second. In the image cl-api and cl-store have one UID. The method
+/// ACL names the UIDs that can call, so this bounds the streams of all callers too.
+pub const MAX_CALLER_EVENT_STREAMS: usize = 4;
+
+/// How long a stream waits with its next event for a client that does not read, before it ends
+/// \[est\]. The wait starts only when the client's HTTP/2 window and the 16 frames that the
+/// stream holds are full. A client that subscribes to rare events can so hold its place for hours. A
+/// client whose process hangs or stops loses its connection before, by the HTTP/2 keepalive of
+/// `svc_runtime` (30 s).
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The numbers that [`ChainEvents::head_after`] gives before the events go out.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadSeqs {
+    /// The `seq` of the HEAD event: the one to come, or the last one if the head node is the same.
+    pub head: u64,
+    /// The `seq` of the last event of the bus, with the HEAD to come.
+    pub last: u64,
+}
 
 /// The fork-choice head: the node `get_head` returned (its block and, from Gloas, its payload
 /// status) and what the head state says.
@@ -162,6 +185,8 @@ struct State {
     seq: u64,
     /// The last head published.
     head: Option<Head>,
+    /// The `seq` of its HEAD event.
+    head_seq: u64,
 }
 
 impl ChainEvents {
@@ -184,33 +209,83 @@ impl ChainEvents {
         }
     }
 
+    /// Numbers the next event after `seq`, if this bus did not pass it yet.
+    pub fn resume_after(&self, seq: u64) {
+        let mut state = self.bus.lock();
+        state.seq = state.seq.max(seq);
+    }
+
+    /// A receiver on the bus, with no server between.
+    #[cfg(test)]
+    pub(crate) fn receiver(&self) -> broadcast::Receiver<pb::SubscribeResponseBody> {
+        self.bus.sender.subscribe()
+    }
+
+    /// The `seq` of the last event, 0 before the first.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.bus.lock().seq
+    }
+
     /// Fork choice has a new head. A head node other than the last one is a HEAD event, after
     /// a CHAIN_REORG if the old head block is not an ancestor of `head`'s. `tree` must still
     /// hold both heads: call this before pruning it at a new finality. If it cannot tell
     /// where the two heads meet, no CHAIN_REORG is sent.
     pub fn head(&self, head: Head, tree: &dyn BlockTree) {
+        let Ok(()) = self.head_after(head, tree, |_| Ok::<_, Infallible>(()));
+    }
+
+    /// [`Self::head`], after `before` returns `Ok`. It runs with the bus locked, so it must not call
+    /// [`Self::seq`]. After an `Err` there is no event, and the next call
+    /// compares with the head before.
+    ///
+    /// # Errors
+    ///
+    /// That of `before`.
+    pub fn head_after<Error>(
+        &self,
+        head: Head,
+        tree: &dyn BlockTree,
+        before: impl FnOnce(HeadSeqs) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let bus = &*self.bus;
         let mut state = bus.lock();
-        let epoch_transition = match state.head.replace(head) {
-            None => false,
-            Some(old) if old.block == head.block && old.payload_status == head.payload_status => {
-                return;
-            }
-            Some(old) => {
-                match common_ancestor(tree, (old.block, old.slot), (head.block, head.slot)) {
-                    Some((root, _)) if root == old.block => {}
-                    Some((_, slot)) => bus.reorg(&mut state, &old, &head, old.slot - slot),
-                    None => tracing::warn!(
+        let old = state.head;
+        if old
+            .is_some_and(|old| old.block == head.block && old.payload_status == head.payload_status)
+        {
+            return before(HeadSeqs {
+                head: state.head_seq,
+                last: state.seq,
+            });
+        }
+        let reorg = old.and_then(|old| {
+            match common_ancestor(tree, (old.block, old.slot), (head.block, head.slot)) {
+                Some((root, _)) if root == old.block => None,
+                Some((_, slot)) => Some((old, old.slot - slot)),
+                None => {
+                    tracing::warn!(
                         old_slot = old.slot,
                         new_slot = head.slot,
                         "the block tree has no common ancestor of the old and new head: no CHAIN_REORG"
-                    ),
+                    );
+                    None
                 }
-                // The rule: a later epoch than the last published head's. So `false` for the
-                // first head and for a re-org back to an earlier epoch, whatever the slot.
-                bus.epoch(old.slot) < bus.epoch(head.slot)
             }
-        };
+        });
+        let seq = state.seq + 1 + u64::from(reorg.is_some());
+        before(HeadSeqs {
+            head: seq,
+            last: seq,
+        })?;
+        if let Some((old, depth)) = reorg {
+            bus.reorg(&mut state, &old, &head, depth);
+        }
+        state.head = Some(head);
+        state.head_seq = seq;
+        // The rule: a later epoch than the last published head's. So `false` for the first head
+        // and for a re-org back to an earlier epoch, whatever the slot.
+        let epoch_transition = old.is_some_and(|old| bus.epoch(old.slot) < bus.epoch(head.slot));
         let data = HeadData {
             slot: head.slot.to_string(),
             block: hex0x(head.block),
@@ -223,6 +298,7 @@ impl ChainEvents {
         };
         let at = (head.slot, head.block, head.execution_optimistic);
         bus.send(&mut state, EventKind::Head, at, &data);
+        Ok(())
     }
 
     /// Block import: `on_block` imported `block`. A BLOCK event.
@@ -425,8 +501,9 @@ impl Kinds {
 ///
 /// `Subscribe` checks the request's hello (none is a contract violation), then its kinds
 /// (`EVENT_KIND_UNSPECIFIED` is a contract violation; a kind v1 does not serve, 5–8, or no v1
-/// kind at all is `INVALID_ARGUMENT`; an unknown non-zero kind is ignored). At most
-/// [`MAX_EVENT_STREAMS`] streams are open at once: one more is `RESOURCE_EXHAUSTED`. The stream
+/// kind at all is `INVALID_ARGUMENT`; an unknown non-zero kind is ignored). Each caller UID has
+/// [`MAX_CALLER_EVENT_STREAMS`] places of its own: one more stream of it is `RESOURCE_EXHAUSTED`,
+/// and a caller that holds all of its places takes none of another one. The stream
 /// then sends our hello and every later event of its kinds, in `seq` order.
 ///
 /// Nothing is replayed: cl-chain keeps no past events, so `resume_from_seq` is ignored and a
@@ -434,7 +511,7 @@ impl Kinds {
 /// `QueryService` or `store.v1`: `seq` does not tell it whether it missed an event.
 ///
 /// - A gap can be no loss: a stream of some kinds skips the `seq` of every other kind.
-/// - No gap can be a loss: `seq` starts again at 1 when cl-chain restarts, so the first `seq` of
+/// - No gap can be a loss: a restart of cl-chain uses some `seq` again, so the first `seq` of
 ///   a new stream can be `resume_from_seq + 1` by chance. The hello does not name the restart:
 ///   its `generation` is new on every stream.
 ///
@@ -448,16 +525,16 @@ impl Kinds {
 ///   when the bus closes (every [`ChainEvents`] dropped).
 ///
 /// The stream of a client that has stopped reading waits with its next event. The stop ends that
-/// wait, and so does the client when it goes. A lag or a closed bus ends the stream only after
-/// the client reads again. The end status has a slot of its own behind the queued events, so the
+/// wait, and so does the client when it goes. After [`STALL_TIMEOUT`] the stream ends with
+/// `RESOURCE_EXHAUSTED`. The end status has a slot of its own behind the queued events, so the
 /// stream never waits to send it.
 #[derive(Clone, Debug)]
 pub struct EventsServer {
     link: Link,
     events: ChainEvents,
     stop: Option<watch::Receiver<bool>>,
-    /// A place per open stream ([`MAX_EVENT_STREAMS`]), shared by the server's clones.
-    places: Arc<Semaphore>,
+    /// The open streams, shared by the server's clones.
+    places: Places,
 }
 
 impl EventsServer {
@@ -467,7 +544,7 @@ impl EventsServer {
             link,
             events,
             stop: None,
-            places: Arc::new(Semaphore::new(MAX_EVENT_STREAMS)),
+            places: Places::default(),
         }
     }
 
@@ -494,6 +571,48 @@ impl EventsServer {
     }
 }
 
+/// The open streams of each caller UID, `None` for a caller that is not on a Unix socket.
+#[derive(Clone, Debug, Default)]
+struct Places(Arc<Mutex<HashMap<Option<u32>, usize>>>);
+
+impl Places {
+    /// One of the places of `caller`, or `None` if it holds them all.
+    fn take(&self, caller: Option<u32>) -> Option<Place> {
+        let mut open = self.lock();
+        let streams = open.entry(caller).or_default();
+        if *streams == MAX_CALLER_EVENT_STREAMS {
+            return None;
+        }
+        *streams += 1;
+        Some(Place {
+            places: self.clone(),
+            caller,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Option<u32>, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The place of one stream. The drop gives it back.
+struct Place {
+    places: Places,
+    caller: Option<u32>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.places.lock();
+        if let Some(streams) = open.get_mut(&self.caller) {
+            *streams -= 1;
+            if *streams == 0 {
+                open.remove(&self.caller);
+            }
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl EventsService for EventsServer {
     type SubscribeStream = StubStream<pb::SubscribeResponse>;
@@ -502,6 +621,7 @@ impl EventsService for EventsServer {
         &self,
         request: Request<pb::SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let caller = peer_uid(request.extensions());
         let request = request.into_inner();
         self.link
             .accept_hello_field(request.hello.as_ref())
@@ -509,9 +629,9 @@ impl EventsService for EventsServer {
         let kinds = Kinds::of(&self.link, &request.kinds)?;
         let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
         // Held by the stream's task until the stream ends.
-        let place = Arc::clone(&self.places).try_acquire_owned().map_err(|_| {
+        let place = self.places.take(caller).ok_or_else(|| {
             Status::resource_exhausted(format!(
-                "{MAX_EVENT_STREAMS} Subscribe streams are open already"
+                "{MAX_CALLER_EVENT_STREAMS} Subscribe streams of this caller are open already"
             ))
         })?;
         let events = self.events.bus.sender.subscribe();
@@ -545,8 +665,8 @@ impl EventsService for EventsServer {
     }
 }
 
-/// Sends each event of `kinds` into `tx` until the stream lags or the bus closes: the status the
-/// stream ends with. `None` if the client is gone.
+/// Sends each event of `kinds` into `tx` until the stream lags or stalls, or the bus closes: the
+/// status the stream ends with. `None` if the client is gone.
 async fn forward(
     mut events: broadcast::Receiver<pb::SubscribeResponseBody>,
     kinds: Kinds,
@@ -561,7 +681,14 @@ async fn forward(
             }
         };
         if kinds.has(body.kind) {
-            tx.send(Ok(pb::SubscribeResponse::body(body))).await.ok()?;
+            let sent = tx.send(Ok(pb::SubscribeResponse::body(body)));
+            let Ok(sent) = timeout(STALL_TIMEOUT, sent).await else {
+                tracing::warn!("the client of an EventsService stream does not read: ended");
+                return Some(Status::resource_exhausted(format!(
+                    "the client took no event for {STALL_TIMEOUT:?}: subscribe again and resync"
+                )));
+            };
+            sent.ok()?;
         }
     }
 }
@@ -1245,15 +1372,15 @@ mod tests {
         .expect("the stream let go of the bus");
     }
 
-    /// At most [`MAX_EVENT_STREAMS`] streams are open at once, on every clone of the server; one
-    /// more is `RESOURCE_EXHAUSTED`. A place comes back when a client goes and when the server
+    /// At most [`MAX_CALLER_EVENT_STREAMS`] streams of one caller are open at once, on every clone
+    /// of the server; one more is `RESOURCE_EXHAUSTED`. A place comes back when a client goes and when the server
     /// ends a stream.
     #[tokio::test]
-    async fn the_open_streams_are_bounded() {
+    async fn the_open_streams_of_a_caller_are_bounded() {
         let events = ChainEvents::with_capacity(SLOTS, 1);
         let server = EventsServer::new(link(), events.clone());
         let mut frames = Vec::new();
-        for _ in 0..MAX_EVENT_STREAMS {
+        for _ in 0..MAX_CALLER_EVENT_STREAMS {
             frames.push(open(&server.clone(), &ALL).await);
         }
         let refused = |server: EventsServer| async move {
@@ -1268,7 +1395,7 @@ mod tests {
         // A client that goes gives back one place.
         drop(frames.pop());
         settle().await;
-        assert_eq!(server.places.available_permits(), 1);
+        assert_eq!(server.places.open(None), MAX_CALLER_EVENT_STREAMS - 1);
         frames.push(open(&server, &ALL).await);
         refused(server.clone()).await;
 
@@ -1276,11 +1403,106 @@ mod tests {
         events.block(&fulu_block(1, 1));
         events.block(&fulu_block(2, 2));
         settle().await;
-        assert_eq!(server.places.available_permits(), MAX_EVENT_STREAMS);
-        for _ in 0..MAX_EVENT_STREAMS {
+        assert_eq!(server.places.open(None), 0);
+        for _ in 0..MAX_CALLER_EVENT_STREAMS {
             frames.push(open(&server, &ALL).await);
         }
         refused(server).await;
+    }
+
+    impl Places {
+        fn open(&self, caller: Option<u32>) -> usize {
+            self.lock().get(&caller).copied().unwrap_or(0)
+        }
+    }
+
+    /// A caller that holds all of its places takes none of another UID, and the places are of the
+    /// UID that the kernel reports.
+    #[tokio::test]
+    async fn each_caller_has_its_own_places() {
+        let (_, server) = bus();
+        let subscribe = |cred| {
+            let mut request = Request::new(request(raw(&ALL)));
+            request
+                .extensions_mut()
+                .insert(tonic::transport::server::UdsConnectInfo {
+                    peer_addr: None,
+                    peer_cred: cred,
+                });
+            server.subscribe(request)
+        };
+        let me = Some(ipc::testkit::own_cred());
+        let mut held = Vec::new();
+        for _ in 0..MAX_CALLER_EVENT_STREAMS {
+            held.push(subscribe(me).await.unwrap());
+        }
+        let refused = subscribe(me).await.err().map(|s| s.code());
+        assert_eq!(refused, Some(tonic::Code::ResourceExhausted));
+        assert_eq!(
+            server.places.open(me.map(|cred| cred.uid())),
+            MAX_CALLER_EVENT_STREAMS
+        );
+        held.push(subscribe(None).await.unwrap());
+        assert_eq!(server.places.open(None), 1);
+
+        let places = Places::default();
+        let of_one: Vec<_> = std::iter::from_fn(|| places.take(Some(1))).collect();
+        assert_eq!(of_one.len(), MAX_CALLER_EVENT_STREAMS);
+        assert!(places.take(Some(2)).is_some());
+    }
+
+    /// A client that does not read for [`STALL_TIMEOUT`] loses its stream and gives back its place.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_stream_ends_after_the_limit() {
+        let (events, server) = bus();
+        let mut frames = stalled(&events, &server, 1).await;
+        tokio::time::sleep(STALL_TIMEOUT - Duration::from_secs(1)).await;
+        assert_eq!(server.places.open(None), 1, "not yet");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(server.places.open(None), 0);
+        assert_eq!(events.bus.sender.receiver_count(), 0);
+        bodies(&mut frames, STREAM_BUFFER).await;
+        assert_eq!(end(&mut frames).await, Some(tonic::Code::ResourceExhausted));
+    }
+
+    /// The step before a HEAD gets the `seq` of that HEAD, and no subscriber has the event yet. If
+    /// the step fails there is no event, and the next head is compared with the last one told.
+    #[tokio::test]
+    async fn the_step_before_a_head_gets_its_seq_and_can_hold_it_back() {
+        let (events, server) = bus();
+        let tree = tree(&[(9, 8, 0), (1, 9, 9), (2, 10, 9)]);
+        let mut frames = open(&server, &ALL).await;
+        events.resume_after(40);
+        events.resume_after(7);
+        let mut seqs = Vec::new();
+        let mut tell = |n, slot, ok| {
+            let before = |HeadSeqs { head: seq, last }| {
+                assert!(last >= seq);
+                assert!(events.bus.sender.is_empty(), "the event is out already");
+                seqs.push(seq);
+                if ok {
+                    Ok(())
+                } else {
+                    Err("the disk")
+                }
+            };
+            events.head_after(head(n, slot, PayloadStatus::Empty), &tree, before)
+        };
+        assert_eq!(tell(1, 9, true), Ok(()));
+        assert_eq!(body(&mut frames).await.seq, 41);
+        // Block 2 is on another branch: a CHAIN_REORG and then the HEAD.
+        assert_eq!(tell(2, 10, false), Err("the disk"));
+        assert_eq!(tell(2, 10, true), Ok(()));
+        let got = bodies(&mut frames, 2).await;
+        assert_eq!(
+            kinds_of(&got),
+            [EventKind::ChainReorg as i32, EventKind::Head as i32]
+        );
+        assert_eq!(got[1].seq, 43);
+        // The same head node again.
+        assert_eq!(tell(2, 10, true), Ok(()));
+        assert_eq!(seqs, [41, 43, 43, 43]);
+        assert_eq!(events.seq(), 43);
     }
 
     /// A stopping server ends every stream with UNAVAILABLE, when the stop turns true or its
@@ -1347,7 +1569,7 @@ mod tests {
                 0,
                 "the stalled stream outlived the stop"
             );
-            assert_eq!(server.places.available_permits(), MAX_EVENT_STREAMS);
+            assert_eq!(server.places.open(None), 0);
 
             let seqs: Vec<u64> = bodies(&mut frames, STREAM_BUFFER)
                 .await
@@ -1372,7 +1594,7 @@ mod tests {
         assert_eq!(body(&mut frames).await.seq, 1);
         settle().await;
         assert_eq!(events.bus.sender.receiver_count(), 0);
-        assert_eq!(server.places.available_permits(), MAX_EVENT_STREAMS);
+        assert_eq!(server.places.open(None), 0);
 
         let got = bodies(&mut frames, STREAM_BUFFER).await;
         assert_eq!(got.last().map(|b| b.seq), Some(STREAM_BUFFER as u64 + 1));

@@ -1,6 +1,7 @@
 //! `/eth/v1/beacon/states/{state_id}`: root, fork, finality checkpoints and validators.
 //!
-//! cl-store `GetState` is the read. A snapshot the table does not hold is 404, and these
+//! The fork of the head state comes from cl-chain (`QueryService/GetStateSummary`), so it needs no
+//! stored state. For the rest, cl-store `GetState` is the read. A snapshot the table does not hold is 404, and these
 //! routes do not invent a body. A validator id list over 64 is 414. Unknown ids are omitted.
 //! The catalog answers 413 when a list is past its byte budget, and sends no array.
 //! A stored unfiltered list is streamed. Overload or a timeout before the first byte is 503
@@ -10,12 +11,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use ethswarm_proto::chain as chain_pb;
+use ethswarm_proto::chain::query_service_client::QueryServiceClient;
+use ethswarm_proto::common::ReadStamp;
 use ethswarm_proto::store::store_service_client::StoreServiceClient;
 use ethswarm_proto::store::{self as store_pb, block_id};
 use futures_util::stream;
@@ -42,6 +47,9 @@ const STATE_JSON_LIMIT: usize = 16_777_216;
 const STATE_DECODE_LIMIT: usize = STATE_JSON_LIMIT + 64 * 1024;
 const PARAMS_LIMIT: usize = 65_536;
 
+const CHAIN_DEADLINE: Duration = Duration::from_secs(5);
+
+const CHAIN_DOWN: &str = "Beacon chain is unavailable";
 const STATE_NOT_FOUND: &str = "State not found";
 const VALIDATOR_NOT_FOUND: &str = "Validator not found";
 const TOO_MANY_IDS: &str = "Too many validator IDs in request";
@@ -1117,6 +1125,10 @@ fn fail(err: StateError) -> ApiError {
 
 fn ok_envelope(node: &NodeState, meta: &StateMeta, data: Value) -> Response {
     let (optimistic, finalized) = flags(node, meta);
+    flagged(optimistic, finalized, &data)
+}
+
+fn flagged(optimistic: bool, finalized: bool, data: &Value) -> Response {
     json_response(
         StatusCode::OK,
         &json!({
@@ -1174,18 +1186,53 @@ async fn fork(
     AxumPath(raw): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let id = parse_state_id(&raw)?;
+    if let (BlockId::Head, Some(chain)) = (id, &state.chain) {
+        let (fork, stamp) = head_fork(chain.clone()).await.map_err(fail)?;
+        let (optimistic, finalized) = (stamp.execution_optimistic, stamp.finalized);
+        return Ok(flagged(optimistic, finalized, &fork_json(&fork)));
+    }
     match state.states.fork(id).await {
-        Ok((fork, meta)) => Ok(ok_envelope(
-            &state.node,
-            &meta,
-            json!({
-                "previous_version": super::hex(&fork.previous_version),
-                "current_version": super::hex(&fork.current_version),
-                "epoch": fork.epoch.to_string(),
-            }),
-        )),
+        Ok((fork, meta)) => Ok(ok_envelope(&state.node, &meta, fork_json(&fork))),
         Err(err) => Err(fail(err)),
     }
+}
+
+/// `fork` of cl-chain's head state, and the stamp of the answer. No answer, and one with no fork or
+/// no stamp, is 503: `cl-store` can hold an older head.
+async fn head_fork(
+    mut chain: QueryServiceClient<Channel>,
+) -> Result<(Fork, ReadStamp), StateError> {
+    let request = chain_pb::GetStateSummaryRequest {
+        state: Some(chain_pb::HotStateId {
+            id: Some(chain_pb::hot_state_id::Id::Named("head".into())),
+        }),
+    };
+    let down = |why: &dyn std::fmt::Display| {
+        tracing::warn!(%why, "cl-chain did not give the fork of its head");
+        StateError::Unavailable(CHAIN_DOWN)
+    };
+    let answer = tokio::time::timeout(CHAIN_DEADLINE, chain.get_state_summary(request))
+        .await
+        .map_err(|late| down(&late))?
+        .map_err(|status| down(&status))?
+        .into_inner();
+    let fork = answer.fork.and_then(|fork| {
+        Some(Fork {
+            previous_version: fork.previous_version.try_into().ok()?,
+            current_version: fork.current_version.try_into().ok()?,
+            epoch: fork.epoch,
+        })
+    });
+    fork.zip(answer.stamp)
+        .ok_or_else(|| down(&"the answer has no fork"))
+}
+
+fn fork_json(fork: &Fork) -> Value {
+    json!({
+        "previous_version": super::hex(&fork.previous_version),
+        "current_version": super::hex(&fork.current_version),
+        "epoch": fork.epoch.to_string(),
+    })
 }
 
 async fn finality(

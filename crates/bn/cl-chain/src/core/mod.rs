@@ -1,6 +1,7 @@
 //! The chain core: the single writer of cl-chain's chain state and fork choice ([`actor`]), its
 //! pre-states ([`snapshot`]), its walks over empty slots ([`advance`]), the blocks it refused
-//! (`seen`), the hooks of its envelope import (`envelope`) and its gossip items (`gossip`).
+//! (`seen`), the hooks of its envelope import (`envelope`), its gossip items (`gossip`), and what it
+//! tells the other services ([`publish`]).
 
 pub mod actor;
 pub mod advance;
@@ -8,6 +9,7 @@ mod committees;
 mod envelope;
 mod gossip;
 mod park;
+pub mod publish;
 mod seen;
 pub mod snapshot;
 mod votes;

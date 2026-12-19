@@ -14,9 +14,10 @@ use ssz::Encode;
 use state_transition::SignatureSet;
 use std::fmt;
 use std::sync::Arc;
+use store_schema::blocks;
 use store_schema::env::WriterEnv;
+use store_schema::stamp::{self, Stamp};
 use store_schema::txn::{self, Update};
-use store_schema::{blocks, stamp};
 
 /// Why an import is not on disk.
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +116,8 @@ struct Disk {
     schedule: ForkSchedule,
     /// Finalized epoch of the last prune that committed. The next higher one prunes again.
     pruned_through: u64,
+    /// The last stamp of [`ImportStore::put_stamp`].
+    stamped: Option<Stamp>,
     #[cfg(feature = "test-hooks")]
     before_commit: Option<BeforeCommit>,
 }
@@ -146,6 +149,7 @@ impl ImportStore {
                 files,
                 schedule,
                 pruned_through: 0,
+                stamped: None,
                 #[cfg(feature = "test-hooks")]
                 before_commit: None,
             }),
@@ -156,6 +160,27 @@ impl ImportStore {
     pub(crate) fn disk_mut(&mut self) -> Option<(&Arc<WriterEnv>, &mut FileSet, &ForkSchedule)> {
         let disk = self.disk.as_mut()?;
         Some((&disk.env, &mut disk.files, &disk.schedule))
+    }
+
+    /// The head stamp on disk.
+    pub(crate) fn stamp(&self) -> Result<Option<Stamp>, StoreError> {
+        let Some(disk) = &self.disk else {
+            return Ok(None);
+        };
+        Ok(stamp::read(&disk.env.begin_ro_txn()?)?)
+    }
+
+    /// Commits `stamp`, whose blocks are stored, in a transaction of its own. The same stamp again
+    /// writes nothing.
+    pub(crate) fn put_stamp(&mut self, stamp: Stamp) -> Result<(), StoreError> {
+        let Some(disk) = &mut self.disk else {
+            return Ok(());
+        };
+        if disk.stamped != Some(stamp) {
+            txn::commit(txn::begin(&disk.env)?, Update::New(stamp))?;
+            disk.stamped = Some(stamp);
+        }
+        Ok(())
     }
 
     /// A store that keeps nothing, for the tests of a core whose imports need no disk.

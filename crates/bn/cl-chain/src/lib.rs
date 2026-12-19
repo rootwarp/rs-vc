@@ -11,8 +11,11 @@
 //!
 //! `EventsService` is served for real, by [`events::EventsServer`] from the service's event bus,
 //! [`ChainStub::events`]: cl-chain's fork choice, block import and finality publish their HEAD,
-//! CHAIN_REORG, BLOCK and FINALIZED_CHECKPOINT events to it. Neither mode connects them yet, so
-//! its streams carry only our hello until its stream stop ends them.
+//! CHAIN_REORG, BLOCK and FINALIZED_CHECKPOINT events to it. Node mode connects them
+//! ([`core::publish`]). In probe mode the streams carry only our hello until the stream stop ends
+//! them.
+//!
+//! [`query`] serves the head state's summary, and `GetChainStatus`, from what the core publishes.
 //!
 //! [`probe`] is probe mode: its Status (`ReqRespService/GetStatus`: the wall-clock fork digest
 //! and the reference Beacon API's finalized checkpoint, with the last good value kept through an
@@ -80,6 +83,7 @@ pub mod import;
 pub mod node;
 pub mod persist;
 pub mod probe;
+pub mod query;
 pub mod reqresp;
 pub mod service;
 pub mod verify;
@@ -106,6 +110,7 @@ pub struct ChainStub {
     link: Link,
     req_resp: Option<reqresp::ReqRespServer>,
     gossip: Option<probe::service::GossipServer>,
+    queries: Option<query::QueryServer>,
     events: events::EventsServer,
 }
 
@@ -120,6 +125,7 @@ impl ChainStub {
             link,
             req_resp: None,
             gossip: None,
+            queries: None,
         }
     }
 
@@ -136,6 +142,14 @@ impl ChainStub {
     #[must_use]
     pub fn serving_gossip(mut self, gossip: probe::service::GossipServer) -> Self {
         self.gossip = Some(gossip);
+        self
+    }
+
+    /// The same service with `QueryService` served by `queries` (the view of the chain core) instead
+    /// of the stub.
+    #[must_use]
+    pub fn serving_queries(mut self, queries: query::QueryServer) -> Self {
+        self.queries = Some(queries);
         self
     }
 
@@ -195,9 +209,12 @@ impl ChainStub {
             Some(server) => services.add_service(server.into_service()),
             None => services.add_service(ReqRespServiceServer::new(self.clone())),
         };
+        let services = match self.queries.clone() {
+            Some(server) => services.add_service(server.into_service()),
+            None => services.add_service(QueryServiceServer::new(self.clone())),
+        };
         services
             .add_service(imports)
-            .add_service(QueryServiceServer::new(self.clone()))
             .add_service(self.events.into_service())
     }
 }

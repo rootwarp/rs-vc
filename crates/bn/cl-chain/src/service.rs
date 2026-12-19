@@ -144,7 +144,11 @@ pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
     ),
     (
         "cl-api",
-        &["/ethswarm.chain.v1.ImportService/GetChainStatus", SUBSCRIBE],
+        &[
+            "/ethswarm.chain.v1.ImportService/GetChainStatus",
+            "/ethswarm.chain.v1.QueryService/GetStateSummary",
+            SUBSCRIBE,
+        ],
     ),
 ];
 

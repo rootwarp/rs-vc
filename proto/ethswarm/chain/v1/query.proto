@@ -110,6 +110,8 @@ message GetHotStateResponse {
 }
 
 message GetStateSummaryRequest {
+  // cl-chain serves "head" only; another id is UNIMPLEMENTED. Without an anchor the call is
+  // UNAVAILABLE.
   HotStateId state = 1;
 }
 
@@ -119,6 +121,15 @@ enum HeadPayloadStatus {
   HEAD_PAYLOAD_STATUS_UNSPECIFIED = 0;
   HEAD_PAYLOAD_STATUS_EMPTY = 1;
   HEAD_PAYLOAD_STATUS_FULL = 2;
+}
+
+// `fork` of a beacon state.
+message StateFork {
+  // 4 bytes (Version).
+  bytes previous_version = 1;
+  // 4 bytes (Version).
+  bytes current_version = 2;
+  uint64 epoch = 3;
 }
 
 message GetStateSummaryResponse {
@@ -134,6 +145,8 @@ message GetStateSummaryResponse {
   // fixed-state summaries or older servers; never infer FULL/EMPTY from absence.
   // Explicit zero is a contract violation; unknown values are ignored as missing evidence.
   optional HeadPayloadStatus payload_status = 7;
+  // The fork of the state at state_root. Absent from an older server.
+  StateFork fork = 8;
 }
 
 message GetHotValidatorsRequest {

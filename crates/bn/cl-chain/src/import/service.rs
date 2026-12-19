@@ -51,15 +51,17 @@
 //! # Not served yet
 //!
 //! A batch with `backfill` (#1582) or with `data_columns` (no column import of cl-chain takes
-//! them) gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is imported. `Bootstrap` and
-//! `GetChainStatus` are stubs. `BootstrapStream` is one too, until
-//! [`ImportServer::with_anchor_install`] ([`crate::import::bootstrap`]).
+//! them) gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is imported. `Bootstrap` is a
+//! stub. `BootstrapStream` is one too, until [`ImportServer::with_anchor_install`]
+//! ([`crate::import::bootstrap`]), and so is `GetChainStatus` until [`ImportServer::with_status`].
 
+use crate::core::publish::ChainViews;
 use crate::core::{CoreSender, Outcome, Served, SubmitError};
 use crate::da::fetch::{ColumnFetch, CommittedBlock};
 use crate::fetch::ParentHandle;
 use crate::gossip::server::{stopped, stopping};
 use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
+use crate::query::last_view;
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
 use consensus_types::forked::SignedBeaconBlock;
@@ -103,7 +105,8 @@ pub const MAX_IMPORT_STREAMS: usize = 2;
 const CREDITS: u32 = 1;
 
 /// `ethswarm.chain.v1.ImportService` with `ImportBatch` served by a chain core, and
-/// `BootstrapStream` by an install ([`Self::with_anchor_install`]). The rest are stubs
+/// `BootstrapStream` by an install ([`Self::with_anchor_install`]), and `GetChainStatus` from the
+/// view of the core ([`Self::with_status`]). The rest are stubs
 /// (contract checks, then `UNIMPLEMENTED`).
 pub struct ImportServer<E: Preset> {
     importer: Importer<E>,
@@ -112,6 +115,8 @@ pub struct ImportServer<E: Preset> {
     places: Arc<Semaphore>,
     /// `None` until [`Self::with_anchor_install`].
     bootstrap: Option<BootstrapServer>,
+    /// `None` until [`Self::with_status`].
+    status: Option<ChainViews>,
 }
 
 impl<E: Preset> ImportServer<E> {
@@ -129,7 +134,15 @@ impl<E: Preset> ImportServer<E> {
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
             bootstrap: None,
+            status: None,
         }
+    }
+
+    /// The same server with `GetChainStatus` served from `views`.
+    #[must_use]
+    pub fn with_status(mut self, views: ChainViews) -> Self {
+        self.status = Some(views);
+        self
     }
 
     /// The same server with `BootstrapStream` served: each anchor goes to `install`. Without it,
@@ -179,7 +192,11 @@ impl<E: Preset> ImportService for ImportServer<E> {
         &self,
         _: Request<pb::GetChainStatusRequest>,
     ) -> Result<Response<pb::GetChainStatusResponse>, Status> {
-        ipc::stub::unary(&self.importer.link, "get_chain_status", &[])
+        let Some(views) = &self.status else {
+            return ipc::stub::unary(&self.importer.link, "get_chain_status", &[]);
+        };
+        let status = Some((&last_view(views)?).into());
+        Ok(Response::new(pb::GetChainStatusResponse { status }))
     }
 
     type BootstrapStreamStream = StubStream<pb::BootstrapStreamResponse>;

@@ -13,10 +13,11 @@
 //!    so it comes before the disk: a refused block is never written.
 //! 4. **The `blocks` commit.** One MDBX transaction. Other rows of the import go in it too,
 //!    including the deposit verdicts of step 1, which a restart replays the block with, the
-//!    epoch's state snapshot when this block opens the epoch, and the states prune when finality has moved. The stamp stays `Update::Carry`.
+//!    epoch's state snapshot when this block opens the epoch, and the states prune when finality has moved. The stamp does not move.
 //! 5. **`record_import`.** One frame of `import.log`, fsync'd. Now the block is imported.
 //! 6. **The core's own state**: the pre-states, the committed roots, the head and its
-//!    forkchoiceUpdated. The EL never hears of a head that a restart would not find.
+//!    forkchoiceUpdated. The EL never hears of a head that a restart would not find. Then the stamp
+//!    of that head, in a transaction of its own, and its events.
 //! 7. **The acknowledgement.**
 //!
 //! What a crash or an error leaves between each two steps:
@@ -27,8 +28,8 @@
 //! | 2 | nothing | a post-state nobody else holds | IGNORE or INVALID; nothing changed |
 //! | 3 | nothing | the block in the fork choice store | the commit failed: the core halts |
 //! | 4 | the block, with no record | the same | the record failed: the core halts |
-//! | 5 | the block and its record | the same | none: steps 6 and 7 write nothing to disk |
-//! | 6 | the same | all of the import | the caller is gone: the import stands |
+//! | 5 | the block and its record | the same | no stamp and no events until the next head |
+//! | 6 | the same, and the stamp | all of the import | the caller is gone: the import stands |
 //!
 //! A crash loses the memory, so only the disk column counts, and a restart is correct in each row:
 //!
@@ -51,9 +52,9 @@
 //! I/O errors) and restarts cl-chain. A restart is safe: the block of the log line was not
 //! acknowledged, and each acknowledged import is on disk.
 //!
-//! **The stamp.** `Stamp::head_seq` is the `seq` of a HEAD event, and the core publishes no
-//! events yet. So step 4 uses `Update::Carry`. The change that gives the core the event bus
-//! makes it `Update::New`.
+//! **The stamp.** `Stamp::head_seq` is the `seq` of a HEAD event. The head is known only after step 4:
+//! the votes of the block count for it, and a slot start or an envelope moves it too. So step 4 uses
+//! `Update::Carry`, and [`crate::core::publish`] commits the stamp of each new head.
 //!
 //! [`bootstrap`] takes the anchor that all of this starts from, and [`install`] installs it.
 

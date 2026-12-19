@@ -171,6 +171,12 @@ pub async fn run(config: Config, services: Services) -> Result<(), RuntimeError>
     result
 }
 
+/// How long a connection is silent before [`run_with`] sends it an HTTP/2 PING.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long the peer has to answer that PING. Then the connection is closed and its calls end, so a
+/// peer whose process hangs holds no stream. The HTTP/2 library of the peer answers, not its code.
+pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Serves `services` as `config` says until `hooks.shutdown`, then drains (module docs).
 pub async fn run_with(
     config: Config,
@@ -197,6 +203,8 @@ pub async fn run_with(
                 denied.inc();
             }));
         tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .layer(layers)
             .add_routes(services.into_routes())
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), stop)

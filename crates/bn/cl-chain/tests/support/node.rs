@@ -32,7 +32,9 @@ use ipc::hello::Generation;
 use ipc::Link;
 use network_config::{ChainConfig, Genesis};
 use pb::bootstrap_stream_request_body::Part;
+use pb::events_service_client::EventsServiceClient;
 use pb::import_service_client::ImportServiceClient;
+use pb::query_service_client::QueryServiceClient;
 use ssz::Encode;
 use state_transition::{state_root, SignatureSet};
 use std::collections::BTreeMap;
@@ -321,6 +323,49 @@ pub async fn try_bootstrap(
         },
         other => panic!("an answer, got {other:?}"),
     }
+}
+
+/// `GetChainStatus`.
+pub async fn status(channel: &Channel) -> Result<pb::SyncStatus, tonic::Status> {
+    let answer = ImportServiceClient::new(channel.clone())
+        .get_chain_status(pb::GetChainStatusRequest::default())
+        .await?;
+    Ok(answer.into_inner().status.unwrap())
+}
+
+/// `GetStateSummary` of the head.
+pub async fn head_summary(channel: &Channel) -> Result<pb::GetStateSummaryResponse, tonic::Status> {
+    let id = Some(pb::hot_state_id::Id::Named("head".into()));
+    let state = Some(pb::HotStateId { id });
+    let request = pb::GetStateSummaryRequest { state };
+    let mut client = QueryServiceClient::new(channel.clone());
+    Ok(client.get_state_summary(request).await?.into_inner())
+}
+
+/// `GetDuties`, which no caller has.
+pub async fn duties(channel: &Channel) -> Result<(), tonic::Status> {
+    let request = pb::GetDutiesRequest::default();
+    let mut client = QueryServiceClient::new(channel.clone());
+    client.get_duties(request).await.map(drop)
+}
+
+/// A stream of the HEAD events, after its hello.
+pub async fn subscribe(
+    channel: &Channel,
+    network: &Net,
+) -> tonic::Streaming<pb::SubscribeResponse> {
+    let request = pb::SubscribeRequest {
+        hello: Some(network.link().local().clone()),
+        kinds: vec![pb::EventKind::Head.into()],
+        ..Default::default()
+    };
+    let mut events = EventsServiceClient::new(channel.clone())
+        .subscribe(request)
+        .await
+        .unwrap()
+        .into_inner();
+    events.message().await.unwrap().expect("a hello");
+    events
 }
 
 /// Sends `block` through `ImportBatch`: how many blocks the core has, and the error.

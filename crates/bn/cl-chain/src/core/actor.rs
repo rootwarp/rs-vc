@@ -399,6 +399,7 @@ use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{Effect, HeadView, Operation};
 use super::park::{Admit, EnvelopePark};
+use super::publish::{Publisher, Turn};
 use super::seen::Refused;
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
 use super::votes::{slash_in_block, Votes};
@@ -1043,6 +1044,12 @@ pub struct ChainCore<E: Preset> {
     store: Store<E>,
     /// The finalized checkpoint of the store at the last prune of `statuses`.
     finalized: Checkpoint,
+    /// The EL did not find the finalized payload VALID before `statuses` dropped it.
+    finalized_optimistic: bool,
+    /// The slot of the block of [`Self::from_anchor`].
+    anchor_slot: Slot,
+    /// `None` until [`Self::with_publisher`]: no status, no events, and the stamp stays.
+    publisher: Option<Publisher>,
     /// `None` until [`Self::with_forkchoice_sink`]: no forkchoiceUpdated without it.
     sink: Option<Box<dyn ForkchoiceSink>>,
     /// The custody columns of each forkchoiceUpdated.
@@ -1145,6 +1152,9 @@ impl<E: Preset> ChainCore<E> {
             statuses,
             head,
             finalized: store.finalized_checkpoint().clone(),
+            finalized_optimistic: true,
+            anchor_slot: head.slot,
+            publisher: None,
             store,
             sink: None,
             custody: [0; CUSTODY_COLUMN_BYTES],
@@ -1489,6 +1499,26 @@ impl<E: Preset> ChainCore<E> {
     ) -> Self {
         self.advanced.insert(parent_root, epoch, state);
         self
+    }
+
+    /// The same core, which tells its head, its imports and its finality to `publisher`
+    /// ([`publish`](super::publish)), first the head that it has now. Call it after
+    /// [`Self::with_import_store`], and after the restore of fork choice: a replay publishes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The stamp of the import store cannot be read.
+    pub fn with_publisher(
+        mut self,
+        publisher: Publisher,
+    ) -> Result<Self, crate::import::store::StoreError> {
+        if let Some(imports) = &self.imports {
+            publisher.resume(imports)?;
+        }
+        self.publisher = Some(publisher);
+        self.note_finality();
+        self.announce();
+        Ok(self)
     }
 
     /// The head (see [Fork choice](#fork-choice)).
@@ -2350,6 +2380,11 @@ impl<E: Preset> ChainCore<E> {
                 let snapshots = &self.snapshots;
                 self.advanced.retain(|parent| snapshots.contains(parent));
                 self.committed.insert(imported.block_root);
+                if let Some(publisher) = &self.publisher {
+                    let parent = &block.message.body.signed_execution_payload_bid.message;
+                    let optimistic = self.is_optimistic(&parent.parent_block_hash);
+                    publisher.block(block, imported.block_root, optimistic);
+                }
                 self.refresh();
                 Outcome::Committed {
                     block_root: imported.block_root,
@@ -3068,9 +3103,10 @@ impl<E: Preset> ChainCore<E> {
         true
     }
 
-    /// Writes `get_head` into [`Self::head`] and sends forkchoiceUpdated when the arguments
-    /// differ from the last ones sent. A FULL head is published only while its payload is still
-    /// in the store, which [`Self::apply`] keeps aligned with the verdict frame.
+    /// Writes `get_head` into [`Self::head`], sends forkchoiceUpdated when the arguments differ
+    /// from the last ones sent, and then publishes the head. A FULL head is published only while
+    /// its payload is still in the store, which [`Self::apply`] keeps aligned with the verdict
+    /// frame.
     fn publish_head(&mut self) {
         match store_head(&self.store) {
             Ok(head) => self.head = head,
@@ -3084,6 +3120,49 @@ impl<E: Preset> ChainCore<E> {
                 return;
             }
         }
+        self.send_forkchoice();
+        self.announce();
+    }
+
+    /// Tells the head to the publisher, if there is one.
+    fn announce(&mut self) {
+        let node = self.head;
+        let optimistic = bid_of(&self.store, &node.block_root).is_none_or(|bid| {
+            self.is_optimistic(match node.payload_status {
+                PayloadStatus::Full => &bid.block_hash,
+                PayloadStatus::Empty | PayloadStatus::Pending => &bid.parent_block_hash,
+            })
+        });
+        if let (Some(publisher), Some(imports)) = (&mut self.publisher, &mut self.imports) {
+            publisher.head(Turn {
+                store: &self.store,
+                imports,
+                head: node,
+                optimistic,
+                finalized_optimistic: self.finalized_optimistic,
+                anchor_slot: self.anchor_slot,
+            });
+        }
+    }
+
+    /// The EL did not find the payload `hash`, or one that builds on it, VALID. The zero hash is no
+    /// payload. `statuses` drops the finalized payload, so its answer is kept apart.
+    fn is_optimistic(&self, hash: &Hash32) -> bool {
+        if *hash == Hash32::ZERO {
+            return false;
+        }
+        match self.statuses.status(hash) {
+            Some(status) => status != ExecutionStatus::Valid,
+            None => {
+                let finalized = bid_of(&self.store, &self.finalized.root);
+                finalized.is_none_or(|bid| bid.parent_block_hash != *hash)
+                    || self.finalized_optimistic
+            }
+        }
+    }
+
+    /// Sends forkchoiceUpdated for the head when its arguments differ from the last ones sent.
+    fn send_forkchoice(&mut self) {
         let Some(sink) = self.sink.as_deref() else {
             return;
         };
@@ -3112,6 +3191,7 @@ impl<E: Preset> ChainCore<E> {
         let finalized = self.store.finalized_checkpoint();
         if *finalized != self.finalized {
             if let Some(bid) = bid_of(&self.store, &finalized.root) {
+                self.finalized_optimistic = self.is_optimistic(&bid.parent_block_hash);
                 self.statuses.prune_finalized(&bid.parent_block_hash);
             }
             self.finalized = finalized.clone();

@@ -68,6 +68,7 @@ pub fn api_state(node: NodeState) -> ApiState {
         events: EventHub::new(),
         blocks: BeaconBlocks::Catalog(Catalog::new()),
         states: BeaconStates::Catalog(StateCatalog::new()),
+        chain: None,
         genesis: Some(GenesisInfo {
             genesis_time: pinned.genesis_time,
             genesis_validators_root: pinned.genesis_validators_root,

@@ -201,6 +201,7 @@ impl QueryService for Adapter {
             finalized: Some(checkpoint(checkpoints.finalized)),
             stamp: None,
             payload_status,
+            fork: None,
         }))
     }
 

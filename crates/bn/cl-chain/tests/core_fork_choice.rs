@@ -21,6 +21,7 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::core::publish::{ChainViews, Publisher};
 use cl_chain::core::snapshot::max_pre_states;
 use cl_chain::core::{ChainCore, Head, Outcome};
 use cl_chain::engine::client::{FcuOutcome, FcuSender, BACKOFF_MIN};
@@ -28,14 +29,17 @@ use cl_chain::engine::fcu::{
     Bid, ForkchoiceArgs, ForkchoiceSink, PayloadStatus, CUSTODY_COLUMN_BYTES,
 };
 use cl_chain::engine::verdict::ExecutionStatus;
+use cl_chain::events::{ChainEvents, EventsServer};
 use consensus_types::common::AttestationData;
 use consensus_types::gloas::{AttesterSlashing, BeaconState, Checkpoint, IndexedAttestation};
-use consensus_types::primitives::{Bytes32, Hash32};
+use consensus_types::primitives::{Bytes32, Hash32, Root};
 use consensus_types::{EthSpec, Minimal};
 use el::{
     advanced, block_item, commit_all, empty_child, envelope, full_child, full_child_at, hash,
     invalid_on, payload_block, ready, root, sealed, step, Block, El, Item,
 };
+use ethswarm_proto::chain::events_service_server::EventsService;
+use ethswarm_proto::chain::{self as chain_pb, EventKind};
 use ethswarm_proto::engine as pb;
 use fork_choice::testing::{
     remove_checkpoint_state, set_finalized_checkpoint, set_justified_checkpoint,
@@ -49,6 +53,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{clock_at, fixture, Answer, FakeVerify, Fixture, PayloadVerified};
 use testkit::mock_el::Reply;
+use tokio_stream::StreamExt as _;
 
 /// Any custody set: each forkchoiceUpdated carries it as configured.
 const CUSTODY: [u8; CUSTODY_COLUMN_BYTES] = [0x3c; CUSTODY_COLUMN_BYTES];
@@ -729,6 +734,196 @@ async fn a_new_finalized_checkpoint_prunes_the_execution_statuses_at_its_bid_par
         Some(ExecutionStatus::Invalid),
         "an INVALID payload after the finalized one stays"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the core publishes.
+
+type Frames = <EventsServer as EventsService>::SubscribeStream;
+
+/// A subscription to each kind of `events`, after its hello.
+async fn subscribed(events: &ChainEvents) -> Frames {
+    let link = ipc::testkit::fixture::v1_link();
+    let request = chain_pb::SubscribeRequest {
+        hello: Some(link.local().clone()),
+        kinds: [
+            EventKind::Head,
+            EventKind::ChainReorg,
+            EventKind::FinalizedCheckpoint,
+            EventKind::Block,
+        ]
+        .map(Into::into)
+        .to_vec(),
+        ..Default::default()
+    };
+    let server = EventsServer::new(link, events.clone());
+    let answer = server.subscribe(tonic::Request::new(request)).await;
+    let mut frames = answer.unwrap().into_inner();
+    frames.next().await.expect("a hello").unwrap();
+    frames
+}
+
+/// The next event: its kind, its root, its optimistic flag and its `seq`.
+async fn told(frames: &mut Frames) -> (EventKind, Root, bool, u64) {
+    let frame = tokio::time::timeout(WAIT, frames.next()).await;
+    match frame.expect("an event").unwrap().unwrap().frame {
+        Some(chain_pb::subscribe_response::Frame::Body(body)) => (
+            body.kind(),
+            Root::from_slice(&body.root),
+            body.optimistic,
+            body.seq,
+        ),
+        other => panic!("an event, got {other:?}"),
+    }
+}
+
+/// The view is the one of the core and its store now.
+fn assert_view(views: &ChainViews, core: &ChainCore<Minimal>, optimistic: bool) {
+    let view = views.borrow().clone().expect("a view");
+    let store = core.fork_choice();
+    let state = store.block_state(core.head().block_root).unwrap();
+    assert_eq!(view.head, core.head());
+    assert_eq!(view.optimistic, optimistic);
+    assert_eq!(&view.finalized, store.finalized_checkpoint());
+    assert_eq!(view.fork, state.fork);
+    assert_eq!(view.state_justified, state.current_justified_checkpoint);
+    assert_eq!(view.state_finalized, state.finalized_checkpoint);
+    assert_eq!(view.anchor_slot, 0);
+}
+
+/// Each import is a BLOCK, and each new head node is a HEAD after it. The head is optimistic until
+/// the EL found the payload that it builds on VALID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_events_and_the_view_follow_the_head() {
+    let el = El::start().await;
+    let f = fixture();
+    let (p, post) = payload_block(&f, 0x31, 1);
+    let (c, _) = full_child(&f, &p, &post, 0x32);
+    let Fixture {
+        core,
+        anchor,
+        config,
+        ..
+    } = f;
+    let events = ChainEvents::new(Minimal::slots_per_epoch());
+    let mut frames = subscribed(&events).await;
+    let (publisher, views) = Publisher::new(events);
+    assert!(views.borrow().is_none());
+    let core = ready(core, &el).with_publisher(publisher).unwrap();
+    assert_view(&views, &core, false);
+    let first = told(&mut frames).await;
+    assert_eq!(first, (EventKind::Head, anchor.block_root, false, 1));
+
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    assert_eq!(
+        told(&mut frames).await,
+        (EventKind::Block, root(&p), false, 2)
+    );
+    assert_eq!(
+        told(&mut frames).await,
+        (EventKind::Head, root(&p), false, 3)
+    );
+    assert_view(&views, &core, false);
+
+    // SYNCING: the FULL node of `p`, and then the EMPTY node of `c` on it.
+    el.answer(hash(0x31), Reply::Syncing);
+    let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
+    let head = head_of(&p, PayloadStatus::Full);
+    assert_eq!(core.head(), head, "{outcome:?}");
+    assert_eq!(
+        told(&mut frames).await,
+        (EventKind::Head, root(&p), true, 4)
+    );
+    assert_view(&views, &core, true);
+    let core = commit_all(core, &[&c], &verify).await;
+    assert_eq!(
+        told(&mut frames).await,
+        (EventKind::Block, root(&c), true, 5)
+    );
+    assert_eq!(
+        told(&mut frames).await,
+        (EventKind::Head, root(&c), true, 6)
+    );
+    assert_view(&views, &core, true);
+}
+
+/// A head on another branch is a CHAIN_REORG and then the HEAD, whose `seq` the view has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_on_another_branch_is_a_reorg() {
+    let el = El::start().await;
+    let f = fixture();
+    let (p, _) = payload_block(&f, 0x31, 1);
+    // A sibling that wins the root tiebreak.
+    let (rival, _) = (2..=40)
+        .map(|graffiti| payload_block(&f, 0x33, graffiti))
+        .find(|(sibling, _)| root(sibling) > root(&p))
+        .expect("a sibling with a higher root");
+    let events = ChainEvents::new(Minimal::slots_per_epoch());
+    let (publisher, views) = Publisher::new(events.clone());
+    let core = ready(f.core, &el).with_publisher(publisher).unwrap();
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let mut frames = subscribed(&events).await;
+    let core = commit_all(core, &[&rival], &verify).await;
+    assert_eq!(core.head().block_root, root(&rival));
+    for (kind, seq) in [
+        (EventKind::Block, 4),
+        (EventKind::ChainReorg, 5),
+        (EventKind::Head, 6),
+    ] {
+        let want = (kind, root(&rival), false, seq);
+        assert_eq!(told(&mut frames).await, want);
+    }
+    assert_eq!(views.borrow().as_ref().unwrap().seq, 6);
+}
+
+/// Finality that moves is one FINALIZED_CHECKPOINT with the same head. The core forgets the EL's
+/// answer for the finalized payload, and a head that builds on it keeps that answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_on_the_finalized_payload_is_as_optimistic_as_the_el_left_it() {
+    let epoch = Minimal::slots_per_epoch();
+    for (answer, optimistic) in [(None, false), (Some(Reply::Syncing), true)] {
+        let el = El::start().await;
+        let f = fixture();
+        let (p, p_post) = payload_block(&f, 0x31, 1);
+        let (c, c_post) = full_child(&f, &p, &p_post, 0x32);
+        let (d, d_post) = empty_child(&f.config, &c, &c_post, epoch + 1, 0x33);
+        let (e, _) = empty_child(&f.config, &d, &d_post, epoch + 2, 0x34);
+        let verify = FakeVerify::new(Answer::Valid);
+        let config = f.config.clone();
+        let events = ChainEvents::new(Minimal::slots_per_epoch());
+        let (publisher, views) = Publisher::new(events.clone());
+        let clock = clock_at(slot_time(&f.core, 2 * epoch - 1));
+        let core = ready(f.core, &el).with_clock(clock);
+        let core = core.with_publisher(publisher).unwrap();
+        if let Some(answer) = answer {
+            el.answer(hash(0x31), answer);
+        }
+        let core = commit_all(core, &[&p], &verify).await;
+        let (_, core) = step(core, envelope(&config, &p, &p_post), &verify).await;
+        let core = commit_all(core, &[&c, &d], &verify).await;
+        assert_view(&views, &core, optimistic);
+
+        let finalized = Checkpoint {
+            epoch: 1,
+            root: root(&c),
+        };
+        let core = core.with_fork_choice(|store| set_finalized_checkpoint(store, finalized));
+        let mut frames = subscribed(&events).await;
+        let core = commit_all(core, &[&e], &verify).await;
+        assert_eq!(core.execution_statuses().status(&hash(0x31)), None);
+        assert_view(&views, &core, optimistic);
+        for (kind, of) in [
+            (EventKind::Block, &e),
+            (EventKind::Head, &e),
+            (EventKind::FinalizedCheckpoint, &c),
+        ] {
+            let (told_kind, told_root, told_optimistic, _) = told(&mut frames).await;
+            assert_eq!((told_kind, told_root), (kind, root(of)));
+            assert_eq!(told_optimistic, optimistic, "{kind:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

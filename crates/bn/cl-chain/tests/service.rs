@@ -42,6 +42,8 @@ use ipc::testkit::devnet::{
 use network_config::ChainConfig;
 use pb::gossip_service_client::GossipServiceClient;
 use pb::req_resp_service_client::ReqRespServiceClient;
+use pb::subscribe_response::Frame;
+use pb::EventKind;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -710,6 +712,57 @@ async fn node_mode_restarts_on_the_head_of_its_imports() {
     assert!(metrics.contains("chain_fc_restore_"), "{metrics}");
     let (code, log) = stop(child).await;
     assert_eq!(code, Some(0), "{log}");
+}
+
+/// The callers of node mode read the chain through the method ACL of `NODE_CALLERS`: no status
+/// before the anchor, then the HEAD of the anchor on an open stream, and after a restart the head of
+/// the imports, which the stamp has too.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_tells_its_head_to_its_callers() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let refused = node::status(&channel).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+    let refused = node::head_summary(&channel).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable, "{refused}");
+    let mut heads = node::subscribe(&channel, &network).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    let root = network.anchor_root();
+    let head = tokio::time::timeout(WAIT, heads.message()).await.unwrap();
+    match head.unwrap().unwrap().frame.unwrap() {
+        Frame::Body(body) => {
+            assert_eq!(body.kind(), EventKind::Head);
+            assert_eq!(body.root, root.to_vec());
+        }
+        Frame::Hello(hello) => panic!("an event, got {hello:?}"),
+    }
+    let status = node::status(&channel).await.unwrap();
+    assert_eq!(status.head_root, installed.unwrap().head_root);
+    // Not in the ACL.
+    let refused = node::duties(&channel).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
+    assert_eq!(stop(child).await.0, Some(0));
+
+    let el = el::El::start_on(network.link()).await;
+    let host = node::host(&network, "");
+    let data = node::data_dir(&host);
+    let block = node::import_before(&data, &network, &el, 7).await;
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let root = el::root(&block);
+    let status = node::status(&channel).await.unwrap();
+    assert_eq!((status.head_slot, status.head_root), (1, root.to_vec()));
+    let summary = node::head_summary(&channel).await.unwrap();
+    assert_eq!(summary.block_root, root.to_vec());
+    let fork = summary.fork.unwrap();
+    let want = &network.state.fork;
+    assert_eq!(fork.current_version, want.current_version.to_vec());
+    assert_eq!(node::stamped_head(&data.join("store")), Some(root.0));
+    assert_eq!(stop(child).await.0, Some(0));
 }
 
 /// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it

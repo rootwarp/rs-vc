@@ -13,12 +13,14 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
+use cl_chain::core::publish::Publisher;
 use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome};
 
 use cl_chain::da::fetch::{FetchResult, Fetcher, Inputs};
 use cl_chain::da::source::{ColumnSource, Fetched};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
+use cl_chain::events::ChainEvents;
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{arm_core, Installer, Parts};
@@ -847,6 +849,67 @@ fn try_start_at(
     .with_payload_gate(PermitAll);
     let budget = Arc::new(Budget::new(DiskBudget::default().caps()));
     arm_core(core, store, env, budget)
+}
+
+fn stamp_of(env: &WriterEnv) -> Stamp {
+    let txn = env.begin_ro_txn().unwrap();
+    store_schema::stamp::read(&txn).unwrap().expect("a stamp")
+}
+
+/// The stamp is the head that the view has, with the `seq` of its HEAD. A restart goes on from it. A
+/// stamp that the store refuses holds the HEAD back, and the view stays at the head of its `seq`.
+#[tokio::test]
+async fn the_stamp_follows_the_head_over_a_restart() {
+    let chain = Chain::new(|_| ());
+    let block = chain.block(1, requests(vec![]), true);
+    let root = block.message.tree_hash_root();
+    for refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = open_env(dir.path());
+        let events = ChainEvents::new(Minimal::slots_per_epoch());
+        let (publisher, views) = Publisher::new(events.clone());
+        let core = start_at(&chain, dir.path(), &env, 1)
+            .with_payload_verified(chain.root())
+            .with_publisher(publisher)
+            .unwrap();
+        // The installed stamp has 1.
+        let anchor = stamp_of(&env);
+        assert_eq!((anchor.head_seq, anchor.head_root), (2, chain.root().0));
+        if refused {
+            let ahead = Stamp {
+                head_seq: 1_000,
+                ..anchor
+            };
+            txn::commit(txn::begin(&env).unwrap(), Update::New(ahead)).unwrap();
+        }
+        let (outcome, core) =
+            import_with(core, block.clone(), FakeVerify::new(Answer::Valid)).await;
+        assert_eq!(outcome, committed(&block));
+        let view = views.borrow().clone().unwrap();
+        assert_eq!(core.head().block_root, root);
+        let head = if refused { chain.root() } else { root };
+        assert_eq!(view.head.block_root, head);
+        drop(core);
+        // The BLOCK is 3.
+        let (seqs, stamped) = if refused {
+            ((3, 2), 1_000)
+        } else {
+            ((4, 4), 4)
+        };
+        assert_eq!((events.seq(), view.seq), seqs);
+        let stamp = stamp_of(&env);
+        assert_eq!(stamp.head_seq, stamped);
+        assert_eq!(stamp.head_root, head.0);
+        assert_eq!(stamp.finalized_root, chain.root().0);
+
+        let events = ChainEvents::new(Minimal::slots_per_epoch());
+        let (publisher, _views) = Publisher::new(events.clone());
+        let core = start_at(&chain, dir.path(), &env, 1);
+        drop(core.with_publisher(publisher).unwrap());
+        let stamp = stamp_of(&env);
+        assert_eq!((stamp.head_seq, stamp.head_root), (stamped + 1, root.0));
+        assert_eq!(events.seq(), stamped + 1);
+    }
 }
 
 /// #1793: anyone can make a builder deposit with an invalid signature. The live import skips it,

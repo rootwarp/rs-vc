@@ -51,10 +51,13 @@
 //!
 //! - The core has no data availability check, so each payload envelope is IGNORE. The column fetch
 //!   needs the socket of cl-p2p, which the config does not have.
-//! - Only `BootstrapStream` and `ImportBatch` do their work. `EventsService` opens its streams and
-//!   nothing publishes to them. The other methods check the contract and answer `UNIMPLEMENTED`.
+//! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe` and the head of
+//!   `GetStateSummary` do their work. The other methods check the contract and answer
+//!   `UNIMPLEMENTED`.
+//! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
 use crate::compiled_config::check_compiled_config;
+use crate::core::publish::Publisher;
 use crate::core::{queue, ChainCore, Progress};
 use crate::da::custody::{Advertise, Custody, CustodyStore};
 use crate::engine::client::{
@@ -68,6 +71,7 @@ use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs};
 use crate::persist::durable::FileSet;
 use crate::persist::fc_restore::RestoreStats;
 use crate::probe::service::{chain_link, open_own_dir, system_ms, NoEnr, ProbeNetwork};
+use crate::query::QueryServer;
 use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
 use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
@@ -201,6 +205,8 @@ pub async fn serve<E: Preset>(
     let (serving, served) = oneshot::channel::<()>();
     let served = async { served.await.unwrap_or(()) };
     let idle = tokio::spawn(items.ignore_until(served, "the chain has no anchor yet"));
+    let bus = ChainEvents::new(link.slots_per_epoch());
+    let (publisher, views) = Publisher::new(bus.clone());
     let (end, ended) = watch::channel(None);
     let dead = end.clone();
     let start = {
@@ -212,7 +218,9 @@ pub async fn serve<E: Preset>(
                 .with_floor(floor)
                 .with_verify_timeout(verify_timeout)
                 .with_engine(payloads)
-                .with_forkchoice_sink(heads, custody.forkchoice_custody_bits());
+                .with_forkchoice_sink(heads, custody.forkchoice_custody_bits())
+                .with_publisher(publisher)
+                .map_err(std::io::Error::other)?;
             let _ = serving.send(());
             let items = runtime.block_on(idle).map_err(std::io::Error::other)?;
             let thread = core.spawn(items, verifier, runtime)?;
@@ -257,11 +265,13 @@ pub async fn serve<E: Preset>(
     let installer = installer.with_on_dead(move || {
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
     });
-    let imports = imports.with_anchor_install(Arc::new(installer));
-    let bus = ChainEvents::new(link.slots_per_epoch());
+    let imports = imports
+        .with_anchor_install(Arc::new(installer))
+        .with_status(views.clone());
     let events = EventsServer::new(link.clone(), bus).stopping(stopped);
-    let services = ChainStub::new(link)
+    let services = ChainStub::new(link.clone())
         .serving_events(events)
+        .serving_queries(QueryServer::new(link, views))
         .services_importing(imports);
 
     let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(pending()));

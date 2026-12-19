@@ -5,7 +5,8 @@ package ethswarm.chain.v1;
 import "ethswarm/common/v1/envelope.proto";
 
 // Served by cl-chain; consumed by cl-api (SSE), cl-store, cl-sync, cl-p2p.
-// seq is strictly increasing and gap-free per chain process; cl-store applies HEAD/FINALIZED events in seq order.
+// seq is strictly increasing and gap-free per chain process. After a restart it goes on from the
+// last HEAD that is on disk, so it can use some numbers again. cl-store applies HEAD/FINALIZED events in seq order.
 
 enum EventKind {
   // Never valid on the wire: receiving it is ERROR_CODE_CONTRACT_VIOLATION.

@@ -695,6 +695,51 @@ async fn failed_startup_never_reports_ready() {
     assert!(seen.lock().unwrap().is_empty());
 }
 
+/// A peer that opens a connection and then answers nothing, as a stopped process does, loses it
+/// after the keepalive.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_answers_no_ping_is_disconnected() {
+    use svc_runtime::lifecycle::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let tmp = tempdir();
+    let root = runtime_root(tmp.path());
+    let config = engine_config(tmp.path(), &config_text(&root, 1000)).unwrap();
+    let socket = config.socket.socket_path();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hooks = Hooks {
+        notifier: Arc::new(ModesAtReady {
+            socket: socket.clone(),
+            seen: Arc::clone(&seen),
+        }),
+        shutdown: Box::pin(std::future::pending()),
+        registry: prometheus_client::registry::Registry::default(),
+        unprefixed: prometheus_client::registry::Registry::default(),
+    };
+    let serving = tokio::spawn(svc_runtime::run_with(config, slow_routes(SLOW), hooks));
+    while seen.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut peer = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    // The preface, an empty SETTINGS and the ACK of the server's.
+    let frames = [
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_slice(),
+        &[0, 0, 0, 4, 0, 0, 0, 0, 0],
+    ];
+    peer.write_all(&frames.concat()).await.unwrap();
+    peer.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let mut sent = Vec::new();
+    let limit = (KEEPALIVE_INTERVAL + KEEPALIVE_TIMEOUT) * 2;
+    let closed = tokio::time::timeout(limit, peer.read_to_end(&mut sent)).await;
+    closed.expect("the connection must end").unwrap();
+    assert!(
+        started.elapsed() >= KEEPALIVE_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    serving.abort();
+}
+
 /// A manager that cannot be reached.
 struct Unreachable;
 

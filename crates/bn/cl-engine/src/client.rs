@@ -724,9 +724,8 @@ impl Session {
     /// that a reconnect has replaced is dropped, so a late success cannot clear the flag and a
     /// refused dial that a newer reconnect overtook cannot set it.
     ///
-    /// Nothing outside this crate reads the flag yet. No engine.v1 field carries it, and
-    /// cl-chain's `ImportService.GetChainStatus` is still a stub, so `SyncStatus.el_offline` is
-    /// not set from it. When a `SyncStatus` with `el_offline` set reaches cl-api, cl-api answers
+    /// Nothing outside this crate reads the flag yet. No engine.v1 field carries it, so cl-chain
+    /// does not set `SyncStatus.el_offline` in its `ImportService.GetChainStatus` from it. When a `SyncStatus` with `el_offline` set reaches cl-api, cl-api answers
     /// `node/health` with 206; [`health_status`] gives the same code from this flag alone.
     #[must_use]
     pub fn el_offline(&self) -> bool {
