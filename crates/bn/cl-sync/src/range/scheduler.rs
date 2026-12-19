@@ -14,8 +14,9 @@
 //! # The peer for a batch
 //!
 //! Only a peer whose Status [`serves`](PeerStatus::serves) it. Of those, one that failed the batch least
-//! often, then one with fewer open requests, then the one that waits longest for a request. A new peer
-//! begins at the end of that line, so peers that come and go do not keep the others out.
+//! often, then one whose answer was not cut to get the batch, then one with fewer open requests, then the
+//! one that waits longest for a request. A new peer begins at the end of that line, so peers that come and
+//! go do not keep the others out.
 
 use super::batch::{Batch, BatchState, MAX_ATTEMPTS};
 use super::peers::{PeerId, PeerStatus, PeerView};
@@ -220,7 +221,8 @@ impl Scheduler {
     }
 
     /// The answer to `request_id` is too large for us. Its batch is cut in half, both halves wait again, and
-    /// the peer has no failure. `false` if that request is not open, or if the batch has one slot.
+    /// the peer has no failure, but another one comes before it. `false` if that request is not open, or if
+    /// the batch has one slot.
     pub fn cut(&mut self, request_id: u64) -> bool {
         let Some(i) = self.batches.iter().position(|b| is_request(b, request_id)) else {
             return false;
@@ -287,8 +289,8 @@ impl Scheduler {
         }
         able()
             .filter(|(id, _)| batch.failures_of(id) == fewest)
-            .map(|(id, peer)| (self.open_at(id), peer.turn, id))
-            .filter(|(open, ..)| *open < self.limits.per_peer)
+            .map(|(id, peer)| (batch.was_cut_at(id), self.open_at(id), peer.turn, id))
+            .filter(|(_, open, ..)| *open < self.limits.per_peer)
             .min()
             .map(|(.., id)| id.clone())
     }

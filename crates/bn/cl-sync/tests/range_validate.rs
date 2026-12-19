@@ -2,6 +2,7 @@
 include!("range_scheduler.rs");
 use cl_sync::range::p2p::{DISCONNECT_DELTA, PENALTY_DELTA};
 use consensus_types::primitives::B256;
+use ipc::error::ANSWER_OVER_CAP;
 fn peers(ids: &[&str]) -> Vec<pb::PeerInfo> {
     ids.iter().copied().map(full).collect()
 }
@@ -243,6 +244,52 @@ async fn an_overloaded_answer_is_not_a_fault() {
     let _ = sync.batches.recv().await.expect("the batch");
     assert!(sync.reports().is_empty(), "overload is not a peer fault");
     assert!(sync.run.await.unwrap().is_ok());
+}
+async fn over_cap(call: &Call) {
+    let why = format!("{ANSWER_OVER_CAP}: scripted");
+    let why = wire_error(ErrorCode::ResourceUnavailable, why);
+    call.send(&call.peer, Item::Error(why)).await;
+}
+/// cl-p2p had no room for the answer. The only peer has no failure, so it gets both halves.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_answer_over_the_cap_of_cl_p2p_is_cut() {
+    let mut sync = Sync::start(START + 127).await;
+    sync.update(peers(&["a"])).await;
+    let call = sync.call().await;
+    assert_eq!((call.start, call.count), (START, 128));
+    over_cap(&call).await;
+    let (low, high) = pair(&mut sync).await;
+    assert_eq!((low.start, low.count), (START, 64));
+    assert_eq!((high.start, high.count), (START + 64, 64));
+    sync.answer(low, 1).await;
+    sync.answer(high, 1).await;
+    let got = sync.batches.recv().await.expect("the first half");
+    assert!(got.batch.failures().is_empty());
+    assert!(sync.batches.recv().await.is_some(), "the second half");
+    assert!(sync.reports().is_empty(), "our limit is not a peer fault");
+    assert!(sync.run.await.unwrap().is_ok());
+}
+/// The largest blocks of 6 slots fit in cl-p2p, so a smaller batch does not help: another peer is asked.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_batch_that_always_fits_is_not_cut() {
+    let mut sync = Sync::start(START + 6).await;
+    sync.update(peers(&["a", "b"])).await;
+    let call = sync.call().await;
+    over_cap(&call).await;
+    let (low, high) = pair(&mut sync).await;
+    assert_eq!((low.count, high.count), (3, 4), "7 slots are cut");
+    for half in [&low, &high] {
+        assert_ne!(half.peer, call.peer, "another peer comes first");
+    }
+
+    let mut sync = Sync::start(START + 5).await;
+    sync.update(peers(&["a", "b"])).await;
+    let call = sync.call().await;
+    over_cap(&call).await;
+    let next = sync.call().await;
+    assert_ne!(next.peer, call.peer);
+    assert_eq!((next.start, next.count), (START, 6));
+    assert!(sync.reports().is_empty(), "our limit is not a peer fault");
 }
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_block_that_does_not_decode_is_not_cut() {

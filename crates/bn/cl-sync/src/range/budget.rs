@@ -11,9 +11,11 @@
 //!   So the later batches never hold what the first one needs. Only the batches that the receiver still
 //!   has can make it wait.
 //! - **An answer over its share** is dropped, and its batch is cut in half. Nothing in the answer chooses
-//!   the cut: the peer could make it one slot. A batch of at most `ANSWER_BYTES / MAX_PAYLOAD_SIZE` slots,
-//!   which is 6, has a share for the largest blocks and is never cut. So 128 slots come to at most 32
-//!   pieces of 4.
+//!   the cut: the peer could make it one slot. A batch of at most [`ALWAYS_FIT`] slots has a share for the
+//!   largest blocks and is never cut. So 128 slots come to at most 32 pieces of 4.
+//! - **An answer over the cap of cl-p2p** does not arrive, and its batch is cut the same way. cl-p2p counts
+//!   the decoded blocks too, so its cap can come before our share. It looked at no block, so the peer can
+//!   have caused the cut. The limit of [`ALWAYS_FIT`] slots holds here too: below it, the request failed.
 
 use super::batch::Batch;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
@@ -49,6 +51,9 @@ pub const BACKFILL_BYTES: usize = 2 * ANSWER_BYTES;
 
 /// The largest share of one answer \[est\]: 128 blocks of 512 KiB, or 6 of the largest size.
 pub const ANSWER_BYTES: usize = 64 << 20;
+
+/// The most slots whose blocks always fit one answer, here and in cl-p2p.
+pub const ALWAYS_FIT: u64 = (ANSWER_BYTES / MAX_PAYLOAD_SIZE) as u64;
 
 /// What is free of [`RANGE_BYTES`].
 #[derive(Debug)]

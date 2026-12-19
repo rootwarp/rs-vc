@@ -20,7 +20,7 @@ test-config = []
 # `Error::Crashed`): at a named step of a durable write an injected crash returns early and
 # leaves the disk as it is. Also the chain core's seams (`ChainCore::with_walk_hook`,
 # `with_advanced_state`, `with_fork_choice`) and `NewPayloadClient::with_checked_hook`. Only
-# cl-chain's own dev-dependency turns it on.
+# dev-dependencies turn it on: the ones of cl-chain and of crates/tools/bn-e2e.
 test-hooks = []
 
 # The test binary of the service, built only with test-config. Its unit tests are cl-chain's.

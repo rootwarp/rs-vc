@@ -1,0 +1,3 @@
+# The tests include the support modules of crates/bn/cl-chain by path.
+# These are the settings of that crate, so cargo fmt gives those files one layout.
+edition = "2021"

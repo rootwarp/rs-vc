@@ -218,6 +218,7 @@ impl Drop for Place {
 #[derive(Debug)]
 pub struct Ticket {
     id: MessageId,
+    topic: GossipTopic,
     source: PeerId,
     received: Instant,
     verdict: Verdict,
@@ -229,6 +230,11 @@ impl Ticket {
     /// Whether the message came more than `age` ago.
     pub(super) fn is_older(&self, age: Duration) -> bool {
         self.received.elapsed() >= age
+    }
+
+    /// The topic that the message came on.
+    pub(super) fn topic(&self) -> GossipTopic {
+        self.topic
     }
 
     /// The peer that the message came from.
@@ -338,6 +344,7 @@ pub fn start<E: EthSpec>(
         };
         let ticket = Ticket {
             id: MessageId(captured.message_id.clone()),
+            topic,
             source: captured.source,
             received: captured.recv_mono,
             verdict: Verdict::Ignore,

@@ -293,6 +293,37 @@ async fn each_message_gets_the_verdict_of_cl_chain() {
     }
 }
 
+/// A warning about cl-chain names the lane, and for a REJECT the topic.
+#[tokio::test]
+async fn a_warning_names_its_lane_and_its_topic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let writer = std::sync::Mutex::new(std::fs::File::create(&path).unwrap());
+    let logged = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+    let _logged = tracing::subscriber::set_default(logged);
+    let mut running = Running::start(Answer::Late(Duration::ZERO), HandOffLimits::lanes()).await;
+    let topic = GossipTopic::new(running.digest, GossipKind::ExecutionPayload);
+    let line = |what: &str| {
+        let log = std::fs::read_to_string(&path).unwrap();
+        log.lines().find(|l| l.contains(what)).map(str::to_owned)
+    };
+    for (last, what) in [
+        (V::Reject, "cl-chain rejects a gossip message"),
+        (V::Unspecified, "cl-chain's Validate stream failed"),
+    ] {
+        assert!(running.hand(topic.kind, last as i32));
+        running.verdict().await;
+        eventually(|| line(what).is_some()).await;
+        let line = line(what).unwrap();
+        assert!(line.contains("lane=\"envelopes\""), "{line}");
+        let names_topic = line.contains(&format!("topic={topic}"));
+        assert_eq!(names_topic, last == V::Reject, "{line}");
+    }
+}
+
 /// An unspecified verdict breaks the contract: it is recorded, the message is IGNORE, and the stream
 /// is opened again.
 #[tokio::test(flavor = "multi_thread")]
@@ -409,6 +440,7 @@ async fn no_stream_is_ignore() {
     let source = PeerId::random();
     let ticket = Ticket {
         id: MessageId(vec![1; 20]),
+        topic: GossipTopic::new([0; 4], GossipKind::BeaconBlock),
         source,
         received: Instant::now(),
         verdict: V::Ignore,

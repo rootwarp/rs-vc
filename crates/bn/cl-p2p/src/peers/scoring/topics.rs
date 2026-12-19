@@ -28,9 +28,10 @@
 //!
 //! # Invalid messages (P4)
 //!
-//! Today the only ones are those that gossipsub or our transform refuses: an author, a signature
-//! or a sequence number (StrictNoSign), data that does not decompress or is over its topic's cap.
-//! No honest peer sends one.
+//! Those that gossipsub or our transform refuses: an author, a signature or a sequence number
+//! (StrictNoSign), data that does not decompress or is over its topic's cap. With
+//! `validate_gossip`, those that cl-chain REJECTs too ([`crate::service::validate::lanes`]): a
+//! proven violation of the rules of the topic. No honest peer sends one of either kind.
 //!
 //! # The topics that we leave
 //!

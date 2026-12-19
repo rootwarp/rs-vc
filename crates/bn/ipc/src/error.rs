@@ -14,6 +14,11 @@ pub use ethswarm_proto::common::{Error as WireError, ErrorCode};
 /// `common.v1.Error.detail` max length in bytes (error.proto).
 pub const MAX_DETAIL_BYTES: usize = 1024;
 
+/// How the detail of cl-p2p's `ERROR_CODE_RESOURCE_UNAVAILABLE` starts when the whole answer to a
+/// range request is over its byte cap. It is a limit of ours and no fault of the peer, and an answer
+/// for fewer slots can fit.
+pub const ANSWER_OVER_CAP: &str = "the whole answer does not fit the byte cap";
+
 /// A broken contract rule, as the receiver reports it, or an error a peer sent.
 ///
 /// A peer may send a non-zero `ErrorCode` this build does not know (a newer build added it).
@@ -91,6 +96,12 @@ impl ContractError {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// Whether a range answer was over the byte cap of cl-p2p ([`ANSWER_OVER_CAP`]).
+    #[must_use]
+    pub fn is_answer_over_cap(&self) -> bool {
+        self.code == ErrorCode::ResourceUnavailable && self.detail.starts_with(ANSWER_OVER_CAP)
     }
 
     /// The `common.v1.Error` form.

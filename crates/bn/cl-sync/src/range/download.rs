@@ -2,7 +2,7 @@
 //! gives a batch on only once it links to the last accepted root.
 
 use super::batch::{Batch, BatchState, MAX_ATTEMPTS};
-use super::budget::{Blocks, Budget};
+use super::budget::{Blocks, Budget, ALWAYS_FIT};
 use super::p2p::{is_ours, AnswerError, P2p};
 use super::peers::{PeerId, PeerView};
 use super::scheduler::Scheduler;
@@ -282,7 +282,8 @@ fn on_answer<E: EthSpec>(
 pub(crate) enum Verdict {
     /// Blocks in slot order, each the parent of the next.
     Good(Blocks, Vec<Checked>),
-    /// The blocks are good as far as they came, and they are too many bytes for us.
+    /// Too many bytes for us, and the blocks are good as far as they came. Or too many for cl-p2p, which
+    /// gave none.
     TooLarge,
     /// The peer is at fault.
     Fault(RangeFault),
@@ -311,6 +312,9 @@ pub(crate) fn judge<E: EthSpec>(
         }
         Err(AnswerError::Excess) => Err(CheckError::Fault(RangeFault::Excess)),
         Err(AnswerError::Bad(why)) if is_ours(&why) => return Err(DownloadError::P2p(why)),
+        Err(AnswerError::Bad(why)) if why.is_answer_over_cap() && count > ALWAYS_FIT => {
+            Ok(Verdict::TooLarge)
+        }
         Err(AnswerError::Bad(why)) => match why.code() {
             ErrorCode::ForkDigestMismatch => Err(CheckError::Fault(RangeFault::WrongContext)),
             // cl-p2p does not score an INVALID range answer. One report from here.

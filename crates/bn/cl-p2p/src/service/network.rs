@@ -43,6 +43,7 @@ use ethswarm_proto::common::{self, Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::p2p as pb;
 use futures::Stream;
 use hyper::body::{Body as HttpBody, Bytes, Frame};
+use ipc::error::ANSWER_OVER_CAP;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
 use ipc::stub::{self, StubStream};
@@ -915,13 +916,14 @@ fn parse_range(
 }
 
 /// The code a failed range exchange is reported with. A block past our share, or a response
-/// past [`crate::rpc::codec::MAX_RESPONSE_BYTES`], is not a fault. An `INVALID` answer is not
+/// past [`crate::rpc::codec::MAX_RESPONSE_BYTES`], is not a fault. The second has a detail of its own
+/// ([`ANSWER_OVER_CAP`]), on which cl-sync asks for fewer slots. An `INVALID` answer is not
 /// scored here: cl-sync reports that peer once.
 fn range_fault(error: &OutboundError) -> (ErrorCode, String) {
     match error {
         OutboundError::InvalidResponse(ReadError::ResponseTooLarge { .. }) => (
             ErrorCode::ResourceUnavailable,
-            format!("the response does not fit: {error}"),
+            format!("{ANSWER_OVER_CAP}: {error}"),
         ),
         OutboundError::InvalidResponse(ReadError::BlockShare { .. }) => {
             (ErrorCode::ResourceUnavailable, error.to_string())

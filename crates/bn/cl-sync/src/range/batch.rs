@@ -55,6 +55,8 @@ pub struct Batch {
     ambiguous: usize,
     /// A Status update came after the last failure, so a peer that failed it can get it again.
     may_repeat: bool,
+    /// The peer of each answer that was cut to get this batch: one for each cut, so a few at most.
+    cut_at: Vec<PeerId>,
 }
 
 impl Batch {
@@ -112,6 +114,7 @@ impl Batch {
             excluded: Vec::new(),
             ambiguous: 0,
             may_repeat: false,
+            cut_at: Vec::new(),
         }
     }
 
@@ -160,6 +163,12 @@ impl Batch {
 
     pub(super) fn excludes(&self, peer: &PeerId) -> bool {
         self.excluded.iter().any(|id| id == peer)
+    }
+
+    /// `peer` sent an answer that was cut to get this batch. That is no failure, but a
+    /// peer can make its blocks large, so another one comes first.
+    pub(crate) fn was_cut_at(&self, peer: &PeerId) -> bool {
+        self.cut_at.contains(peer)
     }
 
     /// It needs a peer. A paused batch does too, once a new peer can serve it.
@@ -240,6 +249,7 @@ impl Batch {
         if count == 0 {
             return None;
         }
+        self.cut_at.extend(self.asked().cloned());
         self.give_back();
         let mut rest = self.clone();
         rest.start_slot += count;

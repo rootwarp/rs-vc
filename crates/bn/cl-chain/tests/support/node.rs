@@ -1,9 +1,10 @@
-//! What the node-mode tests of `tests/service.rs` need: the network of the pinned export, the
-//! config of a node on it, a real cl-verify, and cl-sync's side of `ImportService`.
+//! What the node-mode tests of `tests/service.rs` and of `crates/tools/bn-e2e` need: the network of
+//! the pinned export, the config of a node on it, a real cl-verify, and cl-sync's side of
+//! `ImportService`.
 
 use crate::el::{self, Block, El, State};
+use crate::host::{me, Host, SHARED_UID, WAIT};
 use crate::support::{envelope_of, proposer_set, slot_start_clock, Answer, FakeVerify};
-use crate::{me, Host, SHARED_UID, WAIT};
 use blst::min_pk::SecretKey;
 use cl_chain::core::{ChainCore, Outcome};
 use cl_chain::import::block::PermitAll;
@@ -23,7 +24,7 @@ use cl_verify::server::{
     serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
 };
 use consensus_types::gloas::DataColumnSidecar;
-use consensus_types::primitives::Root;
+use consensus_types::primitives::{Root, U256};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{
@@ -96,6 +97,17 @@ pub struct Net {
 
 impl Net {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    /// [`Self::new`] with its genesis one slot ago, and a key for each proposer. So a block and its
+    /// envelope can have the slot of now ([`Self::next_slot`]).
+    pub fn of_now() -> Self {
+        let now = u64::try_from(system_ms() / 1000).unwrap();
+        Self::build(Some(now - 6))
+    }
+
+    fn build(genesis_time: Option<u64>) -> Self {
         let replay = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testing/replay");
         let yaml = std::fs::read_to_string(replay.join("config.yaml")).unwrap() + COMPILED;
         let dir = tempfile::tempdir().unwrap();
@@ -105,8 +117,18 @@ impl Net {
         // The export has a zero payload hash here, the same as the parent hash of slot 1. With
         // another one, a block can build on the EMPTY node of the anchor.
         let payload = el::hash(9);
-        for slot in SIGNED_SLOTS {
-            give_key(&mut state, slot);
+        let proposers: Vec<u64> = match genesis_time {
+            Some(time) => {
+                state.genesis_time = time;
+                (0..state.validators.len() as u64).collect()
+            }
+            None => {
+                let of = |slot: u64| *state.proposer_lookahead.get(slot as usize).unwrap();
+                SIGNED_SLOTS.map(of).collect()
+            }
+        };
+        for proposer in proposers {
+            give_key(&mut state, proposer);
         }
         state.latest_execution_payload_bid.block_hash = payload;
         let body = &mut anchor.message.body;
@@ -182,9 +204,9 @@ impl Net {
         self.signed_on(&self.anchor, &self.state, 1, n)
     }
 
-    /// The block at `slot`, one of [`SIGNED_SLOTS`], on the EMPTY node of `parent`, whose post-state is
+    /// The block at `slot`, whose proposer has a key, on the EMPTY node of `parent`, whose post-state is
     /// `pre`. It has the payload `hash(n)` and the signatures of its proposer.
-    fn signed_on(&self, parent: &Block, pre: &State, slot: u64, n: u8) -> (Block, State) {
+    pub fn signed_on(&self, parent: &Block, pre: &State, slot: u64, n: u8) -> (Block, State) {
         let (block, _) = el::empty_child(&self.config(), parent, pre, slot, n);
         self.signed(block, pre)
     }
@@ -227,8 +249,26 @@ impl Net {
         chain
     }
 
-    /// The envelope of `block`, a [`Self::signed_child`] with the post-state `post`, with the signature
-    /// of its proposer.
+    /// The start of `slot`, in Unix milliseconds.
+    fn start_of(&self, slot: u64) -> u128 {
+        let since = u128::from(slot * self.config().slot_duration_ms());
+        u128::from(self.state.genesis_time) * 1000 + since
+    }
+
+    /// The first slot that has not begun.
+    pub fn next_slot(&self) -> u64 {
+        let slots = (0..).take_while(|slot| self.start_of(*slot) <= system_ms());
+        slots.count() as u64
+    }
+
+    /// Waits until `slot` begins, on the wall clock: see `node_mode_judges_the_gossip_of_cl_p2p`.
+    pub async fn begins(&self, slot: u64) {
+        let wait = self.start_of(slot).saturating_sub(system_ms());
+        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+    }
+
+    /// The envelope of `block`, a [`Self::signed_child`] or a [`Self::signed_on`] with the post-state
+    /// `post`. It has the signature of the proposer.
     pub fn signed_envelope(&self, block: &Block, post: &State) -> el::Envelope {
         let mut signed = envelope_of(block, post, &self.config());
         let set = execution_payload_envelope_signature_set(post, &signed).unwrap();
@@ -238,7 +278,7 @@ impl Net {
     }
 }
 
-/// The slots, in the first epoch, whose proposers have a key here.
+/// The slots, in the first epoch, whose proposers have a key in [`Net::new`].
 const SIGNED_SLOTS: std::ops::RangeInclusive<u64> = 1..=4;
 
 /// The point at infinity of G1: the commitment of the zero blob, and each of its proofs.
@@ -259,7 +299,7 @@ fn zero_column(block: &Block, index: u64) -> DataColumnSidecar<Minimal> {
     }
 }
 
-/// The key of a proposer of one of [`SIGNED_SLOTS`].
+/// The key of `proposer`, if it has one here.
 fn key_of(proposer: u64) -> SecretKey {
     let mut seed = [7; 32];
     seed[..8].copy_from_slice(&proposer.to_le_bytes());
@@ -270,10 +310,8 @@ fn sign(key: &SecretKey, root: &[u8]) -> [u8; 96] {
     key.sign(root, crypto_bls::DST, &[]).to_bytes()
 }
 
-/// Gives the proposer of `slot` the public key of [`key_of`].
-fn give_key(state: &mut State, slot: u64) {
-    let slot = usize::try_from(slot).unwrap();
-    let proposer = *state.proposer_lookahead.get(slot).unwrap();
+/// Gives `proposer` the public key of [`key_of`].
+fn give_key(state: &mut State, proposer: u64) {
     let new = key_of(proposer).sk_to_pk().to_bytes();
     let validator = state.validators.get_mut(usize::try_from(proposer).unwrap());
     let old = std::mem::replace(&mut validator.unwrap().pubkey, new);
@@ -288,6 +326,11 @@ fn give_key(state: &mut State, slot: u64) {
 
 /// A node on `network`. `extra` follows the keys of `[chain.engine]`, so it can add one, or a table.
 pub fn host(network: &Net, extra: &str) -> Host {
+    host_of(network, U256::from(7), extra)
+}
+
+/// [`host`] for the key of cl-p2p that has the node ID `node_id`.
+pub fn host_of(network: &Net, node_id: U256, extra: &str) -> Host {
     let genesis = (network.yaml.clone(), network.genesis.clone());
     Host::on(genesis, "verify", "127.0.0.1:1", |text| {
         let (head, _) = text.split_once("[callers]").unwrap();
@@ -318,6 +361,8 @@ pub fn host(network: &Net, extra: &str) -> Host {
                 text += "\n";
             }
         }
+        let hex = |id: U256| hex::encode(id.to_be_bytes::<32>());
+        let text = text.replace(&hex(U256::from(7)), &hex(node_id));
         text + &format!("verify_wait_ms = 30000\n\n[chain.engine]\nuid = {uid}\n{extra}")
     })
 }
@@ -471,12 +516,17 @@ pub fn stamped_head(store: &Path) -> Option<[u8; 32]> {
 pub async fn metrics(log: &str) -> String {
     let (_, rest) = log.split_once(r#""metrics":""#).expect("the ready line");
     let (addr, _) = rest.split_once('"').unwrap();
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    scrape(addr).await.unwrap()
+}
+
+/// The body of `/metrics` at `addr`.
+pub async fn scrape(addr: &str) -> std::io::Result<String> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
     let request = format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(request.as_bytes()).await?;
     let mut body = String::new();
-    stream.read_to_string(&mut body).await.unwrap();
-    body
+    stream.read_to_string(&mut body).await?;
+    Ok(body)
 }
 
 /// The real cl-verify of a network, with nothing in its cache and no snapshot.
@@ -488,7 +538,7 @@ pub struct ClVerify {
 
 impl ClVerify {
     pub fn start(socket: &Path, network: &Net) -> Self {
-        let setup = "../crypto-kzg/data/trusted_setup_4096.json";
+        let setup = "../../bn/crypto-kzg/data/trusted_setup_4096.json";
         let config = ServerConfig {
             handshake: Handshake::new(network.link().local(), 1),
             peer_uid: me().0,

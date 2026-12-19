@@ -1,6 +1,5 @@
-use super::super::budget::ANSWER_BYTES;
+use super::super::budget::ALWAYS_FIT;
 use super::*;
-use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use proptest::prelude::*;
 
 const SLOTS: u64 = 32;
@@ -363,6 +362,28 @@ fn a_target_that_moves_forward_adds_batches() {
     assert!(!scheduler.is_done());
 }
 
+/// A peer that can choose the size of its blocks gets no half while another peer can serve it. The quarters
+/// go to a peer that had no part in a cut, and to the others when there is none.
+#[test]
+fn the_parts_of_a_cut_batch_go_to_another_peer() {
+    let mut scheduler = Scheduler::new(127, 255, SLOTS);
+    scheduler.set_peers(view(&[("a", ALL), ("b", ALL)]));
+    let first = asked(&mut scheduler);
+    assert_eq!(first[0].0, "a");
+    assert!(scheduler.cut(first[0].2));
+    let halves = asked(&mut scheduler);
+    let of = |asked: &[(String, Slot, u64)]| -> Vec<(String, Slot)> {
+        asked.iter().map(|(id, at, _)| (id.clone(), *at)).collect()
+    };
+    assert_eq!(of(&halves), [("b".into(), 128), ("b".into(), 192)]);
+    scheduler.set_peers(view(&[("a", ALL), ("b", ALL), ("c", ALL)]));
+    assert!(scheduler.cut(halves[0].2));
+    assert_eq!(of(&asked(&mut scheduler)), [("c".into(), 128)]);
+    scheduler.set_peers(view(&[("a", ALL)]));
+    let last = asked(&mut scheduler);
+    assert_eq!(of(&last), [("a".into(), 128), ("a".into(), 160)]);
+}
+
 /// #1500 refuses a batch after its download.
 #[test]
 fn a_refused_answer_is_asked_again() {
@@ -395,7 +416,6 @@ fn a_batch_that_is_cut_has_the_same_slots() {
 /// pieces that are left always fit, no slot is lost, and none is smaller than it must be.
 #[test]
 fn the_pieces_of_a_batch_of_any_size_fit_their_share() {
-    let always_fit = (ANSWER_BYTES / MAX_PAYLOAD_SIZE) as u64;
     for count in 1..=128 {
         let mut scheduler = Scheduler::new(127, 127 + count, SLOTS);
         scheduler.set_peers(view(&[("a", ALL)]));
@@ -403,7 +423,7 @@ fn the_pieces_of_a_batch_of_any_size_fit_their_share() {
         while !scheduler.is_done() {
             for (_, batch) in scheduler.next_batches() {
                 let request_id = request(&batch);
-                if batch.count() > always_fit {
+                if batch.count() > ALWAYS_FIT {
                     assert!(scheduler.cut(request_id), "{count}");
                     cuts += 1;
                 } else {

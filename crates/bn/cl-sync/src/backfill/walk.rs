@@ -19,7 +19,8 @@
 //!
 //! Each batch has its own line of peers. The one that was asked goes to the end, and so does a new one. So
 //! an honest peer gets each batch again, whatever the others do, and its answer links or is true. Between
-//! two Status updates a peer gets a batch at most once.
+//! two Status updates a peer gets a batch at most once. A peer whose answer was cut is at the end of the
+//! line for both halves, and it can still get them before the next Status update.
 
 use super::blocks::Lowest;
 use crate::range::batch::{Batch, MAX_ATTEMPTS};
@@ -189,6 +190,7 @@ impl Walk {
         let line = self.able(batch).filter_map(|(id, peer)| {
             let place = match self.tried.get(&(last, id.clone())) {
                 Some(at) if *at > self.updated => return None,
+                _ if batch.was_cut_at(id) => peer.turn,
                 Some(at) => *at,
                 None if last < self.reached => peer.turn,
                 None => peer.joined,
@@ -436,6 +438,21 @@ mod tests {
             let liars = is_lie.then(|| PeerId::new("a")).into_iter().collect();
             assert_eq!(linked, Step::Linked { liars }, "{tip:?}");
         }
+    }
+
+    /// `b` came after `a`, which failed the batch, and its answer is cut. `a` comes first for the next half,
+    /// and `b` gets it when `a` does not give it.
+    #[test]
+    fn a_peer_whose_answer_was_cut_is_last_in_the_line() {
+        let mut walk = walk(128, 9, &["a", "b"]);
+        assert_eq!(ask(&mut walk), asked("a", 1, 127));
+        walk.fail();
+        assert_eq!(ask(&mut walk), asked("b", 1, 127));
+        walk.cut();
+        walk.set_peers(view(&["a", "b"]));
+        assert_eq!(ask(&mut walk), asked("a", 64, 127));
+        walk.fail();
+        assert_eq!(ask(&mut walk), asked("b", 64, 127));
     }
 
     /// The chain has a block in slot 300 and one in slot 200. `h` is honest. The others fail for the empty

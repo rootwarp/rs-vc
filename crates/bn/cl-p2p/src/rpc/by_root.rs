@@ -82,7 +82,7 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// The most bytes that our column requests hold together \[est\]: the open streams, the chunk each
 /// one decodes, and the answers that their callers have not read.
 ///
-/// The memory of cl-p2p, against its `MemoryMax=1G` (`cl-node`, `units.rs`):
+/// The memory of cl-p2p, against its `MemoryMax=1152M` (`cl-node`, `units.rs`):
 ///
 /// | what | most |
 /// |---|---|
@@ -97,7 +97,7 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// | sum | 1,000 MiB |
 ///
 /// The blocks by range are the service's RequestBlocksByRange: two streams, each capped here.
-/// The other 24 MiB are for the rest of the process. The muxer has its own budget for each
+/// The other 152 MiB are for the rest of the process. The muxer has its own budget for each
 /// connection ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
 ///
 /// It is enough for 32 requests of 4 columns, or 10 of 128, at 21 blobs.
@@ -483,7 +483,7 @@ pub fn fetched<E: EthSpec>(chunks: Vec<ReceivedChunk<E>>) -> FetchedColumns {
 /// [`ROOTS_PER_REQUEST`] roots. A Fulu block is charged from its declared length before the body
 /// is read, at [`PER_TRANSACTION_HEAP`] for every four bytes, which is what an empty transaction
 /// costs. That model makes one honest Fulu block of [`MAX_PAYLOAD_SIZE`] about 210 MiB, which does
-/// not fit in the 24 MiB left under `MemoryMax=1G` once the table above is counted. A declared
+/// not fit in the 152 MiB left under `MemoryMax=1152M` once the table above is counted. A declared
 /// length whose model is past [`BLOCK_UNIT`] is not read and is not a fault of the peer. The caller
 /// asks for fewer roots instead; one root always fits.
 pub const MAX_BLOCK_BYTES: usize = 64 << 20;
@@ -775,7 +775,11 @@ mod tests {
         ]
         .map(|bytes| bytes.div_ceil(1 << 20));
         assert_eq!(rows, [384, 68, 64, 64, 32, 8, 331, 49]);
-        assert_eq!(rows.iter().sum::<usize>(), 1_000);
+        let sum: usize = rows.iter().sum();
+        assert_eq!(sum, 1_000);
+        // `MemoryMax=1152M` (`cl-node`, `units.rs`), and what the rest of the process needs \[est\].
+        let (limit, reserve) = (1_152, 64);
+        assert!(sum + reserve <= limit, "{sum} MiB");
         assert_eq!(crate::peers::ip_asn::LOAD_BYTES.div_ceil(1 << 20), 84);
     }
 

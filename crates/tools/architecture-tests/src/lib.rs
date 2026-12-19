@@ -397,6 +397,11 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "vc-bn-e2e",
         class(Layer::Meta, Group::Tools, Product::Tool, "vc-bn-e2e", "VC against the beacon node"),
     ),
+    // The real cl-p2p and cl-verify with a cl-chain process.
+    (
+        "bn-e2e",
+        class(Layer::Meta, Group::Tools, Product::Tool, "bn-e2e", "beacon node services together"),
+    ),
     // Fulu and Gloas containers. Shared base. One edge, to network-config.
     (
         "consensus-types",

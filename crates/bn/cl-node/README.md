@@ -38,12 +38,12 @@ wiring (cl-verify's command-line flags included) comes with the service mains.
 | cl-chain | ethswarm-chain | chain-store engine p2p verify | 3G, `MemoryHigh=2G`, `MemorySwapMax=0` | AF_UNIX AF_INET, loopback | – | ethswarm-chain |
 | cl-store | ethswarm-store | chain chain-store | 512M | AF_UNIX AF_INET, loopback | – | – |
 | cl-discv5 | ethswarm-discv5 | – | 128M | AF_UNIX AF_INET AF_INET6 | nodekey | ethswarm-discv5 |
-| cl-p2p | ethswarm-p2p | chain discv5 store | 1G (supernode: 1536M, `MemoryHigh=1G`) | AF_UNIX AF_INET AF_INET6 AF_NETLINK | nodekey | ethswarm-p2p |
+| cl-p2p | ethswarm-p2p | chain discv5 store | 1152M (supernode: 1536M, `MemoryHigh=1G`) | AF_UNIX AF_INET AF_INET6 AF_NETLINK | nodekey | ethswarm-p2p |
 | cl-sync | ethswarm-sync | chain p2p store | 1G | AF_UNIX AF_INET, loopback | – | ethswarm-sync |
 | cl-api | ethswarm-api | chain discv5 p2p store sync | 1G | AF_UNIX AF_INET AF_INET6 | – | – |
 
 "loopback": also `IPAddressAllow=localhost` and `IPAddressDeny=any`.
-MemoryMax adds up to 7,552 MiB (8,064 MiB with `--supernode`). Groups are `ethswarm-<svc>`,
+MemoryMax adds up to 7,680 MiB (8,064 MiB with `--supernode`). Groups are `ethswarm-<svc>`,
 sorted. Nothing is in group `ethswarm-api`: its caller is the operator, who adds an account by
 hand.
 

@@ -1,0 +1,60 @@
+[package]
+name = "bn-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "End-to-end tests of the beacon node services: the real cl-p2p with the real cl-verify and a cl-chain process."
+
+[lints]
+workspace = true
+
+[features]
+# Builds the test binary bn-e2e-cl-chain (below). Only this crate's own dev-dependency turns it on, so
+# `cargo build --workspace` does not build the binary.
+test-config = []
+
+# cl-chain for the tests of this crate, with a config that the test user owns. Never deploy it.
+[[bin]]
+name = "bn-e2e-cl-chain"
+path = "src/bin/bn-e2e-cl-chain.rs"
+required-features = ["test-config"]
+test = false
+
+[dependencies]
+cl-chain = { workspace = true }
+
+# cl-chain and cl-p2p cannot have this test: each would then depend on the other
+# (scripts/check-dep-cycles.sh). The test includes the support modules of cl-chain by path
+# (crates/bn/cl-chain/tests/support), and most of these crates are for them.
+[dev-dependencies]
+bn-e2e = { path = ".", features = ["test-config"] }
+cl-chain = { workspace = true, features = ["test-hooks"] }
+cl-engine = { workspace = true }
+cl-p2p = { workspace = true }
+cl-verify = { workspace = true }
+consensus-types = { workspace = true }
+crypto-bls = { workspace = true }
+ethswarm-proto = { workspace = true }
+fork-choice = { workspace = true, features = ["testing"] }
+ipc = { workspace = true, features = ["testkit"] }
+network-config = { workspace = true }
+p2p-wire = { workspace = true }
+state-transition = { workspace = true }
+store-schema = { workspace = true }
+svc-runtime = { workspace = true, features = ["testkit"] }
+testkit = { workspace = true, features = ["test-support", "mock-el"] }
+blst = { workspace = true }
+ethereum_ssz = { workspace = true }
+hex = { workspace = true }
+libp2p = { workspace = true, features = ["secp256k1"] }
+prometheus-client = { workspace = true }
+rustix = { workspace = true }
+serde_json = { workspace = true }
+ssz_types = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true }
+tree_hash = { workspace = true }

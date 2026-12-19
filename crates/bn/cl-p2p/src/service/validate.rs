@@ -241,6 +241,8 @@ pub struct HandOffMetrics {
     verdicts: [Counter; VERDICTS.len()],
     /// 1 while the stream is open.
     open: Gauge,
+    /// The name of the hand-off in the log: the one of its lane, or [`COLUMN_COPIES`].
+    lane: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
@@ -264,6 +266,9 @@ struct VerdictLabels {
 struct LaneLabel {
     lane: &'static str,
 }
+
+/// The name of the hand-off of the column copies in the log.
+const COLUMN_COPIES: &str = "column_copies";
 
 /// cl-chain answered the batch.
 const ANSWERED: &str = "answered";
@@ -298,6 +303,7 @@ impl HandOffMetrics {
         );
         Self {
             counters,
+            lane: COLUMN_COPIES,
             ..Self::default()
         }
     }
@@ -318,6 +324,7 @@ impl HandOffMetrics {
                     verdicts.get_or_create(&labels).clone()
                 }),
                 open: open.get_or_create(&LaneLabel { lane }).clone(),
+                lane,
             }
         });
         registry.register(
@@ -499,7 +506,8 @@ pub async fn hand_off<M: Into<Handed>>(
         match ended {
             Ended::Stopped | Ended::Closed => return,
             Ended::Failed { why, answered } => {
-                tracing::warn!(error = %why, "cl-chain's Validate stream failed");
+                tracing::warn!(lane = metrics.lane, error = %why,
+                    "cl-chain's Validate stream failed");
                 if answered {
                     backoff = limits.first_backoff;
                 }
@@ -782,6 +790,8 @@ impl<'a> OpenStream<'a> {
                     if verdict.verdict == Verdict::Reject as i32 {
                         if let Some(skipped) = self.rejects.due(Instant::now()) {
                             tracing::warn!(
+                                lane = self.metrics.lane,
+                                topic = %ticket.topic(),
                                 peer = %ticket.source(),
                                 reason = %verdict.reason,
                                 skipped,

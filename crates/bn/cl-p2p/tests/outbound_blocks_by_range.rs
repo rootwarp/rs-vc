@@ -23,7 +23,7 @@ use ethswarm_proto::p2p as pb;
 use futures::StreamExt as _;
 use ipc::envelope::DigestTable;
 use ipc::frame::Inbound;
-use ipc::Link;
+use ipc::{ContractError, Link};
 use libp2p::identity::Keypair;
 use libp2p::swarm::SwarmEvent;
 use libp2p::PeerId;
@@ -447,6 +447,8 @@ async fn an_oversized_block_is_not_a_peer_fault() {
     assert_eq!(who, Some(peer.id.to_base58()));
     assert_eq!(code, ErrorCode::ResourceUnavailable);
     assert!(detail.contains("does not fit"), "{detail}");
+    let why = ContractError::new(code, detail);
+    assert!(!why.is_answer_over_cap(), "fewer slots do not help: {why}");
     assert!(held < 4 << 20, "{held} bytes");
 }
 
@@ -577,7 +579,8 @@ async fn an_answer_past_its_byte_cap_is_not_a_peer_fault() {
     let (who, code, detail) = got.error.expect("the cap refused the answer");
     assert_eq!(who.as_deref(), Some(peer.id.to_base58().as_str()));
     assert_eq!(code, ErrorCode::ResourceUnavailable);
-    assert!(detail.contains("does not fit"), "{detail}");
+    let why = ContractError::new(code, detail);
+    assert!(why.is_answer_over_cap(), "{why}");
 }
 
 /// Two answers that nobody reads fill the cap. A third asks nobody. Dropping them frees a place.

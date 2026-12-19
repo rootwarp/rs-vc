@@ -897,6 +897,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "bn-e2e"
+version = "0.9.0"
+dependencies = [
+ "blst",
+ "bn-e2e",
+ "cl-chain",
+ "cl-engine",
+ "cl-p2p",
+ "cl-verify",
+ "consensus-types",
+ "crypto-bls",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "fork-choice",
+ "hex",
+ "ipc",
+ "libp2p",
+ "network-config",
+ "p2p-wire",
+ "prometheus-client",
+ "rustix",
+ "serde_json",
+ "ssz_types",
+ "state-transition",
+ "store-schema",
+ "svc-runtime",
+ "tempfile",
+ "testkit",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tree_hash",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -25,7 +25,7 @@ const MEMORY_MAX_MIB: [(&str, u64); 8] = [
     ("verify", 512),
     ("engine", 256),
     ("store", 512),
-    ("p2p", 1024),
+    ("p2p", 1152),
     ("discv5", 128),
     ("sync", 1024),
     ("api", 1024),
@@ -286,7 +286,7 @@ fn memory_findings(units: &Units, supernode: bool) -> Vec<String> {
             out.push(format!("{svc}: MemorySwapMax={swap:?}, want {want_swap:?}"));
         }
     }
-    let want_total = if supernode { 7552 - 1024 + 1536 } else { 7552 };
+    let want_total = if supernode { 7680 - 1152 + 1536 } else { 7680 };
     if out.is_empty() && total != want_total {
         out.push(format!(
             "MemoryMax adds up to {total} MiB, want {want_total}"
@@ -688,7 +688,7 @@ fn units_golden() {
 #[test]
 fn memory_max_matches_arch_section_9() {
     let sum: u64 = MEMORY_MAX_MIB.iter().map(|(_, m)| m).sum();
-    assert_eq!(sum, 7552, "the oracle table itself");
+    assert_eq!(sum, 7680, "the oracle table itself");
     let units = default_units();
     assert_clean(memory_findings(&units, false));
     assert_clean(memory_findings(&supernode_units(), true));

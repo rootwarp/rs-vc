@@ -45,6 +45,7 @@
 //! ESM-6.1 (`cl-node`) raises it to 62.
 //! ESM-7.2 (`vc-bn-e2e`) raises it to 63.
 //! ESM-7.4 (`common-metrics`, #1405) raises it to 64.
+//! `bn-e2e` (#1503) raises it to 65.
 //!
 //! Failure copy (VD-P1): never recommend adding to `[workspace] members` unconditionally —
 //! historical orphans collide by package name with live members.
@@ -93,7 +94,8 @@ use rvc_architecture_tests::{
 /// ESM-6.1 (`cl-node`) raises it to 62.
 /// ESM-7.2 (`vc-bn-e2e`) raises it to 63.
 /// ESM-7.4 (`common-metrics`, #1405) raises it to 64.
-const EXPECTED_MEMBER_COUNT: usize = 64;
+/// `bn-e2e` (#1503) raises it to 65.
+const EXPECTED_MEMBER_COUNT: usize = 65;
 
 // ---------------------------------------------------------------------------
 // Enumeration

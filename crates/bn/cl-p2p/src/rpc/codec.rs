@@ -101,8 +101,8 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
 use p2p_wire::rpc::codec::{
     decode_request, decode_response_chunk, encode_error_chunk, encode_request,
-    encode_success_chunk, ChunkScanner, CodecError, ContextTable, ResponseChunkScanner, Scan,
-    CONTEXT_BYTES_LEN,
+    encode_success_chunk, max_compressed_len, ChunkScanner, CodecError, ContextTable,
+    ResponseChunkScanner, Scan, CONTEXT_BYTES_LEN,
 };
 use p2p_wire::rpc::messages::ForkDigest;
 use p2p_wire::rpc::protocols::{
@@ -253,7 +253,8 @@ where
 /// decoded size (the SSZ bytes, plus [`PER_TRANSACTION_HEAP`] per Fulu transaction; twice the
 /// SSZ bytes for a Gloas block). 192 MiB \[est\]: 128 typical blocks fit many times over,
 /// while a peer cannot make one exchange hold more. Exceeding it is
-/// [`ReadError::ResponseTooLarge`].
+/// [`ReadError::ResponseTooLarge`]. Six Gloas blocks of the largest size fit (asserted below), so
+/// cl-sync never has to ask for fewer than six slots.
 ///
 /// Across streams: `Control` reads two kinds of response with more than one small chunk. It opens
 /// at most [`MAX_CONCURRENT_REQUESTS`](super::MAX_CONCURRENT_REQUESTS) `BeaconBlocksByRange`
@@ -265,6 +266,11 @@ where
 /// sum of the three is. [`RpcRequest::Range`] does use it, and also refuses one block whose
 /// declared length does not fit [`BLOCK_UNIT`].
 pub const MAX_RESPONSE_BYTES: usize = 192 << 20;
+
+const _: () = {
+    let block = max_compressed_len(caps::MAX_PAYLOAD_SIZE) + 2 * caps::MAX_PAYLOAD_SIZE;
+    assert!(6 * block <= MAX_RESPONSE_BYTES);
+};
 
 /// Heap one transaction of a Fulu block adds once decoded beyond its SSZ bytes: a 24-byte list
 /// header, doubled for list growth, and an allocation of at least
