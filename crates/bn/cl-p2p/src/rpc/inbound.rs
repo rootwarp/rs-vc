@@ -74,6 +74,10 @@
 //!   [`Control::ask_range`]: one named peer, at most two answers open, each block's slot inside
 //!   the requested range and under its own epoch's digest.
 //!
+//! - **ExecutionPayloadEnvelopesByRange** (`gloas/p2p-interface.md` L1396): listened for only with
+//!   a responder ([`Control::with_envelope_responder`]), from a bucket of its own. A `count` above
+//!   `MAX_REQUEST_PAYLOADS` (128) is `1: InvalidRequest`.
+//!
 //!   With a [`Responder`] the answer is streamed ([`super::responder`]): the request is checked
 //!   first, as above, before the responder runs or anything is read or booked (a BlocksByRange
 //!   `count` is never clamped);
@@ -219,8 +223,8 @@
 //!   never refused (L1269–1274): it waits until its stream closes.
 //! - **Inbound streams in total**: a peer holds one connection
 //!   ([`crate::behaviour::MAX_ESTABLISHED_PER_PEER`]) of at most [`MAX_CONCURRENT_REQUESTS`]
-//!   inbound streams on each of the nine protocols served ([`Protocol::ALL`]): 18 a peer, so
-//!   2,880 over the 160 connections of [`crate::behaviour::ConnectionCaps`]. Of those at most
+//!   inbound streams on each of the ten protocols served ([`Protocol::ALL`]): 20 a peer, so
+//!   3,200 over the 160 connections of [`crate::behaviour::ConnectionCaps`]. Of those at most
 //!   256 run a responder and hold queued blocks (Streamed answers) and at most 72 column
 //!   requests wait (64) or hold an answer (8) (Columns). Every other one is a request still
 //!   being read, or one small chunk of a control protocol or a refusal, withheld until its
@@ -333,11 +337,12 @@ use libp2p::swarm::{
 use libp2p::{Multiaddr, PeerId};
 use p2p_wire::rpc::codec::ContextTable;
 use p2p_wire::rpc::messages::{
-    BlocksByRangeV2Request, ErrorMessage, Goodbye, MetaDataV3, Ping, StatusV2,
+    BlocksByRangeV2Request, EnvelopesByRangeV1Request, ErrorMessage, Goodbye, MetaDataV3, Ping,
+    StatusV2,
 };
 use p2p_wire::rpc::protocols::{
     column_request_error, Protocol, Request, Response, ResponseChunk, ResultCode,
-    MAX_REQUEST_BLOCKS_DENEB,
+    MAX_REQUEST_BLOCKS_DENEB, MAX_REQUEST_PAYLOADS,
 };
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -810,6 +815,11 @@ pub struct Duplex<E: EthSpec> {
 impl<E: EthSpec> Duplex<E> {
     /// `protocol` both ways, each direction on its own clone of `codec`.
     fn new(protocol: Protocol, codec: &RpcCodec<E>) -> Self {
+        Self::listening(Some(protocol), protocol, codec)
+    }
+
+    /// [`Self::new`], listening for `served` only: with `None` a peer's proposal is refused.
+    fn listening(served: Option<Protocol>, protocol: Protocol, codec: &RpcCodec<E>) -> Self {
         let config = || {
             request_response::Config::default()
                 .with_request_timeout(REQUEST_TIMEOUT)
@@ -818,7 +828,7 @@ impl<E: EthSpec> Duplex<E> {
         Self {
             inbound: request_response::Behaviour::with_codec(
                 InboundCodec::new(codec.clone()),
-                [(protocol, ProtocolSupport::Inbound)],
+                served.map(|p| (p, ProtocolSupport::Inbound)),
                 config(),
             ),
             outbound: request_response::Behaviour::with_codec(
@@ -861,6 +871,8 @@ pub struct Protocols<E: EthSpec> {
     pub data_columns_by_root: Duplex<E>,
     pub blocks_by_head: Duplex<E>,
     pub blocks_by_root: Duplex<E>,
+    /// Listened for only with a responder ([`Control::with_envelope_responder`]).
+    pub envelopes_by_range: Duplex<E>,
     /// Outbound only. A peer's request for this id is still refused.
     pub envelopes_by_root: request_response::Behaviour<super::envelopes::EnvelopeCodec<E>>,
 }
@@ -890,6 +902,7 @@ impl<E: EthSpec> Protocols<E> {
             data_columns_by_root: Duplex::new(Protocol::DataColumnsByRootV1, &codec),
             blocks_by_head: Duplex::new(Protocol::BlocksByHeadV1, &codec),
             blocks_by_root: Duplex::new(Protocol::BlocksByRootV2, &codec),
+            envelopes_by_range: Duplex::listening(None, Protocol::EnvelopesByRangeV1, &codec),
             envelopes_by_root,
         }
     }
@@ -906,6 +919,7 @@ impl<E: EthSpec> Protocols<E> {
             Protocol::DataColumnsByRootV1 => &mut self.data_columns_by_root,
             Protocol::BlocksByHeadV1 => &mut self.blocks_by_head,
             Protocol::BlocksByRootV2 => &mut self.blocks_by_root,
+            Protocol::EnvelopesByRangeV1 => &mut self.envelopes_by_range,
         }
     }
 }
@@ -1187,6 +1201,8 @@ pub struct Control<E: EthSpec> {
     head_responder: Arc<dyn Responder<E>>,
     /// Serves BlocksByRoot the same way ([`Self::with_root_responder`]).
     root_responder: Arc<dyn Responder<E>>,
+    /// Serves ExecutionPayloadEnvelopesByRange; with `None` the protocol is not listened for.
+    envelope_responder: Option<Arc<dyn Responder<E>>>,
     /// The streamed answers' slots ([`RpcLimits::max_inbound_streams`]), over every peer.
     streams: Arc<Semaphore>,
     /// A smaller range-answer cap for one test. Unset, the codec uses `MAX_RESPONSE_BYTES`.
@@ -1269,6 +1285,17 @@ fn out_of_bounds(range: &BlocksByRangeV2Request) -> Option<String> {
     }
 }
 
+/// Why a peer's ExecutionPayloadEnvelopesByRange request is invalid, if it is: a `count` above
+/// [`MAX_REQUEST_PAYLOADS`].
+fn envelopes_out_of_bounds(range: &EnvelopesByRangeV1Request) -> Option<String> {
+    (range.count > MAX_REQUEST_PAYLOADS).then(|| {
+        format!(
+            "count {} above MAX_REQUEST_PAYLOADS {MAX_REQUEST_PAYLOADS}",
+            range.count
+        )
+    })
+}
+
 fn unix_ms(at: SystemTime) -> u128 {
     at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }
@@ -1325,6 +1352,7 @@ impl<E: EthSpec> Control<E> {
             blocks_responder: None,
             head_responder: Arc::new(NoBlocks),
             root_responder: Arc::new(NoBlocks),
+            envelope_responder: None,
             streams,
             #[cfg(feature = "testkit")]
             range_byte_cap: None,
@@ -1546,6 +1574,17 @@ impl<E: EthSpec> Control<E> {
     #[must_use]
     pub fn with_root_responder(mut self, responder: Arc<dyn Responder<E>>) -> Self {
         self.root_responder = responder;
+        self
+    }
+
+    /// The same behaviour, that also listens for ExecutionPayloadEnvelopesByRange and serves it with
+    /// `responder`'s streamed answers.
+    #[must_use]
+    pub fn with_envelope_responder(mut self, responder: Arc<dyn Responder<E>>) -> Self {
+        let codec = RpcCodec::new(Arc::clone(&self.cfg.contexts), self.cfg.deadlines)
+            .with_metrics(self.metrics.clone());
+        self.inner.envelopes_by_range = Duplex::new(Protocol::EnvelopesByRangeV1, &codec);
+        self.envelope_responder = Some(responder);
         self
     }
 
@@ -2515,6 +2554,7 @@ impl<E: EthSpec> Control<E> {
     ) -> Option<Answer<E>> {
         let invalid = match &request {
             Request::BlocksByRange(range) => out_of_bounds(range),
+            Request::EnvelopesByRange(range) => envelopes_out_of_bounds(range),
             // Clamped, never invalid (`fulu/p2p-interface.md` L820–821; Ezra, 2026-11-01); a
             // by-root request's bound is its SSZ list's.
             Request::BlocksByHead(_) | Request::BlocksByRoot(_) => None,
@@ -2671,6 +2711,15 @@ impl<E: EthSpec> Control<E> {
                     None => error_chunk(ResultCode::ResourceUnavailable, "no blocks stored"),
                 };
                 self.respond(peer, protocol, channel, answer);
+            }
+            request @ Request::EnvelopesByRange(_) => {
+                // Without a responder no such request comes: the protocol is not listened for.
+                let responder = self.envelope_responder.clone();
+                let answer =
+                    responder.and_then(|r| self.answer_streamed(peer, protocol, request, &r));
+                if let Some(answer) = answer {
+                    self.send_answer(protocol, channel, answer);
+                }
             }
             request @ (Request::DataColumnsByRange(_) | Request::DataColumnsByRoot(_)) => {
                 self.serve_columns(peer, protocol, channel, request);
@@ -3219,6 +3268,10 @@ impl<E: EthSpec> Control<E> {
             Protocol::DataColumnsByRangeV1 => {
                 tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a column response");
             }
+            // Our own envelope request is by root, with a behaviour of its own.
+            Protocol::EnvelopesByRangeV1 => {
+                tracing::debug!(%peer, %protocol, chunks = chunks.len(), "an envelope response");
+            }
             // We send no BlocksByHead request.
             Protocol::BlocksByHeadV1 => {
                 tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a block response");
@@ -3367,6 +3420,7 @@ impl<E: EthSpec> Control<E> {
             ProtocolsEvent::DataColumnsByRoot(e) => (Protocol::DataColumnsByRootV1, e),
             ProtocolsEvent::BlocksByHead(e) => (Protocol::BlocksByHeadV1, e),
             ProtocolsEvent::BlocksByRoot(e) => (Protocol::BlocksByRootV2, e),
+            ProtocolsEvent::EnvelopesByRange(e) => (Protocol::EnvelopesByRangeV1, e),
         };
         match event {
             DuplexEvent::Inbound(Event::Message {
@@ -6325,9 +6379,9 @@ mod tests {
     fn inbound_streams_are_bounded_in_total() {
         let per_peer = Protocol::ALL.len() * MAX_CONCURRENT_REQUESTS;
         assert_eq!(crate::behaviour::MAX_ESTABLISHED_PER_PEER, 1);
-        assert_eq!(per_peer, 18);
+        assert_eq!(per_peer, 20);
         let peers = crate::behaviour::ConnectionCaps::default().max_established as usize;
-        assert_eq!(per_peer * peers, 2_880);
+        assert_eq!(per_peer * peers, 3_200);
         let limits = RpcLimits::default();
         assert_eq!(limits.max_inbound_streams, 256);
         assert_eq!(limits.max_column_answers + limits.column_queue_len, 72);
@@ -7879,6 +7933,46 @@ mod tests {
             None,
         );
         let _ = protocols.of(ROOT);
+    }
+
+    /// ExecutionPayloadEnvelopesByRange books its `count` in a bucket of its own. A `count` over
+    /// 128 is `1: InvalidRequest` and books nothing.
+    #[tokio::test(start_paused = true)]
+    async fn envelopes_by_range_book_their_own_bucket() {
+        const RANGE: Protocol = Protocol::EnvelopesByRangeV1;
+        let (mut control, _, peers) = serving(1, |l| {
+            l.rate.envelopes_by_range = Quota::new(1, Duration::from_secs(1));
+        });
+        let peer = peers[0];
+        let responder: Arc<dyn Responder<Spec>> = Arc::new(NoBlocks);
+        let ask = |count| {
+            Request::EnvelopesByRange(EnvelopesByRangeV1Request {
+                start_slot: 32,
+                count,
+            })
+        };
+        let (start, range_due) = (Instant::now(), next_due(&control, peer));
+        let refused = control.answer_streamed(peer, RANGE, ask(129), &responder);
+        let refused = refused.expect("answered").chunks;
+        assert!(
+            matches!(
+                &refused[..],
+                [ReceivedChunk {
+                    chunk: ResponseChunk::Error {
+                        code: ResultCode::InvalidRequest,
+                        ..
+                    },
+                    ..
+                }]
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(due_on(&control, peer, RANGE), start, "nothing booked");
+        let served = control.answer_streamed(peer, RANGE, ask(128), &responder);
+        assert!(served.is_some());
+        let booked = due_on(&control, peer, RANGE) - start;
+        assert_eq!(booked, Duration::from_secs(128));
+        assert_eq!(next_due(&control, peer), range_due, "not the block bucket");
     }
 
     // --- custody columns from cl-store and cl-chain ---

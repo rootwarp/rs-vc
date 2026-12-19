@@ -35,7 +35,8 @@ use libp2p::{
 use p2p_wire::enr::{decode_cgc, encode_cgc};
 use p2p_wire::rpc::codec::{decode_response_chunk, encode_chunk, encode_request};
 use p2p_wire::rpc::messages::{
-    BlocksByHeadV1Request, BlocksByRangeV2Request, ForkDigest, Goodbye, MetaDataV3, Ping, StatusV2,
+    BlocksByHeadV1Request, BlocksByRangeV2Request, EnvelopesByRangeV1Request, ForkDigest, Goodbye,
+    MetaDataV3, Ping, StatusV2,
 };
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
 use prometheus_client::registry::Registry;
@@ -506,7 +507,8 @@ impl RawPeer {
             | ProtocolsEvent::DataColumnsByRange(e)
             | ProtocolsEvent::DataColumnsByRoot(e)
             | ProtocolsEvent::BlocksByHead(e)
-            | ProtocolsEvent::BlocksByRoot(e) => e,
+            | ProtocolsEvent::BlocksByRoot(e)
+            | ProtocolsEvent::EnvelopesByRange(e) => e,
         };
         match event {
             DuplexEvent::Inbound(Event::Message {
@@ -1669,6 +1671,22 @@ async fn unadvertised_protocols_fail_negotiation() {
     }
 }
 
+/// Without a responder nobody listens for envelopes by range: `3` would cost us score with a peer.
+#[tokio::test]
+async fn envelopes_by_range_need_a_responder() {
+    let ours = Node::spawn(config(status_with(DIGEST), 1, 4)).await;
+    let request = Request::EnvelopesByRange(EnvelopesByRangeV1Request {
+        start_slot: 64,
+        count: 32,
+    });
+    let bytes = encode_request(&request).unwrap();
+    let refused = send_bytes(&ours, Protocol::EnvelopesByRangeV1, bytes).await;
+    assert!(
+        matches!(refused, Err(OutboundFailure::UnsupportedProtocols)),
+        "{refused:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Unsupported protocols: written probe deviations
 
@@ -1690,8 +1708,11 @@ fn unsupported_ids_stay_unregistered() {
         Protocol::ALL.iter().any(|p| p.id() == by_head),
         "a protocol"
     );
+    // Envelopes by range are served only with a responder ([`Control::with_envelope_responder`]).
+    let by_range = Protocol::EnvelopesByRangeV1;
     for protocol in Protocol::ALL {
-        assert_eq!(Unsupported::from_id(protocol.id()), None, "{protocol}");
+        let want = (protocol == by_range).then_some(Unsupported::EnvelopesByRangeV1);
+        assert_eq!(Unsupported::from_id(protocol.id()), want, "{protocol}");
     }
     let readme = include_str!("../../README.md");
     let deviations = readme

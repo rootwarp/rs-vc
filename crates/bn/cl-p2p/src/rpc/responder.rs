@@ -36,7 +36,7 @@
 //! alone. [`super::limits::DEFAULT_MAX_QUEUED_BYTES_PER_PEER`] gives the worst case over every
 //! peer.
 
-use consensus_types::EthSpec;
+use consensus_types::{EthSpec, ForkName};
 use libp2p::PeerId;
 use p2p_wire::rpc::codec::{
     encode_error_chunk, encode_success_chunk, max_response_chunk_len, CodecError, ContextTable,
@@ -274,6 +274,7 @@ impl<E: EthSpec> ChunkSink<E> {
             let (slot, fork) = match response {
                 Response::Block(block) => (block.slot(), block.fork_name()),
                 Response::DataColumn(sidecar) => (sidecar.slot(), sidecar.fork_name()),
+                Response::Envelope(envelope) => (envelope.key().slot, ForkName::Gloas),
                 _ => return Err(format!("no slot in a response of {}", self.protocol)),
             };
             let epoch = E::epoch_at_slot(slot);
@@ -435,7 +436,7 @@ impl Drop for StreamedAnswer {
 pub(crate) mod testing {
     use super::*;
     use consensus_types::caps::NetworkCaps;
-    use consensus_types::{forked, ForkName};
+    use consensus_types::forked;
     use p2p_wire::testkit::{FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

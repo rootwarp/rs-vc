@@ -107,6 +107,7 @@ use p2p_wire::rpc::codec::{
 use p2p_wire::rpc::messages::ForkDigest;
 use p2p_wire::rpc::protocols::{
     Protocol, Request, Response, ResponseChunk, ResultCode, MAX_REQUEST_DATA_COLUMN_SIDECARS,
+    MAX_REQUEST_PAYLOADS,
 };
 use std::future::Future;
 use std::io;
@@ -692,6 +693,7 @@ fn check_response<E: EthSpec>(protocol: Protocol, chunks: &[ReceivedChunk<E>]) -
         Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
             MAX_REQUEST_DATA_COLUMN_SIDECARS as usize
         }
+        Protocol::EnvelopesByRangeV1 => MAX_REQUEST_PAYLOADS as usize,
         // Goodbye too: its response is one chunk (`phase0/p2p-interface.md` L1483).
         _ => 1,
     };

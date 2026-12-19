@@ -23,6 +23,10 @@ pub struct EnvelopeKey {
     pub beacon_block_root: Root,
     /// `message.payload.slot_number`.
     pub slot: Slot,
+    /// `message.payload.parent_hash`.
+    pub parent_hash: Hash32,
+    /// `message.payload.block_hash`.
+    pub block_hash: Hash32,
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
@@ -54,13 +58,14 @@ fn check<E: EthSpec>(bytes: &[u8]) -> Result<EnvelopeKey, ssz::DecodeError> {
     let requests = envelope.decode_next_with(Ok)?;
     envelope.decode_next::<u64>()?;
     let beacon_block_root = envelope.decode_next()?;
-    let slot = check_payload::<E>(payload)?;
+    let (slot, parent_hash, block_hash) = check_payload::<E>(payload)?;
     check_requests::<E>(requests)?;
-    Ok(EnvelopeKey { beacon_block_root, slot })
+    Ok(EnvelopeKey { beacon_block_root, slot, parent_hash, block_hash })
 }
 
-/// The fields of `ExecutionPayload` in their order. Returns `slot_number`.
-fn check_payload<E: EthSpec>(bytes: &[u8]) -> Result<Slot, ssz::DecodeError> {
+/// The fields of `ExecutionPayload` in their order. Returns `slot_number`, `parent_hash` and
+/// `block_hash`.
+fn check_payload<E: EthSpec>(bytes: &[u8]) -> Result<(Slot, Hash32, Hash32), ssz::DecodeError> {
     let mut fields = SszDecoderBuilder::new(bytes);
     fields.register_type::<Hash32>()?;
     fields.register_type::<ExecutionAddress>()?;
@@ -81,19 +86,20 @@ fn check_payload<E: EthSpec>(bytes: &[u8]) -> Result<Slot, ssz::DecodeError> {
     fields.register_anonymous_variable_length_item()?;
     fields.register_type::<u64>()?;
     let mut fields = fields.build()?;
+    let parent_hash = fields.decode_next()?;
     let mut skip = |n: usize| (0..n).try_for_each(|_| fields.decode_next_with(|_| Ok(())));
-    skip(10)?;
+    skip(9)?;
     let extra_data = fields.decode_next_with(Ok)?;
     if extra_data.len() > E::MaxExtraDataBytes::to_usize() {
         return Err(too_long(extra_data.len(), E::MaxExtraDataBytes::to_usize()));
     }
-    let mut skip = |n: usize| (0..n).try_for_each(|_| fields.decode_next_with(|_| Ok(())));
-    skip(2)?;
+    fields.decode_next_with(|_| Ok(()))?;
+    let block_hash = fields.decode_next()?;
     fields.decode_next_with(check_byte_lists)?;
     fields.decode_next_with(check_items::<Withdrawal, E::MaxWithdrawalsPerPayload>)?;
     let mut skip = |n: usize| (0..n).try_for_each(|_| fields.decode_next_with(|_| Ok(())));
     skip(3)?;
-    fields.decode_next()
+    Ok((fields.decode_next()?, parent_hash, block_hash))
 }
 
 /// The fields of `ExecutionRequests` in their order.

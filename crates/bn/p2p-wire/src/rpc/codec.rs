@@ -44,8 +44,9 @@
 
 use crate::rpc::messages::{
     BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request,
-    DataColumnsByRangeV1Request, DataColumnsByRootV1Request, ErrorMessage, ForkDigest, Goodbye,
-    MetaDataV3, Ping, StatusV2, MAX_ERROR_MESSAGE_LEN,
+    DataColumnsByRangeV1Request, DataColumnsByRootV1Request, EnvelopeSsz,
+    EnvelopesByRangeV1Request, ErrorMessage, ForkDigest, Goodbye, MetaDataV3, Ping, StatusV2,
+    MAX_ERROR_MESSAGE_LEN,
 };
 use crate::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode, SszBounds};
 use consensus_types::caps::{NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE};
@@ -649,6 +650,9 @@ pub fn decode_request(protocol: Protocol, buf: &[u8]) -> Result<Request, CodecEr
         Protocol::BlocksByRootV2 => {
             Request::BlocksByRoot(BlocksByRootV2Request::from_ssz_bytes(&ssz)?)
         }
+        Protocol::EnvelopesByRangeV1 => {
+            Request::EnvelopesByRange(EnvelopesByRangeV1Request::from_ssz_bytes(&ssz)?)
+        }
     })
 }
 
@@ -813,6 +817,7 @@ pub fn decode_response_chunk<E: EthSpec>(
             )?))
         }
         Protocol::GoodbyeV1 => Response::Goodbye(Goodbye::from_ssz_bytes(&ssz)?),
+        Protocol::EnvelopesByRangeV1 => Response::Envelope(EnvelopeSsz::new::<E>(ssz)?),
         Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
             let fork = head.fork.ok_or(CodecError::MissingContext(protocol))?;
             let network = contexts.network_caps().ok_or(CodecError::MissingContext(protocol))?;
@@ -828,7 +833,9 @@ pub fn decode_response_chunk<E: EthSpec>(
 mod tests {
     use super::*;
     use crate::rpc::messages::*;
-    use crate::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
+    use crate::rpc::protocols::{
+        Protocol, Request, Response, ResponseChunk, ResultCode, MIN_SIGNED_ENVELOPE_LEN,
+    };
     use crate::testkit;
     use consensus_types::caps::MAX_PAYLOAD_SIZE;
     use consensus_types::{forked, Minimal};
@@ -1385,6 +1392,46 @@ mod tests {
             &testkit::context_table(),
         );
         assert!(matches!(err, Err(CodecError::Decode(_))), "{err:?}");
+    }
+
+    /// ExecutionPayloadEnvelopesByRange v1: a 16-byte request, and a chunk that is the SSZ under a
+    /// Gloas digest, checked in place. Fulu has no envelope.
+    #[test]
+    fn envelopes_by_range_round_trip() {
+        let p = Protocol::EnvelopesByRangeV1;
+        let request =
+            Request::EnvelopesByRange(EnvelopesByRangeV1Request { start_slot: 64, count: 129 });
+        assert_eq!(
+            request.ssz_body().unwrap(),
+            [64u64.to_le_bytes(), 129u64.to_le_bytes()].concat()
+        );
+        assert_eq!((request.protocol(), request.max_response_chunks()), (p, 128));
+        assert_eq!(decode_request(p, &encode_request(&request).unwrap()), Ok(request));
+
+        let contexts = testkit::context_table();
+        let envelope = testkit::gloas_envelope::<E>(40, vec![vec![1; 9]]);
+        let ssz = envelope.as_ssz_bytes();
+        let chunk = encode_success_chunk(Some(testkit::GLOAS_DIGEST), &ssz).unwrap();
+        let decoded = decode_response_chunk::<E>(&chunk, p, &contexts).unwrap();
+        let ResponseChunk::Success(Response::Envelope(got)) = &decoded else {
+            panic!("{decoded:?}")
+        };
+        let (key, message) = (got.key(), &envelope.message);
+        assert_eq!(got.as_bytes(), ssz);
+        assert_eq!((key.slot, key.beacon_block_root), (40, message.beacon_block_root));
+        assert_eq!(
+            (key.parent_hash, key.block_hash),
+            (message.payload.parent_hash, message.payload.block_hash)
+        );
+        // The fixture's only list item is one byte of its access list.
+        let bare = testkit::gloas_envelope::<E>(40, vec![]).as_ssz_bytes().len();
+        assert_eq!(bare, MIN_SIGNED_ENVELOPE_LEN + 1);
+
+        let cut = encode_success_chunk(Some(testkit::GLOAS_DIGEST), &ssz[..ssz.len() - 1]).unwrap();
+        assert!(decode_response_chunk::<E>(&cut, p, &contexts).is_err());
+        let fulu = encode_success_chunk(Some(testkit::FULU_DIGEST), &ssz).unwrap();
+        let err = decode_response_chunk::<E>(&fulu, p, &contexts);
+        assert_eq!(err, Err(CodecError::MissingContext(p)));
     }
 
     #[test]

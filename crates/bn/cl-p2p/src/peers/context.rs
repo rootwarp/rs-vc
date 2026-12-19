@@ -18,7 +18,7 @@
 //!
 //! - **Rate limit**: the `over quota: chunk withheld` and `over quota: column chunk withheld`
 //!   events of [`crate::rpc::limits`], with the peer in `peer` and the protocol ID in
-//!   `protocol`. Only the eight protocol IDs the probe serves become entries.
+//!   `protocol`. Only the IDs of [`Protocol::ALL`] become entries.
 //! - **PRUNE**: the pinned gossipsub's PRUNE event, `Handling PRUNE message for peer` (target
 //!   `libp2p_gossipsub::behaviour`), with the peer in `peer`.
 //!
@@ -507,7 +507,7 @@ mod tests {
                 "Handling PRUNE message for peer"
             );
             for protocol in [
-                "/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy",
+                "/eth2/beacon_chain/req/no_such_protocol/1/ssz_snappy",
                 long.as_str(),
             ] {
                 tracing::debug!(

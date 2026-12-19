@@ -103,7 +103,7 @@ const _: () = assert!(
         < ENVELOPE_REQUEST_TIME.as_secs()
 );
 
-/// The outbound protocol id. Not one of `Protocol::ALL`, which stays the nine served ids.
+/// The outbound protocol id. Not one of `Protocol::ALL`, which has the ids with a responder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeProtocol;
 
@@ -417,6 +417,7 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     let EnvelopeKey {
         beacon_block_root: root,
         slot,
+        ..
     } = SignedExecutionPayloadEnvelope::<E>::check_ssz(&ssz).map_err(CodecError::from)?;
     match asked.get_mut(&root) {
         None => return Err(ReadError::EnvelopeUnrequested { root }),

@@ -18,7 +18,11 @@
 //! `NUMBER_OF_COLUMNS` and `MAX_REQUEST_BLOCKS_DENEB`; [`crate::rpc::protocols`] holds the length
 //! bounds the codec checks before decoding.
 
+use consensus_types::codec::DecodeError;
+use consensus_types::envelope::EnvelopeKey;
+use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Epoch, Root, Slot};
+use consensus_types::EthSpec;
 use ssz::BitVector;
 use ssz_derive::{Decode, Encode};
 use ssz_types::VariableList;
@@ -102,6 +106,45 @@ pub struct BlocksByHeadV1Request {
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 #[ssz(struct_behaviour = "transparent")]
 pub struct BlocksByRootV2Request(pub VariableList<Root, MaxRequestBlocksDeneb>);
+
+/// The `ExecutionPayloadEnvelopesByRange` v1 request (`gloas/p2p-interface.md` L1396): 16 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
+pub struct EnvelopesByRangeV1Request {
+    /// The first slot of the range.
+    pub start_slot: Slot,
+    /// How many slots the range covers; at most this many envelopes come back.
+    pub count: u64,
+}
+
+/// The SSZ of a `SignedExecutionPayloadEnvelope`, checked in place and not decoded: a decoded
+/// one can take 21 times its SSZ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvelopeSsz {
+    key: EnvelopeKey,
+    ssz: Vec<u8>,
+}
+
+impl EnvelopeSsz {
+    /// `ssz`, if it is the SSZ of an envelope under the preset `E`.
+    ///
+    /// # Errors
+    ///
+    /// The bytes do not decode.
+    pub fn new<E: EthSpec>(ssz: Vec<u8>) -> Result<Self, DecodeError> {
+        let key = SignedExecutionPayloadEnvelope::<E>::check_ssz(&ssz)?;
+        Ok(Self { key, ssz })
+    }
+
+    /// Its block, its slot and its place in the execution chain.
+    pub fn key(&self) -> &EnvelopeKey {
+        &self.key
+    }
+
+    /// The SSZ.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.ssz
+    }
+}
 
 /// `NUMBER_OF_COLUMNS` (`fulu/das-core.md`): 128 in both presets, so the column lists here are
 /// preset-free (`consensus_types` checks the preset value against it).
