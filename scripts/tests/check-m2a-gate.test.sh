@@ -260,6 +260,50 @@ check fail "a head off this branch (not an ancestor of HEAD)" "is not an ancesto
   "$(gate "$tmp/sidehead.json" "gate['head'] = '$side'")"
 check fail "a head whose decoder key is not the file's" "the decoder key at $before_key is not the file's" \
   bash "$checker" "$(gate "$tmp/oldhead.json" "gate['head'] = '$before_key'")"
+# Several files in one call: each gets the verdict it gets alone, whatever comes before it (a
+# refused head, another head's key), and the exit status is the worst one. No other line of the
+# output starts as a verdict line does, whatever the files are called or hold.
+# verdicts <description> <want exit> <want statuses> <file...>
+verdicts() {
+  local desc=$1 want_rc=$2 statuses=$3 want="" rc=0 out status i=0
+  shift 3
+  local files=("$@")
+  for status in $statuses; do
+    want="$want${want:+$'\n'}verdict $status $(printf %q "${files[i]}")"
+    i=$((i + 1))
+  done
+  out=$(bash "$checker" "$@" 2>&1) || rc=$?
+  if ((rc == want_rc)) && [[ $(tail -n "$#" <<<"$out") == "$want" ]] &&
+    (($(grep -c '^verdict ' <<<"$out") == $#)); then
+    ok "$desc"
+  else
+    bad "$desc (exit $rc): $out"
+  fi
+}
+ok_file="$tmp/ok.json" old_file="$tmp/oldhead.json" zero_file="$tmp/zerohead.json"
+verdicts "two valid files" 0 "0 0" "$ok_file" "$ok_file"
+verdicts "a valid file after a refused head, and a stale head after a valid file" 1 "1 0 1 0" \
+  "$zero_file" "$ok_file" "$old_file" "$ok_file"
+verdicts "a missing file does not stop the others" 2 "0 2 1 0" \
+  "$ok_file" "$tmp/missing.json" "$zero_file" "$ok_file"
+verdicts "an oversized file does not stop the others" 1 "1 0" "$tmp/sizes/over-limit.json" "$ok_file"
+odd_file="$tmp/a b"$'\n'"verdict 0 c.json" forged_file="$tmp/forged.json"
+cp "$ok_file" "$odd_file"
+verdicts "a file name with a space and a newline" 0 "0 0" "$odd_file" "$ok_file"
+gate "$forged_file" 'gate["targets"][0]["target"] = "x\nverdict 0 y"' \
+  'gate["decoder_key"]["git"]["x\nverdict 0 y"] = "0"' >/dev/null
+printf 'not json' > "$odd_file.bad"
+cp "$tmp/sizes/over-limit.json" "$odd_file.big"
+verdicts "a file name or a file with a line like a verdict" 2 "1 1 1 2 0" \
+  "$forged_file" "$odd_file.bad" "$odd_file.big" "$odd_file.missing" "$ok_file"
+check pass "several files with --gate" "verdict 0 $(printf %q "$ok_file")" bash "$checker" --gate m2a "$ok_file" "$ok_file"
+check fail "an option among the files" "Usage" bash "$checker" "$ok_file" --print-key
+check fail "a file name with a leading dash" "Usage" bash "$checker" "$ok_file" -foo.json
+unwanted="verdict" check pass "one file prints no verdict line" "m2a gate OK" bash "$checker" "$ok_file"
+echo '// edit' >> "$fx/crates/bn/cl-p2p/src/rpc/codec.rs"
+unwanted="verdict" check fail "several valid files in a dirty tree" "uncommitted" \
+  bash "$checker" "$ok_file" "$ok_file"
+g checkout -q -- crates/bn/cl-p2p/src/rpc/codec.rs
 # An ancestor that lacks a keyed path: its key cannot be computed, and git's reason is the error.
 g rm -q fuzz/run-m2a-gate.sh
 g commit -q -m "drop a keyed path"
