@@ -93,8 +93,8 @@ for t in prefilter_beacon_block prefilter_voluntary_exit; do
   expect 1 "$t: crashes 1" "the checker refuses a crash of $t" gate_run -- "$checker" "$tmp/crash.json"
 done
 expect 1 "NOT CLEAN" "a target that runs no code fails the run" gate_run FAKE_prefilter_beacon_attestation=noop -- "$runner" --out "$tmp/noop.json"
-expect 2 "wants prefilter, m2a" "an unknown gate" gate_run -- "$fx/fuzz/run-m2a-gate.sh" --gate other
-expect 2 "[--gate m2a|prefilter]" "coverage of another gate" gate_run -- "$fx/fuzz/coverage-m2a.sh" --gate gate2b
+expect 2 "prefilter, m2a" "an unknown gate" gate_run -- "$fx/fuzz/run-m2a-gate.sh" --gate other
+expect 2 "[--gate m2a|prefilter|requests]" "coverage of another gate" gate_run -- "$fx/fuzz/coverage-m2a.sh" --gate gate2b
 
 # The runner is in the key of this gate only.
 echo '# edit' >> "$runner"

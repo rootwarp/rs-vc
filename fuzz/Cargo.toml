@@ -11,7 +11,8 @@
 # Build: fuzz/build-m2a.sh. Gates: fuzz/run-m2a-gate.sh (the m2a-session decoders),
 # fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
 # column sidecar and the two column requests) and fuzz/run-gate2b.sh (cl-chain's column
-# handlers), and fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic).
+# handlers), fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic), and
+# fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters).
 # Seeds: fuzz/gen-seeds.sh.
 # Lock: fuzz/regen-lock.sh.
 [package]
@@ -32,7 +33,13 @@ ignored = ["ethereum_ssz"]
 [dependencies]
 libfuzzer-sys = "0.4"
 p2p-wire = { path = "../crates/bn/p2p-wire", features = ["testkit"] }
-cl-p2p = { path = "../crates/bn/cl-p2p" }
+# testkit: responder answers requests over its fixture chain. Its test hooks are off until called.
+cl-p2p = { path = "../crates/bn/cl-p2p", features = ["testkit"] }
+# api_params: the router, its responses and the statuses that the beacon-APIs document declares.
+cl-api = { path = "../crates/bn/cl-api" }
+beacon-api-types = { path = "../crates/common/beacon-api-types" }
+axum = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
 # parse_enr_fields, the ENR target's entry point.
 cl-discv5 = { path = "../crates/bn/cl-discv5" }
 consensus-types = { path = "../crates/common/consensus-types" }
@@ -77,6 +84,10 @@ sha2 = "0.10"
 snap = "1"
 
 [workspace]
+
+# scripts/tests/test_axum_08.py: each axum dependency comes from a workspace table.
+[workspace.dependencies]
+axum = "0.8"
 
 [patch.crates-io]
 ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
@@ -257,6 +268,20 @@ bench = false
 [[bin]]
 name = "prefilter_attester_slashing"
 path = "fuzz_targets/prefilter_attester_slashing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "responder"
+path = "fuzz_targets/responder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_params"
+path = "fuzz_targets/api_params.rs"
 test = false
 doc = false
 bench = false

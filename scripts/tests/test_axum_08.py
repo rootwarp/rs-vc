@@ -53,9 +53,14 @@ def _rust_sources():
         yield from root.rglob("*.rs")
 
 
-def test_workspace_pins_the_eth_swarm_axum_requirement():
-    deps = _toml(CARGO)["workspace"]["dependencies"]
-    assert deps["axum"] == AXUM_REQUIREMENT
+def test_each_workspace_pins_the_eth_swarm_axum_requirement():
+    """A standalone workspace, as fuzz/, has a table of its own."""
+    pins = {}
+    for path in ROOT.rglob("Cargo.toml"):
+        deps = _toml(path).get("workspace", {}).get("dependencies", {})
+        if "axum" in deps:
+            pins[str(path.relative_to(ROOT))] = deps["axum"]
+    assert pins == dict.fromkeys(["Cargo.toml", "fuzz/Cargo.toml"], AXUM_REQUIREMENT)
 
 
 def test_signer_server_uses_workspace_axum():

@@ -629,6 +629,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "beacon-api-types"
+version = "0.9.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.72.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -832,6 +840,33 @@ dependencies = [
  "block-buffer 0.12.2",
  "crypto-common 0.2.2",
  "inout",
+]
+
+[[package]]
+name = "cl-api"
+version = "0.9.0"
+dependencies = [
+ "axum",
+ "beacon-api-types",
+ "bs58",
+ "consensus-types",
+ "ethereum_ssz",
+ "ethswarm-proto",
+ "form_urlencoded",
+ "futures-util",
+ "http",
+ "hyper-util",
+ "ipc",
+ "network-config",
+ "serde",
+ "serde_json",
+ "socket2",
+ "svc-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tree_hash",
 ]
 
 [[package]]
@@ -1733,6 +1768,9 @@ name = "ethswarm-fuzz"
 version = "0.0.0"
 dependencies = [
  "alloy-rlp",
+ "axum",
+ "beacon-api-types",
+ "cl-api",
  "cl-chain",
  "cl-chain-columns",
  "cl-discv5",
@@ -1756,6 +1794,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tonic",
+ "tower",
  "tree_hash",
 ]
 

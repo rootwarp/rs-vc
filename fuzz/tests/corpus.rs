@@ -5,9 +5,10 @@
 //! held to their pinned sha256 instead; a vector set that is there but does not load fails.
 
 use ethswarm_fuzz::seeds::{self, VECTOR_PREFIX};
-use ethswarm_fuzz::{run, TARGETS};
+use ethswarm_fuzz::{run, ROUTES, TARGETS};
+use p2p_wire::rpc::protocols::Protocol;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -403,6 +404,19 @@ fn every_target_has_the_required_malformed_seeds() {
             "{target}/too-many-empty-frames"
         );
     }
+}
+
+/// The requests gate: each route has a seed, and each protocol one with a whole answer.
+#[test]
+fn the_request_targets_have_a_seed_for_each_route_and_protocol() {
+    let committed = committed();
+    let selectors = |target: &str, mask: u8| -> BTreeSet<u8> {
+        let seeds = committed.iter().filter(|((t, _), _)| t == target);
+        seeds.map(|(_, bytes)| bytes[0] & mask).collect()
+    };
+    let up_to = |len: usize| (0..u8::try_from(len).unwrap()).collect::<BTreeSet<_>>();
+    assert_eq!(selectors("api_params", 0x1f), up_to(ROUTES.len()));
+    assert_eq!(selectors("responder", 0x0f), up_to(Protocol::ALL.len()));
 }
 
 #[test]

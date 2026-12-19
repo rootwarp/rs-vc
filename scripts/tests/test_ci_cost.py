@@ -268,7 +268,7 @@ PARALLEL = {
         for kind in ("run", "check")
         for gate in ("m2a-gate", "gate1", "gate2a", "gate2b")
     }
-    | {"scripts/tests/prefilter-gate.test.sh"},
+    | {"scripts/tests/prefilter-gate.test.sh", "scripts/tests/requests-gate.test.sh"},
 }
 
 

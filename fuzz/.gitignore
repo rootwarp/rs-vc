@@ -14,3 +14,6 @@ artifacts/*
 !artifacts/prefilter-gate.json
 !artifacts/prefilter-gate.log
 !artifacts/prefilter-coverage.txt
+!artifacts/requests-gate.json
+!artifacts/requests-gate.log
+!artifacts/requests-coverage.txt

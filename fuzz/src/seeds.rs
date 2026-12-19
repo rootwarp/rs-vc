@@ -11,8 +11,9 @@
 //! control targets get the same for the inbound requests, `rpc_chunk` for every protocol in both
 //! directions (the column protocols' sidecars of both forks, the payload envelopes and their
 //! requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a
-//! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`], and
-//! the gate-2b `column_contract` operation sequences in [`contract`].
+//! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`],
+//! the gate-2b `column_contract` operation sequences in [`contract`], the `responder` requests in
+//! [`responder`] and the `api_params` requests in [`params`].
 //!
 //! Everything here is deterministic, so `tests/corpus.rs` can check the committed corpus is
 //! exactly what this module builds.
@@ -20,7 +21,11 @@
 mod columns;
 mod contract;
 mod gossip;
+mod params;
 mod record;
+mod responder;
+
+pub use params::API_CASES;
 
 use crate::{E, GOODBYE_BIT, REQUEST_BIT, REQUEST_SELECTOR};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
@@ -111,6 +116,8 @@ pub fn all(vector_blocks: &[VectorBlock]) -> Vec<Seed> {
     record::all(&mut seeds);
     columns::all(&mut seeds);
     contract::all(&mut seeds);
+    responder::all(&mut seeds);
+    params::all(&mut seeds);
     seeds
 }
 

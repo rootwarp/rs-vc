@@ -11,6 +11,10 @@
 //! [`BlockRootsResponder`] `/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy`, and, given an
 //! envelope responder, `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy`.
 //! It answers each request with whatever its responder returns. Nothing here leaves the host.
+//!
+//! [`serve`] answers the raw bytes of one request over a fixture chain, with no connection.
+
+pub mod serve;
 
 use crate::behaviour::ReqRespSlot;
 use crate::m2a_session::PinnedPeer;

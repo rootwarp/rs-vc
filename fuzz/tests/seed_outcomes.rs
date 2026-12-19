@@ -6,8 +6,9 @@ use cl_p2p::rpc::codec::{read_response_chunks, ReadError, MAX_RESPONSE_BYTES};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
-    contexts, gossip_digests, gossip_prefilter, prefilter_message, rpc_chunk, split_message,
-    structured_record, topic_caps, E, PREFILTER_TOPICS, REQUEST_SELECTOR,
+    api_params, contexts, gossip_digests, gossip_prefilter, prefilter_message, responder,
+    rpc_chunk, split_message, structured_record, topic_caps, E, PREFILTER_TOPICS, REQUEST_SELECTOR,
+    ROUTES,
 };
 use futures::executor::block_on;
 use futures::io::Cursor;
@@ -20,7 +21,7 @@ use p2p_wire::gossip::{
 use p2p_wire::rpc::codec::{
     decode_request, decode_response_chunk, CodecError, MAX_EMPTY_FRAMES, MAX_FRAME_BODY_LEN,
 };
-use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk};
+use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -1461,4 +1462,71 @@ fn columns_by_root_req_seeds() {
         );
     }
     column_request_framing(target, protocol, false);
+}
+
+/// `responder`: what the fixture chain answers to each seed.
+#[test]
+fn responder_seeds() {
+    let refused = |code| (0, Some(code));
+    let invalid = refused(ResultCode::InvalidRequest);
+    let failed = refused(ResultCode::ServerError);
+    let outcome = |name: &str| {
+        let (_, chunks, error) = responder(&seed("responder", name)).expect("a selector byte");
+        (chunks, error)
+    };
+    for (name, want) in [
+        ("blocks-range-greedy", failed),
+        ("blocks-head-greedy", (4, None)),
+        ("blocks-root-greedy", failed),
+        ("envelopes-range-greedy", (2, None)),
+        ("envelopes-root-greedy", failed),
+        ("columns-range-greedy", failed),
+        ("columns-root-greedy", (3, None)),
+        ("status", (1, None)),
+        ("metadata", (1, None)),
+        ("ping", (1, None)),
+        ("goodbye", (1, None)),
+        ("blocks-range", (7, None)),
+        ("blocks-range-past-the-head", (3, None)),
+        ("blocks-range-step-0", invalid),
+        (
+            "blocks-range-below-the-floor",
+            refused(ResultCode::ResourceUnavailable),
+        ),
+        ("blocks-head", (4, None)),
+        ("blocks-root", (2, None)),
+        ("blocks-root-no-root", (0, None)),
+        ("envelopes-range", (5, None)),
+        ("envelopes-root", (2, None)),
+        ("columns-range", (4, None)),
+        ("columns-range-index-128", invalid),
+        ("columns-root", (3, None)),
+    ] {
+        assert_eq!(outcome(name), want, "{name}");
+        for kind in ["truncated", "trailing-byte"] {
+            let name = format!("{name}-{kind}");
+            if try_seed("responder", &name).is_some() {
+                assert_eq!(outcome(&name), invalid, "{name}");
+            }
+        }
+        let failing = format!("{name}-failing");
+        if try_seed("responder", &failing).is_some() {
+            assert_eq!(outcome(&failing), failed, "{name}");
+        }
+    }
+}
+
+/// `api_params`: the status of each seed, and a route for each path that cl-api lists.
+#[test]
+fn api_params_seeds() {
+    for (name, _, _, _, status) in seeds::API_CASES {
+        assert_eq!(
+            api_params(&seed("api_params", name)),
+            Some(*status),
+            "{name}"
+        );
+    }
+    for path in cl_api::routes::beacon::PATHS {
+        assert!(ROUTES.iter().any(|(route, _)| route == path), "{path}");
+    }
 }

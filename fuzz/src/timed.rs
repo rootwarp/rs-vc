@@ -15,7 +15,8 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 
-fn runtime() -> &'static Runtime {
+/// The runtime that every target with a timer shares.
+pub fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_current_thread()

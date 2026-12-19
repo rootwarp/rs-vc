@@ -36,13 +36,17 @@
 //! two column requests with their admission check and cl-chain's bounds), and gate 2b's
 //! [`column_contract`] (the `contract` module: cl-chain's storage contract, column store and
 //! column RPCs, driven with sequences of sidecars and
-//! requests).
+//! requests). The requests gate answers whole requests: [`responder()`] (a peer's req/resp request,
+//! through cl-p2p's responders) and [`api_params`] (the parameters of a Beacon API request, through
+//! cl-api's router).
 
 mod chunk;
 mod columns;
 mod contract;
 mod gossip;
+mod params;
 mod record;
+mod responder;
 pub mod seeds;
 mod timed;
 mod validate;
@@ -66,10 +70,12 @@ pub use gossip::{
     message_input, prefilter_beacon_block, prefilter_message, prefilter_topic, split_message,
     topic_caps, DIGEST_MASK, PREFILTER_TOPICS, SSZ_BIT,
 };
+pub use params::{api_params, api_selector, ACCEPTS, ROUTES};
 pub use record::{
     enr_fields, signed_record, structured_input, structured_record, RecordSpec, RecordValue,
     MAX_RECORD_LEN, STRUCTURED_BIT,
 };
+pub use responder::{responder, responder_selector, BACKENDS};
 
 use cl_p2p::rpc::codec::{read_response_chunks, ReadError, ReceivedChunk, RpcRequest};
 use consensus_types::envelope::EnvelopeKey;
@@ -92,9 +98,10 @@ pub type E = Mainnet;
 
 /// Every target, by name: the four of the m2a gate (`fuzz/run-m2a-gate.sh`), the four
 /// `fuzz/run-gate1.sh` adds to its three control targets, then the three of gate 2a
-/// (`fuzz/run-gate2a.sh`), the one of gate 2b (`fuzz/run-gate2b.sh`) and the nine of the prefilter
-/// gate (`fuzz/run-prefilter-gate.sh`): `prefilter_beacon_block` and [`PREFILTER_TOPICS`].
-pub const TARGETS: [&str; 21] = [
+/// (`fuzz/run-gate2a.sh`), the one of gate 2b (`fuzz/run-gate2b.sh`), the nine of the prefilter
+/// gate (`fuzz/run-prefilter-gate.sh`): `prefilter_beacon_block` and [`PREFILTER_TOPICS`], and the
+/// two of the requests gate (`fuzz/run-requests-gate.sh`).
+pub const TARGETS: [&str; 23] = [
     "status_v2",
     "metadata_v3",
     "ping_goodbye",
@@ -116,6 +123,8 @@ pub const TARGETS: [&str; 21] = [
     "prefilter_voluntary_exit",
     "prefilter_proposer_slashing",
     "prefilter_attester_slashing",
+    "responder",
+    "api_params",
 ];
 
 /// `ping_goodbye`: a first byte with this bit set selects a `Goodbye` request (the body a
@@ -152,6 +161,12 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "columns_by_root_req" => columns_by_root_req(data),
         "column_contract" => column_contract(data),
         "prefilter_beacon_block" => prefilter_beacon_block(data),
+        "responder" => {
+            responder(data);
+        }
+        "api_params" => {
+            api_params(data);
+        }
         _ => return prefilter_topic(name, data),
     }
     true

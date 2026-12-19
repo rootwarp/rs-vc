@@ -1545,8 +1545,9 @@ impl<E: EthSpec> Control<E> {
         }
     }
 
-    /// A connected peer, for tests of reports and of the list. `status` is judged when set.
-    #[cfg(test)]
+    /// A connected peer, for tests of reports and of the list and for [`Self::answer_offline`].
+    /// `status` is judged when set.
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn testing_connect(&mut self, peer: PeerId, status: Option<StatusV2>) {
         self.peers.insert(
             peer,
@@ -1586,6 +1587,124 @@ impl<E: EthSpec> Control<E> {
     #[cfg(feature = "testkit")]
     pub fn set_range_byte_cap(&mut self, cap: usize) {
         self.range_byte_cap = Some(cap);
+    }
+
+    /// Our answer to one `request` of a new `peer`, for `crate::testkit::serve`. Only a connection
+    /// makes a [`ResponseChannel`], so a test without one cannot call [`Self::on_request`]. This
+    /// picks the responder as that does, and has the same checks, tokens, slots and places. It does
+    /// not queue a column request, and it changes nothing about the peer: its Status is not judged,
+    /// and its Goodbye closes nothing.
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) async fn answer_offline(
+        &mut self,
+        peer: PeerId,
+        protocol: Protocol,
+        request: RpcRequest,
+    ) -> Option<Answer<E>> {
+        self.testing_connect(peer, None);
+        let request = match request {
+            RpcRequest::Valid(request) => request,
+            RpcRequest::Columns(columns) => Request::DataColumnsByRoot(columns.request),
+            RpcRequest::Blocks(blocks) => Request::BlocksByRoot(blocks.request),
+            RpcRequest::Range(range) => Request::BlocksByRange(range.request),
+            RpcRequest::Malformed(error) => {
+                let chunks = error_chunk(ResultCode::InvalidRequest, &error.to_string());
+                return Some(self.paced(peer, protocol, chunks));
+            }
+        };
+        let responder = match &request {
+            Request::Status(_) => {
+                let chunks = match self.cfg.status.status() {
+                    Some(ours) => success_chunk(Response::Status(ours)),
+                    None => error_chunk(ResultCode::ServerError, "status unavailable"),
+                };
+                return Some(self.paced(peer, protocol, chunks));
+            }
+            Request::MetaData => {
+                let chunks = success_chunk(Response::MetaData(self.local_metadata()));
+                return Some(self.paced(peer, protocol, chunks));
+            }
+            Request::Ping(_) => {
+                let ours = Ping(self.local_metadata().seq_number);
+                return Some(self.paced(peer, protocol, success_chunk(Response::Ping(ours))));
+            }
+            Request::Goodbye(Goodbye(reason)) => {
+                let chunks = success_chunk(Response::Goodbye(Goodbye(*reason)));
+                return Some(self.paced(peer, protocol, chunks));
+            }
+            Request::DataColumnsByRange(_) | Request::DataColumnsByRoot(_) => {
+                return self.columns_offline(peer, protocol, &request).await;
+            }
+            Request::BlocksByRange(_) => self.blocks_responder.clone()?,
+            Request::BlocksByHead(_) => Arc::clone(&self.head_responder),
+            Request::BlocksByRoot(_) => Arc::clone(&self.root_responder),
+            Request::EnvelopesByRange(_) => self.envelope_responder.clone()?,
+            Request::EnvelopesByRoot(_) => self.envelope_root_responder.clone()?,
+        };
+        self.answer_streamed(peer, protocol, request, &responder)
+    }
+
+    /// [`Self::answer_offline`] for a column request: [`Self::serve_columns`] and
+    /// [`Self::start_lookup`] without the queue between them.
+    #[cfg(any(test, feature = "testkit"))]
+    async fn columns_offline(
+        &self,
+        peer: PeerId,
+        protocol: Protocol,
+        request: &Request,
+    ) -> Option<Answer<E>> {
+        if column_request_error(request).is_some() {
+            let chunks = error_answer(ResultCode::InvalidRequest);
+            return Some(self.paced(peer, protocol, chunks));
+        }
+        if request.max_response_chunks() == 0 {
+            return Some(self.paced(peer, protocol, Vec::new()));
+        }
+        let source = self.cfg.columns.clone()?;
+        let requested = Requested::of(request)?;
+        let limits = &self.cfg.limits;
+        let deliverable = self
+            .limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .deliverable(peer, protocol, limits.column_answer_window, Instant::now());
+        let share = limits.column_answer_sidecars(protocol);
+        let booked = BookedChunks::book(
+            &self.limiter,
+            peer,
+            protocol,
+            column_tokens(request, &requested, share, deliverable),
+            Some(self.metrics.clone()),
+            limits.column_deadlines(),
+        )
+        .with_lookup_cost(lookup_cost(request));
+        tokio::time::sleep_until(booked.ready_at()).await;
+        let mut permit = self.places.try_take(peer, None)?;
+        let lookup = match request {
+            Request::DataColumnsByRange(range) => source.by_range(range),
+            Request::DataColumnsByRoot(roots) => source.by_root(roots),
+            _ => return None,
+        };
+        let budget = AnswerBudget {
+            max_sidecars: booked.tokens(),
+            max_bytes: limits.max_column_response_bytes,
+        };
+        let (chunks, bytes) = answer_columns(
+            lookup,
+            &requested,
+            &self.cfg.contexts,
+            budget,
+            &self.metrics,
+            &permit,
+            &booked,
+        )
+        .await;
+        permit.hold_bytes(bytes);
+        Some(Answer {
+            booked: Some(Box::new(booked)),
+            permit: Some(Box::new(permit)),
+            ..Answer::from(chunks)
+        })
     }
 
     /// The same behaviour, that also listens for BlocksByRange and serves it with `responder`'s

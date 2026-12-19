@@ -23,8 +23,11 @@
 # compressed data, the snappy length check and its refusal, and the decode. The refusal of the size
 # check is reported, not required: it needs over 12 MiB of data, past every -max_len.
 #
-# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter] [--out FILE]
-#   (default fuzz/artifacts/m2a-coverage.txt, or fuzz/artifacts/prefilter-coverage.txt)
+# With --gate requests, the entry of each req/resp handler, which responder must execute, and of each
+# parameter parser of cl-api, which api_params must execute.
+#
+# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests] [--out FILE]
+#   (default fuzz/artifacts/<gate>-coverage.txt)
 # Exit: 0 every required line ran, 1 one did not, 2 setup error (including an environment or
 # cargo config m2a_require_clean_env refuses).
 # Env: FUZZ_TOOLCHAIN, CARGO, RUSTC (see fuzz/m2a-common.sh). Works on bash 3.2.
@@ -34,10 +37,10 @@ set -euo pipefail
 
 gate=m2a
 out=""
-usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter] [--out FILE]"
+usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests] [--out FILE]"
 while (($#)); do
   case $1 in
-    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
+    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
     --out) (($# >= 2)) || { echo "$usage"; exit 2; }; out=$2; shift 2 ;;
     *) echo "$usage"; exit 2 ;;
   esac
@@ -75,6 +78,31 @@ if [[ $gate == prefilter ]]; then
     "snappy length check: declared length|$transform|if declared > cap {|0|all"
     "snappy length check: DeclaredTooLarge|$transform|return Err(TransformError::DeclaredTooLarge { declared, cap });|0|all"
     "bounded decode|crates/bn/p2p-wire/src/gossip/prefilter.rs|Ok(match decode_for::<E>(|0|all"
+  )
+fi
+
+if [[ $gate == requests ]]; then
+  p2p=crates/bn/cl-p2p/src
+  api=crates/bn/cl-api/src
+  CHECKS=(
+    "Status handler|$p2p/rpc/inbound.rs|let chunks = match self.cfg.status.status() {|0|responder"
+    "MetaData handler|$p2p/rpc/inbound.rs|let chunks = success_chunk(Response::MetaData(self.local_metadata()));|0|responder"
+    "Ping handler|$p2p/rpc/inbound.rs|let ours = Ping(self.local_metadata().seq_number);|0|responder"
+    "Goodbye handler|$p2p/rpc/inbound.rs|let chunks = success_chunk(Response::Goodbye(Goodbye(*reason)));|0|responder"
+    "BlocksByRange handler|$p2p/rpc/blocks.rs|let Request::BlocksByRange(range) = request else {|0|responder"
+    "BlocksByHead handler|$p2p/rpc/blocks_head.rs|let Request::BlocksByHead(head) = request else {|0|responder"
+    "BlocksByRoot handler|$p2p/rpc/blocks_root.rs|let Request::BlocksByRoot(roots) = request else {|0|responder"
+    "EnvelopesByRange handler|$p2p/rpc/envelopes_range.rs|let Request::EnvelopesByRange(range) = request else {|0|responder"
+    "EnvelopesByRoot handler|$p2p/rpc/envelopes_root.rs|let Request::EnvelopesByRoot(roots) = request else {|0|responder"
+    "DataColumnsByRange lookup|$p2p/testkit/serve.rs|fn by_range(&self, request: &DataColumnsByRangeV1Request) -> ColumnLookup {|1|responder"
+    "DataColumnsByRoot lookup|$p2p/testkit/serve.rs|fn by_root(&self, request: &DataColumnsByRootV1Request) -> ColumnLookup {|1|responder"
+    "DataColumns answer check|$p2p/rpc/columns.rs|let mut outgoing: Vec<Outgoing<E>> = Vec::with_capacity(sidecars.len());|0|responder"
+    "malformed request|$p2p/rpc/inbound.rs|let chunks = error_chunk(ResultCode::InvalidRequest, &error.to_string());|0|responder"
+    "block and state IDs|$api/routes/beacon/id.rs|fn parse_id(raw: &str, kind: &str) -> Result<BlockId, ApiError> {|1|api_params"
+    "headers query|$api/routes/beacon/mod.rs|let mut parent = None;|0|api_params"
+    "validator IDs|$api/routes/beacon/states.rs|fn parse_validator_id(raw: &str) -> Result<ValidatorKey, ApiError> {|1|api_params"
+    "syncing_status|$api/routes/node.rs|let pairs = form_urlencoded::parse(query.unwrap_or_default().as_bytes());|0|api_params"
+    "event topics|$api/sse.rs|let pairs = form_urlencoded::parse(query.unwrap_or_default().as_bytes());|0|api_params"
   )
 fi
 

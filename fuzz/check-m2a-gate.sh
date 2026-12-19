@@ -6,7 +6,8 @@
 # targets and key, and "gate": "gate2a-fuzz"; with --gate gate2b (fuzz/check-gate2b.sh) a
 # gate-2b file (fuzz/run-gate2b.sh), over gate 2b's target and key, and "gate": "gate2b-fuzz"; with
 # --gate prefilter (fuzz/check-prefilter-gate.sh) a file of fuzz/run-prefilter-gate.sh, and
-# "gate": "prefilter-fuzz".
+# "gate": "prefilter-fuzz"; with --gate requests (fuzz/check-requests-gate.sh) a file of
+# fuzz/run-requests-gate.sh, and "gate": "requests-fuzz".
 #
 # The gate holds when the file is of this gate and lists exactly its targets (m2a: status_v2,
 # metadata_v3, ping_goodbye, blocks_by_range_resp), each run to completion for >= 3600 s with
@@ -42,9 +43,9 @@
 # must be a regular file of at most 1 MiB (GATE_MAX_BYTES, the binary's bound): a FIFO is
 # refused, not waited on, and at most 1 MiB + 1 byte is copied.
 #
-# Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] <gate.json>...   verify the gate files
-#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] --print-key        print this tree's decoder key
-#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] --print-expected   print every value a gate file
+# Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests] <gate.json>...   verify the gate files
+#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests] --print-key        print this tree's decoder key
+#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests] --print-expected   print every value a gate file
 #                                                                     must hold
 # Exit: 0 valid, 1 invalid, stale or over the size bound, 2 usage error, a file that cannot be
 # opened or is not a regular file, or the key cannot be computed. With several files: the highest
@@ -61,7 +62,7 @@ set -euo pipefail
 GATE_MAX_BYTES=1048576
 
 usage() {
-  echo "Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] <gate.json>... | --print-key | --print-expected"
+  echo "Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests] <gate.json>... | --print-key | --print-expected"
   exit 2
 }
 
@@ -82,7 +83,7 @@ expected_json() {
 }
 
 if (($# >= 3)) && [[ $1 == --gate ]]; then
-  gate_select "$2" || { echo "ERROR: --gate wants prefilter, m2a, gate1, gate2a or gate2b, not '$2'"; usage; }
+  gate_select "$2" || { echo "ERROR: --gate wants requests, prefilter, m2a, gate1, gate2a or gate2b, not '$2'"; usage; }
   shift 2
 fi
 (($# >= 1)) || usage

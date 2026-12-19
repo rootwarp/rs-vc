@@ -29,6 +29,7 @@ use p2p_wire::rpc::protocols::Protocol;
 ///
 /// The other seven bits select the protocol, so [`Protocol::ALL`] can grow to 128 protocols.
 pub const REQUEST_SELECTOR: u8 = 0x80;
+const _: () = assert!(Protocol::ALL.len() <= REQUEST_SELECTOR as usize);
 
 /// `rpc_chunk`: see the module docs. Returns the protocol that the first byte selects, and
 /// whether its decoder accepted the rest; `None` for an empty input.
