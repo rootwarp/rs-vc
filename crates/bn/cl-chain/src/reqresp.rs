@@ -186,6 +186,10 @@ pub const DEFAULT_MAX_RESPONSE_SIDECARS: usize = 756;
 /// overloaded here.
 pub const DEFAULT_MAX_READS: usize = 8;
 
+/// Payload envelope answers at once: 4, as in cl-store. Each holds its place until its stream ends
+/// ([`ipc::answer::bounded`]), and at most 10 MiB, the size of the largest envelope.
+pub const MAX_ENVELOPE_ANSWERS: usize = 4;
+
 /// How long one read may run \[est\]: 2 s, cl-p2p's `COLUMN_LOOKUP_TIMEOUT`, after which the
 /// caller has given up.
 pub const READ_DEADLINE: Duration = Duration::from_secs(2);
@@ -1004,6 +1008,8 @@ pub struct ReqRespServer {
     status: Option<Arc<dyn ChainStatus>>,
     blocks: Option<Arc<dyn BlockStore>>,
     envelopes: Option<(Arc<dyn BlockStore>, ChainViews)>,
+    /// The places of the envelope answers ([`MAX_ENVELOPE_ANSWERS`]).
+    answers: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for ReqRespServer {
@@ -1034,6 +1040,7 @@ impl ReqRespServer {
             status: None,
             blocks: None,
             envelopes: None,
+            answers: Arc::new(Semaphore::new(MAX_ENVELOPE_ANSWERS)),
         }
     }
 
@@ -1085,7 +1092,8 @@ impl ReqRespServer {
         Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
     }
 
-    /// [`Self::stream`] with a last body.
+    /// [`Self::stream`] with a last body, under one of the [`MAX_ENVELOPE_ANSWERS`] places until the
+    /// stream ends.
     async fn closed_stream<R, B>(
         &self,
         hello: Option<&common::Hello>,
@@ -1096,8 +1104,16 @@ impl ReqRespServer {
         R: OutFrame<Body = B> + Send + 'static,
         B: Send + 'static,
     {
+        let place = Arc::clone(&self.answers).try_acquire_owned().ok();
+        let full = place.is_none();
+        let read = move |by| {
+            if full {
+                return Err(Refusal::Overloaded);
+            }
+            read(by)
+        };
         let frames = self.frames(hello, read, body).await?;
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        Ok(Response::new(ipc::answer::bounded(frames, place)))
     }
 
     /// The frames of an answer: our hello, a body for each envelope, then the last one that `read`

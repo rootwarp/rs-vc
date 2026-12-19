@@ -6,13 +6,14 @@ use crate::core::Head;
 use crate::persist::durable::PayloadStatus;
 use crate::persist::envelopes::envelope_of;
 use crate::reqresp::tests::by_range::{digest, link, schedule, server};
-use crate::reqresp::DEFAULT_MAX_READS;
+use crate::reqresp::{DEFAULT_MAX_READS, MAX_ENVELOPE_ANSWERS};
 use consensus_types::common::Fork;
 use consensus_types::gloas::Checkpoint;
 use consensus_types::{forked, Minimal};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::chain::req_resp_service_server::ReqRespService;
 use ethswarm_proto::common::{ErrorCode, PayloadType};
+use ipc::stub::StubStream;
 use p2p_wire::testkit::{fulu_block, gloas_block};
 use ssz::Encode;
 use std::sync::Arc;
@@ -348,4 +349,45 @@ async fn the_calls_stream_the_envelopes_and_close_with_the_next_one() {
         next_index
     );
     assert_eq!(got, (vec![], None, Some(ErrorCode::Invalid as i32)));
+}
+
+/// An answer that is open holds its place, and a call past the last place is refused with no read.
+#[tokio::test]
+async fn an_open_envelope_answer_holds_its_place() {
+    let chain = Chain::new(None, 0);
+    let (_dir, server) = server(None, DEFAULT_MAX_READS);
+    let (_views, watched) = watch::channel(None);
+    let server = server.serving_envelopes(Arc::clone(&chain.env) as Arc<dyn BlockStore>, watched);
+    let ask = || async {
+        let request = pb::PayloadEnvelopesByRootRequest {
+            roots: vec![chain.root(38).to_vec()],
+            hello: Some(link().local()),
+        };
+        let answer = server.payload_envelopes_by_root(Request::new(request));
+        answer.await.unwrap()
+    };
+    let mut open = Vec::new();
+    for _ in 0..MAX_ENVELOPE_ANSWERS {
+        open.push(ask().await);
+    }
+    type Answer = tonic::Response<StubStream<pb::PayloadEnvelopesByRootResponse>>;
+    let read = |answer: Answer| async {
+        frames!(
+            chain,
+            answer,
+            payload_envelopes_by_root_response,
+            next_index
+        )
+    };
+    let refused = (vec![], None, Some(ErrorCode::Overloaded as i32));
+    assert_eq!(read(ask().await).await, refused);
+    open.pop();
+    let served = (vec![38], Some(1), None);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while read(ask().await).await != served {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the place of the closed answer");
 }

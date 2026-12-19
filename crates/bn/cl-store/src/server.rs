@@ -61,7 +61,8 @@
 //! - `GetEnvelopesByRange` and `GetEnvelopesByRoot` serve the payload envelopes of finalized blocks
 //!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
 //!   envelope). Their last body says where the next call goes on. A range ends before a block whose
-//!   payload is on the chain and whose envelope is not stored.
+//!   payload is on the chain and whose envelope is not stored. At most [`MAX_ENVELOPE_READS`] of
+//!   these answers are open at once; a call past them is `UNAVAILABLE`, unread.
 //! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
 //!   and answer `UNIMPLEMENTED`.
 //! - The method ACL is [`store_acl`]. [`crate::service::serve`] is the one way to serve a
@@ -83,6 +84,7 @@ use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::store as pb;
 use ipc::{
     acl::{AclError, AclTables, MethodAcl},
+    answer::bounded,
     error::wire_error,
     frame::OutFrame,
     hello::stream_hello,
@@ -95,7 +97,7 @@ use pb::{
 };
 use prost::Message;
 use svc_runtime::Services;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -188,6 +190,11 @@ pub const MAX_HEAD_STREAMS: usize = 32;
 /// `UNAVAILABLE` before any read.
 pub const MAX_COLUMN_READS: usize = 8;
 
+/// Envelope answers at once: 4. Each holds its place until its stream ends, by
+/// [`ipc::answer::ANSWER_TIMEOUT`] at the latest, and at most 10 MiB, the size of the largest
+/// envelope: 40 MiB in all. A call past them is `UNAVAILABLE` before any read.
+pub const MAX_ENVELOPE_READS: usize = 4;
+
 /// State reads at once. A Hoodi `BeaconState` is about 234 MB. cl-store's `MemoryMax` is 512M.
 /// Two of those copies fit (468 MB). Three do not (702 MB). A call past the two is
 /// `UNAVAILABLE` before any read.
@@ -241,6 +248,8 @@ pub struct StoreServer {
     head_streams: Arc<Semaphore>,
     /// Column range reads in flight ([`MAX_COLUMN_READS`]).
     column_reads: Arc<Semaphore>,
+    /// Envelope answers that are open ([`MAX_ENVELOPE_READS`]).
+    envelope_reads: Arc<Semaphore>,
     /// State reads in flight ([`MAX_STATE_READS`]).
     state_reads: Arc<Semaphore>,
     /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
@@ -268,6 +277,7 @@ impl StoreServer {
             walk: HEAD_WALK_TIMEOUT,
             head_streams: Arc::new(Semaphore::new(MAX_HEAD_STREAMS)),
             column_reads: Arc::new(Semaphore::new(MAX_COLUMN_READS)),
+            envelope_reads: Arc::new(Semaphore::new(MAX_ENVELOPE_READS)),
             state_reads: Arc::new(Semaphore::new(MAX_STATE_READS)),
             columns: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -396,6 +406,13 @@ impl StoreServer {
             trace_id: Vec::new(),
             seq,
         })
+    }
+
+    /// A place for one envelope answer.
+    fn envelope_place(&self) -> Result<OwnedSemaphorePermit, Status> {
+        Arc::clone(&self.envelope_reads)
+            .try_acquire_owned()
+            .map_err(|_| status(ReadError::Unavailable))
     }
 
     /// `block` as an envelope at `seq` (0 in a unary response), with its slot's fork digest.
@@ -1239,6 +1256,7 @@ impl StoreService for Rpc {
         if req.count > MAX_BLOCKS {
             return Err(invalid("count is at most 128"));
         }
+        let place = self.envelope_place()?;
         let gloas_from = self
             .link
             .schedule()
@@ -1264,7 +1282,7 @@ impl StoreService for Rpc {
             ..Default::default()
         };
         frames.push(Ok(pb::GetEnvelopesByRangeResponse::body(last)));
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        Ok(Response::new(bounded(frames, place)))
     }
 
     async fn get_envelopes_by_root(
@@ -1283,6 +1301,7 @@ impl StoreService for Rpc {
             .iter()
             .map(|root| root_of(root))
             .collect::<Result<Vec<_>, _>>()?;
+        let place = self.envelope_place()?;
         let read = self
             .blocking(move |r, d| r.envelopes_by_root(&roots, d))
             .await?;
@@ -1302,7 +1321,7 @@ impl StoreService for Rpc {
             ..Default::default()
         };
         frames.push(Ok(pb::GetEnvelopesByRootResponse::body(last)));
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        Ok(Response::new(bounded(frames, place)))
     }
 }
 
@@ -1626,6 +1645,39 @@ mod tests {
         let mut unstamped = client(server(&empty)).await;
         let err = unstamped.get_envelopes_by_range(by_range(1)).await;
         assert_eq!(err.unwrap_err().code(), ErrorCode::ResourceUnavailable);
+    }
+
+    /// An answer holds its place until the client drops the stream. A call past the cap is
+    /// UNAVAILABLE.
+    #[tokio::test]
+    async fn an_open_envelope_answer_holds_its_place() {
+        let store = Store::new();
+        let blocks = chain(2);
+        let all: Vec<&[u8]> = blocks.iter().map(|b| b.ssz.as_slice()).collect();
+        store.import(&all, stamp_of(1, &blocks[1], &blocks[1]));
+        let rpc = Rpc(server(&store));
+        let ask = || async {
+            let (_, hello) = stream_hello(&rpc.link.local()).unwrap();
+            let request = pb::GetEnvelopesByRootRequest {
+                roots: Vec::new(),
+                hello: Some(hello),
+            };
+            rpc.get_envelopes_by_root(Request::new(request)).await
+        };
+        let mut open = Vec::new();
+        for _ in 0..MAX_ENVELOPE_READS {
+            open.push(ask().await.expect("a place").into_inner());
+        }
+        let refused = ask().await.err().expect("no place");
+        assert_eq!(refused.code(), Code::Unavailable);
+        open.pop();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while ask().await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the place of the closed answer");
     }
 
     /// `GetBlocksByHead`: newest first along the parents, every body stamped with the stamp of
