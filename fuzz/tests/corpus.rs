@@ -215,11 +215,39 @@ fn every_target_has_the_required_malformed_seeds() {
     for prefix in ["status-", "metadata-", "ping-", "goodbye-"] {
         chunks("rpc_chunk", prefix);
     }
-    for prefix in ["status-", "ping-", "goodbye-", "blocks-", "blocks-head-"] {
+    for prefix in [
+        "status-",
+        "ping-",
+        "goodbye-",
+        "blocks-",
+        "blocks-head-",
+        "envelopes-range-",
+    ] {
         requests("rpc_chunk", prefix);
     }
-    // BeaconBlocksByRange and BeaconBlocksByHead (selector 7) alike.
-    for prefix in ["blocks-", "blocks-head-"] {
+    // A list of roots can be empty, so no prefix is under its bound.
+    for prefix in ["blocks-root-", "envelopes-root-"] {
+        for name in REQUEST_SEEDS
+            .into_iter()
+            .filter(|name| *name != "prefix-under-type-bound")
+            .chain(["no-root", "roots-at-the-limit", "roots-past-the-limit"])
+        {
+            let name = format!("{prefix}request-{name}");
+            assert!(has("rpc_chunk", &name), "rpc_chunk/{name}");
+        }
+    }
+    for prefix in ["envelopes-range-", "envelopes-root-"] {
+        for name in CHUNK_SEEDS
+            .into_iter()
+            .map(|name| if name == "valid" { "gloas-valid" } else { name })
+            .chain(["fulu-digest", "unknown-context-digest", "context-cut-short"])
+        {
+            let name = format!("{prefix}{name}");
+            assert!(has("rpc_chunk", &name), "rpc_chunk/{name}");
+        }
+    }
+    // The three block protocols alike.
+    for prefix in ["blocks-", "blocks-head-", "blocks-root-"] {
         for name in CHUNK_SEEDS {
             let name = if name == "valid" { "gloas-valid" } else { name };
             assert!(

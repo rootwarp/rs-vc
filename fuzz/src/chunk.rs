@@ -1,7 +1,7 @@
 //! `rpc_chunk`: one req/resp chunk of any protocol through `p2p-wire`'s stateless decoders, and
 //! the incremental scanners a transport drives on the same bytes.
 //!
-//! The first byte selects the protocol (its low three bits, an index into [`Protocol::ALL`]
+//! The first byte selects the protocol (its low seven bits, an index into [`Protocol::ALL`]
 //! modulo its length) and, with [`REQUEST_SELECTOR`], a request payload instead of a response
 //! chunk. The rest is the chunk:
 //!
@@ -26,40 +26,44 @@ use p2p_wire::rpc::codec::{
 use p2p_wire::rpc::protocols::Protocol;
 
 /// The selector bit that makes the rest a request payload instead of a response chunk.
-pub const REQUEST_SELECTOR: u8 = 0x08;
+///
+/// The other seven bits select the protocol, so [`Protocol::ALL`] can grow to 128 protocols.
+pub const REQUEST_SELECTOR: u8 = 0x80;
 
-/// The protocol selector of the first byte.
-const PROTOCOL_MASK: u8 = 0x07;
-
-/// `rpc_chunk`: see the module docs.
-pub fn rpc_chunk(data: &[u8]) {
-    let Some((&selector, rest)) = data.split_first() else {
-        return;
-    };
-    let protocol = Protocol::ALL[usize::from(selector & PROTOCOL_MASK) % Protocol::ALL.len()];
-    if selector & REQUEST_SELECTOR != 0 {
-        request_payload(protocol, rest);
+/// `rpc_chunk`: see the module docs. Returns the protocol that the first byte selects, and
+/// whether its decoder accepted the rest; `None` for an empty input.
+pub fn rpc_chunk(data: &[u8]) -> Option<(Protocol, bool)> {
+    let (&selector, rest) = data.split_first()?;
+    let index = usize::from(selector & !REQUEST_SELECTOR) % Protocol::ALL.len();
+    let protocol = Protocol::ALL[index];
+    let accepted = if selector & REQUEST_SELECTOR != 0 {
+        request_payload(protocol, rest)
     } else {
-        response_chunk(protocol, rest);
-    }
+        response_chunk(protocol, rest)
+    };
+    Some((protocol, accepted))
 }
 
-fn response_chunk(protocol: Protocol, wire: &[u8]) {
+/// Whether the decoder accepts `wire` as a response chunk of `protocol`.
+fn response_chunk(protocol: Protocol, wire: &[u8]) -> bool {
     let mut scanner = ResponseChunkScanner::<E>::new(protocol, contexts());
     let fed = feed(wire, |buf| scanner.scan(buf));
     let whole = scan_response_chunk::<E>(wire, protocol, contexts());
     agree(&fed, wire.len(), &whole);
-    if let Ok(chunk) = decode_response_chunk::<E>(wire, protocol, contexts()) {
-        assert_eq!(
-            whole,
-            Ok(Scan::Complete { len: wire.len() }),
-            "an accepted chunk does not scan as complete at its length"
-        );
-        check_chunk(wire, protocol, &chunk);
-    }
+    let Ok(chunk) = decode_response_chunk::<E>(wire, protocol, contexts()) else {
+        return false;
+    };
+    assert_eq!(
+        whole,
+        Ok(Scan::Complete { len: wire.len() }),
+        "an accepted chunk does not scan as complete at its length"
+    );
+    check_chunk(wire, protocol, &chunk);
+    true
 }
 
-fn request_payload(protocol: Protocol, wire: &[u8]) {
+/// Whether the decoder accepts `wire` as a request payload of `protocol`.
+fn request_payload(protocol: Protocol, wire: &[u8]) -> bool {
     let decoded = decode_request(protocol, wire);
     let Some(bounds) = protocol.request_bounds() else {
         // `GetMetaData`: no payload at all.
@@ -68,30 +72,32 @@ fn request_payload(protocol: Protocol, wire: &[u8]) {
             wire.is_empty(),
             "an empty request: {decoded:?}"
         );
-        return;
+        return decoded.is_ok();
     };
     let mut scanner = ChunkScanner::with_bounds(bounds);
     let fed = feed(wire, |buf| scanner.scan(buf));
     let whole = ChunkScanner::with_bounds(bounds).scan(wire);
     agree(&fed, wire.len(), &whole);
-    if let Ok(request) = decoded {
-        assert_eq!(
-            request.protocol(),
-            protocol,
-            "a request of another protocol"
-        );
-        assert_eq!(
-            whole,
-            Ok(Scan::Complete { len: wire.len() }),
-            "an accepted request does not scan as complete at its length"
-        );
-        let ssz = decode_chunk(wire, bounds.max)
-            .expect("an accepted request's payload decodes on its own");
-        assert!(
-            request.ssz_body() == Some(ssz),
-            "the request re-encodes to other SSZ bytes"
-        );
-    }
+    let Ok(request) = decoded else {
+        return false;
+    };
+    assert_eq!(
+        request.protocol(),
+        protocol,
+        "a request of another protocol"
+    );
+    assert_eq!(
+        whole,
+        Ok(Scan::Complete { len: wire.len() }),
+        "an accepted request does not scan as complete at its length"
+    );
+    let ssz =
+        decode_chunk(wire, bounds.max).expect("an accepted request's payload decodes on its own");
+    assert!(
+        request.ssz_body() == Some(ssz),
+        "the request re-encodes to other SSZ bytes"
+    );
+    true
 }
 
 /// How a scanner fed as a transport feeds it stopped.

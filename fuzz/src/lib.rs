@@ -72,16 +72,18 @@ pub use record::{
 };
 
 use cl_p2p::rpc::codec::{read_response_chunks, ReadError, ReceivedChunk, RpcRequest};
-use consensus_types::Mainnet;
+use consensus_types::envelope::EnvelopeKey;
+use consensus_types::gloas::SignedExecutionPayloadEnvelope;
+use consensus_types::{ForkName, Mainnet};
 use futures::executor::block_on;
 use futures::io::Cursor;
 use p2p_wire::rpc::codec::{
     decode_chunk, decode_chunk_within, decode_request, decode_response_chunk, scan_response_chunk,
     ContextTable, Scan, CONTEXT_BYTES_LEN,
 };
-use p2p_wire::rpc::messages::{BlocksByRangeV2Request, ForkDigest, Ping};
+use p2p_wire::rpc::messages::{BlocksByRangeV2Request, EnvelopeSsz, ForkDigest, Ping};
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
-use ssz::Encode;
+use ssz::{Decode, Encode};
 use std::io;
 use std::sync::OnceLock;
 
@@ -139,7 +141,9 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "blocks_by_range_resp" => {
             blocks_by_range_resp(data);
         }
-        "rpc_chunk" => rpc_chunk(data),
+        "rpc_chunk" => {
+            rpc_chunk(data);
+        }
         "gossip_transform" => gossip_transform(data),
         "message_id" => message_id(data),
         "enr_fields" => enr_fields(data),
@@ -447,6 +451,14 @@ pub(crate) fn check_chunk_in(
                     );
                     sidecar.as_ssz_bytes()
                 }
+                (p, Response::Envelope(envelope)) if p.is_envelopes() => {
+                    assert_eq!(
+                        contexts.fork(&digest(chunk)),
+                        Some(ForkName::Gloas),
+                        "an envelope in a fork without envelopes"
+                    );
+                    reencoded_envelope(envelope)
+                }
                 (protocol, response) => panic!("a {protocol} chunk decoded to {response:?}"),
             }
         }
@@ -455,4 +467,24 @@ pub(crate) fn check_chunk_in(
         reencoded == ssz,
         "decoded value re-encodes to other SSZ bytes"
     );
+}
+
+/// The SSZ of the envelope that `read`'s bytes decode to. The chunk decoder only checks an
+/// envelope in place, so this holds that check to the full decoder: the bytes decode, and the
+/// fields that the check read are the decoded ones.
+fn reencoded_envelope(read: &EnvelopeSsz) -> Vec<u8> {
+    let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(read.as_bytes())
+        .expect("an envelope that passed the in-place check decodes");
+    let message = &envelope.message;
+    assert_eq!(
+        *read.key(),
+        EnvelopeKey {
+            beacon_block_root: message.beacon_block_root,
+            slot: message.payload.slot_number,
+            parent_hash: message.payload.parent_hash,
+            block_hash: message.payload.block_hash,
+        },
+        "the in-place check read other fields than the decoder"
+    );
+    envelope.as_ssz_bytes()
 }

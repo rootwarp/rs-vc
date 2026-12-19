@@ -6,8 +6,8 @@ use cl_p2p::rpc::codec::{read_response_chunks, ReadError, MAX_RESPONSE_BYTES};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
-    contexts, gossip_digests, gossip_prefilter, prefilter_message, split_message,
-    structured_record, topic_caps, E, PREFILTER_TOPICS,
+    contexts, gossip_digests, gossip_prefilter, prefilter_message, rpc_chunk, split_message,
+    structured_record, topic_caps, E, PREFILTER_TOPICS, REQUEST_SELECTOR,
 };
 use futures::executor::block_on;
 use futures::io::Cursor;
@@ -21,6 +21,7 @@ use p2p_wire::rpc::codec::{
     decode_request, decode_response_chunk, CodecError, MAX_EMPTY_FRAMES, MAX_FRAME_BODY_LEN,
 };
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// What a seed's decode error must look like.
@@ -203,6 +204,13 @@ fn request_seeds() {
     check_requests(Protocol::BlocksByHeadV1, "rpc_chunk", head, |n| {
         body("rpc_chunk", &format!("blocks-head-request-{n}"))
     });
+    let range = Request::EnvelopesByRange(p2p_wire::rpc::messages::EnvelopesByRangeV1Request {
+        start_slot: 64,
+        count: 32,
+    });
+    check_requests(Protocol::EnvelopesByRangeV1, "rpc_chunk", range, |n| {
+        body("rpc_chunk", &format!("envelopes-range-request-{n}"))
+    });
     for (target, prefix) in [("metadata_v3", ""), ("rpc_chunk", "metadata-")] {
         let decode = |name: &str| {
             decode_request(
@@ -221,10 +229,11 @@ fn request_seeds() {
 
 #[test]
 fn rpc_chunk_block_and_goodbye_seeds() {
-    // BeaconBlocksByRange, and BeaconBlocksByHead (selector 7) with the same block chunks.
+    // The three block protocols have the same block chunks.
     for (protocol, prefix) in [
         (Protocol::BlocksByRangeV2, "blocks-"),
         (Protocol::BlocksByHeadV1, "blocks-head-"),
+        (Protocol::BlocksByRootV2, "blocks-root-"),
     ] {
         let block = |name: &str| {
             decode_response_chunk::<E>(
@@ -308,10 +317,157 @@ fn rpc_chunk_block_and_goodbye_seeds() {
         Ok(ResponseChunk::Error { .. })
     ));
     // The selector names the protocol and the direction.
-    assert_eq!(seed("rpc_chunk", "blocks-gloas-valid")[0], 3);
-    assert_eq!(seed("rpc_chunk", "blocks-head-gloas-valid")[0], 7);
-    assert_eq!(seed("rpc_chunk", "blocks-head-request-valid")[0], 7 | 8);
-    assert_eq!(seed("rpc_chunk", "goodbye-request-valid")[0], 4 | 8);
+    for (name, selector) in [
+        ("blocks-gloas-valid", 3),
+        ("goodbye-request-valid", 0x84),
+        ("blocks-head-gloas-valid", 7),
+        ("blocks-head-request-valid", 0x87),
+        ("blocks-root-gloas-valid", 8),
+        ("blocks-root-request-valid", 0x88),
+        ("envelopes-range-gloas-valid", 9),
+        ("envelopes-range-request-valid", 0x89),
+        ("envelopes-root-gloas-valid", 10),
+        ("envelopes-root-request-valid", 0x8a),
+    ] {
+        assert_eq!(seed("rpc_chunk", name)[0], selector, "{name}");
+    }
+}
+
+/// `rpc_chunk` reaches every protocol in both directions: some selector picks it, and it has a
+/// response seed and a request seed that its decoder accepts.
+#[test]
+fn rpc_chunk_reaches_every_protocol() {
+    let picked = |selectors: std::ops::RangeInclusive<u8>| -> HashSet<Protocol> {
+        selectors
+            .map(|s| rpc_chunk(&[s]).expect("a selector").0)
+            .collect()
+    };
+    let all = HashSet::from(Protocol::ALL);
+    assert_eq!(picked(0..=REQUEST_SELECTOR - 1), all, "responses");
+    assert_eq!(picked(REQUEST_SELECTOR..=u8::MAX), all, "requests");
+    assert_eq!(rpc_chunk(&[]), None);
+
+    for protocol in Protocol::ALL {
+        let (response, request) = match protocol {
+            Protocol::StatusV2 => ("status-valid", "status-request-valid"),
+            Protocol::MetaDataV3 => ("metadata-valid", "metadata-request-empty"),
+            Protocol::PingV1 => ("ping-valid", "ping-request-valid"),
+            Protocol::BlocksByRangeV2 => ("blocks-gloas-valid", "blocks-request-valid"),
+            Protocol::GoodbyeV1 => ("goodbye-valid", "goodbye-request-valid"),
+            Protocol::DataColumnsByRangeV1 => {
+                ("columns-range-gloas-valid", "columns-range-request-valid")
+            }
+            Protocol::DataColumnsByRootV1 => {
+                ("columns-root-gloas-valid", "columns-root-request-valid")
+            }
+            Protocol::BlocksByHeadV1 => ("blocks-head-gloas-valid", "blocks-head-request-valid"),
+            Protocol::BlocksByRootV2 => ("blocks-root-gloas-valid", "blocks-root-request-valid"),
+            Protocol::EnvelopesByRangeV1 => (
+                "envelopes-range-gloas-valid",
+                "envelopes-range-request-valid",
+            ),
+            Protocol::EnvelopesByRootV1 => {
+                ("envelopes-root-gloas-valid", "envelopes-root-request-valid")
+            }
+        };
+        for name in [response, request] {
+            let got = rpc_chunk(&seed("rpc_chunk", name));
+            assert_eq!(got, Some((protocol, true)), "{name}");
+        }
+    }
+}
+
+/// The requests that are a list of block roots.
+#[test]
+fn rpc_chunk_root_request_seeds() {
+    for (protocol, prefix) in [
+        (Protocol::BlocksByRootV2, "blocks-root-"),
+        (Protocol::EnvelopesByRootV1, "envelopes-root-"),
+    ] {
+        let decode = |name: &str| {
+            decode_request(
+                protocol,
+                &body("rpc_chunk", &format!("{prefix}request-{name}")),
+            )
+        };
+        for (name, roots) in [("valid", 2), ("no-root", 0), ("roots-at-the-limit", 128)] {
+            let got = match decode(name) {
+                Ok(Request::BlocksByRoot(r)) => r.0.len(),
+                Ok(Request::EnvelopesByRoot(r)) => r.0.len(),
+                other => panic!("{prefix}{name}: {other:?}"),
+            };
+            assert_eq!(got, roots, "{prefix}{name}");
+        }
+        assert!(
+            matches!(
+                decode("roots-past-the-limit"),
+                Err(CodecError::PayloadTooLarge { .. })
+            ),
+            "{protocol}"
+        );
+        assert!(
+            matches!(decode("half-a-root"), Err(CodecError::Decode(_))),
+            "{protocol}"
+        );
+        for (name, want) in request_cases() {
+            // A list of roots can be empty, so no prefix is under its bound.
+            if name != "prefix-under-type-bound" {
+                let err = decode(name).unwrap_err();
+                assert!(want(&err), "{prefix}{name}: {err:?}");
+            }
+        }
+    }
+}
+
+/// The envelope protocols' seeds reach the in-place envelope check and each refusal before it.
+#[test]
+fn rpc_chunk_envelope_seeds() {
+    for (protocol, prefix) in [
+        (Protocol::EnvelopesByRangeV1, "envelopes-range-"),
+        (Protocol::EnvelopesByRootV1, "envelopes-root-"),
+    ] {
+        let chunk = |name: &str| {
+            decode_response_chunk::<E>(
+                &body("rpc_chunk", &format!("{prefix}{name}")),
+                protocol,
+                contexts(),
+            )
+        };
+        for (name, slot) in [("gloas-valid", 3), ("gloas-no-transactions-valid", 4)] {
+            match chunk(name) {
+                Ok(ResponseChunk::Success(Response::Envelope(e))) => {
+                    assert_eq!(e.key().slot, slot, "{prefix}{name}");
+                }
+                other => panic!("{prefix}{name}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            chunk("fulu-digest"),
+            Err(CodecError::MissingContext(protocol)),
+            "Fulu has no envelope"
+        );
+        assert!(matches!(
+            chunk("unknown-context-digest"),
+            Err(CodecError::UnknownContext(_))
+        ));
+        assert_eq!(chunk("context-cut-short"), Err(CodecError::Truncated));
+        assert!(matches!(
+            chunk("prefix-under-envelope-minimum"),
+            Err(CodecError::PayloadTooSmall { .. })
+        ));
+        assert!(matches!(
+            chunk("snappy-bomb-1mib-within-bound"),
+            Err(CodecError::Decode(_))
+        ));
+        for code in 1..=3 {
+            let got = chunk(&format!("error-code-{code}"));
+            assert!(matches!(got, Ok(ResponseChunk::Error { .. })), "{got:?}");
+        }
+        for (name, want) in chunk_cases() {
+            let err = chunk(name).unwrap_err();
+            assert!(want(&err), "{prefix}{name}: {err:?}");
+        }
+    }
 }
 
 /// The column protocols' seeds reach the sidecar decoder under the fixture caps, and each

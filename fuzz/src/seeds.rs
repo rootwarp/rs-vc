@@ -9,9 +9,10 @@
 //! oversize frame body, a frame claiming more than 64 KiB and one claiming more than 4 GiB, too
 //! many empty frames), data after an error chunk and a response over its byte budget. The
 //! control targets get the same for the inbound requests, `rpc_chunk` for every protocol in both
-//! directions (the column protocols' sidecars of both forks and their requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a column
-//! seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`], and the
-//! gate-2b `column_contract` operation sequences in [`contract`].
+//! directions (the column protocols' sidecars of both forks, the payload envelopes and their
+//! requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a
+//! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`], and
+//! the gate-2b `column_contract` operation sequences in [`contract`].
 //!
 //! Everything here is deterministic, so `tests/corpus.rs` can check the committed corpus is
 //! exactly what this module builds.
@@ -31,8 +32,8 @@ use p2p_wire::rpc::codec::{
 };
 use p2p_wire::rpc::messages::{
     BlocksByHeadV1Request, BlocksByRangeV2Request, DataColumnsByRangeV1Request,
-    DataColumnsByRootIdentifier, DataColumnsByRootV1Request, ForkDigest, Goodbye, Ping,
-    MAX_ERROR_MESSAGE_LEN,
+    DataColumnsByRootIdentifier, DataColumnsByRootV1Request, EnvelopesByRangeV1Request, ForkDigest,
+    Goodbye, Ping, MAX_ERROR_MESSAGE_LEN,
 };
 use p2p_wire::rpc::protocols::{Protocol, ResultCode};
 use p2p_wire::testkit;
@@ -440,7 +441,7 @@ fn rpc_chunk(seeds: &mut Vec<Seed>, status: &[u8], metadata: &[u8], ping: &[u8])
             .iter()
             .position(|p| *p == protocol)
             .expect("every protocol is in ALL");
-        u8::try_from(i).expect("seven protocols")
+        u8::try_from(i).expect("the index fits the selector")
     };
     let range = BlocksByRangeV2Request {
         start_slot: 7,
@@ -483,6 +484,24 @@ fn rpc_chunk(seeds: &mut Vec<Seed>, status: &[u8], metadata: &[u8], ping: &[u8])
         requests(seeds, target, i | REQUEST_SELECTOR, prefix, Some(request));
         block_chunks(seeds, target, i, protocol, prefix);
     }
+    let (protocol, prefix) = (Protocol::BlocksByRootV2, "blocks-root-");
+    let i = index(protocol);
+    root_requests(seeds, target, i | REQUEST_SELECTOR, protocol, prefix);
+    block_chunks(seeds, target, i, protocol, prefix);
+
+    let (protocol, prefix) = (Protocol::EnvelopesByRangeV1, "envelopes-range-");
+    let i = index(protocol);
+    let range = EnvelopesByRangeV1Request {
+        start_slot: 64,
+        count: 32,
+    }
+    .as_ssz_bytes();
+    requests(seeds, target, i | REQUEST_SELECTOR, prefix, Some(&range));
+    envelope_chunks(seeds, target, i, protocol, prefix);
+    let (protocol, prefix) = (Protocol::EnvelopesByRootV1, "envelopes-root-");
+    let i = index(protocol);
+    root_requests(seeds, target, i | REQUEST_SELECTOR, protocol, prefix);
+    envelope_chunks(seeds, target, i, protocol, prefix);
 
     for (protocol, name) in [
         (Protocol::DataColumnsByRangeV1, "columns-range-"),
@@ -546,6 +565,90 @@ fn block_chunks(
     sink.bad_payloads(&head, bound, 1000);
     sink.add(
         "prefix-under-block-minimum",
+        &cat(&[&head, &framed(10, &[0; 10])]),
+    );
+    sink.bad_frames(&head, 1000, Some((&head, 1000)));
+    let bomb = framed(BLOCK_BOMB_LEN, &vec![0; BLOCK_BOMB_LEN]);
+    sink.add("snappy-bomb-1mib-within-bound", &cat(&[&head, &bomb]));
+    sink.truncated_and_trailing(&gloas);
+}
+
+/// `rpc_chunk` for a protocol whose request is a list of block roots, after the `lead` selector
+/// byte: two roots, no root, the most roots a request names and one more, a length that is no
+/// list of roots, and the malformed payloads and frames, named `{prefix}request-*`.
+fn root_requests(
+    seeds: &mut Vec<Seed>,
+    target: &'static str,
+    lead: u8,
+    protocol: Protocol,
+    prefix: &str,
+) {
+    let max = protocol
+        .request_bounds()
+        .expect("a by-root request has a body")
+        .max;
+    let prefix = format!("{prefix}request-");
+    let mut sink = Sink {
+        seeds,
+        target,
+        lead: &[lead],
+        prefix: &prefix,
+    };
+    let encode = |ssz: &[u8]| encode_chunk(ssz).expect("within MAX_PAYLOAD_SIZE");
+    let ssz = cat(&[&[0x11; 32], &[0x22; 32]]);
+    let valid = encode(&ssz);
+    sink.add("valid", &valid);
+    sink.add("no-root", &encode(&[]));
+    sink.add("roots-at-the-limit", &encode(&vec![0x33; max]));
+    sink.add("roots-past-the-limit", &encode(&vec![0x33; max + 32]));
+    sink.add("half-a-root", &encode(&ssz[..48]));
+    sink.bad_payloads(&[], max, ssz.len());
+    sink.bad_frames(&[], ssz.len(), None);
+    sink.truncated_and_trailing(&valid);
+}
+
+/// `rpc_chunk` for an envelope protocol, after its index `i`: its envelope chunks (with and
+/// without transactions), an envelope under a Fulu digest, an unknown digest, the context cut
+/// short, the result codes and the malformed payloads and frames, named `{prefix}*`.
+fn envelope_chunks(
+    seeds: &mut Vec<Seed>,
+    target: &'static str,
+    i: u8,
+    protocol: Protocol,
+    prefix: &str,
+) {
+    let mut sink = Sink {
+        seeds,
+        target,
+        lead: &[i],
+        prefix,
+    };
+    let transactions = vec![vec![2; 9], vec![], vec![3; 40]];
+    let ssz = testkit::gloas_envelope::<E>(3, transactions).as_ssz_bytes();
+    let gloas = block_chunk(testkit::GLOAS_DIGEST, &ssz);
+    sink.add("gloas-valid", &gloas);
+    let bare = testkit::gloas_envelope::<E>(4, vec![]).as_ssz_bytes();
+    sink.add(
+        "gloas-no-transactions-valid",
+        &block_chunk(testkit::GLOAS_DIGEST, &bare),
+    );
+    sink.add("fulu-digest", &block_chunk(testkit::FULU_DIGEST, &ssz));
+    sink.add(
+        "unknown-context-digest",
+        &block_chunk(testkit::UNKNOWN_DIGEST, &ssz),
+    );
+    sink.add(
+        "context-cut-short",
+        &[ResultCode::Success.as_byte(), testkit::GLOAS_DIGEST[0]],
+    );
+    sink.result_codes();
+    let head = cat(&[&[ResultCode::Success.as_byte()], &testkit::GLOAS_DIGEST]);
+    let bound = protocol
+        .response_max_len::<E>(Some(ForkName::Gloas))
+        .expect("a Gloas envelope has a bound");
+    sink.bad_payloads(&head, bound, 1000);
+    sink.add(
+        "prefix-under-envelope-minimum",
         &cat(&[&head, &framed(10, &[0; 10])]),
     );
     sink.bad_frames(&head, 1000, Some((&head, 1000)));
