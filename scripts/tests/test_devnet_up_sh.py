@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
 from test_devnet_env import ENV_PATH, parse_env
 
 UP = Path(__file__).resolve().parents[1] / "devnet" / "up.sh"
@@ -132,7 +133,7 @@ def run_up(
     fail_stage: str | None = None,
     fail_code: int = 0,
     stages: bool = True,
-    timeout: float = 15,
+    timeout: float = HANG_LIMIT_S,
     docker: Path | None = None,
     log: Path | None = None,
     stage_dir: Path | None = None,
@@ -474,7 +475,7 @@ def _live_up_available() -> bool:
     info = subprocess.run(
         [docker, "info"],
         capture_output=True,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     if info.returncode != 0:
@@ -484,7 +485,7 @@ def _live_up_available() -> bool:
         inspect = subprocess.run(
             [docker, "image", "inspect", "--", env[key]],
             capture_output=True,
-            timeout=15,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
         if inspect.returncode != 0:
@@ -497,7 +498,7 @@ def _docker_ps_q(docker: str) -> set[str]:
         [docker, "ps", "-q"],
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     return {line for line in proc.stdout.splitlines() if line.strip()}
@@ -519,7 +520,7 @@ def _http_code(url: str) -> str:
         ],
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     return (proc.stdout or "").strip()
@@ -534,13 +535,13 @@ def _live_cleanup(docker: str) -> None:
         subprocess.run(
             [docker, "rm", "-f", "--", name],
             capture_output=True,
-            timeout=60,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
     subprocess.run(
         [docker, "network", "rm", "--", "eth-devnet-network"],
         capture_output=True,
-        timeout=60,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
 
@@ -583,7 +584,7 @@ def test_live_up_twice_noop(tmp_path: Path):
             [docker, "ps", "--format", "{{.Names}}"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
         names = set(running.stdout.splitlines())
@@ -596,7 +597,7 @@ def test_live_up_twice_noop(tmp_path: Path):
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
         assert proc2.returncode == 0, proc2.stderr

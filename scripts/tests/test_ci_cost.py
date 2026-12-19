@@ -217,6 +217,9 @@ def test_the_check_job_has_the_signer_dvt_gate():
         "cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass"
     ]
     assert dvt.get("if") == NOT_CANCELLED
+    # A lint failure must not hide the gate, so nextest is there before the first check.
+    names = [step.get("name") for step in job["steps"]]
+    assert names.index("Install cargo-nextest") < names.index("Workflow hardening")
     assert dvt["env"] == {"RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS": "1"}
 
 

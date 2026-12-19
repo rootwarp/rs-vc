@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from conftest import HANG_LIMIT_S
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
@@ -1562,7 +1564,7 @@ def test_trivy_summary_fence_cannot_be_closed_by_the_report(tmp_path, report, fe
         cwd=tmp_path,
         env=env,
         check=True,
-        timeout=60,
+        timeout=HANG_LIMIT_S,
     )
     expected = f"### Trivy HIGH and CRITICAL findings (rvc)\n\n{fence}\n{report}{fence}\n"
     actual = summary.read_text(encoding="utf-8")

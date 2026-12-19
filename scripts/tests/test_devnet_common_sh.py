@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S, assert_wait_attempts
+
 COMMON_SH = Path(__file__).resolve().parents[1] / "devnet" / "lib" / "common.sh"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -46,7 +48,7 @@ def run_common(
     snippet: str,
     *,
     env: dict[str, str] | None = None,
-    timeout: float = 10,
+    timeout: float = HANG_LIMIT_S,
     cwd: Path | None = None,
     stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -290,7 +292,7 @@ def test_stub_defaults_docker_curl_stage_dir():
         capture_output=True,
         text=True,
         env=full,
-        timeout=10,
+        timeout=HANG_LIMIT_S,
     )
     assert proc.returncode == 0, proc.stderr
     docker, curl, stage = proc.stdout.strip().splitlines()
@@ -468,7 +470,7 @@ def test_wait_for_service_timeout_returns_1():
     )
     assert proc.returncode == 1
     assert proc.stdout == ""
-    assert "did not become ready" in proc.stderr
+    assert_wait_attempts(proc.stderr, 1)
 
 
 def test_wait_for_service_curl_echo_indirection():

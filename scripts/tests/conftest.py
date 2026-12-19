@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import re
 import sys
 import threading
 from pathlib import Path
@@ -10,6 +11,23 @@ from pytest_socket import disable_socket
 # A script that imports a sibling module finds it here, as it does when it
 # runs as `python3 scripts/<name>.py`.
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+
+
+# The limit of a subprocess that must end. It only stops a test that hangs: four
+# pytest workers share the CPU of the runner, so a script can take much longer there.
+# A test that asserts a timeout or a duration has a short limit of its own.
+HANG_LIMIT_S = 120
+
+
+def assert_wait_attempts(stderr: str, attempts: int) -> None:
+    """`wait_for_service` gave up after `attempts`: its message and its dots agree.
+
+    The check does not use a clock, so it also finds a script that ignores its limit
+    when the test has time to wait for that script.
+    """
+    end = re.search(r"\n(\.*)\n.*did not become ready after (\d+) attempts", stderr)
+    assert end, stderr
+    assert (len(end[1]) + 1, int(end[2])) == (attempts, attempts), stderr
 
 
 def _script_path(name: str) -> Path:

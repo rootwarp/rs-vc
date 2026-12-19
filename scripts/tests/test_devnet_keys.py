@@ -16,6 +16,7 @@ import stat
 import subprocess
 from pathlib import Path
 
+from conftest import HANG_LIMIT_S
 from test_devnet_env import ENV_PATH, parse_env
 
 # conftest.SCRIPT/load_script are validator_perf.py-specific.
@@ -244,7 +245,7 @@ def run_keys_docker_free(
     args: list[str] | tuple[str, ...] = (),
     *,
     seed: bool = True,
-    timeout: float = 20,
+    timeout: float = HANG_LIMIT_S,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     if any(a == "--force" or str(a).startswith("--force=") for a in args):
         raise AssertionError("docker-free suite must not pass --force")
@@ -452,3 +453,16 @@ def test_overlapping_pubkeys_exit_1(tmp_path: Path):
     assert "intersect" in err or "overlap" in err
     assert str(_N - _K) in proc2.stderr
     assert str(_K) in proc2.stderr
+
+
+def test_rvc_keystore_with_a_two_line_pubkey_exits_1(tmp_path: Path):
+    """The second line has the valid key with 0x, which the script must not remove."""
+    proc1, _ = run_keys_docker_free(tmp_path)
+    assert proc1.returncode == 0, proc1.stderr
+    keystore = rvc_keystore_files(tmp_path)[0]
+    doc = json.loads(keystore.read_text(encoding="utf-8"))
+    doc["pubkey"] = f"junk\n0x{doc['pubkey']}"
+    keystore.write_text(json.dumps(doc), encoding="utf-8")
+    proc2, _ = run_keys_docker_free(tmp_path, seed=False)
+    assert proc2.returncode == 1, proc2.stderr
+    assert "not a bijection with rvc keystores" in proc2.stderr

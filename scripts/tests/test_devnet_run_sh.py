@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
+
 RUN = Path(__file__).resolve().parents[1] / "devnet" / "run.sh"
 DEVNET_DIR = Path(__file__).resolve().parents[1] / "devnet"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -295,7 +297,7 @@ def run_run(
     args: list[str] | tuple[str, ...] = (),
     *,
     env: dict[str, str] | None = None,
-    timeout: float = 20,
+    timeout: float = HANG_LIMIT_S,
     plant: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     if plant:
@@ -435,7 +437,7 @@ def test_run_sh_missing_rvc_exits_2(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 2, proc.stderr
@@ -613,7 +615,7 @@ def test_run_sh_stages_requires_run_id(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=20,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc2.returncode == 0, proc2.stderr
@@ -735,7 +737,7 @@ def test_run_sh_dump_refuses_symlink_container_log(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=20,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 5, proc.stderr
@@ -769,7 +771,7 @@ def test_run_sh_dump_skips_when_run_dir_is_file(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=20,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 5, proc.stderr
@@ -874,7 +876,7 @@ def _removing_docker(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 def _kill_session(sid: int) -> None:
     """SIGKILL each process of the session, also in its other process groups."""
-    out = subprocess.check_output(["ps", "-eo", "pid="], text=True, timeout=5)
+    out = subprocess.check_output(["ps", "-eo", "pid="], text=True, timeout=HANG_LIMIT_S)
     for pid in map(int, out.split()):
         try:
             if os.getsid(pid) == sid:
@@ -1107,7 +1109,7 @@ def test_run_sh_keep_saves_the_logs_of_a_good_run(tmp_path: Path):
         run_env(
             tmp_path, docker=docker, stage_dir=stage_dir, rvc=write_rvc_stub(tmp_path)
         ),
-        timeout=60,
+        timeout=HANG_LIMIT_S,
     )
     assert proc.returncode == 0, proc.stderr
     assert "down.sh" not in stage_names(slog)
@@ -1166,7 +1168,7 @@ def test_run_sh_captures_logs_before_teardown_on_report_failure(tmp_path: Path):
     proc = _run_session(
         [str(RUN), "--profile", "fast", "--run-id", "cap-order"],
         full,
-        timeout=25,
+        timeout=HANG_LIMIT_S,
     )
     assert proc.returncode == 4, proc.stderr
     names = stage_names(slog)
@@ -1208,7 +1210,7 @@ def _timeout_s_via_run_sh(raw: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         env=env,
-        timeout=10,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
 

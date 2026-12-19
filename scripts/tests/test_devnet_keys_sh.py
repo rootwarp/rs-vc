@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
 from test_devnet_env import ENV_PATH, parse_env
 
 KEYS = Path(__file__).resolve().parents[1] / "devnet" / "02-keys.sh"
@@ -367,7 +368,7 @@ def run_keys(
     env: dict[str, str] | None = None,
     fail_run: bool = False,
     n_keys: int | None = None,
-    timeout: float = 20,
+    timeout: float = HANG_LIMIT_S,
     docker: Path | None = None,
     log: Path | None = None,
     plant_config: bool = True,
@@ -403,7 +404,7 @@ def source_keys(
     snippet: str,
     *,
     env: dict[str, str] | None = None,
-    timeout: float = 10,
+    timeout: float = HANG_LIMIT_S,
 ) -> subprocess.CompletedProcess[str]:
     stub, _ = write_docker_stub(tmp_path)
     plant_genesis(tmp_path)
@@ -585,7 +586,7 @@ def _live_genesis_available() -> bool:
     info = subprocess.run(
         [docker, "info"],
         capture_output=True,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     if info.returncode != 0:
@@ -593,7 +594,7 @@ def _live_genesis_available() -> bool:
     inspect = subprocess.run(
         [docker, "image", "inspect", "--", img],
         capture_output=True,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     return inspect.returncode == 0
@@ -1277,7 +1278,7 @@ def test_path_docker_shim_not_invoked_when_artifacts_present(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=20,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 0, proc.stderr
@@ -1382,7 +1383,7 @@ def test_live_valtools_count_and_kdf(tmp_path: Path):
         capture_output=True,
         text=True,
         env=env,
-        timeout=30,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc2.returncode == 0, proc2.stderr
@@ -1396,7 +1397,7 @@ def test_live_valtools_count_and_kdf(tmp_path: Path):
         capture_output=True,
         text=True,
         env=env,
-        timeout=30,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc3.returncode == 1

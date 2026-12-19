@@ -178,6 +178,11 @@ jobs:
       - name: Install protoc
         uses: ./.github/actions/install-protoc
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: nextest
+
       - name: Workflow hardening
         run: bash scripts/check-workflows.sh
 
@@ -476,11 +481,6 @@ jobs:
             fi
           done
           exit "$fail"
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest
 
       # ARCH-7j / M5: enumeration gate under `--features dvt`. The crate is
       # selected alone, so this run links rvc-signer without test-utils, and the

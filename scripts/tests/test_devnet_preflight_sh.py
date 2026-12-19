@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
 from test_devnet_env import ENV_PATH, IMG_PIN_RE, parse_env
 
 PREFLIGHT = Path(__file__).resolve().parents[1] / "devnet" / "00-preflight.sh"
@@ -205,7 +206,7 @@ def run_preflight(
     imagetools_fixture: str | None = None,
     manifest_stderr: str = "",
     imagetools_stderr: str = "",
-    timeout: float = 15,
+    timeout: float = HANG_LIMIT_S,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     stub, log = write_docker_stub(
         tmp_path,
@@ -495,7 +496,7 @@ def test_write_probe_does_not_truncate_symlink_target(tmp_path: Path):
         capture_output=True,
         text=True,
         env=preflight_env(tmp_path, docker=stub),
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 2

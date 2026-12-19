@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
+
 DOWN = Path(__file__).resolve().parents[1] / "devnet" / "down.sh"
 COMMON = Path(__file__).resolve().parents[1] / "devnet" / "lib" / "common.sh"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "inventory__partial.json"
@@ -248,7 +250,7 @@ def run_down(
     docker: Path | None = None,
     log: Path | None = None,
     bin_dir: Path | None = None,
-    timeout: float = 20,
+    timeout: float = HANG_LIMIT_S,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     if docker is None:
         stub, dlog = write_docker_stub(tmp_path)
@@ -289,7 +291,7 @@ def pid_alive(pid: int) -> bool:
         ["ps", "-p", str(pid), "-o", "stat="],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     st = (proc.stdout or "").strip()

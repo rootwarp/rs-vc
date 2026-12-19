@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import load_script
+from conftest import HANG_LIMIT_S, load_script
 from test_attach_rvc import (
     free_port,
     inventory_rows,
@@ -145,7 +145,7 @@ def signer(tmp_path: Path):
             curl=curl,
             port=port,
             extra={**env, "SIGNER": mode, **extra},
-            timeout=120,
+            timeout=HANG_LIMIT_S,
         )
 
     run.env = env
@@ -288,7 +288,7 @@ def down(signer, tmp_path: Path, *args: str) -> None:
         env=env,
         check=True,
         capture_output=True,
-        timeout=60,
+        timeout=HANG_LIMIT_S,
     )
 
 
@@ -344,7 +344,7 @@ def run_signer(signer, tmp_path: Path, **env: str) -> subprocess.CompletedProces
         env={**base, "RUNS_DIR": str(tmp_path / "runs"), "CHAIN_ID": "1337", **env},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=HANG_LIMIT_S,
     )
 
 
@@ -406,7 +406,7 @@ def test_run_sh_checks_the_signer_mode_before_the_chain(tmp_path: Path, args, en
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=HANG_LIMIT_S,
     )
     assert proc.returncode == 2, proc.stderr
     assert "SIGNER" in proc.stderr

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
+
 REPORT = Path(__file__).resolve().parents[1] / "devnet" / "report.sh"
 DEVNET_REPORT_PY = Path(__file__).resolve().parents[1] / "devnet_report.py"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -196,7 +198,7 @@ def run_report(
     stub: Path | None = None,
     vp_exit: int = 0,
     vp_body: str = "ok",
-    timeout: float = 30,
+    timeout: float = HANG_LIMIT_S,
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     if stub is None:
         stub, argv_log = write_perf_stub(tmp_path)
@@ -1032,7 +1034,7 @@ def _bash_clamp(requested: int, head_epoch: int) -> subprocess.CompletedProcess[
         capture_output=True,
         text=True,
         env=env,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
 

@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
+
 SCRIPT = Path(__file__).resolve().parents[1] / "devnet_gloas.py"
 CHAIN = {
     "window": {"from_epoch": 1, "to_epoch": 2},
@@ -39,7 +41,7 @@ def judge(tmp_path: Path) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
-        timeout=10,
+        timeout=HANG_LIMIT_S,
     )
 
 

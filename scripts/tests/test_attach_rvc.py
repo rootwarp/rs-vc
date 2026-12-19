@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S, assert_wait_attempts
 from test_attach_render import _GENESIS_GVR, _MNEMONIC, assert_no_password, plant_rvc_tree
 from test_devnet_env import ENV_PATH, parse_env
 
@@ -301,7 +302,7 @@ def run_attach(
     curl: Path,
     port: int,
     extra: dict[str, str] | None = None,
-    timeout: float = 30,
+    timeout: float = HANG_LIMIT_S,
     cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = attach_env(tmp_path, rvc=rvc, curl=curl, port=port, extra=extra)
@@ -534,6 +535,7 @@ def test_inventory_rows_precede_spawn(tmp_path: Path):
         port=port,
     )
     assert proc.returncode == 5, proc.stderr
+    assert_wait_attempts(proc.stderr, 2)
     assert not (run_dir / "rvc.json").exists()
     rows = inventory_rows(run_dir / "inventory.json")
     kinds = {(r.get("kind"), r.get("name")) for r in rows}
@@ -567,27 +569,30 @@ def test_attach_timeout_exits_5_and_writes_no_rvc_json(tmp_path: Path):
     curl, _ = write_curl_stub(tmp_path)
     rvc, _, _, pid_out = write_rvc_stub(tmp_path, mode="never", port=port)
     run_dir = tmp_path / "run"
-    proc = run_attach(
-        tmp_path,
-        ["--run-dir", str(run_dir), "--timeout", "4"],
-        rvc=rvc,
-        curl=curl,
-        port=port,
-    )
-    assert proc.returncode == 5, proc.stderr
-    assert not (run_dir / "rvc.json").exists()
-    copied = run_dir / "logs" / "rvc.log"
-    assert copied.is_file(), proc.stderr
-    assert copied.stat().st_size >= 0
-    stub_pid = None
-    if pid_out.is_file():
-        raw = pid_out.read_text(encoding="utf-8").strip()
-        if raw.isdigit():
-            stub_pid = int(raw)
-    assert stub_pid is not None
-    assert not pid_alive(stub_pid)
-    assert_no_secrets(proc, data_dir)
-    kill_pid(stub_pid)
+    try:
+        proc = run_attach(
+            tmp_path,
+            ["--run-dir", str(run_dir), "--timeout", "4"],
+            rvc=rvc,
+            curl=curl,
+            port=port,
+        )
+        assert proc.returncode == 5, proc.stderr
+        assert_wait_attempts(proc.stderr, 2)
+        assert not (run_dir / "rvc.json").exists()
+        copied = run_dir / "logs" / "rvc.log"
+        assert copied.is_file(), proc.stderr
+        assert copied.stat().st_size >= 0
+        stub_pid = None
+        if pid_out.is_file():
+            raw = pid_out.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                stub_pid = int(raw)
+        assert stub_pid is not None
+        assert not pid_alive(stub_pid)
+        assert_no_secrets(proc, data_dir)
+    finally:
+        _kill_stub_pidfile(pid_out)
 
 
 def test_attach_twice_is_noop(tmp_path: Path):
@@ -825,22 +830,21 @@ def test_rvc_log_refuses_leaf_symlink(tmp_path: Path):
     curl, _ = write_curl_stub(tmp_path)
     rvc, _, _, pid_out = write_rvc_stub(tmp_path, mode="healthy", port=port)
     run_dir = tmp_path / "run"
-    proc = run_attach(
-        tmp_path,
-        ["--run-dir", str(run_dir), "--timeout", "8"],
-        rvc=rvc,
-        curl=curl,
-        port=port,
-    )
-    assert proc.returncode == 2, proc.stderr
-    assert "symlink" in proc.stderr
-    assert "rvc.log" in proc.stderr
-    assert victim.read_text(encoding="utf-8") == "KEEP\n"
-    assert not (run_dir / "rvc.json").exists()
-    if pid_out.is_file():
-        raw = pid_out.read_text(encoding="utf-8").strip()
-        if raw.isdigit():
-            kill_pid(int(raw))
+    try:
+        proc = run_attach(
+            tmp_path,
+            ["--run-dir", str(run_dir), "--timeout", "8"],
+            rvc=rvc,
+            curl=curl,
+            port=port,
+        )
+        assert proc.returncode == 2, proc.stderr
+        assert "symlink" in proc.stderr
+        assert "rvc.log" in proc.stderr
+        assert victim.read_text(encoding="utf-8") == "KEEP\n"
+        assert not (run_dir / "rvc.json").exists()
+    finally:
+        _kill_stub_pidfile(pid_out)
 
 
 def test_copied_log_refuses_dest_symlink(tmp_path: Path):
@@ -855,21 +859,21 @@ def test_copied_log_refuses_dest_symlink(tmp_path: Path):
     victim = tmp_path / "victim-dest.log"
     victim.write_text("KEEP\n", encoding="utf-8")
     (log_dir / "rvc.log").symlink_to(victim)
-    proc = run_attach(
-        tmp_path,
-        ["--run-dir", str(run_dir), "--timeout", "4"],
-        rvc=rvc,
-        curl=curl,
-        port=port,
-    )
-    assert proc.returncode == 2, proc.stderr
-    assert "symlink" in proc.stderr
-    assert victim.read_text(encoding="utf-8") == "KEEP\n"
-    assert not (run_dir / "rvc.json").exists()
-    if pid_out.is_file():
-        raw = pid_out.read_text(encoding="utf-8").strip()
-        if raw.isdigit():
-            kill_pid(int(raw))
+    try:
+        proc = run_attach(
+            tmp_path,
+            ["--run-dir", str(run_dir), "--timeout", "4"],
+            rvc=rvc,
+            curl=curl,
+            port=port,
+        )
+        assert proc.returncode == 2, proc.stderr
+        assert_wait_attempts(proc.stderr, 2)
+        assert "symlink" in proc.stderr
+        assert victim.read_text(encoding="utf-8") == "KEEP\n"
+        assert not (run_dir / "rvc.json").exists()
+    finally:
+        _kill_stub_pidfile(pid_out)
 
 
 def test_relative_rvc_bin_uses_repo_root_not_cwd(tmp_path: Path):
@@ -954,6 +958,7 @@ def test_attach_omits_no_doppelganger_flag_under_safe(tmp_path: Path):
             port=port,
         )
         assert proc_safe.returncode == 5, proc_safe.stderr
+        assert_wait_attempts(proc_safe.stderr, 2)
         argv_safe = argv_log.read_text(encoding="utf-8")
         assert " start " in f" {argv_safe} "
         assert "--init-slashing-db" in argv_safe
@@ -977,6 +982,7 @@ def test_attach_omits_no_doppelganger_flag_under_safe(tmp_path: Path):
             port=port,
         )
         assert proc_fast.returncode == 5, proc_fast.stderr
+        assert_wait_attempts(proc_fast.stderr, 2)
         argv_fast = argv_log.read_text(encoding="utf-8")
         assert " start " in f" {argv_fast} "
         assert "--init-slashing-db" in argv_fast
@@ -1202,6 +1208,7 @@ def test_attach_docker_inventory_precedes_run(tmp_path: Path):
             extra={"DOCKER": str(docker)},
         )
         assert proc.returncode == 5, proc.stderr
+        assert_wait_attempts(proc.stderr, 2)
         assert not (run_dir / "rvc.json").exists()
         assert inv_snap.is_file(), proc.stderr
         snap_rows = inventory_rows(inv_snap)
@@ -1271,6 +1278,7 @@ def test_attach_docker_timeout_exits_5_and_writes_no_rvc_json(tmp_path: Path):
             extra={"DOCKER": str(docker)},
         )
         assert proc.returncode == 5, proc.stderr
+        assert_wait_attempts(proc.stderr, 2)
         assert not (run_dir / "rvc.json").exists()
         copied = run_dir / "logs" / "rvc.log"
         assert copied.is_file(), proc.stderr
@@ -1358,6 +1366,7 @@ def test_attach_docker_safe_omits_no_doppelganger_flag(tmp_path: Path):
             extra={"DOCKER": str(docker)},
         )
         assert proc_safe.returncode == 5, proc_safe.stderr
+        assert_wait_attempts(proc_safe.stderr, 2)
         argv_safe = dlog.read_text(encoding="utf-8")
         assert "--init-slashing-db" in argv_safe
         assert "--no-doppelganger-detection" not in argv_safe
@@ -1382,6 +1391,7 @@ def test_attach_docker_safe_omits_no_doppelganger_flag(tmp_path: Path):
             extra={"DOCKER": str(docker)},
         )
         assert proc_fast.returncode == 5, proc_fast.stderr
+        assert_wait_attempts(proc_fast.stderr, 2)
         argv_fast = dlog.read_text(encoding="utf-8")
         assert "--init-slashing-db" in argv_fast
         assert "--no-doppelganger-detection" in argv_fast
@@ -1411,6 +1421,7 @@ def test_attach_docker_down_can_remove_container(tmp_path: Path):
             extra={"DOCKER": str(docker)},
         )
         assert proc.returncode == 5, proc.stderr
+        assert_wait_attempts(proc.stderr, 2)
         assert not (run_dir / "rvc.json").exists()
         rows = inventory_rows(run_dir / "inventory.json")
         assert any(
@@ -1429,7 +1440,7 @@ def test_attach_docker_down_can_remove_container(tmp_path: Path):
             capture_output=True,
             text=True,
             env=env,
-            timeout=20,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
         assert down.returncode == 0, down.stderr

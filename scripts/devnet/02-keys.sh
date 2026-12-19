@@ -93,7 +93,7 @@ _keystore_list_json() {
     shopt -s nullglob
     for p in "$dir"/0x*; do
         if [[ -d "$p" && -f "${p}/voting-keystore.json" ]]; then
-            names+=("$(basename -- "$p")")
+            names+=("${p##*/}")
         fi
     done
     shopt -u nullglob
@@ -262,7 +262,7 @@ _write_manifest_atomic() {
 _write_file_atomic() {
     local dest="$1"
     local parent rc=0
-    parent="$(dirname -- "$dest")"
+    parent="${dest%/*}"
     _refuse_symlink "$parent" "atomic dest dir"
     _refuse_symlink "$dest" "atomic dest"
     _atomic_replace_stdin "$dest" || rc=$?
@@ -279,7 +279,7 @@ _copy_file_nofollow() {
     local src="$1"
     local dest="$2"
     local parent rc=0
-    parent="$(dirname -- "$dest")"
+    parent="${dest%/*}"
     _refuse_symlink "$src" "copy source"
     _refuse_symlink "$parent" "copy dest dir"
     _refuse_symlink "$dest" "copy dest"
@@ -431,6 +431,12 @@ _rvc_start_index() {
     printf '%s\n' "$((n - k))"
 }
 
+# One call for a list on stdin: a process for each key makes a run slow.
+_normalize_pubkeys() {
+    sed -e '/^$/d' -e 's/^0x//' -e 's/^0X//' | tr '[:upper:]' '[:lower:]'
+}
+
+# One value. Only its start loses 0x, so a value with two lines stays invalid.
 normalize_pubkey() {
     local pk="${1-}"
     pk="${pk#0x}"
@@ -466,7 +472,7 @@ _install_file() {
     local src="$2"
     local dest="$3"
     local parent
-    parent="$(dirname -- "$dest")"
+    parent="${dest%/*}"
     # GNU install -D creates parents; BSD install has no -D (and -D is a dest db).
     mkdir -p -- "$parent"
     _refuse_symlink "$parent" "install dest dir"
@@ -503,7 +509,7 @@ _rvc_keystore_count() {
     shopt -s nullglob
     for f in "${RVC_DIR}"/keystore-0x*.json; do
         if [[ -f "$f" && ! -L "$f" ]]; then
-            base="$(basename -- "$f")"
+            base="${f##*/}"
             if printf '%s\n' "$base" | grep -qE '^keystore-0x[0-9a-f]{96}\.json$'; then
                 n=$((n + 1))
             fi
@@ -554,14 +560,15 @@ rvc_subset_ready() {
 }
 
 _iter_vc_dir_pubkeys() {
-    local d base
+    local d pk
     shopt -s nullglob
     for d in "${VC_DIR}/validators"/0x*; do
         if [[ -d "$d" && ! -L "$d" && -f "${d}/voting-keystore.json" && ! -L "${d}/voting-keystore.json" ]]; then
-            base="$(basename -- "$d")"
-            normalize_pubkey "$base"
+            pk="${d##*/}"
+            pk="${pk#0x}"
+            printf '%s\n' "${pk#0X}"
         fi
-    done
+    done | tr '[:upper:]' '[:lower:]'
     shopt -u nullglob
 }
 
@@ -570,14 +577,14 @@ _iter_rvc_keystore_pubkeys() {
     shopt -s nullglob
     for f in "${RVC_DIR}"/keystore-0x*.json; do
         if [[ -f "$f" && ! -L "$f" ]]; then
-            base="$(basename -- "$f")"
+            base="${f##*/}"
             pk="${base#keystore-}"
             pk="${pk%.json}"
             if printf '%s\n' "$base" | grep -qE '^keystore-0x[0-9a-f]{96}\.json$'; then
-                normalize_pubkey "$pk"
+                printf '%s\n' "$pk"
             fi
         fi
-    done
+    done | _normalize_pubkeys
     shopt -u nullglob
 }
 
@@ -622,7 +629,7 @@ write_pubkeys_file() {
 }
 
 flatten_rvc_subset() {
-    local start row pk rel src dest secret password pw_out pub_out
+    local start pk rel src dest secret password pw_out pub_out
     umask 077
     start="$(_rvc_start_index)"
     _wipe_keys_subset "$RVC_DIR" "rvc dir"
@@ -632,11 +639,9 @@ flatten_rvc_subset() {
     _RVC_PW_BODY=""
     _RVC_PUB_BODY=""
 
-    while IFS= read -r row; do
-        [[ -n "$row" ]] || continue
-        pk="$(printf '%s\n' "$row" | jq -r '.pubkey')"
-        rel="$(printf '%s\n' "$row" | jq -r '.keystore_path')"
-        pk="0x$(normalize_pubkey "$pk")"
+    # assert_manifest_rows gives the pubkeys in lowercase with 0x, and no tab in a path.
+    while IFS=$'\t' read -r pk rel; do
+        [[ -n "$pk" ]] || continue
         src="${KEYS_DIR}/${rel}"
         dest="${RVC_DIR}/keystore-${pk}.json"
         secret="${VALTOOLS_DIR}/secrets/${pk}"
@@ -658,7 +663,9 @@ flatten_rvc_subset() {
         write_password_file "$pk" "$password"
         password=""
         write_pubkeys_file "$pk"
-    done < <(jq -c --argjson start "$start" '.validators[] | select(.index >= $start)' "$MANIFEST_JSON")
+    done < <(jq -r --argjson start "$start" '
+        .validators[] | select(.index >= $start) | [.pubkey, .keystore_path] | @tsv
+    ' "$MANIFEST_JSON")
 
     pw_out="$_RVC_PW_BODY"
     pub_out="$_RVC_PUB_BODY"
@@ -672,7 +679,7 @@ flatten_rvc_subset() {
 }
 
 split_keys() {
-    local start row pk rel src dest secret
+    local start pk rel src dest secret
     umask 077
     log_info "splitting validator keys into vc and rvc subsets"
     _refuse_symlink "$KEYS_DIR" "keys dir"
@@ -682,11 +689,9 @@ split_keys() {
     mkdir -p -- "${VC_DIR}/validators" "${VC_DIR}/secrets"
     chmod 700 "$VC_DIR" "${VC_DIR}/validators" "${VC_DIR}/secrets"
 
-    while IFS= read -r row; do
-        [[ -n "$row" ]] || continue
-        pk="$(printf '%s\n' "$row" | jq -r '.pubkey')"
-        rel="$(printf '%s\n' "$row" | jq -r '.keystore_path')"
-        pk="0x$(normalize_pubkey "$pk")"
+    # assert_manifest_rows gives the pubkeys in lowercase with 0x, and no tab in a path.
+    while IFS=$'\t' read -r pk rel; do
+        [[ -n "$pk" ]] || continue
         src="${KEYS_DIR}/${rel}"
         dest="${VC_DIR}/validators/${pk}/voting-keystore.json"
         secret="${VALTOOLS_DIR}/secrets/${pk}"
@@ -704,7 +709,9 @@ split_keys() {
         fi
         _install_file 600 "$src" "$dest"
         _install_file 600 "$secret" "${VC_DIR}/secrets/${pk}"
-    done < <(jq -c --argjson start "$start" '.validators[] | select(.index < $start)' "$MANIFEST_JSON")
+    done < <(jq -r --argjson start "$start" '
+        .validators[] | select(.index < $start) | [.pubkey, .keystore_path] | @tsv
+    ' "$MANIFEST_JSON")
 
     flatten_rvc_subset
 }
@@ -727,19 +734,11 @@ assert_disjoint_keysets() {
     _write_norm_sorted "$work/rvc.raw" "$work/rvc"
 
     jq -r '.validators[].pubkey' "$MANIFEST_JSON" >"$work/man.in"
-    : >"$work/man.raw"
-    while IFS= read -r pk; do
-        [[ -n "$pk" ]] || continue
-        normalize_pubkey "$pk"
-    done <"$work/man.in" >"$work/man.raw"
+    _normalize_pubkeys <"$work/man.in" >"$work/man.raw"
     _write_norm_sorted "$work/man.raw" "$work/manifest"
 
     jq -r --argjson start "$start" '.validators[] | select(.index >= $start) | .pubkey' "$MANIFEST_JSON" >"$work/tail.in"
-    : >"$work/tail.raw"
-    while IFS= read -r pk; do
-        [[ -n "$pk" ]] || continue
-        normalize_pubkey "$pk"
-    done <"$work/tail.in" >"$work/tail.raw"
+    _normalize_pubkeys <"$work/tail.in" >"$work/tail.raw"
     _write_norm_sorted "$work/tail.raw" "$work/tail"
 
     n_vc="$(grep -cE '^[0-9a-f]{96}$' "$work/vc" || true)"
@@ -773,7 +772,7 @@ assert_disjoint_keysets() {
     n_ks=0
     shopt -s nullglob
     for f in "${RVC_DIR}"/keystore-0x*.json; do
-        base="$(basename -- "$f")"
+        base="${f##*/}"
         if ! printf '%s\n' "$base" | grep -qE '^keystore-0x[0-9a-f]{96}\.json$'; then
             shopt -u nullglob
             rm -rf -- "$work"

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "Dockerfile"
 CARGO_CONFIG = ROOT / ".cargo" / "config.toml"
@@ -360,7 +362,7 @@ def _run_target_map(script: str, tmp_path: Path, targetarch: str, apk_arch: str 
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=HANG_LIMIT_S,
         check=False,
     )
     written = out.read_text(encoding="utf-8").strip() if out.exists() else ""
@@ -488,7 +490,7 @@ def test_rustc_wrapper_changes_only_the_host_code(tmp_path, args, added):
     rustc.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 7\n')
     rustc.chmod(0o755)
     proc = subprocess.run(
-        ["sh", str(RUSTC_WRAPPER), str(rustc), *args], capture_output=True, text=True, timeout=10, check=False
+        ["sh", str(RUSTC_WRAPPER), str(rustc), *args], capture_output=True, text=True, timeout=HANG_LIMIT_S, check=False
     )
     assert proc.stdout.splitlines() == args + added, proc.stderr
     assert proc.returncode == 7, "The wrapper must return the exit code of rustc."
@@ -545,7 +547,7 @@ def test_runtime_stages_install_only_the_required_packages(stages, tmp_path, nam
         env={"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=HANG_LIMIT_S,
         check=False,
     )
     assert proc.returncode == 0, f"The package step of the `{name}` stage must pass on {apk_arch}: {proc.stderr}"

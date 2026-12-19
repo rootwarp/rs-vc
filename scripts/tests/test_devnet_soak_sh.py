@@ -13,6 +13,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from conftest import HANG_LIMIT_S
+
 from test_devnet_common_sh import run_common
 
 SOAK = Path(__file__).resolve().parents[1] / "devnet" / "soak.sh"
@@ -292,7 +294,7 @@ def run_soak(
     args: list[str] | tuple[str, ...] = (),
     *,
     env: dict[str, str] | None = None,
-    timeout: float = 20,
+    timeout: float = HANG_LIMIT_S,
     reset_stubs: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     docker = tmp_path / "docker"
@@ -473,7 +475,7 @@ def test_soak_gate_bn_health_exits_3(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=20,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 3, proc.stderr
@@ -504,7 +506,7 @@ def test_soak_gate_k8_blocked_exits_3(tmp_path: Path):
         capture_output=True,
         text=True,
         env=full,
-        timeout=20,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     assert proc.returncode == 3, proc.stderr

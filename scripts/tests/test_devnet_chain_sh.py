@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import HANG_LIMIT_S
 from test_devnet_env import ENV_PATH, parse_env
 
 CHAIN = Path(__file__).resolve().parents[1] / "devnet" / "03-chain.sh"
@@ -346,7 +347,7 @@ def run_chain(
     args: list[str] | tuple[str, ...] = (),
     *,
     env: dict[str, str] | None = None,
-    timeout: float = 20,
+    timeout: float = HANG_LIMIT_S,
     docker: Path | None = None,
     curl: Path | None = None,
     log: Path | None = None,
@@ -382,7 +383,7 @@ def source_chain(
     snippet: str,
     *,
     env: dict[str, str] | None = None,
-    timeout: float = 10,
+    timeout: float = HANG_LIMIT_S,
     split: tuple[int, int] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Source 03-chain.sh and run `snippet` against seeded stubs and keys.
@@ -711,6 +712,8 @@ def test_wrong_testnet_dir_exits_1_with_logs_and_inventory(tmp_path: Path):
     assert proc.returncode == 1, proc.stderr
     assert proc.stdout == ""
     assert_no_secret(proc)
+    # CHAIN_WAIT_ATTEMPTS is 1: no dot of a second attempt.
+    assert "waiting for BN /eth/v1/node/health...\n\n" in proc.stderr
     beacon_log = tmp_path / "run" / "logs" / "eth-devnet-beacon.log"
     assert beacon_log.is_file(), proc.stderr
     log_text = beacon_log.read_text(encoding="utf-8")
@@ -861,6 +864,8 @@ def test_clock_slot_not_advanced_exits_1(tmp_path: Path):
     assert proc.returncode == 1
     assert proc.stdout == ""
     assert "clock slot" in proc.stderr
+    # CHAIN_WAIT_ATTEMPTS is 1: no dot of a second attempt.
+    assert "waiting for clock slot > 1...\n\n" in proc.stderr
     beacon_log = tmp_path / "run" / "logs" / "eth-devnet-beacon.log"
     assert beacon_log.is_file()
 
@@ -1634,7 +1639,7 @@ def _live_chain_available() -> bool:
     info = subprocess.run(
         [docker, "info"],
         capture_output=True,
-        timeout=15,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
     if info.returncode != 0:
@@ -1644,7 +1649,7 @@ def _live_chain_available() -> bool:
         inspect = subprocess.run(
             [docker, "image", "inspect", "--", env[key]],
             capture_output=True,
-            timeout=15,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
         if inspect.returncode != 0:
@@ -1671,13 +1676,13 @@ def _live_cleanup(docker: str) -> None:
         subprocess.run(
             [docker, "rm", "-f", "--", name],
             capture_output=True,
-            timeout=60,
+            timeout=HANG_LIMIT_S,
             stdin=subprocess.DEVNULL,
         )
     subprocess.run(
         [docker, "network", "rm", "--", "eth-devnet-network"],
         capture_output=True,
-        timeout=60,
+        timeout=HANG_LIMIT_S,
         stdin=subprocess.DEVNULL,
     )
 
@@ -1741,7 +1746,7 @@ def test_live_electra_head(tmp_path: Path):
                 [docker, "logs", "--", "eth-devnet-validator"],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=HANG_LIMIT_S,
                 stdin=subprocess.DEVNULL,
             )
             log_blob = (logs.stdout or "") + (logs.stderr or "")
