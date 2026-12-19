@@ -923,18 +923,41 @@ pub(crate) mod tests {
             padded(MAX_GATE_BYTES + 1),
             Some(Script::Refuses),
         ));
-        for (i, (rule, text, by_script)) in files.into_iter().enumerate() {
-            let path = dir.path().join(format!("case-{i}.json"));
-            std::fs::write(&path, text).unwrap();
-            let ours = check(&path, &Expected::Known(want.clone())).is_ok();
-            let out = script(&[path.as_os_str()]);
-            let theirs = match out.status.code() {
-                Some(0) => true,
-                Some(1) => false,
-                other => panic!("{rule}: the script exited {other:?}: {out:?}"),
+        // One call of the script for every file: it computes the tree's values (seconds of git and
+        // hashing) once, then gives each file the verdict it gets alone.
+        let paths: Vec<_> = (0..files.len())
+            .map(|i| dir.path().join(format!("case-{i}.json")))
+            .collect();
+        for (path, (_, text, _)) in paths.iter().zip(&files) {
+            std::fs::write(path, text).unwrap();
+        }
+        let out = script(&paths.iter().map(|p| p.as_os_str()).collect::<Vec<_>>());
+        assert_eq!(out.status.code(), Some(1), "some file is refused: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        let verdicts = &lines[lines.len().saturating_sub(files.len())..];
+        assert_eq!(verdicts.len(), files.len(), "one verdict a file: {stdout}");
+        for ((path, (rule, _, by_script)), verdict) in paths.iter().zip(files).zip(verdicts) {
+            let ours = check(path, &Expected::Known(want.clone())).is_ok();
+            // The line ends with the file as bash quotes it: `$'...'` around a path that is not
+            // ASCII (bash 3.2 in the C locale), so a last quote is not part of the name.
+            let name = format!("/{}", path.file_name().unwrap().to_str().unwrap());
+            assert!(
+                verdict.trim_end_matches('\'').ends_with(&name),
+                "{rule}: {verdict:?}, not {name}"
+            );
+            let theirs = if verdict.starts_with("verdict 0 ") {
+                true
+            } else if verdict.starts_with("verdict 1 ") {
+                false
+            } else {
+                panic!("{rule}: {verdict:?} accepts or refuses nothing: {stdout}")
             };
             match by_script {
-                None => assert!(ours && theirs, "{rule}: ours {ours}, script {out:?}"),
+                None => assert!(
+                    ours && theirs,
+                    "{rule}: ours {ours}, script {theirs}: {stdout}"
+                ),
                 Some(Script::Refuses) => {
                     assert!(!ours && !theirs, "{rule}: ours {ours}, script {theirs}")
                 }

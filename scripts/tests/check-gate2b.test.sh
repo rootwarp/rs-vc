@@ -217,7 +217,7 @@ check pass "a head behind HEAD with the same key" "gate 2b OK" bash "$checker" \
   "$(gate gate2b "$tmp/behind.json" "gate['head'] = '$fuzzed'")"
 g reset -q --hard HEAD~1
 check fail "no argument" "Usage" bash "$checker"
-check fail "two files" "Usage" bash "$checker" "$ok2b" "$ok2b"
+check pass "two files, a verdict for each" "verdict 0 $(printf %q "$ok2b")" bash "$checker" "$ok2b" "$ok2b"
 mkdir -p "$tmp/sizes"
 gate_file_size_cases "$ok2b" "$tmp/sizes"
 check pass "a valid file padded to exactly 1 MiB" "gate 2b OK" bash "$checker" "$tmp/sizes/at-limit.json"

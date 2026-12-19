@@ -1249,12 +1249,17 @@ jobs:
         working-directory: fuzz
         run: cargo test --locked
 
+      # One script on each line: bash -e does not stop at a failure on the left of `&&`.
       - name: Gate runners and gate file checkers
         run: |
-          bash scripts/tests/run-m2a-gate.test.sh && bash scripts/tests/check-m2a-gate.test.sh
-          bash scripts/tests/run-gate1.test.sh && bash scripts/tests/check-gate1.test.sh
-          bash scripts/tests/run-gate2a.test.sh && bash scripts/tests/check-gate2a.test.sh
-          bash scripts/tests/run-gate2b.test.sh && bash scripts/tests/check-gate2b.test.sh
+          bash scripts/tests/run-m2a-gate.test.sh
+          bash scripts/tests/check-m2a-gate.test.sh
+          bash scripts/tests/run-gate1.test.sh
+          bash scripts/tests/check-gate1.test.sh
+          bash scripts/tests/run-gate2a.test.sh
+          bash scripts/tests/check-gate2a.test.sh
+          bash scripts/tests/run-gate2b.test.sh
+          bash scripts/tests/check-gate2b.test.sh
           bash scripts/tests/prefilter-gate.test.sh
 
   check-result:

@@ -34,17 +34,23 @@
 #   - no tool override (CARGO, RUSTC, FUZZ_TOOLCHAIN, RUSTUP_TOOLCHAIN) was in use: `overrides`
 #     is empty. fuzz/run-m2a-gate.sh refuses the environment variables and cargo config that
 #     would change the build or run, so a file it wrote holds only for a clean environment.
+# Several files are checked in one call against the same tree values, which are computed once, at
+# the start: almost all of the time of a check is in them (the m2a-session tests check dozens of
+# files). Each file gets every check, and the verdict that it gets alone.
 # The file is read once, into a private copy every rule is checked against, so a file replaced
 # while the checks run is not half seen. That read is one non-blocking open, and the open file
 # must be a regular file of at most 1 MiB (GATE_MAX_BYTES, the binary's bound): a FIFO is
 # refused, not waited on, and at most 1 MiB + 1 byte is copied.
 #
-# Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] <gate.json>      verify the gate file
+# Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] <gate.json>...   verify the gate files
 #        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] --print-key        print this tree's decoder key
 #        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] --print-expected   print every value a gate file
 #                                                                     must hold
 # Exit: 0 valid, 1 invalid, stale or over the size bound, 2 usage error, a file that cannot be
-# opened or is not a regular file, or the key cannot be computed.
+# opened or is not a regular file, or the key cannot be computed. With several files: the highest
+# status of any file, and the last lines of stdout are one "verdict <status> <file>" for each file
+# (the file as printf %q), in the order given. No such line is printed when the tree itself fails
+# (a keyed path with uncommitted changes, or no key).
 # Needs git and python3. Works on bash 3.2.
 set -euo pipefail
 # shellcheck source=m2a-common.sh
@@ -55,7 +61,7 @@ set -euo pipefail
 GATE_MAX_BYTES=1048576
 
 usage() {
-  echo "Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] <gate.json> | --print-key | --print-expected"
+  echo "Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] <gate.json>... | --print-key | --print-expected"
   exit 2
 }
 
@@ -75,46 +81,64 @@ expected_json() {
     "$M2A_CARGO_FUZZ_VERSION" "$corpus" "$floors" "$heads"
 }
 
-if (($# == 3)) && [[ $1 == --gate ]]; then
+if (($# >= 3)) && [[ $1 == --gate ]]; then
   gate_select "$2" || { echo "ERROR: --gate wants prefilter, m2a, gate1, gate2a or gate2b, not '$2'"; usage; }
   shift 2
 fi
-(($# == 1)) || usage
-case $1 in
-  --print-key)
-    m2a_key_json || exit 2
-    exit 0
-    ;;
-  --print-expected)
-    expected_json || exit 2
-    exit 0
-    ;;
-  -*) usage ;;
-esac
-file=$1
-# Every check reads this copy, taken once (mktemp -d: mode 0700); the expected values and the
-# stderr of the key computation land next to it.
+(($# >= 1)) || usage
+if (($# == 1)); then
+  case $1 in
+    --print-key)
+      m2a_key_json || exit 2
+      exit 0
+      ;;
+    --print-expected)
+      expected_json || exit 2
+      exit 0
+      ;;
+  esac
+fi
+for file in "$@"; do
+  [[ $file != -* ]] || usage
+done
+files=("$@")
+# The status of each file, and the highest one.
+statuses=() worst=0
+# set_status <index> <status>
+set_status() {
+  statuses[$1]=$2
+  if (($2 > worst)); then worst=$2; fi
+}
+# Every check reads a private copy of the file, taken once (mktemp -d: mode 0700); the expected
+# values and the stderr of the key computation land next to it.
 work=$(mktemp -d) || exit 2
 trap 'rm -rf "$work"' EXIT
-gate_copy=$work/gate.json
 # One open of the file (O_NONBLOCK: a FIFO with no writer opens at once), and on that descriptor
 # the checks the m2a-session binary makes: a regular file (fstat) of at most GATE_MAX_BYTES, of
 # which at most GATE_MAX_BYTES + 1 bytes are read, so a file that grows past the bound after the
 # fstat is refused too. Exit 2 if it cannot be opened or is not a regular file, 1 if it is over
 # the bound.
-python3 -I - "$file" "$gate_copy" "$GATE_MAX_BYTES" <<'PY' || exit $?
+unread=0
+for i in "${!files[@]}"; do
+  rc=0
+  python3 -I - "${files[i]}" "$work/gate-$i.json" "$GATE_MAX_BYTES" <<'PY' || rc=$?
 import os, stat, sys
+
+# One line, whatever the text holds: a file name or a JSON string cannot print a verdict line.
+def say(text):
+    print("".join(c if c.isprintable() else ascii(c)[1:-1] for c in text))
+
 path, copy, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 refused = f"ERROR: {path}: not a regular file of at most {limit} bytes"
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
 except OSError as e:
-    print(f"ERROR: {path}: cannot be opened: {e.strerror}")
+    say(f"ERROR: {path}: cannot be opened: {e.strerror}")
     sys.exit(2)
 try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
-        print(refused)
+        say(refused)
         sys.exit(2)
     data = bytearray()
     while st.st_size <= limit and len(data) <= limit:
@@ -123,16 +147,28 @@ try:
             break
         data += chunk
 except OSError as e:
-    print(f"ERROR: {path}: cannot be read: {e.strerror}")
+    say(f"ERROR: {path}: cannot be read: {e.strerror}")
     sys.exit(2)
 finally:
     os.close(fd)
 if st.st_size > limit or len(data) > limit:
-    print(refused)
+    say(refused)
     sys.exit(1)
 with open(copy, "xb") as out:
     out.write(data)
 PY
+  set_status "$i" "$rc"
+  ((rc == 0)) || unread=$((unread + 1))
+done
+
+# The verdict lines of several files, then the exit with the highest status.
+finish() {
+  if ((${#files[@]} > 1)); then
+    for i in "${!files[@]}"; do printf 'verdict %s %q\n' "${statuses[i]}" "${files[i]}"; done
+  fi
+  exit "$worst"
+}
+((unread < ${#files[@]})) || finish
 
 # The expected values go to Python as a file: `heads` grows with the history, and one
 # environment string is capped (128 KiB on Linux).
@@ -141,7 +177,7 @@ dirty=$(m2a_dirty_paths)
 if [[ -n $dirty ]]; then
   echo "ERROR: keyed paths have uncommitted changes; the gate cannot vouch for this tree:"
   printf '%s\n' "$dirty" | sed 's/^/  /'
-  exit 1
+  exit $((worst > 1 ? worst : 1))
 fi
 
 # The commit the file names must be the one it vouches for. Sets head_error to why `head` cannot
@@ -150,10 +186,13 @@ fi
 # tag's id, which ^{commit} would peel, is not one), an ancestor of HEAD (the tree may
 # have moved on since, outside the key), and the key computed at it from git (m2a_key_json
 # <commit>, which reads no file of the working tree) is the file's. The key is m2a_key_json's
-# stdout only; its stderr (git's warnings, or why it failed) is passed on, or is the error.
-head_error="" head_key=""
+# stdout only; its stderr (git's warnings, or why it failed) is passed on, or is the error. The
+# key is kept for the next file with the same head (keyed_head): a commit's key cannot change.
+# check_head <copy of the file>
+head_error="" head_key="" keyed_head=""
 check_head() {
   local head len format
+  head_error=""
   head=$(python3 -I -c '
 import json, sys
 try:
@@ -164,7 +203,7 @@ head = gate.get("head") if isinstance(gate, dict) else None
 if not isinstance(head, str):
     sys.exit(1)
 print(head.encode("unicode_escape").decode("ascii"))
-' "$gate_copy") || {
+' "$1") || {
     head_error="head: missing, or not a string"
     return 0
   }
@@ -180,19 +219,29 @@ print(head.encode("unicode_escape").decode("ascii"))
     head_error="head: $head is not a commit of this repository"
   elif ! m2a_git merge-base --is-ancestor "$head" HEAD 2>/dev/null; then
     head_error="head: $head is not an ancestor of HEAD"
+  elif [[ $head == "$keyed_head" ]]; then
+    return 0
   elif ! head_key=$(m2a_key_json "$head" 2>"$work/key.err"); then
     head_error="head: the decoder key at $head cannot be computed: $(<"$work/key.err")"
-    head_key=""
-  elif [[ -s $work/key.err ]]; then
+    head_key="" keyed_head=""
+  else
+    keyed_head=$head
     cat "$work/key.err" >&2
   fi
 }
-check_head
 
-REQUIRED=$M2A_REQUIRED_SECONDS TARGETS="${GATE_TARGETS[*]}" \
-  GATE_ID=$GATE_ID GATE_LABEL=$GATE_LABEL HEAD_ERROR=$head_error \
-  HEAD_KEY=$head_key python3 -I - "$file" "$gate_copy" "$work/expected.json" <<'PY'
+for i in "${!files[@]}"; do
+  ((statuses[i] == 0)) || continue
+  check_head "$work/gate-$i.json"
+  rc=0
+  REQUIRED=$M2A_REQUIRED_SECONDS TARGETS="${GATE_TARGETS[*]}" \
+    GATE_ID=$GATE_ID GATE_LABEL=$GATE_LABEL HEAD_ERROR=$head_error \
+    HEAD_KEY=$head_key python3 -I - "${files[i]}" "$work/gate-$i.json" "$work/expected.json" <<'PY' || rc=$?
 import json, os, sys
+
+# One line, whatever the text holds: a file name or a JSON string cannot print a verdict line.
+def say(text):
+    print("".join(c if c.isprintable() else ascii(c)[1:-1] for c in text))
 
 path, copy = sys.argv[1], sys.argv[2]
 gate_id, label = os.environ["GATE_ID"], os.environ["GATE_LABEL"]
@@ -207,14 +256,14 @@ try:
     with open(copy) as f:
         gate = json.load(f)
 except (OSError, ValueError) as e:
-    print(f"ERROR: {path}: not valid JSON: {e}")
+    say(f"ERROR: {path}: not valid JSON: {e}")
     sys.exit(1)
 
 def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 if not isinstance(gate, dict):
-    print(f"ERROR: {path}: not a JSON object")
+    say(f"ERROR: {path}: not a JSON object")
     sys.exit(1)
 if gate.get("gate") != gate_id or gate.get("format") != 1:
     errors.append(f"gate/format: want {gate_id} format 1, got {gate.get('gate')!r} format {gate.get('format')!r}")
@@ -288,7 +337,10 @@ for t in targets if isinstance(targets, list) else []:
 
 if errors:
     for e in errors:
-        print(f"ERROR {path}: {e}")
+        say(f"ERROR {path}: {e}")
     sys.exit(1)
 print(f"{label} OK: {len(names)} targets x >= {required} s, 0 crashes/OOMs/timeouts, key, limits, toolchain and seeds match HEAD, fuzzed at {gate.get('head')}")
 PY
+  set_status "$i" "$rc"
+done
+finish

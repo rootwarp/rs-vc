@@ -246,7 +246,7 @@ check fail "a valid file padded past 1 MiB" "not a regular file of at most 10485
 mkfifo "$tmp/sizes/fifo.json"
 check fail "a FIFO with no writer, refused without blocking" "not a regular file" \
   deadline 30 bash "$checker" "$tmp/sizes/fifo.json"
-check fail "two files" "Usage" bash "$checker" "$ok1" "$ok1"
+check pass "two files, a verdict for each" "verdict 0 $(printf %q "$ok1")" bash "$checker" "$ok1" "$ok1"
 check fail "an unknown gate" "m2a, gate1, gate2a or gate2b" bash "$m2a_checker" --gate gate2 "$ok1"
 
 # The path only gate 1 keys makes a gate-1 file stale, and leaves the m2a file valid; a path

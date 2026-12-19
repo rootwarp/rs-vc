@@ -294,7 +294,9 @@ M2A_OVERRIDE_VARS=(CARGO RUSTC FUZZ_TOOLCHAIN RUSTUP_TOOLCHAIN)
 # needs). macOS's /usr/bin/python3 is 3.9.
 m2a_require_python() {
   local version re='^Python ([0-9]+)\.([0-9]+)'
-  version=$(python3 -V 2>&1) || version=${version:-no python3}
+  # stdout only: with LD_AUDIT or LD_PRELOAD set, ld.so writes its own errors to stderr, and the
+  # guard below must still name that variable.
+  version=$(python3 -V 2>/dev/null) || version=${version:-no python3}
   if [[ $version =~ $re ]] &&
     { ((BASH_REMATCH[1] > 3)) || { ((BASH_REMATCH[1] == 3)) && ((BASH_REMATCH[2] >= 11)); }; }; then
     return 0
