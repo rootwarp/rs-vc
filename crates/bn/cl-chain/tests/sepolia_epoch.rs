@@ -30,13 +30,13 @@ use cl_chain::core::{queue, ChainCore};
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::service::ImportServer;
 use cl_chain::import::store::ImportStore;
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Branch, Budget, Caps};
 use cl_chain::persist::durable::{
     BaseFiles, Checkpoint, ElStatus, FileSet, ImportRecord, PayloadStatus,
 };
 use cl_chain::persist::fc_restore::restore_latest;
 use cl_chain::persist::{fc_snapshot, state_snapshot};
-use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
 use consensus_types::primitives::Slot;
 use consensus_types::{EthSpec, Mainnet};
@@ -162,7 +162,7 @@ async fn each_post_state_of_a_sepolia_epoch_has_the_state_root_of_its_block() {
 
     let config = ChainConfig::load(Network::Sepolia).unwrap();
     let genesis = Network::Sepolia.genesis().unwrap();
-    let net = ProbeNetwork::new("cl-chain/test", config.clone(), genesis).unwrap();
+    let net = ChainNetwork::new("cl-chain/test", config.clone(), genesis).unwrap();
     let link = chain_link::<Mainnet>(&net, system_ms()).unwrap();
     // The start of the slot after the segment. The clock stands still, so a slow machine has a
     // whole slot for each import.

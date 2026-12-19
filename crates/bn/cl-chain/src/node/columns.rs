@@ -48,6 +48,7 @@
 //! ([`crate::reqresp`]). While the chain of the head is not followed yet, it covers the head only. The
 //! pruner writes the slot into the store when finality passes it.
 
+use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
 use crate::da::custody::{Advertise, Custody, CustodyStore};
 use crate::da::fetch::{ColumnFetch, Fetcher, GossipWait, Inputs, Window};
@@ -56,7 +57,7 @@ use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
 use crate::persist::durable::PayloadStatus;
 use crate::probe::service::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor, NoEnr};
-use crate::probe::{Canonical, CanonicalChain, ChainView, ServedColumns, MAX_CANON_BLOCKS};
+use crate::probe::ServedColumns;
 use crate::reqresp::{ColumnServer, ServeClock, WallClock};
 use crate::verify::client::KzgClient;
 use cl_chain_columns::{
@@ -649,11 +650,11 @@ mod tests {
         );
         let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
         let genesis = ipc::testkit::devnet::DEVNET_GENESIS;
-        let net = crate::probe::service::ProbeNetwork::new("test", config, genesis).unwrap();
+        let net = crate::network::ChainNetwork::new("test", config, genesis).unwrap();
         let pruner = Pruner {
             writer: Arc::clone(&writer),
             env: Arc::new(env),
-            clock: WallClock::new(net.probe_chain()).unwrap(),
+            clock: WallClock::new(net.params()).unwrap(),
         };
         let held = || {
             let held = [first, side, last, above];

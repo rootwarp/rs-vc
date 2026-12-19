@@ -12,7 +12,7 @@
 //!   that serves the headers and blocks of the test's blocks, and 404 for any other root. A test
 //!   adds a block to it when the reference should learn it. Its canonical chain, which the
 //!   column server follows, holds every block it serves: the chain is not under test here
-//!   (`cl_chain::probe::CanonicalChain`; `reqresp::tests` and `probe::ingest::tests` test it).
+//!   (`cl_chain::canon::CanonicalChain`; `reqresp::tests` and `probe::ingest::tests` test it).
 //! - **cl-chain** is the probe's column store (`ColumnIngest`: pending queue, root wait,
 //!   storage contract, writer thread) on a temp column env, custody of node `U256::MAX`
 //!   (columns 1, 47, 87 and 102) from [`CGC_SET_SLOT`], and its `ReqRespService` column RPCs
@@ -61,10 +61,11 @@ mod verify {
     pub use cl_chain::verify::client;
 }
 
+use cl_chain::canon::{CanonicalChain, ChainView, Root};
 use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
 use cl_chain::probe::{
-    BeaconApi, CanonicalChain, ChainView, ColumnContract, ColumnIngest, ColumnMetrics, Drop,
-    GossipColumn, IngestLimits, QueueMetrics, RefLimits, RefView, Root, DEFAULT_API_TIMEOUT,
+    BeaconApi, ColumnContract, ColumnIngest, ColumnMetrics, Drop, GossipColumn, IngestLimits,
+    QueueMetrics, RefLimits, RefView, DEFAULT_API_TIMEOUT,
 };
 use cl_chain::reqresp::{ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock};
 use cl_chain::verify::client::KzgClient;

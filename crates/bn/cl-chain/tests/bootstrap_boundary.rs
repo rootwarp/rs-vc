@@ -20,9 +20,9 @@ use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::import::store::ImportStore;
+use cl_chain::network::ChainNetwork;
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
-use cl_chain::probe::service::ProbeNetwork;
 use cl_chain::probe::ServedColumns;
 use cl_chain::reqresp::{ChainStatus, ViewStatus};
 use cl_chain::verify::client::BlsOutcome;
@@ -298,7 +298,7 @@ async fn starts(anchor: Anchor) {
         genesis_time: anchor.state.genesis_time,
         genesis_validators_root: [0x42; 32],
     };
-    let net = ProbeNetwork::new("test", anchor.config.clone(), genesis).unwrap();
+    let net = ChainNetwork::new("test", anchor.config.clone(), genesis).unwrap();
     let at_child = move || genesis_ms + u128::from(BOUNDARY + 1) * slot_ms;
     let told = ViewStatus::new(&net, views, Arc::new(at_child), Arc::new(NoColumns));
     let told = told.status().await.unwrap();

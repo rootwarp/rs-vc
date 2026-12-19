@@ -67,7 +67,7 @@
 //! A range answer comes "from the single chain defined by the current head", and blocks before
 //! finalization "MUST lead to the finalized block reported in the `Status` handshake" (L687–691).
 //! The probe runs no fork choice, so that chain is the reference node's, as its event stream
-//! tells it ([`ServeView::chain`], [`ColumnServer::following`], `probe::canon`). Of the stored
+//! tells it ([`ServeView::chain`], [`ColumnServer::following`], [`crate::canon`]). Of the stored
 //! blocks in the range (every one, whether or not it holds a requested column):
 //!
 //! - a block at or below the store's finalized slot is on the finalized chain: finality removed
@@ -154,14 +154,13 @@
 //! rule 4). Each read stops at [`READ_DEADLINE`], so a read whose caller gave up does not run
 //! on. Error details stay in the log: the stream carries a fixed message per code.
 
+use crate::canon::{Canonical, CanonicalChain, ChainView, Root};
 use crate::core::clock::steady_ms;
 use crate::core::publish::ChainViews;
 use crate::gossip::server::{stopped, stopping};
+use crate::network::NetworkParams;
 use crate::persist::durable::PayloadStatus;
-use crate::probe::{
-    earliest_servable_slot, Canonical, CanonicalChain, ChainView, ProbeChain, ReferenceApi, Root,
-    StatusProvider,
-};
+use crate::probe::{earliest_servable_slot, ReferenceApi, StatusProvider};
 use cl_chain_columns::{
     claim_from, status_claim, BlockLink, ColumnReader, ColumnWriter, RangeBudget, Snapshot,
 };
@@ -745,7 +744,7 @@ pub trait ServeClock: Send + Sync + 'static {
 /// [`ServeClock`] from the clock of the core and the pinned network.
 #[derive(Debug, Clone)]
 pub struct WallClock {
-    chain: ProbeChain,
+    chain: NetworkParams,
     min_epochs: Epoch,
 }
 
@@ -755,7 +754,7 @@ impl WallClock {
     /// # Errors
     ///
     /// The config has no such value, or not a number.
-    pub fn new(chain: ProbeChain) -> Result<Self, String> {
+    pub fn new(chain: NetworkParams) -> Result<Self, String> {
         let key = "MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS";
         let min_epochs = chain
             .config

@@ -1,8 +1,7 @@
 //! cl-chain in probe mode as one service: the column store, the column server over it, our
 //! Status and the custody subscriptions, all on `ethswarm.chain.v1`.
 //!
-//! - **The network** ([`ProbeNetwork`]): the config, the genesis and the network hello
-//!   (`ipc::hello::NetworkHello`) of the network that the probe runs on.
+//! - **The network** ([`crate::network`]) that the probe runs on.
 //! - **The service** ([`ProbeService`]):
 //!   - the column store ([`ColumnIngest`]): the reference node vouches for each block root,
 //!     cl-verify checks the cells by KZG, and only custody columns are kept;
@@ -42,8 +41,8 @@ use crate::gossip::subscriptions::WatchSubscriptions;
 use crate::persist::budget::{Budget, BudgetMetrics, DiskBudget};
 use crate::probe::{
     ApiError, BeaconApi, BlockApi, ColumnContract, ColumnIngest, ColumnMetrics, GossipColumn,
-    HeadFollow, IngestLimits, ProbeChain, QueueMetrics, RefLimits, RefView, ReferenceApi, Root,
-    ServedColumns, StatusProvider, DEFAULT_API_TIMEOUT,
+    HeadFollow, IngestLimits, QueueMetrics, RefLimits, RefView, ReferenceApi, Root, ServedColumns,
+    StatusProvider, DEFAULT_API_TIMEOUT,
 };
 use crate::reqresp::{
     BlockStore, ChainStatus, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock,
@@ -59,11 +58,10 @@ use consensus_types::{forked, EthSpec, ForkSchedule};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::acl::{AclTables, MethodAcl};
-use ipc::hello::{NetworkHello, NetworkHelloError, Preset};
 use ipc::stub::StubStream;
 use ipc::Link;
-use network_config::digest::{compute_fork_digest, current_epoch, digest_schedule, DigestError};
-use network_config::{ChainConfig, Epoch, Genesis};
+use network_config::digest::digest_schedule;
+use network_config::Epoch;
 use pb::gossip_service_server::{GossipService, GossipServiceServer};
 use prometheus_client::registry::Registry;
 use std::path::{Path, PathBuf};
@@ -77,6 +75,9 @@ use tonic::{Request, Response, Status, Streaming};
 
 pub mod validate;
 
+pub use crate::network::{
+    chain_link, chain_link_on, system_ms, ChainNetwork as ProbeNetwork, WallMs, API_VERSION,
+};
 pub use validate::{ColumnHandOff, GossipColumnBytes, HandOff, MAX_BATCH_MESSAGES};
 
 /// The service that serves `ethswarm.chain.v1`, and its socket directory's name.
@@ -130,157 +131,10 @@ pub const VERIFY_SOCKET_WAIT: Duration = Duration::from_secs(30);
 /// reads the store again, the reference API at most every 2 s.
 pub const STATUS_SAMPLE_REUSE: Duration = Duration::from_secs(2);
 
-/// The `api_version` of the chain.v1 and verify.v1 links.
-pub const API_VERSION: u32 = 1;
-
 /// How many epochs before a fork digest change the subscriptions name the next digest
 /// \[est\]: cl-p2p joins the column subnets under it before the change, so it misses no column
 /// of the first slots after it.
 pub const SUBSCRIBE_AHEAD: Epoch = 2;
-
-/// Unix milliseconds of the system clock.
-pub use ipc::hello::system_ms;
-
-/// The network the probe runs on: its config, its genesis and its network hello, which gives
-/// its preset.
-#[derive(Debug, Clone)]
-pub struct ProbeNetwork {
-    config: ChainConfig,
-    genesis: Genesis,
-    hello: Arc<NetworkHello>,
-}
-
-impl ProbeNetwork {
-    /// The network of `config` and `genesis`, whose hellos carry `build`.
-    ///
-    /// # Errors
-    ///
-    /// The config gives no network hello ([`NetworkHello::new`]): its `PRESET_BASE` is
-    /// neither `minimal` nor `mainnet`, its `SLOT_DURATION_MS` is 0, or it schedules no Fulu.
-    pub fn new(
-        build: &str,
-        config: ChainConfig,
-        genesis: Genesis,
-    ) -> Result<Self, NetworkHelloError> {
-        let hello = Arc::new(NetworkHello::new(build, &config, genesis)?);
-        Ok(Self {
-            config,
-            genesis,
-            hello,
-        })
-    }
-
-    /// The config.
-    #[must_use]
-    pub fn config(&self) -> &ChainConfig {
-        &self.config
-    }
-
-    /// The genesis time and validators root.
-    #[must_use]
-    pub fn genesis(&self) -> Genesis {
-        self.genesis
-    }
-
-    /// The network hello: the hello of the chain.v1 and verify.v1 links. cl-verify builds its
-    /// own from the same files in the same way, so the two differ only in `build`.
-    #[must_use]
-    pub fn hello(&self) -> &Arc<NetworkHello> {
-        &self.hello
-    }
-
-    /// The preset that `PRESET_BASE` names.
-    #[must_use]
-    pub fn preset(&self) -> Preset {
-        self.hello.preset()
-    }
-
-    /// `SLOTS_PER_EPOCH` of the preset.
-    #[must_use]
-    pub fn slots_per_epoch(&self) -> u64 {
-        self.hello.slots_per_epoch()
-    }
-
-    /// The wall-clock epoch at `now_ms` (Unix milliseconds).
-    ///
-    /// # Errors
-    ///
-    /// The clock is before genesis.
-    pub fn epoch_at(&self, now_ms: u128) -> Result<Epoch, DigestError> {
-        current_epoch(
-            self.genesis.genesis_time,
-            self.config.slot_duration_ms(),
-            self.slots_per_epoch(),
-            now_ms,
-        )
-    }
-
-    /// The wall-clock slot at `now_ms`; `None` before genesis.
-    #[must_use]
-    pub fn slot_at(&self, now_ms: u128) -> Option<u64> {
-        let since = now_ms.checked_sub(u128::from(self.genesis.genesis_time) * 1000)?;
-        let slot_ms = u128::from(self.config.slot_duration_ms().max(1));
-        u64::try_from(since / slot_ms).ok()
-    }
-
-    /// When `epoch` starts, as Unix milliseconds.
-    #[must_use]
-    pub fn epoch_start_ms(&self, epoch: Epoch) -> u128 {
-        u128::from(self.genesis.genesis_time) * 1000
-            + u128::from(epoch)
-                * u128::from(self.slots_per_epoch())
-                * u128::from(self.config.slot_duration_ms())
-    }
-
-    /// `compute_fork_digest(epoch)` on the BPO-aware schedule; `None` before Fulu.
-    #[must_use]
-    pub fn digest_at(&self, epoch: Epoch) -> Option<[u8; 4]> {
-        compute_fork_digest(&self.config, &self.genesis.genesis_validators_root, epoch).ok()
-    }
-
-    /// The network for our Status ([`StatusProvider`]) and the serve clock ([`WallClock`]).
-    #[must_use]
-    pub fn probe_chain(&self) -> ProbeChain {
-        ProbeChain {
-            config: self.config.clone(),
-            genesis: self.genesis,
-            slots_per_epoch: self.slots_per_epoch(),
-        }
-    }
-}
-
-/// The chain.v1 link that both ends of cl-chain's socket hold: the network hello and every
-/// digest of the schedule. Its hello follows the system clock ([`Link::network`]): each stream
-/// carries the digest of the wall-clock epoch, so a caller that starts after a fork or BPO
-/// digest change is accepted by a cl-chain that started before it. `now_ms` is the start, which
-/// must have a digest.
-///
-/// # Errors
-///
-/// `now_ms` is before genesis or Fulu, or the schedule makes no digest table.
-pub fn chain_link<E: EthSpec>(net: &ProbeNetwork, now_ms: u128) -> Result<Link, String> {
-    net.hello()
-        .at(now_ms)
-        .map_err(|e| format!("our fork digest: {e}"))?;
-    chain_link_on::<E>(net, Arc::new(system_ms))
-}
-
-/// [`chain_link`] whose hello follows `clock` (Unix milliseconds), with no check of the start.
-///
-/// # Errors
-///
-/// `E` is not the network's preset, or the schedule makes no digest table.
-pub fn chain_link_on<E: EthSpec>(net: &ProbeNetwork, clock: WallMs) -> Result<Link, String> {
-    if E::slots_per_epoch() != net.slots_per_epoch() {
-        return Err(format!(
-            "the preset has {} slots per epoch, the network {}",
-            E::slots_per_epoch(),
-            net.slots_per_epoch()
-        ));
-    }
-    Link::network_on(Arc::clone(net.hello()), API_VERSION, clock)
-        .map_err(|e| format!("the digest schedule: {e}"))
-}
 
 /// cl-chain's side of the verify.v1 link on `channel`: a KZG client that opens each stream
 /// with the network hello at the time of the stream open ([`KzgClient::network`]). That hello
@@ -766,7 +620,7 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
         plan: ProbePlan<V>,
         registry: &mut Registry,
     ) -> Result<Self, OpenError> {
-        let clock: Arc<dyn ServeClock> = Arc::new(WallClock::new(net.probe_chain())?);
+        let clock: Arc<dyn ServeClock> = Arc::new(WallClock::new(net.params())?);
         let budget = Arc::new(Budget::new(plan.disk_budget.caps()));
         let writer = Arc::new(
             ColumnWriter::open_with_budget(
@@ -788,7 +642,7 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
         stamp_from_anchor::<E>(&writer, net.config().fork_schedule(), plan.anchor.as_ref())?;
         // A store an older cl-chain left without its finalized slot index: indexed down to the
         // serve window's start before the first column write (probe mode holds its anchor).
-        let floor = finalized_index::window_floor(&net.probe_chain(), ipc::hello::system_ms());
+        let floor = finalized_index::window_floor(&net.params(), ipc::hello::system_ms());
         finalized_index::backfill(&writer, floor, finalized_index::BACKFILL_BATCH)
             .map_err(|e| format!("finalized slot index: {e}"))?;
         let custody = Custody::open(
@@ -839,7 +693,7 @@ impl<E: EthSpec, V: KzgVerifier + 'static> ProbeService<E, V> {
             .following(ingest.canonical()),
         );
         let status = Arc::new(
-            StatusProvider::new(plan.reference, net.probe_chain(), DEFAULT_API_TIMEOUT)
+            StatusProvider::new(plan.reference, net.params(), DEFAULT_API_TIMEOUT)
                 .serving_columns(Arc::clone(&columns) as Arc<dyn ServedColumns>)
                 .reusing_samples(STATUS_SAMPLE_REUSE),
         );
@@ -1258,9 +1112,6 @@ impl Subscriptions {
         Duration::from_millis(ms.max(1))
     }
 }
-
-/// Unix milliseconds now ([`ipc::hello::Clock`]).
-pub type WallMs = ipc::hello::Clock;
 
 /// `ethswarm.chain.v1.GossipService` with `WatchSubscriptions` served from [`Subscriptions`]
 /// and, once it is given a column hand-off ([`Self::validating`]), `Validate` ([`validate`]);

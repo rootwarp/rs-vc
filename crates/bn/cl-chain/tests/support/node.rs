@@ -10,9 +10,9 @@ use cl_chain::core::{ChainCore, Outcome};
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{Installer, Parts};
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
-use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::service::NODE_CALLERS;
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
@@ -178,7 +178,7 @@ impl Net {
     }
 
     pub fn link(&self) -> Link {
-        let net = ProbeNetwork::new("test", self.config(), self.times()).unwrap();
+        let net = ChainNetwork::new("test", self.config(), self.times()).unwrap();
         chain_link::<Minimal>(&net, system_ms()).unwrap()
     }
 

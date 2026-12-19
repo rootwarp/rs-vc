@@ -1139,8 +1139,8 @@ mod end_to_end {
     use super::*;
     use crate::rpc::columns::ChainColumns;
     use crate::rpc::limits::MAX_COLUMN_RESPONSE_BYTES;
+    use cl_chain::canon::{CanonicalChain, ChainView};
     use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
-    use cl_chain::probe::{CanonicalChain, ChainView};
     use cl_chain::reqresp::{ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock};
     use cl_chain_columns::{BlockLink, Column, ColumnWriter};
     use consensus_types::primitives::U256;

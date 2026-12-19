@@ -5,9 +5,9 @@ use cl_chain::core::queue;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::import::service::ImportServer;
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::FileSet;
-use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
@@ -179,7 +179,7 @@ async fn starts_the_core(honest: checkpoint_server::Mode, slot: u64) {
     assert_eq!((anchor.slot, anchor.finalized_epoch), (slot, 2));
 
     let config = pinned_export().unwrap().config;
-    let net = ProbeNetwork::new("cl-sync/test", config.clone(), support::GENESIS).unwrap();
+    let net = ChainNetwork::new("cl-sync/test", config.clone(), support::GENESIS).unwrap();
     let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
     let max_size = MIN_MAX_SIZE;
     let env = open_writer(&data.path().join("env"), WriterOptions { max_size }).unwrap();

@@ -101,6 +101,7 @@ mod columns;
 
 pub use columns::COLUMNS_DIR;
 
+use crate::canon::CanonicalChain;
 use crate::compiled_config::check_compiled_config;
 use crate::core::clock::steady;
 use crate::core::publish::{ChainViews, Publisher};
@@ -117,14 +118,12 @@ use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
 use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
 use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS};
+use crate::network::{chain_link, system_ms, ChainNetwork};
 use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs, GIB};
 use crate::persist::durable::FileSet;
 use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
-use crate::probe::service::{
-    chain_link, open_own_dir, system_ms, verify_client, ProbeNetwork, Subscriptions,
-};
-use crate::probe::CanonicalChain;
+use crate::probe::service::{open_own_dir, verify_client, Subscriptions};
 use crate::query::QueryServer;
 use crate::reqresp::{
     BlockStore, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ViewStatus, WallClock,
@@ -177,7 +176,7 @@ const _: () = assert!(8 * MAX_BLOCK_CHECKS_PER_PEER <= CORE_QUEUE - MAX_GOSSIP_I
 /// # Errors
 ///
 /// [`ServeError::Config`] names the first value that differs.
-pub fn check_config(net: &ProbeNetwork) -> Result<(), ServeError> {
+pub fn check_config(net: &ChainNetwork) -> Result<(), ServeError> {
     match net.preset() {
         PresetBase::Minimal => check_compiled_config::<Minimal>(net.config()),
         PresetBase::Mainnet => check_compiled_config::<Mainnet>(net.config()),
@@ -227,7 +226,7 @@ pub async fn serve<E: Preset>(
             .map_err(|e| ServeError::Config(format!("store_map_gib: {e}")))?,
     };
     let link = chain_link::<E>(net, system_ms()).map_err(ServeError::Unavailable)?;
-    let clock = WallClock::new(net.probe_chain()).map_err(ServeError::Config)?;
+    let clock = WallClock::new(net.params()).map_err(ServeError::Config)?;
     let schedule = *net.config().fork_schedule();
 
     let floor = settings.disk_budget.floor();

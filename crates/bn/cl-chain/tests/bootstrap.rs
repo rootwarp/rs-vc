@@ -16,9 +16,9 @@ use cl_chain::import::bootstrap::{
 use cl_chain::import::install::{Installer, Parts, MAX_PREFETCH_EPOCHS};
 use cl_chain::import::service::ImportServer;
 use cl_chain::import::store::ImportStore;
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Budget, DiskBudget};
 use cl_chain::persist::durable::{BaseKind, FileSet, Step};
-use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::{BlsClient, BlsOutcome, BlsVerifier};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use cl_chain::verify::key_feeds::{FeedStatus, KeyFeeds};
@@ -873,7 +873,7 @@ async fn install(
 
 /// Sends `anchor` to `installer` through `BootstrapStream` and returns the answer.
 async fn bootstrap(installer: Arc<Installer<Minimal>>, anchor: &Anchor) -> Answer {
-    let net = ProbeNetwork::new("cl-chain/test", anchor.config.clone(), anchor.genesis).unwrap();
+    let net = ChainNetwork::new("cl-chain/test", anchor.config.clone(), anchor.genesis).unwrap();
     let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
     let (_stop, stopped) = watch::channel(false);
     let (core, _) = queue::<Minimal>(1);
@@ -1433,7 +1433,7 @@ impl ToVerify {
     /// Nothing has to listen at the socket yet.
     fn new(dir: &Path, anchor: &Anchor) -> Self {
         let net =
-            ProbeNetwork::new("cl-chain/test", anchor.config.clone(), anchor.genesis).unwrap();
+            ChainNetwork::new("cl-chain/test", anchor.config.clone(), anchor.genesis).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
         let socket = dir.join("verify.sock");
         let uid = Ownership::current().uid;

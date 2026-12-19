@@ -3,7 +3,8 @@
 use super::*;
 use crate::gossip::config::digest_of;
 use crate::gossip::GossipConfig;
-use cl_chain::probe::service::{ProbeNetwork, Subscriptions};
+use cl_chain::network::ChainNetwork;
+use cl_chain::probe::service::Subscriptions;
 use consensus_types::caps::NetworkCaps;
 use consensus_types::das::{custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::U256;
@@ -22,13 +23,13 @@ const EPOCH: Duration = Duration::from_millis(DEVNET_SLOT_MS * 8);
 
 /// The fixture devnet with digest changes at epochs 1 (BPO), 2 (Gloas), 4 and 5 (two BPOs one
 /// epoch apart, so a body names three digests) and 8 (BPO).
-pub(crate) fn network() -> ProbeNetwork {
+pub(crate) fn network() -> ChainNetwork {
     let from = "BLOB_SCHEDULE:\n  - EPOCH: 1\n    MAX_BLOBS_PER_BLOCK: 12\n";
     let to = format!(
         "{from}  - EPOCH: 4\n    MAX_BLOBS_PER_BLOCK: 15\n  - EPOCH: 5\n    \
          MAX_BLOBS_PER_BLOCK: 18\n  - EPOCH: 8\n    MAX_BLOBS_PER_BLOCK: 21\n"
     );
-    ProbeNetwork::new("cl-p2p/test", devnet_config_with(from, &to), DEVNET_GENESIS).unwrap()
+    ChainNetwork::new("cl-p2p/test", devnet_config_with(from, &to), DEVNET_GENESIS).unwrap()
 }
 
 fn caps() -> TopicCaps {
@@ -46,7 +47,7 @@ fn big_list() -> String {
 
 /// cl-chain's subscriptions on the fixture schedule, followed on a real ignore-all gossipsub.
 struct Run {
-    net: ProbeNetwork,
+    net: ChainNetwork,
     subs: Subscriptions,
     gossip: IgnoreAll,
     digests: DigestTopics,

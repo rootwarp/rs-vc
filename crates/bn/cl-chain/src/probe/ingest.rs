@@ -117,13 +117,14 @@
 //! minimum, not proof that the data is held; [`earliest_servable_slot`] is the slot the store
 //! may claim to serve from.
 
-use super::canon::{not_reached, CanonicalChain, Prune, PruneSink, Pruned};
+use super::canon::{Prune, PruneSink, Pruned};
 use super::column::{
     branch_of, local_check, vouched_contract, ColumnContract, ColumnMetrics, Drop,
 };
 use super::head::{follow_head, HeadFollow, HeadSource};
 use super::root_wait::{Answer, RootWaits};
 use super::{BlockApi, GossipColumn, RefBlock, RefError, RefLimits, RefView, ReferenceApi, Root};
+use crate::canon::{not_reached, CanonicalChain};
 use crate::da::custody::Custody;
 use crate::persist::budget::Branch;
 use crate::reqresp::ServeClock;
@@ -1560,11 +1561,11 @@ fn write_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::super::canon::ChainView;
     use super::super::fake::Silent;
     use super::super::head::{HeadStream, RefEvent};
     use super::super::{ApiError, DEFAULT_API_TIMEOUT};
     use super::*;
+    use crate::canon::ChainView;
     use cl_chain_columns::MAX_COLUMNS_PER_TXN;
 
     fn metrics() -> (ColumnMetrics, QueueMetrics) {

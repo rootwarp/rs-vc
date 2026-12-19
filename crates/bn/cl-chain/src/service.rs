@@ -104,13 +104,13 @@
 //! | 70 ([`EXIT_SOFTWARE`]) | a fault of the run that a restart can fix: the server task, a drain past its deadline, `/metrics`, the service manager, a store that does not close within 10 s, a chain core that panicked (node mode) | yes |
 //! | 71 | the log writer could not start (`svc_runtime::telemetry::EXIT_NO_LOG_WRITER`) | yes |
 
+use crate::network::{chain_link, system_ms, ChainNetwork};
 use crate::node;
 use crate::persist::budget::DiskBudget;
 use crate::probe::service::{
-    chain_acl, chain_link, connect_verify, error_chain, fetch_anchor, open_store_dir, system_ms,
-    verify_client, verify_dir_state, ProbeNetwork, ProbePlan, ProbeService, VerifyDirError,
-    BLOCKS_BY_ROOT, CHAIN_METHODS, CHAIN_SERVICE, DEFAULT_VERIFY_TIMEOUT, P2P_CALLER,
-    VERIFY_SOCKET_WAIT,
+    chain_acl, connect_verify, error_chain, fetch_anchor, open_store_dir, verify_client,
+    verify_dir_state, ProbePlan, ProbeService, VerifyDirError, BLOCKS_BY_ROOT, CHAIN_METHODS,
+    CHAIN_SERVICE, DEFAULT_VERIFY_TIMEOUT, P2P_CALLER, VERIFY_SOCKET_WAIT,
 };
 use crate::probe::BeaconApi;
 use crate::verify::client::KzgVerifier;
@@ -290,7 +290,7 @@ pub struct ChainSettings {
     /// The mode, and what only this mode has.
     pub mode: Mode,
     /// The network.
-    pub network: ProbeNetwork,
+    pub network: ChainNetwork,
     /// Our node ID.
     pub node_id: U256,
     /// cl-verify's socket.
@@ -354,7 +354,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
     let genesis = config
         .genesis
         .ok_or_else(|| SettingsError::NoGenesis(config.network.name()))?;
-    let network = ProbeNetwork::new(BUILD, config.chain.clone(), genesis)
+    let network = ChainNetwork::new(BUILD, config.chain.clone(), genesis)
         .map_err(|e| SettingsError::Network(e.to_string()))?;
     check_uids(config, &table)?;
     let caller_uid = caller(config, table.mode)?;

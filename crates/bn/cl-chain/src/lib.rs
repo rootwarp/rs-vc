@@ -66,12 +66,16 @@
 //! sync does not start. An envelope that passes the root, duplicate and context checks is queued
 //! with [`core::CoreSender::envelope`].
 //!
+//! [`network`] has the network that cl-chain runs on and its link, and [`canon`] the canonical chain that
+//! the column server follows. Both modes use them.
+//!
 //! [`node`] is node mode: the chain core on the files of the data directory, with its restart.
 //!
 //! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
 //! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml` with its
 //! `[chain] mode` (probe unless given), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
 
+pub mod canon;
 pub mod compiled_config;
 pub mod core;
 pub mod da;
@@ -81,6 +85,7 @@ pub mod fetch;
 pub mod finalized_index;
 pub mod gossip;
 pub mod import;
+pub mod network;
 pub mod node;
 pub mod persist;
 pub mod probe;

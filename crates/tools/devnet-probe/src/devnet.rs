@@ -8,8 +8,7 @@
 //! CL's beacon API (`/eth/v1/beacon/genesis`), and every fork digest from the two. The readers
 //! are `network_config::network_dir`'s, which cl-verify's `--network-dir` reads with too.
 
-use cl_chain::probe::service::ProbeNetwork;
-use cl_chain::probe::ProbeChain;
+use cl_chain::network::{ChainNetwork, NetworkParams};
 use cl_p2p::m2a_session::PinnedPeer;
 use consensus_types::EthSpec;
 use ipc::hello::NetworkHello;
@@ -34,10 +33,10 @@ pub use ipc::hello::Preset;
 const BUILD: &str = concat!("devnet-probe/", env!("CARGO_PKG_VERSION"));
 
 /// A devnet: its config, its genesis and its network hello, which gives its preset (cl-chain's
-/// [`ProbeNetwork`]).
+/// [`ChainNetwork`]).
 #[derive(Debug, Clone)]
 pub struct Devnet {
-    net: ProbeNetwork,
+    net: ChainNetwork,
 }
 
 impl Devnet {
@@ -50,13 +49,13 @@ impl Devnet {
     /// schedules no Fulu.
     pub fn new(config_yaml: &[u8], genesis: Genesis) -> Result<Self, String> {
         let config = ChainConfig::from_devnet_yaml(config_yaml).map_err(|e| e.to_string())?;
-        let net = ProbeNetwork::new(BUILD, config, genesis).map_err(|e| e.to_string())?;
+        let net = ChainNetwork::new(BUILD, config, genesis).map_err(|e| e.to_string())?;
         Ok(Self { net })
     }
 
     /// The devnet as cl-chain's probe mode takes it.
     #[must_use]
-    pub fn probe_network(&self) -> &ProbeNetwork {
+    pub fn probe_network(&self) -> &ChainNetwork {
         &self.net
     }
 
@@ -153,8 +152,8 @@ impl Devnet {
 
     /// The chain probe mode's Status provider builds our Status for.
     #[must_use]
-    pub fn probe_chain(&self) -> ProbeChain {
-        self.net.probe_chain()
+    pub fn probe_chain(&self) -> NetworkParams {
+        self.net.params()
     }
 }
 

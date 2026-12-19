@@ -20,7 +20,7 @@
 
 use super::{ChainStatus, StatusLookup};
 use crate::core::publish::ChainViews;
-use crate::probe::service::{ProbeNetwork, WallMs};
+use crate::network::{ChainNetwork, WallMs};
 use crate::probe::ServedColumns;
 use crate::query::last_view;
 use consensus_types::primitives::Root;
@@ -43,7 +43,7 @@ impl ViewStatus {
     /// `columns`.
     #[must_use]
     pub fn new(
-        network: &ProbeNetwork,
+        network: &ChainNetwork,
         views: ChainViews,
         clock: WallMs,
         columns: Arc<dyn ServedColumns>,
@@ -158,7 +158,7 @@ mod tests {
     async fn the_status_is_of_the_last_view_and_the_clock() {
         let yaml = format!("{DEVNET_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n");
         let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
-        let net = ProbeNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
+        let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
         let (tell, views) = watch::channel(None);
         let now = Arc::new(Mutex::new(net.epoch_start_ms(1)));
         let clock = Arc::clone(&now);

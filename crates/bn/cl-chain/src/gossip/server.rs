@@ -23,9 +23,8 @@
 
 use super::dispatch::Dispatch;
 use super::subscriptions::WatchSubscriptions;
-use crate::probe::service::{
-    Subscriptions, WallMs, MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS,
-};
+use crate::network::WallMs;
+use crate::probe::service::{Subscriptions, MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
 use crate::verify::client::BlsVerifier;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::Verdict;

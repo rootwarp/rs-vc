@@ -1,5 +1,5 @@
 use super::*;
-use crate::probe::{CanonicalChain, ChainView};
+use crate::canon::{CanonicalChain, ChainView};
 use cl_chain_columns::Column;
 use std::sync::OnceLock;
 
@@ -1318,7 +1318,7 @@ async fn reads_past_the_places_are_overloaded() {
 #[test]
 fn the_wall_clock_serve_range() {
     use network_config::{ChainConfig, Network};
-    let chain = ProbeChain {
+    let chain = NetworkParams {
         config: ChainConfig::load(Network::Sepolia).unwrap(),
         genesis: Network::Sepolia.genesis().unwrap(),
         slots_per_epoch: 32,

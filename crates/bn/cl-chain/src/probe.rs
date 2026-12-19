@@ -82,11 +82,11 @@ mod ref_view;
 mod root_wait;
 pub mod service;
 
+pub use crate::canon::{Canonical, CanonicalChain, ChainView, Root, MAX_CANON_BLOCKS};
+pub use crate::network::NetworkParams as ProbeChain;
 pub use beacon_api::BeaconApi;
 pub use beacon_api::BlockEvents;
-pub use canon::{
-    Canonical, CanonicalChain, ChainView, Prune, PruneSink, MAX_CANON_BLOCKS, MAX_CANON_WALK,
-};
+pub use canon::{Prune, PruneSink, MAX_CANON_WALK};
 pub use column::{
     storage_contract, store_verified, ColumnContract, ColumnMetrics, Drop, GossipColumn, Verified,
 };
@@ -110,15 +110,12 @@ pub use root_wait::{MAX_CANDIDATES_PER_INDEX, MAX_UNKNOWN_ROOTS};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common;
 use network_config::digest::{compute_fork_digest, current_epoch, DigestError};
-use network_config::{ChainConfig, Epoch, Genesis};
+use network_config::Epoch;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
-
-/// A block root.
-pub type Root = [u8; 32];
 
 /// How long one sample of the reference API may take \[est\].
 pub const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(2);
@@ -161,17 +158,6 @@ pub trait ReferenceApi: Send + Sync {
 
     /// The header of the block `root`.
     fn header(&self, root: Root) -> impl Future<Output = Result<Header, ApiError>> + Send;
-}
-
-/// The network the probe runs on.
-#[derive(Debug, Clone)]
-pub struct ProbeChain {
-    /// The pinned network config.
-    pub config: ChainConfig,
-    /// The pinned genesis.
-    pub genesis: Genesis,
-    /// `SLOTS_PER_EPOCH` of the config's preset.
-    pub slots_per_epoch: u64,
 }
 
 /// Why there is no Status.
@@ -474,7 +460,7 @@ impl<A: ReferenceApi + 'static> StatusProvider<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use network_config::Network;
+    use network_config::{ChainConfig, Network};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 

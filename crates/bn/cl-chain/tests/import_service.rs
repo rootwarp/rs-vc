@@ -26,13 +26,13 @@ use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{arm_core, Installer, Parts};
 use cl_chain::import::service::{ImportServer, MAX_BATCH_BLOCKS};
 use cl_chain::import::store::{ImportStore, StoreError};
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Branch, Budget, Caps, DiskBudget, Kind, Usage};
 use cl_chain::persist::durable::{
     AppendFault, BaseFiles, Checkpoint as AnchorCheckpoint, ElStatus, FileSet, ImportRecord,
     PayloadStatus as Recorded, Step,
 };
 use cl_chain::persist::state_snapshot::{self, Outcome as Snap};
-use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, KzgOutcome, KzgVerifier, UnixClock};
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
@@ -1370,7 +1370,7 @@ impl Batches {
             genesis_time: state.genesis_time,
             genesis_validators_root: *state.genesis_validators_root,
         };
-        let net = ProbeNetwork::new("cl-chain/test", config, genesis).unwrap();
+        let net = ChainNetwork::new("cl-chain/test", config, genesis).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
         let (sender, items) = queue::<Minimal>(QUEUE);
         let writer = core.spawn(items, verify, Handle::current()).unwrap();

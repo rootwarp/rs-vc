@@ -4,7 +4,7 @@
 use super::StoreColumns;
 use crate::rpc::columns::ColumnSource;
 use crate::rpc::limits::RpcLimits;
-use cl_chain::probe::{CanonicalChain, ChainView};
+use cl_chain::canon::{CanonicalChain, ChainView};
 use cl_chain::reqresp::{ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock};
 use cl_chain_columns::{BlockLink, Column, ColumnReader, ColumnWriter, CustodyRecord};
 use consensus_types::primitives::U256;

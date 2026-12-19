@@ -13,7 +13,7 @@ use cl_chain::core::{queue, ChainCore, CoreSender, MAX_BLOCK_CHECKS_PER_PEER};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::gossip::{Dispatch, GossipServer, MAX_BATCH_MESSAGES};
-use cl_chain::probe::service::{chain_link, ProbeNetwork};
+use cl_chain::network::{chain_link, ChainNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::common::{
     AttestationData, BeaconBlockHeader, Checkpoint, ProposerSlashing, SignedBeaconBlockHeader,
@@ -62,7 +62,7 @@ const TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// A chain core behind the served `GossipService`, and the open `Validate` stream of cl-p2p.
 struct Served {
-    net: ProbeNetwork,
+    net: ChainNetwork,
     block: SignedBeaconBlock<Minimal>,
     core: CoreSender<Minimal>,
     writer: JoinHandle<ChainCore<Minimal>>,
@@ -94,7 +94,7 @@ impl Served {
             genesis_time: state.genesis_time,
             genesis_validators_root: *state.genesis_validators_root,
         };
-        let net = ProbeNetwork::new("cl-chain/test", f.config, genesis).unwrap();
+        let net = ChainNetwork::new("cl-chain/test", f.config, genesis).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
         let (core, items) = queue::<Minimal>(2 * MAX_BLOCK_CHECKS_PER_PEER);
         let imports = FakeVerify::new(answer);

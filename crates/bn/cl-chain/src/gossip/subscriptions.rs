@@ -6,7 +6,8 @@
 //! and ends when the client goes.
 
 use super::server::stopping;
-use crate::probe::service::{Subscriptions, WallMs, CLOCK_CHECK, MAX_WATCHERS};
+use crate::network::WallMs;
+use crate::probe::service::{Subscriptions, CLOCK_CHECK, MAX_WATCHERS};
 use ethswarm_proto::chain as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;

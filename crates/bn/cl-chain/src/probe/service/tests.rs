@@ -1,26 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::network::testkit::{devnet, epoch_ms};
 use crate::verify::client::KzgOutcome;
 use consensus_types::Minimal;
 use ethswarm_proto::common::ErrorCode;
 use ethswarm_proto::verify::KzgCellProof;
-use ipc::testkit::devnet::{DEVNET_CONFIG, DEVNET_GENESIS};
 use ssz::Encode;
 use tokio_stream::StreamExt;
-
-/// The fixture devnet (minimal preset, 6 s slots, 8-slot epochs; its digest changes at epochs
-/// 1 and 2), with the serve range's config value.
-fn devnet() -> ProbeNetwork {
-    let yaml = format!("{DEVNET_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n");
-    let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
-    ProbeNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap()
-}
-
-/// Unix milliseconds at the start of `epoch` of the fixture devnet.
-fn epoch_ms(epoch: u64) -> u128 {
-    devnet().epoch_start_ms(epoch)
-}
 
 /// Passes every cell.
 struct Valid;
@@ -43,26 +30,6 @@ fn the_acl_admits_cl_p2p_to_its_methods_only() {
     assert!(acl.allows("/ethswarm.chain.v1.ReqRespService/BlocksByRoot", 990));
     assert!(!acl.allows("/ethswarm.chain.v1.ReqRespService/GetMetadata", 990));
     assert!(!acl.allows("/ethswarm.chain.v1.GossipService/WatchPublish", 990));
-}
-
-#[test]
-fn the_network_names_its_epochs_and_digests() {
-    let net = devnet();
-    assert_eq!(net.slots_per_epoch(), 8);
-    assert_eq!(net.preset(), Preset::Minimal);
-    assert_eq!(net.genesis(), DEVNET_GENESIS);
-    assert_eq!(net.epoch_at(epoch_ms(3) + 1).unwrap(), 3);
-    assert!(net.epoch_at(epoch_ms(0) - 1).is_err());
-    assert_eq!(net.slot_at(epoch_ms(2) + 6_000), Some(17));
-    assert_eq!(net.slot_at(epoch_ms(0) - 1), None);
-    let digests: Vec<_> = (0..4).map(|e| net.digest_at(e).unwrap()).collect();
-    assert_ne!(digests[0], digests[1]);
-    assert_ne!(digests[1], digests[2]);
-    assert_eq!(digests[2], digests[3]);
-    assert_eq!(net.probe_chain().slots_per_epoch, 8);
-    let link = chain_link::<Minimal>(&net, epoch_ms(3)).unwrap();
-    assert_eq!(link.local().current_fork_digest, digests[3].to_vec());
-    assert!(chain_link::<Minimal>(&net, epoch_ms(0) - 1).is_err());
 }
 
 /// The body names the digest of the wall clock and each digest whose change comes within

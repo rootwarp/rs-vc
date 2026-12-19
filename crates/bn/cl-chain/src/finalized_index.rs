@@ -7,7 +7,7 @@
 use cl_chain_columns::ColumnWriter;
 use network_config::{digest::current_epoch, window::block_serve_window};
 
-use crate::probe::ProbeChain;
+use crate::network::NetworkParams;
 
 pub use store_schema::finalized::BACKFILL_BATCH;
 
@@ -31,7 +31,7 @@ pub fn backfill(writer: &ColumnWriter, floor: u64, batch: u64) -> cl_chain_colum
 /// (Unix milliseconds) on `chain`; genesis before genesis or for a config without the
 /// window's values.
 #[must_use]
-pub fn window_floor(chain: &ProbeChain, now_ms: u128) -> u64 {
+pub fn window_floor(chain: &NetworkParams, now_ms: u128) -> u64 {
     let (genesis, spe) = (chain.genesis.genesis_time, chain.slots_per_epoch);
     current_epoch(genesis, chain.config.slot_duration_ms(), spe, now_ms)
         .ok()

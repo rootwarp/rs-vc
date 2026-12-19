@@ -43,8 +43,9 @@
 //! column server serves no range meanwhile (`probe::canon`). Errors name the API path only,
 //! never the base URL or a value from the stream.
 
-use super::canon::{track_chain, CanonicalChain, ChainEvent, PruneSink, Tracker};
+use super::canon::{track_chain, ChainEvent, PruneSink, Tracker};
 use super::{ApiError, BlockApi, Checkpoint, RefView, ReferenceApi, Root};
+use crate::canon::CanonicalChain;
 use crate::reqresp::ServeClock;
 use consensus_types::primitives::Slot;
 use consensus_types::EthSpec;
@@ -597,9 +598,10 @@ mod tests {
         }
     }
 
-    use super::super::canon::{Canonical, Finality, Prune, Pruned};
+    use super::super::canon::{Finality, Prune, Pruned};
     use super::super::fake::{Clock, Silent};
     use super::super::RefLimits;
+    use crate::canon::Canonical;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use tokio::time::Instant;

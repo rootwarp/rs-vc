@@ -4,9 +4,9 @@
 //! own `GossipService` and against cl-chains that break the contract.
 
 use super::*;
+use cl_chain::network::{chain_link, ChainNetwork};
 use cl_chain::probe::service::{
-    chain_link, ColumnHandOff, GossipColumnBytes, GossipServer, HandOff, ProbeNetwork,
-    Subscriptions,
+    ColumnHandOff, GossipColumnBytes, GossipServer, HandOff, Subscriptions,
 };
 use consensus_types::Minimal;
 use ethswarm_proto::common::Hello;
@@ -24,11 +24,11 @@ use tonic::{Request, Response, Status, Streaming};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-pub(super) fn net() -> ProbeNetwork {
-    ProbeNetwork::new("test", kurtosis_config(), DEVNET_GENESIS).unwrap()
+pub(super) fn net() -> ChainNetwork {
+    ChainNetwork::new("test", kurtosis_config(), DEVNET_GENESIS).unwrap()
 }
 
-pub(super) fn link(net: &ProbeNetwork) -> Link {
+pub(super) fn link(net: &ChainNetwork) -> Link {
     chain_link::<Minimal>(net, ipc::hello::system_ms()).unwrap()
 }
 

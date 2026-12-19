@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use cl_chain::finalized_index;
-use cl_chain::probe::ProbeChain;
+use cl_chain::network::NetworkParams;
 use cl_chain_columns::ColumnWriter;
 use consensus_types::{ForkSchedule, Minimal};
 use libmdbx::WriteFlags;
@@ -155,7 +155,7 @@ fn backfill_stops_at_the_window_floor() {
 /// (`network_config::window`), genesis before the window has a start.
 #[test]
 fn the_window_floor_follows_the_clock() {
-    let chain = ProbeChain {
+    let chain = NetworkParams {
         config: ChainConfig::load(Network::Sepolia).unwrap(),
         genesis: Network::Sepolia.genesis().unwrap(),
         slots_per_epoch: 32,

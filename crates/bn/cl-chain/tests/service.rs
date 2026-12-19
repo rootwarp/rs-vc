@@ -33,7 +33,8 @@ mod node;
 mod support;
 
 use cl_chain::engine::fcu::custody_column_bits;
-use cl_chain::probe::service::{chain_link, ProbeNetwork, BLOCKS_BY_ROOT};
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
+use cl_chain::probe::service::BLOCKS_BY_ROOT;
 use cl_chain::ChainStub;
 use consensus_types::das;
 use consensus_types::primitives::{Root, U256};
@@ -62,9 +63,9 @@ fn network_yaml() -> String {
     format!("{KURTOSIS_CONFIG}MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096\n")
 }
 
-fn network() -> ProbeNetwork {
+fn network() -> ChainNetwork {
     let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
-    ProbeNetwork::new("test", config, DEVNET_GENESIS).unwrap()
+    ChainNetwork::new("test", config, DEVNET_GENESIS).unwrap()
 }
 
 /// Every stderr line is one JSON object.
@@ -190,7 +191,7 @@ async fn validate_one(
 async fn one_run(host: &Host) -> Vec<u64> {
     let mut child = host.start();
     let channel = connect(&host.socket, &child).await;
-    let hello = chain_link::<Minimal>(&network(), cl_chain::probe::service::system_ms())
+    let hello = chain_link::<Minimal>(&network(), system_ms())
         .unwrap()
         .local()
         .clone();
@@ -261,7 +262,7 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
     let host = Host::with_reference("verify", &reference.addr.to_string(), "");
     // cl-verify's socket: any chain.v1 server of our own user accepts the connection.
     let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
-    let link = chain_link::<Minimal>(&network(), cl_chain::probe::service::system_ms()).unwrap();
+    let link = chain_link::<Minimal>(&network(), system_ms()).unwrap();
     tokio::spawn(ipc::stub::serve_uds(
         listener,
         ChainStub::new(link).routes(),
@@ -284,7 +285,7 @@ async fn a_probe_config_without_the_by_root_grant_serves() {
         text.replace(&grant, "")
     });
     let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
-    let link = chain_link::<Minimal>(&network(), cl_chain::probe::service::system_ms()).unwrap();
+    let link = chain_link::<Minimal>(&network(), system_ms()).unwrap();
     tokio::spawn(ipc::stub::serve_uds(
         listener,
         ChainStub::new(link).routes(),
@@ -389,7 +390,7 @@ async fn a_store_of_another_node_id_is_refused() {
     let host = Host::new("verify_wait_ms = 500\n");
     // cl-verify's socket, so the start reaches the store.
     let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
-    let link = chain_link::<Minimal>(&network(), cl_chain::probe::service::system_ms()).unwrap();
+    let link = chain_link::<Minimal>(&network(), system_ms()).unwrap();
     tokio::spawn(ipc::stub::serve_uds(
         listener,
         ChainStub::new(link).routes(),

@@ -25,9 +25,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use cl_chain::probe::service::{
-    chain_link, system_ms, Anchor, ProbeNetwork, ProbePlan, ProbeService,
-};
+use cl_chain::network::{chain_link, system_ms, ChainNetwork};
+use cl_chain::probe::service::{Anchor, ProbePlan, ProbeService};
 use cl_chain::probe::BeaconApi;
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
 use cl_chain_columns::testing::Seeded;
@@ -328,7 +327,7 @@ impl Host {
     /// cl-chain's probe service for `node_id`, served on its socket until dropped.
     fn chain(&self, node_id: U256) -> tokio::task::JoinHandle<()> {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
-        let net = ProbeNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
+        let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
         let plan = ProbePlan {
             link: chain_link::<Minimal>(&net, system_ms()).unwrap(),
             node_id,
@@ -365,7 +364,7 @@ impl Host {
     /// one past them), served on its socket until dropped.
     fn discv5_records(&self, cgcs: &[u64]) -> (FakeDiscovery, tokio::task::JoinHandle<()>) {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
-        let net = ProbeNetwork::new("cl-discv5/test", config, DEVNET_GENESIS).unwrap();
+        let net = ChainNetwork::new("cl-discv5/test", config, DEVNET_GENESIS).unwrap();
         let records = cgcs
             .iter()
             .map(|&cgc| {
@@ -438,7 +437,7 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     }
     // The attestation subnets of our key now, from cl-chain through our process to cl-discv5.
     let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
-    let net = ProbeNetwork::new("cl-p2p/test", config, DEVNET_GENESIS).unwrap();
+    let net = ChainNetwork::new("cl-p2p/test", config, DEVNET_GENESIS).unwrap();
     let epoch = net.epoch_at(system_ms()).unwrap();
     let bits = compute_subscribed_subnets::<Minimal>(our_node_id(), epoch)
         .iter()
@@ -521,7 +520,7 @@ fn store_with_columns(host: &Host, columns: &[u64]) -> Vec<Vec<u8>> {
         }
     }
     let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
-    let net = ProbeNetwork::new("cl-store/test", config.clone(), DEVNET_GENESIS).unwrap();
+    let net = ChainNetwork::new("cl-store/test", config.clone(), DEVNET_GENESIS).unwrap();
     let dir = host.dir.path().join("state");
 
     let blocks = store_schema::env::test_writer(&dir.join("store")).unwrap();
