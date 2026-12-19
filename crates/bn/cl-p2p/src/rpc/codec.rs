@@ -65,19 +65,24 @@
 //! ([`super::responder`]): each chunk comes encoded and checked from the responder's queue and
 //! goes out whole at its token (those booked for the answer, then the pacer's), and gives its
 //! bytes of the peer's budget back once written. Its deadlines, each less
-//! [`super::inbound::STATUS_ANSWER_SLACK`], run from when its responder started (the peer's
-//! first token) for `ttfb` and from when the answer was made for `total`: no chunk produced by
+//! [`super::inbound::STATUS_ANSWER_SLACK`], run from when its stream opened (when
+//! [`InboundCodec`] started to read its request, as `request_response`'s own exchange timeout
+//! does), so a slow read or a late dispatch spends none of the slack: no chunk produced by
 //! `ttfb` is `2: ServerError`, and past `total` the answer ends at its last whole chunk,
-//! checked before each chunk (one already queued is not sent). A chunk whose token comes at
+//! checked before each chunk (one already queued is not sent). The responder starts at the
+//! peer's first token: one due shortly before `ttfb` still leaves it the slack to produce a
+//! chunk, inside the requester's own `ttfb`, and one due past `ttfb`, which no answer can meet,
+//! leaves it `ttfb` from that token, at most to `total`. A responder that would have less than
+//! the slack before `total` is never started: its answer stays withheld, nothing written, until
+//! the exchange times out, since rate limiting allows neither an error, of any code, nor a
+//! close (`phase0/p2p-interface.md` L1269–1271). A chunk whose token comes at
 //! or past `total` is waited for until `total`, the stream kept open, and is not sent: rate
 //! limiting never closes the stream early (`phase0/p2p-interface.md` L1269–1271).
-//! The first chunk waits for its token whatever the deadline: rate limiting never answers an
-//! error (`phase0/p2p-interface.md` L1269–1274), and `request_response`'s own exchange
-//! timeout bounds that wait. When the responder returns, the writer returns and
+//! When the responder returns, the writer returns and
 //! `request_response` closes the write side; an empty answer is valid on a list protocol and
 //! `2: ServerError` on a single-response one, and a responder that failed (panicked, or had a
-//! chunk refused) gets `2: ServerError` if nothing went out, else a clean end. The unused
-//! booked tokens go back when the writer returns `Ok`; a failed write refunds nothing.
+//! chunk refused) gets `2: ServerError` if nothing went out, else a clean end. The booked
+//! tokens stay spent, used or not.
 
 use super::by_range::RangeRequest;
 use super::by_root::{
@@ -892,20 +897,25 @@ impl<E: EthSpec> Answer<E> {
 #[derive(Debug)]
 pub struct InboundCodec<E: EthSpec> {
     inner: RpcCodec<E>,
+    /// When this codec's stream opened: `request_response` clones the codec for each stream,
+    /// reads the request with that clone and writes the answer with it.
+    opened: Option<tokio::time::Instant>,
 }
 
 impl<E: EthSpec> Clone for InboundCodec<E> {
+    /// The codec of another stream, not yet opened.
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+        Self::new(self.inner.clone())
     }
 }
 
 impl<E: EthSpec> InboundCodec<E> {
     /// Requests read by `inner`.
     pub fn new(inner: RpcCodec<E>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            opened: None,
+        }
     }
 
     /// Writes `stream`'s chunks as its responder produces them (see the module docs), each at
@@ -916,21 +926,36 @@ impl<E: EthSpec> InboundCodec<E> {
         io: &mut T,
         mut stream: Box<StreamedAnswer>,
         pacer: Option<ChunkPacer>,
-        mut booked: Option<Box<BookedChunks>>,
+        booked: Option<Box<BookedChunks>>,
     ) -> io::Result<()> {
         let deadlines = self.inner.deadlines;
+        let opened = self.opened.unwrap_or_else(|| stream.started());
         // 9.5 s: ahead of `request_response`'s own 10 s timeout (`REQUEST_TIMEOUT`), which runs
-        // from the stream's negotiation, before the request was read (`super::inbound` module
-        // docs, "BeaconBlocksByRange"), so this clean end is what the requester gets.
-        let end_by = stream.started() + deadlines.total.saturating_sub(STATUS_ANSWER_SLACK);
-        // From the peer's first token: waiting for it is rate limiting, never an error
-        // (`phase0` L1269–1274); one due past `end_by` is bounded by `request_response`'s own.
-        let ready = stream.ready();
-        let first_by = ready + deadlines.ttfb.saturating_sub(STATUS_ANSWER_SLACK);
-        let first_by = if ready < end_by {
-            first_by.min(end_by)
+        // from the stream's negotiation too, so this clean end is what the requester gets.
+        let end_by = opened + deadlines.total.saturating_sub(STATUS_ANSWER_SLACK);
+        // When its responder can start: at the peer's first token.
+        let ready = stream.ready().max(tokio::time::Instant::now());
+        if ready + STATUS_ANSWER_SLACK > end_by {
+            // Too late for a lookup. Waiting for a token is rate limiting, which allows no error
+            // chunk and no close (`phase0` L1269–1271): withheld to the exchange's own end.
+            drop(stream);
+            tokio::time::sleep_until(opened + deadlines.total).await;
+            if let Some(metrics) = &self.inner.metrics {
+                metrics.timed_out(Deadline::Total);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the peer's token was due too late for an answer",
+            ));
+        }
+        stream.begin();
+        let first_byte = deadlines.ttfb.saturating_sub(STATUS_ANSWER_SLACK);
+        // At least the slack from `ready`, whichever applies.
+        let first_by = if ready < opened + first_byte {
+            // Inside the requester's own `ttfb`.
+            (opened + first_byte).max(ready + STATUS_ANSWER_SLACK)
         } else {
-            first_by
+            (ready + first_byte).min(end_by)
         };
         let mut sent = 0u64;
         let mut produced = false;
@@ -972,8 +997,8 @@ impl<E: EthSpec> InboundCodec<E> {
                 if due >= end_by && sent > 0 {
                     // Its token comes past the end: the stream stays open, waiting on the
                     // limiter until `end_by` (no close when rate limiting, `phase0`
-                    // L1269–1271), then ends at the last whole chunk (above), the token given
-                    // back.
+                    // L1269–1271), then ends at the last whole chunk (above). A booked token
+                    // stays spent; only one reserved from the pacer for this chunk goes back.
                     tokio::time::sleep_until(end_by).await;
                     continue;
                 }
@@ -997,9 +1022,6 @@ impl<E: EthSpec> InboundCodec<E> {
             io.write_all(&bytes).await?;
             io.flush().await?;
         }
-        if let Some(booked) = booked.as_mut() {
-            booked.settle_answer(sent);
-        }
         Ok(())
     }
 }
@@ -1020,6 +1042,7 @@ impl<E: EthSpec> request_response::Codec for InboundCodec<E> {
     where
         T: AsyncRead + Unpin + Send,
     {
+        self.opened = Some(tokio::time::Instant::now());
         self.inner.read_request(protocol, io).await
     }
 
@@ -4007,6 +4030,33 @@ mod tests {
             .read_response(&Protocol::PingV1, &mut Cursor::new(Vec::new()))
             .await
             .is_err());
+    }
+
+    /// #8 (Cole): a length prefix the request's bounds refuse is `1: InvalidRequest` from the
+    /// prefix alone: not one byte of the frames after it is read, so none is decompressed.
+    #[tokio::test]
+    async fn a_refused_length_reads_no_frame() {
+        let frames = p2p_wire::rpc::codec::encode_chunk(&[0u8; 24]).unwrap()[1..].to_vec();
+        for (case, prefix) in [
+            (
+                "a varint over 10 bytes",
+                [vec![0x80; 10], vec![0x01]].concat(),
+            ),
+            ("1000 bytes, over the bound", vec![0xe8, 0x07]),
+            ("23 bytes, under the bound", vec![23]),
+        ] {
+            let mut io = Cursor::new([&prefix[..], &frames].concat());
+            let read = inbound_codec()
+                .read_request(&BLOCKS, &mut io)
+                .await
+                .unwrap();
+            assert!(matches!(read, RpcRequest::Malformed(_)), "{case}: {read:?}");
+            assert!(
+                io.position() <= prefix.len() as u64,
+                "{case}: {} bytes read past the prefix",
+                io.position() - prefix.len() as u64
+            );
+        }
     }
 
     // --- streamed answers (#234) ---

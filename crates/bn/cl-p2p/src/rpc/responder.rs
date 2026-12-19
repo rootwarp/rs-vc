@@ -28,21 +28,27 @@
 //!
 //! Each chunk is queued encoded on its stream's queue of [`STREAM_QUEUE_LEN`] chunks and holds
 //! its bytes of the peer's budget ([`super::limits::RpcLimits::max_queued_bytes_per_peer`],
-//! shared by all its streams) until the writer wrote it: [`ChunkSink::send`] waits for both, so
+//! shared by all its streams) until the writer wrote it. [`ChunkSink::send`] waits for room in
+//! the queue, then for the most bytes the chunk can encode to, and only then encodes it, so no
+//! encoded chunk is ever uncounted; the bytes it did not need go back at once. Thus
 //! a slow reader holds back the responder, and with it the store reads behind the chunks. A
-//! chunk larger than the whole budget is queued alone.
+//! chunk that can encode to more than the whole budget waits for all of it, so it is queued
+//! alone. [`super::limits::DEFAULT_MAX_QUEUED_BYTES_PER_PEER`] gives the worst case over every
+//! peer.
 
 use consensus_types::EthSpec;
 use libp2p::PeerId;
-use p2p_wire::rpc::codec::{encode_error_chunk, encode_success_chunk, ContextTable};
-use p2p_wire::rpc::messages::MAX_ERROR_MESSAGE_LEN;
+use p2p_wire::rpc::codec::{
+    encode_error_chunk, encode_success_chunk, max_response_chunk_len, CodecError, ContextTable,
+};
+use p2p_wire::rpc::messages::{ForkDigest, MAX_ERROR_MESSAGE_LEN};
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResultCode};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -58,7 +64,8 @@ pub type Serving = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// [`super::inbound::Control`] checks a request before it reaches the responder (a BlocksByRange
 /// `count` over its cap is `1: InvalidRequest`, never clamped; a BlocksByHead one is served as
 /// that cap, `fulu/p2p-interface.md` L820–821), books [`Self::cost`] tokens of the peer's
-/// quota for it, and once the first of them is due calls [`Self::serve`] on the answer's own
+/// quota for it, and once the first of them is due (if the answer then still has time for a
+/// lookup, see [`super::codec`]) calls [`Self::serve`] on the answer's own
 /// task, running its future until it returns or the stream ends (written, reset, timed out),
 /// whichever is first.
 pub trait Responder<E: EthSpec>: Send + Sync + 'static {
@@ -66,8 +73,8 @@ pub trait Responder<E: EthSpec>: Send + Sync + 'static {
     /// admitted: by default the items it asks for (BlocksByRange `count`; BlocksByHead
     /// `min(count, 128)`; a column range
     /// `count × len(columns)`; by root, the items it names; 1 on a single-response protocol).
-    /// Its chunks go out at those tokens, and those it did not use, past one for its read, go
-    /// back once it ended (not after a reset).
+    /// Its chunks go out at those tokens. None goes back, however few chunks the answer held
+    /// or if it found nothing.
     fn cost(&self, request: &Request) -> u64 {
         request.max_response_chunks()
     }
@@ -121,6 +128,12 @@ impl PeerBytes {
     async fn hold(&self, n: usize) -> Option<OwnedSemaphorePermit> {
         let n = u32::try_from(n.min(self.len)).unwrap_or(u32::MAX);
         Arc::clone(&self.semaphore).acquire_many_owned(n).await.ok()
+    }
+
+    /// Gives back what `held` holds past `n` bytes.
+    fn trim(held: &mut OwnedSemaphorePermit, n: usize) {
+        let unused = held.num_permits().saturating_sub(n);
+        drop(held.split(unused));
     }
 }
 
@@ -195,6 +208,9 @@ impl<E: EthSpec> ChunkSink<E> {
     /// Queues `response` as the next success chunk, once the queue and the peer's byte budget
     /// have room.
     ///
+    /// Cancel safe: a call dropped while it waits queued nothing and takes none of the chunks
+    /// the request allows.
+    ///
     /// # Errors
     ///
     /// [`SinkError::Refused`] for an object the protocol does not allow, which ends the answer;
@@ -203,17 +219,20 @@ impl<E: EthSpec> ChunkSink<E> {
         if self.ended {
             return Err(SinkError::Closed);
         }
-        match self.encode(&response) {
-            Ok(bytes) => {
-                drop(response);
-                self.push(bytes, false).await
-            }
-            Err(why) => self.fail(why).await,
-        }
+        let (context, len) = match self.check(&response) {
+            Ok(checked) => checked,
+            Err(why) => return self.fail(why).await,
+        };
+        let encode = move || {
+            let ssz = response.ssz_bytes();
+            drop(response);
+            encode_success_chunk(context, &ssz)
+        };
+        self.push(len, false, encode).await
     }
 
     /// Queues the error chunk of `code` with `message` (cut at 256 bytes), which ends the
-    /// answer.
+    /// answer. Cancel safe, as [`Self::send`] is.
     ///
     /// # Errors
     ///
@@ -222,6 +241,9 @@ impl<E: EthSpec> ChunkSink<E> {
     pub async fn error(&mut self, code: ResultCode, message: &[u8]) -> Result<(), SinkError> {
         if self.ended {
             return Err(SinkError::Closed);
+        }
+        if code == ResultCode::Success {
+            return self.fail("an error chunk of code 0".into()).await;
         }
         if code == ResultCode::ResourceUnavailable && !self.protocol.permits_resource_unavailable()
         {
@@ -235,18 +257,13 @@ impl<E: EthSpec> ChunkSink<E> {
                 .await;
         }
         let message = &message[..message.len().min(MAX_ERROR_MESSAGE_LEN)];
-        match encode_error_chunk(code, message) {
-            Ok(bytes) => {
-                let pushed = self.push(bytes, true).await;
-                self.ended = true;
-                pushed
-            }
-            Err(e) => self.fail(e.to_string()).await,
-        }
+        let encode = || encode_error_chunk(code, message);
+        self.push(message.len(), true, encode).await
     }
 
-    /// The wire chunk of `response` (see the module docs), or why it is refused.
-    fn encode(&self, response: &Response<E>) -> Result<Vec<u8>, String> {
+    /// The context bytes and the SSZ length of `response`'s chunk (see the module docs), or why
+    /// it is refused.
+    fn check(&self, response: &Response<E>) -> Result<(Option<ForkDigest>, usize), String> {
         if self.allowed == 0 {
             return Err("more chunks than the request allows".into());
         }
@@ -271,25 +288,38 @@ impl<E: EthSpec> ChunkSink<E> {
         let len = response.ssz_bytes_len();
         let network = self.contexts.network_caps();
         match self.protocol.response_bounds_with::<E>(fork, network) {
-            Some(b) if (b.min..=b.max).contains(&len) => {}
-            bounds => return Err(format!("{len} SSZ bytes, outside {bounds:?}")),
+            Some(b) if (b.min..=b.max).contains(&len) => Ok((context, len)),
+            bounds => Err(format!("{len} SSZ bytes, outside {bounds:?}")),
         }
-        encode_success_chunk(context, &response.ssz_bytes()).map_err(|e| e.to_string())
     }
 
-    /// Queues `bytes` once the peer's budget and the queue have room.
-    async fn push(&mut self, bytes: Vec<u8>, last: bool) -> Result<(), SinkError> {
-        self.allowed -= 1;
-        let held = self
-            .budget
-            .hold(bytes.len())
-            .await
-            .ok_or(SinkError::Closed)?;
-        let chunk = Queued::Chunk { bytes, held, last };
-        self.queue.send(chunk).await.map_err(|_| {
+    /// Queues the chunk `encode` makes of `len` SSZ bytes once the queue and the peer's budget
+    /// have room for the most it can encode to. It is encoded after the last wait, so the
+    /// budget counts every encoded chunk and a call dropped in a wait changed nothing.
+    async fn push(
+        &mut self,
+        len: usize,
+        last: bool,
+        encode: impl FnOnce() -> Result<Vec<u8>, CodecError>,
+    ) -> Result<(), SinkError> {
+        let Ok(place) = self.queue.reserve().await else {
             self.ended = true;
-            SinkError::Closed
-        })
+            return Err(SinkError::Closed);
+        };
+        let most = max_response_chunk_len(len);
+        let mut held = self.budget.hold(most).await.ok_or(SinkError::Closed)?;
+        let bytes = match encode() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                drop((place, held));
+                return self.fail(e.to_string()).await;
+            }
+        };
+        PeerBytes::trim(&mut held, bytes.len());
+        self.allowed -= 1;
+        self.ended = last;
+        place.send(Queued::Chunk { bytes, held, last });
+        Ok(())
     }
 
     /// Ends the answer on a refused object.
@@ -310,6 +340,8 @@ impl<E: EthSpec> ChunkSink<E> {
 #[derive(Debug)]
 pub struct StreamedAnswer {
     queue: mpsc::Receiver<Queued>,
+    /// Lets the responder start ([`Self::begin`]).
+    begin: Option<oneshot::Sender<()>>,
     started: Instant,
     ready: Instant,
     task: AbortHandle,
@@ -318,7 +350,7 @@ pub struct StreamedAnswer {
 
 impl StreamedAnswer {
     /// Runs `responder` on `peer`'s `request` on its own task from `ready` (the peer's first
-    /// token), its chunks' context bytes from `contexts`, each holding its bytes of `budget`
+    /// token), once its writer lets it ([`Self::begin`]), its chunks' context bytes from `contexts`, each holding its bytes of `budget`
     /// while queued, the answer holding `slot`; `None` outside a tokio runtime. `peer` comes
     /// with the IP of its connection ([`Responder::serve_from`]). A request naming no item is
     /// not served: its empty answer ends at `ready`.
@@ -341,7 +373,11 @@ impl StreamedAnswer {
             done.clone(),
             budget,
         );
+        let (begin, begun) = oneshot::channel();
         let task = runtime.spawn(async move {
+            if begun.await.is_err() {
+                return;
+            }
             tokio::time::sleep_until(ready).await;
             if max_chunks > 0 {
                 responder.serve_from(peer, ip, request, sink).await;
@@ -353,6 +389,7 @@ impl StreamedAnswer {
         let started = Instant::now();
         Some(Self {
             queue,
+            begin: Some(begin),
             started,
             ready: ready.max(started),
             task: task.abort_handle(),
@@ -360,13 +397,22 @@ impl StreamedAnswer {
         })
     }
 
-    /// When the answer started: its total deadline runs from here.
+    /// Lets the responder start at its token. The writer calls it once it knows that the lookup
+    /// has time before the answer ends, and else drops the answer, the responder never called.
+    pub(crate) fn begin(&mut self) {
+        if let Some(begin) = self.begin.take() {
+            // The task ends only after this, or aborted.
+            let _ = begin.send(());
+        }
+    }
+
+    /// When the answer started, its request read and dispatched. Its deadlines run from when
+    /// its stream opened, if the writer knows ([`super::codec::InboundCodec`]), else from here.
     pub(crate) fn started(&self) -> Instant {
         self.started
     }
 
-    /// When its responder starts (the peer's first token): its first-byte deadline runs from
-    /// here.
+    /// When its responder starts (the peer's first token).
     pub(crate) fn ready(&self) -> Instant {
         self.ready
     }
@@ -468,7 +514,7 @@ pub(crate) mod testing {
         let slot = Arc::clone(&slots).try_acquire_owned().expect("a free slot");
         let contexts = serving_table(NetworkCaps::PRESET_BOUND);
         let (peer, budget, now) = (PeerId::random(), bytes.clone(), Instant::now());
-        let answer = StreamedAnswer::start(
+        let mut answer = StreamedAnswer::start(
             Arc::clone(responder),
             (peer, ip),
             request,
@@ -478,6 +524,7 @@ pub(crate) mod testing {
             now,
         )
         .expect("a runtime");
+        answer.begin();
         (answer, slots, bytes)
     }
 
@@ -683,6 +730,18 @@ mod tests {
         assert_eq!(message.len(), 256);
     }
 
+    /// An error chunk that is not one (code `0`) is refused at once, whatever else of the
+    /// peer's waits for its bytes.
+    #[tokio::test(start_paused = true)]
+    async fn a_success_error_chunk_is_refused_without_waiting() {
+        use futures::FutureExt as _;
+        let (mut sink, mut rx, bytes) = open(BLOCKS, ROOMY);
+        let _spent = bytes.hold(ROOMY).await;
+        let got = sink.error(ResultCode::Success, b"x").now_or_never();
+        assert!(got.is_some_and(refused), "refused on its first poll");
+        assert!(matches!(rx.try_recv(), Ok(Queued::Failed)));
+    }
+
     /// #7 (Cole): a payload over `MAX_PAYLOAD_SIZE` (`phase0/p2p-interface.md` L1203–1213),
     /// over its type's bound at its fork, or not of the protocol, is refused before it is
     /// encoded and ends the answer (the writer then sends `2: ServerError` if nothing went out,
@@ -736,6 +795,75 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Queued::Failed)));
     }
 
+    /// A `send` dropped while it waits, for the queue or for the peer's bytes, queued nothing
+    /// and takes none of the chunks the request allows (Cole C8): the next one goes out, and
+    /// only the chunk past the request's count is refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_send_takes_no_chunk_of_the_request() {
+        let max = STREAM_QUEUE_LEN as u64 + 1;
+        // The queue full.
+        let (mut sink, mut rx, bytes) = open_for(BLOCKS, max);
+        for slot in 1..max {
+            sink.send(fulu_block(slot)).await.unwrap();
+        }
+        let held = bytes.available();
+        for _ in 0..2 {
+            let mut waiting = Box::pin(sink.send(fulu_block(max)));
+            assert!(
+                futures::poll!(&mut waiting).is_pending(),
+                "the queue is full"
+            );
+            assert_eq!(bytes.available(), held, "it holds no bytes of the budget");
+        }
+        chunk(&mut rx);
+        assert_eq!(sink.send(fulu_block(max)).await, Ok(()));
+        for _ in 1..max {
+            chunk(&mut rx);
+        }
+        assert!(refused(sink.send(fulu_block(max + 1)).await));
+        assert!(matches!(rx.try_recv(), Ok(Queued::Failed)));
+        // The budget spent.
+        let (mut sink, mut rx, bytes) = open_for(BLOCKS, 1);
+        let spent = bytes.hold(ROOMY).await;
+        for _ in 0..2 {
+            let mut waiting = Box::pin(sink.send(fulu_block(1)));
+            assert!(futures::poll!(&mut waiting).is_pending(), "no bytes free");
+        }
+        drop(spent);
+        assert_eq!(sink.send(fulu_block(1)).await, Ok(()));
+        chunk(&mut rx);
+    }
+
+    /// Cole C4, Vera V5: a chunk is encoded only once the budget holds the most bytes it can
+    /// encode to, so no encoded chunk is ever uncounted; what it did not need goes back with
+    /// it queued.
+    #[tokio::test(start_paused = true)]
+    async fn a_chunk_is_counted_before_it_is_encoded() {
+        let block = fulu_block(1);
+        let most = max_response_chunk_len(block.ssz_bytes_len());
+        let (mut sink, mut rx, bytes) = open(BLOCKS, most);
+        let spent = bytes.hold(1).await;
+        {
+            let waiting = sink.send(block.clone());
+            tokio::pin!(waiting);
+            assert!(
+                futures::poll!(&mut waiting).is_pending(),
+                "one byte short of the most it can encode to"
+            );
+            drop(spent);
+            waiting.await.unwrap();
+        }
+        let Ok(Queued::Chunk {
+            bytes: wire, held, ..
+        }) = rx.try_recv()
+        else {
+            panic!("not a chunk")
+        };
+        assert!(wire.len() < most, "snappy shrinks it");
+        assert_eq!(held.num_permits(), wire.len(), "counted at its wire bytes");
+        assert_eq!(bytes.available(), most - wire.len());
+    }
+
     /// #15 (Cole, Vera): a full queue or a spent byte budget holds the producer in `send` until
     /// the writer took (and wrote) enough, so a slow reader slows the responder and its reads,
     /// and the bytes queued for a peer stay within its budget. A chunk larger than the whole
@@ -747,7 +875,9 @@ mod tests {
             sink.send(fulu_block(1)).await.unwrap();
             chunk(&mut rx).0.len()
         };
-        let budget = 2 * one + one / 2;
+        // Two chunks fit; a third, counted at the most it can encode to, does not.
+        let most = max_response_chunk_len(fulu_block(1).ssz_bytes_len());
+        let budget = most + one + one / 2;
         let (mut sink, mut rx, bytes) = open(BLOCKS, budget);
         sink.send(fulu_block(1)).await.unwrap();
         sink.send(fulu_block(2)).await.unwrap();

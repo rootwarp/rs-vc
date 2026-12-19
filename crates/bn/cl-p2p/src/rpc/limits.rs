@@ -25,8 +25,7 @@
 //!   ([`BookedChunks::settle_answer`]), once and never more, and a reset before that (or a close
 //!   during the lookup) refunds nothing. A streamed answer books its responder's cost the same
 //!   way ([`super::responder::Responder::cost`]), past which its chunks take the pacer's
-//!   tokens; what it did not use, past one token for its read, goes back once it ended, and
-//!   a reset refunds nothing.
+//!   tokens; nothing of that booking goes back, used or not, however the answer ended.
 //! - [`ColumnPlaces`]: the column answers held at once, from the lookup until the stream's
 //!   writer returns, at most one per peer ([`AnswerPermit`]), each written to its booked
 //!   schedule and held no longer than the answer window and the write deadline
@@ -39,7 +38,8 @@
 //! behaviour serves at most [`MAX_CONCURRENT_REQUESTS`] streams per connection and resets the
 //! next one ([`super::inbound::Duplex`]), and a peer holds one connection. Streamed answers
 //! also share a global cap ([`RpcLimits::max_inbound_streams`]), and a peer's queued response
-//! bytes a budget ([`RpcLimits::max_queued_bytes_per_peer`]).
+//! bytes a budget ([`RpcLimits::max_queued_bytes_per_peer`]). The [`super::inbound`] docs
+//! ("Inbound streams in total") add them up.
 
 use super::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use super::metrics::RpcMetrics;
@@ -103,7 +103,7 @@ impl Quota {
 /// client default). A peer within the request limit is slowed down, never timed out. Two full
 /// `BeaconBlocksByRange` answers from an empty bucket take 256 periods, about 5 s, inside the
 /// 10 s an exchange may take; `BeaconBlocksByHead` has its own bucket with the same values, so
-/// an answer's first token is due within 256 periods (5.1 s), inside the 9.5 s it runs
+/// an answer's first token is due within 256 periods (5.1 s), inside the 9 s its lookup may start by
 /// ([`RpcLimits::validate`]). The column protocols count sidecars, and an answer holds no more
 /// than its quota delivers in [`COLUMN_ANSWER_WINDOW`] ([`RpcLimits::column_answer_sidecars`]:
 /// 512 + 5 s / 5 ms = 1,512 by default), so a paced answer is never cut by the requester's
@@ -266,7 +266,15 @@ pub const DEFAULT_MAX_INBOUND_STREAMS: usize = 256;
 /// Encoded response bytes one peer's streamed answers hold queued at once \[est\]: 4 MiB, a
 /// few dozen typical blocks. A slow reader holds its responders back past it
 /// ([`super::responder`]), so at most this much per peer waits for the wire, and one chunk
-/// larger than it is queued alone.
+/// larger than it is queued alone. A chunk counts from before it is encoded until it was
+/// written.
+///
+/// There is no budget over all peers. The worst case is one budget per connected peer, 640 MiB
+/// for the 160 connections of [`crate::behaviour::ConnectionCaps`], or, with a chunk of
+/// `MAX_PAYLOAD_SIZE` (10 MiB) queued to each, 1.6 GiB. Not counted: the decoded object each
+/// responder waits to send, at most one per streamed answer
+/// ([`DEFAULT_MAX_INBOUND_STREAMS`]), and what a responder holds of its own
+/// ([`super::blocks_root`] bounds its blocks by this budget).
 pub const DEFAULT_MAX_QUEUED_BYTES_PER_PEER: usize = 4 << 20;
 
 /// BlocksByRange and BlocksByHead answers that hold IPC calls (cl-store, cl-chain) at once, one
@@ -281,6 +289,12 @@ pub const DEFAULT_MAX_BLOCK_LOOKUPS: usize = 16;
 /// 10 s less [`super::inbound::STATUS_ANSWER_SLACK`].
 pub const BLOCK_ANSWER_END: Duration =
     super::REQUEST_TIMEOUT.saturating_sub(super::inbound::STATUS_ANSWER_SLACK);
+
+/// The latest a streamed answer's responder starts, from when the stream opened: later, less
+/// than [`super::inbound::STATUS_ANSWER_SLACK`] is left of the answer for its lookup, so it is
+/// never started ([`super::codec`]).
+pub const BLOCK_LOOKUP_BY: Duration =
+    BLOCK_ANSWER_END.saturating_sub(super::inbound::STATUS_ANSWER_SLACK);
 
 /// How long an admitted column request waits for a place once its tokens are due \[est\]: 2 s,
 /// so that with a 2 s lookup its first byte goes out before the requester's 5 s deadline. Past
@@ -384,7 +398,7 @@ impl RpcLimits {
     /// place, and the rest follow at most one per period after it. So with these limits a full
     /// first block is refused `3: ResourceUnavailable` at its hold only when its lookup or its
     /// writer took time, never for an instant lookup. The BlocksByHead and BlocksByRoot quotas
-    /// deliver an answer's first token before the answer ends ([`BLOCK_ANSWER_END`]), behind the
+    /// deliver an answer's first token in time for its lookup ([`BLOCK_LOOKUP_BY`]), behind the
     /// [`MAX_CONCURRENT_REQUESTS`] answers of 128 blocks a peer may have booked, so rate limiting
     /// never ends a held root's answer with no block (#230).
     ///
@@ -401,12 +415,12 @@ impl RpcLimits {
             ("rate.blocks_by_root", self.rate.blocks_by_root),
         ] {
             let first_token = quota.period.saturating_mul(booked);
-            if first_token >= BLOCK_ANSWER_END {
+            if first_token > BLOCK_LOOKUP_BY {
                 return Err(RpcLimitsError::BlocksQuotaTooSlow {
                     field,
                     period: quota.period,
                     first_token,
-                    end: BLOCK_ANSWER_END,
+                    end: BLOCK_LOOKUP_BY,
                 });
             }
         }
@@ -505,11 +519,11 @@ pub enum RpcLimitsError {
         /// How long an answer holds its place: the window and the write deadline.
         hold: Duration,
     },
-    /// A block quota under which an answer's first token can be due past the end of the
-    /// answer: a held root's answer would end with no block (#230).
+    /// A block quota under which an answer's first token can be due too late for its lookup: a
+    /// held root's request would get no block (#230).
     #[error(
         "{field}: one token per {period:?} leaves an answer's first token up to {first_token:?} \
-         away, past the {end:?} an answer runs"
+         away, past the {end:?} its lookup may start by"
     )]
     BlocksQuotaTooSlow {
         /// The quota's field.
@@ -519,7 +533,7 @@ pub enum RpcLimitsError {
         /// How long the first token may be away: [`MAX_CONCURRENT_REQUESTS`] answers of 128
         /// blocks of periods.
         first_token: Duration,
-        /// How long an answer runs ([`BLOCK_ANSWER_END`]).
+        /// The latest its lookup may start ([`BLOCK_LOOKUP_BY`]).
         end: Duration,
     },
     /// An answer window and write deadline too long to schedule an answer in.
@@ -1058,7 +1072,8 @@ impl Drop for Reservation {
 }
 
 /// One answer's tokens, booked when its request was admitted: a column answer's, or a streamed
-/// answer's (see the module docs). Dropping it unsettled refunds nothing.
+/// answer's, which is never settled (see the module docs). Dropping it unsettled refunds
+/// nothing.
 pub struct BookedChunks {
     limiter: SharedLimiter,
     peer: PeerId,
@@ -1867,7 +1882,7 @@ mod tests {
     /// BlocksByRange's values (128 at once, then one per 20 ms) and its own outbound queue.
     /// With at most `MAX_CONCURRENT_REQUESTS` answers open per peer, each booking at most 128
     /// tokens, an answer's first token is due within that many full answers' periods:
-    /// 2 × 128 × 20 ms ≈ 5.1 s, inside the 9.5 s an answer runs, so rate limiting never ends
+    /// 2 × 128 × 20 ms ≈ 5.1 s, inside the 9 s its lookup may start by, so rate limiting never ends
     /// the answer of a held root with no block (Ezra, 2026-11-01). A quota too slow for that is
     /// refused when the limits are loaded.
     #[test]
@@ -1911,6 +1926,12 @@ mod tests {
         };
         let err = validate(&slow).unwrap_err();
         assert!(err.to_string().contains("rate.blocks_by_head"), "{err}");
+        // 256 periods of 35 ms are 8.96 s, of 36 ms 9.2 s: past the 9 s a lookup may start by.
+        for (period, kept) in [(35, true), (36, false)] {
+            let mut limits = RpcLimits::default();
+            limits.rate.blocks_by_head = Quota::new(128, Duration::from_millis(period));
+            assert_eq!(validate(&limits).is_ok(), kept, "{period} ms");
+        }
     }
 
     /// The default limits with `quota` on both column protocols.

@@ -6,7 +6,8 @@
 //! [`super::inbound::Control`] dispatches it ([`super::inbound::Control::with_root_responder`]):
 //! a request naming more than `MAX_REQUEST_BLOCKS_DENEB` (128) roots is past its SSZ bound and
 //! gets `1: InvalidRequest` from the codec; one naming none is an empty success. It books one
-//! token per root named, of its own bucket; a duplicate's goes back once the answer ended.
+//! token per root named, duplicates and unknown roots included, of its own bucket, and none
+//! goes back.
 //!
 //! # An answer
 //!

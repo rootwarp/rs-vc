@@ -349,7 +349,7 @@ async fn byroot_store_stream_pool() {
     assert_eq!(range.held_store_streams(), 0, "given back after the call");
 }
 
-/// One token per root named, duplicates included (a duplicate's goes back at the end).
+/// One token per root named, duplicates included.
 #[test]
 fn byroot_cost_is_the_roots_named() {
     let fake = Fake::new();

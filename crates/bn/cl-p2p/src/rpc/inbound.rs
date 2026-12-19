@@ -80,11 +80,16 @@
 //!   then the responder produces its chunks on its own task, started once the peer's first
 //!   booked token is due, as the stream's writer sends them (one asking for no block is not
 //!   served: its empty answer goes out at that token). The writer sends `2: ServerError` if no
-//!   chunk was produced by the first-byte deadline less [`STATUS_ANSWER_SLACK`] (4.5 s after
-//!   the responder started), and ends the answer cleanly at its last whole chunk at the total
-//!   deadline less the same slack (9.5 s from when the answer was made),
-//!   ahead of the requester's deadlines and of `request_response`'s own [`REQUEST_TIMEOUT`],
-//!   which started before the request was read. A chunk whose token is due past that keeps the
+//!   chunk was produced by the first-byte deadline less [`STATUS_ANSWER_SLACK`] (4.5 s), and
+//!   ends the answer cleanly at its last whole chunk at the total deadline less the same slack
+//!   (9.5 s), both from when the stream opened, before its request was read, as
+//!   `request_response`'s own [`REQUEST_TIMEOUT`] runs: ahead of it and of the requester's
+//!   deadlines. A responder whose token was due less than the slack before those 4.5 s still
+//!   gets the slack, inside the requester's 5 s; one whose token was due past them, which no
+//!   answer can meet, gets 4.5 s from its token, at most to the 9.5 s. One that would get less
+//!   than the slack (a token due past 9 s) is never started: the request is answered nothing,
+//!   no error chunk either (`phase0` L1269–1271), holds no global slot, and its stream ends
+//!   with the exchange at 10 s. A chunk whose token is due past the 9.5 s keeps the
 //!   stream open until then, never an early close (`phase0` L1269–1271). Past the global
 //!   stream cap the request is answered `2: ServerError` (see Limits). A responder that
 //!   returns ends the answer (with
@@ -153,9 +158,9 @@
 //!   [`Responder::cost`] (by default the items it asks for) on its peer's bucket when it is
 //!   admitted, so a peer over its quota is held back from its first request on: its lookup
 //!   starts once the first token is due (an empty answer goes out no sooner), and its chunks go
-//!   out at those tokens (then the pacer's), withheld whole, never an error or a close. What
-//!   the answer did not use goes back once it ended, past one token for its read; a reset
-//!   gives nothing back. Its chunks wait in a queue of [`super::responder::STREAM_QUEUE_LEN`]
+//!   out at those tokens (then the pacer's), withheld whole, never an error or a close. Nothing
+//!   goes back, however few blocks the answer held, if it found none, or if it was reset: a
+//!   peer pays for what it asks (Ezra's E1). Its chunks wait in a queue of [`super::responder::STREAM_QUEUE_LEN`]
 //!   and within the peer's [`RpcLimits::max_queued_bytes_per_peer`], so a slow reader holds
 //!   the responder back. The slot, the bytes and the responder's task are freed when the
 //!   stream's writer returns or is dropped (written, reset, timed out, the connection
@@ -211,6 +216,14 @@
 //!   [`RpcLimits::column_queue_len`] (64) wait, and one past them gets `2` at once (both counted
 //!   in `queue_dropped_total{queue="rpc_column_queue"}`). A request waiting for its tokens is
 //!   never refused (L1269–1274): it waits until its stream closes.
+//! - **Inbound streams in total**: a peer holds one connection
+//!   ([`crate::behaviour::MAX_ESTABLISHED_PER_PEER`]) of at most [`MAX_CONCURRENT_REQUESTS`]
+//!   inbound streams on each of the nine protocols served ([`Protocol::ALL`]): 18 a peer, so
+//!   2,880 over the 160 connections of [`crate::behaviour::ConnectionCaps`]. Of those at most
+//!   256 run a responder and hold queued blocks (Streamed answers) and at most 72 column
+//!   requests wait (64) or hold an answer (8) (Columns). Every other one is a request still
+//!   being read, or one small chunk of a control protocol or a refusal, withheld until its
+//!   token; each ends by the [`REQUEST_TIMEOUT`] of its exchange.
 //! - **Outbound requests**: at most [`MAX_CONCURRENT_REQUESTS`] in flight per protocol across
 //!   every peer (`rpc_outbound_inflight{protocol}`), the rest waiting in the protocol's bounded
 //!   queue. A full queue IGNOREs the request (`queue_dropped_total{queue}`); an IGNOREd Goodbye
@@ -2472,8 +2485,7 @@ impl<E: EthSpec> Control<E> {
             responder.cost(&request),
             Some(self.metrics.clone()),
             self.cfg.limits.column_deadlines(),
-        )
-        .with_lookup_cost(1);
+        );
         let (contexts, ready) = (Arc::clone(&self.cfg.contexts), booked.ready_at());
         let responder = Arc::clone(responder);
         let Some(stream) = StreamedAnswer::start(
@@ -5278,6 +5290,14 @@ mod tests {
         InboundCodec::new(RpcCodec::new(contexts, control.cfg.deadlines))
     }
 
+    /// `answer` with its responder let go as its stream's writer does, for a test that watches
+    /// it before it writes.
+    fn begun(answer: Option<Answer<Spec>>) -> Option<Answer<Spec>> {
+        let mut answer = answer?;
+        answer.stream.as_mut()?.begin();
+        Some(answer)
+    }
+
     /// `peer`'s bytes not held by a queued chunk.
     fn free_bytes(control: &Control<Spec>, peer: PeerId) -> usize {
         control.peers[&peer].queued_bytes.available()
@@ -5408,15 +5428,22 @@ mod tests {
     /// `2: ServerError`, a stall after a chunk ends the answer cleanly at 9.5 s.
     #[tokio::test(start_paused = true)]
     async fn multi_chunk_bounded() {
-        let sizes: Vec<usize> = (1..=128u64)
+        // Each block's chunk, and the most bytes it can encode to.
+        let (sizes, bounds): (Vec<usize>, Vec<usize>) = (1..=128u64)
             .map(|slot| {
                 let ssz = testing::block::<Spec>(slot).ssz_bytes();
                 let chunk = p2p_wire::rpc::codec::encode_success_chunk(Some([0; 4]), &ssz);
-                chunk.unwrap().len()
+                (chunk.unwrap().len(), max_response_chunk_len(ssz.len()))
             })
-            .collect();
+            .unzip();
         let smallest = *sizes.iter().min().unwrap();
-        let budget = 3 * smallest;
+        // A second chunk fits behind a queued one; a third, counted at its most, does not.
+        let budget = bounds.iter().max().unwrap() + sizes.iter().max().unwrap();
+        let queueable = 1 + (budget - bounds.iter().min().unwrap()) / smallest;
+        assert!(
+            queueable < STREAM_QUEUE_LEN,
+            "the bytes bind, not the queue"
+        );
         let (mut control, _, peers) = serving(1, |l| l.max_queued_bytes_per_peer = budget);
         let peer = peers[0];
         let reader = Reader::new(Duration::from_millis(10));
@@ -5454,7 +5481,7 @@ mod tests {
         let peak = peak.load(Ordering::SeqCst);
         assert!(peak >= 2, "the responder ran ahead of the reader: {peak}");
         assert!(
-            peak <= budget / smallest,
+            peak <= queueable,
             "{peak} chunks queued past the byte budget"
         );
         assert!(peak <= STREAM_QUEUE_LEN + 1);
@@ -5759,7 +5786,7 @@ mod tests {
         let budget = control.cfg.limits.max_queued_bytes_per_peer;
         let (reads, lives) = (Arc::new(AtomicUsize::new(0)), Lives::default());
         let responder = reading(128, &reads, &lives);
-        let answer = control.answer_streamed(peer, BLOCKS, blocks(128), &responder);
+        let answer = begun(control.answer_streamed(peer, BLOCKS, blocks(128), &responder));
         tokio::time::sleep(Duration::from_secs(3)).await;
         // The queue's chunks and the one waiting for room.
         assert_eq!(reads.load(Ordering::SeqCst), STREAM_QUEUE_LEN + 1);
@@ -5804,7 +5831,7 @@ mod tests {
         lives.gone().await;
         freed(&control);
         // Dropped before its writer started (the stream closed first).
-        let answer = control.answer_streamed(peer, BLOCKS, blocks(128), &endless);
+        let answer = begun(control.answer_streamed(peer, BLOCKS, blocks(128), &endless));
         tokio::task::yield_now().await;
         drop(answer);
         lives.gone().await;
@@ -5854,13 +5881,13 @@ mod tests {
         }
     }
 
-    /// Ruling 2 (Vera 2): a streamed request books [`Responder::cost`] of its peer's (peer,
-    /// protocol) bucket when it is admitted (by default the items it asks for), so a peer over
-    /// its quota is held back from its first request on: its chunks go out at the booked
-    /// tokens, withheld whole, never an error. What the answer did not use goes back once it
-    /// ended, the store read's one token aside; a custom cost books its own.
+    /// Ruling 2 (Vera 2) and Ezra's E1: a streamed request books [`Responder::cost`] of its
+    /// peer's (peer, protocol) bucket when it is admitted (by default the items it asks for),
+    /// so a peer over its quota is held back from its first request on: its chunks go out at
+    /// the booked tokens, withheld whole, never an error. Nothing goes back, however little the
+    /// answer held or found; a custom cost books its own.
     #[tokio::test(start_paused = true)]
-    async fn cost_booked_at_admission_and_given_back_once() {
+    async fn cost_booked_at_admission_and_never_given_back() {
         let (mut control, _, peers) = serving(1, |l| {
             l.rate.blocks_by_range = Quota::new(1, Duration::from_secs(1));
         });
@@ -5890,8 +5917,8 @@ mod tests {
         );
         assert_eq!(
             next_due(&control, peer) - start,
-            Duration::from_secs(2),
-            "8 went back"
+            Duration::from_secs(10),
+            "the 8 not used stay spent"
         );
         let nothing = testing::script(|_, _| async {});
         let answer = control.answer_streamed(peer, BLOCKS, blocks(10), &nothing);
@@ -5900,10 +5927,11 @@ mod tests {
             .write_response(&BLOCKS, &mut reader, answer.unwrap())
             .await
             .unwrap();
+        assert!(reader.bytes.is_empty(), "nothing found");
         assert_eq!(
             next_due(&control, peer) - start,
-            Duration::from_secs(3),
-            "the read's token stays"
+            Duration::from_secs(20),
+            "an empty find pays for what it asked"
         );
         struct Flat(Arc<dyn Responder<Spec>>);
         impl Responder<Spec> for Flat {
@@ -5924,21 +5952,246 @@ mod tests {
         let _held = control.answer_streamed(peer, BLOCKS, blocks(128), &flat);
         assert_eq!(
             next_due(&control, peer) - start,
-            Duration::from_secs(8),
+            Duration::from_secs(25),
             "5 booked"
         );
+    }
+
+    /// Cole N3, Vera's addendum: a stream dropped while its request waits for the peer's token
+    /// frees its global slot and its waiting task at once, the responder never called; the
+    /// tokens it booked stay spent.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_dropped_in_the_token_wait_frees_slot_and_task() {
+        let (mut control, _, peers) = serving(1, |l| {
+            l.rate.blocks_by_range = Quota::new(1, Duration::from_secs(1));
+        });
+        let peer = peers[0];
+        let calls = Calls::default();
+        let store = store_of_four(&calls);
+        let ready = in_debt(&control, peer, 3);
+        let answer = control.answer_streamed(peer, BLOCKS, blocks(4), &store);
+        assert_eq!(control.streams.available_permits(), 255, "the slot is held");
+        let spent = next_due(&control, peer);
+        assert_eq!(spent - ready, Duration::from_secs(4), "4 booked");
+        let mut reader = Reader::new(Duration::ZERO);
+        let mut codec = writer(&control);
+        {
+            let write = codec.write_response(&BLOCKS, &mut reader, answer.unwrap());
+            let before = ready - Duration::from_millis(1);
+            assert!(tokio::time::timeout_at(before, write).await.is_err());
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(control.streams.available_permits(), 256, "the slot is back");
+        assert_eq!(Arc::strong_count(&store), 1, "the waiting task is gone");
+        assert_eq!(next_due(&control, peer), spent, "the tokens stay spent");
+        tokio::time::sleep_until(spent).await;
+        assert_eq!(calls.serve(), [], "never served");
+        assert!(reader.bytes.is_empty());
+    }
+
+    /// #15 (Vera V5): the byte budget is the peer's, not the stream's: with two streams open, a
+    /// chunk queued on one holds back the other's responder until it was written, while
+    /// another peer's stream goes on.
+    #[tokio::test(start_paused = true)]
+    async fn two_streams_of_a_peer_share_its_byte_budget() {
+        let largest = max_response_chunk_len(testing::block::<Spec>(1).ssz_bytes_len());
+        let (mut control, _, peers) = serving(2, |l| l.max_queued_bytes_per_peer = largest);
+        let reads = || Arc::new(AtomicUsize::new(0));
+        let (first, second, other) = (reads(), reads(), reads());
+        let lives = Lives::default();
+        let one = reading(1, &first, &lives);
+        let a = begun(control.answer_streamed(peers[0], BLOCKS, blocks(1), &one));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let held = largest - free_bytes(&control, peers[0]);
+        assert!(held > 0, "the first stream's chunk is queued");
+        let two = reading(2, &second, &lives);
+        let b = begun(control.answer_streamed(peers[0], BLOCKS, blocks(2), &two));
+        let elsewhere = reading(2, &other, &lives);
+        let _c = begun(control.answer_streamed(peers[1], BLOCKS, blocks(2), &elsewhere));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(second.load(Ordering::SeqCst), 1, "held at its first chunk");
+        assert_eq!(other.load(Ordering::SeqCst), 2, "its first is queued");
+        let (_, wire) = write_on_task(&control, a.unwrap()).await.unwrap();
+        assert_eq!(read_back(&wire).await.len(), 1);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(second.load(Ordering::SeqCst), 2, "the bytes came back");
+        let (_, wire) = write_on_task(&control, b.unwrap()).await.unwrap();
+        assert_eq!(read_back(&wire).await.len(), 2);
+        assert_eq!(free_bytes(&control, peers[0]), largest);
+    }
+
+    /// Writes `answer` as `request_response` does: with the codec that read `request`, the
+    /// stream opened now and its request dispatched `dispatch` later. How long after the stream
+    /// opened the writer returned, and the bytes written, or its error.
+    async fn write_after_reading(
+        control: &mut Control<Spec>,
+        peer: PeerId,
+        request: Request,
+        dispatch: Duration,
+        responder: &Arc<dyn Responder<Spec>>,
+    ) -> (Duration, std::io::Result<Vec<u8>>) {
+        let opened = Instant::now();
+        let mut codec = writer(control);
+        let bytes = encode_request(&request).unwrap();
+        codec.read_request(&BLOCKS, &mut &bytes[..]).await.unwrap();
+        tokio::time::sleep(dispatch).await;
+        let answer = control.answer_streamed(peer, BLOCKS, request, responder);
+        let mut reader = Reader::new(Duration::ZERO);
+        let written = codec
+            .write_response(&BLOCKS, &mut reader, answer.unwrap())
+            .await;
+        let wire = written.map(|()| reader.bytes);
+        (Instant::now() - opened, wire)
+    }
+
+    /// Cole C2: the total deadline runs from when the stream opened, as `request_response`'s
+    /// own 10 s does, not from when its request was dispatched: an answer dispatched 2 s late
+    /// still ends cleanly at 9.5 s.
+    #[tokio::test(start_paused = true)]
+    async fn the_total_deadline_runs_from_the_streams_opening() {
+        let (mut control, _, peers) = serving(1, |_| {});
+        let stalls = stalls_after(1, &Lives::default());
+        let late = Duration::from_secs(2);
+        let (ended, wire) =
+            write_after_reading(&mut control, peers[0], blocks(2), late, &stalls).await;
+        assert_eq!(ended, Duration::from_millis(9_500));
+        let read = read_back(&wire.unwrap()).await;
+        assert!(matches!(read[..], [ResponseChunk::Success(_)]), "{read:?}");
+    }
+
+    /// Cole N1: a lookup that stalls after a wait for its token (or a late dispatch) is
+    /// answered `2: ServerError` 4.5 s after the stream opened, inside the requester's own 5 s,
+    /// not 4.5 s after the token. A token due later than 4 s leaves its lookup
+    /// [`STATUS_ANSWER_SLACK`], still inside those 5 s; one due past 4.5 s cannot be answered in
+    /// them, and its lookup gets 4.5 s from the token, at most to the answer's end at 9.5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lookup_is_refused_inside_the_requesters_first_byte_deadline() {
+        for (token_ms, dispatch_ms, refused_ms) in [
+            (0, 0, 4_500),
+            (0, 1_000, 4_500),
+            (3_000, 0, 4_500),
+            (4_000, 0, 4_500),
+            (4_400, 0, 4_900),
+            (4_499, 0, 4_999),
+            (4_500, 0, 9_000),
+            (5_000, 0, 9_500),
+            (8_000, 0, 9_500),
+            (9_000, 0, 9_500),
+        ] {
+            let (mut control, _, peers) = serving(1, |l| {
+                l.rate.blocks_by_range = Quota::new(1, Duration::from_millis(1));
+            });
+            if token_ms > 0 {
+                let opened = Instant::now();
+                let ready = in_debt(&control, peers[0], token_ms);
+                assert_eq!(ready - opened, Duration::from_millis(token_ms));
+            }
+            let stalls = stalls_after(0, &Lives::default());
+            let dispatch = Duration::from_millis(dispatch_ms);
+            let (ended, wire) =
+                write_after_reading(&mut control, peers[0], blocks(1), dispatch, &stalls).await;
+            let case = format!("token at {token_ms} ms, dispatched at {dispatch_ms} ms");
+            assert_eq!(ended, Duration::from_millis(refused_ms), "{case}");
+            let read = read_back(&wire.unwrap()).await;
+            assert_eq!(code_of(&read), Some(ResultCode::ServerError), "{case}");
+        }
+    }
+
+    /// A token due late never makes a working lookup an error (`phase0` L1269–1271), wherever
+    /// it falls: a lookup that starts has [`STATUS_ANSWER_SLACK`] at least, so one of 400 ms
+    /// always sends its block.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_behind_a_late_token_is_still_served() {
+        for token_ms in [4_400, 4_499, 4_500, 6_000, 8_900, 8_999, 9_000] {
+            let (mut control, _, peers) = serving(1, |l| {
+                l.rate.blocks_by_range = Quota::new(1, Duration::from_millis(1));
+            });
+            in_debt(&control, peers[0], token_ms);
+            let slow = testing::script(|_, mut sink| async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = sink.send(testing::block(1)).await;
+            });
+            let (ended, wire) =
+                write_after_reading(&mut control, peers[0], blocks(1), Duration::ZERO, &slow).await;
+            assert_eq!(ended, Duration::from_millis(token_ms + 400), "{token_ms}");
+            let read = read_back(&wire.unwrap()).await;
+            assert!(matches!(read[..], [ResponseChunk::Success(_)]), "{read:?}");
+        }
+    }
+
+    /// A request that waits for its token, or for its dispatch, until less than
+    /// [`STATUS_ANSWER_SLACK`] is left of the answer's 9.5 s is never looked up. Nor is it
+    /// refused: rate limiting allows no error of any code and no close (`phase0` L1269–1271).
+    /// Its answer stays withheld, with nothing written, until the exchange times out at 10 s;
+    /// its global slot is free at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_with_no_time_left_is_never_started() {
+        for (token_ms, dispatch_ms) in [
+            (9_001, 0),
+            (9_400, 0),
+            (9_499, 0),
+            (9_500, 0),
+            (9_999, 0),
+            (20_000, 0),
+            (0, 9_001),
+            (0, 9_400),
+        ] {
+            let case = format!("token at {token_ms} ms, dispatched at {dispatch_ms} ms");
+            let (mut control, _, peers) = serving(1, |l| {
+                l.rate.blocks_by_range = Quota::new(1, Duration::from_millis(1));
+            });
+            if token_ms > 0 {
+                in_debt(&control, peers[0], token_ms);
+            }
+            let opened = Instant::now();
+            let streams = Arc::clone(&control.streams);
+            let calls = Calls::default();
+            let store = store_of_four(&calls);
+            let dispatch = Duration::from_millis(dispatch_ms);
+            let mut write = Box::pin(write_after_reading(
+                &mut control,
+                peers[0],
+                blocks(1),
+                dispatch,
+                &store,
+            ));
+            let before = opened + dispatch + Duration::from_millis(1);
+            assert!(tokio::time::timeout_at(before, &mut write).await.is_err());
+            assert_eq!(streams.available_permits(), 256, "{case}: no slot held");
+            let (ended, wire) = write.await;
+            assert_eq!(ended, Duration::from_secs(10), "{case}");
+            let error = wire.expect_err("no error chunk, no empty answer");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{case}");
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(calls.serve(), [], "{case}: never looked up");
+        }
+    }
+
+    /// Vera V3: the inbound streams every peer holds open at once, as the module docs ("Inbound
+    /// streams in total") state them.
+    #[test]
+    fn inbound_streams_are_bounded_in_total() {
+        let per_peer = Protocol::ALL.len() * MAX_CONCURRENT_REQUESTS;
+        assert_eq!(crate::behaviour::MAX_ESTABLISHED_PER_PEER, 1);
+        assert_eq!(per_peer, 18);
+        let peers = crate::behaviour::ConnectionCaps::default().max_established as usize;
+        assert_eq!(per_peer * peers, 2_880);
+        let limits = RpcLimits::default();
+        assert_eq!(limits.max_inbound_streams, 256);
+        assert_eq!(limits.max_column_answers + limits.column_queue_len, 72);
     }
 
     // --- streamed answers on local swarms (TCP, noise, yamux; real time) ---
 
     use libp2p::swarm::SwarmEvent;
     use libp2p::{noise, tcp, yamux, Swarm, SwarmBuilder};
-    use p2p_wire::rpc::codec::{encode_chunk, encode_request};
+    use p2p_wire::rpc::codec::{encode_chunk, encode_request, max_response_chunk_len};
     use p2p_wire::rpc::messages::DataColumnsByRangeV1Request;
 
-    /// Writes raw request bytes, reads the raw response to its end.
+    /// Writes raw request bytes, reads the raw response to its end, or resets its stream once
+    /// notified.
     #[derive(Clone, Default)]
-    struct Raw;
+    struct Raw(Arc<tokio::sync::Notify>);
 
     impl request_response::Codec for Raw {
         type Protocol = Protocol;
@@ -5958,8 +6211,12 @@ mod tests {
         {
             use futures::AsyncReadExt as _;
             let mut buf = Vec::new();
-            io.take(4 << 20).read_to_end(&mut buf).await?;
-            Ok(buf)
+            let mut io = io.take(4 << 20);
+            tokio::select! {
+                read = io.read_to_end(&mut buf) => read.map(|_| buf),
+                // The stream is dropped half-read, which resets it; the connection stays.
+                () = self.0.notified() => Err(std::io::ErrorKind::ConnectionReset.into()),
+            }
         }
 
         async fn write_request<T>(
@@ -5995,8 +6252,13 @@ mod tests {
 
     /// A requester of `protocol` connected to `addr`, up to 8 streams at once.
     async fn raw_peer(protocol: Protocol, addr: &Multiaddr) -> RawSwarm {
+        raw_peer_with(Raw::default(), protocol, addr).await
+    }
+
+    /// [`raw_peer`] reading with `raw`.
+    async fn raw_peer_with(raw: Raw, protocol: Protocol, addr: &Multiaddr) -> RawSwarm {
         let behaviour = request_response::Behaviour::with_codec(
-            Raw,
+            raw,
             [(protocol, ProtocolSupport::Outbound)],
             request_response::Config::default()
                 .with_request_timeout(REQUEST_TIMEOUT)
@@ -6096,6 +6358,31 @@ mod tests {
         }
     }
 
+    /// Runs `control` in a node of its own on a local TCP port: its id and address.
+    async fn run_node(
+        control: Control<Spec>,
+        registry: &mut prometheus_client::registry::Registry,
+    ) -> (PeerId, Multiaddr) {
+        let transport = crate::transport::TransportMetrics::register(registry);
+        let budget = crate::transport::MuxerBudget::with_defaults(&transport);
+        let mut swarm_cfg = crate::transport::SwarmConfig::new(budget);
+        swarm_cfg.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        let key = libp2p::identity::Keypair::generate_secp256k1();
+        let mut node = crate::transport::build_swarm(key, &swarm_cfg, control).unwrap();
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.select_next_some().await {
+                break address;
+            }
+        };
+        let ours = *node.local_peer_id();
+        tokio::spawn(async move {
+            loop {
+                node.select_next_some().await;
+            }
+        });
+        (ours, addr)
+    }
+
     /// The streamed BlocksByRange answer through the whole stack: 128 blocks, every one whole,
     /// then the end of the stream (the write side closed after the last chunk, #10, #1). With a
     /// responder configured, a request that breaks the wire format (#8: a varint over 10 bytes,
@@ -6144,23 +6431,7 @@ mod tests {
         let mut registry = prometheus_client::registry::Registry::default();
         let metrics = RpcMetrics::register(&mut registry);
         let control = Control::<Spec>::new(cfg, metrics.clone()).with_blocks_responder(responder);
-        let transport = crate::transport::TransportMetrics::register(&mut registry);
-        let budget = crate::transport::MuxerBudget::with_defaults(&transport);
-        let mut swarm_cfg = crate::transport::SwarmConfig::new(budget);
-        swarm_cfg.listen_addrs = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
-        let key = libp2p::identity::Keypair::generate_secp256k1();
-        let mut node = crate::transport::build_swarm(key, &swarm_cfg, control).unwrap();
-        let addr = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } = node.select_next_some().await {
-                break address;
-            }
-        };
-        let ours = *node.local_peer_id();
-        tokio::spawn(async move {
-            loop {
-                node.select_next_some().await;
-            }
-        });
+        let (ours, addr) = run_node(control, &mut registry).await;
 
         // 128 blocks, then the end of the stream.
         let mut a = raw_peer(BLOCKS, &addr).await;
@@ -6294,6 +6565,68 @@ mod tests {
             assert_eq!(read_wire(BLOCKS, wire).await.len(), 128);
         }
         assert_eq!(metrics.inbound_streams_refused(), 1);
+    }
+
+    /// #2, Cole N3: a peer resets its stream, not its connection, while its request waits for
+    /// its token. The slot, the task and the bytes are freed, the latest at that token (the
+    /// writer learns of the reset when it writes), the tokens stay spent, and the same
+    /// connection is served again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_substream_reset_in_the_token_wait_frees_its_slot() {
+        let period = Duration::from_secs(3);
+        let calls = Calls::default();
+        let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        cfg.contexts = testing::serving_table(NetworkCaps::PRESET_BOUND);
+        cfg.limits.max_inbound_streams = 1;
+        cfg.limits.rate.blocks_by_range = Quota::new(1, period);
+        let mut registry = prometheus_client::registry::Registry::default();
+        let metrics = RpcMetrics::register(&mut registry);
+        let store = store_of_four(&calls);
+        let control =
+            Control::<Spec>::new(cfg, metrics.clone()).with_blocks_responder(Arc::clone(&store));
+        let (slots, limiter) = (Arc::clone(&control.streams), Arc::clone(&control.limiter));
+        let (ours, addr) = run_node(control, &mut registry).await;
+        let raw = Raw::default();
+        let mut a = raw_peer_with(raw.clone(), BLOCKS, &addr).await;
+        let peer = *a.local_peer_id();
+        let one = encode_request(&blocks(1)).unwrap();
+        // The bucket's one token.
+        let start = Instant::now();
+        let wire = exchange(&mut a, ours, one.clone()).await;
+        assert_eq!(read_wire(BLOCKS, &wire).await.len(), 1);
+        assert_eq!(slots.available_permits(), 1);
+        // The next waits for its token, and is reset there.
+        let id = a.behaviour_mut().send_request(&ours, one.clone());
+        let deadline = Instant::now() + E2E_WAIT;
+        while slots.available_permits() == 1 {
+            assert!(Instant::now() < deadline, "never admitted");
+            let _ = tokio::time::timeout(Duration::from_millis(10), a.select_next_some()).await;
+        }
+        raw.0.notify_one();
+        let mut done = Outcomes::new();
+        run_until(&mut a, &mut done, 1).await;
+        assert!(done[&id].is_err(), "reset: {done:?}");
+        assert_eq!(calls.serve().len(), 1, "reset before its token");
+        assert!(a.is_connected(&ours), "the connection stays");
+        // Half the exchange timeout past the token, which would free it anyway.
+        let by = start + period + REQUEST_TIMEOUT / 2;
+        while slots.available_permits() == 0 && Instant::now() < by {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(slots.available_permits(), 1, "freed at its token");
+        let due = {
+            let mut limiter = limiter.lock().unwrap();
+            let now = Instant::now();
+            let charge = limiter.charge(peer, BLOCKS, now);
+            let due = charge.due();
+            limiter.refund(peer, BLOCKS, charge, now);
+            due
+        };
+        assert!(due - start >= 2 * period, "both tokens stay spent");
+        let wire = exchange(&mut a, ours, one).await;
+        assert_eq!(read_wire(BLOCKS, &wire).await.len(), 1);
+        assert!(Instant::now() - start >= 2 * period);
+        assert_eq!(metrics.inbound_streams_refused(), 0);
     }
 
     // --- BeaconBlocksByRange from cl-store and cl-chain (#146) ---
@@ -7150,7 +7483,7 @@ mod tests {
         fake.script(Step::Item(Half::Store, 1), Act::Stall);
         let (mut control, _) = heading(control, &fake, &metrics);
         let root = fixture::at(40).root;
-        let first = control.head_answer(peers[0], HEAD, head(root, 4));
+        let first = begun(control.head_answer(peers[0], HEAD, head(root, 4)));
         assert!(first.is_some(), "dispatched");
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(fake.calls(), [Call::ByHead(root, 4)], "the first walks");
@@ -7204,7 +7537,7 @@ mod tests {
         ] {
             for from in crowd {
                 let peer = at(&mut control, from);
-                let answer = control.head_answer(peer, HEAD, head(root, 128));
+                let answer = begun(control.head_answer(peer, HEAD, head(root, 128)));
                 stalled.push(answer.expect("dispatched"));
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -7233,11 +7566,10 @@ mod tests {
     /// token, never an error: we hold nothing we can reach.
     #[tokio::test(start_paused = true)]
     async fn byhead_no_source_empty() {
-        let (mut control, _, peers) = serving(1, |l| {
+        let (mut control, _, peers) = serving(2, |l| {
             l.rate.blocks_by_head = Quota::new(1, Duration::from_secs(1));
         });
-        let peer = peers[0];
-        for count in [128, 0] {
+        for (peer, count) in [(peers[0], 128), (peers[1], 0)] {
             let start = Instant::now();
             let ready = head_debt(&control, peer, 4);
             assert!(ready > start, "in debt");

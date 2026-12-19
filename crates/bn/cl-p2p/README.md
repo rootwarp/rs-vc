@@ -160,10 +160,14 @@ multistream-select negotiation, among them the MUST-support
   messages cut at 256 bytes. Chunks wait in a queue of 4 per stream and within the peer's byte
   budget (`RpcLimits::max_queued_bytes_per_peer`, 4 MiB \[est\]), so a slow reader slows the
   responder and its reads. The stream's writer sends each chunk whole at its token,
-  `2: ServerError` if nothing was produced 4.5 s after the responder started, and ends cleanly
-  at the last whole chunk 9.5 s in, checked before each chunk (the 5 s and 10 s deadlines less
-  500 ms, ahead of the requester's and of `request_response`'s backstop); a chunk whose token
-  is due past 9.5 s keeps the stream open until then, never an early close. At most 256 such
+  `2: ServerError` if nothing was produced 4.5 s after the stream opened, and ends cleanly
+  at the last whole chunk 9.5 s after it opened, checked before each chunk (the 5 s and 10 s
+  deadlines less 500 ms, ahead of the requester's and of `request_response`'s backstop). A
+  responder whose token is due between 4 s and 4.5 s gets 500 ms from it, and one whose token
+  is due later gets 4.5 s from it, at most to the 9.5 s. One whose token is due past 9 s is
+  never started: nothing is written, no error either (`phase0` L1269–1271), and the stream
+  ends with the exchange at 10 s. A later chunk whose token is due past 9.5 s keeps the stream
+  open until then, never an early close. At most 256 such
   streams are open over all peers (`RpcLimits::max_inbound_streams` \[est\]); one past them is
   answered one `2: ServerError` chunk, then closed (an error answer the requester reads as a
   failure, not a reset and not an empty answer; it holds no slot, starts no responder and
@@ -247,7 +251,8 @@ multistream-select negotiation, among them the MUST-support
   its own token is free, then sends it whole (`phase0` L1269–1274). With at most 2 requests
   open, no chunk waits the requester's 5 s first-byte or per-chunk deadline. A chunk that was
   withheld but never sent (the peer left) is refunded; a sent one stays charged, so
-  reconnecting does not refill the bucket.
+  reconnecting does not refill the bucket. A block request books the blocks it asks for when
+  it arrives (`rpc::responder::Responder::cost`) and gets none of those tokens back.
 - **Outbound requests** (`rpc::limits::OutboundSemaphore`): at most 2 in flight per protocol
   across the probe (`MAX_CONCURRENT_REQUESTS`, `phase0` L309, L1228); the rest wait in a
   bounded queue per protocol (256), and a full queue IGNOREs the request (an IGNOREd Goodbye
