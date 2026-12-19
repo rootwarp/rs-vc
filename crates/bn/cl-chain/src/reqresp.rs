@@ -235,9 +235,10 @@ pub enum Refusal {
     #[error("unavailable: {0}")]
     Unavailable(String),
     /// Too many reads at once, or a parent walk past [`MAX_WALK_VISITS`]: `ERROR_CODE_OVERLOADED`,
-    /// which cl-p2p answers `2: ServerError`.
-    #[error("overloaded")]
-    Overloaded,
+    /// which cl-p2p answers `2: ServerError`. It names the cause for the log, and the peer does not get
+    /// it.
+    #[error("overloaded: {0}")]
+    Overloaded(&'static str),
     /// The store failed, or the read ran past its deadline: `2: ServerError`.
     #[error("column store: {0}")]
     Store(String),
@@ -997,7 +998,7 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
     let (code, detail) = match refusal {
         Refusal::Invalid(_) => (ErrorCode::Invalid, INVALID_MESSAGE),
         Refusal::Unavailable(_) => (ErrorCode::ResourceUnavailable, UNAVAILABLE_MESSAGE),
-        Refusal::Overloaded => (ErrorCode::Overloaded, OVERLOADED_MESSAGE),
+        Refusal::Overloaded(_) => (ErrorCode::Overloaded, OVERLOADED_MESSAGE),
         // The stream fails: cl-p2p answers `2: ServerError`.
         Refusal::Store(_) => return Err(Status::internal(STORE_MESSAGE)),
     };
@@ -1151,7 +1152,7 @@ impl ReqRespServer {
         let held = place.clone();
         let read = move |by| {
             // Held until the read ends, even if the caller is gone.
-            let _held = held.ok_or(Refusal::Overloaded)?;
+            let _held = held.ok_or(Refusal::Overloaded("too many answers are out"))?;
             read(by)
         };
         let frames = self.frames(hello, read, body).await?;
@@ -1196,7 +1197,7 @@ impl ReqRespServer {
                 .await
                 .unwrap_or_else(|e| Err(Refusal::Store(format!("store read: {e}"))))
             }
-            Err(_) => Err(Refusal::Overloaded),
+            Err(_) => Err(Refusal::Overloaded("too many reads run")),
         };
         let ((envelopes, last), refusal) = match answer {
             Ok(answer) => (answer, None),

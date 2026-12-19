@@ -31,7 +31,7 @@ pub use advance::{
     MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT,
     MAX_ADVANCE_EPOCHS_PER_SLOT, MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT,
 };
-pub use anchor::{DATA_ALERT_SLOTS, MAX_HELD_ANCHOR_BLOCKS, MAX_HELD_ANCHOR_BYTES};
+pub use anchor::{MAX_HELD_ANCHOR_BLOCKS, MAX_HELD_ANCHOR_BYTES, MISSING_ALERT_SLOTS};
 pub use da_metrics::DaMetrics;
 pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
 pub use park::{

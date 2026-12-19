@@ -116,7 +116,8 @@ pub(super) fn in_time(deadline: Instant) -> Result<(), Refusal> {
 /// Counts one block of a parent walk that may visit `left` more. A spent budget is
 /// [`Refusal::Overloaded`] and not [`Refusal::Unavailable`]: the blocks are there.
 pub(super) fn visit(left: &mut usize) -> Result<(), Refusal> {
-    *left = left.checked_sub(1).ok_or(Refusal::Overloaded)?;
+    let spent = Refusal::Overloaded("the parent walk visited too many blocks");
+    *left = left.checked_sub(1).ok_or(spent)?;
     Ok(())
 }
 

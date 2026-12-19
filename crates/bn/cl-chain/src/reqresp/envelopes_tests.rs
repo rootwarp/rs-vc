@@ -198,7 +198,9 @@ fn a_range_past_the_visit_budget_is_overloaded() {
         answer.map(|(rows, next)| (chain.slots(&rows), next))
     };
     assert_eq!(range(4), Ok((vec![36], 37)));
-    let code = wire_code(&range(3).unwrap_err());
+    let refusal = range(3).unwrap_err();
+    assert!(refusal.to_string().contains("walk"), "{refusal}");
+    let code = wire_code(&refusal);
     assert_eq!(code, ErrorCode::Overloaded);
     assert_ne!(code, ErrorCode::ResourceUnavailable);
 }

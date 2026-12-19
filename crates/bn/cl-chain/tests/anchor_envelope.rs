@@ -12,8 +12,8 @@ mod el;
 mod support;
 
 use cl_chain::core::{
-    queue, ChainCore, CoreSender, Outcome, DATA_ALERT_SLOTS, MAX_HELD_ANCHOR_BLOCKS,
-    MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT,
+    queue, ChainCore, CoreSender, Outcome, MAX_HELD_ANCHOR_BLOCKS,
+    MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT, MISSING_ALERT_SLOTS,
 };
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::store::ImportStore;
@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use support::{
     anchored, clock_at, envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify,
-    PayloadVerified, QUEUE, VERIFY_TIMEOUT,
+    PayloadVerified, SetClock, QUEUE, VERIFY_TIMEOUT,
 };
 use testkit::mock_el::Reply;
 use tokio::runtime::Handle;
@@ -236,7 +236,7 @@ async fn empty_child_not_blocked() {
     let a = Anchor::new();
     let (child, _) = empty_child(&a.config, &a.block, &a.post, 9, 0x61);
     let anchor = a.root();
-    let later = clock_at(a.start_of(NOW + DATA_ALERT_SLOTS));
+    let later = clock_at(a.start_of(NOW + MISSING_ALERT_SLOTS));
     let core = ready(a.core, &el).with_data_availability(Data(Unavailable));
     let verify = FakeVerify::new(Answer::Valid);
     let (outcomes, core) = serve(core, &verify, vec![block_item(&child)]).await;
@@ -258,7 +258,7 @@ async fn an_envelope_without_its_data_is_an_alert() {
     let el = El::start().await;
     let a = Anchor::new();
     let envelope = a.envelope();
-    let later = clock_at(a.start_of(NOW + DATA_ALERT_SLOTS));
+    let later = clock_at(a.start_of(NOW + MISSING_ALERT_SLOTS));
     let verify = FakeVerify::new(Answer::Valid);
     let core = ready(a.core, &el)
         .with_data_availability(Data(Unavailable))
@@ -267,6 +267,47 @@ async fn an_envelope_without_its_data_is_an_alert() {
     assert_eq!((core.anchor_alerts(), core.parked_envelopes()), (0, 1));
     let (_, core) = serve(core.with_clock(later), &verify, vec![]).await;
     assert_eq!((core.anchor_alerts(), core.blocks_on_anchor()), (1, 0));
+}
+
+/// With the data there and no envelope from any peer, a block that waits is an alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_that_no_peer_has_is_an_alert() {
+    let el = El::start().await;
+    let a = Anchor::new();
+    let child = a.full_child(9, 0x61);
+    let first = NOW + MISSING_ALERT_SLOTS;
+    let clocks = [0, MISSING_ALERT_SLOTS - 1, MISSING_ALERT_SLOTS];
+    let [held, before, due] = clocks.map(|slots| clock_at(a.start_of(first + slots)));
+    let verify = FakeVerify::new(Answer::Valid);
+    let (_, core) = serve(ready(a.core, &el), &verify, vec![]).await;
+    let (_, core) = serve(core.with_clock(held), &verify, vec![block_item(&child)]).await;
+    assert_eq!((core.anchor_alerts(), core.blocks_on_anchor()), (0, 1));
+    let (_, core) = serve(core.with_clock(before), &verify, vec![]).await;
+    assert_eq!(core.anchor_alerts(), 0);
+    let (_, core) = serve(core.with_clock(due), &verify, vec![]).await;
+    assert_eq!(core.anchor_alerts(), 1);
+}
+
+/// The genesis block has no envelope: a block on its FULL node does not wait, and nothing is an alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_genesis_anchor_holds_nothing_and_never_alerts() {
+    for data in [Available, Unavailable] {
+        let f = anchored();
+        let el = El::start().await;
+        let clocks = [NOW, NOW + MISSING_ALERT_SLOTS].map(|slot| clock_at(slot_start(&f, slot)));
+        let [now, later] = clocks;
+        let verify = FakeVerify::new(Answer::Valid);
+        let core = ready(f.core.with_payload_gate(PermitAll), &el).with_clock(now);
+        let core = core.with_data_availability(Data(data));
+        let (outcomes, core) = serve(core, &verify, vec![block_item(&f.block)]).await;
+        let want = Outcome::ParentPayloadUnverified {
+            parent_root: f.anchor.block_root,
+            parent_slot: 0,
+        };
+        assert_eq!(outcomes, [want]);
+        let (_, core) = serve(core.with_clock(later), &verify, vec![]).await;
+        assert_eq!((core.anchor_alerts(), core.blocks_on_anchor()), (0, 0));
+    }
 }
 
 /// What is wrong with the envelope of the provider.
@@ -289,7 +330,7 @@ async fn bad_anchor_envelope_refused() {
         let a = Anchor::new();
         let (good, child) = (a.envelope(), a.full_child(9, 0x61));
         let (anchor, want) = (a.root(), a.unverified());
-        let at = [NOW + DATA_ALERT_SLOTS - 1, NOW + DATA_ALERT_SLOTS];
+        let at = [NOW + MISSING_ALERT_SLOTS - 1, NOW + MISSING_ALERT_SLOTS];
         let at = at.map(|slot| clock_at(a.start_of(slot)));
         let valid = FakeVerify::new(Answer::Valid);
         let mut verify = Arc::clone(&valid);
@@ -324,7 +365,8 @@ async fn bad_anchor_envelope_refused() {
         let (_, core) = serve(core.with_clock(before), &valid, vec![]).await;
         assert_eq!(core.anchor_alerts(), alerts, "{bad:?}");
         let (_, core) = serve(core.with_clock(due), &valid, vec![]).await;
-        assert_eq!(core.anchor_alerts(), 1, "{bad:?}: one alert for a cause");
+        // Now the data, or after a bad envelope the next one, is missing for too long.
+        assert_eq!(core.anchor_alerts(), alerts + 1, "{bad:?}");
 
         el.answer(hash(ANCHOR_PAYLOAD), Reply::Valid);
         let calls = el.new_payloads().len();
@@ -345,7 +387,8 @@ async fn bad_anchor_envelope_refused() {
     }
 }
 
-/// An EL that gives no verdict is no alert. The envelope stays, and the next slot start tries it again.
+/// An EL that gives no verdict is no alert, however long: the envelope stays, so it is not missing. The
+/// next slot start tries it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_busy_el_is_no_alert_and_keeps_the_envelope() {
     let el = El::start().await;
@@ -353,7 +396,8 @@ async fn a_busy_el_is_no_alert_and_keeps_the_envelope() {
     let a = Anchor::new();
     let (envelope, child) = (a.envelope(), a.full_child(9, 0x61));
     let (anchor, want) = (a.root(), a.unverified());
-    let before_next = a.start_of(NOW + 1) - 100;
+    let late = NOW + MISSING_ALERT_SLOTS;
+    let (later, before_next) = (clock_at(a.start_of(late)), a.start_of(late + 1) - 100);
     let verify = FakeVerify::new(Answer::Valid);
     let lost = Lost::default();
     let core = ready(a.core, &el)
@@ -361,10 +405,12 @@ async fn a_busy_el_is_no_alert_and_keeps_the_envelope() {
         .with_anchor_envelope(envelope.clone());
     let (outcomes, core) = serve(core, &verify, vec![block_item(&child)]).await;
     assert_eq!(outcomes, [want]);
-    let calls = el.new_payloads().len();
-    assert!(calls > 0, "the EL was asked");
+    assert!(!el.new_payloads().is_empty(), "the EL was asked");
+    assert_eq!((core.blocks_on_anchor(), core.parked_envelopes()), (1, 1));
+    let (_, core) = serve(core.with_clock(later), &verify, vec![]).await;
     assert_eq!(core.anchor_alerts(), 0);
     assert_eq!((core.blocks_on_anchor(), core.parked_envelopes()), (1, 1));
+    let calls = el.new_payloads().len();
     assert!(lost.told().is_empty());
 
     el.answer(hash(ANCHOR_PAYLOAD), Reply::Valid);
@@ -375,6 +421,35 @@ async fn a_busy_el_is_no_alert_and_keeps_the_envelope() {
     assert!(core.payload_verified(&anchor));
     assert!(core.is_committed(&root(&child)));
     assert_eq!(core.anchor_alerts(), 0);
+}
+
+/// The envelope of a newPayload call that is out is not missing. The core keeps no copy of it, as a
+/// caller waits for the verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_whose_call_is_out_is_not_missing() {
+    let el = El::start().await;
+    let go = Arc::new(Notify::new());
+    el.answer(hash(ANCHOR_PAYLOAD), Reply::Held(Arc::clone(&go)));
+    let a = Anchor::new();
+    let (good, child, anchor) = (a.envelope(), a.full_child(9, 0x61), a.root());
+    let clock = SetClock::at(a.start_of(NOW));
+    let late = a.start_of(NOW + MISSING_ALERT_SLOTS);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = ready(a.core, &el).with_clock(clock.clock());
+    let (_, core) = serve(core, &verify, vec![block_item(&child)]).await;
+    assert_eq!((core.blocks_on_anchor(), core.parked_envelopes()), (1, 0));
+
+    let live = Live::start(core, &verify);
+    let answer = live.sender.envelope(good).unwrap();
+    until_calls(&el, 1).await;
+    clock.set(late);
+    live.item(Item::Gossip).await;
+    go.notify_one();
+    let outcome = answer.await.unwrap().outcome;
+    assert_eq!(outcome, Outcome::PayloadVerified { block_root: anchor });
+    let core = live.stop().await;
+    assert_eq!(core.anchor_alerts(), 0);
+    assert!(core.is_committed(&root(&child)));
 }
 
 /// A bad envelope from a peer is no alert: another peer can have the good one. A payload that the EL
@@ -442,6 +517,39 @@ async fn a_stop_releases_no_block() {
     assert!(core.payload_verified(&anchor));
     assert!(!core.is_committed(&root(&child)));
     assert_eq!(core.blocks_on_anchor(), 1);
+}
+
+/// A stop during the import of a released block: that import ends, and the next ones do not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_the_imports_that_wait_for_their_turn() {
+    let el = El::start().await;
+    let a = Anchor::new();
+    let good = a.envelope();
+    let blocks = [9, 10, 11].map(|slot| a.full_child(slot, 0x61));
+    // The proposer of each block and the envelope. Then the first import waits for the test.
+    let mut answers = vec![Answer::Valid; blocks.len() + 1];
+    let import = answers.len();
+    answers.extend([Answer::Held, Answer::Valid]);
+    let verify = FakeVerify::answers(answers);
+    let items = blocks.iter().map(block_item).collect();
+    let (_, core) = serve(ready(a.core, &el), &verify, items).await;
+    assert_eq!(core.blocks_on_anchor(), blocks.len());
+    let live = Live::start(core, &verify);
+    let outcome = live.item(Item::Envelope(Box::new(good))).await;
+    assert!(matches!(outcome, Outcome::PayloadVerified { .. }));
+    let by = Instant::now() + LIMIT;
+    while verify.calls().len() <= import {
+        assert!(Instant::now() < by, "no import");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    drop(live.sender);
+    verify.go.notify_one();
+    let core = join(live.writer).await;
+    let committed = blocks
+        .each_ref()
+        .map(|block| core.is_committed(&root(block)));
+    assert_eq!(committed, [true, false, false]);
+    assert_eq!(core.blocks_on_anchor(), 2);
 }
 
 /// With no envelope the core asks for one at its start, before a block needs it. Not if it has one, if

@@ -1152,7 +1152,7 @@ fn refusals_map_to_fixed_messages_per_code() {
         )
     );
     assert_eq!(
-        chunk(Refusal::Overloaded),
+        chunk(Refusal::Overloaded(secret)),
         (ErrorCode::Overloaded as i32, OVERLOADED_MESSAGE.into())
     );
     let status = refusal_chunk(&Refusal::Store(secret.into())).unwrap_err();
@@ -1824,7 +1824,9 @@ pub(super) mod by_range {
         let visits = canonical(30, HEAD + 1).len();
         let range = |visits| blocks::canonical_within(env.as_ref(), 30, 1, soon(), visits);
         assert_eq!(slots(range(visits)), [30]);
-        let code = wire_code(&range(visits - 1).unwrap_err());
+        let refusal = range(visits - 1).unwrap_err();
+        assert!(refusal.to_string().contains("walk"), "{refusal}");
+        let code = wire_code(&refusal);
         assert_eq!(code, ErrorCode::Overloaded);
         assert_ne!(code, ErrorCode::ResourceUnavailable);
     }

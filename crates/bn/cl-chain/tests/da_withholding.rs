@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cl_chain::core::{
-    ChainCore, DaMetrics, Head, Outcome, DATA_ALERT_SLOTS, MAX_BLOCK_CHECKS_PER_PEER,
+    ChainCore, DaMetrics, Head, Outcome, MAX_BLOCK_CHECKS_PER_PEER, MISSING_ALERT_SLOTS,
 };
 use cl_chain::da::fetch::{
     ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs, ROUND_WAIT,
@@ -769,8 +769,8 @@ async fn withheld_columns_of_the_anchor_are_an_alert_after_some_rounds() {
     let anchor = root(&block);
     let envelope = envelope_of(&block, &post, &f.config);
     let at = |slot: u64| clock_at(support::slot_start(&f, slot));
-    let late = 2 + DATA_ALERT_SLOTS;
-    let clocks = [2, late, late + DATA_ALERT_SLOTS].map(at);
+    let late = 2 + MISSING_ALERT_SLOTS;
+    let clocks = [2, late, late + MISSING_ALERT_SLOTS].map(at);
     let mut peers = Peers::withhold(anchor, block.message.slot, &["a", "b", "c"]);
     let (go, hold) = watch::channel(false);
     peers.hold = Some(hold);

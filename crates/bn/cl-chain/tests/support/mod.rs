@@ -28,6 +28,7 @@ use std::time::Duration;
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tree_hash::TreeHash;
 
@@ -51,6 +52,8 @@ pub enum Answer {
     ValidAfter(Duration),
     /// `VERIFY_STATUS_VALID` at the deadline of the call, not before.
     AtDeadline,
+    /// `VERIFY_STATUS_VALID` once the test notifies [`FakeVerify::go`].
+    Held,
 }
 
 /// One call to the fake cl-verify: when it came, and its deadline.
@@ -68,6 +71,8 @@ pub struct FakeVerify {
     answers: Vec<Answer>,
     calls: Mutex<Vec<Vec<BlsSet>>>,
     called: Mutex<Vec<Called>>,
+    /// Ends one [`Answer::Held`].
+    pub go: Notify,
 }
 
 impl FakeVerify {
@@ -83,6 +88,7 @@ impl FakeVerify {
             answers,
             calls: Mutex::default(),
             called: Mutex::default(),
+            go: Notify::new(),
         })
     }
 
@@ -122,6 +128,10 @@ impl BlsVerifier for FakeVerify {
             }
             Answer::AtDeadline => {
                 tokio::time::sleep_until(deadline).await;
+                BlsOutcome::Valid
+            }
+            Answer::Held => {
+                self.go.notified().await;
                 BlsOutcome::Valid
             }
         }

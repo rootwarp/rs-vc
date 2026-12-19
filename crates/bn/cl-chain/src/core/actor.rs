@@ -378,17 +378,18 @@
 //! [`MAX_HELD_ANCHOR_BYTES`](super::MAX_HELD_ANCHOR_BYTES), each one once, and
 //! [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`] of one slot and proposer. It is imported in a turn of its
 //! own right after the payload is verified, with no caller, and again at a later slot if that import
-//! has no verdict. A core that stops starts no such import. The caller of the block does not wait for
-//! this, as a fetch has no time limit. While the newPayload call of the anchor is out, the caller
-//! waits for the verdict, as for each other call.
+//! has no verdict. A core that stops starts no such import, and one that waits for its turn ends before
+//! its VerifyBls call. The caller of the block does not wait for this, as a fetch has no time limit.
+//! While the newPayload call of the anchor is out, the caller waits for the verdict, as for each other
+//! call.
 //!
 //! The wait ends without the payload when finality moves past the anchor, or if the EL calls the
 //! payload INVALID. An alert is a log line at level `error` and one more in
 //! `da_anchor_payload_alerts_total`, once for each cause: the envelope of the provider is refused, the
-//! payload is INVALID, or a block or an envelope waits for the data, which did not come for
-//! [`DATA_ALERT_SLOTS`](super::DATA_ALERT_SLOTS). A later loss of the data is an alert again. The
-//! blocks stay, but for an INVALID payload. A bad envelope from a peer is a warning, and no verdict of
-//! the EL is neither.
+//! payload is INVALID, or a block or an envelope waits for the data, or a block for the envelope, which
+//! did not come for [`MISSING_ALERT_SLOTS`](super::MISSING_ALERT_SLOTS). A later loss is an alert again.
+//! The blocks stay, but for an INVALID payload. A bad envelope from a peer is a warning, and no verdict
+//! of the EL is neither.
 //!
 //! # Accepted envelopes
 //!
@@ -470,7 +471,7 @@ use super::advance::{
     advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, PeerKey, Source,
     MAX_ADVANCED_STATES,
 };
-use super::anchor::Anchor;
+use super::anchor::{Anchor, Missing};
 use super::clock::steady;
 use super::committees::{Committees, For};
 use super::da_metrics::DaMetrics;
@@ -2046,6 +2047,9 @@ impl<E: Preset> ChainCore<E> {
                     }
                 }
                 Event::Item(Item::Import(item)) => {
+                    if queue.import.is_closed() {
+                        self.anchor.drop_imports();
+                    }
                     self.answer_import(item, turn, verifier, runtime);
                 }
                 Event::Kept(root) => self.try_envelope(root, verifier, runtime),
@@ -2133,9 +2137,15 @@ impl<E: Preset> ChainCore<E> {
         let now = self.wall_slot().unwrap_or(0);
         self.anchor.take_answers(now);
         if let Some(root) = self.waiting_anchor() {
-            let waits = self.anchor.held() > 0 || self.park.waits_for_data(&root);
-            let is_missing = waits && self.data_gave_up(root);
-            return self.anchor.note_data(is_missing, now);
+            let is_held = self.anchor.held() > 0;
+            let waits = is_held || self.park.waits_for_data(&root);
+            let no_data = waits && self.data_gave_up(root);
+            self.anchor.note_missing(Missing::Data, no_data, now);
+            let has_envelope = self.park.contains(&root) || self.calls.contains_key(&root);
+            let no_envelope = is_held && !has_envelope && self.has_data(root);
+            return self
+                .anchor
+                .note_missing(Missing::Envelope, no_envelope, now);
         }
         let root = self.anchor.root();
         let is_final = self.store.finalized_checkpoint().root == root;
@@ -4730,15 +4740,34 @@ mod tests {
     use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
     use testkit::anchor::load_anchor;
 
-    #[test]
-    fn the_clock_of_a_new_core_is_the_steady_one() {
+    /// A core on the genesis block of the pinned export.
+    fn genesis_core() -> ChainCore<Minimal> {
         let pinned = pinned_export().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let files = AnchorFiles::genesis(&pinned.export).unwrap();
         files.write(dir.path()).unwrap();
         let (state, block) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
-        let core = ChainCore::from_anchor(state, block, pinned.config.clone()).unwrap();
-        assert!(Arc::ptr_eq(&core.clock, &steady()));
+        ChainCore::from_anchor(state, block, pinned.config.clone()).unwrap()
+    }
+
+    #[test]
+    fn the_clock_of_a_new_core_is_the_steady_one() {
+        assert!(Arc::ptr_eq(&genesis_core().clock, &steady()));
+    }
+
+    /// No envelope that names the genesis block is an alert, also one that the EL calls INVALID. The same
+    /// one is an alert for a later anchor.
+    #[test]
+    fn a_refused_envelope_of_a_genesis_anchor_is_no_alert() {
+        let mut core = genesis_core();
+        let root = core.anchor.root();
+        let bad = BadEnvelope::Payload("INVALID".into());
+        let fail = EnvelopeFail::Done(Outcome::InvalidEnvelope(bad));
+        core.note_refused(root, &fail, true);
+        assert_eq!(core.anchor_alerts(), 0);
+        core.anchor_slot = 8;
+        core.note_refused(root, &fail, true);
+        assert_eq!(core.anchor_alerts(), 1);
     }
     use crate::core::MAX_BLOCK_CHECKS_PER_PEER;
     use crate::persist::envelopes::envelope_of;

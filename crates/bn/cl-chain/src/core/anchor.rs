@@ -10,16 +10,22 @@
 //! A held block keeps its place until its import has a verdict. An import without one, for example
 //! because cl-verify was slow, is tried again at the next slot, at most [`MAX_IMPORT_TRIES`] times. The
 //! blocks go when the anchor has no use for them any more: finality is past it, or the EL calls its
-//! payload INVALID. A refused envelope, or data that does not come, drops no block.
+//! payload INVALID. A refused envelope, or data that does not come, drops no block. When the core stops,
+//! the imports that wait for their turn end before they ask cl-verify.
 //!
 //! # Alerts
 //!
 //! An alert says that the chain of the operator does not move, once for each cause. The envelope of the
-//! provider was refused, or the EL calls the payload INVALID. Or the data did not come for
-//! [`DATA_ALERT_SLOTS`] while a block or an envelope waits for it: with neither, the payload can be
-//! withheld, and the chain goes on over the EMPTY node. If the data comes and is lost again later, that
-//! is an alert of its own, after the same time. A bad envelope from a peer is only a warning, as the
-//! fetch asks another peer. An EL without a verdict is neither.
+//! provider was refused, or the EL calls the payload INVALID. Or for [`MISSING_ALERT_SLOTS`]:
+//!
+//! - the data did not come while a block or an envelope waits for it;
+//! - the data is there and a block waits, but the core has no envelope. No peer had one, or the core could
+//!   not import it: the free space is below the floor, or cl-verify gives no verdict.
+//!
+//! With nothing that waits, the payload can be withheld, and the chain goes on over the EMPTY node. What
+//! comes and is missing again later is an alert of its own, after the same time. A bad envelope from a
+//! peer is only a warning, as the fetch asks another peer. An EL without a verdict is neither. A genesis
+//! anchor has no envelope, and never an alert.
 //!
 //! # Memory
 //!
@@ -40,7 +46,7 @@ use consensus_types::primitives::{Root, Slot};
 use prometheus_client::metrics::counter::Counter;
 use ssz::Encode;
 use state_transition::Preset;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
@@ -53,13 +59,29 @@ pub const MAX_HELD_ANCHOR_BLOCKS: usize = 16;
 /// The most SSZ bytes of those blocks \[est\]: two of the largest size that the network carries.
 pub const MAX_HELD_ANCHOR_BYTES: usize = 2 * MAX_PAYLOAD_SIZE;
 
-/// The slots without the data of the anchor, while something waits for it, before the alert \[est\]. A
-/// round of the column fetch takes 45 s at most, and the waits between the first ones are 1, 2 and 4 s.
-/// So these are four rounds with slots of 12 s: the first one can end before cl-p2p has a peer.
-pub const DATA_ALERT_SLOTS: u64 = 16;
+/// The slots without the data or the envelope of the anchor, while something waits for it, before the
+/// alert \[est\]. A round of the column fetch takes 45 s at most, and the waits between the first ones
+/// are 1, 2 and 4 s. So these are four rounds with slots of 12 s: the first one can end before cl-p2p
+/// has a peer.
+pub const MISSING_ALERT_SLOTS: u64 = 16;
 
-/// The cause of the alert of [`Anchor::note_data`].
-const DATA: &str = "data";
+/// What the anchor can miss ([`Anchor::note_missing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Missing {
+    Data,
+    Envelope,
+}
+
+impl Missing {
+    /// The cause of its alert, and why for the log. The core can have seen an envelope that it could not
+    /// import, so the text does not say that no peer has one.
+    fn alert(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Data => ("data", "its data is missing"),
+            Self::Envelope => ("envelope", "the core could not import an envelope of it"),
+        }
+    }
+}
 
 /// A block that waits for the payload of the anchor, or for the end of its import.
 struct Held<E: Preset> {
@@ -120,8 +142,8 @@ pub(super) struct Anchor<E: Preset> {
     held: Vec<Held<E>>,
     /// [`MAX_HELD_ANCHOR_BYTES`]. A test lowers it.
     max_bytes: usize,
-    /// The first slot since which something waits and the data is missing.
-    missing_since: Option<Slot>,
+    /// The first slot since which something waits and this is missing.
+    missing_since: HashMap<Missing, Slot>,
     /// The log has the line of [`Self::verified`].
     logged: bool,
     /// The causes that had their alert.
@@ -136,7 +158,7 @@ impl<E: Preset> Anchor<E> {
             root,
             held: Vec::new(),
             max_bytes: MAX_HELD_ANCHOR_BYTES,
-            missing_since: None,
+            missing_since: HashMap::new(),
             logged: false,
             alerted: HashSet::new(),
             alerts: Counter::default(),
@@ -219,6 +241,13 @@ impl<E: Preset> Anchor<E> {
             .collect()
     }
 
+    /// The core stops: nobody waits for an import that is out. Each block keeps its place.
+    pub(super) fn drop_imports(&mut self) {
+        for held in &mut self.held {
+            held.import = None;
+        }
+    }
+
     /// The anchor has no use for its payload any more: the blocks that waited for it go.
     pub(super) fn clear(&mut self) {
         if !self.held.is_empty() {
@@ -228,17 +257,18 @@ impl<E: Preset> Anchor<E> {
         }
     }
 
-    /// Notes at the slot `now` if something `waits` for data of the anchor that is missing. An alert
-    /// after [`DATA_ALERT_SLOTS`], and once more for a later loss.
-    pub(super) fn note_data(&mut self, waits: bool, now: Slot) {
-        if !waits {
-            self.missing_since = None;
-            self.alerted.remove(DATA);
+    /// Notes at the slot `now` if something waits for `what`, which `is_missing`. An alert after
+    /// [`MISSING_ALERT_SLOTS`], and once more if it comes and is missing again.
+    pub(super) fn note_missing(&mut self, what: Missing, is_missing: bool, now: Slot) {
+        let (cause, why) = what.alert();
+        if !is_missing {
+            self.missing_since.remove(&what);
+            self.alerted.remove(cause);
             return;
         }
-        let since = *self.missing_since.get_or_insert(now);
-        if now.saturating_sub(since) >= DATA_ALERT_SLOTS {
-            self.alert(DATA, &format!("its data is missing since slot {since}"));
+        let since = *self.missing_since.entry(what).or_insert(now);
+        if now.saturating_sub(since) >= MISSING_ALERT_SLOTS {
+            self.alert(cause, &format!("{why} since slot {since}"));
         }
     }
 
@@ -290,20 +320,25 @@ mod tests {
         assert!(anchor.has_place(b, &second));
     }
 
-    /// One alert for one loss of the data, however long, and another one for a later loss.
+    /// One alert for one loss, however long, and another one for a later loss. The data and the envelope
+    /// do not count for each other.
     #[test]
-    fn a_later_loss_of_the_data_is_an_alert_again() {
+    fn a_later_loss_is_an_alert_again() {
         let mut anchor = Anchor::<Minimal>::new(Root::ZERO);
         let mut lost_from = |first: Slot| {
-            let alerts = [0, DATA_ALERT_SLOTS - 1, DATA_ALERT_SLOTS, 99].map(|slots| {
-                anchor.note_data(true, first + slots);
+            let alerts = [0, MISSING_ALERT_SLOTS - 1, MISSING_ALERT_SLOTS, 99].map(|slots| {
+                anchor.note_missing(Missing::Data, true, first + slots);
+                anchor.note_missing(Missing::Envelope, false, first + slots);
                 anchor.alerts()
             });
-            anchor.note_data(false, first + 100);
+            anchor.note_missing(Missing::Data, false, first + 100);
             alerts
         };
         assert_eq!(lost_from(0), [0, 0, 1, 1]);
         assert_eq!(lost_from(200), [1, 1, 2, 2]);
+        anchor.note_missing(Missing::Envelope, true, 300);
+        anchor.note_missing(Missing::Envelope, true, 300 + MISSING_ALERT_SLOTS);
+        assert_eq!(anchor.alerts(), 3);
     }
 
     /// An import without a verdict is tried in later slots, and not for ever.
