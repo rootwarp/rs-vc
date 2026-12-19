@@ -19,11 +19,18 @@
 //! three epochs of the snapshot get a state that way. With normal finality these are all its
 //! blocks. A chain that does not finalize has older ones, and they stay without a state.
 //!
+//! A replay asks no cl-verify and waits for none. An invalid deposit signature does not make a block
+//! invalid, so the replay skips the same deposits as the live import: it reads the verdicts that the
+//! import stored with its block. The state root of a block proves them.
+//!
 //! Envelopes are not stored. A later `import.log` frame records the payload verdict. `Valid` and
 //! `Optimistic` both mark the payload verified, and the notes say which verdict it was. The anchor
 //! payload can have no frame: a recorded import on it makes it `Optimistic`. The
 //! proposer boost in the bytes is dropped. The clock is applied before replay, so a block after
 //! the wall clock is an error, and again after.
+
+use std::cell::Cell;
+use std::fmt::Display;
 
 use consensus_types::forked::SignedBeaconBlock as ForkedBlock;
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint, SignedBeaconBlock};
@@ -53,6 +60,7 @@ use store_schema::txn::ReadTxn;
 use tree_hash::TreeHash;
 
 use crate::import::block::Aggregator;
+use crate::persist::deposit_verdicts;
 use crate::persist::durable::{Base, ElStatus, FileSet};
 use crate::persist::state_snapshot::{self, DecodeError};
 
@@ -173,7 +181,9 @@ pub fn restore_latest<E: Preset>(
     for (epoch, bytes) in rows {
         match apply_snapshot::<E, _>(&disk, files, now_ms, &base, &bytes) {
             Err(Refusal::Startup(err)) => return Err(err),
-            Err(Refusal::Unusable) => fallbacks = fallbacks.saturating_add(1),
+            Err(Refusal::Unusable | Refusal::NotReplayed(_)) => {
+                fallbacks = fallbacks.saturating_add(1);
+            }
             Err(Refusal::CorruptState(err)) => {
                 tracing::error!(epoch, %err, "fork-choice snapshot skipped: corrupt state");
                 fallbacks = fallbacks.saturating_add(1);
@@ -234,6 +244,7 @@ pub(crate) fn catch_up<E: Preset>(
             Refusal::Startup(err) => err,
             Refusal::CorruptState(err) => Error::Replay(err.to_string()),
             Refusal::Unusable => Error::Replay("a block has no state".into()),
+            Refusal::NotReplayed(why) => Error::Replay(why),
         })?;
     Ok(CaughtUp {
         replayed_from: replayed.first().copied(),
@@ -297,6 +308,8 @@ struct Done<E: Preset> {
 enum Refusal {
     /// A check failed, or a block or a state is not stored.
     Unusable,
+    /// A stored block did not replay. Why, which is in the log.
+    NotReplayed(String),
     /// A stored state did not decode to its root.
     CorruptState(DecodeError),
     /// The startup fails.
@@ -434,8 +447,9 @@ impl<T: ReadTxn> Disk<'_, T> {
         };
         for root in path.into_iter().rev() {
             let block = self.block(root)?;
-            transition(self.config, &Accepting, &mut state, &block)
-                .map_err(|_| Refusal::Unusable)?;
+            let deposits = Stored::new(self.txn);
+            transition(self.config, &deposits, &mut state, &block)
+                .map_err(|err| deposits.not_replayed(block.message.slot, root, &err))?;
         }
         Ok(state)
     }
@@ -469,10 +483,9 @@ impl<T: ReadTxn> Disk<'_, T> {
 
     /// The state of the block of `checkpoint` at the first slot of its epoch.
     ///
-    /// The epoch boundary asks if the deposits of new keys are valid. No state root covers this
-    /// state, and no verdict is stored. A stored block after the boundary has the answer: its
-    /// post-state has the key of each valid deposit. That block must then replay to its own state
-    /// root on the result. Without such a block the state is refused.
+    /// The epoch boundary asks if the deposits of new keys are valid ([`Stored`]), and no state root
+    /// covers this state. So with such a deposit, a stored block after the boundary must replay to
+    /// its own state root on the result. Without such a block the state is refused.
     fn checkpoint_state<E: Preset>(
         &self,
         store: &Store<E>,
@@ -490,48 +503,31 @@ impl<T: ReadTxn> Disk<'_, T> {
         let proof = if pending_deposit_signature_sets(&state, start, version).is_empty() {
             None
         } else {
-            Some(after_boundary(store, checkpoint.root, start).ok_or(Refusal::Unusable)?)
+            Some(child_after(store, checkpoint.root, start).ok_or(Refusal::Unusable)?)
         };
-        let registry = Registry {
-            after: proof.map(|(_, after)| after),
-        };
-        run_with(self.config, &registry, |bls| {
+        let deposits = Stored::new(self.txn);
+        run_with(self.config, &deposits, |bls| {
             process_slots_with(&mut state, start, bls, &mut TransitionCaches::default())
         })
-        .map_err(|_| Refusal::Unusable)?;
-        if let Some((child, _)) = proof {
+        .map_err(|err| deposits.not_replayed(start, checkpoint.root, &err))?;
+        if let Some(child) = proof {
             let block = self.block(child)?;
-            transition(self.config, &registry, &mut state.clone(), &block)
-                .map_err(|_| Refusal::Unusable)?;
+            transition(self.config, &deposits, &mut state.clone(), &block)
+                .map_err(|err| deposits.not_replayed(block.message.slot, child, &err))?;
         }
         Ok(state)
     }
 }
 
-/// A child of block `root` after slot `start`, with the state that judges the deposits up to
-/// `start`: the one of the lowest slot of the child and its descendants, then of the lowest root.
-/// A later state can have the key of a deposit that only a later boundary took.
-fn after_boundary<E: Preset>(
-    store: &Store<E>,
-    root: Root,
-    start: Slot,
-) -> Option<(Root, &BeaconState<E>)> {
-    let mut tips: Vec<(Slot, Root)> = store
+/// The child of block `root` after slot `start`, of the lowest slot and then of the lowest root.
+fn child_after<E: Preset>(store: &Store<E>, root: Root, start: Slot) -> Option<Root> {
+    store
         .block_roots()
-        .filter_map(|tip| store.block(tip).map(|block| (block.slot, tip)))
-        .collect();
-    tips.sort_unstable();
-    tips.into_iter().find_map(|(_, tip)| {
-        let state = store.block_state(tip)?;
-        let mut at = tip;
-        loop {
-            let block = store.block(at).filter(|block| block.slot > start)?;
-            if block.parent_root == root {
-                return Some((at, state));
-            }
-            at = block.parent_root;
-        }
-    })
+        .filter_map(|child| store.block(child).map(|block| (block, child)))
+        .filter(|(block, _)| block.parent_root == root && block.slot > start)
+        .map(|(block, child)| (block.slot, child))
+        .min()
+        .map(|(_, child)| child)
 }
 
 fn install_bodies<E: Preset, T: ReadTxn>(
@@ -576,7 +572,7 @@ fn install_states<E: Preset, T: ReadTxn>(
             // A later import can build on these. With finality they are all the other blocks.
             // Without it there is no bound on the older ones. A missing row is not walked past.
             1 | 2 if has_parent_state(store, root) => match disk.ensure_state(store, root) {
-                Err(Refusal::Unusable) => without += 1,
+                Err(Refusal::Unusable | Refusal::NotReplayed(_)) => without += 1,
                 done => done?,
             },
             _ => without += u64::from(store.block_state(root).is_none()),
@@ -700,9 +696,11 @@ fn replay<E: Preset, T: ReadTxn>(
             };
             let provider = Replaying {
                 config: disk.config,
+                deposits: Stored::new(disk.txn),
                 post,
             };
-            on_block(store, &provider, &signed).map_err(|err| Error::Replay(err.to_string()))?;
+            on_block(store, &provider, &signed)
+                .map_err(|err| Error::Replay(provider.deposits.explain(record.slot, root, &err)))?;
             disk.keep_justified(store)?;
             replayed.push(record.slot);
         }
@@ -736,45 +734,76 @@ fn payload_note<E: Preset>(
     })
 }
 
-/// Signature checks accept: the import checked each signature before it recorded the block. Only
-/// for a block: its state root shows a deposit that this accepts and the import did not.
-struct Accepting;
+/// The signature checks of a replay. The import checked each signature before it recorded the
+/// block, so each set accepts but a deposit, which can be invalid in a valid block: that one has the
+/// verdict of the live import ([`deposit_verdicts`]).
+///
+/// A block that was imported before the verdicts were stored has none. Then this tries "valid".
+/// That is no assumption: a state root of a block covers each result of this backend, so a wrong
+/// verdict, also a damaged one, refuses the block ([`Disk::checkpoint_state`] asks for such a block).
+struct Stored<'a, T> {
+    txn: &'a T,
+    /// The signing root of the first deposit with no stored verdict.
+    missing: Cell<Option<Root>>,
+}
 
-impl SignatureBackend for Accepting {
-    fn verify_signature_sets(&self, _sets: &[SignatureSet]) -> Result<bool, BackendError> {
-        Ok(true)
+impl<'a, T> Stored<'a, T> {
+    fn new(txn: &'a T) -> Self {
+        Self {
+            txn,
+            missing: Cell::new(None),
+        }
+    }
+
+    /// Why block `root` did not replay at `slot`, for the operator. A verdict that was missing is
+    /// the probable cause only: the deposit can be valid.
+    fn explain(&self, slot: Slot, root: Root, err: &dyn Display) -> String {
+        let why = format!("block {root} did not replay at slot {slot}: {err}");
+        let Some(deposit) = self.missing.get() else {
+            return why;
+        };
+        format!(
+            "{why}. There is no stored verdict for the deposit with the signing root {deposit}. The \
+             probable cause is that this deposit is invalid and was imported by a version that did \
+             not store the verdict. Then each start on this data directory fails: start with a new \
+             data directory from a checkpoint"
+        )
+    }
+
+    /// Logs [`Self::explain`]: the walk goes on with an older snapshot.
+    fn not_replayed(&self, slot: Slot, root: Root, err: &dyn Display) -> Refusal {
+        let why = self.explain(slot, root, err);
+        tracing::error!(%why, "a stored block was not replayed");
+        Refusal::NotReplayed(why)
     }
 }
 
-/// A deposit is valid if its key is in a registry of `after`, a state that the chain reached after
-/// the deposit was judged. Each other check accepts, as [`Accepting`] does.
-struct Registry<'a, E: Preset> {
-    after: Option<&'a BeaconState<E>>,
-}
-
-impl<E: Preset> SignatureBackend for Registry<'_, E> {
+impl<T: ReadTxn> SignatureBackend for Stored<'_, T> {
     fn verify_signature_sets(&self, sets: &[SignatureSet]) -> Result<bool, BackendError> {
+        // A deposit set comes alone, and only it has a key of its own then.
         let [set] = sets else {
             return Ok(true);
         };
-        let [SignerRef::Inline(key)] = set.signers() else {
+        if !matches!(set.signers(), [SignerRef::Inline(_)]) {
             return Ok(true);
-        };
-        let after = self
-            .after
-            .ok_or_else(|| BackendError("no stored state judges a deposit".into()))?;
-        Ok(after.validators.iter().any(|one| one.pubkey == *key)
-            || after.builders.iter().any(|one| one.pubkey == *key))
+        }
+        let verdict =
+            deposit_verdicts::get(self.txn, set).map_err(|err| BackendError(err.to_string()))?;
+        if verdict.is_none() && self.missing.get().is_none() {
+            self.missing.set(Some(set.signing_root()));
+        }
+        Ok(verdict.unwrap_or(true))
     }
 }
 
 /// The transition of a recorded import, or its stored post-state `post`.
-struct Replaying<'a, E: Preset> {
+struct Replaying<'a, E: Preset, T> {
     config: &'a ChainConfig,
+    deposits: Stored<'a, T>,
     post: Option<BeaconState<E>>,
 }
 
-impl<E: Preset> StateProvider<E> for Replaying<'_, E> {
+impl<E: Preset, T: ReadTxn> StateProvider<E> for Replaying<'_, E, T> {
     fn state_transition(
         &self,
         state: &mut BeaconState<E>,
@@ -784,7 +813,7 @@ impl<E: Preset> StateProvider<E> for Replaying<'_, E> {
             state.clone_from(post);
             return Ok(());
         }
-        transition(self.config, &Accepting, state, block)
+        transition(self.config, &self.deposits, state, block)
     }
 
     /// `on_block` does not call it: see [`Disk::checkpoint_state`].
@@ -881,9 +910,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
 
     use consensus_types::common::PendingDeposit;
-    use consensus_types::gloas::{Checkpoint, SignedBeaconBlock};
+    use consensus_types::gloas::{BeaconState, Checkpoint, SignedBeaconBlock};
     use consensus_types::primitives::Root;
     use fork_choice::{get_head, get_parent_payload_status, is_payload_verified, ForkChoiceNode};
     use libmdbx::WriteFlags;
@@ -893,7 +923,7 @@ mod tests {
     use ssz::{Decode, Encode};
     use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
     use store_schema::keys::{epoch_key, epoch_state_key, slot_root_key};
-    use store_schema::tables::{BLOCKS, FC_SNAPSHOT, STATES};
+    use store_schema::tables::{BLOCKS, DEPOSIT_VERDICTS, FC_SNAPSHOT, STATES};
     use store_schema::txn::{self, Update};
     use tree_hash::TreeHash;
 
@@ -1272,56 +1302,115 @@ mod tests {
         );
     }
 
-    /// Two deposits of one key: the registry does not say which one was valid. No guess.
+    /// Two deposits of one key at one boundary: the registry does not say which one was valid.
     #[test]
-    fn a_deposit_that_no_stored_block_proves_is_refused() {
-        let chain = justified_at_an_empty_boundary(vec![
-            deposit(0xa1, INVALID_SIGNATURE),
-            deposit(0xa1, [0x11; 96]),
-        ]);
-        assert!(arm_at(&chain, 24).is_err());
+    fn an_invalid_then_a_valid_deposit_of_one_key_restore_the_justified_state() {
+        let mut deposits = vec![deposit(0xa1, INVALID_SIGNATURE), deposit(0xa1, [0x11; 96])];
+        deposits[0].amount = 1_000_000_000;
+        let chain = justified_at_an_empty_boundary(deposits);
+        let restored = arm_at(&chain, 24).unwrap();
+        let stats = restored.restore_stats();
+        assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(2), 0));
+        assert_live_justified(&chain, &restored, 1, 7);
     }
 
-    /// The key of the invalid deposit has a valid one at the boundary of epoch 2, so only a state of
-    /// epoch 1 judges the first. Each restart builds its own maps, with another order.
+    /// One key with an invalid deposit at the boundary of epoch 1 and a valid one at the boundary of
+    /// epoch 2. No block is between the boundaries, so no stored state is.
     #[test]
-    fn the_first_block_after_the_boundary_judges_the_deposits() {
-        let mut deposits = vec![deposit(0xa1, INVALID_SIGNATURE)];
-        // One epoch boundary takes 16 deposits.
-        deposits.extend((1..16).map(|key| deposit(key, INVALID_SIGNATURE)));
-        deposits.push(deposit(0xa1, [0x11; 96]));
-        for one in &mut deposits {
-            one.amount = 1_000_000_000;
-        }
+    fn deposits_of_one_key_at_two_empty_boundaries_restore_the_justified_state() {
         let chain = drive_with_deposits(
-            deposits,
+            deposits_at_two_boundaries(),
+            chained(&[6, 7], false, None),
+            |core, millis, _| {
+                import_on(core, millis, 17, 7);
+                (18..24).for_each(|slot| import_voting(core, millis, slot));
+                import_on(core, millis, 24, 23);
+                import_on(core, millis, 32, 24);
+            },
+        );
+        let restored = arm_at(&chain, 32).unwrap();
+        let stats = restored.restore_stats();
+        assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(3), 0));
+        assert_live_justified(&chain, &restored, 2, 7);
+    }
+
+    /// The same two deposits, with blocks between the boundaries and a side branch over both.
+    #[test]
+    fn deposits_of_one_key_at_two_boundaries_restore_the_justified_state() {
+        let chain = drive_with_deposits(
+            deposits_at_two_boundaries(),
             chained(&[6, 7], false, None),
             |core, millis, _| {
                 (9..16).for_each(|slot| import_voting(core, millis, slot));
                 import_on(core, millis, 16, 15);
-                // Another child of the checkpoint block, over two boundaries.
                 import_on(core, millis, 17, 7);
                 import_on(core, millis, 18, 16);
                 (19..25).for_each(|slot| import_on(core, millis, slot, slot - 1));
             },
         );
-        let registry = |slot| {
-            let state = chain.live.block_state(root_at(&chain.live, slot)).unwrap();
-            state.validators.len()
-        };
-        assert_eq!((registry(9), registry(16)), (64, 65));
-        for restart in 0..12 {
-            let restored = arm_at(&chain, 24).unwrap();
-            let stats = restored.restore_stats();
-            assert_eq!(
-                (stats.snapshot_epoch, stats.fallbacks),
-                (Some(2), 0),
-                "restart {restart}"
+        let restored = arm_at(&chain, 24).unwrap();
+        let stats = restored.restore_stats();
+        assert_eq!((stats.snapshot_epoch, stats.fallbacks), (Some(2), 0));
+        assert_live_justified(&chain, &restored, 1, 7);
+    }
+
+    /// A block from before the verdicts were stored. A valid deposit replays, as the state root
+    /// proves it. An invalid one, or a damaged verdict, gives another root and is refused: no guess.
+    #[test]
+    fn a_verdict_that_the_state_root_does_not_prove_is_refused() {
+        let invalid = || justified_at_an_empty_boundary(vec![deposit(0xa1, INVALID_SIGNATURE)]);
+        let valid = || justified_at_an_empty_boundary(vec![deposit(0xa1, [0x11; 96])]);
+        for (what, chain, stored, starts) in [
+            ("a missing valid verdict", valid(), None, true),
+            ("a missing invalid verdict", invalid(), None, false),
+            ("a wrong valid verdict", invalid(), Some(&[1][..]), false),
+            ("a wrong invalid verdict", valid(), Some(&[0][..]), false),
+            ("no verdict byte", valid(), Some(&[2][..]), false),
+        ] {
+            rewrite_verdicts(&chain.env, stored);
+            assert_eq!(arm_at(&chain, 24).is_ok(), starts, "{what}");
+        }
+    }
+
+    /// The operator reads what did not replay, the probable cause and the way out.
+    #[test]
+    fn a_missing_verdict_is_named_as_the_probable_cause() {
+        let chain = justified_at_an_empty_boundary(vec![deposit(0xa1, INVALID_SIGNATURE)]);
+        rewrite_verdicts(&chain.env, None);
+        let parent = chain.live.block_state(root_at(&chain.live, 7)).unwrap();
+        let version = ChainConfig::load(Network::Sepolia)
+            .unwrap()
+            .genesis_fork_version();
+        let sets = super::pending_deposit_signature_sets(parent, 8, version);
+        let err = arm_at(&chain, 24).err().expect("an unproven state");
+        for part in [
+            format!("block {} did not replay at slot 9", root_at(&chain.live, 9)),
+            "state root mismatch".into(),
+            format!(
+                "no stored verdict for the deposit with the signing root {}",
+                sets[0].signing_root()
+            ),
+            "The probable cause is".into(),
+            "start with a new data directory from a checkpoint".into(),
+        ] {
+            assert!(err.contains(&part), "{part}: {err}");
+        }
+    }
+
+    /// The log has the table of a damaged row, and no missing verdict is blamed for it.
+    #[test]
+    fn a_damaged_verdict_is_logged_with_its_table() {
+        let chain = justified_at_an_empty_boundary(vec![deposit(0xa1, [0x11; 96])]);
+        rewrite_verdicts(&chain.env, Some(&[2]));
+        let log = Errors::default();
+        let armed = tracing::subscriber::with_default(log.clone(), || arm_at(&chain, 24).err());
+        let logged = log.0.lock().unwrap().join("\n");
+        for text in [armed.expect("a damaged verdict"), logged] {
+            assert!(
+                text.contains("corrupt row in table deposit_verdicts"),
+                "{text}"
             );
-            assert_justified(&restored, 1, 7);
-            let store = restored.fork_choice_store();
-            let (child, state) = super::after_boundary(store, root_at(store, 7), 8).unwrap();
-            assert_eq!((child, state.slot), (root_at(store, 9), 9));
+            assert!(!text.contains("probable cause"), "{text}");
         }
     }
 
@@ -1467,6 +1556,38 @@ mod tests {
         assert!(used.contains("chain_fc_restore_corrupt_states_total 1"));
     }
 
+    /// The fields of each error logged on the thread it is the default of.
+    #[derive(Clone, Default)]
+    struct Errors(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Errors {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    text.push_str(&format!("{}={value:?} ", field.name()));
+                },
+            );
+            self.0.lock().unwrap().push(text);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     fn drive(slots: &[u64]) -> Driven {
         drive_with(Drive {
             slots,
@@ -1558,6 +1679,49 @@ mod tests {
         assert_eq!(chain.live.justified_checkpoint().epoch, 1);
         assert_eq!(chain.live.finalized_checkpoint().epoch, 0);
         chain
+    }
+
+    /// An invalid deposit of a key that the first epoch boundary takes, and a valid one that the
+    /// second takes. One boundary takes 16 deposits.
+    fn deposits_at_two_boundaries() -> Vec<PendingDeposit> {
+        let mut deposits = vec![deposit(0xa1, INVALID_SIGNATURE)];
+        deposits.extend((1..16).map(|key| deposit(key, INVALID_SIGNATURE)));
+        deposits.push(deposit(0xa1, [0x11; 96]));
+        for one in &mut deposits {
+            one.amount = 1_000_000_000;
+        }
+        deposits
+    }
+
+    /// [`assert_justified`], and the state is the one that the live chain had there.
+    fn assert_live_justified(chain: &Driven, core: &ChainCore<Spec>, epoch: u64, slot: u64) {
+        assert_justified(core, epoch, slot);
+        let checkpoint = core.fork_choice_store().justified_checkpoint();
+        let got = core.fork_choice_store().checkpoint_state(checkpoint);
+        let start = chain.live.block_state(checkpoint.root).unwrap();
+        let root =
+            |state: &BeaconState<Spec>| state_transition::state_root(&mut state.clone()).unwrap();
+        assert_eq!(got.map(root), Some(root(&advanced(start, epoch * 8))));
+    }
+
+    /// Gives each stored deposit verdict the bytes `value`, or removes it.
+    fn rewrite_verdicts(env: &store_schema::env::WriterEnv, value: Option<&[u8]>) {
+        let txn = txn::begin(env).unwrap();
+        let table = txn.open_table(Some(DEPOSIT_VERDICTS)).unwrap();
+        let keys: Vec<Vec<u8>> = txn
+            .cursor(&table)
+            .unwrap()
+            .iter::<Vec<u8>, Vec<u8>>()
+            .map(|row| row.unwrap().0)
+            .collect();
+        assert!(!keys.is_empty());
+        for key in keys {
+            txn.del(&table, &key, None).unwrap();
+            if let Some(value) = value {
+                txn.put(&table, &key, value, WriteFlags::UPSERT).unwrap();
+            }
+        }
+        txn::commit(txn, Update::Carry).unwrap();
     }
 
     /// The justified checkpoint is `epoch` with the block at `slot`, and it has its state.

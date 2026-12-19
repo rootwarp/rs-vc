@@ -29,11 +29,15 @@ pub const FC_SNAPSHOT: &str = "fc_snapshot";
 /// Slot (`u64 BE`) → the root of the stamp's finalized chain's block there
 /// ([`crate::finalized`]), written with the stamp that finalizes it.
 pub const FINALIZED_SLOTS: &str = "finalized_slots";
+/// The verdict of one deposit signature by [`crate::keys::deposit_verdict_key`], one byte (1
+/// valid, 0 invalid), written by cl-chain in the import transaction. Only cl-chain reads it.
+pub const DEPOSIT_VERDICTS: &str = "deposit_verdicts";
 
 /// Every table, in creation order: the four cl-chain-columns tables of before, then schema 1's,
-/// then schema 2's, then schema 3's. Any other named table in the env refuses every open
+/// then schema 2's, then schema 3's, then `deposit_verdicts`, which came with no new version
+/// ([`crate::version`]). Any other named table in the env refuses every open
 /// ([`Error::UnknownTable`]).
-pub const TABLES: [&str; 10] = [
+pub const TABLES: [&str; 11] = [
     COLUMNS,
     COLUMN_ROOTS,
     META,
@@ -44,6 +48,7 @@ pub const TABLES: [&str; 10] = [
     ENVELOPES,
     FC_SNAPSHOT,
     FINALIZED_SLOTS,
+    DEPOSIT_VERDICTS,
 ];
 
 /// `max_tables` of every open, set before any table is created or opened (`None` makes every

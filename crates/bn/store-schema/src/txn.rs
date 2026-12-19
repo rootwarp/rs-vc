@@ -426,8 +426,8 @@ mod tests {
         keys::{slot_root_key, Root, STAMP_KEY},
         stamp::tests::{env_with_blocks, valid, A, B},
         tables::{
-            BLOCKS, BLOCK_INDEX, COLUMNS, COLUMN_LINKS, COLUMN_ROOTS, ENVELOPES, FC_SNAPSHOT,
-            FINALIZED_SLOTS, META, STATES, TABLES,
+            BLOCKS, BLOCK_INDEX, COLUMNS, COLUMN_LINKS, COLUMN_ROOTS, DEPOSIT_VERDICTS, ENVELOPES,
+            FC_SNAPSHOT, FINALIZED_SLOTS, META, STATES, TABLES,
         },
         testkit::{fulu_block_ssz, schedule, E},
     };
@@ -756,7 +756,7 @@ mod tests {
         let slot = 5u64.to_be_bytes();
         let cgc = 8u64.to_be_bytes();
         // One row of each table: `(table, key, value)`.
-        let rows: [(&str, &[u8], &[u8]); 11] = [
+        let rows: [(&str, &[u8], &[u8]); 12] = [
             (COLUMNS, &column, b"column"),
             (COLUMN_ROOTS, &A, &slot),
             (META, b"cgc", &cgc),
@@ -768,6 +768,7 @@ mod tests {
             (ENVELOPES, &block, b"envelope"),
             (FC_SNAPSHOT, b"fc", b"snapshot"),
             (FINALIZED_SLOTS, &slot, &A),
+            (DEPOSIT_VERDICTS, b"deposit", b"verdict"),
         ];
         for table in TABLES {
             assert!(rows.iter().any(|(t, ..)| *t == table), "no row of {table}");

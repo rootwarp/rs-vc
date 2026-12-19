@@ -2,6 +2,7 @@
 //! ([`super`] has the order of an import, and what a crash leaves).
 
 use crate::persist::budget::{Branch, Budget};
+use crate::persist::deposit_verdicts;
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
 use crate::persist::fc_snapshot;
 use crate::persist::state_snapshot::{self, Retain, KEPT_EPOCHS};
@@ -9,6 +10,7 @@ use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::Root;
 use consensus_types::{EthSpec, ForkSchedule};
 use ssz::Encode;
+use state_transition::SignatureSet;
 use std::fmt;
 use std::sync::Arc;
 use store_schema::env::WriterEnv;
@@ -183,14 +185,18 @@ impl ImportStore {
         &mut self,
         block: &SignedBeaconBlock<E>,
         block_root: Root,
+        deposits: &[(SignatureSet, bool)],
     ) -> Result<(), StoreError> {
-        self.write_block_with(block, block_root, None)
+        self.write_block_with(block, block_root, deposits, None)
     }
 
     /// [`Self::write_block`], and the epoch snapshot when `snap` says this block opens its epoch.
     ///
-    /// The snapshot and the block share one transaction. A budget IGNORE skips the snapshot and
-    /// still commits the block. Dropping the transaction, or the test hook stopping it, leaves
+    /// `deposits` are the deposit verdicts that the transition of the block can have read. A restart
+    /// replays the block with them ([`deposit_verdicts`]).
+    ///
+    /// The verdicts, the snapshot and the block share one transaction. A budget IGNORE skips the
+    /// snapshot and still commits the block. Dropping the transaction, or the test hook stopping it, leaves
     /// neither. The stamp stays `Update::Carry`. Finality is the fork-choice epoch in `snap`:
     /// the prune runs in this transaction when that epoch moves, and `pruned_through` advances
     /// only after the commit. The prune keeps the snapshot at or before the block named by
@@ -199,6 +205,7 @@ impl ImportStore {
         &mut self,
         block: &SignedBeaconBlock<E>,
         block_root: Root,
+        deposits: &[(SignatureSet, bool)],
         mut snap: Option<EpochSnap<'_, E>>,
     ) -> Result<(), StoreError> {
         let Some(disk) = &mut self.disk else {
@@ -214,6 +221,7 @@ impl ImportStore {
                     imported: block_root,
                 });
             }
+            deposit_verdicts::put(&txn, deposits)?;
             let mut prune_at = None;
             if let Some(snap) = snap.as_mut() {
                 if let Some(epoch) = state_snapshot::opens_epoch(

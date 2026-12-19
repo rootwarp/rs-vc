@@ -2618,6 +2618,16 @@ impl<E: Preset> ChainCore<E> {
             .block_or_dropped(checkpoint_root)
             .map(|block| block.slot / spe)
             .unwrap_or(finalized_epoch);
+        // From the post-state of the parent, also after a walk from a later state: a replay starts
+        // there. A verdict that is missing here was not read, or an earlier walk read it and it was
+        // dropped since. Such a far block opens an epoch, so a replay takes its stored state.
+        let version = self.config.genesis_fork_version();
+        let deposits = pre_state(&self.snapshots, &self.store, &block.message.parent_root)
+            .map(|parent| {
+                self.deposits
+                    .known(deposits::prefetch(parent, block, version))
+            })
+            .unwrap_or_default();
         let anchor = self.store.block(self.store.anchor_root());
         let trusted = anchor.map(|b| (b.slot / spe, b.state_root.0));
         // Encode before `imports` is borrowed. No disk budget means no fork-choice snapshot.
@@ -2633,7 +2643,7 @@ impl<E: Preset> ChainCore<E> {
         let imports = self.imports.as_mut().ok_or(NO_IMPORT_STORE)?;
         let Some(budget) = budget else {
             return imports
-                .write_block(block, block_root)
+                .write_block(block, block_root, &deposits)
                 .map_err(|e| e.to_string());
         };
         let branch = if canonical {
@@ -2649,6 +2659,7 @@ impl<E: Preset> ChainCore<E> {
             .write_block_with(
                 block,
                 block_root,
+                &deposits,
                 Some(EpochSnap {
                     state: post,
                     parent_slot: Some(parent_slot),
@@ -2695,6 +2706,7 @@ impl<E: Preset> ChainCore<E> {
     /// `on_tick` uses the test clock, then `on_block` copies `post` instead of running the
     /// transition again. The payload stays out of the snapshot: [`Self::keep`] runs before
     /// [`Self::note_payload_for_test`]. The anchor is not replaced in the pre-state cache.
+    /// Each deposit signature but `INVALID_SIGNATURE` is valid.
     /// `finalized_unpruned` is stored after `on_block` and before `keep`, with no prune.
     #[cfg(test)]
     pub(crate) fn import_prepared_for_test(
@@ -2726,6 +2738,12 @@ impl<E: Preset> ChainCore<E> {
         self.finalized = self.store.finalized_checkpoint().clone();
         self.committed.insert(root);
         self.snapshots.insert(root, post.clone());
+        let parent = pre_state(&self.snapshots, &self.store, &block.message.parent_root);
+        let version = self.config.genesis_fork_version();
+        let sets = parent.map_or_else(Vec::new, |state| deposits::prefetch(state, block, version));
+        self.deposits.judge_for_test(sets, |set| {
+            *set.signature() != crate::persist::verdict_frame::INVALID_SIGNATURE
+        });
         let mut saved = post.clone();
         self.keep(block, root, &mut saved, parent_slot)
     }

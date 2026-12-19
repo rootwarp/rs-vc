@@ -195,6 +195,25 @@ impl DepositVerdicts {
         }
     }
 
+    /// The sets of `sets` that have a verdict, with it.
+    pub(crate) fn known(&self, sets: Vec<SignatureSet>) -> Vec<(SignatureSet, bool)> {
+        sets.into_iter()
+            .filter_map(|set| self.verdict(&set).ok().map(|valid| (set, valid)))
+            .collect()
+    }
+
+    /// Keeps the verdict `valid` gives for each of `sets`, also for a key that does not decode.
+    #[cfg(test)]
+    pub(crate) fn judge_for_test(
+        &mut self,
+        sets: Vec<SignatureSet>,
+        valid: impl Fn(&SignatureSet) -> bool,
+    ) {
+        for set in sets {
+            self.keep(key(&set), valid(&set), self.max);
+        }
+    }
+
     /// Keeps a verdict, and at most `room` of them.
     fn keep(&mut self, key: Key, valid: bool, room: usize) {
         while self.order.len() >= room {

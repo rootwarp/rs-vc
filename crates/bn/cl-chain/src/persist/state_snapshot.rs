@@ -480,6 +480,7 @@ mod tests {
             .write_block_with(
                 &opening,
                 opening.message.tree_hash_root(),
+                &[],
                 Some(snap_of(&mut post, Some(8), &budget, 0)),
             )
             .unwrap();
@@ -492,6 +493,7 @@ mod tests {
             .write_block_with(
                 &later,
                 later.message.tree_hash_root(),
+                &[],
                 Some(snap_of(&mut post, Some(16), &budget, 0)),
             )
             .unwrap();
@@ -525,6 +527,7 @@ mod tests {
                 .write_block_with(
                     &blocked,
                     blocked.message.tree_hash_root(),
+                    &[],
                     Some(snap_of(&mut post, Some(8), &budget, 0)),
                 )
                 .unwrap_err();

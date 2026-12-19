@@ -82,9 +82,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
-use store_schema::keys::decode_epoch_state_key;
+use store_schema::keys::{decode_epoch_state_key, deposit_verdict_key};
 use store_schema::stamp::Stamp;
-use store_schema::tables::STATES;
+use store_schema::tables::{DEPOSIT_VERDICTS, STATES};
 use store_schema::txn::{self, Update};
 use support::{
     anchored, envelope_of, export_block, fixture, import_with, slot_start, slot_start_clock,
@@ -803,6 +803,155 @@ async fn no_import_store_commits_nothing() {
     let (files, _) = FileSet::open(dir.path()).unwrap();
     let refused = ImportStore::new(env, files, *config.fork_schedule());
     assert!(matches!(refused, Err(StoreError::NoStamp)), "{refused:?}");
+}
+
+/// The core that a start arms on `dir` and `env`, at the clock of `slot`, with no cl-verify. The
+/// first start installs the anchor of `chain`.
+fn start_at(chain: &Chain, dir: &Path, env: &Arc<WriterEnv>, slot: u64) -> Core {
+    try_start_at(chain, dir, env, slot).unwrap_or_else(|err| panic!("the start: {err}"))
+}
+
+fn try_start_at(
+    chain: &Chain,
+    dir: &Path,
+    env: &Arc<WriterEnv>,
+    slot: u64,
+) -> Result<Core, StoreError> {
+    let (mut files, loaded) = FileSet::open(dir).unwrap();
+    let store = if loaded.base.is_none() {
+        let checkpoint = AnchorCheckpoint {
+            root: chain.root().0,
+            epoch: 0,
+        };
+        let base = BaseFiles {
+            block: &chain.anchor.as_ssz_bytes(),
+            state: &chain.state.as_ssz_bytes(),
+            envelope: None,
+        };
+        files.install_anchor(checkpoint, &base).unwrap();
+        chain.store(env, files)
+    } else {
+        ImportStore::new(Arc::clone(env), files, *chain.config.fork_schedule()).unwrap()
+    };
+    let genesis_ms = u128::from(chain.state.genesis_time) * 1000;
+    let slot_ms = u128::from(chain.config.slot_duration_ms());
+    let clock = SetClock::at(genesis_ms + u128::from(slot) * slot_ms);
+    let core = ChainCore::from_anchor(
+        chain.state.clone(),
+        chain.anchor.clone(),
+        chain.config.clone(),
+    )
+    .unwrap()
+    .with_verify_timeout(VERIFY_TIMEOUT)
+    .with_clock(clock.clock())
+    .with_payload_gate(PermitAll);
+    let budget = Arc::new(Budget::new(DiskBudget::default().caps()));
+    arm_core(core, store, env, budget)
+}
+
+/// #1793: anyone can make a builder deposit with an invalid signature. The live import skips it,
+/// and a restart that replays the block skips it too, with no cl-verify.
+#[tokio::test]
+async fn a_restart_replays_an_invalid_builder_deposit() {
+    for (deposit, valid) in [(Deposit::Invalid, false), (Deposit::Valid, true)] {
+        let (chain, requests) = chain_with(vec![builder_deposit(new_key(), 5, some_signature())]);
+        // Slot 1 opens no epoch, so the block has no `states` row.
+        let block = chain.block(1, requests, valid);
+        let dir = tempfile::tempdir().unwrap();
+        let env = open_env(dir.path());
+        let verify = Verify::new(deposit);
+        let core = start_at(&chain, dir.path(), &env, 1)
+            .with_payload_verified(chain.root())
+            .with_deposit_verifier(Arc::clone(&verify) as Arc<dyn DepositVerifier>);
+        let (outcome, core) = import_with(core, block.clone(), verify).await;
+        assert_eq!(outcome, committed(&block));
+        drop(core);
+        assert_eq!(state_epochs(&env), []);
+
+        let restarted = start_at(&chain, dir.path(), &env, 1);
+        let root = block.message.tree_hash_root();
+        assert_eq!(restarted.head().block_root, root, "{deposit:?}");
+        let mut post = restarted.state(&root).unwrap().clone();
+        assert_eq!(state_root(&mut post).unwrap(), block.message.state_root);
+        assert_eq!(post.builders.len(), usize::from(valid));
+    }
+}
+
+/// #1793: a data directory from before the verdicts were stored, with an invalid builder deposit.
+/// The start is refused, and the operator reads the block, the probable cause and the way out.
+#[tokio::test]
+async fn a_builder_deposit_without_a_stored_verdict_is_explained() {
+    let request = builder_deposit(new_key(), 5, some_signature());
+    let (chain, requests) = chain_with(vec![request.clone()]);
+    let block = chain.block(1, requests, false);
+    let dir = tempfile::tempdir().unwrap();
+    let env = open_env(dir.path());
+    let verify = Verify::new(Deposit::Invalid);
+    let core = start_at(&chain, dir.path(), &env, 1)
+        .with_payload_verified(chain.root())
+        .with_deposit_verifier(Arc::clone(&verify) as Arc<dyn DepositVerifier>);
+    let (outcome, core) = import_with(core, block.clone(), verify).await;
+    assert_eq!(outcome, committed(&block));
+    drop(core);
+    let version = chain.config.genesis_fork_version();
+    let deposit = builder_deposit_signature_set(&request, version).signing_root();
+    let txn = txn::begin(&env).unwrap();
+    let table = txn.open_table(Some(DEPOSIT_VERDICTS)).unwrap();
+    let key = deposit_verdict_key(&deposit.0, &request.signature);
+    assert!(txn.del(&table, key, None).unwrap());
+    txn::commit(txn, Update::Carry).unwrap();
+
+    let refused = try_start_at(&chain, dir.path(), &env, 1).map(|_| ());
+    let err = refused.unwrap_err().to_string();
+    let root = block.message.tree_hash_root();
+    for part in [
+        format!("block {root} did not replay at slot 1"),
+        format!("no stored verdict for the deposit with the signing root {deposit}"),
+        "The probable cause is".into(),
+        "start with a new data directory from a checkpoint".into(),
+    ] {
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+}
+
+/// #1793: a restart that replays a block far after its parent starts at the post-state of the
+/// parent. The live walk can start later, at a state that an earlier walk kept, past a boundary that
+/// judged a deposit. The import stores the verdict of that deposit too.
+#[tokio::test]
+async fn a_walk_from_a_kept_state_stores_the_verdicts_before_it() {
+    let chain = chain_with_pending_deposit();
+    let dir = tempfile::tempdir().unwrap();
+    let env = open_env(dir.path());
+    let verify = Verify::new(Deposit::Invalid);
+    let core = start_at(&chain, dir.path(), &env, 21)
+        .with_payload_verified(chain.root())
+        .with_deposit_verifier(Arc::clone(&verify) as Arc<dyn DepositVerifier>);
+    // The walk passes slot 8, which judges the deposit, and keeps the state of slot 15.
+    let mut refused = chain.block(20, requests(vec![]), false);
+    refused.message.state_root = Root::ZERO;
+    let (outcome, core) = import_with(core, refused, Arc::clone(&verify)).await;
+    assert!(matches!(outcome, Outcome::Invalid(_)), "{outcome:?}");
+    assert_eq!(
+        core.advanced_state(&chain.root(), 2).map(|kept| kept.slot),
+        Some(15)
+    );
+    assert_eq!(verdicts(&env), [] as [Vec<u8>; 0]);
+
+    let block = chain.block(21, requests(vec![]), false);
+    let (outcome, _core) = import_with(core, block.clone(), Arc::clone(&verify)).await;
+    assert_eq!(outcome, committed(&block));
+    let deposits = |call: &Call| matches!(call, Call::Deposits(_));
+    assert_eq!(verify.calls().into_iter().filter(deposits).count(), 1);
+    assert_eq!(verdicts(&env), [vec![0]], "the one deposit, invalid");
+}
+
+/// The values of the deposit verdicts in `env`.
+fn verdicts(env: &WriterEnv) -> Vec<Vec<u8>> {
+    let txn = env.begin_ro_txn().unwrap();
+    let table = txn.open_table(Some(DEPOSIT_VERDICTS)).unwrap();
+    let mut cursor = txn.cursor(&table).unwrap();
+    let rows = cursor.iter::<Vec<u8>, Vec<u8>>();
+    rows.map(|row| row.unwrap().1).collect()
 }
 
 /// The epochs of the snapshots in `env`, in order.

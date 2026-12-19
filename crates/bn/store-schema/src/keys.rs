@@ -61,6 +61,22 @@ pub fn decode_epoch_key(key: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(key))
 }
 
+/// Length of a [`deposit_verdict_key`].
+pub const DEPOSIT_VERDICT_KEY_LEN: usize = 32 + 96;
+
+/// `signing_root ‖ signature`: the key of `deposit_verdicts`. The signing root commits to the
+/// deposit message and its public key.
+#[must_use]
+pub fn deposit_verdict_key(
+    signing_root: &Root,
+    signature: &[u8; 96],
+) -> [u8; DEPOSIT_VERDICT_KEY_LEN] {
+    let mut key = [0u8; DEPOSIT_VERDICT_KEY_LEN];
+    key[..32].copy_from_slice(signing_root);
+    key[32..].copy_from_slice(signature);
+    key
+}
+
 /// `meta` row of the schema version, `u64 BE` ([`crate::version`]).
 pub const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
 
@@ -121,6 +137,16 @@ mod tests {
         assert_eq!(decode_epoch_key(&key), Some(0x0102_0304_0506_0708));
         assert_eq!(decode_epoch_key(&key[..7]), None);
         assert_eq!(decode_epoch_key(&[0; 9]), None);
+    }
+
+    #[test]
+    fn a_deposit_verdict_key_is_the_signed_message_then_the_signature() {
+        let root: Root = std::array::from_fn(|i| i as u8);
+        let signature: [u8; 96] = std::array::from_fn(|i| 100 + i as u8);
+        let key = deposit_verdict_key(&root, &signature);
+        assert_eq!(key.len(), 128);
+        assert_eq!(&key[..32], &root);
+        assert_eq!(&key[32..], &signature);
     }
 
     proptest! {

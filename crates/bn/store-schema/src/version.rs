@@ -15,6 +15,10 @@
 //! - Not 8 bytes: [`Error::MalformedSchemaVersion`], nothing written.
 //!
 //! Only this row is read here: another `meta` row needs no migration.
+//!
+//! `deposit_verdicts` is newer than version 3 and did not change it. The writer's open creates the
+//! missing table, empty, and no reader needs it. A build without the table refuses the env by its
+//! name ([`Error::UnknownTable`]).
 
 use libmdbx::{NoWriteMap, Transaction, TransactionKind, WriteFlags, RW};
 
