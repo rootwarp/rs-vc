@@ -37,7 +37,19 @@ pub trait ColumnSource: Send + Sync {
         time: Duration,
     ) -> impl Future<Output = Fetched> + Send;
 
-    /// Disconnects `peer` for an invalid KZG column. The default does nothing.
+    /// `columns` of the block `root`, which `peer` sent, are valid. Until then they do not count for
+    /// the choice of the next peer. The default does nothing.
+    fn confirm(
+        &self,
+        _peer: String,
+        _root: Root,
+        _columns: Vec<ColumnIndex>,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    /// Disconnects `peer` for a column that is not one of its block: its KZG proofs are invalid, or it
+    /// does not match the block or the bid. The default does nothing.
     fn invalid_kzg(&self, _peer: String) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -128,6 +140,20 @@ where
             tracing::debug!(error = %e, "RequestDataColumnsByRoot failed");
         }
         got
+    }
+
+    async fn confirm(&self, peer: String, root: Root, columns: Vec<ColumnIndex>) {
+        let request = pb::ConfirmDataColumnsRequest {
+            peer: Some(PeerId { id: peer }),
+            ids: vec![pb::ColumnsIdentifier {
+                block_root: root.to_vec(),
+                columns,
+            }],
+        };
+        let mut client = self.client.clone();
+        if let Err(error) = client.confirm_data_columns(request).await {
+            tracing::debug!(%error, "ConfirmDataColumns failed");
+        }
     }
 
     async fn invalid_kzg(&self, peer: String) {

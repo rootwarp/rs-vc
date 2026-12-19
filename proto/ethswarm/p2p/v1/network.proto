@@ -308,12 +308,27 @@ message ReportPeerRequest {
 
 message ReportPeerResponse {}
 
+// Columns of an answer to RequestDataColumnsByRoot that cl-chain checked, and that are valid (see
+// RequestDataColumnsByRootResponseBody). p2p does not know the bid, so an answer alone changes
+// nothing for the choice of the next peer: only these columns count as sent.
+message ConfirmDataColumnsRequest {
+  // Required: the peer that sent them. It may have left. A peer ID that does not parse is
+  // ERROR_CODE_CONTRACT_VIOLATION.
+  ethswarm.common.v1.PeerId peer = 1;
+  // The limits of RequestDataColumnsByRootRequest.ids. A column that this peer was not asked for
+  // changes nothing.
+  repeated ColumnsIdentifier ids = 2;
+}
+
+message ConfirmDataColumnsResponse {}
+
 // Why cl-chain cuts a peer out of the data-availability candidate set.
 // 0 is ERROR_CODE_CONTRACT_VIOLATION. An unknown non-zero value is ignored:
 // the call succeeds and changes nothing.
 enum DisconnectReason {
   DISCONNECT_REASON_UNSPECIFIED = 0;
-  // The peer sent a column whose KZG proof is invalid. Goodbye 3 when the peer
+  // The peer sent a column whose KZG proof is invalid, or that does not match its
+  // block: the slot, or the number of cells or proofs. Goodbye 3 when the peer
   // is connected, unless it is the last Status-valid peer a column request can
   // still ask: that peer stays connected and is not rested. The gossipsub score
   // is unchanged. A peer that is rested is not a candidate for an unnamed
@@ -421,6 +436,8 @@ service NetworkService {
   rpc RequestPayloadEnvelopesByRange(RequestPayloadEnvelopesByRangeRequest) returns (stream RequestPayloadEnvelopesByRangeResponse);
   rpc RequestPayloadEnvelopesByRoot(RequestPayloadEnvelopesByRootRequest) returns (stream RequestPayloadEnvelopesByRootResponse);
   rpc ReportPeer(ReportPeerRequest) returns (ReportPeerResponse);
+  // Unary. No Hello. Says which columns of an answer are valid.
+  rpc ConfirmDataColumns(ConfirmDataColumnsRequest) returns (ConfirmDataColumnsResponse);
   // Unary. No Hello. Cuts the peer out of the DA candidate set for the reason given.
   rpc DisconnectPeer(DisconnectPeerRequest) returns (DisconnectPeerResponse);
   // Unary. No Hello. For cl-api only: what the Beacon API's node/identity gives.

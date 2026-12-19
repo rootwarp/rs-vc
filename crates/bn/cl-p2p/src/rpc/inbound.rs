@@ -288,9 +288,9 @@ use super::by_range::{
     MAX_RANGE_STREAMS,
 };
 use super::by_root::{
-    blocks_request_of, covered, peer_custody, request_of, unique_roots, Asked, BlockNotAsked,
-    BlockPool, BlocksAsk, BlocksAsked, BlocksRequest, ColumnPool, ColumnsAsk, ColumnsOutcome,
-    ColumnsRequest, NotAsked, OpenBlocks, OpenColumns, MAX_COLUMN_REQUESTS,
+    blocks_request_of, columns_of, covered, peer_custody, request_of, unique_roots, Asked,
+    BlockNotAsked, BlockPool, BlocksAsk, BlocksAsked, BlocksRequest, ColumnPool, ColumnsAsk,
+    ColumnsOutcome, ColumnsRequest, NotAsked, OpenBlocks, OpenColumns, Wanted, MAX_COLUMN_REQUESTS,
 };
 use super::codec::{
     Answer, Deadline, Deadlines, InboundCodec, ReadError, ReceivedChunk, RpcCodec, RpcRequest,
@@ -312,6 +312,7 @@ use super::outbound::{check_request, outbound_failure, OutboundError, RangeError
 use super::responder::{PeerBytes, Responder, StreamedAnswer};
 use super::{MAX_CONCURRENT_REQUESTS, REQUEST_TIMEOUT};
 use crate::gossip::IgnoreAll;
+use crate::peers::columns::{ColumnRecords, Standing};
 use crate::peers::manager::DaCandidates;
 use crate::peers::scoring::{self, PeerPenalties, REPORT_PENALTY_POINTS};
 use crate::transport::Direction;
@@ -341,6 +342,7 @@ use p2p_wire::rpc::protocols::{
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::hash::{BuildHasher as _, RandomState};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -1194,6 +1196,8 @@ pub struct Control<E: EthSpec> {
     penalties: PeerPenalties,
     /// Peers resting after an invalid KZG column. Not a score.
     da: DaCandidates,
+    /// What each peer did with our column requests. Not a score.
+    column_records: ColumnRecords,
     /// When the open report window started.
     report_window: Instant,
     /// Reports still allowed in it.
@@ -1309,6 +1313,7 @@ impl<E: EthSpec> Control<E> {
             blocks: HashMap::new(),
             next_ticket: 0,
             columns_in_flight: HashMap::new(),
+            column_records: ColumnRecords::default(),
             timer: None,
             pending: VecDeque::new(),
             status_answers: HashSet::new(),
@@ -1420,7 +1425,11 @@ impl<E: EthSpec> Control<E> {
     /// Status-valid peer that is not already leaving or resting: a column request still has
     /// someone to ask. A second call while the peer already rests is `Ok(false)` too and does not
     /// use another disconnect.
+    ///
+    /// Each of these answers also takes back the standing that the peer got for its columns, and
+    /// counts as a miss ([`ColumnRecords::bad`]), unless nothing is known of the peer.
     pub(crate) fn disconnect_invalid_kzg(&mut self, peer: PeerId) -> Result<bool, ReportMiss> {
+        self.column_records.bad(&peer, Instant::now());
         self.open_report_window();
         if !self.peers.contains_key(&peer) {
             return Err(ReportMiss::Unknown);
@@ -1818,8 +1827,10 @@ impl<E: EthSpec> Control<E> {
         }
         let mut unknown = Vec::new();
         let mut best = None;
-        let mut rested = None;
         let now = Instant::now();
+        // The first request of a caller goes by the claim. The next ones do not, among the peers
+        // that nothing is known of.
+        let shuffle = (!ask.exclude.is_empty()).then(RandomState::new);
         for (peer, state) in &self.peers {
             let named = ask
                 .target
@@ -1833,7 +1844,8 @@ impl<E: EthSpec> Control<E> {
                 continue;
             }
             let resting = self.da.resting(peer, now);
-            let (part, count) = match (&ask.target, &state.custody) {
+            let (part, claimed) = match (&ask.target, &state.custody) {
+                (Some(_), _) if resting => continue,
                 (Some(_), _) => (ask.wanted.clone(), usize::MAX),
                 (None, Some(custody)) => covered(&ask.wanted, custody),
                 (None, None) => {
@@ -1843,31 +1855,45 @@ impl<E: EthSpec> Control<E> {
                     continue;
                 }
             };
-            let rank = (count, Reverse(open), Reverse(state.columns_asked));
-            if count == 0 {
+            if claimed == 0 {
                 continue;
             }
-            if !resting && best.as_ref().is_none_or(|(_, _, top)| rank > *top) {
-                best = Some((*peer, part.clone(), rank));
-            }
-            // A named peer who is resting stays refused. An unnamed request uses a resting
-            // peer only when every other candidate is resting.
-            if ask.target.is_none() && rested.as_ref().is_none_or(|(_, _, top)| rank > *top) {
-                rested = Some((*peer, part, rank));
+            let standing = self.column_records.standing(peer, now);
+            let misses = match standing {
+                Standing::New => 0,
+                _ => self.column_records.misses(peer),
+            };
+            let weight = match &shuffle {
+                Some(random) if standing == Standing::New => random.hash_one(peer),
+                _ => claimed as u64,
+            };
+            let rank = (
+                !resting,
+                standing,
+                Reverse(misses),
+                weight,
+                Reverse(open),
+                Reverse(state.columns_asked),
+            );
+            if best.as_ref().is_none_or(|(_, _, top)| rank > *top) {
+                best = Some((*peer, part, rank));
             }
         }
         // Their custody is known for the next request.
         for peer in unknown {
             self.request_metadata(peer);
         }
-        let (peer, part, _) = best.or(rested).ok_or(NotAsked::NoPeer)?;
+        let (peer, part, _) = best.ok_or(NotAsked::NoPeer)?;
         let part = self.column_pool.fitting(&part);
         let request = request_of(&part).ok_or(NotAsked::NoPeer)?;
         let columns = part.values().map(|columns| columns.len()).sum();
         let bytes = self.column_pool.reserve(columns);
         let bytes = bytes.ok_or(NotAsked::Overloaded)?;
+        let mut claimed = Wanted::new();
         if let Some(state) = self.peers.get_mut(&peer) {
             state.columns_asked += 1;
+            let custody = state.custody.as_deref().unwrap_or_default();
+            claimed = covered(&part, custody).0;
         }
         let protocol = Protocol::DataColumnsByRootV1;
         let sent = RpcRequest::Columns(ColumnsRequest {
@@ -1878,7 +1904,8 @@ impl<E: EthSpec> Control<E> {
         let (reply, answer) = oneshot::channel();
         self.in_flight.insert((protocol, id));
         let held = bytes.clone();
-        self.columns_in_flight.insert(id, (peer, reply, held));
+        self.columns_in_flight
+            .insert(id, (peer, reply, held, claimed));
         self.metrics
             .set_outbound_inflight(protocol, self.columns_in_flight.len());
         Ok(Asked {
@@ -1895,14 +1922,30 @@ impl<E: EthSpec> Control<E> {
         open.filter(|(to, ..)| *to == peer).count()
     }
 
-    /// Column request `id` ended with `outcome`, which its caller may have given up.
+    /// Column request `id` ended with `outcome`. Its caller may have given up, and then the answer
+    /// counts as empty: nobody checks its columns. What came counts only once
+    /// [`Self::confirm_columns`] names it.
     fn columns_done(&mut self, id: OutboundRequestId, outcome: ColumnsOutcome<E>) {
         // An answer without a caller is dropped here, and its bytes are free after it.
-        if let Some((_, reply, _held)) = self.columns_in_flight.remove(&id) {
-            let _ = reply.send(outcome);
+        if let Some((peer, reply, _held, claimed)) = self.columns_in_flight.remove(&id) {
+            let mut came = columns_of(outcome.as_deref().unwrap_or_default());
+            if reply.send(outcome).is_err() {
+                came.clear();
+            }
+            if !claimed.is_empty() {
+                let now = Instant::now();
+                self.column_records.ended(peer, &claimed, &came, now);
+            }
         }
         self.metrics
             .set_outbound_inflight(Protocol::DataColumnsByRootV1, self.columns_in_flight.len());
+    }
+
+    /// cl-chain checked `columns` of an answer of `peer`, and they are valid. They count for the next
+    /// choice of a peer ([`ColumnRecords::confirmed`]).
+    pub fn confirm_columns(&mut self, peer: PeerId, columns: &Wanted) {
+        let now = Instant::now();
+        self.column_records.confirmed(peer, columns, now);
     }
 
     /// Asks one peer for the blocks of `ask`.
@@ -3982,7 +4025,7 @@ mod tests {
         assert_eq!(metrics.outbound_inflight(p), 32);
         let mut open = control.columns_in_flight.iter();
         let id = *open
-            .find(|(_, (_, reply, _))| !reply.is_closed())
+            .find(|(_, (_, reply, ..))| !reply.is_closed())
             .unwrap()
             .0;
         control.on_outbound_failure(peers[15], p, id, OutboundFailure::ConnectionClosed);
@@ -3997,7 +4040,7 @@ mod tests {
         let open_id = *control
             .columns_in_flight
             .iter()
-            .find(|(_, (peer, _, _))| *peer == peers[16])
+            .find(|(_, (peer, ..))| *peer == peers[16])
             .expect("the column request of peers[16]")
             .0;
         control.on_outbound_failure(peers[16], p, open_id, OutboundFailure::ConnectionClosed);
@@ -4023,11 +4066,61 @@ mod tests {
         // An open request holds its bytes by itself, until its answer was given or dropped.
         let id = *control.columns_in_flight.keys().next().unwrap();
         let held = control.column_pool.reserve(1).unwrap();
-        let alone = (peers[0], oneshot::channel().0, held);
+        let alone = (peers[0], oneshot::channel().0, held, Wanted::new());
         control.columns_in_flight.insert(id, alone);
         let left = control.column_pool.left();
         control.columns_done(id, Ok(Vec::new()));
         assert!(control.column_pool.left() > left);
+    }
+
+    /// An answer counts for its peer once cl-chain confirms its columns, and as empty if its caller
+    /// left. A disconnect for a bad column takes the standing back.
+    #[test]
+    fn an_answer_counts_once_its_columns_are_confirmed() {
+        let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        let caps = consensus_types::caps::NetworkCaps::from_blob_schedule(21, &[]);
+        cfg.contexts = Arc::new(testkit::context_table().with_network_caps(caps));
+        let (mut control, _, peers) = control_with(cfg, 4);
+        let sidecar = testkit::gloas_sidecar::<consensus_types::Minimal>(40, 3);
+        let columns: Wanted = [(sidecar.beacon_block_root, [3].into())].into();
+        let sidecar = consensus_types::forked::DataColumnSidecar::Gloas(sidecar);
+        let sidecar = ResponseChunk::Success(Response::DataColumn(Box::new(sidecar)));
+        let chunk = ReceivedChunk {
+            context: Some(testkit::GLOAS_DIGEST),
+            chunk: sidecar,
+        };
+        for peer in &peers {
+            control.judge(*peer, testkit::status(), StatusVia::Response);
+            control.peers.get_mut(peer).unwrap().custody = Some(vec![3]);
+        }
+        type Minimal = consensus_types::Minimal;
+        let answer = |control: &mut Control<Minimal>, peer: PeerId, caller_left: bool| {
+            let asked = control.ask_columns(&ColumnsAsk {
+                target: Some(peer),
+                wanted: columns.clone(),
+                ..Default::default()
+            });
+            let kept = asked.ok().filter(|_| !caller_left);
+            let id = *control.columns_in_flight.keys().next().unwrap();
+            control.columns_done(id, Ok(vec![chunk.clone()]));
+            assert_eq!(kept.is_none(), caller_left);
+            control.column_records.standing(&peer, Instant::now())
+        };
+        let [first, second, late, _] = peers[..] else {
+            panic!("four peers");
+        };
+        assert_eq!(answer(&mut control, first, false), Standing::New);
+        control.confirm_columns(first, &columns);
+        let standing = |control: &Control<Minimal>, peer: &PeerId| {
+            let now = Instant::now();
+            control.column_records.standing(peer, now)
+        };
+        assert_eq!(standing(&control, &first), Standing::Good);
+        assert_eq!(answer(&mut control, second, false), Standing::New);
+        assert_eq!(answer(&mut control, late, true), Standing::Resting);
+
+        assert_eq!(control.disconnect_invalid_kzg(first), Ok(true));
+        assert_eq!(standing(&control, &first), Standing::Resting);
     }
 
     /// More invalid-KZG senders than [`MAX_PEER_DISCONNECTS`] in one window rest only that many.

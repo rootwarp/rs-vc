@@ -69,6 +69,7 @@ struct MockP2p {
     peers: Arc<Mutex<Vec<(&'static str, Act)>>>,
     asked: Arc<Mutex<Vec<Asked>>>,
     busy_until: Arc<Mutex<Option<Instant>>>,
+    confirmed: Arc<Mutex<Vec<pb::ConfirmDataColumnsRequest>>>,
 }
 
 type Answer<T> = Result<Response<T>, Status>;
@@ -94,6 +95,13 @@ macro_rules! mock_p2p {
                 request: Request<pb::RequestDataColumnsByRootRequest>,
             ) -> Frames<pb::RequestDataColumnsByRootResponse> {
                 self.by_root(request.into_inner()).await
+            }
+            async fn confirm_data_columns(
+                &self,
+                request: Request<pb::ConfirmDataColumnsRequest>,
+            ) -> Answer<pb::ConfirmDataColumnsResponse> {
+                self.confirmed.lock().unwrap().push(request.into_inner());
+                Ok(Response::new(pb::ConfirmDataColumnsResponse {}))
             }
             $(
                 async fn $unary(&self, _: Request<pb::$ask>) -> Answer<pb::$answer> {
@@ -250,6 +258,25 @@ fn block(n: u8) -> CommittedBlock {
     }
 }
 
+/// Only the valid columns of an answer are confirmed to cl-p2p.
+#[tokio::test(start_paused = true)]
+async fn the_valid_columns_are_confirmed() {
+    let sent = [(1, 1), (47, BAD_PROOF), (87, 1), (102, NO_VERDICT)];
+    let sent = sent.map(|(index, proof)| sidecar(root(1), index, proof));
+    let node = Node::new(vec![("a", Act::Sends(sent.into()))]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(GOSSIP_WAIT + Duration::from_millis(500)).await;
+    let confirmed = node.confirmed.lock().unwrap();
+    let want = pb::ConfirmDataColumnsRequest {
+        peer: Some(PeerId { id: "a".into() }),
+        ids: vec![pb::ColumnsIdentifier {
+            block_root: root(1).to_vec(),
+            columns: vec![1, 87],
+        }],
+    };
+    assert_eq!(*confirmed, [want]);
+}
+
 /// The wait after the first round.
 const ROUND_WAIT: Duration = Duration::from_secs(1);
 
@@ -258,6 +285,7 @@ struct Node {
     peers: Arc<Mutex<Vec<(&'static str, Act)>>>,
     asked: Arc<Mutex<Vec<Asked>>>,
     busy_until: Arc<Mutex<Option<Instant>>>,
+    confirmed: Arc<Mutex<Vec<pb::ConfirmDataColumnsRequest>>>,
     kzg: Arc<FakeKzg>,
     bad: Arc<Mutex<Vec<BadColumn>>>,
     store: Arc<ColumnWriter>,
@@ -294,7 +322,9 @@ impl Node {
             peers: Arc::new(Mutex::new(peers)),
             asked: Arc::default(),
             busy_until: Arc::default(),
+            confirmed: Arc::default(),
         };
+        let confirmed = Arc::clone(&p2p.confirmed);
         let (asked, busy_until) = (Arc::clone(&p2p.asked), Arc::clone(&p2p.busy_until));
         let peers = Arc::clone(&p2p.peers);
         let routes = tonic::service::Routes::new(NetworkServiceServer::new(p2p));
@@ -326,6 +356,7 @@ impl Node {
             peers,
             asked,
             busy_until,
+            confirmed,
             kzg,
             bad,
             store,

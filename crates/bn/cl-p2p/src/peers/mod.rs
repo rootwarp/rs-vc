@@ -4,11 +4,13 @@
 //!   Status-valid peers per hour against a threshold, and the DA candidate cooldown
 //!   ([`manager::DaCandidates`]).
 //! - [`bans`]: the banned peers, the refusal of their connections, and their file.
+//! - [`columns`]: what each peer did with our column requests, for the order of the next ones.
 //! - [`context`]: what is logged next to each reason-3 Goodbye.
 //! - [`scoring`]: gossipsub's peer score: its parameters, its thresholds and the application
 //!   score.
 
 pub mod bans;
+pub mod columns;
 pub mod context;
 pub mod da;
 pub mod manager;

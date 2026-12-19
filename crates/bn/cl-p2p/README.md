@@ -473,7 +473,9 @@ What else moves a score:
   sends that same Goodbye, bans the peer, and rests it out of the column candidate set for one
   epoch. It does not change the score. At most 2 such disconnects a second. A peer that is not
   connected is not recorded. The last peer a column request can still ask is left connected.
-  The cooldown table holds at most 1024 peers. A response chunk withheld over a quota is
+  The cooldown table holds at most 1024 peers. cl-chain calls it for a column with an invalid KZG
+  proof, and for one that does not match its block. `ConfirmDataColumns` says which columns of an
+  answer are valid: only those count as sent for the choice of the next peer. A response chunk withheld over a quota is
   not a penalty, because a syncing peer meets that in normal use.
 
 `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh peers' scores at each heartbeat,

@@ -298,6 +298,13 @@ impl NetworkService for Net {
         Ok(Response::new(pb::ReportPeerResponse {}))
     }
 
+    async fn confirm_data_columns(
+        &self,
+        _: Request<pb::ConfirmDataColumnsRequest>,
+    ) -> Result<Response<pb::ConfirmDataColumnsResponse>, Status> {
+        Err(Status::unimplemented("confirm"))
+    }
+
     async fn disconnect_peer(
         &self,
         _: Request<pb::DisconnectPeerRequest>,

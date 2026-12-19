@@ -6,7 +6,7 @@
 
 use cl_p2p::behaviour::SpecBehaviour;
 use cl_p2p::rpc::by_root::{
-    fetched, Asked, ColumnBytes, ColumnsAsk, FetchedColumn, FetchedColumns, NotAsked,
+    fetched, Asked, ColumnBytes, ColumnsAsk, FetchedColumn, FetchedColumns, NotAsked, Wanted,
     MAX_COLUMN_BYTES,
 };
 use cl_p2p::rpc::inbound::{Control, ControlEvent};
@@ -25,7 +25,7 @@ use libp2p::swarm::SwarmEvent;
 use libp2p::PeerId;
 use network_config::ForkName;
 use p2p_wire::rpc::codec::{encode_success_chunk, ContextTable};
-use p2p_wire::rpc::messages::ForkDigest;
+use p2p_wire::rpc::messages::{DataColumnsByRootV1Request, ForkDigest};
 use p2p_wire::rpc::protocols::ResultCode;
 use p2p_wire::testkit::{
     fulu_sidecar, gloas_sidecar, status, FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST,
@@ -217,6 +217,22 @@ impl Node {
             outcome: chunks.unwrap().map(fetched),
             _bytes: asked.bytes,
         }
+    }
+}
+
+impl Node {
+    /// cl-chain confirms each column that came.
+    async fn confirm(&self, got: &Got) {
+        let mut columns = Wanted::new();
+        for sidecar in &got.outcome.as_ref().unwrap().sidecars {
+            columns
+                .entry(sidecar.root)
+                .or_default()
+                .insert(sidecar.index);
+        }
+        let peer = got.peer;
+        let job: Job = Box::new(move |control| control.confirm_columns(peer, &columns));
+        self.jobs.send(job).await.unwrap();
     }
 }
 
@@ -436,6 +452,50 @@ async fn a_silent_peer_does_not_stop_the_others() {
     let got = node.call(want(one)).await;
     assert_eq!(got.peer, good.id);
     assert_eq!(got.outcome.unwrap().sidecars.len(), 1);
+}
+
+/// Two peers claim the column, and one does not send it. Once the other one sent it, that one gets
+/// each next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_does_not_send_what_it_claims_rests() {
+    let (empty, good) = (sends(vec![]).await, sends(vec![gloas(1)]).await);
+    let node = Node::with(&[&empty, &good]).await;
+    for (first, came) in [(&empty, 0), (&good, 1)] {
+        let got = node.call(only(first, &[(GLOAS_ROOT, &[1])])).await;
+        assert_eq!(got.peer, first.id);
+        node.confirm(&got).await;
+        assert_eq!(got.outcome.unwrap().sidecars.len(), came);
+    }
+    for _ in 0..8 {
+        assert_eq!(node.call(want(&[(GLOAS_ROOT, &[1])])).await.peer, good.id);
+    }
+    assert_eq!(empty.columns_requests().len(), 1);
+    assert_eq!(good.columns_requests().len(), 9);
+    // With no other peer left it is asked.
+    let mut ask = want(&[(GLOAS_ROOT, &[1])]);
+    ask.exclude.insert(good.id);
+    assert_eq!(node.call(ask).await.peer, empty.id);
+}
+
+/// A peer that sent what it was asked for goes before one that only claims more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_kept_its_claim_goes_before_a_larger_claim() {
+    let all: Vec<u64> = (0..128).collect();
+    let echo = |request: &DataColumnsByRootV1Request| {
+        let columns = request.0.iter().flat_map(|id| id.columns.iter());
+        BlocksReply::Blocks(columns.map(|index| gloas(*index)).collect())
+    };
+    let small = peer(8, Box::new(move |request, _| Some(echo(request)))).await;
+    let large = sends(vec![]).await;
+    let node = Node::with(&[&small, &large]).await;
+    let mut first = want(&[(GLOAS_ROOT, &all)]);
+    first.exclude.insert(large.id);
+    let got = node.call(first).await;
+    assert_eq!(got.peer, small.id);
+    node.confirm(&got).await;
+    let next = node.call(want(&[(GLOAS_ROOT, &all)])).await;
+    assert_eq!(next.peer, small.id);
+    assert_eq!(next.outcome.unwrap().sidecars.len(), 8);
 }
 
 /// No excluded peer is picked, and a peer is asked only for the columns in its custody.

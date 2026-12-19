@@ -2,13 +2,23 @@
 //! ([`ColumnsAsk`]), of which peer ([`super::inbound::Control::ask_columns`]), and what its answer
 //! must hold ([`ColumnsCheck`]).
 //!
-//! **The peer.** The one the caller names, for everything it wants, or the Status-valid peer whose
-//! custody holds the most of it, for the part in its custody. A peer resting after `DisconnectPeer`
-//! reason `InvalidKzg` is skipped when the caller names it, and when another candidate is free.
-//! An unnamed ask uses a resting peer when every other candidate rests, so the fetch is not
-//! stalled for the cooldown. A peer's custody is that of its node
-//! ID, read from the secp256k1 key inside its peer ID, for the `custody_group_count` of its
-//! MetaData. Between equal peers the one asked less often goes first.
+//! **The peer.** The one the caller names, for everything it wants, or a Status-valid peer, for the
+//! part in its custody. A peer's custody is that of its node ID, read from the secp256k1 key inside
+//! its peer ID, for the `custody_group_count` of its MetaData. The peer gives that count itself, so
+//! it does not decide alone. The order is:
+//!
+//! 1. what the peer did before ([`Standing`](crate::peers::columns::Standing)): first one that sent
+//!    each column that it was asked for, then one that nothing is known of, then one that missed
+//!    columns that another peer sent, and last one that rests for that. A column counts as sent once
+//!    cl-chain checked it and confirms it ([`super::inbound::Control::confirm_columns`]);
+//! 2. of those that missed, the fewest misses in a row;
+//! 3. the most of the wanted columns in its custody. Among the peers that nothing is known of this
+//!    holds only for the first request. Once the caller excludes a peer the order of these is random;
+//! 4. the fewest open requests, then the fewest requests so far.
+//!
+//! A peer resting after `DisconnectPeer` reason `InvalidKzg` comes after all of them, and is refused
+//! when the caller names it. So a peer that rests is asked when every other candidate rests, and
+//! the fetch is not stalled for the rest.
 //!
 //! **The bound.** At most [`MAX_CONCURRENT_REQUESTS`](super::MAX_CONCURRENT_REQUESTS) requests to
 //! one peer (that limit is per peer, `phase0/p2p-interface.md` L1228–1229) and
@@ -160,8 +170,14 @@ pub struct ColumnBytes {
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
-/// A request in flight: its peer, its caller, and the bytes of an answer on its way there.
-pub(crate) type OpenColumns<E> = (PeerId, oneshot::Sender<ColumnsOutcome<E>>, ColumnBytes);
+/// A request in flight: its peer, its caller, the bytes of an answer on its way there, and which
+/// of the columns asked are in the custody that the peer claims.
+pub(crate) type OpenColumns<E> = (
+    PeerId,
+    oneshot::Sender<ColumnsOutcome<E>>,
+    ColumnBytes,
+    Wanted,
+);
 
 /// A request on its way to its stream, which holds the bytes while it reads.
 #[derive(Debug, Clone)]
@@ -418,6 +434,18 @@ fn named<E: EthSpec>(sidecar: &forked::DataColumnSidecar<E>) -> (Root, ColumnInd
         }
         forked::DataColumnSidecar::Gloas(s) => (s.beacon_block_root, s.index),
     }
+}
+
+/// The columns of a checked answer, for each block.
+pub(crate) fn columns_of<E: EthSpec>(chunks: &[ReceivedChunk<E>]) -> Wanted {
+    let mut came = Wanted::new();
+    for chunk in chunks {
+        if let ResponseChunk::Success(Response::DataColumn(sidecar)) = &chunk.chunk {
+            let (root, index) = named(sidecar);
+            came.entry(root).or_default().insert(index);
+        }
+    }
+    came
 }
 
 /// The sidecars of `chunks`, which passed a [`ColumnsCheck`], encoded one at a time.

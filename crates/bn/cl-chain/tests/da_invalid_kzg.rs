@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cl_chain::da::fetch::{
-    column_gossip_verdict, BadColumn, ColumnFetch, CommittedBlock, FetchLimits, Fetcher,
-    GossipColumn, Inputs,
+    column_gossip_verdict, BadColumn, ColumnFetch, CommittedBlock, FetchLimits, FetchResult,
+    Fetcher, GossipColumn, Inputs,
 };
 use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::{ColumnSource, Fetched, P2pColumns};
@@ -51,6 +51,7 @@ struct World {
     cooled: Mutex<HashSet<String>>,
     asks: Mutex<Vec<Ask>>,
     cuts: Mutex<Vec<(String, tokio::time::Instant)>>,
+    confirmed: Mutex<Vec<(String, Root, Vec<ColumnIndex>)>>,
 }
 
 fn fulu_at(link: &Link) -> Slot {
@@ -145,6 +146,10 @@ impl ColumnSource for World {
         }
     }
 
+    async fn confirm(&self, peer: String, root: Root, columns: Vec<ColumnIndex>) {
+        self.confirmed.lock().unwrap().push((peer, root, columns));
+    }
+
     async fn invalid_kzg(&self, peer: String) {
         self.cooled.lock().unwrap().insert(peer.clone());
         self.cuts
@@ -154,10 +159,12 @@ impl ColumnSource for World {
     }
 }
 
-struct ProofKzg;
+/// The verdict of each column comes after this time.
+struct ProofKzg(Duration);
 
 impl KzgVerifier for ProofKzg {
     async fn verify_cells(&self, cells: Vec<KzgCellProof>, _: Duration) -> KzgOutcome {
+        tokio::time::sleep(self.0).await;
         match cells.first().and_then(|cell| cell.proof.first().copied()) {
             Some(HONEST_PROOF) => KzgOutcome::Valid,
             _ => KzgOutcome::Invalid,
@@ -185,6 +192,10 @@ struct Lab {
 }
 
 fn lab(peers: Vec<(String, DaPeer<Minimal>)>) -> Lab {
+    lab_with(peers, limits(), Duration::ZERO)
+}
+
+fn lab_with(peers: Vec<(String, DaPeer<Minimal>)>, limits: FetchLimits, verify: Duration) -> Lab {
     let link = v1_link();
     let world = Arc::new(World {
         peers,
@@ -192,6 +203,7 @@ fn lab(peers: Vec<(String, DaPeer<Minimal>)>) -> Lab {
         cooled: Mutex::new(HashSet::new()),
         asks: Mutex::new(Vec::new()),
         cuts: Mutex::new(Vec::new()),
+        confirmed: Mutex::default(),
     });
     let bads = Arc::new(Mutex::new(Vec::new()));
     let dir = tempfile::tempdir().unwrap();
@@ -199,7 +211,7 @@ fn lab(peers: Vec<(String, DaPeer<Minimal>)>) -> Lab {
     let recorded = Arc::clone(&bads);
     let fetch = Fetcher::<Minimal, _, _>::new(
         Arc::clone(&world),
-        Arc::new(ProofKzg),
+        Arc::new(ProofKzg(verify)),
         Arc::clone(&store),
         Inputs {
             sampling: watch::channel(BTreeSet::from([INDEX])).1,
@@ -208,7 +220,7 @@ fn lab(peers: Vec<(String, DaPeer<Minimal>)>) -> Lab {
         },
         Arc::new(|_| Duration::ZERO),
     )
-    .with_limits(limits())
+    .with_limits(limits)
     .on_bad_column(move |bad| recorded.lock().unwrap().push(bad))
     .spawn();
     Lab {
@@ -221,11 +233,16 @@ fn lab(peers: Vec<(String, DaPeer<Minimal>)>) -> Lab {
 }
 
 fn commit(fetch: &ColumnFetch, root: Root) {
+    commit_blobs(fetch, root, 1);
+}
+
+/// Commits a block whose bid has `blobs` commitments. Each column of these tests has one cell.
+fn commit_blobs(fetch: &ColumnFetch, root: Root, blobs: usize) {
     fetch.committed(CommittedBlock {
         root,
         parent: Root::ZERO,
         slot: SLOT,
-        commitments: Arc::from(vec![[0xc0; 48]]),
+        commitments: Arc::from(vec![[0xc0; 48]; blobs]),
     });
 }
 
@@ -314,6 +331,75 @@ async fn sender_disconnected() {
         .unwrap()
         .is_empty());
     assert_ne!(scene.fetch.is_data_available(root), DaStatus::Available);
+}
+
+/// A column with another number of cells than the bid has commitments disconnects its sender, as an
+/// invalid proof does. It is not stored.
+#[tokio::test(start_paused = true)]
+async fn a_wrong_number_of_cells_disconnects_the_sender() {
+    let root = Root::repeat_byte(0x42);
+    let scene = lab(vec![hold("by-root", Mode::Honest, &v1_link(), &[root])]);
+    commit_blobs(&scene.fetch, root, 2);
+    let cut = |name: &'static str| {
+        let cuts = &scene.world.cuts;
+        move || cuts.lock().unwrap().iter().any(|(peer, _)| peer == name)
+    };
+    until("the ByRoot sender is disconnected", cut("by-root")).await;
+    scene.fetch.gossip(GossipColumn {
+        block_root: root,
+        index: INDEX,
+        ssz: gloas_column(root, INDEX, [HONEST_PROOF; 48]),
+        source: Some("gossip-src".to_owned()),
+    });
+    until("the gossip source is disconnected", cut("gossip-src")).await;
+    until("both faults are told", || {
+        scene.bads.lock().unwrap().len() == 2
+    })
+    .await;
+    for bad in &*scene.bads.lock().unwrap() {
+        assert!(bad.why.contains("cells and proofs"), "{}", bad.why);
+    }
+    let stored = scene.store.reader().columns_for_root(&root.0).unwrap();
+    assert!(stored.is_empty());
+    assert_ne!(scene.fetch.is_data_available(root), DaStatus::Available);
+}
+
+/// The check of an answer goes on when its job ended. A bad column still disconnects its sender, and a
+/// valid one is confirmed and stored.
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_checked_after_the_end_of_its_job() {
+    let root = Root::repeat_byte(0x43);
+    for honest in [false, true] {
+        let mode = if honest {
+            Mode::Honest
+        } else {
+            invalid(BTreeSet::from([INDEX]))
+        };
+        let limits = FetchLimits {
+            job_time: Duration::from_secs(1),
+            ..limits()
+        };
+        let peers = vec![hold("by-root", mode, &v1_link(), &[root])];
+        let scene = lab_with(peers, limits, Duration::from_secs(2));
+        commit(&scene.fetch, root);
+        let results = scene.fetch.results();
+        let gave_up = || results.borrow().get(&root) == Some(&FetchResult::GaveUp);
+        let cuts = || scene.world.cuts.lock().unwrap().len();
+        let confirmed = || scene.world.confirmed.lock().unwrap().clone();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert!(gave_up(), "the job ended");
+        assert_eq!((cuts(), confirmed().len()), (0, 0), "no verdict yet");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let want = honest.then(|| ("by-root".to_owned(), root, vec![INDEX]));
+        assert_eq!(confirmed(), Vec::from_iter(want));
+        assert_eq!(cuts(), usize::from(!honest));
+        if honest {
+            until("the column is stored", || {
+                scene.fetch.is_data_available(root) == DaStatus::Available
+            })
+            .await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -406,7 +492,7 @@ async fn bad_gossip_before_payload_due_does_not_give_up() {
     let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
     let fetch = Fetcher::<Minimal, _, _>::new(
         source,
-        Arc::new(ProofKzg),
+        Arc::new(ProofKzg(Duration::ZERO)),
         Arc::clone(&store),
         Inputs {
             sampling: watch::channel(BTreeSet::from([INDEX])).1,

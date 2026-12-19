@@ -551,6 +551,13 @@ impl<E: EthSpec> NetworkService for DaPeer<E> {
         Err(not_implemented("NetworkService/ReportPeer"))
     }
 
+    async fn confirm_data_columns(
+        &self,
+        _: Request<pb::ConfirmDataColumnsRequest>,
+    ) -> Result<Response<pb::ConfirmDataColumnsResponse>, Status> {
+        Err(not_implemented("NetworkService/ConfirmDataColumns"))
+    }
+
     async fn disconnect_peer(
         &self,
         _: Request<pb::DisconnectPeerRequest>,

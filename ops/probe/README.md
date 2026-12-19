@@ -256,6 +256,8 @@ cl-sync = 994
 [methods]
 "/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]
+"/ethswarm.p2p.v1.NetworkService/ConfirmDataColumns" = ["cl-chain"]   # with RequestDataColumnsByRoot
+"/ethswarm.p2p.v1.NetworkService/DisconnectPeer" = ["cl-chain"]
 # For a cl-api with p2p_socket and p2p_uid in its [api] table: see "The node network routes" below
 # for what they disclose. To cl-api only, and no second caller has the UID of cl-api, or cl-p2p exits 2.
 # "/ethswarm.p2p.v1.NetworkService/GetNodeIdentity" = ["cl-api"]

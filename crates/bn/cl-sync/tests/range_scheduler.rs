@@ -176,6 +176,7 @@ impl NetworkService for Script {
             -> Self::RequestPayloadEnvelopesByRangeStream;
         request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest)
             -> Self::RequestPayloadEnvelopesByRootStream;
+        confirm_data_columns(ConfirmDataColumnsRequest) -> pb::ConfirmDataColumnsResponse;
         disconnect_peer(DisconnectPeerRequest) -> pb::DisconnectPeerResponse;
         get_node_identity(GetNodeIdentityRequest) -> pb::GetNodeIdentityResponse;
         list_node_peers(ListNodePeersRequest) -> pb::ListNodePeersResponse;

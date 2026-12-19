@@ -6,7 +6,7 @@
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
 //! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot`,
 //! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer`,
-//! `DisconnectPeer`, and for cl-api `GetNodeIdentity` and `ListNodePeers`. Every other RPC is a
+//! `ConfirmDataColumns`, `DisconnectPeer`, and for cl-api `GetNodeIdentity` and `ListNodePeers`. Every other RPC is a
 //! stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`. `RequestPayloadEnvelopesByRoot` dials
 //! `execution_payload_envelopes_by_root/1` and does not listen for it.
 //! `tests/contract.rs` runs the

@@ -1,8 +1,9 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
 //! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`,
-//! `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer`, `DisconnectPeer`, and the two reads
-//! of cl-api, `GetNodeIdentity` and `ListNodePeers` ([`crate::service::node`]), are served.
+//! `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer`, `ConfirmDataColumns`,
+//! `DisconnectPeer`, and the two reads of cl-api, `GetNodeIdentity` and `ListNodePeers`
+//! ([`crate::service::node`]), are served.
 //! A request goes over a bounded queue to the owner of the swarm
 //! ([`answer`]). A fetch asks one peer and its answer comes back as one stream. The answer keeps
 //! to the request ([`crate::rpc::by_root`], [`crate::rpc::by_range`]), but its sidecars and blocks
@@ -23,7 +24,7 @@ use crate::gossip::IgnoreAll;
 use crate::rpc::by_range::{fetched_range, RangeAsk, RangeAsked, RangeBytes, RangeNotAsked};
 use crate::rpc::by_root::{
     fetched, fetched_blocks, unique_roots, Asked, BlockBytes, BlockNotAsked, BlocksAsk,
-    BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked,
+    BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked, Wanted,
 };
 use crate::rpc::codec::ReadError;
 use crate::rpc::envelopes::{
@@ -120,6 +121,13 @@ pub struct ReportCall {
     done: oneshot::Sender<Result<(), ReportMiss>>,
 }
 
+/// One `ConfirmDataColumns` call. The owner applies it and does not answer.
+#[derive(Debug)]
+pub struct ConfirmCall {
+    peer: PeerId,
+    columns: Wanted,
+}
+
 /// One `DisconnectPeer` for an invalid KZG column. The owner rests a connected peer and sends
 /// Goodbye, within the disconnect window, unless that peer is the last one a column request
 /// can still ask. The score is unchanged.
@@ -144,6 +152,8 @@ pub enum OutboundCall<E: EthSpec> {
     List(ListCall),
     /// `ReportPeer`.
     Report(ReportCall),
+    /// `ConfirmDataColumns`.
+    Confirm(ConfirmCall),
     /// `DisconnectPeer` for an invalid KZG column.
     Disconnect(DisconnectCall),
 }
@@ -232,6 +242,7 @@ pub fn answer<E: EthSpec>(
                 let _ = call.done.send(outcome);
             }
         }
+        OutboundCall::Confirm(call) => control.confirm_columns(call.peer, &call.columns),
         OutboundCall::Disconnect(call) => match control.disconnect_invalid_kzg(call.peer) {
             Ok(true) => {
                 return Some(Fault {
@@ -777,26 +788,37 @@ fn parse(
         exclude,
         ..ColumnsAsk::default()
     };
-    let named: usize = request.ids.iter().map(|id| id.columns.len()).sum();
-    if request.ids.len() as u64 > MAX_REQUEST_BLOCKS_DENEB
+    ask.wanted = columns_named(&request.ids)?;
+    Ok((ask, wait))
+}
+
+/// The columns that `ids` name.
+///
+/// # Errors
+///
+/// A contract violation: a root or a column index that is none, or more than one request may name.
+fn columns_named(ids: &[pb::ColumnsIdentifier]) -> Result<Wanted, ContractError> {
+    let named: usize = ids.iter().map(|id| id.columns.len()).sum();
+    if ids.len() as u64 > MAX_REQUEST_BLOCKS_DENEB
         || named as u64 > MAX_REQUEST_DATA_COLUMN_SIDECARS
     {
-        let n = request.ids.len();
+        let n = ids.len();
         return Err(ContractError::violation(format!(
             "{named} columns of {n} ids"
         )));
     }
-    for id in &request.ids {
+    let mut wanted = Wanted::new();
+    for id in ids {
         let root = Root::try_from(id.block_root.as_slice())
             .map_err(|_| ContractError::violation("a block root that is not 32 bytes"))?;
         if let Some(index) = id.columns.iter().find(|index| **index >= NUMBER_OF_COLUMNS) {
             return Err(ContractError::violation(format!("column index {index}")));
         }
         if !id.columns.is_empty() {
-            ask.wanted.entry(root).or_default().extend(&id.columns);
+            wanted.entry(root).or_default().extend(&id.columns);
         }
     }
-    Ok((ask, wait))
+    Ok(wanted)
 }
 
 /// What `request` asks, and the time it gives.
@@ -1183,6 +1205,21 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
                 Err(ContractError::new(ErrorCode::Overloaded, "too many peer reports").to_status())
             }
         }
+    }
+
+    async fn confirm_data_columns(
+        &self,
+        request: Request<pb::ConfirmDataColumnsRequest>,
+    ) -> Result<Response<pb::ConfirmDataColumnsResponse>, Status> {
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let request = request.into_inner();
+        let peer =
+            named_peer(request.peer.as_ref(), "ConfirmDataColumns").map_err(|e| e.to_status())?;
+        let columns = columns_named(&request.ids).map_err(|e| e.to_status())?;
+        // The queue keeps the order, so the next column request sees it.
+        let call = OutboundCall::Confirm(ConfirmCall { peer, columns });
+        self.calls.try_send(call).map_err(queue_status)?;
+        Ok(Response::new(pb::ConfirmDataColumnsResponse {}))
     }
 
     async fn disconnect_peer(

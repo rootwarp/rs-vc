@@ -54,9 +54,9 @@
 //!
 //! The header and the inclusion proof are of Fulu, and no Fulu block is imported. A gossip column
 //! with no [`GossipColumn::source`] passed all of it already ([`ColumnFetch::gossip`]). A column
-//! that names its publisher is checked here, and an invalid KZG proof disconnects that peer. The
-//! gossipsub verdict stays [`Verdict::Ignore`]. It counts during a request too: the next request
-//! leaves it out, a copy from the peer is dropped, and the last one ends the job at once.
+//! that names its publisher is checked here, and a bad one disconnects that peer. The gossipsub
+//! verdict stays [`Verdict::Ignore`]. It counts during a request too: the next request leaves it
+//! out, a copy from the peer is dropped, and the last one ends the job at once.
 //!
 //! # The result
 //!
@@ -93,10 +93,16 @@
 //!
 //! # Faults
 //!
-//! A column that breaks a rule of its block, or whose proofs are invalid, goes to the hook of
-//! [`Fetcher::on_bad_column`] with the peer that sent it (#1590 cuts that peer). A missing column, a
-//! timeout, or no verdict from cl-verify is no fault of the peer. A column with no verdict does
-//! not count, and the block stays Pending while the job runs.
+//! The block root fixes the bid. So a column that names another slot, or that has another number of
+//! cells or proofs than the bid has commitments, proves a fault of its peer as an invalid KZG proof
+//! does: the peer is disconnected ([`ColumnSource::invalid_kzg`]), and the column goes to the hook of
+//! [`Fetcher::on_bad_column`]. A missing column, a timeout, or no verdict from cl-verify is no fault
+//! of the peer. A column with no verdict does not count, and the block stays Pending while the job
+//! runs.
+//!
+//! cl-p2p picks the next peer by what each one sent. It counts a column only once the fetcher says
+//! that it is valid ([`ColumnSource::confirm`]). So an answer that came is checked to its end, also
+//! when its job ended, and its valid columns are stored.
 //!
 //! # Memory
 //!
@@ -106,7 +112,7 @@
 //! | What | Bound |
 //! |---|---|
 //! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut. |
-//! | Those answers at once | [`FetchLimits::max_jobs`] (32), so 512 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort the task, so a finished job does not keep its 16 MiB until the 45 s deadline. |
+//! | Those answers at once | [`FetchLimits::max_jobs`] (32), so 512 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
 //! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (256 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
 //! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
@@ -206,6 +212,12 @@ fn round_wait(rounds: u32) -> Duration {
 /// The time cl-verify has for one column \[est\].
 const VERIFY_TIME: Duration = Duration::from_secs(2);
 
+/// The time cl-p2p has to take the confirmation of an answer \[est\].
+const CONFIRM_TIME: Duration = Duration::from_secs(1);
+
+/// Checks that go on after the end of their job \[est\]. One more aborts the oldest.
+const MAX_LATE_CHECKS: usize = 4;
+
 /// `MemoryHigh` of the cl-chain cgroup (`cl-node` units): 2 GiB.
 pub const CHAIN_MEMORY_HIGH: usize = 2 << 30;
 
@@ -233,7 +245,8 @@ const COMMITMENT_BYTES: usize = std::mem::size_of::<KZGCommitment>();
 /// configured network, and the cap is what a supernode's answer is held to.
 #[must_use]
 pub fn fetcher_memory(limits: &FetchLimits, commitments_per_block: usize) -> FetcherMemory {
-    let by_root_answers = limits.max_jobs.saturating_mul(MAX_ANSWER_BYTES);
+    let answers = limits.max_jobs.saturating_add(MAX_LATE_CHECKS);
+    let by_root_answers = answers.saturating_mul(MAX_ANSWER_BYTES);
     let per_block = 32 + 32 + 8 + commitments_per_block.saturating_mul(COMMITMENT_BYTES);
     let blocks = limits.max_blocks.saturating_mul(per_block);
     let total = by_root_answers
@@ -250,7 +263,7 @@ pub fn fetcher_memory(limits: &FetchLimits, commitments_per_block: usize) -> Fet
 /// The three parts of [`fetcher_memory`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetcherMemory {
-    /// [`FetchLimits::max_jobs`] answers of [`MAX_ANSWER_BYTES`].
+    /// [`FetchLimits::max_jobs`] answers of [`MAX_ANSWER_BYTES`], and 4 whose job ended.
     pub by_root_answers: usize,
     /// [`RETAINED_COLUMN_BYTES`].
     pub retained_columns: usize,
@@ -523,7 +536,7 @@ impl ColumnFetch {
     }
 
     /// Gossip brought `column`. [`GossipColumn::source`] `None` means the checks already passed.
-    /// A named source is checked before the column is stored: invalid KZG disconnects that peer
+    /// A named source is checked before the column is stored: a bad column disconnects that peer
     /// and the gossipsub verdict stays [`Verdict::Ignore`]. Never waits: past the queue, or past
     /// [`RETAINED_COLUMN_BYTES`], it is dropped. Early columns are dropped oldest first when this
     /// column needs their bytes. A second copy of a column already being written is dropped once
@@ -651,9 +664,10 @@ struct ColumnJob {
     /// Peers of this round.
     asked: usize,
     phase: Phase,
-    /// The request or the check in flight. Aborted when the job ends, so the task does not
-    /// keep its answer until the deadline.
+    /// The request or the check in flight.
     task: Option<AbortHandle>,
+    /// `task` is the check of an answer. It goes on when the job ends, and a request does not.
+    checks: bool,
 }
 
 /// The stored columns of a block. The check of an answer reads it too, to skip a column that gossip
@@ -714,7 +728,7 @@ enum Done {
     Answer(Root, u64, Option<Fetched>),
     /// The columns stored, for the attempt of this job, or `None` for a gossip column.
     Stored(Root, Option<u64>, Vec<ColumnIndex>, Option<StoreError>),
-    /// A gossip column failed KZG. Ask another peer unless a ByRoot request is already in flight.
+    /// A gossip column was bad. Ask another peer unless a ByRoot request is already in flight.
     BadGossip(Root),
 }
 
@@ -730,6 +744,8 @@ pub struct Fetcher<E, S, V> {
     blocks: HashMap<Root, Block>,
     early: EarlyColumns,
     tasks: JoinSet<Done>,
+    /// The checks whose job ended, the oldest first.
+    late: VecDeque<AbortHandle>,
     next_job: u64,
     results: watch::Sender<FetchResults>,
     statuses: watch::Sender<DaStatuses>,
@@ -770,6 +786,7 @@ where
             blocks: HashMap::new(),
             early: Arc::new(Mutex::new(VecDeque::new())),
             tasks: JoinSet::new(),
+            late: VecDeque::new(),
             next_job: 0,
             results: watch::channel(FetchResults::new()).0,
             statuses: watch::channel(DaStatuses::new()).0,
@@ -909,11 +926,24 @@ where
         });
     }
 
-    /// Drops the job and aborts its request or its check. A gossip write is not this task.
-    fn abort_job(block: &mut Block) {
-        if let Some(mut job) = block.job.take() {
-            if let Some(task) = job.task.take() {
-                task.abort();
+    /// Drops the job and aborts its request. The check of an answer goes on in `late`, where one more
+    /// than [`MAX_LATE_CHECKS`] aborts the oldest. A gossip write is not this task.
+    fn end_job(block: &mut Block, late: &mut VecDeque<AbortHandle>) {
+        let Some(job) = block.job.take() else {
+            return;
+        };
+        let Some(task) = job.task else {
+            return;
+        };
+        if !job.checks || task.is_finished() {
+            task.abort();
+            return;
+        }
+        late.retain(|task| !task.is_finished());
+        late.push_back(task);
+        if late.len() > MAX_LATE_CHECKS {
+            if let Some(oldest) = late.pop_front() {
+                oldest.abort();
             }
         }
     }
@@ -1110,7 +1140,7 @@ where
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
         };
-        Self::abort_job(block);
+        Self::end_job(block, &mut self.late);
         let until = block.due.max(Instant::now());
         block.again = None;
         block.job = Some(ColumnJob {
@@ -1121,6 +1151,7 @@ where
             asked: 0,
             phase: Phase::AwaitGossip(until),
             task: None,
+            checks: false,
         });
         self.next_job += 1;
         // Later rounds leave the result: the core tries an envelope again at each change.
@@ -1145,12 +1176,12 @@ where
         }
     }
 
-    /// Ends the job of `root` with `result` and aborts whatever it still has in flight. After
-    /// [`FetchResult::GaveUp`] the block waits for its next round.
+    /// Ends the job of `root` with `result`. After [`FetchResult::GaveUp`] the block waits for its
+    /// next round.
     fn finish(&mut self, root: Root, result: FetchResult) {
         let ended = self.blocks.get_mut(&root).map(|block| {
             tracing::debug!(%root, slot = block.slot, ?result, "a column fetch ended");
-            Self::abort_job(block);
+            Self::end_job(block, &mut self.late);
             match result {
                 FetchResult::Complete => {
                     block.close();
@@ -1287,6 +1318,7 @@ where
             match check::<E>(root, block_slot, &commitments, &open, &ssz) {
                 Ok(None) => Done::Stored(root, None, Vec::new(), None),
                 Err(why) => {
+                    source.invalid_kzg(peer.clone()).await;
                     on_bad(BadColumn {
                         peer,
                         block_root: root,
@@ -1294,7 +1326,7 @@ where
                         why,
                         gossip_verdict: Some(verdict),
                     });
-                    Done::Stored(root, None, Vec::new(), None)
+                    Done::BadGossip(root)
                 }
                 Ok(Some((index, cells))) => match verifier.verify_cells(cells, VERIFY_TIME).await {
                     KzgOutcome::Valid => {
@@ -1331,7 +1363,7 @@ where
         });
     }
 
-    /// Asks again after a gossip column failed KZG, unless the payload is not due yet or a
+    /// Asks again after a bad gossip column, unless the payload is not due yet or a
     /// ByRoot request is already in flight.
     fn ask_after_bad_gossip(&mut self, root: Root) {
         let waiting = self
@@ -1408,7 +1440,7 @@ where
             .collect::<Vec<_>>();
         for root in roots {
             if let Some(block) = self.blocks.get_mut(&root) {
-                Self::abort_job(block);
+                Self::end_job(block, &mut self.late);
                 block.close();
             }
             self.results
@@ -1465,6 +1497,7 @@ where
             return;
         }
         job.phase = Phase::ByRoot;
+        job.checks = false;
         let left = job.deadline.saturating_duration_since(Instant::now());
         let (id, exclude) = (job.id, block.tried.iter().cloned().collect());
         let (source, time) = (Arc::clone(&self.source), self.limits.request_time.min(left));
@@ -1508,6 +1541,7 @@ where
         };
         job.attempts += 1;
         job.asked += 1;
+        job.checks = true;
         if block.tried.len() >= MAX_TRIED {
             block.tried.pop_front();
         }
@@ -1523,14 +1557,12 @@ where
         let task = self.tasks.spawn(async move {
             let mut valid = Vec::new();
             for ssz in columns {
-                if Instant::now() >= deadline {
-                    break;
-                }
                 let open = have.missing(&wanted);
                 let (index, cells) = match check::<E>(root, slot, &commitments, &open, &ssz) {
                     Ok(None) => continue,
                     Ok(Some(checked)) => checked,
                     Err(why) => {
+                        source.invalid_kzg(peer.clone()).await;
                         on_bad(BadColumn {
                             peer: peer.clone(),
                             block_root: root,
@@ -1558,8 +1590,16 @@ where
                     }
                     KzgOutcome::NoVerdict(why) => {
                         tracing::warn!(index, why, "no KZG verdict for a column");
+                        if Instant::now() >= deadline {
+                            break;
+                        }
                     }
                 }
+            }
+            let columns: Vec<_> = valid.iter().map(|(index, _)| *index).collect();
+            if !columns.is_empty() {
+                let confirm = source.confirm(peer, root, columns);
+                let _ = tokio::time::timeout(CONFIRM_TIME, confirm).await;
             }
             write(store, slot, root, Some(id), place, valid, hold).await
         });
@@ -1593,7 +1633,7 @@ where
                 job.attempts = job.attempts.saturating_sub(1);
             }
             if pruned {
-                Self::abort_job(block);
+                Self::end_job(block, &mut self.late);
                 block.close();
             } else if let Some(e) = &error {
                 tracing::warn!(%root, error = %e, "the columns of a block are not stored");
@@ -1870,7 +1910,7 @@ mod tests {
         let mem = fetcher_memory(&FetchLimits::default(), 21);
         assert_eq!(
             mem.by_root_answers,
-            FetchLimits::default().max_jobs * MAX_ANSWER_BYTES
+            (FetchLimits::default().max_jobs + super::MAX_LATE_CHECKS) * MAX_ANSWER_BYTES
         );
         assert_eq!(mem.retained_columns, RETAINED_COLUMN_BYTES);
         assert_eq!(

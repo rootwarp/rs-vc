@@ -560,4 +560,22 @@ async fn a_malformed_request_is_a_contract_violation() {
         assert_eq!(code, ErrorCode::ContractViolation, "{status}");
     }
     assert!(peer.columns_requests().is_empty());
+
+    let good = pb::ConfirmDataColumnsRequest {
+        peer: Some(ethswarm_proto::common::PeerId {
+            id: peer.id.to_base58(),
+        }),
+        ids: node.request(&[(GLOAS_ROOT, &[1])]).ids,
+    };
+    let mut no_peer = good.clone();
+    no_peer.peer = None;
+    let mut past_the_last = good.clone();
+    past_the_last.ids[0].columns = vec![128];
+    let mut client = node.client.clone();
+    client.confirm_data_columns(good).await.unwrap();
+    for request in [no_peer, past_the_last] {
+        let status = client.confirm_data_columns(request).await.unwrap_err();
+        let code = ipc::ContractError::from_status(&status).code();
+        assert_eq!(code, ErrorCode::ContractViolation, "{status}");
+    }
 }
