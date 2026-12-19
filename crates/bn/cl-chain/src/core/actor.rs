@@ -172,7 +172,7 @@
 //! a block ticks the store too. A block after the slot of the store is IGNORE, and it can come again.
 //!
 //! The store never goes back. So the core does not follow a long step ahead of the system clock at
-//! once, because the step can be a mistake (`core/clock.rs`).
+//! once, or many short ones, because a step can be a mistake (`core/clock.rs`).
 //!
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes each answer of the sink at the start of each
@@ -4520,6 +4520,20 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus_types::Minimal;
+    use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
+    use testkit::anchor::load_anchor;
+
+    #[test]
+    fn the_clock_of_a_new_core_is_the_steady_one() {
+        let pinned = pinned_export().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let files = AnchorFiles::genesis(&pinned.export).unwrap();
+        files.write(dir.path()).unwrap();
+        let (state, block) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
+        let core = ChainCore::from_anchor(state, block, pinned.config.clone()).unwrap();
+        assert!(Arc::ptr_eq(&core.clock, &steady()));
+    }
     use crate::core::MAX_BLOCK_CHECKS_PER_PEER;
     use crate::testing::{gloas_block, Spec};
     use consensus_types::common::{SignedVoluntaryExit, VoluntaryExit};

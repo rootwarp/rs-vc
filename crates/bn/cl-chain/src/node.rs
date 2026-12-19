@@ -69,6 +69,7 @@
 //! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
 use crate::compiled_config::check_compiled_config;
+use crate::core::clock::steady;
 use crate::core::publish::Publisher;
 use crate::core::{queue, ChainCore, Progress, MAX_BLOCK_CHECKS_PER_PEER};
 use crate::da::custody::{Advertise, Custody, CustodyStore};
@@ -309,7 +310,7 @@ pub async fn serve<E: Preset>(
         .with_status(views.clone());
     let events = EventsServer::new(link.clone(), bus).stopping(stopped.clone());
     let env: Arc<dyn BlockStore> = env;
-    let status = ViewStatus::new(net, views.clone(), Arc::new(system_ms));
+    let status = ViewStatus::new(net, views.clone(), steady());
     let req_resp = ReqRespServer::without_columns(link.clone())
         .serving_status(Arc::new(status))
         .serving_blocks(Arc::clone(&env))

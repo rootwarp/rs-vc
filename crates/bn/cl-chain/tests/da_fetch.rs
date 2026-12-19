@@ -55,6 +55,15 @@ fn has(columns: impl Into<Vec<ColumnIndex>>) -> Act {
     Act::HasAfter(Duration::ZERO, columns.into())
 }
 
+/// What the mock does with `ConfirmDataColumns`.
+#[derive(Clone, Copy, Debug, Default)]
+enum Confirm {
+    #[default]
+    Takes,
+    Refuses,
+    Hangs,
+}
+
 #[derive(Clone, Debug)]
 struct Asked {
     peer: String,
@@ -70,6 +79,7 @@ struct MockP2p {
     peers: Arc<Mutex<Vec<(&'static str, Act)>>>,
     asked: Arc<Mutex<Vec<Asked>>>,
     busy_until: Arc<Mutex<Option<Instant>>>,
+    confirm: Arc<Mutex<Confirm>>,
     confirmed: Arc<Mutex<Vec<pb::ConfirmDataColumnsRequest>>>,
 }
 
@@ -101,7 +111,12 @@ macro_rules! mock_p2p {
                 &self,
                 request: Request<pb::ConfirmDataColumnsRequest>,
             ) -> Answer<pb::ConfirmDataColumnsResponse> {
-                self.confirmed.lock().unwrap().push(request.into_inner());
+                let confirm = *self.confirm.lock().unwrap();
+                match confirm {
+                    Confirm::Takes => self.confirmed.lock().unwrap().push(request.into_inner()),
+                    Confirm::Refuses => return Err(Status::permission_denied("a mock")),
+                    Confirm::Hangs => std::future::pending().await,
+                }
                 Ok(Response::new(pb::ConfirmDataColumnsResponse {}))
             }
             $(
@@ -278,6 +293,35 @@ async fn the_valid_columns_are_confirmed() {
     assert_eq!(*confirmed, [want]);
 }
 
+/// Each column that a peer was asked for is confirmed, also if gossip was faster.
+#[tokio::test(start_paused = true)]
+async fn a_column_that_gossip_brought_first_is_confirmed_too() {
+    let slow = Act::HasAfter(Duration::from_secs(3), CUSTODY.into());
+    let node = Node::new(vec![("a", slow)]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(GOSSIP_WAIT + Duration::from_secs(1)).await;
+    node.gossip(1, CUSTODY[0]);
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let confirmed = node.confirmed.lock().unwrap();
+    let columns: Vec<_> = confirmed.iter().map(|c| &c.ids[0].columns[..]).collect();
+    assert_eq!(columns, [CUSTODY]);
+}
+
+/// The block is complete at once when cl-p2p does not take the confirmation, or does not answer it.
+#[tokio::test(start_paused = true)]
+async fn the_columns_are_stored_without_a_confirmation() {
+    for confirm in [Confirm::Refuses, Confirm::Hangs] {
+        let node = Node::new(vec![("a", has(CUSTODY))]).await;
+        *node.confirm.lock().unwrap() = confirm;
+        node.fetch.committed(block(1));
+        assert_eq!(node.result(1).await, FetchResult::Complete);
+        let took = node.start.elapsed();
+        let limit = GOSSIP_WAIT + Duration::from_millis(500);
+        assert!(took < limit, "{confirm:?}: {took:?}");
+    }
+}
+
 /// The wait after the first round.
 const ROUND_WAIT: Duration = Duration::from_secs(1);
 
@@ -286,6 +330,7 @@ struct Node {
     peers: Arc<Mutex<Vec<(&'static str, Act)>>>,
     asked: Arc<Mutex<Vec<Asked>>>,
     busy_until: Arc<Mutex<Option<Instant>>>,
+    confirm: Arc<Mutex<Confirm>>,
     confirmed: Arc<Mutex<Vec<pb::ConfirmDataColumnsRequest>>>,
     kzg: Arc<FakeKzg>,
     bad: Arc<Mutex<Vec<BadColumn>>>,
@@ -323,8 +368,10 @@ impl Node {
             peers: Arc::new(Mutex::new(peers)),
             asked: Arc::default(),
             busy_until: Arc::default(),
+            confirm: Arc::default(),
             confirmed: Arc::default(),
         };
+        let confirm = Arc::clone(&p2p.confirm);
         let confirmed = Arc::clone(&p2p.confirmed);
         let (asked, busy_until) = (Arc::clone(&p2p.asked), Arc::clone(&p2p.busy_until));
         let peers = Arc::clone(&p2p.peers);
@@ -357,6 +404,7 @@ impl Node {
             peers,
             asked,
             busy_until,
+            confirm,
             confirmed,
             kzg,
             bad,

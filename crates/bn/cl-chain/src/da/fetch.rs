@@ -56,7 +56,7 @@
 //! with no [`GossipColumn::source`] passed all of it already ([`ColumnFetch::gossip`]). A column
 //! that names its publisher is checked here, and a bad one disconnects that peer. The gossipsub
 //! verdict stays [`Verdict::Ignore`]. It counts during a request too: the next request leaves it
-//! out, a copy from the peer is dropped, and the last one ends the job at once.
+//! out, and the last one ends the job at once. A copy from the peer is checked too, but not stored.
 //!
 //! # The result
 //!
@@ -114,7 +114,9 @@
 //!
 //! cl-p2p picks the next peer by what each one sent. It counts a column only once the fetcher says
 //! that it is valid ([`ColumnSource::confirm`]). So an answer that came is checked to its end, also
-//! when its job ended, and its valid columns are stored.
+//! when its job ended, and its valid columns are stored. Each column that was asked for is checked,
+//! also one that gossip brought in the meantime, so a peer that sent it does not miss it. The fetcher
+//! stores the columns while it tells cl-p2p of them: a cl-p2p that is slow does not hold the block back.
 //!
 //! # Memory
 //!
@@ -765,7 +767,7 @@ impl Block {
 /// What a task of the fetcher brings back for a block.
 enum Done {
     /// The answer to the request of this job; `None` if cl-p2p itself was silent.
-    Answer(Root, u64, Option<Fetched>),
+    Answer(Root, u64, BTreeSet<ColumnIndex>, Option<Fetched>),
     /// The columns stored, for the attempt of this job, or `None` for a gossip column.
     Stored(Root, Option<u64>, Vec<ColumnIndex>, Option<StoreError>),
     /// A gossip column was bad. Ask another peer unless a ByRoot request is already in flight.
@@ -907,7 +909,9 @@ where
                 },
                 Some(done) = self.tasks.join_next() => {
                     match done {
-                        Ok(Done::Answer(root, job, answer)) => self.on_answer(root, job, answer),
+                        Ok(Done::Answer(root, job, asked, answer)) => {
+                            self.on_answer(root, job, asked, answer);
+                        }
                         Ok(Done::Stored(root, job, new, e)) => self.on_stored(root, job, &new, e),
                         Ok(Done::BadGossip(root)) => self.ask_after_bad_gossip(root),
                         Err(e) if e.is_cancelled() => {}
@@ -1578,14 +1582,21 @@ where
         let (id, exclude) = (job.id, block.tried.iter().cloned().collect());
         let (source, time) = (Arc::clone(&self.source), self.limits.request_time.min(left));
         let task = self.tasks.spawn(async move {
-            let request = source.by_root(root, missing, exclude, time);
+            let request = source.by_root(root, missing.clone(), exclude, time);
             let answer = tokio::time::timeout(time + ANSWER_GRACE, request).await;
-            Done::Answer(root, id, answer.ok())
+            Done::Answer(root, id, missing, answer.ok())
         });
         self.arm(root, task);
     }
 
-    fn on_answer(&mut self, root: Root, id: u64, answer: Option<Fetched>) {
+    /// `answer` is the one to the request for the columns `asked`.
+    fn on_answer(
+        &mut self,
+        root: Root,
+        id: u64,
+        asked: BTreeSet<ColumnIndex>,
+        answer: Option<Fetched>,
+    ) {
         let place = self.place(root);
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
@@ -1623,7 +1634,7 @@ where
         }
         block.tried.push_back(peer.clone());
         let (slot, deadline) = (block.slot, job.deadline);
-        let (mut wanted, have) = (job.wanted.clone(), block.have.clone());
+        let (mut open, have) = (asked, block.have.clone());
         let commitments = Arc::clone(&block.commitments);
         let (verifier, store) = (Arc::clone(&self.verifier), Arc::clone(&self.store));
         let source = Arc::clone(&self.source);
@@ -1633,7 +1644,6 @@ where
         let task = self.tasks.spawn(async move {
             let mut valid = Vec::new();
             for ssz in columns {
-                let open = have.missing(&wanted);
                 let (index, cells) = match check::<E>(root, slot, &commitments, &open, &ssz) {
                     Ok(None) => continue,
                     Ok(Some(checked)) => checked,
@@ -1651,7 +1661,7 @@ where
                 };
                 match verifier.verify_cells(cells, VERIFY_TIME).await {
                     KzgOutcome::Valid => {
-                        wanted.remove(&index);
+                        open.remove(&index);
                         valid.push((index, ssz));
                     }
                     KzgOutcome::Invalid => {
@@ -1672,11 +1682,16 @@ where
                     }
                 }
             }
-            let columns: Vec<_> = valid.iter().map(|(index, _)| *index).collect();
+            let columns: BTreeSet<_> = valid.iter().map(|(index, _)| *index).collect();
+            let new = have.missing(&columns);
             if !columns.is_empty() {
-                let confirm = source.confirm(peer, root, columns);
-                let _ = tokio::time::timeout(CONFIRM_TIME, confirm).await;
+                // The write does not wait for cl-p2p.
+                tokio::spawn(async move {
+                    let confirm = source.confirm(peer, root, columns.into_iter().collect());
+                    let _ = tokio::time::timeout(CONFIRM_TIME, confirm).await;
+                });
             }
+            valid.retain(|(index, _)| new.contains(index));
             write(store, slot, root, Some(id), place, valid, hold).await
         });
         self.arm(root, task);

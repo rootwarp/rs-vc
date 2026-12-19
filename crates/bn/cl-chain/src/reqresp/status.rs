@@ -1,7 +1,8 @@
 //! `ReqRespService/GetStatus` of node mode: our Status v2 (`fulu/p2p-interface.md`) from the
 //! [`ChainView`](crate::core::publish::ChainView) that the chain core published last.
 //!
-//! - `fork_digest`: of the wall-clock epoch, BPO epochs included, as in probe mode.
+//! - `fork_digest`: of the epoch at the clock of the core (`core/clock.rs`), BPO epochs included, as in
+//!   probe mode.
 //! - `finalized`: the finalized checkpoint of fork choice. At epoch 0 the root is zero: "this defaults
 //!   to `Root(b'\x00' * 32)` for the genesis finalized checkpoint" (`phase0/p2p-interface.md`, Status).
 //!   Fork choice has the root of the genesis block there. A peer that gets that one sees another chain.

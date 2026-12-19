@@ -4128,6 +4128,37 @@ mod tests {
         assert!(control.column_pool.left() > left);
     }
 
+    /// The first request goes to the peer that claims the most columns. One after it goes to any peer
+    /// that nothing is known of.
+    #[test]
+    fn a_claim_decides_only_the_first_peer_asked() {
+        let peers: [PeerId; 4] = std::array::from_fn(|_| PeerId::random());
+        let caps = consensus_types::caps::NetworkCaps::from_blob_schedule(21, &[]);
+        let contexts = Arc::new(testkit::context_table().with_network_caps(caps));
+        let ask = |again: bool| {
+            let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+            cfg.contexts = Arc::clone(&contexts);
+            let (mut control, ..) = control_with(cfg, 0);
+            for (i, peer) in peers.iter().enumerate() {
+                connection(&mut control, *peer, i, true);
+                control.judge(*peer, testkit::status(), StatusVia::Response);
+                let claim = if i == 0 { vec![3, 4] } else { vec![3] };
+                control.peers.get_mut(peer).unwrap().custody = Some(claim);
+            }
+            let root = consensus_types::primitives::Root::repeat_byte(1);
+            let ask = ColumnsAsk {
+                exclude: again.then(PeerId::random).into_iter().collect(),
+                wanted: [(root, [3, 4].into())].into(),
+                ..Default::default()
+            };
+            control.ask_columns(&ask).expect("a peer is asked").peer
+        };
+        for (again, want) in [(false, &peers[..1]), (true, &peers[..])] {
+            let asked: HashSet<_> = (0..64).map(|_| ask(again)).collect();
+            assert_eq!(asked, want.iter().copied().collect());
+        }
+    }
+
     /// An answer counts for its peer once cl-chain confirms its columns, and as empty if its caller
     /// left. A disconnect for a bad column takes the standing back.
     #[test]

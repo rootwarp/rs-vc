@@ -6,7 +6,7 @@
 
 pub mod actor;
 pub mod advance;
-mod clock;
+pub(crate) mod clock;
 mod committees;
 mod envelope;
 mod gossip;

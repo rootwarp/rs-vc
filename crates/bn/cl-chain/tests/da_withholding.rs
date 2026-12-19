@@ -261,11 +261,21 @@ fn blob_block(f: &Fixture, n: u8, graffiti: u8) -> (Block, State) {
 }
 
 fn execution_payload_gossip(slot: u64, ssz: Vec<u8>) -> pb::GossipMessage {
+    let payload_type = PayloadType::SignedExecutionPayloadEnvelope;
+    gossip(pb::Topic::ExecutionPayload, payload_type, slot, ssz)
+}
+
+fn gossip(
+    topic: pb::Topic,
+    payload_type: PayloadType,
+    slot: u64,
+    ssz: Vec<u8>,
+) -> pb::GossipMessage {
     pb::GossipMessage {
-        topic: pb::Topic::ExecutionPayload as i32,
+        topic: topic as i32,
         payload: Some(ethswarm_proto::common::Envelope {
             slot,
-            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            payload_type: payload_type as i32,
             ssz,
             ..Default::default()
         }),
@@ -404,10 +414,10 @@ async fn parked_envelope() -> Scene {
 }
 
 /// The core tells the fetch of a block that it does not know: the new head, and the parent whose
-/// payload a block needs.
+/// payload a block of an import or of gossip needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_core_tells_the_fetch_of_the_head_and_of_a_needed_parent() {
-    for is_head in [true, false] {
+    for (is_head, by_gossip) in [(true, false), (false, false), (false, true)] {
         let f = fixture();
         let (block, post) = blob_block(&f, 0xb2, 1);
         let child = full_child(&f, &block, &post, 0xb3).0;
@@ -433,6 +443,20 @@ async fn the_core_tells_the_fetch_of_the_head_and_of_a_needed_parent() {
             let core = commit_all(core, &[&block], &verify).await;
             let core = core.with_column_fetch(fetch.clone());
             assert!(!known(), "the head does not change");
+            if by_gossip {
+                let (sender, queue) = cl_chain::core::queue::<Minimal>(QUEUE);
+                let dispatch = Dispatch::new(sender, Arc::clone(&verify), *config.fork_schedule());
+                let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+                let (topic, kind) = (pb::Topic::BeaconBlock, PayloadType::SignedBeaconBlock);
+                let message = gossip(topic, kind, child.message.slot, child.as_ssz_bytes());
+                let (wire, why) = dispatch.verdict(message).await;
+                assert_eq!(wire, Wire::Ignore, "{why}");
+                until_status(&fetch, block_root, DaStatus::Unavailable).await;
+                drop(dispatch);
+                let ended = tokio::task::spawn_blocking(move || writer.join().map(drop));
+                assert!(ended.await.unwrap().is_ok(), "the core panicked");
+                continue;
+            }
             let (outcome, _) = step(core, block_item(&child), &verify).await;
             let needs = Outcome::ParentPayloadUnverified {
                 parent_root: block_root,

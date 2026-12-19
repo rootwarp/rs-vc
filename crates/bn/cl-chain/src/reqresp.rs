@@ -137,6 +137,7 @@
 //! rule 4). Each read stops at [`READ_DEADLINE`], so a read whose caller gave up does not run
 //! on. Error details stay in the log: the stream carries a fixed message per code.
 
+use crate::core::clock::steady_ms;
 use crate::core::publish::ChainViews;
 use crate::gossip::server::{stopped, stopping};
 use crate::persist::durable::PayloadStatus;
@@ -164,7 +165,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
@@ -664,7 +665,8 @@ pub fn columns_by_root(
     Ok(served)
 }
 
-/// The wall clock's view of the chain, for the serve range and the context digests.
+/// The view of the chain at the clock of the core (`core/clock.rs`), for the serve range and the
+/// context digests.
 pub trait ServeClock: Send + Sync + 'static {
     /// `data_column_serve_range` now, as inclusive slots; `None` before Fulu or genesis.
     fn serve_range(&self) -> Option<(Slot, Slot)>;
@@ -673,7 +675,7 @@ pub trait ServeClock: Send + Sync + 'static {
     fn fork_digest(&self, slot: Slot) -> Option<[u8; 4]>;
 }
 
-/// [`ServeClock`] from the system clock and the pinned network.
+/// [`ServeClock`] from the clock of the core and the pinned network.
 #[derive(Debug, Clone)]
 pub struct WallClock {
     chain: ProbeChain,
@@ -719,16 +721,9 @@ impl WallClock {
     }
 }
 
-/// Unix milliseconds now.
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis())
-}
-
 impl ServeClock for WallClock {
     fn serve_range(&self) -> Option<(Slot, Slot)> {
-        self.serve_range_at(now_ms())
+        self.serve_range_at(steady_ms())
     }
 
     fn fork_digest(&self, slot: Slot) -> Option<[u8; 4]> {
@@ -984,7 +979,7 @@ pub trait ChainStatus: Send + Sync + 'static {
 impl<A: ReferenceApi + 'static> ChainStatus for StatusProvider<A> {
     /// At once: the provider never waits on the reference API (see [`crate::probe`]).
     fn status(&self) -> StatusLookup<'_> {
-        let status = StatusProvider::status(self, now_ms()).map_err(Status::from);
+        let status = StatusProvider::status(self, steady_ms()).map_err(Status::from);
         Box::pin(std::future::ready(status))
     }
 }

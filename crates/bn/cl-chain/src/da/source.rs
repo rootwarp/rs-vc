@@ -9,10 +9,13 @@ use pb::network_service_client::NetworkServiceClient;
 use pb::response_chunk::Result as Item;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tonic::body::Body as Request;
 use tonic::client::GrpcService;
 use tonic::codegen::{Body, Bytes, StdError};
+use tonic::{Code, Status};
 
 /// What one request brought.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,11 +58,59 @@ pub trait ColumnSource: Send + Sync {
     }
 }
 
-/// The client of `NetworkService/RequestDataColumnsByRoot`.
+/// The client of `NetworkService/RequestDataColumnsByRoot`, and of the two calls that say what its
+/// answer was.
 #[derive(Debug, Clone)]
 pub struct P2pColumns<T> {
     client: NetworkServiceClient<T>,
     link: Link,
+    confirm: Arc<Grant>,
+    disconnect: Arc<Grant>,
+}
+
+/// A method that cl-p2p can refuse to us, because its config or its build is older.
+#[derive(Debug)]
+struct Grant {
+    method: &'static str,
+    /// What does not work without it.
+    without: &'static str,
+    /// The last call was refused, and the log says so.
+    refused: AtomicBool,
+}
+
+impl Grant {
+    fn new(method: &'static str, without: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            method,
+            without,
+            refused: AtomicBool::new(false),
+        })
+    }
+
+    /// Logs a call that failed. The first one that is refused is a warning.
+    fn note<R>(&self, done: Result<R, Status>) {
+        if let Some(warning) = self.warning(done.as_ref().err()) {
+            tracing::warn!("{warning}");
+        } else if let Err(error) = done {
+            tracing::debug!(%error, method = self.method, "a call to cl-p2p failed");
+        }
+    }
+
+    /// What the operator must do, if `error` is the first refusal since a call that cl-p2p took.
+    fn warning(&self, error: Option<&Status>) -> Option<String> {
+        let Some(error) = error else {
+            self.refused.store(false, Ordering::Relaxed);
+            return None;
+        };
+        let refused = matches!(error.code(), Code::PermissionDenied | Code::Unimplemented);
+        if !refused || self.refused.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        let (method, without, why) = (self.method, self.without, error.message());
+        Some(format!(
+            "{without}, give {method} to cl-chain in the [methods] of cl-p2p: {why}"
+        ))
+    }
 }
 
 impl<T> P2pColumns<T>
@@ -73,6 +124,14 @@ where
         Self {
             client: NetworkServiceClient::new(transport),
             link,
+            confirm: Grant::new(
+                "ConfirmDataColumns",
+                "cl-p2p does not learn which peers send valid columns",
+            ),
+            disconnect: Grant::new(
+                "DisconnectPeer",
+                "cl-p2p keeps the peers that send bad columns",
+            ),
         }
     }
 }
@@ -151,9 +210,8 @@ where
             }],
         };
         let mut client = self.client.clone();
-        if let Err(error) = client.confirm_data_columns(request).await {
-            tracing::debug!(%error, "ConfirmDataColumns failed");
-        }
+        self.confirm
+            .note(client.confirm_data_columns(request).await);
     }
 
     async fn invalid_kzg(&self, peer: String) {
@@ -162,8 +220,30 @@ where
             reason: pb::DisconnectReason::InvalidKzg as i32,
         };
         let mut client = self.client.clone();
-        if let Err(error) = client.disconnect_peer(request).await {
-            tracing::debug!(%error, "DisconnectPeer failed");
+        self.disconnect.note(client.disconnect_peer(request).await);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The log names the method and the table of the config, once until cl-p2p takes a call.
+    #[test]
+    fn a_refused_call_is_a_warning_once() {
+        for code in [Code::PermissionDenied, Code::Unimplemented] {
+            let grant = Grant::new("ConfirmDataColumns", "nothing works");
+            let refused = Status::new(code, "no");
+            let away = Status::unavailable("away");
+            assert_eq!(grant.warning(Some(&away)), None);
+            for _ in 0..2 {
+                let warning = grant.warning(Some(&refused)).unwrap();
+                assert!(warning.contains("ConfirmDataColumns"), "{warning}");
+                assert!(warning.contains("[methods]"), "{warning}");
+                assert_eq!(grant.warning(Some(&refused)), None);
+                assert_eq!(grant.warning(Some(&away)), None);
+                assert_eq!(grant.warning(None), None);
+            }
         }
     }
 }
