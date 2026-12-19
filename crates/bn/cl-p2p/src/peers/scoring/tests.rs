@@ -5,10 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use crate::behaviour::ConnectionCaps;
+use crate::behaviour::{Behaviour, ConnectionCaps};
 use crate::gossip::config::MAX_TOPICS;
 use crate::gossip::config::{message_id, topic_hash, GossipConfig, WireTransform};
 use crate::gossip::{capture_tap, GossipError, IgnoreAllEvent, TopicList, TopicSet};
+use crate::rpc::metrics::RpcMetrics;
 use crate::service::digests::{tests as devnet, DigestTopics};
 use cl_chain::probe::service::Subscriptions;
 use consensus_types::caps::NetworkCaps;
@@ -114,7 +115,7 @@ fn scored_config(digest: ForkDigest) -> GossipConfig {
 }
 
 /// The gossip configuration of a node with `slots_per_epoch` slots of one second.
-fn fast_config(slots_per_epoch: u64, config: &ScoreThresholds) -> GossipConfig {
+pub(crate) fn fast_config(slots_per_epoch: u64, config: &ScoreThresholds) -> GossipConfig {
     let mut cfg = GossipConfig::new(vec![topic()], caps(), Duration::from_secs(60));
     cfg.heartbeat_interval = HEARTBEAT;
     cfg.heartbeat_initial_delay = HEARTBEAT;
@@ -135,7 +136,7 @@ fn swarm<B: NetworkBehaviour>(key: Keypair, behaviour: B) -> Swarm<B> {
 
 /// A forwarding gossipsub peer on the topics `joined`, which can decode `topics`. One that `signs` names itself in each message it
 /// publishes, which StrictNoSign makes an invalid message.
-fn peer(key: Keypair, topics: &TopicSet, joined: &[GossipTopic], signs: bool) -> Peer {
+pub(crate) fn peer(key: Keypair, topics: &TopicSet, joined: &[GossipTopic], signs: bool) -> Peer {
     let (mode, author) = if signs {
         let author = MessageAuthenticity::Signed(key.clone());
         (gossipsub::ValidationMode::None, author)
@@ -157,6 +158,62 @@ fn peer(key: Keypair, topics: &TopicSet, joined: &[GossipTopic], signs: bool) ->
         behaviour.subscribe(&ident_of(topic)).unwrap();
     }
     swarm(key, behaviour)
+}
+
+/// Our node with its req/resp, which has no Status, and the gossipsub of `cfg`.
+pub(crate) fn node(cfg: &GossipConfig) -> (Swarm<Behaviour>, RpcMetrics) {
+    let mut registry = Registry::default();
+    let config = crate::testkit::control_config(None);
+    let (control, metrics) = crate::testkit::control(&mut registry, config);
+    let gossip = IgnoreAll::new(cfg, &mut registry).unwrap();
+    let key = Keypair::generate_secp256k1();
+    let behaviour = Behaviour::new(key.public(), "ethswarm/test".to_owned(), control);
+    (swarm(key, behaviour.with_gossip(gossip)), metrics)
+}
+
+/// The address that `node` listens on from now.
+pub(crate) async fn listen(node: &mut Swarm<Behaviour>) -> Multiaddr {
+    node.listen_on("/memory/0".parse().unwrap()).unwrap();
+    loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = node.select_next_some().await {
+            return address;
+        }
+    }
+}
+
+/// The peers whose topics a gossipsub behaviour knows.
+pub(crate) trait Knows {
+    fn knows(&self, peer: &PeerId) -> bool;
+}
+
+impl Knows for gossipsub::Behaviour<WireTransform> {
+    fn knows(&self, peer: &PeerId) -> bool {
+        self.all_peers()
+            .any(|(p, topics)| p == peer && !topics.is_empty())
+    }
+}
+
+impl Knows for Behaviour {
+    fn knows(&self, peer: &PeerId) -> bool {
+        let gossip = self.gossipsub.as_ref().unwrap().gossipsub();
+        gossip
+            .all_peers()
+            .any(|(p, topics)| p == peer && !topics.is_empty())
+    }
+}
+
+/// Drives `node` and `peer`, which dials it, until each one knows the topics of the other.
+pub(crate) async fn join<B: NetworkBehaviour + Knows>(
+    node: &mut Swarm<Behaviour>,
+    peer: &mut Swarm<B>,
+) {
+    let (ours, theirs) = (*node.local_peer_id(), *peer.local_peer_id());
+    while !(node.behaviour().knows(&theirs) && peer.behaviour().knows(&ours)) {
+        tokio::select! {
+            _ = node.select_next_some() => {}
+            _ = peer.select_next_some() => {}
+        }
+    }
 }
 
 /// Our node and its three peers.

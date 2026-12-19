@@ -512,14 +512,32 @@ What else moves a score:
   not a penalty, because a syncing peer meets that in normal use.
 
 `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh peers' scores at each heartbeat,
-one per topic, with the thresholds as bounds and no peer label.
+one per topic, with the thresholds as bounds and no peer label. `p2p_score_threshold{threshold}`
+gives each active threshold, and the start logs them in one `peer score thresholds` line.
+
+### Graylisted peers
+
+The service reads the score of each connected peer at each heartbeat interval of gossipsub, 700 ms
+(`peers::manager::GraylistWatch`). A peer below the graylist threshold gets Goodbye 3 and is banned
+([Bans](#bans)). One that already had another Goodbye from us is banned too. The connection closes
+when the peer answers. If it did not answer by the next heartbeat, cl-p2p closes the connection. So
+the close starts at most two heartbeats, 1.4 s, after the crossing. The limit of 2 disconnects a
+second does not apply. As with `DisconnectPeer`, the last peer a column request can still ask is
+left connected, until there is another one.
+
+A static peer stays connected while it is graylisted, and cl-p2p logs one warning. gossipsub ignores
+its RPCs until the score has decayed, and that happens only while the peer is connected.
+
+A peer between the publish and the graylist threshold stays connected, and gossipsub sends it none
+of our own messages.
 
 ### Bans
 
-A peer that a fatal `ReportPeer` or a `DisconnectPeer` cut off is banned for 1 h \[est\]
-(`peers::bans`), by its peer ID: cl-p2p does not dial it, and closes a connection from it after the
-Noise handshake. Its address is only recorded, because peers can share one. Static peers are never
-banned. A disconnect that sent no Goodbye, and a graylisted score, ban nobody.
+A peer that a fatal `ReportPeer` or a `DisconnectPeer` cut off, or whose score is graylisted, is
+banned for 1 h \[est\] (`peers::bans`), by its peer ID: cl-p2p does not dial it, and closes a
+connection from it after the Noise handshake. Its address is only recorded, because peers can share
+one. Static peers are never banned: the two calls only cut them off. A disconnect that sent no
+Goodbye bans nobody.
 
 The list has at most 1,024 peers. One more takes the place of the ban that ends first in the IPv4
 /24 or IPv6 /48 with the most bans, so one subnet can push out only its own bans. An attacker with

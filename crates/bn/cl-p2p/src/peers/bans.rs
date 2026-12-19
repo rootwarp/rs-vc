@@ -2,8 +2,9 @@
 //! keeps them across a restart.
 //!
 //! - **Who is banned**: a connected peer that cl-chain or cl-sync cut off, with the fatal
-//!   `ReportPeer` or with `DisconnectPeer` `INVALID_KZG`, for [`BAN_DURATION`]. A static peer is
-//!   the operator's choice and is never banned.
+//!   `ReportPeer` or with `DisconnectPeer` `INVALID_KZG`, and a peer whose score is graylisted
+//!   ([`crate::peers::manager::GraylistWatch`]), for [`BAN_DURATION`]. A static peer is the
+//!   operator's choice and is never banned.
 //! - **What a ban does**: [`Bans`] is a [`NetworkBehaviour`] that denies each dial to the peer
 //!   and each connection from it. The peer ID of an inbound connection is known only after the
 //!   handshake, so that is when the connection is refused. A ban does not close the connection
@@ -64,7 +65,7 @@ pub struct Ban {
     pub ip: Option<IpAddr>,
     /// When the ban ends.
     pub until: Instant,
-    /// Why: `invalid_kzg`, or the reason of the report.
+    /// Why: `invalid_kzg`, `graylisted`, or the reason of the report.
     pub reason: String,
 }
 
@@ -123,7 +124,7 @@ impl Bans {
     /// Holds `ban`, and drops the bans that ended, this one too if it did.
     fn insert(&mut self, ban: Ban) -> bool {
         let (peer, now) = (ban.peer, Instant::now());
-        if self.exempt.contains(&peer) {
+        if self.is_exempt(&peer) {
             return false;
         }
         self.bans.insert(peer, ban);
@@ -147,6 +148,12 @@ impl Bans {
         others
             .min_by_key(|ban| (Reverse(held[&subnet(ban)]), ban.until, ban.peer))
             .map(|ban| ban.peer)
+    }
+
+    /// Whether `peer` is a static peer, which is never banned.
+    #[must_use]
+    pub fn is_exempt(&self, peer: &PeerId) -> bool {
+        self.exempt.contains(peer)
     }
 
     /// Whether `peer` is banned now.

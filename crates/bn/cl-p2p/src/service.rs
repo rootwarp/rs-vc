@@ -37,9 +37,11 @@
 //!   which cl-chain stores its custody columns. Every message is reported IGNORE before that,
 //!   so cl-chain's verdicts change nothing.
 //! - **The bans** ([`crate::peers::bans`], [`bans`]): a peer that a fatal `ReportPeer` or
-//!   `DisconnectPeer` cuts off is banned for an hour. The list is in `state_dir`, replaced at
-//!   each change before the call is answered. The start reads it before the swarm is built, so
-//!   the bans hold from the first dial and the first accept. cl-discv5 gets the list too.
+//!   `DisconnectPeer` cuts off, or whose score is graylisted
+//!   ([`crate::peers::manager::GraylistWatch`]), is banned for an hour. The list is in
+//!   `state_dir`, replaced at each change, before a call that caused it is answered. The start
+//!   reads it before the swarm is built, so the bans hold from the first dial and the first
+//!   accept. cl-discv5 gets the list too.
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction,transport}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
@@ -81,7 +83,7 @@ pub mod validate;
 use crate::behaviour::{log_identify, SpecBehaviour, SpecBehaviourEvent};
 use crate::custody::CustodySubscriptions;
 use crate::peers::bans::{Ban, BanFile};
-use crate::peers::manager::GoodbyeLedger;
+use crate::peers::manager::{CutOff, GoodbyeLedger, GraylistWatch, GRAYLISTED};
 use crate::rpc::blocks::BlockSource;
 use crate::rpc::blocks_ipc::IpcBlocks;
 use crate::rpc::by_root::node_id_of;
@@ -637,6 +639,7 @@ pub async fn serve<E: EthSpec>(
     let (network, calls) = network::NetworkServer::new(link);
     let (network, node_calls) = network.with_node_calls();
     let owner = Owner {
+        graylist: GraylistWatch::new(&swarm),
         swarm,
         calls,
         node_calls,
@@ -841,6 +844,8 @@ async fn read_subscriptions(
 /// The owner of the swarm: it drives it and keeps what it learns (see the module docs).
 pub struct Owner<E: EthSpec> {
     swarm: Swarm<SpecBehaviour<E>>,
+    /// Cuts off the graylisted peers of [`Self::swarm`].
+    graylist: GraylistWatch,
     /// The column requests that callers of `ethswarm.p2p.v1` want sent.
     calls: mpsc::Receiver<network::OutboundCall<E>>,
     /// The reads of cl-api.
@@ -919,6 +924,7 @@ impl<E: EthSpec> Owner<E> {
                     }
                     self.tell_attnets(&body);
                 }
+                () = self.graylist.due() => self.cut_graylisted(),
                 _ = dials.tick() => {
                     self.feed.flush();
                     if let Err(e) = self.follow_digests() {
@@ -978,6 +984,21 @@ impl<E: EthSpec> Owner<E> {
         tracing::warn!(%peer, ip = ?fault.ip, reason = ?fault.reason, "peer banned");
         if let Err(e) = self.faulted.try_send(fault) {
             e.into_inner().settle();
+        }
+    }
+
+    /// Cuts off and bans the graylisted peers ([`GraylistWatch::check`]). The list goes out once
+    /// for all of them, because a check can ban each peer that we have.
+    fn cut_graylisted(&mut self) {
+        let cut = self.graylist.check(&mut self.swarm);
+        if cut.is_empty() {
+            return;
+        }
+        self.banned
+            .send_replace(self.swarm.behaviour().bans.active());
+        for CutOff { peer, ip } in cut {
+            self.dialer.forget(&peer);
+            tracing::warn!(%peer, ?ip, reason = GRAYLISTED, "peer banned");
         }
     }
 

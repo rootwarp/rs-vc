@@ -236,6 +236,7 @@ pub fn serving_swarm_in<E: EthSpec>(
             );
             gossip_cfg.scoring.thresholds = scoring::thresholds(&gossip.thresholds)
                 .map_err(|e| format!("score_thresholds: {e}"))?;
+            scoring::announce(&gossip_cfg.scoring.thresholds, registry);
             // The caps do not hold a bypassed peer, so each can be one more on an IP address.
             gossip_cfg.scoring.params.ip_colocation_factor_threshold =
                 (scoring::max_peers_per_ip(mode) + cfg.bypass.len()) as f64;

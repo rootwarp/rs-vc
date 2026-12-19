@@ -1,8 +1,9 @@
 //! What the probe records about its peers.
 //!
 //! - [`manager`]: the Goodbye ledger ([`manager::GoodbyeLedger`]), reason-3 Goodbyes from
-//!   Status-valid peers per hour against a threshold, and the DA candidate cooldown
-//!   ([`manager::DaCandidates`]).
+//!   Status-valid peers per hour against a threshold, the DA candidate cooldown
+//!   ([`manager::DaCandidates`]), and the disconnect of graylisted peers
+//!   ([`manager::GraylistWatch`]).
 //! - [`bans`]: the banned peers, the refusal of their connections, and their file.
 //! - [`columns`]: what each peer did with our column requests, for the order of the next ones.
 //! - [`context`]: what is logged next to each reason-3 Goodbye.

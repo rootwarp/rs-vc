@@ -72,16 +72,25 @@
 //! within the hour).
 //! When an hour closes its sets are dropped and only its [`ClosedHour`] (a few words) is kept,
 //! for the last `hours_kept` hours (168, a week, by default).
+//!
+//! # Graylisted peers
+//!
+//! [`GraylistWatch`] is not part of the ledger. It disconnects the peers whose gossipsub score is
+//! below the graylist threshold, and bans them. The owner gives the bans to the disk and to
+//! cl-discv5.
 
 use super::context::{unix_ms, ContextKind, GoodbyeContext};
-use crate::behaviour::capped;
+use crate::behaviour::{capped, SpecBehaviour};
+use crate::gossip::config::HEARTBEAT_INTERVAL;
 use crate::rpc::inbound::ControlEvent;
 use crate::rpc::metrics::StatusValidity;
 use crate::transport::Direction;
-use libp2p::{identify, PeerId};
+use consensus_types::EthSpec;
+use libp2p::{identify, PeerId, Swarm};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -781,11 +790,121 @@ fn log_hour(hour: &ClosedHour) {
     }
 }
 
+/// The reason of the ban of a peer that [`GraylistWatch`] cut off.
+pub const GRAYLISTED: &str = "graylisted";
+
+/// A peer that [`GraylistWatch::check`] cut off and banned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutOff {
+    /// The peer.
+    pub peer: PeerId,
+    /// The address it is connected from.
+    pub ip: Option<IpAddr>,
+}
+
+/// Disconnects and bans the peers whose gossipsub score is below the graylist threshold, within two
+/// heartbeats of gossipsub:
+///
+/// 1. The first check after the crossing bans the peer and sends Goodbye 3, if it did not have
+///    another Goodbye from us. The connection closes when the peer answers it.
+/// 2. The next check closes the connection of a peer that did not answer. From then on nothing of
+///    the peer is read. A peer that stops reading too can hold the socket for
+///    [`crate::rpc::inbound::CLOSE_DEADLINE`] more.
+///
+/// A static peer stays connected, with one warning. gossipsub ignores its RPCs meanwhile. Its score
+/// decays only while it is connected, and it is not banned, so a disconnect would only start a loop
+/// of redials with the old score.
+///
+/// The last peer that a column request can ask stays connected until there is another one. Between
+/// the publish and the graylist threshold a peer stays connected, and gossipsub sends it none of
+/// our own messages.
+#[derive(Debug)]
+pub struct GraylistWatch {
+    heartbeats: tokio::time::Interval,
+    /// The graylisted peers that had our Goodbye at the last check.
+    leaving: Vec<PeerId>,
+    /// The graylisted static peers that had their warning, connected or not.
+    warned: HashSet<PeerId>,
+}
+
+impl GraylistWatch {
+    /// A watch that is due at once and then at each heartbeat interval of the gossipsub of `swarm`.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    #[must_use]
+    pub fn new<E: EthSpec>(swarm: &Swarm<SpecBehaviour<E>>) -> Self {
+        let gossip = swarm.behaviour().gossipsub.as_ref();
+        let every = gossip.map_or(HEARTBEAT_INTERVAL, |gossip| gossip.heartbeat());
+        let mut heartbeats = tokio::time::interval(every);
+        heartbeats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            heartbeats,
+            leaving: Vec::new(),
+            warned: HashSet::new(),
+        }
+    }
+
+    /// Waits until the next [`Self::check`] is due. A dropped wait loses no heartbeat.
+    pub async fn due(&mut self) {
+        self.heartbeats.tick().await;
+    }
+
+    /// One check of every connected peer (see the type). Returns the peers that it banned: the
+    /// [`Bans`](super::bans::Bans) of `swarm` have them already.
+    pub fn check<E: EthSpec>(&mut self, swarm: &mut Swarm<SpecBehaviour<E>>) -> Vec<CutOff> {
+        for peer in std::mem::take(&mut self.leaving) {
+            // An error is a peer that left already.
+            let _ = swarm.disconnect_peer_id(peer);
+        }
+        let Some(gossip) = swarm.behaviour().gossipsub.as_ref() else {
+            return Vec::new();
+        };
+        let connected = swarm.connected_peers().copied();
+        let graylisted: Vec<PeerId> = connected.filter(|p| gossip.is_graylisted(p)).collect();
+        // The score of a peer that left stays for a time, so a reconnect gives no new warning.
+        self.warned.retain(|peer| gossip.is_graylisted(peer));
+        let SpecBehaviour { req_resp, bans, .. } = swarm.behaviour_mut();
+        let mut cut = Vec::new();
+        for peer in graylisted {
+            if bans.is_exempt(&peer) {
+                if self.warned.insert(peer) {
+                    tracing::warn!(%peer, "a static peer is graylisted: it stays connected");
+                }
+                continue;
+            }
+            if !req_resp.disconnect_graylisted(peer) {
+                continue;
+            }
+            self.leaving.push(peer);
+            if !bans.is_banned(&peer) {
+                let ip = req_resp.remote_ip(&peer);
+                bans.ban(peer, ip, GRAYLISTED.to_owned());
+                cut.push(CutOff { peer, ip });
+            }
+        }
+        cut
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::behaviour::Behaviour;
+    use crate::gossip::config::GossipConfig;
+    use crate::peers::bans::Bans;
+    use crate::peers::scoring::{
+        tests as scored, ScoreThresholds, TopicParams, ACTIVE_VALIDATORS,
+        DEFAULT_GRAYLIST_THRESHOLD, DEFAULT_PUBLISH_THRESHOLD,
+    };
     use crate::rpc::inbound::{Relevance, StatusVia};
-    use libp2p::swarm::ConnectionId;
+    use consensus_types::Mainnet;
+    use futures::StreamExt as _;
+    use libp2p::gossipsub;
+    use libp2p::identity::Keypair;
+    use libp2p::swarm::{ConnectionId, SwarmEvent};
+    use p2p_wire::gossip::{GossipKind, GossipTopic};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1486,5 +1605,237 @@ mod tests {
         .map(Verdict::as_str)
         .to_vec();
         assert_eq!(names, ["pass", "fail", "no_peers", "inconclusive"]);
+    }
+
+    /// The default thresholds and the heartbeat of the network. gossipsub itself runs no heartbeat in
+    /// the test: its timer is in real time, and the tests are in paused time.
+    fn quiet_config() -> GossipConfig {
+        let mut cfg = scored::fast_config(1_000, &ScoreThresholds::default());
+        cfg.heartbeat_interval = HEARTBEAT_INTERVAL;
+        cfg.heartbeat_initial_delay = Duration::from_secs(3600);
+        cfg
+    }
+
+    /// Drives `swarm` until `peer`'s connection closed, with a check of `watch` at each heartbeat;
+    /// the peers that were cut off.
+    async fn until_closed(
+        swarm: &mut Swarm<Behaviour>,
+        watch: &mut GraylistWatch,
+        peer: PeerId,
+    ) -> Vec<CutOff> {
+        let mut cut = Vec::new();
+        loop {
+            tokio::select! {
+                event = swarm.select_next_some() => {
+                    if let SwarmEvent::ConnectionClosed { peer_id, .. } = event {
+                        assert_eq!(peer_id, peer);
+                        return cut;
+                    }
+                }
+                () = watch.due() => cut.extend(watch.check(swarm)),
+            }
+        }
+    }
+
+    fn score(swarm: &mut Swarm<Behaviour>, peer: &PeerId, score: f64) {
+        let gossip = swarm.behaviour_mut().gossipsub.as_mut().unwrap();
+        assert!(gossip.set_application_score(peer, score));
+    }
+
+    /// A peer whose score crosses the graylist threshold is gone within two heartbeats of 700 ms,
+    /// wherever between two heartbeats it crosses. One that answers the Goodbye is gone at the
+    /// first heartbeat, and one that never does at the second. Each gets one Goodbye 3 and one ban.
+    #[tokio::test(start_paused = true)]
+    async fn graylist_disconnect_timing() {
+        const REPEATS: u32 = 20;
+        let cfg = quiet_config();
+        for n in 0..REPEATS {
+            let (mut node, metrics) = scored::node(&cfg);
+            let (mut peer, _) = scored::node(&cfg);
+            let bad = *peer.local_peer_id();
+            peer.dial(scored::listen(&mut node).await).unwrap();
+            scored::join(&mut node, &mut peer).await;
+            // A swarm that nobody polls reads the Goodbye and does not answer it.
+            let answers = n % 2 == 0;
+            let silent = if answers {
+                tokio::spawn(async move {
+                    loop {
+                        peer.select_next_some().await;
+                    }
+                });
+                None
+            } else {
+                Some(peer)
+            };
+
+            let mut watch = GraylistWatch::new(&node);
+            watch.due().await;
+            assert_eq!(watch.check(&mut node), []);
+            tokio::time::sleep(HEARTBEAT_INTERVAL * (n + 1) / (REPEATS + 1)).await;
+            let crossed = tokio::time::Instant::now();
+            score(&mut node, &bad, DEFAULT_GRAYLIST_THRESHOLD - 1.0);
+            let cut = until_closed(&mut node, &mut watch, bad).await;
+            let took = crossed.elapsed();
+            drop(silent);
+            assert!(took <= 2 * HEARTBEAT_INTERVAL, "repeat {n}: {took:?}");
+            assert_eq!(took <= HEARTBEAT_INTERVAL, answers, "repeat {n}: {took:?}");
+            let named = CutOff {
+                peer: bad,
+                ip: None,
+            };
+            assert_eq!(cut, [named], "repeat {n}");
+            assert!(node.behaviour().bans.is_banned(&bad), "repeat {n}");
+            let goodbyes = metrics.goodbye_sent_count(GOODBYE_FAULT, StatusValidity::Unknown);
+            assert_eq!(goodbyes, 1, "repeat {n}");
+        }
+    }
+
+    /// Peers below the publish threshold, one of them at the graylist threshold, stay connected
+    /// and get none of our own messages. They get the next one when their score is back at 0.
+    #[tokio::test(start_paused = true)]
+    async fn below_publish_kept() {
+        let cfg = quiet_config();
+        let (mut node, metrics) = scored::node(&cfg);
+        let addr = scored::listen(&mut node).await;
+        let (heard, mut hears) = tokio::sync::mpsc::unbounded_channel();
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let key = Keypair::generate_secp256k1();
+            let mut peer = scored::peer(key, &cfg.topic_set().unwrap(), &cfg.topics, false);
+            peer.dial(addr.clone()).unwrap();
+            scored::join(&mut node, &mut peer).await;
+            let id = *peer.local_peer_id();
+            peers.push(id);
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                loop {
+                    let event = peer.select_next_some().await;
+                    if let SwarmEvent::Behaviour(gossipsub::Event::Message { message, .. }) = event
+                    {
+                        let _ = heard.send((id, message.data));
+                    }
+                }
+            });
+        }
+        score(&mut node, &peers[1], DEFAULT_PUBLISH_THRESHOLD - 1.0);
+        score(&mut node, &peers[2], DEFAULT_GRAYLIST_THRESHOLD);
+
+        let mut watch = GraylistWatch::new(&node);
+        let mut who_hears = async |node: &mut Swarm<Behaviour>, data: &[u8]| {
+            let gossip = node.behaviour_mut().gossipsub.as_mut().unwrap();
+            gossip.publish_in_test(&cfg.topics[0], data);
+            for _ in 0..10 {
+                loop {
+                    tokio::select! {
+                        event = node.select_next_some() => {
+                            let closed = matches!(event, SwarmEvent::ConnectionClosed { .. });
+                            assert!(!closed, "a peer left");
+                        }
+                        () = watch.due() => break,
+                    }
+                }
+                assert_eq!(watch.check(node), []);
+            }
+            let mut who = HashSet::new();
+            while let Ok((peer, got)) = hears.try_recv() {
+                assert_eq!(got, data);
+                who.insert(peer);
+            }
+            who
+        };
+        assert_eq!(
+            who_hears(&mut node, b"one").await,
+            HashSet::from([peers[0]])
+        );
+        assert!(peers.iter().all(|peer| node.is_connected(peer)));
+        for peer in &peers {
+            score(&mut node, peer, 0.0);
+        }
+        let all: HashSet<PeerId> = peers.iter().copied().collect();
+        assert_eq!(who_hears(&mut node, b"two").await, all);
+        let goodbyes = metrics.goodbye_sent_count(GOODBYE_FAULT, StatusValidity::Unknown);
+        assert_eq!(goodbyes, 0);
+    }
+
+    /// A static peer that sent invalid messages stays connected at each check while it is
+    /// graylisted, with one warning in all. Its score decays, and it gets our messages again. In
+    /// real time, as is gossipsub's decay. gossipsub counts five of the messages, because it ignores
+    /// the peer from then on. Two decays of one second each take that back over the threshold.
+    #[tokio::test]
+    async fn a_static_peer_stays_and_recovers() {
+        const WAIT: Duration = Duration::from_secs(30);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let logged = tracing_subscriber::fmt()
+            .with_writer(Mutex::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        let _logged = tracing::subscriber::set_default(logged);
+        let topic = GossipTopic::new([1; 4], GossipKind::BeaconBlock);
+        let mut cfg = scored::fast_config(32, &ScoreThresholds::default());
+        cfg.topics = vec![topic];
+        let params = TopicParams::gloas::<Mainnet>(1_000, ACTIVE_VALIDATORS);
+        cfg.scoring = cfg.scoring.with_topics(params);
+        let (mut node, metrics) = scored::node(&cfg);
+        // Each message of a peer that signs is invalid.
+        let key = Keypair::generate_secp256k1();
+        let mut liar = scored::peer(key, &cfg.topic_set().unwrap(), &cfg.topics, true);
+        let bad = *liar.local_peer_id();
+        node.behaviour_mut().bans = Bans::new(Vec::new(), HashSet::from([bad]));
+        liar.dial(scored::listen(&mut node).await).unwrap();
+        scored::join(&mut node, &mut liar).await;
+
+        for n in 0..16u8 {
+            let ident = gossipsub::IdentTopic::new(topic.to_string());
+            liar.behaviour_mut().publish(ident, vec![n; 8]).unwrap();
+        }
+        let mut watch = GraylistWatch::new(&node);
+        let mut graylisted = 0;
+        let decays = async {
+            loop {
+                tokio::select! {
+                    event = node.select_next_some() => {
+                        let closed = matches!(event, SwarmEvent::ConnectionClosed { .. });
+                        assert!(!closed, "the static peer left");
+                    }
+                    _ = liar.select_next_some() => {}
+                    () = watch.due() => {
+                        assert_eq!(watch.check(&mut node), []);
+                        let gossip = node.behaviour().gossipsub.as_ref().unwrap();
+                        let score = gossip.gossipsub().peer_score(&bad).unwrap();
+                        graylisted += u32::from(score < DEFAULT_GRAYLIST_THRESHOLD);
+                        if graylisted > 0 && score > DEFAULT_PUBLISH_THRESHOLD {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(WAIT, decays).await.expect("a decay");
+        assert!(graylisted > 2, "{graylisted} checks");
+
+        let gossip = node.behaviour_mut().gossipsub.as_mut().unwrap();
+        gossip.publish_in_test(&topic, b"again");
+        let hears = async {
+            loop {
+                tokio::select! {
+                    _ = node.select_next_some() => {}
+                    event = liar.select_next_some() => {
+                        if let SwarmEvent::Behaviour(gossipsub::Event::Message {
+                            message, ..
+                        }) = event
+                        {
+                            return message.data;
+                        }
+                    }
+                }
+            }
+        };
+        let heard = tokio::time::timeout(WAIT, hears).await.expect("a message");
+        assert_eq!(heard, b"again");
+        let goodbyes = metrics.goodbye_sent_count(GOODBYE_FAULT, StatusValidity::Unknown);
+        assert_eq!(goodbyes, 0);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let warnings = log.matches("a static peer is graylisted").count();
+        assert_eq!(warnings, 1, "{log}");
     }
 }

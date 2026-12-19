@@ -19,9 +19,9 @@
 //! subscribed set, as after we left it ([`IgnoreAll::unsubscribe`]) or its fork digest retired
 //! ([`IgnoreAll::retire_digest`]), never reaches the tap either.
 
-use super::config::{digest_of, topic_hash};
+use super::config::{digest_of, topic_hash, HEARTBEAT_INTERVAL};
 use super::{GossipConfig, GossipError, TopicSet};
-use crate::peers::scoring::{retired_params, TopicParams};
+use crate::peers::scoring::{retired_params, TopicParams, DEFAULT_GRAYLIST_THRESHOLD};
 use libp2p::core::transport::PortUse;
 use libp2p::core::Endpoint;
 use libp2p::gossipsub::{
@@ -40,7 +40,7 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::task::{Context, Poll};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The probe's gossipsub: the bounded snappy transform, and peers' subscriptions held only for
 /// the whitelist (our topics, the column subnets of their fork digests, and while there is room
@@ -214,6 +214,10 @@ pub struct IgnoreAll<G = ProbeGossipsub> {
     whitelist: TopicSet,
     /// The score parameters of each scored topic, checked.
     topic_params: TopicParams,
+    /// The heartbeat of the gossipsub inside.
+    heartbeat: Duration,
+    /// Its graylist threshold.
+    graylist: f64,
     tap: Option<CaptureTap>,
     ignored: u64,
 }
@@ -264,7 +268,24 @@ impl IgnoreAll<ProbeGossipsub> {
         ignore_all.topics = topics;
         ignore_all.whitelist = whitelist;
         ignore_all.topic_params = topic_params;
+        ignore_all.heartbeat = cfg.heartbeat_interval;
+        ignore_all.graylist = cfg.scoring.thresholds.graylist_threshold;
         Ok(ignore_all)
+    }
+
+    /// Whether the score of `peer` is below the graylist threshold now: gossipsub then ignores
+    /// each RPC of the peer.
+    #[must_use]
+    pub fn is_graylisted(&self, peer: &PeerId) -> bool {
+        let score = self.inner.peer_score(peer);
+        score.is_some_and(|score| score < self.graylist)
+    }
+
+    /// Publishes `data` on `topic`, to test to which peers gossipsub sends our own messages.
+    #[cfg(test)]
+    pub(crate) fn publish_in_test(&mut self, topic: &GossipTopic, data: &[u8]) -> MessageId {
+        let ident = gossipsub::IdentTopic::new(topic.to_string());
+        self.inner.publish(ident, data.to_vec()).expect("published")
     }
 
     /// Subscribes `topics` on top of the ones subscribed so far (the custody column subnets
@@ -403,6 +424,8 @@ impl<G> IgnoreAll<G> {
             topics: TopicSet::default(),
             whitelist: TopicSet::default(),
             topic_params: TopicParams::default(),
+            heartbeat: HEARTBEAT_INTERVAL,
+            graylist: DEFAULT_GRAYLIST_THRESHOLD,
             tap: None,
             ignored: 0,
         }
@@ -418,6 +441,11 @@ impl<G> IgnoreAll<G> {
     /// Messages reported IGNORE so far.
     pub fn ignored(&self) -> u64 {
         self.ignored
+    }
+
+    /// How often gossipsub does its heartbeat.
+    pub fn heartbeat(&self) -> Duration {
+        self.heartbeat
     }
 
     /// The topics in the whitelist: at most [`super::config::MAX_TOPICS`].

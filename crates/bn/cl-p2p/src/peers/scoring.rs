@@ -37,8 +37,13 @@ use crate::service::peers::MAX_DIALS_PER_SUBNET;
 use libp2p::gossipsub::{MetricsConfig, PeerScoreParams, PeerScoreThresholds};
 use libp2p::PeerId;
 use p2p_wire::ip::NetworkMode;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 
 mod topics;
 pub(crate) use topics::retired_params;
@@ -70,7 +75,8 @@ pub struct ScoreThresholds {
     pub gossip: f64,
     /// Below it, our own messages are not published to the peer.
     pub publish: f64,
-    /// Below it, every RPC of the peer is ignored.
+    /// Below it, every RPC of the peer is ignored, and the service disconnects and bans the peer
+    /// ([`crate::peers::manager::GraylistWatch`]).
     pub graylist: f64,
     /// The score from which the peers of a PRUNE are accepted.
     pub accept_px: f64,
@@ -164,6 +170,42 @@ fn gossipsub_thresholds(config: &ScoreThresholds) -> PeerScoreThresholds {
         accept_px_threshold: config.accept_px,
         opportunistic_graft_threshold: config.opportunistic_graft,
     }
+}
+
+/// The threshold that a series of `p2p_score_threshold` gives: its key in [`ScoreThresholds`].
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ThresholdLabel {
+    threshold: &'static str,
+}
+
+/// Logs the thresholds that gossipsub works with, and exports each one as
+/// `p2p_score_threshold{threshold}` on `registry`.
+pub(crate) fn announce(active: &PeerScoreThresholds, registry: &mut Registry) {
+    let gauges = Family::<ThresholdLabel, Gauge<f64, AtomicU64>>::default();
+    registry.register(
+        "p2p_score_threshold",
+        "The thresholds of the gossipsub peer score, by their config key",
+        gauges.clone(),
+    );
+    for (threshold, value) in [
+        ("gossip", active.gossip_threshold),
+        ("publish", active.publish_threshold),
+        ("graylist", active.graylist_threshold),
+        ("accept_px", active.accept_px_threshold),
+        ("opportunistic_graft", active.opportunistic_graft_threshold),
+    ] {
+        gauges
+            .get_or_create(&ThresholdLabel { threshold })
+            .set(value);
+    }
+    tracing::info!(
+        gossip = active.gossip_threshold,
+        publish = active.publish_threshold,
+        graylist = active.graylist_threshold,
+        accept_px = active.accept_px_threshold,
+        opportunistic_graft = active.opportunistic_graft_threshold,
+        "peer score thresholds"
+    );
 }
 
 /// The most peers that the caps let one IP address have connected, and the threshold of P6: the

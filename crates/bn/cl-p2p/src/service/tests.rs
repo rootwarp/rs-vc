@@ -132,8 +132,19 @@ async fn the_metric_names_the_reports_read() {
     let gossip = swarm::Gossip {
         topics: vec![GossipTopic::new(digest, GossipKind::BeaconBlock)],
         tap: None,
-        thresholds: crate::peers::scoring::ScoreThresholds::default(),
+        thresholds: crate::peers::scoring::ScoreThresholds {
+            graylist: -17_000.5,
+            ..Default::default()
+        },
     };
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let writer = std::sync::Mutex::new(std::fs::File::create(&log).unwrap());
+    let logged = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+    let _logged = tracing::subscriber::set_default(logged);
     let _swarm = swarm::serving_swarm::<Minimal>(
         &config,
         &DEVNET_GENESIS,
@@ -165,6 +176,20 @@ async fn the_metric_names_the_reports_read() {
         "{text}"
     );
     assert!(!text.contains("ethswarm_"), "{text}");
+    // The active thresholds, the configured one too, are on `/metrics` and in the log.
+    let log = std::fs::read_to_string(&log).unwrap();
+    for (threshold, value) in [
+        ("gossip", "-4000.0"),
+        ("publish", "-8000.0"),
+        ("graylist", "-17000.5"),
+        ("accept_px", "100.0"),
+        ("opportunistic_graft", "5.0"),
+    ] {
+        let series = format!("p2p_score_threshold{{threshold=\"{threshold}\"}} {value}");
+        assert!(text.contains(&series), "{series} missing:\n{text}");
+        let field = format!("{threshold}={value}");
+        assert!(log.contains(&field), "{field} missing:\n{log}");
+    }
 }
 
 /// The peer score of the service's swarm: an IP address has room for the peers that the caps of the
@@ -300,6 +325,7 @@ fn sepolia_owner(
     let (feed_tx, feed_rx) = mpsc::channel(64);
     let first = CustodySubscriptions::from_chain(&body(Vec::new(), &[[1; 4]])).unwrap();
     let owner = Owner {
+        graylist: GraylistWatch::new(&swarm),
         swarm,
         calls: mpsc::channel(1).1,
         node_calls: mpsc::channel(1).1,
@@ -668,6 +694,127 @@ async fn the_owner_bans_a_cut_off_peer() {
     owner.ban(fault);
     settled.await.unwrap().unwrap();
     assert_eq!(banned.borrow().len(), 3);
+}
+
+/// A peer that sends invalid messages crosses the graylist threshold, and the owner disconnects it
+/// within two heartbeats and bans it for an hour. The peer beside it stays.
+#[tokio::test(start_paused = true)]
+async fn the_owner_cuts_off_an_invalid_sender() {
+    use crate::peers::bans::BAN_DURATION;
+    use crate::peers::scoring::{tests as scored, ScoreThresholds, Scoring, TopicParams};
+    use libp2p::gossipsub::IdentTopic;
+    let topic = GossipTopic::new([1; 4], GossipKind::BeaconBlock);
+    let mut cfg = scored::fast_config(32, &ScoreThresholds::default());
+    cfg.topics = vec![topic];
+    // Mainnet's slots: a count that decays once in the test still leaves the peer graylisted.
+    let params = TopicParams::gloas::<Mainnet>(12_000, crate::peers::scoring::ACTIVE_VALIDATORS);
+    cfg.scoring = Scoring::new(12_000, 32, cfg.scoring.thresholds).with_topics(params);
+    let (mut node, _) = scored::node(&cfg);
+    let addr = scored::listen(&mut node).await;
+    let known = cfg.topic_set().unwrap();
+    let peer = |signs| {
+        let key = Keypair::generate_secp256k1();
+        let mut peer = scored::peer(key, &known, &cfg.topics, signs);
+        peer.dial(addr.clone()).unwrap();
+        peer
+    };
+    // Each message of a peer that signs is invalid.
+    let (mut honest, mut liar) = (peer(false), peer(true));
+    scored::join(&mut node, &mut honest).await;
+    scored::join(&mut node, &mut liar).await;
+    let bad = *liar.local_peer_id();
+
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    owner.graylist = GraylistWatch::new(&node);
+    owner.swarm = node;
+    let banned = owner.banned.subscribe();
+    let (_candidates, candidates_rx) = mpsc::channel(1);
+    let (_subscriptions, subscriptions_rx) = mpsc::channel(1);
+    let (_stop, stopped) = watch::channel(false);
+    tokio::spawn(owner.drive(candidates_rx, subscriptions_rx, stopped));
+
+    let sent = tokio::time::Instant::now();
+    for n in 0..8u8 {
+        let gossip = liar.behaviour_mut();
+        let ident = IdentTopic::new(topic.to_string());
+        gossip.publish(ident, vec![n; 8]).unwrap();
+    }
+    while !matches!(
+        liar.select_next_some().await,
+        SwarmEvent::ConnectionClosed { .. }
+    ) {}
+    let took = sent.elapsed();
+    assert!(took <= 2 * cfg.heartbeat_interval, "{took:?}");
+    let bans = banned.borrow().clone();
+    assert_eq!(bans.len(), 1, "{bans:?}");
+    assert_eq!((bans[0].peer, bans[0].reason.as_str()), (bad, GRAYLISTED));
+    assert!(bans[0].until >= sent + BAN_DURATION, "{bans:?}");
+    let closes = async {
+        while !matches!(
+            honest.select_next_some().await,
+            SwarmEvent::ConnectionClosed { .. }
+        ) {}
+    };
+    let closed = tokio::time::timeout(5 * cfg.heartbeat_interval, closes).await;
+    assert!(closed.is_err(), "the honest peer stays");
+}
+
+/// One check bans every graylisted peer, with the address that it is connected from, also one that
+/// had another Goodbye from us. The next check finds nobody new and does not give the list again.
+#[tokio::test]
+async fn graylisted_peers_are_banned_with_their_address() {
+    use crate::behaviour::GossipsubSlot;
+    use crate::gossip::IgnoreAll;
+    use crate::peers::scoring::{tests as scored, ScoreThresholds, DEFAULT_GRAYLIST_THRESHOLD};
+    use crate::testkit::StatusPeer;
+    use std::net::{IpAddr, Ipv4Addr};
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let cfg = scored::fast_config(32, &ScoreThresholds::default());
+    let gossip = IgnoreAll::new(&cfg, &mut Registry::default()).unwrap();
+    owner.swarm.behaviour_mut().gossipsub = GossipsubSlot::from(Some(gossip));
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let pinned = StatusPeer::echoing(p2p_wire::testkit::status())
+            .await
+            .pinned();
+        owner.swarm.dial(pinned.addr).unwrap();
+        peers.push(pinned.peer_id);
+    }
+    let connects = async {
+        while !peers.iter().all(|peer| owner.swarm.is_connected(peer)) {
+            owner.swarm.select_next_some().await;
+        }
+    };
+    let connected = tokio::time::timeout(Duration::from_secs(30), connects).await;
+    connected.expect("three connections");
+
+    let candidate = |peer| peers::Candidate {
+        peer,
+        addrs: vec!["/ip4/203.0.113.7/tcp/9000".parse().unwrap()],
+        enr: None,
+    };
+    owner.add_candidate(candidate(peers[1]));
+    let behaviour = owner.swarm.behaviour_mut();
+    behaviour.req_resp.goodbye(peers[0], GOODBYE_SHUTDOWN);
+    let gossip = behaviour.gossipsub.as_mut().unwrap();
+    for peer in &peers {
+        assert!(gossip.set_application_score(peer, DEFAULT_GRAYLIST_THRESHOLD - 1.0));
+    }
+    let mut banned = owner.banned.subscribe();
+    owner.cut_graylisted();
+    let bans = banned.borrow_and_update().clone();
+    assert_eq!(bans.len(), 3, "{bans:?}");
+    for peer in &peers {
+        let ban = bans.iter().find(|ban| ban.peer == *peer).unwrap();
+        assert_eq!(ban.ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), "{ban:?}");
+        assert_eq!(ban.reason, GRAYLISTED);
+    }
+    assert_eq!(owner.dialer.due(tokio::time::Instant::now()), []);
+
+    owner.cut_graylisted();
+    assert!(!banned.has_changed().unwrap());
 }
 
 /// cl-chain's socket that is not there yet is a restart (69); a server of another user is a

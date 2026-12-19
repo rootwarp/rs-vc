@@ -1490,6 +1490,26 @@ impl<E: EthSpec> Control<E> {
         Ok(true)
     }
 
+    /// Sends Goodbye [`GOODBYE_FAULT`] to `peer`, whose gossipsub score is below the graylist
+    /// threshold. The last peer that a column request can ask stays, as in
+    /// [`Self::disconnect_invalid_kzg`], until there is another one.
+    ///
+    /// True when the peer leaves: it has our Goodbye, from now or from before. False when it stays.
+    ///
+    /// The report window has no part in this: it limits what a caller of the service can do, and a
+    /// graylisted peer must not wait for it.
+    pub(crate) fn disconnect_graylisted(&mut self, peer: PeerId) -> bool {
+        if self.peers.get(&peer).is_none_or(|state| state.goodbye_sent) {
+            return true;
+        }
+        if !self.another_column_candidate(peer) {
+            tracing::debug!(%peer, "graylisted, but the last peer for columns: it stays");
+            return false;
+        }
+        self.goodbye(peer, GOODBYE_FAULT);
+        true
+    }
+
     /// The address that `peer` is connected from.
     pub(crate) fn remote_ip(&self, peer: &PeerId) -> Option<std::net::IpAddr> {
         self.peers.get(peer)?.remote_ip
@@ -4679,6 +4699,32 @@ mod tests {
             .unwrap();
         assert_eq!(control.goodbyes.len(), 1);
         assert_eq!(control.penalties.len(), 0);
+    }
+
+    /// Graylisted peers get their Goodbye without the limit of the report window. The last peer
+    /// that a column request can ask stays until there is another one.
+    #[test]
+    fn graylisted_peers_are_cut_off_but_not_the_last_one() {
+        let mut control = fresh();
+        let peers: [PeerId; 4] = std::array::from_fn(|_| PeerId::random());
+        for peer in peers {
+            control.testing_connect(peer, Some(testkit::status()));
+        }
+        assert!(peers.len() - 1 > MAX_PEER_DISCONNECTS as usize);
+        let cut = peers.map(|peer| control.disconnect_graylisted(peer));
+        assert_eq!(cut, [true, true, true, false]);
+        let sent = peers.map(|peer| control.peers[&peer].goodbye_sent);
+        assert_eq!(sent, cut);
+        assert!(control.disconnect_graylisted(peers[0]), "it leaves already");
+        // A peer with no judged Status is not one that a column request asks.
+        let silent = PeerId::random();
+        control.testing_connect(silent, None);
+        assert!(control.disconnect_graylisted(silent));
+        assert!(!control.disconnect_graylisted(peers[3]));
+
+        control.testing_connect(PeerId::random(), Some(testkit::status()));
+        assert!(control.disconnect_graylisted(peers[3]));
+        assert!(control.peers[&peers[3]].goodbye_sent);
     }
 
     /// A peer we never connected is not scored and not said Goodbye to.
