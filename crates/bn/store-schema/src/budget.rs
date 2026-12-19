@@ -2,12 +2,15 @@
 //! counters of unfinalized bytes and the admission decision at the budget. cl-chain-columns'
 //! column writer enforces it now; cl-chain's import calls the same API when it lands. cl-chain
 //! re-exports it as `persist::budget`, with the config, the free-space floor and the metrics,
-//! and its README holds the proposed values.
+//! and its README holds the values and who accepted them.
 //!
 //! - **What counts.** Only unfinalized bytes: the stored value lengths of a kind's rows above
-//!   finality (compressed where stored compressed), not MDBX page usage. Finalized data, the
-//!   trusted checkpoint, the anchor and the finalized state ([`Branch::Finalized`]) are never
-//!   charged and never refused.
+//!   finality (compressed where stored compressed). That is less than the disk they take: MDBX
+//!   stores whole pages, keys and its own tree. Finalized data, the trusted checkpoint, the
+//!   anchor and the finalized state ([`Branch::Finalized`]) are never refused, and
+//!   [`Budget::admit`] does not charge them. A writer whose counter follows a watermark
+//!   ([`Budget::charge`]) counts every row above it, finalized ones too, until the watermark
+//!   passes them: cl-chain-columns' column writer does.
 //! - **Counters.** One `meta` row per [`Kind`] (`budget_<kind>`: bytes then items, `u64 BE`
 //!   each), written in the same write transaction as the rows it counts, so a transaction that
 //!   aborts leaves both as they were. A finality prune lowers it in its own transaction. A
@@ -15,9 +18,10 @@
 //!   never rescans to find them.
 //! - **At the budget** ([`decide`]). A write that would take its kind over its cap, or all
 //!   kinds over the aggregate, is IGNOREd on a side branch. The canonical branch is still
-//!   admitted up to the aggregate plus [`Caps::headroom_percent`]; past that it is IGNOREd too.
-//!   Item caps bind both. The caller says which branch a write is on; the budget never decides
-//!   fork choice.
+//!   admitted up to the aggregate plus [`Caps::headroom_percent`], whatever its kind's byte
+//!   cap; past that it is IGNOREd too. Item caps bind both, and [`Caps::canonical_items`] of
+//!   them are places a side branch never takes. The caller says which branch a write is on; the
+//!   budget never decides fork choice.
 //! - **Never deletes.** The budget only refuses writes; pruning stays with each table's owner.
 
 use std::sync::{
@@ -129,6 +133,9 @@ pub struct Caps {
     pub bytes: [Option<u64>; KINDS],
     /// Each kind's rows; `None` is unbounded.
     pub items: [Option<u64>; KINDS],
+    /// Of [`Self::items`], the rows only canonical writes may take, so side-branch rows never
+    /// fill a queue the canonical chain needs.
+    pub canonical_items: [u64; KINDS],
     /// How far over the aggregate canonical writes are still admitted, in percent of it.
     pub headroom_percent: u64,
 }
@@ -141,6 +148,7 @@ impl Caps {
             aggregate: u64::MAX,
             bytes: [None; KINDS],
             items: [None; KINDS],
+            canonical_items: [0; KINDS],
             headroom_percent: 0,
         }
     }
@@ -158,7 +166,8 @@ impl Caps {
 pub enum Decision {
     /// Within every cap (or finalized).
     Admit,
-    /// Canonical, over a cap but within the canonical headroom.
+    /// Canonical, over a byte cap but within the canonical headroom, or in the rows kept for
+    /// the canonical chain ([`Caps::canonical_items`]).
     Headroom,
     /// IGNORE: nothing of it is written.
     Ignore,
@@ -187,9 +196,12 @@ pub fn decide(
     }
     let (k, own) = (kind as usize, used[kind as usize]);
     let total = used.iter().fold(bytes, |sum, used| sum.saturating_add(used.bytes));
-    let items_ok = caps.items[k].is_none_or(|cap| own.items.saturating_add(items) <= cap);
+    let fits = |cap: u64| items == 0 || own.items.saturating_add(items) <= cap;
+    let items_ok = caps.items[k].is_none_or(fits);
+    let shared_ok =
+        caps.items[k].is_none_or(|cap| fits(cap.saturating_sub(caps.canonical_items[k])));
     let bytes_ok = caps.bytes[k].is_none_or(|cap| own.bytes.saturating_add(bytes) <= cap);
-    if items_ok && bytes_ok && total <= caps.aggregate {
+    if shared_ok && bytes_ok && total <= caps.aggregate {
         Decision::Admit
     } else if branch == Branch::Canonical && items_ok && total <= caps.canonical_limit() {
         Decision::Headroom
@@ -288,7 +300,9 @@ impl Budget {
         }
     }
 
-    /// Whether the last decision refused a write (until one is admitted within the caps).
+    /// A latch, not the state of the caps now: set by a refusal, cleared by the next write of
+    /// any kind admitted within the caps ([`Decision::Admit`]). A prune does not clear it, and
+    /// neither does a canonical write in the headroom.
     #[must_use]
     pub fn reached(&self) -> bool {
         self.reached.load(Ordering::Relaxed)
@@ -470,6 +484,39 @@ mod tests {
             assert_eq!(decide(&caps, &pending, Kind::Pending, branch, 1, 0), Admit);
         }
         assert_eq!(decide(&caps, &pending, Kind::Pending, Finalized, 1, 1), Admit);
+    }
+
+    /// The places kept for the canonical branch: a side write stops where they start, a
+    /// canonical one goes on into them as headroom, and the item cap still bounds both. A write
+    /// that adds no row takes no place.
+    #[test]
+    fn canonical_writes_have_item_places_of_their_own() {
+        use Branch::*;
+        use Decision::*;
+        let mut caps = caps();
+        caps.items[Kind::Pending as usize] = Some(4);
+        caps.canonical_items[Kind::Pending as usize] = 1;
+        let cases = [
+            (2, Side, 1, Admit),
+            (2, Side, 2, Ignore),
+            (3, Side, 1, Ignore),
+            (2, Canonical, 1, Admit),
+            (3, Canonical, 1, Headroom),
+            (3, Canonical, 2, Ignore),
+            (4, Canonical, 1, Ignore),
+            (4, Side, 0, Admit),
+            (4, Finalized, 1, Admit),
+        ];
+        for (stored, branch, items, want) in cases {
+            let mut pending = used(0, 0);
+            pending[Kind::Pending as usize].items = stored;
+            let got = decide(&caps, &pending, Kind::Pending, branch, 1, items);
+            assert_eq!(got, want, "{branch:?} {items} over {stored}");
+        }
+        // More places kept than there are: none for a side write.
+        caps.canonical_items[Kind::Pending as usize] = 5;
+        assert_eq!(decide(&caps, &used(0, 0), Kind::Pending, Side, 1, 1), Ignore);
+        assert_eq!(decide(&caps, &used(0, 0), Kind::Pending, Canonical, 1, 1), Headroom);
     }
 
     /// The counter is a row of the transaction that charges it: dropped with it, committed

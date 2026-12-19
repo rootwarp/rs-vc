@@ -4,57 +4,87 @@ The `ethswarm.chain.v1` service: the single writer of the store env. The crate d
 (`src/lib.rs`) describe what it serves today; this file records values that need a review
 outside the code.
 
-## Non-finality disk budget (proposed values)
+## Non-finality disk budget
 
 How much unfinalized data cl-chain keeps while finality stalls, and the free space it never
-eats into (`cl_chain::persist::budget`, with its core in `store_schema::budget`). **Every value
-below is proposed, pending Vera's review.** They are the compiled-in defaults
-(`DiskBudget::default()`), and `tests/fixtures/budget.toml` holds them as a config table.
-Operators override any of them in the `[chain.disk_budget]` table of
-`/etc/ethswarm/cl-chain.toml` (sizes in MiB). An unknown key, or a per-type cap above the
+eats into (`cl_chain::persist::budget`, with its core in `store_schema::budget`). The values
+below are the compiled-in defaults (`DiskBudget::default()`), and `tests/fixtures/budget.toml`
+holds them as a config table. Operators override each one that has a config key in the
+`[chain.disk_budget]` table of `/etc/ethswarm/cl-chain.toml` (sizes in MiB). An unknown key, or a per-type cap above the
 aggregate, fails the start.
 
-| Value | Proposed | Config key | Status |
+**accepted**: Vera accepted the value as a ceiling in the security review of the budget, with the
+caveats below the table. **proposed**: no review has ruled on the value itself.
+
+| Value | Default | Config key | Status |
 |---|---|---|---|
-| Aggregate unfinalized bytes, all kinds | 48 GiB | `aggregate_mib = 49152` | proposed |
-| Columns | 32 GiB | `columns_mib = 32768` | proposed |
-| States (compressed snapshots) | 8 GiB | `states_mib = 8192` | proposed |
+| Aggregate unfinalized bytes, all kinds | 48 GiB | `aggregate_mib = 49152` | accepted |
+| Columns | 32 GiB | `columns_mib = 32768` | accepted |
+| States (compressed snapshots) | 8 GiB | `states_mib = 8192` | accepted |
 | Fork-choice snapshots | 512 MiB | `fc_snapshots_mib = 512` | proposed |
-| Execution payload envelopes | 4 GiB | `envelopes_mib = 4096` | proposed |
-| Pending queues | 1 GiB | `pending_mib = 1024` | proposed |
-| Pending items | 4,096 | `pending_items = 4096` | proposed |
+| Execution payload envelopes | 4 GiB | `envelopes_mib = 4096` | accepted |
+| Pending queues | 1 GiB | `pending_mib = 1024` | accepted |
+| Pending items | 4,096 | `pending_items = 4096` | accepted |
+| Pending items kept for the canonical chain | 25% of the pending items (1,024) | `pending_canonical_percent = 25` | proposed |
 | Fork-choice snapshots kept | last 2 above finality, plus the finalized epoch | `fc_snapshots_kept = 2` | proposed |
-| States kept | last 2 per epoch per branch head, plus the finalized state | `states_kept_per_epoch = 2` | proposed |
+| States kept | the newest 2 epochs above finality, plus the finalized state | none, fixed | proposed |
 | Canonical headroom | 10% over the aggregate | `canonical_headroom_percent = 10` | proposed |
-| Reserved free floor | max(10 GiB, 5% of the volume) | `floor_min_mib = 10240`, `floor_percent = 5` | proposed |
+| Reserved free floor | max(10 GiB, 5% of the volume) | `floor_min_mib = 10240`, `floor_percent = 5` | accepted |
 | Floor hysteresis | import resumes 1 GiB above the floor | `floor_hysteresis_mib = 1024` | proposed |
 | Synchronous `statvfs` | before writes over 16 MiB, else once per slot | `sync_check_over_mib = 16` | proposed |
 
-Estimates behind them:
+Caveats of the accepted values, and the estimates behind them:
 
-- **Columns, 32 GiB.** About 5.6 MB of custody columns per slot, so roughly 180 epochs (about
-  19 hours) of non-finality before the cap binds.
-- **States, 8 GiB.** Compressed snapshots; a raw Hoodi state is about 234 MB.
-- **Blocks** have no cap of their own: the aggregate bounds them.
+- **Aggregate, 48 GiB.** The typed caps add up to about 45.5 GiB. The rest is slack for blocks,
+  which have no cap of their own: the aggregate bounds them.
+- **Columns, 32 GiB.** At 21 blobs a block, a column is about 44 kB. A supernode stores all 128
+  columns, about 5.6 MB per slot, so the cap binds after roughly 190 epochs (about 20 hours) of
+  non-finality. A node at `CUSTODY_REQUIREMENT` (4 groups) stores about 176 kB per slot, so the
+  cap binds after about 27 days. The cap is too low for the retention window of 4,096 epochs.
+  That window holds finalized columns, which this budget does not bound.
+- **States, 8 GiB.** Enough for the newest-2 policy with compressed snapshots. Tight for
+  uncompressed ones: a raw Hoodi state is about 234 MB. The prune runs when finality advances,
+  so in a stall the snapshots of each epoch stay until the cap binds. The prune counts epochs
+  over all branches, not per branch head: each snapshot of the newest 2 stored epochs above
+  finality stays, whatever its branch, and a branch whose newest snapshot is older than those
+  epochs loses it.
+- **Envelopes, 4 GiB.** A threshold at which envelopes are shed. Too low as a guaranteed history
+  of about 20 hours of full payloads.
+- **Pending, 4,096 items.** Enough together with the 1 GiB byte cap. It is a bound on stored
+  rows, not on RAM.
+- **Floor, max(10 GiB, 5%).** Holds only once the floor watcher runs, see below.
 
 What the values bound:
 
-- **Only unfinalized bytes count**: the stored value lengths, not MDBX page usage. Finalized
-  data, the trusted checkpoint, the anchor's file set and the finalized state are never charged,
-  refused or deleted by the budget.
-- **At the budget** a write on a side branch is ignored. A canonical write is still admitted
-  past its kind's cap and the aggregate, up to the aggregate plus the canonical headroom; past
-  that it is ignored too. The item caps bind both. Each refusal is counted in
-  `chain_disk_budget_refusals_total{kind,branch}`. `chain_disk_budget_reached` rises with the
-  first refusal and falls once a write is admitted within the caps, each change logged once.
+- **Only unfinalized bytes count**: the stored value lengths. That undercounts the disk they
+  take, since MDBX stores whole pages, keys and its own tree. The budget never refuses or
+  deletes finalized data, the trusted checkpoint, the anchor's file set or the finalized state.
+  It does not charge them either, with one exception: the column store counts every column above
+  its finalized-slot watermark, and releases the finalized ones when the watermark passes them.
+- **At the budget** a write on a side branch is ignored. A canonical write is still admitted up
+  to the aggregate plus the canonical headroom, and in that band its kind's byte cap does not
+  bind it; past the band it is ignored too. The item caps bind both branches. The last quarter
+  of the pending items is for canonical rows only, so a side branch cannot fill the queue.
+- **Metrics and logs.** Each refusal is counted in
+  `chain_disk_budget_refusals_total{kind,branch}`. `chain_disk_budget_reached` is a latch: it
+  rises with a refusal and falls with the next write of any kind admitted within the caps, each
+  change logged once. A prune, or a canonical write in the headroom, does not clear it, and
+  another kind's write clears it while a kind is still at its cap. For the state now, compare
+  `chain_disk_budget_bytes` with `chain_disk_budget_cap_bytes`. Column writes refused at the
+  budget are logged at most once a minute, with their number.
+- **A column before its block's head event** is on no known branch, so it is charged as a side
+  write. If the budget refuses it, it waits up to 4 seconds for the reference's chain to reach
+  its block, and is then written as canonical or dropped.
 - **Below the floor** import stops (the import gate closes) and finalized serving goes on;
-  `chain_disk_floor_reached` is 1 and `chain_disk_free_bytes` shows the free space.
+  `chain_disk_floor_reached` is 1 and `chain_disk_free_bytes` shows the free space. The check
+  before a large write reserves nothing: it looks at the free space as it is, without the
+  writes under way. **Nothing starts the floor watcher yet**, so no floor binds and neither
+  metric is exported.
 - **Envelopes**: every unfinalized one is kept; a finalized one is kept inside
   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`, and
   older ones are prunable, except the anchor's.
 - **The budget never deletes.** Pruning stays with each table's finality prune.
 
 The column store enforces the budget for columns. A chain core the installer starts enforces it
-for epoch snapshots. Blocks, pending queues and fork-choice snapshots get the same admit and
-charge API when their writers land. The load test that validates these numbers waits for the
-review.
+for epoch snapshots and fork-choice snapshots. Blocks and pending queues get the same admit and
+charge API when their writers land. No load test has validated these numbers yet.

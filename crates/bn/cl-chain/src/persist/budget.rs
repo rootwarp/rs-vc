@@ -7,10 +7,12 @@
 //!   is IGNOREd, a canonical one admitted up to the canonical headroom. The column writer
 //!   (`cl_chain_columns::ColumnWriter::open_with_budget`) enforces it for columns. A core that
 //!   [`crate::import::install::arm_core`] starts loads the caller's account and charges epoch
-//!   snapshots to states. Blocks,
-//!   pending queues and fork-choice snapshots call [`Budget::admit`] when their writers land.
-//!   Finalized data ([`Branch::Finalized`]) is never charged, never refused, and the budget
-//!   never deletes.
+//!   snapshots to states and fork-choice snapshots. Blocks and pending queues call
+//!   [`Budget::admit`] when their writers land. Finalized data ([`Branch::Finalized`]) is never
+//!   refused and [`Budget::admit`] never charges it; the column writer counts each row above its
+//!   watermark, finalized or not, until the watermark passes it. The budget never deletes.
+//! - **What it does not bound**: the counters hold value lengths, which undercount the MDBX
+//!   pages behind them. The floor is what guards the volume.
 //! - **Config** ([`DiskBudget`]): the `[chain.disk_budget]` table of `/etc/ethswarm/cl-chain.toml`
 //!   (a table of `[chain]`, cl-chain's own). A missing key is its compiled-in default; an
 //!   unknown key, or a per-type cap above the aggregate, fails the start.
@@ -19,7 +21,7 @@
 //!   ([`FloorWatcher::before_write`]). Below the reserved floor the [`ImportGate`] closes:
 //!   import stops, finalized serving (cl-store, read-only) goes on. It opens again once free
 //!   space is the hysteresis above the floor. `statvfs` is behind [`FsStats`], so tests use a
-//!   fake.
+//!   fake. Nothing starts a watcher yet, so no floor binds and no floor metric is exported.
 //! - **Envelopes** ([`keep_envelope`]): every unfinalized one is kept, a finalized one inside
 //!   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`; older
 //!   ones are prunable, the anchor's never. It binds once the `envelopes` table has a writer.
@@ -27,18 +29,20 @@
 //!   `chain_disk_budget_cap_bytes{kind}`, `chain_disk_budget_refusals_total{kind,branch}`,
 //!   `chain_disk_budget_reached`, `chain_disk_free_bytes`, `chain_disk_floor_reached`. Reaching
 //!   the budget or the floor, and leaving it, is logged once per transition.
+//!   `chain_disk_budget_reached` is a latch, not the state of the caps now
+//!   ([`Budget::reached`]).
 //!
-//! # Proposed values
+//! # Values
 //!
-//! All **proposed, pending Vera's review**; `crates/cl-chain/README.md` ("Non-finality disk
-//! budget (proposed values)") records them with their reasoning, and
+//! The crate's `README.md` ("Non-finality disk budget") records them with their reasoning, and
+//! says which ones the security review accepted and with what caveats;
 //! `tests/fixtures/budget.toml` holds them as a config table.
 //!
-//! | value | proposed |
+//! | value | default |
 //! |---|---|
 //! | aggregate unfinalized | 48 GiB |
 //! | columns / states / fc_snapshots / envelopes / pending | 32 GiB / 8 GiB / 512 MiB / 4 GiB / 1 GiB |
-//! | item caps | states: last 2 per epoch per branch head, plus finalized; fc_snapshots: last 2 above finality (finalized is not charged); pending: 4,096 |
+//! | item caps | states: the newest 2 epochs above finality, plus finalized (a prune, not a cap; fixed, no key: [`KEPT_EPOCHS`](crate::persist::state_snapshot::KEPT_EPOCHS)); fc_snapshots: last 2 above finality (finalized is not charged); pending: 4,096, a quarter of them for the canonical chain only |
 //! | canonical headroom | 10% over the aggregate |
 //! | reserved free floor | max(10 GiB, 5% of the volume), reopening 1 GiB above it |
 //! | synchronous `statvfs` | before writes over 16 MiB, else once per slot |
@@ -65,8 +69,7 @@ pub const MIB: u64 = 1 << 20;
 /// A gibibyte.
 pub const GIB: u64 = 1 << 30;
 
-/// The `[chain.disk_budget]` table; sizes in MiB. Its default is the proposed values (see the
-/// module docs).
+/// The `[chain.disk_budget]` table; sizes in MiB. Its default is the values of the module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DiskBudget {
@@ -79,11 +82,10 @@ pub struct DiskBudget {
     pub pending_mib: u64,
     /// Rows in the pending queues.
     pub pending_items: u64,
+    /// Of `pending_items`, the share only the canonical chain's rows may take.
+    pub pending_canonical_percent: u64,
     /// Fork-choice snapshots kept.
     pub fc_snapshots_kept: u64,
-    /// States kept per epoch per branch head, besides the finalized one: the states writer's
-    /// retention, not a counter cap.
-    pub states_kept_per_epoch: u64,
     /// How far over the aggregate canonical writes are still admitted.
     pub canonical_headroom_percent: u64,
     /// The reserved free floor is the larger of this and `floor_percent` of the volume.
@@ -105,8 +107,8 @@ impl Default for DiskBudget {
             envelopes_mib: 4 * 1024,
             pending_mib: 1024,
             pending_items: 4096,
+            pending_canonical_percent: 25,
             fc_snapshots_kept: 2,
-            states_kept_per_epoch: 2,
             canonical_headroom_percent: 10,
             floor_min_mib: 10 * 1024,
             floor_percent: 5,
@@ -150,6 +152,7 @@ impl DiskBudget {
         }
         for (key, percent) in [
             ("floor_percent", self.floor_percent),
+            ("pending_canonical_percent", self.pending_canonical_percent),
             (
                 "canonical_headroom_percent",
                 self.canonical_headroom_percent,
@@ -180,6 +183,9 @@ impl DiskBudget {
             caps.bytes[kind as usize] = Some(mib.saturating_mul(MIB));
         }
         caps.items[Kind::Pending as usize] = Some(self.pending_items);
+        let kept = u128::from(self.pending_items) * u128::from(self.pending_canonical_percent);
+        caps.canonical_items[Kind::Pending as usize] =
+            u64::try_from(kept / 100).unwrap_or(u64::MAX);
         caps.items[Kind::FcSnapshots as usize] = Some(self.fc_snapshots_kept);
         caps
     }
@@ -351,6 +357,10 @@ impl FloorWatcher {
     /// Before a write of `bytes`: over the sync threshold it looks at the free space first;
     /// then the gate must be open.
     ///
+    /// It reserves nothing: the look is a snapshot of the free space, from which neither
+    /// `bytes` nor other writes under way are taken off. Writes that pass together can go below
+    /// the floor by their sum; the next look then closes the gate.
+    ///
     /// # Errors
     ///
     /// [`FloorError::Stats`] if that look failed, [`FloorError::Closed`] below the floor.
@@ -521,7 +531,8 @@ impl Collector for BudgetMetrics {
         gauge(
             e,
             "chain_disk_budget_reached",
-            "1 while the disk budget refuses",
+            "Latch: 1 from a write the disk budget refused until one of any kind is admitted \
+             within the caps",
             reached,
         )?;
         if let Some(floor) = &self.floor {

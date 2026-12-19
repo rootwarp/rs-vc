@@ -478,11 +478,11 @@ impl ColumnWriter {
 
     /// [`Self::write_block_columns_partial`] on `branch`: each transaction's columns, net of
     /// the rows they replace, are admitted by the budget ([`Self::budget`]) and charged in it.
-    /// [`Branch::Finalized`] is charged and never refused. A transaction the budget ignores is
-    /// [`Error::OverBudget`] and writes nothing. Only a caller that has established the block
-    /// is on the canonical chain passes [`Branch::Canonical`]; columns of a block not known to
-    /// be canonical, such as probe ingest's and peer-fed ones, go on [`Branch::Side`], which
-    /// the other write methods use.
+    /// [`Branch::Finalized`] is never refused, but it is charged until the watermark passes it.
+    /// A transaction the budget ignores is [`Error::OverBudget`] and writes nothing. Only a
+    /// caller that has established the block is on the canonical chain passes
+    /// [`Branch::Canonical`]; columns of a block not known to be canonical, such as probe
+    /// ingest's and peer-fed ones, go on [`Branch::Side`], which the other write methods use.
     pub fn write_block_columns_on(
         &self,
         slot: u64,
@@ -1457,6 +1457,9 @@ fn release_rows(
 
 /// Charges `chunk`, net of the stored rows it replaces, to the budget on `branch`
 /// ([`ColumnWriter::write_block_columns_on`]): [`Error::OverBudget`] if the budget ignores it.
+/// A chunk that adds bytes or rows is decided on; one that adds neither always passes.
+/// [`Branch::Finalized`] is charged with no decision: the counter holds every row above the
+/// watermark, and [`raise_watermark`] releases them as it passes them.
 fn charge_chunk(
     txn: &RwTxn<'_>,
     budget: &Budget,
@@ -1475,14 +1478,14 @@ fn charge_chunk(
             None => items += 1,
         }
     }
-    if new > old && branch != Branch::Finalized {
-        let decision = budget.admit(txn, Kind::Columns, branch, new - old, items)?;
-        if !decision.admitted() {
-            return Err(Error::OverBudget { branch });
-        }
-    } else {
-        budget.release(txn, Kind::Columns, old.saturating_sub(new), 0)?;
-        budget.charge(txn, Kind::Columns, new.saturating_sub(old), items)?;
+    let (grown, freed) = (new.saturating_sub(old), old.saturating_sub(new));
+    if freed > 0 {
+        budget.release(txn, Kind::Columns, freed, 0)?;
+    }
+    if branch == Branch::Finalized || (grown == 0 && items == 0) {
+        budget.charge(txn, Kind::Columns, grown, items)?;
+    } else if !budget.admit(txn, Kind::Columns, branch, grown, items)?.admitted() {
+        return Err(Error::OverBudget { branch });
     }
     Ok(())
 }

@@ -31,7 +31,7 @@ use consensus_types::EthSpec;
 
 /// How many epochs above finality a prune keeps, besides the finalized epoch itself.
 ///
-/// Equal to [`crate::persist::budget::DiskBudget::states_kept_per_epoch`]. Every row of a kept
+/// Fixed: the `[chain.disk_budget]` table has no key for it. Every row of a kept
 /// epoch stays, so two branch heads in one of those epochs both stay.
 pub const KEPT_EPOCHS: u64 = 2;
 
@@ -407,7 +407,7 @@ mod tests {
     use super::*;
     use crate::core::ChainCore;
     use crate::import::store::{EpochSnap, ImportStore};
-    use crate::persist::budget::{Branch, Budget, Caps, DiskBudget, Kind, Usage};
+    use crate::persist::budget::{Branch, Budget, Caps, Kind, Usage};
     use crate::persist::durable::FileSet;
     use crate::persist::verdict_frame::{chained, child, clock_at, drive_and, restart, Drive};
     use crate::testing::{self, Spec};
@@ -418,7 +418,6 @@ mod tests {
     #[test]
     fn kept_epochs_match_the_disk_budget() {
         assert_eq!(KEPT_EPOCHS, 2);
-        assert_eq!(KEPT_EPOCHS, DiskBudget::default().states_kept_per_epoch);
     }
 
     #[test]

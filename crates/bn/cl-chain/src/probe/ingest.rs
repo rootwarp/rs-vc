@@ -76,7 +76,15 @@
 //!    reference's chain as the writer finds it ([`ColumnIngest::canonical`],
 //!    [`super::column::branch_of`]): canonical for a block on it; side for a block off it, one
 //!    it does not place, and every block while it is unknown, so only the canonical chain's
-//!    columns spend the canonical headroom. A refused write is dropped as `store_failed`. A
+//!    columns spend the canonical headroom. A refused write is dropped as `store_failed`, but
+//!    for one: a column the budget refuses on the side branch while the chain is unknown or its
+//!    head is below the block came before its head event, and may be of the next canonical
+//!    block. It keeps its queue place and is written again, as canonical, once the chain has
+//!    the block; it is dropped if the chain leaves the block out, or after
+//!    [`IngestLimits::head_wait`]. Such columns take no place a canonical one needs: the
+//!    reference vouched for their block, and few are above its head; while the chain is
+//!    unknown no column is canonical. Writes the budget refuses are logged at most once a
+//!    minute, and counted each time in `chain_disk_budget_refusals_total`. A
 //!    column gives its queue place back once written, and the writer settles the pending links
 //!    after each batch, so [`ColumnIngest::settled`] is what shows the store stopped changing:
 //!    a barrier on the writer's queue, confirmed once everything before it is written and
@@ -109,7 +117,7 @@
 //! minimum, not proof that the data is held; [`earliest_servable_slot`] is the slot the store
 //! may claim to serve from.
 
-use super::canon::{CanonicalChain, Prune, PruneSink, Pruned};
+use super::canon::{not_reached, CanonicalChain, Prune, PruneSink, Pruned};
 use super::column::{
     branch_of, local_check, vouched_contract, ColumnContract, ColumnMetrics, Drop,
 };
@@ -135,7 +143,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -146,6 +154,15 @@ pub const COLUMN_BUFFER_ALERT_BYTES: usize = 48 << 20;
 /// deadline for this wait is pinned yet, so this is a third of a 12 s slot, long enough for the
 /// reference to import a block whose columns arrived first.
 pub const DEFAULT_ROOT_WAIT: Duration = Duration::from_secs(4);
+
+/// How long a column the disk budget refused waits for the reference's chain to come to its
+/// block \[est\]: one [`DEFAULT_ROOT_WAIT`]. The reference knows the block by then, so its head
+/// event is what is missing.
+pub const DEFAULT_HEAD_WAIT: Duration = DEFAULT_ROOT_WAIT;
+
+/// How often writes the disk budget refuses are logged at most \[est\]. Peers choose when
+/// columns come, so at the cap they would choose the log's rate too.
+const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// How often a seated root is asked again \[est\]: eight times in a [`DEFAULT_ROOT_WAIT`].
 pub const DEFAULT_ROOT_RETRY: Duration = Duration::from_millis(500);
@@ -227,6 +244,9 @@ pub struct IngestLimits {
     /// How long a column waits for its block root, from the arrival of the first column of
     /// that root.
     pub root_wait: Duration,
+    /// How long a column of a block above the chain's head, or of any block while the chain is
+    /// unknown, waits for the chain to come to it once the disk budget refused it.
+    pub head_wait: Duration,
     /// How often a seated root is asked again.
     pub root_retry: Duration,
     /// Roots seated in the wait at once.
@@ -260,6 +280,7 @@ impl Default for IngestLimits {
             max_copy_bytes: 64 << 20,
             alert_bytes: COLUMN_BUFFER_ALERT_BYTES,
             root_wait: DEFAULT_ROOT_WAIT,
+            head_wait: DEFAULT_HEAD_WAIT,
             root_retry: DEFAULT_ROOT_RETRY,
             max_waiting_roots: DEFAULT_MAX_WAITING_ROOTS,
             max_waiting_columns: DEFAULT_MAX_WAITING_COLUMNS,
@@ -330,6 +351,7 @@ impl IngestLimits {
         let zero = [
             ("max_items", self.max_items == 0),
             ("root_wait", self.root_wait.is_zero()),
+            ("head_wait", self.head_wait.is_zero()),
             ("root_retry", self.root_retry.is_zero()),
             ("first_asks_per_sec", self.first_asks_per_sec == 0),
             ("first_ask_burst", self.first_ask_burst == 0),
@@ -671,7 +693,100 @@ struct Write {
     ssz: Vec<u8>,
     /// The block's link to the stored block before it on its chain.
     link: BlockLink,
+    /// Where the writer hands it back ([`Self::hand_back`]): its column's task.
+    back: Option<oneshot::Sender<Write>>,
     _place: Place,
+}
+
+impl Write {
+    /// Gives a write the disk budget refused back to its column's task, which waits for the
+    /// chain ([`hand_over`]). Whether the task took it: not once the store is dropped.
+    fn hand_back(mut self) -> bool {
+        self.back.take().is_some_and(|back| back.send(self).is_ok())
+    }
+}
+
+/// Hands `write` to the writer through `send`, which returns it if there is no writer, and
+/// again each time the writer hands it back and `chain` then has its block, for `wait` from
+/// the first time on. `None` once the writer stored or dropped it; the write, if it is to be
+/// dropped here.
+async fn hand_over(
+    mut write: Write,
+    chain: &CanonicalChain,
+    wait: Duration,
+    mut send: impl FnMut(Write) -> Option<Write>,
+) -> Option<Write> {
+    let mut deadline = None;
+    loop {
+        let (back, refused) = oneshot::channel();
+        write.back = Some(back);
+        if let Some(unsent) = send(write) {
+            return Some(unsent);
+        }
+        write = refused.await.ok()?;
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + wait);
+        if !chain.takes(write.slot, &write.root, deadline).await {
+            return Some(write);
+        }
+    }
+}
+
+/// Column writes the disk budget refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Refusals {
+    /// Blocks' writes refused, in whole or in part.
+    writes: u64,
+    /// Their columns dropped.
+    dropped: u64,
+    /// Their columns handed back to wait for the chain ([`hand_over`]).
+    waiting: u64,
+}
+
+/// The log of the writes the disk budget refuses: the first at once, then a summary of the
+/// ones since, at most once every [`REFUSAL_LOG_EVERY`].
+#[derive(Debug, Default)]
+struct RefusalLog {
+    logged: Option<Instant>,
+    since: Refusals,
+}
+
+impl RefusalLog {
+    /// Takes note of `refused`.
+    fn note(&mut self, refused: Refusals) {
+        self.since.writes += refused.writes;
+        self.since.dropped += refused.dropped;
+        self.since.waiting += refused.waiting;
+    }
+
+    /// What is to be logged at `now`, if anything.
+    fn due(&mut self, now: Instant) -> Option<Refusals> {
+        if self
+            .logged
+            .is_some_and(|logged| now.duration_since(logged) < REFUSAL_LOG_EVERY)
+        {
+            return None;
+        }
+        let rest = self.rest()?;
+        self.logged = Some(now);
+        Some(rest)
+    }
+
+    /// What was not logged yet.
+    fn rest(&mut self) -> Option<Refusals> {
+        Some(std::mem::take(&mut self.since)).filter(|since| since.writes > 0)
+    }
+}
+
+/// Logs `refused`, if there is something to log.
+fn log_refusals(refused: Option<Refusals>) {
+    if let Some(refused) = refused {
+        tracing::warn!(
+            writes = refused.writes,
+            dropped = refused.dropped,
+            waiting = refused.waiting,
+            "column writes refused: over the non-finality disk budget"
+        );
+    }
 }
 
 /// What the writer thread takes off its queue.
@@ -681,7 +796,7 @@ enum Job {
     /// Confirmed once every job before it is done, the settle of pending links after them
     /// included ([`ColumnIngest::settled`]).
     Barrier {
-        ack: tokio::sync::oneshot::Sender<()>,
+        ack: oneshot::Sender<()>,
         /// The one barrier's turn on the queue, held until the writer took it: a wait given up
         /// meanwhile leaves the barrier queued, and no second one joins it.
         one: tokio::sync::OwnedMutexGuard<()>,
@@ -692,7 +807,7 @@ enum Job {
         /// The one prune's turn on the queue, held until the writer took it.
         one: tokio::sync::OwnedMutexGuard<()>,
         /// Told whether every part of the prune is done.
-        done: tokio::sync::oneshot::Sender<bool>,
+        done: oneshot::Sender<bool>,
     },
 }
 
@@ -704,6 +819,9 @@ struct Shared<A, E, V, S, C> {
     waits: RootWaits,
     /// The column env, for the chain links.
     store: Arc<ColumnWriter>,
+    /// The reference's chain, for the columns that come before their block's head event.
+    chain: Arc<CanonicalChain>,
+    head_wait: Duration,
 }
 
 /// The forward-only custody column store (see the module docs).
@@ -774,6 +892,8 @@ where
                 contract,
                 waits: RootWaits::new(limits),
                 store: Arc::clone(&writer),
+                chain: Arc::clone(&chain),
+                head_wait: limits.head_wait,
             }),
             queue: Arc::new(Queue {
                 limits,
@@ -941,7 +1061,8 @@ where
     E: EthSpec,
     V: KzgVerifier,
 {
-    /// Steps 2 to 5 of the module docs, then hands the column to the writer thread.
+    /// Steps 2 to 6 of the module docs, then hands the column to the writer thread, and waits
+    /// for it there ([`hand_over`]).
     async fn process(
         &self,
         column: GossipColumn<E>,
@@ -986,14 +1107,24 @@ where
             index: sidecar.index,
             ssz: sidecar.as_ssz_bytes(),
             link,
+            back: None,
             _place: place,
         };
         // Never blocks: the channel has room for every queue place. A store being dropped has
         // no writer any more.
-        let sent = writes
-            .upgrade()
-            .map(|tx| tx.try_send(Job::Write(write)).is_ok());
-        if sent != Some(true) {
+        let send = |write| match writes.upgrade() {
+            Some(tx) => match tx.try_send(Job::Write(write)) {
+                Err(
+                    mpsc::error::TrySendError::Full(Job::Write(write))
+                    | mpsc::error::TrySendError::Closed(Job::Write(write)),
+                ) => Some(write),
+                _ => None,
+            },
+            None => Some(write),
+        };
+        let unstored = hand_over(write, &self.chain, self.head_wait, send).await;
+        if unstored.is_some() {
+            // Counted before its queue place is given back.
             metrics.drop_column(&column, Drop::StoreFailed);
         }
     }
@@ -1182,7 +1313,7 @@ impl PruneSink for WriterPrunes {
     /// dropped never waits on this task to let its writer go.
     async fn prune(&self, prune: Prune) -> Pruned {
         let one = Arc::clone(&self.turn).lock_owned().await;
-        let (done, finished) = tokio::sync::oneshot::channel();
+        let (done, finished) = oneshot::channel();
         let Some(writes) = self.writes.as_ref().and_then(mpsc::WeakSender::upgrade) else {
             return Pruned::Gone;
         };
@@ -1249,7 +1380,7 @@ fn apply_prune(writer: &impl ColumnSink, prune: &Prune) -> bool {
 /// is released by the writer, so a wait given up after queueing it still holds the turn.
 async fn barrier(writes: &mpsc::Sender<Job>, one: &Arc<tokio::sync::Mutex<()>>) -> bool {
     let one = Arc::clone(one).lock_owned().await;
-    let (ack, acked) = tokio::sync::oneshot::channel();
+    let (ack, acked) = oneshot::channel();
     if writes.send(Job::Barrier { ack, one }).await.is_err() {
         return false;
     }
@@ -1266,6 +1397,7 @@ fn run_writer(
     dropped: &ColumnMetrics,
     metrics: &QueueMetrics,
 ) {
+    let mut refusals = RefusalLog::default();
     while let Some(first) = jobs.blocking_recv() {
         let mut batch = Vec::new();
         let mut barrier = None;
@@ -1292,7 +1424,9 @@ fn run_writer(
                 next = jobs.try_recv().ok();
             }
         }
-        let highest = write_batch(writer, chain, batch, dropped, metrics);
+        let Written { highest, refused } = write_batch(writer, chain, batch, dropped, metrics);
+        refusals.note(refused);
+        log_refusals(refusals.due(Instant::now()));
         // Blocks still waiting for an ancestor that never came, once the store is past them.
         if let Some(highest) = highest {
             if let Err(e) = writer.settle_pending(highest.saturating_sub(PENDING_LINK_SLOTS)) {
@@ -1310,6 +1444,15 @@ fn run_writer(
             drop(one);
         }
     }
+    log_refusals(refusals.rest());
+}
+
+/// What one [`write_batch`] did.
+#[derive(Debug, Default)]
+struct Written {
+    /// The highest slot of the batch.
+    highest: Option<Slot>,
+    refused: Refusals,
 }
 
 /// Writes `batch` block by block, in slot order, each block of the batch in one
@@ -1328,16 +1471,18 @@ fn run_writer(
 /// `chain` as it stands when the block is written ([`branch_of`]): [`Branch::Canonical`] for a
 /// block on it, [`Branch::Side`] for a block off it, one it does not place, and every block
 /// while the chain is unknown. So only the canonical chain's columns spend the canonical
-/// headroom; a block the chain has not reached yet is written on the side branch, not held
-/// back for a head.
+/// headroom. A block the chain has not reached yet is written on the side branch, not held
+/// back for a head; only if the budget refuses it there do its columns go back to their tasks,
+/// to be written again once the chain has the block ([`hand_over`]). Writes the budget refuses
+/// are returned, not logged: peers choose how many there are ([`RefusalLog`]).
 fn write_batch(
     writer: &impl ColumnSink,
     chain: &CanonicalChain,
     batch: Vec<Write>,
     dropped: &ColumnMetrics,
     metrics: &QueueMetrics,
-) -> Option<Slot> {
-    let mut highest = None;
+) -> Written {
+    let mut written = Written::default();
     let mut blocks: BTreeMap<(Slot, Root), BTreeMap<u64, Write>> = BTreeMap::new();
     for write in batch {
         blocks
@@ -1360,8 +1505,9 @@ fn write_batch(
             .map(|w| w.link)
             .find(|link| *link != BlockLink::Gap)
             .unwrap_or(BlockLink::Gap);
-        highest = highest.max(Some(slot));
-        let branch = branch_of(chain.view().as_deref(), slot, &root);
+        written.highest = written.highest.max(Some(slot));
+        let view = chain.view();
+        let branch = branch_of(view.as_deref(), slot, &root);
         match writer.write_block_columns(slot, &root, link, branch, &ssz) {
             Ok(report) => {
                 metrics.stored.inc_by(report.columns as u64);
@@ -1371,25 +1517,50 @@ fn write_batch(
                 // stored, and only the rest is dropped.
                 let committed = failed.committed.columns.min(ssz.len());
                 metrics.stored.inc_by(committed as u64);
-                tracing::warn!(
-                    error = %failed.error,
-                    slot,
-                    root = %hex::encode(root),
-                    committed,
-                    dropped = ssz.len() - committed,
-                    "column write failed: column sidecars dropped"
-                );
-                for _ in committed..ssz.len() {
-                    dropped.count(Drop::StoreFailed);
+                let over_budget =
+                    matches!(failed.error, cl_chain_columns::Error::OverBudget { .. });
+                if !over_budget {
+                    tracing::warn!(
+                        error = %failed.error,
+                        slot,
+                        root = %hex::encode(root),
+                        committed,
+                        dropped = ssz.len() - committed,
+                        "column write failed: column sidecars dropped"
+                    );
+                }
+                let early = over_budget && not_reached(view.as_deref(), slot);
+                let (mut lost, mut waiting) = (0, 0);
+                for write in columns.into_values().skip(committed) {
+                    if early && write.hand_back() {
+                        waiting += 1;
+                    } else {
+                        dropped.count(Drop::StoreFailed);
+                        lost += 1;
+                    }
+                }
+                if over_budget {
+                    tracing::debug!(
+                        slot,
+                        root = %hex::encode(root),
+                        branch = branch.name(),
+                        dropped = lost,
+                        waiting,
+                        "column write refused: over the disk budget"
+                    );
+                    written.refused.writes += 1;
+                    written.refused.dropped += lost;
+                    written.refused.waiting += waiting;
                 }
             }
         }
     }
-    highest
+    written
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::canon::ChainView;
     use super::super::fake::Silent;
     use super::super::head::{HeadStream, RefEvent};
     use super::super::{ApiError, DEFAULT_API_TIMEOUT};
@@ -1417,6 +1588,7 @@ mod tests {
             _place: queue.admit(ssz.len()).unwrap(),
             ssz,
             link: BlockLink::Gap,
+            back: None,
         }
     }
 
@@ -1491,7 +1663,7 @@ mod tests {
     }
 
     /// A barrier job confirmed to `ack`, holding a turn of its own.
-    fn barrier_job(ack: tokio::sync::oneshot::Sender<()>) -> Job {
+    fn barrier_job(ack: oneshot::Sender<()>) -> Job {
         let one = Arc::new(tokio::sync::Mutex::new(()))
             .try_lock_owned()
             .unwrap();
@@ -1568,7 +1740,7 @@ mod tests {
                 .unwrap();
             settling.recv().unwrap();
             assert_eq!(queue.lock().items, 0, "the place is back while it settles");
-            let (ack, mut acked) = tokio::sync::oneshot::channel();
+            let (ack, mut acked) = oneshot::channel();
             jobs.blocking_send(barrier_job(ack)).unwrap();
             assert!(acked.try_recv().is_err(), "not confirmed while settling");
             go.send(()).unwrap();
@@ -1576,7 +1748,7 @@ mod tests {
             assert_eq!(writer.reader().column_count().unwrap(), 1);
             // A barrier with nothing before it is confirmed at once, and writes after it wait
             // for the next turn.
-            let (ack, acked) = tokio::sync::oneshot::channel();
+            let (ack, acked) = oneshot::channel();
             jobs.blocking_send(barrier_job(ack)).unwrap();
             acked.blocking_recv().unwrap();
             drop(jobs);
@@ -1621,7 +1793,7 @@ mod tests {
                 }),
                 retain_from: None,
             };
-            let (done, finished) = tokio::sync::oneshot::channel();
+            let (done, finished) = oneshot::channel();
             jobs.blocking_send(Job::Prune {
                 prune: finality,
                 one: turn(),
@@ -1638,7 +1810,7 @@ mod tests {
                 finalized: None,
                 retain_from: Some(10),
             };
-            let (done, finished) = tokio::sync::oneshot::channel();
+            let (done, finished) = oneshot::channel();
             jobs.blocking_send(Job::Prune {
                 prune: retention,
                 one: turn(),
@@ -1747,30 +1919,9 @@ mod tests {
     /// So are the columns of the writer's plain write methods, which name no branch.
     #[test]
     fn a_probe_write_at_the_columns_cap_is_a_side_branch_write() {
-        use crate::persist::budget::{Budget, Caps, Kind};
-        use cl_chain_columns::{WriterOptions, MIN_MAX_SIZE};
+        use crate::persist::budget::Kind;
         let dir = tempfile::tempdir().unwrap();
-        let mut caps = Caps {
-            aggregate: 1000,
-            headroom_percent: 10,
-            ..Caps::unlimited()
-        };
-        caps.bytes[Kind::Columns as usize] = Some(600);
-        let opts = WriterOptions {
-            max_size: MIN_MAX_SIZE,
-        };
-        let writer =
-            ColumnWriter::open_with_budget(dir.path(), opts, Arc::new(Budget::new(caps))).unwrap();
-        writer.seed_stamp().unwrap();
-        // The canonical chain fills the columns cap.
-        let full = vec![1; 600];
-        let canonical = [Column {
-            index: 0,
-            ssz: &full,
-        }];
-        writer
-            .write_block_columns_on(1, &[1; 32], BlockLink::Gap, Branch::Canonical, &canonical)
-            .unwrap();
+        let writer = full_writer(dir.path());
         let queue = queue(IngestLimits::default());
         let (dropped, metrics) = metrics();
         write_batch(
@@ -1805,6 +1956,287 @@ mod tests {
         );
         assert_eq!(writer.budget().refusals(Kind::Columns, Branch::Side), 2);
         assert_eq!(writer.budget().used(Kind::Columns).bytes, 600);
+    }
+
+    /// A writer whose columns cap (600 B) the canonical block `[1; 32]` at slot 1 fills.
+    fn full_writer(dir: &std::path::Path) -> ColumnWriter {
+        use crate::persist::budget::{Budget, Caps, Kind};
+        use cl_chain_columns::{WriterOptions, MIN_MAX_SIZE};
+        let mut caps = Caps {
+            aggregate: 1000,
+            headroom_percent: 10,
+            ..Caps::unlimited()
+        };
+        caps.bytes[Kind::Columns as usize] = Some(600);
+        let opts = WriterOptions {
+            max_size: MIN_MAX_SIZE,
+        };
+        let writer =
+            ColumnWriter::open_with_budget(dir, opts, Arc::new(Budget::new(caps))).unwrap();
+        writer.seed_stamp().unwrap();
+        let full = [Column {
+            index: 0,
+            ssz: &[1; 600],
+        }];
+        writer
+            .write_block_columns_on(1, &[1; 32], BlockLink::Gap, Branch::Canonical, &full)
+            .unwrap();
+        writer
+    }
+
+    /// The messages of the warnings logged on the thread it is the default of.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    self.0.push_str(&format!("{}={v:?} ", field.name()));
+                }
+            }
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut text = Text(String::new());
+                event.record(&mut text);
+                self.0.lock().unwrap().push(text.0);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The first write the disk budget refuses is logged at once, and the ones after it in one
+    /// summary when the writer ends, while every one is counted. Another failure is logged each
+    /// time.
+    #[test]
+    fn writes_the_budget_refuses_are_logged_once_and_then_summed_up() {
+        use crate::persist::budget::Kind;
+        let dir = tempfile::tempdir().unwrap();
+        let writer = full_writer(dir.path());
+        let queue = queue(IngestLimits::default());
+        let (dropped, metrics) = metrics();
+        let run = |writes: Vec<Write>| {
+            let (jobs, received) = mpsc::channel(64);
+            for write in writes {
+                jobs.try_send(Job::Write(write)).ok().unwrap();
+                // Its own batch: a barrier ends one.
+                let (ack, _) = oneshot::channel();
+                jobs.try_send(barrier_job(ack)).ok().unwrap();
+            }
+            drop(jobs);
+            let log = Warnings::default();
+            let chain = CanonicalChain::default();
+            tracing::subscriber::with_default(log.clone(), || {
+                run_writer(&writer, &chain, received, &dropped, &metrics);
+            });
+            let logged = log.0.lock().unwrap().clone();
+            logged
+        };
+        let logged = run((0..20).map(|i| write(&queue, 2, [2; 32], i)).collect());
+        assert_eq!(logged.len(), 2, "{logged:#?}");
+        assert!(logged[0].contains("writes=1 dropped=1 "), "{logged:#?}");
+        assert!(logged[1].contains("writes=19 dropped=19 "), "{logged:#?}");
+        assert_eq!(writer.budget().refusals(Kind::Columns, Branch::Side), 20);
+        assert_eq!(dropped.dropped(Drop::StoreFailed), 20);
+        // Writes at or below the watermark fail for another reason.
+        writer.finalize(5, &[[1; 32]].into(), 0).unwrap();
+        let logged = run((0..3).map(|i| write(&queue, 2, [2; 32], i)).collect());
+        assert_eq!(logged.len(), 3, "{logged:#?}");
+        assert_eq!(dropped.dropped(Drop::StoreFailed), 23);
+        assert_eq!(queue.lock().items, 0);
+    }
+
+    /// The log is due at once, then not before a whole interval has passed, and only with a
+    /// refusal since.
+    #[test]
+    fn refusals_are_logged_at_most_once_an_interval() {
+        let refused = |writes, dropped, waiting| Refusals {
+            writes,
+            dropped,
+            waiting,
+        };
+        let start = Instant::now();
+        let next = start + REFUSAL_LOG_EVERY;
+        let mut log = RefusalLog::default();
+        assert_eq!(log.due(start), None);
+        log.note(refused(1, 2, 0));
+        assert_eq!(log.due(start), Some(refused(1, 2, 0)));
+        log.note(refused(1, 3, 1));
+        log.note(refused(2, 0, 4));
+        assert_eq!(log.due(next - Duration::from_millis(1)), None);
+        assert_eq!(log.due(next), Some(refused(3, 3, 5)));
+        assert_eq!(log.due(next + REFUSAL_LOG_EVERY), None);
+        assert_eq!(log.rest(), None);
+    }
+
+    /// Of a write the budget refuses partway while the chain is unknown, the columns not
+    /// stored go back to their tasks; one whose task is gone is dropped.
+    #[test]
+    fn the_refused_columns_of_an_unplaced_block_are_handed_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = full_writer(dir.path());
+        // Room for the first transaction's 16 columns (206 B), not for the rest.
+        writer.prune_orphaned(&[[1; 32]]).unwrap();
+        let filler = [Column {
+            index: 0,
+            ssz: &[1; 390],
+        }];
+        writer.write_columns(1, &[3; 32], &filler).unwrap();
+        let queue = queue(IngestLimits::default());
+        let (dropped, metrics) = metrics();
+        let (mut batch, mut backs) = (Vec::new(), Vec::new());
+        for i in 0..20 {
+            let (back, refused) = oneshot::channel();
+            let mut write = write(&queue, 2, [2; 32], i);
+            write.back = Some(back);
+            batch.push(write);
+            backs.push(refused);
+        }
+        drop(backs.pop());
+        let chain = CanonicalChain::default();
+        let written = write_batch(&writer, &chain, batch, &dropped, &metrics);
+        assert_eq!(metrics.stored(), 16);
+        let refused = Refusals {
+            writes: 1,
+            dropped: 1,
+            waiting: 3,
+        };
+        assert_eq!(written.refused, refused);
+        assert_eq!(dropped.dropped(Drop::StoreFailed), 1);
+        let held: Vec<_> = backs
+            .iter_mut()
+            .filter_map(|back| back.try_recv().ok())
+            .collect();
+        let indices: Vec<_> = held.iter().map(|write| write.index).collect();
+        assert_eq!(indices, [16, 17, 18]);
+        assert_eq!(queue.lock().items, 3, "they keep their places");
+        drop(held);
+        assert_eq!(queue.lock().items, 0);
+    }
+
+    /// Only a block the chain has not reached is waited for: the refused column of one below
+    /// the chain's first block, or off the chain, is dropped at once.
+    #[test]
+    fn a_refused_column_no_head_can_place_is_not_handed_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = full_writer(dir.path());
+        let queue = queue(IngestLimits::default());
+        let (dropped, metrics) = metrics();
+        let view = ChainView::new([(5, [5; 32]), (9, [9; 32])]).unwrap();
+        let chain = CanonicalChain::fixed(view);
+        for (slot, waiting) in [(4, 0), (5, 0), (7, 0), (9, 0), (10, 1)] {
+            let (back, _refused) = oneshot::channel();
+            let mut write = write(&queue, slot, [2; 32], 0);
+            write.back = Some(back);
+            let written = write_batch(&writer, &chain, vec![write], &dropped, &metrics);
+            assert_eq!(written.refused.waiting, waiting, "slot {slot}");
+            assert_eq!(written.refused.dropped, 1 - waiting, "slot {slot}");
+        }
+    }
+
+    /// A chain that has `[7; 32]` at slot 7.
+    fn at_seven() -> Option<ChainView> {
+        ChainView::new([(7, [7; 32])])
+    }
+
+    /// A refused write waits for the chain until the head wait is over, not longer; a chain
+    /// that comes to its block before that has it written again.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_write_waits_for_the_head_until_its_deadline() {
+        let queue = queue(IngestLimits::default());
+        let wait = Duration::from_secs(4);
+        let almost = wait - Duration::from_millis(1);
+        let chain = Arc::new(CanonicalChain::default());
+        // `refusals` times handed back, then taken.
+        let start = |root: Root, mut refusals: u32| {
+            let chain = Arc::clone(&chain);
+            let write = write(&queue, 7, root, 0);
+            tokio::spawn(async move {
+                let send = move |write: Write| {
+                    if refusals > 0 {
+                        refusals -= 1;
+                        assert!(write.hand_back());
+                    }
+                    None
+                };
+                hand_over(write, &chain, wait, send).await.is_some()
+            })
+        };
+        // No head: dropped at the deadline.
+        let late = start([7; 32], 1);
+        tokio::time::sleep(almost).await;
+        assert!(!late.is_finished(), "pending before the deadline");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(late.await.unwrap(), "dropped at the deadline");
+        // The head comes just in time: written again.
+        let early = start([7; 32], 1);
+        tokio::time::sleep(almost).await;
+        chain.set(at_seven());
+        assert!(!early.await.unwrap(), "left to the writer");
+        // The chain has another block there: dropped with no wait.
+        let before = Instant::now();
+        assert!(start([8; 32], 1).await.unwrap());
+        assert_eq!(Instant::now(), before);
+    }
+
+    /// From the deadline on the answer is no, even with the block on the chain.
+    #[tokio::test(start_paused = true)]
+    async fn the_chain_takes_no_write_from_the_deadline_on() {
+        let chain = CanonicalChain::default();
+        chain.set(at_seven());
+        let now = Instant::now();
+        assert!(!chain.takes(7, &[7; 32], now).await);
+        let later = now + Duration::from_millis(1);
+        assert!(chain.takes(7, &[7; 32], later).await);
+    }
+
+    /// The head wait runs from the first refusal: a chain that comes and goes does not hold a
+    /// write longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_refused_again_keeps_its_first_deadline() {
+        let queue = queue(IngestLimits::default());
+        let wait = Duration::from_secs(4);
+        let chain = Arc::new(CanonicalChain::default());
+        let flapping = tokio::spawn({
+            let chain = Arc::clone(&chain);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    chain.set(at_seven());
+                }
+            }
+        });
+        let start = Instant::now();
+        let mut sent = 0;
+        let write = write(&queue, 7, [7; 32], 0);
+        let send = |write: Write| {
+            sent += 1;
+            chain.set(None);
+            // Past the deadline it keeps the write, so one held too long ends the test.
+            if sent <= 5 {
+                assert!(write.hand_back());
+            }
+            None
+        };
+        assert!(hand_over(write, &chain, wait, send).await.is_some());
+        assert_eq!(start.elapsed(), wait);
+        assert_eq!(sent, 3, "at 0 s, 1.5 s and 3 s");
+        flapping.abort();
     }
 
     /// A column env that commits the first transaction of a block's columns, then fails.
@@ -1923,6 +2355,10 @@ mod tests {
         assert_eq!(
             with(|l| l.root_retry = Duration::ZERO),
             Err(LimitsError::Zero("root_retry"))
+        );
+        assert_eq!(
+            with(|l| l.head_wait = Duration::ZERO),
+            Err(LimitsError::Zero("head_wait"))
         );
         assert_eq!(
             with(|l| l.first_asks_per_sec = 0),
@@ -2439,12 +2875,16 @@ mod tests {
             clock: Arc<super::super::fake::Clock>,
         ) -> Self {
             let writer = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
-            Self::open_on(reference, dir, writer, clock)
+            Self::open_on(reference, dir, writer, clock, DEFAULT_HEAD_WAIT)
         }
 
         /// A new store as [`Self::start`], its column writes admitted by a disk budget of
-        /// `caps`.
-        fn budgeted(reference: &Arc<Silent>, caps: crate::persist::budget::Caps) -> Self {
+        /// `caps`, and the columns it refuses waiting `head_wait` for the chain.
+        fn budgeted(
+            reference: &Arc<Silent>,
+            caps: crate::persist::budget::Caps,
+            head_wait: Duration,
+        ) -> Self {
             use crate::persist::budget::Budget;
             use cl_chain_columns::WriterOptions;
             let dir = tempfile::tempdir().unwrap();
@@ -2454,7 +2894,7 @@ mod tests {
                     .unwrap();
             writer.seed_stamp().unwrap();
             let clock = Arc::new(super::super::fake::Clock::at(0, 80));
-            Self::open_on(reference, dir, Arc::new(writer), clock)
+            Self::open_on(reference, dir, Arc::new(writer), clock, head_wait)
         }
 
         /// The store of `writer` in `dir`.
@@ -2463,6 +2903,7 @@ mod tests {
             dir: tempfile::TempDir,
             writer: Arc<ColumnWriter>,
             clock: Arc<super::super::fake::Clock>,
+            head_wait: Duration,
         ) -> Self {
             use crate::da::custody::{Advertise, Custody};
             use crate::reqresp::{ColumnServer, ColumnStore, ServeBudget};
@@ -2495,7 +2936,10 @@ mod tests {
                 custody,
                 contract,
                 Arc::clone(&writer),
-                IngestLimits::default(),
+                IngestLimits {
+                    head_wait,
+                    ..IngestLimits::default()
+                },
                 QueueMetrics::default(),
             )
             .unwrap();
@@ -2924,8 +3368,8 @@ mod tests {
 
     /// A store following the reference, whose columns cap is already full of the custody
     /// columns of `b16`, a canonical block: past the cap a column is admitted on the canonical
-    /// headroom only, and refused on a side branch.
-    fn at_the_columns_cap(reference: &Arc<Silent>, b16: Root) -> Following {
+    /// headroom only, and refused on a side branch, where it waits `head_wait` for the chain.
+    fn at_the_columns_cap(reference: &Arc<Silent>, b16: Root, head_wait: Duration) -> Following {
         use crate::persist::budget::{Caps, Kind};
         let one = column_bytes();
         let mut caps = Caps {
@@ -2934,7 +3378,7 @@ mod tests {
             ..Caps::unlimited()
         };
         caps.bytes[Kind::Columns as usize] = Some(4 * one);
-        let f = Following::budgeted(reference, caps);
+        let f = Following::budgeted(reference, caps, head_wait);
         let ssz: Vec<Vec<u8>> = CUSTODY
             .iter()
             .map(|&index| gossip_column(16, b16, index).sidecar.as_ssz_bytes())
@@ -2950,6 +3394,9 @@ mod tests {
         assert_eq!(f.writer.budget().used(Kind::Columns).bytes, 4 * one);
         f
     }
+
+    /// A head wait no test reaches the end of.
+    const LONG: Duration = Duration::from_secs(3600);
 
     /// Hands `column` to the store as cl-p2p does, and waits until it is stored or dropped.
     async fn ingest_one(f: &Following, column: GossipColumn<crate::testing::Spec>) {
@@ -2980,7 +3427,7 @@ mod tests {
         let reference = Arc::new(Silent::default());
         let b16 = reference.serve(16);
         let b17 = reference.serve_on(17, b16);
-        let f = at_the_columns_cap(&reference, b16);
+        let f = at_the_columns_cap(&reference, b16, LONG);
         f.send(RefEvent::Head(b17));
         on_the_chain(&f, 17, b17).await;
         let column = gossip_column(17, b17, CUSTODY[0]);
@@ -2995,6 +3442,63 @@ mod tests {
         assert!(stored == Some(ssz), "the canonical column is stored");
     }
 
+    /// A column of a canonical block that comes before the head event of that block is refused
+    /// on the side branch at the columns cap, and written on the canonical headroom once the
+    /// chain has the block: before the chain is known, and above its head.
+    #[tokio::test]
+    async fn an_early_column_of_a_canonical_block_is_written_once_the_head_comes() {
+        use crate::persist::budget::Kind;
+        let reference = Arc::new(Silent::default());
+        let b16 = reference.serve(16);
+        let b17 = reference.serve_on(17, b16);
+        let b18 = reference.serve_on(18, b17);
+        let f = at_the_columns_cap(&reference, b16, LONG);
+        let budget = f.writer.budget();
+        for (n, slot, root) in [(1, 17, b17), (2, 18, b18)] {
+            let column = gossip_column(slot, root, CUSTODY[0]);
+            assert_eq!(f.ingest.on_column(column), Verdict::Ignore);
+            until("the early column to be refused", || {
+                budget.refusals(Kind::Columns, Branch::Side) == n
+            })
+            .await;
+            assert!(f.ingest.settled().await);
+            assert_eq!(f.ingest.pending(), 1, "it keeps its queue place");
+            f.send(RefEvent::Head(root));
+            until("the column to be stored or dropped", || {
+                f.ingest.pending() == 0
+            })
+            .await;
+            assert!(f.writer.reader().get(&root, CUSTODY[0]).unwrap().is_some());
+            assert_eq!(budget.used(Kind::Columns).bytes, (4 + n) * column_bytes());
+        }
+        assert_eq!(budget.refusals(Kind::Columns, Branch::Canonical), 0);
+        assert_eq!(f.ingest.contract().metrics.dropped(Drop::StoreFailed), 0);
+    }
+
+    /// Dropping the store while a refused column waits for a head ends at once: the column's
+    /// task and its place go, and nothing of it is stored.
+    #[tokio::test]
+    async fn a_store_dropped_while_a_column_waits_lets_it_go() {
+        use crate::persist::budget::Kind;
+        let reference = Arc::new(Silent::default());
+        let b16 = reference.serve(16);
+        let b17 = reference.serve_on(17, b16);
+        let f = at_the_columns_cap(&reference, b16, LONG);
+        let column = gossip_column(17, b17, CUSTODY[0]);
+        assert_eq!(f.ingest.on_column(column), Verdict::Ignore);
+        until("the early column to be refused", || {
+            f.writer.budget().refusals(Kind::Columns, Branch::Side) == 1
+        })
+        .await;
+        assert!(f.ingest.settled().await);
+        let queue = Arc::clone(&f.ingest.queue);
+        assert_eq!(queue.lock().items, 1);
+        let writer = Arc::clone(&f.writer);
+        drop(f);
+        until("its place to be given back", || queue.lock().items == 0).await;
+        assert_eq!(writer.reader().get(&b17, CUSTODY[0]).unwrap(), None);
+    }
+
     /// A gossip column of another block at a slot of the canonical chain, a fork the chain
     /// leaves out, is charged on the side branch: at the columns cap it is refused, while the
     /// canonical block's column at that slot is admitted.
@@ -3005,7 +3509,7 @@ mod tests {
         let b16 = reference.serve(16);
         let b17 = reference.serve_on(17, b16);
         let o17 = reference.serve_fork(17, b16);
-        let f = at_the_columns_cap(&reference, b16);
+        let f = at_the_columns_cap(&reference, b16, LONG);
         f.send(RefEvent::Head(b17));
         on_the_chain(&f, 17, b17).await;
         let view = f.ingest.canonical().view().unwrap();
@@ -3025,7 +3529,8 @@ mod tests {
     }
 
     /// A gossip column of a block the reference's chain does not place is charged on the side
-    /// branch: before the chain is known, and above its head. At the columns cap it is refused.
+    /// branch: before the chain is known, and above its head. At the columns cap it is refused,
+    /// and dropped once the head wait is over with no head for it.
     #[tokio::test]
     async fn a_column_of_a_block_the_chain_does_not_place_is_charged_as_side() {
         use crate::persist::budget::Kind;
@@ -3033,7 +3538,7 @@ mod tests {
         let b16 = reference.serve(16);
         let b17 = reference.serve_on(17, b16);
         let u18 = reference.serve_on(18, b17);
-        let f = at_the_columns_cap(&reference, b16);
+        let f = at_the_columns_cap(&reference, b16, Duration::from_millis(20));
         // No head yet: the chain is unknown.
         assert!(f.ingest.canonical().view().is_none());
         ingest_one(&f, gossip_column(17, b17, CUSTODY[0])).await;

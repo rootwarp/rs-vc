@@ -14,7 +14,7 @@ use cl_chain::persist::budget::{
     keep_envelope, stored, BudgetMetrics, DiskBudget, EnvelopeWindow, FloorError, FloorWatcher,
     FsSpace, FsStats, Statvfs, GIB, MIB,
 };
-use cl_chain::persist::budget::{Branch, Budget, Caps, Decision, Kind, Usage};
+use cl_chain::persist::budget::{Branch, Budget, Caps, Decision, Kind, Usage, KINDS};
 use cl_chain::probe::service::{CHAIN_METHODS, CHAIN_SERVICE};
 use cl_chain::service::{settings, ChainSettings, SettingsError};
 use cl_chain_columns::{
@@ -26,7 +26,7 @@ use store_schema::txn::{self, Update};
 
 const FIXTURE: &str = include_str!("fixtures/budget.toml");
 /// The README section the fixture cites.
-const SECTION: &str = "Non-finality disk budget (proposed values)";
+const SECTION: &str = "Non-finality disk budget";
 
 // --- config -------------------------------------------------------------------------------
 
@@ -54,10 +54,10 @@ fn parse(budget: &str) -> Result<ChainSettings, SettingsError> {
     settings(&config)
 }
 
-/// The fixture is the compiled-in default and every proposed value, in bytes; it cites the
-/// README section that records them, which exists.
+/// The fixture is the compiled-in default and every value of the README's table, in bytes; it
+/// cites the README section that records them and says which of them are accepted.
 #[test]
-fn the_fixture_holds_the_proposed_values() {
+fn the_fixture_holds_the_recorded_values() {
     let budget = parse(FIXTURE).unwrap().disk_budget;
     assert_eq!(budget, DiskBudget::default());
     assert_eq!(parse("").unwrap().disk_budget, DiskBudget::default());
@@ -74,9 +74,11 @@ fn the_fixture_holds_the_proposed_values() {
     assert_eq!(items(Kind::Pending), Some(4096));
     assert_eq!(items(Kind::FcSnapshots), Some(2));
     assert_eq!(items(Kind::Columns), None);
+    let mut canonical_items = [0; KINDS];
+    canonical_items[Kind::Pending as usize] = 1024;
+    assert_eq!(caps.canonical_items, canonical_items);
     assert_eq!(caps.headroom_percent, 10);
     assert_eq!(caps.canonical_limit(), 48 * GIB + 48 * GIB / 10);
-    assert_eq!(budget.states_kept_per_epoch, 2);
     let floor = budget.floor();
     // The larger of 10 GiB and 5% of the volume.
     assert_eq!(floor.bytes(100 * GIB), 10 * GIB);
@@ -98,7 +100,31 @@ fn the_fixture_holds_the_proposed_values() {
     ] {
         assert!(section.contains(value), "the README section names {value}");
     }
-    assert!(section.contains("proposed"), "marked proposed");
+    let section = section.split("\n## ").next().unwrap();
+    let rows: Vec<(&str, &str)> = section
+        .lines()
+        .filter_map(|line| line.strip_prefix("| ")?.strip_suffix(" |"))
+        .skip(1)
+        .filter_map(|row| Some((row.split(" | ").next()?, row.rsplit(" | ").next()?)))
+        .collect();
+    // Every row: the values the security review ruled on are accepted, no other.
+    let recorded = [
+        ("Aggregate unfinalized bytes, all kinds", "accepted"),
+        ("Columns", "accepted"),
+        ("States (compressed snapshots)", "accepted"),
+        ("Fork-choice snapshots", "proposed"),
+        ("Execution payload envelopes", "accepted"),
+        ("Pending queues", "accepted"),
+        ("Pending items", "accepted"),
+        ("Pending items kept for the canonical chain", "proposed"),
+        ("Fork-choice snapshots kept", "proposed"),
+        ("States kept", "proposed"),
+        ("Canonical headroom", "proposed"),
+        ("Reserved free floor", "accepted"),
+        ("Floor hysteresis", "proposed"),
+        ("Synchronous `statvfs`", "proposed"),
+    ];
+    assert_eq!(rows, recorded);
 }
 
 /// An unknown key and a per-type cap above the aggregate fail the start; so do a zero
@@ -109,6 +135,12 @@ fn the_budget_table_is_checked_at_startup() {
     let err = parse("[chain.disk_budget]\nhot_states_mib = 1\n").unwrap_err();
     assert!(matches!(err, SettingsError::Config(_)), "{err}");
     assert!(err.to_string().contains("hot_states_mib"), "{err}");
+    // How many epochs of states a prune keeps is fixed, so a table that sets it is refused.
+    let fixed = parse("[chain.disk_budget]\nstates_kept_per_epoch = 4\n").map(|_| ());
+    assert!(
+        matches!(&fixed, Err(e) if e.to_string().contains("states_kept_per_epoch")),
+        "{fixed:?}"
+    );
     let caps = [
         "columns_mib",
         "states_mib",
@@ -146,6 +178,14 @@ fn the_budget_table_is_checked_at_startup() {
             "{bad}: {err}"
         );
     }
+    let over = DiskBudget {
+        pending_canonical_percent: 101,
+        ..DiskBudget::default()
+    };
+    assert_eq!(
+        over.check(),
+        Err("pending_canonical_percent is over 100".to_owned())
+    );
     let partial = parse("[chain.disk_budget]\npending_items = 10\n")
         .unwrap()
         .disk_budget;
@@ -248,6 +288,35 @@ fn side_branch_ignored_at_budget() {
         stored(&t, Kind::Pending).unwrap(),
         Some(Usage { bytes: 4, items: 4 })
     );
+}
+
+/// With the default table, side-branch rows fill three quarters of the pending places, and the
+/// last quarter takes canonical rows only. The item cap bounds both.
+#[test]
+fn pending_places_are_kept_for_the_canonical_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = stamped_env(dir.path());
+    let budget = Budget::new(DiskBudget::default().caps());
+    let t = txn::begin(&env).unwrap();
+    let admit = |branch, items| budget.admit(&t, Kind::Pending, branch, 1, items).unwrap();
+    assert_eq!(admit(Branch::Side, 3072), Decision::Admit);
+    assert_eq!(admit(Branch::Side, 1), Decision::Ignore);
+    assert!(budget.reached());
+    assert_eq!(admit(Branch::Canonical, 1024), Decision::Headroom);
+    assert!(budget.reached(), "a kept place is no room for a side write");
+    for branch in [Branch::Side, Branch::Canonical] {
+        assert_eq!(admit(branch, 1), Decision::Ignore);
+    }
+    assert_eq!(stored(&t, Kind::Pending).unwrap().unwrap().items, 4096);
+    let mut table = DiskBudget {
+        pending_canonical_percent: 0,
+        ..DiskBudget::default()
+    };
+    assert_eq!(table.caps().canonical_items, [0; KINDS]);
+    table.pending_items = u64::MAX;
+    table.pending_canonical_percent = 100;
+    let all = table.caps().canonical_items[Kind::Pending as usize];
+    assert_eq!(all, u64::MAX, "no overflow");
 }
 
 /// At the budget the canonical branch goes on through the headroom (10% over the aggregate)
@@ -728,13 +797,13 @@ fn statvfs_reads_the_volume() {
     assert!(Statvfs.space(&dir.path().join("missing")).is_err());
 }
 
-// --- the envelope window (Rec 23) -----------------------------------------------------------
+// --- the envelope window --------------------------------------------------------------------
 
 /// Every unfinalized envelope is kept; a finalized one is kept inside
 /// `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]` and
 /// is prunable before it, but the anchor's never is. Sepolia's and Hoodi's values.
 #[test]
-fn envelope_window_rec23() {
+fn envelopes_are_kept_from_the_request_window_on() {
     // Hoodi's pinned config schedules Gloas at epoch 143616.
     for (network, gloas) in [(Network::Sepolia, 353_024), (Network::Hoodi, 143_616)] {
         let config = ChainConfig::load(network).unwrap();
@@ -805,6 +874,8 @@ fn the_metrics_follow_the_budget_and_the_floor() {
         "chain_disk_budget_cap_bytes{kind=\"aggregate\"} 1000",
         "chain_disk_budget_refusals_total{kind=\"columns\",branch=\"side\"} 1",
         "chain_disk_budget_refusals_total{kind=\"columns\",branch=\"canonical\"} 0",
+        "# HELP chain_disk_budget_reached Latch: 1 from a write the disk budget refused until \
+         one of any kind is admitted within the caps",
         "chain_disk_budget_reached 1",
         "chain_disk_budget_refusals_total{kind=\"pending\",branch=\"side\"} 0",
         "chain_disk_free_bytes 21474836480",

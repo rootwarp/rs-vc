@@ -68,7 +68,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
+use tokio::time::Instant;
 
 /// Lookups one head or checkpoint may cost \[est\]: four mainnet epochs, past the two to three
 /// epochs between the head and finality on a healthy chain. A deeper walk stops there, and the
@@ -152,11 +153,19 @@ impl ChainView {
     }
 }
 
+/// Whether the chain of `view` may still come to a block at `slot`: the slot is above its head,
+/// or the chain is unknown. A block below its first slot is not waited for: no head brings it.
+pub(super) fn not_reached(view: Option<&ChainView>, slot: Slot) -> bool {
+    view.is_none_or(|view| slot > view.head)
+}
+
 /// The [`ChainView`] the follower publishes and the column server reads; `None` while the
 /// chain is unknown, as it is from [`Self::default`] on.
 #[derive(Debug, Default)]
 pub struct CanonicalChain {
     view: Mutex<Published>,
+    /// Told of every [`Self::set`].
+    changed: Notify,
 }
 
 /// What [`CanonicalChain`] holds.
@@ -198,6 +207,29 @@ impl CanonicalChain {
             published.known_from = Some(view.floor());
         }
         published.view = view.map(Arc::new);
+        drop(published);
+        self.changed.notify_waiters();
+    }
+
+    /// Waits while the chain has not come to `slot` ([`not_reached`]), until `deadline`;
+    /// whether it has the block `root` there then. `false` from the deadline on.
+    pub(super) async fn takes(&self, slot: Slot, root: &Root, deadline: Instant) -> bool {
+        let placed = async {
+            loop {
+                // Made before the look, so a view set after it ends the wait: `notify_waiters`
+                // wakes a `Notified` from its creation on, polled or not.
+                let changed = self.changed.notified();
+                let view = self.view();
+                if !not_reached(view.as_deref(), slot) {
+                    return view.is_some_and(|view| view.status(slot, root) == Canonical::Yes);
+                }
+                changed.await;
+            }
+        };
+        Instant::now() < deadline
+            && tokio::time::timeout_at(deadline, placed)
+                .await
+                .unwrap_or(false)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Published> {

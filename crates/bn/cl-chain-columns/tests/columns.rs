@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use cl_chain_columns::{
-    claim_from, status_claim, BlockLink, Column, ColumnWriter, WriterOptions,
+    claim_from, status_claim, BlockLink, Column, ColumnWriter, Error, WriterOptions,
     MAX_ROWS_PER_PRUNE_TXN,
 };
-use store_schema::budget::{Budget, Caps, Kind, Usage};
+use store_schema::budget::{Branch, Budget, Caps, Kind, Usage};
 
 /// Minimal preset `SLOTS_PER_EPOCH`. The retention window below is two of these epochs.
 const SLOTS_PER_EPOCH: u64 = 8;
@@ -107,6 +107,50 @@ mod tests {
         // The orphan's rest left at delete time. The watermark then released the canonical row.
         assert_eq!(budget.used(Kind::Columns), Usage { bytes: 1, items: 1 });
         assert_eq!(stored(&writer), budget.used(Kind::Columns));
+    }
+
+    /// A write that shrinks the block's bytes and adds a row is admitted like any other: at the
+    /// item cap it is refused and changes nothing, on both branches. Finalized data is not
+    /// refused.
+    #[test]
+    fn a_smaller_write_with_a_new_row_meets_the_item_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut caps = Caps::unlimited();
+        caps.items[Kind::Columns as usize] = Some(2);
+        let budget = Arc::new(Budget::new(caps));
+        let writer = ColumnWriter::open_with_budget(
+            dir.path(),
+            WriterOptions::default(),
+            Arc::clone(&budget),
+        )
+        .unwrap();
+        writer.seed_stamp().unwrap();
+        let write = |branch, columns: &[Column<'_>]| {
+            writer
+                .write_block_columns_on(4, &CANON, BlockLink::Start, branch, columns)
+                .map_err(|failed| failed.error)
+        };
+        let column = |index, ssz| Column { index, ssz };
+        write(Branch::Side, &[column(0, b"xxxxxxxx")]).unwrap();
+        // Smaller, within the item cap: net of the row it replaces.
+        write(Branch::Side, &[column(0, b"xxxx"), column(1, b"x")]).unwrap();
+        assert_eq!(stored(&writer), Usage { bytes: 5, items: 2 });
+
+        let smaller = [column(0, b"x"), column(2, b"x")];
+        for branch in [Branch::Side, Branch::Canonical] {
+            let refused = write(branch, &smaller);
+            assert!(
+                matches!(refused, Err(Error::OverBudget { branch: b }) if b == branch),
+                "{refused:?}"
+            );
+            assert_eq!(budget.refusals(Kind::Columns, branch), 1);
+            assert_eq!(stored(&writer), Usage { bytes: 5, items: 2 });
+            assert_eq!(budget.used(Kind::Columns), stored(&writer));
+            assert_eq!(writer.reader().get(&CANON, 0).unwrap().as_deref(), Some(&b"xxxx"[..]));
+        }
+        let finalized = write(Branch::Finalized, &smaller);
+        assert!(finalized.is_ok(), "{finalized:?}");
+        assert_eq!(stored(&writer), Usage { bytes: 3, items: 3 });
     }
 
     /// Columns older than the scaled retention window go. The retained-from slot rises in the
