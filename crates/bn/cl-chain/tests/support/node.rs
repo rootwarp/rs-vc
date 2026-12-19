@@ -22,6 +22,7 @@ use cl_verify::kzg::TrustedSetupConfig;
 use cl_verify::server::{
     serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
 };
+use consensus_types::gloas::DataColumnSidecar;
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
@@ -68,7 +69,7 @@ use tonic::{Request, Response, Status};
 use tree_hash::TreeHash;
 
 /// The compared keys that the config of the export leaves out, with the compiled values
-/// (`cl_chain::compiled_config`), and the serve range.
+/// (`cl_chain::compiled_config`), and a serve range that has the old slots of the export.
 const COMPILED: &str = "\
 MIN_VALIDATOR_WITHDRAWABILITY_DELAY: 256
 SHARD_COMMITTEE_PERIOD: 64
@@ -80,7 +81,7 @@ CHURN_LIMIT_QUOTIENT_GLOAS: 16
 CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32
 MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: 128000000000
 MIN_BUILDER_WITHDRAWABILITY_DELAY: 2
-MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096
+MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 1000000000000
 ";
 
 /// The network of the pinned minimal export, whose genesis is the anchor.
@@ -184,7 +185,26 @@ impl Net {
     /// The block at `slot`, one of [`SIGNED_SLOTS`], on the EMPTY node of `parent`, whose post-state is
     /// `pre`. It has the payload `hash(n)` and the signatures of its proposer.
     fn signed_on(&self, parent: &Block, pre: &State, slot: u64, n: u8) -> (Block, State) {
-        let (mut block, _) = el::empty_child(&self.config(), parent, pre, slot, n);
+        let (block, _) = el::empty_child(&self.config(), parent, pre, slot, n);
+        self.signed(block, pre)
+    }
+
+    /// [`Self::signed_child`] with one blob, whose field elements are zero ([`zero_column`]).
+    pub fn signed_child_with_blob(&self, n: u8) -> (Block, State) {
+        let (mut block, _) = self.child(n);
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.blob_kzg_commitments = vec![INFINITY].try_into().unwrap();
+        self.signed(block, &self.state)
+    }
+
+    /// The signed block at slot 2 on the payload of `parent`, whose post-state is `pre`.
+    pub fn signed_on_payload(&self, parent: &Block, pre: &State, n: u8) -> Block {
+        let (block, _) = el::full_child_at(&self.config(), parent, pre, 2, n);
+        self.signed(block, pre).0
+    }
+
+    /// `block` on `pre` with the signatures of its proposer, and its post-state.
+    fn signed(&self, mut block: Block, pre: &State) -> (Block, State) {
         let key = key_of(block.message.proposer_index);
         let randao = randao_signature_set(pre, &block.message.body).unwrap();
         block.message.body.randao_reveal = sign(&key, randao.signing_root().as_slice());
@@ -220,6 +240,24 @@ impl Net {
 
 /// The slots, in the first epoch, whose proposers have a key here.
 const SIGNED_SLOTS: std::ops::RangeInclusive<u64> = 1..=4;
+
+/// The point at infinity of G1: the commitment of the zero blob, and each of its proofs.
+const INFINITY: [u8; 48] = {
+    let mut point = [0; 48];
+    point[0] = 0xc0;
+    point
+};
+
+/// The column `index` of `block`, which has one zero blob.
+fn zero_column(block: &Block, index: u64) -> DataColumnSidecar<Minimal> {
+    DataColumnSidecar {
+        index,
+        column: vec![vec![0; 2048].try_into().unwrap()].try_into().unwrap(),
+        kzg_proofs: vec![INFINITY].try_into().unwrap(),
+        slot: block.message.slot,
+        beacon_block_root: el::root(block),
+    }
+}
 
 /// The key of a proposer of one of [`SIGNED_SLOTS`].
 fn key_of(proposer: u64) -> SecretKey {
@@ -284,21 +322,58 @@ pub fn host(network: &Net, extra: &str) -> Host {
     })
 }
 
-/// cl-p2p with one peer, which has `blocks`. A request gets those that it names.
+/// cl-p2p with one peer. A request gets the objects that it names.
 pub struct OnePeer {
     link: Link,
+    /// The peer also has each column of those with a blob ([`zero_column`]).
     blocks: Vec<Block>,
+    envelopes: Vec<el::Envelope>,
+    confirmed: Arc<Mutex<Vec<u64>>>,
 }
 
 impl OnePeer {
-    /// Serves at the `p2p_socket` of `host`, until the runtime of the test ends.
-    pub fn start(host: &Host, network: &Net, blocks: Vec<Block>) {
+    /// Serves at the `p2p_socket` of `host`, until the runtime of the test ends. Returns the columns that
+    /// the node confirmed.
+    pub fn start(
+        host: &Host,
+        network: &Net,
+        blocks: Vec<Block>,
+        envelopes: Vec<el::Envelope>,
+    ) -> Arc<Mutex<Vec<u64>>> {
         let listener = UnixListener::bind(host.verify.with_file_name("cl-p2p.sock")).unwrap();
-        let link = network.link();
-        let server = NetworkServiceServer::new(Self { link, blocks });
+        let confirmed = Arc::default();
+        let server = NetworkServiceServer::new(Self {
+            link: network.link(),
+            blocks,
+            envelopes,
+            confirmed: Arc::clone(&confirmed),
+        });
         let server = tonic::transport::Server::builder().add_service(server);
         tokio::spawn(server.serve_with_incoming(UnixListenerStream::new(listener)));
+        confirmed
     }
+}
+
+/// The answer of `$server` to `$request`: `$objects`, each a slot, a root and the SSZ.
+macro_rules! answer_with {
+    ($server:ident, $request:ident, $response:ident, $body:ident, $kind:ident, $objects:expr) => {{
+        $server
+            .link
+            .accept_hello_field($request.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        let (_, hello) = stream_hello(&$server.link.local()).map_err(|e| e.to_status())?;
+        let mut frames = vec![Ok(p2p::$response::hello(hello))];
+        for ((slot, root, ssz), seq) in $objects.zip(1..) {
+            let mut envelope = wire(&$server.link, PayloadType::$kind, slot, seq, ssz);
+            envelope.root = root.to_vec();
+            let item = p2p::ResponseChunk {
+                peer: Some(PeerId { id: "peer".into() }),
+                result: Some(p2p::response_chunk::Result::Chunk(envelope)),
+            };
+            frames.push(Ok(p2p::$response::body(p2p::$body { item: Some(item) })));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }};
 }
 
 macro_rules! not_here {
@@ -324,11 +399,8 @@ impl NetworkService for OnePeer {
         list_peers(ListPeersRequest) -> p2p::ListPeersResponse;
         request_blocks_by_range(RequestBlocksByRangeRequest) -> Self::RequestBlocksByRangeStream;
         request_data_columns_by_range(RequestDataColumnsByRangeRequest) -> Self::RequestDataColumnsByRangeStream;
-        request_data_columns_by_root(RequestDataColumnsByRootRequest) -> Self::RequestDataColumnsByRootStream;
         request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest) -> Self::RequestPayloadEnvelopesByRangeStream;
-        request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest) -> Self::RequestPayloadEnvelopesByRootStream;
         report_peer(ReportPeerRequest) -> p2p::ReportPeerResponse;
-        confirm_data_columns(ConfirmDataColumnsRequest) -> p2p::ConfirmDataColumnsResponse;
         disconnect_peer(DisconnectPeerRequest) -> p2p::DisconnectPeerResponse;
         get_node_identity(GetNodeIdentityRequest) -> p2p::GetNodeIdentityResponse;
         list_node_peers(ListNodePeersRequest) -> p2p::ListNodePeersResponse;
@@ -339,22 +411,42 @@ impl NetworkService for OnePeer {
         request: Request<p2p::RequestBlocksByRootRequest>,
     ) -> Result<Response<Self::RequestBlocksByRootStream>, Status> {
         let request = request.into_inner();
-        self.link.accept_hello_field(request.hello.as_ref()).map_err(|e| e.to_status())?;
-        let (_, hello) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
-        let mut frames = vec![Ok(p2p::RequestBlocksByRootResponse::hello(hello))];
         let found = self.blocks.iter().filter(|block| request.roots.contains(&el::root(block).to_vec()));
-        for (block, seq) in found.zip(1..) {
-            let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
-            let mut envelope = wire(&self.link, PayloadType::SignedBeaconBlock, slot, seq, ssz);
-            envelope.root = el::root(block).to_vec();
-            let item = p2p::ResponseChunk {
-                peer: Some(PeerId { id: "peer".into() }),
-                result: Some(p2p::response_chunk::Result::Chunk(envelope)),
-            };
-            let body = p2p::RequestBlocksByRootResponseBody { item: Some(item) };
-            frames.push(Ok(p2p::RequestBlocksByRootResponse::body(body)));
-        }
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        let found = found.map(|block| (block.message.slot, el::root(block), block.as_ssz_bytes()));
+        answer_with!(self, request, RequestBlocksByRootResponse, RequestBlocksByRootResponseBody, SignedBeaconBlock, found)
+    }
+
+    async fn request_payload_envelopes_by_root(
+        &self,
+        request: Request<p2p::RequestPayloadEnvelopesByRootRequest>,
+    ) -> Result<Response<Self::RequestPayloadEnvelopesByRootStream>, Status> {
+        let request = request.into_inner();
+        let found = self.envelopes.iter().map(|e| (e.message.payload.slot_number, e.message.beacon_block_root, e.as_ssz_bytes()));
+        let found = found.filter(|(_, root, _)| request.roots.contains(&root.to_vec()));
+        answer_with!(self, request, RequestPayloadEnvelopesByRootResponse, RequestPayloadEnvelopesByRootResponseBody, SignedExecutionPayloadEnvelope, found)
+    }
+
+    async fn request_data_columns_by_root(
+        &self,
+        request: Request<p2p::RequestDataColumnsByRootRequest>,
+    ) -> Result<Response<Self::RequestDataColumnsByRootStream>, Status> {
+        let request = request.into_inner();
+        let [id] = &request.ids[..] else { panic!("one block, got {:?}", request.ids) };
+        let block = self.blocks.iter().find(|block| id.block_root == el::root(block).to_vec());
+        let found = block.into_iter().flat_map(|block| {
+            let column = |index: &u64| (block.message.slot, el::root(block), zero_column(block, *index).as_ssz_bytes());
+            id.columns.iter().map(column)
+        });
+        answer_with!(self, request, RequestDataColumnsByRootResponse, RequestDataColumnsByRootResponseBody, DataColumnSidecar, found)
+    }
+
+    async fn confirm_data_columns(
+        &self,
+        request: Request<p2p::ConfirmDataColumnsRequest>,
+    ) -> Result<Response<p2p::ConfirmDataColumnsResponse>, Status> {
+        let ids = request.into_inner().ids;
+        self.confirmed.lock().unwrap().extend(ids.into_iter().flat_map(|id| id.columns));
+        Ok(Response::new(p2p::ConfirmDataColumnsResponse {}))
     }
 }
 

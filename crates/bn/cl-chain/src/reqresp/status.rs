@@ -110,6 +110,7 @@ mod tests {
             optimistic: true,
             anchor_slot,
             finalized: checkpoint.clone(),
+            finalized_slot: anchor_slot,
             fork: Fork {
                 previous_version: [0; 4],
                 current_version: [0; 4],

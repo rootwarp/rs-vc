@@ -7,7 +7,7 @@
 //! | `.` | [`DATA_DIR_MODE`] at its creation. An existing one keeps its mode | 0700 |
 //! | [`STORE_DIR`] | the MDBX env of blocks, states and the stamp ([`store_schema::env`]). cl-store reads it | 0750, a setgid bit kept |
 //! | `durable` | the restart base and the import log ([`crate::persist::durable`]) | by the umask |
-//! | `columns` | nothing yet: the place of the column env | |
+//! | [`COLUMNS_DIR`] | the MDBX env of the data columns ([`cl_chain_columns`]) | 0700 |
 //!
 //! cl-store opens [`STORE_DIR`] read-only, as another user. It needs three things:
 //!
@@ -24,8 +24,8 @@
 //!
 //! 1. The network config must have the values that the state transition compiles in
 //!    ([`check_config`]). This comes before the wait for cl-verify and before any file.
-//! 2. The env opens, and then the file set. The env has a guard, so a second cl-chain on the same
-//!    directory stops before it changes the file set.
+//! 2. The env opens, and then the file set and the column env. The env has a guard, so a second cl-chain
+//!    on the same directory stops before it changes the others.
 //! 3. The free-space floor has its first look.
 //! 4. **No anchor**: `BootstrapStream` installs one ([`Installer`]). Until then each import is
 //!    IGNORE. **An anchor**: the core of the anchor gets its fork choice back from the disk, and the
@@ -55,17 +55,36 @@
 //!   cl-p2p: the parent that a block of cl-sync needs, and a gossip block whose parent is not known, with
 //!   its ancestors. cl-p2p waits for cl-chain at its start, so the channel connects at its first call,
 //!   and again after a break. While cl-p2p is away each lookup waits.
+//! - The fetch of the sampling columns of each imported block ([`crate::da::fetch`]). It is the data
+//!   availability check of the core. The columns go to the column env, and the old ones leave it.
+//! - The fetch of the payload envelopes that a block needs and gossip did not bring
+//!   ([`crate::fetch::envelopes`]).
+//!
+//! # Memory
+//!
+//! The unit of cl-chain has `MemoryHigh` 2 GiB. These caps can all be in use at once, and their sum leaves
+//! 512 MiB or more for the states and fork choice:
+//!
+//! | What | Parts | MiB |
+//! |---|---|---|
+//! | Accepted envelopes and their newPayload calls (`core/park.rs`) | 20 of SSZ, 420 decoded, 80 of JSON, 4 of requests, 10 for the store | 534 |
+//! | Column fetch ([`crate::da::fetch`]) | 16 answers of 16, 128 of gossip, 2 for the block table | 386 |
+//! | Envelope fetch ([`crate::fetch::envelopes`]) | 62 of SSZ, 210 for one that is decoded, 20 for the queue | 292 |
+//! | Block fetch ([`crate::fetch`]) | 32 of SSZ, 20 for the answer that comes, 20 for one block that is decoded | 72 |
+//! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10 | 200 |
+//! | Sum | | 1,484 |
+//!
+//! The requests that come in are not in the sum: the batches of `Validate` and of `ImportBatch`, and what
+//! is decoded from them.
 //!
 //! # Not here yet (#1503)
 //!
-//! - There is no column store. The node serves no data column, so its Status claims no slot before the
-//!   head, and no peer syncs a range from it.
-//! - The core has no data availability check, so each payload envelope is IGNORE, from gossip too. The
-//!   column fetch needs the column store. The envelope fetch waits for that check: without it the core
-//!   takes no envelope that a peer sends.
+//! - The node serves no data column, so its Status claims no slot before the head, and no peer syncs a
+//!   range from it.
+//! - A data column from gossip is IGNORE and is not stored. Each column comes by root.
 //! - A peer that sends a block that is not valid is only logged, and not asked again for that block.
 //! - `WatchSubscriptions` names no attestation subnet. They go with a MetaData `seq_number` that a
-//!   restart must not take back, and there is no column env to keep it in.
+//!   restart must not take back.
 //! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
 //!   again. A later copy is IGNORE, so it comes from cl-sync.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
@@ -74,15 +93,21 @@
 //!   refused. The other methods check the contract and answer `UNIMPLEMENTED`.
 //! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
+mod columns;
+
+pub use columns::COLUMNS_DIR;
+
 use crate::compiled_config::check_compiled_config;
 use crate::core::clock::steady;
 use crate::core::publish::{ChainViews, Publisher};
 use crate::core::{queue, ChainCore, Progress, MAX_BLOCK_CHECKS_PER_PEER};
-use crate::da::custody::{Advertise, Custody, CustodyStore};
+use crate::da::fetch::{until_payload_due, CommittedBlock};
+use crate::da::source::P2pColumns;
 use crate::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
 };
 use crate::events::{ChainEvents, EventsServer};
+use crate::fetch::envelopes::{import_envelope, lost_envelopes, EnvelopeFetch, EnvelopeQuery};
 use crate::fetch::{self, submit_import, wanted_parents, P2pBlocks, ParentFetch};
 use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
 use crate::import::block::PermitAll;
@@ -93,15 +118,15 @@ use crate::persist::durable::FileSet;
 use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
 use crate::probe::service::{
-    chain_link, open_own_dir, system_ms, NoEnr, ProbeNetwork, Subscriptions,
+    chain_link, open_own_dir, system_ms, verify_client, ProbeNetwork, Subscriptions,
 };
 use crate::query::QueryServer;
-use crate::reqresp::{BlockStore, ReqRespServer, ViewStatus};
+use crate::reqresp::{BlockStore, ReqRespServer, ViewStatus, WallClock};
 use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
 use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
 use crate::ChainStub;
-use cl_chain_columns::{CustodyRecord, Error as ColumnError};
+use columns::{Columns, Pruner, Source};
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::{Mainnet, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
@@ -112,7 +137,7 @@ use state_transition::Preset;
 use std::fmt::Display;
 use std::future::{pending, Future};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use store_schema::blocks;
@@ -121,6 +146,7 @@ use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tonic::transport::{Channel, Endpoint};
 
@@ -163,19 +189,6 @@ const STEP_EVERY: Duration = Duration::from_secs(1);
 type End = Option<Result<(), &'static str>>;
 type CoreEnd = watch::Receiver<End>;
 
-/// There is no column env yet, so each start has the least custody, and no count to keep.
-struct NoColumns;
-
-impl CustodyStore for NoColumns {
-    fn load(&self) -> Result<Option<CustodyRecord>, ColumnError> {
-        Ok(None)
-    }
-
-    fn save(&self, _: &CustodyRecord) -> Result<(), ColumnError> {
-        Ok(())
-    }
-}
-
 /// Opens `data_dir`, starts the chain on it and serves `ethswarm.chain.v1` until `hooks.shutdown`
 /// (see the module docs). `verify` is the channel to cl-verify. Must be called within a
 /// multi-threaded tokio runtime.
@@ -207,15 +220,36 @@ pub async fn serve<E: Preset>(
             .map_err(|e| ServeError::Config(format!("store_map_gib: {e}")))?,
     };
     let link = chain_link::<E>(net, system_ms()).map_err(ServeError::Unavailable)?;
-    let custody = Custody::open(NoColumns, NoEnr, settings.node_id, Advertise::Custody, 0)
-        .map_err(|e| ServeError::Failed(format!("the custody: {e}")))?;
-    let columns = custody.custody_columns();
+    let clock = WallClock::new(net.probe_chain()).map_err(ServeError::Config)?;
+    let schedule = *net.config().fork_schedule();
 
     let floor = settings.disk_budget.floor();
     let floor = Arc::new(FloorWatcher::new(data_dir, Box::new(Statvfs), floor));
     let budget = Arc::new(Budget::new(settings.disk_budget.caps()));
     let metrics = &mut hooks.unprefixed;
     BudgetMetrics::register(metrics, Arc::clone(&budget), Some(Arc::clone(&floor)));
+
+    let p2p = p2p_channel(p2p_socket, settings.caller_uid);
+    let (head, head_seen) = watch::channel(None);
+    let (finalized, final_seen) = watch::channel(0);
+    let (lost, told) = lost_envelopes();
+    let source = {
+        let (genesis_ms, slot_ms) = (
+            net.genesis().genesis_time.saturating_mul(1000),
+            net.config().slot_duration_ms(),
+        );
+        Source {
+            peers: P2pColumns::new(p2p.clone(), link.clone()),
+            kzg: verify_client(net, verify.clone()),
+            head: head_seen,
+            finalized: final_seen.clone(),
+            gossip_wait: Arc::new(move |slot| {
+                let now = u64::try_from(system_ms()).unwrap_or(u64::MAX);
+                until_payload_due(genesis_ms, slot_ms, slot, now)
+            }),
+            window: columns::window(clock.clone()),
+        }
+    };
 
     let verify = VerifyServiceClient::new(verify);
     // Not the stop of the streams: the imports of the drain still need the keys.
@@ -255,25 +289,41 @@ pub async fn serve<E: Preset>(
     let start = {
         let (floor, verifier) = (Arc::clone(&floor), Arc::clone(&verifier));
         let (runtime, verify_timeout) = (runtime.clone(), settings.verify_timeout);
-        move |core: ChainCore<E>| {
-            let core = core
-                .with_payload_gate(PermitAll)
-                .with_envelope_metrics(envelopes)
-                .with_floor(floor)
-                .with_verify_timeout(verify_timeout)
-                .with_engine(payloads)
-                .with_forkchoice_sink(heads, custody.forkchoice_custody_bits())
-                .with_publisher(publisher)
-                .map_err(std::io::Error::other)?;
-            let _ = serving.send(());
-            let items = runtime.block_on(idle).map_err(std::io::Error::other)?;
-            let thread = core.spawn(items, verifier, runtime)?;
-            let wait = move || tell_end(|| thread.join(), &end);
-            let waiter = std::thread::Builder::new().name("chain-core-end".into());
-            waiter.spawn(wait).map(drop)
+        move |env: Arc<WriterEnv>, columns: Arc<Columns>| {
+            move |core: ChainCore<E>| {
+                columns
+                    .arm::<E>(&env, &schedule)
+                    .map_err(std::io::Error::other)?;
+                let head = core.head().block_root;
+                // After a restart the core imports this block no more.
+                if let Some(block) = core.fork_choice().block(head) {
+                    columns.fetch.committed(CommittedBlock::of(head, block));
+                }
+                let core = core
+                    .with_payload_gate(PermitAll)
+                    .with_envelope_metrics(envelopes)
+                    .with_floor(floor)
+                    .with_verify_timeout(verify_timeout)
+                    .with_engine(payloads)
+                    .with_forkchoice_sink(heads, columns.custody().forkchoice_custody_bits())
+                    .with_column_fetch(columns.fetch.clone())
+                    .with_lost_envelopes(lost.hook())
+                    .with_publisher(publisher)
+                    .map_err(std::io::Error::other)?;
+                let _ = serving.send(());
+                let items = runtime.block_on(idle).map_err(std::io::Error::other)?;
+                let thread = core.spawn(items, verifier, runtime)?;
+                let wait = move || tell_end(|| thread.join(), &end);
+                let waiter = std::thread::Builder::new().name("chain-core-end".into());
+                waiter.spawn(wait).map(drop)
+            }
         }
     };
     let (chain_config, genesis) = (net.config().clone(), net.genesis());
+    let columns = {
+        let (budget, uid, node_id) = (Arc::clone(&budget), config.ownership.uid, settings.node_id);
+        move |dir: &Path| Columns::open::<E>(dir, uid, node_id, budget, source)
+    };
     let parts = move |env| Parts {
         config: chain_config,
         genesis,
@@ -284,12 +334,16 @@ pub async fn serve<E: Preset>(
         disk_budget: budget,
     };
     let open = {
-        let (data_dir, owner) = (data_dir.clone(), config.ownership);
-        let floor = Arc::clone(&floor);
+        let files = Files {
+            data_dir: data_dir.clone(),
+            owner: config.ownership,
+            options,
+            floor: Arc::clone(&floor),
+        };
         let step = extend_start(Arc::clone(&hooks.notifier));
         // The load of the anchor comes before the first step.
         extend(&*hooks.notifier);
-        move || open_chain(&data_dir, owner, options, floor, parts, step, start)
+        move || open_chain(files, columns, parts, step, start)
     };
     let opened = tokio::select! {
         () = &mut hooks.shutdown => {
@@ -303,18 +357,42 @@ pub async fn serve<E: Preset>(
         installer,
         restored,
         env,
+        columns,
     } = opened.map_err(ServeError::Failed)?;
     if let Some(restored) = restored {
         restored.register(&mut hooks.unprefixed);
     }
 
-    let schedule = *net.config().fork_schedule();
-    let p2p = p2p_channel(p2p_socket, settings.caller_uid);
+    let metrics = &mut hooks.unprefixed;
+    columns.fetch.register_metrics(metrics);
+    // Two of them have a sender of the core.
+    let mut tasks = JoinSet::new();
+    tasks.spawn(columns::follow::<E>(views.clone(), head, finalized));
+    let pruner = Pruner {
+        writer: Arc::clone(&columns.writer),
+        env: Arc::clone(&env),
+        clock,
+    };
+    tasks.spawn(pruner.run::<E>(views.clone()));
+    let peers = P2pBlocks::new(p2p, link.clone());
+    {
+        let fetch = EnvelopeFetch::<E>::new(digests(&link), metrics);
+        let (peers, core) = (peers.clone(), core.clone());
+        let ask = move |query: EnvelopeQuery| {
+            let peers = peers.clone();
+            async move { peers.envelopes_by_root(&query).await }
+        };
+        let import = move |envelope| {
+            let core = core.clone();
+            async move { import_envelope(&core, envelope).await }
+        };
+        tasks.spawn(fetch.run(ask, import, told, final_seen));
+    }
     let (parents, wanted) = wanted_parents();
-    let fetching = {
+    {
         let view = missing_blocks::<E>(&link, Arc::clone(&env), views.clone());
-        let fetch = ParentFetch::<E>::new(schedule, view, &mut hooks.unprefixed);
-        let (peers, core) = (P2pBlocks::new(p2p, link.clone()), core.clone());
+        let fetch = ParentFetch::<E>::new(schedule, view, metrics);
+        let core = core.clone();
         let ask = move |query: fetch::BlocksQuery| {
             let peers = peers.clone();
             async move { peers.by_roots(&query).await }
@@ -326,14 +404,16 @@ pub async fn serve<E: Preset>(
                 (block, imported)
             }
         };
-        tokio::spawn(fetch.run(ask, import, wanted))
-    };
+        tasks.spawn(fetch.run(ask, import, wanted));
+    }
 
     let (stop, stopped) = watch::channel(false);
     let dispatch =
         Dispatch::new(core.clone(), Arc::new(judge), schedule).with_parent_fetch(parents.clone());
-    let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
-        .with_subscriptions(Subscriptions::new(net, columns), Arc::new(system_ms));
+    let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone()).with_subscriptions(
+        Subscriptions::new(net, columns.custody().custody_columns()),
+        Arc::new(system_ms),
+    );
     let imports = ImportServer::new(link.clone(), core, stopped.clone());
     let installer = installer.with_on_dead(move || {
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
@@ -367,9 +447,7 @@ pub async fn serve<E: Preset>(
     let looks = tokio::spawn(floor.run(slot));
     let served = svc_runtime::run_with(config, services, hooks).await;
     looks.abort();
-    // It has a sender of the core.
-    fetching.abort();
-    let _ = fetching.await;
+    tasks.shutdown().await;
     // The services are gone, and with them each other sender of the core: its thread ends.
     let closed = core_closed(ended, STORE_CLOSE).await;
     served.map_err(ServeError::from)?;
@@ -384,6 +462,12 @@ fn p2p_channel(socket: &Path, uid: u32) -> Channel {
     Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector)
 }
 
+/// The fork digest of the epoch of a slot. A slot without one has no object: the zeros match none.
+fn digests(link: &Link) -> Arc<dyn Fn(Slot) -> [u8; 4] + Send + Sync> {
+    let link = link.clone();
+    Arc::new(move |slot| link.fork_digest_at_slot(slot).unwrap_or_default())
+}
+
 /// What the parent fetch reads of the chain in `env` and `views`. Each block in `env` is imported.
 /// Without an anchor each slot is final, so nothing is asked for.
 fn missing_blocks<E: Preset>(
@@ -391,7 +475,6 @@ fn missing_blocks<E: Preset>(
     env: Arc<WriterEnv>,
     views: ChainViews,
 ) -> fetch::ChainView {
-    let link = link.clone();
     let stored = move |root: Root| {
         let txn = env.begin_ro_txn().map_err(|e| e.to_string())?;
         let block = blocks::stored(&txn, &root.0).map_err(|e| e.to_string())?;
@@ -399,8 +482,7 @@ fn missing_blocks<E: Preset>(
     };
     let heads = views.clone();
     fetch::ChainView {
-        // A slot without a digest has no block: the zeros match none.
-        digest_at: Arc::new(move |slot| link.fork_digest_at_slot(slot).unwrap_or_default()),
+        digest_at: digests(link),
         known: Arc::new(move |root| {
             stored(root).unwrap_or_else(|why| {
                 tracing::warn!(%root, why, "the store does not say if it has a block");
@@ -422,20 +504,35 @@ struct Opened<E: Preset> {
     /// What the restore did, if there was an anchor.
     restored: Option<RestoreStats>,
     env: Arc<WriterEnv>,
+    columns: Arc<Columns>,
 }
 
-/// Opens the files of `data_dir` for `owner`, whose group is the one of the socket, and the chain on
-/// them (steps 2 to 4 of the module docs). `start` gets the core. It blocks. The error says what
-/// does not open.
-fn open_chain<E: Preset>(
-    data_dir: &Path,
+/// What [`open_chain`] opens.
+struct Files {
+    data_dir: PathBuf,
+    /// Its group is the one of the socket.
     owner: Ownership,
+    /// Those of the store env.
     options: WriterOptions,
     floor: Arc<FloorWatcher>,
+}
+
+/// Opens `files`, the column store with `columns`, and the chain on them (steps 2 to 4 of the module
+/// docs). `start` gives what gets the core. It blocks. The error says what does not open.
+fn open_chain<E: Preset, S: FnOnce(ChainCore<E>) -> std::io::Result<()> + Send + 'static>(
+    files: Files,
+    columns: impl FnOnce(&Path) -> Result<Columns, columns::Failure>,
     parts: impl FnOnce(Arc<WriterEnv>) -> Parts,
     step: Progress,
-    start: impl FnOnce(ChainCore<E>) -> std::io::Result<()> + Send + 'static,
+    start: impl FnOnce(Arc<WriterEnv>, Arc<Columns>) -> S,
 ) -> Result<Opened<E>, String> {
+    let Files {
+        data_dir,
+        owner,
+        options,
+        floor,
+    } = files;
+    let data_dir = &*data_dir;
     open_own_dir("data directory", data_dir, DATA_DIR_MODE, owner.uid)?;
     let store = data_dir.join(STORE_DIR);
     let failed = |what: &str, e: &dyn Display| format!("{what} of {}: {e}", data_dir.display());
@@ -458,7 +555,10 @@ fn open_chain<E: Preset>(
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;
     let env = Arc::new(env);
+    let columns = columns(&data_dir.join(COLUMNS_DIR));
+    let columns = Arc::new(columns.map_err(|e| failed("the column store", &e))?);
     let parts = parts(Arc::clone(&env));
+    let start = start(Arc::clone(&env), Arc::clone(&columns));
     let chain = |e| failed("the chain", &e);
     let (installer, restored) = if loaded.base.is_some() {
         let resumed = Installer::resume(parts, files, loaded, step, start);
@@ -478,6 +578,7 @@ fn open_chain<E: Preset>(
         installer: installer.with_floor(floor),
         restored,
         env,
+        columns,
     })
 }
 
@@ -551,6 +652,42 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(5);
+
+    /// The table of the module docs, from the constants.
+    #[test]
+    fn the_caps_leave_memory_for_the_states() {
+        use crate::core::MAX_PARKED_BYTES;
+        use crate::da::fetch::{fetcher_memory, FetchLimits, CHAIN_MEMORY_HIGH};
+        use crate::fetch::envelopes::{MAX_REQUESTS, MAX_WAITING_BYTES};
+        use crate::fetch::MAX_PENDING_BYTES;
+        use crate::reqresp::{MAX_BLOCK_ANSWERS, MAX_ENVELOPE_ANSWERS};
+        use consensus_types::caps::{
+            BLOCK_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE as BLOCK_DECODED,
+            ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE as DECODED, MAX_PAYLOAD_SIZE,
+        };
+        const MIB: usize = 1 << 20;
+        /// SSZ, decoded, and twice as JSON.
+        const PARK: usize = MAX_PARKED_BYTES * (1 + DECODED + 2 * 2)
+            + MAX_PARKED_BYTES / MAX_PAYLOAD_SIZE * 2 * MIB
+            + MAX_PAYLOAD_SIZE;
+        /// The most SSZ in one envelope answer of cl-p2p, 14.7 MiB.
+        const ENVELOPE_ANSWER: usize = 15 * MIB;
+        const ENVELOPES: usize = MAX_WAITING_BYTES
+            + MAX_REQUESTS * ENVELOPE_ANSWER
+            + DECODED * MAX_PAYLOAD_SIZE
+            + 20 * MIB;
+        /// cl-p2p asks for two blocks at once.
+        const BLOCKS: usize = MAX_PENDING_BYTES + (2 + BLOCK_DECODED) * MAX_PAYLOAD_SIZE;
+        const ANSWERS: usize = (MAX_ENVELOPE_ANSWERS + MAX_BLOCK_ANSWERS) * MAX_PAYLOAD_SIZE;
+        /// The peers in the block table of the column fetch.
+        const PEERS: usize = 256 * 64 * 64;
+        // The commitments of the largest blob limit of a network of today.
+        let columns = fetcher_memory(&FetchLimits::default(), 21).total + PEERS;
+        let all = [PARK, columns, ENVELOPES, BLOCKS, ANSWERS];
+        let mib = all.map(|bytes| bytes.div_ceil(MIB));
+        assert_eq!(mib, [534, 386, 292, 72, 200]);
+        assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
+    }
 
     /// The process stops when its core does, and a panic of the core is an error that a restart can
     /// fix. A core that never started is neither.

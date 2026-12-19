@@ -52,8 +52,8 @@
 //!     ([`DEFAULT_DATA_DIR`] unless given), an absolute path. [`crate::node`] has its layout and
 //!     what cl-store needs to read it.
 //!   - `p2p_socket` is a key of node mode only: cl-p2p's socket ([`DEFAULT_P2P_SOCKET`] unless given),
-//!     through which cl-chain asks peers for blocks. Its server must run as the `cl-p2p` of
-//!     `[callers]`. The start does not wait for it, because cl-p2p waits for cl-chain.
+//!     through which cl-chain asks peers for blocks, data columns and payload envelopes. Its server
+//!     must run as the `cl-p2p` of `[callers]`. The start does not wait for it, because cl-p2p waits for cl-chain.
 //!   - `store_map_gib` is a key of node mode only: the size that the store can grow to, in GiB
 //!     ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
 //!     before a start with another value: MDBX cannot change it while a reader has the store open,

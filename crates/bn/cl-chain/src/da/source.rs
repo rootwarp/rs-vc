@@ -1,5 +1,6 @@
 //! Where the column fetch gets columns by root: cl-p2p, over `ethswarm.p2p.v1`.
 
+use crate::fetch::calls::Calls;
 use consensus_types::primitives::{ColumnIndex, Root};
 use ethswarm_proto::common::{ErrorCode, PayloadType, PeerId};
 use ethswarm_proto::p2p as pb;
@@ -16,6 +17,9 @@ use tonic::body::Body as Request;
 use tonic::client::GrpcService;
 use tonic::codegen::{Body, Bytes, StdError};
 use tonic::{Code, Status};
+
+/// How much longer than cl-p2p the client waits for an answer \[est\], before the fetch stops its wait.
+const SILENT_AFTER: Duration = Duration::from_millis(500);
 
 /// What one request brought.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,6 +68,7 @@ pub trait ColumnSource: Send + Sync {
 pub struct P2pColumns<T> {
     client: NetworkServiceClient<T>,
     link: Link,
+    calls: Arc<Calls>,
     confirm: Arc<Grant>,
     disconnect: Arc<Grant>,
 }
@@ -124,6 +129,7 @@ where
         Self {
             client: NetworkServiceClient::new(transport),
             link,
+            calls: Arc::new(Calls::new("RequestDataColumnsByRoot")),
             confirm: Grant::new(
                 "ConfirmDataColumns",
                 "cl-p2p does not learn which peers send valid columns",
@@ -195,8 +201,9 @@ where
             }
             Ok::<_, ContractError>(())
         };
-        if let Err(e) = read.await {
-            tracing::debug!(error = %e, "RequestDataColumnsByRoot failed");
+        if self.calls.within(time + SILENT_AFTER, read).await.is_none() {
+            // The fetch ends its wait soon, and counts the attempt.
+            std::future::pending::<()>().await;
         }
         got
     }

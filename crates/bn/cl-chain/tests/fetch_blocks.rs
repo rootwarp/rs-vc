@@ -598,13 +598,118 @@ fn import_goes_before_gossip() {
     fetch.want(root_n(9), blocks[1].0, 48, now);
     for (root, ssz) in blocks.iter().rev() {
         let query = fetch.next_query(now).unwrap();
-        assert_eq!(query.roots[0], *root);
         // cl-p2p takes two roots of a request.
+        assert!(query.roots[..2].contains(root));
         let end = AnswerEnd::Cut { asked: 2 };
         fetch.on_answer(got("p", vec![ssz.clone()], end), now);
         gossip(&mut fetch, 2000..2128);
     }
     assert_eq!(fetch.next_import(now).unwrap().root, blocks[0].0);
+}
+
+/// Made-up blocks have each lookup of gossip, and take each place that is free. A walk of two blocks still
+/// ends, in each order of the answers.
+#[test]
+fn a_full_gossip_share_does_not_end_a_walk() {
+    let blocks = chain(2, 24);
+    for asked in [2, MAX_ROOTS_PER_REQUEST] {
+        let mut fetch = machine(root_n(1), 0);
+        let now = Instant::now();
+        let mut made_up = (1000..).map(root_n);
+        let mut fill = |fetch: &mut ParentFetch<E>| {
+            for peer in 0..16 {
+                for root in made_up.by_ref().take(MAX_LOOKUPS_PER_PEER) {
+                    fetch.want_block(root, 24, PeerKey::new(&peer.to_string()), now);
+                }
+            }
+        };
+        fetch.want_block(blocks[1].0, 24, PeerKey::new("honest"), now);
+        fill(&mut fetch);
+        assert_eq!(fetch.len(), MAX_GOSSIP_LOOKUPS);
+        let mut left = vec![blocks[0].clone(), blocks[1].clone()];
+        for _ in 0..200 {
+            let query = fetch.next_query(now).unwrap();
+            let asks = &query.roots[..asked.min(query.roots.len())];
+            let next = left.pop_if(|(root, _)| asks.contains(root));
+            let end = AnswerEnd::Cut { asked };
+            let bodies = next.into_iter().map(|(_, ssz)| ssz).collect();
+            fetch.on_answer(got("p", bodies, end), now);
+            fill(&mut fetch);
+            assert!(fetch.len() <= MAX_GOSSIP_LOOKUPS);
+            if left.is_empty() {
+                break;
+            }
+            assert!(fetch.contains(left[left.len() - 1].0), "the walk goes on");
+        }
+        for (root, _) in &blocks {
+            let block = fetch.next_import(now).expect("the walk is whole");
+            assert_eq!(block.root, *root);
+            fetch.imported(block.root);
+        }
+    }
+}
+
+/// With only walks in the share of gossip, the ancestor of a short one takes the place of a long one.
+#[test]
+fn a_short_walk_takes_the_place_of_a_long_one() {
+    let limits = Limits {
+        max_attempts: u8::MAX,
+        ..Limits::default()
+    };
+    let mut fetch = machine(root_n(1), 0).with_limits(limits);
+    let now = Instant::now();
+    let short = gloas(9, root_n(9), 24);
+    fetch.want_block(short.0, 24, PeerKey::new("short"), now);
+    let mut has = HashMap::new();
+    let whole = u64::from(MAX_DEPTH);
+    for (n, len) in (1..).zip([whole, whole, whole, whole - 1]) {
+        // Nobody has the lowest parent, which is one of the `len` lookups.
+        let mut parent = root_n(100 + n);
+        for i in 1..len {
+            let (root, ssz) = gloas(1000 * n + i, parent, 24);
+            has.insert(root, ssz);
+            parent = root;
+        }
+        fetch.want_block(parent, 24, PeerKey::new(&n.to_string()), now);
+    }
+    let answer = |fetch: &mut ParentFetch<E>, has: &HashMap<Root, Vec<u8>>| {
+        let query = fetch.next_query(now).unwrap();
+        let blocks = query.roots.iter().filter_map(|root| has.get(root).cloned());
+        let mut answer = got("p", blocks.collect(), AnswerEnd::Done);
+        answer.peer = None;
+        fetch.on_answer(answer, now);
+    };
+    for _ in 1..whole {
+        answer(&mut fetch, &has);
+    }
+    assert_eq!(fetch.len(), MAX_GOSSIP_LOOKUPS);
+    has.insert(short.0, short.1);
+    answer(&mut fetch, &has);
+    assert!(fetch.contains(short.0) && fetch.contains(root_n(9)));
+    assert!(
+        fetch.contains(root_n(104)),
+        "the walk that is not the longest"
+    );
+    assert_eq!(fetch.len(), MAX_GOSSIP_LOOKUPS - MAX_DEPTH as usize + 1);
+}
+
+/// Two roots of import are always due. Gossip leads each second request.
+#[test]
+fn gossip_leads_the_request_after_import() {
+    let mut fetch = machine(root_n(1), 0);
+    let mut now = Instant::now();
+    fetch.want_block(root_n(70), 24, PeerKey::new("a"), now);
+    for n in [8, 9] {
+        fetch.want(root_n(7), root_n(n), 48, now);
+    }
+    let mut leads = Vec::new();
+    for _ in 0..4 {
+        let query = fetch.next_query(now).unwrap();
+        leads.push(query.roots[0] == root_n(70));
+        fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
+        now += Limits::default().retry_every;
+    }
+    assert_eq!(leads, [false, true, false, true]);
 }
 
 /// The ancestors of a gossip block count for its peer, and for gossip. They leave that share when import

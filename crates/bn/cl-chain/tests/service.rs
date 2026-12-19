@@ -853,7 +853,7 @@ async fn node_mode_starts_on_a_checkpoint_block() {
 
 /// cl-p2p gets the subscriptions and the verdicts of node mode. A block is IGNORE without a chain, and
 /// ACCEPT with one, after the real cl-verify found its signature VALID. Then the block is the head. Its
-/// envelope is IGNORE: node mode has no data availability check. The stop is clean with each stream open.
+/// envelope is IGNORE, because its slot is long ago. The stop is clean with each stream open.
 #[tokio::test(flavor = "multi_thread")]
 async fn node_mode_imports_the_blocks_that_gossip_accepts() {
     use ethswarm_proto::common::{PayloadType, Verdict};
@@ -901,7 +901,7 @@ async fn node_mode_imports_the_blocks_that_gossip_accepts() {
     let topic = pb::Topic::ExecutionPayload;
     let (verdict, why) = gossip.verdict(topic, kind, signed.as_ssz_bytes()).await;
     assert_eq!(verdict, Verdict::Ignore, "{why}");
-    assert!(why.contains("no data availability check"), "{why}");
+    assert!(why.contains("NotCurrentSlot"), "{why}");
     let (code, log) = stop(child).await;
     assert_eq!(code, Some(0), "{log}");
 }
@@ -944,7 +944,7 @@ async fn node_mode_gets_the_blocks_that_are_missing() {
         assert!(Instant::now() < by, "no warning:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    node::OnePeer::start(&host, &network, chain.clone());
+    node::OnePeer::start(&host, &network, chain.clone(), vec![]);
     reach(el::root(&chain[0])).await;
     let mut imported = 0;
     // The deadline of an import is the next slot start at the latest, so one try can be too late.
@@ -971,6 +971,56 @@ async fn node_mode_gets_the_blocks_that_are_missing() {
     );
     let (code, log) = stop(child).await;
     assert_eq!(code, Some(0), "{log}");
+}
+
+/// The node gets the columns of a block, and stores the valid ones. A block on the payload of that block
+/// then makes it get the envelope, and imports after the EL found the payload VALID.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_gets_the_columns_and_the_envelope_of_a_payload() {
+    let network = node::Net::new();
+    let el = el::El::start_on(network.link()).await;
+    let floor = "[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let extra = format!("socket = \"{}\"\n\n{floor}", el.socket().display());
+    let host = node::host(&network, &extra);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let (parent, post) = network.signed_child_with_blob(7);
+    let child = network.signed_on_payload(&parent, &post, 8);
+    let envelope = network.signed_envelope(&parent, &post);
+    let confirmed = node::OnePeer::start(&host, &network, vec![parent.clone()], vec![envelope]);
+    let process = host.start();
+    let channel = connect(&host.socket, &process).await;
+    let (_open, told) = node::subscriptions(&channel, &network).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+
+    let sampled = das::custody_columns(U256::from(7), 8).unwrap();
+    for (block, what) in [(&parent, "the parent"), (&child, "its child")] {
+        let by = Instant::now() + WAIT;
+        while node::import(&channel, &network, block).await.0 != 1 {
+            assert!(Instant::now() < by, "{what}:\n{}", process.log());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        while confirmed.lock().unwrap().len() < sampled.len() {
+            assert!(Instant::now() < by, "no columns:\n{}", process.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let mut confirmed = confirmed.lock().unwrap().clone();
+    confirmed.sort_unstable();
+    assert_eq!(confirmed, sampled);
+    let (code, log) = stop(process).await;
+    assert_eq!(code, Some(0), "{log}");
+
+    let columns = node::data_dir(&host).join("columns");
+    assert_eq!(mode(&columns), 0o700);
+    let store = cl_chain_columns::ColumnReader::open(columns.join("env")).unwrap();
+    let held = store.columns_for_root(&el::root(&parent).0).unwrap();
+    let held: Vec<u64> = held.into_iter().map(|(index, _)| index).collect();
+    assert_eq!(held, sampled);
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.custody().unwrap().unwrap().cgc, 4);
+    assert_eq!(snapshot.custody_columns().unwrap(), told.custody_columns);
 }
 
 /// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it

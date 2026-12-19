@@ -112,9 +112,35 @@ file can grow to. It reserves address space, not disk.
 - **A change of the value.** Stop cl-store first. MDBX cannot change the size while another process
   has the file open, and then cl-chain does not start. cl-store takes the size from the file.
 
-## Blocks that are missing
+## Blocks, columns and envelopes from peers
 
-Node mode asks peers for a block that it does not have, through the socket of cl-p2p. `p2p_socket` in
+Node mode asks peers for a block that it does not have, for the data columns that it samples, and for a
+payload envelope that gossip did not bring. It asks through the socket of cl-p2p. `p2p_socket` in
 `[chain]` is that socket, default `/run/ethswarm/cl-p2p/cl-p2p.sock`. Its server must run as the `cl-p2p`
-of `[callers]`, and the `[methods]` of cl-p2p must give cl-chain `RequestBlocksByRoot`. The start does
-not wait for cl-p2p.
+of `[callers]`. The start does not wait for cl-p2p.
+
+The `[methods]` of cl-p2p must give cl-chain these methods of `/ethswarm.p2p.v1.NetworkService/`:
+
+| Method | Without it |
+|---|---|
+| `RequestBlocksByRoot` | a block without its parent does not import |
+| `RequestDataColumnsByRoot` | a payload with blobs is not available, and no block on it imports |
+| `RequestPayloadEnvelopesByRoot` | a payload that gossip did not bring stays missing |
+| `ConfirmDataColumns` | cl-p2p does not learn which peers send valid columns |
+| `DisconnectPeer` | cl-p2p keeps the peers that send bad columns |
+
+The log has a warning when one of them is denied. For the three requests it also has one, at most once a
+minute, while cl-p2p is away or does not answer.
+
+## Column store
+
+Node mode keeps the data columns in `columns` under `data_dir` (0700). cl-store does not read it. The
+store is of one node ID: a start with another `node_id` is refused. The columns off the finalized chain
+leave at finality, and the others after `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`.
+
+A block of the last `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` epochs needs its sampling columns before
+its payload counts. Peers do not have to serve the columns of an older block. So the node does not ask for
+them, and the envelope and the EL decide about the payload.
+
+The column store and the block store are two files. `aggregate_mib` holds for each of them on its own,
+and the metrics show the sum.

@@ -22,24 +22,22 @@
 //! The park holds the SSZ of an envelope, not the decoded form. The largest envelope that the
 //! network carries has [`MAX_PAYLOAD_SIZE`] (10 MiB), and the park must take it: a builder can send
 //! its envelope before its columns. So that is the share of one proposer
-//! ([`MAX_PARKED_BYTES_PER_PROPOSER`]). [`MAX_PARKED_BYTES`] is four shares, 40 MiB: the largest
-//! envelopes of four proposers, or [`MAX_PARKED_ENVELOPES`] of up to 640 KiB.
+//! ([`MAX_PARKED_BYTES_PER_PROPOSER`]). [`MAX_PARKED_BYTES`] is two shares, 20 MiB: the largest
+//! envelopes of two proposers, or [`MAX_PARKED_ENVELOPES`] of up to 320 KiB.
 //!
 //! A try decodes the envelope, and its newPayload call holds the decoded form and the request.
 //! The calls that are out, and those of direct imports too, have at most [`MAX_PARKED_BYTES`] of
-//! SSZ together. For these 40 MiB:
+//! SSZ together. For these 20 MiB:
 //!
 //! - the decoded form takes at most [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`] (21) times
-//!   the SSZ, because each transaction is a list of its own: 840 MiB. An envelope of 10 MiB of
-//!   1-byte transactions takes 112 MiB (`tests/caps.rs` of consensus-types), so four take 450 MiB;
+//!   the SSZ, because each transaction is a list of its own: 420 MiB. An envelope of 10 MiB of
+//!   1-byte transactions takes 112 MiB (`tests/caps.rs` of consensus-types), so two take 225 MiB;
 //! - the JSON of a request takes at most 2 times the SSZ, once as the params and once in the gRPC
-//!   frame: 160 MiB. The encoder reads the decoded form in place (`tests/new_payload_memory.rs`),
-//!   but for the execution requests, of which it has a copy: less than 2 MiB, so 8 MiB.
+//!   frame: 80 MiB. The encoder reads the decoded form in place (`tests/new_payload_memory.rs`),
+//!   but for the execution requests, of which it has a copy: less than 2 MiB, so 4 MiB.
 //!
 //! The core has the SSZ of one envelope more while it stores it: 10 MiB. With the park that is
-//! 1,058 MiB at most. cl-chain has `MemoryHigh` 2 GiB and `MemoryMax` 3 GiB,
-//! and the column fetcher can take 768 MiB ([`crate::da::fetch`]). Both together are
-//! 1,826 MiB. That is under `MemoryHigh`, and the states and fork choice come on top.
+//! 534 MiB at most. The module docs of [`crate::node`] have the sum with the other caps of node mode.
 //!
 //! [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`]:
 //!     consensus_types::caps::ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE
@@ -72,8 +70,8 @@ pub const MAX_PARKED_PER_PROPOSER: usize = MAX_IMPORT_TRIES as usize;
 /// The most parked envelopes, whatever a set of proposers sends.
 pub const MAX_PARKED_ENVELOPES: usize = 64;
 
-/// The most SSZ bytes the park holds: the share of four proposers (see the module docs).
-pub const MAX_PARKED_BYTES: usize = 4 * MAX_PARKED_BYTES_PER_PROPOSER;
+/// The most SSZ bytes the park holds: the share of two proposers (see the module docs).
+pub const MAX_PARKED_BYTES: usize = 2 * MAX_PARKED_BYTES_PER_PROPOSER;
 
 /// The most SSZ bytes one proposer can hold: one envelope of the largest size that the network
 /// carries. One proposer cannot pin the whole park.
@@ -601,12 +599,12 @@ mod tests {
         let mut park = EnvelopePark::new();
         let largest = tx_len_for(MAX_PAYLOAD_SIZE);
         assert_eq!(put(&mut park, signed(9, largest + 1), 9), Admit::Full);
-        for n in 1..=4 {
+        for n in 1..=2 {
             assert_eq!(put(&mut park, signed(n, largest), n.into()), Admit::Take);
         }
         assert_eq!(park.bytes(), MAX_PARKED_BYTES);
         assert_eq!(park.take_lost(), Vec::<Root>::new());
-        assert_eq!(put(&mut park, signed(5, largest), 5), Admit::Take);
+        assert_eq!(put(&mut park, signed(3, largest), 3), Admit::Take);
         assert_eq!(park.bytes(), MAX_PARKED_BYTES);
         assert_eq!(park.take_lost(), vec![Root::repeat_byte(1)]);
         assert_eq!(

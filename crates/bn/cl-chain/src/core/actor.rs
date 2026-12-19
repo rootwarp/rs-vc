@@ -9,9 +9,9 @@
 //! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the tick of
 //! a slot start (see [Fork choice](#fork-choice)), then the blocks that waited for a verdict (see
 //! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread serves
-//! block import first, then envelope, then a block of gossip, then each other gossip message. Blocks
-//! have a gossip queue of their own, with a limit on the checks of each peer and of all peers, so the
-//! commit of a valid block always has a place (`core/shares.rs`). An envelope accepted on gossip that
+//! block import first, then envelope, then a block or an envelope of gossip, then each other gossip
+//! message. These two have a gossip queue of their own, with a limit for each peer and for all peers,
+//! so the commit of a valid block always has a place (`core/shares.rs`). An envelope accepted on gossip that
 //! can be tried now takes a turn of its own, and it and the items of those queues take turns: an item
 //! waits for one such envelope, and an envelope for one item. A data-availability wake, the end of a
 //! newPayload call and a slot start end the wait of the envelopes parked for it. The tick of a store
@@ -674,7 +674,8 @@ pub enum SubmitError {
     /// The queue of the item is full.
     #[error("the chain core queue is full")]
     Full,
-    /// [`MAX_BLOCK_CHECKS_PER_PEER`](super::MAX_BLOCK_CHECKS_PER_PEER) blocks of the peer wait.
+    /// [`MAX_BLOCK_CHECKS_PER_PEER`](super::MAX_BLOCK_CHECKS_PER_PEER) blocks and envelopes of the peer
+    /// wait.
     #[error("the peer has its share of the chain core queue")]
     PeerShare,
     /// The core stopped.
@@ -1006,7 +1007,12 @@ impl<E: Preset> CoreSender<E> {
         operation: Operation<E>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(GossipWork::Operation(operation), deadline)
+        submit_gossip(
+            &self.gossip,
+            GossipWork::Operation(operation),
+            deadline,
+            None,
+        )
     }
 
     /// Queues the commit of `seen_key`, the key of a gossip message, with what the message does to
@@ -1026,45 +1032,37 @@ impl<E: Preset> CoreSender<E> {
         submit_gossip(queue, GossipWork::Commit(seen_key, effect), deadline, None)
     }
 
-    fn submit_gossip(
-        &self,
-        work: GossipWork<E>,
-        deadline: Instant,
-    ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        submit_gossip(&self.gossip, work, deadline, None)
-    }
-
-    /// Queues the gossip checks of `envelope` that need no BLS. The core writes the wire sets
-    /// into `wire` before it answers.
+    /// Queues the gossip checks of `envelope` from `peer` that need no BLS. The core writes the wire
+    /// sets into `wire` before it answers.
     pub(crate) fn check_gossip_envelope(
         &self,
         envelope: SignedExecutionPayloadEnvelope<E>,
         wire: Arc<Mutex<Vec<BlsSet>>>,
+        peer: PeerKey,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(
-            GossipWork::Envelope {
-                envelope: Box::new(envelope),
-                wire,
-            },
-            deadline,
-        )
+        let place = self.shares.take(peer)?;
+        let work = GossipWork::Envelope {
+            envelope: Box::new(envelope),
+            wire,
+        };
+        submit_gossip(&self.block, work, deadline, Some(place))
     }
 
-    /// Queues the park or the import of `envelope`, whose signature is VALID.
+    /// Queues the park or the import of `envelope` from `peer`, whose signature is VALID.
     pub(crate) fn admit_gossip_envelope(
         &self,
         seen_key: SeenKey,
         envelope: SignedExecutionPayloadEnvelope<E>,
+        peer: PeerKey,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(
-            GossipWork::Admit {
-                seen_key,
-                envelope: Box::new(envelope),
-            },
-            deadline,
-        )
+        let place = self.shares.take(peer)?;
+        let work = GossipWork::Admit {
+            seen_key,
+            envelope: Box::new(envelope),
+        };
+        submit_gossip(&self.block, work, deadline, Some(place))
     }
 
     /// Asks the core to read data availability again. A wake that is already queued is enough.
@@ -1573,9 +1571,10 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// The same core with `fetch` as the data availability check, and with its status watch.
-    /// A change of that watch releases the parked envelopes. The core tells `fetch` of each new head,
-    /// of each block whose payload another one needs, and of each payload that is verified. Call it
-    /// before [`Self::spawn`]. [`Self::with_data_availability`] replaces the check and drops the watch.
+    /// A change of that watch releases the parked envelopes. The core tells `fetch` of each block that it
+    /// imports, of each new head, of each block whose payload another one needs, and of each payload that
+    /// is verified. Call it before [`Self::spawn`]. [`Self::with_data_availability`] replaces the check and
+    /// drops the watch.
     #[must_use]
     pub fn with_column_fetch(mut self, fetch: ColumnFetch) -> Self {
         self.statuses_watch = Some(fetch.statuses());
@@ -2789,6 +2788,9 @@ impl<E: Preset> ChainCore<E> {
                 let snapshots = &self.snapshots;
                 self.advanced.retain(|parent| snapshots.contains(parent));
                 self.committed.insert(imported.block_root);
+                if let Some(columns) = &self.columns {
+                    columns.committed(CommittedBlock::new(imported.block_root, block));
+                }
                 if let Some(publisher) = &self.publisher {
                     let parent = &block.message.body.signed_execution_payload_bid.message;
                     let optimistic = self.is_optimistic(&parent.parent_block_hash);
@@ -4535,6 +4537,7 @@ mod tests {
         assert!(Arc::ptr_eq(&core.clock, &steady()));
     }
     use crate::core::MAX_BLOCK_CHECKS_PER_PEER;
+    use crate::persist::envelopes::envelope_of;
     use crate::testing::{gloas_block, Spec};
     use consensus_types::common::{SignedVoluntaryExit, VoluntaryExit};
 
@@ -4580,6 +4583,37 @@ mod tests {
             slots.push(block.message.slot);
         }
         assert_eq!(slots.last(), Some(&10));
+        check("a", 9).expect("the share is back");
+    }
+
+    /// One peer has only its share of the envelopes too. The envelope of another peer has a place, and goes
+    /// before the other messages.
+    #[tokio::test]
+    async fn one_peer_does_not_take_the_place_of_an_envelope_of_another() {
+        let (core, mut items) = queue::<Spec>(2 * (MAX_BLOCK_CHECKS_PER_PEER + 1));
+        let deadline = Instant::now();
+        while core
+            .gossip
+            .try_send(GossipQueued::Empty(oneshot::channel().0))
+            .is_ok()
+        {}
+        let signed = |slot| envelope_of(&gloas_block(slot, &[]).0.message, Root::repeat_byte(1), 0);
+        let check = |peer, slot| {
+            let peer = PeerKey::new(peer);
+            core.check_gossip_envelope(signed(slot), Arc::default(), peer, deadline)
+        };
+        for _ in 0..MAX_BLOCK_CHECKS_PER_PEER {
+            check("a", 9).expect("the share of the peer");
+        }
+        assert_eq!(check("a", 9).unwrap_err(), SubmitError::PeerShare);
+        check("b", 10).expect("a place of another peer");
+        for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
+            let next = queued(&mut items).await;
+            let Some(Event::Item(Item::Gossip(GossipQueued::Item(item)))) = next else {
+                panic!("an envelope goes first");
+            };
+            assert!(matches!(item.work, GossipWork::Envelope { .. }));
+        }
         check("a", 9).expect("the share is back");
     }
 

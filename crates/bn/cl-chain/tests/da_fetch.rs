@@ -25,6 +25,7 @@ use pb::network_service_server::{NetworkService, NetworkServiceServer};
 use pb::response_chunk::Result as Item;
 use ssz::{Decode, Encode};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -338,6 +339,8 @@ struct Node {
     custody: watch::Sender<BTreeSet<ColumnIndex>>,
     head: watch::Sender<Option<Root>>,
     finalized: watch::Sender<Slot>,
+    /// The first slot of the window.
+    window: Arc<AtomicU64>,
     start: Instant,
     _p2p: Connection,
     _dir: tempfile::TempDir,
@@ -395,8 +398,11 @@ impl Node {
             Arc::new(|_| GOSSIP_WAIT),
         );
         let log: Arc<Mutex<Vec<BadColumn>>> = Arc::clone(&bad);
+        let window = Arc::new(AtomicU64::new(0));
+        let from = Arc::clone(&window);
         let fetch = fetcher
             .with_limits(limits)
+            .with_window(Arc::new(move || from.load(Ordering::SeqCst)))
             .on_bad_column(move |column| log.lock().unwrap().push(column))
             .spawn();
         Self {
@@ -412,6 +418,7 @@ impl Node {
             custody,
             head,
             finalized,
+            window,
             start: Instant::now(),
             _p2p: p2p,
             _dir: dir,
@@ -893,6 +900,55 @@ async fn finality_ends_a_job_without_a_result() {
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert_eq!(node.now(3), None);
     assert_eq!(node.asked.lock().unwrap().len(), 2);
+}
+
+/// Peers must serve the columns of the first slot of the window, and not those of the slot before it.
+#[tokio::test(start_paused = true)]
+async fn only_a_block_of_the_window_needs_its_columns() {
+    let node = Node::new(vec![("a", has([]))]).await;
+    node.window.store(slot_of(root(2)), Ordering::SeqCst);
+    node.fetch.committed(block(1));
+    node.fetch.committed(block(2));
+    assert_eq!(node.result(2).await, FetchResult::GaveUp);
+    let status = |n| node.fetch.is_data_available(root(n));
+    assert_eq!(status(1), DaStatus::Available);
+    assert_eq!(status(2), DaStatus::Unavailable);
+    // Neither a new sampling set nor a block on it starts a fetch.
+    node.custody.send_replace((0..40).collect());
+    node.fetch.needed(block(1));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!((node.asks(1).len(), node.now(1)), (0, None));
+    assert_eq!(status(1), DaStatus::Available);
+}
+
+/// The fetch ends when its block leaves the window, without finality: in a request and between rounds.
+/// The fetch of a block that is still in the window goes on.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_ends_when_its_block_leaves_the_window() {
+    for (peer, time) in [(has([]), 600), (Act::Silent, 12)] {
+        let node = Node::new(vec![("a", peer)]).await;
+        node.fetch.committed(block(1));
+        node.fetch.committed(block(2));
+        tokio::time::sleep(Duration::from_secs(time)).await;
+        let status = |n| node.fetch.is_data_available(root(n));
+        assert_ne!(status(1), DaStatus::Available);
+        node.window.store(slot_of(root(1)), Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(13)).await;
+        assert_ne!(
+            status(1),
+            DaStatus::Available,
+            "the first slot of the window"
+        );
+
+        node.window.store(slot_of(root(2)), Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(13)).await;
+        assert_eq!((status(1), node.now(1)), (DaStatus::Available, None));
+        let asked = [1, 2].map(|n| node.asks(n).len());
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(node.asks(1).len(), asked[0]);
+        assert!(node.asks(2).len() > asked[1]);
+        assert_ne!(status(2), DaStatus::Available);
+    }
 }
 
 #[tokio::test(start_paused = true)]

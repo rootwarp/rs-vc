@@ -44,6 +44,8 @@ pub struct ChainView {
     pub anchor_slot: Slot,
     /// The finalized checkpoint of fork choice.
     pub finalized: Checkpoint,
+    /// The slot of the block of that checkpoint.
+    pub finalized_slot: Slot,
     /// `fork` of the head state.
     pub fork: Fork,
     /// `current_justified_checkpoint` of the head state.
@@ -162,6 +164,7 @@ impl Publisher {
                 optimistic: turn.optimistic,
                 anchor_slot: turn.anchor_slot,
                 finalized: checkpoint.clone(),
+                finalized_slot: finalized.slot,
                 fork: state.fork.clone(),
                 state_justified: state.current_justified_checkpoint.clone(),
                 state_finalized: state.finalized_checkpoint.clone(),

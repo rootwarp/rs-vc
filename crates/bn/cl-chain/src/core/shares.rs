@@ -1,10 +1,11 @@
 //! The share of each gossip peer in the block queue of the core.
 //!
-//! Blocks of gossip have a queue of their own, so they always go before the other messages. The check
-//! of a block comes before its signature check. One peer has at most [`MAX_BLOCK_CHECKS_PER_PEER`] of
-//! these checks in the queue, and all peers together leave the places of the commits free. So the
-//! commit of a valid block always has a place, and a check has one while the peers that use the
-//! queue are few. A place is back when the core answered the check, also if the caller is gone.
+//! Blocks and envelopes of gossip have a queue of their own, so they always go before the other messages.
+//! The check of each one comes before its signature check, and an envelope with a valid signature comes
+//! again for the park. One peer has at most [`MAX_BLOCK_CHECKS_PER_PEER`] of these in the queue, and all
+//! peers together leave the places of the commits free. So the commit of a valid block always has a place,
+//! and a check has one while the peers that use the queue are few. A place is back when the core answered
+//! the check, also if the caller is gone.
 
 use super::actor::SubmitError;
 use super::advance::PeerKey;
@@ -12,8 +13,8 @@ use crate::gossip::MAX_GOSSIP_IMPORTS;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The most checks of blocks from one gossip peer that wait in the queue of the core \[est\]. A peer
-/// normally has one or two blocks for each slot. In node mode eight peers with this many fill the
+/// The most checks of blocks and envelopes from one gossip peer that wait in the queue of the core
+/// \[est\]. A peer normally has one or two of each for a slot. In node mode eight peers with this many fill the
 /// places.
 pub const MAX_BLOCK_CHECKS_PER_PEER: usize = 4;
 

@@ -661,7 +661,7 @@ fn node_id_text(node_id: U256) -> String {
 /// reads it back (a regular file, the one looked at and not a symlink, at most 128 bytes) and
 /// refuses another node ID. A store with a custody record (`has_custody`) but no marker is of an
 /// older build and is refused too: nothing says whose custody it holds.
-fn claim_node_id(dir: &Path, node_id: U256, has_custody: bool) -> Result<(), OpenError> {
+pub(crate) fn claim_node_id(dir: &Path, node_id: U256, has_custody: bool) -> Result<(), OpenError> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = dir.join(NODE_ID_FILE);

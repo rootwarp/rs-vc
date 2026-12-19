@@ -55,7 +55,8 @@
 //!
 //! An envelope is kept as SSZ, and its decoded form can take 21 times that
 //! (`consensus_types::caps`): 210 MiB for one of `MAX_PAYLOAD_SIZE`.
-//! So [`EnvelopeFetch::run`] decodes one, and no other before it has the answer of the core for it.
+//! So [`EnvelopeFetch::run`] decodes one, and no other before it has the answer of the core for it. The
+//! module docs of [`crate::node`] have the sum with the other caps of node mode.
 
 use super::{done, P2pBlocks};
 use crate::core::{BadEnvelope, CoreSender, Outcome, Served, SubmitError};
@@ -1186,7 +1187,14 @@ where
             }
             Ok::<_, ContractError>(())
         };
-        match read.await {
+        // After the 40 s that cl-p2p takes at most, and before the fetch stops its wait.
+        let limit = query.time.saturating_sub(super::ANSWER_GRACE);
+        let silent = || {
+            let code = ErrorCode::DeadlineExceeded;
+            Err(ContractError::new(code, "cl-p2p gives no answer"))
+        };
+        let read = self.envelopes.within(limit, read).await;
+        match read.unwrap_or_else(silent) {
             Err(err)
                 if err.code() == ErrorCode::ContractViolation
                     && err.detail().contains("error code 0") =>

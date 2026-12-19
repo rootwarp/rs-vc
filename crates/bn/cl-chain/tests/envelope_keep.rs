@@ -1130,16 +1130,16 @@ async fn an_envelope_keeps_its_place_during_its_call() {
 #[tokio::test(start_paused = true)]
 async fn the_calls_that_are_out_have_a_limit_in_bytes() {
     let f = fixture();
-    let blocks = [1, 2, 3, 4, 5, 6].map(|n| payload_block(&f, 0x90 + n, n));
+    let blocks = [1, 2, 3, 4].map(|n| payload_block(&f, 0x90 + n, n));
     let refs = blocks.each_ref().map(|(block, _)| block);
     let mut live = Live::start(f, &refs, EARLY).await;
     let largest = |(block, post): &(Block, State)| {
         sized(envelope_of(block, post, &live.config), MAX_PAYLOAD_SIZE)
     };
-    let [a, b, c, d, over, gossip] = blocks.each_ref().map(largest);
+    let [a, b, over, gossip] = blocks.each_ref().map(largest);
     let mut calls = Vec::new();
     let mut replies = Vec::new();
-    for envelope in [a, b, c, d] {
+    for envelope in [a, b] {
         replies.push(live.sender.envelope(envelope).unwrap());
         calls.push(live.call().await);
     }
@@ -1155,10 +1155,10 @@ async fn the_calls_that_are_out_have_a_limit_in_bytes() {
     live.no_call("no call past the limit").await;
     calls.remove(0).answer(ElVerdict::Valid).await;
     let call = live.call().await;
-    assert_eq!(call.hash, hash(0x96));
+    assert_eq!(call.hash, hash(0x94));
     call.answer(ElVerdict::Valid).await;
     let core = live.stop_with(calls).await;
-    assert!(core.payload_verified(&root(&blocks[5].0)));
+    assert!(core.payload_verified(&root(&blocks[3].0)));
 }
 
 /// At the cap of the park, an envelope that is not on the chain of the head goes first, also if it

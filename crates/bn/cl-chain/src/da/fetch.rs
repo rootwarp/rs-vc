@@ -97,6 +97,15 @@
 //! refuses as pruned. Jobs are only in memory. The core holds only its anchor after a restart, so
 //! cl-sync sends the blocks after it again, and each job starts from the columns in the store.
 //!
+//! # The window
+//!
+//! Peers must serve the columns of the last `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS` epochs and no
+//! older ones ([`Fetcher::with_window`]). So `is_data_available` does not bind a block before that window
+//! (`gloas/fork-choice.md`): it has no job, its status is [`DaStatus::Available`], and its envelope and
+//! the EL decide about its payload. The fetch of a block that leaves the window ends in the same way. A
+//! block of the window needs each sampling column, also without finality. Such a block has no
+//! [`FetchResult`], unless it was complete before.
+//!
 //! # Links
 //!
 //! The columns of a block are stored with a link to the block with columns before it
@@ -126,15 +135,15 @@
 //! | What | Bound |
 //! |---|---|
 //! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut. |
-//! | Those answers at once | [`FetchLimits::max_jobs`] (32), so 512 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
-//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (256 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
+//! | Those answers at once | [`FetchLimits::max_jobs`] (12), so 192 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
+//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (128 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
 //! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
 //!
 //! Sampling asks for 8 groups, not the 4 custody groups, one column per group here. Eight columns
 //! of a configured network fit in one answer; the 16 MiB cap is unchanged, and it is what bounds
-//! a supernode's 128 columns. [`fetcher_memory`] at the default limits is under `MemoryHigh`. The
-//! rest of the process (the state, fork choice, the column map) lives in what remains of the 3 GiB.
+//! a supernode's 128 columns. cl-p2p has room for four of these requests at once. The module docs of
+//! [`crate::node`] have the sum with the other caps of node mode.
 //!
 //! Columns whose block is not known yet sit in an early buffer, inside the same byte cap: at most
 //! 128 of them. A new column drops the oldest until it fits. A column older than the job time, and
@@ -143,9 +152,10 @@
 //! # What calls it
 //!
 //! The core ([`ChainCore::with_column_fetch`](crate::core::ChainCore::with_column_fetch)) tells it of
-//! each new head, of each block that another one needs, and of each verified payload.
-//! [`ImportServer::with_column_fetch`](crate::import::service::ImportServer::with_column_fetch)
-//! tells it of each imported block: `ImportBatch` is the only way a block reaches the core today.
+//! each block that it imports, of each new head, of each block that another one needs, and of each
+//! verified payload.
+//! [`ImportServer::with_column_fetch`](crate::import::service::ImportServer::with_column_fetch) tells it
+//! of the blocks of `ImportBatch` for a core without that fetch. A block told twice changes nothing.
 //! Gossip of a data column calls [`ColumnFetch::gossip`]. A column that still names its publisher
 //! is checked here. The gossipsub verdict for that topic stays Ignore.
 
@@ -216,6 +226,9 @@ pub const MAX_ROUND_WAIT: Duration = Duration::from_secs(64);
 /// The longest wait after a round of a block whose payload another block needs \[est\].
 pub const NEEDED_WAIT: Duration = Duration::from_secs(8);
 
+/// How often the fetcher looks at the window at least \[est\]: once in a slot.
+const WINDOW_EVERY: Duration = Duration::from_secs(12);
+
 /// Peers that the next request for a block leaves out \[est\]. Past it the first one is asked again.
 const MAX_TRIED: usize = 64;
 
@@ -245,7 +258,7 @@ pub const CHAIN_MEMORY_MAX: usize = 3 << 30;
 pub const MAX_ANSWER_BYTES: usize = 16 << 20;
 
 /// Gossip column SSZ the fetcher retains at once: queued, waiting for a block, and writing.
-pub const RETAINED_COLUMN_BYTES: usize = 256 << 20;
+pub const RETAINED_COLUMN_BYTES: usize = 128 << 20;
 
 /// Gossip column writes in flight. The rest wait in the channel (256), which is what
 /// pushes back on [`ColumnFetch::gossip`].
@@ -386,7 +399,7 @@ pub struct FetchLimits {
 impl Default for FetchLimits {
     fn default() -> Self {
         Self {
-            max_jobs: 32,
+            max_jobs: 12,
             max_blocks: 256,
             max_attempts: 3,
             request_time: Duration::from_secs(10),
@@ -407,6 +420,9 @@ pub fn until_payload_due(genesis_ms: u64, slot_ms: u64, slot: Slot, now_ms: u64)
 
 /// The gossip wait of a block of a slot, from now.
 pub type GossipWait = Arc<dyn Fn(Slot) -> Duration + Send + Sync>;
+
+/// The first slot whose columns peers must serve, by the clock of now.
+pub type Window = Arc<dyn Fn() -> Slot + Send + Sync>;
 
 /// What the fetcher follows of the node.
 #[derive(Debug, Clone)]
@@ -731,7 +747,7 @@ struct Block {
     /// The columns stored.
     have: Have,
     job: Option<ColumnJob>,
-    /// No job starts again: the block is complete, final or pruned.
+    /// No job starts again: the block is complete, final, pruned or before the window.
     closed: bool,
     /// Its payload is verified.
     verified: bool,
@@ -781,6 +797,9 @@ pub struct Fetcher<E, S, V> {
     store: Arc<ColumnWriter>,
     inputs: Inputs,
     gossip_wait: GossipWait,
+    window: Window,
+    /// What `window` gave at the last look.
+    window_from: Slot,
     limits: FetchLimits,
     on_bad_column: Arc<dyn Fn(BadColumn) + Send + Sync>,
     blocks: HashMap<Root, Block>,
@@ -823,6 +842,8 @@ where
             store,
             inputs,
             gossip_wait,
+            window: Arc::new(|| 0),
+            window_from: 0,
             limits: FetchLimits::default(),
             on_bad_column: Arc::new(|bad| tracing::warn!(?bad, "a peer sent a bad column")),
             blocks: HashMap::new(),
@@ -847,6 +868,14 @@ where
     #[must_use]
     pub fn with_limits(mut self, limits: FetchLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The same fetcher, which asks for no column of a slot before the one that `window` gives (see the
+    /// module docs). Without it each slot is in the window.
+    #[must_use]
+    pub fn with_window(mut self, window: Window) -> Self {
+        self.window = window;
         self
     }
 
@@ -901,6 +930,7 @@ where
         mut told: mpsc::Receiver<Told>,
     ) {
         loop {
+            self.leave_window();
             let timer = tokio::time::sleep_until(self.next_due());
             tokio::select! {
                 block = blocks.recv() => match block {
@@ -938,8 +968,9 @@ where
         }
     }
 
-    /// When the next job, the next round or the oldest early column is due; some later time with neither.
+    /// When the next job, the next round or the oldest early column is due, or the next look at the window.
     fn next_due(&self) -> Instant {
+        let look = Instant::now() + WINDOW_EVERY;
         let ttl = self.limits.job_time;
         let blocks = self.blocks.values();
         let job_at = blocks
@@ -958,11 +989,30 @@ where
             .iter()
             .map(|entry| entry.at + ttl)
             .min();
-        match (job_at, early_at) {
-            (Some(job), Some(early)) => job.min(early),
-            (Some(job), None) => job,
-            (None, Some(early)) => early,
-            (None, None) => Instant::now() + ttl,
+        [job_at, early_at]
+            .into_iter()
+            .flatten()
+            .fold(look, Instant::min)
+    }
+
+    /// Ends the fetch of each block that is now before the window.
+    fn leave_window(&mut self) {
+        let from = (self.window)();
+        if from == self.window_from {
+            return;
+        }
+        self.window_from = from;
+        let open = self.blocks.iter().filter(|(_, block)| !block.closed);
+        let left = open.filter(|(_, block)| block.slot < from);
+        let left = left.map(|(root, _)| *root).collect::<Vec<_>>();
+        for root in left {
+            if let Some(block) = self.blocks.get_mut(&root) {
+                tracing::info!(%root, slot = block.slot, from, "a block is before the column window");
+                Self::end_job(block, &mut self.late);
+                block.close();
+            }
+            self.publish(root, None);
+            self.note(root, Some(DaStatus::Available));
         }
     }
 
@@ -1115,6 +1165,7 @@ where
         };
         let no_blobs = block.commitments.is_empty();
         let finalized = block.slot <= *self.inputs.finalized.borrow();
+        let is_old = block.slot < (self.window)();
         let due = Instant::now() + (self.gossip_wait)(block.slot);
         self.make_room();
         self.blocks.insert(
@@ -1125,7 +1176,7 @@ where
                 commitments: block.commitments,
                 have: Have(Arc::new(Mutex::new(have))),
                 job: None,
-                closed: no_blobs || finalized,
+                closed: no_blobs || finalized || is_old,
                 verified: false,
                 needed: false,
                 due,
@@ -1139,8 +1190,10 @@ where
             self.drain_early();
             return;
         }
-        if no_blobs {
-            self.publish(root, Some(FetchResult::Complete));
+        if no_blobs || is_old {
+            if no_blobs {
+                self.publish(root, Some(FetchResult::Complete));
+            }
             self.note(root, Some(DaStatus::Available));
             self.drain_early();
             return;
@@ -1480,12 +1533,14 @@ where
             self.finish_if_complete(root);
         }
         let finalized = *self.inputs.finalized.borrow();
+        let from = (self.window)();
         let reopen = self
             .blocks
             .iter()
             .filter(|(_, block)| {
                 !block.commitments.is_empty()
                     && block.slot > finalized
+                    && block.slot >= from
                     && block.job.is_none()
                     && !block.have.missing(&sampling).is_empty()
             })

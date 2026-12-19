@@ -12,8 +12,10 @@
 //!
 //! - Gossip has at most [`MAX_GOSSIP_LOOKUPS`] lookups and half of the bytes. One peer has at most
 //!   [`MAX_LOOKUPS_PER_PEER`] blocks. With their ancestors it has at most one walk of [`MAX_DEPTH`].
+//! - When gossip is full, an ancestor takes the place of a gossip lookup without a block, so made-up
+//!   blocks slow an honest walk and do not end it.
 //! - The lookups of import are asked for first and imported first, and they take the place and the bytes
-//!   of gossip when there is no room.
+//!   of gossip when there is no room. After a request that import leads, gossip leads one.
 //! - A gossip block more than [`MAX_DEPTH`] slots after the head gets no lookup: a walk does not reach the
 //!   head then, and cl-sync brings these slots.
 //!
@@ -392,6 +394,8 @@ pub struct ParentFetch<E> {
     /// a change.
     idle_until: Option<Instant>,
     inflight: Option<InFlight>,
+    /// Import led the last request, so a due root of gossip leads the next one.
+    gossip_turn: bool,
     born: u64,
     ends: Vec<FetchEnd>,
     gaps: Vec<RangeGap>,
@@ -420,6 +424,7 @@ impl<E: EthSpec> ParentFetch<E> {
             importing: None,
             idle_until: None,
             inflight: None,
+            gossip_turn: false,
             born: 0,
             ends: Vec::new(),
             gaps: Vec::new(),
@@ -473,11 +478,49 @@ impl<E: EthSpec> ParentFetch<E> {
         let _ = self.insert(root, look);
     }
 
+    /// The lookups of each gossip peer.
+    fn shares(&self) -> HashMap<&PeerKey, usize> {
+        let mut shares = HashMap::new();
+        for peer in self.pending.values().filter_map(|look| look.from.as_ref()) {
+            *shares.entry(peer).or_default() += 1;
+        }
+        shares
+    }
+
     /// The lookups of gossip are not at their limit, and those of `peer` are fewer than `share`.
     fn has_room(&self, peer: &PeerKey, share: usize) -> bool {
-        let gossip = || self.pending.values().filter_map(|look| look.from.as_ref());
-        gossip().count() < MAX_GOSSIP_LOOKUPS
-            && gossip().filter(|from| *from == peer).count() < share
+        let shares = self.shares();
+        shares.values().sum::<usize>() < MAX_GOSSIP_LOOKUPS
+            && shares.get(peer).is_none_or(|mine| *mine < share)
+    }
+
+    /// A place for one more ancestor of a block of `peer`, if that walk is not at its limit. When gossip is
+    /// full, a lookup without a block leaves for it: the newest one of the peer with the most lookups. It
+    /// is the one of a gossip block. An ancestor leaves only if its peer has more lookups than `peer`.
+    fn make_room(&mut self, peer: &PeerKey) -> bool {
+        let walk = usize::try_from(self.limits.max_depth).unwrap_or(usize::MAX);
+        let shares = self.shares();
+        let mine = shares.get(peer).copied().unwrap_or(0);
+        if mine >= walk {
+            return false;
+        }
+        if shares.values().sum::<usize>() < MAX_GOSSIP_LOOKUPS {
+            return true;
+        }
+        let empty = self.pending.iter();
+        let empty = empty.filter(|(_, look)| look.held.is_none() && !look.inflight);
+        let victim = empty
+            .filter_map(|(root, look)| {
+                let share = *shares.get(look.from.as_ref()?)?;
+                let first = look.depth == 1;
+                (first || share > mine).then_some((first, share, look.born, *root))
+            })
+            .max();
+        let Some((.., victim)) = victim else {
+            return false;
+        };
+        self.drop_lookup(victim, Some(FetchEnd::GaveUp(victim)));
+        true
     }
 
     /// Import needs `root`: the lookups of it and of its ancestors are no longer of gossip.
@@ -494,7 +537,8 @@ impl<E: EthSpec> ParentFetch<E> {
         }
     }
 
-    /// The next request, or nothing while one is out or no lookup is due. The lookups of import go first.
+    /// The next request, or nothing while one is out or no lookup is due. The lookups of import go first,
+    /// after one root of gossip if import led the last request: cl-p2p asks at least the first root.
     pub fn next_query(&mut self, now: Instant) -> Option<BlocksQuery> {
         if self.inflight.is_some() {
             return None;
@@ -514,6 +558,11 @@ impl<E: EthSpec> ParentFetch<E> {
             let look = &self.pending[root];
             (look.from.is_some(), look.attempts, look.born)
         });
+        let of_gossip = |root: &Root| self.pending[root].from.is_some();
+        if let Some(at) = due.iter().position(of_gossip).filter(|_| self.gossip_turn) {
+            due[..=at].rotate_right(1);
+        }
+        self.gossip_turn = !of_gossip(&due[0]);
         let exclude = self.pending.get(&due[0])?.excluded.clone();
         let roots: Vec<Root> = due
             .into_iter()
@@ -898,11 +947,13 @@ impl<E: EthSpec> ParentFetch<E> {
                 for block in blocks {
                     by_root.insert(block.0, block.1);
                 }
-                for root in asked {
-                    if let Some(block) = by_root.remove(root) {
-                        self.hold(*root, block, now);
-                    } else {
-                        self.finish_attempt(std::slice::from_ref(root), now, true, peer.clone());
+                // First the roots that did not come: an ancestor of a block can take their place.
+                let (came, missed): (Vec<Root>, Vec<Root>) =
+                    asked.iter().partition(|root| by_root.contains_key(*root));
+                self.finish_attempt(&missed, now, true, peer);
+                for root in came {
+                    if let Some(block) = by_root.remove(&root) {
+                        self.hold(root, block, now);
                     }
                 }
             }
@@ -987,8 +1038,7 @@ impl<E: EthSpec> ParentFetch<E> {
             self.abandon_children(parent);
             return;
         }
-        let walk = usize::try_from(self.limits.max_depth).unwrap_or(usize::MAX);
-        if from.as_ref().is_some_and(|peer| !self.has_room(peer, walk)) {
+        if from.as_ref().is_some_and(|peer| !self.make_room(peer)) {
             self.abandon_children(parent);
             return;
         }
@@ -1180,12 +1230,13 @@ pub enum ImportRefusal {
 
 const MAX_MESSAGE_BYTES: usize = consensus_types::caps::MAX_PAYLOAD_SIZE + 64 * 1024;
 
-/// The client of `NetworkService/RequestBlocksByRoot`.
+/// The client of `NetworkService/RequestBlocksByRoot` and `RequestPayloadEnvelopesByRoot`.
 #[derive(Debug, Clone)]
 pub struct P2pBlocks<T> {
     client: NetworkServiceClient<T>,
     link: Link,
     blocks: Arc<Calls>,
+    envelopes: Arc<Calls>,
 }
 
 impl<T> P2pBlocks<T>
@@ -1201,6 +1252,7 @@ where
                 .max_decoding_message_size(MAX_MESSAGE_BYTES),
             link,
             blocks: Arc::new(Calls::new("RequestBlocksByRoot")),
+            envelopes: Arc::new(Calls::new("RequestPayloadEnvelopesByRoot")),
         }
     }
 
@@ -1275,7 +1327,14 @@ where
             }
             Ok::<_, ContractError>(())
         };
-        match read.await {
+        let Some(read) = self
+            .blocks
+            .within(query.time + ANSWER_GRACE / 2, read)
+            .await
+        else {
+            return BlocksGot::silent();
+        };
+        match read {
             // The link rejects an error frame of code 0 before this loop sees it.
             Err(err)
                 if err.code() == ErrorCode::ContractViolation
@@ -1285,15 +1344,14 @@ where
                 got.end = AnswerEnd::Invalid;
                 return got;
             }
-            Err(err) => {
-                self.blocks.note(Some(&err));
+            Err(_) => {
                 return BlocksGot {
                     peer: None,
                     blocks: Vec::new(),
                     end: AnswerEnd::Retry,
                 };
             }
-            Ok(()) => self.blocks.note(None),
+            Ok(()) => {}
         }
         if broken {
             got.blocks.clear();

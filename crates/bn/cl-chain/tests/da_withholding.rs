@@ -14,10 +14,11 @@ mod el;
 mod support;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cl_chain::core::{Head, Outcome};
+use cl_chain::core::{Head, Outcome, MAX_BLOCK_CHECKS_PER_PEER};
 use cl_chain::da::fetch::{
     ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs, ROUND_WAIT,
 };
@@ -25,7 +26,7 @@ use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::{ColumnSource, Fetched, P2pColumns};
 use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::gossip::Dispatch;
-use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier, KzgOutcome, KzgVerifier};
 use cl_chain_columns::ColumnWriter;
 use consensus_types::gloas::{
     DataColumnSidecar, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests,
@@ -37,9 +38,9 @@ use el::{
     block_item, commit_all, full_child, hash, root, sealed, step, Block, El, State, ENGINE_TIMEOUT,
 };
 use ethswarm_proto::chain as pb;
-use ethswarm_proto::common::{PayloadType, Verdict as Wire};
+use ethswarm_proto::common::{PayloadType, PeerId, Verdict as Wire};
 use ethswarm_proto::p2p::network_service_server::NetworkServiceServer;
-use ethswarm_proto::verify::KzgCellProof;
+use ethswarm_proto::verify::{BlsSet, KzgCellProof};
 use ipc::testkit::fixture::{digest_epochs, v1_link};
 use ipc::testkit::{Mode as TransportMode, Server};
 use ipc::Link;
@@ -51,7 +52,8 @@ use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use support::{clock_at, envelope_of, fixture, Answer, FakeVerify, Fixture, QUEUE};
 use testkit::da_peers::{Custody, DaPeer, Mode};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::time::Instant;
 use tree_hash::TreeHash;
 
 const SAMPLE: [ColumnIndex; 3] = [1, 2, 3];
@@ -210,6 +212,11 @@ impl ColumnSource for Peers {
 }
 
 fn open_fetch(peers: Peers) -> (ColumnFetch, tempfile::TempDir) {
+    open_fetch_from(peers, Arc::default())
+}
+
+/// [`open_fetch`], where peers must serve the columns from the slot `window` on.
+fn open_fetch_from(peers: Peers, window: Arc<AtomicU64>) -> (ColumnFetch, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
     let (_sampling, sampling_rx) = watch::channel(sampling());
@@ -225,6 +232,7 @@ fn open_fetch(peers: Peers) -> (ColumnFetch, tempfile::TempDir) {
         Arc::new(|_| Duration::ZERO),
     )
     .with_limits(limits())
+    .with_window(Arc::new(move || window.load(Ordering::SeqCst)))
     .spawn();
     (fetch, dir)
 }
@@ -326,6 +334,7 @@ fn signed(byte: u8) -> SignedExecutionPayloadEnvelope<Minimal> {
 
 struct Scene {
     fetch: ColumnFetch,
+    window: Arc<AtomicU64>,
     el: El,
     root: Root,
     payload: Hash32,
@@ -370,7 +379,8 @@ async fn parked_envelope() -> Scene {
     let slot_ms = u128::from(config.slot_duration_ms());
     let core = core.with_clock(clock_at(genesis_ms + slot_ms));
     let peers = Peers::withhold(block_root, block.message.slot, &["a", "b", "c"]);
-    let (fetch, dir) = open_fetch(peers);
+    let window = Arc::default();
+    let (fetch, dir) = open_fetch_from(peers, Arc::clone(&window));
     let verify = FakeVerify::new(Answer::Valid);
     let core = commit_all(core, &[&block], &verify).await;
     fetch.committed(CommittedBlock::new(block_root, &block));
@@ -403,6 +413,7 @@ async fn parked_envelope() -> Scene {
     );
     Scene {
         fetch,
+        window,
         el,
         root: block_root,
         payload,
@@ -411,6 +422,69 @@ async fn parked_envelope() -> Scene {
         writer,
         _dir: dir,
     }
+}
+
+/// A cl-verify for imports that says VALID once its semaphore has a permit. It tells of its first call.
+struct Hold(Semaphore, Notify);
+
+impl BlsVerifier for Hold {
+    async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
+        self.1.notify_one();
+        drop(self.0.acquire().await);
+        BlsOutcome::Valid
+    }
+}
+
+/// While an import holds the core, one peer sends more copies of an envelope than its share, so one is
+/// IGNORE. The copy of another peer waits for its turn, and one copy is accepted and kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_past_its_share_of_envelopes_does_not_hold_up_another_peer() {
+    let f = fixture();
+    let (block, post) = blob_block(&f, 0xb1, 1);
+    let (other, _) = blob_block(&f, 0xb2, 2);
+    let envelope = envelope_of(&block, &post, &f.config).as_ssz_bytes();
+    let genesis_time = f.core.state(&f.anchor.block_root).unwrap().genesis_time;
+    let now = u128::from(genesis_time) * 1000 + u128::from(f.config.slot_duration_ms());
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(f.core.with_clock(clock_at(now)), &[&block], &verify).await;
+    let (sender, queue) = cl_chain::core::queue::<Minimal>(4 * MAX_BLOCK_CHECKS_PER_PEER);
+    let hold = Arc::new(Hold(Semaphore::new(0), Notify::new()));
+    let (fetch, _dir) = open_fetch(Peers::withhold(root(&block), 1, &["a"]));
+    let core = core.with_verify_timeout(Duration::from_secs(30));
+    let el = El::start().await;
+    let core = core.with_column_fetch(fetch).with_engine(el.client());
+    let writer = core.spawn(queue, Arc::clone(&hold), Handle::current());
+    let dispatch = Dispatch::new(sender.clone(), verify, *f.config.fork_schedule());
+    let dispatch = dispatch.with_timeout(Duration::from_secs(20));
+    let import = sender.import(other).unwrap();
+    hold.1.notified().await;
+    let verdict = |peer: &str| {
+        let mut message = execution_payload_gossip(1, envelope.clone());
+        message.propagation_source = Some(PeerId { id: peer.into() });
+        let dispatch = dispatch.clone();
+        async move { dispatch.verdict(message).await }
+    };
+    let mut of_one = tokio::task::JoinSet::new();
+    for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
+        of_one.spawn(verdict("a"));
+    }
+    let (wire, why) = of_one.join_next().await.unwrap().unwrap();
+    assert_eq!(wire, Wire::Ignore);
+    assert!(why.contains("share"), "{why}");
+    let honest = tokio::spawn(verdict("b"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!honest.is_finished());
+
+    hold.0.add_permits(1);
+    import.await.unwrap();
+    let mut verdicts = of_one.join_all().await;
+    verdicts.push(honest.await.unwrap());
+    let accepted = verdicts.iter().filter(|(wire, _)| *wire == Wire::Accept);
+    assert_eq!(accepted.count(), 1, "{verdicts:?}");
+    assert!(verdicts.iter().all(|(_, why)| !why.contains("share")));
+    drop((dispatch, sender));
+    let core = tokio::task::spawn_blocking(move || writer.unwrap().join().unwrap());
+    assert!(core.await.unwrap().envelope_is_parked(&root(&block)));
 }
 
 /// The core tells the fetch of a block that it does not know: the new head, and the parent whose
@@ -466,6 +540,22 @@ async fn the_core_tells_the_fetch_of_the_head_and_of_a_needed_parent() {
         }
         until_status(&fetch, block_root, DaStatus::Unavailable).await;
     }
+}
+
+/// The core tells the fetch of a block that does not become the head too: a later block can build on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_core_tells_the_fetch_of_a_block_beside_the_head() {
+    let f = fixture();
+    let mut blocks = [0xb4, 0xb5].map(|n| blob_block(&f, n, n).0);
+    // The higher root wins between two blocks without a vote.
+    blocks.sort_by_key(|block| std::cmp::Reverse(root(block)));
+    let [head, side] = &blocks;
+    let peers = Peers::withhold(root(side), side.message.slot, &["a", "b", "c"]);
+    let (fetch, _dir) = open_fetch(peers);
+    let core = f.core.with_column_fetch(fetch.clone());
+    let core = commit_all(core, &[head, side], &FakeVerify::new(Answer::Valid)).await;
+    assert_eq!(core.head().block_root, root(head));
+    until_status(&fetch, root(side), DaStatus::Unavailable).await;
 }
 
 fn metric_text(fetch: &ColumnFetch, core: &cl_chain::core::ChainCore<Minimal>) -> String {
@@ -545,6 +635,46 @@ async fn timeout_never_promotes() {
     );
 }
 
+/// Waits until the EL has `payload`.
+async fn until_payload(el: &El, payload: Hash32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !el.new_payloads().contains(&payload) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parked envelope was not imported"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A block that leaves the window needs no column any more: the envelope and the EL decide about its
+/// payload, without finality.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payload_before_the_window_imports_without_columns() {
+    let scene = parked_envelope().await;
+    let (root, payload) = (scene.root, scene.payload);
+    scene.window.store(1, Ordering::SeqCst);
+    let other = |n| CommittedBlock {
+        root: Root::repeat_byte(n),
+        parent: Root::ZERO,
+        slot: 1,
+        commitments: [].into(),
+    };
+    // Each block wakes the fetch, which then reads the window.
+    scene.fetch.committed(other(1));
+    until_status(&scene.fetch, other(1).root, DaStatus::Available).await;
+    assert_ne!(scene.fetch.is_data_available(root), DaStatus::Available);
+    assert!(scene.el.new_payloads().is_empty());
+
+    scene.window.store(2, Ordering::SeqCst);
+    scene.fetch.committed(other(2));
+    until_status(&scene.fetch, root, DaStatus::Available).await;
+    until_payload(&scene.el, payload).await;
+    let core = scene.join().await;
+    assert!(core.payload_verified(&root));
+    assert_eq!(core.head().payload_status, PayloadStatus::Full);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_columns_recover() {
     let scene = parked_envelope().await;
@@ -557,14 +687,7 @@ async fn late_columns_recover() {
         source: None,
     });
     until_status(&scene.fetch, root, DaStatus::Available).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while !scene.el.new_payloads().contains(&payload) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the parked envelope was not imported"
-        );
-        tokio::task::yield_now().await;
-    }
+    until_payload(&scene.el, payload).await;
     let fetch = scene.fetch.clone();
     let core = scene.join().await;
     assert!(core.payload_verified(&root), "the parked envelope imports");

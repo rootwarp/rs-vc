@@ -1368,6 +1368,7 @@ mod tests {
             optimistic: true,
             anchor_slot: 0,
             finalized: checkpoint(),
+            finalized_slot: 0,
             fork: consensus_types::common::Fork {
                 previous_version: [1, 2, 3, 4],
                 current_version: [5, 6, 7, 8],

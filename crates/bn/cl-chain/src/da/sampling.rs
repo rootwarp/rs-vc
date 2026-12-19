@@ -25,6 +25,7 @@
 //! |---|---|
 //! | Every sampling column is stored, each verified against the bid | [`DaStatus::Available`] |
 //! | The bid has no commitments | [`DaStatus::Available`], no job and no request |
+//! | The block is before the window in which peers must serve columns | [`DaStatus::Available`], no job and no request |
 //! | The job is still running, or a column has no verdict from cl-verify | [`DaStatus::Pending`] |
 //! | The store could not be read or written, and the job has not given up | [`DaStatus::Pending`] |
 //! | The root is not known here | [`DaStatus::Pending`] |
@@ -48,7 +49,8 @@ pub const SAMPLES_PER_SLOT: u64 = 8;
 /// Whether the data of one block is available to this node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaStatus {
-    /// Every sampling column is stored and was verified against the bid's commitments.
+    /// Every sampling column is stored and was verified against the bid's commitments, or the block
+    /// needs none: it has no commitments, or it is before the window in which peers must serve columns.
     Available,
     /// Not yet known to be available or unavailable.
     Pending,

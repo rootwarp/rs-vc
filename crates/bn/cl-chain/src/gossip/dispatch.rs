@@ -39,10 +39,10 @@
 //! deadline holds for each step, the core's included: a late verdict of cl-verify does not reach
 //! the core, and a core that is late does not change `Seen`.
 //!
-//! A message on a block whose post-state the core does not have is IGNORE. A block is also IGNORE
-//! while the core still has [`MAX_BLOCK_CHECKS_PER_PEER`](crate::core::MAX_BLOCK_CHECKS_PER_PEER)
-//! blocks of its peer to check. An overload, a core that stopped, and cl-verify without a verdict
-//! are IGNORE. REJECT is only for bytes that are not the object, an INVALID signature and any other
+//! A message on a block whose post-state the core does not have is IGNORE. A block or an envelope is also
+//! IGNORE while the core still has [`MAX_BLOCK_CHECKS_PER_PEER`](crate::core::MAX_BLOCK_CHECKS_PER_PEER)
+//! of them from its peer to check. An overload, a core that stopped, and cl-verify without a verdict are
+//! IGNORE. REJECT is only for bytes that are not the object, an INVALID signature and any other
 //! [`RejectReason`].
 
 use super::imports::Imports;
@@ -281,7 +281,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             return Err(ignore("the deadline passed before the validation"));
         }
         if kind == ObjectKind::SignedExecutionPayloadEnvelope {
-            return self.execution_payload(envelope, deadline).await;
+            return self
+                .execution_payload(envelope, peer(message), deadline)
+                .await;
         }
         let (mut block, mut kept) = (None, None);
         let checked = if kind == ObjectKind::SignedBeaconBlock {
@@ -353,6 +355,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
     async fn execution_payload(
         &self,
         envelope: &Envelope,
+        peer: PeerKey,
         deadline: Instant,
     ) -> Result<(), Refusal> {
         let signed = decode_payload_envelope::<E>(envelope, &self.schedule)?;
@@ -360,6 +363,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         let checked = self.core.check_gossip_envelope(
             decode_payload_envelope::<E>(envelope, &self.schedule)?,
             Arc::clone(&wire),
+            peer.clone(),
             deadline,
         );
         let seen_key = match core_answer(checked, deadline).await? {
@@ -375,7 +379,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             BlsOutcome::Invalid => return settled(Verdict::Reject(RejectReason::InvalidSignature)),
             BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
         }
-        let added = self.core.admit_gossip_envelope(seen_key, signed, deadline);
+        let added = self
+            .core
+            .admit_gossip_envelope(seen_key, signed, peer, deadline);
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
 }
@@ -637,7 +643,8 @@ mod tests {
             let block = Arc::new(gloas_block_on(9, &[], *root).0);
             let block = sender.check_gossip_block(block, PeerKey::new(""), deadline);
             signed.message.payload.slot_number = 9;
-            let envelope = sender.check_gossip_envelope(signed, Arc::default(), deadline);
+            let peer = PeerKey::new("");
+            let envelope = sender.check_gossip_envelope(signed, Arc::default(), peer, deadline);
             let block = block.unwrap().await.unwrap();
             let envelope = envelope.unwrap().await.unwrap();
             if has_state {
