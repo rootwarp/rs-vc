@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use cl_chain_columns::{claim_from, BlockLink, ColumnReader, RangeBudget, Snapshot};
+use cl_chain_columns::{claim_from, BlockLink, RangeBudget, Snapshot};
 
 use crate::reader::{Block, Deadline, ReadError, Reader, Root, Stamped};
 
@@ -128,7 +128,9 @@ impl Reader {
 
 /// The finalized columns of `start..start + count` whose index is in `indices`.
 ///
-/// Only slots at or below the column env's finalized-slot watermark are read. A start below
+/// Only slots at or below `upto` (the finalized slot of the stamp they are served under) and the
+/// column env's finalized-slot watermark are read: cl-chain commits the two envs one after the
+/// other, so either can be ahead. A start below
 /// the claim floor (the first stored slot, the retained-from slot, `cgc_set_slot`, the
 /// contiguous-from slot, and the slot after a custody hole that is that floor) is
 /// [`ReadError::Unavailable`] before any column is read. So is a finalized range when nothing
@@ -136,52 +138,51 @@ impl Reader {
 /// requested column ends the range before it. A later block that would pass
 /// [`COLUMN_ANSWER_BYTES`] or [`COLUMN_ANSWER_SIDECARS`] ends it the same way; the first block
 /// is read whole, past the budget if it must. Ending before any block is served is
-/// unavailable. Slots with no stored column are skipped. Nothing above the watermark is
+/// unavailable. Slots with no stored column are skipped. Nothing above the two is
 /// served: that half stays with cl-chain.
 ///
-/// The column env holds the rows. This is one read transaction of that env. No queue.
+/// The column env holds the rows. `snap` is one read transaction of that env. No queue.
 ///
 /// # Errors
 ///
 /// [`ReadError`].
 pub(crate) fn columns(
-    reader: &ColumnReader,
+    snap: &Snapshot<'_>,
     start: u64,
     count: u64,
     indices: &[u64],
+    upto: u64,
     deadline: &Deadline,
-) -> Result<Vec<FinalizedColumn>, ReadError> {
+) -> Result<Vec<FinalizedColumn>, RangeError> {
     deadline.check()?;
     if count == 0 || indices.is_empty() {
         return Ok(Vec::new());
     }
-    let snap = reader.snapshot().map_err(store_err)?;
-    let Some(finalized) = snap.finalized_slot().map_err(store_err)? else {
+    let Some(finalized) = snap.finalized_slot()? else {
         return Ok(Vec::new());
     };
+    let finalized = finalized.min(upto);
     let end = start.saturating_add(count).min(finalized.saturating_add(1));
     if start >= end {
         return Ok(Vec::new());
     }
-    let Some(floor) = serve_floor(&snap)? else {
-        return Err(ReadError::Unavailable);
+    let Some(floor) = serve_floor(snap)? else {
+        return Err(ReadError::Unavailable.into());
     };
     if start < floor {
-        return Err(ReadError::Unavailable);
+        return Err(ReadError::Unavailable.into());
     }
     let wanted: BTreeSet<u64> = indices.iter().copied().collect();
-    let read = snap
-        .columns_in_range(
-            start,
-            end,
-            |index| wanted.contains(&index),
-            RangeBudget {
-                max_bytes: COLUMN_ANSWER_BYTES,
-                max_columns: COLUMN_ANSWER_SIDECARS,
-                deadline: deadline.instant(),
-            },
-        )
-        .map_err(store_err)?;
+    let read = snap.columns_in_range(
+        start,
+        end,
+        |index| wanted.contains(&index),
+        RangeBudget {
+            max_bytes: COLUMN_ANSWER_BYTES,
+            max_columns: COLUMN_ANSWER_SIDECARS,
+            deadline: deadline.instant(),
+        },
+    )?;
     let mut pending = read.columns.into_iter().peekable();
     let mut served = Vec::new();
     for block in &read.blocks {
@@ -198,9 +199,9 @@ pub(crate) fn columns(
             }
         }
         let short = cut || got.len() != wanted.len();
-        if short || (served.is_empty() && gap_before(block, start, &snap)?) {
+        if short || (served.is_empty() && gap_before(block, start, snap)?) {
             if served.is_empty() {
-                return Err(ReadError::Unavailable);
+                return Err(ReadError::Unavailable.into());
             }
             break;
         }
@@ -215,17 +216,16 @@ pub(crate) fn columns(
 }
 
 /// The slot a finalized range may start at, or `None` when nothing was stored.
-fn serve_floor(snap: &Snapshot<'_>) -> Result<Option<u64>, ReadError> {
-    let first = snap.first_stored_slot().map_err(store_err)?;
-    let retained = snap.retained_from().map_err(store_err)?.unwrap_or(0);
-    let contiguous = snap.contiguous_from().map_err(store_err)?.unwrap_or(0);
+fn serve_floor(snap: &Snapshot<'_>) -> cl_chain_columns::Result<Option<u64>> {
+    let first = snap.first_stored_slot()?;
+    let retained = snap.retained_from()?.unwrap_or(0);
+    let contiguous = snap.contiguous_from()?.unwrap_or(0);
     let cgc_set = snap
-        .custody()
-        .map_err(store_err)?
+        .custody()?
         .map(|record| record.cgc_set_slot)
         .unwrap_or(0);
     let floor = first.map(|slot| slot.max(retained).max(contiguous).max(cgc_set));
-    let incomplete = snap.incomplete_slot().map_err(store_err)?;
+    let incomplete = snap.incomplete_slot()?;
     Ok(claim_from(floor, incomplete))
 }
 
@@ -234,23 +234,33 @@ fn gap_before(
     block: &cl_chain_columns::RangeBlock,
     start: u64,
     snap: &Snapshot<'_>,
-) -> Result<bool, ReadError> {
+) -> cl_chain_columns::Result<bool> {
     Ok(match block.link {
-        BlockLink::Parent(parent) => snap
-            .slot_of(&parent)
-            .map_err(store_err)?
-            .is_some_and(|slot| slot >= start),
+        BlockLink::Parent(parent) => snap.slot_of(&parent)?.is_some_and(|slot| slot >= start),
         BlockLink::Pending(_, target) => target >= start,
         BlockLink::Gap => block.slot > start,
         BlockLink::Start => false,
     })
 }
 
-fn store_err(err: cl_chain_columns::Error) -> ReadError {
-    if matches!(err, cl_chain_columns::Error::Deadline) {
-        ReadError::DeadlineExceeded
-    } else {
-        ReadError::Internal
+/// Why [`columns`] failed. An env error stays one until [`crate::Columns`] has seen whether the
+/// env must be reopened.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RangeError {
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error(transparent)]
+    Env(#[from] cl_chain_columns::Error),
+}
+
+impl From<RangeError> for ReadError {
+    fn from(err: RangeError) -> Self {
+        match err {
+            RangeError::Read(err) => err,
+            RangeError::Env(cl_chain_columns::Error::Deadline) => Self::DeadlineExceeded,
+            RangeError::Env(cl_chain_columns::Error::Mdbx(err)) => err.into(),
+            RangeError::Env(_) => Self::Internal,
+        }
     }
 }
 

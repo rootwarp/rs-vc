@@ -252,12 +252,17 @@ fn column_ids(
     count: u64,
     indices: &[u64],
 ) -> Result<Vec<(u64, u64)>, ReadError> {
-    Ok(
-        super::columns(env.reader(), start, count, indices, &deadline())?
-            .into_iter()
-            .map(|column| (column.slot, column.index))
-            .collect(),
-    )
+    Ok(super::columns(
+        &env.reader().snapshot().unwrap(),
+        start,
+        count,
+        indices,
+        u64::MAX,
+        &deadline(),
+    )?
+    .into_iter()
+    .map(|column| (column.slot, column.index))
+    .collect())
 }
 
 /// Finalized columns stop at the watermark: an orphan at that slot is gone, a column above it
@@ -397,7 +402,8 @@ fn a_column_read_past_its_deadline_serves_nothing() {
     let clock: Clock = Arc::new(|| Instant::now() - Duration::from_secs(60));
     let past = Deadline::after(clock, Duration::from_secs(1));
     assert_eq!(
-        super::columns(writer.reader(), 3, 1, &[1], &past),
+        super::columns(&writer.reader().snapshot().unwrap(), 3, 1, &[1], 3, &past)
+            .map_err(ReadError::from),
         Err(ReadError::DeadlineExceeded)
     );
 }

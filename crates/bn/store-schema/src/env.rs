@@ -186,6 +186,14 @@ pub fn test_writer(path: &Path) -> Result<WriterEnv> {
     open_writer(path, WriterOptions { max_size: MIN_MAX_SIZE })
 }
 
+/// The env as a crash between the writer's open and its first commit leaves it: no table, no
+/// version row. For the tests of a reader crate, as [`test_writer`].
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_unwritten(path: &Path) -> Result<()> {
+    open_rw(path, WriterOptions { max_size: MIN_MAX_SIZE }).map(drop)
+}
+
 /// [`open_writer_with`] with no upgrade of its own.
 pub fn open_writer(path: &Path, opts: WriterOptions) -> Result<WriterEnv> {
     open_writer_with(path, opts, |_, _| Ok(()))

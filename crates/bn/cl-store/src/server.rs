@@ -72,7 +72,6 @@ use std::{
     time::Duration,
 };
 
-use cl_chain_columns::ColumnReader;
 use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::store as pb;
 use ipc::{
@@ -94,7 +93,8 @@ use tokio_stream::Stream;
 use tonic::{service::Routes, Code, Request, Response, Status};
 
 use crate::{
-    ranges::{self, AtRoot, FinalizedColumn, MAX_COLUMN_SIDECARS},
+    columns::Columns,
+    ranges::{AtRoot, FinalizedColumn, MAX_COLUMN_SIDECARS},
     reader::{
         system_clock, Block, BlockRef, Clock, Deadline, ParentWalk, ReadError, Reader, Root, Stamp,
         Stamped,
@@ -212,7 +212,7 @@ pub struct StoreServer {
     /// State reads in flight ([`MAX_STATE_READS`]).
     state_reads: Arc<Semaphore>,
     /// The column env, read-only. `None`: `GetDataColumnsByRange` stays unimplemented.
-    columns: Option<Arc<ColumnReader>>,
+    columns: Option<Arc<Recovering<Columns>>>,
     /// Fail `GetValidators` after this many chunks. `Some(0)` fails before any chunk.
     #[cfg(any(test, feature = "test-hooks"))]
     validator_stop: Option<usize>,
@@ -243,13 +243,13 @@ impl StoreServer {
         }
     }
 
-    /// Serves `GetDataColumnsByRange` from `columns`, the column writer's env opened read-only.
+    /// Serves `GetDataColumnsByRange` from `columns`, the column writer's env opened read-only,
+    /// and reopened when it fails.
     ///
     /// The chain env's column tables stay empty. Production rows live in this env. cl-chain
-    /// keeps answering columns for the running node; this attaches the same rows for when
-    /// cl-store itself runs.
+    /// keeps answering columns for the running node.
     #[must_use]
-    pub fn with_columns(mut self, columns: Arc<ColumnReader>) -> Self {
+    pub fn with_columns(mut self, columns: Arc<Recovering<Columns>>) -> Self {
         self.columns = Some(columns);
         self
     }
@@ -1032,7 +1032,9 @@ impl StoreService for StoreServer {
         let (stamp, served) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let stamp = store.read(|reader| reader.head(&deadline))?;
-            let served = ranges::columns(&columns, start, count, &indices, &deadline)?;
+            // A bound, not the order of the reads: either env can be the one behind.
+            let upto = stamp.finalized_slot;
+            let served = columns.read(|env| env.range(start, count, &indices, upto, &deadline))?;
             Ok::<_, ReadError>((stamp, served))
         })
         .await
@@ -2036,7 +2038,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn finalized_columns_by_range_carry_the_chain_stamp() {
         use cl_chain_columns::testing::Seeded;
-        use cl_chain_columns::ColumnReader;
         use tokio_stream::StreamExt as _;
 
         let (store, _dir, columns, stamped, slot, later, root) = {
@@ -2055,7 +2056,8 @@ mod tests {
             writer.store(later, &blocks[1].root, &[1], b"y").unwrap();
             writer.finalize(slot, &[root], 0).unwrap();
             drop(writer);
-            let columns = Arc::new(ColumnReader::open(dir.path()).unwrap());
+            let columns = Columns::open(dir.path()).unwrap();
+            let columns = Arc::new(Recovering::fixed(Arc::new(columns)));
             (store, dir, columns, stamped, slot, later, root)
         };
         let request = |start: u64| pb::GetDataColumnsByRangeRequest {
@@ -2110,13 +2112,47 @@ mod tests {
         assert_eq!(err.code(), Code::Unimplemented);
     }
 
+    /// cl-chain commits the two envs one after the other. With the column env ahead, finalized
+    /// past the stamp's head, only columns that the stamp finalizes are served under it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn columns_stop_at_the_finalized_slot_of_their_stamp() {
+        let (store, dir, blocks) = (Store::new(), tempfile::tempdir().unwrap(), chain(3));
+        let columns = {
+            let _serial = crate::testkit::serial();
+            store.import(
+                &[&blocks[0].ssz, &blocks[1].ssz],
+                stamp_of(2, &blocks[1], &blocks[0]),
+            );
+            let writer = cl_chain_columns::testing::Seeded::open(dir.path()).unwrap();
+            for block in &blocks {
+                writer.store(block.slot, &block.root, &[1], b"x").unwrap();
+            }
+            let roots: Vec<_> = blocks.iter().map(|b| b.root).collect();
+            writer.finalize(blocks[2].slot, &roots, 0).unwrap();
+            drop(writer);
+            Recovering::fixed(Arc::new(Columns::open(dir.path()).unwrap()))
+        };
+        let mut reader = client(server(&store).with_columns(Arc::new(columns))).await;
+        let request = pb::GetDataColumnsByRangeRequest {
+            start_slot: blocks[0].slot,
+            count: 8,
+            columns: vec![1],
+            hello: None,
+        };
+        let bodies = reader.get_data_columns_by_range(request).await.unwrap();
+        let slots: Vec<_> = bodies
+            .iter()
+            .map(|b| b.column.as_ref().unwrap().slot)
+            .collect();
+        assert_eq!(slots, [blocks[0].slot]);
+    }
+
     /// The column-read cap is cl-chain's. A call past it (here, no place at all) is
     /// `UNAVAILABLE` before any read. The same request with a place is served, so this fails
     /// when the cap is not taken.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_column_read_past_the_cap_is_unavailable() {
         use cl_chain_columns::testing::Seeded;
-        use cl_chain_columns::ColumnReader;
         use tokio_stream::StreamExt as _;
 
         let (store, _dir, columns, slot) = {
@@ -2132,7 +2168,8 @@ mod tests {
             writer.store(slot, &root, &[1], b"x").unwrap();
             writer.finalize(slot, &[root], 0).unwrap();
             drop(writer);
-            let columns = Arc::new(ColumnReader::open(dir.path()).unwrap());
+            let columns = Columns::open(dir.path()).unwrap();
+            let columns = Arc::new(Recovering::fixed(Arc::new(columns)));
             (store, dir, columns, slot)
         };
         let request = || {

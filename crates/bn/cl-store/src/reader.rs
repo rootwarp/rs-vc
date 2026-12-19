@@ -236,7 +236,7 @@ impl Reader {
     }
 
     /// Marks the reader broken and wakes whoever waits for that.
-    fn mark_broken(&self) {
+    pub(crate) fn mark_broken(&self) {
         self.broken.store(true, Ordering::Relaxed);
         self.on_broken.notify_waiters();
     }

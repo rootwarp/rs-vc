@@ -18,14 +18,15 @@
 //!   and over a Unix socket.
 //! - [`stamp`]: the client side every caller of cl-store uses: a response without its full
 //!   `ReadMeta` stamp is refused.
-//! - [`recover`]: the env as the server holds it ([`Recovering`]). An env that wants recovery
-//!   or does not open is `UNAVAILABLE` and is reopened read-only on a bounded backoff; cl-store
-//!   never recovers it itself.
+//! - [`recover`]: an env as the server holds it ([`Recovering`]): the store env, and the column
+//!   env ([`Columns`]). An env that wants recovery or does not open is `UNAVAILABLE` and is
+//!   reopened read-only on a bounded backoff; cl-store never recovers it itself.
 //! - [`follow`]: the chain.v1 events follower ([`Follower`]): liveness, `follower_lag` and the
 //!   reopen hint. Never the stamp's source, and no read waits on it.
 //! - [`settings`]: the `[store]` table (cl-chain's events socket).
 
 mod backoff;
+mod columns;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod fixture;
 pub mod follow;
@@ -40,8 +41,9 @@ mod state;
 mod testkit;
 
 pub use backoff::Backoff;
+pub use columns::Columns;
 pub use follow::{Followed, Follower, CHAIN_METHODS};
 pub use ranges::AtRoot;
 pub use reader::{BlockRef, Deadline, ReadError, Reader};
-pub use recover::Recovering;
+pub use recover::{Handle, Recovering};
 pub use server::{store_acl, Callers, StoreServer};

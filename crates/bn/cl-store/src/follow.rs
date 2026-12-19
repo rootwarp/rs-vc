@@ -26,7 +26,7 @@
 //!   an env that wanted recovery may read again: the follower hints the reader
 //!   ([`Recovering::hint`]), and the next read of an env that is down tries a reopen at once.
 //!   Hello generations are per stream, so a restart looks like any new subscription; a hint to
-//!   an open env does nothing.
+//!   an open env makes its next read look whether the env was replaced.
 //! - **ACL.** cl-chain's method ACL must give cl-store [`CHAIN_METHODS`]
 //!   (`EventsService/Subscribe`). Without it every subscription is refused
 //!   (`PERMISSION_DENIED`) and the follower keeps backing off; reads are not affected. The
@@ -53,6 +53,7 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::{
     backoff::Backoff,
+    columns::Columns,
     reader::{system_clock, Deadline},
     recover::Recovering,
 };
@@ -171,6 +172,7 @@ impl Followed {
 pub struct Follower {
     link: Link,
     store: Arc<Recovering>,
+    columns: Option<Arc<Recovering<Columns>>>,
     seen: Followed,
     backoff: Backoff,
     sleep: Sleep,
@@ -183,10 +185,18 @@ impl Follower {
         Self {
             link,
             store,
+            columns: None,
             seen: Followed::default(),
             backoff: Backoff::new(RESUBSCRIBE_BASE, RESUBSCRIBE_CAP),
             sleep: Arc::new(|delay| Box::pin(tokio::time::sleep(delay))),
         }
+    }
+
+    /// The same follower, hinting the column env `columns` too.
+    #[must_use]
+    pub fn with_columns(mut self, columns: Arc<Recovering<Columns>>) -> Self {
+        self.columns = Some(columns);
+        self
     }
 
     /// What it has seen.
@@ -266,6 +276,9 @@ impl Follower {
         self.seen.connected.set(1);
         self.seen.subscriptions.inc();
         self.store.hint();
+        if let Some(columns) = &self.columns {
+            columns.hint();
+        }
         tracing::info!("following cl-chain's events");
         let mut last = 0;
         loop {
@@ -599,9 +612,14 @@ mod tests {
             Manual::new().clock(),
         ));
         let (sleep, mut delays) = gated();
-        let follower = Follower::new(fixture::v1_link(), Arc::clone(&down)).with_sleep(sleep);
+        let absent = tmp.path().join("columns");
+        let columns = Arc::new(Recovering::<Columns>::at(absent, Manual::new().clock()));
+        let follower = Follower::new(fixture::v1_link(), Arc::clone(&down))
+            .with_columns(Arc::clone(&columns))
+            .with_sleep(sleep);
         let seen = follower.seen().clone();
         let (_stop, _task) = spawn(follower, &socket);
+        assert!(columns.reader().is_err(), "no column env yet");
 
         let mut got = Vec::new();
         let mut go: Option<oneshot::Sender<()>> = None;
@@ -627,6 +645,8 @@ mod tests {
         chain.events.head(head(5), &Line);
         until("the head", || seen.head_slot() == 5 && seen.seq() == 1).await;
         until("the hinted reopen", || down.reopen_attempts() == 2).await;
+        assert!(columns.reader().is_err());
+        assert_eq!(columns.reopen_attempts(), 2, "the column env is hinted too");
 
         chain.stop().await;
         let (delay, go) = next_delay(&mut delays).await;
