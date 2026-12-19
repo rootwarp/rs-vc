@@ -33,6 +33,8 @@
 //! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
 //!   ([`by_root::BlocksAsk`]).
 //! - [`envelopes`]: outbound `ExecutionPayloadEnvelopesByRoot` v1. Inbound stays unregistered.
+//! - [`envelopes_range`]: ExecutionPayloadEnvelopesByRange v1 answers
+//!   ([`envelopes_range::EnvelopeRangeResponder`]) over the source of the blocks.
 //! - [`by_range`]: the two-answer cap and the slot, order and fork-digest checks of our
 //!   BeaconBlocksByRange requests ([`by_range::RangeAsk`]).
 //! - [`limits`]: the per-peer rate limit, the outbound semaphore, the bounded IGNORE queues and
@@ -65,6 +67,7 @@ pub mod chain_status;
 pub mod codec;
 pub mod columns;
 pub mod envelopes;
+pub mod envelopes_range;
 pub mod inbound;
 pub mod limits;
 pub mod metrics;

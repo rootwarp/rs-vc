@@ -11,6 +11,7 @@ use crate::peers::scoring::{self, ScoreThresholds};
 use crate::rpc::blocks::{BlockSource, ByRangeResponder, WindowStart};
 use crate::rpc::codec::Deadlines;
 use crate::rpc::columns::ColumnSource;
+use crate::rpc::envelopes_range::EnvelopeRangeResponder;
 use crate::rpc::inbound::{Control, ControlConfig, SharedMetaData, StatusSource};
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::metrics::RpcMetrics;
@@ -23,7 +24,7 @@ use libp2p::identity::Keypair;
 use libp2p::{Multiaddr, PeerId, Swarm};
 use network_config::digest::current_epoch;
 use network_config::window::block_serve_window;
-use network_config::{ChainConfig, Genesis};
+use network_config::{ChainConfig, ForkName, Genesis};
 use p2p_wire::gossip::{GossipTopic, TopicCaps};
 use p2p_wire::ip::NetworkMode;
 use p2p_wire::rpc::messages::{ForkDigest, MetaDataV3};
@@ -68,6 +69,9 @@ pub struct Sources {
     /// answers every BlocksByRange request `3: ResourceUnavailable` and every BlocksByHead and
     /// BlocksByRoot request an empty success.
     pub blocks: Option<Arc<dyn BlockSource>>,
+    /// The source of the payload envelopes, served by an [`EnvelopeRangeResponder`]. With `None`
+    /// the swarm does not listen for ExecutionPayloadEnvelopesByRange.
+    pub envelopes: Option<Arc<dyn BlockSource>>,
 }
 
 /// A MetaData of `seq_number` 0 without attestation and sync subnets: a swarm that no cl-chain
@@ -111,6 +115,24 @@ pub(crate) fn window_start_at<E: EthSpec>(
 fn window_start<E: EthSpec>(config: &ChainConfig, genesis: &Genesis) -> WindowStart {
     let (config, genesis_time) = (config.clone(), genesis.genesis_time);
     Arc::new(move || window_start_at::<E>(&config, genesis_time, ipc::hello::system_ms()))
+}
+
+/// The start slot of the serve window of payload envelopes at `now_ms`: that of the blocks, at
+/// `GLOAS_FORK_EPOCH` at the earliest. `None` as [`window_start_at`].
+fn envelope_window_start_at<E: EthSpec>(
+    config: &ChainConfig,
+    genesis_time: u64,
+    now_ms: u128,
+) -> Option<u64> {
+    let gloas = config.fork_schedule().fork_epoch(ForkName::Gloas);
+    let gloas = gloas.map_or(u64::MAX, |epoch| epoch.saturating_mul(E::slots_per_epoch()));
+    window_start_at::<E>(config, genesis_time, now_ms).map(|start| start.max(gloas))
+}
+
+/// [`envelope_window_start_at`] by the wall clock.
+fn envelope_window_start<E: EthSpec>(config: &ChainConfig, genesis: &Genesis) -> WindowStart {
+    let (config, genesis_time) = (config.clone(), genesis.genesis_time);
+    Arc::new(move || envelope_window_start_at::<E>(&config, genesis_time, ipc::hello::system_ms()))
 }
 
 /// The probe swarm of the network of `config` and `genesis` under the preset `E`, with the
@@ -183,6 +205,16 @@ pub fn serving_swarm_in<E: EthSpec>(
         },
         metrics.clone(),
     );
+    if let Some(source) = sources.envelopes {
+        let envelopes = EnvelopeRangeResponder::new(
+            source,
+            Arc::clone(&sources.status),
+            envelope_window_start::<E>(config, genesis),
+            &plan.limits,
+            Some(metrics.clone()),
+        );
+        control = control.with_envelope_responder(Arc::new(envelopes));
+    }
     if let Some(source) = sources.blocks {
         let responder = ByRangeResponder::new(source, sources.status, max_lookups, Some(metrics))
             .with_window(window_start::<E>(config, genesis));
@@ -218,7 +250,7 @@ pub fn serving_swarm_in<E: EthSpec>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use network_config::{ForkName, Network};
+    use network_config::Network;
 
     /// #230 D7: the start of the block serve window by the clock, which both block responders
     /// read: none before genesis; `current_epoch - 33,024` epochs before `GLOAS_FORK_EPOCH`
@@ -238,5 +270,29 @@ mod tests {
         assert_eq!(start(at(gloas - 1)), Some((gloas - 1 - 33_024) * 32));
         assert_eq!(start(at(gloas)), Some((gloas - 14_299) * 32));
         assert_eq!(start(at(gloas + 10) + 5), Some((gloas + 10 - 14_299) * 32));
+    }
+
+    /// The window of payload envelopes starts at `GLOAS_FORK_EPOCH`, and 14,299 epochs before the
+    /// current one when that is later, on Sepolia and on Hoodi.
+    #[test]
+    fn the_envelope_window_starts_at_gloas_at_the_earliest() {
+        type E = consensus_types::Mainnet;
+        for network in [Network::Sepolia, Network::Hoodi] {
+            let config = ChainConfig::load(network).unwrap();
+            let genesis = network.genesis().unwrap().genesis_time;
+            let gloas = config.fork_schedule().fork_epoch(ForkName::Gloas).unwrap();
+            let epoch_ms = u128::from(config.slot_duration_ms()) * 32;
+            let start = |epoch: u64| {
+                let now_ms = u128::from(genesis) * 1000 + u128::from(epoch) * epoch_ms;
+                envelope_window_start_at::<E>(&config, genesis, now_ms)
+            };
+            for (epoch, first) in [
+                (gloas, gloas),
+                (gloas + 14_299, gloas),
+                (gloas + 14_300, gloas + 1),
+            ] {
+                assert_eq!(start(epoch), Some(first * 32), "{network:?} {epoch}");
+            }
+        }
     }
 }

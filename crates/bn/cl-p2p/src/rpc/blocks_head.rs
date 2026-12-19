@@ -61,7 +61,8 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::time::Duration;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 /// `GetBlocksByHead` store streams cl-p2p's answers hold at once \[est\]: 24, below cl-store's
 /// `MAX_HEAD_STREAMS` (32, `cl_store::server`; cl-p2p links no cl-store, so its tests check
@@ -92,6 +93,8 @@ struct Streams {
     max: usize,
     max_per_ip: usize,
     held: Mutex<Held>,
+    /// Told each time a permit comes back.
+    freed: Notify,
 }
 
 /// The permits out, in all and per IP.
@@ -109,6 +112,7 @@ impl StoreStreams {
             max,
             max_per_ip,
             held,
+            freed: Notify::new(),
         }))
     }
 
@@ -146,6 +150,30 @@ impl StoreStreams {
             why: format!("no store stream free ({kind})"),
         })
     }
+
+    /// [`Self::take`], waiting up to `wait` for a permit; `2: ServerError` past it.
+    pub(super) async fn take_within(
+        &self,
+        ip: Option<IpAddr>,
+        wait: Duration,
+    ) -> Result<StreamPermit, Failed> {
+        let taken = async {
+            loop {
+                let freed = self.0.freed.notified();
+                if let Ok(permit) = self.take(ip) {
+                    return permit;
+                }
+                freed.await;
+            }
+        };
+        match tokio::time::timeout(wait, taken).await {
+            Ok(permit) => Ok(permit),
+            Err(_) => self.take(ip).map_err(|failed| Failed {
+                code: ResultCode::ServerError,
+                ..failed
+            }),
+        }
+    }
 }
 
 /// One store stream's permit ([`StoreStreams::take`]), given back on drop.
@@ -164,6 +192,8 @@ impl Drop for StreamPermit {
                 n.remove();
             }
         }
+        drop(held);
+        self.streams.0.freed.notify_waiters();
     }
 }
 

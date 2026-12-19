@@ -53,7 +53,8 @@ const MAX_FIELD_LEN: usize = 96;
 /// A protocol the probe does not listen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas).
+    /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas), while
+    /// `serve_envelopes` is off ([`super::envelopes_range`]).
     EnvelopesByRangeV1,
     /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy` (Gloas).
     EnvelopesByRootV1,

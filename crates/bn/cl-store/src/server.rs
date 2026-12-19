@@ -7,8 +7,9 @@
 //! - A failed read fails the call with a fixed message and the `common.v1.Error` in the status
 //!   details: `UNAVAILABLE` (`ERROR_CODE_RESOURCE_UNAVAILABLE`: nothing stamped to serve, or
 //!   the env cannot be read now), `NOT_FOUND`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`
-//!   (`ERROR_CODE_OVERLOADED`: validator JSON over 16 MiB); a malformed request is
-//!   `INVALID_ARGUMENT` (`ERROR_CODE_INVALID`); anything else is `INTERNAL`.
+//!   (`ERROR_CODE_OVERLOADED`: validator JSON over 16 MiB, an env that is busy or has no free
+//!   reader slot, or no place for an envelope read); a malformed request is `INVALID_ARGUMENT`
+//!   (`ERROR_CODE_INVALID`); anything else is `INTERNAL`.
 //! - `GetBlock` (a root, a slot, `head` or `finalized`) and `GetChainHead` answer from one read
 //!   transaction and its stamp. `GetBlocksByRange` serves finalized blocks only, at most
 //!   [`MAX_BLOCKS`], read in one transaction before its stream opens, from the finalized slot
@@ -62,7 +63,7 @@
 //!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
 //!   envelope). Their last body says where the next call goes on. A range ends before a block whose
 //!   payload is on the chain and whose envelope is not stored. At most [`MAX_ENVELOPE_READS`] of
-//!   these answers are open at once; a call past them is `UNAVAILABLE`, unread.
+//!   these answers are open at once; a call past them is `RESOURCE_EXHAUSTED`, unread.
 //! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
 //!   and answer `UNIMPLEMENTED`.
 //! - The method ACL is [`store_acl`]. [`crate::service::serve`] is the one way to serve a
@@ -192,7 +193,8 @@ pub const MAX_COLUMN_READS: usize = 8;
 
 /// Envelope answers at once: 4. Each holds its place until its stream ends, by
 /// [`ipc::answer::ANSWER_TIMEOUT`] at the latest, and at most 10 MiB, the size of the largest
-/// envelope: 40 MiB in all. A call past them is `UNAVAILABLE` before any read.
+/// envelope: 40 MiB in all. A call past them is `RESOURCE_EXHAUSTED` before any read: an overload,
+/// which cl-p2p does not answer as a missing envelope.
 pub const MAX_ENVELOPE_READS: usize = 4;
 
 /// State reads at once. A Hoodi `BeaconState` is about 234 MB. cl-store's `MemoryMax` is 512M.
@@ -412,7 +414,7 @@ impl StoreServer {
     fn envelope_place(&self) -> Result<OwnedSemaphorePermit, Status> {
         Arc::clone(&self.envelope_reads)
             .try_acquire_owned()
-            .map_err(|_| status(ReadError::Unavailable))
+            .map_err(|_| status(ReadError::Overloaded))
     }
 
     /// `block` as an envelope at `seq` (0 in a unary response), with its slot's fork digest.
@@ -1648,7 +1650,7 @@ mod tests {
     }
 
     /// An answer holds its place until the client drops the stream. A call past the cap is
-    /// UNAVAILABLE.
+    /// RESOURCE_EXHAUSTED.
     #[tokio::test]
     async fn an_open_envelope_answer_holds_its_place() {
         let store = Store::new();
@@ -1669,7 +1671,7 @@ mod tests {
             open.push(ask().await.expect("a place").into_inner());
         }
         let refused = ask().await.err().expect("no place");
-        assert_eq!(refused.code(), Code::Unavailable);
+        assert_eq!(refused.code(), Code::ResourceExhausted);
         open.pop();
         tokio::time::timeout(Duration::from_secs(1), async {
             while ask().await.is_err() {

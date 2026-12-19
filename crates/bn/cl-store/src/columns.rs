@@ -140,7 +140,8 @@ mod tests {
     /// A column env that is not there is `Unavailable`, and opening it creates nothing. Once
     /// cl-chain has written it, the next read past the backoff opens it. A read transaction
     /// that fails with `MDBX_WANNA_RECOVERY` or `MDBX_PANIC` is `Unavailable` too, and takes
-    /// the handle out, so the env opens again; one that fails because the env is busy does not.
+    /// the handle out, so the env opens again; one that fails because the env is busy is
+    /// `Overloaded` and does not.
     #[test]
     fn the_column_env_is_opened_when_it_appears_and_after_a_break() {
         let _serial = crate::testkit::serial();
@@ -164,7 +165,7 @@ mod tests {
         assert_eq!(env.reopen_attempts(), 3);
 
         let busy = |c: &Columns| Err::<(), _>(c.refused(Error::Mdbx(libmdbx::Error::Busy).into()));
-        assert_eq!(env.read(busy), Err(ReadError::Unavailable));
+        assert_eq!(env.read(busy), Err(ReadError::Overloaded));
         assert!(env.is_open(), "a busy env keeps its handle");
 
         for (n, broken) in [libmdbx::Error::WannaRecovery, libmdbx::Error::Panic]

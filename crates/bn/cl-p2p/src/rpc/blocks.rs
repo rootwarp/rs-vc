@@ -55,6 +55,7 @@ use super::blocks_head::{
 };
 use super::blocks_root::ByRootResponder;
 use super::columns::fixed_message;
+use super::envelopes_range::EnvelopePart;
 use super::inbound::StatusSource;
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
@@ -157,6 +158,17 @@ pub trait BlockSource: Send + Sync + 'static {
     /// What `half` serves of `roots`, in their order: cl-chain every block above its finalized
     /// slot, cl-store the finalized ones and the roots it holds above its own ([`RootItem`]).
     fn by_root(&self, half: Half, roots: Vec<[u8; 32]>) -> Lookup<RootItems>;
+
+    /// The payload envelopes of `[start, start + count)` from `half`, as far as one answer of it
+    /// goes ([`super::envelopes_range`]). A source without envelopes has none available.
+    fn envelopes(&self, half: Half, start: u64, count: u64) -> Lookup<EnvelopePart> {
+        let _ = (half, start, count);
+        Box::pin(std::future::ready(Err(Failed {
+            code: ResultCode::ResourceUnavailable,
+            kind: "refused",
+            why: "a source without envelopes".into(),
+        })))
+    }
 }
 
 /// One item of a half's answer to a by-root lookup.

@@ -521,6 +521,7 @@ pub async fn serve<E: EthSpec>(
     let blocks = store.clone().map(|store| {
         Arc::new(IpcBlocks::new(store, chain.clone(), link.clone())) as Arc<dyn BlockSource>
     });
+    let envelopes = blocks.clone().filter(|_| settings.serve_envelopes);
     let limits = RpcLimits {
         column_answer_prefixes: settings.answer_prefixes,
         ..RpcLimits::default()
@@ -544,6 +545,7 @@ pub async fn serve<E: EthSpec>(
         metadata: Arc::clone(&metadata),
         columns: Some(column_source(store, chain.clone(), link.clone(), &limits)),
         blocks,
+        envelopes,
     };
     let plan = swarm::SwarmPlan {
         // Below, once the swarm has its bans.

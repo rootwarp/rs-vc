@@ -29,6 +29,7 @@ use super::blocks::{
     BlockSource, Blocks, Failed, Half, Lookup, RootItem, RootItems, ServedBlock,
     BLOCK_LOOKUP_TIMEOUT,
 };
+use super::envelopes_range::{EnvelopePart, ServedEnvelope, MAX_PART_BYTES};
 use super::store_status::store_result_code;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_proto::chain;
@@ -162,6 +163,123 @@ impl BlockSource for IpcBlocks {
             Ok(Box::pin(blocks.map(|block| block.map(RootItem::Block))) as RootItems)
         })
     }
+
+    /// The whole answer under one [`BLOCK_LOOKUP_TIMEOUT`], read as fast as it comes.
+    fn envelopes(&self, half: Half, start_slot: u64, count: u64) -> Lookup<EnvelopePart> {
+        let (link, hello) = (self.link.clone(), Some(self.link.local()));
+        let (mut chain, mut store) = (self.chain.clone(), self.store.clone());
+        let read = async move {
+            match half {
+                Half::Store => {
+                    let request = store::GetEnvelopesByRangeRequest {
+                        start_slot,
+                        count,
+                        hello,
+                    };
+                    let call = store.get_envelopes_by_range(request).await;
+                    let stream = call.map_err(|status| call_failed(half, &status))?;
+                    read_part(&link, stream.into_inner(), half).await
+                }
+                Half::Chain => {
+                    let request = chain::PayloadEnvelopesByRangeRequest {
+                        start_slot,
+                        count,
+                        hello,
+                    };
+                    let call = chain.payload_envelopes_by_range(request).await;
+                    let stream = call.map_err(|status| call_failed(half, &status))?;
+                    read_part(&link, stream.into_inner(), half).await
+                }
+            }
+        };
+        Box::pin(async move { within(BLOCK_LOOKUP_TIMEOUT, read).await? })
+    }
+}
+
+/// One body of an envelope range answer.
+enum PartBody {
+    Envelope(Envelope),
+    /// The last body, with its `next_slot`.
+    End(u64),
+}
+
+/// The body of an envelope range answer, read as a [`PartBody`].
+trait EnvelopeBody {
+    fn read(self) -> Result<PartBody, Failed>;
+}
+
+impl EnvelopeBody for store::GetEnvelopesByRangeResponseBody {
+    fn read(self) -> Result<PartBody, Failed> {
+        check_read_meta(self.meta.as_ref())?;
+        match (self.envelope, self.error, self.next_slot) {
+            (_, Some(e), _) => Err(refused(e.code, &e.detail)),
+            (Some(envelope), None, None) => Ok(PartBody::Envelope(envelope)),
+            (None, None, Some(next_slot)) => Ok(PartBody::End(next_slot)),
+            _ => Err(contract("a store body of no known shape")),
+        }
+    }
+}
+
+impl EnvelopeBody for chain::PayloadEnvelopesByRangeResponseBody {
+    fn read(self) -> Result<PartBody, Failed> {
+        match (self.item, self.next_slot) {
+            (None, Some(next_slot)) => Ok(PartBody::End(next_slot)),
+            (item, None) => chain_envelope(item).map(PartBody::Envelope),
+            _ => Err(contract("a chain body of no known shape")),
+        }
+    }
+}
+
+/// The whole envelope range answer `stream` of `half`, at most [`MAX_PART_BYTES`] of SSZ. The
+/// contract layer fails a stream that ends without its last body.
+async fn read_part<S, T>(link: &Link, stream: S, half: Half) -> Result<EnvelopePart, Failed>
+where
+    S: Stream<Item = Result<T, Status>> + Unpin + Send,
+    T: InFrame + Send,
+    T::Body: Envelopes + EnvelopeBody + Send,
+{
+    let broken = |e: ipc::ContractError| contract(format!("{}: {}", half.label(), e.detail()));
+    let mut bodies = link
+        .open(Inbound::from_server(stream))
+        .await
+        .map_err(broken)?;
+    let (mut envelopes, mut bytes, mut end) = (Vec::new(), 0usize, None);
+    while let Some(accepted) = bodies.body().await.map_err(broken)? {
+        if let Some((_, reason)) = accepted.dropped.first() {
+            return Err(contract(format!("an envelope dropped: {reason}")));
+        }
+        let envelope = match accepted.body.read()? {
+            PartBody::Envelope(envelope) => envelope,
+            PartBody::End(next_slot) => {
+                end = Some(next_slot);
+                continue;
+            }
+        };
+        if envelope.payload_type != PayloadType::SignedExecutionPayloadEnvelope as i32 {
+            let why = format!("payload_type {} for an envelope", envelope.payload_type);
+            return Err(contract(why));
+        }
+        link.check_envelope(&envelope)
+            .map_err(|e| contract(format!("a payload envelope: {e}")))?;
+        let root = <[u8; 32]>::try_from(envelope.root.as_slice())
+            .map_err(|_| contract("a payload envelope without a 32-byte root"))?;
+        bytes = bytes.saturating_add(envelope.ssz.len());
+        if bytes > MAX_PART_BYTES {
+            return Err(contract(format!(
+                "an answer of over {MAX_PART_BYTES} bytes"
+            )));
+        }
+        envelopes.push(ServedEnvelope {
+            slot: envelope.slot,
+            root,
+            ssz: envelope.ssz,
+        });
+    }
+    let next_slot = end.ok_or_else(|| contract("an answer without its last body"))?;
+    Ok(EnvelopePart {
+        envelopes,
+        next_slot,
+    })
 }
 
 /// cl-store's `GetBlocksByRoot` answer `stream`, a body at a time, each step within `step`: a
@@ -577,6 +695,86 @@ mod tests {
             (ResultCode::ServerError, "contract")
         );
         assert_eq!(refused.len(), 2, "nothing after it");
+    }
+
+    /// An envelope range answer is read whole. One that breaks the contract is `2` and gives no
+    /// envelope: a body without its stamp, another payload type, the digest of another fork, more
+    /// bytes than a part has, and no last body. An error of the server keeps its code.
+    #[tokio::test]
+    async fn an_envelope_part_is_whole_or_fails() {
+        type Body = store::GetEnvelopesByRangeResponseBody;
+        let link = link();
+        let item = |seq, ssz: usize| Envelope {
+            fork_digest: GLOAS_DIGEST.to_vec(),
+            slot: 32 + seq,
+            root: vec![7; 32],
+            ssz: vec![0; ssz],
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            trace_id: Vec::new(),
+            seq,
+        };
+        let body = |envelope| Body {
+            envelope: Some(envelope),
+            meta: meta(),
+            ..Default::default()
+        };
+        let last = || Body {
+            meta: meta(),
+            next_slot: Some(40),
+            ..Default::default()
+        };
+        let read = |bodies: Vec<Body>| {
+            let hello = store::GetEnvelopesByRangeResponse::hello(server_hello(&link));
+            let bodies = bodies
+                .into_iter()
+                .map(store::GetEnvelopesByRangeResponse::body);
+            let frames: Vec<_> = std::iter::once(hello).chain(bodies).map(Ok).collect();
+            let link = link.clone();
+            async move { read_part(&link, futures::stream::iter(frames), Half::Store).await }
+        };
+        let part = read(vec![body(item(1, 9)), body(item(2, 9)), last()]).await;
+        let part = part.unwrap();
+        let slots: Vec<u64> = part.envelopes.iter().map(|e| e.slot).collect();
+        assert_eq!((slots, part.next_slot), (vec![33, 34], 40));
+        let full = read(vec![body(item(1, MAX_PART_BYTES)), last()]).await;
+        assert_eq!(full.unwrap().envelopes.len(), 1);
+
+        let no_stamp = |body| Body { meta: None, ..body };
+        let block = PayloadType::SignedBeaconBlock as i32;
+        for broken in [
+            vec![no_stamp(body(item(1, 9))), last()],
+            vec![body(item(1, 9)), no_stamp(last())],
+            vec![
+                body(Envelope {
+                    payload_type: block,
+                    ..item(1, 9)
+                }),
+                last(),
+            ],
+            vec![
+                body(Envelope {
+                    fork_digest: FULU_DIGEST.to_vec(),
+                    ..item(1, 9)
+                }),
+                last(),
+            ],
+            vec![body(item(1, MAX_PART_BYTES)), body(item(2, 1)), last()],
+            vec![body(item(1, 9))],
+        ] {
+            let failed = read(broken).await.unwrap_err();
+            assert_eq!(failed.code, ResultCode::ServerError, "{failed:?}");
+            assert_eq!(failed.kind, "contract", "{failed:?}");
+        }
+        let refused = Body {
+            meta: meta(),
+            error: Some(Error {
+                code: ErrorCode::ResourceUnavailable as i32,
+                detail: "below the anchor".into(),
+            }),
+            ..Default::default()
+        };
+        let failed = read(vec![refused]).await.unwrap_err();
+        assert_eq!(failed.code, ResultCode::ResourceUnavailable);
     }
 
     /// #146: an envelope whose fork digest is not its slot's epoch's, or whose type is not

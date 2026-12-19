@@ -117,8 +117,7 @@ impl Deadline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
     /// The snapshot has no stamp row (nothing is stamped yet, so nothing is served), or the
-    /// env cannot be read now (out of reader slots, busy, wants recovery, or down until it
-    /// reopens: [`crate::recover`]), or a range starts below the floor of the finalized slot
+    /// env cannot be read now (wants recovery, or down until it reopens: [`crate::recover`]), or a range starts below the floor of the finalized slot
     /// index (what cl-chain has not indexed yet).
     #[error("store unavailable")]
     Unavailable,
@@ -129,8 +128,9 @@ pub enum ReadError {
     /// The call's deadline passed while one of its read transactions was open.
     #[error("store read deadline exceeded")]
     DeadlineExceeded,
-    /// Validator JSON would pass the 16 MiB proto bound. Nothing is returned in its place.
-    #[error("validator json exceeds 16 MiB")]
+    /// The env is busy or has no free reader slot, a full pool of the server refuses the call, or
+    /// validator JSON would pass the 16 MiB proto bound. Nothing is returned in its place.
+    #[error("store overloaded")]
     Overloaded,
     /// Any other failure: an MDBX error, or a row that does not have its table's layout.
     #[error("store read failed")]
@@ -311,9 +311,8 @@ impl Reader {
 impl From<libmdbx::Error> for ReadError {
     fn from(err: libmdbx::Error) -> Self {
         match err {
-            libmdbx::Error::ReadersFull | libmdbx::Error::Busy | libmdbx::Error::WannaRecovery => {
-                Self::Unavailable
-            }
+            libmdbx::Error::ReadersFull | libmdbx::Error::Busy => Self::Overloaded,
+            libmdbx::Error::WannaRecovery => Self::Unavailable,
             _ => Self::Internal,
         }
     }
@@ -681,15 +680,14 @@ mod tests {
         }
     }
 
-    /// An MDBX error leaves only a fixed kind: `Unavailable` for the env being out of reach
-    /// for now (reader slots full, busy, wants recovery), `Internal` for any other; never its
-    /// own text.
+    /// An MDBX error leaves only a fixed kind: `Overloaded` for a busy env or full reader slots,
+    /// `Unavailable` for one that wants recovery, `Internal` for any other; never its own text.
     #[test]
     fn mdbx_errors_map_to_fixed_kinds() {
         use libmdbx::Error as E;
         for (err, want) in [
-            (E::ReadersFull, ReadError::Unavailable),
-            (E::Busy, ReadError::Unavailable),
+            (E::ReadersFull, ReadError::Overloaded),
+            (E::Busy, ReadError::Overloaded),
             (E::WannaRecovery, ReadError::Unavailable),
             (E::Corrupted, ReadError::Internal),
             (E::Panic, ReadError::Internal),

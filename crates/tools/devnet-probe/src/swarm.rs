@@ -48,6 +48,7 @@ pub fn probe_swarm<E: EthSpec>(
         // The devnet probe's checks store no columns.
         columns: None,
         blocks: None,
+        envelopes: None,
     };
     serving_swarm(devnet, Keypair::generate_secp256k1(), sources, plan, gossip)
 }

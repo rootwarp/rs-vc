@@ -125,7 +125,7 @@ impl PeerBytes {
     }
 
     /// Holds `n` bytes (at most the whole budget) once they are free.
-    async fn hold(&self, n: usize) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn hold(&self, n: usize) -> Option<OwnedSemaphorePermit> {
         let n = u32::try_from(n.min(self.len)).unwrap_or(u32::MAX);
         Arc::clone(&self.semaphore).acquire_many_owned(n).await.ok()
     }

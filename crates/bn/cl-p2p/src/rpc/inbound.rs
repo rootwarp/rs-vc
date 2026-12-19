@@ -75,7 +75,8 @@
 //!   the requested range and under its own epoch's digest.
 //!
 //! - **ExecutionPayloadEnvelopesByRange** (`gloas/p2p-interface.md` L1396): listened for only with
-//!   a responder ([`Control::with_envelope_responder`]), from a bucket of its own. A `count` above
+//!   a responder ([`Control::with_envelope_responder`]), the service's
+//!   [`super::envelopes_range::EnvelopeRangeResponder`], from a bucket of its own. A `count` above
 //!   `MAX_REQUEST_PAYLOADS` (128) is `1: InvalidRequest`.
 //!
 //!   With a [`Responder`] the answer is streamed ([`super::responder`]): the request is checked

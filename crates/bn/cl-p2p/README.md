@@ -55,7 +55,8 @@ a peer's third concurrent stream is reset. Those, plus `BeaconBlocksByRange` v2,
 `DataColumnSidecarsByRoot` v1, are the only protocols offered: any other fails
 multistream-select negotiation, among them the MUST-support
 `ExecutionPayloadEnvelopesByRange`/`ByRoot` v1 (see
-[Deviations](#the-execution-payload-envelope-protocols-not-served)).
+[Deviations](#the-execution-payload-envelope-protocols-not-served)). With `serve_envelopes` in
+`[p2p]`, `ExecutionPayloadEnvelopesByRange` v1 is offered too.
 
 - **Status**: sent first on every connection we dial, and answered on every one. A peer
   Status with another fork digest, or another finalized root at our finalized epoch, gets
@@ -231,6 +232,23 @@ multistream-select negotiation, among them the MUST-support
   half's stream is read past it. The answer holds a lookup slot to its end, as a range answer
   does, and books one token per root named in its own bucket. Without the store socket every
   request is an empty success.
+- **ExecutionPayloadEnvelopesByRange v1** (`rpc::envelopes_range`; `gloas/p2p-interface.md`
+  L1396): off by default. `serve_envelopes = true` in `[p2p]` turns it on and needs the store
+  socket. Set it only when cl-store and cl-chain give their envelope calls to cl-p2p: cl-chain does
+  not mount them yet (#1503). When it is off, cl-p2p does not listen for the protocol and makes no
+  envelope call. cl-store serves the range below its finalized slot, and cl-chain serves the rest
+  for the chain of its head. A block has a chunk only if its payload is on that chain. An answer ends
+  before a block whose payload is on the chain and whose envelope is not stored. If that is the first
+  one, the answer is `3`, because an empty success would say that the block has no payload. A `count`
+  above `MAX_REQUEST_PAYLOADS` (128) is `1: InvalidRequest`. A finalized start below
+  `max(GLOAS_FORK_EPOCH, current_epoch - compute_min_epochs_for_block_requests())` is `3`, and an
+  unfinalized start is always served. At most 8 answers are open at once, 2 for the peers of one IP.
+  One past either waits 1 s for a place and is then `2`. An overload is never `3`, because a peer can
+  ban a node for it, and neither is a failure to read the finalized slot. At most 2 calls run at once,
+  one for each IP. An answer whose peer does not read ends after 2 s and the time that the chunks sent
+  need at the pace of a column answer \[est\]. Its first chunk can wait as long as one of 10 MiB needs
+  at that pace. An answer holds at most 20 MiB: one part of 10 MiB and one queued chunk. Its bucket has the values of
+  BlocksByRange.
 - **Rejects**: a request that breaks the wire format gets `1: InvalidRequest` (a Goodbye's
   too), and so does a
   `BeaconBlocksByRange` request with `step` 0 or a `count` above `MAX_REQUEST_BLOCKS_DENEB` (128;
@@ -238,7 +256,8 @@ multistream-select negotiation, among them the MUST-support
   ResourceUnavailable` goes out only where the protocol specifies it: `BeaconBlocksByRange`,
   answered so on every other request when no store socket is configured (the probe stores no
   blocks), `BeaconBlocksByHead` (a `beacon_root` below the serve window),
-  `BeaconBlocksByRoot` (no store stream free), and the two column protocols. A Status we cannot
+  `BeaconBlocksByRoot` (no store stream free), `ExecutionPayloadEnvelopesByRange` (a missing
+  envelope, or a start below the window), and the two column protocols. A Status we cannot
   answer (no Status of ours yet) gets `2: ServerError`. Error chunks carry no context bytes.
 - **Deadlines** (in the codec, `tokio::time::timeout`, both directions): 5 s to the first
   byte, 5 s per chunk, 10 s in total. Those are this client's own policy \[est\], taken from
@@ -543,7 +562,7 @@ closes this: it needs a change in rust-libp2p.
 ### The execution payload envelope protocols not served
 
 Probe-only. These protocols are MUST-support for the forks the probe joins, and the probe
-serves neither of them:
+serves neither of them. The service serves by-range when `serve_envelopes` is on (#1553):
 
 - `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy`:
   `gloas/p2p-interface.md` (consensus-specs v1.7.0-beta.4, §ExecutionPayloadEnvelopesByRange
@@ -562,7 +581,7 @@ serves neither of them:
 The probe listens for neither id, so a peer's request fails multistream-select negotiation
 (`phase0` L187–196): the probe answers the proposal `na`, no handler sees a stream, and the
 connection stays up. It dials `execution_payload_envelopes_by_root/1` and does not listen for
-it. By-range stays unoffered. No error chunk is sent for a peer's request: `3: ResourceUnavailable`
+it. The probe never offers by-range. No error chunk is sent for a peer's request: `3: ResourceUnavailable`
 is only valid where a protocol specifies it, not as a generic "unsupported" answer. The probe
 stores no envelopes, so it has nothing to serve on them anyway.
 

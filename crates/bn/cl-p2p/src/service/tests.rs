@@ -1,10 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::rpc::blocks::{Blocks, Half, Lookup, RootItems};
+use crate::rpc::codec::{Deadlines, ReceivedChunk, RpcCodec, RpcRequest};
+use crate::rpc::envelopes_range::EnvelopePart;
 use crate::rpc::inbound::SharedStatus;
 use consensus_types::das::CUSTODY_REQUIREMENT;
 use ipc::testkit::devnet::{kurtosis_config, DEVNET_GENESIS};
+use libp2p::request_response::{Event, Message, OutboundFailure};
 use p2p_wire::gossip::{GossipKind, GossipTopic};
+use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, StatusV2};
+use p2p_wire::rpc::protocols::{Protocol, Request, ResponseChunk, ResultCode};
 use prometheus_client::registry::Registry;
 
 fn body(columns: Vec<u64>, digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
@@ -111,6 +117,7 @@ async fn the_metric_names_the_reports_read() {
         metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
         columns: None,
         blocks: None,
+        envelopes: None,
     };
     let plan = swarm::SwarmPlan {
         listen: Vec::new(),
@@ -177,6 +184,7 @@ async fn static_peers_make_room_on_an_ip() {
                 metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
                 columns: None,
                 blocks: None,
+                envelopes: None,
             },
             swarm::SwarmPlan {
                 listen: Vec::new(),
@@ -273,6 +281,7 @@ fn sepolia_owner(
             metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
             columns: None,
             blocks: None,
+            envelopes: None,
         },
         swarm::SwarmPlan {
             listen: Vec::new(),
@@ -713,5 +722,137 @@ fn the_swarms_tasks_get_the_rest_of_the_drain_deadline() {
             limit,
             "{since_the_stop:?}"
         );
+    }
+}
+
+/// Finalized at slot 100, with no payload on the chain.
+struct NoPayloads;
+
+impl BlockSource for NoPayloads {
+    fn finalized_slot(&self) -> Lookup<u64> {
+        Box::pin(std::future::ready(Ok(100)))
+    }
+
+    fn blocks(&self, _: Half, _: u64, _: u64) -> Lookup<Blocks> {
+        unreachable!("no block is asked for")
+    }
+
+    fn by_head(&self, _: [u8; 32], _: u64) -> Lookup<Blocks> {
+        unreachable!("no block is asked for")
+    }
+
+    fn by_root(&self, _: Half, _: Vec<[u8; 32]>) -> Lookup<RootItems> {
+        unreachable!("no block is asked for")
+    }
+
+    fn envelopes(&self, _: Half, start: u64, count: u64) -> Lookup<EnvelopePart> {
+        let next_slot = start + count;
+        Box::pin(std::future::ready(Ok(EnvelopePart {
+            next_slot,
+            ..Default::default()
+        })))
+    }
+}
+
+/// The serving swarm listens for ExecutionPayloadEnvelopesByRange only with a source of envelopes,
+/// and refuses a finalized start below the window of the envelopes. The network is at its genesis
+/// here, so the window of the blocks starts at slot 0 and that of the envelopes at the Gloas fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_swarm_serves_envelopes_only_from_their_source() {
+    let network = network_config::Network::Sepolia;
+    let config = network_config::ChainConfig::load(network).unwrap();
+    let mut genesis = network.genesis().unwrap();
+    genesis.genesis_time = u64::try_from(ipc::hello::system_ms() / 1000).unwrap();
+    let source = || Some(Arc::new(NoPayloads) as Arc<dyn BlockSource>);
+    for (envelopes, start_slot, want) in [
+        (None, 0, None),
+        (source(), 0, Some(vec![ResultCode::ResourceUnavailable])),
+        (source(), 101, Some(vec![])),
+    ] {
+        let status = StatusV2 {
+            earliest_available_slot: 0,
+            ..p2p_wire::testkit::status()
+        };
+        let sources = swarm::Sources {
+            status: Arc::new(SharedStatus::new(Some(status))),
+            metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
+            columns: None,
+            blocks: source(),
+            envelopes,
+        };
+        let plan = swarm::SwarmPlan {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            idle: IDLE_CONNECTION_TIMEOUT,
+            bypass: Vec::new(),
+            muxer_observer: None,
+            ping_interval: crate::rpc::inbound::PING_INTERVAL,
+            gossip: None,
+            limits: RpcLimits::default(),
+        };
+        let key = Keypair::generate_secp256k1();
+        let registry = &mut Registry::default();
+        let mut ours =
+            swarm::serving_swarm::<Mainnet>(&config, &genesis, key, sources, plan, None, registry)
+                .unwrap();
+        let contexts = Arc::new(crate::rpc::network_context_table(
+            &config,
+            &genesis.genesis_validators_root,
+        ));
+        let codec = RpcCodec::<Mainnet>::new(contexts, Deadlines::default());
+        let mut peer = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                Default::default(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| crate::rpc::outbound_behaviour(Protocol::EnvelopesByRangeV1, codec))
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT))
+            .build();
+        let request = Request::EnvelopesByRange(EnvelopesByRangeV1Request {
+            start_slot,
+            count: 4,
+        });
+        let node = *ours.local_peer_id();
+        let exchange = async {
+            loop {
+                tokio::select! {
+                    event = ours.select_next_some() => {
+                        if let SwarmEvent::NewListenAddr { address, .. } = event {
+                            peer.dial(address).unwrap();
+                        }
+                    }
+                    event = peer.select_next_some() => match event {
+                        SwarmEvent::ConnectionEstablished { .. } => {
+                            let request = RpcRequest::Valid(request.clone());
+                            peer.behaviour_mut().send_request(&node, request);
+                        }
+                        SwarmEvent::Behaviour(Event::Message {
+                            message: Message::Response { response, .. },
+                            ..
+                        }) => return Ok(response),
+                        SwarmEvent::Behaviour(Event::OutboundFailure { error, .. }) => {
+                            return Err(error)
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        };
+        let got = tokio::time::timeout(Duration::from_secs(20), exchange).await;
+        let code = |chunk: ReceivedChunk<Mainnet>| match chunk.chunk {
+            ResponseChunk::Error { code, .. } => code,
+            ResponseChunk::Success(_) => ResultCode::Success,
+        };
+        match (got.expect("an end"), want) {
+            (Err(OutboundFailure::UnsupportedProtocols), None) => {}
+            (Ok(chunks), Some(want)) => {
+                let codes: Vec<_> = chunks.into_iter().map(code).collect();
+                assert_eq!(codes, want, "start {start_slot}");
+            }
+            (got, want) => panic!("start {start_slot}: {got:?}, not {want:?}"),
+        }
     }
 }

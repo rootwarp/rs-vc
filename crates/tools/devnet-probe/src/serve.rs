@@ -365,6 +365,7 @@ pub async fn p2p_swarm<E: EthSpec>(
             MAX_COLUMN_RESPONSE_BYTES,
         ))),
         blocks: None,
+        envelopes: None,
     };
     let mut topics = vec![GossipTopic::new(digest, GossipKind::BeaconBlock)];
     topics.extend(custody.iter().map(|&column| {

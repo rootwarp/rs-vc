@@ -9,6 +9,7 @@
 //! discv5_uid = 992                                       # the UID of ethswarm-discv5
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID of ethswarm-store
+//! serve_envelopes = false                                # optional: needs store_socket
 //! gossip_topics = "/etc/ethswarm/gossip-topics.toml"     # optional, this default
 //! state_dir = "/var/lib/ethswarm-p2p"                    # optional, this default
 //! target_peers = 32                                      # optional: 1 to 32, our dials
@@ -39,6 +40,9 @@
 //!   v1 from cl-store's parent walk ([`crate::rpc::blocks_head`]); without them every
 //!   BlocksByRange request is `3: ResourceUnavailable` and every BlocksByHead request an empty
 //!   success. The probe units leave them out: probe mode stores only its anchor block.
+//! - **`serve_envelopes`**: serves ExecutionPayloadEnvelopesByRange v1
+//!   ([`crate::rpc::envelopes_range`]). Set it only when cl-store and cl-chain serve their envelope
+//!   calls to cl-p2p. When it is off, cl-p2p does not listen for the protocol and makes no such call.
 //! - **`mode`** is the IP rule of the candidates' addresses (`p2p_wire::ip::ip_rule`), the
 //!   rule of cl-discv5's `mode`: give both the same value. The static peers do not obey it.
 
@@ -97,6 +101,8 @@ struct P2pTable {
     discv5_uid: Option<u32>,
     store_socket: Option<PathBuf>,
     store_uid: Option<u32>,
+    #[serde(default)]
+    serve_envelopes: bool,
     gossip_topics: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     target_peers: Option<usize>,
@@ -125,6 +131,8 @@ pub struct P2pSettings {
     pub discv5_socket: PathBuf,
     /// The UID cl-discv5 runs as.
     pub discv5_uid: u32,
+    /// Whether the payload envelopes are served: only with [`Self::store`].
+    pub serve_envelopes: bool,
     /// The configured gossip topics.
     pub topics: TopicList,
     /// Where the ban list is kept.
@@ -229,6 +237,9 @@ impl P2pSettings {
             (Some(_), None) => return Err(key("store_uid", together)),
             (None, Some(_)) => return Err(key("store_socket", together)),
         };
+        if raw.serve_envelopes && store.is_none() {
+            return Err(key("serve_envelopes", "needs store_socket and store_uid"));
+        }
         let chain_uid = raw.chain_uid.ok_or(P2pConfigError::Missing("chain_uid"))?;
         let discv5_uid = raw
             .discv5_uid
@@ -280,6 +291,7 @@ impl P2pSettings {
             chain_uid,
             discv5_socket,
             discv5_uid,
+            serve_envelopes: raw.serve_envelopes,
             topics,
             state_dir,
             target_peers,
@@ -525,6 +537,21 @@ mod tests {
                 "{text}: {err}"
             );
         }
+    }
+
+    /// The envelopes are served only where the config says so, and only with a cl-store.
+    #[test]
+    fn the_envelopes_are_off_by_default_and_need_a_store() {
+        let t = topics(TOPICS);
+        let store = "store_socket = \"/run/cl-store.sock\"\nstore_uid = 994\n";
+        assert!(!settings(store, &t).unwrap().serve_envelopes);
+        let on = format!("{store}serve_envelopes = true\n");
+        assert!(settings(&on, &t).unwrap().serve_envelopes);
+        let err = settings("serve_envelopes = true", &t).unwrap_err();
+        assert!(
+            matches!(&err, P2pConfigError::Key { key, .. } if *key == "serve_envelopes"),
+            "{err}"
+        );
     }
 
     /// The topic list is read only through the owner walk, and must load.
