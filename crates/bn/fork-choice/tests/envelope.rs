@@ -228,6 +228,8 @@ struct Request {
 /// The hooks of one test: fixed verdicts, and a record of each call.
 struct Hooks {
     signature: Result<bool, BackendError>,
+    /// The caller verified the signature before.
+    verified: bool,
     availability: DataAvailability,
     import: PayloadImport,
     sets: RefCell<Vec<SignatureSet>>,
@@ -239,6 +241,7 @@ impl Hooks {
     fn new(import: PayloadImport) -> Self {
         Self {
             signature: Ok(true),
+            verified: false,
             availability: DataAvailability::Available,
             import,
             sets: RefCell::default(),
@@ -256,6 +259,10 @@ impl SignatureVerifier<E> for Hooks {
     ) -> Result<bool, BackendError> {
         self.sets.borrow_mut().extend_from_slice(sets);
         self.signature.clone()
+    }
+
+    fn is_envelope_signature_verified(&self) -> bool {
+        self.verified
     }
 }
 
@@ -566,6 +573,31 @@ fn an_invalid_signature_fails_and_leaves_the_store_unchanged() {
     );
     assert_eq!(chain.store, before);
     assert!(hooks.requests.borrow().is_empty());
+}
+
+/// The caller verified the signature before: there is no signature check, and each other check runs.
+#[test]
+fn a_verified_signature_is_not_checked_again() {
+    let mut chain = chain(BUILDER);
+    let signed = envelope(&chain);
+    let mut hooks = Hooks::new(PayloadImport::Valid);
+    hooks.signature = Ok(false);
+    hooks.verified = true;
+    let mut wrong = signed.clone();
+    wrong.message.builder_index = 0;
+    assert_eq!(
+        on_execution_payload_envelope(&mut chain.store, &hooks, &wrong),
+        Err(Error::InvalidEnvelope(EnvelopeError::BuilderIndex {
+            envelope: 0,
+            bid: BUILDER,
+        }))
+    );
+    assert!(hooks.requests.borrow().is_empty());
+    on_execution_payload_envelope(&mut chain.store, &hooks, &signed).unwrap();
+    let root = signed.message.beacon_block_root;
+    assert!(is_payload_verified(&chain.store, root));
+    assert_eq!(hooks.requests.borrow().len(), 1);
+    assert!(hooks.sets.borrow().is_empty());
 }
 
 #[test]

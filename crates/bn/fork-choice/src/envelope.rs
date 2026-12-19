@@ -150,7 +150,8 @@ pub fn execution_payload_envelope_signature_set<E: Preset>(
 }
 
 /// `verify_execution_payload_envelope` (G L683-728): the signature through `hooks`, the
-/// consistency of the envelope with the block and the bid of `state`, the payload against
+/// (unless [`SignatureVerifier::is_envelope_signature_verified`]), the consistency of the envelope
+/// with the block and the bid of `state`, the payload against
 /// `state`, and then the execution engine through `hooks`. `slot_duration_ms` is the config
 /// value `SLOT_DURATION_MS` of `compute_time_at_slot`.
 ///
@@ -167,12 +168,14 @@ where
     E: Preset,
     H: SignatureVerifier<E> + ExecutionEngine<E> + ?Sized,
 {
-    let set = execution_payload_envelope_signature_set(state, signed_envelope)?;
-    if !hooks
-        .verify_signature_sets(state, &[set])
-        .map_err(Error::NoSignatureVerdict)?
-    {
-        return Err(EnvelopeError::InvalidSignature.into());
+    if !hooks.is_envelope_signature_verified() {
+        let set = execution_payload_envelope_signature_set(state, signed_envelope)?;
+        if !hooks
+            .verify_signature_sets(state, &[set])
+            .map_err(Error::NoSignatureVerdict)?
+        {
+            return Err(EnvelopeError::InvalidSignature.into());
+        }
     }
     let envelope = &signed_envelope.message;
     check_envelope(state, envelope, slot_duration_ms)?;

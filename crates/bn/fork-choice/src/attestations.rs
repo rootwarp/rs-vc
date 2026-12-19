@@ -35,6 +35,14 @@ pub trait SignatureVerifier<E: Preset> {
         state: &BeaconState<E>,
         sets: &[SignatureSet],
     ) -> Result<bool, BackendError>;
+
+    /// `true` if the caller verified the signature of the execution payload envelope that it gives
+    /// to [`on_execution_payload_envelope`](crate::on_execution_payload_envelope), against the same
+    /// post-state. Then the handler checks no signature and computes no signing root: that root
+    /// reads the whole payload. The default is `false`.
+    fn is_envelope_signature_verified(&self) -> bool {
+        false
+    }
 }
 
 /// A [`SignatureVerifier`] with the keys of one state, as the transition helpers call it.

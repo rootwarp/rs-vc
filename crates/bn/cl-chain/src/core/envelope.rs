@@ -23,6 +23,8 @@ use std::cell::Cell;
 pub(super) struct EnvelopeHooks<'a> {
     /// One VerifyBls call, with the deadline of the import.
     pub(super) verdict: &'a dyn Fn(Vec<BlsSet>) -> BlsOutcome,
+    /// Gossip has a VALID signature for this envelope, so there is no VerifyBls call.
+    pub(super) preverified: bool,
     pub(super) data: &'a dyn DataAvailabilityCheck,
     /// `true` if a newPayload call that starts now can reach the EL before the next slot start.
     pub(super) in_time: &'a dyn Fn() -> bool,
@@ -44,6 +46,10 @@ impl<E: Preset> SignatureVerifier<E> for EnvelopeHooks<'_> {
         sets: &[SignatureSet],
     ) -> Result<bool, BackendError> {
         verify_sets(state, sets, self.verdict)
+    }
+
+    fn is_envelope_signature_verified(&self) -> bool {
+        self.preverified
     }
 }
 
@@ -160,6 +166,7 @@ mod tests {
             let send = move || in_time;
             let hooks = EnvelopeHooks {
                 verdict: &no_signature,
+                preverified: false,
                 data: &Data(&all),
                 in_time: &send,
                 send: Cell::new(None),

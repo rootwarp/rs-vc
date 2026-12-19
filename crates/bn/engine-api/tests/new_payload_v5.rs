@@ -56,6 +56,24 @@ fn versioned_hashes_from_bid() {
     assert_eq!(serde_json::to_value(&params).unwrap()[1], json!([]));
 }
 
+fn bytes<N: typenum::Unsigned>(bytes: Vec<u8>) -> ProgressiveVariableList<u8, N> {
+    ProgressiveVariableList::new(bytes).unwrap()
+}
+
+/// The borrowed params have the JSON of the owned ones, also for `DATA` longer than one chunk of the
+/// hex encoder.
+#[test]
+fn borrowed_params_have_the_same_json() {
+    let mut envelope = envelope(all_requests());
+    let transactions = [0, 1, 511, 512, 513, 5_000].map(|len| bytes(vec![0xa7; len]));
+    envelope.payload.transactions = ProgressiveVariableList::new(transactions.to_vec()).unwrap();
+    envelope.payload.block_access_list = bytes((0..=255).cycle().take(2_000).collect());
+    let bid = bid(vec![[0x01; 48]]);
+    let borrowed = serde_json::to_string(&new_payload_v5_params_ref(&envelope, &bid)).unwrap();
+    let owned = serde_json::to_string(&new_payload_v5_params(&envelope, &bid)).unwrap();
+    assert!(borrowed == owned);
+}
+
 #[test]
 fn parent_beacon_block_root_from_envelope() {
     let params = new_payload_v5_params(&envelope(no_requests()), &bid(vec![]));

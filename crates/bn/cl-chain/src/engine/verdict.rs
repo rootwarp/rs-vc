@@ -22,7 +22,7 @@
 
 use consensus_types::primitives::Hash32;
 use engine_api::{FixedData, PayloadStatusV1, ValidationStatus};
-use ethswarm_proto::engine as pb;
+use ethswarm_proto::engine::{self as pb, EngineErrorKind};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// The EL's verdict on one payload, or why there is none.
@@ -54,8 +54,9 @@ pub enum Reason {
     /// decode, `PAYLOAD_STATUS_KIND_UNSPECIFIED`, a `latest_valid_hash` of neither 0 nor 32
     /// bytes, a `VALID` whose `latestValidHash` is not the submitted payload's `block_hash`
     /// (`null`, empty or another hash), neither a status nor an error, or another call's `seq`.
-    /// Also params that would be past the 32 MiB JSON cap, which are never sent.
     Malformed,
+    /// The params are past the 32 MiB JSON cap, so there was no call.
+    TooLarge,
     /// cl-engine answered an `EngineError` of this `EngineErrorKind` (its value, maybe one this
     /// client does not know): the EL is unreachable, timed out, refused the params, ...
     Engine(i32),
@@ -72,6 +73,23 @@ pub enum Reason {
     /// move a boundary. As the answer to a forkchoiceUpdated it is a protocol fault
     /// ([`ExecutionStatuses::record_head`]).
     InvalidBlockHash,
+}
+
+impl Reason {
+    /// `true` if the same call gets no other answer later: the params are the reason, and not the
+    /// EL or the way to it.
+    #[must_use]
+    pub fn is_permanent(self) -> bool {
+        let kinds = [
+            EngineErrorKind::InvalidParams,
+            EngineErrorKind::TooLargeRequest,
+        ];
+        match self {
+            Self::TooLarge | Self::InvalidBlockHash => true,
+            Self::Engine(kind) => kinds.iter().any(|permanent| *permanent as i32 == kind),
+            _ => false,
+        }
+    }
 }
 
 impl ElVerdict {

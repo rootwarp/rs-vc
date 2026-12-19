@@ -3,8 +3,8 @@
 //! (`specs/gloas/fork-choice.md` L683-726) and `verify_and_notify_new_payload`
 //! (`specs/electra/beacon-chain.md` L1303-1333).
 
-use crate::encoding::{Data, FixedData};
-use crate::payload::ExecutionPayloadV4;
+use crate::encoding::{Data, DataRef, FixedData};
+use crate::payload::{payload_v4_ref, ExecutionPayloadV4, TransactionsRef};
 use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests};
 use consensus_types::primitives::{KZGCommitment, VersionedHash};
 use consensus_types::EthSpec;
@@ -26,11 +26,12 @@ pub const BUILDER_DEPOSIT_REQUEST_TYPE: u8 = 0x03;
 /// `BUILDER_EXIT_REQUEST_TYPE` (`specs/gloas/beacon-chain.md`).
 pub const BUILDER_EXIT_REQUEST_TYPE: u8 = 0x04;
 
-/// The four `engine_newPayloadV5` params, which serialize as the JSON-RPC `params` array.
+/// The four `engine_newPayloadV5` params, which serialize as the JSON-RPC `params` array. `P` is
+/// the payload: owned, or borrowed ([`new_payload_v5_params_ref`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewPayloadV5Params {
+pub struct NewPayloadV5Params<P = ExecutionPayloadV4> {
     /// 1. `executionPayload`.
-    pub execution_payload: ExecutionPayloadV4,
+    pub execution_payload: P,
     /// 2. `expectedBlobVersionedHashes`.
     pub expected_blob_versioned_hashes: Vec<FixedData<32>>,
     /// 3. `parentBeaconBlockRoot`.
@@ -39,7 +40,7 @@ pub struct NewPayloadV5Params {
     pub execution_requests: Vec<Data>,
 }
 
-impl Serialize for NewPayloadV5Params {
+impl<P: Serialize> Serialize for NewPayloadV5Params<P> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         (
             &self.execution_payload,
@@ -102,8 +103,25 @@ pub fn new_payload_v5_params<E: EthSpec>(
     envelope: &ExecutionPayloadEnvelope<E>,
     bid: &ExecutionPayloadBid<E>,
 ) -> NewPayloadV5Params {
+    with_payload(ExecutionPayloadV4::from(&envelope.payload), envelope, bid)
+}
+
+/// [`new_payload_v5_params`] with the bytes of the payload borrowed from `envelope`, so the params
+/// take little memory. The JSON is the same.
+pub fn new_payload_v5_params_ref<'a, E: EthSpec>(
+    envelope: &'a ExecutionPayloadEnvelope<E>,
+    bid: &ExecutionPayloadBid<E>,
+) -> NewPayloadV5Params<ExecutionPayloadV4<DataRef<'a>, TransactionsRef<'a>>> {
+    with_payload(payload_v4_ref(&envelope.payload), envelope, bid)
+}
+
+fn with_payload<P, E: EthSpec>(
+    execution_payload: P,
+    envelope: &ExecutionPayloadEnvelope<E>,
+    bid: &ExecutionPayloadBid<E>,
+) -> NewPayloadV5Params<P> {
     NewPayloadV5Params {
-        execution_payload: ExecutionPayloadV4::from(&envelope.payload),
+        execution_payload,
         expected_blob_versioned_hashes: bid
             .blob_kzg_commitments
             .iter()

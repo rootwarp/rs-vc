@@ -11,10 +11,15 @@
 use alloy_primitives::{hex, Address, FixedBytes, U256};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
 /// `DATA` of any length.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Data(pub Vec<u8>);
+
+/// [`Data`] that borrows its bytes, to encode them without a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DataRef<'a>(pub &'a [u8]);
 
 /// `DATA` of exactly `N` bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -90,7 +95,28 @@ fn string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 impl Serialize for Data {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode_prefixed(&self.0))
+        DataRef(&self.0).serialize(s)
+    }
+}
+
+impl fmt::Display for DataRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("0x")?;
+        let mut digits = [0; 1024];
+        for bytes in self.0.chunks(digits.len() / 2) {
+            let digits = &mut digits[..2 * bytes.len()];
+            hex::encode_to_slice(bytes, digits).map_err(|_| fmt::Error)?;
+            f.write_str(std::str::from_utf8(digits).map_err(|_| fmt::Error)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// A serializer that writes its output as it comes, as `serde_json` does, holds no string of all
+/// the digits.
+impl Serialize for DataRef<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
     }
 }
 

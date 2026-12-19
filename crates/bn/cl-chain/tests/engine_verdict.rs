@@ -1297,7 +1297,7 @@ async fn calls_that_start_together_open_one_session() {
 }
 
 /// engine.proto caps a JSON params body at 32 MiB (33554432 bytes). A payload whose params
-/// would be larger is `NotVerified(Malformed)`, and the client does not connect to cl-engine
+/// would be larger is `NotVerified(TooLarge)`, and the client does not connect to cl-engine
 /// for it. A payload under the cap, on the same client, connects and is answered.
 #[tokio::test]
 async fn params_past_32_mib_are_refused_before_connecting() {
@@ -1316,7 +1316,7 @@ async fn params_past_32_mib_are_refused_before_connecting() {
     let big = with_transaction(block(1, 0), MAX_NEW_PAYLOAD_JSON_BYTES / 2 + 1, 0);
     assert_eq!(
         client.new_payload(&big.envelope, &big.bid).await,
-        ElVerdict::NotVerified(Reason::Malformed)
+        ElVerdict::NotVerified(Reason::TooLarge)
     );
     assert!(mock.seen().is_empty());
     assert_eq!(*accepted.borrow(), 0, "no connection to cl-engine");

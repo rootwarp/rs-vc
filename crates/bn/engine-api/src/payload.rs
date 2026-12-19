@@ -1,10 +1,10 @@
 //! `ExecutionPayloadV4` (`amsterdam.md`), `WithdrawalV1` (`shanghai.md`) and `PayloadStatusV1`
 //! (`paris.md`), with their JSON field names.
 
-use crate::encoding::{Data, FixedData, Quantity, Quantity256};
-use consensus_types::gloas::{ExecutionPayload, Withdrawal};
+use crate::encoding::{Data, DataRef, FixedData, Quantity, Quantity256};
+use consensus_types::gloas::{ExecutionPayload, Transaction, Withdrawal};
 use consensus_types::EthSpec;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use typenum::Unsigned;
 
 /// `BYTES_PER_LOGS_BLOOM`: `logsBloom` is `DATA`, 256 bytes.
@@ -21,10 +21,11 @@ pub struct WithdrawalV1 {
     pub amount: Quantity,
 }
 
-/// `ExecutionPayloadV4`: `ExecutionPayloadV3` with `blockAccessList` and `slotNumber`.
+/// `ExecutionPayloadV4`: `ExecutionPayloadV3` with `blockAccessList` and `slotNumber`. `D` is its
+/// `DATA` of any length and `T` its transactions: owned, or borrowed ([`payload_v4_ref`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ExecutionPayloadV4 {
+pub struct ExecutionPayloadV4<D = Data, T = Vec<D>> {
     pub parent_hash: FixedData<32>,
     pub fee_recipient: FixedData<20>,
     pub state_root: FixedData<32>,
@@ -35,15 +36,15 @@ pub struct ExecutionPayloadV4 {
     pub gas_limit: Quantity,
     pub gas_used: Quantity,
     pub timestamp: Quantity,
-    pub extra_data: Data,
+    pub extra_data: D,
     pub base_fee_per_gas: Quantity256,
     pub block_hash: FixedData<32>,
-    pub transactions: Vec<Data>,
+    pub transactions: T,
     pub withdrawals: Vec<WithdrawalV1>,
     pub blob_gas_used: Quantity,
     pub excess_blob_gas: Quantity,
     /// The RLP-encoded block access list (EIP-7928), as the payload carries it.
-    pub block_access_list: Data,
+    pub block_access_list: D,
     pub slot_number: Quantity,
 }
 
@@ -58,8 +59,36 @@ impl From<&Withdrawal> for WithdrawalV1 {
     }
 }
 
+/// The transactions of an SSZ payload, borrowed. Serializes as an array of `DATA`.
+#[derive(Clone, Copy, Debug)]
+pub struct TransactionsRef<'a>(&'a [Transaction]);
+
+impl Serialize for TransactionsRef<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|transaction| DataRef(transaction)))
+    }
+}
+
 impl<E: EthSpec> From<&ExecutionPayload<E>> for ExecutionPayloadV4 {
     fn from(p: &ExecutionPayload<E>) -> Self {
+        let transactions = p.transactions.iter().map(|t| Data(t.to_vec())).collect();
+        Self::with(p, |bytes| Data(bytes.to_vec()), transactions)
+    }
+}
+
+/// The payload `p`, with its transactions, `extra_data` and block access list borrowed.
+pub fn payload_v4_ref<E: EthSpec>(
+    p: &ExecutionPayload<E>,
+) -> ExecutionPayloadV4<DataRef<'_>, TransactionsRef<'_>> {
+    ExecutionPayloadV4::with(p, DataRef, TransactionsRef(&p.transactions))
+}
+
+impl<D, T> ExecutionPayloadV4<D, T> {
+    fn with<'a, E: EthSpec>(
+        p: &'a ExecutionPayload<E>,
+        data: impl Fn(&'a [u8]) -> D,
+        transactions: T,
+    ) -> Self {
         // `BYTES_PER_LOGS_BLOOM` is the same in every preset; checked when `E` is instantiated.
         const { assert!(E::BytesPerLogsBloom::USIZE == BYTES_PER_LOGS_BLOOM) };
         let mut logs_bloom = [0; BYTES_PER_LOGS_BLOOM];
@@ -75,14 +104,14 @@ impl<E: EthSpec> From<&ExecutionPayload<E>> for ExecutionPayloadV4 {
             gas_limit: Quantity(p.gas_limit),
             gas_used: Quantity(p.gas_used),
             timestamp: Quantity(p.timestamp),
-            extra_data: Data(p.extra_data.to_vec()),
+            extra_data: data(&p.extra_data),
             base_fee_per_gas: Quantity256(p.base_fee_per_gas),
             block_hash: p.block_hash.into(),
-            transactions: p.transactions.iter().map(|t| Data(t.to_vec())).collect(),
+            transactions,
             withdrawals: p.withdrawals.iter().map(WithdrawalV1::from).collect(),
             blob_gas_used: Quantity(p.blob_gas_used),
             excess_blob_gas: Quantity(p.excess_blob_gas),
-            block_access_list: Data(p.block_access_list.to_vec()),
+            block_access_list: data(&p.block_access_list),
             slot_number: Quantity(p.slot_number),
         }
     }

@@ -589,7 +589,9 @@ async fn core_answer(
                 let why = format!("the payload of the parent {parent_root} is not verified");
                 (ErrorCode::ResourceUnavailable, why)
             }
-            Ok(Outcome::Ignored(why)) => (ErrorCode::ResourceUnavailable, why),
+            Ok(Outcome::EnvelopeNotTaken(why) | Outcome::Ignored(why)) => {
+                (ErrorCode::ResourceUnavailable, why)
+            }
             Err(_) => (
                 ErrorCode::ResourceUnavailable,
                 SubmitError::Stopped.to_string(),

@@ -2,7 +2,8 @@
 //! params of an execution payload envelope and its committed bid, and the `PayloadStatusV1` the
 //! EL answers with.
 //!
-//! Pure: no I/O and no wiring. The caller serializes [`NewPayloadV5Params`] with any serde JSON
+//! Pure: no I/O and no wiring. The caller serializes [`NewPayloadV5Params`] (or
+//! [`new_payload_v5_params_ref`], which copies no payload) with any serde JSON
 //! serializer and sends it as the JSON-RPC `params` of [`methods::NEW_PAYLOAD_V5`].
 //!
 //! - [`encoding`]: the `DATA` and `QUANTITY` encodings (`src/engine/common.md`).
@@ -17,10 +18,13 @@ pub mod methods;
 pub mod new_payload;
 pub mod payload;
 
-pub use encoding::{Data, FixedData, Quantity, Quantity256};
+pub use encoding::{Data, DataRef, FixedData, Quantity, Quantity256};
 pub use methods::{engine_methods, EngineMethods};
 pub use new_payload::{
     get_execution_requests_list, kzg_commitment_to_versioned_hash, new_payload_v5_params,
-    NewPayloadV5Params,
+    new_payload_v5_params_ref, NewPayloadV5Params,
 };
-pub use payload::{ExecutionPayloadV4, PayloadStatusV1, ValidationStatus, WithdrawalV1};
+pub use payload::{
+    payload_v4_ref, ExecutionPayloadV4, PayloadStatusV1, TransactionsRef, ValidationStatus,
+    WithdrawalV1,
+};

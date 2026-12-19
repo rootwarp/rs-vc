@@ -3,32 +3,43 @@
 //! A later gossip copy of an accepted envelope is IGNORE, so the core keeps the one it has until
 //! there is a verdict on it. An envelope waits here ([`Wait`]) for the data of its block, for the
 //! end of a newPayload call of its block or of its payload, or for the next slot start after a try
-//! without a verdict. An envelope whose call is out is not here: the core puts it back if the call
-//! ends without a verdict.
+//! without a verdict. Then it waits for its turn: the core tries one envelope in a turn. It keeps
+//! its place, and its share of the caps, while its try and its newPayload call are out. It leaves
+//! with a verdict ([`EnvelopePark::finish`]).
 //!
 //! An unverified envelope is not held. One block root takes one place. The caps of one proposer drop
 //! the new envelope: a peer cannot push out another proposer's envelope by filling its own share. At
-//! the global count cap, or when the new envelope would pass the global byte cap, the oldest
-//! envelope is dropped and the new one is held. An envelope at or before the finalized slot, or
+//! a global cap an envelope that waits makes room: first the oldest one that is not on the chain of
+//! the head, or whose payload that chain skipped. Only an envelope on that chain pushes out another
+//! one that is on it. If there is no
+//! room then, the new one is dropped. An envelope at or before the finalized slot, or
 //! older than [`MAX_PARKED_AGE_SLOTS`], is dropped. Each drop but the one at finality goes to
-//! [`EnvelopePark::take_lost`]. The core drops what is still held when it stops; it does not stay
+//! [`EnvelopePark::take_lost`]. The core drops what still waits when it stops; it does not stay
 //! up to wait.
 //!
 //! # Memory
 //!
-//! The park holds the SSZ of an envelope, not the decoded form. So its caps count the bytes that it
-//! holds: the decoded form can take [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`] (21) times
-//! its SSZ, because each transaction is a list of its own. The largest envelope that the network
-//! carries has [`MAX_PAYLOAD_SIZE`] (10 MiB), and the park must take it: a builder can send its
-//! envelope before its columns. So that is the share of one proposer
+//! The park holds the SSZ of an envelope, not the decoded form. The largest envelope that the
+//! network carries has [`MAX_PAYLOAD_SIZE`] (10 MiB), and the park must take it: a builder can send
+//! its envelope before its columns. So that is the share of one proposer
 //! ([`MAX_PARKED_BYTES_PER_PROPOSER`]). [`MAX_PARKED_BYTES`] is four shares, 40 MiB: the largest
 //! envelopes of four proposers, or [`MAX_PARKED_ENVELOPES`] of up to 640 KiB.
 //!
-//! cl-chain has `MemoryHigh` 2 GiB and `MemoryMax` 3 GiB. The column fetcher can take 768 MiB of
-//! that ([`crate::da::fetch`]), and the states and fork choice take most of the rest. 40 MiB is
-//! under 2 % of `MemoryHigh`. A release decodes an envelope for its newPayload call. If the calls of
-//! a full park are out at one time, their decoded form takes 840 MiB at most. With the fetcher that
-//! is 1.6 GiB of the 2 GiB, for the time of the calls.
+//! A try decodes the envelope, and its newPayload call holds the decoded form and the request.
+//! The calls that are out, and those of direct imports too, have at most [`MAX_PARKED_BYTES`] of
+//! SSZ together. For these 40 MiB:
+//!
+//! - the decoded form takes at most [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`] (21) times
+//!   the SSZ, because each transaction is a list of its own: 840 MiB. An envelope of 10 MiB of
+//!   1-byte transactions takes 112 MiB (`tests/caps.rs` of consensus-types), so four take 450 MiB;
+//! - the JSON of a request takes at most 2 times the SSZ, once as the params and once in the gRPC
+//!   frame: 160 MiB. The encoder reads the decoded form in place (`tests/new_payload_memory.rs`),
+//!   but for the execution requests, of which it has a copy: less than 2 MiB, so 8 MiB.
+//!
+//! The core has the SSZ of one envelope more while it stores it: 10 MiB. With the park that is
+//! 1,058 MiB at most. cl-chain has `MemoryHigh` 2 GiB and `MemoryMax` 3 GiB,
+//! and the column fetcher can take 768 MiB ([`crate::da::fetch`]). Both together are
+//! 1,826 MiB. That is under `MemoryHigh`, and the states and fork choice come on top.
 //!
 //! [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`]:
 //!     consensus_types::caps::ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE
@@ -92,6 +103,8 @@ pub(super) enum Wait {
     Call,
     /// The start of this slot, after a try without a verdict.
     Slot(Slot),
+    /// Its turn: the core can try it now.
+    Turn,
 }
 
 /// An envelope to import that no caller waits for.
@@ -100,8 +113,6 @@ pub(super) struct Kept<E: Preset> {
     pub(super) envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
     /// Gossip already has a VALID signature for this envelope.
     pub(super) preverified: bool,
-    /// The tries so far, at most [`MAX_IMPORT_TRIES`].
-    pub(super) tries: u8,
 }
 
 impl<E: Preset> Kept<E> {
@@ -110,7 +121,6 @@ impl<E: Preset> Kept<E> {
         Self {
             envelope,
             preverified: true,
-            tries: 0,
         }
     }
 }
@@ -126,8 +136,11 @@ struct Held {
     slot: Slot,
     proposer: ValidatorIndex,
     preverified: bool,
+    /// The tries so far, at most [`MAX_IMPORT_TRIES`].
     tries: u8,
     wait: Wait,
+    /// Its try, or its newPayload call, is out.
+    out: bool,
 }
 
 impl Held {
@@ -140,8 +153,9 @@ impl Held {
             slot: message.payload.slot_number,
             proposer,
             preverified: kept.preverified,
-            tries: kept.tries,
+            tries: 0,
             wait,
+            out: false,
         }
     }
 }
@@ -155,7 +169,7 @@ pub(super) struct EnvelopePark {
     /// The block roots for [`Self::take_lost`]. The core takes them in each turn.
     lost: Vec<Root>,
     dropped: Counter,
-    /// `da_envelopes_parked`: how many envelopes are held.
+    /// `da_envelopes_parked`: how many envelopes wait.
     parked: ParkedGauge,
 }
 
@@ -176,7 +190,7 @@ impl EnvelopePark {
         registry.register(
             "da_envelopes_parked",
             "Execution payload envelopes parked until the data of the block, the end of a \
-             newPayload call or the next slot start",
+             newPayload call, the next slot start or their turn",
             self.parked.clone(),
         );
     }
@@ -185,16 +199,16 @@ impl EnvelopePark {
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
-        self.evict_until_fits(0);
+        self.make_room(0, true, |_| false);
         self.sync_parked();
     }
 
     fn sync_parked(&self) {
         self.parked
-            .set(u64::try_from(self.held.len()).unwrap_or(u64::MAX));
+            .set(u64::try_from(self.len()).unwrap_or(u64::MAX));
     }
 
-    /// `true` if a verified envelope of `root` is held.
+    /// `true` if a verified envelope of `root` is held, also while its try or its call is out.
     pub(super) fn contains_verified(&self, root: &Root) -> bool {
         self.held
             .iter()
@@ -203,8 +217,7 @@ impl EnvelopePark {
 
     /// `true` if `bytes` of `proposer` fit. A root that is already held needs no room.
     ///
-    /// The per-proposer caps refuse it. The global count and byte caps do not: those drop the
-    /// oldest parked envelope, so gossip can accept an envelope [`Self::insert`] will hold.
+    /// These are the caps of the proposer. The global caps are in [`Self::insert`].
     pub(super) fn has_room(&self, bytes: usize, proposer: ValidatorIndex) -> bool {
         let of_proposer = || self.held.iter().filter(|held| held.proposer == proposer);
         let held: usize = of_proposer().map(|held| held.ssz.len()).sum();
@@ -213,52 +226,98 @@ impl EnvelopePark {
             && held.saturating_add(bytes) <= MAX_PARKED_BYTES_PER_PROPOSER
     }
 
-    /// Takes the envelope at `index` out.
-    fn remove(&mut self, index: usize) -> Option<Held> {
-        let held = self.held.remove(index)?;
-        self.bytes = self.bytes.saturating_sub(held.ssz.len());
-        Some(held)
+    fn find(&mut self, root: &Root) -> Option<&mut Held> {
+        self.held.iter_mut().find(|held| held.root == *root)
     }
 
-    /// Drops the oldest envelopes until one more of `extra` bytes fits under the global caps.
-    fn evict_until_fits(&mut self, extra: usize) {
-        while self.held.len() >= self.cap || self.bytes.saturating_add(extra) > MAX_PARKED_BYTES {
-            let Some(old) = self.remove(0) else {
-                return;
-            };
-            self.lost.push(old.root);
+    /// Drops the envelope of block `root`.
+    fn remove(&mut self, root: &Root) {
+        if let Some(index) = self.held.iter().position(|held| held.root == *root) {
+            let held = self.held.remove(index);
+            self.bytes -= held.map_or(0, |held| held.ssz.len());
+        }
+    }
+
+    /// Makes room for one more envelope of `extra` bytes under the global caps, and says whether
+    /// there is room. It drops envelopes that wait, the oldest first: those off the chain of the
+    /// head, then, for a new one that is `on_chain`, the others. If that is not enough it drops none.
+    fn make_room(
+        &mut self,
+        extra: usize,
+        on_chain: bool,
+        is_on_chain: impl Fn(Root) -> bool,
+    ) -> bool {
+        let (mut count, mut bytes) = (self.held.len(), self.bytes);
+        let fits = |count, bytes: usize| {
+            count < self.cap && bytes.saturating_add(extra) <= MAX_PARKED_BYTES
+        };
+        if fits(count, bytes) {
+            return true;
+        }
+        let (kept, mut order): (Vec<&Held>, Vec<&Held>) = self
+            .held
+            .iter()
+            .filter(|held| !held.out)
+            .partition(|held| is_on_chain(held.root));
+        if on_chain {
+            order.extend(kept);
+        }
+        let mut dropped = Vec::new();
+        for held in order {
+            if fits(count, bytes) {
+                break;
+            }
+            dropped.push(held.root);
+            count -= 1;
+            bytes -= held.ssz.len();
+        }
+        if !fits(count, bytes) {
+            return false;
+        }
+        for root in dropped {
+            self.remove(&root);
+            self.lost.push(root);
             self.dropped.inc();
         }
+        true
     }
 
     /// Holds the verified envelope `kept` of `proposer` until `wait`, or drops it when a cap of the
     /// proposer refuses it. An unverified envelope is not held: it must not take the place of a
     /// verified one. A verified envelope replaces an unverified one of the same block. At a global
-    /// cap the oldest held envelope is dropped so this one fits.
+    /// cap another envelope makes room, or this one is dropped (see the module docs): `is_on_chain`
+    /// says whether a block is on the chain of the head.
     pub(super) fn insert<E: Preset>(
         &mut self,
         kept: &Kept<E>,
         proposer: ValidatorIndex,
         wait: Wait,
+        is_on_chain: impl Fn(Root) -> bool,
     ) -> Admit {
-        let admit = self.admit(kept, proposer, wait);
+        let admit = self.admit(kept, proposer, wait, is_on_chain);
         self.sync_parked();
         admit
     }
 
-    fn admit<E: Preset>(&mut self, kept: &Kept<E>, proposer: ValidatorIndex, wait: Wait) -> Admit {
+    fn admit<E: Preset>(
+        &mut self,
+        kept: &Kept<E>,
+        proposer: ValidatorIndex,
+        wait: Wait,
+        is_on_chain: impl Fn(Root) -> bool,
+    ) -> Admit {
         if !kept.preverified {
             return Admit::Full;
         }
         let root = kept.envelope.message.beacon_block_root;
-        if let Some(index) = self.held.iter().position(|held| held.root == root) {
-            if self.held[index].preverified {
-                return Admit::Take;
-            }
-            let _ = self.remove(index);
+        if self.contains_verified(&root) {
+            return Admit::Take;
         }
+        self.remove(&root);
         let bytes = kept.envelope.ssz_bytes_len();
-        if !self.has_room(bytes, proposer) {
+        if !self.has_room(bytes, proposer)
+            || !self.make_room(bytes, is_on_chain(root), &is_on_chain)
+        {
             self.dropped.inc();
             tracing::debug!(
                 proposer,
@@ -268,40 +327,102 @@ impl EnvelopePark {
             );
             return Admit::Full;
         }
-        self.evict_until_fits(bytes);
         self.bytes = self.bytes.saturating_add(bytes);
         self.held.push_back(Held::new(kept, proposer, wait));
         Admit::Take
     }
 
-    /// The block roots of the held envelopes whose wait `is_over`, in arrival order. It gets the
-    /// wait, the block root and the payload hash.
-    pub(super) fn due(&self, is_over: impl Fn(Wait, Root, Hash32) -> bool) -> Vec<Root> {
+    /// The block roots of the envelopes that wait and for which `pick` is `true`, in arrival order.
+    /// It gets the wait, the block root and the payload hash.
+    pub(super) fn waiting(&self, pick: impl Fn(Wait, Root, Hash32) -> bool) -> Vec<Root> {
         self.held
             .iter()
-            .filter(|held| is_over(held.wait, held.root, held.hash))
+            .filter(|held| !held.out && pick(held.wait, held.root, held.hash))
             .map(|held| held.root)
             .collect()
     }
 
-    /// Takes the envelope of block `root` out, decoded.
+    /// Ends the wait of the envelopes of these blocks: each gets a turn.
+    pub(super) fn give_turns(&mut self, roots: &[Root]) {
+        for root in roots {
+            if let Some(held) = self.find(root) {
+                held.wait = Wait::Turn;
+            }
+        }
+    }
+
+    /// The envelopes that the core can try now, in arrival order.
+    fn due(&self) -> impl Iterator<Item = &Held> {
+        self.held
+            .iter()
+            .filter(|held| held.wait == Wait::Turn && !held.out)
+    }
+
+    /// `true` if an envelope waits for its turn.
+    pub(super) fn has_turn(&self) -> bool {
+        self.due().next().is_some()
+    }
+
+    /// The block root of the first envelope that the core can try now and that has at most `room`
+    /// bytes.
+    pub(super) fn next_turn(&self, room: usize) -> Option<Root> {
+        let next = self.due().find(|held| held.ssz.len() <= room);
+        next.map(|held| held.root)
+    }
+
+    /// The envelope of block `root`, decoded, for a try. It keeps its place until
+    /// [`Self::finish`], [`Self::give_up`] or [`Self::put_back`].
     pub(super) fn take<E: Preset>(&mut self, root: &Root) -> Option<Kept<E>> {
-        let index = self.held.iter().position(|held| held.root == *root)?;
-        let held = self.remove(index)?;
+        let held = self.find(root)?;
+        let preverified = held.preverified;
+        let decoded = SignedExecutionPayloadEnvelope::from_ssz_bytes(&held.ssz);
+        held.out = true;
         self.sync_parked();
-        match SignedExecutionPayloadEnvelope::from_ssz_bytes(&held.ssz) {
+        match decoded {
             Ok(envelope) => Some(Kept {
                 envelope: Arc::new(envelope),
-                preverified: held.preverified,
-                tries: held.tries,
+                preverified,
             }),
             // The park encoded it, so this does not happen.
             Err(error) => {
                 tracing::error!(%root, ?error, "a parked envelope does not decode");
-                self.lost.push(*root);
+                self.give_up(root);
                 None
             }
         }
+    }
+
+    /// Counts a try of the envelope of block `root`.
+    pub(super) fn count_try(&mut self, root: &Root) {
+        if let Some(held) = self.find(root) {
+            held.tries += 1;
+        }
+    }
+
+    /// The try of the envelope of block `root` ended without a verdict: it waits for `wait`. Past
+    /// [`MAX_IMPORT_TRIES`] it is lost.
+    pub(super) fn put_back(&mut self, root: &Root, wait: Wait) {
+        let Some(held) = self.find(root) else {
+            return;
+        };
+        if held.tries >= MAX_IMPORT_TRIES {
+            return self.give_up(root);
+        }
+        (held.wait, held.out) = (wait, false);
+        self.sync_parked();
+    }
+
+    /// Drops the envelope of block `root`: there is a verdict on its payload, or it has no use any
+    /// more.
+    pub(super) fn finish(&mut self, root: &Root) {
+        self.remove(root);
+        self.sync_parked();
+    }
+
+    /// Drops the envelope of block `root`, which is lost.
+    pub(super) fn give_up(&mut self, root: &Root) {
+        self.finish(root);
+        self.lose(*root);
     }
 
     /// Notes that the accepted envelope of block `root` has no place.
@@ -310,7 +431,7 @@ impl EnvelopePark {
     }
 
     /// The block roots of the envelopes that were lost since the last call: to a global cap, to
-    /// their age, and those of [`Self::lose`].
+    /// their age or to their last try, and those of [`Self::lose`].
     pub(super) fn take_lost(&mut self) -> Vec<Root> {
         std::mem::take(&mut self.lost)
     }
@@ -322,13 +443,14 @@ impl EnvelopePark {
         self.sync_parked();
     }
 
-    /// Drops an envelope at or before `finalized_slot`, or more than [`MAX_PARKED_AGE_SLOTS`]
-    /// before `current_slot`.
+    /// Drops an envelope that waits at or before `finalized_slot`, or more than
+    /// [`MAX_PARKED_AGE_SLOTS`] before `current_slot`.
     pub(super) fn expire(&mut self, finalized_slot: Slot, current_slot: Slot) {
         let (bytes, lost) = (&mut self.bytes, &mut self.lost);
         self.held.retain(|held| {
             let live = held.slot > finalized_slot;
-            let keep = live && current_slot.saturating_sub(held.slot) <= MAX_PARKED_AGE_SLOTS;
+            let keep =
+                held.out || live && current_slot.saturating_sub(held.slot) <= MAX_PARKED_AGE_SLOTS;
             if !keep {
                 *bytes = bytes.saturating_sub(held.ssz.len());
                 if live {
@@ -350,7 +472,6 @@ impl EnvelopePark {
         let kept = Kept {
             envelope: Arc::new(envelope),
             preverified: false,
-            tries: 0,
         };
         let held = Held::new(&kept, 0, Wait::Data);
         self.bytes = self.bytes.saturating_add(held.ssz.len());
@@ -367,12 +488,20 @@ impl EnvelopePark {
         self.dropped.inc();
     }
 
+    /// The SSZ bytes of every envelope here.
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
 
+    /// The SSZ bytes of the envelopes whose try or whose call is out.
+    pub(super) fn bytes_out(&self) -> usize {
+        let out = self.held.iter().filter(|held| held.out);
+        out.map(|held| held.ssz.len()).sum()
+    }
+
+    /// How many envelopes wait.
     pub(super) fn len(&self) -> usize {
-        self.held.len()
+        self.held.iter().filter(|held| !held.out).count()
     }
 }
 
@@ -443,7 +572,7 @@ mod tests {
         envelope: Arc<SignedExecutionPayloadEnvelope<Minimal>>,
         proposer: ValidatorIndex,
     ) -> Admit {
-        park.insert(&Kept::accepted(envelope), proposer, Wait::Data)
+        park.insert(&Kept::accepted(envelope), proposer, Wait::Data, |_| true)
     }
 
     /// The transaction length for which [`signed`] has `bytes` of SSZ.
@@ -486,29 +615,72 @@ mod tests {
         );
     }
 
-    /// The park counts the bytes that it holds, and gives back the same envelope with its tries.
+    /// The envelope comes back as it was. It keeps its place and its bytes while its try is out.
     #[test]
     fn a_parked_envelope_comes_back_as_it_was() {
         let mut park = EnvelopePark::new();
-        let mut kept = Kept::accepted(signed(1, 100));
-        kept.tries = 3;
-        let wait = Wait::Slot(8);
-        assert_eq!(park.insert(&kept, 7, wait), Admit::Take);
-        assert_eq!(park.bytes(), kept.envelope.ssz_bytes_len());
-        let root = Root::repeat_byte(1);
+        let kept = Kept::accepted(signed(1, 100));
+        let (root, wait) = (Root::repeat_byte(1), Wait::Slot(8));
+        let bytes = kept.envelope.ssz_bytes_len();
+        assert_eq!(park.insert(&kept, 7, wait, |_| true), Admit::Take);
+        assert_eq!((park.bytes(), park.bytes_out()), (bytes, 0));
+        assert!(!park.has_turn(), "its slot does not start yet");
         let seen = std::cell::RefCell::new(Vec::new());
-        let due = park.due(|wait, root, hash| {
+        let over = park.waiting(|wait, root, hash| {
             seen.borrow_mut().push((wait, root, hash));
             true
         });
-        assert_eq!(due, vec![root]);
         assert_eq!(seen.into_inner(), vec![(wait, root, Hash32::ZERO)]);
-        assert_eq!(park.due(|_, _, _| false), Vec::<Root>::new());
+        park.give_turns(&over);
+        assert_eq!(park.next_turn(bytes - 1), None, "no room for it");
+        assert_eq!(park.next_turn(bytes), Some(root));
         let back = park.take::<Minimal>(&root).unwrap();
         assert_eq!(back.envelope, kept.envelope);
-        assert_eq!((back.preverified, back.tries), (true, 3));
+        assert!(back.preverified);
+        assert_eq!((park.len(), park.parked.get()), (0, 0));
+        assert_eq!((park.bytes(), park.bytes_out()), (bytes, bytes));
+        assert!(!park.has_turn() && park.contains_verified(&root));
+        park.put_back(&root, Wait::Call);
+        assert_eq!((park.len(), park.bytes_out()), (1, 0));
+        park.finish(&root);
         assert_eq!((park.len(), park.bytes()), (0, 0));
-        assert!(park.take::<Minimal>(&root).is_none());
+        assert_eq!(park.take_lost(), Vec::<Root>::new());
+    }
+
+    /// An envelope whose try is out is not dropped for another one, and not for its age.
+    #[test]
+    fn an_envelope_that_is_out_keeps_its_place() {
+        let mut park = EnvelopePark::new();
+        park.set_cap(1);
+        let root = Root::repeat_byte(1);
+        assert_eq!(put(&mut park, signed(1, 1), 1), Admit::Take);
+        assert!(park.take::<Minimal>(&root).is_some());
+        assert_eq!(put(&mut park, signed(2, 1), 2), Admit::Full);
+        park.expire(9, 100);
+        assert!(park.contains_verified(&root));
+        assert_eq!(park.take_lost(), Vec::<Root>::new());
+        park.put_back(&root, Wait::Data);
+        assert_eq!(put(&mut park, signed(2, 1), 2), Admit::Take);
+        assert_eq!(park.take_lost(), vec![root]);
+    }
+
+    /// Envelopes off the chain of the head go first, and one off that chain pushes out none on it.
+    #[test]
+    fn an_envelope_on_the_chain_of_the_head_goes_last() {
+        let mut park = EnvelopePark::new();
+        park.set_cap(2);
+        let mut put = |root: u8| {
+            let kept = Kept::accepted(signed(root, 1));
+            let on_chain = |root: Root| root[0] < 10;
+            park.insert(&kept, root.into(), Wait::Data, on_chain)
+        };
+        assert_eq!([1, 11, 2, 12].map(&mut put), {
+            use Admit::{Full, Take};
+            [Take, Take, Take, Full]
+        });
+        assert_eq!(put(3), Admit::Take);
+        let lost = [11, 1].map(Root::repeat_byte);
+        assert_eq!(park.take_lost(), lost);
     }
 
     #[test]
@@ -527,7 +699,8 @@ mod tests {
             preverified: false,
             ..Kept::accepted(signed(1, 1))
         };
-        assert_eq!(park.insert(&unverified, 7, Wait::Data), Admit::Full);
+        let admit = park.insert(&unverified, 7, Wait::Data, |_| true);
+        assert_eq!(admit, Admit::Full);
         assert_eq!(park.len(), 0);
         park.plant_unverified((*signed(1, 1)).clone());
         assert!(!park.contains_verified(&Root::repeat_byte(1)));
@@ -562,8 +735,8 @@ mod tests {
         assert_eq!(park.dropped(), 1);
         assert_eq!(park.parked.get(), 2);
         assert_eq!(park.take_lost(), vec![Root::repeat_byte(1)]);
-        let roots = park.due(|_, _, _| true);
-        assert_eq!(roots, vec![Root::repeat_byte(2), Root::repeat_byte(3)]);
+        let roots = park.waiting(|_, _, _| true);
+        assert_eq!(roots, [2, 3].map(Root::repeat_byte));
         park.clear();
         assert_eq!((park.parked.get(), park.bytes()), (0, 0));
         assert_eq!(park.take_lost(), Vec::<Root>::new());

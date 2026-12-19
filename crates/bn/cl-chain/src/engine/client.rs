@@ -82,7 +82,7 @@ use super::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use super::verdict::{self, ElVerdict, Reason};
 use consensus_types::gloas::{ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope};
 use consensus_types::EthSpec;
-use engine_api::new_payload_v5_params;
+use engine_api::new_payload_v5_params_ref;
 use ethswarm_proto::engine as pb;
 use ipc::frame::{Frame, FrameGuard, InFrame, OutFrame};
 use ipc::hello::Generation;
@@ -93,6 +93,7 @@ use pb::forkchoice_updated_gated_response_body::Step as Prompt;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
+use ssz::Encode;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
@@ -1066,20 +1067,31 @@ pub const MAX_NEW_PAYLOAD_JSON_BYTES: usize = 33_554_432;
 /// `data` of a `NewPayloadRequest`), or `None` if they would be larger than
 /// [`MAX_NEW_PAYLOAD_JSON_BYTES`]. A payload whose transactions, block access list and
 /// `extra_data` are past the cap as hex alone is refused before the params are built. Otherwise
-/// the encoder stops at the first byte past the cap, so the body never grows past it.
+/// the encoder stops at the first byte past the cap, so the body never grows past it. The encoder
+/// reads the payload in place, and the body takes one buffer of at most 2 times the SSZ: a request
+/// has no other copy of the payload.
 #[must_use]
 pub fn new_payload_json<E: EthSpec>(
     envelope: &ExecutionPayloadEnvelope<E>,
     bid: &ExecutionPayloadBid<E>,
 ) -> Option<Vec<u8>> {
-    if hex_floor(&envelope.payload) > MAX_NEW_PAYLOAD_JSON_BYTES {
+    let floor = hex_floor(&envelope.payload);
+    if floor > MAX_NEW_PAYLOAD_JSON_BYTES {
         return None;
     }
+    let requests = envelope.execution_requests.ssz_bytes_len();
+    // Each transaction has `"0x",` too, and the other fields have their names.
+    let size = floor + 5 * envelope.payload.transactions.len() + 2 * requests + JSON_OF_FIELDS;
     json_within(
-        &new_payload_v5_params(envelope, bid),
+        &new_payload_v5_params_ref(envelope, bid),
+        size,
         MAX_NEW_PAYLOAD_JSON_BYTES,
     )
 }
+
+/// The first room for the params of a request without its transactions, its block access list and
+/// its execution requests: with 21 versioned hashes and 16 withdrawals they take less.
+const JSON_OF_FIELDS: usize = 8 * 1024;
 
 /// A lower bound on the JSON size of `payload`'s params: every byte of a transaction, of the
 /// block access list and of `extra_data` is two hex digits.
@@ -1093,8 +1105,9 @@ fn hex_floor<E: EthSpec>(payload: &ExecutionPayload<E>) -> usize {
         .saturating_mul(2)
 }
 
-/// `value` as JSON if it takes at most `cap` bytes; `None` if it takes more or does not encode.
-fn json_within<T: serde::Serialize>(value: &T, cap: usize) -> Option<Vec<u8>> {
+/// `value` as JSON if it takes at most `cap` bytes; `None` if it takes more or does not encode. The
+/// buffer starts with room for `size` bytes, so that it does not grow if that is enough.
+fn json_within<T: serde::Serialize>(value: &T, size: usize, cap: usize) -> Option<Vec<u8>> {
     /// Takes bytes up to `cap`, and fails the write that would pass it.
     struct Capped {
         out: Vec<u8>,
@@ -1114,7 +1127,7 @@ fn json_within<T: serde::Serialize>(value: &T, cap: usize) -> Option<Vec<u8>> {
         }
     }
     let mut capped = Capped {
-        out: Vec::new(),
+        out: Vec::with_capacity(size.min(cap)),
         cap,
     };
     serde_json::to_writer(&mut capped, value).ok()?;
@@ -1194,7 +1207,7 @@ impl NewPayloadMetrics {
 ///   answer for another `seq`, no status, a `VALID` whose `latestValidHash` is not the
 ///   payload's `block_hash`, no connection and a timeout are `NotVerified`, never `Valid`.
 /// - **Size.** Params that would be past [`MAX_NEW_PAYLOAD_JSON_BYTES`] of JSON
-///   ([`new_payload_json`]) are [`Reason::Malformed`] before a connection is taken or opened,
+///   ([`new_payload_json`]) are [`Reason::TooLarge`] before a connection is taken or opened,
 ///   and are never sent.
 /// - **Connection.** One, opened at the first call and shared by concurrent calls. A call
 ///   lost in transport (a timeout, `UNAVAILABLE`, `CANCELLED`, `UNKNOWN`, `DEADLINE_EXCEEDED`)
@@ -1308,7 +1321,7 @@ impl NewPayloadClient {
         let not_verified = ElVerdict::NotVerified;
         let block_hash = envelope.payload.block_hash;
         let Some(data) = new_payload_json(envelope, bid) else {
-            return not_verified(Reason::Malformed);
+            return not_verified(Reason::TooLarge);
         };
         let mut client = match self.connection(deadline).await {
             Ok(client) => client,
