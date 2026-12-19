@@ -63,8 +63,8 @@
 //! with [`core::CoreSender::envelope`].
 //!
 //! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
-//! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml`, the
-//! socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
+//! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml` with its
+//! `[chain] mode` (probe unless given; this build refuses to start node mode), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
 
 pub mod compiled_config;
 pub mod core;

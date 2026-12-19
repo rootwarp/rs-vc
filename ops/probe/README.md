@@ -89,7 +89,9 @@ reference node's events (the canonical chain, the finalize and retention prunes)
 cl-verify for the KZG checks, and refuses a cl-verify server that runs as another UID. Only
 cl-p2p's UID can call its six methods: `ReqRespService/GetStatus`, `BlocksByRange`,
 `DataColumnsByRange`, `DataColumnsByRoot`, `GossipService/WatchSubscriptions` and
-`GossipService/Validate`. `BlocksByRange` serves the blocks of its own env above cl-store's
+`GossipService/Validate`. The config may also give it `ReqRespService/BlocksByRoot`, which the
+probe's cl-p2p does not call (it sets no `store_socket`). `BlocksByRange` serves the blocks of
+its own env above cl-store's
 finalized slot; probe mode stores only its anchor block, and the probe's cl-p2p sets no
 `store_socket`, so it answers BeaconBlocksByRange `3: ResourceUnavailable` and
 BeaconBlocksByHead with an empty success. Validate
@@ -110,7 +112,7 @@ group = 990                             # the GID of ethswarm-chain
 [callers]
 cl-p2p = 991                            # the UID of ethswarm-p2p
 
-[methods]                               # exactly these six, to cl-p2p only
+[methods]                               # exactly these six, to cl-p2p only (BlocksByRoot may join)
 "/ethswarm.chain.v1.ReqRespService/GetStatus" = ["cl-p2p"]
 "/ethswarm.chain.v1.ReqRespService/BlocksByRange" = ["cl-p2p"]
 "/ethswarm.chain.v1.ReqRespService/DataColumnsByRange" = ["cl-p2p"]
@@ -119,6 +121,7 @@ cl-p2p = 991                            # the UID of ethswarm-p2p
 "/ethswarm.chain.v1.GossipService/Validate" = ["cl-p2p"]
 
 [chain]
+# mode = "probe"                              # the default; this build refuses "node" (exit 2)
 reference_api_url = "http://127.0.0.1:5052"   # localhost, loopback or a private address
 node_id = "0x<64 hex digits>"                 # the probe's discv5 node ID (public)
 verify_socket = "/run/ethswarm/cl-verify/cl-verify.sock"

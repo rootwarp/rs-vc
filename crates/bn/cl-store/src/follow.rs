@@ -560,6 +560,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn subscribe_needs_the_acl_entry() {
         assert_eq!(CHAIN_METHODS, [SUBSCRIBE]);
+        // cl-chain's node mode gives exactly that to cl-store.
+        assert!(cl_chain::service::NODE_CALLERS.contains(&("cl-store", &CHAIN_METHODS)));
         let tmp = tempfile::tempdir().unwrap();
         let socket = tmp.path().join("cl-chain.sock");
         let chain = Chain::serve(&socket, &[CHAIN_STATUS], 64);

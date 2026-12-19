@@ -852,7 +852,7 @@ fn engine_socket(text: &str) -> Result<PathBuf, cl_chain::service::SettingsError
 }
 
 /// `[chain.engine] socket` is cl-engine's socket: the node's default unless given, an absolute
-/// path, and the table's only key.
+/// path. `uid` is the table's only other key.
 #[test]
 fn engine_socket_defaults_to_the_node_socket() {
     let node = ipc::uds::SocketDir::new("cl-engine").unwrap().socket_path();
@@ -863,9 +863,11 @@ fn engine_socket_defaults_to_the_node_socket() {
         engine_socket(&given).unwrap(),
         Path::new("/srv/engine/engine.sock")
     );
+    let with_uid = config("\n[chain.engine]\nuid = 994\n");
+    assert_eq!(engine_socket(&with_uid).unwrap(), node);
     for refused in [
         "\n[chain.engine]\nsocket = \"engine.sock\"\n",
-        "\n[chain.engine]\nsocket = \"/srv/engine.sock\"\nuid = 994\n",
+        "\n[chain.engine]\nsocket = \"/srv/engine.sock\"\ngid = 994\n",
     ] {
         assert!(engine_socket(&config(refused)).is_err(), "{refused}");
     }

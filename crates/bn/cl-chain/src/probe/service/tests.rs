@@ -32,7 +32,7 @@ impl KzgVerifier for Valid {
 }
 
 #[test]
-fn the_acl_admits_cl_p2p_to_its_five_methods_only() {
+fn the_acl_admits_cl_p2p_to_its_methods_only() {
     let acl = chain_acl(990).unwrap();
     assert_eq!(acl.methods().collect::<Vec<_>>().len(), CHAIN_METHODS.len());
     for method in CHAIN_METHODS {
@@ -40,6 +40,7 @@ fn the_acl_admits_cl_p2p_to_its_five_methods_only() {
         assert!(!acl.allows(method, 991), "{method}");
     }
     assert!(acl.allows("/ethswarm.chain.v1.GossipService/Validate", 990));
+    assert!(acl.allows("/ethswarm.chain.v1.ReqRespService/BlocksByRoot", 990));
     assert!(!acl.allows("/ethswarm.chain.v1.ReqRespService/GetMetadata", 990));
     assert!(!acl.allows("/ethswarm.chain.v1.GossipService/WatchPublish", 990));
 }

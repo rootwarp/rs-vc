@@ -85,12 +85,17 @@ pub const CHAIN_SERVICE: &str = "cl-chain";
 /// The one caller of cl-chain's socket: cl-p2p.
 pub const P2P_CALLER: &str = "cl-p2p";
 
+/// The blocks above cl-store's finalized slot by root: the one method of [`CHAIN_METHODS`] that
+/// a probe config may leave out (`crate::service`).
+pub const BLOCKS_BY_ROOT: &str = "/ethswarm.chain.v1.ReqRespService/BlocksByRoot";
+
 /// The `ethswarm.chain.v1` methods that cl-p2p calls, and only those: our Status, the blocks
-/// above cl-store's finalized slot by range, the custody columns by range and by root, the
-/// custody subscriptions, and the column hand-off.
-pub const CHAIN_METHODS: [&str; 6] = [
+/// above cl-store's finalized slot by range and by root, the custody columns by range and by
+/// root, the custody subscriptions, and the column hand-off.
+pub const CHAIN_METHODS: [&str; 7] = [
     "/ethswarm.chain.v1.ReqRespService/GetStatus",
     "/ethswarm.chain.v1.ReqRespService/BlocksByRange",
+    BLOCKS_BY_ROOT,
     "/ethswarm.chain.v1.ReqRespService/DataColumnsByRange",
     "/ethswarm.chain.v1.ReqRespService/DataColumnsByRoot",
     "/ethswarm.chain.v1.GossipService/WatchSubscriptions",

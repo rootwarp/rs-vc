@@ -8,6 +8,8 @@
 
 use cl_chain::probe::service::{chain_link, system_ms, CHAIN_METHODS};
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
+use cl_p2p::rpc::blocks::{BlockSource as _, Half};
+use cl_p2p::rpc::blocks_ipc::IpcBlocks;
 use cl_p2p::rpc::chain_status::ChainStatus;
 use cl_p2p::rpc::columns::{ChainColumns, ColumnReply, ColumnSource};
 use cl_p2p::rpc::limits::MAX_COLUMN_RESPONSE_BYTES;
@@ -15,6 +17,7 @@ use consensus_types::Minimal;
 use devnet_probe::fixtures::FixtureChain;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::verify::KzgCellProof;
+use futures::StreamExt as _;
 use ipc::testkit::devnet::{devnet_genesis_state, write_network_file, KURTOSIS_CONFIG};
 use p2p_wire::rpc::messages::{
     DataColumnsByRangeV1Request, DataColumnsByRootIdentifier, DataColumnsByRootV1Request,
@@ -71,7 +74,7 @@ fn config_text(root: &Path, reference: &str) -> String {
     text.push_str(&format!(
         "\n[chain]\nreference_api_url = \"http://{reference}\"\nnode_id = \"0x{}07\"\n\
          verify_socket = \"/run/ethswarm/cl-verify/cl-verify.sock\"\nverify_uid = {}\n\
-         columns_dir = \"{}\"\n",
+         columns_dir = \"{}\"\nallow_shared_uid_without_caller_separation = true\n",
         "00".repeat(31),
         current.uid,
         root.join("state/columns").display()
@@ -143,6 +146,7 @@ async fn cl_p2p_reads_status_and_columns_from_the_chain_service() {
     // The column RPCs, through the chain.v1 contract layer: nothing stored, so a custody
     // column by range is `3: ResourceUnavailable`, never an empty success.
     let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+    let blocks = IpcBlocks::new(channel.clone(), channel.clone(), link.clone());
     let columns = ChainColumns::new(channel.clone(), link, MAX_COLUMN_RESPONSE_BYTES);
     let custody =
         consensus_types::das::custody_columns(consensus_types::primitives::U256::from(7u64), 4)
@@ -168,6 +172,14 @@ async fn cl_p2p_reads_status_and_columns_from_the_chain_service() {
         ColumnReply::Refused(code, _) => assert_eq!(code, ResultCode::ResourceUnavailable),
         ColumnReply::Sidecars(got) => assert!(got.is_empty()),
     }
+
+    // The chain half of BeaconBlocksByRoot: the ACL admits the call. The anchor is the finalized
+    // block, so cl-chain serves nothing for its root.
+    let mut by_root = blocks
+        .by_root(Half::Chain, vec![anchor_root.0])
+        .await
+        .expect("the ACL gives BlocksByRoot to cl-p2p");
+    assert_eq!(by_root.next().await, None);
 
     // A method outside the ACL is denied before it is decoded, whoever calls it.
     let denied = pb::req_resp_service_client::ReqRespServiceClient::new(channel)

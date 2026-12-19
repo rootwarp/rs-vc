@@ -1075,6 +1075,8 @@ mod tests {
     async fn events_need_the_subscribe_acl_entry() {
         assert!(CHAIN_METHODS.contains(&SUBSCRIBE), "{CHAIN_METHODS:?}");
         assert!(CHAIN_METHODS.contains(&CHAIN_STATUS), "{CHAIN_METHODS:?}");
+        // cl-chain's node mode gives exactly these to cl-api.
+        assert!(cl_chain::service::NODE_CALLERS.contains(&("cl-api", &CHAIN_METHODS)));
         let tmp = tempfile::tempdir().unwrap();
         let chain_socket = tmp.path().join("cl-chain.sock");
         let chain = cl_chain::ChainStub::new(testing::link());

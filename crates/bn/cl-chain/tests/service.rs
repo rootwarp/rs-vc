@@ -17,7 +17,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use cl_chain::probe::service::{chain_link, ProbeNetwork, CHAIN_METHODS};
+use cl_chain::probe::service::{chain_link, ProbeNetwork, BLOCKS_BY_ROOT, CHAIN_METHODS};
 use cl_chain::ChainStub;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
@@ -169,6 +169,9 @@ fn a_config_that_is_not_installed_is_refused() {
     assert!(log.contains("config refused"), "{log}");
 }
 
+/// The key of a host where each service runs as one user, as the test user does here.
+const SHARED_UID: &str = "allow_shared_uid_without_caller_separation = true\n";
+
 /// The files of one service: its config, network, runtime root, state and cl-verify's socket,
 /// on a path with no symlink and no directory that the test user can write above its own.
 struct Host {
@@ -194,6 +197,11 @@ impl Host {
 
     /// [`Self::with_verify_dir`], the reference API at `reference`.
     fn with_reference(verify_dir: &str, reference: &str, extra: &str) -> Self {
+        Self::edited(verify_dir, reference, |text| text + extra)
+    }
+
+    /// [`Self::with_reference`], its config changed by `edit`.
+    fn edited(verify_dir: &str, reference: &str, edit: impl FnOnce(String) -> String) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
@@ -217,12 +225,12 @@ impl Host {
         text.push_str(&format!(
             "\n[chain]\nreference_api_url = \"http://{reference}\"\n\
              node_id = \"0x{}07\"\nverify_socket = \"{}\"\nverify_uid = {uid}\n\
-             columns_dir = \"{}\"\n",
+             columns_dir = \"{}\"\n{SHARED_UID}",
             "00".repeat(31),
             root.join(verify_dir).join("cl-verify.sock").display(),
             root.join("state/columns").display()
         ));
-        text.push_str(extra);
+        let text = edit(text);
         let config = root.join("cl-chain.toml");
         write_read_only(&config, &text);
         let sealed = Sealed::new(root);
@@ -405,6 +413,77 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
     // A restart opens the same store, with the same custody.
     let again = one_run(&host).await;
     assert_eq!(first, again);
+}
+
+/// The ACL of the deployed probe configs (`tests/deployed_config.rs`), from before the
+/// `BlocksByRoot` grant: the same service starts, serves and stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_config_without_the_by_root_grant_serves() {
+    let reference = anchor_reference().await;
+    let host = Host::edited("verify", &reference.addr.to_string(), |text| {
+        let grant = format!("\"{BLOCKS_BY_ROOT}\" = [\"cl-p2p\"]\n");
+        assert!(text.contains(&grant), "{text}");
+        text.replace(&grant, "")
+    });
+    let listener = tokio::net::UnixListener::bind(&host.verify).unwrap();
+    let link = chain_link::<Minimal>(&network(), cl_chain::probe::service::system_ms()).unwrap();
+    tokio::spawn(ipc::stub::serve_uds(
+        listener,
+        ChainStub::new(link).routes(),
+        std::future::pending(),
+    ));
+    one_run(&host).await;
+}
+
+/// cl-p2p and cl-verify with one UID: without the key that allows it, the start ends with 2. With
+/// the key, the start goes on (here to its wait for cl-verify) and logs a warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_uid_for_two_services_needs_the_key_and_is_logged() {
+    for (allowed, want) in [(false, 2), (true, 69)] {
+        let host = Host::edited("verify", "127.0.0.1:1", |text| {
+            let text = text + "verify_wait_ms = 500\n";
+            assert!(text.contains(SHARED_UID), "{text}");
+            if allowed {
+                text
+            } else {
+                text.replace(SHARED_UID, "")
+            }
+        });
+        let mut child = host.start();
+        let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(want), "{log}");
+        assert!(
+            log.contains("allow_shared_uid_without_caller_separation"),
+            "{log}"
+        );
+        let warned = log.lines().any(|line| {
+            line.contains(r#""level":"WARN""#) && line.contains("cannot tell services apart")
+        });
+        assert_eq!(warned, allowed, "{log}");
+    }
+}
+
+/// Node mode with a good config ends at once with 2, which the unit does not restart. It does not
+/// wait for cl-verify, and it makes no socket and no store.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_is_refused_with_2() {
+    let host = Host::edited("verify", "127.0.0.1:1", |text| {
+        let data_dir = |line: &str| line.replace("columns_dir", "data_dir");
+        let lines = text.lines().filter(|l| !l.starts_with("reference_api_url"));
+        let text: Vec<String> = lines.map(data_dir).collect();
+        text.join("\n") + "\nmode = \"node\"\nverify_wait_ms = 500\n\n[chain.engine]\nuid = 994\n"
+    });
+    let mut child = host.start();
+    let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
+        .await
+        .unwrap();
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("this build cannot run node mode yet"), "{log}");
+    assert!(!log.contains("cl-verify"), "{log}");
+    assert!(log.contains("cannot tell services apart"), "{log}");
+    assert!(!host.socket.exists() && !host.columns.exists(), "{log}");
 }
 
 /// Without cl-verify the start ends with 69 (a restart may find it), after the bounded wait
