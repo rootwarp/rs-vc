@@ -24,6 +24,7 @@ use fork_choice::{
 use state_transition::caches::TransitionCaches;
 use state_transition::testing::{genesis_state, signed_block};
 use state_transition::{state_root, StfError};
+use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use tree_hash::TreeHash;
@@ -281,6 +282,31 @@ fn the_blocks_of_the_previous_epoch_stop_before_an_optimistic_block() {
         assert_eq!(node.confirm(8), Ok(root_at(&chain, confirmed)));
         assert_eq!(node.fcr.previous_slot_head(), root_at(&chain, 6));
     }
+}
+
+/// The start of an epoch checks the confirmed chain with one balance source and the blocks after it with
+/// the other. The support of the six blocks comes from one pass over the latest messages.
+#[test]
+fn the_start_of_an_epoch_reads_the_latest_messages_one_time() {
+    let mut node = Node::new();
+    let chain = node.chain(1..=6);
+    node.vote(2, root_at(&chain, 2), false);
+    assert_eq!(node.confirm(7), Ok(root_at(&chain, 2)));
+    node.vote(6, root_at(&chain, 6), false);
+    node.tick(8);
+    let sources = &mut BalanceSources::default();
+    let asked = RefCell::new(Vec::new());
+    let status = |root| {
+        asked.borrow_mut().push(root);
+        Some(ExecutionStatus::Valid)
+    };
+    let caches = &mut TransitionCaches::default();
+    let (store, fcr) = (&node.store, &mut node.fcr);
+    on_fast_confirmation(store, caches, fcr, sources, &Provider, &status).unwrap();
+    assert_eq!(fcr.confirmed_root(), root_at(&chain, 6));
+    let blocks: Vec<Root> = chain.iter().map(|(_, root)| *root).collect();
+    assert_eq!(*asked.borrow(), blocks);
+    assert_eq!(sources.vote_passes(), 1);
 }
 
 /// The rule starts again from the observed justified block only at the start of an epoch. Later in the

@@ -6,10 +6,11 @@
 
 use super::safety::{check_voters, last_slot};
 use super::store::{
-    get_checkpoint_for_block, get_current_target, get_pulled_up_head_state, BalanceSource, Totals,
+    get_checkpoint_for_block, get_current_target, get_pulled_up_head_state, BalanceSource, Balances,
 };
+use super::sums::Sums;
 use super::support::{
-    compute_adversarial_weight, estimate_committee_weight_between_slots, validator_of,
+    adversarial_weight_between_slots, estimate_committee_weight_between_slots, validator_of,
 };
 use super::CONFIRMATION_BYZANTINE_THRESHOLD;
 use crate::handlers::StateProvider;
@@ -22,6 +23,7 @@ use state_transition::caches::TransitionCaches;
 use state_transition::Preset;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The results of `get_current_target` and `get_pulled_up_head_state` for the store as it is now.
 /// The store cannot change while this borrows it.
@@ -30,7 +32,7 @@ pub struct CurrentTarget<'s, E: Preset> {
     store: &'s Store<E>,
     checkpoint: Checkpoint,
     state: Cow<'s, BeaconState<E>>,
-    totals: Totals,
+    balances: Arc<Balances>,
 }
 
 impl<'s, E: Preset> CurrentTarget<'s, E> {
@@ -43,7 +45,7 @@ impl<'s, E: Preset> CurrentTarget<'s, E> {
         Ok(Self {
             store,
             checkpoint: get_current_target(store)?,
-            totals: Totals::of(state.as_ref())?,
+            balances: Arc::new(Balances::new(state.as_ref())?),
             state,
         })
     }
@@ -53,9 +55,9 @@ impl<'s, E: Preset> CurrentTarget<'s, E> {
         &self.checkpoint
     }
 
-    /// `get_pulled_up_head_state(store)`, with its total balances.
+    /// `get_pulled_up_head_state(store)`, with its balances.
     pub fn balance_source(&self) -> BalanceSource<'_, E> {
-        BalanceSource::with(&self.state, self.totals)
+        BalanceSource::with(&self.state, Arc::clone(&self.balances))
     }
 }
 
@@ -110,13 +112,22 @@ pub fn compute_honest_ffg_support_for_current_target<E: Preset>(
     target: &CurrentTarget<'_, E>,
     caches: &mut TransitionCaches,
 ) -> Result<Gwei, Error> {
+    honest_ffg_support(target, &mut Sums::literal(target.store, caches))
+}
+
+/// [`compute_honest_ffg_support_for_current_target`] with the sums of `sums`, which must be of the
+/// store of `target`.
+fn honest_ffg_support<E: Preset>(
+    target: &CurrentTarget<'_, E>,
+    sums: &mut Sums<'_, '_, E>,
+) -> Result<Gwei, Error> {
     let store = target.store;
     let balance_source = target.balance_source();
     let total_active_balance = balance_source.total_active_balance();
     let first_slot = compute_start_slot_at_epoch::<E>(get_current_store_epoch(store))?;
     let last_slot = last_slot(store)?;
 
-    let ffg_support_for_checkpoint = get_current_target_score(target)?;
+    let ffg_support_for_checkpoint = sums.current_target_score(target)?;
     let ffg_weight_till_now =
         estimate_committee_weight_between_slots::<E>(total_active_balance, first_slot, last_slot)?;
     let remaining_ffg_weight = total_active_balance
@@ -127,7 +138,7 @@ pub fn compute_honest_ffg_support_for_current_target<E: Preset>(
         .checked_mul(100 - CONFIRMATION_BYZANTINE_THRESHOLD)
         .ok_or(Error::Overflow)?;
     let adversarial_weight =
-        compute_adversarial_weight(store, caches, &balance_source, first_slot, last_slot)?;
+        adversarial_weight_between_slots(sums, &balance_source, first_slot, last_slot)?;
     ffg_support_for_checkpoint
         .saturating_sub(adversarial_weight)
         .checked_add(remaining_honest_ffg_weight)
@@ -145,11 +156,19 @@ pub fn will_no_conflicting_checkpoint_be_justified<E: Preset>(
     target: &CurrentTarget<'_, E>,
     caches: &mut TransitionCaches,
 ) -> Result<bool, Error> {
+    no_conflicting_checkpoint(target, &mut Sums::literal(target.store, caches))
+}
+
+/// [`will_no_conflicting_checkpoint_be_justified`] with the sums of `sums`.
+pub(super) fn no_conflicting_checkpoint<E: Preset>(
+    target: &CurrentTarget<'_, E>,
+    sums: &mut Sums<'_, '_, E>,
+) -> Result<bool, Error> {
     if target.checkpoint == *target.store.unrealized_justified_checkpoint() {
         return Ok(true);
     }
     let total_active_balance = target.balance_source().total_active_balance();
-    let honest_ffg_support = compute_honest_ffg_support_for_current_target(target, caches)?;
+    let honest_ffg_support = honest_ffg_support(target, sums)?;
     Ok(times(3, honest_ffg_support)? > total_active_balance)
 }
 
@@ -163,8 +182,16 @@ pub fn will_current_target_be_justified<E: Preset>(
     target: &CurrentTarget<'_, E>,
     caches: &mut TransitionCaches,
 ) -> Result<bool, Error> {
+    current_target_justified(target, &mut Sums::literal(target.store, caches))
+}
+
+/// [`will_current_target_be_justified`] with the sums of `sums`.
+pub(super) fn current_target_justified<E: Preset>(
+    target: &CurrentTarget<'_, E>,
+    sums: &mut Sums<'_, '_, E>,
+) -> Result<bool, Error> {
     let total_active_balance = target.balance_source().total_active_balance();
-    let honest_ffg_support = compute_honest_ffg_support_for_current_target(target, caches)?;
+    let honest_ffg_support = honest_ffg_support(target, sums)?;
     Ok(times(3, honest_ffg_support)? >= times(2, total_active_balance)?)
 }
 

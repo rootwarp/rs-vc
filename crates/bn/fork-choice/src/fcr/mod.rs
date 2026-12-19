@@ -12,6 +12,11 @@
 //! - [`update`]: [`on_fast_confirmation`], which moves [`FastConfirmationStore::confirmed_root`] one
 //!   time for each slot, and [`get_safe_execution_block_hash`].
 //!
+//! The private module `sums` has the sums over the votes and over the committees for one call of the
+//! rule. A public helper of [`support`], [`safety`] and [`ffg`] for one block uses the sums of the spec,
+//! which read each latest message again. [`crate::literal::get_latest_confirmed`] does that for the
+//! whole rule, and the tests compare the two.
+//!
 //! The spec's `FastConfirmationStore` holds a reference to the fork choice `Store`. Here the
 //! caller owns both, and each function takes the [`Store`](crate::Store) as an argument.
 //!
@@ -21,6 +26,7 @@
 pub mod ffg;
 pub mod safety;
 pub mod store;
+pub(crate) mod sums;
 pub mod support;
 pub mod update;
 

@@ -1,13 +1,12 @@
 //! [`on_fast_confirmation`]: [`update_fast_confirmation_variables`], then [`get_latest_confirmed`].
 
-use super::ffg::{
-    will_current_target_be_justified, will_no_conflicting_checkpoint_be_justified, CurrentTarget,
-};
-use super::safety::{is_confirmed_chain_safe, is_one_confirmed, ExecutionStatus};
+use super::ffg::{current_target_justified, no_conflicting_checkpoint, CurrentTarget};
+use super::safety::{confirmed_chain_safe, one_confirmed, ExecutionStatus};
 use super::store::{
     block, get_ancestor_roots, get_block_epoch, get_block_slot, get_node_for_root,
     is_start_slot_at_epoch, BalanceSources, FastConfirmationStore,
 };
+use super::sums::Sums;
 use crate::handlers::StateProvider;
 use crate::store::{get_current_slot, get_current_store_epoch, is_ancestor, Store};
 use crate::weights::{get_head, get_voting_source};
@@ -103,6 +102,28 @@ pub fn find_latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>
     execution_status: &impl Fn(Root) -> Option<ExecutionStatus>,
     latest_confirmed_root: Root,
 ) -> Result<Root, Error> {
+    latest_confirmed_descendant(
+        &mut Sums::new(store, caches),
+        fcr_store,
+        sources,
+        provider,
+        execution_status,
+        latest_confirmed_root,
+    )
+}
+
+/// [`find_latest_confirmed_descendant`] with the sums of `sums`.
+fn latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>(
+    sums: &mut Sums<'_, '_, E>,
+    fcr_store: &FastConfirmationStore,
+    sources: &mut BalanceSources<E>,
+    provider: &P,
+    execution_status: &impl Fn(Root) -> Option<ExecutionStatus>,
+    latest_confirmed_root: Root,
+) -> Result<Root, Error> {
+    let store = sums.store;
+    // Those of the current balance source.
+    let scores = &mut None;
     let head = get_head(store)?.root;
     let current_epoch = get_current_store_epoch(store);
     let is_epoch_start = is_start_slot_at_epoch::<E>(get_current_slot(store));
@@ -123,10 +144,7 @@ pub fn find_latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>
         && (is_epoch_start
             || ((is_head_justified_recent
                 || is_recent(unrealized_justification(store, previous_head)?, 1))
-                && will_no_conflicting_checkpoint_be_justified(
-                    current_target(&mut target, store, provider)?,
-                    caches,
-                )?))
+                && no_conflicting_checkpoint(current_target(&mut target, store, provider)?, sums)?))
     {
         let previous_node = get_node_for_root(previous_head);
         for root in get_ancestor_roots(store, head, confirmed_root)? {
@@ -136,7 +154,7 @@ pub fn find_latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>
                 break;
             }
             let source = sources.current(store, fcr_store, provider)?;
-            if !is_one_confirmed(store, caches, &source, execution_status, root)? {
+            if !one_confirmed(sums, scores, &source, execution_status, root)? {
                 break;
             }
             confirmed_root = root;
@@ -150,15 +168,12 @@ pub fn find_latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>
             let epoch = get_block_epoch(store, root)?;
             // True at most one time: for the first block of the current epoch.
             if epoch > tentative_epoch
-                && !will_current_target_be_justified(
-                    current_target(&mut target, store, provider)?,
-                    caches,
-                )?
+                && !current_target_justified(current_target(&mut target, store, provider)?, sums)?
             {
                 break;
             }
             let source = sources.current(store, fcr_store, provider)?;
-            if !is_one_confirmed(store, caches, &source, execution_status, root)? {
+            if !one_confirmed(sums, scores, &source, execution_status, root)? {
                 break;
             }
             (tentative_root, tentative_epoch) = (root, epoch);
@@ -167,9 +182,9 @@ pub fn find_latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>
         if tentative_epoch == current_epoch
             || (is_recent(&get_voting_source(store, tentative_root)?, 2)
                 && (is_epoch_start
-                    || will_no_conflicting_checkpoint_be_justified(
+                    || no_conflicting_checkpoint(
                         current_target(&mut target, store, provider)?,
-                        caches,
+                        sums,
                     )?))
         {
             confirmed_root = tentative_root;
@@ -190,13 +205,15 @@ pub fn find_latest_confirmed_descendant<E: Preset, P: StateProvider<E> + ?Sized>
 /// is still owed, and the first call of the epoch without an error runs it. The result is never a block
 /// that the rule found from an unchecked one.
 ///
-/// `execution_status` gives the status of a block by its root, for [`is_one_confirmed`].
+/// `execution_status` gives the status of a block by its root, for
+/// [`is_one_confirmed`](super::safety::is_one_confirmed).
 ///
 /// This does not change `fcr_store`. Only [`on_fast_confirmation`] stores the result.
 ///
 /// # Errors
 ///
-/// Those of [`is_one_confirmed`], of [`is_confirmed_chain_safe`] and of the state transition of
+/// Those of [`is_one_confirmed`](super::safety::is_one_confirmed), of
+/// [`is_confirmed_chain_safe`](super::safety::is_confirmed_chain_safe) and of the state transition of
 /// `provider`. `UnknownBlock` for a confirmed block that the store never had. An error says nothing
 /// about a block: the caller must not change its confirmed block.
 pub fn get_latest_confirmed<E: Preset, P: StateProvider<E> + ?Sized>(
@@ -207,6 +224,22 @@ pub fn get_latest_confirmed<E: Preset, P: StateProvider<E> + ?Sized>(
     provider: &P,
     execution_status: &impl Fn(Root) -> Option<ExecutionStatus>,
 ) -> Result<Root, Error> {
+    let mut sums = Sums::new(store, caches);
+    let confirmed_root =
+        latest_confirmed(&mut sums, fcr_store, sources, provider, execution_status);
+    sources.vote_passes += sums.vote_passes();
+    confirmed_root
+}
+
+/// [`get_latest_confirmed`] with the sums of `sums`.
+pub(crate) fn latest_confirmed<E: Preset, P: StateProvider<E> + ?Sized>(
+    sums: &mut Sums<'_, '_, E>,
+    fcr_store: &FastConfirmationStore,
+    sources: &mut BalanceSources<E>,
+    provider: &P,
+    execution_status: &impl Fn(Root) -> Option<ExecutionStatus>,
+) -> Result<Root, Error> {
+    let store = sums.store;
     let head = get_head(store)?.root;
     let current_epoch = get_current_store_epoch(store);
     let is_epoch_start = is_start_slot_at_epoch::<E>(get_current_slot(store));
@@ -219,9 +252,8 @@ pub fn get_latest_confirmed<E: Preset, P: StateProvider<E> + ?Sized>(
             E::epoch_at_slot(block.slot) + 1 >= current_epoch
                 && is_ancestor(store, head, confirmed)?
                 && (!(is_epoch_start || fcr_store.reconfirmed_epoch < current_epoch)
-                    || is_confirmed_chain_safe(
-                        store,
-                        caches,
+                    || confirmed_chain_safe(
+                        sums,
                         fcr_store,
                         sources,
                         provider,
@@ -250,9 +282,8 @@ pub fn get_latest_confirmed<E: Preset, P: StateProvider<E> + ?Sized>(
     if get_block_epoch(store, confirmed_root)? + 1 < current_epoch {
         return Ok(confirmed_root);
     }
-    find_latest_confirmed_descendant(
-        store,
-        caches,
+    latest_confirmed_descendant(
+        sums,
         fcr_store,
         sources,
         provider,

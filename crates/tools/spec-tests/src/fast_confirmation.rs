@@ -10,6 +10,8 @@
 //! safe execution block hash. Such a step must have every one of them, and there can be only one in
 //! a slot. A case without one fails. Each block is VALID, as the pyspec takes it.
 //!
+//! [`run`] also compares the confirmed block with the one of `fork_choice::literal`.
+//!
 //! The vectors do not have the results of the helpers that only `get_latest_confirmed` reads: the
 //! support between slots, the safety threshold, the one-block confirmation and the FFG helpers. So
 //! for the handlers [`WITH_SUPPORT`], the updates also compare them for the block of the head with
@@ -26,9 +28,11 @@ use ::fork_choice::fcr::{
     get_current_target_score, get_fast_confirmation_store, get_node_for_root,
     get_node_support_between_slots, get_safe_execution_block_hash, get_support_discount,
     is_confirmed_chain_safe, is_one_confirmed, on_fast_confirmation,
-    will_current_target_be_justified, will_no_conflicting_checkpoint_be_justified, BalanceSource,
-    BalanceSources, CurrentTarget, ExecutionStatus, FastConfirmationStore,
+    update_fast_confirmation_variables, will_current_target_be_justified,
+    will_no_conflicting_checkpoint_be_justified, BalanceSource, BalanceSources, CurrentTarget,
+    ExecutionStatus, FastConfirmationStore,
 };
+use ::fork_choice::literal::get_latest_confirmed;
 use ::fork_choice::{get_ancestor, get_current_slot, get_head, Error, StateProvider, Store};
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
@@ -124,8 +128,12 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
             if last_update.replace(slot) == Some(slot) {
                 return Err(at(format!("second update in slot {slot}")));
             }
+            let literal = literal_update(&store, caches, &fcr_store, sources, &provider);
             on_fast_confirmation(&store, caches, &mut fcr_store, sources, &provider, &valid)
                 .map_err(|e| at(format!("on_fast_confirmation: {e}")))?;
+            if literal != Ok(fcr_store.confirmed_root()) {
+                return Err(at(format!("the literal path confirms {literal:?}")));
+            }
             check_update(&store, &fcr_store, &variables).map_err(at)?;
             if let Some(support) = &mut support {
                 support.check(&store, &fcr_store, &provider).map_err(at)?;
@@ -136,6 +144,20 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
         return Err("steps.yaml runs no fast confirmation check".into());
     }
     support.map_or(Ok(()), |support| support.finish())
+}
+
+/// The confirmed block of `on_fast_confirmation` with the sums of the spec for each block
+/// (`fork_choice::literal`).
+fn literal_update(
+    store: &Store<Minimal>,
+    caches: &mut TransitionCaches,
+    fcr_store: &FastConfirmationStore,
+    sources: &mut BalanceSources<Minimal>,
+    provider: &impl StateProvider<Minimal>,
+) -> Result<Root, Error> {
+    let mut fcr_store = fcr_store.clone();
+    update_fast_confirmation_variables(store, &mut fcr_store)?;
+    get_latest_confirmed(store, caches, &fcr_store, sources, provider, &valid)
 }
 
 /// The execution status of each block in the pyspec.

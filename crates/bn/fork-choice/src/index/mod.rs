@@ -300,21 +300,145 @@ impl VoteIndex {
     }
 }
 
+/// The latest messages without those of the equivocating validators, for the fast confirmation rule:
+/// it needs the scores for the balances of other states than the justified one. One pass over the
+/// votes makes it, and then the scores for one set of balances read no message and no registry.
+///
+/// It is a copy: use it only while nothing can change the store. It has 4 bytes for each validator up to
+/// the last one with a message.
+pub(crate) struct Ballots {
+    /// Each distinct message.
+    messages: Vec<LatestMessage>,
+    /// By validator: where its message is in `messages`, or [`NO_BALLOT`].
+    of: Vec<u32>,
+}
+
+const NO_BALLOT: u32 = u32::MAX;
+
+/// Validators of one slot mostly have the same message, so the last one of each slot and payload
+/// status is at hand.
+const RECENT_MESSAGES: usize = 256;
+
+impl Ballots {
+    /// The index of the last validator with a message must be one of a registry: the memory goes up
+    /// to it.
+    pub(crate) fn new(votes: &Votes) -> Self {
+        let len = votes.messages.last_key_value().map_or(0, |(v, _)| v + 1);
+        let mut messages: Vec<LatestMessage> = Vec::new();
+        let mut of = vec![NO_BALLOT; len as usize];
+        let mut known: HashMap<(Root, Slot, bool), u32> = HashMap::new();
+        let mut recent = [NO_BALLOT; RECENT_MESSAGES];
+        for (validator, message) in &votes.messages {
+            let at = message.slot as usize % (RECENT_MESSAGES / 2) * 2;
+            let recent = &mut recent[at + usize::from(message.payload_present)];
+            if messages.get(*recent as usize) != Some(message) {
+                *recent = *known.entry(tally_key(message)).or_insert_with(|| {
+                    messages.push(*message);
+                    messages.len() as u32 - 1
+                });
+            }
+            of[*validator as usize] = *recent;
+        }
+        for validator in &votes.equivocating {
+            if let Some(ballot) = usize::try_from(*validator).ok().and_then(|i| of.get_mut(i)) {
+                *ballot = NO_BALLOT;
+            }
+        }
+        Self { messages, of }
+    }
+
+    /// Each distinct message with the sum of the weights of its votes. `vote_weights` has the weight of
+    /// the vote of each validator, by index.
+    pub(crate) fn weights(
+        &self,
+        vote_weights: impl Iterator<Item = Gwei>,
+    ) -> impl Iterator<Item = (&LatestMessage, u128)> + '_ {
+        let mut weights = vec![0; self.messages.len()];
+        for (ballot, balance) in self.of.iter().zip(vote_weights) {
+            if let Some(weight) = weights.get_mut(*ballot as usize) {
+                *weight += u128::from(balance);
+            }
+        }
+        self.messages.iter().zip(weights)
+    }
+
+    /// The attestation score of each node of the store with the weights of [`Self::weights`].
+    pub(crate) fn scores<E: Preset>(
+        &self,
+        store: &Store<E>,
+        vote_weights: impl Iterator<Item = Gwei>,
+    ) -> Result<NodeScores, Error> {
+        let mut by_root: HashMap<Root, Vec<(LatestMessage, u128)>> = HashMap::new();
+        for (message, weight) in self.weights(vote_weights) {
+            by_root
+                .entry(message.root)
+                .or_default()
+                .push((*message, weight));
+        }
+        NodeScores::new(store, |root| by_root.remove(&root).unwrap_or_default())
+    }
+
+    /// Whether `counts` is true for each distinct message.
+    pub(crate) fn select(&self, counts: impl Fn(&LatestMessage) -> bool) -> Selection {
+        Selection(self.messages.iter().map(counts).collect())
+    }
+
+    /// Whether the message of `validator` is in `selection`. False without a message, and for an
+    /// equivocating validator.
+    pub(crate) fn is_selected(&self, selection: &Selection, validator: ValidatorIndex) -> bool {
+        let ballot = usize::try_from(validator).ok().and_then(|i| self.of.get(i));
+        ballot.is_some_and(|ballot| selection.0.get(*ballot as usize) == Some(&true))
+    }
+}
+
+/// Some of the distinct messages of one [`Ballots`].
+pub(crate) struct Selection(Vec<bool>);
+
 /// The attestation score of each node of the store, for one call of `get_head` or `get_weight`.
 pub(crate) struct Scores {
-    /// By block root, then by [`PayloadStatus`] as an index.
-    scores: HashMap<Root, [u128; 3]>,
+    nodes: NodeScores,
     active_balance: u128,
 }
 
 impl Scores {
+    pub(crate) fn new<E: Preset>(store: &Store<E>, state: &BeaconState<E>) -> Result<Self, Error> {
+        let index = store.votes.index(&store.justified_checkpoint, state);
+        Ok(Self {
+            nodes: NodeScores::new(store, |root| index.votes_for(root))?,
+            active_balance: index.active_balance,
+        })
+    }
+
+    /// [`NodeScores::attestation_score`].
+    pub(crate) fn attestation_score(&self, node: &ForkChoiceNode) -> Result<Gwei, Error> {
+        self.nodes.attestation_score(node)
+    }
+
+    /// `get_total_balance` of the active validators of the justified state that are not slashed,
+    /// or `None` if the sum of the spec overflows.
+    pub(crate) fn total_active_balance(&self) -> Option<Gwei> {
+        let total = Gwei::try_from(self.active_balance).ok()?;
+        Some(total.max(EFFECTIVE_BALANCE_INCREMENT))
+    }
+}
+
+/// The attestation score of each node of the store, by block root, then by [`PayloadStatus`] as an
+/// index.
+pub(crate) struct NodeScores(HashMap<Root, [u128; 3]>);
+
+impl NodeScores {
     /// One pass over the blocks, from the leaves to the anchor: a block gives the score of its
     /// PENDING node to the node that it builds on.
     ///
     /// The pass does not go to the FULL node of a block whose payload is not verified, so a vote
     /// on an invalidated FULL branch counts for no node (`weights::Invalidated`).
-    pub(crate) fn new<E: Preset>(store: &Store<E>, state: &BeaconState<E>) -> Result<Self, Error> {
-        let index = store.votes.index(&store.justified_checkpoint, state);
+    ///
+    /// `votes_for` gives each distinct message for a block and the sum of the balances of its
+    /// validators.
+    fn new<E: Preset, V: IntoIterator<Item = (LatestMessage, u128)>>(
+        store: &Store<E>,
+        mut votes_for: impl FnMut(Root) -> V,
+    ) -> Result<Self, Error> {
         // Each block after the block that it builds on.
         let mut blocks: Vec<(Root, Option<ForkChoiceNode>)> = vec![(store.anchor_root, None)];
         let mut next = 0;
@@ -333,7 +457,7 @@ impl Scores {
         for (root, parent) in blocks.into_iter().rev() {
             let block = store.get_block(root)?;
             let own = scores.entry(root).or_default();
-            for (message, weight) in index.votes_for(root) {
+            for (message, weight) in votes_for(root) {
                 let status = get_supported_node(block, &message).payload_status;
                 if status != PayloadStatus::Full || is_payload_verified(store, root) {
                     own[status as usize] += weight;
@@ -346,27 +470,17 @@ impl Scores {
                 scores.entry(parent.root).or_default()[parent.payload_status as usize] += pending;
             }
         }
-        Ok(Self {
-            scores,
-            active_balance: index.active_balance,
-        })
+        Ok(Self(scores))
     }
 
     /// `get_attestation_score` of a node of the store. Zero for a node that the pass did not
     /// reach: it is on an invalidated FULL branch.
     pub(crate) fn attestation_score(&self, node: &ForkChoiceNode) -> Result<Gwei, Error> {
         let score = self
-            .scores
+            .0
             .get(&node.root)
             .map_or(0, |scores| scores[node.payload_status as usize]);
         Gwei::try_from(score).map_err(|_| Error::Overflow)
-    }
-
-    /// `get_total_balance` of the active validators of the justified state that are not slashed,
-    /// or `None` if the sum of the spec overflows.
-    pub(crate) fn total_active_balance(&self) -> Option<Gwei> {
-        let total = Gwei::try_from(self.active_balance).ok()?;
-        Some(total.max(EFFECTIVE_BALANCE_INCREMENT))
     }
 }
 

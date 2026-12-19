@@ -8,6 +8,7 @@
 //! ones. The result is the same for any caches.
 
 use super::store::{block, get_block_epoch, BalanceSource};
+use super::sums::Sums;
 use super::{COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR, CONFIRMATION_BYZANTINE_THRESHOLD};
 use crate::store::{
     compute_slots_since_epoch_start, compute_start_slot_at_epoch, get_current_slot, ForkChoiceNode,
@@ -63,7 +64,7 @@ fn members_between_slots<E: Preset>(
 }
 
 /// `range(start_slot, end_slot + 1)`.
-fn slots_between(start_slot: Slot, end_slot: Slot) -> Result<Range<Slot>, Error> {
+pub(super) fn slots_between(start_slot: Slot, end_slot: Slot) -> Result<Range<Slot>, Error> {
     Ok(start_slot..end_slot.checked_add(1).ok_or(Error::Overflow)?)
 }
 
@@ -228,6 +229,21 @@ pub fn compute_adversarial_weight<E: Preset>(
     start_slot: Slot,
     end_slot: Slot,
 ) -> Result<Gwei, Error> {
+    adversarial_weight_between_slots(
+        &mut Sums::literal(store, caches),
+        balance_source,
+        start_slot,
+        end_slot,
+    )
+}
+
+/// [`compute_adversarial_weight`] with the equivocation score of `sums`.
+pub(super) fn adversarial_weight_between_slots<E: Preset>(
+    sums: &mut Sums<'_, '_, E>,
+    balance_source: &BalanceSource<'_, E>,
+    start_slot: Slot,
+    end_slot: Slot,
+) -> Result<Gwei, Error> {
     let maximum_weight = estimate_committee_weight_between_slots::<E>(
         balance_source.total_active_balance(),
         start_slot,
@@ -236,8 +252,7 @@ pub fn compute_adversarial_weight<E: Preset>(
     let max_adversarial_weight = (maximum_weight / 100)
         .checked_mul(CONFIRMATION_BYZANTINE_THRESHOLD)
         .ok_or(Error::Overflow)?;
-    let equivocation_score =
-        get_equivocation_score(store, caches, balance_source.state(), start_slot, end_slot)?;
+    let equivocation_score = sums.equivocation_score(balance_source, start_slot, end_slot)?;
     // Zero if the validators that equivocated have more.
     Ok(max_adversarial_weight.saturating_sub(equivocation_score))
 }
@@ -251,6 +266,20 @@ pub fn get_adversarial_weight<E: Preset>(
     balance_source: &BalanceSource<'_, E>,
     block_root: Root,
 ) -> Result<Gwei, Error> {
+    adversarial_weight(
+        &mut Sums::literal(store, caches),
+        balance_source,
+        block_root,
+    )
+}
+
+/// [`get_adversarial_weight`] with the equivocation score of `sums`.
+pub(super) fn adversarial_weight<E: Preset>(
+    sums: &mut Sums<'_, '_, E>,
+    balance_source: &BalanceSource<'_, E>,
+    block_root: Root,
+) -> Result<Gwei, Error> {
+    let store = sums.store;
     let end_slot = get_current_slot(store)
         .checked_sub(1)
         .ok_or(Error::Overflow)?;
@@ -261,5 +290,5 @@ pub fn get_adversarial_weight<E: Preset>(
     } else {
         block.slot
     };
-    compute_adversarial_weight(store, caches, balance_source, start_slot, end_slot)
+    adversarial_weight_between_slots(sums, balance_source, start_slot, end_slot)
 }

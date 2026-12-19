@@ -12,9 +12,10 @@ use consensus_types::primitives::{Epoch, Gwei, Root, Slot, ValidatorIndex};
 use state_transition::accessors::{get_current_epoch, is_active_validator};
 use state_transition::caches::CommitteeCache;
 use state_transition::preset::EFFECTIVE_BALANCE_INCREMENT;
-use state_transition::Preset;
+use state_transition::{Preset, StfError};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// `FastConfirmationStore` (FC L105-113) without its `store` field: each function takes the
 /// fork choice [`Store`] as an argument.
@@ -225,32 +226,47 @@ pub fn get_current_balance_source<'s, E: Preset, P: StateProvider<E> + ?Sized>(
     checkpoint_state(store, checkpoint, provider)
 }
 
-/// The sums over the registry of a state that a threshold needs for each block.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Totals {
+/// The balances of the registry of a state: the sums that a threshold needs for each block, and the
+/// balance of each vote.
+#[derive(Debug)]
+pub(super) struct Balances {
+    /// By validator: the effective balance, or zero if it is not active.
+    of: Vec<Gwei>,
+    /// By validator.
+    is_slashed: Vec<bool>,
     /// The effective balances of the active validators.
     active: Gwei,
     /// The same without the slashed ones.
     unslashed: Gwei,
 }
 
-impl Totals {
+impl Balances {
     /// One pass over the registry of `state`.
-    pub(super) fn of<E: Preset>(state: &BeaconState<E>) -> Result<Self, Error> {
+    pub(super) fn new<E: Preset>(state: &BeaconState<E>) -> Result<Self, Error> {
         let epoch = get_current_epoch(state);
         let (mut active, mut slashed): (Gwei, Gwei) = (0, 0);
+        let mut of = Vec::with_capacity(state.validators.len());
+        let mut is_slashed = Vec::with_capacity(state.validators.len());
         for validator in state.validators.iter() {
-            if !is_active_validator(validator, epoch) {
-                continue;
-            }
-            let balance = validator.effective_balance;
+            let balance = if is_active_validator(validator, epoch) {
+                validator.effective_balance
+            } else {
+                0
+            };
             active = active.checked_add(balance).ok_or(Error::Overflow)?;
             if validator.slashed {
                 slashed = slashed.checked_add(balance).ok_or(Error::Overflow)?;
             }
+            of.push(balance);
+            is_slashed.push(validator.slashed);
         }
         let unslashed = active.checked_sub(slashed).ok_or(Error::Overflow)?;
-        Ok(Self { active, unslashed })
+        Ok(Self {
+            of,
+            is_slashed,
+            active,
+            unslashed,
+        })
     }
 }
 
@@ -260,7 +276,7 @@ impl Totals {
 #[derive(Debug)]
 pub struct BalanceSource<'s, E: Preset> {
     state: &'s BeaconState<E>,
-    totals: Totals,
+    balances: Arc<Balances>,
 }
 
 impl<'s, E: Preset> BalanceSource<'s, E> {
@@ -270,12 +286,31 @@ impl<'s, E: Preset> BalanceSource<'s, E> {
     ///
     /// [`Error::Overflow`] if the sum of the balances is not a `u64`.
     pub fn new(state: &'s BeaconState<E>) -> Result<Self, Error> {
-        Ok(Self::with(state, Totals::of(state)?))
+        Ok(Self::with(state, Arc::new(Balances::new(state)?)))
     }
 
-    /// `totals` must be those of `state`.
-    pub(super) fn with(state: &'s BeaconState<E>, totals: Totals) -> Self {
-        Self { state, totals }
+    /// `balances` must be those of `state`.
+    pub(super) fn with(state: &'s BeaconState<E>, balances: Arc<Balances>) -> Self {
+        Self { state, balances }
+    }
+
+    /// The weight of the vote of each validator, by index: the effective balance, or zero if it is not
+    /// active or is slashed.
+    pub(super) fn vote_weights(&self) -> impl Iterator<Item = Gwei> + '_ {
+        let Balances { of, is_slashed, .. } = &*self.balances;
+        of.iter()
+            .zip(is_slashed)
+            .map(|(balance, is_slashed)| if *is_slashed { 0 } else { *balance })
+    }
+
+    /// The effective balance of the validator, or zero if it is not active, and whether it is slashed.
+    /// An index that the registry does not have is an error.
+    pub(super) fn active_balance(&self, index: ValidatorIndex) -> Result<(Gwei, bool), Error> {
+        let Balances { of, is_slashed, .. } = &*self.balances;
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| Some((*of.get(i)?, *is_slashed.get(i)?)))
+            .ok_or(Error::Stf(StfError::UnknownValidator(index)))
     }
 
     /// The state.
@@ -285,12 +320,12 @@ impl<'s, E: Preset> BalanceSource<'s, E> {
 
     /// `get_total_active_balance(state)`.
     pub fn total_active_balance(&self) -> Gwei {
-        self.totals.active.max(EFFECTIVE_BALANCE_INCREMENT)
+        self.balances.active.max(EFFECTIVE_BALANCE_INCREMENT)
     }
 
     /// `compute_proposer_score(state)`.
     pub fn proposer_score(&self) -> Result<Gwei, Error> {
-        let total = self.totals.unslashed.max(EFFECTIVE_BALANCE_INCREMENT);
+        let total = self.balances.unslashed.max(EFFECTIVE_BALANCE_INCREMENT);
         committee_fraction::<E>(total, PROPOSER_SCORE_BOOST)
     }
 }
@@ -305,6 +340,7 @@ impl<'s, E: Preset> BalanceSource<'s, E> {
 pub struct BalanceSources<E: Preset> {
     kept: Vec<KeptSource<E>>,
     scans: usize,
+    pub(super) vote_passes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -312,7 +348,7 @@ struct KeptSource<E: Preset> {
     checkpoint: Checkpoint,
     /// The state, if a prune dropped it from the store.
     made: Option<BeaconState<E>>,
-    totals: Option<Totals>,
+    balances: Option<Arc<Balances>>,
 }
 
 impl<E: Preset> Default for BalanceSources<E> {
@@ -320,6 +356,7 @@ impl<E: Preset> Default for BalanceSources<E> {
         Self {
             kept: Vec::new(),
             scans: 0,
+            vote_passes: 0,
         }
     }
 }
@@ -338,6 +375,12 @@ impl<E: Preset> BalanceSources<E> {
     /// The number of times that it read a registry for the total balances.
     pub fn scans(&self) -> usize {
         self.scans
+    }
+
+    /// The number of times that [`get_latest_confirmed`](super::get_latest_confirmed) read the latest
+    /// messages for the support of its blocks: at most one time for each call.
+    pub fn vote_passes(&self) -> usize {
+        self.vote_passes
     }
 
     /// [`get_previous_balance_source`].
@@ -379,12 +422,12 @@ impl<E: Preset> BalanceSources<E> {
                 self.kept.push(KeptSource {
                     checkpoint: checkpoint.clone(),
                     made: None,
-                    totals: None,
+                    balances: None,
                 });
                 self.kept.len() - 1
             }
         };
-        let KeptSource { made, totals, .. } = &mut self.kept[at];
+        let KeptSource { made, balances, .. } = &mut self.kept[at];
         let state = match (store.checkpoint_state(checkpoint), made) {
             (Some(state), _) => state,
             (None, Some(made)) => made,
@@ -392,14 +435,14 @@ impl<E: Preset> BalanceSources<E> {
                 made.insert(checkpoint_state(store, checkpoint, provider)?.into_owned())
             }
         };
-        let totals = match totals {
-            Some(totals) => *totals,
+        let balances = match balances {
+            Some(balances) => balances,
             None => {
                 self.scans += 1;
-                *totals.insert(Totals::of(state)?)
+                balances.insert(Arc::new(Balances::new(state)?))
             }
         };
-        Ok(BalanceSource::with(state, totals))
+        Ok(BalanceSource::with(state, Arc::clone(balances)))
     }
 }
 

@@ -59,3 +59,7 @@ ignored = ["ethereum_ssz"]
 [[bench]]
 name = "get_head"
 harness = false
+
+[[bench]]
+name = "fast_confirmation"
+harness = false
