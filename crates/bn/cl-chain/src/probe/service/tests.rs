@@ -6,6 +6,7 @@ use crate::verify::client::KzgOutcome;
 use consensus_types::Minimal;
 use ethswarm_proto::verify::KzgCellProof;
 use ssz::Encode;
+use std::path::Path;
 
 /// Passes every cell.
 struct Valid;
@@ -83,49 +84,6 @@ async fn the_attestation_subnets_rotate_once_per_period_also_across_restarts() {
     let stopped = service.subscriptions();
     drop(service);
     assert_eq!(stopped.body_at(epoch_ms(0)), None, "no store, no body");
-}
-
-/// A temp directory with no symlink on its path and no ancestor that other users can write,
-/// as the store's parent check needs.
-fn closed_tempdir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .tempdir_in(svc_runtime::owned::testkit::config_root())
-        .unwrap()
-}
-
-#[test]
-fn the_store_dir_is_created_once_and_opened_again() {
-    use std::os::unix::fs::PermissionsExt;
-    let uid = ipc::uds::Ownership::current().uid;
-    let dir = closed_tempdir();
-    let store = dir.path().join("columns");
-    open_store_dir(&store, uid).unwrap();
-    let mode = std::fs::metadata(&store).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(mode, 0o700);
-    // A restart: the same directory again.
-    open_store_dir(&store, uid).unwrap();
-    // Another user's store, or one that others can write: refused.
-    assert!(open_store_dir(&store, uid + 1).is_err());
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o770)).unwrap();
-    let err = open_store_dir(&store, uid).unwrap_err();
-    assert!(err.contains("mode 0770"), "{err}");
-    // A symlink in its place, a file, a relative path, and a parent others can write.
-    let link = dir.path().join("link");
-    std::os::unix::fs::symlink(&store, &link).unwrap();
-    assert!(open_store_dir(&link, uid)
-        .unwrap_err()
-        .contains("not a directory"));
-    let file = dir.path().join("file");
-    std::fs::write(&file, b"").unwrap();
-    assert!(open_store_dir(&file, uid).is_err());
-    assert!(open_store_dir(Path::new("columns"), uid)
-        .unwrap_err()
-        .contains("absolute"));
-    let open = dir.path().join("open");
-    std::fs::create_dir(&open).unwrap();
-    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let err = open_store_dir(&open.join("columns"), uid).unwrap_err();
-    assert!(err.contains("column store parent"), "{err}");
 }
 
 fn plan(dir: &Path, cgc_set_slot: u64) -> ProbePlan<Valid> {
@@ -381,107 +339,6 @@ async fn the_routes_end_event_streams_at_the_stream_stop() {
     );
     let _ = done.send(());
     server.await.unwrap().unwrap();
-}
-
-/// The store keeps the node ID of its first open ([`NODE_ID_FILE`], mode 0600). Opened again
-/// with the same one it goes on; with another one it is refused, with a message that tells the
-/// operator to clear the store.
-#[tokio::test]
-async fn a_store_keeps_the_node_id_of_its_first_open() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let net = devnet();
-    let open = |node: u64| {
-        let mut p = plan(dir.path(), 40);
-        p.node_id = U256::from(node);
-        ProbeService::<Minimal, Valid>::open(&net, p, &mut Registry::default())
-    };
-    drop(open(7).unwrap());
-    let marker = dir.path().join(NODE_ID_FILE);
-    let mode = std::fs::metadata(&marker).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(mode, 0o600);
-    assert_eq!(
-        std::fs::read_to_string(&marker).unwrap().trim(),
-        format!("0x{}07", "00".repeat(31))
-    );
-    drop(open(7).unwrap());
-    match open(9) {
-        Err(e @ OpenError::NodeIdChanged { .. }) => {
-            let text = e.to_string();
-            assert!(text.contains("clear the store"), "{text}");
-            assert!(text.contains(&format!("0x{}07", "00".repeat(31))), "{text}");
-        }
-        other => panic!("refused, got {:?}", other.err()),
-    }
-    // A marker that is not a node ID: refused, never overwritten.
-    std::fs::write(&marker, "nonsense").unwrap();
-    assert!(matches!(open(7), Err(OpenError::Failed(_))));
-    // A symlink in its place: refused.
-    std::fs::remove_file(&marker).unwrap();
-    std::os::unix::fs::symlink("/etc/hosts", &marker).unwrap();
-    assert!(matches!(open(7), Err(OpenError::Failed(_))));
-}
-
-/// A store of an older build has a custody record but no node-ID marker: its custody follows a
-/// node ID nobody recorded, so it is refused (with the message to clear the store), never
-/// taken as this node ID's.
-#[tokio::test]
-async fn a_store_without_its_node_id_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let net = devnet();
-    let open = || {
-        ProbeService::<Minimal, Valid>::open(&net, plan(dir.path(), 40), &mut Registry::default())
-    };
-    drop(open().unwrap());
-    std::fs::remove_file(dir.path().join(NODE_ID_FILE)).unwrap();
-    match open() {
-        Err(e @ OpenError::NodeIdUnknown { .. }) => {
-            assert!(e.to_string().contains("clear the store"), "{e}");
-        }
-        other => panic!("refused, got {:?}", other.err()),
-    }
-    assert!(!dir.path().join(NODE_ID_FILE).exists(), "nothing written");
-}
-
-/// The cl-verify directory's check tells apart what a wait can fix from what it cannot: a
-/// directory not there yet under closed directories, or one that another user still owns
-/// (systemd makes it, then gives it to its user), is retried; an ancestor that others can
-/// write is refused at once, whether or not the directory under it is there.
-#[test]
-fn the_verify_dir_check_tells_apart_what_a_wait_can_fix() {
-    use std::os::unix::fs::PermissionsExt;
-    let uid = ipc::uds::Ownership::current().uid;
-    let root = closed_tempdir();
-    let sock = |dir: &str| root.path().join(dir).join("cl-verify.sock");
-    // Not there yet, under closed directories.
-    assert!(matches!(
-        verify_dir_state(&sock("absent"), uid),
-        Err(VerifyDirError::Missing(_))
-    ));
-    // Not there, under a directory that others can write: refused.
-    let open = root.path().join("open");
-    std::fs::create_dir(&open).unwrap();
-    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(matches!(
-        verify_dir_state(&sock("open/absent"), uid),
-        Err(VerifyDirError::Refused(_))
-    ));
-    // There, closed, and ours.
-    let ours = root.path().join("verify");
-    std::fs::create_dir(&ours).unwrap();
-    std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o750)).unwrap();
-    assert!(verify_dir_state(&sock("verify"), uid).is_ok());
-    // There and closed, but of another user than cl-verify's: retried.
-    assert!(matches!(
-        verify_dir_state(&sock("verify"), uid + 1),
-        Err(VerifyDirError::Owner(_))
-    ));
-    // There, but writable by the group: refused.
-    std::fs::set_permissions(&ours, std::fs::Permissions::from_mode(0o770)).unwrap();
-    assert!(matches!(
-        verify_dir_state(&sock("verify"), uid),
-        Err(VerifyDirError::Refused(_))
-    ));
 }
 
 /// The service closes its store only once no hand-off holds it, so the store closes within the

@@ -124,14 +124,15 @@ use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs, GIB};
 use crate::persist::durable::FileSet;
 use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
-use crate::probe::service::{open_own_dir, verify_client};
 use crate::query::QueryServer;
 use crate::reqresp::{
     BlockStore, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ViewStatus, WallClock,
 };
 use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
+use crate::store_dir::open_own_dir;
 use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
+use crate::verify::link::verify_client;
 use crate::ChainStub;
 use columns::{Claim, Columns, Follower, Pruner, Source};
 use consensus_types::primitives::{Root, Slot};

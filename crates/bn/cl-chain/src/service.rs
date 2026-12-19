@@ -107,13 +107,14 @@
 use crate::network::{chain_link, system_ms, ChainNetwork};
 use crate::node;
 use crate::persist::budget::DiskBudget;
-use crate::probe::service::{
-    chain_acl, connect_verify, error_chain, fetch_anchor, open_store_dir, verify_client,
-    verify_dir_state, ProbePlan, ProbeService, VerifyDirError, BLOCKS_BY_ROOT, CHAIN_METHODS,
-    CHAIN_SERVICE, DEFAULT_VERIFY_TIMEOUT, P2P_CALLER, VERIFY_SOCKET_WAIT,
-};
+use crate::probe::service::{chain_acl, fetch_anchor, ProbePlan, ProbeService, CHAIN_METHODS};
 use crate::probe::BeaconApi;
+use crate::store_dir::{open_store_dir, OpenError};
 use crate::verify::client::KzgVerifier;
+use crate::verify::link::{
+    connect_verify, error_chain, verify_client, verify_dir_state, VerifyDirError,
+    DEFAULT_VERIFY_TIMEOUT, VERIFY_SOCKET_WAIT,
+};
 use consensus_types::primitives::U256;
 use consensus_types::{EthSpec, Mainnet, Minimal};
 use ipc::acl::{AclTables, MethodAcl};
@@ -131,6 +132,16 @@ pub const CONFIG_PATH: &str = "/etc/ethswarm/cl-chain.toml";
 /// Where the column store lives unless `columns_dir` says otherwise: under the unit's
 /// `StateDirectory=ethswarm-chain`.
 pub const DEFAULT_COLUMNS_DIR: &str = "/var/lib/ethswarm-chain/columns";
+
+/// The service that serves `ethswarm.chain.v1`, and its socket directory's name.
+pub const CHAIN_SERVICE: &str = "cl-chain";
+
+/// The caller cl-p2p: the only one of probe mode.
+pub const P2P_CALLER: &str = "cl-p2p";
+
+/// The blocks above cl-store's finalized slot by root: the one method of [`CHAIN_METHODS`] that
+/// a probe config may leave out.
+pub const BLOCKS_BY_ROOT: &str = "/ethswarm.chain.v1.ReqRespService/BlocksByRoot";
 
 /// Where node mode stores its data unless `data_dir` says otherwise: the unit's
 /// `StateDirectory=ethswarm-chain`.
@@ -784,12 +795,11 @@ pub async fn serve<E: EthSpec, V: KzgVerifier + 'static>(
     };
     let service =
         ProbeService::<E, V>::open(net, plan, &mut hooks.unprefixed).map_err(|e| match e {
-            crate::probe::service::OpenError::NodeIdChanged { .. }
-            | crate::probe::service::OpenError::NodeIdUnknown { .. } => {
+            OpenError::NodeIdChanged { .. } | OpenError::NodeIdUnknown { .. } => {
                 ServeError::Config(e.to_string())
             }
-            crate::probe::service::OpenError::NoAnchor => ServeError::Unavailable(e.to_string()),
-            crate::probe::service::OpenError::Failed(why) => ServeError::Failed(why),
+            OpenError::NoAnchor => ServeError::Unavailable(e.to_string()),
+            OpenError::Failed(why) => ServeError::Failed(why),
         })?;
     tracing::info!(
         columns = ?service.custody_columns(),

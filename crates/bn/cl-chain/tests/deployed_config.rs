@@ -5,8 +5,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use cl_chain::probe::service::{BLOCKS_BY_ROOT, CHAIN_METHODS, CHAIN_SERVICE};
+use cl_chain::probe::service::CHAIN_METHODS;
 use cl_chain::service::{settings, ChainSettings, Mode, DEFAULT_COLUMNS_DIR};
+use cl_chain::service::{BLOCKS_BY_ROOT, CHAIN_SERVICE};
 use consensus_types::primitives::U256;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -67,7 +67,7 @@
 //! with [`core::CoreSender::envelope`].
 //!
 //! [`network`] has the network that cl-chain runs on and its link, and [`canon`] the canonical chain that
-//! the column server follows. Both modes use them.
+//! the column server follows. [`store_dir`] opens the directory of the column store. Both modes use them.
 //!
 //! [`node`] is node mode: the chain core on the files of the data directory, with its restart.
 //!
@@ -92,6 +92,7 @@ pub mod probe;
 pub mod query;
 pub mod reqresp;
 pub mod service;
+pub mod store_dir;
 pub mod verify;
 
 #[cfg(test)]

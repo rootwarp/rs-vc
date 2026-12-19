@@ -51,7 +51,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # da::custody: the custody record lives in the column env until it moves into the store schema.
 cl-chain-columns = { workspace = true }
-# probe::service: a new store's first stamp, from the anchor block it stores (blocks::put).
+# store_dir: a new column store's first stamp, from the anchor block it stores (blocks::put).
 store-schema = { workspace = true }
 # da::custody: get_custody_groups and the custody constants.
 consensus-types = { workspace = true }

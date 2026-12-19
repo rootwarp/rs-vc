@@ -34,7 +34,8 @@ mod support;
 
 use cl_chain::engine::fcu::custody_column_bits;
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
-use cl_chain::probe::service::BLOCKS_BY_ROOT;
+use cl_chain::service::BLOCKS_BY_ROOT;
+use cl_chain::store_dir::NODE_ID_FILE;
 use cl_chain::ChainStub;
 use consensus_types::das;
 use consensus_types::primitives::{Root, U256};
@@ -397,7 +398,7 @@ async fn a_store_of_another_node_id_is_refused() {
         std::future::pending(),
     ));
     mkdir(&host.columns, 0o700);
-    let marker = host.columns.join(cl_chain::probe::service::NODE_ID_FILE);
+    let marker = host.columns.join(NODE_ID_FILE);
     std::fs::write(&marker, format!("0x{}09\n", "00".repeat(31))).unwrap();
     std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut child = host.start();
@@ -945,6 +946,36 @@ async fn node_mode_keeps_a_second_process_off() {
     assert!(log.contains("the store "), "{log}");
     assert!(written.exists(), "{log}");
     assert_eq!(stop(first).await.0, Some(0));
+}
+
+/// A column store with a custody record and no file of its node ID holds the columns of an unknown node
+/// ID, so the start refuses it. With the file it starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_refuses_a_column_store_without_its_node_id() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    assert_eq!(stop(child).await.0, Some(0));
+
+    let columns = node::data_dir(&host).join("columns");
+    let store = cl_chain_columns::ColumnReader::open(columns.join("env")).unwrap();
+    assert!(store.custody().unwrap().is_some());
+    drop(store);
+    let (marker, aside) = (columns.join(NODE_ID_FILE), columns.join("aside"));
+    std::fs::rename(&marker, &aside).unwrap();
+    let (code, log) = ended(&mut host.start()).await;
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("clear the store"), "{log}");
+    assert!(!marker.exists(), "{log}");
+
+    std::fs::rename(&aside, &marker).unwrap();
+    let child = host.start();
+    connect(&host.socket, &child).await;
+    assert_eq!(stop(child).await.0, Some(0));
 }
 
 /// Below the reserved floor the node serves, installs nothing and says so in its metrics.

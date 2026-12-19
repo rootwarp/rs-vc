@@ -100,12 +100,12 @@ use crate::{column_network, column_schedule, column_topic, column_transform, E};
 use cl_chain::canon::{CanonicalChain, ChainView, Root};
 use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
 use cl_chain::probe::ingest::{MAX_LINK_WALK, PENDING_LINK_SLOTS};
-use cl_chain::probe::service::{stamp_from_anchor, Anchor};
 use cl_chain::probe::{
     ApiError, BlockApi, Checkpoint, ColumnContract, ColumnIngest, ColumnMetrics, Drop,
     GossipColumn, Header, IngestLimits, QueueMetrics, RefLimits, RefView, ReferenceApi,
 };
 use cl_chain::reqresp::{ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock};
+use cl_chain::store_dir::{stamp_from_anchor, Anchor};
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
 use cl_chain_columns::{BlockLink, ColumnWriter, WriterOptions, MIN_MAX_SIZE};
 use consensus_types::das::compute_subnet_for_data_column_sidecar;

@@ -15,7 +15,8 @@ use cl_chain::persist::budget::{
     FsSpace, FsStats, Statvfs, GIB, MIB,
 };
 use cl_chain::persist::budget::{Branch, Budget, Caps, Decision, Kind, Usage, KINDS};
-use cl_chain::probe::service::{CHAIN_METHODS, CHAIN_SERVICE};
+use cl_chain::probe::service::CHAIN_METHODS;
+use cl_chain::service::CHAIN_SERVICE;
 use cl_chain::service::{settings, ChainSettings, SettingsError};
 use cl_chain_columns::{
     BlockLink, BlockRoot, Column, ColumnReader, ColumnWriter, Error, WriterOptions, MIN_MAX_SIZE,

@@ -41,32 +41,31 @@ use crate::gossip::subscriptions::WatchSubscriptions;
 use crate::persist::budget::{Budget, BudgetMetrics, DiskBudget};
 use crate::probe::{
     ApiError, BeaconApi, BlockApi, ColumnContract, ColumnIngest, ColumnMetrics, GossipColumn,
-    HeadFollow, IngestLimits, QueueMetrics, RefLimits, RefView, ReferenceApi, Root, ServedColumns,
+    HeadFollow, IngestLimits, QueueMetrics, RefLimits, RefView, ReferenceApi, ServedColumns,
     StatusProvider, DEFAULT_API_TIMEOUT,
 };
 use crate::reqresp::{
     BlockStore, ChainStatus, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ServeClock,
     WallClock,
 };
-use crate::verify::client::{KzgClient, KzgVerifier};
+use crate::store_dir::claim_node_id;
+use crate::verify::client::KzgVerifier;
 use crate::{finalized_index, ChainStub};
 use cl_chain_columns::{ColumnReader, ColumnWriter, WriterOptions};
 use consensus_types::caps::NetworkCaps;
 use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::primitives::U256;
-use consensus_types::{forked, EthSpec, ForkSchedule};
+use consensus_types::{forked, EthSpec};
 use ethswarm_proto::chain as pb;
-use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::stub::StubStream;
 use ipc::Link;
 use network_config::Epoch;
 use pb::gossip_service_server::{GossipService, GossipServiceServer};
 use prometheus_client::registry::Registry;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use store_schema::{blocks, stamp::Stamp, txn::RwTxn};
 use tokio::sync::watch;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Routes;
@@ -82,17 +81,13 @@ pub use crate::gossip::subscriptions::{
 pub use crate::network::{
     chain_link, chain_link_on, system_ms, ChainNetwork as ProbeNetwork, WallMs, API_VERSION,
 };
+pub use crate::service::{BLOCKS_BY_ROOT, CHAIN_SERVICE, P2P_CALLER};
+pub use crate::store_dir::{open_store_dir, stamp_from_anchor, Anchor, OpenError, NODE_ID_FILE};
+pub use crate::verify::link::{
+    check_verify_socket_dir, connect_verify, error_chain, is_not_ready, verify_client,
+    verify_dir_state, VerifyDirError, DEFAULT_VERIFY_TIMEOUT, VERIFY_SOCKET_WAIT,
+};
 pub use validate::{ColumnHandOff, GossipColumnBytes, HandOff, MAX_BATCH_MESSAGES};
-
-/// The service that serves `ethswarm.chain.v1`, and its socket directory's name.
-pub const CHAIN_SERVICE: &str = "cl-chain";
-
-/// The one caller of cl-chain's socket: cl-p2p.
-pub const P2P_CALLER: &str = "cl-p2p";
-
-/// The blocks above cl-store's finalized slot by root: the one method of [`CHAIN_METHODS`] that
-/// a probe config may leave out (`crate::service`).
-pub const BLOCKS_BY_ROOT: &str = "/ethswarm.chain.v1.ReqRespService/BlocksByRoot";
 
 /// The `ethswarm.chain.v1` methods that cl-p2p calls, and only those: our Status, the blocks
 /// above cl-store's finalized slot by range and by root, the custody columns by range and by
@@ -107,29 +102,9 @@ pub const CHAIN_METHODS: [&str; 7] = [
     "/ethswarm.chain.v1.GossipService/Validate",
 ];
 
-/// The file in the store's directory that holds the node ID the store's custody follows: written
-/// on the store's first open (mode 0600), compared on every open after it.
-pub const NODE_ID_FILE: &str = "node-id";
-
-/// How long cl-verify may take for one column's cells \[est\].
-pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long cl-chain waits for cl-verify's socket to accept a connection \[est\]: a cl-verify
-/// started a moment before loads its trusted setup before it binds.
-pub const VERIFY_SOCKET_WAIT: Duration = Duration::from_secs(30);
-
 /// How long a reference sample is reused for our Status \[est\]: every Status that goes out
 /// reads the store again, the reference API at most every 2 s.
 pub const STATUS_SAMPLE_REUSE: Duration = Duration::from_secs(2);
-
-/// cl-chain's side of the verify.v1 link on `channel`: a KZG client that opens each stream
-/// with the network hello at the time of the stream open ([`KzgClient::network`]). That hello
-/// equals the one that cl-verify sends for `--network-dir` of the same network, apart from
-/// `build`, before and after each fork or BPO digest change.
-#[must_use]
-pub fn verify_client(net: &ProbeNetwork, channel: tonic::transport::Channel) -> KzgClient {
-    KzgClient::network(VerifyServiceClient::new(channel), Arc::clone(net.hello()))
-}
 
 /// cl-chain's method ACL: [`CHAIN_METHODS`] to [`P2P_CALLER`] at `caller_uid`, nothing else.
 ///
@@ -145,189 +120,6 @@ pub fn chain_acl(caller_uid: u32) -> Result<MethodAcl, String> {
             .collect(),
     };
     MethodAcl::from_tables(CHAIN_SERVICE, &tables).map_err(|e| e.to_string())
-}
-
-/// Refuses a verify socket whose directory other users could change, or the way to it
-/// ([`ipc::uds::open_closed_dir`], as for the socket root and the store's parent): walked from
-/// `/` without following a symlink, it and every directory above it must be owned by `uid`
-/// (cl-verify's user) or root, and not group or world writable unless sticky. The directory
-/// itself must be writable only by its owner, also when it is sticky, as the socket root.
-/// Otherwise another user could put a socket of their own in its place. The connector refuses a
-/// server of another user anyway, so such a socket could only stop the run. A relative
-/// `socket` is taken from the working directory.
-///
-/// # Errors
-///
-/// The directory is not closed, cannot be opened, or `socket` names no file in it.
-pub fn check_verify_socket_dir(socket: &Path, uid: u32) -> Result<(), String> {
-    verify_dir_state(socket, uid).map_err(|e| e.to_string())
-}
-
-/// What [`verify_dir_state`] found wrong with the directory of cl-verify's socket.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum VerifyDirError {
-    /// The directory, or one above it, is not there (a typed `NotFound`): after a reboot, or
-    /// after systemd removed cl-verify's runtime directory at its stop. A wait can fix it.
-    #[error("{0}")]
-    Missing(String),
-    /// The directory is there and closed to others, but owned by neither cl-verify's user nor
-    /// root: systemd makes it, then gives it to its user, so a wait can fix it.
-    #[error("{0}")]
-    Owner(String),
-    /// The directory, or one above it, is open to other users, or cannot be read: no wait fixes
-    /// it.
-    #[error("{0}")]
-    Refused(String),
-}
-
-/// [`check_verify_socket_dir`], with what it found wrong told apart ([`VerifyDirError`]).
-///
-/// # Errors
-///
-/// [`VerifyDirError`].
-pub fn verify_dir_state(socket: &Path, uid: u32) -> Result<(), VerifyDirError> {
-    use std::os::unix::fs::MetadataExt;
-    let shown = socket.display();
-    let path = std::env::current_dir()
-        .map_err(|e| {
-            VerifyDirError::Refused(format!("verify socket {shown}: the working directory: {e}"))
-        })?
-        .join(socket);
-    let (Some(dir), Some(_)) = (path.parent(), path.file_name()) else {
-        return Err(VerifyDirError::Refused(format!(
-            "verify socket {shown} names no file"
-        )));
-    };
-    let fd = match ipc::uds::open_closed_dir(dir, uid) {
-        Ok(fd) => fd,
-        Err(e) => {
-            let shown = format!("verify socket directory {e}");
-            return Err(match &e {
-                ipc::uds::BindError::Io { source, .. }
-                    if source.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    VerifyDirError::Missing(shown)
-                }
-                // The directory itself, closed to others, of another user than cl-verify's.
-                ipc::uds::BindError::Insecure { path, .. }
-                    if path.as_path() == dir
-                        && std::fs::symlink_metadata(dir).is_ok_and(|m| {
-                            m.is_dir() && m.uid() != uid && m.uid() != 0 && m.mode() & 0o022 == 0
-                        }) =>
-                {
-                    VerifyDirError::Owner(shown)
-                }
-                _ => VerifyDirError::Refused(shown),
-            });
-        }
-    };
-    // The directory itself, as the socket root ([`ipc::uds::bind`]): writable only by its
-    // owner, sticky or not. In a sticky directory that others can write (`/tmp`), another
-    // user could create the socket name first.
-    let meta = std::fs::File::from(fd).metadata().map_err(|e| {
-        VerifyDirError::Refused(format!("verify socket directory {}: {e}", dir.display()))
-    })?;
-    let mode = meta.mode() & 0o7777;
-    if mode & 0o022 != 0 {
-        return Err(VerifyDirError::Refused(format!(
-            "verify socket directory {} must be writable only by its owner (mode {mode:o})",
-            dir.display()
-        )));
-    }
-    Ok(())
-}
-
-/// A channel to cl-verify at `path`, which must run as `uid` ([`ipc::uds::connect_path`]). While
-/// the socket is not there yet or refuses connections ([`is_not_ready`]), the connection is
-/// tried again every 200 ms until `wait` is over, and the wait is logged once. Any other error
-/// (a server of another user included) is returned at once.
-///
-/// # Errors
-///
-/// The last connection error. [`error_chain`] shows it with its causes.
-pub async fn connect_verify(
-    path: &Path,
-    uid: u32,
-    wait: Duration,
-) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    ipc::uds::connect_path_waiting(path, uid, wait, || {
-        tracing::info!(
-            socket = %path.display(),
-            wait_ms = wait.as_millis() as u64,
-            retry_ms = ipc::uds::CONNECT_RETRY.as_millis() as u64,
-            "cl-verify is not accepting yet; trying again until the wait is over"
-        );
-    })
-    .await
-}
-
-pub use ipc::uds::is_not_ready;
-
-/// `err` and each error in its source chain, joined by `": "`. A tonic transport error alone
-/// shows only "transport error".
-#[must_use]
-pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut shown = err.to_string();
-    let mut next = err.source();
-    while let Some(e) = next {
-        shown.push_str(": ");
-        shown.push_str(&e.to_string());
-        next = e.source();
-    }
-    shown
-}
-
-/// Opens the column store's directory at `path`, mode 0700, for the user `uid`: created if it
-/// is not there, used again if it is (a restart). Its parent and every directory above it must
-/// be closed to other users ([`ipc::uds::open_closed_dir`]: owned by `uid` or root, not group
-/// or world writable unless sticky). An existing `path` must be a directory, not a symlink,
-/// owned by `uid`, that the group and others cannot write.
-///
-/// # Errors
-///
-/// The path is relative or names no directory, its parent is not closed, or `path` is not
-/// such a directory.
-pub fn open_store_dir(path: &Path, uid: u32) -> Result<(), String> {
-    open_own_dir("column store", path, 0o700, uid)
-}
-
-/// [`open_store_dir`] for the directory `what`, which gets `mode` whatever the umask is if it is not
-/// there yet. An existing one keeps its mode.
-pub(crate) fn open_own_dir(what: &str, path: &Path, mode: u32, uid: u32) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let shown = path.display();
-    if !path.is_absolute() {
-        return Err(format!("{what} {shown} must be an absolute path"));
-    }
-    let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else {
-        return Err(format!("{what} {shown} names no directory"));
-    };
-    ipc::uds::open_closed_dir(parent, uid).map_err(|e| format!("{what} parent {e}"))?;
-    let failed = |e: std::io::Error| format!("{what} {shown}: {e}");
-    match std::fs::DirBuilder::new().mode(mode).create(path) {
-        Ok(()) => {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-                .map_err(failed)?;
-            tracing::info!(path = %shown, "{what} created");
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(failed(e)),
-    }
-    let meta = std::fs::symlink_metadata(path).map_err(failed)?;
-    let mode = meta.mode() & 0o7777;
-    if !meta.is_dir() || meta.uid() != uid || mode & 0o022 != 0 {
-        return Err(format!(
-            "{what} {shown} must be a directory owned by UID {uid} that only it can \
-             write (found: {}, owner UID {}, mode {mode:04o})",
-            if meta.is_dir() {
-                "a directory"
-            } else {
-                "not a directory"
-            },
-            meta.uid()
-        ));
-    }
-    Ok(())
 }
 
 /// What [`ProbeService::open`] needs.
@@ -355,15 +147,6 @@ pub struct ProbePlan<V> {
     pub disk_budget: DiskBudget,
 }
 
-/// The block probe mode stamps a new store with: the reference's finalized block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Anchor {
-    /// The finalized checkpoint's root.
-    pub root: Root,
-    /// The SSZ of its signed block, as the reference serves it.
-    pub ssz: Vec<u8>,
-}
-
 /// The reference's finalized block as an [`Anchor`]: its finalized checkpoint, then that
 /// block's SSZ, each request under the API's timeout.
 ///
@@ -376,185 +159,8 @@ pub async fn fetch_anchor<A: ReferenceApi + BlockApi>(api: &A) -> Result<Anchor,
     Ok(Anchor { root, ssz })
 }
 
-/// The store's stamp ([`ColumnWriter::stamp_first`]): the one stored, or else the first, from
-/// `anchor`, as [`ProbeService::open`] stamps a new store before its first write. The anchor's
-/// block is stored, decoded by the fork of its slot under `schedule` (its root must be the
-/// anchor's), and named the stamp's head and finalized block: probe mode's head is its
-/// finalized block (its Status, [`crate::probe`]), at event 1 (it sends no head events).
-///
-/// # Errors
-///
-/// [`OpenError::NoAnchor`] for a new store and no anchor; [`OpenError::Failed`] if the
-/// anchor's block or the store failed. Nothing is written then.
-pub fn stamp_from_anchor<E: EthSpec>(
-    writer: &ColumnWriter,
-    schedule: &ForkSchedule,
-    anchor: Option<&Anchor>,
-) -> Result<Stamp, OpenError> {
-    writer.stamp_first(|txn| anchor_stamp::<E>(txn, schedule, anchor))
-}
-
-fn anchor_stamp<E: EthSpec>(
-    txn: &RwTxn<'_>,
-    schedule: &ForkSchedule,
-    anchor: Option<&Anchor>,
-) -> Result<Stamp, OpenError> {
-    let anchor = anchor.ok_or(OpenError::NoAnchor)?;
-    let (slot, root) = blocks::put::<E>(txn, schedule, &anchor.ssz)
-        .map_err(|e| format!("the anchor block: {e}"))?;
-    if root != anchor.root {
-        return Err(format!(
-            "the anchor block's root is 0x{}, not the finalized root 0x{}",
-            hex::encode(root),
-            hex::encode(anchor.root)
-        )
-        .into());
-    }
-    Ok(Stamp {
-        head_seq: 1,
-        head_root: root,
-        head_slot: slot,
-        finalized_root: root,
-        finalized_slot: slot,
-    })
-}
-
 /// The column store of cl-chain's probe mode.
 type Ingest<E, V> = ColumnIngest<BeaconApi, E, V, Arc<ColumnWriter>, NoEnr>;
-
-/// Why [`ProbeService::open`] failed.
-#[derive(Debug, thiserror::Error)]
-pub enum OpenError {
-    /// The store holds the custody of another node ID: its columns are another key's.
-    #[error(
-        "the column store {} is of node ID {stored}, not {configured}: the custody columns \
-         follow the node ID, so clear the store (remove the directory) to start with this one, \
-         or set node_id back",
-        dir.display()
-    )]
-    NodeIdChanged {
-        /// The store's directory.
-        dir: PathBuf,
-        /// The node ID the store was opened with first.
-        stored: String,
-        /// The node ID given now.
-        configured: String,
-    },
-    /// The store holds a custody record but no node-ID marker (a store of an older build): its
-    /// columns follow a node ID that nobody recorded.
-    #[error(
-        "the column store {} has a custody record but no {NODE_ID_FILE} (a store of an older \
-         build): its custody columns follow a node ID that nobody recorded, so clear the store \
-         (remove the directory) to start with node ID {configured}",
-        dir.display()
-    )]
-    NodeIdUnknown {
-        /// The store's directory.
-        dir: PathBuf,
-        /// The node ID given now.
-        configured: String,
-    },
-    /// The store is new, and there is no anchor to stamp it with ([`ProbePlan::anchor`]): the
-    /// reference did not give its finalized block. A restart may get it.
-    #[error("the column store is new and has no anchor to stamp it with: the reference's finalized block")]
-    NoAnchor,
-    /// Any other failure.
-    #[error("{0}")]
-    Failed(String),
-}
-
-impl From<String> for OpenError {
-    fn from(why: String) -> Self {
-        Self::Failed(why)
-    }
-}
-
-impl From<cl_chain_columns::Error> for OpenError {
-    fn from(e: cl_chain_columns::Error) -> Self {
-        Self::Failed(format!("column store: {e}"))
-    }
-}
-
-impl From<OpenError> for String {
-    fn from(e: OpenError) -> Self {
-        e.to_string()
-    }
-}
-
-/// `0x` and the 64 hex digits of `node_id`.
-fn node_id_text(node_id: U256) -> String {
-    format!("0x{}", hex::encode(node_id.to_be_bytes::<32>()))
-}
-
-/// Holds the store in `dir` to `node_id`: the first open writes it to [`NODE_ID_FILE`] (a
-/// temporary file, synced, renamed, then the directory synced; mode 0600); every later open
-/// reads it back (a regular file, the one looked at and not a symlink, at most 128 bytes) and
-/// refuses another node ID. A store with a custody record (`has_custody`) but no marker is of an
-/// older build and is refused too: nothing says whose custody it holds.
-pub(crate) fn claim_node_id(dir: &Path, node_id: U256, has_custody: bool) -> Result<(), OpenError> {
-    use std::io::{Read as _, Write as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let path = dir.join(NODE_ID_FILE);
-    let want = node_id_text(node_id);
-    let failed = |why: String| OpenError::Failed(format!("{}: {why}", path.display()));
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.file_type().is_file() => Err(failed("not a regular file".into())),
-        Ok(seen) => {
-            use std::os::unix::fs::MetadataExt as _;
-            let file = std::fs::File::open(&path).map_err(|e| failed(e.to_string()))?;
-            // The file opened is the regular file looked at, not one put in its place since.
-            let opened = file.metadata().map_err(|e| failed(e.to_string()))?;
-            if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
-                return Err(failed("replaced while it was opened".into()));
-            }
-            let mut text = String::new();
-            file.take(128)
-                .read_to_string(&mut text)
-                .map_err(|e| failed(e.to_string()))?;
-            let stored = text.trim();
-            let parsed = stored
-                .strip_prefix("0x")
-                .and_then(|h| hex::decode(h).ok())
-                .filter(|b| b.len() == 32);
-            if parsed.is_none() {
-                return Err(failed("not a node ID".into()));
-            }
-            if stored != want {
-                return Err(OpenError::NodeIdChanged {
-                    dir: dir.to_owned(),
-                    stored: stored.to_owned(),
-                    configured: want,
-                });
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && has_custody => {
-            Err(OpenError::NodeIdUnknown {
-                dir: dir.to_owned(),
-                configured: want,
-            })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let tmp = dir.join(format!("{NODE_ID_FILE}.tmp"));
-            let _ = std::fs::remove_file(&tmp);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| failed(e.to_string()))?;
-            // The rename is durable only once the directory is synced too.
-            file.write_all(format!("{want}\n").as_bytes())
-                .and_then(|()| file.sync_all())
-                .and_then(|()| std::fs::rename(&tmp, &path))
-                .and_then(|()| std::fs::File::open(dir)?.sync_all())
-                .map_err(|e| failed(e.to_string()))?;
-            tracing::info!(node_id = %want, store = %dir.display(), "the column store is this node ID's");
-            Ok(())
-        }
-        Err(e) => Err(failed(e.to_string())),
-    }
-}
 
 /// cl-chain in probe mode (see the module docs).
 pub struct ProbeService<E: EthSpec, V> {

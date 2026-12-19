@@ -56,8 +56,8 @@ use crate::da::sampling::sampling_columns;
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
 use crate::persist::durable::PayloadStatus;
-use crate::probe::service::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor};
 use crate::reqresp::{ColumnServer, ServeClock, ServedColumns, WallClock};
+use crate::store_dir::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor};
 use crate::verify::client::KzgClient;
 use cl_chain_columns::{
     BlockRoot, ColumnWriter, CustodyRecord, Error as ColumnError, WriterOptions,
