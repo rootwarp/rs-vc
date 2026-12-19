@@ -2,10 +2,13 @@
 
 mod common;
 
-use common::{fulu_block, fulu_state, gloas_block, gloas_state};
+use common::{fulu_block, fulu_state, gloas_block, gloas_execution_payload, gloas_state, root};
 use consensus_types::codec::DecodeError;
-use consensus_types::forked::{BeaconState, SignedBeaconBlock};
-use consensus_types::{EthSpec, ForkName, Mainnet, Minimal};
+use consensus_types::common::{AttestationData, Checkpoint, SingleAttestation};
+use consensus_types::forked::{BeaconState, SignedAggregateAndProof, SignedBeaconBlock};
+use consensus_types::gloas::{PayloadAttestationMessage, SignedExecutionPayloadEnvelope};
+use consensus_types::primitives::Slot;
+use consensus_types::{fulu, gloas, EthSpec, ForkName, Mainnet, Minimal};
 use network_config::{ChainConfig, ForkSchedule, Network};
 use ssz::Encode;
 use tree_hash::TreeHash;
@@ -134,4 +137,93 @@ fn explicit_fork_decode_checks_the_cap() {
         SignedBeaconBlock::<Minimal>::from_ssz_bytes_for_fork(&oversized, ForkName::Gloas),
         Err(DecodeError::TooLarge { .. })
     ));
+}
+
+/// `peek` reads `slot` from the first `end` bytes of `ssz`, and refuses one byte less.
+#[track_caller]
+fn peeks(peek: impl Fn(&[u8]) -> Result<Slot, DecodeError>, ssz: &[u8], slot: Slot, end: usize) {
+    assert_eq!(peek(ssz), Ok(slot));
+    assert_eq!(peek(&ssz[..end]), Ok(slot));
+    let short = ssz::DecodeError::InvalidByteLength { len: end - 1, expected: end };
+    assert_eq!(peek(&ssz[..end - 1]), Err(DecodeError::Ssz(short)));
+}
+
+/// The slot of each gossip object that has one, from its fixed place. No other integer of the
+/// fixtures has the value of the slot.
+#[test]
+fn the_slot_of_a_gossip_object_is_read_without_a_decode() {
+    const SLOT: Slot = 0x0102_0304_0506_0708;
+    let data = AttestationData {
+        slot: SLOT,
+        index: 1,
+        beacon_block_root: root(2),
+        source: Checkpoint { epoch: 3, root: root(4) },
+        target: Checkpoint { epoch: 5, root: root(6) },
+    };
+    let fulu = fulu::SignedAggregateAndProof::<Minimal> {
+        message: fulu::AggregateAndProof {
+            aggregator_index: 7,
+            aggregate: fulu::Attestation {
+                aggregation_bits: ssz::BitList::with_capacity(9).unwrap(),
+                data: data.clone(),
+                signature: [8; 96],
+                committee_bits: Default::default(),
+            },
+            selection_proof: [9; 96],
+        },
+        signature: [10; 96],
+    };
+    let gloas = gloas::SignedAggregateAndProof::<Minimal> {
+        message: gloas::AggregateAndProof {
+            aggregator_index: 7,
+            aggregate: gloas::Attestation {
+                aggregation_bits: ssz::ProgressiveBitList::with_capacity(9),
+                data: data.clone(),
+                signature: [8; 96],
+                committee_bits: Default::default(),
+            },
+            selection_proof: [9; 96],
+        },
+        signature: [10; 96],
+    };
+    let aggregate = SignedAggregateAndProof::<Minimal>::peek_slot;
+    peeks(aggregate, &fulu.as_ssz_bytes(), SLOT, 220);
+    peeks(aggregate, &gloas.as_ssz_bytes(), SLOT, 220);
+
+    let single =
+        SingleAttestation { committee_index: 1, attester_index: 2, data, signature: [3; 96] };
+    peeks(SingleAttestation::peek_slot, &single.as_ssz_bytes(), SLOT, 24);
+
+    let message = PayloadAttestationMessage {
+        validator_index: 1,
+        data: gloas::PayloadAttestationData {
+            beacon_block_root: root(2),
+            slot: SLOT,
+            payload_present: true,
+            blob_data_available: true,
+        },
+        signature: [3; 96],
+    };
+    peeks(PayloadAttestationMessage::peek_slot, &message.as_ssz_bytes(), SLOT, 48);
+
+    let mut payload = gloas_execution_payload::<Minimal>();
+    payload.slot_number = SLOT;
+    let envelope = SignedExecutionPayloadEnvelope::<Minimal> {
+        message: gloas::ExecutionPayloadEnvelope {
+            payload,
+            execution_requests: gloas::ExecutionRequests {
+                deposits: Default::default(),
+                withdrawals: Default::default(),
+                consolidations: Default::default(),
+                builder_deposits: Default::default(),
+                builder_exits: Default::default(),
+            },
+            builder_index: 1,
+            beacon_block_root: root(2),
+            parent_beacon_block_root: root(3),
+        },
+        signature: [4; 96],
+    };
+    let peek = SignedExecutionPayloadEnvelope::<Minimal>::peek_slot;
+    peeks(peek, &envelope.as_ssz_bytes(), SLOT, 720);
 }

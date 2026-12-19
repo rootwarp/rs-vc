@@ -11,7 +11,8 @@
 # Build: fuzz/build-m2a.sh. Gates: fuzz/run-m2a-gate.sh (the m2a-session decoders),
 # fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
 # column sidecar and the two column requests) and fuzz/run-gate2b.sh (cl-chain's column
-# handlers). Seeds: fuzz/gen-seeds.sh.
+# handlers), and fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic).
+# Seeds: fuzz/gen-seeds.sh.
 # Lock: fuzz/regen-lock.sh.
 [package]
 name = "ethswarm-fuzz"
@@ -200,6 +201,62 @@ bench = false
 [[bin]]
 name = "column_contract"
 path = "fuzz_targets/column_contract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_execution_payload"
+path = "fuzz_targets/prefilter_execution_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_payload_attestation_message"
+path = "fuzz_targets/prefilter_payload_attestation_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_beacon_aggregate_and_proof"
+path = "fuzz_targets/prefilter_beacon_aggregate_and_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_beacon_attestation"
+path = "fuzz_targets/prefilter_beacon_attestation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_data_column_sidecar"
+path = "fuzz_targets/prefilter_data_column_sidecar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_voluntary_exit"
+path = "fuzz_targets/prefilter_voluntary_exit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_proposer_slashing"
+path = "fuzz_targets/prefilter_proposer_slashing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prefilter_attester_slashing"
+path = "fuzz_targets/prefilter_attester_slashing.rs"
 test = false
 doc = false
 bench = false

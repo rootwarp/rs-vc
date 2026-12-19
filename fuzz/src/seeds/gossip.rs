@@ -1,5 +1,6 @@
 //! The gossip seeds (`gossip_transform`, `message_id`, `prefilter_beacon_block`):
-//! `[topic length][topic][data]`.
+//! `[topic length][topic][data]`, and those of the one-topic prefilter targets
+//! (`PREFILTER_TOPICS`): `[selector][data or SSZ]`.
 //!
 //! Valid messages on every topic kind (the testkit blocks under each digest of the Sepolia
 //! schedule and, for `gossip_transform`, the vector blocks on the Gloas `beacon_block`; a message
@@ -13,7 +14,7 @@
 
 use super::{Seed, VectorBlock, OVER_4GIB, VECTOR_PREFIX};
 use crate::gossip::{gossip_digests, gossip_first_slot, topic_caps};
-use crate::{message_input, E};
+use crate::{message_input, prefilter_message, E, PREFILTER_TOPICS, SSZ_BIT};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::common::{AttestationData, Checkpoint};
 use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
@@ -45,7 +46,7 @@ fn topic(digest: [u8; 4], kind: GossipKind) -> String {
 }
 
 /// Every gossip seed: the shared ones for `gossip_transform` and `message_id`, the vector blocks
-/// for `gossip_transform` only, and the ones of `prefilter_beacon_block`.
+/// for `gossip_transform` only, and the ones of the `prefilter_*` targets.
 pub fn all(seeds: &mut Vec<Seed>, vector_blocks: &[VectorBlock]) {
     let shared = messages();
     for target in ["gossip_transform", "message_id"] {
@@ -64,6 +65,18 @@ pub fn all(seeds: &mut Vec<Seed>, vector_blocks: &[VectorBlock]) {
         name,
         bytes,
     }));
+    for target in PREFILTER_TOPICS {
+        seeds.extend(
+            prefilter_topic_seeds(target)
+                .into_iter()
+                .map(|(name, bytes)| Seed {
+                    target,
+                    slow: false,
+                    name,
+                    bytes,
+                }),
+        );
+    }
     let block = topic(digest(3), GossipKind::BeaconBlock);
     for vector in vector_blocks {
         seeds.push(Seed {
@@ -149,6 +162,92 @@ fn prefilter_seeds() -> Vec<(String, Vec<u8>)> {
                 format!("{name}-{shape}"),
                 message_input(&text, &compress(ssz)),
             ));
+        }
+    }
+    out
+}
+
+/// The SSZ of a message of the one-topic `target` at `slot`, in the shape of the `n`th digest. An
+/// exit and a slashing have no slot.
+fn prefilter_object(target: &str, n: usize, slot: u64) -> Vec<u8> {
+    match target {
+        "prefilter_execution_payload" => {
+            testkit::gloas_envelope::<E>(slot, vec![vec![1, 2], Vec::new()]).as_ssz_bytes()
+        }
+        "prefilter_payload_attestation_message" => {
+            testkit::payload_attestation_message(slot).as_ssz_bytes()
+        }
+        "prefilter_beacon_aggregate_and_proof" if n < 3 => {
+            testkit::fulu_aggregate::<E>(slot).as_ssz_bytes()
+        }
+        "prefilter_beacon_aggregate_and_proof" => {
+            testkit::gloas_aggregate::<E>(slot).as_ssz_bytes()
+        }
+        "prefilter_beacon_attestation" => testkit::single_attestation(slot).as_ssz_bytes(),
+        "prefilter_data_column_sidecar" if n < 3 => {
+            testkit::fulu_sidecar::<E>(slot, 5).as_ssz_bytes()
+        }
+        "prefilter_data_column_sidecar" => testkit::gloas_sidecar::<E>(slot, 5).as_ssz_bytes(),
+        "prefilter_voluntary_exit" => vec![1; 112],
+        "prefilter_proposer_slashing" => vec![1; 416],
+        "prefilter_attester_slashing" => attester_slashing(),
+        other => panic!("{other} is not a one-topic target"),
+    }
+}
+
+/// The seeds of a one-topic `target`: a message at the first slot of each digest that has the
+/// topic, one of them also as SSZ, then one message for each check that can refuse it.
+fn prefilter_topic_seeds(target: &str) -> Vec<(String, Vec<u8>)> {
+    let object = |n, slot| prefilter_object(target, n, slot);
+    let input = |selector: u8, body: &[u8]| [&[selector][..], body].concat();
+    let (text, _) = prefilter_message(target, &[3]).expect("a one-topic target");
+    let kind = GossipTopic::parse(&text).expect("its topic").kind;
+    let caps = topic_caps();
+    let cap = caps.cap_at(digest(3), kind).expect("a Gloas topic");
+    let first = gossip_first_slot(3);
+    let valid = object(3, first);
+    let mut out: Vec<(String, Vec<u8>)> = (0..4)
+        .filter(|n| caps.cap_at(digest(*n), kind).is_some())
+        .map(|n| {
+            let data = compress(&object(n, gossip_first_slot(n)));
+            (format!("valid-digest-{n}"), input(n as u8, &data))
+        })
+        .collect();
+    // Only the header of a bomb is read, so the body is cut.
+    let mut over = compress(&vec![0; cap + 1]);
+    over.truncate(1 << 12);
+    for (name, data) in [
+        ("declares-over-cap", declaring(cap as u64 + 1)),
+        ("declares-4gib", declaring(u64::from(u32::MAX))),
+        ("snappy-bomb-over-cap", over),
+        ("snappy-bomb", compress(&vec![0; cap.min(BOMB_LEN)])),
+        ("not-snappy", vec![0x05, 0xff]),
+        ("empty", Vec::new()),
+    ] {
+        out.push((name.to_owned(), input(3, &data)));
+    }
+    for (name, ssz) in [
+        ("valid-ssz", valid.clone()),
+        // Without both bytes of its aggregation bits, an aggregate has no delimiter bit.
+        ("truncated", valid[..valid.len() - 2].to_vec()),
+        ("trailing-byte", [&valid[..], &[0]].concat()),
+        ("short-ssz", valid[..7].to_vec()),
+    ] {
+        // A message of a fixed size has its size as the cap: a byte more is over it.
+        if ssz.len() > cap {
+            continue;
+        }
+        out.push((name.to_owned(), input(3 | SSZ_BIT, &ssz)));
+    }
+    if caps.cap_at(digest(2), kind).is_none() {
+        out.push(("fulu-digest".to_owned(), input(2 | SSZ_BIT, &valid)));
+    }
+    if object(3, 0) != valid {
+        for (name, slot) in [
+            ("slot-before-the-digest", first - 1),
+            ("slot-past-the-clock", u64::MAX),
+        ] {
+            out.push((name.to_owned(), input(3 | SSZ_BIT, &object(3, slot))));
         }
     }
     out

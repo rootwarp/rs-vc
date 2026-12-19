@@ -6,15 +6,18 @@
 # (fuzz/run-gate2a.sh) gate 2a: the three column targets of GATE2A_TARGETS into
 # fuzz/artifacts/gate2a.json, which fuzz/check-gate2a.sh verifies, and with --gate gate2b
 # (fuzz/run-gate2b.sh) gate 2b: the column handler target of GATE2B_TARGETS into
-# fuzz/artifacts/gate2b.json, which fuzz/check-gate2b.sh verifies. Everything below holds for
+# fuzz/artifacts/gate2b.json, which fuzz/check-gate2b.sh verifies. With --gate prefilter
+# (fuzz/run-prefilter-gate.sh) it runs the nine gossip prefilter targets of PREFILTER_TARGETS into
+# fuzz/artifacts/prefilter-gate.json, which fuzz/check-prefilter-gate.sh verifies. Everything below holds for
 # every gate; the target lists, keys, file names and work directories are gate_select's.
 #
 # Builds with fuzz/build-m2a.sh, then runs every target (in parallel unless --sequential) as
 #   cargo fuzz run -O -a <target> <work corpus> fuzz/corpus/<target> -- \
 #     -max_total_time=<seconds> -rss_limit_mb=2048 -malloc_limit_mb=128 -timeout=10 \
-#     -max_len=<m2a_max_len: 2 MiB for blocks_by_range_resp and the gossip targets, 1 MiB for
-#     rpc_chunk and data_column_sidecar, 256 KiB for columns_by_root_req and column_contract,
-#     4096 B otherwise>
+#     -max_len=<m2a_max_len: 2 MiB for blocks_by_range_resp, the gossip targets and the prefilter
+#     targets of the large topics, 1 MiB for rpc_chunk and data_column_sidecar, 256 KiB for
+#     columns_by_root_req and column_contract, 64 KiB for the prefilter targets of an aggregate and
+#     a column, 4096 B otherwise>
 #     -print_final_stats=1
 # The limits, -max_len and the build flags are the policy in fuzz/m2a-common.sh, which explains
 # each value; fuzz/check-m2a-gate.sh refuses a file with any other. A seed longer than its
@@ -35,7 +38,7 @@
 # with .log) keeps libFuzzer's seed-corpus and final stats lines and any error report; each
 # run's full output is in run.log beside the target's work corpus.
 #
-# Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b] [--seconds N] [--out FILE] [--log FILE]
+# Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] [--seconds N] [--out FILE] [--log FILE]
 #                             [--sequential] [--allow-dirty]
 #   --gate NAME    the gate to run (default m2a; fuzz/run-gate1.sh passes gate1,
 #                  fuzz/run-gate2a.sh gate2a, fuzz/run-gate2b.sh gate2b)
@@ -62,7 +65,7 @@ set -euo pipefail
 . "$(dirname "$0")/m2a-common.sh"
 
 usage() {
-  echo "Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b] [--seconds N] [--out FILE] [--log FILE] [--sequential] [--allow-dirty]"
+  echo "Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter] [--seconds N] [--out FILE] [--log FILE] [--sequential] [--allow-dirty]"
   exit 2
 }
 
@@ -84,7 +87,7 @@ while (($#)); do
   esac
 done
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --seconds wants a positive integer"; usage; }
-gate_select "${gate:-m2a}" || { echo "ERROR: --gate wants m2a, gate1, gate2a or gate2b, not '$gate'"; usage; }
+gate_select "${gate:-m2a}" || { echo "ERROR: --gate wants prefilter, m2a, gate1, gate2a or gate2b, not '$gate'"; usage; }
 [[ -n $out ]] || out="$fuzz_dir/artifacts/$GATE_FILE"
 
 m2a_require_clean_env

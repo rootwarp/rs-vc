@@ -1,5 +1,5 @@
-# Nightly fuzz gates. Gate 1, gate 2a, and gate 2b each fuzz for an hour per
-# target. Also runnable by hand via workflow_dispatch. A push to fuzz-gate/**
+# Nightly fuzz gates. Gate 1, gate 2a, gate 2b, and the prefilter gate each fuzz
+# for an hour per target. Also runnable by hand via workflow_dispatch. A push to fuzz-gate/**
 # runs the same jobs: workflow_dispatch reads this file from the default branch,
 # and a push reads it from the pushed branch.
 name: fuzz nightly
@@ -129,6 +129,44 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-gate2b-${{ github.sha }}
+          path: fuzz/artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+  fuzz-prefilter:
+    # fuzz/run-prefilter-gate.sh: the gossip prefilter, one target for each
+    # subscribed topic. Each target runs 3600 s. fuzz/check-prefilter-gate.sh
+    # must accept the gate file, which is the fuzz report.
+    name: fuzz prefilter gate, nine gossip topics x 1 h
+    runs-on: ubuntu-24.04
+    # Each `cargo fuzz run` builds cl-p2p again, one target after the other.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned nightly (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup toolchain install && rustc --version
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+      - name: Install cargo-fuzz (pinned)
+        working-directory: fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: fuzz/Cargo.lock resolves every shared crate exactly as Cargo.lock does
+        run: bash scripts/check-fuzz-lock.sh
+      - name: Run the prefilter gate (3600 s per target)
+        run: bash fuzz/run-prefilter-gate.sh
+      - name: The gate file passes the checker
+        run: bash fuzz/check-prefilter-gate.sh fuzz/artifacts/prefilter-gate.json
+      - name: Gate file and log
+        if: always()
+        run: cat fuzz/artifacts/prefilter-gate.json fuzz/artifacts/prefilter-gate.log
+      - name: Keep the gate file, its log and any crash inputs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-prefilter-${{ github.sha }}
           path: fuzz/artifacts/
           if-no-files-found: error
           retention-days: 30

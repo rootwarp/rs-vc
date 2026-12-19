@@ -6,7 +6,8 @@ use cl_p2p::rpc::codec::{read_response_chunks, ReadError, MAX_RESPONSE_BYTES};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
-    contexts, gossip_digests, gossip_prefilter, split_message, structured_record, topic_caps, E,
+    contexts, gossip_digests, gossip_prefilter, prefilter_message, split_message,
+    structured_record, topic_caps, E, PREFILTER_TOPICS,
 };
 use futures::executor::block_on;
 use futures::io::Cursor;
@@ -708,6 +709,96 @@ fn prefilter_beacon_block_seeds() {
     for (name, expect) in refused {
         let verdict = got(name).expect_err(name);
         assert!(expect(&verdict), "{name}: {verdict:?}");
+    }
+}
+
+/// Each seed of the one-topic targets stops at the check it is named for, at the last millisecond
+/// of the clock. The valid ones pass under each digest that has the topic.
+#[test]
+fn prefilter_topic_seeds() {
+    let slotless = [
+        "prefilter_voluntary_exit",
+        "prefilter_proposer_slashing",
+        "prefilter_attester_slashing",
+    ];
+    let gloas_only = [
+        "prefilter_execution_payload",
+        "prefilter_payload_attestation_message",
+    ];
+    for target in PREFILTER_TOPICS {
+        let got = |name: &str| {
+            let (topic, data) = prefilter_message(target, &seed(target, name)).expect(name);
+            gossip_prefilter().prefilter(&topic, &data, u64::MAX)
+        };
+        let first = if gloas_only.contains(&target) { 3 } else { 0 };
+        for n in first..4 {
+            let name = format!("valid-digest-{n}");
+            assert!(got(&name).is_ok(), "{target}/{name}: {:?}", got(&name));
+        }
+        assert_eq!(got("valid-ssz"), got("valid-digest-3"), "{target}");
+        for name in ["declares-over-cap", "declares-4gib", "snappy-bomb-over-cap"] {
+            let verdict = got(name);
+            let Err(PreVerdict::Reject(PreReject::Data(e))) = &verdict else {
+                panic!("{target}/{name}: {verdict:?}");
+            };
+            assert!(
+                matches!(e, TransformError::DeclaredTooLarge { .. }),
+                "{target}/{name}: {e}"
+            );
+        }
+        // Zeros up to the cap decompress, and then get the result of their SSZ: an exit and a
+        // proposer slashing of zeros are valid, the first offset of an attester slashing and of a
+        // sidecar is not, and slot 0 is of no digest.
+        let verdict = got("snappy-bomb");
+        let after_snappy = match target {
+            "prefilter_voluntary_exit" => matches!(verdict, Ok(Decoded::VoluntaryExit(_))),
+            "prefilter_proposer_slashing" => matches!(verdict, Ok(Decoded::ProposerSlashing(_))),
+            "prefilter_attester_slashing" | "prefilter_data_column_sidecar" => {
+                matches!(verdict, Err(PreVerdict::Reject(PreReject::Payload(_))))
+            }
+            _ => verdict == Err(PreVerdict::Ignore(PreIgnore::OtherDigest { slot: 0 })),
+        };
+        assert!(after_snappy, "{target}/snappy-bomb: {verdict:?}");
+        for name in ["not-snappy", "empty"] {
+            let verdict = got(name);
+            let Err(PreVerdict::Reject(PreReject::Data(TransformError::Snappy(_)))) = verdict
+            else {
+                panic!("{target}/{name}: {verdict:?}");
+            };
+        }
+        let fixed_size = [
+            "prefilter_payload_attestation_message",
+            "prefilter_beacon_attestation",
+            "prefilter_voluntary_exit",
+            "prefilter_proposer_slashing",
+        ];
+        for name in ["truncated", "short-ssz", "trailing-byte"] {
+            if name == "trailing-byte" && fixed_size.contains(&target) {
+                continue;
+            }
+            let verdict = got(name);
+            let payload = matches!(verdict, Err(PreVerdict::Reject(PreReject::Payload(_))));
+            assert!(payload, "{target}/{name}: {verdict:?}");
+        }
+        if first == 3 {
+            let verdict = got("fulu-digest");
+            let topic = matches!(verdict, Err(PreVerdict::Ignore(PreIgnore::Topic(_))));
+            assert!(topic, "{target}/fulu-digest: {verdict:?}");
+        }
+        if slotless.contains(&target) {
+            continue;
+        }
+        let verdict = got("slot-before-the-digest");
+        let other = matches!(
+            verdict,
+            Err(PreVerdict::Ignore(PreIgnore::OtherDigest { .. }))
+        );
+        assert!(other, "{target}/slot-before-the-digest: {verdict:?}");
+        assert_eq!(
+            got("slot-past-the-clock"),
+            Err(PreVerdict::Ignore(PreIgnore::FutureSlot { slot: u64::MAX })),
+            "{target}"
+        );
     }
 }
 

@@ -43,6 +43,7 @@ PROTOC_JOBS = {
     ("fuzz-nightly.yml", "fuzz-gate1"),
     ("fuzz-nightly.yml", "fuzz-gate2a"),
     ("fuzz-nightly.yml", "fuzz-gate2b"),
+    ("fuzz-nightly.yml", "fuzz-prefilter"),
     ("mock-el.yml", "mock-el"),
 }
 

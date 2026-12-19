@@ -6,9 +6,10 @@
 use crate::rpc::codec::ContextTable;
 use crate::rpc::messages::{ForkDigest, MetaDataV3, StatusV2};
 use consensus_types::caps::NetworkCaps;
+use consensus_types::common::{AttestationData, Checkpoint, SingleAttestation};
 use consensus_types::primitives::{Address, BLSSignature, Root, Slot, B256, U256};
 use consensus_types::{fulu, gloas, EthSpec, ForkName};
-use ssz::BitVector;
+use ssz::{BitList, BitVector, ProgressiveBitList};
 use ssz_types::FixedVector;
 
 /// The fixture digest of the Fulu fork.
@@ -198,15 +199,131 @@ pub fn gloas_block<E: EthSpec>(slot: Slot) -> gloas::SignedBeaconBlock<E> {
                     signature: SIG,
                 },
                 payload_attestations: Default::default(),
-                parent_execution_requests: gloas::ExecutionRequests {
-                    deposits: Default::default(),
-                    withdrawals: Default::default(),
-                    consolidations: Default::default(),
-                    builder_deposits: Default::default(),
-                    builder_exits: Default::default(),
-                },
+                parent_execution_requests: empty_requests(),
             },
         },
         signature: SIG,
+    }
+}
+
+/// The data of a vote at `slot`.
+fn attestation_data(slot: Slot) -> AttestationData {
+    AttestationData {
+        slot,
+        index: 1,
+        beacon_block_root: root(0x50),
+        source: Checkpoint { epoch: 2, root: root(0x51) },
+        target: Checkpoint { epoch: 3, root: root(0x52) },
+    }
+}
+
+/// A `SingleAttestation` at `slot`.
+pub fn single_attestation(slot: Slot) -> SingleAttestation {
+    SingleAttestation {
+        committee_index: 4,
+        attester_index: 5,
+        data: attestation_data(slot),
+        signature: SIG,
+    }
+}
+
+/// A Fulu aggregate at `slot`, of a committee of 9 where the first member voted.
+pub fn fulu_aggregate<E: EthSpec>(slot: Slot) -> fulu::SignedAggregateAndProof<E> {
+    let mut aggregation_bits = BitList::with_capacity(9).expect("within the limit");
+    aggregation_bits.set(0, true).expect("in range");
+    fulu::SignedAggregateAndProof {
+        message: fulu::AggregateAndProof {
+            aggregator_index: 6,
+            aggregate: fulu::Attestation {
+                aggregation_bits,
+                data: attestation_data(slot),
+                signature: SIG,
+                committee_bits: BitVector::new(),
+            },
+            selection_proof: SIG,
+        },
+        signature: SIG,
+    }
+}
+
+/// A Gloas aggregate at `slot`, of a committee of 9 where the first member voted.
+pub fn gloas_aggregate<E: EthSpec>(slot: Slot) -> gloas::SignedAggregateAndProof<E> {
+    let mut aggregation_bits = ProgressiveBitList::with_capacity(9);
+    aggregation_bits.set(0, true).expect("in range");
+    gloas::SignedAggregateAndProof {
+        message: gloas::AggregateAndProof {
+            aggregator_index: 6,
+            aggregate: gloas::Attestation {
+                aggregation_bits,
+                data: attestation_data(slot),
+                signature: SIG,
+                committee_bits: BitVector::new(),
+            },
+            selection_proof: SIG,
+        },
+        signature: SIG,
+    }
+}
+
+/// A `PayloadAttestationMessage` at `slot`.
+pub fn payload_attestation_message(slot: Slot) -> gloas::PayloadAttestationMessage {
+    gloas::PayloadAttestationMessage {
+        validator_index: 7,
+        data: gloas::PayloadAttestationData {
+            beacon_block_root: root(0x53),
+            slot,
+            payload_present: true,
+            blob_data_available: false,
+        },
+        signature: SIG,
+    }
+}
+
+/// A `SignedExecutionPayloadEnvelope` at `slot` with `transactions`.
+pub fn gloas_envelope<E: EthSpec>(
+    slot: Slot,
+    transactions: Vec<Vec<u8>>,
+) -> gloas::SignedExecutionPayloadEnvelope<E> {
+    let transactions: Vec<_> =
+        transactions.into_iter().map(|t| t.try_into().expect("no type bound")).collect();
+    gloas::SignedExecutionPayloadEnvelope {
+        message: gloas::ExecutionPayloadEnvelope {
+            payload: gloas::ExecutionPayload {
+                parent_hash: root(7),
+                fee_recipient: Address::repeat_byte(8),
+                state_root: root(9),
+                receipts_root: root(10),
+                logs_bloom: FixedVector::default(),
+                prev_randao: root(11),
+                block_number: 12,
+                gas_limit: 13,
+                gas_used: 14,
+                timestamp: 15,
+                extra_data: Default::default(),
+                base_fee_per_gas: U256::from(16),
+                block_hash: root(17),
+                transactions: transactions.try_into().expect("no type bound"),
+                withdrawals: Default::default(),
+                blob_gas_used: 18,
+                excess_blob_gas: 19,
+                block_access_list: vec![0xc0].try_into().expect("no type bound"),
+                slot_number: slot,
+            },
+            execution_requests: empty_requests(),
+            builder_index: 20,
+            beacon_block_root: root(0x54),
+            parent_beacon_block_root: root(0x55),
+        },
+        signature: SIG,
+    }
+}
+
+fn empty_requests<E: EthSpec>() -> gloas::ExecutionRequests<E> {
+    gloas::ExecutionRequests {
+        deposits: Default::default(),
+        withdrawals: Default::default(),
+        consolidations: Default::default(),
+        builder_deposits: Default::default(),
+        builder_exits: Default::default(),
     }
 }

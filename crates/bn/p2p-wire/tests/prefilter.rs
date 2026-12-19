@@ -1,9 +1,8 @@
 //! The gossip prefilter on the pinned Sepolia schedule (Fulu, two BPO digests and Gloas).
 
-use consensus_types::caps::MAX_PAYLOAD_SIZE;
-use consensus_types::codec::DecodeError;
+use consensus_types::caps::{NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE};
+use consensus_types::codec::{decode_for, DecodeError};
 use consensus_types::common::{AttestationData, Checkpoint, SignedVoluntaryExit, VoluntaryExit};
-use consensus_types::forked::SignedBeaconBlock;
 use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
 use consensus_types::{EthSpec, ForkName, Mainnet};
 use network_config::digest::{compute_fork_digest, digest_schedule, DigestInputs};
@@ -22,9 +21,35 @@ type E = Mainnet;
 
 /// `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (`phase0/p2p-interface.md` L303).
 const DISPARITY_MS: u64 = 500;
-/// The end of the fixed part of a block that holds its slot: `message` offset (4), `signature`
-/// (96), `slot` (8).
-const SLOT_END: usize = 108;
+/// The topics whose messages have a slot.
+const SLOTTED: [GossipKind; 6] = [
+    GossipKind::BeaconBlock,
+    GossipKind::BeaconAggregateAndProof,
+    GossipKind::BeaconAttestation { subnet_id: 3 },
+    GossipKind::DataColumnSidecar { subnet_id: 5 },
+    GossipKind::ExecutionPayload,
+    GossipKind::PayloadAttestationMessage,
+];
+
+/// The end of the slot in the SSZ of a `kind` in the shape of `fork`: all before it has a fixed
+/// size.
+fn slot_end(kind: GossipKind, fork: ForkName) -> usize {
+    match (kind, fork) {
+        (GossipKind::BeaconBlock, _) => 108,
+        (GossipKind::BeaconAggregateAndProof, _) => 220,
+        (GossipKind::BeaconAttestation { .. }, _) => 24,
+        (GossipKind::DataColumnSidecar { .. }, ForkName::Fulu) => 28,
+        (GossipKind::DataColumnSidecar { .. }, ForkName::Gloas) => 24,
+        (GossipKind::ExecutionPayload, _) => 720,
+        (GossipKind::PayloadAttestationMessage, _) => 48,
+        _ => panic!("{kind:?} has no slot"),
+    }
+}
+
+/// Whether the fork of the `n`th digest has messages of `kind`.
+fn exists(n: usize, kind: GossipKind) -> bool {
+    kind.object_kind().exists_in(net().schedule[n].fork)
+}
 
 struct Net {
     config: ChainConfig,
@@ -60,15 +85,59 @@ fn topic(n: usize, kind: GossipKind) -> String {
     GossipTopic::new(net().schedule[n].fork_digest, kind).to_string()
 }
 
-fn block_topic(n: usize) -> String {
-    topic(n, GossipKind::BeaconBlock)
+/// The SSZ of a `kind` at `slot`, in the shape of the `n`th digest. A kind that is new in Gloas
+/// has its Gloas shape under each digest.
+fn object(kind: GossipKind, n: usize, slot: u64) -> Vec<u8> {
+    let fulu = net().schedule[n].fork == ForkName::Fulu;
+    match kind {
+        GossipKind::BeaconBlock if fulu => testkit::fulu_block::<E>(slot).as_ssz_bytes(),
+        GossipKind::BeaconBlock => testkit::gloas_block::<E>(slot).as_ssz_bytes(),
+        GossipKind::BeaconAggregateAndProof if fulu => {
+            testkit::fulu_aggregate::<E>(slot).as_ssz_bytes()
+        }
+        GossipKind::BeaconAggregateAndProof => testkit::gloas_aggregate::<E>(slot).as_ssz_bytes(),
+        GossipKind::BeaconAttestation { .. } => testkit::single_attestation(slot).as_ssz_bytes(),
+        GossipKind::DataColumnSidecar { subnet_id } if fulu => {
+            testkit::fulu_sidecar::<E>(slot, subnet_id).as_ssz_bytes()
+        }
+        GossipKind::DataColumnSidecar { subnet_id } => {
+            testkit::gloas_sidecar::<E>(slot, subnet_id).as_ssz_bytes()
+        }
+        GossipKind::ExecutionPayload => {
+            testkit::gloas_envelope::<E>(slot, vec![vec![1, 2], Vec::new()]).as_ssz_bytes()
+        }
+        GossipKind::PayloadAttestationMessage => {
+            testkit::payload_attestation_message(slot).as_ssz_bytes()
+        }
+        _ => panic!("{kind:?} has no slot"),
+    }
 }
 
-/// The SSZ of a block at `slot`, in the shape of the `n`th digest.
-fn block(n: usize, slot: u64) -> Vec<u8> {
-    match net().schedule[n].fork {
-        ForkName::Fulu => testkit::fulu_block::<E>(slot).as_ssz_bytes(),
-        ForkName::Gloas => testkit::gloas_block::<E>(slot).as_ssz_bytes(),
+/// The kind of topic that `decoded` is for, the fork of its shape if it has one for each fork,
+/// and its SSZ.
+fn content(decoded: &Decoded<E>) -> (ObjectKind, Option<ForkName>, Vec<u8>) {
+    match decoded {
+        Decoded::BeaconBlock(o) => {
+            (ObjectKind::SignedBeaconBlock, Some(o.fork_name()), o.as_ssz_bytes())
+        }
+        Decoded::BeaconAggregateAndProof(o) => {
+            (ObjectKind::SignedAggregateAndProof, Some(o.fork_name()), o.as_ssz_bytes())
+        }
+        Decoded::BeaconAttestation(o) => (ObjectKind::SingleAttestation, None, o.as_ssz_bytes()),
+        Decoded::DataColumnSidecar(o) => {
+            (ObjectKind::DataColumnSidecar, Some(o.fork_name()), o.as_ssz_bytes())
+        }
+        Decoded::ExecutionPayload(o) => {
+            (ObjectKind::SignedExecutionPayloadEnvelope, None, o.as_ssz_bytes())
+        }
+        Decoded::PayloadAttestationMessage(o) => {
+            (ObjectKind::PayloadAttestationMessage, None, o.as_ssz_bytes())
+        }
+        Decoded::VoluntaryExit(o) => (ObjectKind::SignedVoluntaryExit, None, o.as_ssz_bytes()),
+        Decoded::ProposerSlashing(o) => (ObjectKind::ProposerSlashing, None, o.as_ssz_bytes()),
+        Decoded::AttesterSlashing(o) => {
+            (ObjectKind::AttesterSlashing, Some(o.fork_name()), o.as_ssz_bytes())
+        }
     }
 }
 
@@ -88,89 +157,117 @@ fn reject(why: PreReject) -> Result<Decoded<E>, PreVerdict> {
     Err(PreVerdict::Reject(why))
 }
 
-/// A valid block passes under each digest, at the first and the last slot of that digest.
+/// The cap of `kind` under the `n`th digest.
+fn cap(n: usize, kind: GossipKind) -> Option<usize> {
+    let caps = TopicCaps::from_config::<E>(&net().config, &net().genesis.genesis_validators_root);
+    caps.cap_at(net().schedule[n].fork_digest, kind)
+}
+
+/// A valid message of each topic passes under each digest of its forks, at the first and the last
+/// slot of that digest, in the shape of that fork.
 #[test]
-fn valid_blocks_pass_under_the_digest_of_their_slot() {
-    for n in 0..4 {
-        let last = if n == 3 { first_slot(3) + 1 } else { first_slot(n + 1) - 1 };
-        for slot in [first_slot(n), last] {
-            let ssz = block(n, slot);
-            let got = check(&block_topic(n), &compress(&ssz), time_at(slot)).unwrap();
-            let Decoded::BeaconBlock(got) = got else { panic!("{got:?}") };
-            assert_eq!(got.fork_name(), net().schedule[n].fork, "{n} at {slot}");
-            assert_eq!((got.slot(), got.as_ssz_bytes()), (slot, ssz), "{n} at {slot}");
+fn valid_messages_pass_under_the_digest_of_their_slot() {
+    for kind in SLOTTED {
+        for n in (0..4).filter(|n| exists(*n, kind)) {
+            let last = if n == 3 { first_slot(3) + 1 } else { first_slot(n + 1) - 1 };
+            for slot in [first_slot(n), last] {
+                let ssz = object(kind, n, slot);
+                let got = check(&topic(n, kind), &compress(&ssz), time_at(slot));
+                assert!(got.is_ok(), "{kind:?} {n} at {slot}: {got:?}");
+                let (object_kind, fork, bytes) = content(&got.unwrap());
+                assert_eq!(object_kind, kind.object_kind(), "{kind:?} {n} at {slot}");
+                assert!(fork.is_none_or(|f| f == net().schedule[n].fork), "{kind:?} {n}: {fork:?}");
+                assert_eq!(bytes, ssz, "{kind:?} {n} at {slot}");
+            }
         }
     }
 }
 
-/// A declared length over the block cap, and compressed data over the snappy bound, are REJECT
-/// with the size as the reason. Neither body is a snappy block, so a decoder that ran first
+/// A declared length over the cap of the topic, and compressed data over the snappy bound, are
+/// REJECT with the size as the reason. Neither body is a snappy block, so a decoder that ran first
 /// would give another reason.
 #[test]
 fn oversize_rejected_before_decode() {
-    let caps = TopicCaps::from_config::<E>(&net().config, &net().genesis.genesis_validators_root);
-    let cap = caps.cap_at(net().schedule[3].fork_digest, GossipKind::BeaconBlock).unwrap();
-    for declared in [cap + 1, u32::MAX as usize] {
-        let mut data = Vec::new();
-        encode_varint(declared as u64, &mut data);
-        data.extend_from_slice(&[0xff; 16]);
+    for kind in SLOTTED {
+        let cap = cap(3, kind).unwrap();
+        for declared in [cap + 1, u32::MAX as usize] {
+            let mut data = Vec::new();
+            encode_varint(declared as u64, &mut data);
+            data.extend_from_slice(&[0xff; 16]);
+            assert_eq!(
+                check(&topic(3, kind), &data, u64::MAX),
+                reject(PreReject::Data(TransformError::DeclaredTooLarge { declared, cap }))
+            );
+        }
+        let max = max_compressed_len(MAX_PAYLOAD_SIZE);
         assert_eq!(
-            check(&block_topic(3), &data, u64::MAX),
-            reject(PreReject::Data(TransformError::DeclaredTooLarge { declared, cap }))
+            check(&topic(3, kind), &vec![0xff; max + 1], u64::MAX),
+            reject(PreReject::Data(TransformError::FrameTooLarge { len: max + 1, max }))
         );
     }
-    let max = max_compressed_len(MAX_PAYLOAD_SIZE);
-    assert_eq!(
-        check(&block_topic(3), &vec![0xff; max + 1], u64::MAX),
-        reject(PreReject::Data(TransformError::FrameTooLarge { len: max + 1, max }))
-    );
+}
+
+/// The column sidecar of the largest blob limit of the Sepolia schedule (21) passes under the
+/// Gloas digest. Its size is the cap.
+#[test]
+fn the_largest_column_passes() {
+    let (kind, slot) = (GossipKind::DataColumnSidecar { subnet_id: 5 }, first_slot(3));
+    let mut sidecar = testkit::gloas_sidecar::<E>(slot, 5);
+    sidecar.column = vec![sidecar.column[0].clone(); 21].try_into().unwrap();
+    sidecar.kzg_proofs = vec![sidecar.kzg_proofs[0]; 21].try_into().unwrap();
+    let ssz = sidecar.as_ssz_bytes();
+    assert_eq!(Some(ssz.len()), cap(3, kind));
+    assert!(check(&topic(3, kind), &compress(&ssz), time_at(slot)).is_ok());
 }
 
 #[test]
 fn bad_snappy_rejected() {
-    let good = compress(&block(3, first_slot(3)));
-    let bad = [
-        Vec::new(),
-        vec![0xff, 0x00, 0x01],
-        good[..good.len() - 1].to_vec(),
-        [&good[..], &[0]].concat(),
-    ];
-    for data in bad {
-        let got = check(&block_topic(3), &data, u64::MAX);
-        let snappy =
-            matches!(got, Err(PreVerdict::Reject(PreReject::Data(TransformError::Snappy(_)))));
-        assert!(snappy, "{} bytes: {got:?}", data.len());
+    for kind in SLOTTED {
+        let good = compress(&object(kind, 3, first_slot(3)));
+        let bad = [
+            Vec::new(),
+            vec![0x05, 0xff],
+            good[..good.len() - 1].to_vec(),
+            [&good[..], &[0]].concat(),
+        ];
+        for data in bad {
+            let got = check(&topic(3, kind), &data, u64::MAX);
+            let snappy =
+                matches!(got, Err(PreVerdict::Reject(PreReject::Data(TransformError::Snappy(_)))));
+            assert!(snappy, "{kind:?}, {} bytes: {got:?}", data.len());
+        }
     }
 }
 
-/// A block passes from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before its slot. One millisecond
+/// A message passes from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before its slot. One millisecond
 /// earlier it is IGNORE, also when its SSZ is broken: the slot is read before the decode.
 #[test]
 fn future_slot_ignored() {
     let slot = first_slot(3) + 5;
     let edge = time_at(slot) - DISPARITY_MS;
-    let ssz = block(3, slot);
-    assert!(check(&block_topic(3), &compress(&ssz), edge).is_ok());
-    for ssz in [&ssz[..], &ssz[..SLOT_END]] {
-        for now in [0, edge - 1] {
-            assert_eq!(
-                check(&block_topic(3), &compress(ssz), now),
-                ignore(PreIgnore::FutureSlot { slot }),
-                "{} bytes at {now}",
-                ssz.len()
-            );
+    for kind in SLOTTED {
+        let (text, ssz) = (topic(3, kind), object(kind, 3, slot));
+        assert!(check(&text, &compress(&ssz), edge).is_ok(), "{kind:?}");
+        for ssz in [&ssz[..], &ssz[..slot_end(kind, ForkName::Gloas)]] {
+            for now in [0, edge - 1] {
+                assert_eq!(
+                    check(&text, &compress(ssz), now),
+                    ignore(PreIgnore::FutureSlot { slot }),
+                    "{kind:?}, {} bytes at {now}",
+                    ssz.len()
+                );
+            }
         }
+        // The largest slot: its start time is past 64 bits.
+        assert_eq!(
+            check(&text, &compress(&object(kind, 3, u64::MAX)), u64::MAX),
+            ignore(PreIgnore::FutureSlot { slot: u64::MAX })
+        );
     }
-    // The largest slot: its start time is past 64 bits.
-    let last = block(3, u64::MAX);
-    assert_eq!(
-        check(&block_topic(3), &compress(&last), u64::MAX),
-        ignore(PreIgnore::FutureSlot { slot: u64::MAX })
-    );
 }
 
-/// A block under the digest of another epoch is IGNORE and is not decoded: each side of the
-/// BPO and the fork boundaries, and a slot before Fulu. The second body is no block at all.
+/// A message under the digest of another epoch is IGNORE and is not decoded: each side of the
+/// BPO and the fork boundaries, and a slot before Fulu. The second body is no object at all.
 #[test]
 fn digest_of_another_epoch_ignored_without_a_decode() {
     let cases = [
@@ -181,37 +278,45 @@ fn digest_of_another_epoch_ignored_without_a_decode() {
         (0, first_slot(0) - 1),
         (0, 0),
     ];
-    for (n, slot) in cases {
-        let ssz = block(n, slot);
-        for ssz in [&ssz[..], &ssz[..SLOT_END]] {
-            assert_eq!(
-                check(&block_topic(n), &compress(ssz), u64::MAX),
-                ignore(PreIgnore::OtherDigest { slot }),
-                "digest {n} at {slot}, {} bytes",
-                ssz.len()
-            );
+    for kind in SLOTTED {
+        for (n, slot) in cases.into_iter().filter(|(n, _)| exists(*n, kind)) {
+            let ssz = object(kind, n, slot);
+            for ssz in [&ssz[..], &ssz[..slot_end(kind, net().schedule[n].fork)]] {
+                assert_eq!(
+                    check(&topic(n, kind), &compress(ssz), u64::MAX),
+                    ignore(PreIgnore::OtherDigest { slot }),
+                    "{kind:?}, digest {n} at {slot}, {} bytes",
+                    ssz.len()
+                );
+            }
         }
     }
 }
 
-/// Bytes that are not a block of the fork of their slot are REJECT, also when they are too
+/// Bytes that are not an object of the fork of their slot are REJECT, also when they are too
 /// short to hold a slot.
 #[test]
 fn undecodable_payload_rejected() {
     let gloas = first_slot(3);
-    let good = block(3, gloas);
-    let bad = [
-        Vec::new(),
-        good[..SLOT_END - 1].to_vec(),
-        good[..SLOT_END].to_vec(),
-        good[..good.len() - 1].to_vec(),
-        block(0, gloas),
-    ];
-    for ssz in bad {
-        let got = check(&block_topic(3), &compress(&ssz), time_at(gloas));
-        let payload =
-            matches!(got, Err(PreVerdict::Reject(PreReject::Payload(DecodeError::Ssz(_)))));
-        assert!(payload, "{} bytes: {got:?}", ssz.len());
+    for kind in SLOTTED {
+        let (good, end) = (object(kind, 3, gloas), slot_end(kind, ForkName::Gloas));
+        let mut bad = vec![
+            Vec::new(),
+            good[..end - 1].to_vec(),
+            good[..end].to_vec(),
+            // Without both bytes of its aggregation bits, an aggregate has no delimiter bit.
+            good[..good.len() - 2].to_vec(),
+        ];
+        // The Fulu shape at a Gloas slot. An aggregate and an attestation have one shape.
+        if matches!(kind, GossipKind::BeaconBlock | GossipKind::DataColumnSidecar { .. }) {
+            bad.push(object(kind, 0, gloas));
+        }
+        for ssz in bad {
+            let got = check(&topic(3, kind), &compress(&ssz), time_at(gloas));
+            let payload =
+                matches!(got, Err(PreVerdict::Reject(PreReject::Payload(DecodeError::Ssz(_)))));
+            assert!(payload, "{kind:?}, {} bytes: {got:?}", ssz.len());
+        }
     }
 }
 
@@ -231,13 +336,8 @@ fn unserved_topics_ignored_unread() {
         let got = check(topic, &data, u64::MAX);
         assert!(matches!(got, Err(PreVerdict::Ignore(PreIgnore::Topic(_)))), "{topic}: {got:?}");
     }
-    for kind in [GossipKind::ExecutionPayload, GossipKind::DataColumnSidecar { subnet_id: 0 }] {
-        assert_eq!(
-            check(&topic(3, kind), &data, u64::MAX),
-            ignore(PreIgnore::NoDecoder(kind)),
-            "{kind:?}"
-        );
-    }
+    let bid = GossipKind::ExecutionPayloadBid;
+    assert_eq!(check(&topic(3, bid), &data, u64::MAX), ignore(PreIgnore::NoDecoder(bid)));
 }
 
 /// A message of each operation topic, with its SSZ: an exit from epoch 7 and two slashings with
@@ -276,20 +376,13 @@ fn operations_decode_by_the_fork_of_the_topic_digest() {
         for (kind, ssz) in operations() {
             for now in [0, time_at(first_slot(n)), u64::MAX] {
                 let got = check(&topic(n, kind), &compress(&ssz), now).unwrap();
-                let (got_kind, bytes) = match &got {
-                    Decoded::VoluntaryExit(exit) => {
-                        (GossipKind::VoluntaryExit, exit.as_ssz_bytes())
-                    }
-                    Decoded::ProposerSlashing(slashing) => {
-                        (GossipKind::ProposerSlashing, slashing.as_ssz_bytes())
-                    }
-                    Decoded::AttesterSlashing(slashing) => {
-                        assert_eq!(slashing.fork_name(), inputs.fork, "{n}");
-                        (GossipKind::AttesterSlashing, slashing.as_ssz_bytes())
-                    }
-                    Decoded::BeaconBlock(_) => panic!("{kind:?}: a block"),
-                };
-                assert_eq!((got_kind, bytes), (kind, ssz.clone()), "digest {n} at {now}");
+                let (object_kind, fork, bytes) = content(&got);
+                assert!(fork.is_none_or(|f| f == inputs.fork), "digest {n}: {fork:?}");
+                assert_eq!(
+                    (object_kind, bytes),
+                    (kind.object_kind(), ssz.clone()),
+                    "digest {n} at {now}"
+                );
             }
         }
     }
@@ -336,17 +429,30 @@ enum Answer {
     Reject,
 }
 
-/// The answer of the spec to `data` on the `beacon_block` topic of the `n`th digest, from the
-/// rules alone: the snappy block, the slot bytes, `compute_fork_digest` and `is_future_slot`.
-fn spec_answer(n: usize, data: &[u8], now_ms: u64) -> Answer {
+/// The answer of the spec to `data` on the `kind` topic of the `n`th digest, from the rules alone:
+/// the snappy block, the slot bytes, `compute_fork_digest` and `is_future_slot`.
+fn spec_answer(n: usize, kind: GossipKind, data: &[u8], now_ms: u64) -> Answer {
     let Net { config, genesis, schedule, .. } = net();
-    if snap::raw::decompress_len(data).map_or(true, |len| len > MAX_PAYLOAD_SIZE) {
+    let Some(cap) = cap(n, kind) else {
+        return Answer::Ignore;
+    };
+    if snap::raw::decompress_len(data).map_or(true, |len| len > cap) {
         return Answer::Reject;
     }
     let Ok(ssz) = snap::raw::Decoder::new().decompress_vec(data) else {
         return Answer::Reject;
     };
-    let Some(slot) = ssz.get(SLOT_END - 8..SLOT_END) else {
+    // The first offset of a sidecar, its fixed size, names the shape.
+    let shape = match kind {
+        GossipKind::DataColumnSidecar { .. } => match ssz.get(8..12) {
+            Some([0x64, 0x01, 0, 0]) => ForkName::Fulu,
+            Some([0x38, 0, 0, 0]) => ForkName::Gloas,
+            _ => return Answer::Reject,
+        },
+        _ => schedule[n].fork,
+    };
+    let end = slot_end(kind, shape);
+    let Some(slot) = ssz.get(end - 8..end) else {
         return Answer::Reject;
     };
     let slot = u64::from_le_bytes(slot.try_into().unwrap());
@@ -360,7 +466,8 @@ fn spec_answer(n: usize, data: &[u8], now_ms: u64) -> Answer {
     if u128::from(now_ms) + u128::from(DISPARITY_MS) < start {
         return Answer::Ignore;
     }
-    match SignedBeaconBlock::<E>::from_ssz_bytes_for_fork(&ssz, schedule[n].fork) {
+    let network = NetworkCaps::from_config(config);
+    match decode_for::<E>(kind.object_kind(), schedule[n].fork, &network, &ssz) {
         Ok(_) => Answer::Passed,
         Err(_) => Answer::Reject,
     }
@@ -406,13 +513,14 @@ fn damaged(mut ssz: Vec<u8>, damage: Damage) -> Vec<u8> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2_000))]
+    #![proptest_config(ProptestConfig::with_cases(8_000))]
 
     /// A message is IGNORE or REJECT or only decoded, never ACCEPT: the match has no arm for
     /// another verdict, so an ACCEPT variant does not compile here. The answer is the answer of
     /// the spec, so REJECT is always a proven violation.
     #[test]
     fn prefilter_never_returns_accept(
+        kind in prop::sample::select(&SLOTTED[..]),
         shape in 0..4usize,
         under in 0..4usize,
         same_digest in prop::bool::weighted(0.8),
@@ -422,19 +530,19 @@ proptest! {
     ) {
         let n = if same_digest { shape } else { under };
         let slot = first_slot(shape).saturating_add_signed(from_boundary);
-        let data = damaged(block(shape, slot), damage);
+        let data = damaged(object(kind, shape, slot), damage);
         let now = time_at(slot).saturating_add_signed(clock_ms);
-        let got = check(&block_topic(n), &data, now);
+        let got = check(&topic(n, kind), &data, now);
         let answer = match &got {
             Ok(_) => Answer::Passed,
             Err(PreVerdict::Ignore(_)) => Answer::Ignore,
             Err(PreVerdict::Reject(_)) => Answer::Reject,
         };
-        prop_assert_eq!(answer, spec_answer(n, &data, now), "{:?}", got);
+        prop_assert_eq!(answer, spec_answer(n, kind, &data, now), "{:?}", got);
         if let Ok(got) = got {
-            let Decoded::BeaconBlock(block) = got else { panic!("{got:?}") };
             let ssz = snap::raw::Decoder::new().decompress_vec(&data).unwrap();
-            prop_assert_eq!(block.as_ssz_bytes(), ssz);
+            let (object_kind, _, bytes) = content(&got);
+            prop_assert_eq!((object_kind, bytes), (kind.object_kind(), ssz));
         }
     }
 }

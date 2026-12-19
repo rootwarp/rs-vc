@@ -18,7 +18,13 @@
 # the gate does not fuzz from: the ResponseTooLarge budget needs seconds per input), plus what
 # the last fuzz/run-m2a-gate.sh found (fuzz/target/m2a-gate/<target>/corpus) if that is there.
 #
-# Usage: fuzz/coverage-m2a.sh [--out FILE]   (default fuzz/artifacts/m2a-coverage.txt)
+# With --gate prefilter, the same for the nine prefilter targets and the checks of a gossip message
+# (p2p-wire's decompress_bounded and Prefilter), each in every target: the size check of the
+# compressed data, the snappy length check and its refusal, and the decode. The refusal of the size
+# check is reported, not required: it needs over 12 MiB of data, past every -max_len.
+#
+# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter] [--out FILE]
+#   (default fuzz/artifacts/m2a-coverage.txt, or fuzz/artifacts/prefilter-coverage.txt)
 # Exit: 0 every required line ran, 1 one did not, 2 setup error (including an environment or
 # cargo config m2a_require_clean_env refuses).
 # Env: FUZZ_TOOLCHAIN, CARGO, RUSTC (see fuzz/m2a-common.sh). Works on bash 3.2.
@@ -26,13 +32,18 @@ set -euo pipefail
 # shellcheck source=m2a-common.sh
 . "$(dirname "$0")/m2a-common.sh"
 
-out="$fuzz_dir/artifacts/m2a-coverage.txt"
+gate=m2a
+out=""
+usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter] [--out FILE]"
 while (($#)); do
   case $1 in
-    --out) (($# >= 2)) || { echo "Usage: fuzz/coverage-m2a.sh [--out FILE]"; exit 2; }; out=$2; shift 2 ;;
-    *) echo "Usage: fuzz/coverage-m2a.sh [--out FILE]"; exit 2 ;;
+    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
+    --out) (($# >= 2)) || { echo "$usage"; exit 2; }; out=$2; shift 2 ;;
+    *) echo "$usage"; exit 2 ;;
   esac
 done
+gate_select "$gate"
+[[ -n $out ]] || out="$fuzz_dir/artifacts/$gate-coverage.txt"
 [[ $out == /* ]] || out="$PWD/$out"
 # A coverage build under foreign flags would report other code than the gate runs.
 m2a_require_clean_env
@@ -56,6 +67,17 @@ CHECKS=(
   "DataAfterError|$rpc|return Err(ReadError::DataAfterError);|0|blocks_by_range_resp"
 )
 
+if [[ $gate == prefilter ]]; then
+  transform=crates/bn/p2p-wire/src/gossip/transform.rs
+  CHECKS=(
+    "size check: compressed data|$transform|if data.len() > max {|0|all"
+    "size check: FrameTooLarge|$transform|return Err(TransformError::FrameTooLarge { len: data.len(), max });|0|-"
+    "snappy length check: declared length|$transform|if declared > cap {|0|all"
+    "snappy length check: DeclaredTooLarge|$transform|return Err(TransformError::DeclaredTooLarge { declared, cap });|0|all"
+    "bounded decode|crates/bn/p2p-wire/src/gossip/prefilter.rs|Ok(match decode_for::<E>(|0|all"
+  )
+fi
+
 # Resolve every check to one line number first.
 lines=()
 for check in "${CHECKS[@]}"; do
@@ -77,17 +99,17 @@ llvm_cov="$(m2a_rustc --print sysroot)/lib/rustlib/$host/bin/llvm-cov"
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT
 {
-  echo "m2a fuzz coverage, HEAD $(m2a_git rev-parse HEAD)$([[ -z $(m2a_dirty_paths) ]] || echo ' (dirty)')"
+  echo "$gate fuzz coverage, HEAD $(m2a_git rev-parse HEAD)$([[ -z $(m2a_dirty_paths) ]] || echo ' (dirty)')"
   echo "decoder key: $(m2a_key_json 2>&1 || true)"
   echo "toolchain: $(m2a_rustc -V)"
 } > "$report"
 mkdir -p "$fuzz_dir/coverage"
 fail=0
-for target in "${M2A_TARGETS[@]}"; do
+for target in "${GATE_TARGETS[@]}"; do
   dirs=("$fuzz_dir/corpus/$target")
   slow="$fuzz_dir/corpus-slow/$target"
   if [[ -d $slow ]]; then dirs+=("$slow"); fi
-  found="$fuzz_dir/target/m2a-gate/$target/corpus"
+  found="$fuzz_dir/target/$GATE_WORK/$target/corpus"
   if [[ -d $found ]] && [[ -n $(ls -A "$found") ]]; then dirs+=("$found"); fi
   if ! m2a_cargo fuzz coverage "${M2A_BUILD_FLAGS[@]}" "$target" "${dirs[@]}" \
     > "$fuzz_dir/coverage/$target.log" 2>&1; then

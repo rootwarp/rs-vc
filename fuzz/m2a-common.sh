@@ -1,7 +1,8 @@
 # Shared by fuzz/build-m2a.sh, fuzz/run-m2a-gate.sh, fuzz/check-m2a-gate.sh and
 # fuzz/coverage-m2a.sh (and so by fuzz/run-gate1.sh and fuzz/check-gate1.sh, which run the gate
 # scripts with --gate gate1, fuzz/run-gate2a.sh and fuzz/check-gate2a.sh, with --gate gate2a, and
-# fuzz/run-gate2b.sh and fuzz/check-gate2b.sh, with --gate gate2b).
+# fuzz/run-gate2b.sh and fuzz/check-gate2b.sh, with --gate gate2b, and fuzz/run-prefilter-gate.sh
+# and fuzz/check-prefilter-gate.sh, with --gate prefilter).
 # Source it; it sets `repo` and `fuzz_dir` from its own location, and
 # selects the m2a gate (gate_select below). Every git call goes through m2a_git (a scrubbed
 # environment and config).
@@ -30,6 +31,13 @@ GATE2A_TARGETS=(data_column_sidecar columns_by_range_req columns_by_root_req)
 # temp column env, a stub reference and a stub cl-verify) and its column RPCs (ReqRespServer),
 # driven with sequences of gossip sidecars and range and root requests.
 GATE2B_TARGETS=(column_contract)
+
+# The prefilter gate: the store-free checks and the bounded decode of a gossip message
+# (p2p-wire's Prefilter), one target for each topic that cl-p2p subscribes.
+PREFILTER_TARGETS=(prefilter_beacon_block prefilter_execution_payload
+  prefilter_payload_attestation_message prefilter_beacon_aggregate_and_proof
+  prefilter_beacon_attestation prefilter_data_column_sidecar prefilter_voluntary_exit
+  prefilter_proposer_slashing prefilter_attester_slashing)
 
 # Release, with debug assertions and overflow checks (an overflow is a crash, not a wrap), and
 # AddressSanitizer (cargo-fuzz's default). The gate runs exactly what build-m2a.sh builds.
@@ -135,7 +143,14 @@ GATE2B_KEY_PATHS=(
   fuzz/run-gate2b.sh
 )
 
-# gate_select <m2a|gate1|gate2a|gate2b>: the gate the scripts run and check. Sets GATE_ID (the gate file's
+# The prefilter gate's key: the m2a key (the closure holds p2p-wire's prefilter and the decoders of
+# consensus-types), plus fuzz/run-prefilter-gate.sh. Both lockfiles are keyed as for m2a.
+PREFILTER_KEY_PATHS=(
+  "${M2A_KEY_PATHS[@]}"
+  fuzz/run-prefilter-gate.sh
+)
+
+# gate_select <m2a|gate1|gate2a|gate2b|prefilter>: the gate the scripts run and check. Sets GATE_ID (the gate file's
 # "gate"), GATE_LABEL (for messages), GATE_TARGETS, GATE_KEY_PATHS (the files are M2A_KEY_FILES
 # for every gate), GATE_FILE (the default gate file under fuzz/artifacts/), GATE_WORK (the run's work
 # directory under fuzz/target/), and GATE_RUNNER and GATE_CHECKER (the scripts, for messages).
@@ -165,6 +180,13 @@ gate_select() {
       GATE_RUNNER=fuzz/run-gate2b.sh GATE_CHECKER=fuzz/check-gate2b.sh
       GATE_TARGETS=("${GATE2B_TARGETS[@]}")
       GATE_KEY_PATHS=("${GATE2B_KEY_PATHS[@]}")
+      ;;
+    prefilter)
+      GATE_ID=prefilter-fuzz GATE_LABEL="prefilter gate" GATE_FILE=prefilter-gate.json
+      GATE_WORK=prefilter-gate
+      GATE_RUNNER=fuzz/run-prefilter-gate.sh GATE_CHECKER=fuzz/check-prefilter-gate.sh
+      GATE_TARGETS=("${PREFILTER_TARGETS[@]}")
+      GATE_KEY_PATHS=("${PREFILTER_KEY_PATHS[@]}")
       ;;
     *) return 1 ;;
   esac
@@ -216,12 +238,17 @@ M2A_REQUIRED_SECONDS=3600
 # columns_by_root_req: room for a whole by-root request at its bound as one raw operation, or a
 # few column messages at the cap, besides the anchor and queries every seed carries; an input
 # holds at most 24 sidecars and 24 requests whatever its length.
+# The prefilter targets of the topics with a large cap (a block, an envelope, an attester slashing)
+# get 2 MiB, as the other gossip targets. An aggregate (16,829 B) and a column sidecar (45,380 B,
+# at most 52,975 B compressed) get 64 KiB. The fixed-size messages (at most 416 B) get 4096 B.
 M2A_RSS_LIMIT_MB=2048
 M2A_MALLOC_LIMIT_MB=128
 M2A_TIMEOUT_S=10
 m2a_max_len() {
   case $1 in
     blocks_by_range_resp | gossip_transform | message_id) echo 2097152 ;;
+    prefilter_beacon_block | prefilter_execution_payload | prefilter_attester_slashing) echo 2097152 ;;
+    prefilter_beacon_aggregate_and_proof | prefilter_data_column_sidecar) echo 65536 ;;
     rpc_chunk | data_column_sidecar) echo 1048576 ;;
     columns_by_root_req | column_contract) echo 262144 ;;
     *) echo 4096 ;;
@@ -234,14 +261,16 @@ m2a_max_len() {
 # timed codec in both directions), blocks_by_range_resp 5,257, rpc_chunk 2,352,
 # gossip_transform 3,226, message_id 1,471, enr_fields 4,151, data_column_sidecar 3,841,
 # columns_by_range_req 1,429, columns_by_root_req 1,895, column_contract 21,950 (cl-chain's
-# column store and RPCs past the decoders); a target that returns at once
+# column store and RPCs past the decoders), prefilter_beacon_block 3,340, and the one-topic prefilter
+# targets 1,676 (prefilter_voluntary_exit) to 2,267; a target that returns at once
 # (RUST_LIBFUZZER_DEBUG_PATH set) has 66-103. The floors sit at well under half of the real
 # values and well over the no-op ones.
 m2a_min_seed_ft() {
   case $1 in
     column_contract) echo 5000 ;;
     blocks_by_range_resp) echo 2000 ;;
-    gossip_transform | enr_fields | data_column_sidecar) echo 1500 ;;
+    gossip_transform | enr_fields | data_column_sidecar | prefilter_beacon_block) echo 1500 ;;
+    prefilter_*) echo 700 ;;
     columns_by_root_req) echo 800 ;;
     columns_by_range_req) echo 600 ;;
     rpc_chunk) echo 1000 ;;

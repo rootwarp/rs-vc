@@ -3,23 +3,28 @@
 //!
 //! They run in this order, the cheap ones first:
 //!
-//! 1. The topic is `beacon_block`, `voluntary_exit`, `proposer_slashing` or `attester_slashing`
-//!    under a digest of the schedule, else IGNORE with the data unread. The other topics have no
-//!    decoder here yet.
+//! 1. The topic is one this node handles, under a digest of the schedule whose fork has the topic,
+//!    else IGNORE with the data unread. `execution_payload_bid` has no decoder: v1 does not
+//!    subscribe it.
 //! 2. The compressed data is within `max_compressed_len(MAX_PAYLOAD_SIZE)`, and its snappy header
 //!    declares at most the SSZ cap of the topic, else REJECT (`phase0/p2p-interface.md`,
 //!    "Gossipsub size limits"). Data that is not a snappy block is REJECT.
-//! 3. For a block, the digest of the topic is the digest of the epoch of the block slot, else
-//!    IGNORE. The slot is read at its fixed offset, so a message with another digest is never
+//! 3. For a message with a slot, the digest of the topic is the digest of the epoch of that slot,
+//!    else IGNORE. The slot is read at its fixed offset, so a message with another digest is never
 //!    decoded.
-//! 4. The block is not from a future slot, else IGNORE. The finalized slot is the lower bound of
-//!    the slot. It needs the store, so cl-chain checks it.
-//! 5. The SSZ decodes as the fork of the block slot, else REJECT ("invalid payload").
+//! 4. That slot is not a future slot, else IGNORE. Each other limit of the slot is of cl-chain: the
+//!    finalized slot, the epochs of an attestation, and the end of the slot of a payload
+//!    attestation.
+//! 5. The SSZ decodes as the fork of the slot, else REJECT ("invalid payload").
 //!
-//! An exit and a slashing have no block slot. The epoch of an exit and the slots in a slashing are
+//! The slot is the one of the block, the sidecar or the payload, or of the data of the votes. The
+//! spec has no future slot check for `execution_payload`. The block of such an envelope has that
+//! slot too, and is itself IGNORE until then, so the envelope would be IGNORE for an unknown block.
+//!
+//! An exit and a slashing have no such slot. The epoch of an exit and the slots in a slashing are
 //! content: an exit from an old epoch is valid today. Such a message decodes as the fork of the
 //! digest that its topic names, the fork of the message itself, and checks 3 and 4 do not apply.
-//! cl-chain checks the epoch of an exit.
+//! cl-chain checks the epoch of an exit. It also checks each subnet id.
 //!
 //! No result is ACCEPT: a message that passes is only [`Decoded`], and cl-chain must validate it.
 //! REJECT comes only from bytes that no honest node can send on the topic. A message that this
@@ -28,14 +33,17 @@
 use super::topic::{GossipKind, GossipTopic};
 use super::transform::{decompress_bounded, TopicCaps, TransformError};
 use crate::rpc::messages::ForkDigest;
-use consensus_types::codec::DecodeError;
-use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit};
-use consensus_types::forked::{AttesterSlashing, SignedBeaconBlock};
+use consensus_types::caps::NetworkCaps;
+use consensus_types::codec::{decode_for, DecodeError, Object};
+use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit, SingleAttestation};
+use consensus_types::forked::{
+    AttesterSlashing, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock,
+};
+use consensus_types::gloas::{PayloadAttestationMessage, SignedExecutionPayloadEnvelope};
 use consensus_types::primitives::Slot;
-use consensus_types::EthSpec;
+use consensus_types::{EthSpec, ForkName};
 use network_config::digest::{digest_schedule, DigestInputs};
 use network_config::{ChainConfig, Genesis};
-use ssz::Decode;
 use std::marker::PhantomData;
 
 /// `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (`phase0/p2p-interface.md`, 500 ms in every config).
@@ -46,6 +54,16 @@ pub const MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS: u64 = 500;
 pub enum Decoded<E: EthSpec> {
     /// A `beacon_block` message.
     BeaconBlock(Box<SignedBeaconBlock<E>>),
+    /// A `beacon_aggregate_and_proof` message, in the shape of the fork of its slot.
+    BeaconAggregateAndProof(Box<SignedAggregateAndProof<E>>),
+    /// A `beacon_attestation_{subnet_id}` message.
+    BeaconAttestation(SingleAttestation),
+    /// A `data_column_sidecar_{subnet_id}` message, in the shape of the fork of its slot.
+    DataColumnSidecar(Box<DataColumnSidecar<E>>),
+    /// An `execution_payload` message.
+    ExecutionPayload(Box<SignedExecutionPayloadEnvelope<E>>),
+    /// A `payload_attestation_message` message.
+    PayloadAttestationMessage(PayloadAttestationMessage),
     /// A `voluntary_exit` message.
     VoluntaryExit(SignedVoluntaryExit),
     /// A `proposer_slashing` message.
@@ -75,13 +93,13 @@ pub enum PreIgnore {
     /// The digest of the topic is not the digest of the epoch of `slot`.
     #[error("the topic digest is not the digest at slot {slot}")]
     OtherDigest {
-        /// The slot of the block.
+        /// The slot of the message.
         slot: Slot,
     },
-    /// The block is from a future slot, with [`MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS`].
+    /// The message is from a future slot, with [`MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS`].
     #[error("slot {slot} is a future slot")]
     FutureSlot {
-        /// The slot of the block.
+        /// The slot of the message.
         slot: Slot,
     },
     /// This node has no shape for the object, which says nothing about the bytes.
@@ -104,6 +122,7 @@ pub enum PreReject {
 #[derive(Clone, Debug)]
 pub struct Prefilter<E: EthSpec> {
     caps: TopicCaps,
+    network: NetworkCaps,
     /// Each digest with its first epoch, ascending.
     schedule: Vec<DigestInputs>,
     genesis_time_ms: u128,
@@ -117,6 +136,7 @@ impl<E: EthSpec> Prefilter<E> {
         let root = &genesis.genesis_validators_root;
         Self {
             caps: TopicCaps::from_config::<E>(config, root),
+            network: NetworkCaps::from_config(config),
             schedule: digest_schedule(config, root),
             genesis_time_ms: u128::from(genesis.genesis_time) * 1000,
             slot_duration_ms: u128::from(config.slot_duration_ms()),
@@ -140,43 +160,39 @@ impl<E: EthSpec> Prefilter<E> {
         let GossipTopic { fork_digest, kind } = topic;
         let no_cap = TransformError::NoCap(topic);
         let cap = self.caps.cap_at(fork_digest, kind).ok_or(no_cap.clone())?;
-        // The size checks come first, so each decode below is of at most `cap` bytes.
-        let ssz = || decompress_bounded(raw, cap);
-        match kind {
-            GossipKind::BeaconBlock => self.beacon_block(&ssz()?, fork_digest, now_ms),
-            GossipKind::VoluntaryExit => {
-                let exit = SignedVoluntaryExit::from_ssz_bytes(&ssz()?);
-                Ok(Decoded::VoluntaryExit(exit.map_err(DecodeError::Ssz)?))
-            }
-            GossipKind::ProposerSlashing => {
-                let slashing = ProposerSlashing::from_ssz_bytes(&ssz()?);
-                Ok(Decoded::ProposerSlashing(slashing.map_err(DecodeError::Ssz)?))
-            }
-            GossipKind::AttesterSlashing => {
-                let inputs = self.schedule.iter().find(|i| i.fork_digest == fork_digest);
-                let fork = inputs.ok_or(no_cap)?.fork;
-                let slashing = AttesterSlashing::from_ssz_bytes_for_fork(&ssz()?, fork)?;
-                Ok(Decoded::AttesterSlashing(slashing))
-            }
-            GossipKind::BeaconAggregateAndProof
-            | GossipKind::BeaconAttestation { .. }
-            | GossipKind::DataColumnSidecar { .. }
-            | GossipKind::ExecutionPayloadBid
-            | GossipKind::ExecutionPayload
-            | GossipKind::PayloadAttestationMessage => {
-                Err(PreVerdict::Ignore(PreIgnore::NoDecoder(kind)))
-            }
+        if kind == GossipKind::ExecutionPayloadBid {
+            return Err(PreVerdict::Ignore(PreIgnore::NoDecoder(kind)));
         }
+        // The size checks come first, so the decode below is of at most `cap` bytes.
+        let ssz = decompress_bounded(raw, cap)?;
+        let fork = match peek_slot::<E>(kind, &ssz)? {
+            Some(slot) => self.fork_at(slot, fork_digest, now_ms)?,
+            None => {
+                let inputs = self.schedule.iter().find(|i| i.fork_digest == fork_digest);
+                inputs.ok_or(no_cap)?.fork
+            }
+        };
+        Ok(match decode_for::<E>(kind.object_kind(), fork, &self.network, &ssz)? {
+            Object::SignedBeaconBlock(o) => Decoded::BeaconBlock(Box::new(o)),
+            Object::SignedAggregateAndProof(o) => Decoded::BeaconAggregateAndProof(Box::new(o)),
+            Object::SingleAttestation(o) => Decoded::BeaconAttestation(o),
+            Object::DataColumnSidecar(o) => Decoded::DataColumnSidecar(Box::new(o)),
+            Object::SignedExecutionPayloadEnvelope(o) => Decoded::ExecutionPayload(Box::new(o)),
+            Object::PayloadAttestationMessage(o) => Decoded::PayloadAttestationMessage(o),
+            Object::SignedVoluntaryExit(o) => Decoded::VoluntaryExit(o),
+            Object::ProposerSlashing(o) => Decoded::ProposerSlashing(o),
+            Object::AttesterSlashing(o) => Decoded::AttesterSlashing(o),
+            _ => return Err(PreVerdict::Ignore(PreIgnore::NoDecoder(kind))),
+        })
     }
 
-    /// Checks 3 to 5 of the module docs on the `ssz` of a `beacon_block` message.
-    fn beacon_block(
+    /// Checks 3 and 4 of the module docs on a message of `slot`: the fork to decode it as.
+    fn fork_at(
         &self,
-        ssz: &[u8],
+        slot: Slot,
         fork_digest: ForkDigest,
         now_ms: u64,
-    ) -> Result<Decoded<E>, PreVerdict> {
-        let slot = SignedBeaconBlock::<E>::peek_slot(ssz)?;
+    ) -> Result<ForkName, PreVerdict> {
         let fork = self
             .digest_at(slot)
             .filter(|inputs| inputs.fork_digest == fork_digest)
@@ -185,8 +201,7 @@ impl<E: EthSpec> Prefilter<E> {
         if self.is_future_slot(slot, now_ms) {
             return Err(PreVerdict::Ignore(PreIgnore::FutureSlot { slot }));
         }
-        let block = SignedBeaconBlock::from_ssz_bytes_for_fork(ssz, fork)?;
-        Ok(Decoded::BeaconBlock(Box::new(block)))
+        Ok(fork)
     }
 
     /// The digest at the epoch of `slot`. `None` before Fulu.
@@ -200,6 +215,24 @@ impl<E: EthSpec> Prefilter<E> {
         let start = self.genesis_time_ms + u128::from(slot) * self.slot_duration_ms;
         u128::from(now_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS) < start
     }
+}
+
+/// The slot of the `ssz` of a `kind`, read without a decode. `None` for a kind that has none, or
+/// that has no decoder here.
+fn peek_slot<E: EthSpec>(kind: GossipKind, ssz: &[u8]) -> Result<Option<Slot>, DecodeError> {
+    let slot = match kind {
+        GossipKind::BeaconBlock => SignedBeaconBlock::<E>::peek_slot(ssz),
+        GossipKind::BeaconAggregateAndProof => SignedAggregateAndProof::<E>::peek_slot(ssz),
+        GossipKind::BeaconAttestation { .. } => SingleAttestation::peek_slot(ssz),
+        GossipKind::DataColumnSidecar { .. } => DataColumnSidecar::<E>::peek_slot(ssz),
+        GossipKind::ExecutionPayload => SignedExecutionPayloadEnvelope::<E>::peek_slot(ssz),
+        GossipKind::PayloadAttestationMessage => PayloadAttestationMessage::peek_slot(ssz),
+        GossipKind::ExecutionPayloadBid
+        | GossipKind::VoluntaryExit
+        | GossipKind::ProposerSlashing
+        | GossipKind::AttesterSlashing => return Ok(None),
+    };
+    slot.map(Some)
 }
 
 impl From<TransformError> for PreVerdict {
@@ -231,7 +264,7 @@ impl From<DecodeError> for PreVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use consensus_types::{ForkName, Mainnet};
+    use consensus_types::Mainnet;
     use network_config::Network;
     use ssz::Encode;
 

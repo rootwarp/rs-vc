@@ -14,6 +14,7 @@
 
 use crate::caps::{NetworkCaps, ObjectKind};
 use crate::codec::{decode_checked, DecodeError};
+use crate::common::SingleAttestation;
 use crate::preset::EthSpec;
 use crate::primitives::{ForkName, Root, Slot};
 use crate::{fulu, gloas};
@@ -115,6 +116,20 @@ const GLOAS_SIDECAR_FIXED_LEN: usize = 8 + 2 * 4 + 8 + 32;
 /// Gloas `DataColumnSidecar`: `index` and two offsets, then `slot`.
 const GLOAS_SIDECAR_SLOT_OFFSET: usize = 8 + 2 * 4;
 
+/// `SignedAggregateAndProof` of both forks: `message` offset (4) and `signature` (96), the fixed
+/// part of `AggregateAndProof` (8 + 4 + 96), the `aggregation_bits` offset (4), then `data.slot`.
+const AGGREGATE_SLOT_OFFSET: usize = 4 + 96 + (8 + 4 + 96) + 4;
+/// `SingleAttestation`: `committee_index` (8) and `attester_index` (8), then `data.slot`.
+const SINGLE_ATTESTATION_SLOT_OFFSET: usize = 8 + 8;
+/// `PayloadAttestationMessage`: `validator_index` (8) and `data.beacon_block_root` (32), then
+/// `data.slot`.
+const PAYLOAD_ATTESTATION_SLOT_OFFSET: usize = 8 + 32;
+/// `SignedExecutionPayloadEnvelope`: `message` offset (4) and `signature` (96), the fixed part of
+/// `ExecutionPayloadEnvelope` (2 × 4 + 8 + 2 × 32), then the fields of `ExecutionPayload` before
+/// `slot_number`: 6 of 32 bytes, an address (20), `logs_bloom` (256), 6 integers and 4 offsets.
+const ENVELOPE_SLOT_OFFSET: usize =
+    4 + 96 + (2 * 4 + 8 + 2 * 32) + (6 * 32 + 20 + 256 + 6 * 8 + 4 * 4);
+
 /// Reads the little-endian `N`-byte integer at `at` without decoding anything else.
 fn peek_le<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], DecodeError> {
     let end = at + N;
@@ -186,6 +201,54 @@ impl<E: EthSpec> SignedBeaconBlock<E> {
     ) -> Result<Self, DecodeError> {
         let slot = peek_slot(bytes, BLOCK_SLOT_OFFSET)?;
         Self::from_ssz_bytes_for_fork(bytes, fork_at_slot::<E>(schedule, slot)?)
+    }
+}
+
+impl<E: EthSpec> SignedAggregateAndProof<E> {
+    /// `message.aggregate.data.slot` of an aggregate's SSZ, read without decoding the rest. Both
+    /// forks have it at the same offset. The bytes may still not be an aggregate.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are too short to hold a slot.
+    pub fn peek_slot(bytes: &[u8]) -> Result<Slot, DecodeError> {
+        peek_slot(bytes, AGGREGATE_SLOT_OFFSET)
+    }
+}
+
+impl SingleAttestation {
+    /// `data.slot` of an attestation's SSZ, read without decoding the rest. The bytes may still
+    /// not be an attestation.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are too short to hold a slot.
+    pub fn peek_slot(bytes: &[u8]) -> Result<Slot, DecodeError> {
+        peek_slot(bytes, SINGLE_ATTESTATION_SLOT_OFFSET)
+    }
+}
+
+impl gloas::PayloadAttestationMessage {
+    /// `data.slot` of a message's SSZ, read without decoding the rest. The bytes may still not be
+    /// a message.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are too short to hold a slot.
+    pub fn peek_slot(bytes: &[u8]) -> Result<Slot, DecodeError> {
+        peek_slot(bytes, PAYLOAD_ATTESTATION_SLOT_OFFSET)
+    }
+}
+
+impl<E: EthSpec> gloas::SignedExecutionPayloadEnvelope<E> {
+    /// `message.payload.slot_number` of an envelope's SSZ, read without decoding the rest. The
+    /// bytes may still not be an envelope.
+    ///
+    /// # Errors
+    ///
+    /// The bytes are too short to hold a slot.
+    pub fn peek_slot(bytes: &[u8]) -> Result<Slot, DecodeError> {
+        peek_slot(bytes, ENVELOPE_SLOT_OFFSET)
     }
 }
 

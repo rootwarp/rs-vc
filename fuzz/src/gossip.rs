@@ -1,7 +1,7 @@
-//! `gossip_transform`, `message_id` and `prefilter_beacon_block`: a gossip message as the probe's
+//! `gossip_transform`, `message_id` and the `prefilter_*` targets: a gossip message as the probe's
 //! gossipsub receives it.
 //!
-//! Each reads the input as [`split_message`] does: a topic-length byte, that many bytes of topic
+//! Each, but the one-topic prefilter targets, reads the input as [`split_message`] does: a topic-length byte, that many bytes of topic
 //! (UTF-8, as gossipsub's protobuf `string` field is; other bytes never reach the transform, so
 //! the input is skipped) and the message `data`.
 //!
@@ -22,12 +22,16 @@
 //!   message the transform accepted.
 //! - `prefilter_beacon_block` runs `Prefilter::prefilter` (`p2p_wire::gossip`) at the last
 //!   millisecond of the clock, where only a slot past the clock is a future slot, and holds the
-//!   result to the snappy transform and to the decode of the topic's object: a size or snappy REJECT is the error
-//!   of the transform, a payload REJECT is a message that does not decode at the fork of its
-//!   digest, and a block that passes re-encodes to the decompressed bytes under the digest of its
-//!   own epoch. That block passes from 500 ms before its slot, and not one millisecond earlier.
-//!   An exit or a slashing re-encodes to the decompressed bytes too, and the clock does not
-//!   matter.
+//!   result to the snappy transform and to the decode of the topic's object: a size or snappy
+//!   REJECT is the error of the transform, a payload REJECT is a message that does not decode at
+//!   the fork of its digest, and a message that passes is an object of its topic, has the shape of
+//!   the fork of its digest, and re-encodes to the decompressed bytes. A message with a slot passes under the digest of its own epoch only,
+//!   from 500 ms before its slot and not one millisecond earlier. The clock does not matter for an
+//!   exit or a slashing.
+//!
+//! Each target of [`PREFILTER_TOPICS`] holds the prefilter to the same on one topic. Its input is a
+//! selector byte ([`DIGEST_MASK`], [`SSZ_BIT`] and the subnet id), then the message: compressed
+//! data, or SSZ that the harness compresses, so that a mutation reaches the SSZ decoder.
 //!
 //! The caps are the probe's: `TopicCaps::from_config` of the mainnet preset on the pinned
 //! Sepolia config (computed once; no network-config code runs on the input), so each digest is
@@ -39,6 +43,7 @@ use cl_p2p::gossip::config::{message_id as gossipsub_message_id, seen_ttl};
 use cl_p2p::gossip::{GossipConfig, WireTransform};
 use consensus_types::caps::{NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE};
 use consensus_types::codec::{decode_for, Object};
+use consensus_types::forked::SignedAggregateAndProof;
 use consensus_types::{EthSpec, ForkName};
 use libp2p::gossipsub::{DataTransform, RawMessage, TopicHash};
 use network_config::digest::{digest_schedule, DigestInputs};
@@ -253,55 +258,155 @@ fn block(fork: ForkName, network: &NetworkCaps, ssz: &[u8]) {
     }
 }
 
+/// The targets that fuzz one topic each, `prefilter_<topic>`. `prefilter_beacon_block` reads its
+/// topic from the input.
+pub const PREFILTER_TOPICS: [&str; 8] = [
+    "prefilter_execution_payload",
+    "prefilter_payload_attestation_message",
+    "prefilter_beacon_aggregate_and_proof",
+    "prefilter_beacon_attestation",
+    "prefilter_data_column_sidecar",
+    "prefilter_voluntary_exit",
+    "prefilter_proposer_slashing",
+    "prefilter_attester_slashing",
+];
+
+/// A one-topic target: the bits of the first byte that select the digest, by its place in
+/// [`gossip_digests`].
+pub const DIGEST_MASK: u8 = 0x03;
+/// A one-topic target: a first byte with this bit set says that the rest is the SSZ of the message,
+/// which the harness compresses. Clear, the rest is the compressed data.
+pub const SSZ_BIT: u8 = 0x04;
+
+/// The topic and data of the `input` of a one-topic `target`. The bits of the first byte past
+/// [`SSZ_BIT`] are the subnet id. `None` for another target, or an input with no first byte.
+pub fn prefilter_message(target: &str, input: &[u8]) -> Option<(String, Vec<u8>)> {
+    if !PREFILTER_TOPICS.contains(&target) {
+        return None;
+    }
+    let subnet_id = u64::from(input.first()? >> 3);
+    let kind = match target.strip_prefix("prefilter_")? {
+        "beacon_attestation" => GossipKind::BeaconAttestation { subnet_id },
+        "data_column_sidecar" => GossipKind::DataColumnSidecar { subnet_id },
+        name => GossipKind::from_name(name).expect("a topic name"),
+    };
+    let (digest, _, _) = gossip_digests()[usize::from(input[0] & DIGEST_MASK)];
+    let data = if input[0] & SSZ_BIT == 0 {
+        input[1..].to_vec()
+    } else {
+        snap::raw::Encoder::new()
+            .compress_vec(&input[1..])
+            .expect("an input within snappy's limit")
+    };
+    Some((GossipTopic::new(digest, kind).to_string(), data))
+}
+
+/// The one-topic targets: see the module docs. `false` if `target` is not one.
+pub fn prefilter_topic(target: &str, input: &[u8]) -> bool {
+    if let Some((topic, data)) = prefilter_message(target, input) {
+        prefilter(&topic, &data);
+    }
+    PREFILTER_TOPICS.contains(&target)
+}
+
 /// `prefilter_beacon_block`: see the module docs.
 pub fn prefilter_beacon_block(input: &[u8]) {
-    let Some((topic, data)) = split_message(input) else {
-        return;
-    };
+    if let Some((topic, data)) = split_message(input) {
+        prefilter(topic, data);
+    }
+}
+
+/// The kind, the SSZ and the slot of `decoded`.
+fn content(decoded: &Decoded<E>) -> (ObjectKind, Vec<u8>, Option<u64>) {
+    match decoded {
+        Decoded::BeaconBlock(o) => (
+            ObjectKind::SignedBeaconBlock,
+            o.as_ssz_bytes(),
+            Some(o.slot()),
+        ),
+        Decoded::BeaconAggregateAndProof(o) => {
+            let slot = match &**o {
+                SignedAggregateAndProof::Fulu(o) => o.message.aggregate.data.slot,
+                SignedAggregateAndProof::Gloas(o) => o.message.aggregate.data.slot,
+            };
+            (
+                ObjectKind::SignedAggregateAndProof,
+                o.as_ssz_bytes(),
+                Some(slot),
+            )
+        }
+        Decoded::BeaconAttestation(o) => (
+            ObjectKind::SingleAttestation,
+            o.as_ssz_bytes(),
+            Some(o.data.slot),
+        ),
+        Decoded::DataColumnSidecar(o) => (
+            ObjectKind::DataColumnSidecar,
+            o.as_ssz_bytes(),
+            Some(o.slot()),
+        ),
+        Decoded::ExecutionPayload(o) => (
+            ObjectKind::SignedExecutionPayloadEnvelope,
+            o.as_ssz_bytes(),
+            Some(o.message.payload.slot_number),
+        ),
+        Decoded::PayloadAttestationMessage(o) => (
+            ObjectKind::PayloadAttestationMessage,
+            o.as_ssz_bytes(),
+            Some(o.data.slot),
+        ),
+        Decoded::VoluntaryExit(o) => (ObjectKind::SignedVoluntaryExit, o.as_ssz_bytes(), None),
+        Decoded::ProposerSlashing(o) => (ObjectKind::ProposerSlashing, o.as_ssz_bytes(), None),
+        Decoded::AttesterSlashing(o) => (ObjectKind::AttesterSlashing, o.as_ssz_bytes(), None),
+    }
+}
+
+/// The fork whose shape `decoded` has. `None` for a type with one shape.
+fn shape(decoded: &Decoded<E>) -> Option<ForkName> {
+    match decoded {
+        Decoded::BeaconBlock(o) => Some(o.fork_name()),
+        Decoded::BeaconAggregateAndProof(o) => Some(o.fork_name()),
+        Decoded::DataColumnSidecar(o) => Some(o.fork_name()),
+        Decoded::AttesterSlashing(o) => Some(o.fork_name()),
+        Decoded::BeaconAttestation(_)
+        | Decoded::ExecutionPayload(_)
+        | Decoded::PayloadAttestationMessage(_)
+        | Decoded::VoluntaryExit(_)
+        | Decoded::ProposerSlashing(_) => None,
+    }
+}
+
+/// The fork of a scheduled `digest`.
+fn fork_of(digest: ForkDigest) -> ForkName {
+    let found = gossip().digests.iter().find(|(d, _, _)| *d == digest);
+    found.expect("a scheduled digest").1
+}
+
+/// The digest at the epoch of `slot`, if it is Fulu or later.
+fn digest_at(slot: u64) -> Option<ForkDigest> {
+    let (schedule, epoch) = (&gossip().schedule, slot / E::slots_per_epoch());
+    let at = schedule.partition_point(|inputs| inputs.epoch <= epoch);
+    Some(schedule[at.checked_sub(1)?].fork_digest)
+}
+
+/// Holds the prefilter to the invariants of the module docs on one message.
+fn prefilter(topic: &str, data: &[u8]) {
     let g = gossip();
     let inner = g.snappy.inbound(topic, data);
+    let served = || GossipTopic::parse(topic).expect("a served topic");
     // No arm for an ACCEPT: that variant does not compile here.
-    let slot = match g.prefilter.prefilter(topic, data, u64::MAX) {
-        Ok(Decoded::BeaconBlock(block)) => {
-            assert!(
-                inner.ok() == Some(block.as_ssz_bytes()),
-                "the block re-encodes to other bytes"
-            );
-            block.slot()
-        }
-        Ok(operation) => {
-            let ssz = match &operation {
-                Decoded::VoluntaryExit(exit) => exit.as_ssz_bytes(),
-                Decoded::ProposerSlashing(slashing) => slashing.as_ssz_bytes(),
-                Decoded::AttesterSlashing(slashing) => slashing.as_ssz_bytes(),
-                Decoded::BeaconBlock(_) => unreachable!("the arm above"),
-            };
-            assert!(
-                inner.ok() == Some(ssz),
-                "the operation re-encodes to other bytes"
-            );
-            assert_eq!(
-                g.prefilter.prefilter(topic, data, 0),
-                Ok(operation),
-                "the clock changes the result of an operation"
-            );
-            return;
-        }
+    let decoded = match g.prefilter.prefilter(topic, data, u64::MAX) {
+        Ok(decoded) => decoded,
         Err(PreVerdict::Reject(PreReject::Data(e))) => {
             assert_eq!(inner, Err(e), "REJECT of data the transform accepts");
             return;
         }
         Err(PreVerdict::Reject(PreReject::Payload(_))) => {
             let ssz = inner.expect("a payload is decompressed data");
-            let GossipTopic { fork_digest, kind } =
-                GossipTopic::parse(topic).expect("a served topic");
-            let (_, fork, _) = g
-                .digests
-                .iter()
-                .find(|(d, _, _)| *d == fork_digest)
-                .expect("a scheduled digest");
+            let GossipTopic { fork_digest, kind } = served();
+            let fork = fork_of(fork_digest);
             assert!(
-                decode_for::<E>(kind.object_kind(), *fork, &g.network, &ssz).is_err(),
+                decode_for::<E>(kind.object_kind(), fork, &g.network, &ssz).is_err(),
                 "REJECT of an object that decodes"
             );
             return;
@@ -313,15 +418,56 @@ pub fn prefilter_beacon_block(input: &[u8]) {
             );
             return;
         }
-        Err(PreVerdict::Ignore(_)) => return,
+        Err(PreVerdict::Ignore(PreIgnore::OtherDigest { slot })) => {
+            assert_ne!(
+                digest_at(slot),
+                Some(served().fork_digest),
+                "slot {slot} is of the digest"
+            );
+            return;
+        }
+        Err(PreVerdict::Ignore(PreIgnore::Topic(e))) => {
+            assert_eq!(inner, Err(e), "IGNORE of a topic the transform serves");
+            return;
+        }
+        Err(PreVerdict::Ignore(PreIgnore::NoDecoder(kind))) => {
+            assert_eq!(kind, GossipKind::ExecutionPayloadBid, "no decoder");
+            return;
+        }
+        Err(PreVerdict::Ignore(PreIgnore::NoShape(e))) => {
+            panic!("a served topic has no shape: {e}")
+        }
     };
-    let epoch = slot / E::slots_per_epoch();
-    let at = g.schedule.partition_point(|inputs| inputs.epoch <= epoch);
-    let parsed = GossipTopic::parse(topic).expect("a served topic");
+    let GossipTopic { fork_digest, kind } = served();
+    let (object_kind, ssz, slot) = content(&decoded);
     assert_eq!(
-        parsed.fork_digest,
-        g.schedule[at - 1].fork_digest,
-        "a block at slot {slot} passed under another digest"
+        object_kind,
+        kind.object_kind(),
+        "an object of another topic"
+    );
+    assert!(
+        inner.ok() == Some(ssz),
+        "the object re-encodes to other bytes"
+    );
+    // An aggregate and an attester slashing have the same bytes in both forks.
+    assert!(
+        shape(&decoded).is_none_or(|fork| fork == fork_of(fork_digest)),
+        "the shape of another fork: {:?}",
+        shape(&decoded)
+    );
+    let Some(slot) = slot else {
+        assert_eq!(
+            g.prefilter.prefilter(topic, data, 0),
+            Ok(decoded),
+            "the clock changes the result of an operation"
+        );
+        return;
+    };
+    drop(decoded);
+    assert_eq!(
+        digest_at(slot),
+        Some(fork_digest),
+        "a message at slot {slot} passed under another digest"
     );
     let edge = u64::try_from(start_ms(slot) - DISPARITY_MS).unwrap_or(u64::MAX);
     assert!(
