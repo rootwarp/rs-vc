@@ -56,7 +56,7 @@ jobs:
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.head.sha }}~1
           CI_HEAD_SHA: ${{ github.sha }}
         run: scripts/ci-area.sh
 
@@ -129,7 +129,7 @@ jobs:
 
       - name: Run the tests of the changed crates
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.head.sha }}~1
           CI_HEAD_SHA: ${{ github.sha }}
         run: bash scripts/ci-fast-tests.sh
 
