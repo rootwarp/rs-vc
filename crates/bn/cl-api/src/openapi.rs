@@ -53,15 +53,17 @@ mod tests {
     use std::sync::Arc;
 
     use axum::body::Body;
+    use ethswarm_proto::p2p::{PeerConnectionDirection as Side, PeerConnectionState as State};
     use http::header::ACCEPT;
     use http::{Method, Request, StatusCode};
     use network_config::{ChainConfig, Network};
 
     use super::{check_response, Spec, BEACON_APIS_COMMIT};
+    use crate::network::NodeNetwork;
     use crate::node_state::{ChainHead, NodeState};
     use crate::routes::config::ConfigData;
     use crate::server::ApiState;
-    use crate::testing::{self, json, request, router, WALL_SLOT};
+    use crate::testing::{self, json, node_peer, request, router, WALL_SLOT};
 
     fn get(uri: &str) -> Request<Body> {
         Request::get(uri).body(Body::empty()).unwrap()
@@ -140,6 +142,59 @@ mod tests {
         let version = "/eth/v1/node/version";
         let status = check_response(&spec, &app, version, get(version), &mut seen).await;
         assert_eq!(status, StatusCode::OK);
+
+        // The network routes: with cl-p2p's answers, with a breach of its contract, and without it.
+        let (identity, peers, peer, count) = (
+            "/eth/v1/node/identity",
+            "/eth/v1/node/peers",
+            "/eth/v1/node/peers/{peer_id}",
+            "/eth/v1/node/peer_count",
+        );
+        let uris = |id: &str| {
+            let one = format!("{peers}/{id}");
+            [(identity, identity.to_owned()), (peers, peers.to_owned())]
+                .into_iter()
+                .chain([(peer, one), (count, count.to_owned())])
+        };
+        let mut without_record = node_peer(2, State::Connecting, Side::Outbound);
+        without_record.enr.clear();
+        let list = vec![
+            node_peer(1, State::Connected, Side::Inbound),
+            without_record.clone(),
+            node_peer(3, State::Disconnected, Side::Outbound),
+            node_peer(4, State::Disconnecting, Side::Inbound),
+        ];
+        let mut broken = testing::wire_identity();
+        broken.metadata = None;
+        let bad_list = vec![without_record; 257];
+        for (network, code) in [
+            (
+                testing::network(testing::wire_identity(), list),
+                StatusCode::OK,
+            ),
+            (
+                testing::network(broken, bad_list),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (NodeNetwork::absent(), StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let state = testing::api_state(node.clone());
+            let app = router(ApiState { network, ..state });
+            for n in 1..=4 {
+                for (path, uri) in uris(&testing::peer_id_text(n)) {
+                    let status = check_response(&spec, &app, path, get(&uri), &mut seen).await;
+                    assert_eq!(status, code, "{uri}");
+                }
+            }
+            let bad = format!("{peers}/x");
+            let status = check_response(&spec, &app, peer, get(&bad), &mut seen).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            if code == StatusCode::OK {
+                let unknown = format!("{peers}/{}", testing::peer_id_text(5));
+                let status = check_response(&spec, &app, peer, get(&unknown), &mut seen).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+            }
+        }
 
         // The config routes, for each pinned network.
         for network in Network::ALL {

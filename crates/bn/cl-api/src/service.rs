@@ -28,6 +28,8 @@
 //! http_allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]  # optional, this default
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID cl-store runs as
+//! p2p_socket = "/run/ethswarm/cl-p2p/cl-p2p.sock"        # optional, with p2p_uid
+//! p2p_uid = 991                                          # the UID cl-p2p runs as
 //! ```
 //!
 //! - **`http_listen`** must be a loopback address unless `http_allow_non_loopback = true`
@@ -50,6 +52,16 @@
 //!   ([`STORE_METHODS`]). Without them those routes answer 503 and `/eth/v1/beacon/genesis`
 //!   still answers. cl-store opens MDBX read-only; this process never opens it and never sees
 //!   the JWT secret.
+//! - **cl-p2p** (`p2p_socket` and `p2p_uid`, both or neither). With them `node/identity`,
+//!   `node/peers` and `node/peer_count` read `NetworkService.GetNodeIdentity` and
+//!   `ListNodePeers` ([`P2P_METHODS`], [`crate::network`]). Without them those routes answer 503.
+//!   **What these routes disclose**, without authentication, to everyone who can reach
+//!   `http_listen`: the node's peer ID and ENR, its listen addresses (for a wildcard listen also
+//!   each private address of the host), and the peer ID, IP address and port of each peer. Thus a
+//!   reader can link the validator client's beacon node to its P2P identity. If `http_listen` is a
+//!   public port, leave `p2p_socket` out, or filter `/eth/v1/node/identity`, `/eth/v1/node/peers`,
+//!   `/eth/v1/node/peers/{peer_id}` and `/eth/v1/node/peer_count` in front of it. With
+//!   `http_allow_non_loopback = true` too, the start logs a WARN.
 //! - **Shutdown.** At SIGTERM, the gRPC socket drains (svc-runtime), and the HTTP server stops
 //!   accepting and lets its open requests finish. Every `/eth/v1/events` stream ends then, so
 //!   none holds up the drain.
@@ -73,6 +85,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 
+use crate::network::NodeNetwork;
 use crate::node_state::{poll_chain, NodeState, SlotClock};
 use crate::routes::beacon::{BeaconBlocks, BeaconStates, GenesisInfo, Preset};
 use crate::routes::config::{ConfigData, ConfigDataError};
@@ -104,6 +117,15 @@ pub const STORE_METHODS: [&str; 3] = [
     "/ethswarm.store.v1.StoreService/GetState",
     "/ethswarm.store.v1.StoreService/GetValidators",
 ];
+
+/// The p2p.v1 methods cl-api calls. cl-p2p's method ACL must give each of them to cl-api.
+pub const P2P_METHODS: [&str; 2] = [
+    "/ethswarm.p2p.v1.NetworkService/GetNodeIdentity",
+    "/ethswarm.p2p.v1.NetworkService/ListNodePeers",
+];
+
+/// The socket operators set for cl-p2p. Leaving it out of the table connects nothing.
+pub const DEFAULT_P2P_SOCKET: &str = "/run/ethswarm/cl-p2p/cl-p2p.sock";
 
 /// The socket operators set for cl-store. Leaving it out of the table connects nothing.
 pub const DEFAULT_STORE_SOCKET: &str = "/run/ethswarm/cl-store/cl-store.sock";
@@ -147,6 +169,12 @@ pub struct ApiSettings {
     /// The UID cl-store's server must run as.
     #[serde(default)]
     pub store_uid: Option<u32>,
+    /// cl-p2p's socket. With [`Self::p2p_uid`], or neither.
+    #[serde(default)]
+    pub p2p_socket: Option<PathBuf>,
+    /// The UID cl-p2p's server must run as.
+    #[serde(default)]
+    pub p2p_uid: Option<u32>,
 }
 
 fn default_http_listen() -> SocketAddr {
@@ -251,19 +279,24 @@ impl ApiSettings {
                 "[api] http_allowed_hosts entry {bad:?} is not a host without a port"
             )));
         }
-        match (&settings.store_socket, settings.store_uid) {
-            (None, None) => {}
-            (Some(socket), Some(_)) if socket.is_absolute() => {}
-            (Some(socket), Some(_)) => {
-                let socket = socket.display();
-                return Err(ServiceError::Config(format!(
-                    "[api] store_socket {socket} is not an absolute path"
-                )));
-            }
-            _ => {
-                return Err(ServiceError::Config(
-                    "[api] give store_socket and store_uid together".into(),
-                ));
+        for (name, socket, uid) in [
+            ("store", &settings.store_socket, settings.store_uid),
+            ("p2p", &settings.p2p_socket, settings.p2p_uid),
+        ] {
+            match (socket, uid) {
+                (None, None) => {}
+                (Some(socket), Some(_)) if socket.is_absolute() => {}
+                (Some(socket), Some(_)) => {
+                    let socket = socket.display();
+                    return Err(ServiceError::Config(format!(
+                        "[api] {name}_socket {socket} is not an absolute path"
+                    )));
+                }
+                _ => {
+                    return Err(ServiceError::Config(format!(
+                        "[api] give {name}_socket and {name}_uid together"
+                    )));
+                }
             }
         }
         Ok(settings)
@@ -272,10 +305,13 @@ impl ApiSettings {
     /// cl-store's socket and UID, when both are set.
     #[must_use]
     pub fn store(&self) -> Option<(&Path, u32)> {
-        match (&self.store_socket, self.store_uid) {
-            (Some(path), Some(uid)) => Some((path, uid)),
-            _ => None,
-        }
+        self.store_socket.as_deref().zip(self.store_uid)
+    }
+
+    /// cl-p2p's socket and UID, when both are set.
+    #[must_use]
+    pub fn p2p(&self) -> Option<(&Path, u32)> {
+        self.p2p_socket.as_deref().zip(self.p2p_uid)
     }
 
     /// Where the Beacon API listens.
@@ -377,9 +413,22 @@ pub async fn start_http(
         ),
         None => (BeaconBlocks::Absent, BeaconStates::Absent),
     };
+    if settings.p2p().is_some() && settings.http_allow_non_loopback {
+        tracing::warn!(
+            "p2p_socket is set with http_allow_non_loopback: node/identity, node/peers, \
+             node/peers/{{peer_id}} and node/peer_count give the node's P2P identity, its listen \
+             addresses and its peers' addresses to everyone who can reach the Beacon API. On a \
+             public port, leave p2p_socket out or filter these paths"
+        );
+    }
+    let network = match settings.p2p() {
+        Some((socket, uid)) => NodeNetwork::connect(socket, uid),
+        None => NodeNetwork::absent(),
+    };
     let app = router(
         ApiState {
             node,
+            network,
             config,
             events,
             blocks,
@@ -527,6 +576,7 @@ mod tests {
 
     use ethswarm_proto::api::api_service_client::ApiServiceClient;
     use ethswarm_proto::api::GetHealthRequest;
+    use libp2p::PeerId;
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -573,9 +623,12 @@ mod tests {
                 http_allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()],
                 store_socket: None,
                 store_uid: None,
+                p2p_socket: None,
+                p2p_uid: None,
             }
         );
         assert!(settings.store().is_none());
+        assert!(settings.p2p().is_none());
         assert_eq!(settings.bind(), HttpBind::default());
         assert_eq!(settings.poll_interval(), Duration::from_secs(1));
         assert_eq!(settings.limits(), HttpLimits::default());
@@ -644,10 +697,18 @@ mod tests {
             "[api]\nchain_uid = 1\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\n",
             "[api]\nchain_uid = 1\nstore_uid = 1\n",
             "[api]\nchain_uid = 1\nstore_socket = \"run/store.sock\"\nstore_uid = 1\n",
+            "[api]\nchain_uid = 1\np2p_socket = \"/run/ethswarm/cl-p2p/cl-p2p.sock\"\n",
+            "[api]\nchain_uid = 1\np2p_uid = 1\n",
+            "[api]\nchain_uid = 1\np2p_socket = \"run/p2p.sock\"\np2p_uid = 1\n",
         ] {
             let err = ApiSettings::load(&config(root, bad)).unwrap_err();
             assert!(matches!(err, ServiceError::Config(_)), "{bad:?}: {err}");
         }
+        let with_p2p =
+            format!("[api]\nchain_uid = 1\np2p_socket = \"{DEFAULT_P2P_SOCKET}\"\np2p_uid = 5\n");
+        let settings = ApiSettings::load(&config(root, &with_p2p)).unwrap();
+        assert_eq!(settings.p2p(), Some((Path::new(DEFAULT_P2P_SOCKET), 5)));
+        assert!(settings.store().is_none());
         let with_store = "[api]\nchain_uid = 1\nstore_socket = \"/run/ethswarm/cl-store/cl-store.sock\"\nstore_uid = 4\n";
         let settings = ApiSettings::load(&config(root, with_store)).unwrap();
         assert_eq!(settings.store(), Some((Path::new(DEFAULT_STORE_SOCKET), 4)));
@@ -849,14 +910,26 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        serve_behind_acl("cl-chain", path, routes, methods)
+    }
+
+    /// [`serve_chain`] for any `service`.
+    fn serve_behind_acl(
+        service: &str,
+        path: &Path,
+        routes: tonic::service::Routes,
+        methods: &[&str],
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let uid = ipc::peercred::effective_uid();
         let mut acl = format!("[callers]\ncl-api = {uid}\n\n[methods]\n");
         for method in methods {
             acl.push_str(&format!("\"{method}\" = [\"cl-api\"]\n"));
         }
-        let acl =
-            ipc::acl::MethodAcl::from_toml(&acl, Path::new("cl-chain.toml"), "cl-chain").unwrap();
+        let acl = ipc::acl::MethodAcl::from_toml(&acl, Path::new("acl.toml"), service).unwrap();
         let denied = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&denied);
         let layer = ipc::acl::AclLayer::new(Arc::new(acl)).on_denied(move |_| {
@@ -890,6 +963,200 @@ mod tests {
         start_http(&settings, &config.chain, testing::genesis(), stop)
             .await
             .unwrap()
+    }
+
+    /// cl-p2p's own `NetworkService` on `path`, behind a method ACL that gives `methods` to cl-api.
+    /// It answers as the owner of its swarm does, with the node `local` and one inbound and one
+    /// connecting peer. The peer reads that it answered, and the server's stop.
+    fn serve_p2p(
+        path: &Path,
+        local: PeerId,
+        methods: &[&str],
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use cl_p2p::rpc::inbound::MetaDataSource as _;
+        use cl_p2p::service::{network::NetworkServer, node, peers, swarm};
+        use cl_p2p::transport::Direction;
+        let (server, calls) = NetworkServer::<consensus_types::Mainnet>::new(testing::link());
+        let (server, mut reads) = server.with_node_calls();
+        let routes = tonic::service::Routes::new(server.into_service());
+        let (_, stop) = serve_behind_acl("cl-p2p", path, routes, methods);
+        let answered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        tokio::spawn(async move {
+            let _calls = calls;
+            let record = cl_p2p::testkit::record_text(&[(b"ip", &[10, 0, 0, 1]), (b"udp", &[53])]);
+            let mode = p2p_wire::ip::NetworkMode::Devnet;
+            let mut dialer = peers::Dialer::new(1, Vec::new(), mode);
+            dialer.add(peers::Candidate {
+                peer: PeerId::random(),
+                addrs: vec!["/ip4/10.0.0.3/tcp/9000".parse().unwrap()],
+                enr: Some(record.as_str().into()),
+            });
+            dialer.due(tokio::time::Instant::now());
+            let mut connected = node::ConnectedPeers::default();
+            let at = "/ip4/10.0.0.2/tcp/9000".parse().unwrap();
+            connected.opened(PeerId::random(), at, Direction::Inbound, None);
+            let metadata = swarm::fixed_metadata(4);
+            while let Some(read) = reads.recv().await {
+                match read {
+                    node::NodeCall::Identity(reply) => {
+                        let _ = reply.send(Some(node::Identity {
+                            local,
+                            record: node::LocalRecord::read(record.clone()).unwrap(),
+                            listeners: vec!["/ip4/10.0.0.1/tcp/9000".parse().unwrap()],
+                            metadata: metadata.metadata(),
+                        }));
+                    }
+                    node::NodeCall::Peers(reply) => {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let _ = reply.send(node::peers(&connected, &dialer));
+                    }
+                }
+            }
+        });
+        (answered, stop)
+    }
+
+    const NETWORK_ROUTES: [&str; 3] = [
+        "/eth/v1/node/identity",
+        "/eth/v1/node/peers",
+        "/eth/v1/node/peer_count",
+    ];
+
+    /// The Beacon API on a free loopback port, reaching cl-p2p on `socket`.
+    async fn api_for_p2p(socket: &Path, stop: watch::Receiver<bool>) -> Http {
+        let uid = ipc::peercred::effective_uid();
+        let api = format!(
+            "[api]\nhttp_listen = \"127.0.0.1:0\"\nchain_uid = {uid}\n\
+             p2p_socket = \"{}\"\np2p_uid = {uid}\n",
+            socket.display(),
+        );
+        let config = config(Path::new("/run/ethswarm"), &api);
+        let settings = ApiSettings::load(&config).unwrap();
+        start_http(&settings, &config.chain, testing::genesis(), stop)
+            .await
+            .unwrap()
+    }
+
+    /// Waits until each of [`NETWORK_ROUTES`] answers `code`.
+    async fn wait_for_network(addr: SocketAddr, code: u16) {
+        let start = Instant::now();
+        for route in NETWORK_ROUTES {
+            while http_get(addr, route).await.0 != code {
+                assert!(
+                    start.elapsed() < 2 * WITHIN,
+                    "{route} never answered {code}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    /// End to end over the Unix socket, with cl-p2p's own service behind a method ACL that gives
+    /// cl-api [`P2P_METHODS`]: its answers pass our check of the contract, a burst of requests is
+    /// a few calls, and the routes are 503 while cl-p2p is down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_network_routes_read_cl_p2p_over_uds() {
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(P2P_METHODS, cl_p2p::service::node::NODE_METHODS);
+        {
+            // Our limits are those that cl-p2p keeps.
+            use {crate::network as ours, cl_p2p::service::node as theirs};
+            assert_eq!(ours::MAX_PEERS, theirs::MAX_NODE_PEERS);
+            assert_eq!(ours::MAX_P2P_ADDRESSES, theirs::MAX_P2P_ADDRESSES);
+            assert_eq!(ours::MAX_ADDRESS_LEN, theirs::MAX_ADDRESS_LEN);
+            assert_eq!(ours::MAX_PEER_ID_LEN, theirs::MAX_PEER_ID_LEN);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("cl-p2p.sock");
+        let (_stop, stopped) = watch::channel(false);
+        let http = api_for_p2p(&socket, stopped).await;
+        // cl-p2p is not up yet.
+        for route in NETWORK_ROUTES {
+            assert_eq!(http_get(http.addr, route).await.0, 503, "{route}");
+        }
+        let local = PeerId::random();
+        let (answered, stop) = serve_p2p(&socket, local, &P2P_METHODS);
+        wait_for_network(http.addr, 200).await;
+        let read = |route| async move {
+            let (code, body) = http_get(http.addr, route).await;
+            assert_eq!(code, 200, "{route}");
+            serde_json::from_slice::<Value>(&body).unwrap()["data"].clone()
+        };
+        let [identity, peers, count] = NETWORK_ROUTES.map(read);
+        let identity = identity.await;
+        assert_eq!(identity["peer_id"], local.to_string());
+        let ours = |at: &str| serde_json::json!([format!("{at}/p2p/{local}")]);
+        assert_eq!(identity["p2p_addresses"], ours("/ip4/10.0.0.1/tcp/9000"));
+        assert_eq!(
+            identity["discovery_addresses"],
+            ours("/ip4/10.0.0.1/udp/53")
+        );
+        assert_eq!(identity["metadata"]["custody_group_count"], "4");
+        let peers = peers.await;
+        let states = [&peers[0]["state"], &peers[1]["state"]];
+        assert_eq!(states, ["connected", "connecting"]);
+        assert_eq!(peers[0]["enr"], Value::Null);
+        assert_eq!(peers[1]["enr"], identity["enr"]);
+        assert_eq!(count.await["connected"], "1");
+
+        let (before, start) = (answered.load(SeqCst), Instant::now());
+        for _ in 0..200 {
+            read("/eth/v1/node/peers").await;
+        }
+        let kept = start.elapsed().as_millis() / crate::network::KEEP.as_millis();
+        let calls = answered.load(SeqCst) - before;
+        let most = usize::try_from(kept).unwrap() + 1;
+        assert!(calls <= most, "{calls} calls in {:?}", start.elapsed());
+
+        stop.send(()).unwrap();
+        wait_for_network(http.addr, 503).await;
+    }
+
+    /// `p2p_socket` with `http_allow_non_loopback` is one WARN at the start that says what the routes
+    /// disclose. Each of them alone is none.
+    #[tokio::test]
+    async fn the_start_warns_of_the_network_routes_beyond_loopback() {
+        let p2p = "p2p_socket = \"/run/x/p2p.sock\"\np2p_uid = 991\n";
+        let open = "http_allow_non_loopback = true\n";
+        for (extra, warnings) in [
+            (String::new(), 0),
+            (p2p.into(), 0),
+            (open.into(), 0),
+            (format!("{open}{p2p}"), 1),
+        ] {
+            let api = format!("[api]\nhttp_listen = \"127.0.0.1:0\"\nchain_uid = 990\n{extra}");
+            let config = config(Path::new("/run/ethswarm"), &api);
+            let settings = ApiSettings::load(&config).unwrap();
+            let (_stop, stopped) = watch::channel(false);
+            let (log, _logged) = testing::Log::start();
+            start_http(&settings, &config.chain, testing::genesis(), stopped)
+                .await
+                .unwrap();
+            let lines = log.lines("p2p_socket");
+            assert_eq!(lines.len(), warnings, "{extra}: {lines:?}");
+            for text in ["WARN", "/{peer_id}", "filter these paths"] {
+                assert!(lines.iter().all(|line| line.contains(text)), "{lines:?}");
+            }
+        }
+    }
+
+    /// cl-p2p's ACL must give both methods to cl-api ([`P2P_METHODS`]): without the peer list, only
+    /// its routes are 503.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_peer_routes_need_their_acl_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("cl-p2p.sock");
+        let (answered, _p2p) = serve_p2p(&socket, PeerId::random(), &P2P_METHODS[..1]);
+        let (_stop, stopped) = watch::channel(false);
+        let http = api_for_p2p(&socket, stopped).await;
+        let codes = NETWORK_ROUTES.map(|route| async move { http_get(http.addr, route).await.0 });
+        let [identity, peers, count] = codes;
+        assert_eq!((identity.await, peers.await, count.await), (200, 503, 503));
+        assert_eq!(answered.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// A stream on `query`'s topics, once cl-api has subscribed to cl-chain (503 until then).

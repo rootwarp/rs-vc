@@ -5,7 +5,9 @@
 //!   content negotiation, `Eth-Consensus-Version` and the router.
 //! - [`node_state`]: what `node/health` and `node/syncing` report. That is cl-chain's chain
 //!   status, polled over chain.v1 `ImportService.GetChainStatus`, set against the wall clock.
-//! - [`routes`]: `node/{health,syncing,version}`, `config/{spec,fork_schedule,deposit_contract}`,
+//! - [`network`]: what `node/{identity,peers,peer_count}` report: cl-p2p's node identity and peer
+//!   list, checked against the contract, with one call for many requests.
+//! - [`routes`]: `node/{health,syncing,version,identity,peers,peer_count}`, `config/{spec,fork_schedule,deposit_contract}`,
 //!   and `beacon/{genesis,headers,blocks/{block_id}/root,v2 blocks,states}`.
 //! - [`sse`]: `/eth/v1/events`, cl-chain's chain.v1 events as the beacon-APIs event stream, one
 //!   subscription shared by every client.
@@ -22,6 +24,7 @@ use ipc::Link;
 use pb::api_service_server::{ApiService, ApiServiceServer};
 use tonic::service::Routes;
 
+pub mod network;
 pub mod node_state;
 pub mod routes;
 pub mod server;

@@ -1083,7 +1083,9 @@ version = "0.9.0"
 dependencies = [
  "axum",
  "beacon-api-types",
+ "bs58",
  "cl-chain",
+ "cl-p2p",
  "cl-store",
  "consensus-types",
  "engine-api",
@@ -1099,6 +1101,7 @@ dependencies = [
  "hyper-util",
  "ipc",
  "libc",
+ "libp2p",
  "network-config",
  "p2p-wire",
  "serde",
@@ -1113,6 +1116,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "tree_hash",
 ]
 

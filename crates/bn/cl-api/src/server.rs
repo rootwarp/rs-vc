@@ -60,6 +60,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, Sleep};
 
+use crate::network::NodeNetwork;
 use crate::node_state::NodeState;
 use crate::routes::beacon::{BeaconBlocks, BeaconStates, GenesisInfo, Preset};
 use crate::routes::config::ConfigData;
@@ -302,6 +303,8 @@ pub fn with_consensus_version(mut response: Response, fork: ForkName) -> Respons
 #[derive(Clone)]
 pub struct ApiState {
     pub node: NodeState,
+    /// cl-p2p's identity and peers. [`NodeNetwork::absent`] answers 503 on those routes.
+    pub network: NodeNetwork,
     pub config: Arc<ConfigData>,
     /// `/eth/v1/events`' fan-out of cl-chain's events.
     pub events: EventHub,

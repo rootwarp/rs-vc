@@ -248,7 +248,7 @@ metrics_port = 9101
 [socket]
 group = 991                             # the GID of ethswarm-p2p
 
-[callers]                               # the ACL of p2p.v1; cl-sync and cl-api are future callers
+[callers]                               # the ACL of p2p.v1; cl-sync is a future caller
 cl-chain = 990
 cl-sync = 994
 # cl-api = 995                          # the UID of ethswarm-api
@@ -256,8 +256,8 @@ cl-sync = 994
 [methods]
 "/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]
-# The Beacon API's node/identity and node/peers: to cl-api only, and no second caller has the UID of
-# cl-api, or cl-p2p exits 2.
+# For a cl-api with p2p_socket and p2p_uid in its [api] table: see "The node network routes" below
+# for what they disclose. To cl-api only, and no second caller has the UID of cl-api, or cl-p2p exits 2.
 # "/ethswarm.p2p.v1.NetworkService/GetNodeIdentity" = ["cl-api"]
 # "/ethswarm.p2p.v1.NetworkService/ListNodePeers" = ["cl-api"]
 
@@ -277,6 +277,16 @@ discv5_uid = 992                        # the UID of ethswarm-discv5
 # gossip = -4000.0  publish = -8000.0  graylist = -16000.0
 # accept_px = 100.0  opportunistic_graft = 5.0
 ```
+
+**The node network routes.** With `p2p_socket` and `p2p_uid` in the `[api]` table of
+`/etc/ethswarm/cl-api.toml`, cl-api serves `/eth/v1/node/identity`, `/eth/v1/node/peers`,
+`/eth/v1/node/peers/{peer_id}` and `/eth/v1/node/peer_count`. They have no authentication. They
+disclose the node's peer ID and ENR, its listen addresses (for a wildcard listen also each private
+address of the host), and the peer ID, IP address and port of each peer. Thus everyone who can reach
+the Beacon API can link the validator client's beacon node to its P2P identity. The defaults are
+safe: loopback only, and no `p2p_socket`. If the Beacon API is on a public port
+(`http_allow_non_loopback = true`), leave `p2p_socket` out, or filter these four paths in front of
+it. cl-api logs a WARN at the start when both are set.
 
 A `score_thresholds` value that is not finite is exit 2, and so is one out of its range or order:
 `gossip` below 0, `publish` at most `gossip`, `graylist` below `publish`, the other two at least 0.

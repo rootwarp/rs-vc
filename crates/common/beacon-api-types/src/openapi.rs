@@ -1,7 +1,7 @@
 //! The beacon-APIs `01e99a6` schemas these types follow.
 //!
-//! The response-schema fixture is the part 1 routes plus beacon genesis, headers, the block
-//! root, block v2 and the five state reads. The checker walks the JSON
+//! The response-schema fixture is the part 1 routes, the node network routes, and beacon genesis,
+//! headers, the block root, block v2 and the five state reads. The checker walks the JSON
 //! Schema keywords those schemas use. A keyword, type, or pattern it does not
 //! know fails the caller, so the fixture cannot gain a rule that is silently
 //! skipped.
@@ -90,10 +90,23 @@ impl Spec {
                         Some("boolean") => value.is_boolean(),
                         Some("number") => value.is_number(),
                         Some("integer") => value.is_i64() || value.is_u64(),
+                        Some("null") => value.is_null(),
                         _ => panic!("{at}: unknown type {rule}"),
                     };
                     if !ok {
                         fail(format!("expected type {rule}"));
+                    }
+                }
+                "enum" => {
+                    if !rule.as_array().unwrap().contains(value) {
+                        fail(format!("expected one of {rule}"));
+                    }
+                }
+                "oneOf" => {
+                    let fits = |sub: &&Value| self.errors(sub, value).is_empty();
+                    let matched = rule.as_array().unwrap().iter().filter(fits).count();
+                    if matched != 1 {
+                        fail(format!("{matched} of oneOf match"));
                     }
                 }
                 "format" => {
@@ -106,17 +119,21 @@ impl Spec {
                     }
                 }
                 "pattern" => {
-                    // The only pattern the fixture has: `^0x[a-fA-F0-9]{N}$`.
+                    // The patterns the fixture has: `^0x[a-fA-F0-9]{N}$`, and `{N,}` for N or more.
                     let pattern = rule.as_str().unwrap();
-                    let digits: usize = pattern
+                    let count = pattern
                         .strip_prefix("^0x[a-fA-F0-9]{")
-                        .and_then(|rest| rest.strip_suffix("}$"))
+                        .and_then(|rest| rest.strip_suffix("}$"));
+                    let least = count.and_then(|n| n.strip_suffix(','));
+                    let digits: usize = least
+                        .or(count)
                         .and_then(|n| n.parse().ok())
                         .unwrap_or_else(|| panic!("{at}: unsupported pattern {pattern}"));
                     if let Some(s) = value.as_str() {
                         let hex = s.strip_prefix("0x").unwrap_or("");
                         if !s.starts_with("0x")
-                            || hex.len() != digits
+                            || hex.len() < digits
+                            || (least.is_none() && hex.len() != digits)
                             || !hex.bytes().all(|b| b.is_ascii_hexdigit())
                         {
                             fail(format!("expected {pattern}"));
@@ -178,6 +195,24 @@ impl Spec {
             json!([good]),
         ] {
             assert!(!self.errors(&fork, &bad).is_empty(), "{bad}");
+        }
+        let peer = self.schema("Peer");
+        let good = json!({"peer_id": "16U", "enr": null, "last_seen_p2p_address": "/ip4",
+                          "state": "connected", "direction": "inbound"});
+        for (key, value, fits) in [
+            ("enr", json!("enr:a"), true),
+            ("enr", json!(1), false),
+            ("state", json!("connecting"), true),
+            ("state", json!("Connected"), false),
+            ("direction", json!("up"), false),
+        ] {
+            let mut peer_json = good.clone();
+            peer_json[key] = value;
+            assert_eq!(self.errors(peer, &peer_json).is_empty(), fits, "{peer_json}");
+        }
+        let bits = self.schema("Bitvector");
+        for (value, fits) in [("0x0f", true), ("0x0f0f", true), ("0x", false), ("0f0f", false)] {
+            assert_eq!(self.errors(bits, &json!(value)).is_empty(), fits, "{value}");
         }
         let syncing =
             self.json_schema(self.response("/eth/v1/node/syncing", 200).unwrap()).unwrap();

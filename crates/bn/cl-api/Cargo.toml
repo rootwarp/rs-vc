@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-api: the Beacon API on HTTP (node, config, beacon genesis/headers/v2 blocks/block root/state, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
+description = "cl-api: the Beacon API on HTTP (node with its network identity and peers, config, beacon genesis/headers/v2 blocks/block root/state, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
 
 [lints]
 workspace = true
@@ -15,6 +15,8 @@ workspace = true
 # names it too). The workspace axum entry keeps its default features. Do not turn them off here.
 # Cargo ignores that override on a workspace dependency.
 axum = { workspace = true }
+# The peer ID in /eth/v1/node/peers/{peer_id}, and the peer IDs that cl-p2p gives.
+bs58 = { workspace = true }
 beacon-api-types = { workspace = true }
 consensus-types = { workspace = true }
 # A bitfield in beacon-API JSON is the hex of its SSZ bytes.
@@ -48,6 +50,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 # The end-to-end test of /eth/v1/events: cl-chain's own EventsService and its event types.
 cl-chain = { workspace = true }
+# cl-p2p's own NetworkService behind its method ACL, read by the node/identity and node/peers
+# routes over a Unix socket.
+cl-p2p = { workspace = true, features = ["testkit"] }
 # A real MDBX `states` row served by cl-store, then by the five beacon state routes.
 cl-store = { workspace = true, features = ["test-hooks"] }
 consensus-types = { workspace = true }
@@ -56,6 +61,8 @@ consensus-types = { workspace = true }
 engine-api = { workspace = true }
 fork-choice = { workspace = true }
 gossip-validation = { workspace = true }
+# The peer IDs and addresses that the test gives to cl-p2p's service.
+libp2p = { workspace = true }
 p2p-wire = { workspace = true }
 state-transition = { workspace = true }
 # The test SSE client: hyper's HTTP/1 client, as cl-chain's reference API client uses it.
@@ -70,6 +77,8 @@ ssz_types = { workspace = true }
 # A Unix socket served behind a method ACL (tonic's incoming stream).
 tokio-stream = { workspace = true, features = ["net"] }
 tower = { workspace = true, features = ["util"] }
+# The log lines that the tests read.
+tracing-subscriber = { workspace = true, features = ["fmt", "std"] }
 # `ru_maxrss` for the Hoodi list test. The workspace entry is libc 0.2.
 libc = { workspace = true }
 

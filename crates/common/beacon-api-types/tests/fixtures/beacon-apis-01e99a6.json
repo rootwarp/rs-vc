@@ -7,6 +7,10 @@
       "apis/node/health.yaml",
       "apis/node/syncing.yaml",
       "apis/node/version.yaml",
+      "apis/node/identity.yaml",
+      "apis/node/peers.yaml",
+      "apis/node/peer.yaml",
+      "apis/node/peer_count.yaml",
       "apis/config/spec.yaml",
       "apis/config/fork_schedule.yaml",
       "apis/config/deposit_contract.yaml",
@@ -22,12 +26,13 @@
       "apis/beacon/states/validator.yaml",
       "types/http.yaml",
       "types/api.yaml",
+      "types/p2p.yaml",
       "types/phase0/validator.yaml",
       "params/index.yaml",
       "types/misc.yaml",
       "types/primitive.yaml"
     ],
-    "note": "Response schemas of the cl-api routes and of beacon genesis, headers, the block root, block v2 and the five state reads, converted by hand from YAML to JSON. Each $ref into beacon-node-oapi.yaml or types/*.yaml points at a copy under components, named as beacon-node-oapi.yaml names it. Descriptions, summaries, tags and examples are dropped. allOf and enum are inlined, because the checker does not walk them. ValidatorStatus is a string. POST validators is not in this subset. The v2 block body is oneOf per fork in the upstream file; this copy keeps the envelope and the signed-block message fields both forks share, and leaves the body an object. Every validation keyword that is kept is written as the checker accepts it."
+    "note": "Response schemas of the cl-api routes and of beacon genesis, headers, the block root, block v2 and the five state reads, converted by hand from YAML to JSON. Each $ref into beacon-node-oapi.yaml or types/*.yaml points at a copy under components, named as beacon-node-oapi.yaml names it. Descriptions, summaries, tags and examples are dropped. allOf is inlined, because the checker does not walk it. enum is kept only in the schemas of types/p2p.yaml. ValidatorStatus is a string. POST validators is not in this subset. The v2 block body is oneOf per fork in the upstream file; this copy keeps the envelope and the signed-block message fields both forks share, and leaves the body an object. Every validation keyword that is kept is written as the checker accepts it."
   },
   "components": {
     "schemas": {
@@ -74,6 +79,15 @@
       "BeaconBlockHeaderData": {"type": "object", "required": ["root", "canonical", "header"], "properties": {"root": {"$ref": "#/components/schemas/Root"}, "canonical": {"type": "boolean"}, "header": {"$ref": "#/components/schemas/SignedBeaconBlockHeader"}}},
       "Pubkey": {"type": "string", "format": "hex", "pattern": "^0x[a-fA-F0-9]{96}$"},
       "Checkpoint": {"type": "object", "required": ["epoch", "root"], "properties": {"epoch": {"$ref": "#/components/schemas/Uint64"}, "root": {"$ref": "#/components/schemas/Root"}}},
+      "NetworkIdentity": {"type": "object", "required": ["peer_id", "enr", "p2p_addresses", "discovery_addresses", "metadata"], "properties": {"peer_id": {"$ref": "#/components/schemas/PeerId"}, "enr": {"$ref": "#/components/schemas/ENR"}, "p2p_addresses": {"type": "array", "items": {"$ref": "#/components/schemas/Multiaddr"}}, "discovery_addresses": {"type": "array", "items": {"$ref": "#/components/schemas/Multiaddr"}}, "metadata": {"$ref": "#/components/schemas/MetaData"}}},
+      "MetaData": {"type": "object", "required": ["seq_number", "attnets"], "properties": {"seq_number": {"$ref": "#/components/schemas/Uint64"}, "attnets": {"$ref": "#/components/schemas/Bitvector"}, "syncnets": {"$ref": "#/components/schemas/Bitvector"}, "custody_group_count": {"$ref": "#/components/schemas/Uint64"}}},
+      "Peer": {"type": "object", "required": ["peer_id", "enr", "last_seen_p2p_address", "state", "direction"], "properties": {"peer_id": {"$ref": "#/components/schemas/PeerId"}, "enr": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/ENR"}]}, "last_seen_p2p_address": {"$ref": "#/components/schemas/Multiaddr"}, "state": {"$ref": "#/components/schemas/PeerConnectionState"}, "direction": {"$ref": "#/components/schemas/PeerConnectionDirection"}}},
+      "PeerConnectionState": {"type": "string", "enum": ["disconnected", "connecting", "connected", "disconnecting"]},
+      "PeerConnectionDirection": {"type": "string", "enum": ["inbound", "outbound"]},
+      "PeerId": {"type": "string"},
+      "ENR": {"type": "string"},
+      "Multiaddr": {"type": "string"},
+      "Bitvector": {"type": "string", "format": "hex", "pattern": "^0x[a-fA-F0-9]{2,}$"},
       "ValidatorStatus": {"type": "string"},
       "Validator": {"type": "object", "required": ["pubkey", "withdrawal_credentials", "effective_balance", "slashed", "activation_eligibility_epoch", "activation_epoch", "exit_epoch", "withdrawable_epoch"], "properties": {"pubkey": {"$ref": "#/components/schemas/Pubkey"}, "withdrawal_credentials": {"$ref": "#/components/schemas/Root"}, "effective_balance": {"$ref": "#/components/schemas/Uint64"}, "slashed": {"type": "boolean"}, "activation_eligibility_epoch": {"$ref": "#/components/schemas/Uint64"}, "activation_epoch": {"$ref": "#/components/schemas/Uint64"}, "exit_epoch": {"$ref": "#/components/schemas/Uint64"}, "withdrawable_epoch": {"$ref": "#/components/schemas/Uint64"}}},
       "ValidatorResponse": {"type": "object", "required": ["index", "balance", "status", "validator"], "properties": {"index": {"$ref": "#/components/schemas/Uint64"}, "balance": {"$ref": "#/components/schemas/Uint64"}, "status": {"$ref": "#/components/schemas/ValidatorStatus"}, "validator": {"$ref": "#/components/schemas/Validator"}}}
@@ -192,6 +206,10 @@
         }
       }
     },
+    "/eth/v1/node/identity": {"get": {"operationId": "getNetworkIdentity", "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetNetworkIdentityResponse", "type": "object", "required": ["data"], "properties": {"data": {"$ref": "#/components/schemas/NetworkIdentity"}}}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}},
+    "/eth/v1/node/peers": {"get": {"operationId": "getPeers", "parameters": [{"name": "state", "in": "query", "required": false, "schema": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/PeerConnectionState"}}}, {"name": "direction", "in": "query", "required": false, "schema": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/PeerConnectionDirection"}}}], "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetPeersResponse", "type": "object", "required": ["data", "meta"], "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Peer"}}, "meta": {"type": "object", "required": ["count"], "properties": {"count": {"type": "number"}}}}}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}},
+    "/eth/v1/node/peers/{peer_id}": {"get": {"operationId": "getPeer", "parameters": [{"name": "peer_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/PeerId"}}], "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetPeerResponse", "type": "object", "required": ["data"], "properties": {"data": {"$ref": "#/components/schemas/Peer"}}}}}}, "400": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "404": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorMessage"}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}},
+    "/eth/v1/node/peer_count": {"get": {"operationId": "getPeerCount", "responses": {"200": {"content": {"application/json": {"schema": {"title": "GetPeerCountResponse", "type": "object", "required": ["data"], "properties": {"data": {"type": "object", "required": ["disconnected", "connecting", "connected", "disconnecting"], "properties": {"disconnected": {"$ref": "#/components/schemas/Uint64"}, "connecting": {"$ref": "#/components/schemas/Uint64"}, "connected": {"$ref": "#/components/schemas/Uint64"}, "disconnecting": {"$ref": "#/components/schemas/Uint64"}}}}}}}}, "500": {"$ref": "#/components/responses/InternalError"}}}},
     "/eth/v1/config/spec": {
       "get": {
         "operationId": "getSpec",

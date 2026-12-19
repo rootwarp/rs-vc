@@ -12,6 +12,7 @@ use std::time::Duration;
 use axum::body::{Body, Bytes};
 use axum::Router;
 use ethswarm_proto::chain as pb;
+use ethswarm_proto::p2p as p2p_pb;
 use http::header::{ACCEPT, HOST};
 use http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -28,6 +29,7 @@ use tonic::service::Routes;
 use tonic::{Status, Streaming};
 use tower::ServiceExt;
 
+use crate::network::NodeNetwork;
 use crate::node_state::{NodeState, SlotClock};
 use crate::routes::beacon::{
     BeaconBlocks, BeaconStates, Catalog, GenesisInfo, Preset, StateCatalog,
@@ -61,6 +63,7 @@ pub fn api_state(node: NodeState) -> ApiState {
     let pinned = Network::Sepolia.genesis().unwrap();
     ApiState {
         node,
+        network: NodeNetwork::absent(),
         config: Arc::new(ConfigData::new(&chain).unwrap()),
         events: EventHub::new(),
         blocks: BeaconBlocks::Catalog(Catalog::new()),
@@ -87,6 +90,94 @@ pub fn genesis() -> Genesis {
 pub fn link() -> Link {
     let hello = NetworkHello::new("cl-api-test", &sepolia(), genesis()).unwrap();
     Link::network(Arc::new(hello), API_VERSION_V1).unwrap()
+}
+
+/// The log of this thread.
+#[derive(Clone, Default)]
+pub struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Log {
+    /// Takes this thread's log until the guard goes.
+    pub fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let logged = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(logged))
+    }
+
+    /// Each line with `text` so far.
+    pub fn lines(&self, text: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let lines = log.lines().filter(|line| line.contains(text));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The text of a peer ID that differs for each `n`.
+pub fn peer_id_text(n: u16) -> String {
+    let key = [&n.to_be_bytes()[..], &[7; 35]].concat();
+    bs58::encode([vec![0x00, 37], key].concat()).into_string()
+}
+
+/// cl-p2p's answer to `GetNodeIdentity` for a node on 10.0.0.1.
+pub fn wire_identity() -> p2p_pb::GetNodeIdentityResponse {
+    let peer_id = peer_id_text(0);
+    p2p_pb::GetNodeIdentityResponse {
+        enr: "enr:-IS4QHCYrYZ_bAKWCBRlAy5".into(),
+        p2p_addresses: vec![format!("/ip4/10.0.0.1/tcp/9000/p2p/{peer_id}")],
+        discovery_addresses: vec![format!("/ip4/10.0.0.1/udp/9000/p2p/{peer_id}")],
+        metadata: Some(p2p_pb::NodeMetaData {
+            seq_number: u64::MAX,
+            attnets: vec![0, 2, 0, 0, 0, 0, 0, 0xa0],
+            syncnets: vec![1],
+            custody_group_count: 4,
+        }),
+        peer_id,
+    }
+}
+
+/// Peer `n` of cl-p2p's answer to `ListNodePeers`.
+pub fn node_peer(
+    n: u16,
+    state: p2p_pb::PeerConnectionState,
+    direction: p2p_pb::PeerConnectionDirection,
+) -> p2p_pb::NodePeer {
+    let peer_id = peer_id_text(n);
+    p2p_pb::NodePeer {
+        enr: format!("enr:peer-{n}"),
+        last_seen_p2p_address: format!("/ip4/10.0.0.2/tcp/{n}/p2p/{peer_id}"),
+        state: state as i32,
+        direction: direction as i32,
+        peer_id,
+    }
+}
+
+/// A cl-p2p that always gives these answers.
+pub fn network(
+    identity: p2p_pb::GetNodeIdentityResponse,
+    peers: Vec<p2p_pb::NodePeer>,
+) -> NodeNetwork {
+    NodeNetwork::calling(
+        move || std::future::ready(Ok(identity.clone())),
+        move || {
+            let peers = peers.clone();
+            std::future::ready(Ok(p2p_pb::ListNodePeersResponse { peers }))
+        },
+    )
 }
 
 /// How long a test waits for anything before it fails.
