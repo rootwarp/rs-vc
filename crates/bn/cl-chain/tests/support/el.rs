@@ -40,7 +40,7 @@ use state_transition::{
     SignatureBackend, SignatureSet,
 };
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use testkit::mock_el::{self, MockEl, Reply};
@@ -57,7 +57,8 @@ pub type Envelope = SignedExecutionPayloadEnvelope<Minimal>;
 const KEY: [u8; 32] = [0x5a; 32];
 const NEW_PAYLOAD: &str = "engine_newPayloadV5";
 const FORKCHOICE_UPDATED: &str = "engine_forkchoiceUpdatedV4";
-const ENGINE_PATHS: [&str; 3] = [
+const ENGINE_PATHS: [&str; 4] = [
+    "/ethswarm.engine.v1.EngineService/OpenSession",
     "/ethswarm.engine.v1.EngineService/NewPayload",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
@@ -81,11 +82,14 @@ pub fn root(block: &Block) -> Root {
 pub struct El {
     pub mock: MockEl,
     socket: PathBuf,
-    /// The `seq` of every engine.v1 call to this cl-engine, as in one cl-chain process.
+    /// The session and `seq` of every engine.v1 call to this cl-engine, as in one cl-chain
+    /// process.
     seq: EngineSeq,
     _dir: tempfile::TempDir,
-    _stop: oneshot::Sender<()>,
+    engine: (oneshot::Sender<()>, ServeTask),
 }
+
+type ServeTask = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 
 /// `KEY` loaded as cl-engine loads it: an owner-only `jwt` credential file.
 fn secret() -> JwtSecret {
@@ -124,6 +128,19 @@ impl El {
         })
         .await
         .unwrap();
+        let dir = ipc::testkit::tempdir();
+        let socket = dir.path().join("engine.sock");
+        Self {
+            engine: Self::serve(&mock, &socket).await,
+            mock,
+            socket,
+            seq: EngineSeq::new(ipc::testkit::fixture::v1_link()),
+            _dir: dir,
+        }
+    }
+
+    /// A new cl-engine process: its queue, and its server on `socket`.
+    async fn serve(mock: &MockEl, socket: &Path) -> (oneshot::Sender<()>, ServeTask) {
         let endpoint = EngineEndpoint::parse(&mock.url(), false).unwrap();
         let queue = Queue::connect(Config::new(endpoint, secret()), 1)
             .await
@@ -137,20 +154,28 @@ impl El {
         }
         let acl = Arc::new(MethodAcl::from_tables("cl-engine", &tables).unwrap());
         let server = EngineServer::new(ipc::testkit::fixture::v1_link(), acl, queue);
-        let dir = ipc::testkit::tempdir();
-        let socket = dir.path().join("engine.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = UnixListener::bind(socket).unwrap();
         let (stop, stopped) = oneshot::channel();
-        tokio::spawn(serve(listener, server, Limits::default(), async {
+        let task = tokio::spawn(serve(listener, server, Limits::default(), async {
             let _ = stopped.await;
         }));
-        Self {
-            mock,
-            socket,
-            seq: EngineSeq::new(),
-            _dir: dir,
-            _stop: stop,
-        }
+        (stop, task)
+    }
+
+    /// cl-engine restarts alone: it stops, with all it holds in memory, and a new one takes its
+    /// socket. The mock EL and the clients stay.
+    pub async fn restart_cl_engine(&mut self) {
+        let (stop, _) = oneshot::channel();
+        let _ = std::mem::replace(&mut self.engine.0, stop).send(());
+        let ended = tokio::time::timeout(Duration::from_secs(20), &mut self.engine.1).await;
+        ended.expect("cl-engine stops").unwrap().unwrap();
+        std::fs::remove_file(&self.socket).unwrap();
+        self.engine = Self::serve(&self.mock, &self.socket).await;
+    }
+
+    /// cl-chain restarts alone: the clients made from now on are those of a new process.
+    pub fn restart_cl_chain(&mut self) {
+        self.seq = EngineSeq::new(ipc::testkit::fixture::v1_link());
     }
 
     /// A new newPayload client of cl-engine's socket.

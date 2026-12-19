@@ -14,7 +14,8 @@
 //! [callers]
 //! cl-chain = 990                          # the UID of ethswarm-chain, the only caller
 //!
-//! [methods]                               # at least these two, which cl-chain calls
+//! [methods]                               # at least these three, which cl-chain calls
+//! "/ethswarm.engine.v1.EngineService/OpenSession" = ["cl-chain"]
 //! "/ethswarm.engine.v1.EngineService/NewPayload" = ["cl-chain"]
 //! "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated" = ["cl-chain"]
 //!
@@ -57,7 +58,7 @@ use crate::client::{
     NEW_PAYLOAD_TIMEOUT,
 };
 use crate::jwt::{self, JwtSecret};
-use crate::queue::Queue;
+use crate::queue::{Queue, FIRST_SEQ};
 use crate::server::{serve_counted, EngineServer, Limits, RESPONSE_MARGIN};
 use crate::EngineStub;
 use ethswarm_proto::engine::engine_service_server::EngineServiceServer;
@@ -85,13 +86,11 @@ pub const SERVICE: &str = "cl-engine";
 pub const UNIT: &str = "ethswarm-engine.service";
 
 /// The `engine.v1` methods cl-chain calls. The method ACL must have each of them.
-pub const CHAIN_METHODS: [&str; 2] = [
+pub const CHAIN_METHODS: [&str; 3] = [
+    "/ethswarm.engine.v1.EngineService/OpenSession",
     "/ethswarm.engine.v1.EngineService/NewPayload",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
 ];
-
-/// The `seq` of the first call: cl-chain's `EngineSeq` starts at 1 in each process.
-const FIRST_SEQ: u64 = 1;
 
 /// A refused credential, or a start that the same start again does not fix.
 pub const EXIT_FAILED: u8 = 1;
@@ -552,6 +551,11 @@ mod tests {
             let err = parse(&text(&others, URL)).unwrap_err();
             assert!(err.contains(&format!("missing: {needed}")), "{err}");
         }
+        // Without OpenSession, cl-chain makes no call: a config of before the sessions is refused.
+        let before = ["NewPayload", "ForkchoiceUpdatedGated"]
+            .map(|name| format!("/ethswarm.engine.v1.EngineService/{name}"));
+        let err = parse(&text(&before.each_ref().map(String::as_str), URL)).unwrap_err();
+        assert!(err.ends_with("EngineService/OpenSession"), "{err}");
         let mut methods = CHAIN_METHODS.to_vec();
         methods.push(GET_PAYLOAD);
         parse(&text(&methods, URL)).unwrap();

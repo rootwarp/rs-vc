@@ -50,15 +50,31 @@
 //! answered [`CallError::Timeout`] without being sent. The queue then advances to the lowest
 //! `seq` it holds. A missing `seq` that turns up after it was skipped fails with
 //! [`CallError::Sequence`]. It is not sent, so nothing reaches the EL out of order.
+//!
+//! Sessions. A `seq` counts in one session of the caller. [`Queue::open_session`] opens a session
+//! and retires the one before it. The new session counts from 1, whatever the old one left: its
+//! gaps and its waiting jobs are gone. An unsent job of a retired session is answered
+//! [`CallError::StaleSession`] at once, wherever it waits. [`CallError::Timeout`] for an unsent
+//! job is only for the open session. The worker does not reconnect or ask a [`Gate`] for such a
+//! job, and it ends a reconnect or a question that the new session finds under way. It claims a
+//! job under the lock that [`Queue::open_session`] takes. So a job is claimed before the new
+//! session opens, or never. A job claimed before it is at the EL. The worker waits for that answer
+//! (or its timeout) before it runs the first job of the new session. So nothing of the old session
+//! is sent after a job of the new one.
 
 use crate::client::{CallError, Config, Session, StartError};
+use ipc::hello::Generation;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
+
+/// The `seq` of the first call of a caller session.
+pub(crate) const FIRST_SEQ: u64 = 1;
 
 /// Jobs waiting to be taken by the worker, and separately jobs waiting for an earlier `seq`.
 /// Large enough for the ordering test's 100 calls with room to spare.
@@ -145,6 +161,11 @@ impl Claim {
         self.swap_from_pending(ABANDONED)
     }
 
+    /// The worker has claimed the job: it is on the wire, or was.
+    fn sent(&self) -> bool {
+        self.0.load(Ordering::Acquire) == SENT
+    }
+
     fn swap_from_pending(&self, to: u8) -> bool {
         self.0
             .compare_exchange(PENDING, to, Ordering::AcqRel, Ordering::Acquire)
@@ -152,7 +173,46 @@ impl Claim {
     }
 }
 
+/// The one open caller session: `None` until the first [`Queue::open_session`]. The lock is never
+/// held across an `.await`.
+#[derive(Clone, Default)]
+struct Opened(Arc<watch::Sender<Option<Generation>>>);
+
+impl Opened {
+    fn open(&self, session: Generation) {
+        self.0.send_replace(Some(session));
+    }
+
+    fn is(&self, session: Option<Generation>) -> bool {
+        *self.0.borrow() == session
+    }
+
+    /// Runs `claim` only while `session` is the open one. A new session cannot open meanwhile.
+    fn claim(&self, session: Option<Generation>, claim: impl FnOnce() -> bool) -> bool {
+        let opened = self.0.borrow();
+        *opened == session && claim()
+    }
+
+    /// Resolves once `session` is not the open one.
+    async fn retired(&self, session: Option<Generation>) {
+        // `self` holds the sender, so the wait ends only with a new session.
+        let _ = self.0.subscribe().wait_for(|open| *open != session).await;
+    }
+
+    /// Resolves once `session` is not the open one, if the job behind `claim` is unsent then.
+    /// The job is abandoned. One that is at the EL keeps its answer: this never resolves.
+    async fn refuses(&self, session: Option<Generation>, claim: &Claim) {
+        self.retired(session).await;
+        claim.abandon();
+        if claim.sent() {
+            std::future::pending().await
+        }
+    }
+}
+
 struct Job {
+    /// The caller's session, in which `seq` counts.
+    session: Option<Generation>,
     seq: u64,
     method: String,
     params: Value,
@@ -179,7 +239,17 @@ enum Entry {
 
 enum Msg {
     Job(Job),
-    Release(u64),
+    Release(Option<Generation>, u64),
+}
+
+impl Msg {
+    /// The caller's session and the `seq` in it.
+    fn at(&self) -> (Option<Generation>, u64) {
+        match self {
+            Self::Job(job) => (job.session, job.seq),
+            Self::Release(session, seq) => (*session, *seq),
+        }
+    }
 }
 
 struct Immediate {
@@ -192,11 +262,17 @@ struct Immediate {
 }
 
 /// The ordered engine queue.
+///
+/// A handle makes its calls in one caller session (see the module docs). The handle that
+/// [`Queue::spawn`] gives has none: its calls run until the first [`Queue::open_session`].
 #[derive(Clone)]
 pub struct Queue {
     tx: mpsc::Sender<Msg>,
     immediate: mpsc::Sender<Immediate>,
     session: Session,
+    opened: Opened,
+    /// The caller session of this handle's calls.
+    caller: Option<Generation>,
 }
 
 impl Queue {
@@ -218,11 +294,32 @@ impl Queue {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
         let (immediate_tx, immediate_rx) = mpsc::channel(8);
         let worker = session.clone();
-        tokio::spawn(async move { run(rx, immediate_rx, worker, initial_seq).await });
+        let opened = Opened::default();
+        let open = opened.clone();
+        tokio::spawn(async move { run(rx, immediate_rx, worker, open, initial_seq).await });
         Self {
             tx,
             immediate: immediate_tx,
             session,
+            opened,
+            caller: None,
+        }
+    }
+
+    /// Opens the caller session `session` and retires the one before it (see the module docs).
+    /// It does not wait for a call at the EL. The calls of the new session do.
+    pub fn open_session(&self, session: Generation) {
+        self.opened.open(session);
+    }
+
+    /// The queue for the calls of the caller session `session`, open or not: the `seq` of each
+    /// counts in it. A call of a session that is not the open one fails with
+    /// [`CallError::StaleSession`].
+    #[must_use]
+    pub fn in_session(&self, session: Generation) -> Self {
+        Self {
+            caller: Some(session),
+            ..self.clone()
         }
     }
 
@@ -289,6 +386,7 @@ impl Queue {
         let (reply, rx) = oneshot::channel();
         let claim = Claim::default();
         let job = Job {
+            session: self.caller,
             seq,
             method: method.to_owned(),
             params,
@@ -299,13 +397,20 @@ impl Queue {
             gate,
             reply,
         };
-        match tokio::time::timeout_at(send_by, self.tx.send(Msg::Job(job))).await {
-            // The job never reached the worker, so it cannot be sent.
-            Err(_) => return Err(CallError::Timeout),
-            Ok(Err(_)) => return Err(CallError::Stopped),
-            Ok(Ok(())) => {}
+        let answer = async {
+            match tokio::time::timeout_at(send_by, self.tx.send(Msg::Job(job))).await {
+                // The job never reached the worker, so it cannot be sent.
+                Err(_) => Err(CallError::Timeout),
+                Ok(Err(_)) => Err(CallError::Stopped),
+                Ok(Ok(())) => await_reply(rx, send_by, &claim).await,
+            }
+        };
+        tokio::select! {
+            // A retired session first: its unsent job is not a timeout, however late this runs.
+            biased;
+            () = self.opened.refuses(self.caller, &claim) => Err(CallError::StaleSession),
+            answer = answer => answer,
         }
-        await_reply(rx, send_by, &claim).await
     }
 
     /// Calls and released seqs handed to the worker that it has not taken yet, for tests that
@@ -320,10 +425,10 @@ impl Queue {
     /// Gives back `seq` without running anything for it, so later calls do not wait for it.
     /// Call it when a request was refused before [`Queue::call`]. A `seq` that has already
     /// run, been released or been skipped is ignored; a later `call` with a released `seq`
-    /// fails with [`CallError::Sequence`].
+    /// fails with [`CallError::Sequence`]. A `seq` of a retired session is ignored too.
     pub async fn release(&self, seq: u64) -> Result<(), CallError> {
         self.tx
-            .send(Msg::Release(seq))
+            .send(Msg::Release(self.caller, seq))
             .await
             .map_err(|_| CallError::Stopped)
     }
@@ -424,14 +529,17 @@ async fn run(
     mut rx: mpsc::Receiver<Msg>,
     mut immediate: mpsc::Receiver<Immediate>,
     session: Session,
+    opened: Opened,
     mut next: u64,
 ) {
+    // The caller session that `next` and `buffered` belong to.
+    let mut caller = None;
     let mut buffered: BTreeMap<u64, Entry> = BTreeMap::new();
     let mut immediate_open = true;
     loop {
         if let Some(entry) = buffered.remove(&next) {
             if let Entry::Job(job) = entry {
-                execute(&session, job).await;
+                execute(&session, &opened, job).await;
             }
             next = next.saturating_add(1);
             continue;
@@ -450,13 +558,20 @@ async fn run(
                 let Some(msg) = msg else {
                     break;
                 };
+                let (from, seq) = msg.at();
+                // The callers of a retired session have their answer ([`Opened::refuses`]).
+                if !opened.is(from) {
+                    continue;
+                }
+                // The first message of a new session: what is held belongs to a retired one.
+                if from != caller {
+                    buffered.clear();
+                    caller = from;
+                    next = FIRST_SEQ;
+                }
                 // A released seq has no deadline: a buffer full of them behind a gap would never
                 // skip it, and every later message would be refused. Skip the gap now, unless
                 // this message fills it: then it runs and the released seqs behind it drain.
-                let seq = match &msg {
-                    Msg::Release(seq) => *seq,
-                    Msg::Job(job) => job.seq,
-                };
                 if seq != next
                     && buffered.len() >= QUEUE_DEPTH
                     && buffered.values().all(|entry| matches!(entry, Entry::Released))
@@ -464,7 +579,7 @@ async fn run(
                     skip_gap(&mut buffered, &mut next);
                 }
                 match msg {
-                    Msg::Release(seq) => {
+                    Msg::Release(_, seq) => {
                         if seq == next {
                             next = next.saturating_add(1);
                         } else if seq > next
@@ -478,7 +593,7 @@ async fn run(
                         if job.seq < next || buffered.contains_key(&job.seq) {
                             let _ = job.reply.send(Err(CallError::Sequence));
                         } else if job.seq == next {
-                            execute(&session, job).await;
+                            execute(&session, &opened, job).await;
                             next = next.saturating_add(1);
                         } else if buffered.len() >= QUEUE_DEPTH {
                             let _ = job.reply.send(Err(CallError::Overloaded));
@@ -502,8 +617,9 @@ async fn run(
                     &now.params,
                     now.deadline,
                     now.timeout,
-                    &now.claim,
+                    || now.claim.send(),
                     || now.reply.is_closed(),
+                    std::future::pending(),
                     None,
                 )
                 .await;
@@ -547,7 +663,7 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-async fn execute(session: &Session, job: Job) {
+async fn execute(session: &Session, opened: &Opened, job: Job) {
     // The caller gave up: send nothing.
     if job.reply.is_closed() {
         return;
@@ -558,14 +674,17 @@ async fn execute(session: &Session, job: Job) {
         &job.params,
         job.send_by,
         job.timeout,
-        &job.claim,
+        || opened.claim(job.session, || job.claim.send()),
         || job.reply.is_closed(),
+        opened.retired(job.session),
         job.gate,
     )
     .await;
     let _ = job.reply.send(result);
 }
 
+/// Sends `method` by `send_by`, over a new connection if there is none. `retired` resolves when
+/// the job's caller session is no longer open: that ends the reconnect, and the wait for `gate`.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_at(
     session: &Session,
@@ -573,17 +692,24 @@ async fn dispatch_at(
     params: &Value,
     send_by: Instant,
     timeout: Duration,
-    claim: &Claim,
+    claim: impl FnOnce() -> bool,
     cancelled: impl Fn() -> bool,
+    retired: impl Future<Output = ()>,
     gate: Option<Gate>,
 ) -> Result<Value, CallError> {
+    tokio::pin!(retired);
     if Instant::now() >= send_by {
         return Err(CallError::Timeout);
     }
     // Nothing has been sent for this call yet, so reconnecting first is safe. The reconnect
     // (generation bump, then the capability check) is bounded by this call's send-by.
     if !session.is_connected() {
-        match tokio::time::timeout_at(send_by, session.reconnect()).await {
+        let reconnected = tokio::select! {
+            biased;
+            () = &mut retired => return Err(CallError::StaleSession),
+            reconnected = tokio::time::timeout_at(send_by, session.reconnect()) => reconnected,
+        };
+        match reconnected {
             Err(_) => return Err(CallError::Timeout),
             Ok(Err(err)) => return Err(err.into()),
             Ok(Ok(())) => {}
@@ -603,11 +729,16 @@ async fn dispatch_at(
                 return false;
             }
             if let Some(gate) = gate {
-                if !gate.ask().await || !open() {
+                let go = tokio::select! {
+                    biased;
+                    () = &mut retired => false,
+                    go = gate.ask() => go,
+                };
+                if !go || !open() {
                     return false;
                 }
             }
-            claim.send()
+            claim()
         })
         .await
 }
@@ -618,7 +749,6 @@ mod tests {
     use crate::client::{Backoff, EngineEndpoint};
     use crate::test_mock::{required_methods, test_secret, MockEl};
     use serde_json::json;
-    use std::future::Future;
     use std::pin::Pin;
     use std::task::Poll;
 
@@ -939,6 +1069,137 @@ mod tests {
             .expect("seq 258 had reached the worker");
         assert_eq!(value["status"], "VALID");
         assert_eq!(payload_seqs(&mock), [1, 258]);
+    }
+
+    /// A newPayload for `seq` of `session`, which the mock EL records as `n`.
+    fn payload_call(
+        queue: &Queue,
+        session: Generation,
+        seq: u64,
+        n: u64,
+    ) -> tokio::task::JoinHandle<Result<Value, CallError>> {
+        let queue = queue.in_session(session);
+        let (method, timeout) = ("engine_newPayloadV5", Duration::from_secs(60));
+        tokio::spawn(async move { queue.call(seq, method, json!([n]), timeout).await })
+    }
+
+    fn assert_stale(answer: &Result<Value, CallError>) {
+        assert!(matches!(answer, Err(CallError::StaleSession)), "{answer:?}");
+    }
+
+    /// A new session cannot open while a job is being claimed. So the claim comes first, whole,
+    /// or it is refused. Once the new session is open, nothing of the old one is claimed.
+    #[test]
+    fn a_claim_comes_before_a_new_session_opens_or_never() {
+        let [old, new] = [1, 2].map(|id| Generation::new(id).unwrap());
+        let opened = Opened::default();
+        opened.open(old);
+        let (done, landed) = std::sync::mpsc::channel();
+        let claimed = opened.claim(Some(old), || {
+            let opening = opened.clone();
+            std::thread::spawn(move || {
+                opening.open(new);
+                let _ = done.send(());
+            });
+            // An open that does not wait for the claim lands well inside this.
+            landed.recv_timeout(Duration::from_millis(500)).is_err()
+        });
+        assert!(claimed, "a new session opened inside the claim");
+        landed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the new session opens after the claim");
+        assert!(!opened.claim(Some(old), || unreachable!("a retired session claims")));
+        assert!(opened.claim(Some(new), || true));
+    }
+
+    /// A new session opens while a call of the old one reconnects. That reconnect ends, though
+    /// it would hold the worker for longer, and the new session's call makes its own.
+    #[tokio::test]
+    async fn a_new_session_ends_the_reconnect_of_a_retired_call() {
+        let secret = test_secret([0x5c; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let [old, new] = [1, 2].map(|id| Generation::new(id).unwrap());
+        queue.open_session(old);
+        mock.fail_next();
+        let lost = payload_call(&queue, old, 1, 1).await.unwrap();
+        assert!(matches!(lost, Err(CallError::Transport)), "{lost:?}");
+        // Held for good: `_go` is never notified.
+        let (reached, _go) = queue.session().hold_before_install(2);
+        let retired = payload_call(&queue, old, 2, 2);
+        reached.notified().await;
+        queue.open_session(new);
+        let served =
+            tokio::time::timeout(Duration::from_secs(10), payload_call(&queue, new, 1, 3)).await;
+        assert!(matches!(served, Ok(Ok(Ok(_)))), "{served:?}");
+        assert_stale(&retired.await.unwrap());
+        assert_eq!(payload_seqs(&mock), [1, 3]);
+    }
+
+    /// A gated call of the old session is about to ask its caller, or has asked, when a new
+    /// session opens. The worker does not ask then, or stops its wait for the word at once.
+    #[tokio::test]
+    async fn a_new_session_ends_the_question_to_a_retired_caller() {
+        let secret = test_secret([0x5d; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let ids = [1, 2, 3].map(|id| Generation::new(id).unwrap());
+        let gated = |session| {
+            let queue = queue.in_session(session);
+            let (gate, asked) = gate();
+            let timeout = Duration::from_secs(60);
+            let call = tokio::spawn(async move {
+                let method = "engine_newPayloadV5";
+                queue
+                    .call_gated(1, method, json!([1]), timeout, None, gate)
+                    .await
+            });
+            (call, asked)
+        };
+        queue.open_session(ids[0]);
+        let (reached, go) = queue.session().hold_before_ready();
+        let (first, asked) = gated(ids[0]);
+        reached.notified().await;
+        // One thread runs the tasks, in the order they are woken: the worker before the caller.
+        go.notify_one();
+        queue.open_session(ids[1]);
+        let asked = asked.prompted().await.is_some();
+        assert!(!asked, "a retired caller was asked");
+
+        let (second, asked) = gated(ids[1]);
+        let mut ask = asked.prompted().await.expect("the open session's is asked");
+        // The clock is still, so the bound of the wait does not pass.
+        tokio::time::pause();
+        let _frozen = freeze();
+        queue.open_session(ids[2]);
+        let given_up = tokio::spawn(async move { ask.given_up().await });
+        until(|| given_up.is_finished(), "the worker still waits").await;
+        for call in [first, second] {
+            assert_stale(&call.await.unwrap());
+        }
+        assert_eq!(payload_seqs(&mock), Vec::<u64>::new());
+    }
+
+    /// A new session opens while a call of the old one is made ready to send. The worker gets to
+    /// the claim before the call's caller runs. The call is still refused: the claim looks at the
+    /// session.
+    #[tokio::test]
+    async fn a_call_that_stalls_before_the_wire_is_not_sent_once_a_new_session_opens() {
+        let secret = test_secret([0x5b; 32]);
+        let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+        let queue = queue_on(&mock, secret).await;
+        let [old, new] = [1, 2].map(|id| Generation::new(id).unwrap());
+        queue.open_session(old);
+        let (reached, go) = queue.session().hold_before_ready();
+        let stalled = payload_call(&queue, old, 1, 1);
+        reached.notified().await;
+        // One thread runs both tasks, in the order they are woken: the worker first.
+        go.notify_one();
+        queue.open_session(new);
+        assert_stale(&stalled.await.unwrap());
+        let served = payload_call(&queue, new, 1, 2).await.unwrap();
+        assert_eq!(served.unwrap()["status"], "VALID");
+        assert_eq!(payload_seqs(&mock), [2], "the old session's call was sent");
     }
 
     /// Holds the paused clock still until dropped: tokio does not auto-advance paused time while

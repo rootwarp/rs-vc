@@ -17,13 +17,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// Every `ethswarm.engine.v1` method.
-pub const ENGINE_METHODS: [&str; 6] = [
+pub const ENGINE_METHODS: [&str; 7] = [
     "/ethswarm.engine.v1.EngineService/NewPayload",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdated",
     "/ethswarm.engine.v1.EngineService/GetPayload",
     "/ethswarm.engine.v1.EngineService/GetBlobs",
     "/ethswarm.engine.v1.EngineService/ExchangeCapabilities",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
+    "/ethswarm.engine.v1.EngineService/OpenSession",
 ];
 
 /// The `ethswarm.engine.v1` stub: contract checks, then `UNIMPLEMENTED`. It is here, not
@@ -40,6 +41,7 @@ impl EngineStub {
 
 ipc::stub_service!(EngineStub => pb::engine_service_server::EngineService {
     unary: [
+        open_session(pb::OpenSessionRequest) -> pb::OpenSessionResponse,
         new_payload(pb::NewPayloadRequest) -> pb::NewPayloadResponse,
         forkchoice_updated(pb::ForkchoiceUpdatedRequest) -> pb::ForkchoiceUpdatedResponse,
         get_payload(pb::GetPayloadRequest) -> pb::GetPayloadResponse,

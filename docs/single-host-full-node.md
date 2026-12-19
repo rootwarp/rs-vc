@@ -99,6 +99,7 @@ group = 989
 cl-chain = 990
 
 [methods]
+"/ethswarm.engine.v1.EngineService/OpenSession" = ["cl-chain"]
 "/ethswarm.engine.v1.EngineService/NewPayload" = ["cl-chain"]
 "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated" = ["cl-chain"]
 

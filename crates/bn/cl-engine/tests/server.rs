@@ -14,6 +14,7 @@ use http::uri::PathAndQuery;
 use hyper_util::rt::TokioIo;
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::frame::OutFrame;
+use ipc::hello::Generation;
 use pb::forkchoice_updated_gated_request_body::Step as GatedStep;
 use pb::forkchoice_updated_gated_response::Frame as GatedFrame;
 use pb::forkchoice_updated_gated_response_body::Step as GatedReply;
@@ -31,6 +32,8 @@ use tonic::{Code, Status};
 
 const SECRET: [u8; 32] = [0x22; 32];
 const NEW_PAYLOAD: &str = "/ethswarm.engine.v1.EngineService/NewPayload";
+/// The session [`start`] opens, in which the requests of these tests count their `seq`.
+const SESSION: u64 = 0x5e55;
 
 fn me() -> u32 {
     ipc::testkit::own_cred().uid()
@@ -64,6 +67,7 @@ async fn start(acl: Arc<MethodAcl>, limits: Limits) -> Running {
     let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
     let config = Config::new(EngineEndpoint::parse(&mock.url(), false).unwrap(), secret);
     let queue = Queue::connect(config, 1).await.unwrap();
+    queue.open_session(Generation::new(SESSION).unwrap());
     let server = EngineServer::new(ipc::testkit::fixture::v1_link(), acl, queue.clone());
     let dir = ipc::testkit::tempdir();
     let path = dir.path().join("engine.sock");
@@ -95,6 +99,7 @@ async fn channel(path: &Path) -> Channel {
 
 fn new_payload(seq: u64, data: Vec<u8>) -> pb::NewPayloadRequest {
     pb::NewPayloadRequest {
+        session: SESSION,
         seq,
         params: Some(pb::VersionedData {
             version: pb::EngineMethodVersion::GloasAmsterdam as i32,
@@ -336,6 +341,7 @@ async fn refused_requests_release_their_seq() {
     client.new_payload(ssz).await.unwrap_err();
     client
         .forkchoice_updated(pb::ForkchoiceUpdatedRequest {
+            session: SESSION,
             seq: 3,
             head_block_hash: vec![0; 4],
             ..Default::default()
@@ -344,6 +350,7 @@ async fn refused_requests_release_their_seq() {
         .unwrap_err();
     client
         .get_blobs(pb::GetBlobsRequest {
+            session: SESSION,
             seq: 4,
             version: pb::EngineMethodVersion::Unspecified as i32,
             ..Default::default()
@@ -392,6 +399,7 @@ fn get_blobs(
     bits: Vec<u8>,
 ) -> pb::GetBlobsRequest {
     pb::GetBlobsRequest {
+        session: SESSION,
         seq,
         version: version as i32,
         partial: false,
@@ -432,6 +440,7 @@ async fn malformed_get_blobs_and_get_payload_are_refused_before_the_el() {
     for (seq, id) in [(8_u64, vec![1; 7]), (9, vec![1; 9]), (10, Vec::new())] {
         let err = client
             .get_payload(pb::GetPayloadRequest {
+                session: SESSION,
                 seq,
                 version: GloasAmsterdam as i32,
                 payload_id: id,
@@ -469,6 +478,7 @@ async fn a_payload_id_from_the_el_that_is_not_8_bytes_is_an_error() {
         serde_json::json!({"payloadStatus": status, "payloadId": "0x0102030405060708"}),
     );
     let request = |seq| pb::ForkchoiceUpdatedRequest {
+        session: SESSION,
         seq,
         head_block_hash: vec![1; 32],
         safe_block_hash: vec![2; 32],
@@ -725,6 +735,7 @@ const LATE_EL_ANSWER: Duration = Duration::from_millis(1500);
 /// A forkchoiceUpdated request for the mock EL's VALID answer, with no payload attributes.
 fn forkchoice_updated(seq: u64) -> pb::ForkchoiceUpdatedRequest {
     pb::ForkchoiceUpdatedRequest {
+        session: SESSION,
         seq,
         head_block_hash: vec![1; 32],
         safe_block_hash: vec![2; 32],
@@ -1837,6 +1848,17 @@ struct GatedCall {
 /// A gated forkchoiceUpdated for `seq` on its own connection to `path`, with `wait` as its
 /// `grpc-timeout` when given. Its hello and request go out at once, as cl-chain sends them.
 async fn gated_forkchoice_updated(path: &Path, seq: u64, wait: Option<Duration>) -> GatedCall {
+    open_gated(path, forkchoice_updated(seq), wait)
+        .await
+        .expect("cl-engine takes the gated call")
+}
+
+/// [`gated_forkchoice_updated`] with `call` as its request, or the status that refused it.
+async fn open_gated(
+    path: &Path,
+    call: pb::ForkchoiceUpdatedRequest,
+    wait: Option<Duration>,
+) -> Result<GatedCall, Status> {
     let mut client = EngineServiceClient::new(channel(path).await);
     let (words, rx) = tokio::sync::mpsc::channel(4);
     let hello = ipc::testkit::fixture::v1_link().local();
@@ -1844,24 +1866,16 @@ async fn gated_forkchoice_updated(path: &Path, seq: u64, wait: Option<Duration>)
         .try_send(pb::ForkchoiceUpdatedGatedRequest::hello(hello))
         .unwrap();
     words
-        .try_send(gated_word(GatedStep::Request(forkchoice_updated(seq))))
+        .try_send(gated_word(GatedStep::Request(call)))
         .unwrap();
     let mut request = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
     if let Some(wait) = wait {
         request.set_timeout(wait);
     }
-    let mut replies = client
-        .forkchoice_updated_gated(request)
-        .await
-        .expect("cl-engine takes the gated call")
-        .into_inner();
-    let first = replies
-        .message()
-        .await
-        .unwrap()
-        .and_then(|frame| frame.frame);
+    let mut replies = client.forkchoice_updated_gated(request).await?.into_inner();
+    let first = replies.message().await?.and_then(|frame| frame.frame);
     assert!(matches!(first, Some(GatedFrame::Hello(_))), "{first:?}");
-    GatedCall { words, replies }
+    Ok(GatedCall { words, replies })
 }
 
 fn gated_word(step: GatedStep) -> pb::ForkchoiceUpdatedGatedRequest {
@@ -2278,4 +2292,138 @@ async fn a_dropped_serve_closes_its_listener() {
     // One dial only: an accept task that is left over ends at the next connection it takes.
     let dialed = UnixStream::connect(&running.path).await;
     assert!(dialed.is_err(), "the listener outlives the dropped serve");
+}
+
+const OPEN_SESSION: &str = "/ethswarm.engine.v1.EngineService/OpenSession";
+
+/// Opens a session over `client`, as cl-chain does.
+async fn open_session(client: &mut EngineServiceClient<Channel>) -> u64 {
+    let opened = client.open_session(pb::OpenSessionRequest {}).await;
+    opened.unwrap().into_inner().session
+}
+
+/// The `EngineError` kind of `error`.
+fn kind(error: Option<pb::EngineError>) -> Option<i32> {
+    error.map(|error| error.kind)
+}
+
+/// `OpenSession` gives a new session each time, never 0. The calls of the one before it are
+/// answered `STALE_SESSION` and never reach the EL, whatever their method. The new one's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_session_retires_the_session_before_it_for_every_method() {
+    let paths = [
+        OPEN_SESSION,
+        NEW_PAYLOAD,
+        FORKCHOICE,
+        FORKCHOICE_GATED,
+        GET_PAYLOAD,
+        GET_BLOBS,
+    ];
+    let running = start(acl(me(), &paths), Limits::default()).await;
+    let mut client = EngineServiceClient::new(channel(&running.path).await);
+    let first = open_session(&mut client).await;
+    let second = open_session(&mut client).await;
+    assert!(first != 0 && second != 0 && first != second);
+
+    // The requests of these helpers are in SESSION, which is retired.
+    let stale = Some(pb::EngineErrorKind::StaleSession as i32);
+    let version = pb::EngineMethodVersion::GloasAmsterdam;
+    let payload = || new_payload(1, br#"[{"blockNumber":"0x1"}]"#.to_vec());
+    let reply = client.new_payload(payload()).await.unwrap().into_inner();
+    assert_eq!((kind(reply.error), reply.status), (stale, None));
+    let reply = client.forkchoice_updated(forkchoice_updated(1)).await;
+    let reply = reply.unwrap().into_inner();
+    assert_eq!((kind(reply.error), reply.status), (stale, None));
+    let mut gated = gated_forkchoice_updated(&running.path, 1, None).await;
+    let reply = gated.answer().await;
+    assert_eq!((kind(reply.error), reply.status), (stale, None));
+    let reply = client
+        .get_payload(pb::GetPayloadRequest {
+            session: SESSION,
+            seq: 1,
+            version: version as i32,
+            payload_id: vec![1; 8],
+            timeout_ms: 0,
+        })
+        .await;
+    assert_eq!(kind(reply.unwrap().into_inner().error), stale);
+    let blobs = get_blobs(1, version, vec![vec![1; 32]], vec![1; 16]);
+    let reply = client.get_blobs(blobs).await.unwrap().into_inner();
+    assert_eq!(kind(reply.error), stale);
+    assert!(sent(&running.mock).is_empty(), "{:?}", sent(&running.mock));
+
+    let reply = client
+        .new_payload(pb::NewPayloadRequest {
+            session: second,
+            ..payload()
+        })
+        .await;
+    assert_eq!(reply.unwrap().into_inner().error, None);
+    assert_eq!(sent(&running.mock), ["engine_newPayloadV5"]);
+}
+
+/// An ordered call that names no session (0) is a contract violation, for every method. It is
+/// never sent, and it takes no `seq` of the open session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordered_call_without_a_session_is_refused() {
+    let paths = [
+        NEW_PAYLOAD,
+        FORKCHOICE,
+        FORKCHOICE_GATED,
+        GET_PAYLOAD,
+        GET_BLOBS,
+    ];
+    let running = start(acl(me(), &paths), Limits::default()).await;
+    let mut client = EngineServiceClient::new(channel(&running.path).await);
+    let payload = || new_payload(1, br#"[{"blockNumber":"0x1"}]"#.to_vec());
+    let version = pb::EngineMethodVersion::GloasAmsterdam;
+    let refused = [
+        client
+            .new_payload(pb::NewPayloadRequest {
+                session: 0,
+                ..payload()
+            })
+            .await
+            .map(drop),
+        client
+            .forkchoice_updated(pb::ForkchoiceUpdatedRequest {
+                session: 0,
+                ..forkchoice_updated(1)
+            })
+            .await
+            .map(drop),
+        open_gated(
+            &running.path,
+            pb::ForkchoiceUpdatedRequest {
+                session: 0,
+                ..forkchoice_updated(1)
+            },
+            None,
+        )
+        .await
+        .map(drop),
+        client
+            .get_payload(pb::GetPayloadRequest {
+                seq: 1,
+                version: version as i32,
+                payload_id: vec![1; 8],
+                ..Default::default()
+            })
+            .await
+            .map(drop),
+        client
+            .get_blobs(pb::GetBlobsRequest {
+                session: 0,
+                ..get_blobs(1, version, vec![vec![1; 32]], vec![1; 16])
+            })
+            .await
+            .map(drop),
+    ];
+    for (n, refused) in refused.into_iter().enumerate() {
+        let status = refused.expect_err("a call without a session was served");
+        assert_eq!(status.code(), Code::InvalidArgument, "call {n}: {status:?}");
+    }
+    assert!(sent(&running.mock).is_empty());
+    let reply = client.new_payload(payload()).await.unwrap().into_inner();
+    assert_eq!(reply.error, None, "seq 1 is still free");
 }

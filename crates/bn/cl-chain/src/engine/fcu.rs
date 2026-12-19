@@ -20,7 +20,7 @@
 //! - **Payload attributes**: none. v1 builds no blocks, so the request has no
 //!   `payload_attributes`, and cl-engine sends `null` with `engine_forkchoiceUpdatedV4`.
 
-use super::client::FcuOutcome;
+use super::client::{CallOrder, FcuOutcome};
 pub use crate::persist::durable::PayloadStatus;
 use consensus_types::das::NUMBER_OF_COLUMNS;
 use consensus_types::primitives::{ColumnIndex, Hash32, Root};
@@ -94,12 +94,13 @@ pub trait ForkchoiceSink: Send {
 }
 
 impl ForkchoiceArgs {
-    /// The engine.v1 request for these arguments with `seq`. It has no `payload_attributes`
+    /// The engine.v1 request for these arguments at `order`. It has no `payload_attributes`
     /// (cl-engine sends `null` and picks `engine_forkchoiceUpdatedV4`) and no raised wait.
     #[must_use]
-    pub fn request(&self, seq: u64) -> pb::ForkchoiceUpdatedRequest {
+    pub fn request(&self, order: CallOrder) -> pb::ForkchoiceUpdatedRequest {
         pb::ForkchoiceUpdatedRequest {
-            seq,
+            session: order.session,
+            seq: order.seq,
             head_block_hash: self.head_block_hash.to_vec(),
             safe_block_hash: self.safe_block_hash.to_vec(),
             finalized_block_hash: self.finalized_block_hash.to_vec(),

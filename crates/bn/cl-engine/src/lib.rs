@@ -57,6 +57,7 @@ impl EngineStub {
 
 ipc::stub_service!(EngineStub => EngineService {
     unary: [
+        open_session(pb::OpenSessionRequest) -> pb::OpenSessionResponse,
         new_payload(pb::NewPayloadRequest) -> pb::NewPayloadResponse,
         forkchoice_updated(pb::ForkchoiceUpdatedRequest) -> pb::ForkchoiceUpdatedResponse,
         get_payload(pb::GetPayloadRequest) -> pb::GetPayloadResponse,

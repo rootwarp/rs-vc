@@ -50,6 +50,12 @@ struct SlowEngine {
 
 #[tonic::async_trait]
 impl EngineService for SlowEngine {
+    async fn open_session(
+        &self,
+        _: Request<pb::OpenSessionRequest>,
+    ) -> Result<Response<pb::OpenSessionResponse>, Status> {
+        Err(Status::unimplemented("test"))
+    }
     async fn new_payload(
         &self,
         _: Request<pb::NewPayloadRequest>,

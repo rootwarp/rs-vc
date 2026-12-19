@@ -17,6 +17,7 @@ use ethswarm_proto::engine as pb;
 use http::StatusCode;
 use hyper_util::rt::TokioIo;
 use ipc::acl::{AclTables, MethodAcl};
+use ipc::hello::Generation;
 use pb::engine_service_client::EngineServiceClient;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -29,6 +30,8 @@ use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint, Uri};
 
 const KEY: [u8; 32] = [0x5a; 32];
+/// The session [`serve_engine`] opens, in which the requests of these tests count their `seq`.
+const SESSION: u64 = 0x5e55;
 const NEW_PAYLOAD_V4: &str = "engine_newPayloadV4";
 const GET_PAYLOAD_V5: &str = "engine_getPayloadV5";
 const FORKCHOICE_UPDATED_V3: &str = "engine_forkchoiceUpdatedV3";
@@ -180,6 +183,7 @@ async fn serve_engine(mock: &MockEl) -> Served {
     let queue = Queue::connect(config(mock, skewed(0)), 1)
         .await
         .unwrap_or_else(|err| panic!("{err}"));
+    queue.open_session(Generation::new(SESSION).unwrap());
     let mut tables = AclTables::default();
     tables
         .callers
@@ -217,6 +221,7 @@ fn new_payload_request(
     timeout_ms: u32,
 ) -> pb::NewPayloadRequest {
     pb::NewPayloadRequest {
+        session: SESSION,
         seq,
         params: Some(pb::VersionedData {
             version: version as i32,
@@ -229,6 +234,7 @@ fn new_payload_request(
 
 fn forkchoice_request(seq: u64, head: [u8; 32], timeout_ms: u32) -> pb::ForkchoiceUpdatedRequest {
     pb::ForkchoiceUpdatedRequest {
+        session: SESSION,
         seq,
         head_block_hash: head.to_vec(),
         safe_block_hash: head.to_vec(),

@@ -1,6 +1,7 @@
 //! cl-chain's clients of cl-engine (`ethswarm.engine.v1`): [`FcuSender`] for
 //! `ForkchoiceUpdated` (below), and [`NewPayloadClient`] for `NewPayload` (see its docs), whose
-//! answers become an [`ElVerdict`]. Both take `seq` from the process's one [`EngineSeq`].
+//! answers become an [`ElVerdict`]. Both take the session and the `seq` of their calls from the
+//! process's one [`EngineSeq`].
 //!
 //! The `ForkchoiceUpdated` sender:
 //!
@@ -9,8 +10,11 @@
 //!   counted in `chain_fcu_coalesced_total`. So after a stall (a slow EL, cl-engine away) only
 //!   the latest arguments go out.
 //! - **`seq`.** Every call takes the next value of the process's one [`EngineSeq`], which
-//!   cl-engine's queue orders calls by. It never resets in the process, a reconnect included,
-//!   and a retry takes a new one.
+//!   cl-engine's queue orders calls by. It counts in one cl-engine session, over each reconnect,
+//!   and a retry takes a new one. cl-engine answers `STALE_SESSION` when its session is another
+//!   one: it has restarted. The call was not sent to the EL. The task then opens a new session
+//!   and sends the latest arguments there at once. A second `STALE_SESSION` in a row is retried
+//!   after the backoff.
 //! - **The wait.** The request asks for no raised wait (`timeout_ms` 0). So cl-engine gives the
 //!   EL the spec's 8 s ([`FORKCHOICE_UPDATED_TIMEOUT`]) and answers by its end. It answers with
 //!   the EL's status, or `EngineError` `TIMEOUT`. The sender waits longer for that answer:
@@ -37,6 +41,7 @@
 //!   [`BACKOFF_MIN`] to [`BACKOFF_MAX`] and resets after an answer. Those failures are:
 //!   - No connection to cl-engine's socket within [`CALL_TIMEOUT`], or a server that is not the
 //!     expected user.
+//!   - No session from cl-engine: `OpenSession` is lost in transport, as a call is (next).
 //!   - A call lost in transport: `UNAVAILABLE`, `CANCELLED`, `UNKNOWN`, `DEADLINE_EXCEEDED`, a
 //!     stream that ends unanswered, or no answer within [`FCU_CALL_TIMEOUT`]. The
 //!     connection is opened again after it. Before the "go", nothing reached the EL. After it,
@@ -94,8 +99,8 @@ use tonic::{Code, Status};
 pub const BACKOFF_MIN: Duration = Duration::from_secs(1);
 /// The longest pause before a retry.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(8);
-/// How long [`FcuSender`] may take to connect to cl-engine before the attempt counts as lost in
-/// transport. It then waits [`FCU_CALL_TIMEOUT`] for a forkchoiceUpdated answer.
+/// How long [`FcuSender`] may take to connect to cl-engine, and then to open a session, before the
+/// attempt counts as lost in transport. It then waits [`FCU_CALL_TIMEOUT`] for a forkchoiceUpdated answer.
 /// [`NewPayloadClient`] has one wait for both ([`NEW_PAYLOAD_CALL_TIMEOUT`]).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -125,29 +130,120 @@ pub const FCU_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 // cl-engine's margin inside the sender's wait.
 const _: () = assert!(FORKCHOICE_UPDATED_TIMEOUT.as_millis() < FCU_CALL_TIMEOUT.as_millis());
 
-/// The `seq` of cl-chain's engine.v1 calls: one counter per process, shared by every caller,
-/// from 1 and strictly increasing.
+/// The order of cl-chain's engine.v1 calls: the open cl-engine session and its `seq`. One per
+/// process, shared by every caller.
+///
+/// The first call opens the session (`OpenSession`), and so does the first one after cl-engine
+/// answered `STALE_SESSION`. cl-engine retires a session when a newer one opens, so a second
+/// `EngineSeq` in use at the same time would retire this one again and again.
 #[derive(Clone, Debug)]
-pub struct EngineSeq(Arc<AtomicU64>);
+pub struct EngineSeq(Arc<Sessions>);
+
+#[derive(Debug)]
+struct Sessions {
+    /// Records cl-engine's contract violations.
+    link: Link,
+    /// The session to call in. `None` before the first one, and once it was found stale.
+    current: Mutex<Option<EngineSession>>,
+    /// Held by the one caller that is opening a session, and only while it does.
+    opening: tokio::sync::Mutex<()>,
+}
 
 impl EngineSeq {
-    /// A counter whose first `seq` is 1.
+    /// No session yet. `link` is the one to cl-engine: it records a session 0.
     #[must_use]
-    pub fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(1)))
+    pub fn new(link: Link) -> Self {
+        Self(Arc::new(Sessions {
+            link,
+            current: Mutex::default(),
+            opening: tokio::sync::Mutex::default(),
+        }))
     }
 
-    /// The next `seq`.
-    #[must_use]
-    pub fn next(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed)
+    /// The open session, or a new one opened over `client`. One caller at a time opens it, and
+    /// the others take it. The caller bounds the wait.
+    ///
+    /// # Errors
+    ///
+    /// The gRPC status of a failed `OpenSession`. Session 0 is a contract violation, recorded on
+    /// the link.
+    pub async fn session(
+        &self,
+        client: &mut EngineServiceClient<Channel>,
+    ) -> Result<EngineSession, Status> {
+        if let Some(open) = self.current() {
+            return Ok(open);
+        }
+        let _opening = self.0.opening.lock().await;
+        if let Some(open) = self.current() {
+            return Ok(open);
+        }
+        let opened = client.open_session(pb::OpenSessionRequest {}).await?;
+        let id = Generation::new(opened.into_inner().session).ok_or_else(|| {
+            let err = ContractError::violation("cl-engine opened session 0");
+            self.0.link.fail(&err)
+        })?;
+        let session = EngineSession(Arc::new((id, AtomicU64::new(1))));
+        *self.lock() = Some(session.clone());
+        tracing::info!("opened a cl-engine session");
+        Ok(session)
+    }
+
+    /// cl-engine answered `STALE_SESSION` in `session`: the next call opens another, unless
+    /// that has happened already.
+    fn retire(&self, session: &EngineSession) {
+        let mut current = self.lock();
+        if current
+            .as_ref()
+            .is_some_and(|open| open.id() == session.id())
+        {
+            *current = None;
+        }
+    }
+
+    fn current(&self) -> Option<EngineSession> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<EngineSession>> {
+        self.0
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Default for EngineSeq {
-    fn default() -> Self {
-        Self::new()
+/// One cl-engine session, and the `seq` of its calls: from 1 and strictly increasing.
+#[derive(Clone, Debug)]
+pub struct EngineSession(Arc<(Generation, AtomicU64)>);
+
+impl EngineSession {
+    /// The place of the next call in this session.
+    #[must_use]
+    pub fn next(&self) -> CallOrder {
+        CallOrder {
+            session: self.id().get(),
+            seq: self.0 .1.fetch_add(1, Ordering::Relaxed),
+        }
     }
+
+    fn id(&self) -> Generation {
+        self.0 .0
+    }
+}
+
+/// The place of one call in cl-engine's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallOrder {
+    /// The session `seq` counts in.
+    pub session: u64,
+    /// The call's number in it.
+    pub seq: u64,
+}
+
+/// cl-engine's answer that the call's session is not the open one. The call was not sent.
+fn is_stale_session(error: &pb::EngineError) -> bool {
+    error.kind == pb::EngineErrorKind::StaleSession as i32
 }
 
 /// The `kind` of `chain_fcu_errors_total`.
@@ -237,7 +333,8 @@ impl FcuMetrics {
 /// One answered call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FcuOutcome {
-    /// The call's `seq`.
+    /// The call's `seq`. It counts in one session: an answer from before a restart of cl-engine
+    /// can have the same one.
     pub seq: u64,
     /// What was sent.
     pub args: ForkchoiceArgs,
@@ -353,7 +450,7 @@ impl Slot {
 /// The answers [`ForkchoiceSink::take_outcome`] has not given yet.
 #[derive(Default)]
 struct Unread {
-    /// The latest answer.
+    /// The latest answer, unless it is the one in `invalid`.
     latest: Option<FcuOutcome>,
     /// The first `INVALID` or `INVALID_BLOCK_HASH` answer: a later answer does not replace it.
     invalid: Option<FcuOutcome>,
@@ -363,20 +460,16 @@ impl Unread {
     /// Keeps `outcome`, the newest answer.
     fn put(&mut self, outcome: FcuOutcome) {
         if self.invalid.is_none() && is_invalid(&outcome.response) {
-            self.invalid = Some(outcome.clone());
+            self.invalid = Some(outcome);
+            self.latest = None;
+        } else {
+            self.latest = Some(outcome);
         }
-        self.latest = Some(outcome);
     }
 
     /// The unread `INVALID` or `INVALID_BLOCK_HASH` answer first, else the latest: each once.
     fn take(&mut self) -> Option<FcuOutcome> {
-        let Some(invalid) = self.invalid.take() else {
-            return self.latest.take();
-        };
-        if self.latest.as_ref().is_some_and(|l| l.seq == invalid.seq) {
-            self.latest = None;
-        }
-        Some(invalid)
+        self.invalid.take().or_else(|| self.latest.take())
     }
 }
 
@@ -396,6 +489,8 @@ fn is_invalid(response: &pb::ForkchoiceUpdatedResponse) -> bool {
 enum Failed {
     /// Lost on the way to the EL: retried after the backoff.
     Lost,
+    /// Not sent: its session is not the open one. Retried in a new session.
+    StaleSession,
     /// Refused by cl-engine, or stopped by the halt: not retried.
     Refused,
 }
@@ -438,9 +533,13 @@ struct Task {
 impl Task {
     async fn run(mut self) {
         let mut backoff = BACKOFF_MIN;
+        let mut stale = false;
         while let Some(args) = self.slot.take().await {
             let mut cleared = false;
-            match self.call(args, &mut cleared).await {
+            let called = self.call(args, &mut cleared).await;
+            let stale_again =
+                std::mem::replace(&mut stale, matches!(called, Err(Failed::StaleSession)));
+            match called {
                 Ok(outcome) => {
                     backoff = BACKOFF_MIN;
                     // The watch is written once the slot's lock is released. So a caller that
@@ -454,7 +553,8 @@ impl Task {
                     }
                 }
                 Err(Failed::Refused) => backoff = BACKOFF_MIN,
-                Err(Failed::Lost) => {
+                Err(Failed::StaleSession) if !stale_again => self.slot.put_back(args),
+                Err(Failed::Lost | Failed::StaleSession) => {
                     self.slot.put_back(args);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(BACKOFF_MAX);
@@ -463,8 +563,9 @@ impl Task {
         }
     }
 
-    /// One call with `args` and the next `seq`, on the open connection or a new one. A
-    /// connection whose call was lost is dropped. Sets `cleared` once the call is cleared.
+    /// One call with `args` and the next `seq`, on the open connection or a new one, in the open
+    /// session or a new one. A connection whose call was lost is dropped. Sets `cleared` once
+    /// the call is cleared.
     async fn call(
         &mut self,
         args: ForkchoiceArgs,
@@ -492,14 +593,37 @@ impl Task {
                 }
             }
         };
-        // Halted while it connected: the call does not go out. A later halt stops it at
-        // cl-engine's prompt ([`Slot::clear`]).
+        let opening = self.seq.session(&mut client);
+        let session = match tokio::time::timeout(CALL_TIMEOUT, opening).await {
+            Ok(Ok(session)) => session,
+            failed => {
+                self.metrics.error(FcuErrorKind::Rpc);
+                let code = match failed {
+                    Ok(Err(status)) => status.code(),
+                    _ => Code::DeadlineExceeded,
+                };
+                let lost = lost_in_transport(code);
+                tracing::warn!(
+                    ?code,
+                    retry = lost,
+                    "forkchoiceUpdated: cl-engine opened no session"
+                );
+                if lost {
+                    return Err(Failed::Lost);
+                }
+                self.client = Some(client);
+                return Err(Failed::Refused);
+            }
+        };
+        // Halted while it connected or opened the session: the call does not go out. A later
+        // halt stops it at cl-engine's prompt ([`Slot::clear`]).
         if self.slot.halted() {
             return Err(Failed::Refused);
         }
-        let seq = self.seq.next();
+        let order = session.next();
+        let seq = order.seq;
         self.metrics.sent.inc();
-        let call = self.gated_call(&mut client, args.request(seq), cleared);
+        let call = self.gated_call(&mut client, args.request(order), cleared);
         let response = match tokio::time::timeout(FCU_CALL_TIMEOUT, call).await {
             Ok(Ok(response)) => response,
             Ok(Err(Broken::Stopped)) if self.slot.halted() => {
@@ -542,6 +666,11 @@ impl Task {
         self.client = Some(client);
         if let Some(error) = &response.error {
             self.metrics.error(FcuErrorKind::Engine);
+            if is_stale_session(error) {
+                tracing::warn!(seq, "forkchoiceUpdated: cl-engine has another session open");
+                self.seq.retire(&session);
+                return Err(Failed::StaleSession);
+            }
             let lost = matches!(
                 pb::EngineErrorKind::try_from(error.kind),
                 Ok(pb::EngineErrorKind::ElUnreachable | pb::EngineErrorKind::Timeout)
@@ -869,6 +998,9 @@ impl NewPayloadMetrics {
 ///   then is [`Reason::Timeout`], unsent, and takes none: cl-engine runs calls in `seq` order,
 ///   so a `seq` never sent would hold the next call until that call's own deadline. A failed
 ///   call is [`ElVerdict::NotVerified`]; calling again is the caller's choice.
+/// - **A stale session.** The one exception: cl-engine answers `STALE_SESSION` after it has
+///   restarted, and the call was not sent to the EL. The client then opens a new session and
+///   sends the call there, once, inside the same wait.
 /// - **The wait.** `timeout_ms` is 0, so cl-engine gives the EL the spec's 6 s
 ///   ([`NEW_PAYLOAD_V5_TIMEOUT`]) and answers `EngineError` `TIMEOUT` after it. The client takes
 ///   one deadline at the start of a call, [`NEW_PAYLOAD_CALL_TIMEOUT`] (8 s) away. It covers the
@@ -980,8 +1112,24 @@ impl NewPayloadClient {
         envelope: &ExecutionPayloadEnvelope<E>,
         bid: &ExecutionPayloadBid<E>,
     ) -> ElVerdict {
-        // One deadline for the connection and the answer.
+        // One deadline for the connection, the session and the answer.
         let deadline = tokio::time::Instant::now() + NEW_PAYLOAD_CALL_TIMEOUT;
+        let stale =
+            ElVerdict::NotVerified(Reason::Engine(pb::EngineErrorKind::StaleSession as i32));
+        let first = self.call_once(envelope, bid, deadline).await;
+        if first != stale {
+            return first;
+        }
+        self.call_once(envelope, bid, deadline).await
+    }
+
+    /// One try of a call, by `deadline`.
+    async fn call_once<E: EthSpec>(
+        &self,
+        envelope: &ExecutionPayloadEnvelope<E>,
+        bid: &ExecutionPayloadBid<E>,
+        deadline: tokio::time::Instant,
+    ) -> ElVerdict {
         let not_verified = ElVerdict::NotVerified;
         let block_hash = envelope.payload.block_hash;
         let Some(data) = new_payload_json(envelope, bid) else {
@@ -990,6 +1138,20 @@ impl NewPayloadClient {
         let mut client = match self.connection(deadline).await {
             Ok(client) => client,
             Err(reason) => return not_verified(reason),
+        };
+        let opening = self.seq.session(&mut client);
+        let session = match tokio::time::timeout_at(deadline, opening).await {
+            Ok(Ok(session)) => session,
+            Ok(Err(status)) => {
+                if lost_in_transport(status.code()) {
+                    self.disconnect();
+                }
+                return not_verified(Reason::Rpc(status.code()));
+            }
+            Err(_) => {
+                self.disconnect();
+                return not_verified(Reason::Timeout);
+            }
         };
         // Late once connected: not sent, and no `seq` taken, which would hold cl-engine's next
         // call. The header's time left is read at the same instant.
@@ -1001,8 +1163,12 @@ impl NewPayloadClient {
         if let Some(hook) = &self.checked {
             hook().await;
         }
-        let seq = self.seq.next();
+        let CallOrder {
+            session: session_id,
+            seq,
+        } = session.next();
         let mut request = tonic::Request::new(pb::NewPayloadRequest {
+            session: session_id,
             seq,
             params: Some(pb::VersionedData {
                 version: pb::EngineMethodVersion::GloasAmsterdam as i32,
@@ -1035,6 +1201,9 @@ impl NewPayloadClient {
             return not_verified(Reason::Malformed);
         }
         if let Some(error) = &response.error {
+            if is_stale_session(error) {
+                self.seq.retire(&session);
+            }
             return not_verified(Reason::Engine(error.kind));
         }
         response
@@ -1154,6 +1323,23 @@ fn lost_in_transport(code: Code) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two calls find one session stale. The first opens another. The second then retires only
+    /// the session of its own call, so the new one stays.
+    #[test]
+    fn retiring_an_old_session_keeps_the_new_one() {
+        let [old, new] = [1, 2].map(|id| {
+            let id = Generation::new(id).unwrap();
+            EngineSession(Arc::new((id, AtomicU64::new(1))))
+        });
+        let seq = EngineSeq::new(ipc::testkit::fixture::v1_link());
+        *seq.lock() = Some(old.clone());
+        seq.retire(&old);
+        assert!(seq.current().is_none(), "a stale session is still open");
+        *seq.lock() = Some(new.clone());
+        seq.retire(&old);
+        assert_eq!(seq.current().map(|open| open.id()), Some(new.id()));
+    }
 
     /// The word [`Slot::clear`] put on its way, and whether the call was cleared.
     fn prompt(slot: &Slot) -> (Option<bool>, bool) {

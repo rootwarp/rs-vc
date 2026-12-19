@@ -403,6 +403,10 @@ pub enum CallError {
     /// `seq` was already executed or duplicated.
     #[error("engine seq was not accepted")]
     Sequence,
+    /// The caller's session is not the open one ([`crate::queue::Queue::open_session`]). The
+    /// call was not sent.
+    #[error("engine session is not the open one")]
+    StaleSession,
     /// Too many calls are already waiting for an earlier `seq`.
     #[error("engine queue is full")]
     Overloaded,
@@ -1012,6 +1016,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Session {
     /// Test seam: a reconnect for the gated generation stops here, with its connection dialed
     /// and checked, until the test lets it go.
+    /// Test seam: the reconnect for `generation` stops before it installs its connection, until
+    /// the test notifies the second `Notify`. The first is notified when it gets there.
+    pub(crate) fn hold_before_install(
+        &self,
+        generation: u64,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let gate = tests::InstallGate {
+            generation,
+            reached: Arc::default(),
+            go: Arc::default(),
+        };
+        let held = (Arc::clone(&gate.reached), Arc::clone(&gate.go));
+        *lock(&self.inner.install_gate) = Some(gate);
+        held
+    }
+
     async fn install_gate(&self, generation: u64) {
         let gate = lock(&self.inner.install_gate).take_if(|gate| gate.generation == generation);
         if let Some(gate) = gate {

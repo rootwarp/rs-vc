@@ -363,7 +363,7 @@ async fn no_answer_in_time_is_ignored_and_records_nothing() {
     let nobody = NewPayloadClient::new(
         nowhere.path().join("engine.sock"),
         ipc::testkit::own_cred().uid(),
-        EngineSeq::new(),
+        EngineSeq::new(ipc::testkit::fixture::v1_link()),
         NewPayloadMetrics::default(),
     );
     el.answer(hash(0x62), Reply::Drop);
@@ -1190,7 +1190,7 @@ async fn optimistic_envelope_imports() {
     let nobody = NewPayloadClient::new(
         nowhere.path().join("engine.sock"),
         ipc::testkit::own_cred().uid(),
-        EngineSeq::new(),
+        EngineSeq::new(ipc::testkit::fixture::v1_link()),
         NewPayloadMetrics::default(),
     );
     let (outcome, core) = step(

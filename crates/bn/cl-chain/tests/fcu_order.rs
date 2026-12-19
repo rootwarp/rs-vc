@@ -9,8 +9,8 @@
 //! "ready" prompt, then the answer. A call reaches its EL only on "go".
 
 use cl_chain::engine::client::{
-    EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, BACKOFF_MAX, BACKOFF_MIN, FCU_CALL_TIMEOUT,
-    FORKCHOICE_UPDATED_TIMEOUT,
+    CallOrder, EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, BACKOFF_MAX, BACKOFF_MIN,
+    FCU_CALL_TIMEOUT, FORKCHOICE_UPDATED_TIMEOUT,
 };
 use cl_chain::engine::fcu::{custody_column_bits, ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::probe::service::CHAIN_METHODS;
@@ -25,7 +25,7 @@ use pb::forkchoice_updated_gated_response_body::Step as Prompt;
 use prometheus_client::registry::Registry;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use testkit::mock_el;
@@ -53,6 +53,13 @@ struct MockEngine {
     gate: Arc<Semaphore>,
     statuses: Arc<Mutex<HashMap<Vec<u8>, pb::PayloadStatusKind>>>,
     prompts: Arc<Semaphore>,
+    /// What `OpenSession` gives once `opens` gives it a permit (at once by default).
+    session: Arc<Mutex<Result<u64, tonic::Code>>>,
+    opens: Arc<Semaphore>,
+    /// `OpenSession` calls that have come.
+    opening: Arc<AtomicUsize>,
+    /// Answers each gated call `STALE_SESSION`, without a prompt.
+    stale: Arc<AtomicBool>,
     /// Gated calls whose request has come, prompted or not.
     requested: Arc<AtomicUsize>,
     /// The word read on each prompt: "go" or "stop". `None` if the stream ended or broke first.
@@ -69,6 +76,10 @@ impl MockEngine {
             gate: Arc::new(Semaphore::new(permits)),
             statuses: Arc::default(),
             prompts: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+            session: Arc::new(Mutex::new(Ok(1))),
+            opens: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+            opening: Arc::default(),
+            stale: Arc::default(),
             requested: Arc::default(),
             words: Arc::default(),
         };
@@ -128,8 +139,35 @@ impl MockEngine {
     }
 }
 
+/// cl-engine's answer to a call that it did not send to the EL, because of `kind`.
+fn unsent(seq: u64, kind: pb::EngineErrorKind) -> pb::ForkchoiceUpdatedResponse {
+    pb::ForkchoiceUpdatedResponse {
+        seq,
+        status: None,
+        payload_id: Vec::new(),
+        error: Some(pb::EngineError {
+            kind: kind as i32,
+            rpc_code: 0,
+            message: "not sent".to_owned(),
+        }),
+    }
+}
+
 #[tonic::async_trait]
 impl EngineService for MockEngine {
+    /// The mock gives the same session each time, also after a restart: its calls keep counting.
+    async fn open_session(
+        &self,
+        _: Request<pb::OpenSessionRequest>,
+    ) -> Result<Response<pb::OpenSessionResponse>, Status> {
+        self.opening.fetch_add(1, Ordering::SeqCst);
+        self.opens.acquire().await.unwrap().forget();
+        match *self.session.lock().unwrap() {
+            Ok(session) => Ok(Response::new(pb::OpenSessionResponse { session })),
+            Err(code) => Err(Status::new(code, "mock")),
+        }
+    }
+
     async fn new_payload(
         &self,
         _: Request<pb::NewPayloadRequest>,
@@ -173,6 +211,11 @@ impl EngineService for MockEngine {
                 pb::ForkchoiceUpdatedGatedResponseBody { step: Some(step) },
             ))
         };
+        if self.stale.load(Ordering::SeqCst) {
+            let answer = unsent(req.seq, pb::EngineErrorKind::StaleSession);
+            frames.try_send(body(Prompt::Response(answer))).unwrap();
+            return Ok(Response::new(ReceiverStream::new(rx)));
+        }
         let mock = self.clone();
         tokio::spawn(async move {
             mock.prompts.acquire().await.unwrap().forget();
@@ -192,16 +235,7 @@ impl EngineService for MockEngine {
             let answer = if word == Some(true) {
                 mock.at_the_el(req).await
             } else {
-                pb::ForkchoiceUpdatedResponse {
-                    seq: req.seq,
-                    status: None,
-                    payload_id: Vec::new(),
-                    error: Some(pb::EngineError {
-                        kind: pb::EngineErrorKind::Timeout as i32,
-                        rpc_code: 0,
-                        message: "not sent".to_owned(),
-                    }),
-                }
+                unsent(req.seq, pb::EngineErrorKind::Timeout)
             };
             let _ = frames.send(body(Prompt::Response(answer))).await;
         });
@@ -289,7 +323,8 @@ fn sender(path: &Path) -> (FcuSender, FcuMetrics, Registry) {
     let mut registry = Registry::default();
     let metrics = FcuMetrics::register(&mut registry);
     let link = ipc::testkit::fixture::v1_link();
-    let sender = FcuSender::spawn(path, uid(), link, EngineSeq::new(), metrics.clone());
+    let seq = EngineSeq::new(link.clone());
+    let sender = FcuSender::spawn(path, uid(), link, seq, metrics.clone());
     (sender, metrics, registry)
 }
 
@@ -779,7 +814,7 @@ async fn custody_and_null_attributes_on_the_wire() {
         req.payload_attributes
     );
     assert_eq!(req.timeout_ms, 0);
-    assert_eq!(req, sent.request(req.seq));
+    assert_eq!(req, sent.request(CallOrder { session: 1, seq: 1 }));
     server.stop().await;
 }
 
@@ -888,14 +923,6 @@ impl Engine {
     const KEY: [u8; 32] = [7; 32];
 
     async fn start() -> Self {
-        let (engine, serve) = Self::bound().await;
-        serve();
-        engine
-    }
-
-    /// [`Engine::start`], with cl-engine's socket bound but not served yet. A connection waits in
-    /// the socket's backlog until `serve` is called.
-    async fn bound() -> (Self, impl FnOnce()) {
         let el = mock_el::MockEl::start(mock_el::Config {
             key: Self::KEY,
             skew: Duration::from_secs(60),
@@ -910,7 +937,7 @@ impl Engine {
             .unwrap_or_else(|err| panic!("{err}"));
         let mut tables = ipc::acl::AclTables::default();
         tables.callers.insert("cl-chain".into(), uid());
-        for method in ["NewPayload", "ForkchoiceUpdated", "ForkchoiceUpdatedGated"] {
+        for method in ["OpenSession", "NewPayload", "ForkchoiceUpdatedGated"] {
             let path = format!("/ethswarm.engine.v1.EngineService/{method}");
             tables.methods.insert(path, vec!["cl-chain".into()]);
         }
@@ -922,19 +949,16 @@ impl Engine {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let limits = cl_engine::server::Limits::default();
-        let serve = move || {
-            tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
-                let _ = stopped.await;
-            }));
-        };
-        let engine = Self {
+        tokio::spawn(cl_engine::server::serve(listener, server, limits, async {
+            let _ = stopped.await;
+        }));
+        Self {
             el,
             queue,
             socket,
             _dir: dir,
             _stop: stop,
-        };
-        (engine, serve)
+        }
     }
 
     /// The head hash of each forkchoiceUpdated that reached the EL, in order.
@@ -999,7 +1023,7 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
             lvh: Some(hash(8).0),
         },
     );
-    let seq = EngineSeq::new();
+    let seq = EngineSeq::new(ipc::testkit::fixture::v1_link());
     let mut registry = Registry::default();
     let metrics = FcuMetrics::register(&mut registry);
     let link = ipc::testkit::fixture::v1_link();
@@ -1009,8 +1033,10 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
     let mut client = pb::engine_service_client::EngineServiceClient::new(channel);
     let block = format!(r#"[{{"blockHash":"0x{}"}}]"#, hex::encode(payload_hash.0));
+    let order = seq.session(&mut client).await.unwrap().next();
     let request = pb::NewPayloadRequest {
-        seq: seq.next(),
+        session: order.session,
+        seq: order.seq,
         params: Some(pb::VersionedData {
             version: pb::EngineMethodVersion::GloasAmsterdam as i32,
             encoding: pb::PayloadEncoding::Json as i32,
@@ -1135,8 +1161,10 @@ async fn new_payload_at_the_el(
     let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
     let mut client = pb::engine_service_client::EngineServiceClient::new(channel);
     let block = format!(r#"[{{"blockHash":"0x{}"}}]"#, hex::encode(payload_hash.0));
+    let order = seq.session(&mut client).await.unwrap().next();
     let request = pb::NewPayloadRequest {
-        seq: seq.next(),
+        session: order.session,
+        seq: order.seq,
         params: Some(pb::VersionedData {
             version: pb::EngineMethodVersion::GloasAmsterdam as i32,
             encoding: pb::PayloadEncoding::Json as i32,
@@ -1188,7 +1216,7 @@ async fn a_call_queued_behind_a_held_call_is_never_sent_after_the_halt() {
     engine
         .el
         .on_new_payload(payload_hash.0, mock_el::Reply::Delay(HELD_PAYLOAD));
-    let seq = EngineSeq::new();
+    let seq = EngineSeq::new(ipc::testkit::fixture::v1_link());
     let (sender, metrics) = engine_sender(&engine, &seq);
     let payload = new_payload_at_the_el(&engine, &seq, payload_hash).await;
     sender.send(args(1));
@@ -1216,32 +1244,110 @@ async fn a_call_queued_behind_a_held_call_is_never_sent_after_the_halt() {
 async fn a_halt_just_before_cl_engine_reaches_the_call_stops_its_send() {
     let _frozen = freeze();
     let engine = Engine::start().await;
-    let seq = EngineSeq::new();
-    let missing = seq.next();
+    let seq = EngineSeq::new(ipc::testkit::fixture::v1_link());
+    let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
+    let mut client = pb::engine_service_client::EngineServiceClient::new(channel);
+    let missing = seq.session(&mut client).await.unwrap().next();
     let (sender, metrics) = engine_sender(&engine, &seq);
     sender.send(args(1));
     within_wall(until(|| metrics.sent() == 1), WALL_LIMIT)
         .await
         .expect("the call is on its way to cl-engine");
     ForkchoiceSink::halt(&sender);
-    engine.queue.release(missing).await.unwrap();
+    let session = ipc::hello::Generation::new(missing.session).unwrap();
+    let queue = engine.queue.in_session(session);
+    queue.release(missing.seq).await.unwrap();
     nothing_sent_after_the_halt(&engine, &sender).await;
 }
 
-/// The sender opens its connection and sends its call before cl-engine serves the socket. The
-/// sender halts. cl-engine then serves the connection and reads the call. The call never
-/// reaches the EL, the task ends, and there is no outcome.
-#[tokio::test(start_paused = true)]
-async fn a_call_sent_before_cl_engine_served_its_connection_is_not_sent_after_the_halt() {
-    let _frozen = freeze();
-    let (engine, serve) = Engine::bound().await;
-    let seq = EngineSeq::new();
-    let (sender, metrics) = engine_sender(&engine, &seq);
+/// The sender halts while cl-engine is opening its session. The session then opens. The sender
+/// sends no call in it, the task ends, and there is no outcome.
+#[tokio::test]
+async fn a_halt_while_the_session_opens_sends_no_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let (mut mock, _arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    mock.opens = Arc::new(Semaphore::new(0));
+    let server = Server::start(&path, mock.clone());
+    let (sender, metrics, _registry) = sender(&path);
     sender.send(args(1));
-    within_wall(until(|| metrics.sent() == 1), WALL_LIMIT)
+    tokio::time::timeout(WAIT, until(|| mock.opening.load(Ordering::SeqCst) == 1))
         .await
-        .expect("the call is on its way to cl-engine");
+        .expect("the sender opens a session");
     ForkchoiceSink::halt(&sender);
-    serve();
-    nothing_sent_after_the_halt(&engine, &sender).await;
+    mock.opens.add_permits(1);
+    tokio::time::timeout(WAIT, task_ended(&sender))
+        .await
+        .expect("the sender's task ends after the halt");
+    assert_eq!(metrics.sent(), 0);
+    assert_eq!(mock.requested.load(Ordering::SeqCst), 0, "a call was sent");
+    assert_eq!(sender.take_outcome(), None);
+    server.stop().await;
+}
+
+/// cl-engine refuses to open a session: its ACL does not allow it, or it gives session 0. No
+/// call goes out, and the sender does not try these arguments again. It tries newer ones. Session
+/// 0 is a contract violation, and the link counts it.
+#[tokio::test(start_paused = true)]
+async fn a_refused_session_is_not_retried() {
+    for refusal in [Err(tonic::Code::PermissionDenied), Ok(0)] {
+        let _frozen = freeze();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.sock");
+        let (mock, _arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+        *mock.session.lock().unwrap() = refusal;
+        let server = Server::start(&path, mock.clone());
+        let metrics = FcuMetrics::default();
+        let link = ipc::testkit::fixture::v1_link();
+        let seq = EngineSeq::new(link.clone());
+        let sender = FcuSender::spawn(&path, uid(), link.clone(), seq, metrics.clone());
+        for n in [1, 2] {
+            sender.send(args(n));
+            let refused = || metrics.errors(FcuErrorKind::Rpc) == u64::from(n);
+            within_wall(until(refused), WALL_LIMIT)
+                .await
+                .unwrap_or_else(|| panic!("{refusal:?}: head {n} opens no session"));
+            tokio::time::advance(BACKOFF_MAX).await;
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            let opens = mock.opening.load(Ordering::SeqCst);
+            assert_eq!(opens, usize::from(n), "{refusal:?}: tried again");
+        }
+        let violations = link.metrics().counts().contract_violations;
+        assert_eq!(violations, refusal.map_or(0, |_| 2), "{refusal:?}");
+        assert_eq!(metrics.sent(), 0);
+        server.stop().await;
+    }
+}
+
+/// cl-engine answers each call `STALE_SESSION`. The sender opens a new session and sends the
+/// call again at once, one time. After that it waits for its backoff before each try.
+#[tokio::test(start_paused = true)]
+async fn a_second_stale_session_in_a_row_waits_for_the_backoff() {
+    let _frozen = freeze();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let (mock, _arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    mock.stale.store(true, Ordering::SeqCst);
+    let server = Server::start(&path, mock.clone());
+    let (sender, metrics, _registry) = sender(&path);
+    let answered = |n| {
+        let metrics = metrics.clone();
+        until(move || metrics.errors(FcuErrorKind::Engine) == n)
+    };
+    sender.send(args(1));
+    let again = within_wall(answered(2), WALL_LIMIT).await;
+    assert!(again.is_some(), "not sent again at once, in a new session");
+    tokio::time::advance(BACKOFF_MIN - Duration::from_millis(1)).await;
+    for _ in 0..256 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(metrics.sent(), 2, "a third call before the backoff");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    within_wall(answered(3), WALL_LIMIT)
+        .await
+        .expect("a third call after the backoff");
+    assert_eq!(mock.opening.load(Ordering::SeqCst), 3, "one session a call");
+    server.stop().await;
 }

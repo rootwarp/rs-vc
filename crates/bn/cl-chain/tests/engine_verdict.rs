@@ -157,11 +157,21 @@ fn engine_error(kind: pb::EngineErrorKind) -> Answer {
     }
 }
 
+/// What the mock does with one `OpenSession`.
+#[derive(Clone, Copy, Debug)]
+enum Open {
+    Session(u64),
+    Rpc(Code),
+    Stall,
+}
+
 /// A mock engine.v1 server: it records each `NewPayload` request and gives the next scripted
 /// answer after its delay. With `together`, it answers no request before that many are in
 /// flight.
 #[derive(Clone, Default)]
 struct MockEngine {
+    /// The next `OpenSession` answers (session 1 without one), and the calls so far.
+    opens: Arc<Mutex<(VecDeque<Open>, usize)>>,
     script: Arc<Mutex<VecDeque<(Duration, Answer)>>>,
     seen: Arc<Mutex<Vec<pb::NewPayloadRequest>>>,
     /// The `grpc-timeout` header of each request, as it came.
@@ -204,6 +214,22 @@ fn requested_block_hash(req: &pb::NewPayloadRequest) -> Vec<u8> {
 
 #[tonic::async_trait]
 impl EngineService for MockEngine {
+    async fn open_session(
+        &self,
+        _: Request<pb::OpenSessionRequest>,
+    ) -> Result<Response<pb::OpenSessionResponse>, Status> {
+        let opened = {
+            let mut opens = self.opens.lock().unwrap();
+            opens.1 += 1;
+            opens.0.pop_front()
+        };
+        match opened.unwrap_or(Open::Session(1)) {
+            Open::Session(session) => Ok(Response::new(pb::OpenSessionResponse { session })),
+            Open::Rpc(code) => Err(Status::new(code, "mock")),
+            Open::Stall => std::future::pending().await,
+        }
+    }
+
     async fn new_payload(
         &self,
         request: Request<pb::NewPayloadRequest>,
@@ -350,7 +376,7 @@ async fn concurrent_calls(path: &Path, mock: &MockEngine) -> Vec<ElVerdict> {
     let client = Arc::new(NewPayloadClient::new(
         path,
         uid(),
-        EngineSeq::new(),
+        EngineSeq::new(ipc::testkit::fixture::v1_link()),
         NewPayloadMetrics::default(),
     ));
     let start = Arc::new(Barrier::new(CALLERS));
@@ -378,6 +404,7 @@ struct Setup {
     dir: tempfile::TempDir,
     mock: MockEngine,
     client: NewPayloadClient,
+    link: ipc::Link,
     seq: EngineSeq,
     metrics: NewPayloadMetrics,
     registry: Registry,
@@ -390,12 +417,14 @@ fn setup() -> Setup {
     serve(&path, mock.clone());
     let mut registry = Registry::default();
     let metrics = NewPayloadMetrics::register(&mut registry);
-    let seq = EngineSeq::new();
+    let link = ipc::testkit::fixture::v1_link();
+    let seq = EngineSeq::new(link.clone());
     let client = NewPayloadClient::new(&path, uid(), seq.clone(), metrics.clone());
     Setup {
         dir,
         mock,
         client,
+        link,
         seq,
         metrics,
         registry,
@@ -577,7 +606,6 @@ async fn status_table() {
         let sent: NewPayloadV5Params = serde_json::from_slice(&data.data).unwrap();
         assert_eq!(sent, params);
     }
-    assert_eq!(s.seq.next(), calls as u64 + 1);
 }
 
 fn status_of(kind: Kind) -> Option<pb::PayloadStatus> {
@@ -1167,6 +1195,75 @@ fn with_transaction(mut block: Block, len: usize, gas_used: u64) -> Block {
     block
 }
 
+/// cl-engine answers `STALE_SESSION`. The client opens another session and sends the call there
+/// with `seq` 1, inside the same call. It does that once: a second one is the call's answer. The
+/// next call opens a session again.
+#[tokio::test(start_paused = true)]
+async fn a_stale_session_is_opened_again_once_in_one_call() {
+    let s = setup();
+    let stale = || engine_error(pb::EngineErrorKind::StaleSession);
+    let block = block(1, 0);
+    s.mock.opens.lock().unwrap().0 = (11..=14).map(Open::Session).collect();
+    s.mock.answer(Duration::ZERO, stale());
+    let verdict = s.send(&block, Duration::ZERO, Answer::Valid).await;
+    assert_eq!(verdict, ElVerdict::Valid);
+
+    s.mock.answer(Duration::ZERO, stale());
+    let verdict = s.send(&block, Duration::ZERO, stale()).await;
+    let kind = pb::EngineErrorKind::StaleSession as i32;
+    assert_eq!(verdict, ElVerdict::NotVerified(Reason::Engine(kind)));
+
+    let verdict = s.send(&block, Duration::ZERO, Answer::Valid).await;
+    assert_eq!(verdict, ElVerdict::Valid);
+    let calls: Vec<_> = s.mock.seen().iter().map(|r| (r.session, r.seq)).collect();
+    assert_eq!(calls, [(11, 1), (12, 1), (12, 2), (13, 1), (14, 1)]);
+}
+
+/// No session, no call: a refused `OpenSession`, session 0, or no answer by the call's deadline.
+/// Each is no verdict. The next call opens a session and is served.
+#[tokio::test(start_paused = true)]
+async fn without_a_session_nothing_is_sent() {
+    let s = setup();
+    let block = block(1, 0);
+    let rpc = |code| (Open::Rpc(code), Reason::Rpc(code));
+    let cases = [
+        rpc(Code::PermissionDenied),
+        rpc(Code::Unavailable),
+        (Open::Session(0), Reason::Rpc(Code::InvalidArgument)),
+        (Open::Stall, Reason::Timeout),
+    ];
+    for (open, reason) in cases {
+        s.mock.opens.lock().unwrap().0.push_back(open);
+        let start = Instant::now();
+        let verdict = s.client.new_payload(&block.envelope, &block.bid).await;
+        assert_eq!(verdict, ElVerdict::NotVerified(reason), "{open:?}");
+        if reason == Reason::Timeout {
+            assert_eq!(start.elapsed(), CLIENT_WAIT);
+        }
+        assert!(s.mock.seen().is_empty(), "{open:?}: a call was sent");
+    }
+    let verdict = s.send(&block, Duration::ZERO, Answer::Valid).await;
+    assert_eq!(verdict, ElVerdict::Valid);
+    assert_eq!(s.mock.opens.lock().unwrap().1, 5);
+    // Session 0 only.
+    assert_eq!(s.link.metrics().counts().contract_violations, 1);
+}
+
+/// Calls that start together open one session, and share its `seq`.
+#[tokio::test]
+async fn calls_that_start_together_open_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    let mock = MockEngine::default();
+    serve(&path, mock.clone());
+    let verdicts = concurrent_calls(&path, &mock).await;
+    assert_eq!(verdicts, [ElVerdict::Valid; CALLERS]);
+    assert_eq!(mock.opens.lock().unwrap().1, 1, "sessions opened");
+    let mut seqs: Vec<u64> = mock.seen().iter().map(|r| r.seq).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, [1, 2, 3, 4]);
+}
+
 /// engine.proto caps a JSON params body at 32 MiB (33554432 bytes). A payload whose params
 /// would be larger is `NotVerified(Malformed)`, and the client does not connect to cl-engine
 /// for it. A payload under the cap, on the same client, connects and is answered.
@@ -1177,8 +1274,12 @@ async fn params_past_32_mib_are_refused_before_connecting() {
     let path = dir.path().join("engine.sock");
     let mock = MockEngine::default();
     let accepted = serve_counted(&path, mock.clone(), None);
-    let client =
-        NewPayloadClient::new(&path, uid(), EngineSeq::new(), NewPayloadMetrics::default());
+    let client = NewPayloadClient::new(
+        &path,
+        uid(),
+        EngineSeq::new(ipc::testkit::fixture::v1_link()),
+        NewPayloadMetrics::default(),
+    );
     // 16 MiB and 1 byte of transaction is more than 32 MiB as hex.
     let big = with_transaction(block(1, 0), MAX_NEW_PAYLOAD_JSON_BYTES / 2 + 1, 0);
     assert_eq!(

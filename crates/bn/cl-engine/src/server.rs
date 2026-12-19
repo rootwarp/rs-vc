@@ -29,6 +29,11 @@
 //!   cl-chain's forkchoiceUpdated sender calls only the gated method. So the method ACL must
 //!   allow `/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated` for cl-chain. Without it,
 //!   each of its calls is refused with `PERMISSION_DENIED`: forkchoiceUpdated fails closed.
+//! - `OpenSession` opens a session with a fresh random id and retires the one before it
+//!   ([`Queue::open_session`]). Each ordered call names its session, in which its `seq` counts. A
+//!   call that names none is a contract violation. One whose session is not the open one is
+//!   answered `STALE_SESSION`, unsent. The method ACL must allow
+//!   `/ethswarm.engine.v1.EngineService/OpenSession` for cl-chain too.
 //! - Errors and logs carry codes, UIDs and fixed text: never the secret or a payload.
 //!
 //! The socket itself comes from [`ipc::uds::bind`] (owned directory, stale socket removed only
@@ -43,7 +48,7 @@ use ethswarm_proto::engine as pb;
 use ipc::acl::{AclLayer, MethodAcl};
 use ipc::error::{to_status, wire_error};
 use ipc::frame::{Inbound, OutFrame};
-use ipc::hello::stream_hello;
+use ipc::hello::{stream_hello, Generation};
 use ipc::link::{Accepted, Guarded};
 use ipc::{ContractError, Link};
 use pb::engine_service_server::{EngineService, EngineServiceServer};
@@ -122,15 +127,18 @@ impl EngineServer {
         authorize(&self.callers, peer_uid(request))
     }
 
-    /// An admitted request was refused before the queue: give its `seq` back so later calls
-    /// do not wait out their deadline behind it. Only admitted callers can release a `seq`.
-    async fn refuse(&self, seq: u64, status: Status) -> Status {
-        let _ = self.queue.release(seq).await;
-        status
+    /// The queue for a call of the caller's `session`. 0 names no session: a contract violation.
+    fn queue_of(&self, session: u64) -> Result<Queue, Status> {
+        let Some(session) = Generation::new(session) else {
+            let err = ContractError::violation("an ordered call names no session");
+            return Err(self.link.fail(&err));
+        };
+        Ok(self.queue.in_session(session))
     }
 
     /// The queue job of a forkchoiceUpdated, or the refusal of a request the EL could not take.
     async fn forkchoice_job(&self, req: &pb::ForkchoiceUpdatedRequest) -> Result<FcuJob, Status> {
+        let queue = self.queue_of(req.session)?;
         let version = req
             .payload_attributes
             .as_ref()
@@ -147,7 +155,7 @@ impl EngineServer {
         })();
         let (method, params) = match prepared {
             Ok(prepared) => prepared,
-            Err(status) => return Err(self.refuse(req.seq, status).await),
+            Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let timeout = timeout_of(
             req.timeout_ms,
@@ -155,6 +163,7 @@ impl EngineServer {
             self.forkchoice_max_wait,
         );
         Ok(FcuJob {
+            queue,
             seq: req.seq,
             method,
             params,
@@ -171,6 +180,7 @@ impl EngineServer {
         gate: Option<Gate>,
     ) -> pb::ForkchoiceUpdatedResponse {
         let FcuJob {
+            queue,
             seq,
             method,
             params,
@@ -178,13 +188,9 @@ impl EngineServer {
         } = job;
         let send_by = caller.map(|CallerDeadline(at)| caller_send_by(at, timeout));
         let answer = match gate {
-            None => {
-                self.queue
-                    .call_by(seq, method, params, timeout, send_by)
-                    .await
-            }
+            None => queue.call_by(seq, method, params, timeout, send_by).await,
             Some(gate) => {
-                self.queue
+                queue
                     .call_gated(seq, method, params, timeout, send_by, gate)
                     .await
             }
@@ -216,8 +222,17 @@ impl EngineServer {
     }
 }
 
+/// An admitted request was refused before `queue`: give its `seq` back so later calls do not
+/// wait out their deadline behind it. Only admitted callers can release a `seq`.
+async fn refuse(queue: &Queue, seq: u64, status: Status) -> Status {
+    let _ = queue.release(seq).await;
+    status
+}
+
 /// A forkchoiceUpdated ready for the queue.
 struct FcuJob {
+    /// The queue, for the caller's session.
+    queue: Queue,
     seq: u64,
     method: &'static str,
     params: Value,
@@ -294,6 +309,19 @@ fn is_go(word: GatedWord, link: &Link) -> bool {
 
 #[tonic::async_trait]
 impl EngineService for EngineServer {
+    async fn open_session(
+        &self,
+        request: Request<pb::OpenSessionRequest>,
+    ) -> Result<Response<pb::OpenSessionResponse>, Status> {
+        self.admit(&request)?;
+        let session = Generation::random().map_err(|err| self.link.fail(&err))?;
+        self.queue.open_session(session);
+        tracing::info!("cl-chain opened an engine session");
+        Ok(Response::new(pb::OpenSessionResponse {
+            session: session.get(),
+        }))
+    }
+
     /// A caller with a `grpc-timeout` gets a send-by (`caller_send_by`). Past it, the call is
     /// answered `TIMEOUT` unsent, never `SYNCING` or `ACCEPTED`. newPayload has no gate. So one
     /// queued before cl-chain's forkchoiceUpdated sender halts still reaches the EL. That call
@@ -305,6 +333,7 @@ impl EngineService for EngineServer {
         self.admit(&request)?;
         let caller = request.extensions().get::<CallerDeadline>().copied();
         let req = request.into_inner();
+        let queue = self.queue_of(req.session)?;
         let prepared = (|| {
             let method = new_payload_method(req.params.as_ref().map(|p| p.version).unwrap_or(0))?;
             let encoding = req.params.as_ref().map(|p| p.encoding).unwrap_or(0);
@@ -320,12 +349,11 @@ impl EngineService for EngineServer {
         })();
         let (method, params) = match prepared {
             Ok(prepared) => prepared,
-            Err(status) => return Err(self.refuse(req.seq, status).await),
+            Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let timeout = timeout_of(req.timeout_ms, spec_timeout(method), self.max_wait);
         let send_by = caller.map(|CallerDeadline(at)| caller_send_by(at, timeout));
-        match self
-            .queue
+        match queue
             .call_by(req.seq, method, params, timeout, send_by)
             .await
         {
@@ -394,11 +422,11 @@ impl EngineService for EngineServer {
             }
             Err(err) => return Err(err.to_status()),
         };
+        let job = self.forkchoice_job(&req).await?;
         let hello = match stream_hello(&self.link.local()) {
             Ok((_, hello)) => hello,
-            Err(err) => return Err(self.refuse(req.seq, self.link.fail(&err)).await),
+            Err(err) => return Err(refuse(&job.queue, job.seq, self.link.fail(&err)).await),
         };
-        let job = self.forkchoice_job(&req).await?;
         let (frames, rx) = mpsc::channel(2);
         let _ = frames.try_send(Ok(pb::ForkchoiceUpdatedGatedResponse::hello(hello)));
         let server = self.clone();
@@ -426,6 +454,7 @@ impl EngineService for EngineServer {
     ) -> Result<Response<pb::GetPayloadResponse>, Status> {
         self.admit(&request)?;
         let req = request.into_inner();
+        let queue = self.queue_of(req.session)?;
         let method = get_payload_method(req.version).and_then(|method| {
             if req.payload_id.len() == PAYLOAD_ID_BYTES {
                 Ok(method)
@@ -435,12 +464,12 @@ impl EngineService for EngineServer {
         });
         let method = match method {
             Ok(method) => method,
-            Err(status) => return Err(self.refuse(req.seq, status).await),
+            Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let id = hex_id(&req.payload_id);
         let params = serde_json::json!([id]);
         let timeout = timeout_of(req.timeout_ms, spec_timeout(method), self.max_wait);
-        match self.queue.call(req.seq, method, params, timeout).await {
+        match queue.call(req.seq, method, params, timeout).await {
             Ok(result) => Ok(Response::new(pb::GetPayloadResponse {
                 seq: req.seq,
                 result: Some(opaque_json(req.version, &result)),
@@ -460,14 +489,15 @@ impl EngineService for EngineServer {
     ) -> Result<Response<pb::GetBlobsResponse>, Status> {
         self.admit(&request)?;
         let req = request.into_inner();
+        let queue = self.queue_of(req.session)?;
         let prepared = get_blobs_method(req.version, req.partial)
             .and_then(|method| Ok((method, get_blobs_params(method, &req)?)));
         let (method, params) = match prepared {
             Ok(prepared) => prepared,
-            Err(status) => return Err(self.refuse(req.seq, status).await),
+            Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let timeout = timeout_of(req.timeout_ms, spec_timeout(method), self.max_wait);
-        match self.queue.call(req.seq, method, params, timeout).await {
+        match queue.call(req.seq, method, params, timeout).await {
             Ok(result) => Ok(Response::new(pb::GetBlobsResponse {
                 seq: req.seq,
                 result: Some(opaque_json(req.version, &result)),
@@ -1218,6 +1248,7 @@ fn failure_error(err: CallError) -> pb::EngineError {
         CallError::Timeout => (pb::EngineErrorKind::Timeout, 0),
         CallError::BodyTooLarge { .. } => (pb::EngineErrorKind::TooLargeRequest, -38004),
         CallError::Rpc { code } => (kind_of(*code), i32::try_from(*code).unwrap_or(0)),
+        CallError::StaleSession => (pb::EngineErrorKind::StaleSession, 0),
         CallError::UnsupportedFork => (pb::EngineErrorKind::UnsupportedFork, -38005),
         CallError::Transport | CallError::NotConnected | CallError::Stopped => {
             (pb::EngineErrorKind::ElUnreachable, 0)

@@ -25,8 +25,8 @@ credential and its config from `/etc/ethswarm/cl-engine.toml`. The module docs o
 | `idle_timeout_ms` | 30000 | above both request timeouts, to 600000 |
 | `first_request_timeout_ms` | 10000 | 1 to 60000 |
 
-An unknown key is refused. `[methods]` must give cl-chain `NewPayload` and
-`ForkchoiceUpdatedGated`, the two methods it calls.
+An unknown key is refused. `[methods]` must give cl-chain `OpenSession`, `NewPayload`
+and `ForkchoiceUpdatedGated`, the three methods it calls.
 
 The process dials the execution client until it answers the capability exchange. The wait between
 two dials starts at 200 ms and doubles up to 5 s. Only then does it bind the socket and
@@ -110,6 +110,13 @@ whose deadline passed or whose caller went away meanwhile is never sent. One cal
 to twice its timeout: queued (and waiting for the connection) up to the timeout, then the
 EL's full response timeout from the send.
 
+`seq` counts in one caller session. `Queue::open_session` opens a session and retires the one
+before it. The new session counts from 1, and the gaps and the waiting calls of the old one are
+gone. An unsent call of a retired session is answered `StaleSession` at once, wherever it waits,
+and is never sent. The worker does not reconnect or ask a gate for it. The worker checks the session when it claims the call, under the lock that `open_session` takes. A call that is at
+the EL when the session opens is waited for, so the old session's calls all end before the new
+one's begin. The rule is in `proto/README.md`, "Engine sessions".
+
 Reconnect dials immediately, then with exponential backoff from 200 ms capped at 5 s (the
 spec does not set this), up to 5 attempts. A missing capability does not install the new
 connection.
@@ -130,6 +137,9 @@ bound by `ipc::uds::bind`. It is a trust boundary:
   `/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated` for cl-chain. Without it, each of
   its forkchoiceUpdated calls is refused with `PERMISSION_DENIED`, and forkchoiceUpdated fails
   closed. The unary `ForkchoiceUpdated` is not gated.
+- cl-chain calls `OpenSession` before its first call, and again on `STALE_SESSION`. The ACL must
+  allow `/ethswarm.engine.v1.EngineService/OpenSession` for it too. Without it, cl-chain could make
+  no call, so the process refuses the config. A call with a `seq` and session 0 is `INVALID_ARGUMENT`.
 - `Limits`: a request message over 32 MiB + 64 KiB is refused from its gRPC length prefix
   (`OUT_OF_RANGE`) before a buffer is allocated; responses are capped at 48 MiB + 64 KiB. Each
   request has a 10 s deadline (body read included), except forkchoiceUpdated, whose own is 12 s

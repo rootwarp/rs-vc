@@ -159,6 +159,7 @@ impl Host {
             "network_dir = \"{}\"\nmetrics_port = 9104\ndrain_timeout_ms = 20000\n\n\
              [socket]\nroot = \"{}\"\ngroup = {}\n\n[callers]\ncl-chain = {chain_uid}\n\n\
              [methods]\n\
+             \"/ethswarm.engine.v1.EngineService/OpenSession\" = [\"cl-chain\"]\n\
              \"/ethswarm.engine.v1.EngineService/NewPayload\" = [\"cl-chain\"]\n\
              \"/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated\" = [\"cl-chain\"]\n\n\
              [engine]\nurl = \"http://{el}\"\n{extra}",
@@ -225,10 +226,17 @@ fn assert_no_secret(log: &str) {
     assert!(!log.contains("Bearer"), "{log}");
 }
 
-fn new_payload(seq: u64, block: [u8; 32]) -> pb::NewPayloadRequest {
+/// Opens a session, as cl-chain does before its first call.
+async fn open_session(client: &mut EngineServiceClient<Channel>) -> u64 {
+    let opened = client.open_session(pb::OpenSessionRequest {}).await;
+    opened.unwrap().into_inner().session
+}
+
+fn new_payload(session: u64, seq: u64, block: [u8; 32]) -> pb::NewPayloadRequest {
     let hash = format!("0x{}", HEXLOWER.encode(&block));
     let params = serde_json::json!([{ "blockHash": hash }, [], hash, []]);
     pb::NewPayloadRequest {
+        session,
         seq,
         params: Some(pb::VersionedData {
             version: pb::EngineMethodVersion::GloasAmsterdam as i32,
@@ -246,6 +254,7 @@ fn valid(status: Option<pb::PayloadStatus>) -> bool {
 /// One gated forkchoiceUpdated, as cl-chain sends it: hello, request, "go" at the prompt.
 async fn forkchoice_updated(
     client: &mut EngineServiceClient<Channel>,
+    session: u64,
     seq: u64,
 ) -> pb::ForkchoiceUpdatedResponse {
     let link = ipc::Link::network(Arc::new(kurtosis_hello("test")), 1).unwrap();
@@ -255,6 +264,7 @@ async fn forkchoice_updated(
         })
     };
     let call = pb::ForkchoiceUpdatedRequest {
+        session,
         seq,
         head_block_hash: BLOCK.to_vec(),
         safe_block_hash: BLOCK.to_vec(),
@@ -326,9 +336,13 @@ async fn the_service_serves_and_drains_on_sigterm() {
     assert_eq!(methods(&el), ["engine_exchangeCapabilities"]);
 
     let mut client = host.client().await;
-    let answer = client.new_payload(new_payload(1, BLOCK)).await.unwrap();
+    let session = open_session(&mut client).await;
+    let payload = new_payload(session, 1, BLOCK);
+    let answer = client.new_payload(payload).await.unwrap();
     assert!(valid(answer.into_inner().status));
-    assert!(valid(forkchoice_updated(&mut client, 2).await.status));
+    assert!(valid(
+        forkchoice_updated(&mut client, session, 2).await.status
+    ));
     assert_eq!(
         methods(&el)[1..],
         ["engine_newPayloadV5", "engine_forkchoiceUpdatedV4"]
@@ -344,7 +358,7 @@ async fn the_service_serves_and_drains_on_sigterm() {
     for line in [
         "ethswarm_acl_denied_total 1",
         "ethswarm_ready 1",
-        "ethswarm_rpc_requests_total 3",
+        "ethswarm_rpc_requests_total 4",
     ] {
         assert!(text.contains(line), "no {line} in:\n{text}");
     }
@@ -354,7 +368,7 @@ async fn the_service_serves_and_drains_on_sigterm() {
     el.on_new_payload(slow, mock_el::Reply::Held(Arc::clone(&go)));
     let held = tokio::spawn({
         let mut client = client.clone();
-        async move { client.new_payload(new_payload(3, slow)).await }
+        async move { client.new_payload(new_payload(session, 3, slow)).await }
     });
     el.wait_for_requests(4).await;
     child.terminate();
@@ -379,7 +393,7 @@ async fn a_peer_that_is_not_cl_chain_is_refused() {
     // The dial may already see the closed connection.
     if let Ok(channel) = ipc::uds::connect_path(&host.socket, me().0).await {
         let mut client = EngineServiceClient::new(channel);
-        let call = client.new_payload(new_payload(1, BLOCK));
+        let call = client.new_payload(new_payload(1, 1, BLOCK));
         tokio::time::timeout(WAIT, call)
             .await
             .expect("the connection is closed")
@@ -425,7 +439,9 @@ async fn ready_waits_for_the_execution_client() {
     let el = MockEl::start_on(down.listen(16).unwrap(), el_config(SECRET)).unwrap();
     assert!(host.notified(&child).starts_with("READY=1\n"));
     let mut client = host.client().await;
-    let answer = client.new_payload(new_payload(1, BLOCK)).await.unwrap();
+    let session = open_session(&mut client).await;
+    let payload = new_payload(session, 1, BLOCK);
+    let answer = client.new_payload(payload).await.unwrap();
     assert!(valid(answer.into_inner().status));
     assert_eq!(el.requests().len(), 2);
     child.terminate();

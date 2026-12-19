@@ -55,6 +55,7 @@ async fn engine_codes(channel: Channel) -> Vec<Code> {
                 .map(drop),
         ),
         code(forkchoice_updated_gated(&mut c).await),
+        code(c.open_session(pb::OpenSessionRequest {}).await.map(drop)),
     ]
 }
 
@@ -88,7 +89,10 @@ async fn acl_per_method() {
     .unwrap();
     let mut svc = start(config, engine_stub()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
-    assert_eq!(engine_codes(channel).await, vec![STUB; 6]);
+    assert_eq!(
+        engine_codes(channel).await,
+        vec![STUB; ENGINE_METHODS.len()]
+    );
     svc.terminate();
     svc.task.await.unwrap().unwrap();
 
@@ -107,7 +111,7 @@ async fn acl_per_method() {
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
     assert_eq!(
         engine_codes(channel).await,
-        vec![STUB, STUB, STUB, Code::PermissionDenied, STUB, STUB]
+        vec![STUB, STUB, STUB, Code::PermissionDenied, STUB, STUB, STUB]
     );
     let metrics = scrape(svc.metrics).await;
     assert!(metrics.contains("ethswarm_acl_denied_total 1"), "{metrics}");
@@ -123,7 +127,10 @@ async fn acl_per_method() {
     .unwrap();
     let mut svc = start(config, engine_stub()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
-    assert_eq!(engine_codes(channel).await, vec![Code::PermissionDenied; 6]);
+    assert_eq!(
+        engine_codes(channel).await,
+        vec![Code::PermissionDenied; ENGINE_METHODS.len()]
+    );
     svc.terminate();
     svc.task.await.unwrap().unwrap();
 
@@ -157,11 +164,14 @@ async fn acl_per_method() {
     let mut svc = start(config, engine_stub()).await;
     let path = svc.socket.socket_path();
     let chain = connect_as(u.chain, &[u.chain.1, group], path.clone()).unwrap();
-    assert_eq!(engine_codes(channel_over(chain).await).await, vec![STUB; 6]);
+    assert_eq!(
+        engine_codes(channel_over(chain).await).await,
+        vec![STUB; ENGINE_METHODS.len()]
+    );
     let api = connect_as(u.api, &[u.api.1], path.clone()).unwrap();
     assert_eq!(
         engine_codes(channel_over(api).await).await,
-        vec![Code::PermissionDenied; 6]
+        vec![Code::PermissionDenied; ENGINE_METHODS.len()]
     );
     let other = connect_as(u.other, &[u.other.1], path).unwrap_err();
     assert_eq!(
