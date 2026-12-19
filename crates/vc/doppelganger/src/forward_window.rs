@@ -25,7 +25,7 @@ use crate::enablement::SigningEnablement;
 use crate::marker_file::{self, MarkerFile};
 use crate::restart_skip::should_skip_restart_monitoring;
 use crate::state::{ForwardWindowStatus, PendingKey, ValidatorState};
-use crate::traits::ValidatorLivenessData;
+use crate::traits::{ValidatorLivenessData, WindowRecord};
 use crate::CLOSED_EPOCH_SLOT;
 
 /// One epoch's liveness answer, collected before the machine changes state.
@@ -95,6 +95,12 @@ struct MachineStates {
     force_window_keys: HashSet<String>,
     /// `true` after at least one key was charged to the force-window file.
     force_window_owed: bool,
+    /// Pubkeys that are `Safe` because a full window completed: in this
+    /// process, or in an earlier one that the [`WindowRecord`] names. A key
+    /// that is `Safe` by the epoch-0 bypass is not in the set. A key that
+    /// [`ForwardWindowMachine::save_completed_windows`] found without the right
+    /// to sign leaves it.
+    window_complete: HashSet<String>,
 }
 
 impl MachineStates {
@@ -105,6 +111,7 @@ impl MachineStates {
             window_skip_blocked: false,
             force_window_keys: HashSet::new(),
             force_window_owed: false,
+            window_complete: HashSet::new(),
         }
     }
 }
@@ -125,6 +132,9 @@ pub struct ForwardWindowMachine {
     /// One-shot file from `clear-detection`. Blocks skip while it is present.
     /// See [`Self::with_force_window_path`] for when this process deletes it.
     force_window_path: Option<PathBuf>,
+    /// Durable list of the keys that completed a window. `None`: `register`
+    /// never skips on slashing history.
+    window_record: Option<Arc<dyn WindowRecord>>,
     /// Set only after a detection write and its fsync returned `Ok` in this
     /// process. A rename also requires the directory fsync. Never inferred
     /// from a later read. The next process still reads the files at boot.
@@ -159,6 +169,7 @@ impl ForwardWindowMachine {
             genesis_confirmed: false,
             marker_path: None,
             force_window_path: None,
+            window_record: None,
             detection_persisted: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
             latch_hook: parking_lot::Mutex::new(None),
@@ -281,6 +292,48 @@ impl ForwardWindowMachine {
         self
     }
 
+    /// Use `record` as the durable list of the keys that completed a window.
+    ///
+    /// Without it, [`Self::register`] never skips on slashing history.
+    #[must_use]
+    pub fn with_window_record(mut self, record: Arc<dyn WindowRecord>) -> Self {
+        self.window_record = Some(record);
+        self
+    }
+
+    /// Save the keys that completed a window to the [`WindowRecord`], with
+    /// `current_epoch` as the last epoch in which this process had the right to
+    /// sign for them.
+    ///
+    /// `may_sign` gets a lowercase pubkey hex. A key for which it returns
+    /// `false` leaves the record, and it stays out for the rest of this
+    /// process, also when `may_sign` changes. Another client can sign for such
+    /// a key, and the machine does not look for that after the window.
+    ///
+    /// The record can write and fsync a file, so do not call this on a runtime
+    /// worker.
+    pub fn save_completed_windows(&self, current_epoch: Epoch, may_sign: &dyn Fn(&str) -> bool) {
+        if let Some(record) = &self.window_record {
+            record.save(current_epoch, &|| self.completed_windows(may_sign));
+        }
+    }
+
+    /// Pubkey hexes of the completed windows, sorted. This drops each key that
+    /// `may_sign` refuses. It does not call `may_sign` under the states lock.
+    fn completed_windows(&self, may_sign: &dyn Fn(&str) -> bool) -> Vec<String> {
+        let complete: Vec<String> = self.states.lock().window_complete.iter().cloned().collect();
+        let (mut kept, refused): (Vec<String>, Vec<String>) =
+            complete.into_iter().partition(|pubkey_hex| may_sign(pubkey_hex));
+        if !refused.is_empty() {
+            let mut states = self.states.lock();
+            for pubkey_hex in &refused {
+                states.window_complete.remove(pubkey_hex);
+            }
+        }
+        kept.sort();
+        kept
+    }
+
     /// `true` when this pubkey's own status is [`ValidatorState::Detected`].
     ///
     /// The process latch is not included. Signing refusal uses
@@ -367,9 +420,12 @@ impl ForwardWindowMachine {
     /// counts once it is closed. `remaining` starts at `monitoring_epochs + 1`.
     ///
     /// Restart-aware safe-skip (Layer 4): if `last_signed_attestation` returns a
-    /// target epoch that is RECENT (within the monitoring window), the validator
+    /// target epoch that is RECENT (within the monitoring window), and the
+    /// [`WindowRecord`] shows that this key completed a window, the validator
     /// transitions straight to `Safe` without waiting for the full window.
-    /// A stale attestation (outside the window) does NOT trigger the skip.
+    /// A stale attestation (outside the window) does NOT trigger the skip, and
+    /// recent history without that record does not either: an interchange
+    /// import can write such history for a key that another client signs for.
     /// Uses [`crate::should_skip_restart_monitoring`].
     ///
     /// # Boot only
@@ -383,6 +439,10 @@ impl ForwardWindowMachine {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let force_blocks = self.force_window_path.as_deref().is_some_and(path_blocks_skip);
         let marker_blocks = self.marker_blocks_skip();
+        // Read before the states lock: `save_completed_windows` takes the
+        // record's lock first and the states lock second.
+        let window_recorded =
+            self.window_record.as_ref().is_some_and(|record| record.is_complete(&pubkey_hex));
         let mut states = self.states.lock();
 
         // Idempotency guard: any state other than Unmonitored stays as-is.
@@ -421,11 +481,21 @@ impl ForwardWindowMachine {
             return;
         }
 
-        // Restart-aware safe-skip: only skip if the prior attestation is RECENT.
+        // Restart-aware safe-skip: only skip if the prior attestation is RECENT
+        // and an earlier process completed a window for this key.
         let prior = self.slashing_reader.last_signed_attestation(&pubkey_hex, &self.gvr);
         if should_skip_restart_monitoring(current_epoch, prior, self.monitoring_epochs) {
-            states.by_pubkey.insert(pubkey_hex, ValidatorState::Safe);
-            return;
+            if window_recorded {
+                states.window_complete.insert(pubkey_hex.clone());
+                states.by_pubkey.insert(pubkey_hex, ValidatorState::Safe);
+                return;
+            }
+            tracing::info!(
+                pubkey = %observability::logging::TruncatedPubkey::new(&pubkey_hex),
+                current_epoch,
+                "doppelganger: recent signing history but no valid record of a completed \
+                 window; the key runs a full window"
+            );
         }
 
         states.by_pubkey.insert(
@@ -457,6 +527,9 @@ impl ForwardWindowMachine {
     ///
     /// The key is not charged to the force-window file. See
     /// [`Self::with_force_window_path`].
+    ///
+    /// A new registration removes the key from the [`WindowRecord`] before it
+    /// returns. An earlier window says nothing about a key that was away.
     pub fn register_for_import(&self, pubkey: &crypto::PublicKey, current_epoch: Epoch) {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let mut states = self.states.lock();
@@ -475,9 +548,24 @@ impl ForwardWindowMachine {
             "doppelganger: import/register_for_import — forced Pending (no epoch-0 / restart safe-skip)"
         );
         states.by_pubkey.insert(
-            pubkey_hex,
+            pubkey_hex.clone(),
             ValidatorState::Pending { next_check_epoch, remaining: self.initial_remaining() },
         );
+        states.window_complete.remove(&pubkey_hex);
+        drop(states);
+        self.forget_window(&pubkey_hex);
+    }
+
+    /// Remove `pubkey_hex` from the [`WindowRecord`]. The caller holds no
+    /// states lock: the record can write a file.
+    ///
+    /// The caller first removed the key from `window_complete`. Thus a save
+    /// that runs at the same time either reads the set without the key, or
+    /// finishes before this removal.
+    fn forget_window(&self, pubkey_hex: &str) {
+        if let Some(record) = &self.window_record {
+            record.forget(pubkey_hex);
+        }
     }
 
     /// Snapshot every registered validator's status. Does not open the gate.
@@ -603,8 +691,7 @@ impl ForwardWindowMachine {
             states.window_skip_blocked = true;
             Self::fire_latch_hook(&latch_hook);
         }
-        let clear_force =
-            Self::release_finished_force_keys(&mut states, &finished, window_completed);
+        let clear_force = Self::settle_finished_keys(&mut states, &finished, window_completed);
         drop(states);
         if clear_force {
             self.consume_force_window();
@@ -790,8 +877,7 @@ impl ForwardWindowMachine {
             states.window_skip_blocked = true;
             Self::fire_latch_hook(&latch_hook);
         }
-        let clear_force =
-            Self::release_finished_force_keys(&mut states, &finished, window_completed);
+        let clear_force = Self::settle_finished_keys(&mut states, &finished, window_completed);
         drop(states);
         if clear_force {
             self.consume_force_window();
@@ -809,25 +895,37 @@ impl ForwardWindowMachine {
     /// forced window. The file stays until a window completes while the forced
     /// set is empty and the latch is clear. While the latch is set, the file
     /// stays for the life of the process.
+    ///
+    /// The key also leaves the [`WindowRecord`] before this returns, so the
+    /// next boot gives it a full window. That can write a file.
     pub fn cancel(&self, pubkey: &crypto::PublicKey) {
         let pubkey_hex = hex::encode(pubkey.to_bytes());
         let mut states = self.states.lock();
         if matches!(states.by_pubkey.get(&pubkey_hex), Some(ValidatorState::Detected)) {
             return;
         }
-        states.by_pubkey.remove(&pubkey_hex);
+        let monitored = states.by_pubkey.remove(&pubkey_hex).is_some();
         states.force_window_keys.remove(&pubkey_hex);
+        states.window_complete.remove(&pubkey_hex);
+        drop(states);
+        // A DELETE cancels two times, and the second time under the lifecycle
+        // lock. Only the first one can write.
+        if monitored {
+            self.forget_window(&pubkey_hex);
+        }
     }
 
-    /// Drop finished keys from the force-window set. `true` when that set is
-    /// now empty and the file may be removed.
-    fn release_finished_force_keys(
+    /// Note the completed windows of `finished`, and drop those keys from the
+    /// force-window set. `true` when that set is now empty and the file may be
+    /// removed.
+    fn settle_finished_keys(
         states: &mut MachineStates,
         finished: &[String],
         window_completed: bool,
     ) -> bool {
         for key in finished {
             states.force_window_keys.remove(key);
+            states.window_complete.insert(key.clone());
         }
         window_completed
             && states.force_window_owed
@@ -889,6 +987,7 @@ impl SigningEnablement for ForwardWindowMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MemoryWindowRecord;
 
     thread_local! {
         /// The next [`sync_parent_dir`] on this thread fsyncs this handle in
@@ -1227,9 +1326,139 @@ mod tests {
         }
     }
 
+    /// A record of an earlier process that names `keys`.
+    fn record_naming(keys: &[&crypto::PublicKey]) -> Arc<MemoryWindowRecord> {
+        let complete = Some(keys.iter().map(|key| hex_of(key)).collect());
+        Arc::new(MemoryWindowRecord { complete, ..Default::default() })
+    }
+
+    fn hex_of(key: &crypto::PublicKey) -> String {
+        hex::encode(key.to_bytes())
+    }
+
+    /// Complete the window that a registration at `start` opened.
+    fn complete_window(machine: &ForwardWindowMachine, key: &crypto::PublicKey, start: Epoch) {
+        for current in start + 1..=start + 4 {
+            let _ = machine.apply_liveness_tick(
+                &not_live_tick(key, current),
+                current,
+                CLOSED_EPOCH_SLOT,
+            );
+        }
+        assert_eq!(machine.status(key), ForwardWindowStatus::Safe, "the window must complete");
+    }
+
+    /// #628: recent history alone does not skip. An interchange import can
+    /// write it for a key that another client signs for.
+    #[test]
+    fn recent_history_skips_only_for_a_recorded_key() {
+        let (recorded, unrecorded) = (pubkey(), pubkey());
+        let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
+        let machine = ForwardWindowMachine::new(Arc::clone(&reader), 2, [0x11; 32])
+            .with_window_record(record_naming(&[&recorded]));
+        machine.register(&recorded, 100);
+        machine.register(&unrecorded, 100);
+        assert_eq!(machine.status(&recorded), ForwardWindowStatus::Safe);
+        assert_eq!(machine.status(&unrecorded), ForwardWindowStatus::Pending);
+
+        let without = ForwardWindowMachine::new(reader, 2, [0x11; 32]);
+        without.register(&recorded, 100);
+        assert_eq!(
+            without.status(&recorded),
+            ForwardWindowStatus::Pending,
+            "a machine without a record never skips"
+        );
+    }
+
+    /// The record does not replace the history rule of
+    /// [`should_skip_restart_monitoring`].
+    #[test]
+    fn a_recorded_key_with_old_history_runs_a_full_window() {
+        let key = pubkey();
+        let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(97));
+        let machine = ForwardWindowMachine::new(reader, 2, [0x11; 32])
+            .with_window_record(record_naming(&[&key]));
+        machine.register(&key, 100);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Pending);
+    }
+
+    /// The save holds the keys that completed a window in this process and the
+    /// keys that skipped it by the record. It holds no `Pending` key and no key
+    /// that is `Safe` by the epoch-0 bypass.
+    #[test]
+    fn the_saved_windows_are_only_completed_or_recorded_ones() {
+        let (skipped, completed, pending) = (pubkey(), pubkey(), pubkey());
+        let record = record_naming(&[&skipped]);
+        let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
+        let machine = ForwardWindowMachine::new(reader, 2, [0x11; 32])
+            .with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+        machine.register(&skipped, 100);
+        machine.register_for_import(&completed, 100);
+        machine.register_for_import(&pending, 100);
+        complete_window(&machine, &completed, 100);
+        machine.save_completed_windows(104, &|_| true);
+        let mut expected = vec![hex_of(&skipped), hex_of(&completed)];
+        expected.sort();
+        assert_eq!(*record.saved.lock(), Some((104, expected)));
+
+        let record = record_naming(&[]);
+        let machine = machine_with_recent_history()
+            .with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+        let bypassed = pubkey();
+        machine.register(&bypassed, 0);
+        assert!(machine.is_signing_enabled(&bypassed), "the epoch-0 bypass must open the gate");
+        machine.save_completed_windows(1, &|_| true);
+        assert_eq!(*record.saved.lock(), Some((1, Vec::new())), "no window completed at epoch 0");
+    }
+
+    /// #628 review: a key that rvc does not sign for leaves the record. When it
+    /// gets the right to sign later in the same process, it stays out: another
+    /// client could sign for it in the time between.
+    #[test]
+    fn a_key_without_the_right_to_sign_leaves_the_record_and_stays_out() {
+        let (signs, refused) = (pubkey(), pubkey());
+        let record = record_naming(&[&signs, &refused]);
+        let machine = machine_with_recent_history()
+            .with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+        machine.register(&signs, 100);
+        machine.register(&refused, 100);
+        let refused_hex = hex_of(&refused);
+        machine.save_completed_windows(100, &|pubkey_hex| pubkey_hex != refused_hex);
+        assert_eq!(*record.saved.lock(), Some((100, vec![hex_of(&signs)])));
+        assert_eq!(machine.status(&refused), ForwardWindowStatus::Safe, "the gate does not change");
+
+        machine.save_completed_windows(101, &|_| true);
+        assert_eq!(*record.saved.lock(), Some((101, vec![hex_of(&signs)])));
+    }
+
+    /// A DELETE and a new registration remove the key from the record. The
+    /// second cancel of one DELETE does not write again.
+    #[test]
+    fn a_cancel_and_a_new_registration_forget_the_window() {
+        let key = pubkey();
+        let record = record_naming(&[&key]);
+        let machine = machine_with_recent_history()
+            .with_window_record(Arc::clone(&record) as Arc<dyn WindowRecord>);
+        machine.register(&key, 100);
+        assert_eq!(machine.status(&key), ForwardWindowStatus::Safe);
+        machine.register_for_import(&key, 100);
+        assert!(record.forgotten.lock().is_empty(), "a key that is already held keeps its record");
+
+        machine.cancel(&key);
+        machine.cancel(&key);
+        assert_eq!(*record.forgotten.lock(), vec![hex_of(&key)]);
+        machine.save_completed_windows(100, &|_| true);
+        assert_eq!(*record.saved.lock(), Some((100, Vec::new())), "a save must not bring it back");
+
+        machine.register_for_import(&key, 100);
+        assert_eq!(*record.forgotten.lock(), vec![hex_of(&key), hex_of(&key)]);
+    }
+
     fn machine_with_recent_history() -> ForwardWindowMachine {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
-        ForwardWindowMachine::new(reader, 2, [0x11; 32]).with_confirmed_genesis()
+        ForwardWindowMachine::new(reader, 2, [0x11; 32])
+            .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
     }
 
     #[test]
@@ -1319,6 +1548,7 @@ mod tests {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
         let machine = ForwardWindowMachine::new(reader, 1, [0x11; 32])
             .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
             .with_force_window_path(path.clone());
         let key = pubkey();
         machine.register(&key, 100);
@@ -1339,7 +1569,9 @@ mod tests {
         );
         assert!(path.exists(), "the force file stays until the window finishes");
         let control: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
-        let without = ForwardWindowMachine::new(control, 1, [0x11; 32]).with_confirmed_genesis();
+        let without = ForwardWindowMachine::new(control, 1, [0x11; 32])
+            .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()));
         let skipped = pubkey();
         without.register(&skipped, 100);
         assert!(
@@ -1353,6 +1585,7 @@ mod tests {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
         let later = ForwardWindowMachine::new(reader, 1, [0x11; 32])
             .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
             .with_force_window_path(path);
         let again = pubkey();
         later.register(&again, 100);
@@ -1378,6 +1611,7 @@ mod tests {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
         let machine = ForwardWindowMachine::new(reader, 1, [0x11; 32])
             .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
             .with_force_window_path(path.clone());
         let first = pubkey();
         let second = pubkey();
@@ -1402,6 +1636,7 @@ mod tests {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
         let restarted = ForwardWindowMachine::new(reader, 1, [0x11; 32])
             .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
             .with_force_window_path(path.clone());
         let late = pubkey();
         restarted.register(&late, 100);
@@ -1421,6 +1656,7 @@ mod tests {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
         let after = ForwardWindowMachine::new(reader, 1, [0x11; 32])
             .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
             .with_force_window_path(path);
         let again = pubkey();
         after.register(&again, 100);
@@ -1447,6 +1683,7 @@ mod tests {
         let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Prior(99));
         ForwardWindowMachine::new(reader, 1, [0x11; 32])
             .with_confirmed_genesis()
+            .with_window_record(Arc::new(MemoryWindowRecord::default()))
             .with_force_window_path(path)
     }
 

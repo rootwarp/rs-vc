@@ -45,6 +45,7 @@ use doppelganger::{
 use eth_types::Epoch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
+use validator_store::ValidatorStore;
 
 use crate::bootstrap::executor::{ShutdownHandle, ShutdownTier, TaskExecutor};
 use crate::metrics::RvcMetrics;
@@ -81,6 +82,11 @@ impl LivenessLoopSpawn {
     pub fn persister(&self) -> Option<Arc<crate::detection_marker::DetectionPersister>> {
         self.loop_task.detection_persister.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_keys(&self) -> Option<&Arc<TrackedKeys>> {
+        self.loop_task.tracked_keys.as_ref()
+    }
 }
 
 /// Process exit requested by the liveness loop.
@@ -113,6 +119,9 @@ pub struct LivenessObservationLoop {
     import_sidecar_dir: Option<std::path::PathBuf>,
     /// Same lock DELETE/import hold; cleanup takes it across Safe re-check + unlink.
     tracked_keys: Option<Arc<TrackedKeys>>,
+    /// Says which keys rvc has the right to sign for. Only these keys go into
+    /// the record of completed windows. Without it, the loop saves nothing.
+    validator_store: Option<Arc<ValidatorStore>>,
     /// `(pubkey hex, epoch)` pairs already logged as unobserved.
     unobserved_warned: parking_lot::Mutex<HashSet<(String, Epoch)>>,
     /// Pubkeys already logged once because they have no validator index.
@@ -213,6 +222,7 @@ impl LivenessObservationLoop {
             cancel,
             import_sidecar_dir: None,
             tracked_keys: None,
+            validator_store: None,
             unobserved_warned: parking_lot::Mutex::new(HashSet::new()),
             no_index_noted: parking_lot::Mutex::new(HashSet::new()),
             last_query_failure_warned: parking_lot::Mutex::new(None),
@@ -293,6 +303,13 @@ impl LivenessObservationLoop {
         self
     }
 
+    /// Save the completed windows of the keys that `store` enables.
+    #[must_use]
+    pub fn with_validator_store(mut self, store: Arc<ValidatorStore>) -> Self {
+        self.validator_store = Some(store);
+        self
+    }
+
     /// Override the slot sleep interval (tests).
     pub fn with_slot_duration(mut self, slot_duration: Duration) -> Self {
         self.slot_duration = slot_duration;
@@ -333,6 +350,7 @@ impl LivenessObservationLoop {
         );
 
         let mut shutdown_requested = false;
+        let mut window_save = None;
         self.metrics.doppelganger_detection_latch.set(0);
         self.metrics.doppelganger_detection_durable.set(0);
 
@@ -411,6 +429,7 @@ impl LivenessObservationLoop {
                 // directory or on `TrackedKeys` could hold the exit.
                 if !self.machine.detected_latch() {
                     self.record_completed_imports();
+                    self.start_window_save(current_epoch, &mut window_save);
                 }
 
                 tokio::select! {
@@ -749,7 +768,8 @@ impl LivenessObservationLoop {
     /// Single-cycle driver for tests (no sleep / cancel).
     ///
     /// The driver queries the previous and current epochs at `(epoch, slot_in_epoch)`.
-    /// It uses the same tick as [`Self::run`]. It then removes sidecars for Safe keys.
+    /// It uses the same tick as [`Self::run`]. It then removes sidecars for Safe keys
+    /// and saves the completed windows before it returns.
     ///
     /// With a [`ClockSeam`], the check compares the current seam epoch with its
     /// value at the start of the tick. The driven epoch does not affect this
@@ -771,7 +791,30 @@ impl LivenessObservationLoop {
             self.tick(epoch, slot_in_epoch, &|| true).await
         };
         self.record_completed_imports();
+        if let Some(store) = &self.validator_store {
+            crate::window_record::save_completed(&self.machine, store, epoch);
+        }
         outcome.statuses
+    }
+
+    /// Save the completed windows on the blocking pool. The loop does not wait:
+    /// a hung keystore directory must not stop the ticks or the shutdown. While
+    /// one save runs, the next slots start no second one.
+    fn start_window_save(
+        &self,
+        current_epoch: Epoch,
+        in_flight: &mut Option<tokio::task::JoinHandle<()>>,
+    ) {
+        let Some(store) = self.validator_store.clone() else {
+            return;
+        };
+        if in_flight.as_ref().is_some_and(|save| !save.is_finished()) {
+            return;
+        }
+        let machine = Arc::clone(&self.machine);
+        *in_flight = Some(tokio::task::spawn_blocking(move || {
+            crate::window_record::save_completed(&machine, &store, current_epoch);
+        }));
     }
 
     /// Drop import sidecars for loaded keys that are Safe.
@@ -930,8 +973,16 @@ pub fn prepare_liveness_loop(
 ///
 /// Boot calls this after its last fallible step, so a latch that the loop
 /// sets always reaches the drain.
-pub fn spawn_liveness_loop(prepared: LivenessLoopSpawn, executor: &TaskExecutor) {
+///
+/// `store` is the validator store of the signer. The loop records the completed
+/// window of a key only while `store` enables the key.
+pub fn spawn_liveness_loop(
+    prepared: LivenessLoopSpawn,
+    store: Arc<ValidatorStore>,
+    executor: &TaskExecutor,
+) {
     let LivenessLoopSpawn { pubkey_index, loop_task } = prepared;
+    let loop_task = loop_task.with_validator_store(store);
     if pubkey_index.read().is_empty() {
         info!(
             "SEC-2c: starting liveness loop with empty indices \
@@ -1044,6 +1095,16 @@ mod tests {
 
     fn gvr() -> Root {
         [0xab; 32]
+    }
+
+    /// A store with one enabled row for each key.
+    fn store_enabling(keys: &[&crypto::PublicKey]) -> Arc<ValidatorStore> {
+        let store = ValidatorStore::new([1u8; 20], 30_000_000);
+        for key in keys {
+            let row = validator_store::ValidatorConfig::new(key.to_bytes());
+            store.add_validator(row).expect("The test must add the row.");
+        }
+        Arc::new(store)
     }
 
     fn machine() -> Arc<ForwardWindowMachine> {
@@ -1447,6 +1508,158 @@ mod tests {
         assert!(detected_path.exists(), "Detected must keep the unfinished marker");
     }
 
+    /// #628: the production loop saves a completed window to the record file.
+    /// The record of this boot then lets the next boot skip.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn run_saves_a_completed_window_to_the_record_file() {
+        use crate::window_record::WindowRecordFile;
+        use doppelganger::WindowRecord;
+
+        let dir = tempfile::tempdir().expect("The test must create a directory.");
+        let open = |epoch| WindowRecordFile::open(dir.path(), &gvr(), "db".into(), epoch);
+        let db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
+        let m = Arc::new(
+            ForwardWindowMachine::new(db, DEFAULT_MONITORING_EPOCHS, gvr())
+                .with_window_record(Arc::new(open(10))),
+        );
+        let pk = new_pk();
+        let hex = hex::encode(pk.to_bytes());
+        let store = store_enabling(&[&pk]);
+        m.register(&pk, 10);
+        let reg = PubkeyIndexRegistry::shared();
+        reg.write().insert(pk.to_bytes(), "1".to_string());
+        let cancel = CancellationToken::new();
+        let loop_ = LivenessObservationLoop::new(
+            Arc::clone(&m),
+            Arc::new(all_not_live(&["1"]).0),
+            reg,
+            test_clock(),
+            cancel.clone(),
+            RvcMetrics::for_test(),
+        )
+        .with_slot_duration(Duration::from_secs(12))
+        .with_validator_store(Arc::clone(&store));
+        let seam = ClockSeam::new(13, CLOSED_EPOCH_SLOT);
+        let loop_ = loop_.with_clock_seam(Arc::clone(&seam));
+        loop_.drive_once_for_test(11, CLOSED_EPOCH_SLOT).await;
+        loop_.drive_once_for_test(12, CLOSED_EPOCH_SLOT).await;
+        assert!(!open(13).is_complete(&hex), "A Pending key must not be in the record.");
+
+        let task = tokio::spawn(loop_.run());
+        poll_until_parked(&task).await;
+        assert_eq!(m.status(&pk), ForwardWindowStatus::Safe, "The tick must finish the window.");
+        assert!(open(13).is_complete(&hex), "The run tick must record the completed window.");
+        assert!(!open(16).is_complete(&hex), "The record must have the epoch of the tick.");
+
+        seam.set_epoch(16);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        poll_until_parked(&task).await;
+        assert!(open(16).is_complete(&hex), "A later tick must move the epoch of the record.");
+
+        store.set_enabled(&pk.to_bytes(), false);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        poll_until_parked(&task).await;
+        assert!(!open(16).is_complete(&hex), "The next tick must take out a disabled key.");
+        cancel.cancel();
+        tokio::time::advance(Duration::from_secs(12)).await;
+        task.await.expect("The liveness loop must stop without a panic.");
+    }
+
+    /// #628 review: `spawn_liveness_loop` gives the store to the loop. The save
+    /// holds the enabled key and not the disabled one.
+    #[tokio::test]
+    async fn spawned_production_loop_saves_only_the_windows_of_enabled_keys() {
+        let (enabled, disabled) = (new_pk(), new_pk());
+        let db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
+        db.set_genesis_validators_root(&gvr()).expect("pin gvr");
+        for pk in [&enabled, &disabled] {
+            db.check_and_record_attestation(&hex::encode(pk.to_bytes()), 98, 99, None, &gvr())
+                .expect("recent history");
+        }
+        let record = Arc::new(doppelganger::MemoryWindowRecord::default());
+        let m = Arc::new(
+            ForwardWindowMachine::new(db, DEFAULT_MONITORING_EPOCHS, gvr())
+                .with_window_record(Arc::clone(&record) as Arc<dyn doppelganger::WindowRecord>),
+        );
+        for pk in [&enabled, &disabled] {
+            m.register(pk, 100);
+            assert_eq!(m.status(pk), ForwardWindowStatus::Safe, "The fixture must skip.");
+        }
+        let store = store_enabling(&[&enabled, &disabled]);
+        store.set_enabled(&disabled.to_bytes(), false);
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
+        let prepared = prepare_liveness_loop(
+            Some(m),
+            counted_liveness(false).0,
+            PubkeyIndexRegistry::shared(),
+            None,
+            test_clock(),
+            &executor,
+            None,
+            &RvcMetrics::for_test(),
+        )
+        .expect("A machine must give a built loop.");
+        spawn_liveness_loop(prepared, store, &executor);
+        wait_until(|| record.saved.lock().is_some()).await;
+        let saved = record.saved.lock().take().expect("The loop must save.").1;
+        assert_eq!(saved, vec![hex::encode(enabled.to_bytes())]);
+        let _ = executor.shutdown(crate::bootstrap::executor::TierBudget::default()).await;
+    }
+
+    /// #628: the save waits on a hung keystore directory. The loop must go on
+    /// with its ticks, start no second save, and stop on a cancel.
+    #[tokio::test]
+    async fn a_hung_window_save_does_not_hold_the_loop() {
+        struct HungRecord {
+            saves: AtomicUsize,
+            gate: Arc<crate::detection_marker::FsyncGate>,
+        }
+        impl doppelganger::WindowRecord for HungRecord {
+            fn is_complete(&self, _pubkey_hex: &str) -> bool {
+                false
+            }
+            fn save(&self, _current_epoch: Epoch, _completed: &dyn Fn() -> Vec<String>) {
+                self.saves.fetch_add(1, Ordering::SeqCst);
+                self.gate.wait_open(|| {});
+            }
+            fn forget(&self, _pubkey_hex: &str) {}
+        }
+
+        let gate = crate::detection_marker::FsyncGate::with_watchdog(WAIT_LIMIT);
+        let record = Arc::new(HungRecord { saves: AtomicUsize::new(0), gate: Arc::clone(&gate) });
+        let db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
+        let m = Arc::new(
+            ForwardWindowMachine::new(db, DEFAULT_MONITORING_EPOCHS, gvr())
+                .with_window_record(Arc::clone(&record) as Arc<dyn doppelganger::WindowRecord>),
+        );
+        let pk = new_pk();
+        m.register(&pk, 0);
+        let reg = PubkeyIndexRegistry::shared();
+        reg.write().insert(pk.to_bytes(), "1".to_string());
+        let (beacon, mut requests) = counted_liveness(false);
+        let cancel = CancellationToken::new();
+        let loop_ = LivenessObservationLoop::new(
+            m,
+            beacon,
+            reg,
+            test_clock(),
+            cancel.clone(),
+            RvcMetrics::for_test(),
+        )
+        .with_slot_duration(Duration::from_millis(1))
+        .with_validator_store(store_enabling(&[]));
+        let task = tokio::spawn(loop_.run());
+        wait_until(|| record.saves.load(Ordering::SeqCst) == 1).await;
+        let before = *requests.borrow();
+        let _ = tokio::time::timeout(WAIT_LIMIT, requests.wait_for(|n| *n >= before + 5)).await;
+        assert!(*requests.borrow() >= before + 5, "The loop must tick while the save hangs.");
+        assert_eq!(record.saves.load(Ordering::SeqCst), 1, "One save must run at a time.");
+        cancel.cancel();
+        finish_within(task, WAIT_LIMIT).await;
+        assert!(!gate.watchdog_fired(), "The loop must stop before the gate opens.");
+        gate.open();
+    }
+
     #[tokio::test]
     async fn test_liveness_loop_routes_through_bn_manager_failover() {
         let m = machine();
@@ -1507,6 +1720,7 @@ mod tests {
         );
         spawn_liveness_loop(
             handle.expect("A machine and a registry with an index must give a built loop."),
+            store_enabling(&[]),
             &exec,
         );
         let _ = exec.shutdown(crate::bootstrap::executor::TierBudget::default()).await;
@@ -1525,6 +1739,7 @@ mod tests {
         );
         spawn_liveness_loop(
             no_handle.expect("A machine with an empty registry must give a built loop."),
+            store_enabling(&[]),
             &exec2,
         );
 
@@ -1665,6 +1880,7 @@ mod tests {
                  and a public-key map is available. IndexResolver resolves the indices of \
                  pending keys, not this loop.",
             ),
+            store_enabling(&[]),
             &exec,
         );
         let _ = exec.shutdown(crate::bootstrap::executor::TierBudget::default()).await;
@@ -1720,7 +1936,7 @@ mod tests {
         )
         .expect("`prepare_liveness_loop` must build the loop when a machine is available.");
         let persister = prepared.persister().expect("The built loop must have a persister.");
-        spawn_liveness_loop(prepared, executor);
+        spawn_liveness_loop(prepared, store_enabling(&[]), executor);
         persister
     }
 
@@ -6254,7 +6470,7 @@ mod tests {
             &RvcMetrics::for_test(),
         );
         if let Some(prepared) = prepared {
-            spawn_liveness_loop(prepared, executor);
+            spawn_liveness_loop(prepared, store_enabling(&[]), executor);
         }
         let mut detection = detection.expect("A machine must give the drain its detection state.");
         detection.repeat_signals = closed_signals();

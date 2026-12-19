@@ -20,7 +20,9 @@ pub use epoch_clock::MonotonicEpochClock;
 pub use forward_window::{EpochLiveness, ForwardWindowMachine};
 pub use restart_skip::should_skip_restart_monitoring;
 pub use state::{ForwardWindowStatus, PendingKey, ValidatorState};
-pub use traits::ValidatorLivenessData;
+#[cfg(any(test, feature = "test-utils"))]
+pub use traits::MemoryWindowRecord;
+pub use traits::{ValidatorLivenessData, WindowRecord};
 
 /// Default forward-window length in epochs.
 ///

@@ -29,6 +29,7 @@ pub mod quiesce;
 pub mod slashing_monitor;
 pub mod startup;
 pub mod web3signer_keys;
+pub(crate) mod window_record;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_metrics;

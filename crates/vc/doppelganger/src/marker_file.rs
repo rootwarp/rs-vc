@@ -29,7 +29,7 @@ thread_local! {
 pub enum MarkerFile {
     /// `symlink_metadata` reported not found. A dangling symlink is not this.
     Absent,
-    /// A regular file, at most [`MAX_MARKER_BYTES`].
+    /// A regular file within the size cap.
     Bytes(Vec<u8>),
     /// Present, or the read could not be trusted. Not absent.
     Unreadable(io::Error),
@@ -37,6 +37,11 @@ pub enum MarkerFile {
 
 /// Read `path` without following a symlink and without reading past the cap.
 pub fn read_marker_file(path: &Path) -> MarkerFile {
+    read_capped_file(path, MAX_MARKER_BYTES)
+}
+
+/// [`read_marker_file`] with a cap of `max_bytes`.
+pub fn read_capped_file(path: &Path, max_bytes: u64) -> MarkerFile {
     match fs::symlink_metadata(path) {
         Err(source) if source.kind() == io::ErrorKind::NotFound => return MarkerFile::Absent,
         Err(source) => return MarkerFile::Unreadable(source),
@@ -59,7 +64,7 @@ pub fn read_marker_file(path: &Path) -> MarkerFile {
     });
 
     match open_nofollow(path) {
-        Ok(file) => read_open_marker(file),
+        Ok(file) => read_open_capped(file, max_bytes),
         Err(source) if source.kind() == io::ErrorKind::NotFound => MarkerFile::Absent,
         Err(source) => MarkerFile::Unreadable(source),
     }
@@ -69,6 +74,10 @@ pub fn read_marker_file(path: &Path) -> MarkerFile {
 /// and `O_NONBLOCK`. Anything but a regular file within the size cap is
 /// unreadable.
 pub fn read_open_marker(file: File) -> MarkerFile {
+    read_open_capped(file, MAX_MARKER_BYTES)
+}
+
+fn read_open_capped(file: File, max_bytes: u64) -> MarkerFile {
     // `File::metadata` is `fstat` of this fd, not another lookup of the path.
     match file.metadata() {
         Ok(meta) if meta.is_file() => {}
@@ -81,10 +90,10 @@ pub fn read_open_marker(file: File) -> MarkerFile {
         Err(source) => return MarkerFile::Unreadable(source),
     }
     let mut buf = Vec::new();
-    if let Err(source) = file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut buf) {
+    if let Err(source) = file.take(max_bytes + 1).read_to_end(&mut buf) {
         return MarkerFile::Unreadable(source);
     }
-    if buf.len() as u64 > MAX_MARKER_BYTES {
+    if buf.len() as u64 > max_bytes {
         return MarkerFile::Unreadable(io::Error::new(
             io::ErrorKind::InvalidData,
             "detection marker is not a regular file within the size cap",

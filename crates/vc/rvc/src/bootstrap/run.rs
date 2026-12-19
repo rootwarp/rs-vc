@@ -474,7 +474,7 @@ async fn run_with_clock<C: SlotClock + 'static>(
         &metrics.rvc,
     );
     if let Some(task) = liveness_task {
-        spawn_liveness_loop(task, &executor);
+        spawn_liveness_loop(task, Arc::clone(&validator_store), &executor);
     }
 
     // Spawn (not poll inline): in-flight publish survives the shutdown signal (M10).

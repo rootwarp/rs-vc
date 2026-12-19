@@ -153,6 +153,13 @@ impl KeyAdmissionService {
         self.notifier.pubkey_map().read().contains_key(pubkey)
     }
 
+    /// Whether the validators row of `pubkey` is a doppelganger import hold.
+    pub(crate) fn has_doppelganger_hold(&self, pubkey: &[u8; 48]) -> bool {
+        self.validator_store
+            .get_config(pubkey)
+            .is_some_and(|row| !row.enabled && row.doppelganger_hold_until.is_some())
+    }
+
     /// Persist a windowed keystore row while its key file is still `.partial`.
     ///
     /// Returns whether this call inserted the row. An existing enabled row

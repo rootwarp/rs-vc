@@ -494,7 +494,8 @@ fn execute(case: &Case) -> Result<Outcome, TestCaseError> {
         }
     }
     let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(Planted(planted));
-    let mut machine = ForwardWindowMachine::new(reader, case.monitoring_epochs, [0xab; 32]);
+    let mut machine = ForwardWindowMachine::new(reader, case.monitoring_epochs, [0xab; 32])
+        .with_window_record(Arc::new(rvc_doppelganger::MemoryWindowRecord::default()));
     if case.genesis_confirmed {
         machine = machine.with_confirmed_genesis();
     }

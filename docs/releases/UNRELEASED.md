@@ -933,7 +933,7 @@ Operator action: if the Web3Signer at `--remote-signer-url` has keys that anothe
 
 Before this change, rvc listed the keys of the Web3Signer at `--remote-signer-url` only at startup (#1309). A key added to the Web3Signer later needed a restart of rvc, and a failed list at startup loaded no Web3Signer key until the next start.
 
-rvc now lists the keys of that Web3Signer again every 384 s (one epoch of 32 slots of 12 s). The first list of the refresh is 384 s after startup. The refresh loads each listed key that no keystore, secret provider, gRPC signer or Keymanager import gives. Such a key goes through doppelganger detection (when it is on) as a key that the Keymanager API imports: it does not sign until its doppelganger window ends, with no restart skip in this run. rvc writes no doppelganger hold for the key, so a restart during the window registers it as a boot key, with the boot restart skip. The validator-store registration and slashing protection apply as at startup. The refresh skips a denylisted key, an entry that is not a BLS public key, and a key that `DELETE /eth/v1/remotekeys` removed after rvc started. The line `Loaded new keys of the Web3Signer` gives the count. A failed list logs `Failed to list the keys of the Web3Signer; the next refresh tries again` at `warn` level and changes nothing. The refresh does not remove a key that the Web3Signer no longer lists: that key stays until the next start.
+rvc now lists the keys of that Web3Signer again every 384 s (one epoch of 32 slots of 12 s). The first list of the refresh is 384 s after startup. The refresh loads each listed key that no keystore, secret provider, gRPC signer or Keymanager import gives. Such a key goes through doppelganger detection (when it is on) as a key that the Keymanager API imports: it does not sign until its doppelganger window ends, with no restart skip in this run. rvc writes no doppelganger hold for the key, so a restart during the window registers it as a boot key, which then runs a new full window (#628). The validator-store registration and slashing protection apply as at startup. The refresh skips a denylisted key, an entry that is not a BLS public key, and a key that `DELETE /eth/v1/remotekeys` removed after rvc started. The line `Loaded new keys of the Web3Signer` gives the count. A failed list logs `Failed to list the keys of the Web3Signer; the next refresh tries again` at `warn` level and changes nothing. The refresh does not remove a key that the Web3Signer no longer lists: that key stays until the next start.
 
 The Keymanager API lists a key that the refresh loads with `readonly: true`, as a startup key.
 
@@ -1058,3 +1058,19 @@ The requests to these URLs do not change. For such a beacon node URL, the host i
 `GET /eth/v1/remotekeys` does not change. Its `url` has no credentials and no query, but it keeps the path, because a client needs the path of a Web3Signer behind a path prefix. Do not put a token in the path of `--remote-signer-url`.
 
 Operator action: if a log rule or a script matches the path in one of these texts, change it to match the host and the port. If `rvc` ran with credentials in `--tracing-endpoint`, change them, because stderr has them.
+
+## Doppelganger: a restart skips the window only for a key with a record of a completed window
+
+**After the upgrade, each existing key waits one full doppelganger window at the first start**, also after a quick restart. The earlier versions did not write the record that the skip now needs. Plan the upgrade for a time when 2 to 4 epochs of missed duties are acceptable. This applies only with doppelganger detection on (the default).
+
+Before this change, a start skipped the window of each key that had an attestation not more than 2 epochs old in the slashing database (#628). An interchange import can also write such an attestation, for a key that another client still signs for. A keystore that you copied into the directory by hand, a new key of a secret provider, and a new key of the gRPC remote signer could then sign at once.
+
+Now the start also needs `.rvc.doppelganger_windows` in the keystore directory. rvc writes this file. It names the keys that completed a window in this installation. A missing, damaged or unreadable file gives each key a full window. A stop of more than 2 epochs, another slashing database and another chain do the same. A key leaves the file when you delete it, import it again, or disable it. Thus a key that you enable again after it was disabled runs a full window at the next start. See "Restart and the doppelganger window" in `docs/running-guide.md`.
+
+Do not copy this file to another host. Do not copy the slashing database together with the keystore directory while the first client runs.
+
+## Keymanager API: a warning when the client disconnects during a keystore import
+
+When the client of `POST /eth/v1/keystores` disconnects during an import with doppelganger detection on, the key is loaded but stays disabled until a restart (#628). This behavior does not change. rvc now logs a warning that names the key: `imported key is disabled: the client disconnected before the import finished; restart rvc to enable the key`.
+
+Operator action: on this warning, restart rvc, and send the later keystores of the same request again. See "A key import whose client disconnects" in `docs/running-guide.md`.

@@ -11,6 +11,7 @@ use crate::metrics::ProcessMetrics;
 use crate::orchestrator::dispatch::DispatchLimits;
 use crate::orchestrator::{OrchestratorConfig, PubkeyMap};
 use crate::quiesce::{QuiesceRegistry, QuiescingEnablement, TrackedKeys};
+use crate::window_record::WindowRecordFile;
 use beacon::{BeaconClient, BeaconClientConfig};
 #[cfg(test)]
 use bn_manager::DutiesProvider;
@@ -944,6 +945,45 @@ impl ServiceBuilder {
         unfinished
     }
 
+    /// The record of completed windows. `None` when the slashing database
+    /// gives no id: then no key skips its window, and nothing is recorded.
+    fn open_window_record(
+        &self,
+        slashing_db: &SlashingDb,
+        gvr: &Root,
+        current_epoch: Epoch,
+    ) -> Option<Arc<WindowRecordFile>> {
+        match slashing_db.instance_id() {
+            Ok(id) => Some(Arc::new(WindowRecordFile::open(
+                &self.config.keystore_path,
+                gvr,
+                id,
+                current_epoch,
+            ))),
+            Err(err) => {
+                error!(
+                    error = %err,
+                    "doppelganger: cannot read the id of the slashing database; \
+                     each key runs a full window"
+                );
+                self.discard_window_record();
+                None
+            }
+        }
+    }
+
+    /// Remove the record of completed windows in a run that cannot keep it
+    /// correct. A key that this run deletes would else stay in it.
+    fn discard_window_record(&self) {
+        if let Err(err) = crate::window_record::discard(&self.config.keystore_path) {
+            error!(
+                path = %self.config.keystore_path.display(),
+                error = %err,
+                "cannot remove the record of completed doppelganger windows"
+            );
+        }
+    }
+
     /// Construct the production [`SigningEnablement`] (SEC-2b).
     ///
     /// - When doppelganger detection is **enabled** (default): builds a
@@ -965,8 +1005,9 @@ impl ServiceBuilder {
     ///
     /// Boot `register` may mark a **normally registered** key `Safe` if local
     /// slashing history shows a recent attestation under this GVR (same-host
-    /// restart). **Do not copy a live slashing DB to a second VC** — that
-    /// would dual-open signing without network liveness.
+    /// restart) and the window record shows that the key completed a window.
+    /// **Do not copy a live slashing DB to a second VC** — that would dual-open
+    /// signing without network liveness.
     ///
     /// A key whose import did not finish does not take that bypass, and does
     /// not take the epoch-0 bypass. It is registered with `register_for_import`
@@ -1001,9 +1042,11 @@ impl ServiceBuilder {
                  Default on withholds signing until {closed_epochs} closed not-live epochs \
                  are observed (a gap delays Safe)."
             );
+            self.discard_window_record();
             return (Arc::new(DoppelgangerDisabledByOperator), None);
         }
 
+        let window_record = self.open_window_record(&slashing_db, &gvr, current_epoch);
         let reader: Arc<dyn slashing::SlashingDbReader> = slashing_db;
         let mut machine = ForwardWindowMachine::new(reader, DEFAULT_MONITORING_EPOCHS, gvr)
             .with_detection_marker_path(crate::detection_marker::marker_path(
@@ -1014,6 +1057,9 @@ impl ServiceBuilder {
             ));
         if genesis_confirmed {
             machine = machine.with_confirmed_genesis();
+        }
+        if let Some(record) = window_record {
+            machine = machine.with_window_record(record);
         }
         let machine = Arc::new(machine);
 
@@ -1050,8 +1096,9 @@ impl ServiceBuilder {
              {closed_epochs} closed not-live epochs are observed (a gap delays \
              Safe; there is no timeout). The liveness loop (SEC-2c) applies both \
              epoch answers with apply_liveness_tick via bn-manager failover. \
-             Epoch-0 bypass and restart-aware safe-skip apply only to keys that \
-             are not an unfinished import (open hold, any import sidecar, staged \
+             Restart-aware safe-skip needs a valid record of a completed window. \
+             It and the epoch-0 bypass apply only to keys that are not an \
+             unfinished import (open hold, any import sidecar, staged \
              sidecar, or an unreadable keystore directory or validators file)."
         );
 
@@ -1563,7 +1610,9 @@ mod tests {
     use super::*;
     use crate::config::TimingConfig;
     use crate::orchestrator::dispatch::DispatchLimits;
+    use crate::window_record::save_completed;
     use crypto::{LocalSigner, Signer as _};
+    use doppelganger::WindowRecord as _;
     use eth_types::{ForkName, NetworkPreset, SLOTS_PER_EPOCH, SLOT_DURATION_MS};
     use tempfile::TempDir;
     use timing::{due_ms, SlotClock};
@@ -4239,6 +4288,21 @@ mod tests {
             .expect("seed attestation");
     }
 
+    /// Record a completed window of `keys`, as a process that stopped at `epoch`
+    /// leaves it. The import marker or the hold is then the only reason for a
+    /// `Pending` key.
+    fn record_windows(
+        keystores: &std::path::Path,
+        db: &SlashingDb,
+        gvr: &Root,
+        keys: &[&crypto::PublicKey],
+        epoch: u64,
+    ) {
+        let id = db.instance_id().expect("db id");
+        WindowRecordFile::open(keystores, gvr, id, epoch)
+            .save(epoch, &|| keys.iter().map(|pk| hex::encode(pk.to_bytes())).collect());
+    }
+
     fn sign_exit(
         signer: &SignerService,
         pk: &crypto::PublicKey,
@@ -4361,6 +4425,7 @@ mod tests {
         for pk in [&pk_a, &pk_b] {
             seed_recent_attestation(&db, pk, &gvr);
         }
+        record_windows(&paths.keystores, &db, &gvr, &[&pk_a, &pk_b], RESTART_EPOCH - 1);
         let pubkey_map = map_of(&[pk_a.clone(), pk_b.clone()]);
         let builder = builder_for(&paths, true);
         let (_enablement, machine) =
@@ -4501,6 +4566,7 @@ mod tests {
         for pk in [&pk_a, &pk_b] {
             seed_recent_attestation(&db, pk, &gvr);
         }
+        record_windows(&paths.keystores, &db, &gvr, &[&pk_a, &pk_b], RESTART_EPOCH - 1);
         let pubkey_map = map_of(&[pk_a.clone(), pk_b.clone()]);
         let builder = builder_for(&paths, true);
         let (_enablement, machine) =
@@ -4567,6 +4633,13 @@ mod tests {
         for pk in [&pk_import, &pk_normal, &pk_disabled] {
             seed_recent_attestation(&db, pk, &gvr);
         }
+        record_windows(
+            &paths.keystores,
+            &db,
+            &gvr,
+            &[&pk_import, &pk_normal, &pk_disabled],
+            RESTART_EPOCH - 1,
+        );
         let pubkey_map = map_of(&[pk_import.clone(), pk_normal.clone(), pk_disabled.clone()]);
         let builder = builder_for(&paths, true);
         let (enablement, machine) = builder.build_signing_enablement(
@@ -4634,6 +4707,7 @@ mod tests {
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_recent_attestation(&db, &pk_import, &gvr);
         seed_recent_attestation(&db, &pk_normal, &gvr);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk_import, &pk_normal], RESTART_EPOCH - 1);
         let pubkey_map = map_of(&[pk_import.clone(), pk_normal.clone()]);
         let builder = builder_for(&paths, false);
         let (enablement, machine) = builder.build_signing_enablement(
@@ -4716,6 +4790,7 @@ mod tests {
         write_sidecar(&paths.keystores, &pk, 1, true);
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_recent_attestation(&db, &pk, &gvr);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk], RESTART_EPOCH - 1);
         let pubkey_map = map_of(std::slice::from_ref(&pk));
         let builder = builder_for(&paths, false);
         let (enablement, machine) = builder.build_signing_enablement(
@@ -4745,6 +4820,7 @@ mod tests {
         std::fs::write(paths.keystores.join(name), "not-json").unwrap();
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_recent_attestation(&db, &pk, &gvr);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk], RESTART_EPOCH - 1);
         let pubkey_map = map_of(std::slice::from_ref(&pk));
         let builder = builder_for(&paths, false);
         let (enablement, machine) = builder.build_signing_enablement(
@@ -4786,6 +4862,7 @@ mod tests {
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_attestation_at(&db, &pk_import, &gvr, IMPORT_EPOCH);
         seed_attestation_at(&db, &pk_normal, &gvr, IMPORT_EPOCH);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk_import, &pk_normal], IMPORT_EPOCH);
         let pubkey_map = map_of(&[pk_import.clone(), pk_normal.clone()]);
         let builder = builder_for(&paths, true);
         let (enablement, machine) =
@@ -4916,6 +4993,7 @@ mod tests {
         std::fs::write(&removing, "{\"imported_unix_seconds\":100}").unwrap();
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_recent_attestation(&db, &pk, &gvr);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk], RESTART_EPOCH - 1);
         let pubkey_map = map_of(std::slice::from_ref(&pk));
         let builder = builder_for(&paths, false);
         let (enablement, machine) = builder.build_signing_enablement(
@@ -4971,6 +5049,9 @@ mod tests {
 
         satisfy_window_from(&machine, &pk, BOOT_EPOCH);
         assert_eq!(machine.status(&pk), doppelganger::ForwardWindowStatus::Safe);
+        let store = ValidatorStore::load_from_config(&paths.validators).unwrap();
+        assert!(store.reconcile_doppelganger_holds_at_boot(now).is_empty(), "the hold elapsed");
+        save_completed(&machine, &store, BOOT_EPOCH);
         let tracked = TrackedKeys::new();
         clear_completed_import_sidecars(&paths.keystores, &tracked, |bytes| {
             bytes == &pk.to_bytes()
@@ -4984,7 +5065,7 @@ mod tests {
         assert_eq!(
             machine.status(&pk),
             doppelganger::ForwardWindowStatus::Safe,
-            "once the sidecar is gone, an elapsed hold and recent history may safe-skip"
+            "with no sidecar, an elapsed hold, a completed window and recent history safe-skip"
         );
         assert!(sign_exit(signer.as_ref(), &pk, &gvr).is_ok());
     }
@@ -4998,6 +5079,7 @@ mod tests {
         std::fs::write(&paths.validators, "this is not a validators file [[[").unwrap();
         let db = Arc::new(SlashingDb::open_in_memory().unwrap());
         seed_recent_attestation(&db, &pk, &gvr);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk], RESTART_EPOCH - 1);
         let pubkey_map = map_of(std::slice::from_ref(&pk));
         let builder = builder_for(&paths, true);
         let (enablement, machine) = builder.build_signing_enablement(
@@ -5046,5 +5128,186 @@ mod tests {
             sign_exit(signer.as_ref(), &pk, &gvr),
             Err(signer::SignerError::BlockedByDoppelganger)
         ));
+    }
+
+    /// #628: a key with no import marker, such as a hand-copied keystore, a
+    /// secret-provider key or a gRPC remote key. Recent history without a
+    /// record gives a full window. The completed window is recorded, and the
+    /// next restart skips.
+    #[test]
+    fn a_key_with_no_import_marker_skips_only_after_its_own_window() {
+        use doppelganger::ForwardWindowStatus::{Pending, Safe};
+
+        let pk = restart_keypair().1;
+        let install = Installation::recorded(&[&pk]);
+        crate::window_record::discard(&install.paths.keystores).unwrap();
+        let (machine, store) = install.boot("", RESTART_EPOCH);
+        assert_eq!(machine.status(&pk), Pending);
+        save_completed(&machine, &store, RESTART_EPOCH);
+        let (again, _) = install.boot("", RESTART_EPOCH);
+        assert_eq!(again.status(&pk), Pending, "a restart must not skip the rest of the window");
+
+        satisfy_window_from(&machine, &pk, RESTART_EPOCH);
+        let done = RESTART_EPOCH + 5;
+        save_completed(&machine, &store, done);
+        assert_eq!(install.restart_after_interchange("", done + 1)(&pk), Safe);
+        // Stopped for longer than the skip rule allows, with new history of
+        // another client.
+        let status = install.restart_after_interchange("", done + 10);
+        assert_eq!(status(&pk), Pending, "imported history must not hide the downtime");
+    }
+
+    /// One installation for the tests below: key files, database and gvr.
+    struct Installation {
+        paths: RestartPaths,
+        db: Arc<SlashingDb>,
+        keys: PubkeyMap,
+    }
+
+    impl Installation {
+        const GVR: Root = [0x6fu8; 32];
+
+        /// Each key has a record of a completed window and recent history.
+        fn recorded(keys: &[&crypto::PublicKey]) -> Self {
+            let paths = restart_paths();
+            let db = Arc::new(SlashingDb::open_in_memory().unwrap());
+            for pk in keys {
+                seed_recent_attestation(&db, pk, &Self::GVR);
+            }
+            record_windows(&paths.keystores, &db, &Self::GVR, keys, RESTART_EPOCH - 1);
+            let keys = map_of(&keys.iter().map(|pk| (*pk).clone()).collect::<Vec<_>>());
+            Self { paths, db, keys }
+        }
+
+        /// Start at `epoch` with `rows` as the validators file. The store has
+        /// its boot steps: a row for each loaded key, and the elapsed holds.
+        fn boot(&self, rows: &str, epoch: u64) -> (Arc<ForwardWindowMachine>, Arc<ValidatorStore>) {
+            write_validators(&self.paths.validators, rows);
+            let builder = builder_for(&self.paths, true);
+            let machine = builder
+                .build_signing_enablement(Arc::clone(&self.db), Self::GVR, epoch, &self.keys, false)
+                .1
+                .expect("doppelganger on");
+            let store = ValidatorStore::load_from_config(&self.paths.validators).unwrap();
+            builder.register_loaded_validators(&store, &self.keys);
+            store.reconcile_doppelganger_holds_at_boot(crate::detection_marker::unix_secs_now());
+            (machine, Arc::new(store))
+        }
+
+        /// An interchange import brings an attestation of one epoch before
+        /// `epoch` for each key. Return the status of `pk` after a start with
+        /// `rows`.
+        fn restart_after_interchange(
+            &self,
+            rows: &str,
+            epoch: u64,
+        ) -> impl Fn(&crypto::PublicKey) -> doppelganger::ForwardWindowStatus {
+            for pk in self.keys.read().values() {
+                seed_attestation_at(&self.db, pk, &Self::GVR, epoch - 1);
+            }
+            let machine = self.boot(rows, epoch).0;
+            move |pk| machine.status(pk)
+        }
+    }
+
+    /// #628 review: the operator disables K and restarts rvc. Client B signs
+    /// for K for a long time, and rvc does not see that. The operator imports
+    /// the history of B, enables K and restarts rvc. K must run a full window.
+    /// The enabled key of the same run keeps its record and skips.
+    #[test]
+    fn a_key_that_was_disabled_in_the_last_run_runs_a_full_window() {
+        use doppelganger::ForwardWindowStatus;
+
+        let (disabled, enabled) = (restart_keypair().1, restart_keypair().1);
+        let install = Installation::recorded(&[&disabled, &enabled]);
+        let (machine, store) = install.boot(&disabled_row(&disabled), RESTART_EPOCH);
+        assert_eq!(machine.status(&disabled), ForwardWindowStatus::Safe, "fixture");
+        assert_eq!(machine.status(&enabled), ForwardWindowStatus::Safe, "fixture");
+        for epoch in [RESTART_EPOCH, RESTART_EPOCH + 1, RESTART_EPOCH + 3_000] {
+            save_completed(&machine, &store, epoch);
+        }
+
+        let status = install.restart_after_interchange("", RESTART_EPOCH + 3_001);
+        assert_eq!(status(&disabled), ForwardWindowStatus::Pending);
+        assert_eq!(status(&enabled), ForwardWindowStatus::Safe, "its record must stay");
+    }
+
+    /// #628 review: a DELETE disables K and then fails, for example on the
+    /// export. K stays loaded and disabled. The documented way back is
+    /// `enabled = true` and a restart. K must then run a full window. A DELETE
+    /// that succeeds takes its key out with no later save.
+    #[test]
+    fn a_key_of_a_failed_delete_runs_a_full_window_after_it_is_enabled() {
+        use crate::keymanager_adapters::{ForwardWindowMonitor, ValidatorManagerAdapter};
+        use doppelganger::ForwardWindowStatus;
+        use keymanager_api::{lifecycle::ConfigTouch, ImportKind};
+
+        let [failed, deleted, other] = [0; 3].map(|_| restart_keypair().1);
+        let install = Installation::recorded(&[&failed, &deleted, &other]);
+        let (machine, store) = install.boot("", RESTART_EPOCH);
+        save_completed(&machine, &store, RESTART_EPOCH);
+        let lifecycle = keymanager_api::DoppelgangerLifecycle::new(
+            std::time::Duration::from_secs(768),
+            Arc::new(ForwardWindowMonitor::new(Arc::clone(&machine), Arc::new(|| RESTART_EPOCH))),
+            Arc::new(ValidatorManagerAdapter::new(Arc::clone(&store))),
+        );
+        lifecycle.disable_for_delete(&failed.to_bytes()).expect("the disable step of the DELETE");
+        assert_eq!(machine.status(&failed), ForwardWindowStatus::Safe, "the key is still loaded");
+        save_completed(&machine, &store, RESTART_EPOCH + 50);
+        let touch = ConfigTouch::Apply { keystore_present: true };
+        lifecycle.finish_delete(&deleted.to_bytes(), ImportKind::Local, touch);
+
+        let status = install.restart_after_interchange("", RESTART_EPOCH + 51);
+        assert_eq!(status(&failed), ForwardWindowStatus::Pending);
+        assert_eq!(status(&deleted), ForwardWindowStatus::Pending, "no save after the DELETE");
+        assert_eq!(status(&other), ForwardWindowStatus::Safe, "its record must stay");
+    }
+
+    /// #628 review: the client of an import disconnects, and the window
+    /// completes in the same run. The sidecar is gone and the hold elapsed, but
+    /// the key was never enabled. The next start enables it, and it must run a
+    /// full window.
+    #[test]
+    fn a_disconnected_import_whose_window_completed_runs_a_full_window() {
+        use doppelganger::ForwardWindowStatus;
+
+        let pk = restart_keypair().1;
+        let install = Installation::recorded(&[&pk]);
+        let now = crate::detection_marker::unix_secs_now();
+        let (machine, store) = install.boot(&hold_row(&pk, now + 10_000), RESTART_EPOCH);
+        satisfy_window_from(&machine, &pk, RESTART_EPOCH);
+        assert_eq!(machine.status(&pk), ForwardWindowStatus::Safe, "fixture");
+        assert!(!store.is_signing_enabled(&pk.to_bytes()), "nothing enabled the key");
+        save_completed(&machine, &store, RESTART_EPOCH + 5);
+
+        let elapsed = hold_row(&pk, now - 1);
+        let status = install.restart_after_interchange(&elapsed, RESTART_EPOCH + 6);
+        assert_eq!(status(&pk), ForwardWindowStatus::Pending);
+    }
+
+    /// A run with detection off can delete a key and cannot record that. Thus
+    /// the record does not outlive it.
+    #[test]
+    fn a_run_with_detection_off_removes_the_window_record() {
+        let gvr = [0x6eu8; 32];
+        let (_sk, pk) = restart_keypair();
+        let paths = restart_paths();
+        let db = Arc::new(SlashingDb::open_in_memory().unwrap());
+        seed_recent_attestation(&db, &pk, &gvr);
+        record_windows(&paths.keystores, &db, &gvr, &[&pk], RESTART_EPOCH - 1);
+        let record = paths.keystores.join(crate::window_record::WINDOW_RECORD_FILENAME);
+        assert!(record.exists(), "fixture");
+        let mut config = create_minimal_config();
+        config.keystore_path = paths.keystores.clone();
+        config.doppelganger_detection = false;
+        let (_enablement, machine) = ServiceBuilder::for_test(config).build_signing_enablement(
+            db,
+            gvr,
+            RESTART_EPOCH,
+            &map_of(std::slice::from_ref(&pk)),
+            false,
+        );
+        assert!(machine.is_none());
+        assert!(!record.exists());
     }
 }

@@ -1141,6 +1141,7 @@ fn tombstone_disable_does_not_deadlock_with_delete() {
 /// `enabled = false` with the hold (admit's write, not only the adapter
 /// pre-hold).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tracing_test::traced_test]
 async fn disconnect_import_withholds_signing_without_on_import() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1329,6 +1330,13 @@ async fn disconnect_import_withholds_signing_without_on_import() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+
+    // The blocking pool drops the result of the import after the admit.
+    let warned = || check_disconnect_warnings(&global_log().lines().collect::<Vec<_>>(), &pk, 1);
+    while warned().is_err() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    warned().unwrap();
 
     assert!(wiped.load(Ordering::SeqCst), "before_admit must remove the adapter pre-hold row");
     assert!(
@@ -3621,4 +3629,106 @@ fn test_parsed_keystore_pubkey_fallback_reads_only_the_pubkey_field() {
     ] {
         assert_eq!(parsed_keystore_pubkey(content), None, "content {content}");
     }
+}
+
+/// The log of each span. The warning of a dropped request has no test span.
+fn global_log() -> String {
+    String::from_utf8_lossy(&tracing_test::internal::global_buf().lock().unwrap()).into_owned()
+}
+
+const DISCONNECTED: &str = "imported key is disabled: the client disconnected";
+
+/// Fail unless `count` log lines name the key and say that it is disabled and
+/// needs a restart.
+fn check_disconnect_warnings(lines: &[&str], pk: &[u8; 48], count: usize) -> Result<(), String> {
+    let key = observability::logging::TruncatedPubkey::new(&hex::encode(pk)).to_string();
+    let found = lines
+        .iter()
+        .filter(|line| {
+            line.contains(" WARN ")
+                && line.contains(DISCONNECTED)
+                && line.contains("restart rvc to enable the key")
+                && line.contains(&key)
+        })
+        .count();
+    if found == count {
+        Ok(())
+    } else {
+        Err(format!("{found} warnings, not {count}: {lines:#?}"))
+    }
+}
+
+/// Run an import to its end on the blocking pool, run `before_drop`, and drop
+/// the future that holds the result. That is what a client disconnect does.
+fn drop_a_finished_import(
+    adapter: &KeystoreManagerAdapter,
+    sk: &SecretKey,
+    before_drop: impl FnOnce(),
+) {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Finished(std::sync::mpsc::SyncSender<()>);
+    impl Wake for Finished {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let json = encrypt_json(sk, "testpass");
+    let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+    let waker = Waker::from(Arc::new(Finished(finished_tx)));
+    let mut import = adapter.import_keystore(&json, "testpass");
+    let polled = import.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(matches!(polled, Poll::Pending), "the import runs on the blocking pool");
+    finished_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the import ends");
+    assert!(adapter.has_key(&sk.public_key().to_bytes()), "the import loaded the key");
+    before_drop();
+    drop(import);
+}
+
+/// #628: nobody starts the enable task of this import, so the key stays
+/// disabled, and one warning names it.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn disconnected_import_warns_that_the_key_is_disabled_until_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let (adapter, _composite, validators) = validators_backed_adapter(dir.path());
+    adapter.set_doppelganger_window(std::time::Duration::from_secs(30));
+    let sk = SecretKey::generate();
+    let pk = sk.public_key().to_bytes();
+
+    drop_a_finished_import(&adapter, &sk, || {});
+
+    logs_assert(|lines| check_disconnect_warnings(lines, &pk, 1));
+    let disk =
+        ValidatorStore::load_from_config(&validators.path().join("validators.toml")).unwrap();
+    assert!(!disk.is_signing_enabled(&pk), "the warning must not enable the key");
+}
+
+/// A received import, an import with no hold (detection off), and a key that a
+/// DELETE removed before the drop need no restart.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn an_import_that_needs_no_restart_does_not_warn() {
+    let dir = TempDir::new().unwrap();
+    let (adapter, _composite, _validators) = validators_backed_adapter(dir.path());
+    let no_hold = SecretKey::generate();
+    drop_a_finished_import(&adapter, &no_hold, || {});
+
+    adapter.set_doppelganger_window(std::time::Duration::from_secs(30));
+    let received = SecretKey::generate();
+    let json = encrypt_json(&received, "testpass");
+    adapter.import_keystore(&json, "testpass").await.expect("import");
+
+    let deleted = SecretKey::generate();
+    let deleted_pk = deleted.public_key().to_bytes();
+    drop_a_finished_import(&adapter, &deleted, || {
+        assert!(adapter.delete_keystore(&deleted_pk).expect("delete"));
+        adapter.admissions().revoke_failed_import(&deleted_pk, true);
+    });
+
+    logs_assert(|lines| match lines.iter().find(|line| line.contains(DISCONNECTED)) {
+        Some(line) => Err(format!("unexpected warning: {line}")),
+        None => Ok(()),
+    });
 }

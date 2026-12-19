@@ -69,8 +69,10 @@ pub struct EnablementHandles {
 /// - The epoch is read again after the boot beacon reads. The epoch-0 bypass
 ///   holds only if that read is still 0, and the keys register with that epoch.
 /// - Restart-aware safe-skip on **boot** `register` only, and only for keys
-///   with no open import hold and no remaining import sidecar (local slashing
-///   history under this GVR). Do **not** copy a live slashing DB to a second VC.
+///   with no open import hold and no remaining import sidecar. It needs local
+///   slashing history under this GVR and a valid record that the key completed
+///   a window (`crate::window_record`). Do **not** copy a live slashing DB to a
+///   second VC.
 /// - An open hold, any import sidecar (any age) or an unreadable one, a leftover
 ///   `*.import_meta.json.removing.*` set-aside, a staged
 ///   `*.import_meta.json.partial`, or an unreadable keystore directory or
@@ -212,8 +214,9 @@ async fn wire_signing_enablement_body(
     // and hand it to the production SignerService.
     //
     // Restart-aware safe-skip (boot register, normal keys only): if local
-    // slashing history shows a recent attestation under this GVR, the key is
-    // marked Safe without network observation. Do NOT copy a live slashing DB
+    // slashing history shows a recent attestation under this GVR, and the window
+    // record shows that the key completed a window in this installation, the key
+    // is marked Safe without network observation. Do NOT copy a live slashing DB
     // to a second VC — that would open a dual-instance fail-open. An unfinished
     // import (open hold, any or unreadable sidecar, staged sidecar, or
     // an unreadable keystore directory or validators file) uses
@@ -343,10 +346,11 @@ async fn resolve_validator_indices(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::window_record::WindowRecordFile;
     use beacon::BeaconClient;
     use bn_manager::{BnManager, OperationTimeouts};
     use crypto::{CompositeSigner, KeyManager, LocalSigner, SecretKey, Signer};
-    use doppelganger::ForwardWindowStatus;
+    use doppelganger::{ForwardWindowStatus, WindowRecord};
     use eth_types::{Root, SLOTS_PER_EPOCH, SLOT_DURATION_MS};
     use slashing::SlashingDbReader;
     use std::collections::{HashMap, HashSet};
@@ -820,7 +824,8 @@ mod tests {
         executor0.token().cancel();
     }
 
-    /// Restart safe-skip requires local slashing history under this GVR.
+    /// Restart safe-skip requires local slashing history under this GVR and a
+    /// record that the key completed a window.
     #[tokio::test]
     async fn test_wire_signing_enablement_restart_safe_skip_requires_local_history() {
         let (_server, beacon) = mock_beacon(0).await;
@@ -829,43 +834,37 @@ mod tests {
         let pk_hex = hex::encode(pk.to_bytes());
         let keys = loaded_keys_with_pubkey(pk.clone());
         let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
+        let epoch = MonotonicEpochClock::new(0, 12_000).current_epoch();
+        assert!(epoch > 2, "test needs epoch > monitoring window");
 
-        // Without history: Pending (no safe-skip).
-        {
+        for (history, recorded) in [(false, true), (true, false), (true, true)] {
+            let keystores = tempfile::tempdir().unwrap();
+            let config =
+                Config { keystore_path: keystores.path().to_path_buf(), ..base_config(true) };
             let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
             slashing_db.set_genesis_validators_root(&GVR).unwrap();
-            let handles =
-                wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
-                    .await
-                    .expect("phase");
-            assert!(
-                !handles.signing_enablement.is_signing_enabled(&pk),
-                "no local history → no restart safe-skip"
-            );
-        }
-
-        // With recent local history: Safe on boot register.
-        {
-            let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
-            slashing_db.set_genesis_validators_root(&GVR).unwrap();
-            let epoch = MonotonicEpochClock::new(0, 12_000).current_epoch();
-            assert!(epoch > 2, "test needs epoch > monitoring window");
-            let target = epoch - 1;
-            slashing_db
-                .check_and_record_attestation(&pk_hex, target.saturating_sub(1), target, None, &GVR)
-                .expect("seed recent attestation");
+            if history {
+                let target = epoch - 1;
+                slashing_db
+                    .check_and_record_attestation(&pk_hex, target - 1, target, None, &GVR)
+                    .expect("seed recent attestation");
+                assert_eq!(
+                    SlashingDbReader::last_signed_attestation(slashing_db.as_ref(), &pk_hex, &GVR),
+                    Some(target)
+                );
+            }
+            if recorded {
+                let id = slashing_db.instance_id().unwrap();
+                WindowRecordFile::open(keystores.path(), &GVR, id, epoch)
+                    .save(epoch, &|| vec![pk_hex.clone()]);
+            }
+            let handles = wire_signing_enablement(&config, &keys, &beacon, slashing_db, &executor)
+                .await
+                .expect("phase");
             assert_eq!(
-                SlashingDbReader::last_signed_attestation(slashing_db.as_ref(), &pk_hex, &GVR),
-                Some(target)
-            );
-
-            let handles =
-                wire_signing_enablement(&base_config(true), &keys, &beacon, slashing_db, &executor)
-                    .await
-                    .expect("phase with history");
-            assert!(
                 handles.signing_enablement.is_signing_enabled(&pk),
-                "recent local attestation under GVR → restart safe-skip → Safe"
+                history && recorded,
+                "history {history}, recorded {recorded}"
             );
         }
         executor.token().cancel();
@@ -992,7 +991,11 @@ mod tests {
 
         let prepared =
             handles.liveness_task.expect("Enablement must return the built liveness loop.");
-        crate::liveness_loop::spawn_liveness_loop(prepared, &executor);
+        crate::liveness_loop::spawn_liveness_loop(
+            prepared,
+            Arc::new(validator_store::ValidatorStore::new([1u8; 20], 30_000_000)),
+            &executor,
+        );
         assert!(
             executor.registry_entries().contains(&("liveness_loop", ShutdownTier::Orchestrator)),
             "spawn_liveness_loop must register liveness_loop on the Orchestrator tier. The \
@@ -1065,6 +1068,29 @@ mod tests {
         assert_eq!(machine.status(&pk), ForwardWindowStatus::Pending);
         assert!(!handles.signing_enablement.is_signing_enabled(&pk));
         executor.token().cancel();
+    }
+
+    /// 628-4: the liveness loop removes import sidecars under the lock that the
+    /// keymanager gets from these handles.
+    #[tokio::test]
+    async fn liveness_loop_shares_the_keymanager_tracked_keys() {
+        let (_server, beacon) = mock_beacon(0).await;
+        let slashing_db = Arc::new(SlashingDb::open_in_memory().unwrap());
+        let (executor, _rx) = TaskExecutor::for_test(CancellationToken::new());
+
+        let handles = wire_signing_enablement(
+            &base_config(true),
+            &empty_loaded_keys(),
+            &beacon,
+            slashing_db,
+            &executor,
+        )
+        .await
+        .expect("boot");
+
+        let task = handles.liveness_task.as_ref().expect("a liveness loop");
+        let held = task.tracked_keys().expect("the loop holds the lock");
+        assert!(Arc::ptr_eq(held, &handles.tracked_keys));
     }
 
     /// Sanity: empty keystore path still produces a usable enablement handle.

@@ -73,6 +73,7 @@ fn machine_no_prior(monitoring_epochs: u64) -> ForwardWindowMachine {
 fn machine_with_prior(monitoring_epochs: u64, target_epoch: Epoch) -> ForwardWindowMachine {
     let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(PriorAttestationAt { target_epoch });
     ForwardWindowMachine::new(reader, monitoring_epochs, gvr())
+        .with_window_record(Arc::new(rvc_doppelganger::MemoryWindowRecord::default()))
 }
 
 /// Observe EVERY epoch in [start_epoch, end_epoch] as complete and not-live.

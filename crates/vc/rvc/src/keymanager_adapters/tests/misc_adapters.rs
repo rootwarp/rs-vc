@@ -247,13 +247,16 @@ fn test_import_with_recent_history_stays_pending() {
     let gvr = [0xadu8; 32];
 
     let reader: Arc<dyn slashing::SlashingDbReader> = Arc::new(RecentPrior);
-    let machine = Arc::new(ForwardWindowMachine::new(reader, 2, gvr));
+    let machine = Arc::new(
+        ForwardWindowMachine::new(reader, 2, gvr)
+            .with_window_record(Arc::new(doppelganger::MemoryWindowRecord::default())),
+    );
     // Boot-style register WOULD safe-skip:
     machine.register(&pk, 100);
     assert_eq!(
         machine.status(&pk),
         ForwardWindowStatus::Safe,
-        "control: boot register with recent history is Safe"
+        "control: boot register with a record and recent history is Safe"
     );
     machine.cancel(&pk);
 
@@ -287,7 +290,10 @@ fn test_keymanager_delete_never_releases_the_force_window() {
             Some(99)
         }
     }
-    let boot = || ForwardWindowMachine::new(Arc::new(RecentPrior), 1, [0xaeu8; 32]);
+    let boot = || {
+        ForwardWindowMachine::new(Arc::new(RecentPrior), 1, [0xaeu8; 32])
+            .with_window_record(Arc::new(doppelganger::MemoryWindowRecord::default()))
+    };
     let new_key = || SecretKey::generate().public_key();
 
     let data_dir = TempDir::new().unwrap();

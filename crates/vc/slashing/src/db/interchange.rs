@@ -955,6 +955,23 @@ impl SlashingDb {
         self.store_genesis_validators_root(root, false)
     }
 
+    /// The random id of this database. The first call creates it.
+    ///
+    /// The id stays with the database file. An EIP-3076 export does not carry
+    /// it, so a database that got its history from an interchange import has a
+    /// different id.
+    pub fn instance_id(&self) -> Result<String, SlashingError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO metadata (key, value)
+             VALUES ('instance_id', lower(hex(randomblob(16))))",
+            [],
+        )?;
+        Ok(conn.query_row("SELECT value FROM metadata WHERE key = 'instance_id'", [], |row| {
+            row.get(0)
+        })?)
+    }
+
     fn store_genesis_validators_root(
         &self,
         root: &Root,
@@ -1828,6 +1845,28 @@ mod tests {
 
         let stored = db.genesis_validators_root().expect("query should succeed");
         assert_eq!(stored, Some(root.to_string()));
+    }
+
+    /// The id stays with the database file, and an interchange import does not
+    /// carry it to another database.
+    #[test]
+    fn instance_id_survives_a_reopen_and_not_an_interchange_import() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("slashing.sqlite");
+        let db = SlashingDb::open(&path).expect("open");
+        let root =
+            gvr_from_hex("0x04700007fabc8282644aed6d1c7c9e21d38a03a0c4ba193f3afe428824b3a673");
+        db.set_genesis_validators_root(&root).expect("pin gvr");
+        let id = db.instance_id().expect("id");
+        assert_eq!(id.len(), 32);
+        assert_eq!(db.instance_id().expect("second read"), id);
+        let exported = db.export(&root).expect("export");
+        drop(db);
+        assert_eq!(SlashingDb::open(&path).expect("reopen").instance_id().expect("id"), id);
+
+        let other = SlashingDb::open_in_memory().expect("open");
+        other.import(&exported, &root).expect("import");
+        assert_ne!(other.instance_id().expect("id"), id);
     }
 
     #[test]

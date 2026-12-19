@@ -956,11 +956,12 @@ fn encode_marker(marker: &DetectionMarker, keystore_dir: Option<String>) -> io::
 }
 
 /// Write `body` to `filename` in `data_dir` with [`MarkerDir::replace`], the
-/// marker writer that the fallback marker also uses. The keystore marker and
-/// the force-window file use this function. It opens the keystore directory
+/// marker writer that the fallback marker also uses. The keystore marker, the
+/// force-window file and the record of completed windows
+/// (`crate::window_record`) use this function. It opens the keystore directory
 /// by its path, as boot does for its reads of the keystore marker; the walk
 /// with no symlink is for the database directory.
-fn atomic_write(data_dir: &Path, filename: &str, body: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(data_dir: &Path, filename: &str, body: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         let path = if data_dir.as_os_str().is_empty() { Path::new(".") } else { data_dir };
@@ -3026,7 +3027,7 @@ fn sync_file(file: &File, dir: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     let path = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     sync_file(&File::open(path)?, dir)
 }

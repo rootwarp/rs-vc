@@ -18,7 +18,9 @@ use eth_types::Epoch;
 /// 4. `current_epoch - last_signed_epoch <= monitoring_epochs`
 ///    (attestation is still within the monitoring window).
 ///
-/// Used by the forward-window machine.
+/// Used by the forward-window machine, which also needs a valid
+/// [`crate::WindowRecord`] for the key. This predicate alone does not open the
+/// gate.
 #[must_use]
 pub fn should_skip_restart_monitoring(
     current_epoch: Epoch,

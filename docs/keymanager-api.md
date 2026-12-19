@@ -185,7 +185,7 @@ These errors stop the DELETE before it removes a key:
 | `503` without `Retry-After` | The export could not start in its free slot window. If the message says `send the request again`, the export started after its window closed, and the same request can succeed. If the message says `a retry does not succeed`, the slot timing leaves no free window, and each retry gets the same answer. |
 | `500` | The signing drain timed out, or the export failed. |
 
-**The loaded keys of the request stay disabled after such an error.** To delete them, send the DELETE again. To use a key again instead, stop rvc, set `enabled = true` for the key in the validators file, and start rvc.
+**The loaded keys of the request stay disabled after such an error.** To delete them, send the DELETE again. To use a key again instead, stop rvc, set `enabled = true` for the key in the validators file, and start rvc. With doppelganger detection on, the key then runs a full doppelganger window.
 
 If rvc cannot import the exported history of a requested key, DELETE returns HTTP 500 and removes nothing. The message names the key and the reason. An old release can have stored such a history, with an epoch or a slot of `2^63` or more. Each loaded key of the request stays in place and stays disabled, and a retry gives the same result. Then:
 

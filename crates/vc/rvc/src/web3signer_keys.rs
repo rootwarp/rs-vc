@@ -403,7 +403,10 @@ mod tests {
             let slashing_db = Arc::new(SlashingDb::open_in_memory().expect("slashing db"));
             slashing_db.set_genesis_validators_root(&GVR).expect("pin gvr");
             let reader: Arc<dyn slashing::SlashingDbReader> = slashing_db.clone();
-            let machine = Arc::new(ForwardWindowMachine::new(reader, 2, GVR));
+            let machine = Arc::new(
+                ForwardWindowMachine::new(reader, 2, GVR)
+                    .with_window_record(Arc::new(doppelganger::MemoryWindowRecord::default())),
+            );
             let admissions = Arc::new(
                 KeyAdmissionService::new(
                     Arc::clone(&pubkey_map),
@@ -515,7 +518,7 @@ mod tests {
         let h = Harness::new();
         let (booted, added) = (key(), key());
         h.boot_key(booted);
-        // Recent history: the boot `register` would mark the key `Safe`. The
+        // Recent history and a window record: the boot `register` would mark the key `Safe`. The
         // refresh must use the import path, which never skips the window.
         h.seed_recent_attestation(&added);
         let server = web3signer(Some(serde_json::json!([hex_key(&booted), hex_key(&added)]))).await;
@@ -712,8 +715,8 @@ mod tests {
     }
 
     /// #1309 review: a refreshed key gets no doppelganger hold, so a restart
-    /// registers it as a boot key, with the boot restart skip. The running
-    /// guide says so.
+    /// registers it as a boot key, with the boot restart skip. #628: the skip
+    /// needs a record that the key completed a window. The running guide says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_registers_a_refreshed_key_as_a_boot_key() {
         let h = Harness::new();
@@ -729,12 +732,21 @@ mod tests {
         let public = PublicKey::from_bytes(&added).expect("point");
         assert_eq!(h.machine.status(&public), ForwardWindowStatus::Pending, "in this run");
         let reader: Arc<dyn slashing::SlashingDbReader> = h.slashing_db.clone();
-        let restarted = ForwardWindowMachine::new(reader, 2, GVR);
-        restarted.register(&public, MonotonicEpochClock::new(0, 12_000).current_epoch());
+        let epoch = MonotonicEpochClock::new(0, 12_000).current_epoch();
+        let unrecorded = ForwardWindowMachine::new(Arc::clone(&reader), 2, GVR);
+        unrecorded.register(&public, epoch);
         assert_eq!(
-            restarted.status(&public),
+            unrecorded.status(&public),
+            ForwardWindowStatus::Pending,
+            "a restart before the window completes starts a full window"
+        );
+        let recorded = ForwardWindowMachine::new(reader, 2, GVR)
+            .with_window_record(Arc::new(doppelganger::MemoryWindowRecord::default()));
+        recorded.register(&public, epoch);
+        assert_eq!(
+            recorded.status(&public),
             ForwardWindowStatus::Safe,
-            "after a restart, the boot restart skip applies to the key"
+            "after a completed window, the boot restart skip applies to the key"
         );
     }
 

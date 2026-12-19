@@ -213,8 +213,10 @@ pub async fn import_keystores(
                     // by the forward window, and the API may report
                     // `doppelganger_safe = true` while the row stays disabled.
                     // A disconnect skips `on_import`, so nothing in this process
-                    // releases that hold. A restart reconciles an elapsed hold,
-                    // or an operator recovers the row explicitly. With
+                    // releases that hold, and the key stays disabled (#628). The
+                    // keystore adapter logs a warning that names the key. A
+                    // restart reconciles an elapsed hold, or an operator
+                    // recovers the row explicitly. With
                     // doppelganger disabled there is no hold. A later restart
                     // with that hold still open, or with an import sidecar still
                     // on disk, registers the key through `register_for_import`

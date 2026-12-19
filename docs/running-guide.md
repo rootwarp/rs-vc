@@ -555,7 +555,7 @@ Requires bearer token authentication.
 13. Start periodic key refresh (if `--secret-refresh-interval` > 0)
 14. Connect gRPC remote signer (if `--grpc-signer-url` configured). Failure is non-fatal and is not retried until the next process start.
     Then load the keys of the Web3Signer (if `--remote-signer-url` configured). Failure is non-fatal. The Web3Signer key refresh lists the keys again every 384 s.
-15. Run doppelganger detection (if enabled, ~2 epochs)
+15. Run doppelganger detection (if enabled, ~2 epochs). A quick restart can skip the window of a key: see [Restart and the doppelganger window](#restart-and-the-doppelganger-window)
 16. Build services (signer, propagator, duty tracker, builder)
 17. Start Keymanager API server (if enabled)
 18. Start duty orchestrator (slot-by-slot validation)
@@ -713,7 +713,7 @@ These two paths are **independently settable** in config and CLI:
 
 | Setting | Default | Role |
 |---------|---------|------|
-| `keystore_path` / `--keystore-path` | `./keystores` | EIP-2335 keys + process lock (`<keystore_path>/.rvc.lock`) + deletion denylist + doppelganger marker. Must be a persistent, writable volume (compose: `/data/keystores` on `rvc-data`) |
+| `keystore_path` / `--keystore-path` | `./keystores` | EIP-2335 keys + process lock (`<keystore_path>/.rvc.lock`) + deletion denylist + doppelganger marker + record of completed doppelganger windows (`.rvc.doppelganger_windows`). Must be a persistent, writable volume (compose: `/data/keystores` on `rvc-data`) |
 | `slashing_db_path` / `--slashing-db-path` | `./slashing_protection.sqlite` | EIP-3076 signing history |
 
 Footgun — **copied data-dir deployments**:
@@ -916,6 +916,69 @@ failed path of each attempt, in the running loop and in the drain. A second `SIG
 while the drain waits for a durable record. The process exits 12 only after
 a write and its fsync return success.
 
+### Restart and the doppelganger window
+
+With doppelganger detection on, a key does not sign until its doppelganger
+window ends. At a start, rvc skips the window of a key only when both of these
+conditions are true:
+
+- The slashing database has an attestation of the key that is not more than 2
+  epochs old.
+- `.rvc.doppelganger_windows` in the keystore directory says that the key
+  completed a window.
+
+Each other key runs a full window. This includes a keystore that you copied into
+the directory by hand, and a new key of a secret provider, of the gRPC remote
+signer or of the Web3Signer. (A start in epoch 0 of a confirmed genesis has no window. rvc
+does not record such a key, so the first restart after epoch 0 runs a full
+window.)
+
+rvc writes the file again in each epoch and when a key completes its window. The
+file is not valid, and each key runs a full window, when one of these conditions
+is true:
+
+- The file is missing, damaged or unreadable, or another version wrote it.
+- rvc was stopped for more than 2 epochs (about 13 minutes on mainnet).
+- The file belongs to another slashing database or another chain. If you copy
+  the keystore directory to another host and import the slashing history there,
+  the file does not skip a window.
+
+The file names only keys that rvc has the right to sign for. In each slot, rvc
+takes out a key that is disabled: `enabled = false` in the validators file, a
+slashed validator, a key of a `DELETE` that failed, or an import that still
+waits. Another client can sign for such a key, and rvc does not look for that
+after the window. Thus, when you enable the key later and restart rvc, the key
+runs a full window. A beacon node outage and `--disable-attesting` do not take
+a key out.
+
+A key also leaves the file when you delete it, when you import it again, and when
+a start does not load it. A start with `--no-doppelganger-detection` removes the
+file. If rvc cannot write the file, it logs a warning and continues. The only
+effect is a full window at the next start.
+
+It is safe to delete the file while rvc is stopped. Do not write or copy it.
+If you copy the slashing database together with the keystore directory, the copy
+also skips the window. Stop the first client before you start the copy.
+
+### A key import whose client disconnects
+
+`POST /eth/v1/keystores` can lose its client (a timeout, a closed connection)
+before it sends its answer. With detection on, the keystore that rvc imports at that moment is
+then on disk and loaded, but **disabled**. rvc does not enable it in this run and
+logs this warning with the public key:
+
+`imported key is disabled: the client disconnected before the import finished; restart rvc to enable the key`
+
+1. Restart rvc. The key runs a full doppelganger window and then signs. This is
+   also true when the window of the import ended before the restart, because rvc
+   does not record the window of a disabled key.
+2. Send the keystores that came after this one in the request again. rvc did
+   not import them.
+
+A second import of the disabled key gives `duplicate` and does not enable it. Do
+not load the key into another validator client while rvc has it: the two clients
+could sign with the same key.
+
 ## Example Configurations
 
 ### Single Beacon Node (Testnet)
@@ -972,9 +1035,8 @@ Keymanager import gives, with these steps:
 - Doppelganger detection (when it is on): the key does not sign until its doppelganger window
   ends. In this run, the window has no restart skip and no epoch-0 bypass, as for a key that the
   Keymanager API imports. rvc writes no doppelganger hold for the key, so a restart during the
-  window does not keep it: the next start registers the key as a boot key, with the restart skip
-  for a key that has a recent attestation in this slashing database. To keep the full window, do
-  not restart rvc until the window of the key ends.
+  window starts a new full window, as for each key with no record of a completed window (see
+  [Restart and the doppelganger window](#restart-and-the-doppelganger-window)).
 - The validator-store registration and slashing protection, as at startup.
 
 The refresh does not load a key that is on the deletion denylist, a key that `DELETE

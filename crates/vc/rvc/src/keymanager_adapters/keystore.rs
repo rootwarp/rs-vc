@@ -1349,6 +1349,40 @@ struct ImportJob {
     doppelganger_window_secs: u64,
 }
 
+/// An import that finished on the blocking pool.
+///
+/// [`KeystoreManagerAdapter::import_keystore`] takes the pubkey with
+/// [`Self::claim`], and its caller then starts the enable task. A client
+/// disconnect drops that future, so nobody claims the value and no enable task
+/// starts. The key then stays disabled until a restart, and `Drop` logs that.
+struct FinishedImport {
+    pubkey: Pubkey,
+    admissions: Arc<KeyAdmissionService>,
+    claimed: bool,
+}
+
+impl FinishedImport {
+    fn claim(mut self) -> Pubkey {
+        self.claimed = true;
+        self.pubkey
+    }
+}
+
+impl Drop for FinishedImport {
+    fn drop(&mut self) {
+        // Without a hold, the key is enabled, an operator disabled it, or a
+        // DELETE removed it. A restart does not change these.
+        if self.claimed || !self.admissions.has_doppelganger_hold(&self.pubkey) {
+            return;
+        }
+        warn!(
+            pubkey = %TruncatedPubkey::new(&hex::encode(self.pubkey)),
+            "imported key is disabled: the client disconnected before the import finished; \
+             restart rvc to enable the key"
+        );
+    }
+}
+
 /// Decrypt, then the same check-and-admit the async method used to run inline.
 ///
 /// `tracked_keys` / `delete_inflight` ordering is unchanged. Callers hold the
@@ -1790,16 +1824,21 @@ impl KeystoreManager for KeystoreManagerAdapter {
         // drop when axum drops the handler on client disconnect, while decrypt
         // kept running. `spawn_blocking` is outside the G-4 ban.
         let span = tracing::Span::current();
+        let admissions = Arc::clone(&self.admissions);
         let joined = tokio::task::spawn_blocking(move || {
             let _entered = span.enter();
             let _admit = admit;
-            import_keystore_blocking(job)
+            import_keystore_blocking(job).map(|pubkey| FinishedImport {
+                pubkey,
+                admissions,
+                claimed: false,
+            })
         })
         .await
         .map_err(|e| {
             ImportKeystoreError::Io(crate::join_failure::task_failure("keystore import", &e))
         })?;
-        joined
+        joined.map(FinishedImport::claim)
     }
 
     fn delete_keystore(&self, pubkey: &Pubkey) -> Result<bool, DeleteKeystoreError> {
