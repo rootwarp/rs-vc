@@ -21,18 +21,24 @@
 //! another peer. The peer that sent it rests for [`PEER_REST`].
 //!
 //! [`disposition`] reads how `RequestPayloadEnvelopesByRoot` ended. A full pool is
-//! [`Answer::NotSent`]: no attempt is used, and the roots wait [`RETRY_EVERY`]. An answer that
-//! cl-p2p ended at its memory limit or at its deadline keeps its envelopes, and the other roots go
+//! [`Answer::NotSent`]: no attempt is used, and the roots wait [`RETRY_EVERY`]. A first envelope that
+//! has no room beside the answer of the other request is [`Answer::NoRoom`]: no attempt is used
+//! either, and the roots wait until that request ends. An answer that cl-p2p ended at its memory limit or at its deadline keeps its envelopes, and the other roots go
 //! out again at once, with no attempt used. A peer that sent an error chunk rests for [`ERROR_REST`]:
 //! it can have too much to do.
 //!
 //! # An envelope that does not import
 //!
-//! Each honest peer can have the same envelope, so its peer has no fault, and the same bytes do not
-//! go to the core again. The payload of the bid can still come in another envelope. After such a one
-//! the rounds of the root are [`REFUSED_ROUND_WAIT`] apart. A signature that is not valid is the
-//! fault of the peer, which rests. If the EL calls the payload of the bid INVALID, the root leaves
-//! the queue.
+//! Each honest peer can have the same envelope, so its peer has no fault. The payload of the bid can
+//! still come in another envelope. After such a one the next round of the root starts after
+//! [`REFUSED_ROUND_WAIT`]. Which bytes go to the core again depends on the answer:
+//!
+//! - the contents are not those of the bid ([`BadEnvelope::Contents`]): the same bytes never do;
+//! - the EL did not take the envelope ([`Outcome::EnvelopeNotTaken`]): the same bytes do once in each
+//!   round, because the EL can take them after a change of its version or its configuration.
+//!
+//! A signature that is not valid is the fault of the peer, which rests. If the EL calls the payload of
+//! the bid INVALID, or the one it builds on, the root leaves the queue.
 //!
 //! # An envelope that the core cannot take yet
 //!
@@ -122,7 +128,7 @@ pub const PEER_REST: Duration = Duration::from_secs(60);
 /// How long a peer that sent an error chunk is asked for no envelope.
 pub const ERROR_REST: Duration = Duration::from_secs(5);
 
-/// The wait after a round of a root with an envelope that does not import.
+/// The wait after a round in which an envelope of the root did not import.
 pub const REFUSED_ROUND_WAIT: Duration = Duration::from_secs(240);
 
 /// The envelopes of one root that did not import, remembered at once. One more drops the oldest.
@@ -212,8 +218,10 @@ pub enum Answer {
         /// Why there are no more.
         end: AnswerEnd,
     },
-    /// cl-p2p did not ask a peer, or had no memory for the first chunk: the pool is full.
+    /// cl-p2p did not ask a peer: the pool is full.
     NotSent,
+    /// cl-p2p had no memory for the first chunk beside the other answers.
+    NoRoom,
     /// No connected peer is left to ask.
     NoPeer,
 }
@@ -238,6 +246,9 @@ pub enum RefuseWhy {
     Forged,
     /// This envelope never imports. Another one of the block can.
     NotThisOne,
+    /// The EL did not take this envelope. Another one of the block can import, and this one in a
+    /// later round.
+    NotNow,
     /// No verdict yet: the core queue is full, or the block's data is not available.
     Later,
 }
@@ -293,6 +304,8 @@ pub enum Disposition {
     Cut,
     /// Our limit. The attempt is not used.
     NotSent,
+    /// Our limit, at the first envelope of the answer. The attempt is not used.
+    NoRoom,
     /// No connected peer is left to ask.
     NoPeer,
     /// The peer was asked and did not answer.
@@ -303,7 +316,7 @@ pub enum Disposition {
 ///
 /// `Invalid` and an unspecified code are a peer fault. A share that does not fit and a deadline are
 /// [`Disposition::Cut`] after some envelopes. Before the first one, a share is
-/// [`Disposition::NotSent`], as is a full pool, and a deadline is a miss.
+/// [`Disposition::NoRoom`], and a deadline is a miss. A full pool is [`Disposition::NotSent`].
 #[must_use]
 pub fn disposition(code: i32, detail: &str) -> Disposition {
     let came = detail.contains("envelopes came");
@@ -314,7 +327,7 @@ pub fn disposition(code: i32, detail: &str) -> Disposition {
         return if came {
             Disposition::Cut
         } else {
-            Disposition::NotSent
+            Disposition::NoRoom
         };
     }
     if detail.contains("the peer sent error") {
@@ -337,6 +350,8 @@ pub fn disposition(code: i32, detail: &str) -> Disposition {
 enum State {
     /// A request, not before this time.
     Due(Option<Instant>),
+    /// The end of this other request, whose answer holds the room.
+    Room(u64),
     /// The answer of the request that is out.
     Asked,
     /// The core, not before this time.
@@ -360,6 +375,15 @@ struct Entry {
     holds: u32,
     /// The hashes of the envelopes that never import.
     refused: VecDeque<u64>,
+    /// The hashes of the envelopes that the EL did not take in this round. Each one uses an attempt.
+    not_now: Vec<u64>,
+}
+
+impl Entry {
+    /// `true` if an envelope did not import, in this round or for good.
+    fn has_refused(&self) -> bool {
+        !self.refused.is_empty() || !self.not_now.is_empty()
+    }
 }
 
 /// `first`, twice as long for each step after the first one, and at most `most`.
@@ -467,6 +491,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 tried: VecDeque::new(),
                 holds: 0,
                 refused: VecDeque::new(),
+                not_now: Vec::new(),
             },
         );
     }
@@ -549,9 +574,23 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     pub fn on_answer(&mut self, id: u64, answer: Answer, now: Instant) -> Option<Reject> {
         let place = self.flights.iter().position(|flight| flight.id == id)?;
         let flight = self.flights.remove(place);
+        self.make_due(flight.id);
         match answer {
             Answer::NotSent => {
                 self.release(&flight.roots, Some(now + self.limits.retry_every));
+                None
+            }
+            Answer::NoRoom => {
+                // With no other request, another caller of cl-p2p has the room.
+                let Some(other) = self.flights.first().map(|flight| flight.id) else {
+                    self.release(&flight.roots, Some(now + self.limits.retry_every));
+                    return None;
+                };
+                for root in &flight.roots {
+                    if let Some(entry) = self.pending.get_mut(root) {
+                        entry.state = State::Room(other);
+                    }
+                }
                 None
             }
             Answer::NoPeer => {
@@ -604,6 +643,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             .extract_if(.., |flight| now >= flight.until)
             .collect();
         for flight in over {
+            self.make_due(flight.id);
             self.fail(&flight.roots, None, now);
         }
     }
@@ -703,6 +743,9 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                     entry.refused.pop_front();
                 }
             }
+            if why == RefuseWhy::NotNow {
+                entry.not_now.push(self.hasher.hash_one(&item.ssz));
+            }
             if why == RefuseWhy::Forged {
                 self.rest(item.peer.as_deref(), now + PEER_REST);
             }
@@ -722,9 +765,10 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             Some(Outcome::InvalidEnvelope(BadEnvelope::Signature(_))) => {
                 self.refuse(item, RefuseWhy::Forged, now);
             }
-            Some(
-                Outcome::InvalidEnvelope(BadEnvelope::Contents(_)) | Outcome::EnvelopeNotTaken(_),
-            ) => self.refuse(item, RefuseWhy::NotThisOne, now),
+            Some(Outcome::InvalidEnvelope(BadEnvelope::Contents(_))) => {
+                self.refuse(item, RefuseWhy::NotThisOne, now);
+            }
+            Some(Outcome::EnvelopeNotTaken(_)) => self.refuse(item, RefuseWhy::NotNow, now),
             _ => self.refuse(item, RefuseWhy::Later, now),
         }
     }
@@ -735,7 +779,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let waits = self.pending.values().filter_map(|entry| match entry.state {
             State::Due(at) => at,
             State::Held(_, at) => Some(at),
-            State::Asked | State::Out => None,
+            State::Room(_) | State::Asked | State::Out => None,
         });
         let flights = self.flights.iter().map(|flight| flight.until);
         waits.filter(|at| *at > now).chain(flights).min()
@@ -796,7 +840,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     }
 
     /// Keeps `chunk` for the core when it is the envelope of a root in `asked` that is not in `came`.
-    /// `false` if it is one that never imports.
+    /// `false` if it is one that never imports, or that the EL did not take in this round.
     fn keep(
         &mut self,
         asked: &[Root],
@@ -825,9 +869,11 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             return Err(Reject::Undecoded);
         }
         came.insert(root);
-        let refused = &entry.refused;
-        if !refused.is_empty() && refused.contains(&self.hasher.hash_one(&chunk.ssz)) {
-            return Ok(false);
+        if entry.has_refused() {
+            let hash = self.hasher.hash_one(&chunk.ssz);
+            if entry.refused.contains(&hash) || entry.not_now.contains(&hash) {
+                return Ok(false);
+            }
         }
         let item = ReadyEnvelope {
             root,
@@ -899,6 +945,15 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         }
     }
 
+    /// The request `id` is over, so the roots that wait for its room can go out again.
+    fn make_due(&mut self, id: u64) {
+        for entry in self.pending.values_mut() {
+            if matches!(entry.state, State::Room(other) if other == id) {
+                entry.state = State::Due(None);
+            }
+        }
+    }
+
     /// `true` when the bytes that wait for the core are within the limit. The envelopes that the core
     /// gave back most often make room.
     fn make_room(&mut self, now: Instant) -> bool {
@@ -935,9 +990,10 @@ fn end_round(entry: &mut Entry, now: Instant) {
     entry.attempts = 0;
     entry.rounds = entry.rounds.saturating_add(1);
     let mut wait = wait(ROUND_WAIT, MAX_ROUND_WAIT, entry.rounds);
-    if !entry.refused.is_empty() {
+    if entry.has_refused() {
         wait = REFUSED_ROUND_WAIT;
     }
+    entry.not_now.clear();
     entry.state = State::Due(Some(now + wait));
 }
 
@@ -1052,6 +1108,7 @@ fn ended(
     }
     match disposition(code, detail) {
         Disposition::NotSent => Answer::NotSent,
+        Disposition::NoRoom => Answer::NoRoom,
         Disposition::NoPeer => Answer::NoPeer,
         Disposition::Fault => chunks(AnswerEnd::Fault),
         Disposition::Partial => chunks(AnswerEnd::Short),
@@ -1167,7 +1224,7 @@ mod tests {
                 ErrorCode::ResourceUnavailable as i32,
                 "an envelope response of 10 bytes does not fit a share of 4"
             ),
-            Disposition::NotSent
+            Disposition::NoRoom
         );
         assert_eq!(
             disposition(

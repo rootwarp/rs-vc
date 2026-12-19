@@ -6,6 +6,7 @@ use cl_chain::da::fetch::{
     until_payload_due, BadColumn, ColumnFetch, CommittedBlock, FetchLimits, FetchResult, Fetcher,
     GossipColumn, Inputs,
 };
+use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::P2pColumns;
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
 use cl_chain_columns::{Column, ColumnWriter};
@@ -404,6 +405,13 @@ impl Node {
         asked.iter().map(|asked| asked.peer.clone()).collect()
     }
 
+    /// When a peer was asked for columns of block `n`.
+    fn asks(&self, n: u8) -> Vec<Instant> {
+        let asked = self.asked.lock().unwrap();
+        let of = asked.iter().filter(|asked| asked.root == root(n).to_vec());
+        of.map(|asked| asked.at).collect()
+    }
+
     fn columns_asked(&self) -> Vec<Vec<ColumnIndex>> {
         let asked = self.asked.lock().unwrap();
         asked.iter().map(|asked| asked.columns.clone()).collect()
@@ -503,14 +511,12 @@ async fn a_block_that_another_one_needs_starts_a_round() {
     node.fetch.committed(block(1));
     tokio::time::sleep(Duration::from_secs(180)).await;
     let before = node.asked.lock().unwrap().len();
-    for n in [1, 9] {
-        node.fetch.needed(root(n));
-    }
+    node.fetch.needed(block(1));
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(node.asked.lock().unwrap().len(), before + 1);
     // Told again and again, it waits between the rounds.
     for _ in 0..80 {
-        node.fetch.needed(root(1));
+        node.fetch.needed(block(1));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let more = node.asked.lock().unwrap().len() - before;
@@ -544,6 +550,112 @@ async fn a_new_block_goes_before_the_later_rounds_of_others() {
             .count();
         assert!(asked >= 1, "block {n} never had a round");
     }
+}
+
+/// The round of a block that another one needs keeps its place for a new block, and another later round
+/// makes room. Without that the older block 1 does.
+#[tokio::test(start_paused = true)]
+async fn a_needed_block_keeps_its_place() {
+    let limits = FetchLimits {
+        max_jobs: 2,
+        ..FetchLimits::default()
+    };
+    let node = Node::with(vec![("a", Act::Silent)], limits, &[]).await;
+    for n in [1, 2] {
+        node.fetch.committed(block(n));
+    }
+    // The second round of both runs until 30 s.
+    tokio::time::sleep(Duration::from_secs(22)).await;
+    assert_eq!((node.asks(1).len(), node.asks(2).len()), (2, 2));
+    node.fetch.needed(block(1));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    node.fetch.committed(block(20));
+    // Block 2 gets the place of block 1, whose next round is 2 s after its end.
+    tokio::time::sleep(Duration::from_millis(9_500)).await;
+    assert_eq!((node.asks(1).len(), node.asks(2).len()), (2, 3));
+    assert_eq!(node.asks(20).len(), 1);
+}
+
+/// A later round of a needed block makes room for a new block if no other job can.
+#[tokio::test(start_paused = true)]
+async fn a_needed_block_makes_room_if_no_other_job_can() {
+    let limits = FetchLimits {
+        max_jobs: 2,
+        ..FetchLimits::default()
+    };
+    let node = Node::with(vec![("a", Act::Silent)], limits, &[]).await;
+    node.fetch.committed(block(1));
+    // Block 1 is in its second round, and block 3 in its first one.
+    tokio::time::sleep(Duration::from_secs(22)).await;
+    assert_eq!(node.asks(1).len(), 2);
+    node.fetch.needed(block(1));
+    node.fetch.committed(block(3));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    node.fetch.committed(block(20));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let results = node.fetch.results();
+    let results = results.borrow();
+    let gave_up = [1, 3, 20].map(|n| results.get(&root(n)) == Some(&FetchResult::GaveUp));
+    assert_eq!(gave_up, [true, false, false], "block 20 has a place");
+}
+
+/// A round that lost its place to the head does not count for the next wait.
+#[tokio::test(start_paused = true)]
+async fn a_round_that_lost_its_place_does_not_count() {
+    let limits = FetchLimits {
+        max_jobs: 1,
+        ..FetchLimits::default()
+    };
+    let node = Node::with(vec![("a", Act::Silent)], limits, &[]).await;
+    node.fetch.committed(block(1));
+    // In its second round.
+    tokio::time::sleep(Duration::from_secs(22)).await;
+    assert_eq!(node.asks(1).len(), 2);
+    *node.peers.lock().unwrap() = vec![("a", has(CUSTODY))];
+    node.head.send_replace(Some(root(2)));
+    node.fetch.committed(block(2));
+    node.completes(2).await;
+    *node.peers.lock().unwrap() = vec![("a", has([]))];
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let asks = node.asks(1);
+    let waits = asks[2..].windows(2).map(|w| (w[1] - w[0]).as_secs());
+    assert_eq!(waits.take(3).collect::<Vec<_>>(), [2, 4, 8]);
+}
+
+/// A full table keeps a complete block until its payload is verified. A block that it dropped comes
+/// back when another one needs it, with its stored columns. The head stays.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_block_comes_back_when_it_is_needed() {
+    let limits = FetchLimits {
+        max_blocks: 3,
+        ..FetchLimits::default()
+    };
+    let node = Node::with(vec![("a", has(CUSTODY))], limits, &[]).await;
+    let known = || {
+        let statuses = node.fetch.statuses();
+        let statuses = statuses.borrow();
+        let known = (1..=5).filter(|n| statuses.get(&root(*n)) == Some(&DaStatus::Available));
+        known.collect::<Vec<u8>>()
+    };
+    for n in 1..=3 {
+        node.fetch.committed(block(n));
+        node.completes(n).await;
+    }
+    node.fetch.verified(root(2));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    node.fetch.committed(block(4));
+    node.completes(4).await;
+    assert_eq!(known(), [1, 3, 4], "the payload of block 2 is verified");
+    node.head.send_replace(Some(root(3)));
+    node.fetch.committed(block(5));
+    node.completes(5).await;
+    assert_eq!(known(), [3, 4, 5], "then the oldest one");
+
+    let asked = node.peers().len();
+    node.fetch.needed(block(1));
+    node.completes(1).await;
+    assert_eq!(known(), [1, 3, 5], "the head is older than block 4");
+    assert_eq!(node.peers().len(), asked, "its columns are stored");
 }
 
 /// An answer with a column that was missing uses no attempt: six peers with one or two each are one

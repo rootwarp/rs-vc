@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cl_chain::core::Head;
+use cl_chain::core::{Head, Outcome};
 use cl_chain::da::fetch::{
     ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs, ROUND_WAIT,
 };
@@ -33,7 +33,9 @@ use consensus_types::gloas::{
 };
 use consensus_types::primitives::{Address, Bytes32, ColumnIndex, Hash32, Root, Slot, U256};
 use consensus_types::{ForkName, Minimal};
-use el::{commit_all, hash, root, sealed, Block, El, State, ENGINE_TIMEOUT};
+use el::{
+    block_item, commit_all, full_child, hash, root, sealed, step, Block, El, State, ENGINE_TIMEOUT,
+};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{PayloadType, Verdict as Wire};
 use ethswarm_proto::p2p::network_service_server::NetworkServiceServer;
@@ -398,6 +400,47 @@ async fn parked_envelope() -> Scene {
         dispatch,
         writer,
         _dir: dir,
+    }
+}
+
+/// The core tells the fetch of a block that it does not know: the new head, and the parent whose
+/// payload a block needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_core_tells_the_fetch_of_the_head_and_of_a_needed_parent() {
+    for is_head in [true, false] {
+        let f = fixture();
+        let (block, post) = blob_block(&f, 0xb2, 1);
+        let child = full_child(&f, &block, &post, 0xb3).0;
+        let block_root = root(&block);
+        let Fixture {
+            core,
+            config,
+            anchor,
+            ..
+        } = f;
+        let genesis_ms = u128::from(core.state(&anchor.block_root).unwrap().genesis_time) * 1000;
+        let slot_ms = u128::from(config.slot_duration_ms());
+        let core = core.with_clock(clock_at(genesis_ms + 2 * slot_ms));
+        let peers = Peers::withhold(block_root, block.message.slot, &["a", "b", "c"]);
+        let (fetch, _dir) = open_fetch(peers);
+        let verify = FakeVerify::new(Answer::Valid);
+        let known = || fetch.statuses().borrow().contains_key(&block_root);
+        if is_head {
+            let core = core.with_column_fetch(fetch.clone());
+            let core = commit_all(core, &[&block], &verify).await;
+            assert_eq!(core.head().block_root, block_root);
+        } else {
+            let core = commit_all(core, &[&block], &verify).await;
+            let core = core.with_column_fetch(fetch.clone());
+            assert!(!known(), "the head does not change");
+            let (outcome, _) = step(core, block_item(&child), &verify).await;
+            let needs = Outcome::ParentPayloadUnverified {
+                parent_root: block_root,
+                parent_slot: 1,
+            };
+            assert_eq!(outcome, needs);
+        }
+        until_status(&fetch, block_root, DaStatus::Unavailable).await;
     }
 }
 

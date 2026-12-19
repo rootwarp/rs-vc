@@ -12,7 +12,7 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{queue, ChainCore, Head, Outcome, MAX_PARKED_AGE_SLOTS};
+use cl_chain::core::{queue, BadEnvelope, ChainCore, Head, Outcome, MAX_PARKED_AGE_SLOTS};
 use cl_chain::engine::client::{
     EngineSeq, NewPayload, NewPayloadClient, NewPayloadFuture, NewPayloadMetrics,
 };
@@ -232,8 +232,8 @@ async fn a_block_whose_own_bid_names_an_invalid_payload_commits_and_stays_empty(
 }
 
 /// SYNCING imports the payload optimistically: the table permits it. The same answer for a
-/// payload whose execution parent the EL has found INVALID since is refused by the table: IGNORE,
-/// and the payload is not verified.
+/// payload whose execution parent the EL has found INVALID since is refused by the table: REJECT, as
+/// no envelope of that block is valid, and the payload is not verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_syncing_answer_is_optimistic_and_not_permitted_on_an_invalid_parent() {
     let el = El::start().await;
@@ -276,7 +276,7 @@ async fn a_syncing_answer_is_optimistic_and_not_permitted_on_an_invalid_parent()
     let before = observe(&core, &roots);
     let (outcome, core) = step(core, envelope(&config, &c, &c_post), &verify).await;
     assert!(
-        matches!(outcome, Outcome::EnvelopeNotTaken(_)),
+        matches!(outcome, Outcome::InvalidEnvelope(BadEnvelope::Payload(_))),
         "{outcome:?}"
     );
     assert_eq!(el.new_payloads(), vec![hash(0x51), hash(0x51), hash(0x52)]);

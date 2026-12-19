@@ -455,42 +455,96 @@ fn other_chunk(root: Root) -> GotEnvelope {
     }
 }
 
-/// An envelope that never imports goes to the core once, whoever sends it, and its peers have no
-/// fault. Another one of the block still goes there. The rounds are minutes apart.
+/// An envelope that did not import does not go to the core again in the same round, whoever sends it,
+/// and its peers have no fault. Another one of the block still goes there. The rounds are minutes
+/// apart. In the next one the same envelope goes to the core only if it was the EL that did not take
+/// it: that can change.
 #[tokio::test]
-async fn an_envelope_that_never_imports_goes_to_the_core_once() {
-    let outcomes = [
-        Outcome::InvalidEnvelope(BadEnvelope::Contents("gas limit".into())),
-        Outcome::EnvelopeNotTaken("params".into()),
-    ];
-    for outcome in outcomes {
+async fn an_envelope_that_did_not_import_goes_to_the_core_once_in_a_round() {
+    let contents = Outcome::InvalidEnvelope(BadEnvelope::Contents("gas limit".into()));
+    let not_taken = Outcome::EnvelopeNotTaken("params".into());
+    for (outcome, again) in [(contents, false), (not_taken, true)] {
         let mut fetch = fetch();
         let mut now = Instant::now();
-        let item = fetched(&mut fetch, root(1), now);
-        fetch.settle(item, Some(&outcome), now);
-        // The answer that cl-p2p cut uses an attempt of this root too.
-        for (peer, end) in [("q", AnswerEnd::Cut), ("r", AnswerEnd::Short)] {
-            assert!(fetch.next_query(now).is_some(), "{peer}");
+        let mut item = Some(fetched(&mut fetch, root(1), now));
+        for _ in 0..3 {
+            if let Some(item) = item {
+                fetch.settle(item, Some(&outcome), now);
+            }
+            // The answer that cl-p2p cut uses an attempt of this root too.
+            while let Some(query) = fetch.next_query(now) {
+                let n = query.exclude.len();
+                let end = [AnswerEnd::Cut, AnswerEnd::Short][n % 2];
+                let same = vec![chunk(root(1), BLOCK_DIGEST)];
+                let sent = ended(same, &format!("q{}", query.id), end);
+                assert_eq!(answer(&mut fetch, sent, now), None);
+                assert!(fetch.hooked_next_ready(now).is_none(), "{outcome:?}");
+            }
+            assert_eq!(fetch.next_wake(now), Some(now + REFUSED_ROUND_WAIT));
+            now += REFUSED_ROUND_WAIT;
+            assert!(fetch.next_query(now).is_some(), "the next round");
             let same = vec![chunk(root(1), BLOCK_DIGEST)];
-            assert_eq!(answer(&mut fetch, ended(same, peer, end), now), None);
-            assert!(fetch.hooked_next_ready(now).is_none(), "{peer}");
+            assert_eq!(answer(&mut fetch, chunks(same, "r"), now), None);
+            item = fetch.hooked_next_ready(now);
+            assert_eq!(item.is_some(), again, "{outcome:?}");
         }
-        assert_eq!(fetch.next_wake(now), Some(now + REFUSED_ROUND_WAIT));
-        now += REFUSED_ROUND_WAIT;
-        fetch.enqueue(root(2), BLOCK_SLOT);
-        let query = fetch.next_query(now).expect("the next round");
-        assert_eq!(query.exclude, Vec::<String>::new(), "a root with no round");
-        answer(&mut fetch, Answer::NotSent, now);
         fetch.on_finalized(BLOCK_SLOT);
         assert!(fetch.is_empty());
+
+        let mut fetch = self::fetch();
+        let item = fetched(&mut fetch, root(1), now);
+        fetch.settle(item, Some(&outcome), now);
+        assert_eq!(fetch.next_query(now).expect("another peer").exclude, ["p"]);
+        answer(&mut fetch, chunks(vec![other_chunk(root(1))], "q"), now);
+        assert!(fetch.hooked_next_ready(now).is_some(), "the other one");
     }
-    let mut fetch = fetch();
-    let now = Instant::now();
-    let item = fetched(&mut fetch, root(1), now);
-    fetch.settle(item, Some(&Outcome::EnvelopeNotTaken("params".into())), now);
-    assert_eq!(fetch.next_query(now).expect("another peer").exclude, ["p"]);
-    answer(&mut fetch, chunks(vec![other_chunk(root(1))], "q"), now);
-    assert!(fetch.hooked_next_ready(now).is_some(), "the other one");
+}
+
+/// An envelope that has no room beside the answer of the other request waits until that request
+/// ends, and not for one that started later. It uses no attempt.
+#[tokio::test]
+async fn an_envelope_without_room_waits_for_the_end_of_the_other_request() {
+    let mut fetch = limited(Limits {
+        max_roots: 1,
+        ..Limits::default()
+    });
+    for byte in 1..=3 {
+        fetch.enqueue(root(byte), BLOCK_SLOT);
+    }
+    let start = Instant::now();
+    let first = fetch.next_query(start).expect("the first root").id;
+    for byte in [2, 3] {
+        let query = fetch.next_query(start).expect("a root");
+        assert_eq!(query.roots, [root(byte)]);
+        assert_eq!(fetch.on_answer(query.id, Answer::NoRoom, start), None);
+    }
+    let now = start + 10 * RETRY_EVERY;
+    assert!(fetch.next_query(now).is_none(), "both wait");
+    assert_eq!(fetch.next_wake(now), Some(start + REQUEST_TIME));
+
+    // The other request ends: with an answer, or at its time.
+    let mut now = now;
+    fetch.on_answer(first, missed("p"), now);
+    let second = fetch.next_query(now).expect("the second root");
+    assert_eq!(
+        (&second.roots[..], second.exclude.len()),
+        (&[root(2)][..], 0)
+    );
+    let third = fetch.next_query(now).expect("the third root");
+    assert_eq!(third.roots, [root(3)]);
+    fetch.on_answer(third.id, Answer::NoRoom, now);
+    now += REQUEST_TIME;
+    fetch.on_time(now);
+    let again = fetch.next_query(now).expect("the third root");
+    assert_eq!((&again.roots[..], again.exclude.len()), (&[root(3)][..], 0));
+
+    // With no other request it is tried again after a short wait.
+    let mut fetch = self::fetch();
+    fetch.enqueue(root(1), BLOCK_SLOT);
+    assert!(fetch.next_query(now).is_some(), "a request");
+    answer(&mut fetch, Answer::NoRoom, now);
+    assert_eq!(fetch.next_wake(now), Some(now + RETRY_EVERY));
+    assert!(fetch.next_query(now + RETRY_EVERY).is_some(), "again");
 }
 
 /// The EL called the payload of the bid INVALID, so no envelope of the block has a use.
@@ -696,7 +750,7 @@ async fn queue_bounded() {
     assert_eq!((fetch.len(), fetch.abandoned()), (3, 2));
 }
 
-/// The envelope pool, or a share that does not fit, is our limit. The attempt stays.
+/// The envelope pool is our limit. The attempt stays.
 #[tokio::test]
 async fn our_limit_keeps_the_attempt() {
     let mut fetch = fetch();

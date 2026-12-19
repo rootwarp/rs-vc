@@ -76,8 +76,20 @@
 //! without a place has the result `GaveUp` and tries again after its wait, and so does one that
 //! lost its place.
 //!
-//! The table of blocks has [`FetchLimits::max_blocks`] records. A new block takes the record of the
-//! oldest block that is complete or final, and only then that of the oldest one between rounds.
+//! The head keeps its place. The job of a block that another one needs loses its place only if no
+//! other job can. This holds for one round. A round that lost its place does not count: the next
+//! wait is not longer for it.
+//!
+//! The table of blocks has [`FetchLimits::max_blocks`] records. A new block takes the record of a
+//! block without a job, in this order, and of each the oldest one:
+//!
+//! 1. a complete block whose payload is verified ([`ColumnFetch::verified`]), or a final one;
+//! 2. any other block: one between rounds, and a complete one, whose status its envelope still needs;
+//! 3. the head, and a block that another one needs.
+//!
+//! A block that lost its record is not lost. The core tells the fetcher the block itself when it is
+//! the new head or when another block needs it, from its fork choice store, and the fetcher adds it
+//! again. The columns that are stored count at once.
 //!
 //! # Finality and restart
 //!
@@ -128,6 +140,8 @@
 //!
 //! # What calls it
 //!
+//! The core ([`ChainCore::with_column_fetch`](crate::core::ChainCore::with_column_fetch)) tells it of
+//! each new head, of each block that another one needs, and of each verified payload.
 //! [`ImportServer::with_column_fetch`](crate::import::service::ImportServer::with_column_fetch)
 //! tells it of each imported block: `ImportBatch` is the only way a block reaches the core today.
 //! Gossip of a data column calls [`ColumnFetch::gossip`]. A column that still names its publisher
@@ -138,7 +152,7 @@ use crate::da::source::{ColumnSource, Fetched};
 use crate::persist::budget::Branch;
 use crate::verify::client::{KzgOutcome, KzgVerifier};
 use cl_chain_columns::{BlockLink, Column, ColumnWriter, Error as StoreError};
-use consensus_types::gloas::{DataColumnSidecar, SignedBeaconBlock};
+use consensus_types::gloas::{BeaconBlock, DataColumnSidecar, SignedBeaconBlock};
 use consensus_types::primitives::{ColumnIndex, KZGCommitment, Root, Slot};
 use consensus_types::EthSpec;
 use ethswarm_proto::common::Verdict;
@@ -456,12 +470,17 @@ impl CommittedBlock {
     /// The block `block`, whose root is `root`.
     #[must_use]
     pub fn new<E: EthSpec>(root: Root, block: &SignedBeaconBlock<E>) -> Self {
-        let message = &block.message;
-        let bid = &message.body.signed_execution_payload_bid.message;
+        Self::of(root, &block.message)
+    }
+
+    /// The block `block` of the fork choice store, whose root is `root`.
+    #[must_use]
+    pub fn of<E: EthSpec>(root: Root, block: &BeaconBlock<E>) -> Self {
+        let bid = &block.body.signed_execution_payload_bid.message;
         Self {
             root,
-            parent: message.parent_root,
-            slot: message.slot,
+            parent: block.parent_root,
+            slot: block.slot,
             commitments: bid.blob_kzg_commitments.iter().copied().collect(),
         }
     }
@@ -502,12 +521,21 @@ fn early_bytes(early: &VecDeque<EarlyColumn>) -> usize {
         .fold(0, |sum, entry| sum.saturating_add(entry.column.ssz.len()))
 }
 
+/// What the core tells of a block, apart from its import.
+#[derive(Debug)]
+enum Told {
+    /// Another block builds on its payload.
+    Needed(CommittedBlock),
+    /// Its payload is verified.
+    Verified(Root),
+}
+
 /// The fetcher, for the rest of cl-chain. The fetcher ends with the last clone.
 #[derive(Debug, Clone)]
 pub struct ColumnFetch {
     blocks: mpsc::Sender<CommittedBlock>,
     columns: mpsc::Sender<GossipColumn>,
-    needed: mpsc::Sender<Root>,
+    told: mpsc::Sender<Told>,
     results: watch::Receiver<FetchResults>,
     statuses: watch::Receiver<DaStatuses>,
     retained: Arc<AtomicUsize>,
@@ -528,11 +556,18 @@ impl ColumnFetch {
         }
     }
 
-    /// A block builds on the payload of `root`, so its columns do not wait for the whole time
-    /// between rounds. Changes nothing for a block that is not known or that misses no column.
-    /// Never waits: past the queue it is dropped.
-    pub fn needed(&self, root: Root) {
-        let _ = self.needed.try_send(root);
+    /// Another block builds on the payload of `block`, so its columns do not wait for the whole time
+    /// between rounds, and its next round keeps its place. A block that the fetcher does not know is
+    /// added. Changes nothing for one that misses no column. Never waits: past the queue it is
+    /// dropped.
+    pub fn needed(&self, block: CommittedBlock) {
+        let _ = self.told.try_send(Told::Needed(block));
+    }
+
+    /// The payload of block `root` is verified, so nothing waits for the status of the block. Never
+    /// waits: past the queue it is dropped, and the block only keeps its record for longer.
+    pub fn verified(&self, root: Root) {
+        let _ = self.told.try_send(Told::Verified(root));
     }
 
     /// Gossip brought `column`. [`GossipColumn::source`] `None` means the checks already passed.
@@ -696,6 +731,10 @@ struct Block {
     job: Option<ColumnJob>,
     /// No job starts again: the block is complete, final or pruned.
     closed: bool,
+    /// Its payload is verified.
+    verified: bool,
+    /// Another block needs its payload, until the end of the next whole round.
+    needed: bool,
     /// When the payload is due, from which time peers have the columns.
     due: Instant,
     /// Rounds that ended without each column.
@@ -712,6 +751,7 @@ impl Block {
     /// No later round.
     fn close(&mut self) {
         self.closed = true;
+        self.needed = false;
         self.again = None;
         self.tried.clear();
     }
@@ -829,7 +869,7 @@ where
     pub fn spawn(self) -> ColumnFetch {
         let (blocks, blocks_rx) = mpsc::channel(QUEUE);
         let (columns, columns_rx) = mpsc::channel(QUEUE);
-        let (needed, needed_rx) = mpsc::channel(QUEUE);
+        let (told, told_rx) = mpsc::channel(QUEUE);
         let results = self.results.subscribe();
         let statuses = self.statuses.subscribe();
         let retained = Arc::clone(&self.retained);
@@ -837,11 +877,11 @@ where
         let gave_up = self.gave_up.clone();
         #[cfg(test)]
         let writes = Arc::clone(&self.writes);
-        ipc::spawn_in_span(self.run(blocks_rx, columns_rx, needed_rx));
+        ipc::spawn_in_span(self.run(blocks_rx, columns_rx, told_rx));
         ColumnFetch {
             blocks,
             columns,
-            needed,
+            told,
             results,
             statuses,
             retained,
@@ -856,7 +896,7 @@ where
         mut self,
         mut blocks: mpsc::Receiver<CommittedBlock>,
         mut columns: mpsc::Receiver<GossipColumn>,
-        mut needed: mpsc::Receiver<Root>,
+        mut told: mpsc::Receiver<Told>,
     ) {
         loop {
             let timer = tokio::time::sleep_until(self.next_due());
@@ -879,7 +919,14 @@ where
                 }
                 Ok(()) = self.inputs.sampling.changed() => self.on_sampling(),
                 Some(column) = columns.recv(), if self.gossip_room() => self.on_gossip(column),
-                Some(root) = needed.recv() => self.hasten(root, NEEDED_WAIT),
+                Some(item) = told.recv() => match item {
+                    Told::Needed(block) => self.on_needed(block),
+                    Told::Verified(root) => {
+                        if let Some(block) = self.blocks.get_mut(&root) {
+                            block.verified = true;
+                        }
+                    }
+                },
                 Ok(()) = self.inputs.head.changed() => self.on_head(),
                 Ok(()) = self.inputs.finalized.changed() => self.on_finalized(),
                 () = timer => self.on_timer(),
@@ -1075,6 +1122,8 @@ where
                 have: Have(Arc::new(Mutex::new(have))),
                 job: None,
                 closed: no_blobs || finalized,
+                verified: false,
+                needed: false,
                 due,
                 rounds: 0,
                 ended: None,
@@ -1096,14 +1145,30 @@ where
         self.drain_early();
     }
 
-    /// Forgets a block without a job once [`FetchLimits::max_blocks`] are known: the oldest closed
-    /// one, or else the oldest one.
+    /// Another block needs the payload of `block`, which the table can have dropped.
+    fn on_needed(&mut self, block: CommittedBlock) {
+        let root = block.root;
+        self.on_committed(block);
+        if let Some(block) = self.blocks.get_mut(&root).filter(|block| !block.closed) {
+            block.needed = true;
+            self.hasten(root, NEEDED_WAIT);
+        }
+    }
+
+    /// Forgets a block without a job once [`FetchLimits::max_blocks`] are known (see the module docs,
+    /// "A full table").
     fn make_room(&mut self) {
         if self.blocks.len() < self.limits.max_blocks {
             return;
         }
+        let head = *self.inputs.head.borrow();
+        let finalized = *self.inputs.finalized.borrow();
         let idle = self.blocks.iter().filter(|(_, block)| block.job.is_none());
-        let oldest = idle.min_by_key(|(_, block)| (!block.closed, block.slot));
+        let oldest = idle.min_by_key(|(root, block)| {
+            let keep = block.needed || head == Some(**root);
+            let done = block.closed && (block.verified || block.slot <= finalized);
+            (keep, !done, block.slot)
+        });
         if let Some(oldest) = oldest.map(|(root, _)| *root) {
             self.blocks.remove(&oldest);
             self.publish(oldest, None);
@@ -1118,9 +1183,10 @@ where
         let own = self.blocks.get(&root)?.rounds;
         let jobs = self.blocks.iter().filter(|(_, block)| block.job.is_some());
         let others = jobs.filter(|(other, _)| Some(**other) != head);
-        let (victim, block) =
-            others.max_by_key(|(_, block)| (block.rounds, Reverse(block.slot)))?;
-        (head == Some(root) || block.rounds > own).then_some(*victim)
+        let open = others.filter(|(_, block)| head == Some(root) || block.rounds > own);
+        let victim =
+            open.max_by_key(|(_, block)| (!block.needed, block.rounds, Reverse(block.slot)));
+        victim.map(|(victim, _)| *victim)
     }
 
     /// Starts the next round of `root`, or the first one, if it has a place.
@@ -1135,7 +1201,7 @@ where
                 self.gave_up(root);
                 return;
             };
-            self.finish(victim, FetchResult::GaveUp);
+            self.cut(victim);
         }
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
@@ -1176,6 +1242,15 @@ where
         }
     }
 
+    /// Takes the place of the job of `root`. Its round does not count.
+    fn cut(&mut self, root: Root) {
+        if let Some(block) = self.blocks.get_mut(&root) {
+            Self::end_job(block, &mut self.late);
+            block.again = Some(Instant::now() + round_wait(block.rounds));
+            self.gave_up(root);
+        }
+    }
+
     /// Ends the job of `root` with `result`. After [`FetchResult::GaveUp`] the block waits for its
     /// next round.
     fn finish(&mut self, root: Root, result: FetchResult) {
@@ -1190,6 +1265,7 @@ where
                 }
                 FetchResult::GaveUp => {
                     let now = Instant::now();
+                    block.needed = false;
                     block.rounds = block.rounds.saturating_add(1);
                     block.ended = Some(now);
                     block.again = Some(now + round_wait(block.rounds));

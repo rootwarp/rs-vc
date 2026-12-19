@@ -213,6 +213,23 @@ impl Live {
             .expect("gossip must answer")
     }
 
+    /// The gossip verdict on `block`.
+    async fn judge_block(&self, block: &Block) -> (Wire, String) {
+        let message = pb::GossipMessage {
+            topic: pb::Topic::BeaconBlock as i32,
+            payload: Some(ethswarm_proto::common::Envelope {
+                slot: block.message.slot,
+                payload_type: PayloadType::SignedBeaconBlock as i32,
+                ssz: block.as_ssz_bytes(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        within_wall(self.dispatch.verdict(message), WALL_LIMIT)
+            .await
+            .expect("gossip must answer")
+    }
+
     /// Gossip accepts the envelope of `block`.
     async fn accept(&self, (block, post): &(Block, State)) {
         let (wire, why) = self.judge(&envelope_of(block, post, &self.config)).await;
@@ -956,6 +973,39 @@ async fn the_hook_gets_the_parent_whose_payload_a_block_needs() {
             vec![(root(&parent.0), 1)]
         };
         assert_eq!(lost.told(), want, "kept: {kept}");
+        live.stop().await;
+    }
+}
+
+/// So does a block of gossip, which is IGNORE and is not imported. A block whose signature is not valid
+/// tells the hook nothing.
+#[tokio::test(start_paused = true)]
+async fn the_hook_gets_the_parent_whose_payload_a_gossip_block_needs() {
+    let cases = [
+        (0xb4, Answer::Valid, Wire::Ignore),
+        (0xb6, Answer::Invalid, Wire::Reject),
+    ];
+    for (n, signature, want) in cases {
+        let f = fixture();
+        let parent = payload_block(&f, n, 1);
+        let child = full_child(&f, &parent.0, &parent.1, n + 1).0;
+        let lost = Lost::default();
+        let hook = lost.hook();
+        let live = Live::start_verified(f, &[&parent.0], EARLY, vec![signature], |core| {
+            core.with_lost_envelopes(hook)
+        })
+        .await;
+        live.advance(SLOT).await;
+        for _ in 0..2 {
+            let (wire, why) = live.judge_block(&child).await;
+            assert_eq!(wire, want, "{why}");
+            live.settle().await;
+        }
+        let told = match want {
+            Wire::Ignore => vec![(root(&parent.0), 1)],
+            _ => vec![],
+        };
+        assert_eq!(lost.told(), told, "{want:?}");
         live.stop().await;
     }
 }

@@ -295,9 +295,9 @@
 //!   verdict is refused here;
 //! - the core records the verdict in its [`ExecutionStatuses`], the only writer of it. If the EL
 //!   has now contradicted itself, the envelope is IGNORE. Else only the table's permit
-//!   ([`ExecutionStatuses::permits_payload_import`]) imports it: INVALID is REJECT, and another
-//!   refusal or no verdict is IGNORE. An INVALID makes the verified payloads it reaches leave the
-//!   store (see [A later INVALID](#fork-choice));
+//!   ([`ExecutionStatuses::permits_payload_import`]) imports it: INVALID is REJECT, of this payload
+//!   or of the one it builds on, and no verdict is IGNORE. An INVALID makes the verified payloads it
+//!   reaches leave the store (see [A later INVALID](#fork-choice));
 //! - the store no longer holds the block (a prune at finality dropped it), or the block is not
 //!   on the finalized chain: IGNORE, and the store gets no payload (`insert_verified_payload`).
 //!   The verdict stays recorded.
@@ -419,8 +419,10 @@
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
 //! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. The turn that accepts a
 //! block starts its import ([`crate::gossip::imports`]), which is an item of the import queue from
-//! [`Source::Peer`]. An execution payload envelope is imported too: after a VALID signature the core
-//! parks it, or queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or
+//! [`Source::Peer`]. A block with a valid signature on a FULL parent whose payload is not verified is
+//! IGNORE, and the envelope and the columns of that parent are asked for by root, as after an import
+//! ([`ChainCore::with_lost_envelopes`]). An execution payload envelope is imported too: after a VALID
+//! signature the core parks it, or queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or
 //! the EL. A park that refuses the envelope (the proposer already holds its share) is IGNORE and `Seen`
 //! does not change, so a later copy can be accepted. Its signature is checked first, unless the hook
 //! of [`ChainCore::with_lost_envelopes`] already has the block. At a global cap a parked envelope
@@ -440,7 +442,8 @@ use super::seen::Refused;
 use super::shares::{Place, Shares};
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
 use super::votes::{slash_in_block, Votes};
-use crate::da::fetch::{ColumnFetch, DaStatuses};
+use crate::da::fetch::{ColumnFetch, CommittedBlock, DaStatuses};
+use crate::da::sampling::DaStatus;
 use crate::engine::client::{
     new_payload_send_by, FcuOutcome, NewPayload, MAX_UNREAD_INVALID, NEW_PAYLOAD_CALL_TIMEOUT,
 };
@@ -481,8 +484,8 @@ use fork_choice::{
     ForkChoiceNode, PayloadImport, StateProvider, Store,
 };
 use gossip_validation::{
-    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, Seen, SeenKey,
-    Verdict,
+    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, IgnoreReason, Seen,
+    SeenKey, Verdict,
 };
 use network_config::ChainConfig;
 use prometheus_client::registry::Registry;
@@ -608,9 +611,9 @@ pub enum Outcome {
     /// A proven invalid envelope (REJECT): a failed check of `verify_execution_payload_envelope`,
     /// or an EL verdict of INVALID. Nothing is verified.
     InvalidEnvelope(BadEnvelope),
-    /// No proof (IGNORE): this envelope does not import, and the same one gets the same answer
-    /// later. The EL does not take it ([`Reason::is_permanent`]), or the payload that it builds on is
-    /// INVALID. Why, for the log.
+    /// No proof (IGNORE): the EL does not take this envelope ([`Reason::is_permanent`]). The same one
+    /// gets the same answer until the EL changes, as after an update of its version or its
+    /// configuration. Why, for the log.
     EnvelopeNotTaken(String),
     /// No verdict (IGNORE): the core never committed the parent of the block, or the block of the
     /// envelope. The item can come again after that block.
@@ -641,7 +644,8 @@ pub enum BadEnvelope {
     /// can be valid.
     #[error("{0}")]
     Contents(String),
-    /// The EL called the payload of the bid INVALID. No envelope of the block is valid.
+    /// The EL called the payload of the bid, or the one it builds on, INVALID. No envelope of the
+    /// block is valid.
     #[error("{0}")]
     Payload(String),
 }
@@ -1258,6 +1262,8 @@ pub struct ChainCore<E: Preset> {
     told: HashMap<Root, Slot>,
     /// `None` until [`Self::with_lost_envelopes`].
     lost_hook: Option<LostHook>,
+    /// The fetch of [`Self::with_column_fetch`], to tell it of blocks. `None` for a static check.
+    columns: Option<ColumnFetch>,
     /// The status watch of [`Self::with_column_fetch`]. `None` for a static check.
     statuses_watch: Option<watch::Receiver<DaStatuses>>,
     /// `None` until [`Self::with_engine`]: no envelope imports without it.
@@ -1354,6 +1360,7 @@ impl<E: Preset> ChainCore<E> {
             park: EnvelopePark::new(),
             told: HashMap::new(),
             lost_hook: None,
+            columns: None,
             statuses_watch: None,
             engine: None,
             calls: HashMap::new(),
@@ -1556,24 +1563,28 @@ impl<E: Preset> ChainCore<E> {
     ) -> Self {
         self.data = Some(Box::new(check));
         // A static check has no watch. A later [`Self::with_column_fetch`] sets one.
+        self.columns = None;
         self.statuses_watch = None;
         self
     }
 
     /// The same core with `fetch` as the data availability check, and with its status watch.
-    /// A change of that watch releases the parked envelopes. Call it before [`Self::spawn`].
-    /// [`Self::with_data_availability`] replaces the check and drops the watch.
+    /// A change of that watch releases the parked envelopes. The core tells `fetch` of each new head,
+    /// of each block whose payload another one needs, and of each payload that is verified. Call it
+    /// before [`Self::spawn`]. [`Self::with_data_availability`] replaces the check and drops the watch.
     #[must_use]
     pub fn with_column_fetch(mut self, fetch: ColumnFetch) -> Self {
         self.statuses_watch = Some(fetch.statuses());
+        self.columns = Some(fetch.clone());
         self.data = Some(Box::new(fetch));
         self
     }
 
     /// The same core that tells `lost` the block root and the slot of each block whose envelope must
-    /// come by root. That is a block on whose FULL payload another block builds
-    /// ([`Outcome::ParentPayloadUnverified`]) while the core has no envelope of it: one that gossip
-    /// never brought, or that came before its block or before a restart. And it is a block whose
+    /// come by root. That is a block on whose FULL payload another block builds, one of an import
+    /// ([`Outcome::ParentPayloadUnverified`]) or one of gossip with a valid signature
+    /// ([`IgnoreReason::ParentPayloadNotVerified`]), while the core has no envelope of it: one that
+    /// gossip never brought, or that came before its block or before a restart. And it is a block whose
     /// accepted envelope the core could not keep until a verdict on the payload: past
     /// [`MAX_IMPORT_TRIES`](super::MAX_IMPORT_TRIES) or
     /// [`MAX_PARKED_AGE_SLOTS`](super::MAX_PARKED_AGE_SLOTS), past a cap of the park, or because the
@@ -1972,10 +1983,32 @@ impl<E: Preset> ChainCore<E> {
         };
         if let Some(item) = item {
             if let Outcome::ParentPayloadUnverified { parent_root, .. } = &outcome {
-                self.park.lose(*parent_root);
+                self.need_payload(*parent_root);
             }
             answer(item.reply, turn, outcome);
         }
+    }
+
+    /// A block builds on the payload of block `root`, which is not verified. Its envelope must come by
+    /// root if the core does not have it, and its columns do not wait for their next round.
+    fn need_payload(&mut self, root: Root) {
+        self.park.lose(root);
+        if self.is_payload_invalid(root) {
+            return;
+        }
+        if let Some((columns, block)) = self.missing_columns(root) {
+            columns.needed(block);
+        }
+    }
+
+    /// The column fetch and block `root`, if the data of the block is not available. The fetch can have
+    /// dropped the block, so it gets the block itself.
+    fn missing_columns(&self, root: Root) -> Option<(&ColumnFetch, CommittedBlock)> {
+        let columns = self.columns.as_ref()?;
+        if columns.is_data_available(root) == DaStatus::Available {
+            return None;
+        }
+        Some((columns, CommittedBlock::of(root, self.store.block(root)?)))
     }
 
     /// Asks for the committees of the epoch of the head and of the next one, so that their shuffles
@@ -2035,6 +2068,7 @@ impl<E: Preset> ChainCore<E> {
             Instant::now() >= deadline
         };
         let mut accepted = None;
+        let mut needs = None;
         let answer = if late {
             Err("the chain core was busy until the deadline")
         } else if reply.is_closed() {
@@ -2062,8 +2096,12 @@ impl<E: Preset> ChainCore<E> {
                 GossipWork::Operation(operation) => operation.check(seen, &view, now_ms, config),
                 GossipWork::Commit(seen_key, effect) => {
                     let verdict = self.seen.resolve(seen_key, Ok(true));
-                    if verdict == Verdict::Accept {
-                        accepted = effect;
+                    match verdict {
+                        Verdict::Accept => accepted = effect,
+                        Verdict::Ignore(IgnoreReason::ParentPayloadNotVerified(parent)) => {
+                            needs = Some(parent);
+                        }
+                        _ => {}
                     }
                     Ok(verdict)
                 }
@@ -2073,6 +2111,9 @@ impl<E: Preset> ChainCore<E> {
         };
         // The answer first: it has a deadline.
         let _ = reply.send(missing_state_ignores(answer));
+        if let Some(parent) = needs {
+            self.need_payload(parent);
+        }
         match accepted {
             Some(Effect::Import(block)) => self.start_import(block),
             Some(Effect::Slashing(slashing)) => slashing.apply(&mut self.store),
@@ -2246,7 +2287,10 @@ impl<E: Preset> ChainCore<E> {
                     EnvelopeFail::Done(Outcome::InvalidEnvelope(BadEnvelope::Payload(invalid)))
                 }
                 // After VALID or SYNCING it is the table that refuses: the payload, or the one it
-                // builds on, is `Invalid`.
+                // builds on, is `Invalid`. So no envelope of the block imports.
+                ElVerdict::Valid | ElVerdict::Optimistic if self.is_payload_invalid(root) => {
+                    EnvelopeFail::Done(Outcome::InvalidEnvelope(BadEnvelope::Payload(why)))
+                }
                 ElVerdict::Valid | ElVerdict::Optimistic => {
                     EnvelopeFail::Done(Outcome::EnvelopeNotTaken(why))
                 }
@@ -2315,6 +2359,9 @@ impl<E: Preset> ChainCore<E> {
         }
         if prepared {
             self.publish_head();
+        }
+        if let Some(columns) = &self.columns {
+            columns.verified(root);
         }
         Ok(Outcome::PayloadVerified { block_root: root })
     }
@@ -3621,7 +3668,14 @@ impl<E: Preset> ChainCore<E> {
     /// frame.
     fn publish_head(&mut self) {
         match store_head(&self.store) {
-            Ok(head) => self.head = head,
+            Ok(head) => {
+                let before = std::mem::replace(&mut self.head, head);
+                if before.block_root != head.block_root {
+                    if let Some((columns, block)) = self.missing_columns(head.block_root) {
+                        columns.committed(block);
+                    }
+                }
+            }
             // The old head with the safe and finalized hashes of the store now is no fork choice
             // of the store: the EL gets nothing.
             Err(e) => {
