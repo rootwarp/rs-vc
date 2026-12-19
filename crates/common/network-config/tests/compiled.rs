@@ -63,6 +63,32 @@ fn a_missing_key_fails() {
 }
 
 #[test]
+fn an_optional_key_is_compared_only_if_the_config_has_it() {
+    let check = |yaml: &str| parse(yaml).check_compiled_values_if_present(&COMPILED);
+    assert_eq!(check(CONFIG), Ok(()));
+    let without = CONFIG.replace("SHARD_COMMITTEE_PERIOD: 256\n", "");
+    assert_eq!(check(&without), Ok(()));
+    // A missing key does not end the check of the keys after it.
+    assert_eq!(
+        check(&without.replace("EJECTION_BALANCE: 16000000000", "EJECTION_BALANCE: 1")),
+        Err(ConfigError::CompiledMismatch {
+            key: "EJECTION_BALANCE",
+            config: 1,
+            compiled: 16_000_000_000,
+        })
+    );
+    // A key with no value or with a list is in the config, and it is not a uint64.
+    for value in [" x", "", " []", "\n  - EPOCH: 1"] {
+        let key = "SHARD_COMMITTEE_PERIOD";
+        let result = check(&CONFIG.replace(&format!("{key}: 256"), &format!("{key}:{value}")));
+        assert!(
+            matches!(result, Err(ConfigError::Invalid { key: k, .. }) if k == key),
+            "{value:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn a_value_that_is_not_a_uint64_fails() {
     for value in ["-1", "2**8", "18446744073709551616", "0x100"] {
         let yaml = CONFIG

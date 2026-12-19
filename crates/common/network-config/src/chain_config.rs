@@ -439,9 +439,27 @@ impl ChainConfig {
     ) -> Result<(), ConfigError> {
         for &(key, compiled) in compiled {
             let text = self.get(key).ok_or(ConfigError::Missing(key))?;
-            let config: u64 = text.parse().map_err(|_| invalid(key, text, "expected a uint64"))?;
-            if config != compiled {
-                return Err(ConfigError::CompiledMismatch { key, config, compiled });
+            check_compiled_value(key, text, compiled)?;
+        }
+        Ok(())
+    }
+
+    /// [`ChainConfig::check_compiled_values`] for keys that a config can leave out: it compares
+    /// only the keys that the config has.
+    ///
+    /// # Errors
+    ///
+    /// The first key of `compiled` that the config has and that is not a uint64
+    /// ([`ConfigError::Invalid`]), or that has another value ([`ConfigError::CompiledMismatch`]).
+    pub fn check_compiled_values_if_present(
+        &self,
+        compiled: &[(&'static str, u64)],
+    ) -> Result<(), ConfigError> {
+        for &(key, compiled) in compiled {
+            if let Some(text) = self.get(key) {
+                check_compiled_value(key, text, compiled)?;
+            } else if self.lists.contains_key(key) {
+                return Err(invalid(key, "", "expected a uint64, not a list or an empty value"));
             }
         }
         Ok(())
@@ -457,6 +475,15 @@ impl ChainConfig {
             },
         )
     }
+}
+
+/// Compares the value `text` of `key` with `compiled`.
+fn check_compiled_value(key: &'static str, text: &str, compiled: u64) -> Result<(), ConfigError> {
+    let config: u64 = text.parse().map_err(|_| invalid(key, text, "expected a uint64"))?;
+    if config != compiled {
+        return Err(ConfigError::CompiledMismatch { key, config, compiled });
+    }
+    Ok(())
 }
 
 /// Typed access to the parsed document.

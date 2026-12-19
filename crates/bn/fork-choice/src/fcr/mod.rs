@@ -1,0 +1,34 @@
+//! The fast confirmation rule (`specs/phase0/fast-confirmation.md` at consensus-specs
+//! v1.7.0-beta.4, with the changes of `specs/gloas/fast-confirmation.md`), ported function by
+//! function.
+//!
+//! - [`store`]: [`FastConfirmationStore`], [`get_fast_confirmation_store`], the misc helpers and
+//!   the state helpers.
+//! - [`update`]: the function [`update_fast_confirmation_variables`].
+//!
+//! The rule itself (`get_latest_confirmed`) is not ported yet, so
+//! [`FastConfirmationStore::confirmed_root`] stays the finalized block of the start.
+//!
+//! The spec's `FastConfirmationStore` holds a reference to the fork choice `Store`. Here the
+//! caller owns both, and each function takes the [`Store`](crate::Store) as an argument.
+//!
+//! Each ported function cites its spec lines: FC `phase0/fast-confirmation.md`, GFC
+//! `gloas/fast-confirmation.md`.
+
+pub mod store;
+pub mod update;
+
+pub use store::{
+    get_ancestor_roots, get_block_epoch, get_block_slot, get_checkpoint_for_block,
+    get_current_balance_source, get_current_target, get_fast_confirmation_store, get_node_for_root,
+    get_previous_balance_source, get_pulled_up_head_state, get_slot_committee,
+    is_start_slot_at_epoch, FastConfirmationStore,
+};
+pub use update::update_fast_confirmation_variables;
+
+/// `COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR` (FC L75), per mille.
+pub const COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR: u64 = 5;
+/// `CONFIRMATION_BYZANTINE_THRESHOLD` (FC L81, `configs/{minimal,mainnet}.yaml`, 25 in both), in
+/// percent. 25 is also its maximum. A network config can leave it out
+/// ([`crate::optional_config_values`]).
+pub const CONFIRMATION_BYZANTINE_THRESHOLD: u64 = 25;

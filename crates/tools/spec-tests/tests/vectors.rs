@@ -117,6 +117,10 @@ fn main() {
         unaccounted,
     } = suite::gossip_counts(&suite.trials);
     eprintln!("official gossip cases: {run} to run, {skipped} skipped, {unaccounted} unaccounted");
+    eprintln!(
+        "fast_confirmation keys that are read and not compared: {}",
+        spec_tests::fast_confirmation::NOT_CHECKED.join(" ")
+    );
     let gossip_short = suite::gossip_shortfall(&suite.trials, &suite.scanned);
 
     let failed = Arc::new(Mutex::new(Vec::<String>::new()));

@@ -15,18 +15,19 @@ use state_transition::preset::config_values;
 use state_transition::Preset;
 
 /// Compares each config value that the state transition of preset `P` compiles in with
-/// `config`.
+/// `config`, and each value of [`fork_choice::optional_config_values`] that `config` has.
 ///
 /// Call this at startup, after the network config loads and before cl-chain builds the
 /// `BlsContext` or runs the state transition.
 ///
 /// # Errors
 ///
-/// The first compiled key that `config` does not have, that is not a uint64, or that has
-/// another value ([`ConfigError::CompiledMismatch`] names the key, the config value and the
-/// compiled value).
+/// The first compiled key that `config` does not have (an optional key can be missing), that is
+/// not a uint64, or that has another value ([`ConfigError::CompiledMismatch`] names the key, the
+/// config value and the compiled value).
 pub fn check_compiled_config<P: Preset>(config: &ChainConfig) -> Result<(), ConfigError> {
-    config.check_compiled_values(&config_values::<P>())
+    config.check_compiled_values(&config_values::<P>())?;
+    config.check_compiled_values_if_present(&fork_choice::optional_config_values())
 }
 
 #[cfg(test)]
@@ -125,6 +126,25 @@ MIN_BUILDER_WITHDRAWABILITY_DELAY: 2
         assert_eq!(
             check_compiled_config::<Minimal>(&config),
             Err(ConfigError::Missing("SHARD_COMMITTEE_PERIOD"))
+        );
+    }
+
+    /// The pinned network configs do not have the key, and they pass
+    /// (`the_pinned_sepolia_hoodi_and_devnet_configs_pass`).
+    #[test]
+    fn another_confirmation_threshold_fails_startup() {
+        let check = |threshold: u64| {
+            let line = format!("CONFIRMATION_BYZANTINE_THRESHOLD: {threshold}\n");
+            check_compiled_config::<Minimal>(&devnet(&(MINIMAL_DEVNET.to_owned() + &line)))
+        };
+        assert_eq!(check(25), Ok(()));
+        assert_eq!(
+            check(20),
+            Err(ConfigError::CompiledMismatch {
+                key: "CONFIRMATION_BYZANTINE_THRESHOLD",
+                config: 20,
+                compiled: 25,
+            })
         );
     }
 

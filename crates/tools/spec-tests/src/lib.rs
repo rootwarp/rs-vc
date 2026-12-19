@@ -22,7 +22,8 @@
 //!   functions of `state_transition::per_epoch`), [`random`] (`<preset>/gloas/random` with
 //!   the blocks runner of [`sanity`]) and [`fork_choice`] (`<preset>/gloas/fork_choice`
 //!   through the `fork-choice` crate). Gloas minimal `comptests` `fork_choice_compliance`
-//!   uses that same step map.
+//!   uses that same step map. [`fast_confirmation`] (minimal `gloas/fast_confirmation`) adds the
+//!   checks of the fast confirmation store to it.
 //! - [`config`]: the one check of the `config.yaml` of a state-transition case.
 //! - [`bls_backend`]: the one in-process BLS context (signature verdicts, pubkey aggregation
 //!   and the genesis fork version) of the operations, epoch processing and sanity runners.
@@ -33,6 +34,7 @@ pub mod check;
 pub mod config;
 pub mod coverage;
 pub mod epoch_processing;
+pub mod fast_confirmation;
 pub mod finality;
 pub mod fixture;
 pub mod fork_choice;

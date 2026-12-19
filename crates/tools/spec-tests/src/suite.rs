@@ -5,8 +5,8 @@
 use crate::coverage::{self, CaseShape, Guard, Layout, Reads, Slot};
 use crate::plan::{plan, Case, CaseKey, Date, Disposition, Scope, SkipList, COMPTESTS_PRESETS};
 use crate::{
-    bls, epoch_processing, finality, fixture, fork_choice, kzg, networking, operations, random,
-    rewards, sanity, shuffling, ssz_generic, ssz_static,
+    bls, epoch_processing, fast_confirmation, finality, fixture, fork_choice, kzg, networking,
+    operations, random, rewards, sanity, shuffling, ssz_generic, ssz_static,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -92,7 +92,8 @@ const fn consensus(
 /// `ssz_static`, `phase0/shuffling`, the Gloas state-transition runners, Gloas `fork_choice`,
 /// whose tick and block cases run, and Gloas `networking`, whose custody and gossip cases run,
 /// with each gossip handler directory that runs (`gossip::RUNNABLE`). Without these subtrees, a
-/// missing tree would pass setup and run no trial.
+/// missing tree would pass setup and run no trial. `minimal` must also hold the Gloas
+/// `fast_confirmation` handler that runs, which `mainnet` does not have.
 ///
 /// `general` at v1.7.0-beta.4 holds only `altair/bls`, which is its scope.
 ///
@@ -150,6 +151,7 @@ pub const SETS: [VectorSet; 7] = [
             "tests/minimal/gloas/rewards",
             "tests/minimal/gloas/random",
             "tests/minimal/gloas/fork_choice",
+            "tests/minimal/gloas/fast_confirmation/variables",
             "tests/minimal/gloas/networking",
             "tests/minimal/gloas/networking/gossip_attester_slashing",
             "tests/minimal/gloas/networking/gossip_beacon_aggregate_and_proof",
@@ -476,7 +478,8 @@ fn incomplete(set: &VectorSet, dir: &Path, cases: &[Case]) -> Option<String> {
 }
 
 /// Fails on a `bls`, `kzg`, Gloas `epoch_processing`, Gloas `operations`, Gloas
-/// `fork_choice` or Gloas `networking` handler directory the runners do not classify.
+/// `fork_choice`, Gloas `fast_confirmation` or Gloas `networking` handler directory the
+/// runners do not classify.
 fn handler_check(k: &CaseKey) -> Result<(), String> {
     if k.handler.is_empty() {
         return Ok(());
@@ -497,6 +500,11 @@ fn handler_check(k: &CaseKey) -> Result<(), String> {
         }
         "fork_choice" if k.source == "consensus-specs" && k.fork == "gloas" => {
             fork_choice::handler_runs(&k.handler)
+                .map(drop)
+                .map_err(|e| e + &at())
+        }
+        "fast_confirmation" if k.source == "consensus-specs" && k.fork == "gloas" => {
+            fast_confirmation::handler_runs(&k.handler)
                 .map(drop)
                 .map_err(|e| e + &at())
         }
@@ -536,6 +544,7 @@ enum Kind {
     Rewards,
     Random,
     ForkChoice,
+    FastConfirmation,
 }
 
 /// The runner for a case, or `None` if nothing in this crate runs it.
@@ -602,6 +611,11 @@ fn kind(case: &Case) -> Option<Kind> {
         {
             Some(Kind::ForkChoice)
         }
+        ("consensus-specs", "fast_confirmation")
+            if fast_confirmation::supported(&k.fork, &k.preset, &k.handler) =>
+        {
+            Some(Kind::FastConfirmation)
+        }
         ("comptests", "fork_choice_compliance")
             if k.fork == "gloas"
                 && k.preset == "minimal"
@@ -667,6 +681,10 @@ impl Kind {
             Kind::ForkChoice => {
                 consensus_manifest(reads, case)?;
                 fork_choice::run(reads, case)
+            }
+            Kind::FastConfirmation => {
+                consensus_manifest(reads, case)?;
+                fast_confirmation::run(reads, case)
             }
         }
     }

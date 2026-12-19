@@ -12,6 +12,7 @@
 //! - [`payload_attestation`]: [`on_payload_attestation_message`], which also gives `on_block`
 //!   the votes of the payload attestations of a block.
 //! - [`proposer_head`]: [`get_proposer_head`], the node that a proposer builds on.
+//! - [`fcr`]: the store of the fast confirmation rule and its helpers.
 //! - [`literal`]: the same queries without the vote index of the feature `fc-index`, the oracle
 //!   of its tests.
 //! - [`persist`]: the bytes of one fork-choice snapshot. This crate does no I/O.
@@ -46,6 +47,7 @@
 
 pub mod attestations;
 pub mod envelope;
+pub mod fcr;
 pub mod handlers;
 mod index;
 pub mod literal;
@@ -124,6 +126,15 @@ pub fn config_values() -> [(&'static str, u64); 7] {
         ),
         ("PROPOSER_REORG_CUTOFF_BPS", PROPOSER_REORG_CUTOFF_BPS),
     ]
+}
+
+/// The config values that fork choice compiles in and that a network config can leave out, by
+/// config key. A caller compares each one that its network config has.
+pub fn optional_config_values() -> [(&'static str, u64); 1] {
+    [(
+        "CONFIRMATION_BYZANTINE_THRESHOLD",
+        fcr::CONFIRMATION_BYZANTINE_THRESHOLD,
+    )]
 }
 
 /// Why a fork-choice call failed: a spec `assert` or a missing key of the spec's `Store`.

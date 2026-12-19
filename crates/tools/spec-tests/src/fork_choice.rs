@@ -177,22 +177,47 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
     }
 }
 
+/// The start of a case: the store of its anchor, the transition of its blocks and its steps.
+pub(crate) struct Start<'c, E: Preset> {
+    pub(crate) store: Store<E>,
+    pub(crate) provider: Transition<'c>,
+    pub(crate) steps: Vec<Yaml>,
+}
+
+impl<'c, E: Preset> Start<'c, E> {
+    /// Reads `meta.yaml`, the anchor, `config.yaml` and `steps.yaml` of `case`.
+    pub(crate) fn new(
+        reads: &Reads,
+        case: &'c Case,
+        slot_duration_ms: u64,
+    ) -> Result<Self, String> {
+        let file = |name: &str| case.file(name).ok_or_else(|| format!("case has no {name}"));
+        let bls = bls_setting(reads, case)?;
+        let anchor_state: BeaconState<E> = decode(reads, file("anchor_state.ssz_snappy")?)?;
+        let anchor_block: BeaconBlock<E> = decode(reads, file("anchor_block.ssz_snappy")?)?;
+        check_config::<E>(reads, case, anchor_state.fork.epoch, slot_duration_ms)?;
+        let steps = fixture::load(reads, file("steps.yaml")?)?;
+        let steps = fixture::list(&steps).map_err(|e| format!("steps.yaml: {e}"))?;
+        let slot_duration = NonZeroU64::new(slot_duration_ms).ok_or("SLOT_DURATION_MS is zero")?;
+        let store = get_forkchoice_store(anchor_state, anchor_block, slot_duration)
+            .map_err(|e| format!("get_forkchoice_store: {e}"))?;
+        Ok(Self {
+            store,
+            provider: Transition::new(&case.key.preset, bls),
+            steps: steps.to_vec(),
+        })
+    }
+}
+
 fn run_case<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result<(), String> {
-    let file = |name: &str| case.file(name).ok_or_else(|| format!("case has no {name}"));
-    let bls = bls_setting(reads, case)?;
-    let anchor_state: BeaconState<E> = decode(reads, file("anchor_state.ssz_snappy")?)?;
-    let anchor_block: BeaconBlock<E> = decode(reads, file("anchor_block.ssz_snappy")?)?;
-    check_config::<E>(reads, case, anchor_state.fork.epoch, slot_duration_ms)?;
-    let steps = fixture::load(reads, file("steps.yaml")?)?;
-    let steps = fixture::list(&steps).map_err(|e| format!("steps.yaml: {e}"))?;
-    let slot_duration = NonZeroU64::new(slot_duration_ms).ok_or("SLOT_DURATION_MS is zero")?;
-    let mut store = get_forkchoice_store(anchor_state, anchor_block, slot_duration)
-        .map_err(|e| format!("get_forkchoice_store: {e}"))?;
-    let provider = Transition::new(&case.key.preset, bls);
+    let Start {
+        mut store,
+        provider,
+        steps,
+    } = Start::<E>::new(reads, case, slot_duration_ms)?;
     let mut checks = 0;
     for (i, step) in steps.iter().enumerate() {
         checks += apply_step(reads, case, &mut store, &provider, step)
-            .and_then(|ran| check_literal(&store).map(|()| ran))
             .map_err(|e| format!("steps.yaml step {i}: {e}"))?;
     }
     // A case with no check would pass for any store.
@@ -288,7 +313,8 @@ fn check_config<E: Preset>(
 /// The `config.yaml` of a case, if it has one: the values that the transition compiles in
 /// ([`config::check_config`], which also gives how `GLOAS_FORK_EPOCH` compares with
 /// `fork_epoch`), the values that fork choice compiles in (`fork_choice::config_values`),
-/// `SLOT_DURATION_MS` of the preset and each value of `extra`.
+/// `SLOT_DURATION_MS` of the preset and each value of `extra`. It compares a value of
+/// `fork_choice::optional_config_values` only if the file has it.
 pub(crate) fn check_store_config<E: Preset>(
     reads: &Reads,
     case: &Case,
@@ -307,13 +333,23 @@ pub(crate) fn check_store_config<E: Preset>(
         .chain(extra.iter().copied());
     for (name, want) in values {
         let got = fixture::field(&config, name).map_err(|e| format!("config.yaml: {e}"))?;
-        if unsigned(got) != Some(want) {
-            return Err(format!(
-                "config.yaml sets {name} to {got:?}, but the runner uses {want}"
-            ));
+        check_config_value(name, got, want)?;
+    }
+    for (name, want) in ::fork_choice::optional_config_values() {
+        if let Ok(got) = fixture::field(&config, name) {
+            check_config_value(name, got, want)?;
         }
     }
     Ok(fork)
+}
+
+fn check_config_value(name: &str, got: &Yaml, want: u64) -> Result<(), String> {
+    if unsigned(got) == Some(want) {
+        return Ok(());
+    }
+    Err(format!(
+        "config.yaml sets {name} to {got:?}, but the runner uses {want}"
+    ))
 }
 
 /// The state transition of the vectors. The signatures go to the in-process BLS backend with
@@ -403,8 +439,21 @@ impl<E: Preset> ExecutionEngine<E> for Transition<'_> {
     }
 }
 
-/// Runs one entry of `steps.yaml`, and gives the number of checks that it ran.
-fn apply_step<E: Preset>(
+/// Runs one entry of `steps.yaml`, then [`check_literal`], and gives the number of checks of the
+/// format that it ran.
+pub(crate) fn apply_step<E: Preset>(
+    reads: &Reads,
+    case: &Case,
+    store: &mut Store<E>,
+    provider: &Transition<'_>,
+    step: &Yaml,
+) -> Result<usize, String> {
+    let ran = step_of_the_format(reads, case, store, provider, step)?;
+    check_literal(store)?;
+    Ok(ran)
+}
+
+fn step_of_the_format<E: Preset>(
     reads: &Reads,
     case: &Case,
     store: &mut Store<E>,
@@ -818,7 +867,7 @@ fn check_votes<'s>(
 }
 
 /// Compares `got` with `want` as `parse` reads it.
-fn equal<T: PartialEq + std::fmt::Debug>(
+pub(crate) fn equal<T: PartialEq + std::fmt::Debug>(
     got: T,
     want: &Yaml,
     parse: fn(&Yaml) -> Option<T>,
@@ -839,7 +888,7 @@ pub(crate) fn root(y: &Yaml) -> Option<Root> {
 }
 
 /// A checkpoint `{epoch, root}` with no other key.
-fn checkpoint(y: &Yaml) -> Option<Checkpoint> {
+pub(crate) fn checkpoint(y: &Yaml) -> Option<Checkpoint> {
     let map = y.as_hash()?;
     let known = map
         .keys()
@@ -855,4 +904,57 @@ fn checkpoint(y: &Yaml) -> Option<Checkpoint> {
 pub(crate) fn decode<T: Decode>(reads: &Reads, path: &Path) -> Result<T, String> {
     let bytes = fixture::ssz_snappy(reads, path)?;
     T::from_ssz_bytes(&bytes).map_err(|e| format!("{}: {e:?}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::tests::config_yaml;
+    use crate::plan::{CaseFile, CaseKey};
+
+    /// `config.yaml` with the values of the runner and then `extra`.
+    fn check_with(extra: &str) -> Result<ForkEpoch, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let values: String = ::fork_choice::config_values()
+            .into_iter()
+            .chain([("SLOT_DURATION_MS", MINIMAL_SLOT_DURATION_MS)])
+            .map(|(name, value)| format!("{name}: {value}\n"))
+            .collect();
+        std::fs::write(
+            &path,
+            config_yaml::<Minimal>("minimal", &[]) + &values + extra,
+        )
+        .unwrap();
+        let case = Case {
+            key: CaseKey {
+                source: "consensus-specs".into(),
+                fork: "gloas".into(),
+                preset: "minimal".into(),
+                runner: "fork_choice".into(),
+                handler: "on_block".into(),
+                case: "pyspec_tests/case_0".into(),
+            },
+            files: vec![CaseFile {
+                path,
+                name: "config.yaml".into(),
+            }],
+        };
+        let slot_duration = MINIMAL_SLOT_DURATION_MS;
+        check_store_config::<Minimal>(&Reads::default(), &case, 0, slot_duration, &[])
+    }
+
+    #[test]
+    fn the_confirmation_threshold_is_compared_only_if_the_config_has_it() {
+        assert_eq!(check_with(""), Ok(ForkEpoch::Same));
+        let key = "CONFIRMATION_BYZANTINE_THRESHOLD";
+        assert_eq!(check_with(&format!("{key}: 25\n")), Ok(ForkEpoch::Same));
+        for other in ["20", "x"] {
+            let result = check_with(&format!("{key}: {other}\n"));
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains(key)),
+                "{other}: {result:?}"
+            );
+        }
+    }
 }

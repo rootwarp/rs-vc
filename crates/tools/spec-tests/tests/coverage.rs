@@ -107,10 +107,11 @@ fn shuffling_case(root: &Path) {
     );
 }
 
-/// The Gloas trees of the state-transition runners, of the fork-choice runner and of the
-/// networking runner that a minimal or mainnet set must hold, each with a handler that its
-/// runner knows. The networking runner needs each gossip handler that it runs.
-const M3_TREES: [(&str, &str); 17] = [
+/// The Gloas trees of the state-transition runners, of the fork-choice runners and of the
+/// networking runner that a minimal set must hold, each with a handler that its runner knows.
+/// The networking runner needs each gossip handler that it runs. A mainnet set must hold the same
+/// trees without `fast_confirmation`.
+const M3_TREES: [(&str, &str); 18] = [
     ("sanity", "blocks"),
     ("epoch_processing", "justification_and_finalization"),
     ("operations", "attestation"),
@@ -118,6 +119,7 @@ const M3_TREES: [(&str, &str); 17] = [
     ("rewards", "basic"),
     ("random", "random"),
     ("fork_choice", "on_block"),
+    ("fast_confirmation", "variables"),
     ("networking", "gossip_attester_slashing"),
     ("networking", "gossip_beacon_aggregate_and_proof"),
     ("networking", "gossip_beacon_attestation"),
@@ -230,7 +232,7 @@ fn coverage_passes_on_a_fully_read_tree() {
     );
     assert_eq!(placeholders.len(), M3_TREES.len());
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (8, 27));
+    assert_eq!((covered.read, covered.total), (8, 28));
 }
 
 #[test]
@@ -765,7 +767,7 @@ fn fork_choice_case_runs_through_the_suite_and_every_file_is_read() {
     );
     run_all(&suite);
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (13, 32));
+    assert_eq!((covered.read, covered.total), (13, 33));
 }
 
 #[test]
@@ -803,6 +805,38 @@ fn fork_choice_handler_directories_must_be_known() {
     match build(tree.path(), &(value_yaml_excused() + &skip), "minimal") {
         Err(SuiteError::Setup(msg)) => assert!(
             msg.contains("unknown fork_choice handler directory `on_tick`"),
+            "{msg}"
+        ),
+        other => panic!("expected a setup error, got {:?}", other.err()),
+    }
+}
+
+/// The setup knows each `fast_confirmation` handler: one without a runner needs a skip entry, and
+/// an unknown one fails, also with a skip entry for it.
+#[test]
+fn fast_confirmation_handler_directories_must_be_known() {
+    let with = |handler: &str, skip: &str| {
+        let tree = minimal_tree();
+        let case = format!("{MINIMAL}/gloas/fast_confirmation/{handler}/pyspec_tests/case_0");
+        write(tree.path(), &format!("{case}/steps.yaml"), b"[]\n");
+        build(tree.path(), &(value_yaml_excused() + skip), "minimal")
+    };
+    let skip = |handler: &str| {
+        let source = "consensus-specs";
+        entry(source, "gloas", "minimal", "fast_confirmation", handler, "")
+    };
+    let outcome = |handler: &str, skip: &str| {
+        let name = format!("gloas_fast_confirmation_minimal::{handler}::pyspec_tests::case_0");
+        let suite = with(handler, skip).unwrap();
+        let trial = suite.trials.into_iter().find(|t| t.name == name);
+        trial.unwrap().outcome
+    };
+    assert!(matches!(outcome("variables", ""), Outcome::Run(_)));
+    assert!(matches!(outcome("basic", ""), Outcome::Unaccounted));
+    assert!(matches!(outcome("basic", &skip("basic")), Outcome::Skip(_)));
+    match with("new_handler", &skip("new_handler")) {
+        Err(SuiteError::Setup(msg)) => assert!(
+            msg.contains("unknown fast_confirmation handler directory `new_handler`"),
             "{msg}"
         ),
         other => panic!("expected a setup error, got {:?}", other.err()),
