@@ -74,7 +74,6 @@ jobs:
     env:
       BUILD_HOME: /var/lib/double-build-left
       BUILD_USER: builder-left
-      OUT_DIR: ${{ runner.temp }}/double-build-left
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -95,6 +94,7 @@ jobs:
         working-directory: src
         env:
           SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
+          OUT_DIR: ${{ runner.temp }}/double-build-left
         run: bash scripts/double-build-one.sh
 
       - name: Upload the binaries
@@ -114,7 +114,6 @@ jobs:
     env:
       BUILD_HOME: /var/lib/double-build-right
       BUILD_USER: builder-right
-      OUT_DIR: ${{ runner.temp }}/double-build-right
     steps:
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -135,6 +134,7 @@ jobs:
         working-directory: src
         env:
           SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.value }}
+          OUT_DIR: ${{ runner.temp }}/double-build-right
         run: bash scripts/double-build-one.sh
 
       - name: Upload the binaries

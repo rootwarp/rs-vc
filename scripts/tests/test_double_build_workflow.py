@@ -91,7 +91,8 @@ def test_double_build_runs_on_tags_and_the_develop_nightly() -> None:
         assert "bash scripts/double-build-one.sh" in runs
         upload = next(step for step in job["steps"] if "uses" in step and action_name(step["uses"]) == "actions/upload-artifact")
         assert upload["with"]["if-no-files-found"] == "error"
-        assert upload["with"]["path"] == job["env"]["OUT_DIR"]
+        build = next(step for step in job["steps"] if step.get("run") == "bash scripts/double-build-one.sh")
+        assert build["env"].get("OUT_DIR") == upload["with"]["path"]
 
     assert left["env"]["BUILD_HOME"] == "/var/lib/double-build-left"
     assert right["env"]["BUILD_HOME"] == "/var/lib/double-build-right"

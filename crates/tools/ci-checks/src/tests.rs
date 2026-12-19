@@ -643,3 +643,125 @@ fn the_lock_check_without_fuzz_lock_cargo_is_allowed() {
         good()
     ));
 }
+
+fn runner_sites(body: &str) -> Vec<String> {
+    check_workflow("ci.yml", body)
+        .into_iter()
+        .filter(|v| v.message.contains("`runner`"))
+        .map(|v| v.message.split(": ").next().unwrap_or("").to_owned())
+        .collect()
+}
+
+#[test]
+fn runner_in_a_job_level_env_is_rejected_for_every_trigger() {
+    let env = "    env:\n      OUT_DIR: ${{ runner.temp }}/out\n";
+    let body = with_job_perms(env);
+    assert_eq!(runner_sites(&body), ["jobs.a.env.OUT_DIR"]);
+    let nightly = body.replace(
+        "on:\n  pull_request:",
+        "on:\n  schedule:\n    - cron: '0 3 * * *'",
+    );
+    assert_eq!(runner_sites(&nightly), ["jobs.a.env.OUT_DIR"]);
+}
+
+#[test]
+fn runner_in_any_other_key_without_the_context_is_rejected() {
+    for (extra, site) in [
+        ("    name: ${{ runner.os }}\n", "jobs.a.name"),
+        ("    if: runner.os == 'Linux'\n", "jobs.a.if"),
+        (
+            "    concurrency:\n      group: ${{ runner.os }}\n",
+            "jobs.a.concurrency.group",
+        ),
+        (
+            "    strategy:\n      matrix:\n        os: [\"${{ runner.os }}\"]\n",
+            "jobs.a.strategy.matrix.os",
+        ),
+        (
+            "    defaults:\n      run:\n        working-directory: ${{ runner.temp }}\n",
+            "jobs.a.defaults.run.working-directory",
+        ),
+        (
+            "    container:\n      image: ${{ runner.os }}\n",
+            "jobs.a.container.image",
+        ),
+        (
+            "    services:\n      db:\n        image: ${{ runner.os }}\n",
+            "jobs.a.services.db.image",
+        ),
+        (
+            "    environment:\n      name: ${{ runner.os }}\n",
+            "jobs.a.environment.name",
+        ),
+    ] {
+        assert_eq!(runner_sites(&with_job_perms(extra)), [site], "{extra}");
+    }
+    let top = good().replace(
+        "permissions:\n",
+        "env:\n  T: ${{ runner.temp }}\npermissions:\n",
+    );
+    assert_eq!(runner_sites(&top), ["env.T"]);
+    let uses = with_step("      - uses: ./${{ runner.os }}\n");
+    assert_eq!(runner_sites(&uses), ["jobs.a.steps.uses"]);
+}
+
+#[test]
+fn runner_is_allowed_where_github_provides_it() {
+    for step in [
+        "      - run: echo ${{ runner.temp }}\n",
+        "      - run: echo\n        env:\n          T: ${{ runner.temp }}\n",
+        "      - run: echo\n        if: runner.os == 'Linux'\n",
+        "      - run: echo\n        name: ${{ runner.os }}\n",
+        "      - run: echo\n        working-directory: ${{ runner.temp }}\n",
+        "      - uses: ./a\n        with:\n          path: ${{ runner.temp }}/x\n",
+    ] {
+        assert_passes(&with_step(step));
+    }
+    for extra in [
+        "    outputs:\n      os: ${{ runner.os }}\n",
+        "    container:\n      image: x\n      env:\n        T: ${{ runner.temp }}\n",
+        "    services:\n      db:\n        image: x\n        env:\n          T: ${{ runner.temp }}\n",
+        "    environment:\n      name: x\n      url: https://x/${{ runner.os }}\n",
+    ] {
+        assert_passes(&with_job_perms(extra));
+    }
+}
+
+#[test]
+fn every_spelling_of_the_runner_context_is_rejected() {
+    for expr in [
+        "${{ RUNNER.temp }}",
+        "${{ toJSON(runner) }}",
+        "${{ runner['temp'] }}",
+        "${{ '}}' && runner.temp }}",
+        "${{ 'it''s' && runner.temp }}",
+        "${{ github.sha }}-${{ runner.temp }}",
+        "${{ github.sha == 'x' || runner.temp }}",
+    ] {
+        let body = with_job_perms(&format!("    env:\n      T: \"{expr}\"\n"));
+        assert_eq!(runner_sites(&body), ["jobs.a.env.T"], "{expr}");
+    }
+    let anchored = with_step("      - run: &t echo ${{ runner.temp }}\n")
+        .replace("      - uses:", "      - name: x\n        uses:")
+        + "    env:\n      T: *t\n";
+    assert_eq!(runner_sites(&anchored), ["jobs.a.env.T"]);
+}
+
+#[test]
+fn the_word_runner_outside_the_context_is_allowed() {
+    for value in [
+        "${{ matrix.runner }}",
+        "${{ matrix . runner }}",
+        "${{ inputs.runner_os }}",
+        "${{ inputs.my-runner }}",
+        "${{ github.actor == 'runner.temp' }}",
+        "/home/runner.temp",
+        "${{ github.sha }} runner.temp",
+    ] {
+        let body = with_job_perms(&format!("    env:\n      T: \"{value}\"\n"));
+        assert_passes(&body);
+    }
+    assert_passes(&good().replace("ubuntu-24.04", "${{ matrix.runner }}"));
+    assert_passes(&with_job_perms("    if: github.actor != 'runner'\n"));
+    assert_passes(&format!("# ${{{{ runner.temp }}}}\n{}", good()));
+}

@@ -26,6 +26,9 @@
 //!    resolution check and is for that script's tests only. Coarse: no mapping key or string
 //!    anywhere in the tree contains the name, in any letter case (an `env:` key at any level, a
 //!    `run:` script that exports it or writes it to `$GITHUB_ENV`). YAML comments may name it.
+//! 6. The `runner` context appears only under a key where GitHub provides it: the step keys, job
+//!    `outputs`, `environment.url`, and the `env` of a container or a service. GitHub rejects
+//!    the complete workflow file for any other use, for example in a job-level `env`.
 //!
 //! YAML merge keys (`<<`) are rejected because GitHub does not apply them.
 
@@ -361,6 +364,7 @@ pub fn check_workflow(name: &str, text: &str) -> Vec<Violation> {
     v.uses(doc);
     v.permissions(doc);
     v.fuzz_lock_cargo(doc);
+    v.runner_context(doc);
     if events.iter().any(|e| e == "pull_request") {
         v.secrets(doc);
     }
@@ -372,6 +376,99 @@ const FUZZ_LOCK_CARGO: &str = "FUZZ_LOCK_CARGO";
 
 fn names_fuzz_lock_cargo(s: &str) -> bool {
     s.to_ascii_uppercase().contains(FUZZ_LOCK_CARGO)
+}
+
+/// The keys where GitHub provides the `runner` context, and everything below them. `*` is any
+/// one key. Source: "Context availability" in the GitHub Actions contexts reference.
+const RUNNER_KEYS: &[&[&str]] = &[
+    &["jobs", "*", "container", "env"],
+    &["jobs", "*", "environment", "url"],
+    &["jobs", "*", "outputs"],
+    &["jobs", "*", "services", "*", "env"],
+    &["jobs", "*", "steps", "continue-on-error"],
+    &["jobs", "*", "steps", "env"],
+    &["jobs", "*", "steps", "if"],
+    &["jobs", "*", "steps", "name"],
+    &["jobs", "*", "steps", "run"],
+    &["jobs", "*", "steps", "timeout-minutes"],
+    &["jobs", "*", "steps", "with"],
+    &["jobs", "*", "steps", "working-directory"],
+];
+
+fn path_starts_with(path: &[String], pattern: &[&str]) -> bool {
+    path.len() >= pattern.len() && pattern.iter().zip(path).all(|(p, k)| *p == "*" || p == k)
+}
+
+/// Reads one expression up to its `}}` or the end of `s`. Returns whether it uses the `runner`
+/// context, in any letter case, and the text after the expression. A string literal and a
+/// property (`matrix.runner`) are not the context.
+fn scan_expression(s: &str) -> (bool, &str) {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut uses_runner = false;
+    let mut after_dot = false;
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("}}") {
+            return (uses_runner, after);
+        }
+        if ident(c) {
+            let end = rest.find(|c| !ident(c)).unwrap_or(rest.len());
+            uses_runner |= !after_dot && rest[..end].eq_ignore_ascii_case("runner");
+            after_dot = false;
+            rest = &rest[end..];
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        if c == '\'' {
+            rest = rest.split_once('\'').map_or("", |(_, after)| after);
+        }
+        if !c.is_whitespace() {
+            after_dot = c == '.';
+        }
+    }
+    (uses_runner, rest)
+}
+
+/// True if any `${{ }}` in `s` uses the `runner` context.
+fn template_uses_runner(s: &str) -> bool {
+    let mut rest = s;
+    while let Some((_, expression)) = rest.split_once("${{") {
+        let (uses_runner, after) = scan_expression(expression);
+        if uses_runner {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Collects the key path of each string that uses the `runner` context where GitHub does not
+/// provide it. A sequence adds nothing to the path.
+fn runner_misuses(node: &Yaml, path: &mut Vec<String>, found: &mut Vec<String>) {
+    match node {
+        Yaml::String(s) => {
+            // A job-level `if:` is an expression even without `${{`.
+            let bare_if = path.len() == 3 && path_starts_with(path, &["jobs", "*", "if"]);
+            let uses_runner = template_uses_runner(s) || (bare_if && scan_expression(s).0);
+            if uses_runner && !RUNNER_KEYS.iter().any(|keys| path_starts_with(path, keys)) {
+                found.push(path.join("."));
+            }
+        }
+        Yaml::Hash(h) => {
+            for (k, val) in h {
+                runner_misuses(k, path, found);
+                path.push(render(k));
+                runner_misuses(val, path, found);
+                path.pop();
+            }
+        }
+        Yaml::Array(items) => {
+            for item in items {
+                runner_misuses(item, path, found);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Checker<'a> {
@@ -652,6 +749,21 @@ impl<'a> Checker<'a> {
         }
         for line in lines {
             self.error(Some(line), message.clone());
+        }
+    }
+
+    /// Rule 6.
+    fn runner_context(&mut self, doc: &Yaml) {
+        let mut found = Vec::new();
+        runner_misuses(doc, &mut Vec::new(), &mut found);
+        for site in found {
+            self.error(
+                None,
+                format!(
+                    "{site}: the `runner` context is not available here, and GitHub rejects the \
+                     complete workflow file; set the value in a step"
+                ),
+            );
         }
     }
 
