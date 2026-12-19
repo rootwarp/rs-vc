@@ -558,19 +558,22 @@ async fn a_client_can_write_until_it_has_read_the_last_frame() {
 }
 
 /// The drain deadline finds a client that has the end of every answer and does not close. No call
-/// is cut, so the stop is clean.
-#[tokio::test(flavor = "multi_thread")]
+/// is cut, so the stop is clean. The clock stops once the client has its last frame. Thus a slow
+/// machine has the full deadline to send that frame, and the test does not wait for it.
+#[tokio::test]
 async fn a_client_that_does_not_close_is_no_drain_timeout() {
     let tmp = tempdir();
     let root = runtime_root(tmp.path());
-    let config = engine_config(tmp.path(), &config_text(&root, 2_000))
+    let config = engine_config(tmp.path(), &config_text(&root, 120_000))
         .unwrap()
         .with_linger(STEP * 10);
     let mut running = start(config, slow_routes(SLOW)).await;
     let mut peer = RawPeer::connect(&running.socket.socket_path()).await;
     running.terminate();
     peer.read_to_the_end().await;
-    let result = tokio::time::timeout(STEP, running.task).await;
+    tokio::time::pause();
+    // After the drain deadline and before the end of the linger.
+    let result = tokio::time::timeout(STEP * 5, running.task).await;
     assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
     drop(peer);
 }

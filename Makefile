@@ -76,11 +76,12 @@ test-fork-transition:
 	echo "gloas smoke tests: $$smoke"; \
 	cargo nextest run --locked -p rvc -p rvc-bin --final-status-level pass
 
-# CI runs these tests in the workspace run of the test-all-features job. This
-# target fails when a filter matches no test. It uses the build of that run.
+# CI runs these tests in the test-all-features job. This target fails when a filter matches
+# no test. NEXTEST_PACKAGES gives the packages of the run whose build it uses.
+NEXTEST_PACKAGES ?= --workspace
 check-fork-transition:
-	cargo nextest run --locked --workspace --all-features --no-tests fail -E 'package(rvc) & test(fork_transition)'
-	cargo nextest run --locked --workspace --all-features --no-tests fail -E 'package(rvc-bin) & test(test_startup_reaches_ready_against_gloas_mock_bn)'
+	cargo nextest run --locked $(NEXTEST_PACKAGES) --all-features --no-tests fail -E 'package(rvc) & test(fork_transition)'
+	cargo nextest run --locked $(NEXTEST_PACKAGES) --all-features --no-tests fail -E 'package(rvc-bin) & test(test_startup_reaches_ready_against_gloas_mock_bn)'
 
 # Fast tests via cargo-nextest (install once: cargo install cargo-nextest --locked).
 # Falls back to plain cargo test if nextest is missing.

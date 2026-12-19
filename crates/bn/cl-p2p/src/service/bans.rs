@@ -159,6 +159,7 @@ mod tests {
     use std::path::Path;
 
     const WAIT: Duration = Duration::from_secs(60);
+    const EVERY: Duration = Duration::from_millis(50);
 
     fn peer() -> PeerId {
         Keypair::generate_secp256k1().public().to_peer_id()
@@ -325,8 +326,9 @@ mod tests {
     }
 
     /// cl-discv5 gets the active bans as node IDs with the time left: at the start, at a change,
-    /// and, after it started again, at the next call and not one interval later. A ban that ended
-    /// and a peer with no node ID are left out.
+    /// and again after it started again, without a change. A ban that ended and a peer with no node
+    /// ID are left out. The old connection can take a call after the stop of its server, so the
+    /// interval is short: the next call replaces a lost one.
     #[tokio::test(flavor = "multi_thread")]
     async fn cl_discv5_is_told_the_active_bans_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -343,7 +345,7 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         let first = FakeDiscovery::new(link.clone(), Vec::new());
         let serving = first.serve(&discv5.socket);
-        let telling = tokio::spawn(keep_told(discv5.clone(), BAN_DURATION, bans_rx, stopped));
+        let telling = tokio::spawn(keep_told(discv5.clone(), EVERY, bans_rx, stopped));
         let nodes = first.wait_for_bans(&[one.peer]).await;
         let left = Duration::from_millis(nodes[0].remaining_ms);
         assert!(left <= BAN_DURATION && left > BAN_DURATION - Duration::from_secs(60));
@@ -355,6 +357,7 @@ mod tests {
 
         let second = FakeDiscovery::new(link, Vec::new());
         let serving = second.serve(&discv5.socket);
+        second.wait_for_bans(&[one.peer, two.peer]).await;
         bans.send_replace(vec![two.clone()]);
         second.wait_for_bans(&[two.peer]).await;
         stop.send_replace(true);

@@ -24,6 +24,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 SUMMARY = ROOT / "scripts" / "coverage-summary.sh"
 SAVE_ON_DEVELOP = "${{ github.ref == 'refs/heads/develop' }}"
 NOT_CANCELLED = "${{ !cancelled() }}"
+TEST_GROUP = "${{ env.TEST_GROUP }}"
 
 
 def _load(name: str) -> dict:
@@ -54,8 +55,12 @@ def _cache_steps() -> list:
             if "pull_request" in events:
                 runs_on.add("pull request")
             for step in job.get("steps") or []:
-                if str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
-                    found.append((path.name, job_id, runs_on, step["with"]))
+                if not str(step.get("uses", "")).startswith("Swatinem/rust-cache@"):
+                    continue
+                key = step["with"]["shared-key"]
+                for group in ("bn", "vc") if TEST_GROUP in key else ("",):
+                    options = step["with"] | {"shared-key": key.replace(TEST_GROUP, group)}
+                    found.append((path.name, job_id, runs_on, options))
     return found
 
 
@@ -67,6 +72,25 @@ def test_the_cache_scan_finds_the_test_job():
     assert runs_on.get(("ci.yml", "test-all-features")) == {"develop", "main", "pull request"}
     assert runs_on.get(("ci.yml", "fast-tests")) == {"pull request"}
     assert runs_on.get(("replay-nightly.yml", "replay")) == {"main"}
+    keys = [step[3]["shared-key"] for step in CACHE_STEPS if step[1] == "test-all-features"]
+    assert keys == ["test-bn", "test-vc"]
+
+
+def test_the_fast_tests_have_the_environment_of_the_cache_that_they_restore():
+    """The key of a Rust cache has a hash of each `CARGO*` variable."""
+    doc = _load("ci.yml")
+    jobs = doc["jobs"]
+    fast, full = (
+        {
+            name: value
+            for name, value in (doc["env"] | jobs[job].get("env", {})).items()
+            if name.startswith(("CARGO", "RUST"))
+        }
+        for job in ("fast-tests", "test-all-features")
+    )
+    assert fast == full
+    key = next(step[3]["shared-key"] for step in CACHE_STEPS if step[1] == "fast-tests")
+    assert key == "test-bn"
 
 
 def _saves_on(runs_on: set[str], options: dict) -> set[str]:
@@ -80,7 +104,7 @@ def _saves_on(runs_on: set[str], options: dict) -> set[str]:
 @pytest.mark.parametrize(
     ("file", "job_id", "runs_on", "options"),
     CACHE_STEPS,
-    ids=[f"{step[0]}:{step[1]}" for step in CACHE_STEPS],
+    ids=[f"{step[0]}:{step[1]}:{step[3]['shared-key']}" for step in CACHE_STEPS],
 )
 def test_no_pull_request_saves_a_rust_cache(file, job_id, runs_on, options):
     assert options.get("save-if") in (None, SAVE_ON_DEVELOP, "false")
@@ -90,7 +114,7 @@ def test_no_pull_request_saves_a_rust_cache(file, job_id, runs_on, options):
 @pytest.mark.parametrize(
     ("file", "job_id", "runs_on", "options"),
     CACHE_STEPS,
-    ids=[f"{step[0]}:{step[1]}" for step in CACHE_STEPS],
+    ids=[f"{step[0]}:{step[1]}:{step[3]['shared-key']}" for step in CACHE_STEPS],
 )
 def test_each_rust_cache_has_a_job_that_saves_it(file, job_id, runs_on, options):
     """A run restores a cache of its own branch, of its base branch or of `main`."""
@@ -192,41 +216,76 @@ def test_coverage_runs_the_workspace_tests_with_default_features():
     assert steps[-2]["run"] == 'cat coverage-summary.md >> "$GITHUB_STEP_SUMMARY"'
 
 
-def test_the_test_job_has_the_architecture_gates():
-    """rvc-architecture-tests is a workspace member, so the workspace run has its tests."""
+def test_the_test_job_runs_each_part_of_the_two_groups():
+    """The two groups have each workspace crate (`test_ci_test_group.py`)."""
     job = _load("ci.yml")["jobs"]["test-all-features"]
-    steps = {step["run"]: step for step in job["steps"] if "run" in step}
-    assert "cargo nextest run --workspace --all-features --locked" in steps
+    assert job["strategy"]["fail-fast"] is False
+    assert job["strategy"]["matrix"] == {"side": ["validator client", "beacon node"]}
+    group = "${{ matrix.side == 'beacon node' && 'bn' || 'vc' }}"
+    assert job["env"]["TEST_GROUP"] == group
     assert not any("continue-on-error" in step for step in job["steps"])
+    parts = {
+        step["run"]: step.get("if")
+        for step in job["steps"]
+        if "ci-test-group.sh" in step.get("run", "")
+    }
+    script = "bash scripts/ci-test-group.sh"
+    assert parts == {
+        f"{script} tests": None,
+        f"{script} doctests": None,
+        f"{script} fork-transition": "${{ !cancelled() && env.TEST_GROUP == 'vc' }}",
+        f"{script} contract": "${{ !cancelled() && env.TEST_GROUP == 'bn' }}",
+    }
 
-    contract = (
-        "bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh"
-    )
-    assert contract in steps
-    assert steps[contract].get("if") == NOT_CANCELLED
-    assert "make check-fork-transition" in steps
-    assert steps["make check-fork-transition"].get("if") == NOT_CANCELLED
 
-
-def test_the_check_job_has_the_signer_dvt_gate():
+def test_a_short_job_has_the_signer_dvt_gate():
     """A run of this crate alone links rvc-signer without test-utils."""
-    job = _load("ci.yml")["jobs"]["check"]
+    job = _load("ci.yml")["jobs"]["vc-bn-e2e"]
     steps = {step["run"]: step for step in job["steps"] if "run" in step}
     assert not any("continue-on-error" in step for step in job["steps"])
     dvt = steps[
         "cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass"
     ]
+    # A failed test before this step must not hide the gate.
     assert dvt.get("if") == NOT_CANCELLED
-    # A lint failure must not hide the gate, so nextest is there before the first check.
-    names = [step.get("name") for step in job["steps"]]
-    assert names.index("Install cargo-nextest") < names.index("Workflow hardening")
     assert dvt["env"] == {"RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS": "1"}
+
+
+# The jobs that run these scripts at the same time, and the scripts.
+PARALLEL = {
+    "scripts": {
+        "ops/ref-node/tests/ref-node.test.sh",
+        "ops/collector/tests/collector-unit.test.sh",
+        "ops/probe/tests/probe-units.test.sh",
+        "ops/tests/early-exit-guard.test.sh",
+        "testing/kurtosis/tests/check-devnet.test.sh",
+        "testing/kurtosis/tests/run-pair.test.sh",
+        "scripts/tests/compare-build-artifacts.test.sh",
+        "scripts/tests/double-build-one.test.sh",
+    },
+    "fuzz-build": {
+        f"scripts/tests/{kind}-{gate}.test.sh"
+        for kind in ("run", "check")
+        for gate in ("m2a-gate", "gate1", "gate2a", "gate2b")
+    }
+    | {"scripts/tests/prefilter-gate.test.sh"},
+}
+
+
+@pytest.mark.parametrize("job_id", sorted(PARALLEL))
+def test_a_parallel_step_runs_each_script(job_id: str):
+    job = _load("ci.yml")["jobs"][job_id]
+    runs = [run.split() for run in _runs(job) if run.startswith("bash scripts/run-parallel.sh ")]
+    assert len(runs) == 1
+    assert runs[0][2] == "4"
+    assert sorted(runs[0][3:]) == sorted(PARALLEL[job_id])
 
 
 def test_the_fork_transition_check_fails_without_a_match():
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     recipe = makefile.split("\ncheck-fork-transition:\n", 1)[1].split("\n\n", 1)[0]
-    run = "\tcargo nextest run --locked --workspace --all-features --no-tests fail -E "
+    assert "\nNEXTEST_PACKAGES ?= --workspace\n" in makefile
+    run = "\tcargo nextest run --locked $(NEXTEST_PACKAGES) --all-features --no-tests fail -E "
     smoke = "test_startup_reaches_ready_against_gloas_mock_bn"
     assert recipe.splitlines() == [
         f"{run}'package(rvc) & test(fork_transition)'",

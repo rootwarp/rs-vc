@@ -13,13 +13,15 @@
 #      uds twin (and the other way round).
 #   3. No feature selects a contract test: contract.rs has no `cfg` with a feature, and the
 #      test target has no `required-features`.
-# The list is the one of the workspace with all features. CI runs this script after the
-# workspace tests, so the script builds nothing.
+# The list has all features. CI runs this script after the tests of the same packages, so the
+# script builds nothing.
 # Usage: scripts/check-contract-tests.sh [repo-root]
-# Env: CARGO (default `cargo`). Works on bash 3.2.
+# Env: CARGO (default `cargo`), NEXTEST_PACKAGES (the package arguments, default `--workspace`).
+# Works on bash 3.2.
 set -euo pipefail
 root=${1:-"$(cd "$(dirname "$0")/.." && pwd)"}
 cargo=${CARGO:-cargo}
+read -r -a packages <<<"${NEXTEST_PACKAGES:---workspace}"
 fail=0
 
 rules_file=""
@@ -110,7 +112,7 @@ for svc in $services; do
     continue
   fi
   rc=0
-  list=$("$cargo" nextest list --locked --manifest-path "$root/Cargo.toml" --workspace \
+  list=$("$cargo" nextest list --locked --manifest-path "$root/Cargo.toml" "${packages[@]}" \
     --color never --all-features -E "package($crate) & binary(contract)" --message-format oneline 2>&1) || rc=$?
   if ((rc != 0)); then
     echo "ERROR: listing $crate contract tests failed (exit $rc):"

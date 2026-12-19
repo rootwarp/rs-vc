@@ -1,6 +1,6 @@
 //! Blocks for the range-sync tests. `next` follows one tip. `stable` keeps one root per slot.
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
-use consensus_types::common::DepositRequest;
+use consensus_types::common::{BeaconBlockHeader, DepositRequest};
 use consensus_types::primitives::{Root, B256};
 use consensus_types::{gloas, Mainnet};
 use ethswarm_proto::common::{Envelope, PayloadType};
@@ -10,7 +10,7 @@ use ssz::Encode;
 use ssz_types::ProgressiveVariableList;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
-use tree_hash::TreeHash;
+use tree_hash::{mix_in_active_fields, ProgressiveMerkleHasher, TreeHash};
 static DEPOSITS: Mutex<Option<usize>> = Mutex::new(None);
 pub fn use_deposits(n: Option<usize>) {
     *DEPOSITS.lock().expect("deposits") = n;
@@ -72,12 +72,68 @@ impl Chain {
     }
 }
 fn build(slot: u64, parent: Root, large: bool) -> (Envelope, Root) {
-    let block = make(slot, parent, large);
-    let root = block.message.tree_hash_root();
-    (encode_block(slot, block), root)
+    (
+        encode(slot, parent, large),
+        root_of(slot, parent, deposits(large)),
+    )
 }
 fn rooted(slot: u64, parent: Root, large: bool) -> Root {
-    make(slot, parent, large).message.tree_hash_root()
+    root_of(slot, parent, deposits(large))
+}
+/// The root of `make(slot, parent, _)` with `n` deposits. The execution requests are the same in each
+/// block and are almost all of its bytes, so their root is computed once. `fast_roots_are_block_roots`
+/// compares this with `tree_hash_root`.
+fn root_of(slot: u64, parent: Root, n: usize) -> Root {
+    static REQUESTS: Mutex<BTreeMap<usize, Root>> = Mutex::new(BTreeMap::new());
+    let requests = *REQUESTS
+        .lock()
+        .expect("request roots")
+        .entry(n)
+        .or_insert_with(|| {
+            let block = with_deposits(slot, parent, n);
+            block
+                .message
+                .body
+                .parent_execution_requests
+                .tree_hash_root()
+        });
+    let gloas::BeaconBlock {
+        slot,
+        proposer_index,
+        parent_root,
+        state_root,
+        body,
+    } = with_deposits(slot, parent, 0).message;
+    let fields = [
+        body.randao_reveal.tree_hash_root(),
+        body.eth1_data.tree_hash_root(),
+        body.graffiti.tree_hash_root(),
+        body.proposer_slashings.tree_hash_root(),
+        body.attester_slashings.tree_hash_root(),
+        body.attestations.tree_hash_root(),
+        body.deposits.tree_hash_root(),
+        body.voluntary_exits.tree_hash_root(),
+        body.sync_aggregate.tree_hash_root(),
+        body.bls_to_execution_changes.tree_hash_root(),
+        body.signed_execution_payload_bid.tree_hash_root(),
+        body.payload_attestations.tree_hash_root(),
+        requests,
+    ];
+    let mut hasher = ProgressiveMerkleHasher::new();
+    for field in &fields {
+        hasher.write(field.as_slice()).expect("a leaf");
+    }
+    let mut active = [0; 32];
+    active[..2].copy_from_slice(&((1u16 << fields.len()) - 1).to_le_bytes());
+    let body_root = mix_in_active_fields(&hasher.finish().expect("whole leaves"), active);
+    BeaconBlockHeader {
+        slot,
+        proposer_index,
+        parent_root,
+        state_root,
+        body_root,
+    }
+    .tree_hash_root()
 }
 fn encode(slot: u64, parent: Root, large: bool) -> Envelope {
     encode_block(slot, make(slot, parent, large))
@@ -97,17 +153,22 @@ fn encode_block(slot: u64, block: gloas::SignedBeaconBlock<Mainnet>) -> Envelope
     }
 }
 fn make(slot: u64, parent: Root, large: bool) -> gloas::SignedBeaconBlock<Mainnet> {
+    with_deposits(slot, parent, deposits(large))
+}
+fn deposits(large: bool) -> usize {
+    if !large {
+        return 0;
+    }
+    DEPOSITS
+        .lock()
+        .expect("deposits")
+        .unwrap_or_else(|| *FAT.get_or_init(fat_len))
+}
+fn with_deposits(slot: u64, parent: Root, n: usize) -> gloas::SignedBeaconBlock<Mainnet> {
     let mut block = gloas_block::<Mainnet>(slot);
     block.message.parent_root = parent;
-    if large {
-        let n = DEPOSITS
-            .lock()
-            .expect("deposits")
-            .unwrap_or_else(|| *FAT.get_or_init(fat_len));
-        let deposits = vec![deposit(); n];
-        block.message.body.parent_execution_requests.deposits =
-            ProgressiveVariableList::new(deposits).expect("deposits are unbounded");
-    }
+    block.message.body.parent_execution_requests.deposits =
+        ProgressiveVariableList::new(vec![deposit(); n]).expect("deposits are unbounded");
     block
 }
 fn deposit() -> DepositRequest {
@@ -144,8 +205,17 @@ fn fat_len() -> usize {
     lo
 }
 fn encoded_len(n: usize) -> usize {
-    let mut block = gloas_block::<Mainnet>(1);
-    block.message.body.parent_execution_requests.deposits =
-        ProgressiveVariableList::new(vec![deposit(); n]).expect("deposits are unbounded");
-    block.as_ssz_bytes().len()
+    with_deposits(1, ANCHOR, n).as_ssz_bytes().len()
+}
+// kat_exempt: compares the helper of this file with the production tree hash, which the Gloas
+// `ssz_static` vectors of spec-tests check against the consensus specs
+#[test]
+fn fast_roots_are_block_roots() {
+    let parent = B256::repeat_byte(0x5a);
+    for n in [0, 1, 300, 0] {
+        for slot in [1, 12_345_678] {
+            let want = with_deposits(slot, parent, n).message.tree_hash_root();
+            assert_eq!(root_of(slot, parent, n), want, "{n} deposits, slot {slot}");
+        }
+    }
 }

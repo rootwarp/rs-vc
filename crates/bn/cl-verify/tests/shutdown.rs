@@ -136,11 +136,12 @@ async fn the_wait_for_a_client_is_not_cut_by_the_grace() {
     let linger = Duration::from_secs(4);
     let mut h = lingering(linger, Duration::from_millis(200)).await;
     let mut peer = RawPeer::connect(&h.socket).await;
+    // The wait begins after this instant, so a slow machine only makes the time longer.
+    let stopping = std::time::Instant::now();
     h.begin_shutdown();
     peer.read_to_the_end().await;
-    let sent = std::time::Instant::now();
     h.served().await.expect("clean shutdown");
-    // The wait began just before the end that the peer read.
-    assert!(sent.elapsed() > linger / 4 * 3, "{:?}", sent.elapsed());
+    let elapsed = stopping.elapsed();
+    assert!(elapsed >= linger, "{elapsed:?}");
     drop(peer);
 }

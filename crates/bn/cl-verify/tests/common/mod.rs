@@ -11,7 +11,7 @@ use blst::min_pk::{PublicKey, SecretKey, Signature};
 use cl_verify::bls::{BlsBackend, BlstBackend, DST};
 use cl_verify::feed::SharedCache;
 use cl_verify::handshake::Handshake;
-use cl_verify::kzg::{KzgBackend, PinnedKzgBackend, TrustedSetupConfig};
+use cl_verify::kzg::{KzgBackend, KzgFailure, PinnedKzgBackend, PreparedCells, TrustedSetupConfig};
 use cl_verify::proto::common::{
     BlobScheduleEntry, Error, ErrorCode, ForkName, ForkScheduleEntry, Hello, SpecPin,
 };
@@ -22,6 +22,7 @@ use cl_verify::server::{
     DEFAULT_SNAPSHOT_INTERVAL,
 };
 use cl_verify::wire::{error_from_status, now_unix_ms, SystemClock, WallClock};
+use crypto_kzg::Cell;
 use hyper_util::rt::TokioIo;
 use ipc::fence::{FencedRequest, Outstanding, RequestTag};
 use ipc::hello::Generation;
@@ -90,10 +91,29 @@ pub fn tampered_setup(dir: &Path) -> TrustedSetupConfig {
     TrustedSetupConfig { path }
 }
 
-pub fn kzg_backend() -> Arc<PinnedKzgBackend> {
-    static B: OnceLock<Arc<PinnedKzgBackend>> = OnceLock::new();
-    B.get_or_init(|| Arc::new(PinnedKzgBackend::load(&setup_config()).unwrap()))
-        .clone()
+/// The pinned backend, which loads its setup at the first KZG call. The load takes more than a
+/// second, each test is a process of its own, and most of them make no KZG call.
+struct LazyKzg;
+
+impl LazyKzg {
+    fn pinned(&self) -> &'static PinnedKzgBackend {
+        static B: OnceLock<PinnedKzgBackend> = OnceLock::new();
+        B.get_or_init(|| PinnedKzgBackend::load(&setup_config()).unwrap())
+    }
+}
+
+impl KzgBackend for LazyKzg {
+    fn verify(&self, cells: &PreparedCells) -> Result<bool, KzgFailure> {
+        self.pinned().verify(cells)
+    }
+
+    fn recover(&self, cell_indices: &[u64], cells: &[Cell]) -> Result<RecoveredRow, KzgFailure> {
+        self.pinned().recover(cell_indices, cells)
+    }
+}
+
+pub fn kzg_backend() -> Arc<dyn KzgBackend> {
+    Arc::new(LazyKzg)
 }
 
 /// This process's UID (the owner of a file it just created).

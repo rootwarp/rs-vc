@@ -146,7 +146,11 @@ impl<A: Clone, R> MethodHook<A, R> {
     }
 
     fn calls(&self) -> Vec<A> {
-        self.calls.lock().expect("mock call log poisoned").clone()
+        self.inspect_calls(<[A]>::to_vec)
+    }
+
+    fn inspect_calls<T>(&self, f: impl FnOnce(&[A]) -> T) -> T {
+        f(&self.calls.lock().expect("mock call log poisoned"))
     }
 }
 
@@ -1046,6 +1050,16 @@ impl MockBeaconNodeClient {
 
     pub fn submit_aggregate_and_proofs_calls(&self) -> Vec<VersionedSignedAggregateAndProof> {
         self.submit_aggregate_and_proofs.calls()
+    }
+
+    /// Runs `f` on the recorded `submit_aggregate_and_proofs` calls, without a clone.
+    ///
+    /// Use it to poll: a clone for each poll costs the square of the run length.
+    pub fn inspect_submit_aggregate_and_proofs_calls<T>(
+        &self,
+        f: impl FnOnce(&[VersionedSignedAggregateAndProof]) -> T,
+    ) -> T {
+        self.submit_aggregate_and_proofs.inspect_calls(f)
     }
 
     pub fn submit_attestation_calls(&self) -> Vec<VersionedAttestation> {

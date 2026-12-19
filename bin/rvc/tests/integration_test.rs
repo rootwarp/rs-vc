@@ -830,16 +830,19 @@ async fn streams_closed_then_exit_1_fails_without_a_respawn() {
 }
 
 /// The child closes its streams and never exits, so only the reap bound ends
-/// the attempt (about `SHUTDOWN_TIMEOUT`).
+/// the attempt. The test sets a short bound, because it always waits for all of it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn streams_closed_waits_for_the_exit_before_another_attempt() {
     use std::os::unix::process::ExitStatusExt;
     let (mut harness, _health) = fake_start("exec >&- 2>&-; read line").await;
+    assert_eq!(harness.exit_bound, SHUTDOWN_TIMEOUT, "the bound of each other test");
+    let bound = Duration::from_secs(1);
+    harness.exit_bound = bound;
     let fake = harness.child.id();
     let panic = ready_or_panic(&mut harness).expect_err("a child that never exits fails");
     assert!(
-        panic.contains(&format!("process did not exit within {SHUTDOWN_TIMEOUT:?}")),
+        panic.contains(&format!("process did not exit within {bound:?}")),
         "closed streams must be followed by a wait for the exit: {panic}"
     );
     assert_eq!(harness.child.id(), fake, "no respawn without an exit status");
@@ -938,6 +941,8 @@ struct SmokeHarness {
     ports: TestPorts,
     child: Child,
     logs: LogCapture,
+    /// How long a child can take to exit before it is killed.
+    exit_bound: Duration,
 }
 
 impl SmokeHarness {
@@ -985,6 +990,7 @@ impl SmokeHarness {
             ports,
             child,
             logs,
+            exit_bound: SHUTDOWN_TIMEOUT,
         }
     }
 
@@ -1054,7 +1060,7 @@ impl SmokeHarness {
             let wait = self.logs.wait_for_orchestrator(READY_TIMEOUT);
             if wait == ReadyWait::StreamsClosed {
                 // Both pipes closed before the marker, so the child is exiting.
-                let status = wait_for_exit(&mut self.child, SHUTDOWN_TIMEOUT);
+                let status = wait_for_exit(&mut self.child, self.exit_bound);
                 self.respawn_after(status, attempt);
                 continue;
             }
@@ -1090,7 +1096,7 @@ impl SmokeHarness {
     async fn shutdown_cleanly(&mut self) -> (std::process::ExitStatus, String) {
         self.wait_until_ready().await;
         send_sigterm(&self.child);
-        let status = wait_for_exit(&mut self.child, SHUTDOWN_TIMEOUT);
+        let status = wait_for_exit(&mut self.child, self.exit_bound);
         let logs = self.logs.finish();
         (status, logs)
     }

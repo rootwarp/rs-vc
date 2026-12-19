@@ -271,6 +271,17 @@ trybuild = "=1.0.122"
 [profile.dev.package."*"]
 opt-level = 3
 
+# The tests spend most of their CPU time in these crates: the KDF of the keystores, the tree
+# hash, the KZG setup, the fork choice and the source scans. Overflow checks and debug
+# assertions stay on, and the tests keep their parameters.
+[profile.dev.package]
+consensus-types.opt-level = 3
+crypto-kzg.opt-level = 3
+fork-choice.opt-level = 3
+rvc-architecture-tests.opt-level = 1
+rvc-crypto.opt-level = 3
+state-transition.opt-level = 3
+
 # One codegen unit and no incremental cache. A release binary then depends on
 # the source, the lockfile and the compiler, not on the partition of the crate
 # or on a previous build in the same directory.

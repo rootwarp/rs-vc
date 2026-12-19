@@ -1837,7 +1837,10 @@ def test_ci_runs_doctests():
     """CI and `make test` must run the doctests, because nextest does not run them."""
     jobs = load_workflow((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     runs = [str(step.get("run", "")).strip() for step in jobs["test-all-features"]["steps"]]
-    assert DOCTEST_COMMAND in runs, f"The test-all-features job must run {DOCTEST_COMMAND!r}."
+    part = "bash scripts/ci-test-group.sh doctests"
+    assert part in runs, f"The test-all-features job must run {part!r}."
+    script = (ROOT / "scripts" / "ci-test-group.sh").read_text(encoding="utf-8")
+    assert 'cargo test --locked --all-features --doc "${packages[@]}"' in script
     recipe = _make_recipe("test")
     nextest = [index for index, line in enumerate(recipe) if "cargo nextest run" in line]
     doctest = [index for index, line in enumerate(recipe) if DOCTEST_COMMAND in line]

@@ -162,7 +162,8 @@ async fn aggregations_are_dispatched_concurrently() {
                          of paused time (released {released})"
                     );
                 }
-                let proofs = aggregate_proof_count(&client.submit_aggregate_and_proofs_calls());
+                let proofs =
+                    client.inspect_submit_aggregate_and_proofs_calls(aggregate_proof_count);
                 if !shutdown_sent && proofs >= (released + 1) * N {
                     if released + 1 == SLOT_COUNT {
                         handle.shutdown();

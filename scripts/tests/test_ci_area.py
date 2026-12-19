@@ -423,9 +423,11 @@ def test_vc_bn_e2e_runs_its_crate():
     assert isinstance(job["timeout-minutes"], int) and job["timeout-minutes"] > 0
     assert "permissions" not in job
     runs = [str(step.get("run", "")).strip() for step in job["steps"]]
-    cargo = [run for run in runs if run.startswith("cargo")]
-    assert cargo == ["cargo nextest run -p vc-bn-e2e --locked"]
-    assert all("--locked" in run for run in cargo)
+    cargo = [run for run in runs if "cargo" in run]
+    dvt = "cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass"
+    assert cargo == ["cargo nextest run -p vc-bn-e2e --locked", dvt]
+    env = {str(step["run"]).strip(): step.get("env") for step in job["steps"] if "run" in step}
+    assert env[dvt] == {"RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS": "1"}
 
 
 def test_beacon_node_job_runs_the_cycle_check():

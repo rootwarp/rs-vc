@@ -101,6 +101,9 @@ jobs:
     if: "needs.changes.outputs.level == 'fast'"
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The value of the job that saves the cache. The cache key has it.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,7 +118,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-all-features
+          shared-key: test-bn
           cache-all-crates: "false"
           save-if: "false"
 
@@ -177,11 +180,6 @@ jobs:
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest
 
       - name: Workflow hardening
         run: bash scripts/check-workflows.sh
@@ -482,20 +480,6 @@ jobs:
           done
           exit "$fail"
 
-      # ARCH-7j / M5: enumeration gate under `--features dvt`. The crate is
-      # selected alone, so this run links rvc-signer without test-utils, and the
-      # production arms run. The workspace run cannot do that. The env makes
-      # tests/signer_production_arms.rs fail if test-utils is ever on here (#949).
-      # `--final-status-level pass` lists the passed names, so an empty
-      # feature-gated suite cannot hide in a green summary.
-      # The build has its own features, so the test job gives it no speed. It is
-      # here because the test job is the longest job.
-      - name: Run signer-server DVT enumeration gate
-        if: ${{ !cancelled() }}
-        env:
-          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
-        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
-
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
         if: always()
@@ -505,12 +489,29 @@ jobs:
   # `cargo test --workspace` deadlocks here; the invariant is nextest (#488).
   # Do not set RVC_SPEC_VECTORS_REQUIRED: missing vector archives must stay
   # skipped. The spec-vectors job is the one that fetches them.
+  #
+  # scripts/ci_test_group.py puts each workspace crate in one group, but not
+  # vc-bn-e2e: the job vc-bn-e2e runs its tests. That crate needs 29 crates of
+  # the group vc, and the two groups would both compile them. Now they both
+  # compile four: beacon-api-types, consensus-types, crypto-bls and
+  # network-config.
+  # GitHub adds the matrix value to the name: "Test (beacon node)". A skipped
+  # job has the name "Test".
   test-all-features:
-    name: Test (validator client)
+    name: Test
     needs: changes
     if: "needs.changes.outputs.level == 'full'"
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [validator client, beacon node]
+    env:
+      # About 280 test binaries in each group link faster. A panic message still
+      # has its file and line.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      TEST_GROUP: ${{ matrix.side == 'beacon node' && 'bn' || 'vc' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -524,7 +525,7 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test-all-features
+          shared-key: test-${{ env.TEST_GROUP }}
           cache-all-crates: "false"
           save-if: ${{ github.ref == 'refs/heads/develop' }}
 
@@ -536,24 +537,24 @@ jobs:
         with:
           tool: nextest
 
-      - name: Run workspace tests (all features)
-        run: cargo nextest run --workspace --all-features --locked
-
-      # The workspace run above includes the Gloas fork-transition tests and the
-      # rvc-bin Gloas smoke. This step fails when a rename or a removal leaves none.
-      - name: Check that the fork-transition tests exist
-        if: ${{ !cancelled() }}
-        run: make check-fork-transition
+      - name: Run the tests of the group (all features)
+        run: bash scripts/ci-test-group.sh tests
 
       # nextest does not run doctests (#789-12).
-      - name: Run doctests (all features)
-        run: cargo test --workspace --all-features --doc --locked
+      - name: Run the doctests of the group (all features)
+        run: bash scripts/ci-test-group.sh doctests
+
+      # The run above includes the Gloas fork-transition tests and the rvc-bin
+      # Gloas smoke. This step fails when a rename or a removal leaves none.
+      - name: Check that the fork-transition tests exist
+        if: ${{ !cancelled() && env.TEST_GROUP == 'vc' }}
+        run: bash scripts/ci-test-group.sh fork-transition
 
       # A proto package with no crate directory is skipped (ethswarm-proto landed first).
-      # The script lists the tests of the workspace run above, so it builds nothing.
+      # The script lists the tests of the run above, so it builds nothing.
       - name: Every landed service runs the ipc contract suite
-        if: ${{ !cancelled() }}
-        run: bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh
+        if: ${{ !cancelled() && env.TEST_GROUP == 'bn' }}
+        run: bash scripts/ci-test-group.sh contract
 
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
@@ -787,7 +788,7 @@ jobs:
           shellcheck scripts/devnet/00-preflight.sh scripts/devnet/01-genesis.sh scripts/devnet/02-keys.sh scripts/devnet/03-chain.sh scripts/devnet/attach-rvc.sh scripts/devnet/down.sh scripts/devnet/report.sh scripts/devnet/run.sh scripts/devnet/signer.sh scripts/devnet/soak.sh scripts/devnet/up.sh scripts/devnet/lib/common.sh
           shellcheck scripts/coverage-summary.sh scripts/docker-rustc-wrapper.sh scripts/publish-trivy-findings.sh scripts/push-images.sh
           shellcheck -x scripts/esm/migrate-crate.sh scripts/esm/check-provenance.sh
-          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-fast-tests.sh
+          shellcheck scripts/check-dep-cycles.sh scripts/check-bls-features.sh scripts/ci-area.sh scripts/ci-fast-tests.sh scripts/ci-test-group.sh scripts/run-parallel.sh
           shellcheck scripts/check-kzg-loaders.sh
           shellcheck scripts/tests/check-kzg-loaders.test.sh
           shellcheck scripts/check-state-transition-deps.sh
@@ -842,26 +843,21 @@ jobs:
           shellcheck -x testing/kurtosis/check-devnet.sh testing/kurtosis/run-pair.sh testing/kurtosis/run-units.sh testing/kurtosis/stop-killed-run.sh testing/kurtosis/lib/jobs.sh
           shellcheck testing/kurtosis/tests/check-devnet.test.sh testing/kurtosis/tests/run-pair.test.sh testing/kurtosis/tests/run-units.test.sh
 
-      - name: Reference node (Sepolia, Hoodi) scripts and compose file (offline, stub commands)
-        run: bash ops/ref-node/tests/ref-node.test.sh
-
-      - name: Arrival collector systemd template and per-network env examples (offline)
-        run: bash ops/collector/tests/collector-unit.test.sh
-
-      - name: Probe systemd units (own user, nodekey credential, anchor check, hardening)
-        run: bash ops/probe/tests/probe-units.test.sh
-
-      - name: Early-exit pipe guard the ops suites run on themselves (flagged and clean snippets)
-        run: bash ops/tests/early-exit-guard.test.sh
-
-      - name: Kurtosis devnet checker (offline, stub kurtosis and curl)
-        run: bash testing/kurtosis/tests/check-devnet.test.sh
-
-      - name: Kurtosis devnet pair runner (offline, stub kurtosis, docker and clock)
-        run: bash testing/kurtosis/tests/run-pair.test.sh
-
-      - name: Double-build comparison
-        run: bash scripts/tests/compare-build-artifacts.test.sh && bash scripts/tests/double-build-one.test.sh
+      # The reference node (Sepolia, Hoodi), the arrival collector, the probe
+      # units, the early-exit pipe guard, the Kurtosis devnet checker and pair
+      # runner, and the double-build comparison. All are offline with stub
+      # commands, and each has its own temporary directory.
+      - name: Ops, Kurtosis devnet and double-build suites (offline, stub commands)
+        run: >-
+          bash scripts/run-parallel.sh 4
+          ops/ref-node/tests/ref-node.test.sh
+          testing/kurtosis/tests/run-pair.test.sh
+          testing/kurtosis/tests/check-devnet.test.sh
+          ops/probe/tests/probe-units.test.sh
+          ops/collector/tests/collector-unit.test.sh
+          ops/tests/early-exit-guard.test.sh
+          scripts/tests/compare-build-artifacts.test.sh
+          scripts/tests/double-build-one.test.sh
 
       # Each test has its own directory and its own ports, so four workers are safe.
       - name: Pytest (scripts)
@@ -1085,6 +1081,20 @@ jobs:
       - name: Run the in-process validator client against the beacon node
         run: cargo nextest run -p vc-bn-e2e --locked
 
+      # ARCH-7j / M5: enumeration gate under `--features dvt`. The crate is
+      # selected alone, so this run links rvc-signer without test-utils, and the
+      # production arms run. The workspace run cannot do that. The env makes
+      # tests/signer_production_arms.rs fail if test-utils is ever on here (#949).
+      # `--final-status-level pass` lists the passed names, so an empty
+      # feature-gated suite cannot hide in a green summary.
+      # The build has its own features, so no other job gives it speed. It is
+      # here because this job is short.
+      - name: Run signer-server DVT enumeration gate
+        if: ${{ !cancelled() }}
+        env:
+          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
+        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
+
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use
         if: always()
@@ -1229,6 +1239,17 @@ jobs:
         working-directory: fuzz
         run: rustup toolchain install && rustc --version
 
+      # The dependencies of the two builds below, and cargo-fuzz. Cargo builds
+      # each crate of this repository again, because a checkout gives its files a
+      # new time. The gates themselves (fuzz-nightly.yml) use no cache.
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+          cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
       - name: Install protoc
         uses: ./.github/actions/install-protoc
 
@@ -1246,18 +1267,19 @@ jobs:
         working-directory: fuzz
         run: cargo test --locked
 
-      # One script on each line: bash -e does not stop at a failure on the left of `&&`.
+      # Each script works in a git repository of its own under a temporary directory.
       - name: Gate runners and gate file checkers
-        run: |
-          bash scripts/tests/run-m2a-gate.test.sh
-          bash scripts/tests/check-m2a-gate.test.sh
-          bash scripts/tests/run-gate1.test.sh
-          bash scripts/tests/check-gate1.test.sh
-          bash scripts/tests/run-gate2a.test.sh
-          bash scripts/tests/check-gate2a.test.sh
-          bash scripts/tests/run-gate2b.test.sh
-          bash scripts/tests/check-gate2b.test.sh
-          bash scripts/tests/prefilter-gate.test.sh
+        run: >-
+          bash scripts/run-parallel.sh 4
+          scripts/tests/check-m2a-gate.test.sh
+          scripts/tests/check-gate1.test.sh
+          scripts/tests/check-gate2a.test.sh
+          scripts/tests/check-gate2b.test.sh
+          scripts/tests/run-m2a-gate.test.sh
+          scripts/tests/run-gate1.test.sh
+          scripts/tests/run-gate2a.test.sh
+          scripts/tests/run-gate2b.test.sh
+          scripts/tests/prefilter-gate.test.sh
 
       # The job deletes nothing from the runner image. This gives the free space.
       - name: Disk use

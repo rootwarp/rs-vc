@@ -130,9 +130,14 @@ def test_double_build_runs_on_tags_and_the_develop_nightly() -> None:
 
 def test_scripts_job_runs_the_double_build_tests() -> None:
     _text, doc = _load(CI)
-    runs = "\n".join(_runs(doc["jobs"]["scripts"]))
-    assert "bash scripts/tests/compare-build-artifacts.test.sh" in runs
-    assert "bash scripts/tests/double-build-one.test.sh" in runs
+    commands = _runs(doc["jobs"]["scripts"])
+    parallel = [run.split() for run in commands if run.startswith("bash scripts/run-parallel.sh ")]
+    assert len(parallel) == 1
+    # After the script and the number of jobs.
+    suites = parallel[0][3:]
+    assert suites.count("scripts/tests/compare-build-artifacts.test.sh") == 1
+    assert suites.count("scripts/tests/double-build-one.test.sh") == 1
+    runs = "\n".join(commands)
     assert "shellcheck scripts/compare-build-artifacts.sh" in runs
     assert "shellcheck scripts/double-build-one.sh" in runs
     assert "shellcheck scripts/tests/compare-build-artifacts.test.sh" in runs
