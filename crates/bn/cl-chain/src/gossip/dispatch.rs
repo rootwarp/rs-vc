@@ -45,10 +45,13 @@
 //! IGNORE. REJECT is only for bytes that are not the object, an INVALID signature and any other
 //! [`RejectReason`].
 
+use super::decoded::decoded_bytes;
 use super::imports::Imports;
 use super::server::{Judge, Judged};
 use crate::core::actor::verdict_by;
-use crate::core::{CoreSender, Effect, GossipAnswer, Operation, PeerKey, Source, SubmitError};
+use crate::core::{
+    CoreSender, Effect, GossipAnswer, Operation, PeerKey, Place, Source, SubmitError,
+};
 use crate::fetch::ParentHandle;
 use crate::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::caps::ObjectKind;
@@ -280,21 +283,35 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         if Instant::now() >= deadline {
             return Err(ignore("the deadline passed before the validation"));
         }
-        if kind == ObjectKind::SignedExecutionPayloadEnvelope {
-            return self
-                .execution_payload(envelope, peer(message), deadline)
-                .await;
-        }
+        // Before the decode, and until the verdict: the place of the peer, and room for the decoded
+        // form.
+        let place = match decoded_bytes(kind, &envelope.ssz).map_err(ignore)? {
+            Some(bytes) => {
+                let place = self.core.gossip_place(peer(message), bytes, deadline);
+                Some(place.await.map_err(ignore)?)
+            }
+            None => None,
+        };
         let (mut block, mut kept) = (None, None);
-        let checked = if kind == ObjectKind::SignedBeaconBlock {
-            let decoded = Arc::new(self.decode_block(envelope)?);
-            block = Some(Arc::clone(&decoded));
-            self.core
-                .check_gossip_block(decoded, peer(message), deadline)
-        } else {
-            let operation = decode_operation(kind, envelope, message.subnet_id, &self.schedule)?;
-            kept = Some(operation.clone());
-            self.core.check_gossip_operation(operation, deadline)
+        let checked = match (kind, &place) {
+            (ObjectKind::SignedExecutionPayloadEnvelope, Some(place)) => {
+                return self.execution_payload(envelope, place, deadline).await;
+            }
+            (ObjectKind::SignedBeaconBlock, Some(place)) => {
+                let decoded = Arc::new(self.decode_block(envelope)?);
+                block = Some(Arc::clone(&decoded));
+                let place = Arc::clone(place);
+                self.core.check_gossip_block(decoded, place, deadline)
+            }
+            _ => {
+                let subnet_id = message.subnet_id;
+                let operation = decode_operation(kind, envelope, subnet_id, &self.schedule)?;
+                kept = Some(operation.clone());
+                let checked = self
+                    .core
+                    .check_gossip_operation(operation, place.clone(), deadline);
+                checked.await
+            }
         };
         let (sets, seen_key) = match core_answer(checked, deadline).await? {
             Verdict::Pending { bls_sets, seen_key } => (bls_sets, seen_key),
@@ -319,7 +336,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             Some(block) => Some(self.import_of(block, message)?),
             None => kept.and_then(|operation| operation.effect(sets)),
         };
-        let added = self.core.commit_seen(seen_key, effect, deadline);
+        let added = self.core.commit_seen(seen_key, effect, deadline).await;
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
 
@@ -352,18 +369,19 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
 
     /// `execution_payload`: decode by the envelope slot, check without BLS, verify the wire
     /// sets the core built, then park or queue the import. `Seen` changes only if that keeps it.
+    /// The checks and the admit share the decoded envelope and its `place`.
     async fn execution_payload(
         &self,
         envelope: &Envelope,
-        peer: PeerKey,
+        place: &Arc<Place>,
         deadline: Instant,
     ) -> Result<(), Refusal> {
-        let signed = decode_payload_envelope::<E>(envelope, &self.schedule)?;
+        let signed = Arc::new(decode_payload_envelope::<E>(envelope, &self.schedule)?);
         let wire = Arc::new(Mutex::new(Vec::new()));
         let checked = self.core.check_gossip_envelope(
-            decode_payload_envelope::<E>(envelope, &self.schedule)?,
+            Arc::clone(&signed),
             Arc::clone(&wire),
-            peer.clone(),
+            Arc::clone(place),
             deadline,
         );
         let seen_key = match core_answer(checked, deadline).await? {
@@ -379,9 +397,10 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             BlsOutcome::Invalid => return settled(Verdict::Reject(RejectReason::InvalidSignature)),
             BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
         }
+        let place = Arc::clone(place);
         let added = self
             .core
-            .admit_gossip_envelope(seen_key, signed, peer, deadline);
+            .admit_gossip_envelope(seen_key, signed, place, deadline);
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
 }
@@ -589,7 +608,9 @@ mod tests {
         let writer = core().spawn(items, Arc::new(NoCall), runtime).unwrap();
         let slashing = Arc::new(double_vote());
         let check = Operation::AttesterSlashing(Arc::clone(&slashing));
-        let checked = sender.check_gossip_operation(check, Instant::now() + MINUTE);
+        let checked = sender
+            .check_gossip_operation(check, None, Instant::now() + MINUTE)
+            .await;
         let (mut sets, seen_key) = match checked.unwrap().await.unwrap() {
             Ok(Verdict::Pending { bls_sets, seen_key }) => (bls_sets, seen_key),
             other => panic!("not pending: {other:?}"),
@@ -598,7 +619,9 @@ mod tests {
             sets.clear();
         }
         let effect = Operation::AttesterSlashing(slashing).effect(sets);
-        let added = sender.commit_seen(seen_key, effect, Instant::now() + time);
+        let added = sender
+            .commit_seen(seen_key, effect, Instant::now() + time)
+            .await;
         // The caller waits, so only the deadline can stop the commit.
         let answer = added.unwrap().await.unwrap();
         drop(sender);
@@ -641,10 +664,12 @@ mod tests {
             let writer = core.spawn(items, Arc::new(NoCall), Handle::current());
             let deadline = Instant::now() + MINUTE;
             let block = Arc::new(gloas_block_on(9, &[], *root).0);
-            let block = sender.check_gossip_block(block, PeerKey::new(""), deadline);
+            let place = sender.gossip_place(PeerKey::new(""), 1, deadline).await;
+            let place = place.unwrap();
+            let block = sender.check_gossip_block(block, Arc::clone(&place), deadline);
             signed.message.payload.slot_number = 9;
-            let peer = PeerKey::new("");
-            let envelope = sender.check_gossip_envelope(signed, Arc::default(), peer, deadline);
+            let signed = Arc::new(signed);
+            let envelope = sender.check_gossip_envelope(signed, Arc::default(), place, deadline);
             let block = block.unwrap().await.unwrap();
             let envelope = envelope.unwrap().await.unwrap();
             if has_state {
@@ -716,7 +741,8 @@ mod tests {
                 signature: [3; 96],
             };
             let check = Operation::Aggregate(Arc::new(signed));
-            let answer = sender.check_gossip_operation(check, Instant::now() + MINUTE);
+            let answer = sender.check_gossip_operation(check, None, Instant::now() + MINUTE);
+            let answer = runtime.block_on(answer);
             answer.unwrap().blocking_recv().unwrap().unwrap()
         };
         let no_committees = |verdict: &Verdict| {

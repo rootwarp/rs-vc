@@ -196,7 +196,7 @@ impl Live {
         }
     }
 
-    /// The gossip verdict on `envelope`.
+    /// The gossip verdict on `envelope`, from a peer of its own.
     async fn judge(&self, envelope: &Envelope) -> (Wire, String) {
         let message = pb::GossipMessage {
             topic: pb::Topic::ExecutionPayload as i32,
@@ -205,6 +205,9 @@ impl Live {
                 payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
                 ssz: envelope.as_ssz_bytes(),
                 ..Default::default()
+            }),
+            propagation_source: Some(ethswarm_proto::common::PeerId {
+                id: envelope.message.beacon_block_root.to_string(),
             }),
             ..Default::default()
         };

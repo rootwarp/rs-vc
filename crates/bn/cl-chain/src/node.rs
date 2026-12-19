@@ -67,15 +67,18 @@
 //!
 //! | What | Parts | MiB |
 //! |---|---|---|
-//! | Accepted envelopes and their newPayload calls (`core/park.rs`) | 20 of SSZ, 420 decoded, 80 of JSON, 4 of requests, 10 for the store | 534 |
+//! | Accepted envelopes and their newPayload calls (`core/park.rs`) | 20 of SSZ, 80 decoded, 80 of JSON, 4 of requests, 10 for the store | 194 |
 //! | Column fetch ([`crate::da::fetch`]) | 16 answers of 16, 128 of gossip, 2 for the block table | 386 |
-//! | Envelope fetch ([`crate::fetch::envelopes`]) | 62 of SSZ, 210 for one that is decoded, 20 for the queue | 292 |
+//! | Envelope fetch ([`crate::fetch::envelopes`]) | 62 of SSZ, 210 for the one that this fetch or `ImportBatch` decodes, 20 for the queue | 292 |
 //! | Block fetch ([`crate::fetch`]) | 32 of SSZ, 20 for the answer that comes, 20 for one block that is decoded | 72 |
 //! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10 | 200 |
-//! | Sum | | 1,484 |
+//! | `Validate` ([`crate::gossip`]) | 4 frames of 12, 96 for their decoded votes, 64 for the decoded blocks and envelopes | 208 |
+//! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block | 168 |
+//! | Sum | | 1,520 |
 //!
-//! The requests that come in are not in the sum: the batches of `Validate` and of `ImportBatch`, and what
-//! is decoded from them.
+//! A frame is one copy. The decoder of a frame has a second copy while it reads the frame, which is
+//! not in the sum. Nor is a block that gossip accepted and that waits for its import: it has a
+//! signature of its proposer.
 //!
 //! # Not here yet (#1503)
 //!
@@ -145,7 +148,7 @@ use store_schema::env::{open_writer, WriterEnv, WriterOptions};
 use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks};
 use tokio::runtime::Handle;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tonic::transport::{Channel, Endpoint};
@@ -375,8 +378,11 @@ pub async fn serve<E: Preset>(
     };
     tasks.spawn(pruner.run::<E>(views.clone()));
     let peers = P2pBlocks::new(p2p, link.clone());
+    // One envelope that did not come from gossip is decoded at a time (see Memory above).
+    let decoding = Arc::new(Semaphore::new(1));
     {
         let fetch = EnvelopeFetch::<E>::new(digests(&link), metrics);
+        let fetch = fetch.with_decoding(Arc::clone(&decoding));
         let (peers, core) = (peers.clone(), core.clone());
         let ask = move |query: EnvelopeQuery| {
             let peers = peers.clone();
@@ -419,6 +425,7 @@ pub async fn serve<E: Preset>(
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
     });
     let imports = imports
+        .with_decoding(decoding)
         .with_anchor_install(Arc::new(installer))
         .with_parent_fetch(parents)
         .with_status(views.clone());
@@ -656,10 +663,13 @@ mod tests {
     /// The table of the module docs, from the constants.
     #[test]
     fn the_caps_leave_memory_for_the_states() {
-        use crate::core::MAX_PARKED_BYTES;
+        use crate::core::{MAX_GOSSIP_DECODED_BYTES, MAX_PARKED_BYTES};
         use crate::da::fetch::{fetcher_memory, FetchLimits, CHAIN_MEMORY_HIGH};
         use crate::fetch::envelopes::{MAX_REQUESTS, MAX_WAITING_BYTES};
         use crate::fetch::MAX_PENDING_BYTES;
+        use crate::gossip::MAX_ENVELOPE_DECODED_PER_BYTE;
+        use crate::import::service::MAX_IMPORT_REQUEST_BYTES;
+        use crate::probe::service::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
         use crate::reqresp::{MAX_BLOCK_ANSWERS, MAX_ENVELOPE_ANSWERS};
         use consensus_types::caps::{
             BLOCK_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE as BLOCK_DECODED,
@@ -667,7 +677,7 @@ mod tests {
         };
         const MIB: usize = 1 << 20;
         /// SSZ, decoded, and twice as JSON.
-        const PARK: usize = MAX_PARKED_BYTES * (1 + DECODED + 2 * 2)
+        const PARK: usize = MAX_PARKED_BYTES * (1 + MAX_ENVELOPE_DECODED_PER_BYTE + 2 * 2)
             + MAX_PARKED_BYTES / MAX_PAYLOAD_SIZE * 2 * MIB
             + MAX_PAYLOAD_SIZE;
         /// The most SSZ in one envelope answer of cl-p2p, 14.7 MiB.
@@ -683,9 +693,14 @@ mod tests {
         const PEERS: usize = 256 * 64 * 64;
         // The commitments of the largest blob limit of a network of today.
         let columns = fetcher_memory(&FetchLimits::default(), 21).total + PEERS;
-        let all = [PARK, columns, ENVELOPES, BLOCKS, ANSWERS];
+        /// The votes have one form that the core checks, and one that it keeps.
+        const VALIDATE: usize =
+            MAX_VALIDATE_STREAMS * MAX_GOSSIP_REQUEST_BYTES * (1 + 2) + MAX_GOSSIP_DECODED_BYTES;
+        const IMPORT: usize =
+            MAX_IMPORT_STREAMS * (MAX_IMPORT_REQUEST_BYTES + BLOCK_DECODED * MAX_PAYLOAD_SIZE);
+        let all = [PARK, columns, ENVELOPES, BLOCKS, ANSWERS, VALIDATE, IMPORT];
         let mib = all.map(|bytes| bytes.div_ceil(MIB));
-        assert_eq!(mib, [534, 386, 292, 72, 200]);
+        assert_eq!(mib, [194, 386, 292, 72, 200, 208, 168]);
         assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
     }
 

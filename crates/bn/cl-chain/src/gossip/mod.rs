@@ -2,11 +2,13 @@
 //! validation of each message by its topic ([`dispatch`]), with the import of the blocks that it
 //! accepts ([`imports`]), and `WatchSubscriptions` ([`subscriptions`]).
 
+mod decoded;
 pub mod dispatch;
 pub mod imports;
 pub mod server;
 pub mod subscriptions;
 
+pub use decoded::{MAX_ENVELOPE_DECODED_PER_BYTE, SMALL_OPERATION};
 pub use dispatch::{Dispatch, VALIDATE_TIMEOUT};
 pub use imports::MAX_GOSSIP_IMPORTS;
 pub use server::{GossipServer, MAX_BATCH_MESSAGES};

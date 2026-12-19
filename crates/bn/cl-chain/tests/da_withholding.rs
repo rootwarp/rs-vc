@@ -487,6 +487,45 @@ async fn a_peer_past_its_share_of_envelopes_does_not_hold_up_another_peer() {
     assert!(core.await.unwrap().envelope_is_parked(&root(&block)));
 }
 
+/// An envelope keeps its place while cl-verify checks it. With one place in the queue, the envelope
+/// of another peer is refused, and the first one is accepted and kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_keeps_its_place_until_it_is_admitted() {
+    let f = fixture();
+    let (block, post) = blob_block(&f, 0xb1, 1);
+    let envelope = envelope_of(&block, &post, &f.config).as_ssz_bytes();
+    let genesis_time = f.core.state(&f.anchor.block_root).unwrap().genesis_time;
+    let now = u128::from(genesis_time) * 1000 + u128::from(f.config.slot_duration_ms());
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(f.core.with_clock(clock_at(now)), &[&block], &verify).await;
+    let (sender, queue) = cl_chain::core::queue::<Minimal>(2);
+    let (fetch, _dir) = open_fetch(Peers::withhold(root(&block), 1, &["a"]));
+    let el = El::start().await;
+    let core = core.with_column_fetch(fetch).with_engine(el.client());
+    let writer = core.spawn(queue, verify, Handle::current());
+    let gate = Arc::new(Hold(Semaphore::new(0), Notify::new()));
+    let schedule = *f.config.fork_schedule();
+    let dispatch = Dispatch::new(sender.clone(), Arc::clone(&gate), schedule);
+    let dispatch = dispatch.with_timeout(Duration::from_secs(20));
+    let verdict = |peer: &str| {
+        let mut message = execution_payload_gossip(1, envelope.clone());
+        message.propagation_source = Some(PeerId { id: peer.into() });
+        let dispatch = dispatch.clone();
+        async move { dispatch.verdict(message).await }
+    };
+    let first = tokio::spawn(verdict("a"));
+    gate.1.notified().await;
+    let (wire, why) = verdict("b").await;
+    assert_eq!(wire, Wire::Ignore);
+    assert!(why.contains("full"), "{why}");
+    gate.0.add_permits(1);
+    let (wire, why) = first.await.unwrap();
+    assert_eq!(wire, Wire::Accept, "{why}");
+    drop((dispatch, sender));
+    let core = tokio::task::spawn_blocking(move || writer.unwrap().join().unwrap());
+    assert!(core.await.unwrap().envelope_is_parked(&root(&block)));
+}
+
 /// The core tells the fetch of a block that it does not know: the new head, and the parent whose
 /// payload a block of an import or of gossip needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

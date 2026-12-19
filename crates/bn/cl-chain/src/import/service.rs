@@ -130,6 +130,7 @@ impl<E: Preset> ImportServer<E> {
                 core,
                 columns: None,
                 parents: None,
+                decoding: Arc::new(Semaphore::new(1)),
             },
             stop,
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
@@ -150,6 +151,16 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_anchor_install(mut self, install: Arc<dyn InstallAnchor>) -> Self {
         self.bootstrap = Some(BootstrapServer::new(self.importer.link.clone(), install));
+        self
+    }
+
+    /// The same server that decodes a payload envelope only with a permit of `decoding`, and keeps
+    /// it until the answer of the core. A semaphore of one permit that the envelope fetch has too
+    /// ([`crate::fetch::envelopes::EnvelopeFetch::with_decoding`]) lets one envelope of both be
+    /// decoded.
+    #[must_use]
+    pub fn with_decoding(mut self, decoding: Arc<Semaphore>) -> Self {
+        self.importer.decoding = decoding;
         self
     }
 
@@ -271,6 +282,8 @@ struct Importer<E: Preset> {
     columns: Option<ColumnFetch>,
     /// `None` until [`ImportServer::with_parent_fetch`].
     parents: Option<ParentHandle>,
+    /// [`ImportServer::with_decoding`].
+    decoding: Arc<Semaphore>,
 }
 
 impl<E: Preset> Clone for Importer<E> {
@@ -280,6 +293,7 @@ impl<E: Preset> Clone for Importer<E> {
             core: self.core.clone(),
             columns: self.columns.clone(),
             parents: self.parents.clone(),
+            decoding: Arc::clone(&self.decoding),
         }
     }
 }
@@ -432,6 +446,7 @@ impl<E: Preset> Importer<E> {
         failed: &mut Vec<(Slot, Failure)>,
     ) {
         for (at, wire, dropped) in payloads {
+            let _decoding = self.decoding.acquire().await;
             let imported = match self.payload(&wire, dropped) {
                 Ok(payload) => {
                     let root = payload.message.beacon_block_root;

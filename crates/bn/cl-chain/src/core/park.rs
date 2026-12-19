@@ -29,18 +29,18 @@
 //! The calls that are out, and those of direct imports too, have at most [`MAX_PARKED_BYTES`] of
 //! SSZ together. For these 20 MiB:
 //!
-//! - the decoded form takes at most [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`] (21) times
-//!   the SSZ, because each transaction is a list of its own: 420 MiB. An envelope of 10 MiB of
-//!   1-byte transactions takes 112 MiB (`tests/caps.rs` of consensus-types), so two take 225 MiB;
+//! - the decoded form of an accepted envelope takes at most [`MAX_ENVELOPE_DECODED_PER_BYTE`] (4)
+//!   times the SSZ, because gossip refuses one of very small transactions: 80 MiB. A direct import
+//!   can take 21 times the SSZ, and node mode decodes one of them at a time ([`crate::node`]);
 //! - the JSON of a request takes at most 2 times the SSZ, once as the params and once in the gRPC
 //!   frame: 80 MiB. The encoder reads the decoded form in place (`tests/new_payload_memory.rs`),
 //!   but for the execution requests, of which it has a copy: less than 2 MiB, so 4 MiB.
 //!
 //! The core has the SSZ of one envelope more while it stores it: 10 MiB. With the park that is
-//! 534 MiB at most. The module docs of [`crate::node`] have the sum with the other caps of node mode.
+//! 194 MiB at most. The module docs of [`crate::node`] have the sum with the other caps of node
+//! mode.
 //!
-//! [`ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE`]:
-//!     consensus_types::caps::ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE
+//! [`MAX_ENVELOPE_DECODED_PER_BYTE`]: crate::gossip::MAX_ENVELOPE_DECODED_PER_BYTE
 
 use crate::da::fetch::CHAIN_MEMORY_HIGH;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;

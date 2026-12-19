@@ -47,9 +47,7 @@ use state_transition::{BackendError, SignatureSet, StfError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use support::{
-    anchored, fixture, proposer_set, Answer, FakeVerify, Fixture, PayloadVerified, QUEUE,
-};
+use support::{anchored, fixture, proposer_set, Answer, FakeVerify, Fixture, PayloadVerified};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch, Barrier, Notify};
 use tokio::time::Instant;
@@ -98,7 +96,7 @@ impl Served {
         };
         let net = ProbeNetwork::new("cl-chain/test", f.config, genesis).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
-        let (core, items) = queue::<Minimal>(QUEUE);
+        let (core, items) = queue::<Minimal>(2 * MAX_BLOCK_CHECKS_PER_PEER);
         let imports = FakeVerify::new(answer);
         let writer = f.core.spawn(items, imports, Handle::current()).unwrap();
         let (stop, stopped) = watch::channel(false);

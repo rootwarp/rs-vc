@@ -55,8 +55,9 @@
 //!
 //! An envelope is kept as SSZ, and its decoded form can take 21 times that
 //! (`consensus_types::caps`): 210 MiB for one of `MAX_PAYLOAD_SIZE`.
-//! So [`EnvelopeFetch::run`] decodes one, and no other before it has the answer of the core for it. The
-//! module docs of [`crate::node`] have the sum with the other caps of node mode.
+//! So [`EnvelopeFetch::run`] decodes one, and no other before it has the answer of the core for it.
+//! With [`EnvelopeFetch::with_decoding`] that is one together with the envelopes of `ImportBatch`.
+//! The module docs of [`crate::node`] have the sum with the other caps of node mode.
 
 use super::{done, P2pBlocks};
 use crate::core::{BadEnvelope, CoreSender, Outcome, Served, SubmitError};
@@ -82,7 +83,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 use tonic::body::Body as RequestBody;
 use tonic::client::GrpcService;
@@ -419,6 +420,8 @@ pub struct EnvelopeFetch<E: EthSpec> {
     filled: HashSet<Root>,
     filled_order: VecDeque<Root>,
     abandoned: Counter,
+    /// [`Self::with_decoding`].
+    decoding: Arc<Semaphore>,
     _spec: PhantomData<fn() -> E>,
 }
 
@@ -449,8 +452,17 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             filled: HashSet::new(),
             filled_order: VecDeque::new(),
             abandoned,
+            decoding: Arc::new(Semaphore::new(1)),
             _spec: PhantomData,
         }
+    }
+
+    /// The same fetcher that decodes an envelope only with a permit of `decoding`, and keeps it
+    /// until the answer of the core ([`crate::import::service::ImportServer::with_decoding`]).
+    #[must_use]
+    pub fn with_decoding(mut self, decoding: Arc<Semaphore>) -> Self {
+        self.decoding = decoding;
+        self
     }
 
     /// The same fetcher under `limits`.
@@ -799,6 +811,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         Imported: Future<Output = Option<Outcome>>,
     {
         let mut asking = Vec::new();
+        let decoding = Arc::clone(&self.decoding);
         let mut importing = None;
         loop {
             let now = Instant::now();
@@ -815,7 +828,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             if importing.is_none() {
                 importing = self
                     .next_ready(now)
-                    .map(|item| Box::pin(decode_and_import(item, &import)));
+                    .map(|item| Box::pin(decode_and_import(item, &import, &decoding)));
             }
             let wake = self.next_wake(now);
             tokio::select! {
@@ -1013,15 +1026,17 @@ async fn first_done<F: Future>(calls: &mut Vec<Pin<Box<F>>>) -> F::Output {
     .await
 }
 
-/// Decodes `item` off the async threads and gives it to `import`. SSZ that does not decode is a
-/// fault of the peer, as a signature that is not valid.
+/// Decodes `item` off the async threads, with a permit of `decoding`, and gives it to `import`. SSZ
+/// that does not decode is a fault of the peer, as a signature that is not valid.
 async fn decode_and_import<E: EthSpec, Imported>(
     item: ReadyEnvelope,
     import: impl Fn(SignedExecutionPayloadEnvelope<E>) -> Imported,
+    decoding: &Semaphore,
 ) -> (ReadyEnvelope, Option<Outcome>)
 where
     Imported: Future<Output = Option<Outcome>>,
 {
+    let _permit = decoding.acquire().await;
     let decoding = tokio::task::spawn_blocking(move || (item.decode::<E>(), item));
     let (decoded, item) = decoding.await.expect("the decoder does not panic");
     let outcome = match decoded {
