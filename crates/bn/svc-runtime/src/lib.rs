@@ -21,6 +21,7 @@
 //! - [`lifecycle`]: [`run`]: bind the service socket (`ipc::uds`), serve behind the method ACL
 //!   (`ipc::acl`), `sd_notify` READY, and on SIGTERM stop accepting, send STOPPING, and drain
 //!   in-flight calls within the deadline.
+//! - [`memory`]: the cgroup memory of the service on `/metrics`, and the alert levels of cl-chain.
 //! - [`services`]: the gRPC services served and their method paths; an ACL entry nothing
 //!   serves fails startup.
 //! - [`notify`]: `sd_notify(3)` without libsystemd.
@@ -29,6 +30,7 @@
 pub mod config;
 pub mod lifecycle;
 pub mod log_writer;
+pub mod memory;
 pub mod notify;
 pub mod owned;
 pub mod services;

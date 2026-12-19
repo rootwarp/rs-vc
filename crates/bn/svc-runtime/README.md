@@ -28,6 +28,30 @@ server it gives.
 such as `topic_msg_sent_counts` or `p2p_goodbye_received_total`. `/metrics` serves both, in
 that order, with one `# EOF`.
 
+## Memory of the cgroup
+
+`run_server` starts a watcher (`src/memory.rs`) for each service. Every 5 s it reads
+`memory.current` and `memory.events` of the service's own cgroup v2 directory:
+
+| Metric | Value |
+|---|---|
+| `ethswarm_memory_watch_up` | 1 if the last read was good, 0 if not or if the watcher is off |
+| `ethswarm_memory_current_bytes` | `memory.current`, page cache included |
+| `ethswarm_memory_events_total{event}` | `high`, `max`, `oom`, `oom_kill` |
+| `ethswarm_memory_alert{level}` | `warn` (1.5 GiB) and `page` (1.8 GiB), only for cl-chain |
+
+A change of the alert level gives one log line. Without cgroup v2 (macOS, a v1 host) the watcher
+is off, with one log line, and only `ethswarm_memory_watch_up` is there. A file that is missing
+or has a bad value also gives one line, and the other metrics keep their last values. None of
+this stops the service.
+
+- systemd makes a new cgroup at each start of a unit, so the counters start at 0 again. An
+  `oom_kill` that ended the service is in the journal, not in these counters.
+- Under `cl-node launch` and in the container image, all services are in one cgroup. The values
+  are then the sum of all of them, and the alert levels of cl-chain are off.
+- cl-verify does not use this crate and serves no `/metrics`, so it has no watcher. cl-sync is a
+  stub.
+
 ## Logging when the writer cannot start
 
 `telemetry::try_init_tracing_with` starts one `log-writer` thread that owns stderr. The first

@@ -645,6 +645,32 @@ async fn ready_only_once_the_socket_is_0660() {
     assert_eq!(seen[1].1, None, "socket removed before STOPPING");
 }
 
+/// Each service has the memory watcher of its own cgroup. On a host without cgroup v2, such as
+/// macOS, it is off and the service runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_service_has_the_memory_watcher() {
+    let tmp = tempdir();
+    let root = runtime_root(tmp.path());
+    let config = engine_config(tmp.path(), &config_text(&root, 1000)).unwrap();
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let watched = cgroup.lines().any(|line| {
+        line.strip_prefix("0::").is_some_and(|path| {
+            std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current")).is_ok()
+        })
+    });
+    let mut svc = start(config, slow_routes(SLOW)).await;
+    let up = format!("ethswarm_memory_watch_up {}", u8::from(watched));
+    wait_for_metric(svc.metrics, &up).await;
+    let text = scrape(svc.metrics).await;
+    let current = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ethswarm_memory_current_bytes "))
+        .map(|bytes| bytes.parse::<u64>().unwrap() > 0);
+    assert_eq!(current, watched.then_some(true), "{text}");
+    svc.terminate();
+    svc.task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_startup_never_reports_ready() {
     let tmp = tempdir();

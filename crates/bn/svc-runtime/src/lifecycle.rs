@@ -5,8 +5,9 @@
 //! 1. bind the service socket ([`ipc::uds::bind`]: directory `0750`, stale-socket cleanup,
 //!    instance lock, socket `0660` with its owner and group set explicitly);
 //! 2. listen for `/metrics` on `127.0.0.1` ([`Hooks::registry`], then [`Hooks::unprefixed`]);
-//! 3. serve the routes behind the trace, metrics and method-ACL layers (outermost first);
-//! 4. `READY=1` to the service manager, with the socket and metrics address in `STATUS=`.
+//! 3. start the watcher of the cgroup's memory ([`crate::memory`]), which cannot fail the start;
+//! 4. serve the routes behind the trace, metrics and method-ACL layers (outermost first);
+//! 5. `READY=1` to the service manager, with the socket and metrics address in `STATUS=`.
 //!
 //! Shutdown, on SIGTERM or SIGINT ([`termination`]):
 //! 1. the socket path is removed and the server stops accepting connections, so new calls
@@ -34,10 +35,12 @@ use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::UnixListenerStream;
 use tower::ServiceBuilder;
 
 use crate::config::Config;
+use crate::memory::{Cgroup, NoCgroup, Watcher};
 use crate::notify::{Notifier, Systemd, STOPPING};
 use crate::services::Services;
 use crate::telemetry::{self, RuntimeMetrics, TraceLayer, TracingInitError, EXIT_NO_LOG_WRITER};
@@ -222,6 +225,20 @@ where
     F: FnOnce(Served) -> S,
     S: Future<Output = Result<(), tonic::transport::Error>> + Send + 'static,
 {
+    run_server_in(Cgroup::own(), config, hooks, serve).await
+}
+
+/// [`run_server`] in `cgroup`.
+async fn run_server_in<F, S>(
+    cgroup: Result<Cgroup, NoCgroup>,
+    config: Config,
+    hooks: Hooks,
+    serve: F,
+) -> Result<(), RuntimeError>
+where
+    F: FnOnce(Served) -> S,
+    S: Future<Output = Result<(), tonic::transport::Error>> + Send + 'static,
+{
     let Hooks {
         notifier,
         shutdown,
@@ -229,6 +246,7 @@ where
         unprefixed,
     } = hooks;
     let metrics = RuntimeMetrics::register(&mut registry);
+    let memory = Watcher::register(&mut registry, &config.service, cgroup);
 
     let (listener, mut socket) = uds::bind(&config.socket, config.ownership)?
         .into_tokio()
@@ -248,6 +266,12 @@ where
             let _ = metrics_stopped.await;
         },
     ));
+
+    // Its own task, so a panic in it does not reach the service. The drop of the set ends it.
+    let mut watchers = JoinSet::new();
+    if let Some(memory) = memory {
+        watchers.spawn(memory.watch());
+    }
 
     let (stop_serving, serving_stopped) = oneshot::channel::<()>();
     let mut server = tokio::spawn(serve(Served {
@@ -345,5 +369,108 @@ mod tests {
         let fut = termination().unwrap();
         drop(fut);
         assert!(Hooks::systemd().is_ok());
+    }
+
+    /// A service manager that gives READY to the test.
+    struct Manager(tokio::sync::mpsc::UnboundedSender<String>);
+
+    impl Notifier for Manager {
+        fn notify(&self, state: &str) -> io::Result<()> {
+            let _ = self.0.send(state.to_owned());
+            Ok(())
+        }
+    }
+
+    async fn scrape(ready: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let url = ready.split("http://").nth(1).unwrap();
+        let addr = url.split('/').next().unwrap();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).await.unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).await.unwrap();
+        text
+    }
+
+    /// A service shows the memory of its cgroup with its own alert levels. A bad file changes
+    /// neither READY nor the clean stop, and the watcher ends with the service.
+    #[tokio::test]
+    async fn a_service_watches_its_cgroup() {
+        let alive = || {
+            let metrics = tokio::runtime::Handle::current().metrics();
+            metrics.num_alive_tasks()
+        };
+        let good = "high 1\nmax 2\noom 3\noom_kill 4\n";
+        for (events, up, oom_kill) in [(good, 1, 4), ("high\n", 0, 0)] {
+            let tmp = ipc::uds::socket_tempdir(".tmp");
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            let files = tempfile::tempdir().unwrap();
+            std::fs::write(files.path().join("memory.current"), "1932735283\n").unwrap();
+            std::fs::write(files.path().join("memory.events"), events).unwrap();
+            let text = format!(
+                r#"network = "sepolia"
+                metrics_port = 9103
+                [socket]
+                root = "{}"
+                group = {}
+                [callers]
+                cl-api = 990
+                [methods]
+                "/ethswarm.chain.v1.QueryService/GetHead" = ["cl-api"]"#,
+                root.display(),
+                ipc::peercred::effective_gid()
+            );
+            let config = Config::from_toml("cl-chain", &text, "cl-chain.toml".as_ref())
+                .unwrap()
+                .with_ephemeral_metrics_port();
+            let (states, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let hooks = Hooks {
+                notifier: Arc::new(Manager(states)),
+                shutdown: Box::pin(async {
+                    let _ = stopped.await;
+                }),
+                registry: Registry::with_prefix("ethswarm"),
+                unprefixed: Registry::default(),
+            };
+            let service = tokio::spawn(run_server_in(
+                Cgroup::find("0::/\n", files.path()),
+                config,
+                hooks,
+                |served| async move {
+                    served.stop.await;
+                    Ok(())
+                },
+            ));
+            let ready = seen.recv().await.unwrap();
+            assert!(ready.starts_with("READY=1"), "{ready}");
+            let alert = "ethswarm_memory_alert{level=\"page\"} 1";
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let shown = loop {
+                let shown = scrape(&ready).await;
+                if shown.contains(alert) {
+                    break shown;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{shown}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            for line in [
+                format!("ethswarm_memory_watch_up {up}"),
+                format!("ethswarm_memory_events_total{{event=\"oom_kill\"}} {oom_kill}"),
+            ] {
+                assert!(shown.lines().any(|l| l == line), "no {line:?} in:\n{shown}");
+            }
+            stop.send(()).unwrap();
+            service.await.unwrap().unwrap();
+            while alive() > 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{} tasks outlive the service",
+                    alive()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 }
