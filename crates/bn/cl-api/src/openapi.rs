@@ -101,14 +101,18 @@ mod tests {
                         .as_u16(),
                 );
             }
-            check_response(&spec, &app, syncing, get(syncing), &mut seen).await;
+            let status = check_response(&spec, &app, syncing, get(syncing), &mut seen).await;
+            assert_eq!(status, StatusCode::OK, "{head:?}");
         }
         node.record_unreachable();
-        check_response(&spec, &app, health, get(health), &mut seen).await;
-        check_response(&spec, &app, syncing, get(syncing), &mut seen).await;
+        let status = check_response(&spec, &app, health, get(health), &mut seen).await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        let status = check_response(&spec, &app, syncing, get(syncing), &mut seen).await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(codes, BTreeSet::from([200, 206, 503]));
 
         // `syncing_status` follows the parameter's schema: in range is used, out of range is 400.
+        // The one difference is a 1xx, which is in the schema but cannot be a final response: 400.
         let parameter = &spec.root["paths"][health]["get"]["parameters"][0];
         assert_eq!(parameter["name"], "syncing_status");
         node.record_head(ChainHead {
@@ -116,10 +120,11 @@ mod tests {
             optimistic: false,
             el_offline: false,
         });
-        for value in [99, 100, 200, 599, 600, 1000] {
-            let valid = spec
+        for value in [99, 100, 199, 200, 599, 600, 1000] {
+            let in_schema = spec
                 .errors(&parameter["schema"], &serde_json::json!(value))
                 .is_empty();
+            let valid = in_schema && value >= 200;
             let uri = format!("{health}?syncing_status={value}");
             if valid {
                 // The client's own code, listed in the schema or not, and no body.
@@ -132,14 +137,9 @@ mod tests {
             }
         }
 
-        check_response(
-            &spec,
-            &app,
-            "/eth/v1/node/version",
-            get("/eth/v1/node/version"),
-            &mut seen,
-        )
-        .await;
+        let version = "/eth/v1/node/version";
+        let status = check_response(&spec, &app, version, get(version), &mut seen).await;
+        assert_eq!(status, StatusCode::OK);
 
         // The config routes, for each pinned network.
         for network in Network::ALL {

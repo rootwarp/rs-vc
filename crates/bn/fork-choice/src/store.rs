@@ -56,9 +56,9 @@ pub struct LatestMessage {
 }
 
 /// `ATTESTATION_TIMELINESS_INDEX` (G L106).
-pub(crate) const ATTESTATION_TIMELINESS_INDEX: usize = 0;
+pub const ATTESTATION_TIMELINESS_INDEX: usize = 0;
 /// `PTC_TIMELINESS_INDEX` (G L107).
-pub(crate) const PTC_TIMELINESS_INDEX: usize = 1;
+pub const PTC_TIMELINESS_INDEX: usize = 1;
 
 /// `Store` (G L192-213). The fields are private: only the handlers change them, which keeps
 /// each per-block map keyed by the same roots as `blocks`.

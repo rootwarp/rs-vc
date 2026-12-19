@@ -318,3 +318,17 @@ impl TopicParams {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TARGET_AGGREGATORS_PER_COMMITTEE;
+
+    #[test]
+    fn target_aggregators_is_the_spec_constant() {
+        let spec = network_config::SPEC_CONSTANTS
+            .iter()
+            .find(|(name, _)| *name == "TARGET_AGGREGATORS_PER_COMMITTEE");
+        let compiled = TARGET_AGGREGATORS_PER_COMMITTEE.to_string();
+        assert_eq!(spec.map(|(_, value)| *value), Some(compiled.as_str()));
+    }
+}

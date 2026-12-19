@@ -51,6 +51,13 @@ cl-chain = { workspace = true }
 # A real MDBX `states` row served by cl-store, then by the five beacon state routes.
 cl-store = { workspace = true, features = ["test-hooks"] }
 consensus-types = { workspace = true }
+# tests/compiled_values.rs compares the spec tables of config/spec with the values that these
+# crates compile in.
+engine-api = { workspace = true }
+fork-choice = { workspace = true }
+gossip-validation = { workspace = true }
+p2p-wire = { workspace = true }
+state-transition = { workspace = true }
 # The test SSE client: hyper's HTTP/1 client, as cl-chain's reference API client uses it.
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }

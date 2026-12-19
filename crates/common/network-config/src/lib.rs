@@ -11,9 +11,12 @@
 //! - [`window`]: the block serve window, `compute_min_epochs_for_block_requests` before and from
 //!   Gloas.
 //! - [`MAX_SEED_LOOKAHEAD`]: the preset activation lookahead.
+//! - [`preset_values`] and [`SPEC_CONSTANTS`]: every preset value and constant of the spec, for
+//!   `/eth/v1/config/spec`.
 //! - [`SPEC_PIN`]: the spec releases every type and vector in the workspace follows.
 
 mod chain_config;
+mod constants;
 pub mod digest;
 mod flat_yaml;
 mod fork_schedule;
@@ -25,11 +28,12 @@ pub use chain_config::{
     BlobParameters, ChainConfig, ConfigError, Genesis, Network, PinnedSource,
     MAX_BLOB_COMMITMENTS_PER_BLOCK,
 };
+pub use constants::SPEC_CONSTANTS;
 pub use fork_schedule::{
     Epoch, ForkName, ForkSchedule, ScheduleOrderError, ScheduledFork, UnknownFork, Version,
     FAR_FUTURE_EPOCH,
 };
-pub use preset::MAX_SEED_LOOKAHEAD;
+pub use preset::{preset_values, MAX_SEED_LOOKAHEAD};
 
 /// The spec releases the workspace is pinned to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

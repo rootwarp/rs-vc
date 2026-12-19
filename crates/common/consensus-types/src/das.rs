@@ -47,7 +47,7 @@ pub const EPOCHS_PER_SUBNET_SUBSCRIPTION: Epoch = 256;
 /// `ATTESTATION_SUBNET_EXTRA_BITS` (the same table).
 const ATTESTATION_SUBNET_EXTRA_BITS: u32 = 0;
 /// `NODE_ID_BITS` (`phase0/p2p-interface.md` "Constants").
-const NODE_ID_BITS: u32 = 256;
+pub const NODE_ID_BITS: u32 = 256;
 /// `compute_attestation_subnet_prefix_bits()`: `ceillog2(ATTESTATION_SUBNET_COUNT) +
 /// ATTESTATION_SUBNET_EXTRA_BITS`.
 const ATTESTATION_SUBNET_PREFIX_BITS: u32 =

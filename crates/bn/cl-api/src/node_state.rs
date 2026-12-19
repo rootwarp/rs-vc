@@ -10,6 +10,10 @@
 //!   head slot 0 and `is_syncing=true`.
 //! - **`sync_distance`** is the wall-clock slot ([`SlotClock`]) minus the head slot. sync.v1 has
 //!   no status RPC yet. `is_syncing` is a distance above the tolerance ([`SYNC_TOLERANCE_SLOTS`]).
+//! - **Head ahead of the clock.** cl-chain refuses a block from a future slot, so a head more than
+//!   [`FUTURE_HEAD_TOLERANCE_SLOTS`] past the wall-clock slot means a wrong clock or a wrong
+//!   genesis time. `syncing` then reports `is_syncing=true` with the slots between the two as
+//!   `sync_distance`, and health is 206.
 //! - **Chain unreachable** (the AC8 case). A poll that fails, times out or gets no status marks
 //!   cl-chain unreachable at once. `syncing` then reports `is_syncing=true` from the last cached
 //!   head, and health is 206, never 200. The next good status clears it.
@@ -23,7 +27,16 @@ use tonic::codegen::{Body, Bytes, StdError};
 
 /// The largest `sync_distance` that still counts as synced. A slot or two without a block is
 /// normal, so the tolerance allows 8 of them before the node reports syncing.
+///
+/// Within the tolerance, `node/syncing` still reports the measured distance. Thus
+/// `sync_distance` can be 1 to 8 while `is_syncing` is false. That is intended: a client with a
+/// stricter limit can use the distance.
 pub const SYNC_TOLERANCE_SLOTS: u64 = 8;
+
+/// The most slots a head can be past the wall-clock slot and still count as synced, with a
+/// `sync_distance` of 0. A block can arrive `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) before its
+/// slot starts, so the next slot is normal.
+pub const FUTURE_HEAD_TOLERANCE_SLOTS: u64 = 1;
 
 type Now = Arc<dyn Fn() -> Duration + Send + Sync>;
 
@@ -223,11 +236,13 @@ impl NodeState {
                 el_offline: false,
             };
         };
-        let sync_distance = wall.saturating_sub(head.head_slot);
+        let behind = wall.saturating_sub(head.head_slot);
+        let ahead = head.head_slot.saturating_sub(wall);
+        let clock_is_wrong = ahead > FUTURE_HEAD_TOLERANCE_SLOTS;
         Syncing {
             head_slot: head.head_slot,
-            sync_distance,
-            is_syncing: !last.reachable || sync_distance > SYNC_TOLERANCE_SLOTS,
+            sync_distance: if clock_is_wrong { ahead } else { behind },
+            is_syncing: !last.reachable || clock_is_wrong || behind > SYNC_TOLERANCE_SLOTS,
             is_optimistic: head.optimistic,
             el_offline: head.el_offline,
         }

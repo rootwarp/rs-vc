@@ -17,11 +17,9 @@ use consensus_types::primitives::{Gwei, Root, Slot, ValidatorIndex};
 use state_transition::accessors::{get_current_epoch, is_active_validator};
 use state_transition::caches::CommitteeCache;
 use state_transition::per_epoch::participation::get_total_balance;
+use state_transition::preset::GENESIS_EPOCH;
 use state_transition::Preset;
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-/// `GENESIS_EPOCH`.
-const GENESIS_EPOCH: u64 = 0;
 
 /// `get_head` (G L638-670). The parts of `get_weight` that are the same for each node are
 /// computed once for the call (`Weigh`), not once for each node.

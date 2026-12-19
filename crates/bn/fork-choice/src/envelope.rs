@@ -109,11 +109,12 @@ pub trait ExecutionEngine<E: Preset> {
         -> PayloadImport;
 }
 
+/// `VERSIONED_HASH_VERSION_KZG` (`deneb/beacon-chain.md`).
+pub const VERSIONED_HASH_VERSION_KZG: u8 = 0x01;
+
 /// `kzg_commitment_to_versioned_hash` (`deneb/beacon-chain.md`):
 /// `VERSIONED_HASH_VERSION_KZG + sha256(kzg_commitment)[1:]`.
 fn kzg_commitment_to_versioned_hash(commitment: &KZGCommitment) -> VersionedHash {
-    /// `VERSIONED_HASH_VERSION_KZG` (`deneb/beacon-chain.md`).
-    const VERSIONED_HASH_VERSION_KZG: u8 = 0x01;
     let mut hash: [u8; 32] = Sha256::digest(commitment).into();
     hash[0] = VERSIONED_HASH_VERSION_KZG;
     VersionedHash::from(hash)

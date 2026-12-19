@@ -2,8 +2,10 @@
 //!
 //! - `health` answers with a status code only. It returns 200 when ready, 206 when syncing,
 //!   optimistic, the engine offline or cl-chain unreachable, and 503 before the first chain
-//!   status ([`Health`]). `?syncing_status=<100..=599>` replaces the
-//!   206. A value outside that range is 400, whatever the state.
+//!   status ([`Health`]). `?syncing_status=<200..=599>` replaces the
+//!   206. A value outside that range is 400, whatever the state. beacon-APIs allows 100 to 599,
+//!   but a 1xx cannot be a final response: hyper answers an empty 500 for it, or Switching
+//!   Protocols for 101.
 //! - `syncing` reports [`NodeState::syncing`](crate::node_state::NodeState::syncing), with the
 //!   slots as decimal strings.
 //! - `version` reads `ethswarm/<semver>/<arch>-<os>` ([`version_string`]).
@@ -50,7 +52,7 @@ async fn health(State(state): State<ApiState>, RawQuery(query): RawQuery) -> Res
     .into_response()
 }
 
-/// The `syncing_status` parameter: an integer in 100..=599, given at most once.
+/// The `syncing_status` parameter: an integer in 200..=599, given at most once.
 fn syncing_status(query: Option<&str>) -> Result<Option<StatusCode>, ApiError> {
     let mut found = None;
     let pairs = form_urlencoded::parse(query.unwrap_or_default().as_bytes());
@@ -58,11 +60,11 @@ fn syncing_status(query: Option<&str>) -> Result<Option<StatusCode>, ApiError> {
         let code = value
             .parse::<u16>()
             .ok()
-            .filter(|code| (100..=599).contains(code))
+            .filter(|code| (200..=599).contains(code))
             .and_then(|code| StatusCode::from_u16(code).ok())
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
-                    "Invalid syncing_status {value:?}: expected an integer from 100 to 599"
+                    "Invalid syncing_status {value:?}: expected an integer from 200 to 599"
                 ))
             })?;
         if found.replace(code).is_some() {
@@ -100,13 +102,17 @@ async fn version(_: JsonOnly) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     use ethswarm_proto::chain::import_service_client::ImportServiceClient;
     use http::StatusCode;
     use ipc::testkit::{Mode, Server};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     use crate::node_state::{poll_once, ChainHead, Health, NodeState};
+    use crate::server::{serve, HttpLimits};
     use crate::testing::{self, get, json, router, sync_status, FakeChain, WALL_SLOT};
 
     const HEALTH: &str = "/eth/v1/node/health";
@@ -199,7 +205,7 @@ mod tests {
             status(&app, &at("?syncing_status=503")).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
-        assert_eq!(status(&app, &at("?syncing_status=100")).await.as_u16(), 100);
+        // 200 is the lowest code: a 1xx is not a final response.
         assert_eq!(status(&app, &at("?syncing_status=599")).await.as_u16(), 599);
         // Other parameters are ignored.
         assert_eq!(
@@ -211,6 +217,9 @@ mod tests {
             "x",
             "",
             "99",
+            "100",
+            "101",
+            "199",
             "600",
             "-1",
             "200.0",
@@ -237,6 +246,72 @@ mod tests {
             status(&fresh, &at("?syncing_status=200")).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    /// The status code of `GET uri` on a new connection to `addr`, with the raw response.
+    async fn status_on_the_wire(addr: SocketAddr, uri: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET {uri} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(testing::WITHIN, stream.read_to_end(&mut raw))
+            .await
+            .expect("the server closes the connection in time")
+            .unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        let code = raw.split(' ').nth(1).unwrap().parse().unwrap();
+        (code, raw)
+    }
+
+    /// Over TCP, because hyper turns a 1xx from a handler into an empty 500, and sends 101 as
+    /// Switching Protocols.
+    #[tokio::test]
+    async fn informational_syncing_status_is_400_on_the_wire() {
+        let node = NodeState::new(testing::clock());
+        node.record_head(head(WALL_SLOT - 100, false, false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let app = router(testing::api_state(node));
+        let server = tokio::spawn(serve(listener, app, HttpLimits::default(), async {
+            let _ = stopped.await;
+        }));
+        for code in [100, 101, 103, 199] {
+            let uri = format!("{HEALTH}?syncing_status={code}");
+            let (status, raw) = status_on_the_wire(addr, &uri).await;
+            assert_eq!(status, 400, "{code}: {raw}");
+            let body = raw.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(json(body.as_bytes())["code"], 400, "{code}: {raw}");
+        }
+        for code in [200, 206, 299, 503, 599] {
+            let uri = format!("{HEALTH}?syncing_status={code}");
+            let (status, raw) = status_on_the_wire(addr, &uri).await;
+            assert_eq!(status, code, "{raw}");
+        }
+        drop(stop);
+        server.await.unwrap();
+    }
+
+    /// A head past the clock is not synced: cl-chain refuses a block from a future slot, so one
+    /// of the two clocks is wrong. One slot is the gossip clock disparity at a slot boundary.
+    #[tokio::test]
+    async fn head_ahead_of_the_clock() {
+        let node = NodeState::new(testing::clock());
+        let app = router(testing::api_state(node.clone()));
+        node.record_head(head(WALL_SLOT + 1, false, false));
+        let data = syncing(&app).await;
+        assert_eq!(data["sync_distance"], "0");
+        assert_eq!(data["is_syncing"], false);
+        assert_eq!(status(&app, HEALTH).await, StatusCode::OK);
+        for ahead in [2, 8, 9, 100_000] {
+            node.record_head(head(WALL_SLOT + ahead, false, false));
+            let data = syncing(&app).await;
+            assert_eq!(data["head_slot"], (WALL_SLOT + ahead).to_string());
+            assert_eq!(data["sync_distance"], ahead.to_string(), "{ahead}");
+            assert_eq!(data["is_syncing"], true, "{ahead}");
+            let code = status(&app, HEALTH).await;
+            assert_eq!(code, StatusCode::PARTIAL_CONTENT, "{ahead}");
+        }
     }
 
     #[tokio::test]

@@ -1,28 +1,44 @@
 //! `/eth/v1/config/{spec,fork_schedule,deposit_contract}` (beacon-APIs `01e99a6`
 //! `apis/config/`), all built once from the network's [`ChainConfig`] ([`ConfigData::new`]).
 //!
-//! - `spec` holds every `config.yaml` value as written: integers as decimal strings, `0x` values
-//!   as hex strings, and the lists (`BLOB_SCHEDULE`, ...) as arrays of objects of strings.
-//!   Presets and constants are not in it yet.
-//! - `fork_schedule` lists every scheduled fork, oldest first. That is phase0 at epoch 0 with
-//!   `GENESIS_FORK_VERSION`, each of Altair to Electra that the config schedules, then Fulu and
-//!   Gloas from the [`ForkSchedule`](network_config::ForkSchedule). A fork at
-//!   `FAR_FUTURE_EPOCH` is not listed.
+//! - `spec` holds every `config.yaml` value as written, every value of the `PRESET_BASE` preset
+//!   ([`preset_values`]) and the spec constants ([`SPEC_CONSTANTS`]): integers as decimal
+//!   strings, `0x` values as hex strings, and the lists (`BLOB_SCHEDULE`, ...) as arrays of
+//!   objects of strings. A hex value has a lowercase `0x` prefix, also if the config has `0X`.
+//!   The node compiles the presets and constants in, so a config that gives one of them another
+//!   value, a list or no value stops cl-api at startup. So does an unknown `PRESET_BASE`.
+//! - `fork_schedule` lists every fork of the config, oldest first. That is phase0 at epoch 0 with
+//!   `GENESIS_FORK_VERSION`, each of Altair to Electra that has a version and an epoch, then Fulu
+//!   and Gloas from the [`ForkSchedule`](network_config::ForkSchedule). beacon-APIs asks for "all
+//!   forks, past present and future, of which this node is aware", so a fork that the config puts
+//!   at `FAR_FUTURE_EPOCH` is listed with that epoch. Gloas is not listed if the config has no
+//!   Gloas keys. A fork key with a blank value or a list stops cl-api at startup.
 //! - `deposit_contract` holds `DEPOSIT_CHAIN_ID` and `DEPOSIT_CONTRACT_ADDRESS`. A config
 //!   without them, or with values that do not parse, stops cl-api at startup.
+
+use std::borrow::Cow;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::routing::get;
 use axum::Router;
 use http::StatusCode;
-use network_config::{ChainConfig, ForkName, Version, FAR_FUTURE_EPOCH};
+use network_config::{
+    preset_values, ChainConfig, ConfigError, ForkName, Version, FAR_FUTURE_EPOCH, SPEC_CONSTANTS,
+};
 use serde_json::{json, Map, Value};
 
 use crate::server::{json_bytes, ApiState, JsonOnly};
 
-/// The forks before Fulu that a config may schedule, oldest first.
-const EARLIER_FORKS: [&str; 5] = ["ALTAIR", "BELLATRIX", "CAPELLA", "DENEB", "ELECTRA"];
+/// The version key and the epoch key of each fork before Fulu that a config may have, oldest
+/// first.
+const EARLIER_FORKS: [(&str, &str); 5] = [
+    ("ALTAIR_FORK_VERSION", "ALTAIR_FORK_EPOCH"),
+    ("BELLATRIX_FORK_VERSION", "BELLATRIX_FORK_EPOCH"),
+    ("CAPELLA_FORK_VERSION", "CAPELLA_FORK_EPOCH"),
+    ("DENEB_FORK_VERSION", "DENEB_FORK_EPOCH"),
+    ("ELECTRA_FORK_VERSION", "ELECTRA_FORK_EPOCH"),
+];
 
 /// The encoded config responses.
 #[derive(Clone, Debug)]
@@ -43,6 +59,9 @@ pub enum ConfigDataError {
         value: String,
         expected: &'static str,
     },
+    /// `PRESET_BASE` is unknown, or a fork key has no value or does not parse.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
 }
 
 impl ConfigData {
@@ -50,11 +69,12 @@ impl ConfigData {
     ///
     /// # Errors
     ///
-    /// The deposit contract keys are missing or malformed, or a fork key does not parse.
+    /// The deposit contract keys are missing or malformed, a fork key has no value or does not
+    /// parse, `PRESET_BASE` is unknown, or the config changes a preset value or a constant.
     pub fn new(chain: &ChainConfig) -> Result<Self, ConfigDataError> {
         let encode = |data: Value| Bytes::from(json!({ "data": data }).to_string());
         Ok(Self {
-            spec: encode(spec(chain)),
+            spec: encode(spec(chain)?),
             fork_schedule: encode(fork_schedule(chain)?),
             deposit_contract: encode(deposit_contract(chain)?),
         })
@@ -87,11 +107,12 @@ fn invalid(key: &str, value: &str, expected: &'static str) -> ConfigDataError {
     }
 }
 
-/// Every scalar as a string, every list as an array of objects of strings.
-fn spec(chain: &ChainConfig) -> Value {
+/// The config, with the preset values and the constants. Every scalar is a string, and every
+/// list is an array of objects of strings.
+fn spec(chain: &ChainConfig) -> Result<Value, ConfigDataError> {
     let mut data: Map<String, Value> = chain
         .scalars()
-        .map(|(key, value)| (key.to_owned(), Value::from(value)))
+        .map(|(key, value)| (key.to_owned(), Value::from(lower_prefix(value))))
         .collect();
     for (key, records) in chain.lists() {
         let records = records
@@ -99,49 +120,62 @@ fn spec(chain: &ChainConfig) -> Value {
             .map(|record| {
                 let fields = record
                     .iter()
-                    .map(|(f, v)| (f.clone(), Value::from(v.as_str())));
+                    .map(|(f, v)| (f.clone(), Value::from(lower_prefix(v))));
                 Value::Object(fields.collect())
             })
             .collect();
         data.insert(key.to_owned(), Value::Array(records));
     }
-    Value::Object(data)
+    let preset = preset_values(chain.preset_base())?;
+    let preset = preset
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()));
+    for (key, value) in preset.chain(SPEC_CONSTANTS.iter().copied()) {
+        let expected = "the value of the preset or of the spec constant";
+        if chain.is_blank_or_list(key) {
+            return Err(invalid(key, "", expected));
+        }
+        if let Some(configured) = chain.get(key) {
+            if !configured.eq_ignore_ascii_case(value) {
+                return Err(invalid(key, configured, expected));
+            }
+        }
+        // The value of the table replaces an equal one, so that its hex has one form.
+        data.insert(key.to_owned(), Value::from(value));
+    }
+    Ok(Value::Object(data))
 }
 
-/// `0x` and 8 hex digits.
-fn parse_version(s: &str) -> Option<Version> {
-    let digits = s
-        .strip_prefix("0x")
-        .filter(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    u32::from_str_radix(digits, 16).ok().map(u32::to_be_bytes)
+/// `value` with a `0x` prefix if it is hex with `0X`. The digits keep their case: it is the
+/// checksum of an address.
+fn lower_prefix(value: &str) -> Cow<'_, str> {
+    match value.strip_prefix("0X") {
+        Some(digits) if digits.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Cow::Owned(format!("0x{digits}"))
+        }
+        _ => Cow::Borrowed(value),
+    }
 }
 
 fn hex(version: Version) -> String {
     format!("0x{:08x}", u32::from_be_bytes(version))
 }
 
-/// Phase0, the earlier forks the config schedules, then Fulu and Gloas.
+/// Phase0, the earlier forks the config has, then Fulu and Gloas.
 fn fork_schedule(chain: &ChainConfig) -> Result<Value, ConfigDataError> {
     let mut forks = vec![(chain.genesis_fork_version(), 0, String::new())];
-    for name in EARLIER_FORKS {
-        let (version_key, epoch_key) =
-            (format!("{name}_FORK_VERSION"), format!("{name}_FORK_EPOCH"));
-        let (Some(version), Some(epoch)) = (chain.get(&version_key), chain.get(&epoch_key)) else {
-            continue;
-        };
-        let epoch: u64 = epoch
-            .parse()
-            .map_err(|_| invalid(&epoch_key, epoch, "a uint64"))?;
-        let version = parse_version(version)
-            .ok_or_else(|| invalid(&version_key, version, "0x and 8 hex digits"))?;
-        if epoch != FAR_FUTURE_EPOCH {
-            forks.push((version, epoch, epoch_key));
+    for (version_key, epoch_key) in EARLIER_FORKS {
+        let version = chain.optional_version(version_key)?;
+        let epoch = chain.optional_uint(epoch_key)?;
+        if let (Some(version), Some(epoch)) = (version, epoch) {
+            forks.push((version, epoch, epoch_key.to_owned()));
         }
     }
     let schedule = chain.fork_schedule();
     for fork in ForkName::ALL {
-        if let Some(epoch) = schedule.fork_epoch(fork) {
-            let key = format!("{}_FORK_EPOCH", fork.as_str().to_ascii_uppercase());
+        let key = format!("{}_FORK_EPOCH", fork.as_str().to_ascii_uppercase());
+        if chain.get(&key).is_some() {
+            let epoch = schedule.fork_epoch(fork).unwrap_or(FAR_FUTURE_EPOCH);
             forks.push((schedule.fork_version(fork), epoch, key));
         }
     }
@@ -227,9 +261,18 @@ mod tests {
             let data = data.as_object().unwrap();
             // Every scalar, as written; every list, as an array.
             let scalars: Vec<(&str, &str)> = chain.scalars().collect();
-            let lists: Vec<_> = chain.lists().collect();
             assert!(scalars.len() > 50, "{network}");
-            assert_eq!(data.len(), scalars.len() + lists.len(), "{network}");
+            for (key, records) in chain.lists() {
+                assert_eq!(data[key].as_array().unwrap().len(), records.len(), "{key}");
+            }
+            // Then every preset value and constant. None of them is also in the config.
+            let preset = preset_values(chain.preset_base()).unwrap().len();
+            let config = scalars.len() + chain.lists().count();
+            assert_eq!(
+                data.len(),
+                config + preset + SPEC_CONSTANTS.len(),
+                "{network}"
+            );
             for (key, value) in &scalars {
                 assert_eq!(data[*key], Value::String((*value).into()), "{key}");
             }
@@ -293,6 +336,136 @@ mod tests {
         );
     }
 
+    /// The preset of `PRESET_BASE` and the constants, as the tables have them, and some values
+    /// spelled out from consensus-specs v1.7.0-beta.4. `tests/compiled_values.rs` compares the
+    /// tables with the values that the node compiles in.
+    #[tokio::test]
+    async fn spec_has_the_preset_and_the_constants() {
+        let chains = Network::ALL.map(|network| ChainConfig::load(network).unwrap());
+        for chain in chains.into_iter().chain([devnet("", "", "")]) {
+            let data = data(&chain, "/eth/v1/config/spec").await;
+            let name = chain.config_name();
+            for (key, value) in preset_values(chain.preset_base()).unwrap() {
+                assert_eq!(data[&key], Value::String(value), "{name} {key}");
+            }
+            for (key, value) in SPEC_CONSTANTS {
+                assert_eq!(data[*key], *value, "{name} {key}");
+            }
+            let mainnet = chain.preset_base() == "mainnet";
+            for (key, on_mainnet, on_minimal) in [
+                ("SLOTS_PER_EPOCH", "32", "8"),
+                ("EPOCHS_PER_SYNC_COMMITTEE_PERIOD", "256", "8"),
+                ("MAX_VALIDATORS_PER_WITHDRAWALS_SWEEP", "16384", "16"),
+                ("FIELD_ELEMENTS_PER_BLOB", "4096", "4096"),
+                ("MAX_BUILDERS_PER_WITHDRAWALS_SWEEP", "16384", "16"),
+                ("DOMAIN_AGGREGATE_AND_PROOF", "0x06000000", "0x06000000"),
+                ("BUILDER_WITHDRAWAL_PREFIX", "0xb0", "0xb0"),
+                ("TARGET_AGGREGATORS_PER_COMMITTEE", "16", "16"),
+            ] {
+                let expected = if mainnet { on_mainnet } else { on_minimal };
+                assert_eq!(data[key], expected, "{name} {key}");
+            }
+        }
+    }
+
+    /// The node compiles the presets and constants in, so a config cannot change one. A key
+    /// without a scalar value is refused too, by its name.
+    #[test]
+    fn config_cannot_change_a_preset_or_a_constant() {
+        for (line, key) in [
+            ("SLOTS_PER_EPOCH: 32\n", "SLOTS_PER_EPOCH"),
+            ("DOMAIN_RANDAO: 0x02000001\n", "DOMAIN_RANDAO"),
+            ("SLOTS_PER_EPOCH:\n", "SLOTS_PER_EPOCH"),
+            ("SLOTS_PER_EPOCH: ''\n", "SLOTS_PER_EPOCH"),
+            ("SLOTS_PER_EPOCH: []\n", "SLOTS_PER_EPOCH"),
+            ("SLOTS_PER_EPOCH:\n  - EPOCH: 8\n", "SLOTS_PER_EPOCH"),
+            ("DOMAIN_RANDAO: []\n", "DOMAIN_RANDAO"),
+        ] {
+            let refused = ConfigData::new(&devnet("", "", line));
+            assert!(
+                matches!(&refused, Err(ConfigDataError::Invalid { key: k, .. }) if k == key),
+                "{line}: {refused:?}"
+            );
+        }
+        // Without a preset there are no values to serve.
+        let unknown = devnet("PRESET_BASE: 'minimal'", "PRESET_BASE: 'gnosis'", "");
+        assert!(matches!(
+            ConfigData::new(&unknown),
+            Err(ConfigDataError::Config(ConfigError::Invalid { key: "PRESET_BASE", value, .. }))
+                if value == "gnosis"
+        ));
+    }
+
+    /// A fork key without a scalar value is refused by its name: the fork is not left out of the
+    /// schedule. A missing key leaves the fork out.
+    #[test]
+    fn fork_key_without_a_value_is_refused() {
+        const VERSION: &str = "FORK_VERSION: 0x01000001\n";
+        const EPOCH: &str = "FORK_EPOCH: 0\n";
+        let build = |fork: &str, lines: &str| {
+            let devnet = ipc::testkit::devnet::DEVNET_CONFIG.lines();
+            let base: String = devnet
+                .filter(|line| !line.starts_with(&format!("{fork}_FORK_")))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let text = format!(
+                "{base}DEPOSIT_CHAIN_ID: 3151908\n\
+                 DEPOSIT_CONTRACT_ADDRESS: 0x00000000219ab540356cBB839Cbe05303d7705Fa\n{lines}"
+            );
+            // The load of the config reads the Capella, Electra, Fulu and Gloas keys.
+            let chain = ChainConfig::from_devnet_yaml(text.as_bytes())?;
+            ConfigData::new(&chain)
+        };
+        let earlier = ["ALTAIR", "BELLATRIX", "CAPELLA", "DENEB"];
+        for fork in earlier.into_iter().chain(["ELECTRA", "FULU", "GLOAS"]) {
+            for (key, other) in [("FORK_VERSION", EPOCH), ("FORK_EPOCH", VERSION)] {
+                let key = format!("{fork}_{key}");
+                let other = format!("{fork}_{other}");
+                for value in ["", " ''", " []", "\n  - EPOCH: 1"] {
+                    let refused = build(fork, &format!("{other}{key}:{value}\n"));
+                    assert!(
+                        matches!(
+                            &refused,
+                            Err(ConfigDataError::Config(ConfigError::Invalid { key: k, .. }))
+                                if *k == key
+                        ),
+                        "{key}:{value}: {refused:?}"
+                    );
+                }
+            }
+        }
+        let without = build("ALTAIR", "").map(|data| data.fork_schedule).ok();
+        assert!(without.is_some());
+        for fork in earlier {
+            for line in [VERSION, EPOCH] {
+                let one_key = build(fork, &format!("{fork}_{line}"));
+                let schedule = one_key.map(|data| data.fork_schedule).ok();
+                assert_eq!(schedule, without, "{fork}_{line}");
+            }
+        }
+    }
+
+    /// Every hex value has a `0x` prefix. A preset value or constant that the config repeats is
+    /// served as the spec table has it. Another value keeps the case of its digits, because
+    /// that is the checksum of an address.
+    #[tokio::test]
+    async fn hex_values_have_one_form() {
+        for (written, served) in [
+            ("DOMAIN_BLS_TO_EXECUTION_CHANGE: 0x0A000000", "0x0a000000"),
+            ("DOMAIN_BLS_TO_EXECUTION_CHANGE: 0X0A000000", "0x0a000000"),
+            ("MESSAGE_DOMAIN_VALID_SNAPPY: 0X01000000", "0x01000000"),
+            ("TERMINAL_BLOCK_HASH: 0XAbCd", "0xAbCd"),
+            ("CONFIG_NOTE: 0Xylophone", "0Xylophone"),
+        ] {
+            let chain = devnet("", "", &format!("{written}\n"));
+            let built = ConfigData::new(&chain);
+            assert!(built.is_ok(), "{written}: {built:?}");
+            let key = written.split(':').next().unwrap();
+            let data = data(&chain, "/eth/v1/config/spec").await;
+            assert_eq!(data[key], served, "{written}");
+        }
+    }
+
     fn fork(previous: &str, current: &str, epoch: u64) -> Value {
         json!({"previous_version": previous, "current_version": current, "epoch": epoch.to_string()})
     }
@@ -332,8 +505,8 @@ mod tests {
                 schedule.fork_epoch(name).unwrap().to_string()
             );
         }
-        // A devnet: Electra has an epoch but no version, so it is not listed; an unscheduled
-        // Gloas is not listed either.
+        // A devnet: Electra has an epoch but no version, so it is not listed. Forks that the
+        // config puts at FAR_FUTURE_EPOCH are listed: the node knows them.
         let far = devnet(
             "GLOAS_FORK_EPOCH: 2",
             "GLOAS_FORK_EPOCH: 18446744073709551615",
@@ -344,8 +517,26 @@ mod tests {
             json!([
                 fork("0x00000001", "0x00000001", 0),
                 fork("0x00000001", "0x60000001", 0),
+                fork("0x60000001", "0x70000001", u64::MAX),
             ])
         );
+        // Mainnet's config has no Gloas keys, so Fulu is its last fork.
+        let mainnet = ChainConfig::load(Network::Mainnet).unwrap();
+        assert_eq!(mainnet.get("GLOAS_FORK_EPOCH"), None);
+        assert_eq!(
+            data_of(&mainnet).await.as_array().unwrap().last(),
+            Some(&fork("0x05000000", "0x06000000", 411_392))
+        );
+        // A fork before Fulu that is not scheduled comes after no scheduled fork: refused.
+        let unscheduled_altair = devnet(
+            "",
+            "",
+            "ALTAIR_FORK_VERSION: 0x01000001\nALTAIR_FORK_EPOCH: 18446744073709551615\n",
+        );
+        assert!(matches!(
+            ConfigData::new(&unscheduled_altair),
+            Err(ConfigDataError::Invalid { key, .. }) if key == "FULU_FORK_EPOCH"
+        ));
         let both = devnet("", "", "");
         assert_eq!(
             data_of(&both).await,
@@ -363,7 +554,10 @@ mod tests {
         );
         assert!(matches!(
             ConfigData::new(&bad),
-            Err(ConfigDataError::Invalid { key, .. }) if key == "ALTAIR_FORK_VERSION"
+            Err(ConfigDataError::Config(ConfigError::Invalid {
+                key: "ALTAIR_FORK_VERSION",
+                ..
+            }))
         ));
         // Altair at 5 and Fulu at 0: Fulu is the fork out of order.
         let late = devnet(

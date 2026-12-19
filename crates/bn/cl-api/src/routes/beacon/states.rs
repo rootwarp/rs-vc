@@ -24,6 +24,7 @@ use http::{HeaderValue, StatusCode};
 use ipc::frame::Inbound;
 use ipc::uds::PeerCheckedConnector;
 use ipc::Link;
+use network_config::FAR_FUTURE_EPOCH;
 use serde_json::{json, Value};
 use tonic::transport::{Channel, Endpoint};
 
@@ -53,7 +54,6 @@ const PATH_FORK: &str = "fork";
 const PATH_FINALITY: &str = "finality_checkpoints";
 const PATH_VALIDATORS: &str = "validators";
 
-const FAR_FUTURE_EPOCH: u64 = u64::MAX;
 const GENERATED_BALANCE: u64 = 32_000_000_000;
 
 const STATUSES: [&str; 9] = [

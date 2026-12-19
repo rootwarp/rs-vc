@@ -17,7 +17,7 @@ use ssz_types::typenum::Unsigned;
 use std::collections::HashMap;
 
 /// `SYNC_REWARD_WEIGHT` (A L142).
-const SYNC_REWARD_WEIGHT: u64 = 2;
+pub const SYNC_REWARD_WEIGHT: u64 = 2;
 
 /// `process_sync_aggregate` (A L635-695): rewards each participant of the current sync
 /// committee and the proposer, and penalizes each member that did not participate.

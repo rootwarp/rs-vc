@@ -266,11 +266,11 @@ mod tests {
 
     const WITHIN: Duration = Duration::from_secs(30);
 
-    /// `rvc start` still needs `SLOTS_PER_EPOCH` in `GET /eth/v1/config/spec`
-    /// and `GET /eth/v1/beacon/states/head/fork`. Admission reads both, so
-    /// `BnManager::start_sse` does not connect and a full `rvc start` cannot
-    /// pass. This test drives [`BeaconClient`] and [`subscribe_events`] on the
-    /// routes that exist. When those two land, grow it to `start_sse`.
+    /// `rvc start` still needs `GET /eth/v1/beacon/states/head/fork`. Admission
+    /// reads it, so `BnManager::start_sse` does not connect and a full
+    /// `rvc start` cannot pass. This test drives [`BeaconClient`] and
+    /// [`subscribe_events`] on the routes that exist. When that route answers,
+    /// grow it to `start_sse`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn beacon_client_and_sse_drive_the_beacon_node() {
         tokio::time::timeout(Duration::from_secs(60), drive())
@@ -296,10 +296,7 @@ mod tests {
         assert!(syncing.data.is_syncing);
         let spec = client.get_config_spec().await.expect("spec");
         assert_eq!(spec.data.get("PRESET_BASE").and_then(|value| value.as_str()), Some("mainnet"));
-        assert!(
-            !spec.data.contains_key("SLOTS_PER_EPOCH"),
-            "config/spec has no SLOTS_PER_EPOCH yet"
-        );
+        assert_eq!(beacon::parse_slots_per_epoch(&spec.data).ok(), Some(32));
         let schedule = client.get_fork_schedule().await.expect("fork schedule from spec");
         assert_ne!(schedule.fulu_fork_epoch, u64::MAX);
         let pinned = Network::Sepolia.genesis().expect("sepolia genesis");
