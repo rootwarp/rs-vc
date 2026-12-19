@@ -18,13 +18,14 @@
 //!
 //! # Frames
 //!
-//! Every event is one `SubscribeResponseBody`. `seq` is cl-chain's, not the stream's: it starts
-//! at 1 and goes up by one per event of any kind, so a stream sees a strictly increasing
-//! subsequence of it (`proto/ethswarm/chain/v1/events.proto`). `slot`, `root` and `optimistic`
-//! are those of the event's block (FINALIZED_CHECKPOINT: the start slot of the checkpoint's
-//! epoch and its root; CHAIN_REORG: the new head). `data_json` is the event as the beacon APIs
-//! write it (`apis/eventstream/index.yaml` at `01e99a6`): integers as quoted decimals, roots and
-//! hashes as `0x` hex.
+//! Every event is one `SubscribeResponseBody`. `seq` is cl-chain's, not the stream's: it
+//! starts at 1 and goes up by one per event of any kind, so a stream sees a strictly
+//! increasing subsequence of it (`proto/ethswarm/chain/v1/events.proto`). It starts again at 1
+//! when cl-chain restarts, so `seq` alone does not show a missed event ([`EventsServer`]).
+//! `slot`, `root` and `optimistic` are those of the event's block (FINALIZED_CHECKPOINT: the
+//! start slot of the checkpoint's epoch and its root; CHAIN_REORG: the new head). `data_json`
+//! is the event as the beacon APIs write it (`apis/eventstream/index.yaml` at `01e99a6`):
+//! integers as quoted decimals, roots and hashes as `0x` hex.
 //!
 //! - HEAD: `head`'s `slot`, `block`, `state`, `epoch_transition`,
 //!   `previous_duty_dependent_root`, `current_duty_dependent_root` and `execution_optimistic`,
@@ -58,7 +59,7 @@ use pb::EventKind;
 use serde::Serialize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -68,6 +69,10 @@ pub const EVENT_CAPACITY: usize = 1024;
 
 /// Frames one stream holds ahead of its client.
 const STREAM_BUFFER: usize = 16;
+
+/// The `Subscribe` streams open at once at most \[est\]: each of the four services that read the
+/// events (`events.proto`) holds one, and a reconnect may briefly hold a second.
+pub const MAX_EVENT_STREAMS: usize = 8;
 
 /// The fork-choice head: the node `get_head` returned (its block and, from Gloas, its payload
 /// status) and what the head state says.
@@ -201,6 +206,8 @@ impl ChainEvents {
                         "the block tree has no common ancestor of the old and new head: no CHAIN_REORG"
                     ),
                 }
+                // The rule: a later epoch than the last published head's. So `false` for the
+                // first head and for a re-org back to an earlier epoch, whatever the slot.
                 bus.epoch(old.slot) < bus.epoch(head.slot)
             }
         };
@@ -418,24 +425,39 @@ impl Kinds {
 ///
 /// `Subscribe` checks the request's hello (none is a contract violation), then its kinds
 /// (`EVENT_KIND_UNSPECIFIED` is a contract violation; a kind v1 does not serve, 5–8, or no v1
-/// kind at all is `INVALID_ARGUMENT`; an unknown non-zero kind is ignored). The stream then
-/// sends our hello and every later event of its kinds, in `seq` order.
+/// kind at all is `INVALID_ARGUMENT`; an unknown non-zero kind is ignored). At most
+/// [`MAX_EVENT_STREAMS`] streams are open at once: one more is `RESOURCE_EXHAUSTED`. The stream
+/// then sends our hello and every later event of its kinds, in `seq` order.
 ///
 /// Nothing is replayed: cl-chain keeps no past events, so `resume_from_seq` is ignored and a
-/// stream starts at the bus's next event. A client that resumes compares the first `seq` it
-/// gets with `resume_from_seq + 1` and, on a gap, resyncs through `QueryService` or `store.v1`
-/// (`events.proto`). A stream ends:
+/// stream starts at the bus's next event. A client that subscribes again always resyncs through
+/// `QueryService` or `store.v1`: `seq` does not tell it whether it missed an event.
+///
+/// - A gap can be no loss: a stream of some kinds skips the `seq` of every other kind.
+/// - No gap can be a loss: `seq` starts again at 1 when cl-chain restarts, so the first `seq` of
+///   a new stream can be `resume_from_seq + 1` by chance. The hello does not name the restart:
+///   its `generation` is new on every stream.
+///
+/// Within one stream nothing is lost: a stream that would skip an event of its kinds ends. A
+/// stream ends:
 ///
 /// - when its client goes, without waiting for an event;
 /// - with `RESOURCE_EXHAUSTED` once it is more than the bus's capacity behind: the bus never
 ///   waits on a slow stream, and the stream sends nothing past the gap;
 /// - with `UNAVAILABLE` when the stop ([`Self::stopping`]) turns true or its sender goes, or
 ///   when the bus closes (every [`ChainEvents`] dropped).
+///
+/// The stream of a client that has stopped reading waits with its next event. The stop ends that
+/// wait, and so does the client when it goes. A lag or a closed bus ends the stream only after
+/// the client reads again. The end status has a slot of its own behind the queued events, so the
+/// stream never waits to send it.
 #[derive(Clone, Debug)]
 pub struct EventsServer {
     link: Link,
     events: ChainEvents,
     stop: Option<watch::Receiver<bool>>,
+    /// A place per open stream ([`MAX_EVENT_STREAMS`]), shared by the server's clones.
+    places: Arc<Semaphore>,
 }
 
 impl EventsServer {
@@ -445,11 +467,14 @@ impl EventsServer {
             link,
             events,
             stop: None,
+            places: Arc::new(Semaphore::new(MAX_EVENT_STREAMS)),
         }
     }
 
     /// The same server, every stream ended with `UNAVAILABLE` when `stop` turns true or its
-    /// sender goes. Open streams would otherwise hold a drain to its deadline.
+    /// sender goes. Open streams would otherwise hold a drain to its deadline. One kind still
+    /// does: a client that has stopped reading with its HTTP/2 receive window full. The stream's
+    /// task and its place are gone, but the connection waits for that client to read.
     #[must_use]
     pub fn stopping(mut self, stop: watch::Receiver<bool>) -> Self {
         self.stop = Some(stop);
@@ -483,10 +508,21 @@ impl EventsService for EventsServer {
             .map_err(|e| e.to_status())?;
         let kinds = Kinds::of(&self.link, &request.kinds)?;
         let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
-        let mut events = self.events.bus.sender.subscribe();
+        // Held by the stream's task until the stream ends.
+        let place = Arc::clone(&self.places).try_acquire_owned().map_err(|_| {
+            Status::resource_exhausted(format!(
+                "{MAX_EVENT_STREAMS} Subscribe streams are open already"
+            ))
+        })?;
+        let events = self.events.bus.sender.subscribe();
         let mut stop = self.stop.clone();
-        let (tx, rx) = mpsc::channel(STREAM_BUFFER);
+        // One slot more than the frames: the stream's end goes into it without a wait.
+        let (tx, rx) = mpsc::channel(STREAM_BUFFER + 1);
         ipc::spawn_in_span(async move {
+            let _place = place;
+            let Ok(end_slot) = tx.clone().reserve_owned().await else {
+                return;
+            };
             if tx
                 .send(Ok(pb::SubscribeResponse::hello(ours)))
                 .await
@@ -494,30 +530,39 @@ impl EventsService for EventsServer {
             {
                 return;
             }
-            let end = loop {
-                let body = tokio::select! {
-                    received = events.recv() => match received {
-                        Ok(body) => body,
-                        Err(RecvError::Lagged(missed)) => break lagged(missed),
-                        Err(RecvError::Closed) => {
-                            break Status::unavailable("cl-chain's event bus is closed");
-                        }
-                    },
-                    () = stopped(stop.as_mut()) => break Status::unavailable("cl-chain is stopping"),
-                    () = tx.closed() => return,
-                };
-                if kinds.has(body.kind)
-                    && tx
-                        .send(Ok(pb::SubscribeResponse::body(body)))
-                        .await
-                        .is_err()
-                {
-                    return;
-                }
+            // Each wait of `forward` is inside this select, the one for a client that does not
+            // read too.
+            let end = tokio::select! {
+                end = forward(events, kinds, &tx) => end,
+                () = stopped(stop.as_mut()) => Some(Status::unavailable("cl-chain is stopping")),
+                () = tx.closed() => None,
             };
-            let _ = tx.send(Err(end)).await;
+            if let Some(end) = end {
+                end_slot.send(Err(end));
+            }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+/// Sends each event of `kinds` into `tx` until the stream lags or the bus closes: the status the
+/// stream ends with. `None` if the client is gone.
+async fn forward(
+    mut events: broadcast::Receiver<pb::SubscribeResponseBody>,
+    kinds: Kinds,
+    tx: &mpsc::Sender<Result<pb::SubscribeResponse, Status>>,
+) -> Option<Status> {
+    loop {
+        let body = match events.recv().await {
+            Ok(body) => body,
+            Err(RecvError::Lagged(missed)) => return Some(lagged(missed)),
+            Err(RecvError::Closed) => {
+                return Some(Status::unavailable("cl-chain's event bus is closed"));
+            }
+        };
+        if kinds.has(body.kind) {
+            tx.send(Ok(pb::SubscribeResponse::body(body))).await.ok()?;
+        }
     }
 }
 
@@ -1035,6 +1080,87 @@ mod tests {
         assert_eq!(body(&mut all).await.seq, 7);
     }
 
+    /// Publishers on several threads: the bus carries every `seq` from 1 once and in order, and
+    /// nothing comes between a CHAIN_REORG and its HEAD.
+    #[test]
+    fn concurrent_publishers_keep_the_seq_order() {
+        const ROUNDS: usize = 500;
+        // At most: two threads of a CHAIN_REORG and a HEAD a round, two of one event a round.
+        let events = ChainEvents::with_capacity(SLOTS, 6 * ROUNDS);
+        let mut bus = events.bus.sender.subscribe();
+        // Blocks 2 and 3 are siblings: each change between them is a re-org.
+        let tree = tree(&[(0, 0, 0xff), (1, 1, 0), (2, 2, 1), (3, 3, 1)]);
+        let start = std::sync::Barrier::new(4);
+        let publish = |event: &dyn Fn(usize)| {
+            start.wait();
+            (0..ROUNDS).for_each(event);
+        };
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    publish(&|i| {
+                        let n = 2 + (i % 2) as u8;
+                        events.head(head(n, n.into(), PayloadStatus::Full), &tree);
+                    });
+                });
+            }
+            threads.spawn(|| publish(&|_| events.block(&fulu_block(4, 4))));
+            threads.spawn(|| publish(&|_| events.finalized(&finalized(1, 1))));
+        });
+
+        let sent: Vec<_> = std::iter::from_fn(|| bus.try_recv().ok()).collect();
+        let seqs: Vec<u64> = sent.iter().map(|b| b.seq).collect();
+        assert_eq!(seqs, (1..=sent.len() as u64).collect::<Vec<_>>());
+        let count = |kind: EventKind| sent.iter().filter(|b| b.kind == kind as i32).count();
+        assert_eq!(count(EventKind::Block), ROUNDS);
+        assert_eq!(count(EventKind::FinalizedCheckpoint), ROUNDS);
+        assert_eq!(count(EventKind::ChainReorg), count(EventKind::Head) - 1);
+        let mut last: Option<&pb::SubscribeResponseBody> = None;
+        for (i, b) in sent.iter().enumerate() {
+            if b.kind != EventKind::Head as i32 {
+                continue;
+            }
+            if let Some(old) = last.replace(b) {
+                let reorg = &sent[i - 1];
+                assert_eq!(
+                    reorg.kind,
+                    EventKind::ChainReorg as i32,
+                    "before seq {}",
+                    b.seq
+                );
+                let d = data(reorg);
+                assert_eq!(d["old_head_block"], hex_of(Root::from_slice(&old.root)));
+                assert_eq!(d["new_head_block"], hex_of(Root::from_slice(&b.root)));
+            }
+        }
+    }
+
+    /// `epoch_transition` compares the new head's epoch with the last published head's, not with
+    /// its slot's place in the epoch: `false` for the first head, also at an epoch's first slot,
+    /// and for a re-org back to an earlier epoch.
+    #[tokio::test]
+    async fn epoch_transition_is_against_the_last_head() {
+        let (events, server) = bus();
+        let mut heads = open(&server, &[EventKind::Head]).await;
+        let tree = tree(&[(0, 0, 0xff), (1, 8, 0), (2, 15, 1), (3, 17, 2), (4, 14, 1)]);
+        for (n, slot, transition) in [
+            (1, 8, false),
+            (2, 15, false),
+            (3, 17, true),
+            (4, 14, false),
+            (3, 17, true),
+        ] {
+            events.head(head(n, slot, PayloadStatus::Full), &tree);
+            let b = body(&mut heads).await;
+            assert_eq!(
+                data(&b)["epoch_transition"],
+                json!(transition),
+                "seq {}",
+                b.seq
+            );
+        }
+    }
+
     /// Kinds outside v1 (5–8) are refused with INVALID_ARGUMENT, alone or beside a v1 kind;
     /// `EVENT_KIND_UNSPECIFIED` too, as the contract violation it is.
     #[tokio::test]
@@ -1119,6 +1245,44 @@ mod tests {
         .expect("the stream let go of the bus");
     }
 
+    /// At most [`MAX_EVENT_STREAMS`] streams are open at once, on every clone of the server; one
+    /// more is `RESOURCE_EXHAUSTED`. A place comes back when a client goes and when the server
+    /// ends a stream.
+    #[tokio::test]
+    async fn the_open_streams_are_bounded() {
+        let events = ChainEvents::with_capacity(SLOTS, 1);
+        let server = EventsServer::new(link(), events.clone());
+        let mut frames = Vec::new();
+        for _ in 0..MAX_EVENT_STREAMS {
+            frames.push(open(&server.clone(), &ALL).await);
+        }
+        let refused = |server: EventsServer| async move {
+            let refused = call(&server, request(raw(&ALL))).await.err();
+            assert_eq!(
+                refused.map(|s| s.code()),
+                Some(tonic::Code::ResourceExhausted)
+            );
+        };
+        refused(server.clone()).await;
+
+        // A client that goes gives back one place.
+        drop(frames.pop());
+        settle().await;
+        assert_eq!(server.places.available_permits(), 1);
+        frames.push(open(&server, &ALL).await);
+        refused(server.clone()).await;
+
+        // Every stream lags and ends, its client still there: every place is back.
+        events.block(&fulu_block(1, 1));
+        events.block(&fulu_block(2, 2));
+        settle().await;
+        assert_eq!(server.places.available_permits(), MAX_EVENT_STREAMS);
+        for _ in 0..MAX_EVENT_STREAMS {
+            frames.push(open(&server, &ALL).await);
+        }
+        refused(server).await;
+    }
+
     /// A stopping server ends every stream with UNAVAILABLE, when the stop turns true or its
     /// sender goes.
     #[tokio::test]
@@ -1137,8 +1301,85 @@ mod tests {
         }
     }
 
-    /// `resume_from_seq` replays nothing: the stream starts at the bus's next event, and the
-    /// client tells the gap from its `seq`.
+    /// Lets every task that can run do so, on the test's one thread, until each of them waits.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The status the stream ends with next; `None` if it ends clean or sends a frame.
+    async fn end(frames: &mut Frames) -> Option<tonic::Code> {
+        Some(next(frames).await?.err()?.code())
+    }
+
+    /// Opens a stream, then publishes [`STREAM_BUFFER`] + `more` BLOCK events that its client
+    /// does not read: the first [`STREAM_BUFFER`] are queued, and the stream waits with the next.
+    async fn stalled(events: &ChainEvents, server: &EventsServer, more: usize) -> Frames {
+        let frames = open(server, &[EventKind::Block]).await;
+        for slot in 1..=STREAM_BUFFER + more {
+            events.block(&fulu_block(1, slot as Slot));
+            settle().await;
+        }
+        assert_eq!(events.bus.sender.len(), more - 1, "left on the bus");
+        frames
+    }
+
+    /// A stop ends a stream whose client has stopped reading: the stream lets go of the bus
+    /// while its queue is full, and the client still reads the queued events and then
+    /// `UNAVAILABLE`, not a clean end.
+    #[tokio::test]
+    async fn a_stop_ends_a_stalled_stream() {
+        for drop_sender in [false, true] {
+            let (stop, stopped) = watch::channel(false);
+            let events = ChainEvents::new(SLOTS);
+            let server = EventsServer::new(link(), events.clone()).stopping(stopped);
+            let mut frames = stalled(&events, &server, 3).await;
+            assert_eq!(events.bus.sender.receiver_count(), 1);
+            if drop_sender {
+                drop(stop);
+            } else {
+                stop.send_replace(true);
+            }
+            settle().await;
+            assert_eq!(
+                events.bus.sender.receiver_count(),
+                0,
+                "the stalled stream outlived the stop"
+            );
+            assert_eq!(server.places.available_permits(), MAX_EVENT_STREAMS);
+
+            let seqs: Vec<u64> = bodies(&mut frames, STREAM_BUFFER)
+                .await
+                .iter()
+                .map(|b| b.seq)
+                .collect();
+            assert_eq!(seqs, (1..=STREAM_BUFFER as u64).collect::<Vec<_>>());
+            assert_eq!(end(&mut frames).await, Some(tonic::Code::Unavailable));
+            assert!(next(&mut frames).await.is_none());
+        }
+    }
+
+    /// The end of a lagged stream does not wait for room in a full queue: one read lets the
+    /// waiting event in, the stream finds the gap and is gone.
+    #[tokio::test]
+    async fn a_lagged_stream_ends_with_its_queue_full() {
+        let events = ChainEvents::with_capacity(SLOTS, 2);
+        let server = EventsServer::new(link(), events.clone());
+        let mut frames = stalled(&events, &server, 3).await;
+        // One event more than the bus keeps.
+        events.block(&fulu_block(2, 100));
+        assert_eq!(body(&mut frames).await.seq, 1);
+        settle().await;
+        assert_eq!(events.bus.sender.receiver_count(), 0);
+        assert_eq!(server.places.available_permits(), MAX_EVENT_STREAMS);
+
+        let got = bodies(&mut frames, STREAM_BUFFER).await;
+        assert_eq!(got.last().map(|b| b.seq), Some(STREAM_BUFFER as u64 + 1));
+        assert_eq!(end(&mut frames).await, Some(tonic::Code::ResourceExhausted));
+    }
+
+    /// `resume_from_seq` replays nothing: the stream starts at the bus's next event.
     #[tokio::test]
     async fn resume_from_seq_is_not_replayed() {
         let (events, server) = bus();
@@ -1155,5 +1396,18 @@ mod tests {
         ));
         events.block(&fulu_block(3, 3));
         assert_eq!(body(&mut frames).await.seq, 3);
+
+        // cl-chain restarts: `seq` starts again. The client missed event 1, and its first event
+        // is `resume_from_seq + 1` all the same.
+        let (events, server) = bus();
+        events.block(&fulu_block(4, 4));
+        let resume = pb::SubscribeRequest {
+            resume_from_seq: 1,
+            ..request(raw(&[EventKind::Block]))
+        };
+        let mut frames = call(&server, resume).await.expect("subscribed");
+        assert!(next(&mut frames).await.unwrap().is_ok(), "the hello");
+        events.block(&fulu_block(5, 5));
+        assert_eq!(body(&mut frames).await.seq, 2);
     }
 }
