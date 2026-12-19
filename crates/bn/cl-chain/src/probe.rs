@@ -84,6 +84,7 @@ pub mod service;
 
 pub use crate::canon::{Canonical, CanonicalChain, ChainView, Root, MAX_CANON_BLOCKS};
 pub use crate::network::NetworkParams as ProbeChain;
+pub use crate::reqresp::{earliest_servable_slot, ServedColumns};
 pub use beacon_api::BeaconApi;
 pub use beacon_api::BlockEvents;
 pub use canon::{Prune, PruneSink, MAX_CANON_WALK};
@@ -95,8 +96,8 @@ pub use head::{
     MAX_EVENT_BYTES, MIN_BACKOFF,
 };
 pub use ingest::{
-    earliest_servable_slot, first_stored_column_slot, ColumnIngest, IngestLimits, LimitsError,
-    QueueMetrics, COLUMN_BUFFER_ALERT_BYTES, DEFAULT_FIRST_ASKS_PER_SEC, DEFAULT_FIRST_ASK_BURST,
+    first_stored_column_slot, ColumnIngest, IngestLimits, LimitsError, QueueMetrics,
+    COLUMN_BUFFER_ALERT_BYTES, DEFAULT_FIRST_ASKS_PER_SEC, DEFAULT_FIRST_ASK_BURST,
     DEFAULT_MAX_ANNOUNCED_COLUMNS, DEFAULT_MAX_ASKING_COLUMNS, DEFAULT_MAX_WAITING_COLUMNS,
     DEFAULT_MAX_WAITING_ROOTS, DEFAULT_RETRIES_PER_SEC, DEFAULT_ROOT_RETRY, DEFAULT_ROOT_WAIT,
     DEFAULT_UNKNOWN_ROOT_TTL,
@@ -209,17 +210,6 @@ async fn sample<A: ReferenceApi>(api: &A, timeout: Duration) -> Result<Sample, A
     tokio::time::timeout(timeout, read)
         .await
         .map_err(|_| ApiError(format!("no answer within {timeout:?}")))?
-}
-
-/// The slot the probe serves its custody columns from, for the Status.
-pub trait ServedColumns: Send + Sync {
-    /// The Status `earliest_available_slot`: never below the slot a range request is served
-    /// from ([`crate::reqresp::ColumnServer::status_floor`]).
-    ///
-    /// # Errors
-    ///
-    /// The store cannot say: the Status is then refused, never advertised lower.
-    fn status_floor(&self) -> Result<u64, String>;
 }
 
 /// The outcome of one refresh, once it ended.

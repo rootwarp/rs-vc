@@ -88,6 +88,16 @@ pub trait EnrCgc {
     fn set_cgc(&mut self, cgc: u64) -> Result<(), EnrError>;
 }
 
+/// cl-chain publishes no ENR: the custody group count reaches cl-discv5 another
+/// way.
+pub struct NoEnr;
+
+impl EnrCgc for NoEnr {
+    fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
+        Ok(())
+    }
+}
+
 /// cl-discv5 did not take the new `cgc`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("ENR cgc update failed: {0}")]

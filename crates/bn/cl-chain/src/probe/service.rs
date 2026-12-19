@@ -34,7 +34,7 @@
 //! `cl-chain` binary through `svc_runtime::run_with`, `devnet-probe serve` on a socket of its
 //! own), behind [`chain_acl`].
 
-use crate::da::custody::{subnets_of, Advertise, Custody, EnrCgc, EnrError};
+use crate::da::custody::{subnets_of, Advertise, Custody};
 use crate::events::{ChainEvents, EventsServer};
 use crate::gossip::server::{serve_stream, validate_place};
 use crate::gossip::subscriptions::WatchSubscriptions;
@@ -51,7 +51,7 @@ use crate::reqresp::{
 use crate::verify::client::{KzgClient, KzgVerifier};
 use crate::{finalized_index, ChainStub};
 use cl_chain_columns::{ColumnReader, ColumnWriter, WriterOptions};
-use consensus_types::caps::{NetworkCaps, MAX_PAYLOAD_SIZE};
+use consensus_types::caps::NetworkCaps;
 use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::primitives::U256;
 use consensus_types::{forked, EthSpec, ForkSchedule};
@@ -60,7 +60,6 @@ use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::stub::StubStream;
 use ipc::Link;
-use network_config::digest::digest_schedule;
 use network_config::Epoch;
 use pb::gossip_service_server::{GossipService, GossipServiceServer};
 use prometheus_client::registry::Registry;
@@ -75,6 +74,11 @@ use tonic::{Request, Response, Status, Streaming};
 
 pub mod validate;
 
+pub use crate::da::custody::NoEnr;
+pub use crate::gossip::server::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
+pub use crate::gossip::subscriptions::{
+    Attnets, Backbone, Subscriptions, CLOCK_CHECK, MAX_WATCHERS, SUBSCRIBE_AHEAD,
+};
 pub use crate::network::{
     chain_link, chain_link_on, system_ms, ChainNetwork as ProbeNetwork, WallMs, API_VERSION,
 };
@@ -107,19 +111,6 @@ pub const CHAIN_METHODS: [&str; 7] = [
 /// on the store's first open (mode 0600), compared on every open after it.
 pub const NODE_ID_FILE: &str = "node-id";
 
-/// The `WatchSubscriptions` streams open at once at most \[est\]: cl-p2p holds one, and a
-/// reconnect may briefly hold a second.
-pub const MAX_WATCHERS: usize = 4;
-
-/// The `Validate` streams open at once at most \[est\]: cl-p2p holds four (the blocks, the
-/// envelopes, the columns and the votes), and a reconnect may briefly hold one more.
-pub const MAX_VALIDATE_STREAMS: usize = 5;
-
-/// The largest `Validate` request frame cl-chain decodes: one message of `MAX_PAYLOAD_SIZE`
-/// (10 MiB, the cap of `Envelope.ssz`) and 128 KiB for its framing. cl-p2p sends smaller batches
-/// (2 MiB of SSZ), and a larger message alone.
-pub const MAX_GOSSIP_REQUEST_BYTES: usize = MAX_PAYLOAD_SIZE + 128 * 1024;
-
 /// How long cl-verify may take for one column's cells \[est\].
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -130,11 +121,6 @@ pub const VERIFY_SOCKET_WAIT: Duration = Duration::from_secs(30);
 /// How long a reference sample is reused for our Status \[est\]: every Status that goes out
 /// reads the store again, the reference API at most every 2 s.
 pub const STATUS_SAMPLE_REUSE: Duration = Duration::from_secs(2);
-
-/// How many epochs before a fork digest change the subscriptions name the next digest
-/// \[est\]: cl-p2p joins the column subnets under it before the change, so it misses no column
-/// of the first slots after it.
-pub const SUBSCRIBE_AHEAD: Epoch = 2;
 
 /// cl-chain's side of the verify.v1 link on `channel`: a KZG client that opens each stream
 /// with the network hello at the time of the stream open ([`KzgClient::network`]). That hello
@@ -342,16 +328,6 @@ pub(crate) fn open_own_dir(what: &str, path: &Path, mode: u32, uid: u32) -> Resu
         ));
     }
     Ok(())
-}
-
-/// The probe publishes no ENR from cl-chain: the custody group count reaches cl-discv5 another
-/// way.
-pub struct NoEnr;
-
-impl EnrCgc for NoEnr {
-    fn set_cgc(&mut self, _: u64) -> Result<(), EnrError> {
-        Ok(())
-    }
 }
 
 /// What [`ProbeService::open`] needs.
@@ -972,29 +948,6 @@ impl StreamStop {
     }
 }
 
-/// How long a `WatchSubscriptions` stream waits at most before it reads the wall clock again
-/// \[est\], as cl-discv5's `FORK_CHECK`. The timers of the runtime can stand still while the host
-/// sleeps, so a wait to the next epoch start can end an epoch late.
-pub const CLOCK_CHECK: Duration = Duration::from_secs(6);
-
-/// The attestation subnets that peers are told, and the MetaData `seq_number` that goes with
-/// them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Attnets {
-    /// Bit `i` is subnet `i`.
-    pub bits: u64,
-    /// The MetaData `seq_number`.
-    pub metadata_seq: u64,
-}
-
-/// The attestation backbone of the node (`phase0/p2p-interface.md`, "Attestation subnet
-/// subscription").
-pub trait Backbone: std::fmt::Debug + Send + Sync + 'static {
-    /// Our subnets at `epoch`, stored before they are given; `None` once the service has
-    /// stopped. It can block on the store.
-    fn at(&self, epoch: Epoch) -> Option<Attnets>;
-}
-
 /// The [`Backbone`] of a [`ProbeService`]: the subnets of its node ID, kept in its custody
 /// record. It holds the store weakly, as [`StoreHandOff`] does.
 struct StoreBackbone<E: EthSpec, V> {
@@ -1033,83 +986,6 @@ impl<E: EthSpec, V: KzgVerifier + 'static> Backbone for StoreBackbone<E, V> {
             bits: record.attnets,
             metadata_seq: record.metadata_seq,
         })
-    }
-}
-
-/// What `WatchSubscriptions` tells cl-p2p: our custody columns and the subnets of the attestation
-/// backbone, under the fork digest of the wall clock and, from [`SUBSCRIBE_AHEAD`] epochs before a
-/// digest change, the next digest too.
-#[derive(Debug, Clone)]
-pub struct Subscriptions {
-    columns: Vec<u64>,
-    /// None: no attestation subnets.
-    backbone: Option<Arc<dyn Backbone>>,
-    net: ProbeNetwork,
-    /// Every digest change of the schedule: its first epoch and its digest, ascending.
-    changes: Vec<(Epoch, [u8; 4])>,
-}
-
-impl Subscriptions {
-    /// The subscriptions of `columns` on `net`.
-    #[must_use]
-    pub fn new(net: &ProbeNetwork, columns: Vec<u64>) -> Self {
-        let changes = digest_schedule(net.config(), &net.genesis().genesis_validators_root)
-            .iter()
-            .map(|e| (e.epoch, e.fork_digest))
-            .collect();
-        Self {
-            columns,
-            backbone: None,
-            net: net.clone(),
-            changes,
-        }
-    }
-
-    /// The same subscriptions with the attestation subnets of `backbone`.
-    #[must_use]
-    pub fn with_backbone(mut self, backbone: Arc<dyn Backbone>) -> Self {
-        self.backbone = Some(backbone);
-        self
-    }
-
-    /// The body at `now_ms`; `None` before genesis or Fulu, and once the backbone's service has
-    /// stopped. It can block on the store ([`Backbone::at`]).
-    #[must_use]
-    pub fn body_at(&self, now_ms: u128) -> Option<pb::WatchSubscriptionsResponseBody> {
-        let epoch = self.net.epoch_at(now_ms).ok()?;
-        let current = self.net.digest_at(epoch)?;
-        let mut fork_digests = vec![current.to_vec()];
-        // Each change within the lead, so two changes close together each get all of it.
-        let ahead = epoch.saturating_add(SUBSCRIBE_AHEAD);
-        for (at, digest) in &self.changes {
-            let digest = digest.to_vec();
-            if *at > epoch && *at <= ahead && !fork_digests.contains(&digest) {
-                fork_digests.push(digest);
-            }
-        }
-        let backbone = match &self.backbone {
-            Some(backbone) => Some(backbone.at(epoch)?),
-            None => None,
-        };
-        Some(pb::WatchSubscriptionsResponseBody {
-            attnets: backbone.map_or_else(Vec::new, |b| subnets_of(b.bits)),
-            metadata_seq: backbone.map_or(0, |b| b.metadata_seq),
-            syncnets: Vec::new(),
-            custody_columns: self.columns.clone(),
-            fork_digests,
-        })
-    }
-
-    /// How long from `now_ms` to the start of the next epoch, when the body can change next;
-    /// before genesis, to genesis.
-    #[must_use]
-    pub fn wait_from(&self, now_ms: u128) -> Duration {
-        let next = match self.net.epoch_at(now_ms) {
-            Ok(epoch) => self.net.epoch_start_ms(epoch.saturating_add(1)),
-            Err(_) => self.net.epoch_start_ms(0),
-        };
-        let ms = u64::try_from(next.saturating_sub(now_ms)).unwrap_or(u64::MAX);
-        Duration::from_millis(ms.max(1))
     }
 }
 

@@ -11,7 +11,7 @@ use crate::gossip::config::{message_id, topic_hash, GossipConfig, WireTransform}
 use crate::gossip::{capture_tap, GossipError, Handler, IgnoreAllEvent, TopicList, TopicSet};
 use crate::rpc::metrics::RpcMetrics;
 use crate::service::digests::{tests as devnet, DigestTopics};
-use cl_chain::probe::service::Subscriptions;
+use cl_chain::gossip::subscriptions::Subscriptions;
 use consensus_types::caps::NetworkCaps;
 use consensus_types::das::{custody_columns, CUSTODY_REQUIREMENT};
 use consensus_types::primitives::U256;

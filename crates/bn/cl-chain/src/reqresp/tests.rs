@@ -2236,3 +2236,28 @@ pub(super) mod by_range {
         assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 }
+
+#[test]
+fn the_earliest_servable_slot_is_the_highest_bound() {
+    // Nothing stored: nothing to serve, whatever the other bounds say.
+    assert_eq!(earliest_servable_slot(None, Some(41), 16, None), None);
+    // Each bound in turn the highest.
+    assert_eq!(earliest_servable_slot(Some(17), None, 16, None), Some(17));
+    assert_eq!(
+        earliest_servable_slot(Some(17), Some(41), 16, None),
+        Some(41)
+    );
+    assert_eq!(
+        earliest_servable_slot(Some(17), Some(10), 30, None),
+        Some(30)
+    );
+    // A gap: only from the block after it on.
+    assert_eq!(
+        earliest_servable_slot(Some(17), Some(10), 30, Some(50)),
+        Some(50)
+    );
+    assert_eq!(
+        earliest_servable_slot(Some(17), Some(61), 30, Some(50)),
+        Some(61)
+    );
+}

@@ -114,8 +114,8 @@
 //!
 //! The first stored slot ([`first_stored_column_slot`]) is written in the transaction that
 //! stores the column, so it survives a crash together with the columns. It is a historical
-//! minimum, not proof that the data is held; [`earliest_servable_slot`] is the slot the store
-//! may claim to serve from.
+//! minimum, not proof that the data is held; [`crate::reqresp::earliest_servable_slot`] is the
+//! slot the store may claim to serve from.
 
 use super::canon::{Prune, PruneSink, Pruned};
 use super::column::{
@@ -480,8 +480,9 @@ impl QueueMetrics {
 /// A historical minimum, not proof that anything from there on is held: one column lowers it
 /// even if the block's other custody columns never arrive, pruning (finality or reorg) leaves
 /// it below the data that remains, and raising custody does not move it. So it is never the
-/// Status `earliest_available_slot` on its own: that is [`earliest_servable_slot`], which also
-/// takes the retained-from slot and `cgc_set_slot`.
+/// Status `earliest_available_slot` on its own: that is
+/// [`crate::reqresp::earliest_servable_slot`], which also takes the retained-from slot and
+/// `cgc_set_slot`.
 ///
 /// # Errors
 ///
@@ -490,36 +491,6 @@ pub fn first_stored_column_slot(
     reader: &ColumnReader,
 ) -> Result<Option<Slot>, cl_chain_columns::Error> {
     reader.first_stored_slot()
-}
-
-/// The lowest slot the column store may claim to serve: the highest of `first_stored_slot`
-/// ([`first_stored_column_slot`]), `retained_from` ([`ColumnReader::retained_from`]: every
-/// column below it is pruned), `cgc_set_slot` (columns before it are of a smaller custody) and
-/// `contiguous_from` ([`ColumnReader::contiguous_from`]: a blob-carrying block before it is not
-/// held, after downtime or a block whose columns all missed gossip). `None` while nothing was
-/// stored. The column server also never claims a slot before the reference's chain it knows
-/// (`crate::reqresp::ColumnServer::earliest_available_slot`).
-///
-/// This floor is not itself proof that every custody column is held. The column server passes
-/// it through [`cl_chain_columns::claim_from`] for a range: when the highest slot of a stored
-/// block that lacks a recorded custody column is this floor, the range floor moves to the slot
-/// after it. A hole above the floor does not raise it, so earlier complete blocks stay served.
-/// Status v2 uses [`cl_chain_columns::status_claim`] after the known-chain raise, and is never
-/// at or below that hole. A range answer still ends before a block whose columns partly arrived
-/// (`crate::reqresp`).
-#[must_use]
-pub fn earliest_servable_slot(
-    first_stored_slot: Option<Slot>,
-    retained_from: Option<Slot>,
-    cgc_set_slot: Slot,
-    contiguous_from: Option<Slot>,
-) -> Option<Slot> {
-    Some(
-        first_stored_slot?
-            .max(retained_from.unwrap_or(0))
-            .max(cgc_set_slot)
-            .max(contiguous_from.unwrap_or(0)),
-    )
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -3557,31 +3528,6 @@ mod tests {
         assert_eq!(budget.refusals(Kind::Columns, Branch::Canonical), 0);
         assert_eq!(f.ingest.contract().metrics.dropped(Drop::StoreFailed), 2);
         assert_eq!(budget.used(Kind::Columns).bytes, 4 * column_bytes());
-    }
-
-    #[test]
-    fn the_earliest_servable_slot_is_the_highest_bound() {
-        // Nothing stored: nothing to serve, whatever the other bounds say.
-        assert_eq!(earliest_servable_slot(None, Some(41), 16, None), None);
-        // Each bound in turn the highest.
-        assert_eq!(earliest_servable_slot(Some(17), None, 16, None), Some(17));
-        assert_eq!(
-            earliest_servable_slot(Some(17), Some(41), 16, None),
-            Some(41)
-        );
-        assert_eq!(
-            earliest_servable_slot(Some(17), Some(10), 30, None),
-            Some(30)
-        );
-        // A gap: only from the block after it on.
-        assert_eq!(
-            earliest_servable_slot(Some(17), Some(10), 30, Some(50)),
-            Some(50)
-        );
-        assert_eq!(
-            earliest_servable_slot(Some(17), Some(61), 30, Some(50)),
-            Some(61)
-        );
     }
 
     #[test]

@@ -114,6 +114,7 @@ use crate::engine::client::{
 use crate::events::{ChainEvents, EventsServer};
 use crate::fetch::envelopes::{import_envelope, lost_envelopes, EnvelopeFetch, EnvelopeQuery};
 use crate::fetch::{self, submit_import, wanted_parents, P2pBlocks, ParentFetch};
+use crate::gossip::subscriptions::Subscriptions;
 use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
 use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
@@ -123,7 +124,7 @@ use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs, GIB};
 use crate::persist::durable::FileSet;
 use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
-use crate::probe::service::{open_own_dir, verify_client, Subscriptions};
+use crate::probe::service::{open_own_dir, verify_client};
 use crate::query::QueryServer;
 use crate::reqresp::{
     BlockStore, ColumnServer, ColumnStore, ReqRespServer, ServeBudget, ViewStatus, WallClock,
@@ -695,9 +696,9 @@ mod tests {
         use crate::da::fetch::{fetcher_memory, FetchLimits, CHAIN_MEMORY_HIGH};
         use crate::fetch::envelopes::{MAX_REQUESTS, MAX_WAITING_BYTES};
         use crate::fetch::MAX_PENDING_BYTES;
+        use crate::gossip::server::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
         use crate::gossip::MAX_ENVELOPE_DECODED_PER_BYTE;
         use crate::import::service::MAX_IMPORT_REQUEST_BYTES;
-        use crate::probe::service::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
         use crate::reqresp::{DEFAULT_MAX_RESPONSE_BYTES, MAX_COLUMN_ANSWERS};
         use crate::reqresp::{MAX_BLOCK_ANSWERS, MAX_ENVELOPE_ANSWERS};
         use consensus_types::caps::{

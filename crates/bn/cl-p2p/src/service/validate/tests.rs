@@ -4,10 +4,9 @@
 //! own `GossipService` and against cl-chains that break the contract.
 
 use super::*;
+use cl_chain::gossip::subscriptions::Subscriptions;
 use cl_chain::network::{chain_link, ChainNetwork};
-use cl_chain::probe::service::{
-    ColumnHandOff, GossipColumnBytes, GossipServer, HandOff, Subscriptions,
-};
+use cl_chain::probe::service::{ColumnHandOff, GossipColumnBytes, GossipServer, HandOff};
 use consensus_types::Minimal;
 use ethswarm_proto::common::Hello;
 use ethswarm_proto::common::{Envelope, PayloadType};

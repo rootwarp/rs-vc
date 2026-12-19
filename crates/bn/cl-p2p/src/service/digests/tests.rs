@@ -3,8 +3,8 @@
 use super::*;
 use crate::gossip::config::digest_of;
 use crate::gossip::GossipConfig;
+use cl_chain::gossip::subscriptions::Subscriptions;
 use cl_chain::network::ChainNetwork;
-use cl_chain::probe::service::Subscriptions;
 use consensus_types::caps::NetworkCaps;
 use consensus_types::das::{custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::U256;

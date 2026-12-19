@@ -22,10 +22,10 @@
 //! it ([`crate::node`]).
 
 use super::dispatch::Dispatch;
-use super::subscriptions::WatchSubscriptions;
+use super::subscriptions::{Subscriptions, WatchSubscriptions};
 use crate::network::WallMs;
-use crate::probe::service::{Subscriptions, MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
 use crate::verify::client::BlsVerifier;
+use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::Verdict;
 use ipc::fence::{check_request, FencedRequest, FencedResult};
@@ -44,6 +44,15 @@ use tonic::{Request, Response, Status, Streaming};
 
 /// The most messages one batch may hold (`ValidateBatch.messages`).
 pub const MAX_BATCH_MESSAGES: usize = 256;
+
+/// The `Validate` streams open at once at most \[est\]: cl-p2p holds four (the blocks, the
+/// envelopes, the columns and the votes), and a reconnect may briefly hold one more.
+pub const MAX_VALIDATE_STREAMS: usize = 5;
+
+/// The largest `Validate` request frame cl-chain decodes: one message of `MAX_PAYLOAD_SIZE`
+/// (10 MiB, the cap of `Envelope.ssz`) and 128 KiB for its framing. cl-p2p sends smaller batches
+/// (2 MiB of SSZ), and a larger message alone.
+pub const MAX_GOSSIP_REQUEST_BYTES: usize = MAX_PAYLOAD_SIZE + 128 * 1024;
 
 /// The most bytes of `GossipVerdict.reason`.
 const MAX_REASON_BYTES: usize = 256;

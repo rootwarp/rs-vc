@@ -21,7 +21,6 @@
 use super::{ChainStatus, StatusLookup};
 use crate::core::publish::ChainViews;
 use crate::network::{ChainNetwork, WallMs};
-use crate::probe::ServedColumns;
 use crate::query::last_view;
 use consensus_types::primitives::Root;
 use ethswarm_proto::chain as pb;
@@ -29,6 +28,17 @@ use ethswarm_proto::common::Checkpoint;
 use ipc::hello::NetworkHello;
 use std::sync::Arc;
 use tonic::Status;
+
+/// The slot the node serves its custody columns from, for the Status.
+pub trait ServedColumns: Send + Sync {
+    /// The Status `earliest_available_slot`: never below the slot a range request is served
+    /// from ([`crate::reqresp::ColumnServer::status_floor`]).
+    ///
+    /// # Errors
+    ///
+    /// The store cannot say: the Status is then refused, never advertised lower.
+    fn status_floor(&self) -> Result<u64, String>;
+}
 
 /// Our Status from the view of the chain core (see the module docs).
 pub struct ViewStatus {

@@ -160,7 +160,7 @@ use crate::core::publish::ChainViews;
 use crate::gossip::server::{stopped, stopping};
 use crate::network::NetworkParams;
 use crate::persist::durable::PayloadStatus;
-use crate::probe::{earliest_servable_slot, ReferenceApi, StatusProvider};
+use crate::probe::{ReferenceApi, StatusProvider};
 use cl_chain_columns::{
     claim_from, status_claim, BlockLink, ColumnReader, ColumnWriter, RangeBudget, Snapshot,
 };
@@ -731,6 +731,36 @@ pub fn columns_by_root(
     Ok(served)
 }
 
+/// The lowest slot the column store may claim to serve: the highest of `first_stored_slot`
+/// ([`ColumnReader::first_stored_slot`]), `retained_from` ([`ColumnReader::retained_from`]: every
+/// column below it is pruned), `cgc_set_slot` (columns before it are of a smaller custody) and
+/// `contiguous_from` ([`ColumnReader::contiguous_from`]: a blob-carrying block before it is not
+/// held, after downtime or a block whose columns all missed gossip). `None` while nothing was
+/// stored. The column server also never claims a slot before the reference's chain it knows
+/// (`crate::reqresp::ColumnServer::earliest_available_slot`).
+///
+/// This floor is not itself proof that every custody column is held. The column server passes
+/// it through [`cl_chain_columns::claim_from`] for a range: when the highest slot of a stored
+/// block that lacks a recorded custody column is this floor, the range floor moves to the slot
+/// after it. A hole above the floor does not raise it, so earlier complete blocks stay served.
+/// Status v2 uses [`cl_chain_columns::status_claim`] after the known-chain raise, and is never
+/// at or below that hole. A range answer still ends before a block whose columns partly arrived
+/// (`crate::reqresp`).
+#[must_use]
+pub fn earliest_servable_slot(
+    first_stored_slot: Option<Slot>,
+    retained_from: Option<Slot>,
+    cgc_set_slot: Slot,
+    contiguous_from: Option<Slot>,
+) -> Option<Slot> {
+    Some(
+        first_stored_slot?
+            .max(retained_from.unwrap_or(0))
+            .max(cgc_set_slot)
+            .max(contiguous_from.unwrap_or(0)),
+    )
+}
+
 /// The view of the chain at the clock of the core (`core/clock.rs`), for the serve range and the
 /// context digests.
 pub trait ServeClock: Send + Sync + 'static {
@@ -1052,7 +1082,7 @@ impl ColumnServer {
     }
 }
 
-impl crate::probe::ServedColumns for ColumnServer {
+impl ServedColumns for ColumnServer {
     fn status_floor(&self) -> Result<Slot, String> {
         ColumnServer::status_floor(self)
     }
@@ -1533,7 +1563,7 @@ mod status;
 
 pub use blocks::{canonical_blocks, unfinalized_blocks, BlockStore, StoredBlock, MAX_WALK_VISITS};
 pub use envelopes::{full_envelopes, unfinalized_envelopes};
-pub use status::ViewStatus;
+pub use status::{ServedColumns, ViewStatus};
 
 #[cfg(test)]
 mod tests;
