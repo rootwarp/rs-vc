@@ -12,7 +12,7 @@ use cl_chain::import::bootstrap::InstallAnchor;
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
 use cl_chain::persist::budget::{Budget, DiskBudget};
-use cl_chain::persist::durable::FileSet;
+use cl_chain::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
 use cl_chain::service::NODE_CALLERS;
 use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store_schema::env::{open_reader, open_writer, WriterOptions};
 use store_schema::stamp;
+use store_schema::txn::{self, Update};
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1018,6 +1019,29 @@ impl DepositVerifier for AllValid {
     ) -> DepositVerdictsFuture<'_> {
         Box::pin(async move { vec![BlsOutcome::Valid; sets.len()] })
     }
+}
+
+/// Records the import of a block in `data` whose parent is not stored, and gives that parent. The block is
+/// `block` with another parent.
+pub fn import_without_parent(data: &Path, network: &Net, block: &Block) -> Root {
+    let parent = Root::repeat_byte(0x77);
+    let mut block = block.clone();
+    block.message.parent_root = parent;
+    let env = open_writer(&data.join("store"), WriterOptions::default()).unwrap();
+    let txn = txn::begin(&env).unwrap();
+    let config = network.config();
+    let schedule = config.fork_schedule();
+    store_schema::blocks::put::<Minimal>(&txn, schedule, &block.as_ssz_bytes()).unwrap();
+    txn::commit(txn, Update::Carry).unwrap();
+    let record = ImportRecord {
+        root: el::root(&block).0,
+        slot: block.message.slot,
+        payload_status: PayloadStatus::Pending,
+        el_status: ElStatus::NotVerified,
+    };
+    let mut files = FileSet::open(data).unwrap().0;
+    files.record_import(&record).unwrap();
+    parent
 }
 
 /// What an earlier cl-chain leaves in `data`: the anchor of `network`, and a block at slot 1 whose

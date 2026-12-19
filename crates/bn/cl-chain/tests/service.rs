@@ -930,6 +930,23 @@ async fn node_mode_ends_after_a_half_install() {
     assert_eq!(stop(child).await.0, Some(0));
 }
 
+/// A chain that does not lead to the anchor of the operator ends the start with 1: a restart cannot fix it.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_refuses_a_chain_with_a_lost_block() {
+    let network = node::Net::new();
+    let el = el::El::start_on(network.link()).await;
+    let host = node::host(&network, "");
+    let data = node::data_dir(&host);
+    let block = node::import_before(&data, &network, &el, 7).await;
+    let lost = node::import_without_parent(&data, &network, &block);
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let (code, log) = ended(&mut host.start()).await;
+    assert_eq!(code, Some(1), "{log}");
+    let operator = network.anchor_root();
+    let want = format!("block {lost} does not lead to the operator anchor {operator}");
+    assert!(log.contains(&want), "{log}");
+}
+
 /// A second cl-chain on one data directory ends with 1, and it changes nothing of the files of the
 /// first one: the store opens before the file set, whose open removes what a crash left.
 #[tokio::test(flavor = "multi_thread")]
