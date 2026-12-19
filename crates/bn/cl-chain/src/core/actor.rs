@@ -171,6 +171,9 @@
 //! each block to try again and each item of the queues, so they do not hold them back. The import of
 //! a block ticks the store too. A block after the slot of the store is IGNORE, and it can come again.
 //!
+//! The store never goes back. So the core does not follow a long step ahead of the system clock at
+//! once, because the step can be a mistake (`core/clock.rs`).
+//!
 //! **A later INVALID.** A newPayload verdict, or an INVALID with a `latestValidHash` that the
 //! EL answers to a forkchoiceUpdated (the core takes each answer of the sink at the start of each
 //! turn, [`ForkchoiceSink::take_outcome`]: the unread INVALIDs in order, then the latest), can make
@@ -433,6 +436,7 @@ use super::advance::{
     advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, PeerKey, Source,
     MAX_ADVANCED_STATES,
 };
+use super::clock::steady;
 use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart};
@@ -503,7 +507,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -1367,7 +1371,7 @@ impl<E: Preset> ChainCore<E> {
             landed,
             landing,
             retry: VecDeque::new(),
-            clock: Arc::new(system_clock),
+            clock: steady(),
             turns: 0,
             tick_limit: 0,
             tick_stuck_at: None,
@@ -1640,7 +1644,7 @@ impl<E: Preset> ChainCore<E> {
     }
 
     /// The same core with `clock` (Unix milliseconds) as its wall clock, in place of the system
-    /// clock.
+    /// clock and its rule for a step ahead (`core/clock.rs`).
     #[must_use]
     pub fn with_clock(mut self, clock: UnixClock) -> Self {
         self.clock = clock;
@@ -4415,13 +4419,6 @@ async fn wake_at(at: Instant) -> Option<()> {
 /// nothing to answer.
 fn answer(reply: Reply, turn: u64, outcome: Outcome) {
     let _ = reply.send(Served { turn, outcome });
-}
-
-/// The system clock in Unix milliseconds, 0 before 1970 (before any genesis).
-fn system_clock() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis())
 }
 
 /// The verdict of `verifier` on `sets`, or none by `deadline` ([`verdict_by`]). The call runs on
