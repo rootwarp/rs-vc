@@ -31,6 +31,7 @@ use consensus_types::primitives::{BLSPubkey, Bytes32, Epoch, Hash32, Root};
 use consensus_types::{EthSpec, Minimal};
 use fork_choice::{DataAvailability, DataAvailabilityCheck};
 use ipc::acl::{AclTables, MethodAcl};
+use ipc::Link;
 use network_config::ChainConfig;
 use state_transition::accessors::get_randao_mix;
 use state_transition::caches::proposer::get_beacon_proposer_index;
@@ -87,6 +88,7 @@ pub struct El {
     /// The session and `seq` of every engine.v1 call to this cl-engine, as in one cl-chain
     /// process.
     seq: EngineSeq,
+    link: Link,
     _dir: tempfile::TempDir,
     engine: (oneshot::Sender<()>, ServeTask),
 }
@@ -123,6 +125,11 @@ fn hash_of(value: &serde_json::Value) -> Hash32 {
 
 impl El {
     pub async fn start() -> Self {
+        Self::start_on(ipc::testkit::fixture::v1_link()).await
+    }
+
+    /// [`Self::start`] with the hello of `link`, in place of the one of the v1 fixture.
+    pub async fn start_on(link: Link) -> Self {
         let mock = MockEl::start(mock_el::Config {
             key: KEY,
             skew: Duration::from_secs(60),
@@ -133,16 +140,17 @@ impl El {
         let dir = ipc::testkit::tempdir();
         let socket = dir.path().join("engine.sock");
         Self {
-            engine: Self::serve(&mock, &socket).await,
+            engine: Self::serve(&mock, &socket, &link).await,
             mock,
             socket,
-            seq: EngineSeq::new(ipc::testkit::fixture::v1_link()),
+            seq: EngineSeq::new(link.clone()),
+            link,
             _dir: dir,
         }
     }
 
     /// A new cl-engine process: its queue, and its server on `socket`.
-    async fn serve(mock: &MockEl, socket: &Path) -> (oneshot::Sender<()>, ServeTask) {
+    async fn serve(mock: &MockEl, socket: &Path, link: &Link) -> (oneshot::Sender<()>, ServeTask) {
         let endpoint = EngineEndpoint::parse(&mock.url(), false).unwrap();
         let queue = Queue::connect(Config::new(endpoint, secret()), 1)
             .await
@@ -155,7 +163,7 @@ impl El {
             tables.methods.insert(path.into(), vec!["cl-chain".into()]);
         }
         let acl = Arc::new(MethodAcl::from_tables("cl-engine", &tables).unwrap());
-        let server = EngineServer::new(ipc::testkit::fixture::v1_link(), acl, queue);
+        let server = EngineServer::new(link.clone(), acl, queue);
         let listener = UnixListener::bind(socket).unwrap();
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(serve(listener, server, Limits::default(), async {
@@ -172,12 +180,17 @@ impl El {
         let ended = tokio::time::timeout(Duration::from_secs(20), &mut self.engine.1).await;
         ended.expect("cl-engine stops").unwrap().unwrap();
         std::fs::remove_file(&self.socket).unwrap();
-        self.engine = Self::serve(&self.mock, &self.socket).await;
+        self.engine = Self::serve(&self.mock, &self.socket, &self.link).await;
+    }
+
+    /// cl-engine's socket.
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
 
     /// cl-chain restarts alone: the clients made from now on are those of a new process.
     pub fn restart_cl_chain(&mut self) {
-        self.seq = EngineSeq::new(ipc::testkit::fixture::v1_link());
+        self.seq = EngineSeq::new(self.link.clone());
     }
 
     /// A new newPayload client of cl-engine's socket.
@@ -206,7 +219,7 @@ impl El {
         FcuSender::spawn(
             path,
             ipc::testkit::own_cred().uid(),
-            ipc::testkit::fixture::v1_link(),
+            self.link.clone(),
             self.seq.clone(),
             metrics,
         )

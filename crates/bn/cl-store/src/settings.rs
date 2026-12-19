@@ -14,7 +14,7 @@
 //! They must not be one env (under two names, through a symlink or a hard link either), because
 //! MDBX refuses a second open of one env in one process. Each path is absolute and below `/`,
 //! with no `..`. `store_dir`
-//! has no default, because cl-chain's config has none for that env yet. Without `columns_dir`,
+//! has no default: it is `store` under cl-chain's `data_dir`. Without `columns_dir`,
 //! `GetDataColumnsByRange` answers `UNIMPLEMENTED`: cl-chain serves columns itself.
 //!
 //! `chain_uid` and the `[callers]` are never 0, and no two of them are the same, because cl-store

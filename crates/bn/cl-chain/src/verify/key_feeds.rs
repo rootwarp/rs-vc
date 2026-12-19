@@ -23,8 +23,9 @@
 //!
 //! # Not here yet
 //!
-//! #1627 sends the registry of each later finalized state, and starts the feeds when cl-chain starts on
-//! a chain that has an anchor. Until then the tasks keep the state that they started with.
+//! #1627 sends the registry of each later finalized state. Until then the tasks keep the state that
+//! they started with: of the anchor at an install, and of the finalized checkpoint at a restart
+//! ([`crate::import::install::Installer::resume`]).
 
 use crate::gossip::server::stopped;
 use crate::verify::pubkey_feed::{BuilderFeed, BuilderFeedError, FeedEpochs};

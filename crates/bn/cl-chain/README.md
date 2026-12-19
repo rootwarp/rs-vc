@@ -52,7 +52,7 @@ Caveats of the accepted values, and the estimates behind them:
   of about 20 hours of full payloads.
 - **Pending, 4,096 items.** Enough together with the 1 GiB byte cap. It is a bound on stored
   rows, not on RAM.
-- **Floor, max(10 GiB, 5%).** Holds only once the floor watcher runs, see below.
+- **Floor, max(10 GiB, 5%).** Holds in node mode only, see below.
 
 What the values bound:
 
@@ -78,8 +78,9 @@ What the values bound:
 - **Below the floor** import stops (the import gate closes) and finalized serving goes on;
   `chain_disk_floor_reached` is 1 and `chain_disk_free_bytes` shows the free space. The check
   before a large write reserves nothing: it looks at the free space as it is, without the
-  writes under way. **Nothing starts the floor watcher yet**, so no floor binds and neither
-  metric is exported.
+  writes under way. Node mode looks once per slot, and before a block that opens an epoch, whose
+  state goes to the disk too. **Probe mode has no floor watcher**, so there no floor binds and
+  neither metric is exported.
 - **Envelopes**: every unfinalized one is kept; a finalized one is kept inside
   `[max(GLOAS_FORK_EPOCH, current - compute_min_epochs_for_block_requests()), current]`, and
   older ones are prunable, except the anchor's.

@@ -370,16 +370,32 @@ impl VerifyService for StubVerify {
         &self,
         request: Request<Streaming<VerifyBlsRequest>>,
     ) -> Result<Response<Self::VerifyBlsStream>, Status> {
+        let mut inbound = request.into_inner();
+        // On a network: the handshake, and the end of the stream at its first request.
+        if let Some((handshake, clock)) = &self.network {
+            let theirs = match inbound.message().await?.and_then(|request| request.frame) {
+                Some(verify_bls_request::Frame::Hello(theirs)) => theirs,
+                _ => return Err(Status::invalid_argument("no client hello")),
+            };
+            let accepted = handshake.accept(&theirs, clock.as_ref());
+            let (_, ours) = accepted.map_err(|e| cl_verify::wire::to_status(&e))?;
+            let digest = ours.current_fork_digest.clone();
+            self.handshakes.lock().unwrap().push(Ok(digest));
+            let (tx, rx) = mpsc::channel(1);
+            let frame = Some(verify_bls_response::Frame::Hello(ours));
+            tx.send(Ok(VerifyBlsResponse { frame })).await.unwrap();
+            tokio::spawn(async move {
+                let _ = inbound.message().await;
+                drop(tx);
+            });
+            return Ok(Response::new(Box::pin(ReceiverStream::new(rx))));
+        }
         let wait = match self.mode {
             Stub::Silent => None,
             Stub::ValidAfter(wait) => Some(wait),
             _ => return Err(Status::unimplemented("stub")),
         };
-        if self.network.is_some() {
-            return Err(Status::unimplemented("stub"));
-        }
         self.opened.fetch_add(1, Ordering::SeqCst);
-        let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(16);
         let server_hello = VerifyBlsResponse {
             frame: Some(verify_bls_response::Frame::Hello(Hello {

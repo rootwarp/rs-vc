@@ -448,25 +448,36 @@ pub fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 /// The path is relative or names no directory, its parent is not closed, or `path` is not
 /// such a directory.
 pub fn open_store_dir(path: &Path, uid: u32) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    open_own_dir("column store", path, 0o700, uid)
+}
+
+/// [`open_store_dir`] for the directory `what`, which gets `mode` whatever the umask is if it is not
+/// there yet. An existing one keeps its mode.
+pub(crate) fn open_own_dir(what: &str, path: &Path, mode: u32, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let shown = path.display();
     if !path.is_absolute() {
-        return Err(format!("column store {shown} must be an absolute path"));
+        return Err(format!("{what} {shown} must be an absolute path"));
     }
     let (Some(parent), Some(_)) = (path.parent(), path.file_name()) else {
-        return Err(format!("column store {shown} names no directory"));
+        return Err(format!("{what} {shown} names no directory"));
     };
-    ipc::uds::open_closed_dir(parent, uid).map_err(|e| format!("column store parent {e}"))?;
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => tracing::info!(path = %shown, "column store created"),
+    ipc::uds::open_closed_dir(parent, uid).map_err(|e| format!("{what} parent {e}"))?;
+    let failed = |e: std::io::Error| format!("{what} {shown}: {e}");
+    match std::fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .map_err(failed)?;
+            tracing::info!(path = %shown, "{what} created");
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("column store {shown}: {e}")),
+        Err(e) => return Err(failed(e)),
     }
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("column store {shown}: {e}"))?;
+    let meta = std::fs::symlink_metadata(path).map_err(failed)?;
     let mode = meta.mode() & 0o7777;
     if !meta.is_dir() || meta.uid() != uid || mode & 0o022 != 0 {
         return Err(format!(
-            "column store {shown} must be a directory owned by UID {uid} that only it can \
+            "{what} {shown} must be a directory owned by UID {uid} that only it can \
              write (found: {}, owner UID {}, mode {mode:04o})",
             if meta.is_dir() {
                 "a directory"

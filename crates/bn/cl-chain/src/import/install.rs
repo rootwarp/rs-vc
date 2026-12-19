@@ -62,8 +62,9 @@ use crate::core::{AnchorError, ChainCore};
 use crate::import::block::process_empty_slots;
 use crate::import::bootstrap::{BootstrapError, InstallAnchor};
 use crate::import::store::{ImportStore, StoreError};
-use crate::persist::budget::Budget;
+use crate::persist::budget::{Budget, FloorWatcher};
 use crate::persist::durable::{self, BaseFiles, BaseKind, Checkpoint, FileSet, Loaded};
+use crate::persist::fc_restore::RestoreStats;
 use crate::verify::client::BlsOutcome;
 #[cfg(feature = "test-hooks")]
 use crate::verify::client::UnixClock;
@@ -74,6 +75,7 @@ use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayl
 use consensus_types::primitives::{Epoch, Root, Slot};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Checkpoint as WireCheckpoint, Envelope};
+use fork_choice::Store;
 use network_config::{ChainConfig, ForkName, ForkSchedule, Genesis};
 use ssz::Decode;
 use state_transition::accessors::get_block_root;
@@ -83,7 +85,8 @@ use state_transition::preset::{GENESIS_EPOCH, MAX_PENDING_DEPOSITS_PER_EPOCH};
 use state_transition::{Preset, StfError};
 use std::cmp::Ordering;
 use std::fmt::Display;
-use std::sync::{Arc, Mutex};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use store_schema::blocks;
 use store_schema::env::WriterEnv;
@@ -192,6 +195,10 @@ pub struct Installer<E: Preset> {
     parts: Parts,
     prefetch_timeout: Duration,
     chain: Mutex<Chain<E>>,
+    /// `None` until [`Self::with_floor`].
+    floor: Option<Arc<FloorWatcher>>,
+    /// `None` until [`Self::with_on_dead`].
+    on_dead: Option<Box<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "test-hooks")]
     stop_at: Option<StopAt>,
     /// Wall clock for the startup tick. The store does not move backward, so a caller that
@@ -204,8 +211,8 @@ pub struct Installer<E: Preset> {
 impl<E: Preset> Installer<E> {
     /// An installer on the datadir of `files`, which `loaded` describes. `start` gets the core of
     /// the anchor, with its import store, its disk-budget account and its deposit verifier. If the
-    /// datadir has an anchor, `start` is not called: the restart builds that core, and it does so
-    /// after this call. A crash can leave an anchor with no part in MDBX, which this call writes.
+    /// datadir has an anchor, `start` is not called: [`Self::resume`] builds that core. A crash can
+    /// leave an anchor with no part in MDBX, which this call writes.
     ///
     /// # Errors
     ///
@@ -230,15 +237,101 @@ impl<E: Preset> Installer<E> {
                 written: None,
             },
         };
-        Ok(Self {
+        Ok(Self::with_chain(parts, chain))
+    }
+
+    /// The installer of a chain that has an anchor, after a restart. It builds the core of the restart
+    /// base in `loaded`, gets its fork choice back from the disk ([`arm_core`]), gives it to `start`
+    /// as an install does, and starts the key feeds with the registries of the finalized state.
+    ///
+    /// # Errors
+    ///
+    /// `loaded` has no base, or one of another network, or a block that is not the one of its root, the
+    /// part in MDBX cannot be written, fork
+    /// choice does not restore, or the core does not start.
+    pub fn resume(
+        parts: Parts,
+        files: FileSet,
+        loaded: Loaded,
+        start: impl FnOnce(ChainCore<E>) -> std::io::Result<()>,
+    ) -> Result<(Self, RestoreStats), StoreError> {
+        let failed = |why: String| StoreError::Restore(why);
+        let base = loaded.base.ok_or_else(|| failed("no anchor".into()))?;
+        let schedule = *parts.config.fork_schedule();
+        let block = SignedBeaconBlock::<E>::from_ssz_bytes(&base.block)
+            .map_err(|e| failed(format!("the block of the base: {e:?}")))?;
+        let state = BeaconState::<E>::from_ssz_bytes(&base.state)
+            .map_err(|e| failed(format!("the state of the base: {e:?}")))?;
+        let got = block.message.tree_hash_root();
+        if got.0 != base.root {
+            let named = Root::from(base.root);
+            return Err(failed(format!("the block of the base {named} is {got}")));
+        }
+        check_network(&parts.config, &parts.genesis, &state)
+            .map_err(|e| failed(format!("the anchor: {e}")))?;
+        if base.kind == BaseKind::Anchor {
+            repair_stamp::<E>(&parts.env, &schedule, base.root.into(), &base.block)?;
+        }
+        let anchor = Root::from(base.anchor.root);
+        drop((base.block, base.state));
+        let core = ChainCore::from_anchor(state.clone(), block, parts.config.clone())
+            .map_err(|e| failed(e.to_string()))?
+            .with_deposit_verifier(Arc::clone(&parts.deposits));
+        let store = ImportStore::new(Arc::clone(&parts.env), files, schedule)?;
+        let core = arm_core(core, store, &parts.env, Arc::clone(&parts.disk_budget))?;
+        let (head, stats) = (core.head(), core.restore_stats());
+        let (finalized, epoch) = finalized_state(core.fork_choice(), state);
+        start(core).map_err(|e| failed(format!("the core did not start: {e}")))?;
+        tracing::info!(
+            %anchor,
+            head = %head.block_root,
+            slot = head.slot,
+            finalized_epoch = epoch,
+            "the chain is restored"
+        );
+        parts.feeds.start(&parts.runtime, finalized, epoch);
+        Ok((Self::with_chain(parts, Chain::Anchored(anchor)), stats))
+    }
+
+    fn with_chain(parts: Parts, chain: Chain<E>) -> Self {
+        Self {
             parts,
             prefetch_timeout: PREFETCH_TIMEOUT,
             chain: Mutex::new(chain),
+            floor: None,
+            on_dead: None,
             #[cfg(feature = "test-hooks")]
             stop_at: None,
             #[cfg(feature = "test-hooks")]
             clock: None,
-        })
+        }
+    }
+
+    /// The same installer that writes no anchor while `floor` has no room for it.
+    #[must_use]
+    pub fn with_floor(mut self, floor: Arc<FloorWatcher>) -> Self {
+        self.floor = Some(floor);
+        self
+    }
+
+    /// The same installer that calls `on_dead` after an install that leaves a chain with no core, and
+    /// that only a restart completes: it failed after `CURRENT` names the anchor, or it panicked.
+    #[must_use]
+    pub fn with_on_dead(mut self, on_dead: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_dead = Some(Box::new(on_dead));
+        self
+    }
+
+    /// Only a restart gets a core for this chain (see [`Self::with_on_dead`]).
+    fn is_dead(&self) -> bool {
+        // After a panic each later install is refused.
+        let panicked = self.chain.is_poisoned();
+        let chain = self.chain.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*chain {
+            Chain::Anchored(_) => false,
+            Chain::Empty { written, .. } => panicked || written.is_some(),
+            Chain::NotStarted => true,
+        }
     }
 
     /// The same installer, whose startup tick uses `clock` instead of the system clock.
@@ -299,10 +392,9 @@ impl<E: Preset> Installer<E> {
     }
 
     /// The state of the anchor. Its slot is read and checked before the rest decodes, as a state is
-    /// large and another fork has another shape. The core takes its clock from `genesis_time` and its
-    /// signature domains from `fork`, so both must be those of the network.
+    /// large and another fork has another shape.
     fn state(&self, wire: &Envelope, block: Slot) -> Result<BeaconState<E>, BootstrapError> {
-        let (what, schedule) = ("state", self.parts.config.fork_schedule());
+        let what = "state";
         let slot = wire
             .ssz
             .get(STATE_SLOT_OFFSET..)
@@ -317,48 +409,7 @@ impl<E: Preset> Installer<E> {
         }
         same_slot(what, slot, wire)?;
         let state = BeaconState::<E>::from_ssz_bytes(&wire.ssz).map_err(|e| ssz_error(what, &e))?;
-        let (genesis, fork) = (&self.parts.genesis, &state.fork);
-        let root = state.genesis_validators_root;
-        let (fulu, gloas) = (
-            schedule.fork_version(ForkName::Fulu),
-            schedule.fork_version(ForkName::Gloas),
-        );
-        let epoch = schedule.fork_epoch(ForkName::Gloas);
-        // Nothing reads the previous version of a fork at genesis: some networks name Fulu there, and
-        // others Gloas.
-        let previous = fork.previous_version == fulu
-            || (epoch == Some(GENESIS_EPOCH) && fork.previous_version == gloas);
-        for (field, same, got) in [
-            (
-                "genesis_validators_root",
-                root.0 == genesis.genesis_validators_root,
-                root.to_string(),
-            ),
-            (
-                "genesis_time",
-                state.genesis_time == genesis.genesis_time,
-                state.genesis_time.to_string(),
-            ),
-            (
-                "fork.previous_version",
-                previous,
-                format!("{:?}", fork.previous_version),
-            ),
-            (
-                "fork.current_version",
-                fork.current_version == gloas,
-                format!("{:?}", fork.current_version),
-            ),
-            (
-                "fork.epoch",
-                Some(fork.epoch) == epoch,
-                fork.epoch.to_string(),
-            ),
-        ] {
-            if !same {
-                return Err(BootstrapError::OtherNetwork { field, got });
-            }
-        }
+        check_network(&self.parts.config, &self.parts.genesis, &state)?;
         Ok(state)
     }
 
@@ -518,6 +569,16 @@ fn stamp_anchor<E: Preset>(
 
 impl<E: Preset> InstallAnchor for Installer<E> {
     fn install(&self, anchor: pb::BootstrapRequest) -> Result<pb::SyncStatus, BootstrapError> {
+        let installed = catch_unwind(AssertUnwindSafe(|| self.try_install(anchor)));
+        if let (Some(on_dead), true) = (&self.on_dead, self.is_dead()) {
+            on_dead();
+        }
+        installed.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+}
+
+impl<E: Preset> Installer<E> {
+    fn try_install(&self, anchor: pb::BootstrapRequest) -> Result<pb::SyncStatus, BootstrapError> {
         let mut chain = self
             .chain
             .lock()
@@ -546,6 +607,10 @@ impl<E: Preset> InstallAnchor for Installer<E> {
             Chain::Empty { files, written, .. } => (files, written),
             Chain::NotStarted => return Err(unavailable(&"no core runs: restart cl-chain")),
         };
+        if let Some(floor) = &self.floor {
+            let bytes = (block_wire.ssz.len() + state_wire.ssz.len()) as u64;
+            floor.before_write(bytes).map_err(|e| unavailable(&e))?;
+        }
         self.check_stamp(block.message.slot)?;
         let state = self.state(state_wire, block.message.slot)?;
         if let Some(wire) = &anchor.payload_envelope {
@@ -600,11 +665,77 @@ impl<E: Preset> InstallAnchor for Installer<E> {
     }
 }
 
+/// `state` is of the network of `config` and `genesis`: an install and a restart check the same. The
+/// core takes its clock from `genesis_time` and its signature domains from `fork`.
+fn check_network<E: Preset>(
+    config: &ChainConfig,
+    genesis: &Genesis,
+    state: &BeaconState<E>,
+) -> Result<(), BootstrapError> {
+    let (schedule, fork) = (config.fork_schedule(), &state.fork);
+    let root = state.genesis_validators_root;
+    let (fulu, gloas) = (
+        schedule.fork_version(ForkName::Fulu),
+        schedule.fork_version(ForkName::Gloas),
+    );
+    let epoch = schedule.fork_epoch(ForkName::Gloas);
+    // Nothing reads the previous version of a fork at genesis: some networks name Fulu there, and
+    // others Gloas.
+    let previous = fork.previous_version == fulu
+        || (epoch == Some(GENESIS_EPOCH) && fork.previous_version == gloas);
+    for (field, same, got) in [
+        (
+            "genesis_validators_root",
+            root.0 == genesis.genesis_validators_root,
+            root.to_string(),
+        ),
+        (
+            "genesis_time",
+            state.genesis_time == genesis.genesis_time,
+            state.genesis_time.to_string(),
+        ),
+        (
+            "fork.previous_version",
+            previous,
+            format!("{:?}", fork.previous_version),
+        ),
+        (
+            "fork.current_version",
+            fork.current_version == gloas,
+            format!("{:?}", fork.current_version),
+        ),
+        (
+            "fork.epoch",
+            Some(fork.epoch) == epoch,
+            fork.epoch.to_string(),
+        ),
+    ] {
+        if !same {
+            return Err(BootstrapError::OtherNetwork { field, got });
+        }
+    }
+    Ok(())
+}
+
 /// The epoch whose checkpoint block is a block at `slot`: the first one that starts there or later.
 /// cl-sync looks for the checkpoint block of an epoch less than one epoch back
 /// (`checkpoint::fetch`), so a block is the checkpoint block of no other epoch.
 fn checkpoint_epoch<E: Preset>(slot: Slot) -> Epoch {
     slot.div_ceil(E::slots_per_epoch())
+}
+
+/// The state of the finalized checkpoint of `store`, and its epoch. `base`, the state of the restart
+/// base, if the store has no state there: a long time without finality can leave it out.
+fn finalized_state<E: Preset>(store: &Store<E>, base: BeaconState<E>) -> (BeaconState<E>, Epoch) {
+    let finalized = store.finalized_checkpoint();
+    match store.block_state(finalized.root) {
+        Some(state) => (state.clone(), finalized.epoch),
+        None => {
+            tracing::warn!(root = %finalized.root, "no finalized state: the feeds have the base");
+            let epoch = E::epoch_at_slot(base.slot);
+            (base, epoch)
+        }
+    }
 }
 
 /// The payload envelope is of the block `root` and at its `slot`, so it is of Gloas too. The rest of
@@ -667,7 +798,39 @@ fn unavailable(why: &impl Display) -> BootstrapError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persist::verdict_frame::{drive_and, restart, root_at, Drive};
+    use consensus_types::gloas::Checkpoint;
     use consensus_types::{EthSpec, Minimal};
+
+    /// After a restart the feeds start at the state of the finalized checkpoint. The state of the
+    /// base is the fallback.
+    #[test]
+    fn the_feeds_restart_at_the_finalized_state() {
+        let chain = drive_and(
+            Drive {
+                slots: &[8, 16, 24, 25, 26],
+                skip_last: false,
+                optimistic: false,
+                chain: true,
+                finalize: Some((16, 8)),
+            },
+            |_, _, _| {},
+        );
+        let core = restart(&chain);
+        let store = core.fork_choice();
+        let base = store.block_state(root_at(&chain.live, 24)).unwrap();
+        let (state, epoch) = finalized_state(store, base.clone());
+        assert_eq!((state.slot, epoch), (8, 1));
+
+        let unknown = Checkpoint {
+            epoch: 9,
+            root: Root::repeat_byte(9),
+        };
+        let mut without = store.clone();
+        fork_choice::testing::set_finalized_checkpoint(&mut without, unknown);
+        let (state, epoch) = finalized_state(&without, base.clone());
+        assert_eq!((state.slot, epoch), (24, 3));
+    }
 
     /// The walk of the check is never longer than one epoch.
     #[test]

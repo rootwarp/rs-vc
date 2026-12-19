@@ -1,10 +1,10 @@
-//! The `cl-chain` process: its config, and probe mode, which `ops/probe/ethswarm-chain.service`
-//! runs.
+//! The `cl-chain` process: its config, and its two modes: probe mode, which
+//! `ops/probe/ethswarm-chain.service` runs, and node mode ([`crate::node`]).
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-chain.toml` ([`CONFIG_PATH`])
 //! through the owner walk ([`svc_runtime::Config::load_root_owned`]: root owns the file and its
-//! path, and the service user cannot change either), then serves [`crate::probe::service`] on
-//! its socket through [`svc_runtime::run_with`] until SIGTERM:
+//! path, and the service user cannot change either), then serves [`crate::probe::service`] or
+//! [`crate::node`] on its socket through [`svc_runtime::run_with`] until SIGTERM:
 //!
 //! ```toml
 //! network_dir = "/etc/ethswarm/network"   # or: network = "sepolia"
@@ -45,11 +45,12 @@
 //! ```
 //!
 //! - **`mode`** ([`Mode`]) is `"probe"` unless the config says otherwise, so a config from before
-//!   the key keeps its meaning. `"node"` is the beacon node. Its config is checked in full, and
-//!   then the start is refused (exit 2), because this build has no node mode yet.
+//!   the key keeps its meaning. `"node"` is the beacon node. Its network config must also have the
+//!   values that the state transition compiles in ([`crate::compiled_config`]).
 //!   - `reference_api_url` and `columns_dir` are keys of probe mode only.
 //!   - `data_dir` is a key of node mode only: the directory of all that the node stores
-//!     ([`DEFAULT_DATA_DIR`] unless given), an absolute path.
+//!     ([`DEFAULT_DATA_DIR`] unless given), an absolute path. [`crate::node`] has its layout and
+//!     what cl-store needs to read it.
 //!   - Node mode must have `[chain.engine] uid`.
 //!
 //!   A key of the other mode is refused.
@@ -76,11 +77,11 @@
 //!   that only the probe and the reference share (the Kurtosis enclave network).
 //! - **`[chain.disk_budget]`** is the non-finality disk budget ([`crate::persist::budget`]): a
 //!   missing key is its default, an unknown key or a per-type cap above the aggregate is
-//!   refused. The column store uses this table. A chain core the installer starts uses the same
-//!   table ([`crate::import::install::arm_core`]). Probe mode starts no core.
+//!   refused. The column store of probe mode uses this table. The chain core of node mode uses it
+//!   too ([`crate::import::install::arm_core`]), and node mode keeps its free-space floor.
 //! - **`[chain.engine]`** is for the forkchoiceUpdated sender ([`crate::engine::client`]): `socket`
 //!   is cl-engine's socket ([`DEFAULT_ENGINE_SOCKET`]), an absolute path, and `uid` is the UID that
-//!   its server must run as. Nothing connects to it yet, and probe mode never does.
+//!   its server must run as. The newPayload client uses them too. Probe mode never connects.
 //! - **`node_id`** is public (the discv5 node ID of the probe's key, which cl-discv5 logs).
 //!   cl-chain never gets the key itself. The custody columns follow it.
 //!
@@ -89,13 +90,14 @@
 //! | Code | Meaning | Restarted |
 //! |---|---|---|
 //! | 0 | stopped on SIGTERM or SIGINT, in-flight calls drained (also during the wait for cl-verify) | no (a stop) |
-//! | 1 ([`EXIT_FAILED`]) | a start that a restart cannot fix: the store, the socket's bind, an ACL of unserved methods, a cl-verify directory open to others (or still of another user at the end of the wait), a cl-verify server of another user | no |
-//! | 2 ([`EXIT_CONFIG`]) | the config was refused, `mode = "node"` in this build, or the store holds the custody of another `node_id` (or of an unrecorded one) | no |
+//! | 1 ([`EXIT_FAILED`]) | a start that a restart cannot fix: the store, the data directory or its chain (node mode), the socket's bind, an ACL of unserved methods, a cl-verify directory open to others (or still of another user at the end of the wait), a cl-verify server of another user | no |
+//! | 2 ([`EXIT_CONFIG`]) | the config was refused, the network config has another value than the compiled one (node mode), or the store holds the custody of another `node_id` (or of an unrecorded one) | no |
 //! | 64 ([`EXIT_USAGE`]) | a command-line argument: the unit passes none | no |
 //! | 69 ([`EXIT_UNAVAILABLE`]) | cl-verify's directory or socket is not there within `verify_wait_ms`, the clock is before genesis, or a new store and no anchor from the reference to stamp it with | yes |
-//! | 70 ([`EXIT_SOFTWARE`]) | a fault of the run that a restart can fix: the server task, a drain past its deadline, `/metrics`, the service manager, a store that does not close within 10 s | yes |
+//! | 70 ([`EXIT_SOFTWARE`]) | a fault of the run that a restart can fix: the server task, a drain past its deadline, `/metrics`, the service manager, a store that does not close within 10 s, a chain core that panicked (node mode) | yes |
 //! | 71 | the log writer could not start (`svc_runtime::telemetry::EXIT_NO_LOG_WRITER`) | yes |
 
+use crate::node;
 use crate::persist::budget::DiskBudget;
 use crate::probe::service::{
     chain_acl, chain_link, connect_verify, error_chain, fetch_anchor, open_store_dir, system_ms,
@@ -110,7 +112,7 @@ use consensus_types::{EthSpec, Mainnet, Minimal};
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::hello::Preset;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -236,7 +238,7 @@ pub enum Mode {
         /// The column store's directory.
         columns_dir: PathBuf,
     },
-    /// The beacon node. This build checks its settings and does not start it.
+    /// The beacon node ([`crate::node`]).
     Node {
         /// The directory of all that the node stores.
         data_dir: PathBuf,
@@ -479,7 +481,9 @@ fn caller(config: &Config, mode: ModeKey) -> Result<u32, SettingsError> {
     }
     let grant = |acl: &MethodAcl, method: &str| -> Vec<u32> {
         let uids = config.callers.values().copied();
-        uids.filter(|uid| acl.allows(method, *uid)).collect()
+        // Callers can share a UID.
+        let uids: BTreeSet<u32> = uids.filter(|uid| acl.allows(method, *uid)).collect();
+        uids.into_iter().collect()
     };
     let wrong: BTreeMap<&str, Vec<u32>> = want
         .methods()
@@ -608,15 +612,6 @@ pub fn verify_unreachable(socket: &Path, err: &tonic::transport::Error) -> Serve
     }
 }
 
-/// Why a start in node mode stops: this build checks its config only.
-fn node_mode_refused() -> ServeError {
-    ServeError::Config(
-        "[chain] mode = \"node\": this build cannot run node mode yet; leave mode out, or set \
-         mode = \"probe\""
-            .to_owned(),
-    )
-}
-
 /// Closes the store `value` (drops it on a blocking thread), waiting `limit` at most. `pending`
 /// is how many columns were still on their way into it.
 ///
@@ -710,7 +705,7 @@ pub async fn serve<E: EthSpec, V: KzgVerifier + 'static>(
         columns_dir,
     } = &settings.mode
     else {
-        return Err(node_mode_refused());
+        return Err(ServeError::Config("the settings are of node mode".into()));
     };
     let now = system_ms();
     let net = &settings.network;
@@ -780,15 +775,15 @@ pub async fn serve<E: EthSpec, V: KzgVerifier + 'static>(
 }
 
 /// Connects to cl-verify (its socket directory checked, its server's UID checked) and runs
-/// [`serve`] under the preset of the network, with systemd's notification and SIGTERM/SIGINT.
+/// [`serve`], or [`node::serve`] in node mode, under the preset of the network, with systemd's notification and SIGTERM/SIGINT.
 /// A signal during the wait for cl-verify ends it at once, with `Ok`. Must be called within a
 /// tokio runtime.
 ///
 /// # Errors
 ///
-/// As [`serve`]; and cl-verify's socket directory is open to other users
+/// As [`serve`] and [`node::serve`]; and cl-verify's socket directory is open to other users
 /// ([`ServeError::Failed`]) or cl-verify does not accept within `verify_wait_ms`
-/// ([`ServeError::Unavailable`]). Node mode is refused before the wait for cl-verify.
+/// ([`ServeError::Unavailable`]). Node mode checks the compiled config before the wait for cl-verify.
 pub async fn run(config: Config, settings: ChainSettings) -> Result<(), ServeError> {
     if settings.shared_uid {
         tracing::warn!(
@@ -797,8 +792,9 @@ pub async fn run(config: Config, settings: ChainSettings) -> Result<(), ServeErr
              method that the method ACL gives to one of them"
         );
     }
-    if matches!(settings.mode, Mode::Node { .. }) {
-        return Err(node_mode_refused());
+    let node = matches!(settings.mode, Mode::Node { .. });
+    if node {
+        node::check_config(&settings.network)?;
     }
     let mut hooks = Hooks::systemd().map_err(|e| ServeError::Failed(format!("signals: {e}")))?;
     let socket = &settings.verify_socket;
@@ -819,8 +815,15 @@ pub async fn run(config: Config, settings: ChainSettings) -> Result<(), ServeErr
         }
         reached = reach => reached?,
     };
+    let preset = settings.network.preset();
+    if node {
+        return match preset {
+            Preset::Minimal => node::serve::<Minimal>(config, &settings, channel, hooks).await,
+            Preset::Mainnet => node::serve::<Mainnet>(config, &settings, channel, hooks).await,
+        };
+    }
     let kzg = verify_client(&settings.network, channel);
-    match settings.network.preset() {
+    match preset {
         Preset::Minimal => serve::<Minimal, _>(config, &settings, kzg, hooks).await,
         Preset::Mainnet => serve::<Mainnet, _>(config, &settings, kzg, hooks).await,
     }
@@ -1260,6 +1263,19 @@ mod tests {
         let mut callers = all.clone();
         callers[1].2 = &[SUBSCRIBE, "/ethswarm.chain.v1.QueryService/Submit"];
         refused(&callers, "Submit");
+    }
+
+    /// Callers that share a UID are one UID in the refusal, not one entry for each caller.
+    #[test]
+    fn an_acl_refusal_names_each_uid_once() {
+        let mut callers = node_callers();
+        for caller in &mut callers {
+            caller.1 = 991;
+        }
+        callers[1].2 = &[SUBSCRIBE, "/ethswarm.chain.v1.QueryService/Submit"];
+        let table = node_table(SHARED_UID, "uid = 994\n");
+        let err = parse(&node_text(&callers, &table)).unwrap_err();
+        assert!(err.to_string().contains("Submit\": [991]"), "{err}");
     }
 
     /// A name in `[callers]` that is not a caller of the mode stops the start, with a method or

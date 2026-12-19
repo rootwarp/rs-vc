@@ -636,12 +636,32 @@ impl KzgClient {
 
 impl BlsClient {
     /// A client that opens each stream on `client` with the same `hello`, as
-    /// [`KzgClient::new`]. A client that follows the fork digest of the clock comes with the
-    /// import service that runs it.
+    /// [`KzgClient::new`]. A client of a network is [`Self::network`].
     #[must_use]
     pub fn new(client: VerifyServiceClient<Channel>, hello: Hello) -> Self {
+        Self::with_hello(client, OurHello::Fixed(hello))
+    }
+
+    /// A client that opens each stream on `client` with `network`'s hello at the system clock
+    /// when the stream opens, as [`KzgClient::network`].
+    #[must_use]
+    pub fn network(client: VerifyServiceClient<Channel>, network: Arc<NetworkHello>) -> Self {
+        Self::network_with_clock(client, network, Arc::new(|| u128::from(now_unix_ms())))
+    }
+
+    /// [`Self::network`] on `clock` (Unix milliseconds) in place of the system clock.
+    #[must_use]
+    pub fn network_with_clock(
+        client: VerifyServiceClient<Channel>,
+        network: Arc<NetworkHello>,
+        clock: UnixClock,
+    ) -> Self {
+        Self::with_hello(client, OurHello::Network { network, clock })
+    }
+
+    fn with_hello(client: VerifyServiceClient<Channel>, hello: OurHello) -> Self {
         Self {
-            streams: Streams::new(client, OurHello::Fixed(hello)),
+            streams: Streams::new(client, hello),
             origin: VerifyOrigin::Import,
             feeds: None,
         }
@@ -1567,6 +1587,37 @@ mod tests {
         };
         assert_ne!(digest(0), digest(8));
         assert_eq!(served.handshakes(), [Ok(digest(0)), Ok(digest(8))]);
+    }
+
+    /// The VerifyBls client of node mode does the same.
+    #[tokio::test]
+    async fn a_network_bls_client_sends_the_digest_of_each_stream_open() {
+        let clock = ManualClock::at(0);
+        let served = across_a_digest_change(&clock);
+        let channel = ipc::uds::connect_path(&served.socket, crate::testing::my_uid())
+            .await
+            .unwrap();
+        let ours = Arc::clone(&clock);
+        let client = BlsClient::network_with_clock(
+            VerifyServiceClient::new(channel),
+            Arc::new(devnet_hello("cl-chain/test")),
+            Arc::new(move || u128::from(cl_verify::wire::WallClock::now_unix_ms(ours.as_ref()))),
+        );
+        let set = BlsSet {
+            signers: vec![external_signer(&[0; 48])],
+            ..Default::default()
+        };
+        let mut digests = Vec::new();
+        for slot in [0, 8] {
+            clock.set(devnet_ms(slot));
+            let deadline = tokio::time::Instant::now() + TIMEOUT;
+            let outcome = client.verify_sets(vec![set.clone()], deadline).await;
+            assert!(matches!(outcome, BlsOutcome::NoVerdict(_)), "{outcome:?}");
+            let at = devnet_hello("x").at(u128::from(devnet_ms(slot))).unwrap();
+            digests.push(Ok(at.current_fork_digest));
+        }
+        assert_ne!(digests[0], digests[1]);
+        assert_eq!(served.handshakes(), digests);
     }
 
     /// The hello of the client's start, sent again after a digest change, is refused: why a

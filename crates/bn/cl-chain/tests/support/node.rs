@@ -1,0 +1,435 @@
+//! What the node-mode tests of `tests/service.rs` need: the network of the pinned export, the
+//! config of a node on it, a real cl-verify, and cl-sync's side of `ImportService`.
+
+use crate::el::{self, Block, El, State};
+use crate::support::{slot_start_clock, Answer, FakeVerify};
+use crate::{me, Host, SHARED_UID, WAIT};
+use cl_chain::core::{ChainCore, Outcome};
+use cl_chain::import::block::PermitAll;
+use cl_chain::import::bootstrap::InstallAnchor;
+use cl_chain::import::install::{Installer, Parts};
+use cl_chain::persist::budget::{Budget, DiskBudget};
+use cl_chain::persist::durable::FileSet;
+use cl_chain::probe::service::{chain_link, system_ms, ProbeNetwork};
+use cl_chain::service::NODE_CALLERS;
+use cl_chain::verify::client::BlsOutcome;
+use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
+use cl_chain::verify::key_feeds::KeyFeeds;
+use cl_verify::feed::SharedCache;
+use cl_verify::handshake::Handshake;
+use cl_verify::kzg::TrustedSetupConfig;
+use cl_verify::server::{
+    serve_uds_draining, Limits, ServerConfig, VerifyServer, DEFAULT_SNAPSHOT_INTERVAL,
+};
+use consensus_types::primitives::Root;
+use consensus_types::Minimal;
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{Envelope, Error as WireError, ErrorCode, PayloadType};
+use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
+use ipc::fence::{FencedRequest, Outstanding};
+use ipc::frame::OutFrame;
+use ipc::hello::Generation;
+use ipc::Link;
+use network_config::{ChainConfig, Genesis};
+use pb::bootstrap_stream_request_body::Part;
+use pb::import_service_client::ImportServiceClient;
+use ssz::Encode;
+use state_transition::{state_root, SignatureSet};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use store_schema::env::{open_reader, open_writer, WriterOptions};
+use store_schema::stamp;
+use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
+use testkit::anchor::load_anchor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Channel, Endpoint};
+use tree_hash::TreeHash;
+
+/// The compared keys that the config of the export leaves out, with the compiled values
+/// (`cl_chain::compiled_config`), and the serve range.
+const COMPILED: &str = "\
+MIN_VALIDATOR_WITHDRAWABILITY_DELAY: 256
+SHARD_COMMITTEE_PERIOD: 64
+INACTIVITY_SCORE_BIAS: 4
+INACTIVITY_SCORE_RECOVERY_RATE: 16
+EJECTION_BALANCE: 16000000000
+MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA: 64000000000
+CHURN_LIMIT_QUOTIENT_GLOAS: 16
+CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32
+MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS: 128000000000
+MIN_BUILDER_WITHDRAWABILITY_DELAY: 2
+MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS: 4096
+";
+
+/// The network of the pinned minimal export, whose genesis is the anchor.
+pub struct Net {
+    /// Its `config.yaml`.
+    pub yaml: String,
+    /// Its `genesis.ssz`.
+    pub genesis: Vec<u8>,
+    pub state: State,
+    pub anchor: Block,
+}
+
+impl Net {
+    pub fn new() -> Self {
+        let replay = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testing/replay");
+        let yaml = std::fs::read_to_string(replay.join("config.yaml")).unwrap() + COMPILED;
+        let dir = tempfile::tempdir().unwrap();
+        let files = AnchorFiles::genesis(&pinned_export().unwrap().export).unwrap();
+        files.write(dir.path()).unwrap();
+        let (mut state, mut anchor) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
+        // The export has a zero payload hash here, the same as the parent hash of slot 1. With
+        // another one, a block can build on the EMPTY node of the anchor.
+        let payload = el::hash(9);
+        state.latest_execution_payload_bid.block_hash = payload;
+        let body = &mut anchor.message.body;
+        let bid = &mut body.signed_execution_payload_bid.message;
+        bid.block_hash = payload;
+        state.latest_block_header.body_root = body.tree_hash_root();
+        anchor.message.state_root = state_root(&mut state).unwrap();
+        Self {
+            yaml,
+            genesis: state.as_ssz_bytes(),
+            state,
+            anchor,
+        }
+    }
+
+    fn config(&self) -> ChainConfig {
+        ChainConfig::from_devnet_yaml(self.yaml.as_bytes()).unwrap()
+    }
+
+    fn times(&self) -> Genesis {
+        Genesis {
+            genesis_time: self.state.genesis_time,
+            genesis_validators_root: self.genesis[8..40].try_into().unwrap(),
+        }
+    }
+
+    pub fn link(&self) -> Link {
+        let net = ProbeNetwork::new("test", self.config(), self.times()).unwrap();
+        chain_link::<Minimal>(&net, system_ms()).unwrap()
+    }
+
+    pub fn anchor_root(&self) -> Root {
+        self.anchor.message.tree_hash_root()
+    }
+
+    /// Another block at the slot of the anchor.
+    pub fn other_anchor(&self) -> Block {
+        let mut block = self.anchor.clone();
+        block.message.body.graffiti.0[0] ^= 1;
+        block
+    }
+
+    /// The block at slot 1 on the EMPTY node of the anchor, with the payload `hash(n)`, and its
+    /// post-state. Its signature is of another block.
+    pub fn child(&self, n: u8) -> (Block, State) {
+        el::empty_child(&self.config(), &self.anchor, &self.state, 1, n)
+    }
+}
+
+/// A node on `network`. `extra` follows the keys of `[chain.engine]`, so it can add one, or a table.
+pub fn host(network: &Net, extra: &str) -> Host {
+    let genesis = (network.yaml.clone(), network.genesis.clone());
+    Host::on(genesis, "verify", "127.0.0.1:1", |text| {
+        let (head, _) = text.split_once("[callers]").unwrap();
+        let (_, chain) = text.split_once("[chain]\n").unwrap();
+        let uid = me().0;
+        let mut methods = BTreeMap::<&str, Vec<&str>>::new();
+        let mut text = format!("{head}[callers]\n");
+        for (caller, allowed) in NODE_CALLERS {
+            text += &format!("{caller} = {uid}\n");
+            for method in allowed {
+                methods.entry(method).or_default().push(caller);
+            }
+        }
+        text += "\n[methods]\n";
+        for (method, callers) in methods {
+            text += &format!("\"{method}\" = {callers:?}\n");
+        }
+        assert!(chain.contains(SHARED_UID), "{chain}");
+        text += "\n[chain]\nmode = \"node\"\n";
+        for line in chain
+            .lines()
+            .filter(|l| !l.starts_with("reference_api_url"))
+        {
+            text += &line.replace("columns_dir", "data_dir");
+            text += "\n";
+        }
+        text + &format!("verify_wait_ms = 30000\n\n[chain.engine]\nuid = {uid}\n{extra}")
+    })
+}
+
+/// The `data_dir` of a [`host`].
+pub fn data_dir(host: &Host) -> PathBuf {
+    host.columns.clone()
+}
+
+/// The head of the stamp in the env at `store`, as a reader beside its writer sees it.
+pub fn stamped_head(store: &Path) -> Option<[u8; 32]> {
+    let env = open_reader(store).unwrap();
+    let txn = store_schema::env::begin_reader_txn(&env).unwrap();
+    stamp::read(&txn).unwrap().map(|stamp| stamp.head_root)
+}
+
+/// The body of `/metrics`, at the address that the log of the node names.
+pub async fn metrics(log: &str) -> String {
+    let (_, rest) = log.split_once(r#""metrics":""#).expect("the ready line");
+    let (addr, _) = rest.split_once('"').unwrap();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET /metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).await.unwrap();
+    body
+}
+
+/// The real cl-verify of a network, with nothing in its cache and no snapshot.
+pub struct ClVerify {
+    cache: SharedCache,
+    stop: oneshot::Sender<()>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl ClVerify {
+    pub fn start(socket: &Path, network: &Net) -> Self {
+        let setup = "../crypto-kzg/data/trusted_setup_4096.json";
+        let config = ServerConfig {
+            handshake: Handshake::new(network.link().local(), 1),
+            peer_uid: me().0,
+            trusted_setup: TrustedSetupConfig {
+                path: Path::new(env!("CARGO_MANIFEST_DIR")).join(setup),
+            },
+            limits: Limits::default(),
+            pubkey_snapshot: socket.with_file_name("no-such-dir").join("pubkeys.bin"),
+            snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
+        };
+        let cache = SharedCache::default();
+        let server = VerifyServer::new(config, cache.clone()).unwrap();
+        let listener = UnixListener::bind(socket).unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let serving = tokio::spawn(async move {
+            let stopped = async {
+                let _ = stopped.await;
+            };
+            // The snapshot has no directory to go to, so the flush at the end fails.
+            let _ = serve_uds_draining(listener, server, stopped, Duration::ZERO).await;
+        });
+        Self {
+            cache,
+            stop,
+            serving,
+        }
+    }
+
+    pub fn validators(&self) -> u64 {
+        self.cache.read().unwrap().high_water()
+    }
+
+    /// Waits until it holds `validators` keys.
+    pub async fn holds(&self, validators: u64) {
+        let by = tokio::time::Instant::now() + WAIT;
+        while self.validators() != validators {
+            assert!(tokio::time::Instant::now() < by, "the keys never came");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn stop(self, socket: &Path) {
+        self.stop.send(()).unwrap();
+        self.serving.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+}
+
+fn wire(link: &Link, payload_type: PayloadType, slot: u64, seq: u64, ssz: Vec<u8>) -> Envelope {
+    Envelope {
+        fork_digest: link.fork_digest_at_slot(slot).unwrap().to_vec(),
+        slot,
+        ssz,
+        payload_type: payload_type as i32,
+        seq,
+        ..Default::default()
+    }
+}
+
+/// Sends `anchor` with the genesis state through `BootstrapStream`.
+pub async fn bootstrap(
+    channel: &Channel,
+    network: &Net,
+    anchor: &Block,
+) -> Result<pb::SyncStatus, WireError> {
+    try_bootstrap(channel, network, anchor).await.unwrap()
+}
+
+/// [`bootstrap`], or how the stream ended without an answer.
+pub async fn try_bootstrap(
+    channel: &Channel,
+    network: &Net,
+    anchor: &Block,
+) -> Result<Result<pb::SyncStatus, WireError>, tonic::Status> {
+    let link = network.link();
+    let (tx, rx) = mpsc::channel(8);
+    let hello = pb::BootstrapStreamRequest::hello(link.local());
+    tx.send(hello).await.unwrap();
+    let mut answers = ImportServiceClient::new(channel.clone())
+        .bootstrap_stream(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let hello = match answers.message().await.unwrap().unwrap().frame {
+        Some(pb::bootstrap_stream_response::Frame::Hello(hello)) => hello,
+        other => panic!("a hello, got {other:?}"),
+    };
+    let state = network.state.as_ssz_bytes();
+    let start = Part::Start(pb::BootstrapStart {
+        request_id: 1,
+        generation: Generation::from_hello(&hello).unwrap().get(),
+        state_bytes: state.len() as u64,
+        block: Some(wire(
+            &link,
+            PayloadType::SignedBeaconBlock,
+            0,
+            1,
+            anchor.as_ssz_bytes(),
+        )),
+        payload_envelope: None,
+    });
+    let chunk = Part::StateChunk(pb::BootstrapStateChunk {
+        state: Some(wire(&link, PayloadType::BeaconState, 0, 2, state)),
+        offset: 0,
+    });
+    for part in [start, chunk] {
+        let body = pb::BootstrapStreamRequestBody { part: Some(part) };
+        let frame = pb::BootstrapStreamRequest::body(body);
+        tx.send(frame).await.unwrap();
+    }
+    drop(tx);
+    match answers.message().await?.unwrap().frame {
+        Some(pb::bootstrap_stream_response::Frame::Body(body)) => match body.result.unwrap() {
+            pb::bootstrap_stream_response_body::Result::Status(status) => Ok(Ok(status)),
+            pb::bootstrap_stream_response_body::Result::Error(error) => Ok(Err(error)),
+        },
+        other => panic!("an answer, got {other:?}"),
+    }
+}
+
+/// Sends `block` through `ImportBatch`: how many blocks the core has, and the error.
+pub async fn import(channel: &Channel, network: &Net, block: &Block) -> (u64, Option<ErrorCode>) {
+    let link = network.link();
+    let (tx, rx) = mpsc::channel(8);
+    let hello = pb::ImportBatchRequest::hello(link.local());
+    tx.send(hello).await.unwrap();
+    let mut answers = ImportServiceClient::new(channel.clone())
+        .import_batch(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let hello = match answers.message().await.unwrap().unwrap().frame {
+        Some(pb::import_batch_response::Frame::Hello(hello)) => hello,
+        other => panic!("a hello, got {other:?}"),
+    };
+    let mut out = Outstanding::new(Generation::from_hello(&hello).unwrap(), 1);
+    let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
+    let (_, body) = out
+        .issue(|tag| {
+            let body = pb::ImportBatchRequestBody {
+                request_id: tag.request_id,
+                generation: tag.generation.get(),
+                batch_id: vec![7; 32],
+                blocks: vec![wire(&link, PayloadType::SignedBeaconBlock, slot, 1, ssz)],
+                ..Default::default()
+            };
+            let hashes = body.item_hashes();
+            (body, hashes)
+        })
+        .unwrap();
+    let frame = pb::ImportBatchRequest::body(body);
+    tx.send(frame).await.unwrap();
+    match answers.message().await.unwrap().unwrap().frame {
+        Some(pb::import_batch_response::Frame::Body(body)) => {
+            (body.imported, body.error.map(|e| e.code()))
+        }
+        other => panic!("an answer, got {other:?}"),
+    }
+}
+
+/// Each deposit is valid. The export has none.
+struct AllValid;
+
+impl DepositVerifier for AllValid {
+    fn verify_deposits(
+        &self,
+        sets: Vec<SignatureSet>,
+        _: tokio::time::Instant,
+    ) -> DepositVerdictsFuture<'_> {
+        Box::pin(async move { vec![BlsOutcome::Valid; sets.len()] })
+    }
+}
+
+/// What an earlier cl-chain leaves in `data`: the anchor of `network`, and a block at slot 1 whose
+/// payload `hash(n)` the EL of `el` found VALID. Returns the block.
+pub async fn import_before(data: &Path, network: &Net, el: &El, n: u8) -> Block {
+    std::fs::create_dir(data).unwrap();
+    let config = network.config();
+    let env = Arc::new(open_writer(&data.join("store"), WriterOptions::default()).unwrap());
+    let (files, loaded) = FileSet::open(data).unwrap();
+    let verify = VerifyServiceClient::new(Endpoint::from_static("http://[::1]:1").connect_lazy());
+    let parts = Parts {
+        config: config.clone(),
+        genesis: network.times(),
+        env: Arc::clone(&env),
+        deposits: Arc::new(AllValid),
+        feeds: KeyFeeds::new(verify, network.link(), watch::channel(false).1),
+        runtime: Handle::current(),
+        disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
+    };
+    let armed = Arc::new(Mutex::new(None));
+    let started = Arc::clone(&armed);
+    let genesis_ms = u128::from(network.state.genesis_time) * 1000;
+    let clock = slot_start_clock(genesis_ms, u128::from(config.slot_duration_ms()));
+    let installer = Installer::new(parts, files, &loaded, move |core| {
+        *started.lock().unwrap() = Some(core);
+        Ok(())
+    })
+    .unwrap()
+    .with_clock(Arc::clone(&clock));
+    let envelope = |payload_type, ssz| Envelope {
+        payload_type: payload_type as i32,
+        ssz,
+        ..Default::default()
+    };
+    let request = pb::BootstrapRequest {
+        state: Some(envelope(
+            PayloadType::BeaconState,
+            network.state.as_ssz_bytes(),
+        )),
+        block: Some(envelope(
+            PayloadType::SignedBeaconBlock,
+            network.anchor.as_ssz_bytes(),
+        )),
+        payload_envelope: None,
+    };
+    tokio::task::block_in_place(|| installer.install(request)).unwrap();
+    let core: ChainCore<Minimal> = armed.lock().unwrap().take().unwrap();
+    let core = core.with_clock(clock).with_payload_gate(PermitAll);
+    let (block, post) = network.child(n);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = el::commit_all(el::ready(core, el), &[&block], &verify).await;
+    let (outcome, core) = el::step(core, el::envelope(&config, &block, &post), &verify).await;
+    assert!(
+        matches!(outcome, Outcome::PayloadVerified { .. }),
+        "{outcome:?}"
+    );
+    drop((core, installer));
+    assert_eq!(Arc::strong_count(&env), 1, "the env closes here");
+    block
+}

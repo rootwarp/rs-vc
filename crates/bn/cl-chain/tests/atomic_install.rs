@@ -32,15 +32,16 @@ use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::testkit::fixture::v1_link;
-use network_config::Genesis;
+use network_config::{ChainConfig, Genesis};
 use ssz::{Decode, Encode};
 use state_transition::{state_root, SignatureSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use store_schema::blocks;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, MIN_MAX_SIZE};
@@ -146,6 +147,30 @@ impl Anchor {
     }
 }
 
+const SMALL: WriterOptions = WriterOptions {
+    max_size: MIN_MAX_SIZE,
+};
+
+fn parts(config: ChainConfig, env: &Arc<WriterEnv>, runtime: &Runtime) -> Parts {
+    let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
+    Parts {
+        config,
+        genesis: Genesis {
+            genesis_time: 1_700_000_000,
+            genesis_validators_root: [0x42; 32],
+        },
+        env: Arc::clone(env),
+        deposits: Arc::new(AllValid),
+        feeds: KeyFeeds::new(
+            VerifyServiceClient::new(nowhere),
+            v1_link(),
+            watch::channel(false).1,
+        ),
+        runtime: runtime.handle().clone(),
+        disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
+    }
+}
+
 struct AllValid;
 
 impl DepositVerifier for AllValid {
@@ -163,7 +188,7 @@ struct Node<'a> {
     /// The stamp that the start found, before the installer.
     stamp: Option<Stamp>,
     installer: Installer<Minimal>,
-    /// Each core that an install started.
+    /// Each core that an install or the start started.
     cores: Arc<Mutex<Vec<ChainCore<Minimal>>>>,
     _runtime: Runtime,
 }
@@ -177,39 +202,38 @@ impl<'a> Node<'a> {
         dir: &'a Path,
         files_hook: impl Fn(Step, &str) -> bool + Send + Sync + 'static,
     ) -> Self {
+        Self::start_core(dir, files_hook, |_| Ok(()))
+    }
+
+    /// The same, whose start of a core then gives `after`.
+    fn start_core(
+        dir: &'a Path,
+        files_hook: impl Fn(Step, &str) -> bool + Send + Sync + 'static,
+        after: impl FnOnce(()) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
         let runtime = Runtime::new().unwrap();
         let _entered = runtime.enter();
-        let max_size = MIN_MAX_SIZE;
-        let env = Arc::new(open_writer(&dir.join("env"), WriterOptions { max_size }).unwrap());
+        let env = Arc::new(open_writer(&dir.join("env"), SMALL).unwrap());
         let (files, loaded) = FileSet::open_crashing(dir, files_hook).unwrap();
-        let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
-        let parts = Parts {
-            config: pinned_export().unwrap().config,
-            genesis: Genesis {
-                genesis_time: 1_700_000_000,
-                genesis_validators_root: [0x42; 32],
-            },
-            env: Arc::clone(&env),
-            deposits: Arc::new(AllValid),
-            feeds: KeyFeeds::new(
-                VerifyServiceClient::new(nowhere),
-                v1_link(),
-                watch::channel(false).1,
-            ),
-            runtime: runtime.handle().clone(),
-            disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
-        };
+        let parts = parts(pinned_export().unwrap().config, &env, &runtime);
         let stamp = stamp_of(&env);
         let cores = Arc::<Mutex<Vec<_>>>::default();
         let started = Arc::clone(&cores);
-        let installer = Installer::new(parts, files, &loaded, move |core| {
+        let start = move |core| {
             started.lock().unwrap().push(core);
-            Ok(())
-        });
+            after(())
+        };
+        // As `cl_chain::node` does.
+        let base = loaded.base.clone();
+        let installer = if base.is_some() {
+            Installer::resume(parts, files, loaded, start).map(|(one, _)| one)
+        } else {
+            Installer::new(parts, files, &loaded, start)
+        };
         Self {
             dir,
             env,
-            base: loaded.base,
+            base,
             stamp,
             installer: installer.unwrap(),
             cores,
@@ -433,8 +457,8 @@ fn crash_at_after_swap() {
         assert_eq!(node.stamp.is_some(), stamped, "{what}");
         node.assert_has(&anchor, &what);
         node.assert_refuses(&older, anchor.root, &what);
-        // No core: the restart builds it from the base, as `assert_has` does.
-        node.assert_installs(&anchor, 0, &what);
+        // The core of the start. The install starts no other one.
+        node.assert_installs(&anchor, 1, &what);
     }
 }
 
@@ -444,14 +468,100 @@ fn a_failed_stamp_is_completed_by_the_same_anchor_only() {
     let (anchor, older) = (Anchor::at(SLOT), Anchor::at(OLDER));
     let dir = tempfile::tempdir().unwrap();
     let failed = AtomicBool::new(false);
-    let node = Node::start(dir.path())
+    let mut node = Node::start(dir.path())
         .with_stop_at(move |stage| stage == Stage::Swapped && !failed.swap(true, Ordering::SeqCst));
+    let dead = Arc::new(AtomicUsize::new(0));
+    let told = Arc::clone(&dead);
+    node.installer = node.installer.with_on_dead(move || {
+        told.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut other_network = anchor.request();
+    other_network.state.as_mut().unwrap().ssz[0] ^= 1;
+    assert!(node.installer.install(other_network).is_err());
+    assert_eq!(dead.load(Ordering::SeqCst), 0, "nothing is written");
     let err = node.install(&anchor).unwrap_err();
     assert_eq!(err.code(), ErrorCode::ResourceUnavailable, "{err}");
     assert!(node.cores.lock().unwrap().is_empty());
     assert_eq!(stamp_of(&node.env), None);
+    assert_eq!(dead.load(Ordering::SeqCst), 1, "only a restart helps");
     node.assert_refuses(&older, anchor.root, "after the failure");
     node.assert_installs(&anchor, 1, "again");
+    assert_eq!(dead.load(Ordering::SeqCst), 2, "the success is no failure");
+}
+
+/// A core that does not start, and a panic in the install, leave a chain that only a restart completes.
+#[test]
+fn an_install_without_a_core_is_told() {
+    let anchor = Anchor::at(SLOT);
+    for stage in [None, Some(Stage::Downloaded), Some(Stage::Stamped)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Node::start_core(
+            dir.path(),
+            |_, _| false,
+            |_| Err(std::io::Error::other("no thread")),
+        );
+        if let Some(stage) = stage {
+            node = node.with_stop_at(move |at| {
+                assert!(at != stage, "a panic");
+                false
+            });
+        }
+        let dead = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&dead);
+        node.installer = node
+            .installer
+            .with_on_dead(move || told.store(true, Ordering::SeqCst));
+        let installed = catch_unwind(AssertUnwindSafe(|| node.install(&anchor)));
+        assert_eq!(installed.is_err(), stage.is_some(), "{stage:?}");
+        assert!(!matches!(installed, Ok(Ok(_))), "{stage:?}");
+        assert!(dead.load(Ordering::SeqCst), "{stage:?}");
+    }
+}
+
+/// A restart asks of the anchor on disk what an install asks: the network of the config, also its forks,
+/// and the block of the root that names it.
+#[test]
+fn a_restart_refuses_an_anchor_that_an_install_refuses() {
+    let anchor = Anchor::at(SLOT);
+    let dir = tempfile::tempdir().unwrap();
+    Node::start(dir.path()).assert_installs(&anchor, 1, "the install");
+    let refusal = |yaml: &str| {
+        let env = Arc::new(open_writer(&dir.path().join("env"), SMALL).unwrap());
+        let (files, loaded) = FileSet::open(dir.path()).unwrap();
+        let runtime = Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let config = ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap();
+        let parts = parts(config, &env, &runtime);
+        let start = |_: ChainCore<Minimal>| panic!("no core starts");
+        Installer::resume(parts, files, loaded, start)
+            .err()
+            .map(|e| e.to_string())
+            .expect("a refusal")
+    };
+    let replay = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../testing/replay");
+    let yaml = fs::read_to_string(replay.join("config.yaml")).unwrap();
+    assert!(!yaml.contains("0x7f000001"));
+    for (key, other) in [
+        ("GLOAS_FORK_VERSION", "0x7f000001"),
+        ("GLOAS_FORK_EPOCH", "1"),
+    ] {
+        let start = format!("{key}:");
+        let line = yaml.lines().find(|l| l.starts_with(&start)).unwrap();
+        let why = refusal(&yaml.replace(line, &format!("{key}: {other}")));
+        assert!(
+            why.contains("has fork.") && why.contains("another network"),
+            "{why}"
+        );
+    }
+    // One bit of the graffiti: the state root is still the one of the state.
+    let path = dir
+        .path()
+        .join(format!("durable/anchor-{ROOT_OF_SLOT_16}/block.ssz"));
+    let mut block = Block::from_ssz_bytes(&fs::read(&path).unwrap()).unwrap();
+    block.message.body.graffiti.0[0] ^= 1;
+    fs::write(&path, block.as_ssz_bytes()).unwrap();
+    let why = refusal(&yaml);
+    assert!(why.contains(ROOT_OF_SLOT_16), "{why}");
 }
 
 /// A stamp with no file set, which no install leaves: an anchor that the stamp cannot go back to is

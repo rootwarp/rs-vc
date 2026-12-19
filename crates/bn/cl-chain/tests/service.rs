@@ -9,6 +9,9 @@
 //!   SIGTERM ends those streams, drains, removes its socket and exits 0. A
 //!   second start on the same state directory opens the store again, with the same custody.
 //!
+//! - `cl-chain-test` in node mode (`support/node.rs`): the install of an anchor, the restart from the
+//!   data directory, and the starts that are refused.
+//!
 //! The child gets a cl-verify socket (a tonic server of this test, as its own user) and a
 //! reference API that refuses every connection, or, for a start that opens its store, one that
 //! serves only its finalized checkpoint and that block, the anchor the new store is stamped
@@ -17,10 +20,19 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[allow(dead_code)]
+#[path = "support/el.rs"]
+mod el;
+#[path = "support/node.rs"]
+mod node;
+#[allow(dead_code)]
+mod support;
+
 use cl_chain::probe::service::{chain_link, ProbeNetwork, BLOCKS_BY_ROOT, CHAIN_METHODS};
 use cl_chain::ChainStub;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::ErrorCode;
 use ipc::testkit::devnet::{
     devnet_genesis_state, write_network_file, DEVNET_GENESIS, KURTOSIS_CONFIG,
 };
@@ -202,13 +214,24 @@ impl Host {
 
     /// [`Self::with_reference`], its config changed by `edit`.
     fn edited(verify_dir: &str, reference: &str, edit: impl FnOnce(String) -> String) -> Self {
+        let network = (network_yaml(), devnet_genesis_state(64));
+        Self::on(network, verify_dir, reference, edit)
+    }
+
+    /// [`Self::edited`] on the network of this `config.yaml` and `genesis.ssz`.
+    fn on(
+        (yaml, genesis): (String, Vec<u8>),
+        verify_dir: &str,
+        reference: &str,
+        edit: impl FnOnce(String) -> String,
+    ) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
         let net = root.join("network");
         mkdir(&net, 0o755);
-        write_network_file(net.join("config.yaml"), network_yaml());
-        write_network_file(net.join("genesis.ssz"), devnet_genesis_state(64));
+        write_network_file(net.join("config.yaml"), yaml);
+        write_network_file(net.join("genesis.ssz"), genesis);
         mkdir(&root.join("run"), 0o755);
         mkdir(&root.join("state"), 0o700);
         mkdir(&root.join("verify"), 0o700);
@@ -244,8 +267,11 @@ impl Host {
         }
     }
 
+    /// Under the umask of the units.
     fn start(&self) -> Owned {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cl-chain-test"));
+        let mut command = Command::new("/bin/sh");
+        let binary = env!("CARGO_BIN_EXE_cl-chain-test");
+        command.args(["-c", "umask 077 && exec \"$0\"", binary]);
         command.env(cl_chain::service::TEST_CONFIG_ENV, &self.config);
         Owned::spawn(command)
     }
@@ -465,27 +491,6 @@ async fn one_uid_for_two_services_needs_the_key_and_is_logged() {
     }
 }
 
-/// Node mode with a good config ends at once with 2, which the unit does not restart. It does not
-/// wait for cl-verify, and it makes no socket and no store.
-#[tokio::test(flavor = "multi_thread")]
-async fn node_mode_is_refused_with_2() {
-    let host = Host::edited("verify", "127.0.0.1:1", |text| {
-        let data_dir = |line: &str| line.replace("columns_dir", "data_dir");
-        let lines = text.lines().filter(|l| !l.starts_with("reference_api_url"));
-        let text: Vec<String> = lines.map(data_dir).collect();
-        text.join("\n") + "\nmode = \"node\"\nverify_wait_ms = 500\n\n[chain.engine]\nuid = 994\n"
-    });
-    let mut child = host.start();
-    let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
-        .await
-        .unwrap();
-    assert_eq!(code, Some(2), "{log}");
-    assert!(log.contains("this build cannot run node mode yet"), "{log}");
-    assert!(!log.contains("cl-verify"), "{log}");
-    assert!(log.contains("cannot tell services apart"), "{log}");
-    assert!(!host.socket.exists() && !host.columns.exists(), "{log}");
-}
-
 /// Without cl-verify the start ends with 69 (a restart may find it), after the bounded wait
 /// (`verify_wait_ms`).
 #[tokio::test(flavor = "multi_thread")]
@@ -568,4 +573,224 @@ async fn a_store_of_another_node_id_is_refused() {
         .unwrap();
     assert_eq!(code, Some(2), "{log}");
     assert!(log.contains("clear the store"), "{log}");
+}
+
+/// Stops `child` with SIGTERM: its exit code and its log.
+async fn stop(mut child: Owned) -> (Option<i32>, String) {
+    child.terminate();
+    ended(&mut child).await
+}
+
+/// The exit code of `child` once it ends, and its log.
+async fn ended(child: &mut Owned) -> (Option<i32>, String) {
+    tokio::task::block_in_place(|| (child.wait(), child.log()))
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// The first start on an empty data directory makes the layout, with the modes that cl-store needs.
+/// It serves, and it installs an anchor. After a `kill -9`, the next start has that anchor: it feeds
+/// the keys to a cl-verify that holds none, it takes the same anchor again, and it refuses another.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_installs_an_anchor_and_restarts_on_it() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let validators = network.state.validators.len() as u64;
+
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let mut child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let data = node::data_dir(&host);
+    let store = data.join("store");
+    for (path, want) in [
+        (data.clone(), 0o700),
+        (store.clone(), 0o750),
+        (store.join("mdbx.dat"), 0o640),
+        (store.join("mdbx.lck"), 0o660),
+    ] {
+        assert_eq!(mode(&path), want, "{}", path.display());
+    }
+    assert_eq!(verify.validators(), 0);
+    // No anchor: an import gets its IGNORE at once.
+    let (block, _) = network.child(7);
+    let import = node::import(&channel, &network, &block);
+    let ignored = tokio::time::timeout(Duration::from_secs(10), import).await;
+    let want = (0, Some(ErrorCode::ResourceUnavailable));
+    assert_eq!(ignored.expect("an answer"), want);
+    let status = node::bootstrap(&channel, &network, &network.anchor)
+        .await
+        .unwrap();
+    let root = network.anchor_root();
+    assert_eq!((status.head_slot, &status.head_root), (0, &root.0.to_vec()));
+    verify.holds(validators).await;
+    // As cl-store reads it, beside the running writer.
+    assert_eq!(node::stamped_head(&store), Some(root.0));
+    child.child.kill().unwrap();
+    ended(&mut child).await;
+    verify.stop(&host.verify).await;
+
+    let verify = node::ClVerify::start(&host.verify, &network);
+    assert_eq!(verify.validators(), 0);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    verify.holds(validators).await;
+    let again = node::bootstrap(&channel, &network, &network.anchor).await;
+    assert_eq!(again.unwrap(), status);
+    let refused = node::bootstrap(&channel, &network, &network.other_anchor()).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.detail.contains(&root.to_string()), "{refused:?}");
+    // The core asks cl-verify, with the keys of the feed: nobody signed this block.
+    let unsigned = block;
+    let mut answer = None;
+    // The deadline of an import is the next slot start at the latest, so one try can be too late.
+    for _ in 0..5 {
+        answer = node::import(&channel, &network, &unsigned).await.1;
+        if answer == Some(ErrorCode::Invalid) {
+            break;
+        }
+    }
+    assert_eq!(answer, Some(ErrorCode::Invalid));
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+    assert_json_lines(&log);
+    assert!(!host.socket.exists(), "{log}");
+}
+
+/// The imports of an earlier process are there after a start: the last one is the head, so its
+/// payload goes to the EL, and the core knows its block.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_restarts_on_the_head_of_its_imports() {
+    let network = node::Net::new();
+    let el = el::El::start_on(network.link()).await;
+    let engine = format!("socket = \"{}\"\n", el.socket().display());
+    let host = node::host(&network, &engine);
+    let block = node::import_before(&node::data_dir(&host), &network, &el, 7).await;
+    assert!(
+        el.forkchoice_updates().is_empty(),
+        "the node sends the first"
+    );
+
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let by = Instant::now() + WAIT;
+    while el.forkchoice_updates().last().map(|sent| sent[0]) != Some(el::hash(7)) {
+        assert!(Instant::now() < by, "no head sent:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = node::import(&channel, &network, &block).await;
+    assert_eq!(answer, (1, None), "{}", child.log());
+    let metrics = node::metrics(&child.log()).await;
+    assert!(metrics.contains("chain_fc_restore_"), "{metrics}");
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
+/// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it
+/// again, and that start completes the install.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_ends_after_a_half_install() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let mut child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    // The core reads the import log when it starts.
+    let log = node::data_dir(&host).join("durable/import.log");
+    mkdir(&log, 0o700);
+    // The stop of the process can end the stream before the answer.
+    let failed = node::try_bootstrap(&channel, &network, &network.anchor).await;
+    assert!(!matches!(failed, Ok(Ok(_))), "{failed:?}");
+    let (code, text) = ended(&mut child).await;
+    assert_eq!(code, Some(70), "{text}");
+
+    std::fs::remove_dir(log).unwrap();
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let again = node::bootstrap(&channel, &network, &network.anchor).await;
+    assert_eq!(again.unwrap().head_root, network.anchor_root().0);
+    assert_eq!(stop(child).await.0, Some(0));
+}
+
+/// A second cl-chain on one data directory ends with 1, and it changes nothing of the files of the
+/// first one: the store opens before the file set, whose open removes what a crash left.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_keeps_a_second_process_off() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let first = host.start();
+    connect(&host.socket, &first).await;
+    let written = node::data_dir(&host).join("durable/CURRENT.tmp");
+    std::fs::write(&written, "the first one writes this").unwrap();
+    let (code, log) = ended(&mut host.start()).await;
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("the store "), "{log}");
+    assert!(written.exists(), "{log}");
+    assert_eq!(stop(first).await.0, Some(0));
+}
+
+/// Below the reserved floor the node serves, installs nothing and says so in its metrics.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_installs_nothing_below_the_floor() {
+    let network = node::Net::new();
+    let host = node::host(
+        &network,
+        "\n[chain.disk_budget]\nfloor_min_mib = 1000000000000\n",
+    );
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let refused = node::bootstrap(&channel, &network, &network.anchor).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.detail.contains("reserved floor"), "{refused:?}");
+    assert_eq!(
+        node::stamped_head(&node::data_dir(&host).join("store")),
+        None
+    );
+    let metrics = node::metrics(&child.log()).await;
+    assert!(metrics.contains("chain_disk_floor_reached 1"), "{metrics}");
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
+/// A network config with another value of a compiled constant ends the start with 2. It does not
+/// wait for cl-verify, and it makes nothing in the data directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_refuses_another_compiled_config_before_the_store() {
+    let mut network = node::Net::new();
+    network.yaml = network
+        .yaml
+        .replace("SHARD_COMMITTEE_PERIOD: 64", "SHARD_COMMITTEE_PERIOD: 65");
+    let host = node::host(&network, "");
+    let (code, log) = ended(&mut host.start()).await;
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("SHARD_COMMITTEE_PERIOD"), "{log}");
+    assert!(!log.contains("cl-verify is not accepting"), "{log}");
+    assert!(!node::data_dir(&host).exists(), "{log}");
+}
+
+/// A data directory that others can write, and an anchor of another network, end the start with 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_refuses_a_data_directory_that_it_cannot_trust() {
+    let network = node::Net::new();
+    let host = node::host(&network, "");
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    mkdir(&node::data_dir(&host), 0o770);
+    let (code, log) = ended(&mut host.start()).await;
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("data directory"), "{log}");
+    assert!(!node::data_dir(&host).join("store").exists(), "{log}");
+
+    let mut other = node::Net::new();
+    other.genesis[0] ^= 1;
+    let other_host = node::host(&other, "");
+    let _verify = node::ClVerify::start(&other_host.verify, &other);
+    let el = el::El::start_on(network.link()).await;
+    node::import_before(&node::data_dir(&other_host), &network, &el, 7).await;
+    let (code, log) = ended(&mut other_host.start()).await;
+    assert_eq!(code, Some(1), "{log}");
+    assert!(log.contains("another network"), "{log}");
 }

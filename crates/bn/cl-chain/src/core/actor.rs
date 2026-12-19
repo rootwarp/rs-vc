@@ -416,9 +416,10 @@ use crate::import::block::{
     schedule_proposer_domain, NotImported, PayloadImportGate,
 };
 use crate::import::store::{EpochSnap, FcSnap, ImportStore};
-use crate::persist::budget::{Branch as DiskBranch, Budget as DiskAccount};
+use crate::persist::budget::{Branch as DiskBranch, Budget as DiskAccount, FloorWatcher};
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
+use crate::persist::state_snapshot::opens_epoch;
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
@@ -449,8 +450,9 @@ use state_transition::caches::TransitionCaches;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::{pending, poll_fn, ready};
+use std::future::{pending, poll_fn, ready, Future};
 use std::num::NonZeroU64;
+use std::pin::pin;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -586,7 +588,8 @@ pub enum Outcome {
 /// The answer to an item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
-    /// The turn of the core that gave the answer, from 1. Each item of the queues, each verdict
+    /// The turn of the core that gave the answer, from 1, or 0 without a core
+    /// ([`CoreQueue::ignore_until`]). Each item of the queues, each verdict
     /// of a newPayload call, each block tried again after one, each slot start and each tick of a
     /// store that catches up is a turn of its own. An envelope whose newPayload call ran off the
     /// core gets its answer in the turn of the verdict, and a block that waited for that verdict in
@@ -745,6 +748,33 @@ pub struct CoreQueue<E: Preset> {
     gossip: mpsc::Receiver<GossipQueued<E>>,
     /// The matching side of [`CoreSender::notify_data`].
     data_ready: mpsc::Receiver<()>,
+}
+
+impl<E: Preset> CoreQueue<E> {
+    /// The same queues, once `ready` resolves, for the time before a core serves them. Until then each
+    /// item gets its answer at once: IGNORE, because of `why`.
+    pub async fn ignore_until(mut self, ready: impl Future<Output = ()>, why: &str) -> Self {
+        let mut ready = pin!(ready);
+        loop {
+            let event = tokio::select! {
+                biased;
+                () = &mut ready => return self,
+                event = queued(&mut self) => event,
+            };
+            match event {
+                Some(Event::Item(Item::Import(ImportItem { reply, .. })))
+                | Some(Event::Item(Item::Envelope(EnvelopeItem { reply, .. }))) => {
+                    answer(reply, 0, Outcome::Ignored(why.to_owned()));
+                }
+                // A gossip caller reads a dropped reply as IGNORE.
+                Some(_) => {}
+                None => {
+                    ready.await;
+                    return self;
+                }
+            }
+        }
+    }
 }
 
 /// The queues of the core, each with room for `capacity` items (at least 1).
@@ -1024,6 +1054,8 @@ pub struct ChainCore<E: Preset> {
     imports: Option<ImportStore>,
     /// `None` until [`Self::with_disk_budget`]: an import writes the block and no epoch snapshot.
     disk_budget: Option<Arc<DiskAccount>>,
+    /// `None` until [`Self::with_floor`]: the free space stops no import.
+    floor: Option<Arc<FloorWatcher>>,
     /// An import reached fork choice and not the disk: the core halts (see [`crate::import`]).
     import_lost: bool,
     /// The deposit verdicts of the imports.
@@ -1117,6 +1149,7 @@ impl<E: Preset> ChainCore<E> {
             gate: None,
             imports: None,
             disk_budget: None,
+            floor: None,
             import_lost: false,
             deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
             data: None,
@@ -1165,6 +1198,19 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_disk_budget(mut self, budget: Arc<DiskAccount>) -> Self {
         self.disk_budget = Some(budget);
+        self
+    }
+
+    /// The same core that takes no new block, and no envelope of [`CoreSender::envelope`], while
+    /// `floor` has no room: each one is IGNORE. The core asks for the bytes of each import, so a block
+    /// that opens an epoch, with a state to store, looks at the free space itself
+    /// ([`FloorWatcher::before_write`]). Without it, no floor binds.
+    ///
+    /// An envelope of gossip is not checked: not at its admission, and not when it waited for its data
+    /// or its turn. #1654 connects gossip to the core, and it must add that check.
+    #[must_use]
+    pub fn with_floor(mut self, floor: Arc<FloorWatcher>) -> Self {
+        self.floor = Some(floor);
         self
     }
 
@@ -2018,6 +2064,19 @@ impl<E: Preset> ChainCore<E> {
             }
             return Outcome::Ignored(format!("no pre-state for the parent {parent}"));
         };
+        if let Some(floor) = &self.floor {
+            // The states are stored compressed, so this is more than the write.
+            let parent_slot = parent_state.latest_block_header.slot;
+            let opens = opens_epoch(Some(parent_slot), slot, E::slots_per_epoch()).is_some();
+            let state = if opens {
+                parent_state.ssz_bytes_len()
+            } else {
+                0
+            };
+            if let Err(why) = floor.before_write((block.ssz_bytes_len() + state) as u64) {
+                return Outcome::Ignored(why.to_string());
+            }
+        }
         let unverified = self.unverified_parent(block);
         // Two proofs about the message: its parent root fixes the slot of the parent block and the
         // lookahead of the parent state. So an honest block has another root, whoever signed this
@@ -2300,6 +2359,9 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) {
         let EnvelopeItem { envelope, reply } = item;
+        if let Some(Err(why)) = self.floor.as_ref().map(|floor| floor.gate().check()) {
+            return answer(reply, turn, Outcome::Ignored(why.to_string()));
+        }
         match self.import_envelope(&envelope, false, verifier, runtime) {
             Ok(start) => self.send_new_payload(*envelope, start, reply, runtime),
             Err(EnvelopeFail::Park) => answer(

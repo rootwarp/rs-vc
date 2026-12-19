@@ -11,7 +11,7 @@
 //!
 //! `EventsService` is served for real, by [`events::EventsServer`] from the service's event bus,
 //! [`ChainStub::events`]: cl-chain's fork choice, block import and finality publish their HEAD,
-//! CHAIN_REORG, BLOCK and FINALIZED_CHECKPOINT events to it. Probe mode runs none of them, so
+//! CHAIN_REORG, BLOCK and FINALIZED_CHECKPOINT events to it. Neither mode connects them yet, so
 //! its streams carry only our hello until its stream stop ends them.
 //!
 //! [`probe`] is probe mode: its Status (`ReqRespService/GetStatus`: the wall-clock fork digest
@@ -32,7 +32,7 @@
 //! post-state root equal to `block.state_root` and its fork choice store taking the block. It
 //! verifies an envelope's payload through cl-verify and the EL's newPayload verdict, sends
 //! forkchoiceUpdated for its fork choice head, and imports and sends nothing once the EL
-//! contradicts itself. Nothing in the service runs it yet. A core that should read column
+//! contradicts itself. [`node`] runs it. A core that should read column
 //! availability is given that fetcher with
 //! [`ChainCore::with_column_fetch`](core::ChainCore::with_column_fetch) before it is spawned.
 //!
@@ -62,9 +62,11 @@
 //! sync does not start. An envelope that passes the root, duplicate and context checks is queued
 //! with [`core::CoreSender::envelope`].
 //!
+//! [`node`] is node mode: the chain core on the files of the data directory, with its restart.
+//!
 //! [`probe::service`] puts probe mode together as one service, and [`service`] is the `cl-chain`
 //! process that `ops/probe/ethswarm-chain.service` runs: `/etc/ethswarm/cl-chain.toml` with its
-//! `[chain] mode` (probe unless given; this build refuses to start node mode), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
+//! `[chain] mode` (probe unless given), the socket and the method ACL through `svc-runtime`, and the SIGTERM drain.
 
 pub mod compiled_config;
 pub mod core;
@@ -75,6 +77,7 @@ pub mod fetch;
 pub mod finalized_index;
 pub mod gossip;
 pub mod import;
+pub mod node;
 pub mod persist;
 pub mod probe;
 pub mod reqresp;
@@ -91,6 +94,7 @@ use pb::import_service_server::{ImportService, ImportServiceServer};
 use pb::query_service_server::{QueryService, QueryServiceServer};
 use pb::req_resp_service_server::{ReqRespService, ReqRespServiceServer};
 use state_transition::Preset;
+use svc_runtime::Services;
 use tonic::service::Routes;
 
 /// The `cl-chain` service: contract checks, then `UNIMPLEMENTED`, except `ReqRespService`
@@ -164,25 +168,34 @@ impl ChainStub {
     #[must_use]
     pub fn routes(self) -> Routes {
         let imports = ImportServiceServer::new(self.clone());
-        self.routes_with(imports)
+        self.services_with(imports).into_routes()
     }
 
     /// [`Self::routes`] with `ImportService` served by `imports` instead of the stub.
     #[must_use]
     pub fn routes_importing<E: Preset>(self, imports: import::service::ImportServer<E>) -> Routes {
-        self.routes_with(imports.into_service())
+        self.services_importing(imports).into_routes()
     }
 
-    fn routes_with<I: ImportService>(self, imports: ImportServiceServer<I>) -> Routes {
-        let routes = match self.gossip.clone() {
-            Some(server) => Routes::new(server.into_service()),
-            None => Routes::new(GossipServiceServer::new(self.clone())),
+    /// [`Self::routes_importing`] as the services that `svc-runtime` serves.
+    #[must_use]
+    pub fn services_importing<E: Preset>(
+        self,
+        imports: import::service::ImportServer<E>,
+    ) -> Services {
+        self.services_with(imports.into_service())
+    }
+
+    fn services_with<I: ImportService>(self, imports: ImportServiceServer<I>) -> Services {
+        let services = match self.gossip.clone() {
+            Some(server) => Services::new().add_service(server.into_service()),
+            None => Services::new().add_service(GossipServiceServer::new(self.clone())),
         };
-        let routes = match self.req_resp.clone() {
-            Some(server) => routes.add_service(server.into_service()),
-            None => routes.add_service(ReqRespServiceServer::new(self.clone())),
+        let services = match self.req_resp.clone() {
+            Some(server) => services.add_service(server.into_service()),
+            None => services.add_service(ReqRespServiceServer::new(self.clone())),
         };
-        routes
+        services
             .add_service(imports)
             .add_service(QueryServiceServer::new(self.clone()))
             .add_service(self.events.into_service())
