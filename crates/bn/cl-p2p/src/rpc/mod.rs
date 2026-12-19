@@ -22,6 +22,8 @@
 //! - [`codec`]: both halves of the `ssz_snappy` codec, with the deadlines inside it.
 //! - [`columns`]: where column answers come from ([`columns::ColumnSource`]): cl-chain's
 //!   `ReqRespService` ([`columns::ChainColumns`]).
+//! - [`store_columns`]: that source in a service with a cl-store
+//!   ([`store_columns::StoreColumns`]): cl-store's finalized columns, then cl-chain's.
 //! - [`outbound`]: one exchange on a swarm, for the m2a session.
 //! - [`inbound`]: the probe swarm's behaviour, answering and initiating Status, MetaData, Ping
 //!   and Goodbye, serving the custody columns, and BlocksByRange, BlocksByHead and BlocksByRoot
@@ -68,6 +70,7 @@ pub mod limits;
 pub mod metrics;
 pub mod outbound;
 pub mod responder;
+pub mod store_columns;
 pub mod store_status;
 #[cfg(test)]
 mod tests;

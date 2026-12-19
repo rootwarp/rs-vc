@@ -31,9 +31,25 @@ impl Seeded {
     ///
     /// The columns are not stored.
     pub fn store(&self, slot: u64, root: &BlockRoot, indices: &[u64], ssz: &[u8]) -> Result<()> {
+        self.store_linked(slot, root, BlockLink::Start, indices, ssz)
+    }
+
+    /// As [`Self::store`], tied to the block before it by `link`.
+    ///
+    /// # Errors
+    ///
+    /// The columns are not stored.
+    pub fn store_linked(
+        &self,
+        slot: u64,
+        root: &BlockRoot,
+        link: BlockLink,
+        indices: &[u64],
+        ssz: &[u8],
+    ) -> Result<()> {
         let columns: Vec<Column<'_>> =
             indices.iter().copied().map(|index| Column { index, ssz }).collect();
-        self.inner.write_block_columns(slot, root, BlockLink::Start, &columns).map(|_| ())
+        self.inner.write_block_columns(slot, root, link, &columns).map(|_| ())
     }
 
     /// The custody indices this env claims to hold. An empty list clears them.

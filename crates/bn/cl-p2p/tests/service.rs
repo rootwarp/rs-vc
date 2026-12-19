@@ -17,6 +17,7 @@
 //!   left. Its log never shows the key.
 //! - A peer that `ReportPeer` banned is still banned after a `kill -9` and a new start, and the new
 //!   process gives the ban to cl-discv5.
+//! - With a `store_socket`, a peer gets the finalized columns that only cl-store holds.
 //! - With cl-chain's custody of another key (cl-chain's `node_id` is wrong): exit 2.
 //! - With cl-discv5's record of another `cgc` than cl-chain's custody: exit 2.
 
@@ -27,8 +28,10 @@ use cl_chain::probe::service::{
 };
 use cl_chain::probe::BeaconApi;
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
+use cl_chain_columns::testing::Seeded;
+use cl_p2p::rpc::codec::{Deadlines, RpcCodec, RpcRequest};
 use cl_p2p::testkit::FakeDiscovery;
-use consensus_types::das::{compute_subscribed_subnets, CUSTODY_REQUIREMENT};
+use consensus_types::das::{compute_subscribed_subnets, custody_columns, CUSTODY_REQUIREMENT};
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
 use ethswarm_proto::common::ErrorCode;
@@ -43,6 +46,8 @@ use libp2p::identity::Keypair;
 use libp2p::swarm::{dummy, SwarmEvent};
 use libp2p::{gossipsub, noise, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use network_config::ChainConfig;
+use p2p_wire::rpc::messages::DataColumnsByRangeV1Request;
+use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -175,6 +180,7 @@ struct Host {
     chain_socket: PathBuf,
     discv5_socket: PathBuf,
     p2p_socket: PathBuf,
+    store_socket: PathBuf,
     _sealed: Sealed,
 }
 
@@ -186,6 +192,15 @@ impl Host {
     /// A host whose cl-chain socket is in `<root>/<chain_dir>` (made only if it is `chain`),
     /// waited for `chain_wait_ms`.
     fn with_chain_dir(chain_dir: &str, chain_wait_ms: u64) -> Self {
+        Self::build(chain_dir, chain_wait_ms, false)
+    }
+
+    /// A host whose config names cl-store's socket too.
+    fn with_store() -> Self {
+        Self::build("chain", 10_000, true)
+    }
+
+    fn build(chain_dir: &str, chain_wait_ms: u64, with_store: bool) -> Self {
         let dir = tempfile::Builder::new().tempdir_in(config_root()).unwrap();
         let root = dir.path();
         let (uid, gid) = me();
@@ -198,6 +213,7 @@ impl Host {
         mkdir(&root.join("discv5"), 0o700);
         mkdir(&root.join("state"), 0o700);
         mkdir(&root.join("p2p"), 0o700);
+        mkdir(&root.join("store"), 0o700);
         let credentials = root.join("credentials");
         mkdir(&credentials, 0o700);
         let key = credentials.join(node_key::CREDENTIAL);
@@ -209,6 +225,13 @@ impl Host {
         let topics = root.join("gossip-topics.toml");
         write_read_only(&topics, TOPICS);
         let chain_socket = root.join(chain_dir).join("cl-chain.sock");
+        let store_socket = root.join("store/cl-store.sock");
+        let store = if with_store {
+            let socket = store_socket.display();
+            format!("store_socket = \"{socket}\"\nstore_uid = {uid}\n")
+        } else {
+            String::new()
+        };
         let text = format!(
             "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = 5000\n\n\
              [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-sync = {uid}\n\n[methods]\n\
@@ -216,7 +239,7 @@ impl Host {
              \"/ethswarm.p2p.v1.NetworkService/ReportPeer\" = [\"cl-sync\"]\n\n\
              [p2p]\nlisten = [\"/ip4/127.0.0.1/tcp/0\"]\nchain_socket = \"{}\"\n\
              chain_uid = {uid}\ndiscv5_socket = \"{}\"\ndiscv5_uid = {uid}\n\
-             gossip_topics = \"{}\"\nstate_dir = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n\n\
+             gossip_topics = \"{}\"\nstate_dir = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n{store}\n\
              [p2p.score_thresholds]\ngossip = -51\npublish = -52\ngraylist = -53\n",
             net.display(),
             root.join("run").display(),
@@ -234,6 +257,7 @@ impl Host {
             p2p_socket: root.join("run/cl-p2p/cl-p2p.sock"),
             discv5_socket: root.join("discv5/cl-discv5.sock"),
             chain_socket,
+            store_socket,
             _sealed: sealed,
             dir,
         }
@@ -386,6 +410,139 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     use data_encoding::{BASE64, HEXLOWER};
     assert!(!log.contains(&HEXLOWER.encode(&SECRET)), "{log}");
     assert!(!log.contains(&BASE64.encode(&SECRET)), "{log}");
+    chain.abort();
+    discv5.abort();
+}
+
+/// cl-store's real server on the socket of `host`: finalized at slot 10, with `columns` of one block at
+/// slot 9. Returns the sidecars.
+fn store_with_columns(host: &Host, columns: &[u64]) -> Vec<Vec<u8>> {
+    use ssz::Encode as _;
+    struct Env(store_schema::env::WriterEnv);
+    impl std::borrow::Borrow<store_schema::env::Env> for Env {
+        fn borrow(&self) -> &store_schema::env::Env {
+            self.0.raw_env()
+        }
+    }
+    let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
+    let net = ProbeNetwork::new("cl-store/test", config.clone(), DEVNET_GENESIS).unwrap();
+    let dir = host.dir.path().join("state");
+
+    let blocks = store_schema::env::test_writer(&dir.join("store")).unwrap();
+    let block = p2p_wire::testkit::gloas_block::<Minimal>(10);
+    let txn = store_schema::txn::begin(&blocks).unwrap();
+    let schedule = config.fork_schedule();
+    store_schema::blocks::put::<Minimal>(&txn, schedule, &block.as_ssz_bytes()).unwrap();
+    let root = consensus_types::forked::SignedBeaconBlock::Gloas(block)
+        .message_root()
+        .0;
+    let stamp = store_schema::stamp::Stamp {
+        head_seq: 1,
+        head_root: root,
+        head_slot: 10,
+        finalized_root: root,
+        finalized_slot: 10,
+    };
+    store_schema::txn::commit(txn, store_schema::txn::Update::New(stamp)).unwrap();
+
+    let path = dir.join("store-columns");
+    let sidecars: Vec<Vec<u8>> = columns
+        .iter()
+        .map(|&index| p2p_wire::testkit::gloas_sidecar::<Minimal>(9, index))
+        .map(|sidecar| sidecar.as_ssz_bytes())
+        .collect();
+    {
+        let root = p2p_wire::testkit::gloas_sidecar::<Minimal>(9, 0)
+            .beacon_block_root
+            .0;
+        let env = Seeded::open(&path).unwrap();
+        env.custody(columns).unwrap();
+        for (&index, ssz) in columns.iter().zip(&sidecars) {
+            env.store(9, &root, &[index], ssz).unwrap();
+        }
+        env.finalize(10, &[root], 0).unwrap();
+    }
+    let env = Arc::new(cl_store::Columns::open(&path).unwrap());
+    let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
+    let routes = cl_store::StoreServer::new(link, Arc::new(cl_store::Reader::over(Env(blocks))))
+        .with_columns(Arc::new(cl_store::Recovering::fixed(env)))
+        .routes();
+    let listener = tokio::net::UnixListener::bind(&host.store_socket).unwrap();
+    tokio::spawn(async move {
+        let _ = ipc::stub::serve_uds(listener, routes, std::future::pending()).await;
+    });
+    sidecars
+}
+
+/// The sidecars the node at `addr` answers a peer's request for `columns` of `slot` with.
+async fn columns_of(addr: Multiaddr, slot: u64, columns: &[u64]) -> Vec<Vec<u8>> {
+    use libp2p::request_response::{Event, Message};
+    use ssz::Encode as _;
+    let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
+    let root = DEVNET_GENESIS.genesis_validators_root;
+    let contexts = Arc::new(cl_p2p::rpc::network_context_table(&config, &root));
+    let codec = RpcCodec::<Minimal>::new(contexts, Deadlines::default());
+    let behaviour = cl_p2p::rpc::outbound_behaviour(Protocol::DataColumnsByRangeV1, codec);
+    let mut swarm = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|_| behaviour)
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(WAIT))
+        .build();
+    swarm.dial(addr).unwrap();
+    let request = Request::DataColumnsByRange(DataColumnsByRangeV1Request {
+        start_slot: slot,
+        count: 1,
+        columns: columns.to_vec().try_into().unwrap(),
+    });
+    let answer = async {
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    let request = RpcRequest::Valid(request.clone());
+                    swarm.behaviour_mut().send_request(&peer_id, request);
+                }
+                SwarmEvent::Behaviour(Event::Message {
+                    message: Message::Response { response, .. },
+                    ..
+                }) => return response,
+                SwarmEvent::Behaviour(Event::OutboundFailure { error, .. }) => {
+                    panic!("the request failed: {error}")
+                }
+                _ => {}
+            }
+        }
+    };
+    let chunks = tokio::time::timeout(WAIT, answer).await.expect("answered");
+    let sidecars = chunks.into_iter().map(|chunk| match chunk.chunk {
+        ResponseChunk::Success(Response::DataColumn(sidecar)) => sidecar.as_ssz_bytes(),
+        other => panic!("not a sidecar: {other:?}"),
+    });
+    sidecars.collect()
+}
+
+/// #1552: a service with a `store_socket` asks cl-store for the finalized columns of a range.
+/// Only cl-store holds the block here, so its sidecars come from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn finalized_columns_come_from_cl_store() {
+    let host = Host::with_store();
+    let columns = custody_columns(our_node_id(), CUSTODY_REQUIREMENT).unwrap();
+    let stored = store_with_columns(&host, &columns);
+    let chain = host.chain(our_node_id());
+    let discv5 = host.discv5(CUSTODY_REQUIREMENT);
+    let mut child = host.start();
+    let addr = listen_addr(&child).await;
+    let got = columns_of(addr, 9, &columns).await;
+    assert!(got == stored, "{} sidecars:\n{}", got.len(), child.log());
+    child.terminate();
+    let code = tokio::task::spawn_blocking(move || child.wait()).await;
+    assert_eq!(code.unwrap(), Some(0));
     chain.abort();
     discv5.abort();
 }

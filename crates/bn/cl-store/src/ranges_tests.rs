@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cl_chain_columns::testing::Seeded;
+use cl_chain_columns::{testing::Seeded, BlockLink};
 use store_schema::{tables::META, txn::seed_unstamped};
 
 use crate::{
@@ -271,6 +271,7 @@ fn column_ids(
 fn finalized_columns_stop_at_the_watermark_and_below_the_claim() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
     let canon = [0x11; 32];
     let orphan = [0x22; 32];
     let later = [0x33; 32];
@@ -319,6 +320,7 @@ fn a_custody_hole_at_the_floor_is_not_served() {
 fn a_block_that_lacks_a_requested_column_ends_the_range() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1, 2]).unwrap();
     let first = [0x55; 32];
     let second = [0x66; 32];
     put_columns(&writer, 8, &first, &[1, 2]);
@@ -346,6 +348,7 @@ fn a_block_that_lacks_a_requested_column_ends_the_range() {
 fn a_finalized_range_with_no_columns_stored_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
     assert_eq!(
         column_ids(&writer, 5, 1, &[1]).unwrap(),
         Vec::<(u64, u64)>::new(),
@@ -370,6 +373,7 @@ fn a_finalized_range_with_no_columns_stored_is_unavailable() {
 fn a_later_block_past_the_byte_budget_is_cut() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
     let first = [0x81; 32];
     let second = [0x82; 32];
     put_columns(&writer, 1, &first, &[1]);
@@ -396,6 +400,7 @@ fn column_answer_budget_matches_the_chain_serve_budget() {
 fn a_column_read_past_its_deadline_serves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
     let root = [0x77; 32];
     put_columns(&writer, 3, &root, &[1]);
     writer.finalize(3, &[root], 0).unwrap();
@@ -406,4 +411,69 @@ fn a_column_read_past_its_deadline_serves_nothing() {
             .map_err(ReadError::from),
         Err(ReadError::DeadlineExceeded)
     );
+}
+
+/// Only custody columns are served. A stored column outside custody (a sampled one) makes the
+/// range unavailable, alone or beside a custody column. So does every column while the env
+/// holds no custody record.
+#[test]
+fn a_column_outside_custody_is_not_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    let root = [0x88; 32];
+    put_columns(&writer, 7, &root, &[1, 5]);
+    writer.finalize(7, &[root], 0).unwrap();
+    assert_eq!(
+        column_ids(&writer, 7, 1, &[1]),
+        Err(ReadError::Unavailable),
+        "no custody recorded"
+    );
+
+    writer.custody(&[1]).unwrap();
+    assert_eq!(column_ids(&writer, 7, 1, &[1]).unwrap(), vec![(7, 1)]);
+    for outside in [&[5][..], &[1, 5]] {
+        assert_eq!(
+            column_ids(&writer, 7, 1, outside),
+            Err(ReadError::Unavailable),
+            "{outside:?}"
+        );
+    }
+}
+
+/// A finalized block can wait for an ancestor whose columns never came: the store knows that
+/// the ancestor's slot holds a blob-carrying block. A range over that slot ends before it, and
+/// one with nothing stored before it is unavailable, never an empty answer. A range that starts
+/// past it is served.
+#[test]
+fn a_pending_ancestors_slot_is_never_read_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Seeded::open(dir.path()).unwrap();
+    writer.custody(&[1]).unwrap();
+    let root = |slot: u8| [slot; 32];
+    let put = |slot: u8, link: BlockLink| {
+        let stored = writer.store_linked(slot.into(), &root(slot), link, &[1], b"x");
+        stored.unwrap();
+    };
+    put(10, BlockLink::Start);
+    put(14, BlockLink::Pending(root(12), 12));
+    put(15, BlockLink::Parent(root(14)));
+    writer
+        .finalize(15, &[root(10), root(14), root(15)], 10)
+        .unwrap();
+    let contiguous_from = writer.reader().snapshot().unwrap().contiguous_from();
+    assert_eq!(
+        contiguous_from.unwrap(),
+        None,
+        "finality settles no pending link"
+    );
+    assert_eq!(column_ids(&writer, 10, 6, &[1]), Ok(vec![(10, 1)]));
+    for (start, count) in [(12, 1), (11, 2), (11, 5), (12, 4)] {
+        assert_eq!(
+            column_ids(&writer, start, count, &[1]),
+            Err(ReadError::Unavailable),
+            "[{start}, +{count})"
+        );
+    }
+    assert_eq!(column_ids(&writer, 13, 3, &[1]), Ok(vec![(14, 1), (15, 1)]));
+    assert_eq!(column_ids(&writer, 11, 1, &[1]), Ok(vec![]));
 }

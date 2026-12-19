@@ -497,6 +497,7 @@ async fn an_env_that_appears_later_is_served() {
 
     host.install("columns", |path| {
         let writer = Seeded::open(path).unwrap();
+        writer.custody(&[1]).unwrap();
         writer.store(blocks[0].0, &blocks[0].1, &[1], b"x").unwrap();
         writer.finalize(blocks[0].0, &[blocks[0].1], 0).unwrap();
     });

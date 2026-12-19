@@ -42,8 +42,10 @@
 //!   first block is read whole), and those frames are built before the first is sent. A start below the custody claim, or a finalized range with nothing
 //!   stored, is `UNAVAILABLE`. At most [`MAX_COLUMN_READS`] of these reads run at once; a call
 //!   past them is `UNAVAILABLE`, unread.
-//!   Without that env the call stays `UNIMPLEMENTED`. cl-chain keeps serving columns, finalized
-//!   and not, for the running node.
+//!   An index outside the recorded custody columns is `UNAVAILABLE` too.
+//!   Without that env the call stays `UNIMPLEMENTED`. cl-p2p asks here first for a peer's range,
+//!   then asks cl-chain from the slot after the last block served here. cl-chain serves the whole
+//!   range when nothing is served here.
 //! - `GetState` answers `root`, `fork`, `finality_checkpoints` and `validators` from a stored
 //!   epoch snapshot, decoded as the fork of that state's slot. A slot, a name or a root with
 //!   no row is `NOT_FOUND`. An empty path (full SSZ) is `UNIMPLEMENTED`: a beacon state does
@@ -268,8 +270,7 @@ impl StoreServer {
     /// Serves `GetDataColumnsByRange` from `columns`, the column writer's env opened read-only,
     /// and reopened when it fails.
     ///
-    /// The chain env's column tables stay empty. Production rows live in this env. cl-chain
-    /// keeps answering columns for the running node.
+    /// The chain env's column tables stay empty. Production rows live in this env.
     #[must_use]
     pub fn with_columns(mut self, columns: Arc<Recovering<Columns>>) -> Self {
         self.columns = Some(columns);
@@ -2091,6 +2092,7 @@ mod tests {
             store.import(&all, stamped);
             let dir = tempfile::tempdir().unwrap();
             let writer = Seeded::open(dir.path()).unwrap();
+            writer.custody(&[1]).unwrap();
             let root = blocks[0].root;
             let slot = blocks[0].slot;
             let later = blocks[1].slot;
@@ -2166,6 +2168,7 @@ mod tests {
                 stamp_of(2, &blocks[1], &blocks[0]),
             );
             let writer = cl_chain_columns::testing::Seeded::open(dir.path()).unwrap();
+            writer.custody(&[1]).unwrap();
             for block in &blocks {
                 writer.store(block.slot, &block.root, &[1], b"x").unwrap();
             }
@@ -2205,6 +2208,7 @@ mod tests {
             store.import(&all, stamp_of(1, &blocks[0], &blocks[0]));
             let dir = tempfile::tempdir().unwrap();
             let writer = Seeded::open(dir.path()).unwrap();
+            writer.custody(&[1]).unwrap();
             let root = blocks[0].root;
             let slot = blocks[0].slot;
             writer.store(slot, &root, &[1], b"x").unwrap();

@@ -203,7 +203,7 @@ fn contract(why: impl Into<String>) -> Failed {
 
 /// cl-store's read stamp, as `cl_store::stamp::check_read_meta` holds it: `as_of_seq`, a
 /// 32-byte `as_of_root` and `as_of_slot`, none of them zero.
-fn check_read_meta(meta: Option<&store::ReadMeta>) -> Result<(), Failed> {
+pub(super) fn check_read_meta(meta: Option<&store::ReadMeta>) -> Result<(), Failed> {
     match meta {
         Some(m) if m.as_of_seq > 0 && m.as_of_root.len() == 32 && m.as_of_slot > 0 => Ok(()),
         _ => Err(contract("a store answer without its full ReadMeta")),

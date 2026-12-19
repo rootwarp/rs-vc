@@ -1,15 +1,21 @@
-//! Where the probe's column answers come from: cl-chain, which owns the column store.
+//! Where the column answers to peers come from: a [`ColumnSource`]. cl-chain owns the column
+//! store and answers every request ([`ChainColumns`]). With a cl-store, the finalized columns of
+//! a range come from there ([`super::store_columns::StoreColumns`]).
 //!
 //! cl-p2p opens no database. A peer's `DataColumnSidecarsByRange` or `DataColumnSidecarsByRoot`
-//! request (`fulu/p2p-interface.md` L605–775) goes to a [`ColumnSource`]; in the service that is
-//! [`ChainColumns`], the `ethswarm.chain.v1.ReqRespService` client (`DataColumnsByRange`,
-//! `DataColumnsByRoot`), whose server reads `cl-chain-columns`
+//! request (`fulu/p2p-interface.md` L605–775) goes to the source that
+//! [`super::store_columns::column_source`] makes for the service: `StoreColumns` if the config has
+//! a `store_socket`, else `ChainColumns`. `ChainColumns` is the
+//! `ethswarm.chain.v1.ReqRespService` client (`DataColumnsByRange`, `DataColumnsByRoot`), whose
+//! server reads `cl-chain-columns`
 //! (`cl_chain::reqresp::{columns_by_range, columns_by_root}`). The source answers with the stored
 //! sidecars in the order they go out ([`ColumnReply::Sidecars`]), each with the fork digest of
 //! its slot's epoch, or with the error chunk the request gets ([`ColumnReply::Refused`]).
 //! [`super::inbound::Control`] decodes each sidecar by that fork before it goes out.
 //!
-//! # The chain.v1 stream
+//! # The stream
+//!
+//! cl-store's `GetDataColumnsByRange` stream is read by the same rules as cl-chain's.
 //!
 //! [`ChainColumns`] sends the request with our hello in-line and reads the response through the
 //! `ipc` contract layer ([`Link::open`] on [`Inbound::from_server`]): the server's hello first,
@@ -135,6 +141,14 @@ impl ChainColumns {
             max_bytes,
         }
     }
+
+    /// The same source, at most `max_bytes` of sidecar SSZ per answer.
+    pub(super) fn within(&self, max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..self.clone()
+        }
+    }
 }
 
 impl ColumnSource for ChainColumns {
@@ -185,7 +199,7 @@ fn unreachable_chain(status: &Status) -> ColumnReply {
 }
 
 /// The one chunk a column response body carries.
-trait ChunkBody {
+pub(super) trait ChunkBody {
     fn into_item(self) -> Option<pb::ResponseChunk>;
 }
 
@@ -210,8 +224,8 @@ fn result_code(code: i32) -> ResultCode {
     }
 }
 
-/// Reads cl-chain's column response stream (see the module docs).
-async fn read_answer<S, T>(link: &Link, stream: S, max_bytes: usize) -> ColumnReply
+/// Reads the column response stream of cl-chain or cl-store (see the module docs).
+pub(super) async fn read_answer<S, T>(link: &Link, stream: S, max_bytes: usize) -> ColumnReply
 where
     S: Stream<Item = Result<T, Status>> + Unpin,
     T: InFrame,

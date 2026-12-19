@@ -25,8 +25,8 @@ use crate::{
         LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
     },
     reader::{
-        meta_u64, retained_from, scan_block, stored_link, stored_slot, ColumnReader, CustodyRecord,
-        RangeBudget,
+        meta_u64, read_custody_columns, retained_from, scan_block, stored_link, stored_slot,
+        ColumnReader, CustodyRecord, RangeBudget,
     },
     sched::{Priority, TxnScheduler},
     NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
@@ -1278,20 +1278,6 @@ fn prune_finalized_batch(
         None => false,
     };
     Ok((report, more))
-}
-
-/// The custody indices `txn` holds. Empty when they were never recorded. A value that is not a
-/// list of `u64 BE` within [`NUMBER_OF_COLUMNS`] is [`Error::Corrupt`].
-fn read_custody_columns(txn: &impl ReadTxn) -> Result<Vec<u64>> {
-    let meta = txn.open_table(Some(META_TABLE))?;
-    let Some(bytes) = txn.get::<Vec<u8>>(&meta, CUSTODY_COLUMNS_KEY)? else {
-        return Ok(Vec::new());
-    };
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    if bytes.is_empty() || !rest.is_empty() || chunks.len() > NUMBER_OF_COLUMNS as usize {
-        return Err(Error::Corrupt { table: META_TABLE });
-    }
-    Ok(chunks.iter().map(|chunk| u64::from_be_bytes(*chunk)).collect())
 }
 
 /// Rejects an index past [`NUMBER_OF_COLUMNS`] or a duplicate, and returns the list to store.

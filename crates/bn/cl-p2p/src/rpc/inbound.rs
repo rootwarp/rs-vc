@@ -112,7 +112,8 @@
 //!     before its place goes back (its hold: the window and the write deadline, checked at
 //!     the lookup's cut and again by the stream's writer, [`BookedChunks::cut`]), refused whole
 //!     rather than sent in part and reset;
-//!   - `2: ServerError`: a lookup past [`COLUMN_LOOKUP_TIMEOUT`], or one cl-chain failed (its
+//!   - `2: ServerError`: a lookup past [`COLUMN_LOOKUP_TIMEOUT`] (with a cl-store, its two calls
+//!     share that time, see [`super::store_columns`]), or one cl-chain failed (its
 //!     store), refused as overloaded, or answered with any error code but those of `1` and `3`
 //!     (cl-chain unreachable too); a source answer that breaks the contract (a sidecar that
 //!     does not decode, or whose context, slot or column is not what it is served as, see
@@ -7733,5 +7734,200 @@ mod tests {
             None,
         );
         let _ = protocols.of(ROOT);
+    }
+
+    // --- custody columns from cl-store and cl-chain ---
+
+    use super::super::store_columns::testing as halves;
+    use halves::{Plan, Servers, FINALIZED, FIRST, SAMPLED};
+
+    const COLUMNS: Protocol = Protocol::DataColumnsByRangeV1;
+
+    /// A node that serves `servers`' columns, and a requester connected to it.
+    async fn column_node(servers: &Servers) -> (PeerId, RawSwarm) {
+        let mut cfg = crate::testkit::control_config(Some(testkit::status()));
+        cfg.columns = Some(servers.source(true));
+        let mut registry = prometheus_client::registry::Registry::default();
+        let metrics = RpcMetrics::register(&mut registry);
+        let control = Control::<Spec>::new(cfg, metrics);
+        let (node, addr) = run_node(control, &mut registry).await;
+        (node, raw_peer(COLUMNS, &addr).await)
+    }
+
+    /// The sidecars `node` answers with, as SSZ, or the code of its error chunk.
+    async fn ask_columns(
+        peer: &mut RawSwarm,
+        node: PeerId,
+        (start_slot, count): (u64, u64),
+        columns: &[u64],
+    ) -> Result<Vec<Vec<u8>>, ResultCode> {
+        use ssz::Encode as _;
+        let request = Request::DataColumnsByRange(DataColumnsByRangeV1Request {
+            start_slot,
+            count,
+            columns: columns.to_vec().try_into().unwrap(),
+        });
+        let wire = exchange(peer, node, encode_request(&request).unwrap()).await;
+        let contexts = testkit::column_context_table();
+        let chunks = read_response_chunks::<Spec, _>(&mut &wire[..], COLUMNS, 16_384, &contexts)
+            .await
+            .unwrap();
+        let sidecars = chunks.into_iter().map(|chunk| match chunk {
+            ResponseChunk::Success(Response::DataColumn(sidecar)) => Ok(sidecar.as_ssz_bytes()),
+            ResponseChunk::Error { code, .. } => Err(code),
+            other => panic!("not a sidecar: {other:?}"),
+        });
+        sidecars.collect()
+    }
+
+    /// `DataColumnSidecarsByRange` v1 through the swarm, finalized blocks from cl-store and the
+    /// rest from cl-chain: the sidecars are in `(slot, column_index)` order whatever the order
+    /// of the request, with every requested custody column of each served block. Blocks without
+    /// blobs and fork blocks are skipped. A stored column outside custody is not served, alone
+    /// or beside custody columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_byrange_order() {
+        let servers = Servers::start(Plan::default()).await;
+        let (node, mut peer) = column_node(&servers).await;
+        let custody = servers.custody.clone();
+        assert_eq!(custody, [1, 47, 87, 102]);
+        let reversed: Vec<u64> = custody.iter().rev().copied().collect();
+        for columns in [&reversed[..], &[87, 1], &[47]] {
+            let got = ask_columns(&mut peer, node, (FIRST, 21), columns).await;
+            let want = halves::canonical(FIRST..FIRST + 21, columns);
+            assert_eq!(want.len(), 19 * columns.len());
+            assert!(got == Ok(want), "{columns:?}");
+        }
+        for columns in [&[SAMPLED][..], &[1, SAMPLED]] {
+            for start in [FIRST, FINALIZED + 2] {
+                let got = ask_columns(&mut peer, node, (start, 4), columns).await;
+                assert_eq!(got, Err(ResultCode::ResourceUnavailable), "{columns:?}");
+            }
+        }
+    }
+
+    /// No gap at the finalized boundary: each range below it, across it and above it has every
+    /// block. That holds too while cl-store's column env is behind its stamp, and with a
+    /// cl-store that serves no columns. A block that lacks a custody column ends the answer
+    /// before it, and no block after it is served, above the boundary or below. So does the slot
+    /// of a block that is not stored and that a stored one waits for: a range from it is never
+    /// answered as one without blobs, and one past it is served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_byrange_across_finality() {
+        let whole = Plan::default();
+        let behind = Plan {
+            store_finalized: FINALIZED - 3,
+            ..whole
+        };
+        let chain_only = Plan {
+            store_columns: false,
+            ..whole
+        };
+        for (name, plan) in [("whole", whole), ("behind", behind), ("none", chain_only)] {
+            let servers = Servers::start(plan).await;
+            let (node, mut peer) = column_node(&servers).await;
+            for (start, count) in [
+                (FIRST, 5),
+                (FINALIZED - 4, 5),
+                (FINALIZED - 4, 10),
+                (FINALIZED, 1),
+                (FINALIZED, 4),
+                (FINALIZED + 1, 4),
+                (FIRST, 128),
+            ] {
+                let got = ask_columns(&mut peer, node, (start, count), &servers.custody).await;
+                let want = halves::canonical(start..start + count, &servers.custody);
+                assert!(!want.is_empty());
+                assert!(got == Ok(want), "{name}: [{start}, +{count})");
+            }
+        }
+
+        let lacks = |hole| Plan {
+            hole: Some((hole, 47)),
+            ..whole
+        };
+        let misses = |hole| Plan {
+            missing: Some(hole),
+            ..whole
+        };
+        let holes = [FINALIZED - 2, FINALIZED + 2];
+        for (hole, plan) in holes
+            .into_iter()
+            .flat_map(|h| [(h, lacks(h)), (h, misses(h))])
+        {
+            let servers = Servers::start(plan).await;
+            let (node, mut peer) = column_node(&servers).await;
+            let got = ask_columns(&mut peer, node, (FIRST, 21), &servers.custody).await;
+            assert!(
+                got == Ok(halves::canonical(FIRST..hole, &servers.custody)),
+                "the answer does not end before slot {hole}: {plan:?}"
+            );
+            let got = ask_columns(&mut peer, node, (hole, 8), &servers.custody).await;
+            assert_eq!(got, Err(ResultCode::ResourceUnavailable), "from {hole}");
+            if plan.missing.is_some() {
+                let got = ask_columns(&mut peer, node, (hole + 1, 8), &servers.custody).await;
+                let want = halves::canonical(hole + 1..hole + 9, &servers.custody);
+                assert!(got == Ok(want), "past {hole}");
+            }
+        }
+    }
+
+    /// A server that takes the call and never answers costs the answer only its own part, within
+    /// the one deadline of the lookup: without cl-store, cl-chain answers the whole range;
+    /// without cl-chain, cl-store's part goes out, and a range with no such part is
+    /// `2: ServerError`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_byrange_stalled_server() {
+        let mut servers = Servers::start(Plan::default()).await;
+        servers.stall_store().await;
+        let (node, mut peer) = column_node(&servers).await;
+        for (start, count) in [(FIRST, 21), (FINALIZED + 1, 4)] {
+            let got = ask_columns(&mut peer, node, (start, count), &servers.custody).await;
+            let want = halves::canonical(start..start + count, &servers.custody);
+            assert!(got == Ok(want), "cl-store stalled: [{start}, +{count})");
+        }
+
+        let mut servers = Servers::start(Plan::default()).await;
+        servers.stall_chain().await;
+        let (node, mut peer) = column_node(&servers).await;
+        let got = ask_columns(&mut peer, node, (FIRST, 21), &servers.custody).await;
+        let want = halves::canonical(FIRST..FINALIZED + 1, &servers.custody);
+        assert!(got == Ok(want), "cl-chain stalled: not cl-store's part");
+        let got = ask_columns(&mut peer, node, (FINALIZED + 1, 4), &servers.custody).await;
+        assert_eq!(got, Err(ResultCode::ServerError));
+    }
+
+    /// At a custody of all 128 columns, the largest request (128 slots, 16,384 sidecars) is
+    /// served under the shared caps: whole blocks only, 5 of them (640 sidecars, at most the
+    /// 756 of one answer), across the finalized boundary, at the pace of the peer's quota. One
+    /// slot more is `1: InvalidRequest`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn columns_byrange_full_custody() {
+        let servers = Servers::start(Plan {
+            cgc: 128,
+            ..Plan::default()
+        })
+        .await;
+        let (node, mut peer) = column_node(&servers).await;
+        assert_eq!(servers.custody, (0..128).collect::<Vec<u64>>());
+        let limits = RpcLimits::default();
+        let share = limits.column_answer_sidecars(COLUMNS);
+        assert_eq!(share / 128, 5, "whole blocks in one answer");
+
+        let got = ask_columns(&mut peer, node, (FIRST, 129), &servers.custody).await;
+        assert_eq!(got, Err(ResultCode::InvalidRequest));
+        assert_eq!(servers.chain_reads(), 0);
+
+        let start = FINALIZED - 2;
+        let asked = std::time::Instant::now();
+        let got = ask_columns(&mut peer, node, (start, 128), &servers.custody).await;
+        let took = asked.elapsed();
+        // Slots 18 to 23, without 21: three blocks from cl-store, two from cl-chain.
+        let want = halves::canonical(start..FINALIZED + 4, &servers.custody);
+        assert_eq!(want.len(), 5 * 128);
+        assert!(got == Ok(want), "not the first five whole blocks");
+        let quota = limits.rate.data_columns_by_range;
+        let paced = quota.period * (5 * 128 - quota.burst);
+        assert!(took >= paced, "{took:?} is under the quota's {paced:?}");
     }
 }

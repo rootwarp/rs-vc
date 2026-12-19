@@ -12,9 +12,11 @@ use crate::{
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
         ATTNETS_KEY, BLOCK_PREFIX_LEN, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE,
-        CONTIGUOUS_FROM_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY,
-        LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
+        CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY,
+        INCOMPLETE_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY,
+        ROOTS_TABLE,
     },
+    NUMBER_OF_COLUMNS,
 };
 
 /// The node's custody state, stored in one write transaction
@@ -377,6 +379,13 @@ impl Snapshot<'_> {
         }))
     }
 
+    /// The recorded custody column indices
+    /// ([`ColumnWriter::set_custody_columns`](crate::ColumnWriter::set_custody_columns)): the
+    /// only ones a reader may serve. Empty when they were never recorded.
+    pub fn custody_columns(&self) -> Result<Vec<u64>> {
+        read_custody_columns(&self.txn)
+    }
+
     /// Finalized-slot watermark: the highest slot passed to
     /// [`ColumnWriter::finalize`](crate::ColumnWriter::finalize) or
     /// [`ColumnWriter::prune_finalized`](crate::ColumnWriter::prune_finalized), `None` before
@@ -582,6 +591,20 @@ pub(crate) fn retained_from(txn: &impl ReadTxn) -> Result<Option<u64>> {
 /// A `u64 BE` value from [`META_TABLE`].
 pub(crate) fn meta_u64(txn: &impl ReadTxn, key: &[u8]) -> Result<Option<u64>> {
     get_u64(txn, META_TABLE, key)
+}
+
+/// The custody indices `txn` holds. Empty when they were never recorded. A value that is not a
+/// list of `u64 BE` within [`NUMBER_OF_COLUMNS`] is [`Error::Corrupt`].
+pub(crate) fn read_custody_columns(txn: &impl ReadTxn) -> Result<Vec<u64>> {
+    let meta = txn.open_table(Some(META_TABLE))?;
+    let Some(bytes) = txn.get::<Vec<u8>>(&meta, CUSTODY_COLUMNS_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    if bytes.is_empty() || !rest.is_empty() || chunks.len() > NUMBER_OF_COLUMNS as usize {
+        return Err(Error::Corrupt { table: META_TABLE });
+    }
+    Ok(chunks.iter().map(|chunk| u64::from_be_bytes(*chunk)).collect())
 }
 
 /// Reads an 8-byte big-endian value; any other length is [`Error::Corrupt`] and is never copied.

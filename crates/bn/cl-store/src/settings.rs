@@ -15,7 +15,7 @@
 //! MDBX refuses a second open of one env in one process. Each path is absolute and below `/`,
 //! with no `..`. `store_dir`
 //! has no default: it is `store` under cl-chain's `data_dir`. Without `columns_dir`,
-//! `GetDataColumnsByRange` answers `UNIMPLEMENTED`: cl-chain serves columns itself.
+//! `GetDataColumnsByRange` answers `UNIMPLEMENTED`, and cl-p2p gets every column from cl-chain.
 //!
 //! `chain_uid` and the `[callers]` are never 0, and no two of them are the same, because cl-store
 //! knows a service by its UID only. `allow_shared_uid_without_caller_separation = true` allows

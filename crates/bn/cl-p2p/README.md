@@ -92,7 +92,11 @@ multistream-select negotiation, among them the MUST-support
   `DataColumnSidecarsByRoot` v1 are answered from cl-chain's column store; cl-p2p opens no
   database. `ControlConfig::columns` is the source (`rpc::columns::ColumnSource`), in the
   service `rpc::columns::ChainColumns`, the `ethswarm.chain.v1.ReqRespService`
-  `DataColumnsByRange`/`DataColumnsByRoot` client, whose server is `cl_chain::reqresp`. cl-chain
+  `DataColumnsByRange`/`DataColumnsByRoot` client, whose server is `cl_chain::reqresp`. With
+  `store_socket` it is `rpc::store_columns::StoreColumns`: a range goes to cl-store's
+  `GetDataColumnsByRange` first (finalized columns), then to cl-chain from the slot after the
+  last block that cl-store served, so a part that cl-store ends early leaves no gap. cl-chain
+  serves the whole range when cl-store serves nothing. By-root requests go to cl-chain. cl-chain
   answers one chain of linked blocks in `(slot, column_index)` order with every requested
   column of each block it includes, from our `earliest_available_slot` (which also moves past
   any gap the store detects). Each chunk carries the fork digest of its sidecar's slot's epoch
@@ -127,7 +131,9 @@ multistream-select negotiation, among them the MUST-support
     `queue_dropped_total{queue="rpc_column_queue"}`. A request waiting for its tokens is never
     refused: it waits until its stream closes. A lookup past 2 s
     (`rpc::inbound::COLUMN_LOOKUP_TIMEOUT` \[est\], cl-chain's read deadline) is
-    `2: ServerError`.
+    `2: ServerError`. With a cl-store, its call has 0.8 s of that time and cl-chain's the rest up
+    to 1.8 s (`rpc::store_columns` \[est\]): when cl-store stalls, cl-chain serves the whole
+    range, and when cl-chain stalls, cl-store's part goes out.
   - **Answer budget**: an answer is cut at the last whole block within its sidecars and its
     8 MiB (the first block always goes), the rule cl-chain cuts by too.
   - **Residual: a requester that half-closes, then drops its stream.** A rust-libp2p

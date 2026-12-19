@@ -98,6 +98,7 @@ mod tests {
 
     fn write(path: &Path, ssz: &[u8]) {
         let writer = Seeded::open(path).unwrap();
+        writer.custody(&[1]).unwrap();
         writer.store(3, &ROOT, &[1], ssz).unwrap();
         writer.finalize(3, &[ROOT], 0).unwrap();
     }

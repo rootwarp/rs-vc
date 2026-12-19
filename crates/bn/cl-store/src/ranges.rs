@@ -134,8 +134,11 @@ impl Reader {
 /// the claim floor (the first stored slot, the retained-from slot, `cgc_set_slot`, the
 /// contiguous-from slot, and the slot after a custody hole that is that floor) is
 /// [`ReadError::Unavailable`] before any column is read. So is a finalized range when nothing
-/// was stored: an empty answer would claim those slots carry no blobs. A block that lacks a
-/// requested column ends the range before it. A later block that would pass
+/// was stored: an empty answer would claim those slots carry no blobs. So is an index outside the
+/// recorded custody columns: the env holds sampled columns too, and they are not served. A block
+/// that lacks a requested column ends the range before it. So does the slot of a block with blobs
+/// that the store lacks and that a stored block waits for ([`Snapshot::first_pending_target`]):
+/// read past it, that block would look like one without blobs. A later block that would pass
 /// [`COLUMN_ANSWER_BYTES`] or [`COLUMN_ANSWER_SIDECARS`] ends it the same way; the first block
 /// is read whole, past the budget if it must. Ending before any block is served is
 /// unavailable. Slots with no stored column are skipped. Nothing above the two is
@@ -173,9 +176,14 @@ pub(crate) fn columns(
         return Err(ReadError::Unavailable.into());
     }
     let wanted: BTreeSet<u64> = indices.iter().copied().collect();
+    let custody = snap.custody_columns()?;
+    if wanted.iter().any(|index| !custody.contains(index)) {
+        return Err(ReadError::Unavailable.into());
+    }
+    let missing = snap.first_pending_target(start, end, deadline.instant())?;
     let read = snap.columns_in_range(
         start,
-        end,
+        missing.unwrap_or(end),
         |index| wanted.contains(&index),
         RangeBudget {
             max_bytes: COLUMN_ANSWER_BYTES,
@@ -211,6 +219,9 @@ pub(crate) fn columns(
             index: column.index,
             ssz: column.ssz,
         }));
+    }
+    if served.is_empty() && missing.is_some() {
+        return Err(ReadError::Unavailable.into());
     }
     Ok(served)
 }

@@ -6,7 +6,7 @@
 //!
 //! - **cl-chain** (its socket, its server's UID checked): our Status from `GetStatus`
 //!   ([`ChainStatusSource`]), the column answers from `DataColumnsByRange`/`ByRoot`
-//!   ([`ChainColumns`]), the blocks above cl-store's finalized slot from `BlocksByRange`, and
+//!   ([`crate::rpc::columns::ChainColumns`]), the blocks above cl-store's finalized slot from `BlocksByRange`, and
 //!   the custody and attestation subnets from `WatchSubscriptions`. The start waits for
 //!   cl-chain up to `chain_wait_ms`, and for its first subscriptions. Then it refuses a key whose
 //!   custody columns are not the ones cl-chain names ([`check_custody`]): cl-chain's `node_id`
@@ -17,7 +17,9 @@
 //!   ([`IpcBlocks`], [`crate::rpc::blocks`]), and alone, through `GetBlocksByHead`, of our
 //!   BeaconBlocksByHead v1 answers ([`crate::rpc::blocks_head`]); without it every
 //!   BlocksByRange request is `3: ResourceUnavailable` and every BlocksByHead one an empty
-//!   success.
+//!   success. The finalized part of a DataColumnSidecarsByRange v1 answer comes from its
+//!   `GetDataColumnsByRange` ([`crate::rpc::store_columns`]); without it cl-chain serves the
+//!   whole range.
 //! - **The swarm** ([`swarm::serving_swarm`]): the ignore-all gossipsub on the topic list
 //!   (`gossip_topics`), the attestation subnets and the custody column subnets, under the fork digests that cl-chain's
 //!   subscriptions name ([`digests::DigestTopics`]): a superseded digest's topics leave two
@@ -80,9 +82,9 @@ use crate::rpc::blocks::BlockSource;
 use crate::rpc::blocks_ipc::IpcBlocks;
 use crate::rpc::by_root::node_id_of;
 use crate::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_REFRESH};
-use crate::rpc::columns::ChainColumns;
 use crate::rpc::inbound::{MetaDataSource as _, SharedMetaData, StatusSource};
-use crate::rpc::limits::{RpcLimits, MAX_COLUMN_RESPONSE_BYTES};
+use crate::rpc::limits::RpcLimits;
+use crate::rpc::store_columns::column_source;
 use crate::transport::{BuildError, DialSteps, Fallback, PeerMetrics};
 use config::P2pSettings;
 use consensus_types::das::{
@@ -493,8 +495,8 @@ pub async fn serve<E: EthSpec>(
             return Err(ServeError::Config(e.to_string()));
         }
     };
-    // cl-store, if configured: the finalized half of our BlocksByRange answers.
-    let blocks = match &settings.store {
+    // cl-store, if configured: the finalized half of our BlocksByRange and column range answers.
+    let store = match &settings.store {
         None => None,
         Some((socket, uid)) => {
             let connect = ipc::uds::connect_path_waiting(socket, *uid, wait, || {
@@ -507,9 +509,15 @@ pub async fn serve<E: EthSpec>(
                 }
                 store = connect => store.map_err(|e| store_unreachable(socket, &e))?,
             };
-            let source = IpcBlocks::new(store, chain.clone(), link.clone());
-            Some(Arc::new(source) as Arc<dyn BlockSource>)
+            Some(store)
         }
+    };
+    let blocks = store.clone().map(|store| {
+        Arc::new(IpcBlocks::new(store, chain.clone(), link.clone())) as Arc<dyn BlockSource>
+    });
+    let limits = RpcLimits {
+        column_answer_prefixes: settings.answer_prefixes,
+        ..RpcLimits::default()
     };
     let status = ChainStatusSource::new(ChainStatus::new(chain.clone()));
     let refresh = status.keep_current(DEFAULT_STATUS_REFRESH);
@@ -528,11 +536,7 @@ pub async fn serve<E: EthSpec>(
     let sources = swarm::Sources {
         status: Arc::new(status.clone()) as Arc<dyn StatusSource>,
         metadata: Arc::clone(&metadata),
-        columns: Some(Arc::new(ChainColumns::new(
-            chain.clone(),
-            link.clone(),
-            MAX_COLUMN_RESPONSE_BYTES,
-        ))),
+        columns: Some(column_source(store, chain.clone(), link.clone(), &limits)),
         blocks,
     };
     let plan = swarm::SwarmPlan {
@@ -543,10 +547,7 @@ pub async fn serve<E: EthSpec>(
         muxer_observer: None,
         ping_interval: crate::rpc::inbound::PING_INTERVAL,
         gossip: None,
-        limits: RpcLimits {
-            column_answer_prefixes: settings.answer_prefixes,
-            ..RpcLimits::default()
-        },
+        limits,
     };
     let handoff_metrics = validate::HandOffMetrics::register(&mut hooks.unprefixed);
     let (tap, tap_reader) =
