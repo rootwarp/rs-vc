@@ -680,3 +680,15 @@ def test_trace_job_is_not_a_required_check():
     jobs = _workflow()["jobs"]
     assert "trace-result" not in jobs
     assert jobs["trace-e2e"]["name"] == "Trace continuity (end to end)"
+
+
+def test_a_new_push_to_a_pull_request_cancels_the_old_ci_run():
+    """The group of a pull request is its number.
+
+    A push run has a group of its own: GitHub also cancels a waiting run when a
+    newer run joins the group, so `cancel-in-progress: false` is not sufficient.
+    """
+    assert _workflow()["concurrency"] == {
+        "group": "ci-${{ github.event.pull_request.number || github.run_id }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }

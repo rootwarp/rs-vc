@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the replaced commit. A push
+# to develop or main is never cancelled. Each push run has a group of its own,
+# because a group keeps only one waiting run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
