@@ -107,9 +107,12 @@ def test_a_new_push_to_a_pull_request_cancels_the_old_ci_run():
 
     A push run has a group of its own: GitHub also cancels a waiting run when a
     newer run joins the group, so `cancel-in-progress: false` is not sufficient.
+    A label other than `full-ci` runs no job, so it must not cancel a run either.
     """
     assert _load("ci.yml")["concurrency"] == {
-        "group": "ci-${{ github.event.pull_request.number || github.run_id }}",
+        "group": "ci-${{ github.event.action == 'labeled'"
+        " && github.event.label.name != 'full-ci' && github.run_id"
+        " || github.event.pull_request.number || github.run_id }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
 
@@ -194,6 +197,11 @@ def test_the_test_job_has_the_architecture_gates():
     assert "cargo nextest run --workspace --all-features --locked" in steps
     assert not any("continue-on-error" in step for step in job["steps"])
 
+    contract = (
+        "bash scripts/tests/check-contract-tests.test.sh && bash scripts/check-contract-tests.sh"
+    )
+    assert contract in steps
+    assert steps[contract].get("if") == NOT_CANCELLED
     assert "make check-fork-transition" in steps
     assert steps["make check-fork-transition"].get("if") == NOT_CANCELLED
 

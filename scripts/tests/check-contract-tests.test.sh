@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for scripts/check-contract-tests.sh. Run: bash scripts/tests/check-contract-tests.test.sh
-# Fixture trees stand in for the repo; a stub `cargo` prints a canned `--list` per crate. The
+# Fixture trees stand in for the repo; a stub `cargo` prints a canned list per crate. The
 # last case runs the real workspace with the real cargo.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,11 +11,13 @@ trap 'rm -rf "$tmp"' EXIT
 
 passed=0 failed=0
 
-# list_for <rules...>: a `--list` output running each rule in both modes.
+# list_for <crate> <rules...>: a `nextest list` output with each rule in both modes.
 list_for() {
-  local r
-  for r in "$@"; do printf 'in_process::%s: test\nuds::%s: test\n' "$r" "$r"; done
-  printf '\n%s tests, 0 benchmarks\n' "$(($# * 2))"
+  local crate=$1 r
+  shift
+  for r in "$@"; do
+    printf '%s::contract in_process::%s\n%s::contract uds::%s\n' "$crate" "$r" "$crate" "$r"
+  done
 }
 
 # fixture <name>: services `alpha` and `beta`, rules r1 r2, both suites complete.
@@ -26,12 +28,14 @@ fixture() {
   for svc in alpha beta; do
     mkdir -p "$root/proto/ethswarm/$svc/v1" "$root/crates/bn/cl-$svc/tests"
     printf 'ipc::contract_suite!(target);\n' > "$root/crates/bn/cl-$svc/tests/contract.rs"
-    list_for r1 r2 > "$root/lists/cl-$svc.txt"
+    list_for "cl-$svc" r1 r2 > "$root/lists/cl-$svc.txt"
   done
   # The stub cargo prints lists/<crate>.txt and exits with lists/<crate>.rc (default 0).
   cat > "$root/bin/cargo" <<STUB
 #!/bin/sh
-while [ \$# -gt 0 ]; do [ "\$1" = -p ] && crate=\$2; shift; done
+while [ \$# -gt 0 ]; do [ "\$1" = -E ] && filter=\$2; shift; done
+crate=\${filter#package(}
+crate=\${crate%%)*}
 cat "$root/lists/\$crate.txt"
 [ -f "$root/lists/\$crate.rc" ] && exit "\$(cat "$root/lists/\$crate.rc")"
 exit 0
@@ -69,7 +73,7 @@ check pass "a proto package whose crate directory is not in this checkout" "$roo
 root=$(fixture bin-service)
 mkdir -p "$root/proto/ethswarm/side/v1" "$root/bin/cl-side/tests"
 printf 'ipc::contract_suite!(target);\n' > "$root/bin/cl-side/tests/contract.rs"
-list_for r1 r2 > "$root/lists/cl-side.txt"
+list_for cl-side r1 r2 > "$root/lists/cl-side.txt"
 check pass "a service crate under bin/" "$root"
 
 root=$(fixture no-suite)
@@ -77,25 +81,25 @@ printf '#[test]\nfn t() {}\n' > "$root/crates/bn/cl-alpha/tests/contract.rs"
 check fail "contract.rs that does not invoke contract_suite!" "$root"
 
 root=$(fixture missing-uds)
-list_for r1 > "$root/lists/cl-alpha.txt"
-printf 'in_process::r2: test\n' >> "$root/lists/cl-alpha.txt"
+list_for cl-alpha r1 > "$root/lists/cl-alpha.txt"
+printf 'cl-alpha::contract in_process::r2\n' >> "$root/lists/cl-alpha.txt"
 check fail "a rule run in process only" "$root"
 
 root=$(fixture missing-rule)
-list_for r1 > "$root/lists/cl-beta.txt"
+list_for cl-beta r1 > "$root/lists/cl-beta.txt"
 check fail "a rule missing from one service" "$root"
 
 root=$(fixture extra-unpaired)
-printf 'uds::store_only: test\n' >> "$root/lists/cl-alpha.txt"
+printf 'cl-alpha::contract uds::store_only\n' >> "$root/lists/cl-alpha.txt"
 check fail "a service-specific test without its in-process twin" "$root"
 
 root=$(fixture extra-paired)
-list_for r1 r2 extra > "$root/lists/cl-alpha.txt"
+list_for cl-alpha r1 r2 extra > "$root/lists/cl-alpha.txt"
 check pass "a service-specific rule in both modes" "$root"
 
 root=$(fixture list-error)
 echo 101 > "$root/lists/cl-alpha.rc"
-check fail "cargo test --list failing is not a pass" "$root"
+check fail "a failure of cargo nextest list is not a pass" "$root"
 
 root=$(fixture no-rules)
 printf '# none\n' > "$root/crates/bn/ipc/contract-rules.txt"
