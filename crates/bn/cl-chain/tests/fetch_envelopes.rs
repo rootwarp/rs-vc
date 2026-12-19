@@ -116,16 +116,22 @@ fn missed(peer: &str) -> Answer {
     }
 }
 
+/// Answers the oldest request that is out.
+fn answer(fetch: &mut EnvelopeFetch<E>, answer: Answer, now: Instant) -> Option<Reject> {
+    let id = fetch.open().next().expect("a request is out");
+    fetch.on_answer(id, answer, now)
+}
+
 /// `root` with its envelope as the core gets it.
 fn fetched(fetch: &mut EnvelopeFetch<E>, root: Root, now: Instant) -> ReadyEnvelope {
     fetch.enqueue(root, BLOCK_SLOT);
     assert_eq!(fetch.next_query(now).expect("a request").roots, [root]);
-    let answer = chunks(vec![chunk(root, BLOCK_DIGEST)], "p");
-    assert_eq!(fetch.on_answer(answer, now), None);
+    let one = chunks(vec![chunk(root, BLOCK_DIGEST)], "p");
+    assert_eq!(answer(fetch, one, now), None);
     fetch.hooked_next_ready(now).expect("the envelope")
 }
 
-/// 129 roots: the first request names 128, and the one left is asked before a retry.
+/// 129 roots: the first request names 128, and the second one, at the same time, the one left.
 #[tokio::test]
 async fn over_128_split() {
     let mut fetch = fetch();
@@ -136,12 +142,44 @@ async fn over_128_split() {
     let first = fetch.next_query(now).expect("a request");
     assert_eq!(first.roots.len(), 128);
     assert!(!first.roots.contains(&root(128)));
-    assert!(fetch.next_query(now).is_none(), "one request at a time");
-    assert_eq!(fetch.on_answer(Answer::Missed { peer: None }, now), None);
     let second = fetch.next_query(now).expect("the root left behind");
-    assert_eq!(second.roots.first().copied(), Some(root(128)));
-    assert_eq!(second.roots.len(), 128);
-    assert_ne!(second.roots, first.roots);
+    assert_eq!(second.roots, [root(128)]);
+}
+
+/// Two requests are out at a time. Each answer goes to its own, and one past its time ends alone.
+#[tokio::test]
+async fn two_requests_are_out_at_a_time() {
+    let mut fetch = limited(Limits {
+        max_roots: 1,
+        ..Limits::default()
+    });
+    for byte in 1..=4 {
+        fetch.enqueue(root(byte), BLOCK_SLOT);
+    }
+    let start = Instant::now();
+    let slow = fetch.next_query(start).expect("the first one");
+    let later = start + Duration::from_secs(1);
+    let fast = fetch.next_query(later).expect("a second one");
+    assert_eq!(
+        (&slow.roots[..], &fast.roots[..]),
+        (&[root(1)][..], &[root(2)][..])
+    );
+    assert!(fetch.next_query(later).is_none(), "no third one");
+
+    let came = chunks(vec![chunk(root(2), BLOCK_DIGEST)], "q");
+    assert_eq!(fetch.on_answer(fast.id, came, later), None);
+    assert_eq!(
+        fetch.hooked_next_ready(later).expect("its own").root,
+        root(2)
+    );
+    let next = fetch.next_query(later).expect("the place is free");
+    assert_eq!(next.roots, [root(3)]);
+
+    fetch.on_time(start + REQUEST_TIME);
+    assert_eq!(fetch.open().collect::<Vec<_>>(), [next.id]);
+    let late = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "p");
+    assert_eq!(fetch.on_answer(slow.id, late, start + REQUEST_TIME), None);
+    assert!(fetch.contains(root(1)), "it is asked again");
 }
 
 /// A root that is queued, but was not in this request, is not taken.
@@ -158,7 +196,11 @@ async fn unrequested_root_rejected() {
     let now = Instant::now();
     let query = fetch.next_query(now).expect("one root");
     assert_eq!(query.roots, vec![asked]);
-    let why = fetch.on_answer(chunks(vec![chunk(other, BLOCK_DIGEST)], "p"), now);
+    let why = answer(
+        &mut fetch,
+        chunks(vec![chunk(other, BLOCK_DIGEST)], "p"),
+        now,
+    );
     assert_eq!(why, Some(Reject::Unrequested));
     assert!(!fetch.filled(other));
     assert!(!fetch.filled(asked));
@@ -174,7 +216,7 @@ async fn duplicate_rejected() {
     let now = Instant::now();
     let _ = fetch.next_query(now);
     let twice = vec![chunk(asked, BLOCK_DIGEST), chunk(asked, BLOCK_DIGEST)];
-    let why = fetch.on_answer(chunks(twice, "p"), now);
+    let why = answer(&mut fetch, chunks(twice, "p"), now);
     assert_eq!(why, Some(Reject::Duplicate));
     assert_eq!(
         fetch.hooked_next_ready(now).expect("the first copy").root,
@@ -191,7 +233,11 @@ async fn wrong_context_rejected() {
     fetch.enqueue(asked, BLOCK_SLOT);
     let now = Instant::now();
     let _ = fetch.next_query(now);
-    let why = fetch.on_answer(chunks(vec![chunk(asked, PAYLOAD_DIGEST)], "p"), now);
+    let why = answer(
+        &mut fetch,
+        chunks(vec![chunk(asked, PAYLOAD_DIGEST)], "p"),
+        now,
+    );
     assert_eq!(why, Some(Reject::WrongContext));
     assert!(!fetch.filled(asked), "payload.slot_number is not the block");
     assert!(fetch.hooked_next_ready(now).is_none());
@@ -206,7 +252,11 @@ async fn accepted_goes_to_import() {
     let now = Instant::now();
     let _ = fetch.next_query(now);
     assert_eq!(
-        fetch.on_answer(chunks(vec![chunk(asked, BLOCK_DIGEST)], "p"), now),
+        answer(
+            &mut fetch,
+            chunks(vec![chunk(asked, BLOCK_DIGEST)], "p"),
+            now
+        ),
         None
     );
     assert!(!fetch.filled(asked), "the wire check is not the import");
@@ -244,9 +294,9 @@ async fn a_root_is_asked_in_rounds_until_finality() {
                 assert!(query.time <= REQUEST_TIME);
                 tokio::time::advance(REQUEST_TIME).await;
                 let late = missed(&format!("{round}-{n}"));
-                fetch.on_answer(late, Instant::now());
+                answer(&mut fetch, late, Instant::now());
             } else {
-                fetch.on_answer(missed(&format!("{round}-{n}")), now);
+                answer(&mut fetch, missed(&format!("{round}-{n}")), now);
             }
         }
         let now = Instant::now();
@@ -287,12 +337,12 @@ async fn a_round_ends_when_no_peer_is_left() {
     fetch.enqueue(root(1), BLOCK_SLOT);
     let now = Instant::now();
     let _ = fetch.next_query(now);
-    fetch.on_answer(Answer::NoPeer, now);
+    answer(&mut fetch, Answer::NoPeer, now);
     let now = now + RETRY_EVERY;
     assert!(fetch.next_query(now).is_some(), "a peer can connect");
-    fetch.on_answer(missed("a"), now);
+    answer(&mut fetch, missed("a"), now);
     assert_eq!(fetch.next_query(now).expect("a try").exclude, ["a"]);
-    fetch.on_answer(Answer::NoPeer, now);
+    answer(&mut fetch, Answer::NoPeer, now);
     assert!(fetch.next_query(now + RETRY_EVERY).is_none());
     let again = fetch.next_query(now + ROUND_WAIT).expect("a new round");
     assert!(again.exclude.is_empty());
@@ -324,11 +374,11 @@ async fn a_bad_chunk_costs_only_its_own_envelope() {
             bad,
             chunk(root(3), BLOCK_DIGEST),
         ];
-        assert_eq!(fetch.on_answer(chunks(items, "p"), now), Some(want));
+        assert_eq!(answer(&mut fetch, chunks(items, "p"), now), Some(want));
         let again = fetch.next_query(now).expect("the bad one");
         assert_eq!(again.roots, [root(2)], "{want:?}");
         assert_eq!(again.exclude, ["p"]);
-        fetch.on_answer(Answer::NotSent, now);
+        answer(&mut fetch, Answer::NotSent, now);
         for byte in [1, 3] {
             assert_eq!(
                 fetch.hooked_next_ready(now).expect("a good one").root,
@@ -343,7 +393,7 @@ async fn a_bad_chunk_costs_only_its_own_envelope() {
             (other.roots, other.exclude),
             (vec![root(4)], vec!["p".to_owned()])
         );
-        fetch.on_answer(Answer::NotSent, now);
+        answer(&mut fetch, Answer::NotSent, now);
         let later = now + PEER_REST;
         fetch.enqueue(root(5), BLOCK_SLOT);
         let rested = fetch.next_query(later).expect("a request");
@@ -360,7 +410,7 @@ async fn a_fault_after_a_good_chunk_keeps_it() {
     let now = Instant::now();
     let _ = fetch.next_query(now);
     let one = vec![chunk(root(1), BLOCK_DIGEST)];
-    fetch.on_answer(ended(one, "p", AnswerEnd::Fault), now);
+    answer(&mut fetch, ended(one, "p", AnswerEnd::Fault), now);
     assert_eq!(
         fetch.hooked_next_ready(now).expect("the good one").root,
         root(1)
@@ -422,7 +472,7 @@ async fn an_envelope_that_never_imports_goes_to_the_core_once() {
         for (peer, end) in [("q", AnswerEnd::Cut), ("r", AnswerEnd::Short)] {
             assert!(fetch.next_query(now).is_some(), "{peer}");
             let same = vec![chunk(root(1), BLOCK_DIGEST)];
-            assert_eq!(fetch.on_answer(ended(same, peer, end), now), None);
+            assert_eq!(answer(&mut fetch, ended(same, peer, end), now), None);
             assert!(fetch.hooked_next_ready(now).is_none(), "{peer}");
         }
         assert_eq!(fetch.next_wake(now), Some(now + REFUSED_ROUND_WAIT));
@@ -430,7 +480,7 @@ async fn an_envelope_that_never_imports_goes_to_the_core_once() {
         fetch.enqueue(root(2), BLOCK_SLOT);
         let query = fetch.next_query(now).expect("the next round");
         assert_eq!(query.exclude, Vec::<String>::new(), "a root with no round");
-        fetch.on_answer(Answer::NotSent, now);
+        answer(&mut fetch, Answer::NotSent, now);
         fetch.on_finalized(BLOCK_SLOT);
         assert!(fetch.is_empty());
     }
@@ -439,7 +489,7 @@ async fn an_envelope_that_never_imports_goes_to_the_core_once() {
     let item = fetched(&mut fetch, root(1), now);
     fetch.settle(item, Some(&Outcome::EnvelopeNotTaken("params".into())), now);
     assert_eq!(fetch.next_query(now).expect("another peer").exclude, ["p"]);
-    fetch.on_answer(chunks(vec![other_chunk(root(1))], "q"), now);
+    answer(&mut fetch, chunks(vec![other_chunk(root(1))], "q"), now);
     assert!(fetch.hooked_next_ready(now).is_some(), "the other one");
 }
 
@@ -470,7 +520,7 @@ async fn a_peer_rests_after_a_bad_signature_and_after_an_error_chunk() {
     for (peer, byte) in [("p", 2), ("q", 3)] {
         fetch.enqueue(root(byte), slot);
         assert!(fetch.next_query(now).is_some());
-        fetch.on_answer(ended(Vec::new(), peer, AnswerEnd::Refused), now);
+        answer(&mut fetch, ended(Vec::new(), peer, AnswerEnd::Refused), now);
         fetch.on_finalized(slot);
     }
     let slot = slot + 1;
@@ -483,7 +533,7 @@ async fn a_peer_rests_after_a_bad_signature_and_after_an_error_chunk() {
         let mut exclude = fetch.next_query(now + after).expect("a request").exclude;
         exclude.sort_unstable();
         assert_eq!(exclude, want, "{after:?}");
-        fetch.on_answer(Answer::NotSent, now);
+        answer(&mut fetch, Answer::NotSent, now);
     }
 }
 
@@ -502,7 +552,7 @@ async fn the_bytes_that_wait_for_the_core_are_bounded() {
     }
     let _ = fetch.next_query(now);
     let items = (1..=3).map(|byte| chunk(root(byte), BLOCK_DIGEST));
-    fetch.on_answer(chunks(items.collect(), "p"), now);
+    answer(&mut fetch, chunks(items.collect(), "p"), now);
     assert_eq!(fetch.waiting_bytes(), 3 * one);
     fetch.enqueue(root(4), BLOCK_SLOT);
     let item = fetch.hooked_next_ready(now).expect("the first one");
@@ -530,7 +580,7 @@ async fn finality_during_a_request_or_an_import_is_no_fault() {
     let _ = asked.next_query(now);
     asked.on_finalized(BLOCK_SLOT);
     let late = chunks(vec![chunk(root(1), BLOCK_DIGEST)], "p");
-    assert_eq!(asked.on_answer(late, now), None);
+    assert_eq!(answer(&mut asked, late, now), None);
     assert!(asked.hooked_next_ready(now).is_none());
 
     let mut importing = fetch();
@@ -546,7 +596,8 @@ async fn finality_during_a_request_or_an_import_is_no_fault() {
 /// envelope that the core gives back is not asked for again.
 #[tokio::test(start_paused = true)]
 async fn the_driver_takes_a_lost_root_to_the_core() {
-    let (hook, lost) = lost_envelopes();
+    let (roots, lost) = lost_envelopes();
+    let hook = roots.hook();
     let (_finality, finalized) = watch::channel(0);
     let queries = Arc::new(Mutex::new(Vec::new()));
     let imports = Arc::new(Mutex::new(Vec::new()));
@@ -580,7 +631,7 @@ async fn the_driver_takes_a_lost_root_to_the_core() {
     };
     let driver = tokio::spawn(fetch().run(ask, import, lost, finalized));
     hook(root(1), BLOCK_SLOT);
-    hook(root(2), BLOCK_SLOT);
+    roots.ask(root(2), BLOCK_SLOT);
     tokio::time::sleep(MAX_HOLD_WAIT).await;
     let asked = queries.lock().unwrap().clone();
     let mut seen = asked[1..].concat();
@@ -589,8 +640,36 @@ async fn the_driver_takes_a_lost_root_to_the_core() {
     let first = imports.lock().unwrap()[0];
     let last = *imports.lock().unwrap().last().unwrap();
     assert_eq!((imports.lock().unwrap().len(), last), (3, first));
-    drop(hook);
+    drop((hook, roots));
     driver.await.expect("it ends with the core");
+}
+
+/// A peer that does not answer holds one request. The envelope of another root comes to the core in
+/// the mean time.
+#[tokio::test(start_paused = true)]
+async fn a_slow_peer_does_not_hold_up_the_other_roots() {
+    let (roots, lost) = lost_envelopes();
+    let (_finality, finalized) = watch::channel(0);
+    let ask = |query: EnvelopeQuery| async move {
+        if query.roots.contains(&root(1)) {
+            std::future::pending::<()>().await;
+        }
+        let items = query.roots.iter().map(|root| chunk(*root, BLOCK_DIGEST));
+        chunks(items.collect(), "q")
+    };
+    let (done, mut imported) = tokio::sync::mpsc::unbounded_channel();
+    let import = move |envelope: SignedExecutionPayloadEnvelope<E>| {
+        let block_root = envelope.message.beacon_block_root;
+        let _ = done.send(block_root);
+        async move { Some(Outcome::PayloadVerified { block_root }) }
+    };
+    let driver = tokio::spawn(fetch().run(ask, import, lost, finalized));
+    roots.ask(root(1), BLOCK_SLOT);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    roots.ask(root(2), BLOCK_SLOT);
+    let got = tokio::time::timeout(Duration::from_secs(1), imported.recv()).await;
+    assert_eq!(got.expect("it does not wait"), Some(root(2)));
+    driver.abort();
 }
 
 /// At the cap the root with the most rounds is dropped, and the oldest of those.
@@ -607,9 +686,9 @@ async fn queue_bounded() {
     fetch.enqueue(root(1), BLOCK_SLOT);
     fetch.enqueue(root(2), BLOCK_SLOT);
     let _ = fetch.next_query(now);
-    fetch.on_answer(Answer::NotSent, now);
+    answer(&mut fetch, Answer::NotSent, now);
     assert_eq!(fetch.next_query(now).expect("the second").roots, [root(1)]);
-    fetch.on_answer(missed("a"), now);
+    answer(&mut fetch, missed("a"), now);
     fetch.enqueue(root(3), BLOCK_SLOT);
     assert!(!fetch.contains(root(1)), "it had a round");
     fetch.enqueue(root(4), BLOCK_SLOT);
@@ -625,7 +704,7 @@ async fn our_limit_keeps_the_attempt() {
     fetch.enqueue(asked, BLOCK_SLOT);
     let now = Instant::now();
     assert!(fetch.next_query(now).is_some(), "a request");
-    fetch.on_answer(Answer::NotSent, now);
+    answer(&mut fetch, Answer::NotSent, now);
     assert!(fetch.contains(asked), "the root stays queued");
     assert_eq!(fetch.abandoned(), 0);
     assert!(fetch.next_query(now).is_none(), "the retry waits");
@@ -650,8 +729,8 @@ async fn a_cut_answer_keeps_its_envelopes_and_asks_for_the_rest_at_once() {
         let query = fetch.next_query(now).expect("the roots that are left");
         assert_eq!(query.roots, asked);
         assert!(query.exclude.is_empty(), "the peer has no fault");
-        let answer = ended(vec![chunk(first, BLOCK_DIGEST)], "p", AnswerEnd::Cut);
-        assert_eq!(fetch.on_answer(answer, now), None);
+        let cut = ended(vec![chunk(first, BLOCK_DIGEST)], "p", AnswerEnd::Cut);
+        assert_eq!(answer(&mut fetch, cut, now), None);
         assert_eq!(fetch.hooked_next_ready(now).expect("one").root, first);
         fetch.imported(first);
         asked.remove(0);
@@ -668,7 +747,7 @@ async fn one_root_that_finds_no_memory_is_not_given_up() {
     let mut now = Instant::now();
     for _ in 0..10 {
         assert_eq!(fetch.next_query(now).expect("the root").roots, vec![asked]);
-        fetch.on_answer(Answer::NotSent, now);
+        answer(&mut fetch, Answer::NotSent, now);
         assert!(fetch.next_query(now).is_none(), "the retry waits");
         now += RETRY_EVERY;
     }
@@ -686,7 +765,11 @@ async fn a_forged_envelope_is_asked_of_another_peer() {
     let first = fetch.next_query(now).expect("a request");
     assert!(first.exclude.is_empty());
     assert_eq!(
-        fetch.on_answer(chunks(vec![chunk(asked, BLOCK_DIGEST)], "bad"), now),
+        answer(
+            &mut fetch,
+            chunks(vec![chunk(asked, BLOCK_DIGEST)], "bad"),
+            now
+        ),
         None
     );
     assert!(!fetch.filled(asked), "the wire check is not the import");
@@ -712,7 +795,11 @@ async fn filled_stays_bounded() {
         fetch.enqueue(asked, BLOCK_SLOT);
         assert!(fetch.next_query(now).is_some(), "{byte}");
         assert_eq!(
-            fetch.on_answer(chunks(vec![chunk(asked, BLOCK_DIGEST)], "p"), now),
+            answer(
+                &mut fetch,
+                chunks(vec![chunk(asked, BLOCK_DIGEST)], "p"),
+                now
+            ),
             None
         );
         assert!(!fetch.filled(asked), "import has not answered");

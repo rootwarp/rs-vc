@@ -425,7 +425,8 @@ impl EnvelopePark {
         self.lose(*root);
     }
 
-    /// Notes that the accepted envelope of block `root` has no place.
+    /// Notes that the accepted envelope of block `root` has no place, or that a block needs the
+    /// payload of `root` and the core does not have it.
     pub(super) fn lose(&mut self, root: Root) {
         self.lost.push(root);
     }

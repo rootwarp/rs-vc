@@ -1,13 +1,15 @@
 //! Missing execution payload envelopes, fetched by beacon block root.
 //!
-//! [`EnvelopeFetch`] holds the queue, and [`EnvelopeFetch::run`] drives it: the roots come from the
-//! hook of the core for lost envelopes ([`lost_envelopes`]), and each envelope goes to the core as a
+//! [`EnvelopeFetch`] holds the queue, and [`EnvelopeFetch::run`] drives it: the roots come from each
+//! [`EnvelopeRoots`]: the hook of the core for lost and missing envelopes, and any other part that
+//! needs an envelope. And each envelope goes to the core as a
 //! direct import. That import does not read or write the gossip `seen` set. The context digest is
 //! the digest of the queued block's slot. `payload.slot_number` is not that slot.
 //!
 //! # A root stays until it has its envelope
 //!
-//! One request names at most [`MAX_ROOTS`] roots, and one is out at a time. A root leaves the queue
+//! One request names at most [`MAX_ROOTS`] roots. [`MAX_REQUESTS`] are out at a time, so that a slow
+//! peer does not hold up the other roots: cl-p2p sends the second one to another peer. A root leaves the queue
 //! when its payload is verified, or when finality passes its slot. Until then it is asked in rounds
 //! of [`MAX_ATTEMPTS`] peers. A round with no envelope waits [`ROUND_WAIT`], twice as long after each
 //! round, up to [`MAX_ROUND_WAIT`]. A peer that was asked for a root is not asked for it again
@@ -41,7 +43,8 @@
 //!
 //! No request starts while the envelopes that wait have more than [`MAX_WAITING_BYTES`] of SSZ. Those
 //! that the core gave back make room first, and their roots are asked again after a round. An
-//! answer has at most 14.7 MiB of SSZ, which is what cl-p2p holds for it. So 46.7 MiB wait at most.
+//! answer has at most 14.7 MiB of SSZ, which is what cl-p2p holds for it, and two can come after
+//! that check. So 61.4 MiB wait at most.
 //! A root remembers 64 peers at most, so a full queue has about 20 MiB of its own.
 //!
 //! An envelope is kept as SSZ, and its decoded form can take 21 times that
@@ -70,6 +73,7 @@ use std::hash::{BuildHasher as _, RandomState};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -85,6 +89,9 @@ pub const MAX_ATTEMPTS: u8 = 3;
 
 /// Roots in one request. `MAX_REQUEST_PAYLOADS`.
 pub const MAX_ROOTS: usize = 128;
+
+/// Requests out at once: the places that cl-p2p has for them.
+pub const MAX_REQUESTS: usize = 2;
 
 /// One request. Longer than cl-p2p takes for one exchange.
 pub const REQUEST_TIME: Duration = Duration::from_secs(45);
@@ -137,6 +144,8 @@ pub struct Limits {
     pub max_attempts: u8,
     /// Roots in one request.
     pub max_roots: usize,
+    /// Requests out at once.
+    pub max_requests: usize,
     /// The time of one request.
     pub request_time: Duration,
     /// The wait before a request that asked no peer is tried again.
@@ -153,6 +162,7 @@ impl Default for Limits {
             max_pending: MAX_PENDING,
             max_attempts: MAX_ATTEMPTS,
             max_roots: MAX_ROOTS,
+            max_requests: MAX_REQUESTS,
             request_time: REQUEST_TIME,
             retry_every: RETRY_EVERY,
             max_filled: MAX_FILLED,
@@ -235,6 +245,8 @@ pub enum RefuseWhy {
 /// A request for [`P2pBlocks::envelopes_by_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopeQuery {
+    /// Names the request in [`EnvelopeFetch::on_answer`].
+    pub id: u64,
     /// The roots, at most [`Limits::max_roots`].
     pub roots: Vec<Root>,
     /// The peers not to ask: those asked before for these roots, and those that rest.
@@ -357,6 +369,7 @@ fn wait(first: Duration, most: Duration, step: u32) -> Duration {
 }
 
 struct Flight {
+    id: u64,
     roots: Vec<Root>,
     until: Instant,
 }
@@ -374,7 +387,10 @@ pub struct EnvelopeFetch<E: EthSpec> {
     out: Option<(Root, usize)>,
     /// Until when a peer is not asked.
     resting: HashMap<String, Instant>,
-    flight: Option<Flight>,
+    /// The requests that are out, the oldest first.
+    flights: Vec<Flight>,
+    /// The requests so far.
+    asked: u64,
     filled: HashSet<Root>,
     filled_order: VecDeque<Root>,
     abandoned: Counter,
@@ -403,7 +419,8 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             pending: HashMap::new(),
             out: None,
             resting: HashMap::new(),
-            flight: None,
+            flights: Vec::new(),
+            asked: 0,
             filled: HashSet::new(),
             filled_order: VecDeque::new(),
             abandoned,
@@ -461,10 +478,10 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         self.abandoned.inc_by((before - self.pending.len()) as u64);
     }
 
-    /// The next request, or nothing while one is out, no root is due, or too many bytes wait for
-    /// the core. Roots with fewer rounds and fewer attempts go first.
+    /// The next request, or nothing while [`Limits::max_requests`] are out, no root is due, or too
+    /// many bytes wait for the core. Roots with fewer rounds and fewer attempts go first.
     pub fn next_query(&mut self, now: Instant) -> Option<EnvelopeQuery> {
-        if self.flight.is_some() {
+        if self.flights.len() >= self.limits.max_requests.max(1) {
             return None;
         }
         let mut due: Vec<_> = self
@@ -504,24 +521,34 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             }
         }
         let time = self.limits.request_time;
-        self.flight = Some(Flight {
+        self.asked += 1;
+        let id = self.asked;
+        self.flights.push(Flight {
+            id,
             roots: roots.clone(),
             until: now + time,
         });
         Some(EnvelopeQuery {
+            id,
             roots,
             exclude,
             time,
         })
     }
 
-    /// Applies `answer` to the request that is out. Returns the first rule that a chunk broke.
+    /// The ids of the requests that are out, the oldest first.
+    pub fn open(&self) -> impl Iterator<Item = u64> + '_ {
+        self.flights.iter().map(|flight| flight.id)
+    }
+
+    /// Applies `answer` to the request `id`. An answer to one that is over is dropped. Returns the first rule that a chunk broke.
     ///
     /// Each chunk that passes the checks waits for the core. A root that was not asked,
     /// a repeated root, a digest other than the queued block's, and SSZ that is not that envelope are
     /// faults of the peer: it rests, and the roots with no envelope are asked of another peer.
-    pub fn on_answer(&mut self, answer: Answer, now: Instant) -> Option<Reject> {
-        let flight = self.flight.take()?;
+    pub fn on_answer(&mut self, id: u64, answer: Answer, now: Instant) -> Option<Reject> {
+        let place = self.flights.iter().position(|flight| flight.id == id)?;
+        let flight = self.flights.remove(place);
         match answer {
             Answer::NotSent => {
                 self.release(&flight.roots, Some(now + self.limits.retry_every));
@@ -570,9 +597,13 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         }
     }
 
-    /// Ends a request that is out past its time.
+    /// Ends each request that is out past its time.
     pub fn on_time(&mut self, now: Instant) {
-        if let Some(flight) = self.flight.take_if(|flight| now >= flight.until) {
+        let over: Vec<Flight> = self
+            .flights
+            .extract_if(.., |flight| now >= flight.until)
+            .collect();
+        for flight in over {
             self.fail(&flight.roots, None, now);
         }
     }
@@ -706,12 +737,12 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             State::Held(_, at) => Some(at),
             State::Asked | State::Out => None,
         });
-        let flight = self.flight.as_ref().map(|flight| flight.until);
-        waits.filter(|at| *at > now).chain(flight).min()
+        let flights = self.flights.iter().map(|flight| flight.until);
+        waits.filter(|at| *at > now).chain(flights).min()
     }
 
     /// Drives the queue: `ask` sends a request, and `import` gives an envelope to the core and
-    /// waits for its answer. Ends when `lost` is closed.
+    /// waits for its answer. Ends when no [`EnvelopeRoots`] is left.
     pub async fn run<Asked, Imported>(
         mut self,
         ask: impl Fn(EnvelopeQuery) -> Asked,
@@ -722,14 +753,19 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         Asked: Future<Output = Answer>,
         Imported: Future<Output = Option<Outcome>>,
     {
-        let mut asking: Option<Pin<Box<Asked>>> = None;
+        let mut asking = Vec::new();
         let mut importing = None;
         loop {
             let now = Instant::now();
             let slot = *finalized.borrow_and_update();
             self.on_finalized(slot);
-            if asking.is_none() {
-                asking = self.next_query(now).map(|query| Box::pin(ask(query)));
+            while let Some(query) = self.next_query(now) {
+                let (id, time) = (query.id, query.time);
+                let answer = ask(query);
+                asking.push(Box::pin(async move {
+                    let answer = tokio::time::timeout(time, answer).await;
+                    (id, answer.unwrap_or(Answer::Missed { peer: None }))
+                }));
             }
             if importing.is_none() {
                 importing = self
@@ -743,9 +779,8 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                     None => return,
                 },
                 Ok(()) = finalized.changed() => {}
-                answer = done(&mut asking) => {
-                    asking = None;
-                    if let Some(why) = self.on_answer(answer, Instant::now()) {
+                (id, answer) = first_done(&mut asking) => {
+                    if let Some(why) = self.on_answer(id, answer, Instant::now()) {
                         tracing::debug!(?why, "an envelope chunk broke a rule");
                     }
                 }
@@ -755,9 +790,6 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 }
                 () = tokio::time::sleep_until(wake.unwrap_or(now)), if wake.is_some() => {
                     self.on_time(Instant::now());
-                    if self.flight.is_none() {
-                        asking = None;
-                    }
                 }
             }
         }
@@ -917,6 +949,21 @@ async fn done<F: Future>(call: &mut Option<Pin<Box<F>>>) -> F::Output {
     }
 }
 
+/// The output of the first of `calls` that ends, which leaves them. Nothing for ever while there is
+/// none.
+async fn first_done<F: Future>(calls: &mut Vec<Pin<Box<F>>>) -> F::Output {
+    std::future::poll_fn(|cx| {
+        for place in 0..calls.len() {
+            if let Poll::Ready(output) = calls[place].as_mut().poll(cx) {
+                drop(calls.swap_remove(place));
+                return Poll::Ready(output);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// Decodes `item` off the async threads and gives it to `import`. SSZ that does not decode is a
 /// fault of the peer, as a signature that is not valid.
 async fn decode_and_import<E: EthSpec, Imported>(
@@ -937,18 +984,32 @@ where
     (item, outcome)
 }
 
-/// The hook of [`ChainCore::with_lost_envelopes`](crate::core::ChainCore::with_lost_envelopes), and
-/// what it is told, for [`EnvelopeFetch::run`]. The core tells each block once, so the channel has no
-/// more entries than fork choice has blocks.
-pub fn lost_envelopes() -> (
-    impl Fn(Root, Slot) + Send + 'static,
-    mpsc::UnboundedReceiver<(Root, Slot)>,
-) {
+/// Adds roots to the queue of [`EnvelopeFetch::run`], from any part of the node.
+#[derive(Debug, Clone)]
+pub struct EnvelopeRoots(mpsc::UnboundedSender<(Root, Slot)>);
+
+impl EnvelopeRoots {
+    /// Asks for the envelope of block `root` at `slot`. The channel has no limit of its own, so call
+    /// this once for a block, and only for one in fork choice.
+    pub fn ask(&self, root: Root, slot: Slot) {
+        // The fetch ends with the node.
+        let _ = self.0.send((root, slot));
+    }
+
+    /// The hook of [`ChainCore::with_lost_envelopes`](crate::core::ChainCore::with_lost_envelopes).
+    /// The core tells each block once.
+    pub fn hook(&self) -> impl Fn(Root, Slot) + Send + 'static {
+        let roots = self.clone();
+        move |root, slot| roots.ask(root, slot)
+    }
+}
+
+/// The two ends of the queue: [`EnvelopeRoots`] takes the roots, and [`EnvelopeFetch::run`] gets
+/// them.
+#[must_use]
+pub fn lost_envelopes() -> (EnvelopeRoots, mpsc::UnboundedReceiver<(Root, Slot)>) {
     let (lost, told) = mpsc::unbounded_channel();
-    let hook = move |root, slot| {
-        let _ = lost.send((root, slot));
-    };
-    (hook, told)
+    (EnvelopeRoots(lost), told)
 }
 
 /// Imports `envelope` and waits for the answer of the core. `None` when the core did not take it.

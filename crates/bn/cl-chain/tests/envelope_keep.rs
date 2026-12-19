@@ -28,8 +28,8 @@ use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope, Tran
 use consensus_types::primitives::{Hash32, Root};
 use consensus_types::Minimal;
 use el::{
-    commit_all, empty_child, freeze, hash, payload_block, root, within_wall, Block, Envelope,
-    Frozen, State, WALL_LIMIT,
+    commit_all, empty_child, freeze, full_child, hash, payload_block, root, within_wall, Block,
+    Envelope, Frozen, State, WALL_LIMIT,
 };
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{PayloadType, Verdict as Wire};
@@ -643,9 +643,9 @@ async fn the_hook_gets_the_envelope_that_the_park_pushed_out() {
 async fn a_lost_envelope_comes_back_from_a_peer() {
     let f = fixture();
     let blocks = [payload_block(&f, 0x5d, 1), payload_block(&f, 0x5e, 2)];
-    let (hook, lost) = lost_envelopes();
+    let (roots, lost) = lost_envelopes();
     let (mut live, [old, new]) = side_and_head(f, blocks, |core| {
-        core.with_park_cap(1).with_lost_envelopes(hook)
+        core.with_park_cap(1).with_lost_envelopes(roots.hook())
     })
     .await;
     live.data.close(&old.0);
@@ -915,6 +915,48 @@ async fn a_direct_import_gets_an_outcome_of_its_own_for_a_permanent_error() {
         let served = within_wall(reply, WALL_LIMIT).await.unwrap().unwrap();
         let own = matches!(served.outcome, Outcome::EnvelopeNotTaken(_));
         assert_eq!(own, permanent, "{reason:?}: {:?}", served.outcome);
+    }
+}
+
+/// A block builds on the payload of a block whose envelope never came. The hook gets that parent
+/// once. It does not get one whose envelope the core keeps.
+#[tokio::test(start_paused = true)]
+async fn the_hook_gets_the_parent_whose_payload_a_block_needs() {
+    for kept in [false, true] {
+        let f = fixture();
+        let parent = payload_block(&f, 0xb1, 1);
+        let children = [0xb2, 0xb3].map(|n| full_child(&f, &parent.0, &parent.1, n).0);
+        let lost = Lost::default();
+        let hook = lost.hook();
+        let live = Live::start_with(f, &[&parent.0], EARLY, |core| {
+            core.with_lost_envelopes(hook)
+        })
+        .await;
+        if kept {
+            live.data.close(&parent.0);
+            live.accept(&parent).await;
+        }
+        live.advance(SLOT).await;
+        for child in &children {
+            let reply = live.sender.import(child.clone()).unwrap();
+            let served = within_wall(reply, WALL_LIMIT).await.unwrap().unwrap();
+            let parent_root = root(&parent.0);
+            assert_eq!(
+                served.outcome,
+                Outcome::ParentPayloadUnverified {
+                    parent_root,
+                    parent_slot: 1
+                }
+            );
+        }
+        live.settle().await;
+        let want = if kept {
+            vec![]
+        } else {
+            vec![(root(&parent.0), 1)]
+        };
+        assert_eq!(lost.told(), want, "kept: {kept}");
+        live.stop().await;
     }
 }
 

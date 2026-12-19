@@ -776,7 +776,7 @@ struct EnvelopeItem<E: Preset> {
     reply: Reply,
 }
 
-/// Told of the block root and the slot of each accepted envelope that the core lost
+/// Told of the block root and the slot of each envelope that must come by root
 /// ([`ChainCore::with_lost_envelopes`]).
 type LostHook = Box<dyn Fn(Root, Slot) + Send>;
 
@@ -1482,13 +1482,16 @@ impl<E: Preset> ChainCore<E> {
         self
     }
 
-    /// The same core that tells `lost` the block root and the slot of each block whose accepted
-    /// envelope it could not keep until a verdict on the payload: past
+    /// The same core that tells `lost` the block root and the slot of each block whose envelope must
+    /// come by root. That is a block on whose FULL payload another block builds
+    /// ([`Outcome::ParentPayloadUnverified`]) while the core has no envelope of it: one that gossip
+    /// never brought, or that came before its block or before a restart. And it is a block whose
+    /// accepted envelope the core could not keep until a verdict on the payload: past
     /// [`MAX_IMPORT_TRIES`](super::MAX_IMPORT_TRIES) or
     /// [`MAX_PARKED_AGE_SLOTS`](super::MAX_PARKED_AGE_SLOTS), past a cap of the park, or because the
-    /// EL refuses that envelope and not the payload. A later gossip copy does not come or is IGNORE,
-    /// so the payload must come by root. The block is in fork choice, its payload is not verified
-    /// and not known as INVALID, and the signature of the envelope was valid. Each block is told once.
+    /// EL refuses that envelope and not the payload. A later gossip copy does not come or is IGNORE.
+    /// The block is in fork choice, and its payload is not verified and not known as INVALID. Each
+    /// block is told once.
     /// `lost` runs on the core thread, so it must not wait.
     #[must_use]
     pub fn with_lost_envelopes(mut self, lost: impl Fn(Root, Slot) + Send + 'static) -> Self {
@@ -1880,6 +1883,9 @@ impl<E: Preset> ChainCore<E> {
             None => Some(item),
         };
         if let Some(item) = item {
+            if let Outcome::ParentPayloadUnverified { parent_root, .. } = &outcome {
+                self.park.lose(*parent_root);
+            }
             answer(item.reply, turn, outcome);
         }
     }
@@ -2736,8 +2742,8 @@ impl<E: Preset> ChainCore<E> {
         self.park.put_back(root, wait);
     }
 
-    /// Tells the hook of [`Self::with_lost_envelopes`] the block of each envelope that was lost in
-    /// this turn, once for each block.
+    /// Tells the hook of [`Self::with_lost_envelopes`] the block of each envelope that was lost or
+    /// missed in this turn, once for each block.
     fn report_lost(&mut self) {
         for root in self.park.take_lost() {
             let Some(block) = self.store.block(root) else {
@@ -2750,7 +2756,7 @@ impl<E: Preset> ChainCore<E> {
             {
                 continue;
             }
-            tracing::debug!(%root, slot, "an execution payload envelope is lost without a verdict");
+            tracing::debug!(%root, slot, "an execution payload envelope must come by root");
             if let Some(lost) = &self.lost_hook {
                 lost(root, slot);
             }
