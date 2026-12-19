@@ -58,6 +58,10 @@
 //!   wait ends the gRPC stream with `DEADLINE_EXCEEDED`, not a clean close. A failure
 //!   before the first chunk fails the call. A failure after a chunk is an error body.
 //!   An empty list is one empty chunk, so the body still carries `ReadMeta`.
+//! - `GetEnvelopesByRange` and `GetEnvelopesByRoot` serve the payload envelopes of finalized blocks
+//!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
+//!   envelope). Their last body says where the next call goes on. A range ends before a block whose
+//!   payload is on the chain and whose envelope is not stored.
 //! - `GetPayloadEnvelope`, `GetDataColumns` and `include_envelopes` run the contract checks
 //!   and answer `UNIMPLEMENTED`.
 //! - The method ACL is [`store_acl`]. [`crate::service::serve`] is the one way to serve a
@@ -74,6 +78,7 @@ use std::{
     time::Duration,
 };
 
+use consensus_types::ForkName;
 use ethswarm_proto::common::{Envelope, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::store as pb;
 use ipc::{
@@ -99,6 +104,7 @@ use tonic::{Code, Request, Response, Status};
 
 use crate::{
     columns::Columns,
+    envelopes::StoredEnvelope,
     ranges::{AtRoot, FinalizedColumn, MAX_COLUMN_SIDECARS},
     reader::{
         system_clock, Block, BlockRef, Clock, Deadline, ParentWalk, ReadError, Reader, Root, Stamp,
@@ -112,7 +118,7 @@ const CALLERS: [&str; 3] = ["cl-api", "cl-sync", "cl-p2p"];
 
 /// Every `StoreService` method: cl-store's config gives each of them to its three callers
 /// ([`store_acl`]).
-pub const METHODS: [&str; 10] = [
+pub const METHODS: [&str; 12] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
     "/ethswarm.store.v1.StoreService/GetState",
     "/ethswarm.store.v1.StoreService/GetValidators",
@@ -123,6 +129,8 @@ pub const METHODS: [&str; 10] = [
     "/ethswarm.store.v1.StoreService/GetChainHead",
     "/ethswarm.store.v1.StoreService/GetBlocksByHead",
     "/ethswarm.store.v1.StoreService/GetBlocksByRoot",
+    "/ethswarm.store.v1.StoreService/GetEnvelopesByRange",
+    "/ethswarm.store.v1.StoreService/GetEnvelopesByRoot",
 ];
 
 /// `MAX_REQUEST_BLOCKS_DENEB`: the most blocks one range or parent walk serves, and the most
@@ -368,6 +376,23 @@ impl StoreServer {
             root: column.block_root.to_vec(),
             ssz: column.ssz,
             payload_type: PayloadType::DataColumnSidecar as i32,
+            trace_id: Vec::new(),
+            seq,
+        })
+    }
+
+    /// `stored` as an envelope at `seq`, with its slot's fork digest.
+    fn payload_envelope(&self, stored: StoredEnvelope, seq: u64) -> Result<Envelope, Status> {
+        let digest = self
+            .link
+            .fork_digest_at_slot(stored.slot)
+            .ok_or_else(|| status(ReadError::Internal))?;
+        Ok(Envelope {
+            fork_digest: digest.to_vec(),
+            slot: stored.slot,
+            root: stored.root.to_vec(),
+            ssz: stored.ssz,
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
             trace_id: Vec::new(),
             seq,
         })
@@ -872,6 +897,8 @@ impl StoreService for Rpc {
     type GetDataColumnsByRangeStream = StubStream<pb::GetDataColumnsByRangeResponse>;
     type GetBlocksByHeadStream = StubStream<pb::GetBlocksByHeadResponse>;
     type GetBlocksByRootStream = StubStream<pb::GetBlocksByRootResponse>;
+    type GetEnvelopesByRangeStream = StubStream<pb::GetEnvelopesByRangeResponse>;
+    type GetEnvelopesByRootStream = StubStream<pb::GetEnvelopesByRootResponse>;
     type GetValidatorsStream = StubStream<pb::GetValidatorsResponse>;
 
     async fn get_block(
@@ -1032,7 +1059,7 @@ impl StoreService for Rpc {
         }
         if req.include_envelopes {
             return Err(Status::unimplemented(
-                "payload envelopes are not stored yet",
+                "payload envelopes are in GetEnvelopesByRange",
             ));
         }
         let (start, count) = (req.start_slot, req.count);
@@ -1200,6 +1227,83 @@ impl StoreService for Rpc {
         }
         Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
     }
+
+    async fn get_envelopes_by_range(
+        &self,
+        request: Request<pb::GetEnvelopesByRangeRequest>,
+    ) -> Result<Response<Self::GetEnvelopesByRangeStream>, Status> {
+        let req = request.into_inner();
+        self.link
+            .accept_hello_field(req.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        if req.count > MAX_BLOCKS {
+            return Err(invalid("count is at most 128"));
+        }
+        let gloas_from = self
+            .link
+            .schedule()
+            .fork_epoch(ForkName::Gloas)
+            .map_or(u64::MAX, |e| e.saturating_mul(self.link.slots_per_epoch()));
+        let (start, count) = (req.start_slot, req.count);
+        let read = self
+            .blocking(move |r, d| r.finalized_envelopes(start, count, gloas_from, d))
+            .await?;
+        let meta = Some(read_meta(&read.stamp, true));
+        let mut frames = vec![Ok(pb::GetEnvelopesByRangeResponse::hello(self.hello()?))];
+        for (seq, stored) in (1..).zip(read.value.served) {
+            let body = pb::GetEnvelopesByRangeResponseBody {
+                envelope: Some(self.payload_envelope(stored, seq)?),
+                meta: meta.clone(),
+                ..Default::default()
+            };
+            frames.push(Ok(pb::GetEnvelopesByRangeResponse::body(body)));
+        }
+        let last = pb::GetEnvelopesByRangeResponseBody {
+            meta,
+            next_slot: Some(read.value.next),
+            ..Default::default()
+        };
+        frames.push(Ok(pb::GetEnvelopesByRangeResponse::body(last)));
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }
+
+    async fn get_envelopes_by_root(
+        &self,
+        request: Request<pb::GetEnvelopesByRootRequest>,
+    ) -> Result<Response<Self::GetEnvelopesByRootStream>, Status> {
+        let req = request.into_inner();
+        self.link
+            .accept_hello_field(req.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        if req.roots.len() as u64 > MAX_BLOCKS {
+            return Err(invalid("at most 128 roots"));
+        }
+        let roots = req
+            .roots
+            .iter()
+            .map(|root| root_of(root))
+            .collect::<Result<Vec<_>, _>>()?;
+        let read = self
+            .blocking(move |r, d| r.envelopes_by_root(&roots, d))
+            .await?;
+        let meta = Some(read_meta(&read.stamp, true));
+        let mut frames = vec![Ok(pb::GetEnvelopesByRootResponse::hello(self.hello()?))];
+        for (seq, stored) in (1..).zip(read.value.served) {
+            let body = pb::GetEnvelopesByRootResponseBody {
+                envelope: Some(self.payload_envelope(stored, seq)?),
+                meta: meta.clone(),
+                ..Default::default()
+            };
+            frames.push(Ok(pb::GetEnvelopesByRootResponse::body(body)));
+        }
+        let last = pb::GetEnvelopesByRootResponseBody {
+            meta,
+            next_index: u32::try_from(read.value.next).ok(),
+            ..Default::default()
+        };
+        frames.push(Ok(pb::GetEnvelopesByRootResponse::body(last)));
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }
 }
 
 #[cfg(test)]
@@ -1208,14 +1312,13 @@ mod tests {
     use crate::{
         reader::{Root, Stamp},
         stamp::StoreReader,
-        testkit::{block, stamp, Store},
+        testkit::{block, gloas_chain, stamp, Store},
     };
     use ethswarm_proto::common::{ErrorCode, PayloadType};
     use ipc::{
         frame::{Frame, InFrame},
         testkit::{fixture, own_cred, probe::call_unary_empty, surface::surface, Mode, Server},
     };
-    use network_config::ForkName;
     use pb::{store_service_client::StoreServiceClient, ReadMeta};
     use std::{
         collections::BTreeSet,
@@ -1448,6 +1551,81 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::ResourceUnavailable);
+    }
+
+    /// The envelope calls over the wire: one stamped body for each envelope with its slot's digest,
+    /// then the last body with where the next call starts. Over 128 slots or roots, or a root that
+    /// is not 32 bytes, is INVALID_ARGUMENT. With no stamp the call is UNAVAILABLE.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn envelope_streams() {
+        let store = Store::new();
+        let gloas = fixture::sepolia_schedule()
+            .fork_epoch(ForkName::Gloas)
+            .unwrap()
+            * fixture::SLOTS_PER_EPOCH;
+        let (blocks, rows) = gloas_chain(
+            &store,
+            gloas,
+            &[(0, true), (1, false), (3, true), (4, true)],
+        );
+        let mut reader = client(server(&store)).await;
+        let by_range = |count| pb::GetEnvelopesByRangeRequest {
+            start_slot: gloas,
+            count,
+            hello: None,
+        };
+        let bodies = reader.get_envelopes_by_range(by_range(128)).await.unwrap();
+        let stamped = stamp(1, blocks[3], blocks[3]);
+        assert!(bodies.iter().all(|b| b.meta == meta(&stamped, true)));
+        assert_eq!(bodies.len(), 3);
+        for (body, (i, seq)) in bodies.iter().zip([(0, 1), (2, 2)]) {
+            let envelope = body.envelope.as_ref().expect("an envelope");
+            assert_eq!(
+                (
+                    envelope.slot,
+                    &envelope.root[..],
+                    &envelope.ssz,
+                    envelope.seq
+                ),
+                (blocks[i].0, &blocks[i].1[..], &rows[i], seq)
+            );
+            assert_eq!(
+                envelope.payload_type,
+                PayloadType::SignedExecutionPayloadEnvelope as i32
+            );
+            assert_eq!(body.next_slot, None);
+        }
+        assert_eq!(
+            (&bodies[2].envelope, bodies[2].next_slot),
+            (&None, Some(gloas + 4))
+        );
+
+        let by_root = |roots: Vec<Vec<u8>>| pb::GetEnvelopesByRootRequest { roots, hello: None };
+        let roots = vec![blocks[2].1.to_vec(), vec![0xee; 32], blocks[0].1.to_vec()];
+        let bodies = reader.get_envelopes_by_root(by_root(roots)).await.unwrap();
+        let got: Vec<_> = bodies
+            .iter()
+            .map(|b| (b.envelope.as_ref().map(|e| e.slot), b.next_index))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(gloas + 3), None),
+                (Some(gloas), None),
+                (None, Some(3))
+            ]
+        );
+
+        let err = reader.get_envelopes_by_range(by_range(129)).await;
+        assert_eq!(err.unwrap_err().code(), ErrorCode::Invalid);
+        for roots in [vec![vec![1; 32]; 129], vec![vec![1; 31]]] {
+            let err = reader.get_envelopes_by_root(by_root(roots)).await;
+            assert_eq!(err.unwrap_err().code(), ErrorCode::Invalid);
+        }
+        let empty = Store::new();
+        let mut unstamped = client(server(&empty)).await;
+        let err = unstamped.get_envelopes_by_range(by_range(1)).await;
+        assert_eq!(err.unwrap_err().code(), ErrorCode::ResourceUnavailable);
     }
 
     /// `GetBlocksByHead`: newest first along the parents, every body stamped with the stamp of

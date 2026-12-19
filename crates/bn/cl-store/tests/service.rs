@@ -635,6 +635,12 @@ async fn a_caller_off_the_acl_is_refused_on_every_method() {
         c.get_blocks_by_root(pb::GetBlocksByRootRequest::default())
             .await
             .err(),
+        c.get_envelopes_by_range(pb::GetEnvelopesByRangeRequest::default())
+            .await
+            .err(),
+        c.get_envelopes_by_root(pb::GetEnvelopesByRootRequest::default())
+            .await
+            .err(),
     ];
     assert_eq!(refused.len(), METHODS.len());
     for status in &refused {

@@ -44,7 +44,7 @@ use std::{
 use store_schema::{
     blocks::{self, Stored},
     env::{self, Env, RoTxn},
-    finalized, keys, stamp, tables,
+    envelopes, finalized, keys, stamp, tables,
 };
 pub use store_schema::{keys::Root, stamp::Stamp};
 
@@ -425,17 +425,22 @@ impl Snapshot<'_> {
         Ok(finalized::indexed_from(&self.txn)?.is_some_and(|from| slot >= from))
     }
 
-    /// [`finalized::range`]: the indexed blocks of `start..end`, a [`Self::step`] per block.
+    /// The envelope of the block at `root` ([`envelopes::stored`]).
+    pub(crate) fn envelope(&self, root: &Root) -> Result<Option<envelopes::Stored<'_>>, ReadError> {
+        Ok(envelopes::stored(&self.txn, root)?)
+    }
+
+    /// [`finalized::range`]: the indexed blocks of `start..end` until `visit` breaks, a
+    /// [`Self::step`] per block.
     pub(crate) fn finalized_range(
         &self,
         start: u64,
         end: u64,
-        mut visit: impl FnMut(u64, Root, &[u8]),
+        mut visit: impl FnMut(u64, Root, &[u8]) -> Result<ControlFlow<()>, ReadError>,
     ) -> Result<(), ReadError> {
         finalized::range(&self.txn, start, end, |slot, root, ssz| {
             self.step()?;
-            visit(slot, root, ssz);
-            Ok::<_, ReadError>(ControlFlow::Continue(()))
+            visit(slot, root, ssz)
         })
     }
 

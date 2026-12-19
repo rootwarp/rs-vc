@@ -1516,7 +1516,7 @@ async fn get_status_serves_the_status_source() {
 
 // --- BeaconBlocksByRange v2 (#146) ---
 
-mod by_range {
+pub(super) mod by_range {
     use super::*;
     use consensus_types::{forked, Minimal};
     use ipc::envelope::DigestTable;
@@ -1534,14 +1534,14 @@ mod by_range {
     const FINALIZED: u64 = 20;
 
     /// Fulu from epoch 0, Gloas from epoch 4 (minimal preset: 8 slots an epoch).
-    fn schedule() -> ForkSchedule {
+    pub(crate) fn schedule() -> ForkSchedule {
         let at = |version, epoch| ScheduledFork { version, epoch };
         ForkSchedule::new(at([6, 0, 0, 1], 0), at([7, 0, 0, 1], 4)).unwrap()
     }
 
     /// The fixture link: Fulu at epoch 0, its BPO digest at 2, Gloas at 4 (the digests of
     /// cl-p2p's `responder::testing::serving_table`).
-    fn link() -> Link {
+    pub(crate) fn link() -> Link {
         let hello = common::Hello {
             api_version: 1,
             min_api_version: 1,
@@ -1558,7 +1558,7 @@ mod by_range {
     }
 
     /// The digest of `slot`'s epoch.
-    fn digest(slot: u64) -> [u8; 4] {
+    pub(crate) fn digest(slot: u64) -> [u8; 4] {
         match slot / 8 {
             0..=1 => FULU_DIGEST,
             2..=3 => FULU_BPO_DIGEST,
@@ -1601,7 +1601,7 @@ mod by_range {
     }
 
     /// cl-chain's env, as its req/resp server reads it.
-    struct Env(WriterEnv);
+    pub(crate) struct Env(WriterEnv);
 
     impl BlockStore for Env {
         fn read_txn(&self) -> Result<store_schema::env::RoTxn<'_>, String> {
@@ -1639,7 +1639,10 @@ mod by_range {
         (dir, env, chain, fork)
     }
 
-    fn server(blocks: Option<Arc<Env>>, max_reads: usize) -> (tempfile::TempDir, ReqRespServer) {
+    pub(crate) fn server(
+        blocks: Option<Arc<Env>>,
+        max_reads: usize,
+    ) -> (tempfile::TempDir, ReqRespServer) {
         let (dir, writer) = store();
         let columns = Arc::new(ColumnServer::new(
             Arc::new(writer) as Arc<dyn ColumnStore>,

@@ -10,6 +10,8 @@
 //! `BlocksByRange`: the canonical blocks of a range above cl-store's finalized slot, which
 //! cl-p2p serves a peer's BeaconBlocksByRange v2 request from (`blocks`, [`canonical_blocks`]),
 //! and `BlocksByRoot`: the requested blocks above it on any branch ([`unfinalized_blocks`]).
+//! Given the env and the views of a chain core ([`ReqRespServer::serving_envelopes`]), it serves
+//! `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` (`envelopes`).
 //! The other RPCs of the service are still stubs. [`crate::ChainStub::serving`] mounts it.
 //!
 //! # What is served
@@ -131,6 +133,8 @@
 //! rule 4). Each read stops at [`READ_DEADLINE`], so a read whose caller gave up does not run
 //! on. Error details stay in the log: the stream carries a fixed message per code.
 
+use crate::core::publish::ChainViews;
+use crate::persist::durable::PayloadStatus;
 use crate::probe::{
     earliest_servable_slot, Canonical, CanonicalChain, ChainView, ProbeChain, ProbeError,
     ReferenceApi, Root, StatusProvider,
@@ -989,7 +993,8 @@ fn refusal_chunk(refusal: &Refusal) -> Result<pb::ResponseChunk, Status> {
 /// `ethswarm.chain.v1.ReqRespService` with the column RPCs served from a [`ColumnServer`],
 /// `GetStatus` from a [`ChainStatus`] once it is given one ([`Self::serving_status`]),
 /// `BlocksByRange` and `BlocksByRoot` from a [`BlockStore`] once it is given one
-/// ([`Self::serving_blocks`]), and
+/// ([`Self::serving_blocks`]), `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` of a chain core
+/// ([`Self::serving_envelopes`]), and
 /// the rest still stubs (contract checks, then `UNIMPLEMENTED`).
 #[derive(Clone)]
 pub struct ReqRespServer {
@@ -998,6 +1003,7 @@ pub struct ReqRespServer {
     reads: Arc<Semaphore>,
     status: Option<Arc<dyn ChainStatus>>,
     blocks: Option<Arc<dyn BlockStore>>,
+    envelopes: Option<(Arc<dyn BlockStore>, ChainViews)>,
 }
 
 impl std::fmt::Debug for ReqRespServer {
@@ -1027,6 +1033,7 @@ impl ReqRespServer {
             reads: Arc::new(Semaphore::new(max_reads)),
             status: None,
             blocks: None,
+            envelopes: None,
         }
     }
 
@@ -1043,6 +1050,14 @@ impl ReqRespServer {
     #[must_use]
     pub fn serving_blocks(mut self, store: Arc<dyn BlockStore>) -> Self {
         self.blocks = Some(store);
+        self
+    }
+
+    /// The same server, answering `PayloadEnvelopesByRange` and `PayloadEnvelopesByRoot` from the env
+    /// `store` of a chain core, on the chain of the head in `views`.
+    #[must_use]
+    pub fn serving_envelopes(mut self, store: Arc<dyn BlockStore>, views: ChainViews) -> Self {
+        self.envelopes = Some((store, views));
         self
     }
 
@@ -1065,6 +1080,38 @@ impl ReqRespServer {
         R: OutFrame<Body = B> + Send + 'static,
         B: Send + 'static,
     {
+        let read = move |by| Ok((read(by)?, None));
+        let frames = self.frames(hello, read, body).await?;
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }
+
+    /// [`Self::stream`] with a last body.
+    async fn closed_stream<R, B>(
+        &self,
+        hello: Option<&common::Hello>,
+        read: impl FnOnce(Instant) -> Result<(Vec<Envelope>, Option<B>), Refusal> + Send + 'static,
+        body: fn(pb::ResponseChunk) -> B,
+    ) -> Result<Response<StubStream<R>>, Status>
+    where
+        R: OutFrame<Body = B> + Send + 'static,
+        B: Send + 'static,
+    {
+        let frames = self.frames(hello, read, body).await?;
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }
+
+    /// The frames of an answer: our hello, a body for each envelope, then the last one that `read`
+    /// gives, or the refusal.
+    async fn frames<R, B>(
+        &self,
+        hello: Option<&common::Hello>,
+        read: impl FnOnce(Instant) -> Result<(Vec<Envelope>, Option<B>), Refusal> + Send + 'static,
+        body: fn(pb::ResponseChunk) -> B,
+    ) -> Result<Vec<Result<R, Status>>, Status>
+    where
+        R: OutFrame<Body = B> + Send + 'static,
+        B: Send + 'static,
+    {
         self.link
             .accept_hello_field(hello)
             .map_err(|e| e.to_status())?;
@@ -1082,9 +1129,9 @@ impl ReqRespServer {
             }
             Err(_) => Err(Refusal::Overloaded),
         };
-        let (envelopes, refusal) = match answer {
-            Ok(envelopes) => (envelopes, None),
-            Err(refusal) => (Vec::new(), Some(refusal)),
+        let ((envelopes, last), refusal) = match answer {
+            Ok(answer) => (answer, None),
+            Err(refusal) => ((Vec::new(), None), Some(refusal)),
         };
         let mut frames = vec![Ok(R::hello(ours))];
         frames.extend(envelopes.into_iter().map(|e| {
@@ -1092,12 +1139,24 @@ impl ReqRespServer {
                 result: Some(pb::response_chunk::Result::Chunk(e)),
             })))
         }));
+        frames.extend(last.map(|last| Ok(R::body(last))));
         if let Some(refusal) = refusal {
             tracing::debug!(%refusal, "request refused");
             frames.push(refusal_chunk(&refusal).map(|chunk| R::body(body(chunk))));
         }
-        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+        Ok(frames)
     }
+}
+
+/// The roots of a chain.v1 by-root request; one that is not 32 bytes is invalid.
+fn block_roots(roots: &[Vec<u8>]) -> Result<Vec<Root>, Refusal> {
+    roots
+        .iter()
+        .map(|root| {
+            Root::try_from(root.as_slice())
+                .map_err(|_| Refusal::Invalid(format!("a block root of {} bytes", root.len())))
+        })
+        .collect()
 }
 
 /// The identifiers of a chain.v1 by-root request; a root that is not 32 bytes is invalid.
@@ -1154,7 +1213,7 @@ impl ReqRespService for ReqRespServer {
             request.hello.as_ref(),
             move |deadline| {
                 let blocks = canonical_blocks(store.as_ref(), start, count, deadline)?;
-                blocks::envelopes(&link, blocks)
+                blocks::envelopes(&link, blocks, PayloadType::SignedBeaconBlock)
             },
             |item| pb::BlocksByRangeResponseBody { item: Some(item) },
         )
@@ -1171,20 +1230,13 @@ impl ReqRespService for ReqRespServer {
             return ipc::stub::server_stream(&self.link, "blocks_by_root", request.get_ref());
         };
         let request = request.into_inner();
-        let roots: Result<Vec<Root>, Refusal> = request
-            .roots
-            .iter()
-            .map(|root| {
-                Root::try_from(root.as_slice())
-                    .map_err(|_| Refusal::Invalid(format!("a block root of {} bytes", root.len())))
-            })
-            .collect();
+        let roots = block_roots(&request.roots);
         let link = self.link.clone();
         self.stream(
             request.hello.as_ref(),
             move |deadline| {
                 let blocks = unfinalized_blocks(store.as_ref(), &roots?, deadline)?;
-                blocks::envelopes(&link, blocks)
+                blocks::envelopes(&link, blocks, PayloadType::SignedBeaconBlock)
             },
             |item| pb::BlocksByRootResponseBody { item: Some(item) },
         )
@@ -1197,7 +1249,40 @@ impl ReqRespService for ReqRespServer {
         &self,
         request: Request<pb::PayloadEnvelopesByRangeRequest>,
     ) -> Result<Response<Self::PayloadEnvelopesByRangeStream>, Status> {
-        ipc::stub::server_stream(&self.link, "payload_envelopes_by_range", request.get_ref())
+        let Some((store, views)) = self.envelopes.clone() else {
+            let name = "payload_envelopes_by_range";
+            return ipc::stub::server_stream(&self.link, name, request.get_ref());
+        };
+        let request = request.into_inner();
+        let (range, link) = ((request.start_slot, request.count), self.link.clone());
+        self.closed_stream(
+            request.hello.as_ref(),
+            move |deadline| {
+                let view = views.borrow().clone();
+                let head = view
+                    .ok_or_else(|| Refusal::Unavailable("the chain has no anchor yet".into()))?
+                    .head;
+                let head = (
+                    head.block_root.0,
+                    head.payload_status == PayloadStatus::Full,
+                );
+                let gloas = link.schedule().fork_epoch(ForkName::Gloas);
+                let gloas = gloas.map_or(u64::MAX, |e| e.saturating_mul(link.slots_per_epoch()));
+                let (rows, next) = full_envelopes(store.as_ref(), head, gloas, range, deadline)?;
+                let rows =
+                    blocks::envelopes(&link, rows, PayloadType::SignedExecutionPayloadEnvelope)?;
+                let last = pb::PayloadEnvelopesByRangeResponseBody {
+                    item: None,
+                    next_slot: Some(next),
+                };
+                Ok((rows, Some(last)))
+            },
+            |item| pb::PayloadEnvelopesByRangeResponseBody {
+                item: Some(item),
+                next_slot: None,
+            },
+        )
+        .await
     }
 
     type PayloadEnvelopesByRootStream = StubStream<pb::PayloadEnvelopesByRootResponse>;
@@ -1206,7 +1291,30 @@ impl ReqRespService for ReqRespServer {
         &self,
         request: Request<pb::PayloadEnvelopesByRootRequest>,
     ) -> Result<Response<Self::PayloadEnvelopesByRootStream>, Status> {
-        ipc::stub::server_stream(&self.link, "payload_envelopes_by_root", request.get_ref())
+        let Some((store, _)) = self.envelopes.clone() else {
+            let name = "payload_envelopes_by_root";
+            return ipc::stub::server_stream(&self.link, name, request.get_ref());
+        };
+        let request = request.into_inner();
+        let (roots, link) = (block_roots(&request.roots), self.link.clone());
+        self.closed_stream(
+            request.hello.as_ref(),
+            move |deadline| {
+                let (rows, next) = unfinalized_envelopes(store.as_ref(), &roots?, deadline)?;
+                let rows =
+                    blocks::envelopes(&link, rows, PayloadType::SignedExecutionPayloadEnvelope)?;
+                let last = pb::PayloadEnvelopesByRootResponseBody {
+                    item: None,
+                    next_index: u32::try_from(next).ok(),
+                };
+                Ok((rows, Some(last)))
+            },
+            |item| pb::PayloadEnvelopesByRootResponseBody {
+                item: Some(item),
+                next_index: None,
+            },
+        )
+        .await
     }
 
     type DataColumnsByRangeStream = StubStream<pb::DataColumnsByRangeResponse>;
@@ -1248,8 +1356,10 @@ impl ReqRespService for ReqRespServer {
 }
 
 mod blocks;
+mod envelopes;
 
 pub use blocks::{canonical_blocks, unfinalized_blocks, BlockStore, StoredBlock};
+pub use envelopes::{full_envelopes, unfinalized_envelopes};
 
 #[cfg(test)]
 mod tests;

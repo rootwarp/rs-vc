@@ -26,7 +26,7 @@ use ethswarm_proto::common::{Envelope, PayloadType};
 use ipc::Link;
 use std::ops::ControlFlow;
 use std::time::Instant;
-use store_schema::env::RoTxn;
+use store_schema::env::{RoTxn, WriterEnv};
 use store_schema::keys::Root;
 
 /// The blocks env as the req/resp server reads it: cl-chain's own, the column store's.
@@ -45,6 +45,12 @@ impl BlockStore for ColumnWriter {
     }
 }
 
+impl BlockStore for WriterEnv {
+    fn read_txn(&self) -> Result<RoTxn<'_>, String> {
+        self.begin_ro_txn().map_err(|e| e.to_string())
+    }
+}
+
 impl BlockStore for ColumnReader {
     fn read_txn(&self) -> Result<RoTxn<'_>, String> {
         ColumnReader::read_txn(self).map_err(|e| e.to_string())
@@ -57,14 +63,14 @@ impl From<store_schema::Error> for Refusal {
     }
 }
 
-/// One block of an answer, as stored.
+/// One block of an answer, or the payload envelope of one, as stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredBlock {
     /// Its slot.
     pub slot: u64,
     /// `hash_tree_root(block.message)`.
     pub root: Root,
-    /// The `SignedBeaconBlock` SSZ, as stored.
+    /// The `SignedBeaconBlock` or `SignedExecutionPayloadEnvelope` SSZ, as stored.
     pub ssz: Vec<u8>,
 }
 
@@ -160,9 +166,13 @@ pub fn unfinalized_blocks(
     Ok(blocks)
 }
 
-/// `blocks` as the envelopes of a chain.v1 response, `seq` from 1, each with the digest of its
-/// slot's epoch on `link`.
-pub(super) fn envelopes(link: &Link, blocks: Vec<StoredBlock>) -> Result<Vec<Envelope>, Refusal> {
+/// `blocks`, objects of the type `kind`, as the envelopes of a chain.v1 response, `seq` from 1, each
+/// with the digest of its slot's epoch on `link`.
+pub(super) fn envelopes(
+    link: &Link,
+    blocks: Vec<StoredBlock>,
+    kind: PayloadType,
+) -> Result<Vec<Envelope>, Refusal> {
     (1u64..)
         .zip(blocks)
         .map(|(seq, b)| {
@@ -174,7 +184,7 @@ pub(super) fn envelopes(link: &Link, blocks: Vec<StoredBlock>) -> Result<Vec<Env
                 slot: b.slot,
                 root: b.root.to_vec(),
                 ssz: b.ssz,
-                payload_type: PayloadType::SignedBeaconBlock as i32,
+                payload_type: kind as i32,
                 trace_id: Vec::new(),
                 seq,
             })

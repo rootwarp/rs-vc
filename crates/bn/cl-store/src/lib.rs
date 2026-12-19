@@ -6,8 +6,10 @@
 //!   from the finalized slot index cl-chain writes: any depth in one seek; and finalized blocks
 //!   by root ([`Reader::blocks_by_root`]). Finalized column ranges (`ranges::columns`) read the
 //!   column env the same way: at or below its watermark, refused below the custody claim.
+//! - `envelopes`: payload envelopes of finalized blocks, by range ([`Reader::finalized_envelopes`])
+//!   and by root ([`Reader::envelopes_by_root`]).
 //! - [`server`]: the `StoreService`: `GetBlock`, `GetBlocksByRange`, `GetChainHead`,
-//!   `GetBlocksByRoot`, the streamed parent walk `GetBlocksByHead`, and `GetDataColumnsByRange`
+//!   `GetBlocksByRoot`, `GetEnvelopesByRange`, `GetEnvelopesByRoot`, the streamed parent walk `GetBlocksByHead`, and `GetDataColumnsByRange`
 //!   when the column env is attached ([`server::StoreServer::with_columns`]), behind the `ipc`
 //!   contract layer and the method ACL ([`server::store_acl`]: cl-api, cl-sync, cl-p2p). The
 //!   other RPCs run the contract checks and answer `UNIMPLEMENTED`. `GetState` serves a stored
@@ -28,6 +30,7 @@
 
 mod backoff;
 mod columns;
+mod envelopes;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod fixture;
 pub mod follow;
@@ -44,6 +47,7 @@ mod testkit;
 
 pub use backoff::Backoff;
 pub use columns::Columns;
+pub use envelopes::{Envelopes, StoredEnvelope};
 pub use follow::{Followed, Follower, CHAIN_METHODS};
 pub use ranges::AtRoot;
 pub use reader::{BlockRef, Deadline, ReadError, Reader};

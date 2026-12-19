@@ -371,6 +371,7 @@ impl Link {
         Ok(Guarded {
             inbound,
             seq: SeqChecker::new(),
+            closed: false,
             link: self.clone(),
             version,
             peer,
@@ -401,6 +402,8 @@ pub struct Accepted<B> {
 pub struct Guarded<S> {
     inbound: Inbound<S>,
     seq: SeqChecker,
+    /// The body that ends the answer came.
+    closed: bool,
     link: Link,
     version: u32,
     peer: Hello,
@@ -424,12 +427,22 @@ where
         &self.peer
     }
 
-    /// The next body, or `None` once the peer closes its side.
+    /// The next body, or `None` once the peer closes its side. For an [`Envelopes::CLOSED`] answer, a
+    /// body after the last one is an error, and so is an end without the last one.
     pub async fn body(&mut self) -> Result<Option<Accepted<T::Body>>, ContractError> {
         let Some(body) = self.link.recorded(self.inbound.body().await)? else {
+            if T::Body::CLOSED && !self.closed {
+                let why = "the answer ended without its last body";
+                return self.link.recorded(Err(ContractError::violation(why)));
+            }
             return Ok(None);
         };
+        if self.closed {
+            let why = "a body after the last one of the answer";
+            return self.link.recorded(Err(ContractError::violation(why)));
+        }
         self.link.recorded(body.check_shape())?;
+        self.closed = T::Body::CLOSED && body.is_last();
         let mut dropped = Vec::new();
         for (i, envelope) in body.envelopes().into_iter().enumerate() {
             self.link.recorded(self.seq.check(envelope.seq))?;
@@ -614,6 +627,72 @@ mod tests {
             0,
             "nothing in the batch is admitted"
         );
+    }
+
+    /// An envelope answer ends with its last body: an error, or where the next call goes on.
+    #[tokio::test]
+    async fn an_envelope_answer_ends_with_its_last_body_only() {
+        use ethswarm_proto::{chain, store};
+        async fn read<B: Envelopes, M: InFrame<Body = B> + OutFrame<Body = B>>(
+            bodies: Vec<B>,
+        ) -> Result<usize, ErrorCode> {
+            let mut frames = vec![Ok(M::hello(peer()))];
+            frames.extend(bodies.into_iter().map(|body| Ok(M::body(body))));
+            let inbound = Inbound::from_server(tokio_stream::iter(frames));
+            let mut stream = link(1).open(inbound).await.unwrap();
+            let mut bodies = 0;
+            while stream.body().await.map_err(|e| e.code())?.is_some() {
+                bodies += 1;
+            }
+            Ok(bodies)
+        }
+        let cut = Err(ErrorCode::ContractViolation);
+
+        let row = store::GetEnvelopesByRangeResponseBody {
+            envelope: Some(block(1)),
+            ..Default::default()
+        };
+        let end = store::GetEnvelopesByRangeResponseBody {
+            next_slot: Some(9),
+            ..Default::default()
+        };
+        let error = store::GetEnvelopesByRangeResponseBody {
+            error: Some(crate::error::wire_error(ErrorCode::NotFound, "")),
+            ..Default::default()
+        };
+        for (bodies, want) in [
+            (vec![row.clone(), end.clone()], Ok(2)),
+            (vec![row.clone(), error.clone()], Ok(2)),
+            (vec![row.clone()], cut),
+            (vec![], cut),
+            (vec![end.clone(), row], cut),
+            (vec![error, end], cut),
+        ] {
+            let got = read::<_, store::GetEnvelopesByRangeResponse>(bodies.clone()).await;
+            assert_eq!(got, want, "{bodies:?}");
+        }
+
+        let end = chain::PayloadEnvelopesByRootResponseBody {
+            item: None,
+            next_index: Some(0),
+        };
+        let refusal = crate::error::wire_error(ErrorCode::Overloaded, "");
+        let refusal = chain::PayloadEnvelopesByRootResponseBody {
+            item: Some(chain::ResponseChunk {
+                result: Some(chain::response_chunk::Result::Error(refusal)),
+            }),
+            next_index: None,
+        };
+        for (bodies, want) in [
+            (vec![end.clone()], Ok(1)),
+            (vec![refusal.clone()], Ok(1)),
+            (vec![], cut),
+            (vec![end.clone(), end.clone()], cut),
+            (vec![refusal, end], cut),
+        ] {
+            let got = read::<_, chain::PayloadEnvelopesByRootResponse>(bodies.clone()).await;
+            assert_eq!(got, want, "{bodies:?}");
+        }
     }
 
     #[tokio::test]

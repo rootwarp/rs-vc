@@ -189,6 +189,35 @@ pub fn prune<E: EthSpec>(
     delete(txn, &expired(txn, retain)?)
 }
 
+/// Deletes the rows above the slot `finalized` whose payload is not `verified` any more, and releases
+/// their charge: the EL found the payload INVALID after its import. By-root answers serve each row
+/// above finality. Returns how many rows went.
+///
+/// # Errors
+///
+/// The env's.
+pub fn drop_unverified(
+    txn: &RwTxn<'_>,
+    finalized: u64,
+    budget: Option<&Budget>,
+    verified: impl Fn(&Root) -> bool,
+) -> Result<u64, Error> {
+    let (mut rows, mut bytes) = (Vec::new(), 0u64);
+    each(txn, finalized.saturating_add(1), |slot, root, len| {
+        if !verified(&root) {
+            rows.push((slot, root));
+            bytes = bytes.saturating_add(len);
+        }
+        ControlFlow::Continue(())
+    })?;
+    let items = rows.len() as u64;
+    delete(txn, &rows)?;
+    if let Some(budget) = budget.filter(|_| items > 0) {
+        budget.release(txn, Kind::Envelopes, bytes, items)?;
+    }
+    Ok(items)
+}
+
 /// The slot that [`settle`] goes on from.
 fn settled(txn: &RwTxn<'_>) -> Result<Option<u64>, Error> {
     let meta = txn.open_table(Some(META))?;
@@ -384,7 +413,7 @@ mod tests {
     use crate::core::{ChainCore, Outcome as CoreOutcome};
     use crate::persist::budget::{Caps, Usage, KINDS};
     use crate::persist::verdict_frame::{
-        chained, child, clock_at, drive_and, produce, restart, root_at, tip_root, Driven,
+        chained, child, clock_at, drive_and, produce, restart, root_at, tip_root, Drive, Driven,
     };
     use crate::testing::{gloas_block_on, schedule, Spec};
     use consensus_types::forked::SignedBeaconBlock;
@@ -1018,6 +1047,66 @@ mod tests {
         assert_eq!(slots(&txn), [7, 8, 9, 16]);
         drop(txn);
         assert_eq!(envelope_at(&chain, side), None);
+    }
+
+    /// A payload that the EL finds INVALID after its import loses its row and its charge, and so does
+    /// each one that builds on it. The others keep theirs.
+    #[test]
+    fn a_payload_that_turns_invalid_loses_its_envelope() {
+        for by_head in [false, true] {
+            let drive = Drive {
+                optimistic: true,
+                ..chained(&[7, 8, 9], false, None)
+            };
+            let chain = drive_and(drive, |core, millis, _| {
+                // Later, the FULL node of the last block is the head.
+                clock_at(millis, 11);
+                core.refresh_for_test();
+                let roots = [7, 8, 9].map(|slot| root_at(core.fork_choice_store(), slot));
+                let before = core.disk_budget_for_test().used(Kind::Envelopes);
+                assert_eq!(before.items, 3);
+                let store = core.fork_choice_store();
+                let valid = store
+                    .block(roots[1])
+                    .unwrap()
+                    .body
+                    .signed_execution_payload_bid
+                    .message
+                    .parent_block_hash;
+                if by_head {
+                    core.refute_for_test(roots[2], None);
+                } else {
+                    core.refute_for_test(roots[1], Some(valid));
+                }
+                let left = if by_head { 2 } else { 1 };
+                let used = core.disk_budget_for_test().used(Kind::Envelopes);
+                assert_eq!(used.items, left);
+                assert_eq!(used.bytes, before.bytes / 3 * left);
+            });
+            let txn = txn::begin(&chain.env).unwrap();
+            let want: &[u64] = if by_head { &[7, 8] } else { &[7] };
+            assert_eq!(slots(&txn), want);
+        }
+    }
+
+    /// Only the rows above the slot of finality can go.
+    #[test]
+    fn a_finalized_envelope_is_not_dropped() {
+        let (_dir, env) = env();
+        let txn = txn::begin(&env).unwrap();
+        let budget = unlimited();
+        let roots = full(&txn, &budget, 9..=12);
+        let verified = |root: &Root| *root == roots[3];
+        assert_eq!(
+            drop_unverified(&txn, 10, Some(&budget), verified).unwrap(),
+            1
+        );
+        assert_eq!(slots(&txn), [9, 10, 12]);
+        assert_eq!(budget.used(Kind::Envelopes).items, 3);
+        assert_eq!(
+            drop_unverified(&txn, 10, Some(&budget), verified).unwrap(),
+            0
+        );
     }
 
     /// The process dies after the commit of the import that moves finality, and before its record. The

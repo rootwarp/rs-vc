@@ -600,6 +600,8 @@ impl StoreService for HoodiRows {
     type GetDataColumnsByRangeStream = Scripted<store_pb::GetDataColumnsByRangeResponse>;
     type GetBlocksByHeadStream = Scripted<store_pb::GetBlocksByHeadResponse>;
     type GetBlocksByRootStream = Scripted<store_pb::GetBlocksByRootResponse>;
+    type GetEnvelopesByRangeStream = Scripted<store_pb::GetEnvelopesByRangeResponse>;
+    type GetEnvelopesByRootStream = Scripted<store_pb::GetEnvelopesByRootResponse>;
     type GetValidatorsStream = Scripted<store_pb::GetValidatorsResponse>;
 
     async fn get_block(
@@ -665,6 +667,20 @@ impl StoreService for HoodiRows {
         &self,
         _: RpcRequest<store_pb::GetBlocksByRootRequest>,
     ) -> Result<RpcResponse<Self::GetBlocksByRootStream>, Status> {
+        idle()
+    }
+
+    async fn get_envelopes_by_range(
+        &self,
+        _: RpcRequest<store_pb::GetEnvelopesByRangeRequest>,
+    ) -> Result<RpcResponse<Self::GetEnvelopesByRangeStream>, Status> {
+        idle()
+    }
+
+    async fn get_envelopes_by_root(
+        &self,
+        _: RpcRequest<store_pb::GetEnvelopesByRootRequest>,
+    ) -> Result<RpcResponse<Self::GetEnvelopesByRootStream>, Status> {
         idle()
     }
 

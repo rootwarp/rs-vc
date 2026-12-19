@@ -47,6 +47,8 @@ stamped!(
     GetDataColumnsByRangeResponseBody,
     GetBlocksByHeadResponseBody,
     GetBlocksByRootResponseBody,
+    GetEnvelopesByRangeResponseBody,
+    GetEnvelopesByRootResponseBody,
     GetValidatorsResponseBody,
 );
 
@@ -156,6 +158,8 @@ store_items!(
     GetDataColumnsByRangeResponseBody => column,
     GetBlocksByHeadResponseBody => block,
     GetBlocksByRootResponseBody => block,
+    GetEnvelopesByRangeResponseBody => envelope,
+    GetEnvelopesByRootResponseBody => envelope,
     GetValidatorsResponseBody => chunk,
 );
 
@@ -255,7 +259,12 @@ where
                 .admit(bodies.len(), total, prost::Message::encoded_len(&body))
                 .map_err(|e| self.refused(e))?;
             check_read_meta(&body).map_err(|e| self.refused(e))?;
-            if !accepted.dropped.is_empty() {
+            if let Some((_, reason)) = accepted.dropped.first() {
+                if M::Body::CLOSED {
+                    // With its envelope left out, the block would look like one with no payload.
+                    let why = || ContractError::violation(reason.to_string());
+                    return Err(reason.to_contract_error().unwrap_or_else(why));
+                }
                 if let Some(slot) = body.envelope_slot() {
                     *slot = None;
                 }
@@ -353,6 +362,26 @@ where
     ) -> Result<Vec<pb::GetBlocksByRootResponseBody>, ContractError> {
         let request = self.with_hello(request);
         let r = self.inner.get_blocks_by_root(request).await;
+        self.stream(r).await
+    }
+
+    /// Every body of the stream; the request's hello is set from the link.
+    pub async fn get_envelopes_by_range(
+        &mut self,
+        request: pb::GetEnvelopesByRangeRequest,
+    ) -> Result<Vec<pb::GetEnvelopesByRangeResponseBody>, ContractError> {
+        let request = self.with_hello(request);
+        let r = self.inner.get_envelopes_by_range(request).await;
+        self.stream(r).await
+    }
+
+    /// Every body of the stream; the request's hello is set from the link.
+    pub async fn get_envelopes_by_root(
+        &mut self,
+        request: pb::GetEnvelopesByRootRequest,
+    ) -> Result<Vec<pb::GetEnvelopesByRootResponseBody>, ContractError> {
+        let request = self.with_hello(request);
+        let r = self.inner.get_envelopes_by_root(request).await;
         self.stream(r).await
     }
 

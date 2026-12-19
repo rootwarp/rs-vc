@@ -11,6 +11,7 @@ import "ethswarm/common/v1/error.proto";
 // BeaconBlocksByHead reads cl-store only (ethswarm.store.v1 GetBlocksByHead, a walk by root).
 // BeaconBlocksByRoot asks here first, then cl-store for the roots not served here
 // (ethswarm.store.v1 GetBlocksByRoot, finalized blocks).
+// Payload envelopes have the same split (ethswarm.store.v1 GetEnvelopesByRange, GetEnvelopesByRoot).
 
 message ResponseChunk {
   oneof result {
@@ -145,6 +146,9 @@ message DataColumnsByRootResponseBody {
 }
 
 // ExecutionPayloadEnvelopesByRange v1 (Gloas). count <= MAX_REQUEST_PAYLOADS = 128.
+// The chain is the one of the head. A block has its envelope in the answer exactly if the next block
+// of that chain builds on its payload, or, for the head block, if the head node is FULL. One body for
+// each envelope, in ascending slot order, then one last body with `next_slot` and no `item`.
 message PayloadEnvelopesByRangeRequest {
   uint64 start_slot = 1;
   uint64 count = 2;
@@ -163,10 +167,21 @@ message PayloadEnvelopesByRangeResponse {
 }
 
 message PayloadEnvelopesByRangeResponseBody {
+  // Unset in the last body.
   ResponseChunk item = 1;
+  // Set in the last body only. The answer decides each slot of the range before this one: a block
+  // there with no envelope in the answer has no payload on the chain. The slot itself and those after
+  // it are not decided. It is before the end of the range at the byte budget of one answer (8 MiB, but
+  // at least one envelope), and at a block whose payload is on the chain and whose envelope is not
+  // stored. A call from here goes on. If that call has no envelope and the same `next_slot`, the
+  // envelope is not stored: do not read past it.
+  optional uint64 next_slot = 2;
 }
 
 // ExecutionPayloadEnvelopesByRoot v1 (Gloas). Each root 32 bytes; <= MAX_REQUEST_PAYLOADS = 128 roots.
+// One body for each requested block above the store's finalized slot, on any branch, whose payload is
+// verified and whose envelope is stored, in request order and each once. Then one last body with
+// `next_index` and no `item`.
 message PayloadEnvelopesByRootRequest {
   // 32 bytes each (Root); at most MAX_REQUEST_PAYLOADS = 128 entries.
   repeated bytes roots = 1;
@@ -185,7 +200,11 @@ message PayloadEnvelopesByRootResponse {
 }
 
 message PayloadEnvelopesByRootResponseBody {
+  // Unset in the last body.
   ResponseChunk item = 1;
+  // Set in the last body only. The index of the first root that the answer does not cover: the number
+  // of roots, or less at the byte budget of one answer (8 MiB, but at least one envelope).
+  optional uint32 next_index = 2;
 }
 
 service ReqRespService {

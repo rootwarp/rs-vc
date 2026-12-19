@@ -3,7 +3,8 @@
 //!
 //! - `store_as_of_stamp`: every response and every streamed body carries its full read stamp;
 //! - `store_response_envelopes`: response envelopes pass the envelope rules (seq 0 on unary
-//!   responses, type, digest); a dropped one is removed, a broken one fails the call;
+//!   responses, type, digest); a dropped one is removed, or fails the call for payload envelopes; a
+//!   broken one fails the call;
 //! - `store_message_limit`: the reader accepts a stamped block up to the SSZ limit and refuses
 //!   a response over its configured message limit;
 //! - `store_stream_limits`: a streaming read refuses a stream over its configured total body
@@ -34,6 +35,7 @@ use ipc::stub::StubStream;
 use ipc::testkit::{fixture, probe, Mode, Server, Target};
 use ipc::{ContractError, Link};
 use network_config::ForkName;
+use tokio_stream::StreamExt;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status};
 
@@ -148,6 +150,8 @@ impl StoreService for FakeStore {
     type GetDataColumnsByRangeStream = StubStream<pb::GetDataColumnsByRangeResponse>;
     type GetBlocksByHeadStream = StubStream<pb::GetBlocksByHeadResponse>;
     type GetBlocksByRootStream = StubStream<pb::GetBlocksByRootResponse>;
+    type GetEnvelopesByRangeStream = StubStream<pb::GetEnvelopesByRangeResponse>;
+    type GetEnvelopesByRootStream = StubStream<pb::GetEnvelopesByRootResponse>;
     type GetValidatorsStream = StubStream<pb::GetValidatorsResponse>;
 
     async fn get_block(
@@ -238,6 +242,38 @@ impl StoreService for FakeStore {
             meta: self.meta.clone(),
             ..Default::default()
         }))
+    }
+    async fn get_envelopes_by_range(
+        &self,
+        _: Request<pb::GetEnvelopesByRangeRequest>,
+    ) -> Result<Response<Self::GetEnvelopesByRangeStream>, Status> {
+        let body = |envelope, next_slot| pb::GetEnvelopesByRangeResponseBody {
+            envelope,
+            meta: self.meta.clone(),
+            next_slot,
+            ..Default::default()
+        };
+        let last = pb::GetEnvelopesByRangeResponse::body(body(None, Some(9)));
+        let rows = self.stream(|envelope| body(envelope, None)).into_inner();
+        Ok(Response::new(Box::pin(
+            rows.chain(tokio_stream::once(Ok(last))),
+        )))
+    }
+    async fn get_envelopes_by_root(
+        &self,
+        _: Request<pb::GetEnvelopesByRootRequest>,
+    ) -> Result<Response<Self::GetEnvelopesByRootStream>, Status> {
+        let body = |envelope, next_index| pb::GetEnvelopesByRootResponseBody {
+            envelope,
+            meta: self.meta.clone(),
+            next_index,
+            ..Default::default()
+        };
+        let last = pb::GetEnvelopesByRootResponse::body(body(None, Some(9)));
+        let rows = self.stream(|envelope| body(envelope, None)).into_inner();
+        Ok(Response::new(Box::pin(
+            rows.chain(tokio_stream::once(Ok(last))),
+        )))
     }
     async fn get_validators(
         &self,
@@ -339,6 +375,20 @@ async fn read_all(mode: &Mode, store: FakeStore) -> Vec<(&'static str, Outcome)>
                 .map(|b| b.len() == 1 && b[0].column.is_some())
                 .map_err(code),
         ),
+        (
+            "GetEnvelopesByRange",
+            r.get_envelopes_by_range(Default::default())
+                .await
+                .map(|b| b.len() == 2 && b[0].envelope.is_some())
+                .map_err(code),
+        ),
+        (
+            "GetEnvelopesByRoot",
+            r.get_envelopes_by_root(Default::default())
+                .await
+                .map(|b| b.len() == 2 && b[0].envelope.is_some())
+                .map_err(code),
+        ),
     ]
 }
 
@@ -405,6 +455,12 @@ async fn store_response_envelopes(mode: Mode) {
             let want = match rpc {
                 "GetChainHead" => Ok(true),
                 "GetDataColumns" | "GetBlocksByRange" | "GetDataColumnsByRange" => streamed,
+                // With its envelope dropped, a block would look like one with no payload.
+                "GetEnvelopesByRange" | "GetEnvelopesByRoot" => match (what, streamed) {
+                    ("stale fork digest", _) => Err(ErrorCode::ForkDigestMismatch),
+                    (_, Ok(false)) => Err(ErrorCode::ContractViolation),
+                    _ => streamed,
+                },
                 _ => unary,
             };
             assert_eq!(got, want, "{rpc}, {what} ({})", mode.name());

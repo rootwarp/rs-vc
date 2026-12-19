@@ -3237,6 +3237,26 @@ impl<E: Preset> ChainCore<E> {
         self.sink = Some(Box::new(sink));
     }
 
+    /// The EL finds the payload of block `root` INVALID, and `valid` is the latest valid one; `None`:
+    /// the answer is for the forkchoiceUpdated of the head.
+    #[cfg(test)]
+    pub(crate) fn refute_for_test(&mut self, root: Root, valid: Option<Hash32>) {
+        let Some(block) = self.store.block(root) else {
+            return;
+        };
+        let bid = &block.body.signed_execution_payload_bid.message;
+        let (hash, parent) = (bid.block_hash, bid.parent_block_hash);
+        let Some(valid) = valid else {
+            self.drop_head_payload(hash);
+            return;
+        };
+        let verdict = ElVerdict::Invalid {
+            latest_valid_hash: Some(valid),
+        };
+        record(&mut self.statuses, hash, parent, &verdict);
+        self.reconcile(Some((root, valid)));
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_verdict_for_test(&mut self, root: Root) -> Outcome {
         self.data = Some(Box::new(OpenData));
@@ -3645,7 +3665,11 @@ impl<E: Preset> ChainCore<E> {
             );
             return false;
         };
-        invalidate_after_latest_valid_hash(&mut self.store, root, None)
+        let removed = invalidate_after_latest_valid_hash(&mut self.store, root, None);
+        if removed {
+            self.drop_envelopes();
+        }
+        removed
     }
 
     /// After a verdict in the table: `true` on an EL contradiction, and the sink halts. Else the
@@ -3677,7 +3701,26 @@ impl<E: Preset> ChainCore<E> {
             let invalid = |hash: &Hash32| statuses.status(hash) == Some(ExecutionStatus::Invalid);
             removed |= invalidate_payloads(&mut self.store, invalid);
         }
+        if removed {
+            self.drop_envelopes();
+        }
         removed
+    }
+
+    /// Deletes the stored envelopes above finality whose payload left the fork choice store. A failure
+    /// leaves them on disk, where a by-root request can still get one.
+    fn drop_envelopes(&mut self) {
+        let Some((finalized, _)) = self.finalized_block() else {
+            return;
+        };
+        let (store, budget) = (&self.store, self.disk_budget.as_deref());
+        let verified = |root: &[u8; 32]| is_payload_verified(store, (*root).into());
+        let Some(imports) = self.imports.as_mut() else {
+            return;
+        };
+        if let Err(error) = imports.drop_envelopes(finalized, budget, verified) {
+            tracing::error!(%error, "the envelopes of INVALID payloads stay on disk");
+        }
     }
 
     /// `true` on an EL contradiction: no envelope waits any more, and the sink halts.

@@ -398,6 +398,30 @@ impl ImportStore {
         wrote
     }
 
+    /// Deletes the envelopes above the slot `finalized` whose payload is not `verified` any more
+    /// ([`envelopes::drop_unverified`]), in a transaction of its own.
+    pub(crate) fn drop_envelopes(
+        &mut self,
+        finalized: u64,
+        budget: Option<&Budget>,
+        verified: impl Fn(&[u8; 32]) -> bool,
+    ) -> Result<(), StoreError> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let dropped = (|| {
+            let txn = txn::begin(&disk.env)?;
+            if envelopes::drop_unverified(&txn, finalized, budget, verified)? > 0 {
+                txn::commit(txn, Update::Carry)?;
+            }
+            Ok(())
+        })();
+        if let (Err(_), Some(budget)) = (&dropped, budget) {
+            disk.reload(budget);
+        }
+        dropped
+    }
+
     /// Appends the payload verdict of block `root`. Call it when the envelope's verdict is
     /// applied, after the block's own frame. A second frame does not import the block again.
     pub(crate) fn record_payload(

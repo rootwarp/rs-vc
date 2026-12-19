@@ -12,7 +12,7 @@
 //! `block_index` and one in the index, in one read transaction; only a finalized block is
 //! served.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::ControlFlow};
 
 use cl_chain_columns::{claim_from, BlockLink, RangeBudget, Snapshot};
 
@@ -82,6 +82,7 @@ impl Reader {
                         ssz: ssz.to_vec(),
                         finalized: true,
                     });
+                    Ok(ControlFlow::Continue(()))
                 })?;
             }
             Ok(blocks)

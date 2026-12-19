@@ -19,6 +19,8 @@
 //!
 //! [methods]                               # every method of METHODS, to all three
 //! "/ethswarm.store.v1.StoreService/GetBlock" = ["cl-api", "cl-sync", "cl-p2p"]
+//! "/ethswarm.store.v1.StoreService/GetEnvelopesByRange" = ["cl-api", "cl-sync", "cl-p2p"]
+//! "/ethswarm.store.v1.StoreService/GetEnvelopesByRoot" = ["cl-api", "cl-sync", "cl-p2p"]
 //! # ...
 //!
 //! [store]                                 # crate::settings

@@ -92,6 +92,8 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # cl-chain's EventsService served on a Unix socket (tonic's incoming stream).
 tokio-stream = { workspace = true, features = ["net"] }
+# testkit: small Gloas blocks.
+p2p-wire = { workspace = true, features = ["testkit"] }
 # Real blocks from store-schema's tests/common, built and encoded in code (no spec vectors).
 alloy-primitives = { workspace = true }
 consensus-types = { workspace = true }

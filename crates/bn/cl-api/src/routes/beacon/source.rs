@@ -671,6 +671,8 @@ mod tests {
             type GetDataColumnsByRangeStream = Empty<store_pb::GetDataColumnsByRangeResponse>;
             type GetBlocksByHeadStream = Empty<store_pb::GetBlocksByHeadResponse>;
             type GetBlocksByRootStream = Empty<store_pb::GetBlocksByRootResponse>;
+            type GetEnvelopesByRangeStream = Empty<store_pb::GetEnvelopesByRangeResponse>;
+            type GetEnvelopesByRootStream = Empty<store_pb::GetEnvelopesByRootResponse>;
             type GetValidatorsStream = Empty<store_pb::GetValidatorsResponse>;
 
             async fn get_block(
@@ -748,6 +750,20 @@ mod tests {
                 _: Request<store_pb::GetBlocksByRootRequest>,
             ) -> Result<Response<Self::GetBlocksByRootStream>, Status> {
                 Err(Status::unimplemented("get_blocks_by_root"))
+            }
+
+            async fn get_envelopes_by_range(
+                &self,
+                _: Request<store_pb::GetEnvelopesByRangeRequest>,
+            ) -> Result<Response<Self::GetEnvelopesByRangeStream>, Status> {
+                Err(Status::unimplemented("get_envelopes_by_range"))
+            }
+
+            async fn get_envelopes_by_root(
+                &self,
+                _: Request<store_pb::GetEnvelopesByRootRequest>,
+            ) -> Result<Response<Self::GetEnvelopesByRootStream>, Status> {
+                Err(Status::unimplemented("get_envelopes_by_root"))
             }
 
             async fn get_validators(

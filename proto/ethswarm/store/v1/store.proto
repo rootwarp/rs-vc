@@ -117,7 +117,7 @@ message GetBlocksByRangeRequest {
   uint64 start_slot = 1;
   // <= MAX_REQUEST_BLOCKS_DENEB = 128.
   uint64 count = 2;
-  // Also stream Gloas payload envelopes for each block.
+  // Not served: UNIMPLEMENTED. Payload envelopes are in GetEnvelopesByRange.
   bool include_envelopes = 3;
   // Required: the client's handshake. This server-streaming request is the client's only frame,
   // so it carries hello in-line; missing hello is ERROR_CODE_CONTRACT_VIOLATION.
@@ -235,6 +235,81 @@ message GetBlocksByRootResponseBody {
   bytes unfinalized_root = 4;
 }
 
+// Payload envelopes of finalized blocks by slot, for cl-p2p's ExecutionPayloadEnvelopesByRange v1.
+// The blocks are those of GetBlocksByRange. A block has its envelope in the answer exactly if the
+// next block of the finalized chain builds on its payload. The finalized block itself is not in the
+// answer: the next block is above finality, so ethswarm.chain.v1 PayloadEnvelopesByRange decides it.
+// One read transaction: a body for each envelope, in ascending slot order, then one last body with
+// `next_slot` and no envelope. A range that starts below the floor of the finalized slot index, or
+// below the first stored block (the anchor), fails UNAVAILABLE (ERROR_CODE_RESOURCE_UNAVAILABLE).
+message GetEnvelopesByRangeRequest {
+  uint64 start_slot = 1;
+  // <= MAX_REQUEST_PAYLOADS = 128. More is ERROR_CODE_INVALID.
+  uint64 count = 2;
+  // Required: the client's handshake. This server-streaming request is the client's only frame,
+  // so it carries hello in-line; missing hello is ERROR_CODE_CONTRACT_VIOLATION.
+  ethswarm.common.v1.Hello hello = 3;
+}
+
+message GetEnvelopesByRangeResponse {
+  // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
+  // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    GetEnvelopesByRangeResponseBody body = 2;
+  }
+}
+
+message GetEnvelopesByRangeResponseBody {
+  // PAYLOAD_TYPE_SIGNED_EXECUTION_PAYLOAD_ENVELOPE; `slot` and `root` are those of its block. SSZ max
+  // MAX_PAYLOAD_SIZE = 10485760 bytes. Unset in the last body.
+  ethswarm.common.v1.Envelope envelope = 1;
+  // The stamp of the read transaction, the same on every body.
+  ReadMeta meta = 2;
+  ethswarm.common.v1.Error error = 3;
+  // Set in the last body only. The answer decides each slot of the range before this one: a block
+  // there with no envelope in the answer has no payload on the chain. The slot itself and those after
+  // it are not decided. It is before the end of the range in three cases: at the finalized block, at
+  // the byte budget of one answer (8 MiB, but at least one envelope), and at a block whose payload is
+  // on the chain and whose envelope is not stored. A call from here goes on. If that call has no
+  // envelope and the same `next_slot`, the envelope is not stored: do not read past it.
+  optional uint64 next_slot = 4;
+}
+
+// Payload envelopes of finalized blocks by root, for cl-p2p's ExecutionPayloadEnvelopesByRoot v1 (the
+// roots that cl-chain does not serve). One read transaction: a body for each requested root whose
+// block is finalized and whose envelope is stored, in request order, then one last body with
+// `next_index` and no envelope. No body for another root. More than 128 roots, or a root that is not
+// 32 bytes, fails INVALID_ARGUMENT (ERROR_CODE_INVALID) unread.
+message GetEnvelopesByRootRequest {
+  // 32 bytes each (Root of the block); at most MAX_REQUEST_PAYLOADS = 128 entries.
+  repeated bytes roots = 1;
+  // Required: the client's handshake. This server-streaming request is the client's only frame,
+  // so it carries hello in-line; missing hello is ERROR_CODE_CONTRACT_VIOLATION.
+  ethswarm.common.v1.Hello hello = 2;
+}
+
+message GetEnvelopesByRootResponse {
+  // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
+  // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    GetEnvelopesByRootResponseBody body = 2;
+  }
+}
+
+message GetEnvelopesByRootResponseBody {
+  // PAYLOAD_TYPE_SIGNED_EXECUTION_PAYLOAD_ENVELOPE; `slot` and `root` are those of its block. SSZ max
+  // MAX_PAYLOAD_SIZE = 10485760 bytes. Unset in the last body.
+  ethswarm.common.v1.Envelope envelope = 1;
+  // The stamp of the read transaction, the same on every body.
+  ReadMeta meta = 2;
+  ethswarm.common.v1.Error error = 3;
+  // Set in the last body only. The index of the first root that the answer does not cover: the number
+  // of roots, or less at the byte budget of one answer (8 MiB, but at least one envelope).
+  optional uint32 next_index = 4;
+}
+
 // Data columns for a slot range. count * len(columns) <= MAX_REQUEST_DATA_COLUMN_SIDECARS = 16384
 // (specs/fulu/p2p-interface.md); larger requests fail with ERROR_CODE_INVALID.
 message GetDataColumnsByRangeRequest {
@@ -308,4 +383,6 @@ service StoreService {
   rpc GetChainHead(GetChainHeadRequest) returns (GetChainHeadResponse);
   rpc GetBlocksByHead(GetBlocksByHeadRequest) returns (stream GetBlocksByHeadResponse);
   rpc GetBlocksByRoot(GetBlocksByRootRequest) returns (stream GetBlocksByRootResponse);
+  rpc GetEnvelopesByRange(GetEnvelopesByRangeRequest) returns (stream GetEnvelopesByRangeResponse);
+  rpc GetEnvelopesByRoot(GetEnvelopesByRootRequest) returns (stream GetEnvelopesByRootResponse);
 }

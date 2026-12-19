@@ -1325,6 +1325,7 @@ dependencies = [
  "libmdbx",
  "mdbx-sys",
  "network-config",
+ "p2p-wire",
  "prometheus-client",
  "prost",
  "rustix",

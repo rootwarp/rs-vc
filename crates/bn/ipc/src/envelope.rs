@@ -268,6 +268,15 @@ pub trait Envelopes {
     fn check_shape(&self) -> Result<(), ContractError> {
         Ok(())
     }
+
+    /// A stream of these bodies ends with one that [`Self::is_last`]: no body comes after it, and a
+    /// stream without it is cut short. Both are contract violations ([`crate::link::Guarded::body`]).
+    const CLOSED: bool = false;
+
+    /// This body ends its answer. Read only where [`Self::CLOSED`].
+    fn is_last(&self) -> bool {
+        false
+    }
 }
 
 macro_rules! no_envelopes {
@@ -376,8 +385,18 @@ impl Envelopes for chain::WatchPublishResponseBody {
     }
 }
 
+/// The body `name` that closes an answer carries only where a next call goes on.
+fn closing_shape(name: &str, carries_more: bool) -> Result<(), ContractError> {
+    if carries_more {
+        return Err(ContractError::violation(format!(
+            "{name} closes its answer with an item"
+        )));
+    }
+    Ok(())
+}
+
 macro_rules! chunk_envelopes {
-    ($module:ident :: $chunk:ident; $($ty:ident),* $(,)?) => {
+    ($module:ident :: $chunk:ident; $($ty:ident $(=> $next:ident)?),* $(,)?) => {
         $(impl Envelopes for $module::$ty {
             fn envelopes(&self) -> Vec<&Envelope> {
                 match self.item.as_ref().and_then(|i| i.result.as_ref()) {
@@ -387,8 +406,12 @@ macro_rules! chunk_envelopes {
             }
 
             /// `oneof result { chunk; error }`: leaving both unset is a contract error, and so
-            /// is an error with the zero (`ERROR_CODE_UNSPECIFIED`) code.
+            /// is an error with the zero (`ERROR_CODE_UNSPECIFIED`) code. A body that closes its
+            /// answer has no item.
             fn check_shape(&self) -> Result<(), ContractError> {
+                $(if self.$next.is_some() {
+                    return closing_shape(stringify!($ty), self.item.is_some());
+                })?
                 match self.item.as_ref().and_then(|i| i.result.as_ref()) {
                     Some($module::response_chunk::Result::Error(e))
                         if e.code == ErrorCode::Unspecified as i32 =>
@@ -405,6 +428,14 @@ macro_rules! chunk_envelopes {
                     ))),
                 }
             }
+
+            $(const CLOSED: bool = true;
+
+            fn is_last(&self) -> bool {
+                use $module::response_chunk::Result::Error;
+                let result = self.item.as_ref().and_then(|i| i.result.as_ref());
+                self.$next.is_some() || matches!(result, Some(Error(_)))
+            })?
         })*
     };
 }
@@ -414,8 +445,8 @@ chunk_envelopes!(chain::ResponseChunk;
     BlocksByRootResponseBody,
     DataColumnsByRangeResponseBody,
     DataColumnsByRootResponseBody,
-    PayloadEnvelopesByRangeResponseBody,
-    PayloadEnvelopesByRootResponseBody,
+    PayloadEnvelopesByRangeResponseBody => next_slot,
+    PayloadEnvelopesByRootResponseBody => next_index,
 );
 chunk_envelopes!(p2p::ResponseChunk;
     RequestBlocksByRangeResponseBody,
@@ -455,6 +486,40 @@ impl Envelopes for store::GetBlocksByRootResponseBody {
         self.block.iter().collect()
     }
 }
+
+macro_rules! store_envelopes {
+    ($($ty:ident => $next:ident),* $(,)?) => {
+        $(impl Envelopes for store::$ty {
+            fn envelopes(&self) -> Vec<&Envelope> {
+                self.envelope.iter().collect()
+            }
+
+            /// An envelope, or an error, or the end of the answer.
+            fn check_shape(&self) -> Result<(), ContractError> {
+                let why = match (&self.envelope, &self.error, self.$next) {
+                    (_, Some(e), _) if e.code == ErrorCode::Unspecified as i32 => "error code 0",
+                    (Some(_), None, None) | (None, Some(_), None) | (None, None, Some(_)) => {
+                        return Ok(())
+                    }
+                    (None, None, None) => "no envelope, no error and no end",
+                    _ => "more than one of an envelope, an error and an end",
+                };
+                Err(ContractError::violation(format!("{} has {why}", stringify!($ty))))
+            }
+
+            const CLOSED: bool = true;
+
+            fn is_last(&self) -> bool {
+                self.error.is_some() || self.$next.is_some()
+            }
+        })*
+    };
+}
+
+store_envelopes!(
+    GetEnvelopesByRangeResponseBody => next_slot,
+    GetEnvelopesByRootResponseBody => next_index,
+);
 
 impl Envelopes for store::GetValidatorsResponseBody {
     fn envelopes(&self) -> Vec<&Envelope> {
@@ -832,6 +897,7 @@ mod tests {
                     result,
                     ..Default::default()
                 }),
+                ..Default::default()
             };
             let chunk = $module::response_chunk::Result::Chunk(Envelope::default());
             let error = |code: ErrorCode| {
@@ -869,6 +935,42 @@ mod tests {
             RequestPayloadEnvelopesByRangeResponseBody,
             RequestPayloadEnvelopesByRootResponseBody,
         );
+    }
+
+    /// The last body of an envelope answer says where a next call goes on, and nothing else.
+    #[test]
+    fn the_body_that_closes_an_envelope_answer_has_no_item() {
+        let range = |envelope, next_slot| store::GetEnvelopesByRangeResponseBody {
+            envelope,
+            next_slot,
+            ..Default::default()
+        };
+        assert_eq!(range(None, Some(0)).check_shape(), Ok(()));
+        assert_eq!(range(Some(Envelope::default()), None).check_shape(), Ok(()));
+        assert!(range(Some(Envelope::default()), Some(1))
+            .check_shape()
+            .is_err());
+        assert!(range(None, None).check_shape().is_err());
+        for (code, envelope, next_slot, ok) in [
+            (ErrorCode::Invalid, None, None, true),
+            (ErrorCode::Unspecified, None, None, false),
+            (ErrorCode::Invalid, Some(Envelope::default()), None, false),
+            (ErrorCode::Invalid, None, Some(1), false),
+        ] {
+            let error = Some(crate::error::wire_error(code, ""));
+            let body = store::GetEnvelopesByRangeResponseBody {
+                error,
+                ..range(envelope, next_slot)
+            };
+            assert_eq!(body.check_shape().is_ok(), ok, "{body:?}");
+        }
+
+        let root =
+            |item, next_index| chain::PayloadEnvelopesByRootResponseBody { item, next_index };
+        assert_eq!(root(None, Some(0)).check_shape(), Ok(()));
+        assert!(root(Some(chain::ResponseChunk::default()), Some(1))
+            .check_shape()
+            .is_err());
     }
 
     #[test]
