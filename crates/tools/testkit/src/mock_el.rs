@@ -47,6 +47,8 @@ pub enum Reply {
     Accepted,
     /// Return VALID after this duration (Tokio clock, controllable with paused time).
     Delay(Duration),
+    /// Return VALID once the test notifies it (`Notify::notify_one`).
+    Held(Arc<Notify>),
     /// Return INVALID with a chosen latestValidHash after `delay` (Tokio clock, as [`Reply::Delay`]).
     InvalidAfter {
         /// How long the answer takes.
@@ -95,7 +97,20 @@ impl MockEl {
     /// Binds an ephemeral IPv4 loopback port; never listens on a public interface.
     pub async fn start(config: Config) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        Self::start_on(listener, config)
+    }
+
+    /// Serves on `listener`, which must be a loopback one. A test of a client that starts before
+    /// its EL picks the address first: a socket that is bound takes no connection until it
+    /// listens, and the port stays taken.
+    pub fn start_on(listener: TcpListener, config: Config) -> io::Result<Self> {
         let addr = listener.local_addr()?;
+        if !addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the mock EL serves on loopback only",
+            ));
+        }
         let state = Arc::new(Mutex::new(State {
             config,
             capabilities: vec![
@@ -288,6 +303,10 @@ async fn handle(
         }
         Reply::Delay(duration) => {
             tokio::time::sleep(duration).await;
+            (ValidationStatus::Valid, Some(hash), None)
+        }
+        Reply::Held(go) => {
+            go.notified().await;
             (ValidationStatus::Valid, Some(hash), None)
         }
         Reply::InvalidAfter { delay, lvh } => {

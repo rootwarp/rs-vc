@@ -7,7 +7,8 @@
 //! [`jwt`]) that only sends once the capability gate ([`capabilities`]) has passed.
 //!
 //! [`server`] is the `ethswarm.engine.v1` Unix-socket server in front of the queue (cl-chain's
-//! UID only, method ACL, frame and connection limits). [`EngineStub`] still answers every RPC
+//! UID only, method ACL, frame and connection limits). [`service`] is the process: its config,
+//! the wait for the execution client, READY and the exit codes. [`EngineStub`] still answers every RPC
 //! with `UNIMPLEMENTED` after the `ipc` contract checks, which is what `tests/contract.rs` drives.
 
 pub mod capabilities;
@@ -15,6 +16,7 @@ pub mod client;
 pub mod jwt;
 pub mod queue;
 pub mod server;
+pub mod service;
 
 // Unit tests drive the same in-crate mock EL as the integration tests.
 #[cfg(test)]

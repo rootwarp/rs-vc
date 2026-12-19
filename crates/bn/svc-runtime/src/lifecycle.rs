@@ -28,9 +28,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ipc::acl::AclLayer;
+use ipc::acl::{AclLayer, MethodAcl};
 use ipc::uds::{self, BindError};
 use prometheus_client::registry::Registry;
+use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -178,6 +179,49 @@ pub async fn run_with(
         tracing::error!(paths = ?unserved, "method ACL lists paths no served service answers");
         return Err(RuntimeError::UnservedMethods(unserved));
     }
+    run_server(config, hooks, |served| {
+        let Served {
+            listener,
+            acl,
+            metrics,
+            stop,
+        } = served;
+        let denied = metrics.acl_denied.clone();
+        let layers = ServiceBuilder::new()
+            .layer(TraceLayer)
+            .layer(metrics.layer())
+            .layer(AclLayer::new(acl).on_denied(move |_| {
+                denied.inc();
+            }));
+        tonic::transport::Server::builder()
+            .layer(layers)
+            .add_routes(services.into_routes())
+            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), stop)
+    })
+    .await
+}
+
+/// What [`run_server`] hands to the server it runs.
+pub struct Served {
+    /// The service socket, bound.
+    pub listener: UnixListener,
+    /// The config's method ACL. The server must apply it.
+    pub acl: Arc<MethodAcl>,
+    /// The runtime's metrics, registered. The server counts its calls into them.
+    pub metrics: RuntimeMetrics,
+    /// Resolves when the server must stop accepting and drain.
+    pub stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+/// [`run_with`] for a service with its own accept loop (cl-engine): the same socket, `/metrics`,
+/// READY, STOPPING and drain, around the server that `serve` returns. That server applies the
+/// ACL and the trace and metrics layers itself. It must end once [`Served::stop`] resolves and
+/// its calls in flight are done. An ACL path that it does not serve is the caller's to refuse.
+pub async fn run_server<F, S>(config: Config, hooks: Hooks, serve: F) -> Result<(), RuntimeError>
+where
+    F: FnOnce(Served) -> S,
+    S: Future<Output = Result<(), tonic::transport::Error>> + Send + 'static,
+{
     let Hooks {
         notifier,
         shutdown,
@@ -205,22 +249,15 @@ pub async fn run_with(
         },
     ));
 
-    let denied = metrics.acl_denied.clone();
-    let layers = ServiceBuilder::new()
-        .layer(TraceLayer)
-        .layer(metrics.layer())
-        .layer(AclLayer::new(Arc::new(config.acl)).on_denied(move |_| {
-            denied.inc();
-        }));
     let (stop_serving, serving_stopped) = oneshot::channel::<()>();
-    let mut server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .layer(layers)
-            .add_routes(services.into_routes())
-            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async {
-                let _ = serving_stopped.await;
-            }),
-    );
+    let mut server = tokio::spawn(serve(Served {
+        listener,
+        acl: Arc::new(config.acl),
+        metrics: metrics.clone(),
+        stop: Box::pin(async {
+            let _ = serving_stopped.await;
+        }),
+    }));
 
     let socket_path = config.socket.socket_path();
     let ready = format!(

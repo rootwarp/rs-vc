@@ -69,6 +69,17 @@ fn rvc_and_rvc_signer_accept_their_command_lines() {
     assert_eq!(signer.tls_ca_cert, file("rvc-signer-ca.pem"));
 }
 
+/// The guide's cl-engine config is one that cl-engine takes.
+#[test]
+fn cl_engine_accepts_the_config_of_the_guide() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = cl_engine::service::SERVICE;
+    let config = svc_runtime::Config::load(service, &sample(&dir, 2)).unwrap();
+    assert_eq!(config.metrics_port, 9104);
+    let settings = cl_engine::service::settings(&config).unwrap();
+    assert_eq!(settings.endpoint.authority(), "127.0.0.1:8551");
+}
+
 #[test]
 fn ports_and_exit_status_match_the_programs_and_the_guide() {
     assert_eq!(DOPPELGANGER_EXIT, rvc::startup::EXIT_DOPPELGANGER_DETECTED);

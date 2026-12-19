@@ -949,7 +949,7 @@ impl Engine {
     }
 }
 
-/// `key` loaded as cl-engine loads it: an owner-only `jwtsecret` credential file.
+/// `key` loaded as cl-engine loads it: an owner-only `jwt` credential file.
 fn engine_secret(key: [u8; 32]) -> cl_engine::jwt::JwtSecret {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();

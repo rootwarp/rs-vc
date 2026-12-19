@@ -19,15 +19,15 @@
 //! [methods]
 //! "/ethswarm.engine.v1.EngineService/NewPayload" = ["cl-chain"]
 //!
-//! [chain]                      # the service's own table: [chain], [discv5], [p2p], [api] or [store]
+//! [chain]                      # the service's own table: [chain], [discv5], [p2p], [api], [store] or [engine]
 //! ```
 //!
 //! - **The network.** Exactly one of `network` (a pinned network, with its pinned genesis where
 //!   there is one) and `network_dir` (an absolute path to a devnet's `config.yaml` and
 //!   `genesis.ssz`, read by `network_config::network_dir`).
 //! - **The service's table.** cl-chain reads `[chain]`, cl-discv5 `[discv5]`, cl-p2p `[p2p]`,
-//!   cl-api `[api]` and cl-store `[store]` ([`Config::section`]); the table of another service
-//!   is refused, so a config cannot be put at the wrong path by mistake. The service's own type
+//!   cl-api `[api]`, cl-store `[store]` and cl-engine `[engine]` ([`Config::section`]); the table
+//!   of another service is refused, so a config cannot be put at the wrong path by mistake. The service's own type
 //!   refuses the keys it does not know.
 //!
 //! Unknown keys are refused, so a typo fails startup instead of silently falling back to a
@@ -81,6 +81,7 @@ struct File {
     p2p: Option<toml::Table>,
     api: Option<toml::Table>,
     store: Option<toml::Table>,
+    engine: Option<toml::Table>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +172,8 @@ impl NetworkSource {
 }
 
 /// The table of `service` in its config file: `chain` for `cl-chain`, `discv5` for
-/// `cl-discv5`, `p2p` for `cl-p2p`, `api` for `cl-api`; `None` for a service without one.
+/// `cl-discv5`, `p2p` for `cl-p2p`, `api` for `cl-api`, `store` for `cl-store`, `engine` for
+/// `cl-engine`; `None` for a service without one.
 #[must_use]
 pub fn section_name(service: &str) -> Option<&'static str> {
     match service {
@@ -180,6 +182,7 @@ pub fn section_name(service: &str) -> Option<&'static str> {
         "cl-p2p" => Some("p2p"),
         "cl-api" => Some("api"),
         "cl-store" => Some("store"),
+        "cl-engine" => Some("engine"),
         _ => None,
     }
 }
@@ -291,6 +294,7 @@ impl Config {
             ("p2p", file.p2p),
             ("api", file.api),
             ("store", file.store),
+            ("engine", file.engine),
         ] {
             match table {
                 Some(table) if own == Some(name) => section = Some(table),
@@ -617,6 +621,29 @@ mod tests {
         assert!(
             matches!(&err, ConfigError::ForeignTable { table, service }
                 if table == "api" && service == "cl-engine"),
+            "{err}"
+        );
+    }
+
+    /// cl-engine reads `[engine]`; no other service may have it.
+    #[test]
+    fn cl_engine_reads_the_engine_table() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct EngineTable {
+            url: String,
+        }
+        let table = "[engine]\nurl = \"http://127.0.0.1:8551\"\n";
+        let c = parse(&format!("{}{table}", engine(""))).unwrap();
+        let want = EngineTable {
+            url: "http://127.0.0.1:8551".into(),
+        };
+        assert_eq!(c.section::<EngineTable>().unwrap(), want);
+        let chain = chain("network = \"sepolia\"", "");
+        let err = parse_chain(&format!("{chain}{table}")).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::ForeignTable { table, service }
+                if table == "engine" && service == "cl-chain"),
             "{err}"
         );
     }

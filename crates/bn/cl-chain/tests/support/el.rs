@@ -87,7 +87,7 @@ pub struct El {
     _stop: oneshot::Sender<()>,
 }
 
-/// `KEY` loaded as cl-engine loads it: an owner-only `jwtsecret` credential file.
+/// `KEY` loaded as cl-engine loads it: an owner-only `jwt` credential file.
 fn secret() -> JwtSecret {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(jwt::CREDENTIAL);

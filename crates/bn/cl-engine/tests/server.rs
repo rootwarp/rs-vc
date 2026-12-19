@@ -53,6 +53,8 @@ struct Running {
     path: PathBuf,
     /// The server's queue, which tests watch for a call that reached it.
     queue: Queue,
+    /// The task that runs `serve`.
+    serving: JoinHandle<Result<(), tonic::transport::Error>>,
     _dir: tempfile::TempDir,
     _stop: oneshot::Sender<()>,
 }
@@ -67,13 +69,14 @@ async fn start(acl: Arc<MethodAcl>, limits: Limits) -> Running {
     let path = dir.path().join("engine.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let (stop, stopped) = oneshot::channel();
-    tokio::spawn(serve(listener, server, limits, async {
+    let serving = tokio::spawn(serve(listener, server, limits, async {
         let _ = stopped.await;
     }));
     Running {
         mock,
         path,
         queue,
+        serving,
         _dir: dir,
         _stop: stop,
     }
@@ -2258,4 +2261,21 @@ async fn a_gated_forkchoice_updated_stream_ends_unsent_at_a_short_caller_deadlin
         "sent past the caller's deadline"
     );
     only_the_next_call_reaches_the_el(&running, 2).await;
+}
+
+/// A caller that drops `serve` (svc-runtime aborts it at the drain deadline) gets the socket
+/// closed: the accept task and its listener do not outlive it.
+#[tokio::test]
+async fn a_dropped_serve_closes_its_listener() {
+    let running = start(acl(me(), &[NEW_PAYLOAD]), Limits::default()).await;
+    drop(channel(&running.path).await);
+    running.serving.abort();
+    assert!(running.serving.await.unwrap_err().is_cancelled());
+    // One thread runs every task here: the aborted accept task ends while this one yields.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    // One dial only: an accept task that is left over ends at the next connection it takes.
+    let dialed = UnixStream::connect(&running.path).await;
+    assert!(dialed.is_err(), "the listener outlives the dropped serve");
 }

@@ -501,7 +501,7 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "fork-choice",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "fork-choice", "Gloas fork choice"),
     ),
-    // Ordered Engine API transport. Edges to ethswarm-proto and ipc.
+    // Ordered Engine API transport. Edges to ethswarm-proto, ipc, and svc-runtime.
     (
         "cl-engine",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-engine", "Engine API transport"),
@@ -1903,7 +1903,6 @@ mod unit_tests {
             "tracing-subscriber = { workspace = true, features = [\"json\"] }",
             "thiserror = { workspace = true }",
             "rustix = { workspace = true }",
-            "cl-engine = { workspace = true }",
             "ipc = { workspace = true, features = [\"testkit\"] }",
         ] {
             assert!(text.contains(dep), "svc-runtime must use the workspace {dep}");

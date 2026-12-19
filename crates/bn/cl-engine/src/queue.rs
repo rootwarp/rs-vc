@@ -206,6 +206,12 @@ impl Queue {
         Ok(Self::spawn(session, initial_seq))
     }
 
+    /// [`Queue::connect`] for an EL that may not be up yet ([`Session::connect_waiting`]).
+    pub async fn connect_waiting(config: Config, initial_seq: u64) -> Result<Self, StartError> {
+        let session = Session::connect_waiting(config).await?;
+        Ok(Self::spawn(session, initial_seq))
+    }
+
     /// A worker in front of an already connected session.
     #[must_use]
     pub fn spawn(session: Session, initial_seq: u64) -> Self {

@@ -150,7 +150,7 @@ command adds the other arguments. `--network` is required, so the image has no d
   status. Override `HEALTHCHECK` if `http_listen` has another port.
 - **Stopping.** `docker stop` sends SIGKILL after 10 s by default. cl-node gives each service
   `--stop-grace` (30 s), so use a longer `docker stop --time`.
-- **Not runnable yet.** cl-engine, cl-store and cl-sync do not serve, and cl-verify needs
+- **Not runnable yet.** cl-store and cl-sync do not serve, and cl-verify needs
   arguments that `launch` does not pass (see below). Until those are wired, the container exits 1
   at its first service.
 

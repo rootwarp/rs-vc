@@ -2,8 +2,8 @@
 //!
 //! HS256 only: header `{"alg":"HS256","typ":"JWT"}` and an `iat` claim. `none` and every other
 //! `alg` are rejected, including a token whose HMAC would verify under a different `alg`. The
-//! secret is 32 bytes, hex-encoded in the systemd credential `jwtsecret`
-//! (`LoadCredential=jwtsecret:<path>`), and is never logged.
+//! secret is 32 bytes, hex-encoded in the systemd credential `jwt`
+//! (`LoadCredential=jwt:<path>`), and is never logged.
 
 use hmac::{Hmac, KeyInit, Mac};
 use rustix::fd::AsFd;
@@ -20,8 +20,9 @@ use zeroize::Zeroizing;
 pub const CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
 /// Where systemd mounts each system unit's credentials: `/run/credentials/<unit>`.
 pub const CREDENTIALS_ROOT: &str = "/run/credentials";
-/// The credential's name: `LoadCredential=jwtsecret:<path>`.
-pub const CREDENTIAL: &str = "jwtsecret";
+/// The credential's name, as the generated unit loads it: `LoadCredential=jwt:<path>`
+/// (`crates/bn/cl-node/src/units.rs`; `tests/unit.rs` keeps the two the same).
+pub const CREDENTIAL: &str = "jwt";
 /// A 256-bit secret (`authentication.md`).
 pub const SECRET_LEN: usize = 32;
 /// Hex digits of a 256-bit secret.
@@ -149,7 +150,7 @@ pub fn load_from_env(unit: &str) -> Result<JwtSecret, CredentialError> {
     )
 }
 
-/// Loads `<credentials_dir>/jwtsecret` for effective UID `euid` of unit `unit`.
+/// Loads `<credentials_dir>/jwt` for effective UID `euid` of unit `unit`.
 ///
 /// Logs the path and the redacted secret, never the bytes.
 pub fn load(

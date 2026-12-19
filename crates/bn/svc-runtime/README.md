@@ -10,8 +10,16 @@ A deployed binary reads `/etc/ethswarm/<service>.toml` through `Config::load_roo
 file is read only if root owns it and every directory on its path, and the service user can
 write none of them (`owned::read_root_owned`, the walk that `m2a-session` also uses). The
 network is `network` (pinned) or `network_dir` (a devnet's directory). Each of cl-chain,
-cl-discv5 and cl-p2p reads its own table (`[chain]`, `[discv5]`, `[p2p]`) with
-`Config::section`, and a table of another service is refused.
+cl-discv5, cl-p2p, cl-api, cl-store and cl-engine reads its own table (`[chain]`, `[discv5]`,
+`[p2p]`, `[api]`, `[store]`, `[engine]`) with `Config::section`, and a table of another service
+is refused.
+
+## A service with its own accept loop
+
+`run_with` serves a `Services` value through tonic's own accept loop. cl-engine checks each
+peer's UID at the accept and caps its connections, so it has its own loop. It calls
+`run_server` instead: the same socket, `/metrics`, `READY=1`, `STOPPING=1` and drain, around the
+server it gives.
 
 ## Two registries on `/metrics`
 

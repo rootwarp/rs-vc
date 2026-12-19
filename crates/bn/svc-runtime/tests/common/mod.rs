@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ethswarm_proto::engine as pb;
 use ipc::uds::SocketDir;
 use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks, RuntimeError, Services};
@@ -24,6 +25,40 @@ pub const ENGINE_METHODS: [&str; 6] = [
     "/ethswarm.engine.v1.EngineService/ExchangeCapabilities",
     "/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated",
 ];
+
+/// The `ethswarm.engine.v1` stub: contract checks, then `UNIMPLEMENTED`. It is here, not
+/// `cl_engine::EngineStub`, because cl-engine depends on this crate
+/// (`scripts/check-dep-cycles.sh` refuses a dev-dependency back).
+#[derive(Clone)]
+pub struct EngineStub(ipc::Link);
+
+impl EngineStub {
+    fn link(&self) -> &ipc::Link {
+        &self.0
+    }
+}
+
+ipc::stub_service!(EngineStub => pb::engine_service_server::EngineService {
+    unary: [
+        new_payload(pb::NewPayloadRequest) -> pb::NewPayloadResponse,
+        forkchoice_updated(pb::ForkchoiceUpdatedRequest) -> pb::ForkchoiceUpdatedResponse,
+        get_payload(pb::GetPayloadRequest) -> pb::GetPayloadResponse,
+        get_blobs(pb::GetBlobsRequest) -> pb::GetBlobsResponse,
+        exchange_capabilities(pb::ExchangeCapabilitiesRequest) -> pb::ExchangeCapabilitiesResponse,
+    ],
+    unary_envelopes: [],
+    server_stream: [],
+    bidi: [
+        forkchoice_updated_gated(pb::ForkchoiceUpdatedGatedRequest) -> pb::ForkchoiceUpdatedGatedResponse
+            as ForkchoiceUpdatedGatedStream,
+    ],
+});
+
+/// [`EngineStub`], ready for the runtime.
+pub fn engine_stub() -> Services {
+    let stub = EngineStub(ipc::testkit::fixture::v1_link());
+    Services::new().add_service(pb::engine_service_server::EngineServiceServer::new(stub))
+}
 
 pub fn me() -> u32 {
     ipc::peercred::effective_uid()

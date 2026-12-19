@@ -353,3 +353,24 @@ async fn scripts_are_hash_and_method_scoped() {
         "ACCEPTED"
     );
 }
+
+/// An address picked before the EL is up takes no connection until [`MockEl::start_on`] serves
+/// it. A listener on every interface is refused.
+#[tokio::test]
+async fn start_on_serves_a_picked_address_and_only_on_loopback() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    // Linux refuses the connection; macOS does not answer it.
+    let dial = tokio::net::TcpStream::connect(addr);
+    let dialed = tokio::time::timeout(Duration::from_millis(200), dial).await;
+    assert!(!matches!(dialed, Ok(Ok(_))), "{dialed:?}");
+    let el = MockEl::start_on(socket.listen(8).unwrap(), config()).unwrap();
+    assert_eq!(el.addr(), addr);
+    let reply = rpc(&el, "engine_exchangeCapabilities", 1).await;
+    assert!(reply["result"].is_array(), "{reply}");
+
+    let public = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let refused = MockEl::start_on(public, config()).err().unwrap();
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+}

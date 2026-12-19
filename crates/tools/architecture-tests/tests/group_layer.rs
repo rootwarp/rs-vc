@@ -31,14 +31,15 @@
 //! and `crypto-bls` in `common`, and on `p2p-wire`, `engine-api`, `ipc`,
 //! `ethswarm-proto`, and `state-transition` in `bn`. It dev-depends on itself and
 //! on `ipc` for `socket_tempdir`.
-//! `cl-engine` is in `crates/bn`. It depends on `ethswarm-proto` and `ipc` in `bn`.
-//! It dev-depends on `testkit` in `tools` and on itself.
+//! `cl-engine` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`, and
+//! `svc-runtime` in `bn`. It dev-depends on `cl-node`, `ipc`, and `svc-runtime` in
+//! `bn`, on `testkit` in `tools`, and on itself.
 //! `gossip-validation` is in `crates/bn`. It depends on `consensus-types` in
 //! `common` and on `fork-choice` and `state-transition` in `bn`. It dev-depends
 //! on `state-transition` for the testing feature.
 //! `svc-runtime` is in `crates/bn`. It depends on `ethswarm-proto` and `ipc` in
-//! `bn`, and on `network-config` in `common`. It dev-depends on `cl-engine` and
-//! on `ipc` for the testkit feature.
+//! `bn`, and on `network-config` in `common`. It dev-depends on `ipc` for the
+//! testkit feature.
 //! `cl-discv5` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`,
 //! `p2p-wire`, `node-key`, and `svc-runtime` in `bn`, and on `consensus-types`
 //! and `network-config` in `common`. It dev-depends on itself for `test-config`,
@@ -555,6 +556,8 @@ fn cl_engine_depends_on_bn_and_tools_and_not_on_vc() {
     for (to, group, kind) in [
         ("ethswarm-proto", Group::Bn, DepKind::Normal),
         ("ipc", Group::Bn, DepKind::Normal),
+        ("svc-runtime", Group::Bn, DepKind::Normal),
+        ("cl-node", Group::Bn, DepKind::Dev),
         ("testkit", Group::Tools, DepKind::Dev),
     ] {
         assert!(
@@ -650,7 +653,6 @@ fn svc_runtime_depends_on_bn_and_common_and_not_on_vc() {
         ("ethswarm-proto", Group::Bn, DepKind::Normal),
         ("ipc", Group::Bn, DepKind::Normal),
         ("network-config", Group::Common, DepKind::Normal),
-        ("cl-engine", Group::Bn, DepKind::Dev),
         ("ipc", Group::Bn, DepKind::Dev),
     ] {
         assert!(

@@ -83,7 +83,7 @@ fn skewed(secs: i64) -> Arc<Skew> {
     clock
 }
 
-/// `key` loaded as production loads it: an owner-only `jwtsecret` credential file.
+/// `key` loaded as production loads it: an owner-only `jwt` credential file.
 fn secret(key: [u8; 32]) -> JwtSecret {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(jwt::CREDENTIAL);

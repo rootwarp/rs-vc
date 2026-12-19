@@ -15,13 +15,12 @@ use std::time::Duration;
 
 use common::child::{OwnedChild, Stalled, NO_THREAD_STACK};
 use common::*;
-use ethswarm_proto::engine::engine_service_server::EngineServiceServer;
 use prometheus_client::registry::Registry;
 use svc_runtime::telemetry::{
     init_binary_tracing, try_init_tracing, try_init_tracing_with, LogQueueBounds, RuntimeMetrics,
     TracingInitError, EXIT_NO_LOG_WRITER,
 };
-use svc_runtime::{exit_code, Config, RuntimeError, Services};
+use svc_runtime::{exit_code, Config, RuntimeError};
 use tokio::time::Instant;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::Identity;
@@ -143,9 +142,7 @@ fn run_child() {
     let result = runtime.block_on(svc_runtime::run(
         config,
         // Never served: `run` must stop before it binds anything.
-        Services::new().add_service(EngineServiceServer::new(cl_engine::EngineStub::new(
-            ipc::testkit::fixture::v1_link(),
-        ))),
+        engine_stub(),
     ));
     println!("run: {result:?}");
     assert!(

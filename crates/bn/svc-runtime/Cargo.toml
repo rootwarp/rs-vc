@@ -54,7 +54,6 @@ rand = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
-cl-engine = { workspace = true }
 ipc = { workspace = true, features = ["testkit"] }
 # `io-util` is part of the workspace `full` feature set. `test-util` is not.
 tokio = { workspace = true, features = ["test-util"] }

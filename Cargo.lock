@@ -1214,6 +1214,7 @@ version = "0.9.0"
 dependencies = [
  "bytes",
  "cl-engine",
+ "cl-node",
  "data-encoding",
  "ethswarm-proto",
  "hmac 0.13.0",
@@ -1224,8 +1225,10 @@ dependencies = [
  "ipc",
  "prost",
  "rustix",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
+ "svc-runtime",
  "tempfile",
  "testkit",
  "thiserror 2.0.21",
@@ -7398,7 +7401,6 @@ version = "0.9.0"
 dependencies = [
  "axum",
  "bytes",
- "cl-engine",
  "ethswarm-proto",
  "http",
  "http-body-util",

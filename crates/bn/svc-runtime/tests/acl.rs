@@ -1,4 +1,4 @@
-//! The method ACL in front of a real service: cl-engine's stub, served by the runtime.
+//! The method ACL in front of a real service: the `engine.v1` stub, served by the runtime as cl-engine.
 //!
 //! A caller that may reach the socket (it owns the directory, or is in the socket group) but is
 //! not listed for a method gets `PERMISSION_DENIED`; cl-engine takes only cl-chain. The
@@ -71,12 +71,6 @@ async fn forkchoice_updated_gated(
     Ok(())
 }
 
-fn engine_routes() -> svc_runtime::Services {
-    let stub = cl_engine::EngineStub::new(ipc::testkit::fixture::v1_link());
-    svc_runtime::Services::new()
-        .add_service(ethswarm_proto::engine::engine_service_server::EngineServiceServer::new(stub))
-}
-
 const STUB: Code = Code::Unimplemented; // the stub answers every call it is let through with this
 
 #[tokio::test(flavor = "multi_thread")]
@@ -92,7 +86,7 @@ async fn acl_per_method() {
         &engine_toml(&root, gid, me(), &ENGINE_METHODS, only_chain, 5000),
     )
     .unwrap();
-    let mut svc = start(config, engine_routes()).await;
+    let mut svc = start(config, engine_stub()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
     assert_eq!(engine_codes(channel).await, vec![STUB; 6]);
     svc.terminate();
@@ -109,7 +103,7 @@ async fn acl_per_method() {
         &engine_toml(&root, gid, me(), &listed, only_chain, 5000),
     )
     .unwrap();
-    let mut svc = start(config, engine_routes()).await;
+    let mut svc = start(config, engine_stub()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
     assert_eq!(
         engine_codes(channel).await,
@@ -127,7 +121,7 @@ async fn acl_per_method() {
         &engine_toml(&root, gid, not_me(), &ENGINE_METHODS, only_chain, 5000),
     )
     .unwrap();
-    let mut svc = start(config, engine_routes()).await;
+    let mut svc = start(config, engine_stub()).await;
     let channel = ipc::uds::connect(&svc.socket, me()).await.unwrap();
     assert_eq!(engine_codes(channel).await, vec![Code::PermissionDenied; 6]);
     svc.terminate();
@@ -160,7 +154,7 @@ async fn acl_per_method() {
         &format!("cl-api = {}", u.api.0),
     );
     let config = engine_config(tmp.path(), &text).unwrap();
-    let mut svc = start(config, engine_routes()).await;
+    let mut svc = start(config, engine_stub()).await;
     let path = svc.socket.socket_path();
     let chain = connect_as(u.chain, &[u.chain.1, group], path.clone()).unwrap();
     assert_eq!(engine_codes(channel_over(chain).await).await, vec![STUB; 6]);
@@ -199,7 +193,7 @@ async fn acl_method_not_served_refused() {
         registry: prometheus_client::registry::Registry::default(),
         unprefixed: prometheus_client::registry::Registry::default(),
     };
-    let err = svc_runtime::run_with(config, engine_routes(), hooks)
+    let err = svc_runtime::run_with(config, engine_stub(), hooks)
         .await
         .unwrap_err();
     assert!(

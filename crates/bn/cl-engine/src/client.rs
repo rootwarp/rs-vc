@@ -19,6 +19,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -102,6 +103,25 @@ impl Backoff {
         let shift = attempt.min(16);
         let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
         self.initial.saturating_mul(factor).min(self.cap)
+    }
+}
+
+/// Calls `dial` until it succeeds or fails with a final error, with `backoff` between two calls.
+async fn until_final<F>(backoff: Backoff, mut dial: impl FnMut() -> F) -> Result<(), StartError>
+where
+    F: Future<Output = Result<(), StartError>>,
+{
+    let mut failed = 0u32;
+    loop {
+        match dial().await {
+            Err(err) if !err.is_final() => {
+                let delay = backoff.delay(failed);
+                failed = failed.saturating_add(1);
+                tracing::warn!(error = %err, failed, retry_in = ?delay, "execution client not ready");
+                tokio::time::sleep(delay).await;
+            }
+            done => return done,
+        }
     }
 }
 
@@ -318,6 +338,16 @@ pub enum StartError {
     Unavailable,
 }
 
+impl StartError {
+    /// Whether another dial cannot help: the EL answered and refused us, or the URL is wrong.
+    fn is_final(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingCaps(_) | Self::Unauthorized | Self::Endpoint(_)
+        )
+    }
+}
+
 /// Why one engine call failed. No variant carries the secret, the token, or the response body.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
@@ -478,7 +508,36 @@ impl Session {
     /// A missing required method, or a JWT the EL rejects, refuses the start: no later call is
     /// attempted.
     pub async fn connect(config: Config) -> Result<Self, StartError> {
-        let session = Self {
+        let session = Self::unconnected(config);
+        session.first_connection().await?;
+        Ok(session)
+    }
+
+    /// [`Session::connect`] for an EL that may not be up yet: it dials until the EL answers the
+    /// capability exchange, with [`Config::backoff`] between two dials and no limit on their
+    /// number ([`Config::max_reconnect_attempts`] is for [`Session::reconnect`]). Drop the future
+    /// to stop.
+    ///
+    /// # Errors
+    ///
+    /// What waiting does not fix: a JWT the EL rejects ([`StartError::Unauthorized`]) and a
+    /// missing required method ([`StartError::MissingCaps`]).
+    pub async fn connect_waiting(config: Config) -> Result<Self, StartError> {
+        let session = Self::unconnected(config);
+        until_final(session.inner.backoff, || session.first_connection()).await?;
+        Ok(session)
+    }
+
+    /// Dials for generation 1, checks the capabilities, and installs the connection.
+    async fn first_connection(&self) -> Result<(), StartError> {
+        let (sender, listed) = self.dial_and_check(1).await?;
+        self.install(1, sender, listed);
+        self.answered(1);
+        Ok(())
+    }
+
+    fn unconnected(config: Config) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 endpoint: config.endpoint,
                 secret: config.secret,
@@ -503,11 +562,7 @@ impl Session {
                 #[cfg(test)]
                 answer_gate: Mutex::new(None),
             }),
-        };
-        let (sender, listed) = session.dial_and_check(1).await?;
-        session.install(1, sender, listed);
-        session.answered(1);
-        Ok(session)
+        }
     }
 
     /// JSON-RPC `method` with `params`. Waiting for the connection to take the request is
@@ -639,13 +694,7 @@ impl Session {
                     }
                     return Ok(());
                 }
-                Err(
-                    err @ (StartError::MissingCaps(_)
-                    | StartError::Unauthorized
-                    | StartError::Endpoint(_)),
-                ) => {
-                    return Err(err);
-                }
+                Err(err) if err.is_final() => return Err(err),
                 Err(_) => continue,
             }
         }
@@ -1284,5 +1333,28 @@ mod tests {
         assert_eq!(backoff.delay(2), Duration::from_millis(40));
         assert_eq!(backoff.delay(3), Duration::from_millis(50));
         assert_eq!(backoff.delay(20), Duration::from_millis(50));
+    }
+
+    /// The waits between dials are exactly the backoff's: they double, then stay at the cap. No
+    /// I/O here, so the paused clock moves only by those waits.
+    #[tokio::test(start_paused = true)]
+    async fn the_waits_between_dials_double_and_stop_at_the_cap() {
+        let backoff = Backoff {
+            initial: Duration::from_millis(40),
+            cap: Duration::from_millis(80),
+        };
+        let mut dials = Vec::new();
+        until_final(backoff, || {
+            dials.push(Instant::now());
+            let up = dials.len() == 6;
+            async move { up.then_some(()).ok_or(StartError::Transport) }
+        })
+        .await
+        .unwrap();
+        let waits: Vec<u128> = dials
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_millis())
+            .collect();
+        assert_eq!(waits, [40, 80, 80, 80, 80]);
     }
 }

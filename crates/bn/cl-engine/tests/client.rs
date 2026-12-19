@@ -341,3 +341,64 @@ async fn a_method_the_el_did_not_list_is_refused_before_it_is_sent() {
         "{methods}"
     );
 }
+
+/// An EL that closes its first three connections unanswered, then answers. The config's backoff
+/// is waited out between two dials; `client.rs` tests its exact steps on a paused clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_waiting_retries_until_the_el_answers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Longer than the default's first wait, so that the default does not pass for it.
+    let wait = Duration::from_millis(300);
+    let backoff = Backoff {
+        initial: wait,
+        cap: wait,
+    };
+    let config = Config::new(
+        EngineEndpoint::parse(&url, false).unwrap(),
+        test_secret(SECRET),
+    )
+    .backoff(backoff);
+    let session = tokio::spawn(Session::connect_waiting(config));
+    let mut dials = Vec::new();
+    for _ in 0..4 {
+        let (stream, _) = listener.accept().await.unwrap();
+        dials.push(std::time::Instant::now());
+        drop(stream);
+    }
+    let gaps: Vec<Duration> = dials.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    // A dial fails only after its connection was closed, and that is after its time was taken.
+    assert!(gaps.iter().all(|gap| *gap >= wait), "{gaps:?}");
+    let mock = MockEl::start_on(listener, &SECRET, required_methods());
+    let session = tokio::time::timeout(Duration::from_secs(30), session)
+        .await
+        .expect("connected once the EL answers")
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.generation(), 1);
+    assert!(session.is_connected());
+    assert!(!session.el_offline());
+    assert_eq!(mock.capability_calls(), 1);
+}
+
+/// What waiting does not fix ends the wait: a JWT the EL rejects, and a missing method.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_waiting_gives_up_on_a_rejected_jwt_and_a_missing_method() {
+    let within = Duration::from_secs(30);
+    let mock = MockEl::start(&SECRET, required_methods()).await;
+    let wrong = config(&mock.url(), test_secret([0x22; 32]));
+    let err = tokio::time::timeout(within, Session::connect_waiting(wrong))
+        .await
+        .expect("no retry")
+        .unwrap_err();
+    assert!(matches!(err, StartError::Unauthorized), "{err}");
+
+    let mock = MockEl::start(&SECRET, vec![NEW_PAYLOAD_V5.into()]).await;
+    let config = config(&mock.url(), test_secret(SECRET));
+    let err = tokio::time::timeout(within, Session::connect_waiting(config))
+        .await
+        .expect("no retry")
+        .unwrap_err();
+    assert!(matches!(err, StartError::MissingCaps(_)), "{err}");
+    assert_eq!(mock.capability_calls(), 1);
+}

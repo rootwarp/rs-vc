@@ -58,9 +58,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use svc_runtime::telemetry::{RuntimeMetrics, TraceLayer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, Sleep};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::{Connected, UdsConnectInfo};
@@ -644,21 +646,47 @@ pub async fn serve(
     limits: Limits,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), tonic::transport::Error> {
+    serve_counted(
+        listener,
+        server,
+        limits,
+        &RuntimeMetrics::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve`] with svc-runtime's telemetry around it, as the process runs it
+/// ([`crate::service`]): an `rpc` span with a trace id for each call, and the calls, those in
+/// flight and the method ACL's refusals counted into `metrics`.
+pub async fn serve_counted(
+    listener: UnixListener,
+    server: EngineServer,
+    limits: Limits,
+    metrics: &RuntimeMetrics,
+    shutdown: impl Future<Output = ()> + Send,
+) -> Result<(), tonic::transport::Error> {
     let (tx, rx) = mpsc::channel(1);
-    let accept = tokio::spawn(accept(listener, Arc::clone(&server.callers), limits, tx));
+    // A `JoinSet` aborts its task when it drops, so the listener closes also when the caller drops
+    // this future (svc-runtime at the drain deadline).
+    let mut accepting = JoinSet::new();
+    accepting.spawn(accept(listener, Arc::clone(&server.callers), limits, tx));
     let acl = Arc::clone(&server.acl);
+    let denied = metrics.acl_denied.clone();
     // No `Server::timeout`: it is one deadline for every method. `DeadlineLayer` gives each
     // method its own.
-    let result = tonic::transport::Server::builder()
+    tonic::transport::Server::builder()
         .max_concurrent_streams(limits.max_requests_per_connection)
         .concurrency_limit_per_connection(limits.max_requests_per_connection as usize)
+        .layer(TraceLayer)
+        .layer(metrics.layer())
         .layer(DeadlineLayer(limits))
-        .layer(AclLayer::new(acl))
+        .layer(AclLayer::new(acl).on_denied(move |_| {
+            denied.inc();
+        }))
         .add_routes(server.routes(&limits))
         .serve_with_incoming_shutdown(ReceiverStream::new(rx), shutdown)
-        .await;
-    accept.abort();
-    result
+        .await
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;

@@ -4,8 +4,7 @@
 units, or as its child processes in a container. rvc and rvc-signer are opt-in. Their units and
 the reasons for them are in `crates/bn/cl-node/README.md`.
 
-Today this does not bring a whole node up: the cl-engine, cl-store and cl-sync binaries do not
-serve yet, and `cl-node` passes the eight services no configuration ("Deferred" in that README).
+Today this does not bring a whole node up: the cl-store and cl-sync binaries do not serve yet, and `cl-node` passes the eight services no configuration ("Deferred" in that README).
 
 ## Ports
 
@@ -82,6 +81,28 @@ validators_config = "/etc/rvc/validators.toml"
 [signer]
 network = "mainnet"
 keystore_dir = "/var/lib/rvc-signer/keystores"
+```
+
+`/etc/ethswarm/cl-engine.toml` names the execution client. The GID and the UID are those of
+`ethswarm-engine` and `ethswarm-chain` on this host. `crates/bn/cl-engine/README.md` has the
+limits and the exit codes:
+
+```toml
+network = "mainnet"
+metrics_port = 9104
+
+[socket]
+group = 989
+
+[callers]
+cl-chain = 990
+
+[methods]
+"/ethswarm.engine.v1.EngineService/NewPayload" = ["cl-chain"]
+"/ethswarm.engine.v1.EngineService/ForkchoiceUpdatedGated" = ["cl-chain"]
+
+[engine]
+url = "http://127.0.0.1:8551"
 ```
 
 Both slashing databases must exist. If the keys signed before, import their history. Only if they

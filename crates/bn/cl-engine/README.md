@@ -6,7 +6,43 @@ are forwarded as the JSON-RPC `params`, and a result is copied back into the pro
 
 `EngineStub` (`src/lib.rs`) is what `tests/contract.rs` drives (contract checks, then
 `UNIMPLEMENTED`). `src/server.rs` is the `engine.v1` Unix-socket server in front of the
-queue (below). The binary does not serve yet.
+queue (below). `src/service.rs` is the process around it.
+
+## The process
+
+`ethswarm-engine.service` runs `cl-engine` without an argument. It loads the JWT secret from its
+credential and its config from `/etc/ethswarm/cl-engine.toml`. The module docs of
+`src/service.rs` have a complete config file.
+
+| `[engine]` key | default | range |
+| --- | --- | --- |
+| `url` | none, required | plain `http://`, a loopback address |
+| `allow_non_loopback` | `false` | `true` allows another host, or a host name |
+| `max_connections` | 4 | 2 to 64 |
+| `max_requests_per_connection` | 16 | 1 to 256 |
+| `request_timeout_ms` | 10000 | 8500 to 60000 |
+| `forkchoice_updated_timeout_ms` | 12000 | 8500 to 60000 |
+| `idle_timeout_ms` | 30000 | above both request timeouts, to 600000 |
+| `first_request_timeout_ms` | 10000 | 1 to 60000 |
+
+An unknown key is refused. `[methods]` must give cl-chain `NewPayload` and
+`ForkchoiceUpdatedGated`, the two methods it calls.
+
+The process dials the execution client until it answers the capability exchange. The wait between
+two dials starts at 200 ms and doubles up to 5 s. Only then does it bind the socket and
+`/metrics` and send `READY=1`. During that wait there is no socket and no `/metrics`. systemd ends
+a wait longer than `TimeoutStartSec=` and starts the unit again. At SIGTERM the socket goes away
+and the calls in flight get `drain_timeout_ms`.
+
+| exit code | why |
+| --- | --- |
+| 0 | a clean stop, also one before `READY=1` |
+| 1 | a refused credential; the execution client rejects the JWT or lacks a required method; the socket does not bind |
+| 2 | a refused config |
+| 64 | an argument |
+| 70 | a fault of the run, such as a drain past its deadline |
+| 71 | no log writer (svc-runtime) |
+
 
 ## JWT
 
@@ -16,7 +52,7 @@ under a different `alg`, and a header with two `alg` keys. `iat` outside ±60 s 
 (`authentication.md`). Tokens we produce use `iat` = now.
 
 The secret is 32 bytes, hex-encoded (optional `0x`, optional trailing newline) in the systemd
-credential `jwtsecret` (`LoadCredential=jwtsecret:<path>`, `$CREDENTIALS_DIRECTORY/jwtsecret`).
+credential `jwt` (`LoadCredential=jwt:<path>`, `$CREDENTIALS_DIRECTORY/jwt`).
 The file is opened with `O_NOFOLLOW` and checked on the open file descriptor. An owned file
 must be mode `0600` or `0400` (nothing looser than `0600`) with no ACL. A root-owned file is
 accepted only with systemd's read ACL, from this unit's read-only credentials mount, the same
@@ -124,4 +160,5 @@ stalled and trickling writers, malformed getBlobs/getPayload requests, the conne
 forkchoiceUpdated's own request deadline next to the shared one.
 
 Tests use the hyper mock in `tests/common`, bound to `127.0.0.1:0`. Nothing is dialed that the
-test did not start.
+test did not start. `tests/process.rs` runs the process itself against `testkit`'s mock EL, and
+`tests/unit.rs` compares the credential name with the unit that cl-node generates.

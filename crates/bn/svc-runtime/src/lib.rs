@@ -35,5 +35,5 @@ pub mod services;
 pub mod telemetry;
 
 pub use config::Config;
-pub use lifecycle::{exit_code, run, run_with, Hooks, RuntimeError};
+pub use lifecycle::{exit_code, run, run_server, run_with, Hooks, RuntimeError, Served};
 pub use services::Services;

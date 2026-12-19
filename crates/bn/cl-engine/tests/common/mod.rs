@@ -65,6 +65,11 @@ impl MockEl {
         Self::serve(listener, secret, methods)
     }
 
+    /// [`MockEl::start`] on a listener the test already used.
+    pub fn start_on(listener: TcpListener, secret: &[u8; 32], methods: Vec<String>) -> Self {
+        Self::serve(listener, secret, methods)
+    }
+
     fn serve(listener: TcpListener, secret: &[u8; 32], methods: Vec<String>) -> Self {
         let addr = listener.local_addr().unwrap();
         let (release, hold) = watch::channel(false);
