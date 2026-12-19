@@ -1,4 +1,9 @@
-//! Custody-column backfill, behind block backfill.
+//! Backfill: the history below the anchor.
+//!
+//! [`blocks`] fills the blocks. The rest of this module fills the custody columns of blocks that are
+//! imported already.
+//!
+//! # Custody columns
 //!
 //! [`Job`] has the checkpoint, the custody indexes, and the blocks already imported. Planning
 //! turns that into `DataColumnSidecarsByRange` batches. No batch holds sidecar bytes. [`run`]
@@ -13,9 +18,13 @@
 //! No binary calls this. cl-chain's `ImportBatch` still refuses `data_columns` and `backfill`
 //! (`no import of data columns yet`). The caller that accepts the batch is the test's chain.
 
+pub mod blocks;
 mod column;
 mod plan;
 mod rpc;
+mod walk;
+
+pub use blocks::Backfill;
 
 use column::Bad;
 use consensus_types::caps::NetworkCaps;

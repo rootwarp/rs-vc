@@ -65,7 +65,7 @@ pub enum DownloadError {
     ReceiverGone,
 }
 
-type Answer = Result<Blocks, AnswerError>;
+pub(crate) type Answer = Result<Blocks, AnswerError>;
 
 /// One open request.
 struct Call<'a> {
@@ -191,12 +191,7 @@ where
                     request_id,
                     start_slot,
                     count,
-                    answer: Box::pin(async move {
-                        tokio::select! {
-                            answer = p2p.blocks_by_range(&peer, &batch, share) => answer,
-                            () = clock.sleep(ANSWER_TIMEOUT) => Err(late().into()),
-                        }
-                    }),
+                    answer: Box::pin(request(p2p, clock, peer, batch, share)),
                 });
             }
         }
@@ -257,64 +252,76 @@ fn on_answer<E: EthSpec>(
     if !scheduler.is_open(request_id) {
         return Ok(Vec::new());
     }
-    match answer {
-        Ok(got) => match examine::<E>(link, start_slot, count, None, &got) {
-            Ok(checked) => {
-                arrivals.insert(
-                    start_slot,
-                    Arrival {
-                        blocks: got,
-                        checked,
-                    },
-                );
-                scheduler.downloaded(request_id);
+    match judge::<E>(link, start_slot, count, answer)? {
+        Verdict::Good(blocks, checked) => {
+            arrivals.insert(start_slot, Arrival { blocks, checked });
+            scheduler.downloaded(request_id);
+            Ok(Vec::new())
+        }
+        Verdict::TooLarge => {
+            tracing::info!(
+                start_slot,
+                "range sync: an answer is too large, the batch is cut"
+            );
+            if scheduler.cut(request_id) {
                 Ok(Vec::new())
-            }
-            Err(CheckError::Fault(fault)) => Ok(punish(scheduler, request_id, Some(fault))),
-            Err(CheckError::NotABlock) => {
-                tracing::warn!(start_slot, "range sync: an answer is not a block");
+            } else {
                 Ok(note_fail(scheduler, request_id))
             }
-        },
-        Err(AnswerError::TooLarge { got, overflow }) => {
-            match examine_overflow::<E>(link, start_slot, count, &got, &overflow) {
-                Ok(()) => {
-                    tracing::info!(
-                        start_slot,
-                        "range sync: an answer is too large, the batch is cut"
-                    );
-                    if scheduler.cut(request_id) {
-                        Ok(Vec::new())
-                    } else {
-                        Ok(note_fail(scheduler, request_id))
-                    }
-                }
-                Err(CheckError::Fault(fault)) => Ok(punish(scheduler, request_id, Some(fault))),
-                Err(CheckError::NotABlock) => {
-                    tracing::warn!(start_slot, "range sync: an answer is not a block");
-                    Ok(note_fail(scheduler, request_id))
-                }
-            }
         }
-        Err(AnswerError::Excess) => Ok(punish(scheduler, request_id, Some(RangeFault::Excess))),
-        Err(AnswerError::Bad(why)) if is_ours(&why) => Err(DownloadError::P2p(why)),
-        Err(AnswerError::Bad(why)) if why.code() == ErrorCode::ForkDigestMismatch => Ok(punish(
-            scheduler,
-            request_id,
-            Some(RangeFault::WrongContext),
-        )),
-        // cl-p2p does not score an INVALID range answer. One report from here.
-        Err(AnswerError::Bad(why)) if why.code() == ErrorCode::Invalid => {
-            Ok(punish(scheduler, request_id, Some(RangeFault::Invalid)))
-        }
-        Err(AnswerError::Bad(why)) => {
-            if scheduler.serving(request_id).is_some() {
-                let peer = scheduler.serving(request_id).cloned();
-                tracing::warn!(?peer, start_slot, %why, "range sync: a request failed");
-            }
+        Verdict::Fault(fault) => Ok(punish(scheduler, request_id, Some(fault))),
+        Verdict::Failed(why) => {
+            let peer = scheduler.serving(request_id);
+            tracing::warn!(?peer, start_slot, %why, "range sync: a request failed");
             Ok(note_fail(scheduler, request_id))
         }
     }
+}
+
+/// What an answer is worth. The parent of its first block is not checked here.
+pub(crate) enum Verdict {
+    /// Blocks in slot order, each the parent of the next.
+    Good(Blocks, Vec<Checked>),
+    /// The blocks are good as far as they came, and they are too many bytes for us.
+    TooLarge,
+    /// The peer is at fault.
+    Fault(RangeFault),
+    /// There is no answer to use, and no proof against the peer.
+    Failed(String),
+}
+
+/// Checks the answer to a request for `count` slots from `start_slot`.
+///
+/// # Errors
+///
+/// cl-p2p and cl-sync do not have the same contract.
+pub(crate) fn judge<E: EthSpec>(
+    link: &Link,
+    start_slot: Slot,
+    count: u64,
+    answer: Answer,
+) -> Result<Verdict, DownloadError> {
+    let checked = match answer {
+        Ok(got) => {
+            examine::<E>(link, start_slot, count, None, &got).map(|ok| Verdict::Good(got, ok))
+        }
+        Err(AnswerError::TooLarge { got, overflow }) => {
+            examine_overflow::<E>(link, start_slot, count, &got, &overflow)
+                .map(|()| Verdict::TooLarge)
+        }
+        Err(AnswerError::Excess) => Err(CheckError::Fault(RangeFault::Excess)),
+        Err(AnswerError::Bad(why)) if is_ours(&why) => return Err(DownloadError::P2p(why)),
+        Err(AnswerError::Bad(why)) => match why.code() {
+            ErrorCode::ForkDigestMismatch => Err(CheckError::Fault(RangeFault::WrongContext)),
+            // cl-p2p does not score an INVALID range answer. One report from here.
+            ErrorCode::Invalid => Err(CheckError::Fault(RangeFault::Invalid)),
+            _ => Ok(Verdict::Failed(why.to_string())),
+        },
+    };
+    Ok(checked.unwrap_or_else(|why| match why {
+        CheckError::Fault(fault) => Verdict::Fault(fault),
+        CheckError::NotABlock => Verdict::Failed("an answer is not a block".into()),
+    }))
 }
 
 fn examine<E: EthSpec>(
@@ -388,14 +395,7 @@ where
 {
     for act in acts {
         match act {
-            Act::Report(peer, fault) => {
-                if let Err(why) = p2p.report_peer(&peer, fault).await {
-                    if is_ours(&why) {
-                        return Err(DownloadError::P2p(why));
-                    }
-                    tracing::warn!(%why, %peer, "range sync: the peer report was not accepted");
-                }
-            }
+            Act::Report(peer, fault) => report(p2p, &peer, fault).await?,
             Act::Pause(slot) => {
                 tracing::error!(
                     slot,
@@ -406,6 +406,50 @@ where
         }
     }
     Ok(())
+}
+
+/// Reports `fault` of `peer` to cl-p2p. A report that cl-p2p does not take changes nothing here.
+pub(crate) async fn report<T>(
+    p2p: &P2p<T>,
+    peer: &PeerId,
+    fault: RangeFault,
+) -> Result<(), DownloadError>
+where
+    T: GrpcService<tonic::body::Body> + Clone + Send + Sync,
+    T::Future: Send,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    if let Err(why) = p2p.report_peer(peer, fault).await {
+        if is_ours(&why) {
+            return Err(DownloadError::P2p(why));
+        }
+        tracing::warn!(%why, %peer, "the peer report was not accepted");
+    }
+    Ok(())
+}
+
+/// The answer of `peer`, or [`ANSWER_TIMEOUT`].
+pub(crate) async fn request<T, C>(
+    p2p: &P2p<T>,
+    clock: &C,
+    peer: PeerId,
+    batch: Batch,
+    share: Blocks,
+) -> Answer
+where
+    T: GrpcService<tonic::body::Body> + Clone + Send + Sync,
+    T::Future: Send,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+    C: Clock + Sync,
+{
+    tokio::select! {
+        answer = p2p.blocks_by_range(&peer, &batch, share) => answer,
+        () = clock.sleep(ANSWER_TIMEOUT) => Err(late().into()),
+    }
 }
 
 struct Pipe<'a> {

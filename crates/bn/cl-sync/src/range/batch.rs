@@ -72,15 +72,47 @@ impl Batch {
         let epoch = slots_per_epoch.clamp(1, MAX_REQUEST_BLOCKS_DENEB);
         let edge = MAX_REQUEST_BLOCKS_DENEB / epoch * epoch;
         let last = (start_slot - start_slot % edge).saturating_add(edge - 1);
-        Some(Self {
+        Some(Self::pending(start_slot, last.min(target)))
+    }
+
+    /// The batch that ends just before slot `before`, or `None` if `lowest` is `before` or later. This is
+    /// [`after`](Self::after) in reverse: it begins at the edge before, or at `lowest`.
+    pub(crate) fn before(before: Slot, lowest: Slot, slots_per_epoch: u64) -> Option<Self> {
+        let last = before.checked_sub(1).filter(|last| *last >= lowest)?;
+        let epoch = slots_per_epoch.clamp(1, MAX_REQUEST_BLOCKS_DENEB);
+        let edge = MAX_REQUEST_BLOCKS_DENEB / epoch * epoch;
+        Some(Self::pending((last - last % edge).max(lowest), last))
+    }
+
+    /// The slots before `end`, held as an answer of the same peer. `None` if there is none.
+    pub(crate) fn until(&self, end: Slot) -> Option<Self> {
+        let last = end.checked_sub(1).filter(|last| *last >= self.start_slot)?;
+        let mut rest = Self::pending(self.start_slot, last.min(self.last_slot()));
+        rest.state = self.state.clone();
+        Some(rest)
+    }
+
+    /// Leaves out the slots before `lowest`. `false` if no slot is left, and then nothing changes.
+    pub(crate) fn raise(&mut self, lowest: Slot) -> bool {
+        let last = self.last_slot();
+        if lowest > last {
+            return false;
+        }
+        self.start_slot = self.start_slot.max(lowest);
+        self.count = last - self.start_slot + 1;
+        true
+    }
+
+    fn pending(start_slot: Slot, last: Slot) -> Self {
+        Self {
             start_slot,
-            count: last.min(target) - start_slot + 1,
+            count: last - start_slot + 1,
             state: BatchState::Pending,
             failures: Vec::new(),
             excluded: Vec::new(),
             ambiguous: 0,
             may_repeat: false,
-        })
+        }
     }
 
     /// The first slot.
@@ -139,7 +171,7 @@ impl Batch {
     }
 
     /// The peer of the open request.
-    pub(super) fn asked(&self) -> Option<&PeerId> {
+    pub(crate) fn asked(&self) -> Option<&PeerId> {
         match &self.state {
             BatchState::InFlight { peer, .. } => Some(peer),
             _ => None,
@@ -147,18 +179,18 @@ impl Batch {
     }
 
     /// The peer that has the request, or that sent the answer still held.
-    pub(super) fn serving_peer(&self) -> Option<&PeerId> {
+    pub(crate) fn serving_peer(&self) -> Option<&PeerId> {
         match &self.state {
             BatchState::InFlight { peer, .. } | BatchState::Downloaded { peer, .. } => Some(peer),
             _ => None,
         }
     }
 
-    pub(super) fn ask(&mut self, peer: PeerId, request_id: u64) {
+    pub(crate) fn ask(&mut self, peer: PeerId, request_id: u64) {
         self.state = BatchState::InFlight { peer, request_id };
     }
 
-    pub(super) fn downloaded(&mut self) {
+    pub(crate) fn downloaded(&mut self) {
         if let BatchState::InFlight { peer, request_id } = &self.state {
             self.state = BatchState::Downloaded {
                 peer: peer.clone(),
@@ -178,7 +210,7 @@ impl Batch {
     }
 
     /// No peer has it now. This alone is no failure. At [`MAX_ATTEMPTS`] the batch pauses.
-    pub(super) fn give_back(&mut self) {
+    pub(crate) fn give_back(&mut self) {
         let attempts = self.attempts();
         self.state = if attempts >= MAX_ATTEMPTS {
             BatchState::Paused { attempts }
@@ -203,7 +235,7 @@ impl Batch {
 
     /// Cuts it in half. The second half is returned, and it has the odd slot. No peer has one of them, and
     /// this is no failure. `None` if it has one slot.
-    pub(super) fn cut(&mut self) -> Option<Self> {
+    pub(crate) fn cut(&mut self) -> Option<Self> {
         let count = self.count / 2;
         if count == 0 {
             return None;

@@ -38,15 +38,21 @@ pub fn set_test_budget(range: usize, answer: usize, payload: usize) {
 /// - 384 MiB: this budget.
 /// - 60 MiB: for each of the 2 open answers, one message of 10 MiB in the buffer of gRPC, which can have
 ///   twice that size while it grows, and the block that is decoded from it and not kept yet.
-/// - 580 MiB are left for the rest of the process.
+/// - 128 MiB: the blocks of backfill ([`BACKFILL_BYTES`]). It asks for none while range sync runs, and
+///   what its receiver has can stay.
+/// - 452 MiB are left for the rest of the process.
 pub const RANGE_BYTES: usize = 384 << 20;
+
+/// The SSZ bytes of all blocks that block backfill holds, at most \[est\]: the answer that is on its way,
+/// and one that the receiver has.
+pub const BACKFILL_BYTES: usize = 2 * ANSWER_BYTES;
 
 /// The largest share of one answer \[est\]: 128 blocks of 512 KiB, or 6 of the largest size.
 pub const ANSWER_BYTES: usize = 64 << 20;
 
 /// What is free of [`RANGE_BYTES`].
 #[derive(Debug)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     permits: Arc<Semaphore>,
     answer: usize,
     payload: usize,
@@ -62,9 +68,18 @@ impl Budget {
         }
     }
 
+    /// The budget of block backfill: [`BACKFILL_BYTES`].
+    pub(crate) fn backfill() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(BACKFILL_BYTES)),
+            answer: ANSWER_BYTES,
+            payload: MAX_PAYLOAD_SIZE,
+        }
+    }
+
     /// The share of a request for `batch`, which is the first one or not. `Err` is how many bytes must
     /// be free for it.
-    pub(super) fn reserve(&self, batch: &Batch, first: bool) -> Result<Blocks, usize> {
+    pub(crate) fn reserve(&self, batch: &Batch, first: bool) -> Result<Blocks, usize> {
         let slots = usize::try_from(batch.count()).unwrap_or(usize::MAX);
         let share = slots.saturating_mul(self.payload).min(self.answer);
         let need = if first { share } else { share + self.answer };
@@ -80,7 +95,7 @@ impl Budget {
     }
 
     /// Waits until `bytes` are free.
-    pub(super) async fn free(&self, bytes: usize) {
+    pub(crate) async fn free(&self, bytes: usize) {
         let _ = self.permits.acquire_many(bytes as u32).await;
     }
 }

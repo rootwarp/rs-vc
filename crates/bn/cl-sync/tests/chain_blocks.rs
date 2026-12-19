@@ -46,6 +46,11 @@ impl Chain {
     pub fn at(&mut self, slot: u64, parent: Root) -> (Envelope, Root) {
         build(slot, parent, false)
     }
+    /// [`at`](Self::at), with a block of about the largest size.
+    #[allow(dead_code)]
+    pub fn fat(slot: u64, parent: Root) -> (Envelope, Root) {
+        build(slot, parent, true)
+    }
     pub fn parent(&self, slot: u64) -> Root {
         self.roots
             .get(&(slot - 1))

@@ -54,10 +54,10 @@ pub enum CheckError {
     NotABlock,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Checked {
-    pub(super) slot: Slot,
-    pub(super) parent: Root,
-    pub(super) root: Root,
+pub(crate) struct Checked {
+    pub(crate) slot: Slot,
+    pub(crate) parent: Root,
+    pub(crate) root: Root,
 }
 pub(super) fn check_blocks<E, F>(
     schedule: &ForkSchedule,

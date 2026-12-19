@@ -42,7 +42,7 @@ use tonic::{Request, Response, Status};
 /// The first slot of the range: an edge of the batches, in Gloas.
 const START: u64 = 353_024 * SLOTS_PER_EPOCH;
 
-/// `range_validate.rs` includes this file. That copy of these tests returns at once.
+/// `range_validate.rs` and `backfill.rs` include this file. That copy of these tests returns at once.
 fn scheduler_host() -> bool {
     env!("CARGO_CRATE_NAME") == "range_scheduler"
 }

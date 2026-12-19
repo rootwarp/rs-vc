@@ -13,8 +13,8 @@
 //!
 //! [`range`] downloads the blocks after the anchor from the peers of cl-p2p. No binary calls it yet.
 //!
-//! [`backfill`] downloads the custody columns of slots whose blocks are already imported.
-//! No binary calls it yet.
+//! [`backfill`] downloads the blocks below the anchor, and the custody columns of slots whose blocks
+//! are already imported. No binary calls it yet.
 
 use ethswarm_proto::sync as pb;
 use ipc::Link;

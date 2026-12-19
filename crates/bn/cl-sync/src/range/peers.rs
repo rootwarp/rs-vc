@@ -60,7 +60,7 @@ impl PeerStatus {
 pub struct PeerView(BTreeMap<PeerId, PeerStatus>);
 
 impl PeerView {
-    pub(super) fn into_peers(self) -> BTreeMap<PeerId, PeerStatus> {
+    pub(crate) fn into_peers(self) -> BTreeMap<PeerId, PeerStatus> {
         self.0
     }
 }

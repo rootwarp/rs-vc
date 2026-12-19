@@ -21,7 +21,7 @@ pub use super::validate::{DISCONNECT_DELTA, PENALTY_DELTA};
 
 /// Why a request gave no blocks.
 #[derive(Debug)]
-pub(super) enum AnswerError {
+pub(crate) enum AnswerError {
     /// The answer is bad, or there is none.
     Bad(ContractError),
     /// The blocks that fit, and the one that did not. The caller checks both before it cuts.
@@ -87,7 +87,7 @@ where
     /// The error of the call or of a chunk, an envelope that the link drops, a block over
     /// `MAX_PAYLOAD_SIZE`, more than [`count`](Batch::count) blocks, or more bytes than the share.
     /// Nothing of such an answer is kept.
-    pub(super) async fn blocks_by_range(
+    pub(crate) async fn blocks_by_range(
         &self,
         peer: &PeerId,
         batch: &Batch,
@@ -149,7 +149,7 @@ where
     /// # Errors
     ///
     /// The error of the call.
-    pub(super) async fn report_peer(
+    pub(crate) async fn report_peer(
         &self,
         peer: &PeerId,
         fault: RangeFault,
