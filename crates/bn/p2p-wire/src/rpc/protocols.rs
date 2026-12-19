@@ -23,8 +23,8 @@
 use crate::rpc::messages::{
     BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request,
     DataColumnsByRangeV1Request, DataColumnsByRootIdentifier, DataColumnsByRootV1Request,
-    EnvelopeSsz, EnvelopesByRangeV1Request, ErrorMessage, Goodbye, MetaDataV3, Ping, StatusV2,
-    MAX_ERROR_MESSAGE_LEN,
+    EnvelopeSsz, EnvelopesByRangeV1Request, EnvelopesByRootV1Request, ErrorMessage, Goodbye,
+    MetaDataV3, Ping, StatusV2, MAX_ERROR_MESSAGE_LEN,
 };
 use consensus_types::caps::{self, NetworkCaps, ObjectKind};
 use consensus_types::{forked, EthSpec, ForkName};
@@ -76,6 +76,11 @@ const COLUMNS_BY_ROOT_REQUEST: SszBounds = SszBounds {
 /// bound, refused at the length prefix (`1: InvalidRequest`).
 const BLOCKS_BY_ROOT_REQUEST: SszBounds =
     SszBounds { min: 0, max: MAX_REQUEST_BLOCKS_DENEB as usize * 32 };
+
+/// The SSZ length of an `ExecutionPayloadEnvelopesByRoot` v1 request: 32 bytes per root, at most
+/// `MAX_REQUEST_PAYLOADS` roots. One more root is past the bound (`1: InvalidRequest`).
+const ENVELOPES_BY_ROOT_REQUEST: SszBounds =
+    SszBounds { min: 0, max: MAX_REQUEST_PAYLOADS as usize * 32 };
 
 /// The shortest `SignedBeaconBlock` of either fork, as a lower bound: the fixed parts of
 /// `SignedBeaconBlock` (the `message` offset and the 96-byte signature) and of `BeaconBlock`
@@ -151,11 +156,13 @@ pub enum Protocol {
     BlocksByRootV2,
     /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas).
     EnvelopesByRangeV1,
+    /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy` (Gloas).
+    EnvelopesByRootV1,
 }
 
 impl Protocol {
     /// Every protocol. New ones go at the end: fuzz seeds select a protocol by its index here.
-    pub const ALL: [Protocol; 10] = [
+    pub const ALL: [Protocol; 11] = [
         Protocol::StatusV2,
         Protocol::MetaDataV3,
         Protocol::PingV1,
@@ -166,6 +173,7 @@ impl Protocol {
         Protocol::BlocksByHeadV1,
         Protocol::BlocksByRootV2,
         Protocol::EnvelopesByRangeV1,
+        Protocol::EnvelopesByRootV1,
     ];
 
     /// The multistream protocol ID.
@@ -189,6 +197,9 @@ impl Protocol {
             Protocol::EnvelopesByRangeV1 => {
                 "/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy"
             }
+            Protocol::EnvelopesByRootV1 => {
+                "/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy"
+            }
         }
     }
 
@@ -205,9 +216,9 @@ impl Protocol {
         matches!(self, Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1)
     }
 
-    /// Whether this is the payload envelope protocol.
+    /// Whether this is one of the two payload envelope protocols.
     pub const fn is_envelopes(self) -> bool {
-        matches!(self, Protocol::EnvelopesByRangeV1)
+        matches!(self, Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1)
     }
 
     /// Whether a success chunk carries the 4-byte fork digest before its payload.
@@ -228,8 +239,9 @@ impl Protocol {
     /// `beacon_root` older than the serve window), `BeaconBlocksByRoot` (`phase0` L1613–1615, a
     /// root before the serve window), `DataColumnSidecarsByRange` (L654–656,
     /// outside `data_column_serve_range`), `DataColumnSidecarsByRoot` (L754–756, before
-    /// `minimum_request_epoch`) and `ExecutionPayloadEnvelopesByRange` (`gloas` L1396, the rules of
-    /// `BeaconBlocksByRange`).
+    /// `minimum_request_epoch`), `ExecutionPayloadEnvelopesByRange` (`gloas` L1396, the rules of
+    /// `BeaconBlocksByRange`) and `ExecutionPayloadEnvelopesByRoot` (`gloas` L1446, a root before
+    /// `minimum_request_epoch`).
     pub const fn permits_resource_unavailable(self) -> bool {
         self.is_blocks() || self.is_columns() || self.is_envelopes()
     }
@@ -240,7 +252,9 @@ impl Protocol {
             Protocol::BlocksByRangeV2 | Protocol::BlocksByHeadV1 | Protocol::BlocksByRootV2 => {
                 (MAX_REQUEST_BLOCKS_DENEB, MAX_REQUEST_BLOCKS_DENEB)
             }
-            Protocol::EnvelopesByRangeV1 => (MAX_REQUEST_PAYLOADS, MAX_REQUEST_PAYLOADS),
+            Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1 => {
+                (MAX_REQUEST_PAYLOADS, MAX_REQUEST_PAYLOADS)
+            }
             Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
                 (MAX_REQUEST_DATA_COLUMN_SIDECARS, MAX_REQUEST_DATA_COLUMN_SIDECARS)
             }
@@ -263,7 +277,7 @@ impl Protocol {
                     .filter_map(|fork| self.response_bounds_with::<E>(Some(fork), network));
                 bounds.fold((usize::MAX, 0), |(min, max), b| (min.min(b.min), max.max(b.max)))
             }
-            Protocol::EnvelopesByRangeV1 => (
+            Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1 => (
                 MIN_SIGNED_ENVELOPE_LEN,
                 self.response_max_len::<E>(Some(ForkName::Gloas)).unwrap_or(0),
             ),
@@ -286,6 +300,7 @@ impl Protocol {
             Protocol::DataColumnsByRangeV1 => Some(COLUMNS_BY_RANGE_REQUEST),
             Protocol::DataColumnsByRootV1 => Some(COLUMNS_BY_ROOT_REQUEST),
             Protocol::BlocksByRootV2 => Some(BLOCKS_BY_ROOT_REQUEST),
+            Protocol::EnvelopesByRootV1 => Some(ENVELOPES_BY_ROOT_REQUEST),
             _ => self.request_len().map(SszBounds::exactly),
         }
     }
@@ -310,7 +325,9 @@ impl Protocol {
                 Protocol::BlocksByRangeV2 | Protocol::BlocksByHeadV1 | Protocol::BlocksByRootV2,
                 _,
             ) => MIN_SIGNED_BEACON_BLOCK_LEN,
-            (Protocol::EnvelopesByRangeV1, _) => MIN_SIGNED_ENVELOPE_LEN,
+            (Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1, _) => {
+                MIN_SIGNED_ENVELOPE_LEN
+            }
             (Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1, Some(fork)) => {
                 match fork {
                     ForkName::Fulu => MIN_FULU_DATA_COLUMN_SIDECAR_LEN,
@@ -336,7 +353,8 @@ impl Protocol {
             Protocol::GoodbyeV1 => Some(<Goodbye as ssz::Decode>::ssz_fixed_len()),
             Protocol::DataColumnsByRangeV1
             | Protocol::DataColumnsByRootV1
-            | Protocol::BlocksByRootV2 => None,
+            | Protocol::BlocksByRootV2
+            | Protocol::EnvelopesByRootV1 => None,
             Protocol::BlocksByHeadV1 => {
                 Some(<BlocksByHeadV1Request as ssz::Decode>::ssz_fixed_len())
             }
@@ -367,7 +385,7 @@ impl Protocol {
             Protocol::BlocksByRangeV2 | Protocol::BlocksByHeadV1 | Protocol::BlocksByRootV2 => {
                 fork.and_then(|f| caps::max_size::<E>(ObjectKind::SignedBeaconBlock, f))
             }
-            Protocol::EnvelopesByRangeV1 => fork
+            Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1 => fork
                 .and_then(|f| caps::max_size::<E>(ObjectKind::SignedExecutionPayloadEnvelope, f)),
             Protocol::GoodbyeV1 => Some(<Goodbye as ssz::Decode>::ssz_fixed_len()),
             Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
@@ -423,6 +441,8 @@ pub enum Request {
     BlocksByRoot(BlocksByRootV2Request),
     /// `ExecutionPayloadEnvelopesByRange` v1.
     EnvelopesByRange(EnvelopesByRangeV1Request),
+    /// `ExecutionPayloadEnvelopesByRoot` v1.
+    EnvelopesByRoot(EnvelopesByRootV1Request),
 }
 
 impl Request {
@@ -439,6 +459,7 @@ impl Request {
             Request::BlocksByHead(_) => Protocol::BlocksByHeadV1,
             Request::BlocksByRoot(_) => Protocol::BlocksByRootV2,
             Request::EnvelopesByRange(_) => Protocol::EnvelopesByRangeV1,
+            Request::EnvelopesByRoot(_) => Protocol::EnvelopesByRootV1,
         }
     }
 
@@ -447,14 +468,15 @@ impl Request {
     /// larger `count` is served as that many, `fulu/p2p-interface.md` L820–821); the sidecars a
     /// column request names (`count × len(columns)`, L684–685; the sum of the identifiers'
     /// columns, L728–730), at most [`MAX_REQUEST_DATA_COLUMN_SIDECARS`]; the roots a
-    /// `BeaconBlocksByRoot` request names; the `count` of an envelope request, at most
-    /// [`MAX_REQUEST_PAYLOADS`]; 1 for every other protocol.
+    /// `BeaconBlocksByRoot` request names; the `count` of an envelope range request, at most
+    /// [`MAX_REQUEST_PAYLOADS`], or the roots that one by root names; 1 for every other protocol.
     pub fn max_response_chunks(&self) -> u64 {
         match self {
             Request::BlocksByRange(r) => r.count.min(MAX_REQUEST_BLOCKS_DENEB),
             Request::BlocksByHead(r) => r.count.min(MAX_REQUEST_BLOCKS_DENEB),
             Request::BlocksByRoot(r) => r.0.len() as u64,
             Request::EnvelopesByRange(r) => r.count.min(MAX_REQUEST_PAYLOADS),
+            Request::EnvelopesByRoot(r) => r.0.len() as u64,
             Request::DataColumnsByRange(r) => {
                 r.requested_sidecars().min(MAX_REQUEST_DATA_COLUMN_SIDECARS)
             }
@@ -478,6 +500,7 @@ impl Request {
             Request::BlocksByHead(r) => Some(r.as_ssz_bytes()),
             Request::BlocksByRoot(r) => Some(r.as_ssz_bytes()),
             Request::EnvelopesByRange(r) => Some(r.as_ssz_bytes()),
+            Request::EnvelopesByRoot(r) => Some(r.as_ssz_bytes()),
         }
     }
 }
@@ -528,13 +551,14 @@ pub enum Response<E: EthSpec> {
     /// One sidecar of a `DataColumnSidecarsByRange` or `DataColumnSidecarsByRoot` response, in
     /// the fork its context bytes named. Boxed: far larger than the other responses.
     DataColumn(Box<forked::DataColumnSidecar<E>>),
-    /// One envelope of an `ExecutionPayloadEnvelopesByRange` response, as its SSZ.
+    /// One envelope of an `ExecutionPayloadEnvelopesByRange` or `ByRoot` response, as its SSZ.
     Envelope(EnvelopeSsz),
 }
 
 impl<E: EthSpec> Response<E> {
-    /// Whether this is a response of `protocol`: a block answers both block protocols, a
-    /// column sidecar both column protocols, every other response its own one.
+    /// Whether this is a response of `protocol`: a block answers each block protocol, a column
+    /// sidecar both column protocols, an envelope both envelope protocols, every other response its
+    /// own one.
     pub fn answers(&self, protocol: Protocol) -> bool {
         match self {
             Response::Status(_) => protocol == Protocol::StatusV2,
@@ -626,6 +650,7 @@ mod tests {
                 "/eth2/beacon_chain/req/beacon_blocks_by_head/1/ssz_snappy",
                 "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy",
                 "/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy",
+                "/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy",
             ]
         );
         assert_eq!(Protocol::PingV1.as_ref(), Protocol::PingV1.to_string());
@@ -642,6 +667,7 @@ mod tests {
                     | Protocol::DataColumnsByRangeV1
                     | Protocol::DataColumnsByRootV1
                     | Protocol::EnvelopesByRangeV1
+                    | Protocol::EnvelopesByRootV1
             );
             assert_eq!(p.has_context_bytes(), multi, "{p}");
             let single = !multi && p != Protocol::GoodbyeV1;
@@ -670,7 +696,8 @@ mod tests {
     #[test]
     fn only_blocks_columns_and_envelopes_permit_resource_unavailable() {
         for p in Protocol::ALL {
-            let permits = p.is_blocks() || p.is_columns() || p == Protocol::EnvelopesByRangeV1;
+            let envelopes = matches!(p, Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1);
+            let permits = p.is_blocks() || p.is_columns() || envelopes;
             let blocks = matches!(
                 p,
                 Protocol::BlocksByRangeV2 | Protocol::BlocksByHeadV1 | Protocol::BlocksByRootV2
@@ -901,6 +928,44 @@ mod tests {
         assert!(decode_request(p, &encode_chunk(&over).unwrap()).is_err());
         // Not a whole number of roots.
         assert!(decode_request(p, &encode_chunk(&[7; 33]).unwrap()).is_err());
+    }
+
+    /// ExecutionPayloadEnvelopesByRoot v1 (`gloas/p2p-interface.md` L1446): last in `ALL`, the
+    /// response of ExecutionPayloadEnvelopesByRange v1, and a request of at most
+    /// `MAX_REQUEST_PAYLOADS` roots: one more is past the SSZ bound.
+    #[test]
+    fn envelopes_by_root_row() {
+        use crate::rpc::codec::{
+            decode_request, decode_response_chunk, encode_chunk, encode_success_chunk,
+        };
+        let p = Protocol::EnvelopesByRootV1;
+        assert_eq!(Protocol::ALL[10], p, "new protocols go at the end");
+        let (row, by_range) =
+            (p.limits::<Minimal>(), Protocol::EnvelopesByRangeV1.limits::<Minimal>());
+        assert_eq!(row.request, Some(SszBounds { min: 0, max: 4096 }));
+        assert_eq!(
+            ProtocolLimits { id: by_range.id, request: by_range.request, ..row },
+            by_range,
+            "the limits of the response"
+        );
+        for n in [0, 1, 128] {
+            let body: Vec<u8> = (0..n).flat_map(|i: u8| [i; 32]).collect();
+            let request = decode_request(p, &encode_chunk(&body).unwrap()).unwrap();
+            assert_eq!(request.protocol(), p);
+            assert_eq!(request.max_response_chunks(), u64::from(n));
+            assert_eq!(request.ssz_body(), Some(body));
+        }
+        let over: Vec<u8> = (0..129u8).flat_map(|i| [i; 32]).collect();
+        assert!(decode_request(p, &encode_chunk(&over).unwrap()).is_err());
+        assert!(decode_request(p, &encode_chunk(&[7; 33]).unwrap()).is_err());
+
+        let ssz = testkit::gloas_envelope::<Minimal>(40, vec![]).as_ssz_bytes();
+        let contexts = testkit::context_table();
+        let chunk = encode_success_chunk(Some(testkit::GLOAS_DIGEST), &ssz).unwrap();
+        let decoded = decode_response_chunk::<Minimal>(&chunk, p, &contexts).unwrap();
+        let ResponseChunk::Success(response) = &decoded else { panic!("{decoded:?}") };
+        assert!(response.answers(p) && !response.answers(Protocol::BlocksByRootV2));
+        assert_eq!(response.ssz_bytes(), ssz);
     }
 
     fn by_range(start_slot: u64, count: u64, columns: Vec<u64>) -> Request {

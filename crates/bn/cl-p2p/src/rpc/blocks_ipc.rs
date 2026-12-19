@@ -30,6 +30,7 @@ use super::blocks::{
     BLOCK_LOOKUP_TIMEOUT,
 };
 use super::envelopes_range::{EnvelopePart, ServedEnvelope, MAX_PART_BYTES};
+use super::envelopes_root::EnvelopeRootPart;
 use super::store_status::store_result_code;
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use ethswarm_proto::chain;
@@ -169,7 +170,7 @@ impl BlockSource for IpcBlocks {
         let (link, hello) = (self.link.clone(), Some(self.link.local()));
         let (mut chain, mut store) = (self.chain.clone(), self.store.clone());
         let read = async move {
-            match half {
+            let (envelopes, next_slot) = match half {
                 Half::Store => {
                     let request = store::GetEnvelopesByRangeRequest {
                         start_slot,
@@ -178,7 +179,7 @@ impl BlockSource for IpcBlocks {
                     };
                     let call = store.get_envelopes_by_range(request).await;
                     let stream = call.map_err(|status| call_failed(half, &status))?;
-                    read_part(&link, stream.into_inner(), half).await
+                    read_part(&link, stream.into_inner(), half).await?
                 }
                 Half::Chain => {
                     let request = chain::PayloadEnvelopesByRangeRequest {
@@ -188,22 +189,54 @@ impl BlockSource for IpcBlocks {
                     };
                     let call = chain.payload_envelopes_by_range(request).await;
                     let stream = call.map_err(|status| call_failed(half, &status))?;
-                    read_part(&link, stream.into_inner(), half).await
+                    read_part(&link, stream.into_inner(), half).await?
                 }
-            }
+            };
+            Ok(EnvelopePart {
+                envelopes,
+                next_slot,
+            })
+        };
+        Box::pin(async move { within(BLOCK_LOOKUP_TIMEOUT, read).await? })
+    }
+
+    /// As [`Self::envelopes`].
+    fn envelopes_by_root(&self, half: Half, roots: Vec<[u8; 32]>) -> Lookup<EnvelopeRootPart> {
+        let (link, hello) = (self.link.clone(), Some(self.link.local()));
+        let (mut chain, mut store) = (self.chain.clone(), self.store.clone());
+        let roots = roots.iter().map(|root| root.to_vec()).collect();
+        let read = async move {
+            let (envelopes, next) = match half {
+                Half::Store => {
+                    let request = store::GetEnvelopesByRootRequest { roots, hello };
+                    let call = store.get_envelopes_by_root(request).await;
+                    let stream = call.map_err(|status| call_failed(half, &status))?;
+                    read_part(&link, stream.into_inner(), half).await?
+                }
+                Half::Chain => {
+                    let request = chain::PayloadEnvelopesByRootRequest { roots, hello };
+                    let call = chain.payload_envelopes_by_root(request).await;
+                    let stream = call.map_err(|status| call_failed(half, &status))?;
+                    read_part(&link, stream.into_inner(), half).await?
+                }
+            };
+            Ok(EnvelopeRootPart {
+                envelopes,
+                next_index: usize::try_from(next).unwrap_or(usize::MAX),
+            })
         };
         Box::pin(async move { within(BLOCK_LOOKUP_TIMEOUT, read).await? })
     }
 }
 
-/// One body of an envelope range answer.
+/// One body of an envelope answer.
 enum PartBody {
     Envelope(Envelope),
-    /// The last body, with its `next_slot`.
+    /// The last body, with its `next_slot` or `next_index`.
     End(u64),
 }
 
-/// The body of an envelope range answer, read as a [`PartBody`].
+/// The body of an envelope answer, read as a [`PartBody`].
 trait EnvelopeBody {
     fn read(self) -> Result<PartBody, Failed>;
 }
@@ -211,28 +244,63 @@ trait EnvelopeBody {
 impl EnvelopeBody for store::GetEnvelopesByRangeResponseBody {
     fn read(self) -> Result<PartBody, Failed> {
         check_read_meta(self.meta.as_ref())?;
-        match (self.envelope, self.error, self.next_slot) {
-            (_, Some(e), _) => Err(refused(e.code, &e.detail)),
-            (Some(envelope), None, None) => Ok(PartBody::Envelope(envelope)),
-            (None, None, Some(next_slot)) => Ok(PartBody::End(next_slot)),
-            _ => Err(contract("a store body of no known shape")),
-        }
+        store_part_body(self.envelope, self.error, self.next_slot)
+    }
+}
+
+impl EnvelopeBody for store::GetEnvelopesByRootResponseBody {
+    fn read(self) -> Result<PartBody, Failed> {
+        check_read_meta(self.meta.as_ref())?;
+        store_part_body(self.envelope, self.error, self.next_index.map(u64::from))
+    }
+}
+
+/// A stamped body of cl-store: exactly one of an envelope, an error and the `next` of the last body.
+fn store_part_body(
+    envelope: Option<Envelope>,
+    error: Option<ethswarm_proto::common::Error>,
+    next: Option<u64>,
+) -> Result<PartBody, Failed> {
+    match (envelope, error, next) {
+        (_, Some(e), _) => Err(refused(e.code, &e.detail)),
+        (Some(envelope), None, None) => Ok(PartBody::Envelope(envelope)),
+        (None, None, Some(next)) => Ok(PartBody::End(next)),
+        _ => Err(contract("a store body of no known shape")),
     }
 }
 
 impl EnvelopeBody for chain::PayloadEnvelopesByRangeResponseBody {
     fn read(self) -> Result<PartBody, Failed> {
-        match (self.item, self.next_slot) {
-            (None, Some(next_slot)) => Ok(PartBody::End(next_slot)),
-            (item, None) => chain_envelope(item).map(PartBody::Envelope),
-            _ => Err(contract("a chain body of no known shape")),
-        }
+        chain_part_body(self.item, self.next_slot)
     }
 }
 
-/// The whole envelope range answer `stream` of `half`, at most [`MAX_PART_BYTES`] of SSZ. The
-/// contract layer fails a stream that ends without its last body.
-async fn read_part<S, T>(link: &Link, stream: S, half: Half) -> Result<EnvelopePart, Failed>
+impl EnvelopeBody for chain::PayloadEnvelopesByRootResponseBody {
+    fn read(self) -> Result<PartBody, Failed> {
+        chain_part_body(self.item, self.next_index.map(u64::from))
+    }
+}
+
+/// A body of cl-chain: a chunk, or the `next` of the last body.
+fn chain_part_body(
+    item: Option<chain::ResponseChunk>,
+    next: Option<u64>,
+) -> Result<PartBody, Failed> {
+    match (item, next) {
+        (None, Some(next)) => Ok(PartBody::End(next)),
+        (item, None) => chain_envelope(item).map(PartBody::Envelope),
+        _ => Err(contract("a chain body of no known shape")),
+    }
+}
+
+/// The envelopes of the whole answer `stream` of `half`, at most [`MAX_PART_BYTES`] of SSZ, and the
+/// `next_slot` or `next_index` of its last body. The contract layer fails a stream that ends without
+/// that body.
+async fn read_part<S, T>(
+    link: &Link,
+    stream: S,
+    half: Half,
+) -> Result<(Vec<ServedEnvelope>, u64), Failed>
 where
     S: Stream<Item = Result<T, Status>> + Unpin + Send,
     T: InFrame + Send,
@@ -250,8 +318,8 @@ where
         }
         let envelope = match accepted.body.read()? {
             PartBody::Envelope(envelope) => envelope,
-            PartBody::End(next_slot) => {
-                end = Some(next_slot);
+            PartBody::End(next) => {
+                end = Some(next);
                 continue;
             }
         };
@@ -275,11 +343,8 @@ where
             ssz: envelope.ssz,
         });
     }
-    let next_slot = end.ok_or_else(|| contract("an answer without its last body"))?;
-    Ok(EnvelopePart {
-        envelopes,
-        next_slot,
-    })
+    let next = end.ok_or_else(|| contract("an answer without its last body"))?;
+    Ok((envelopes, next))
 }
 
 /// cl-store's `GetBlocksByRoot` answer `stream`, a body at a time, each step within `step`: a
@@ -733,11 +798,11 @@ mod tests {
             async move { read_part(&link, futures::stream::iter(frames), Half::Store).await }
         };
         let part = read(vec![body(item(1, 9)), body(item(2, 9)), last()]).await;
-        let part = part.unwrap();
-        let slots: Vec<u64> = part.envelopes.iter().map(|e| e.slot).collect();
-        assert_eq!((slots, part.next_slot), (vec![33, 34], 40));
+        let (envelopes, next) = part.unwrap();
+        let slots: Vec<u64> = envelopes.iter().map(|e| e.slot).collect();
+        assert_eq!((slots, next), (vec![33, 34], 40));
         let full = read(vec![body(item(1, MAX_PART_BYTES)), last()]).await;
-        assert_eq!(full.unwrap().envelopes.len(), 1);
+        assert_eq!(full.unwrap().0.len(), 1);
 
         let no_stamp = |body| Body { meta: None, ..body };
         let block = PayloadType::SignedBeaconBlock as i32;
@@ -775,6 +840,75 @@ mod tests {
         };
         let failed = read(vec![refused]).await.unwrap_err();
         assert_eq!(failed.code, ResultCode::ResourceUnavailable);
+    }
+
+    /// An envelope answer by root of either half is the envelopes and the `next_index` of its last
+    /// body, and fails without that body.
+    #[tokio::test]
+    async fn an_envelope_part_by_root_ends_with_its_next_index() {
+        let link = link();
+        let item = |seq| Envelope {
+            fork_digest: GLOAS_DIGEST.to_vec(),
+            slot: 32 + seq,
+            root: vec![7; 32],
+            ssz: vec![0; 9],
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            trace_id: Vec::new(),
+            seq,
+        };
+        let served = |part: Result<(Vec<ServedEnvelope>, u64), Failed>| {
+            let (envelopes, next) = part.unwrap();
+            let slots: Vec<u64> = envelopes.iter().map(|e| e.slot).collect();
+            (slots, next)
+        };
+
+        type Stored = store::GetEnvelopesByRootResponse;
+        type StoreBody = store::GetEnvelopesByRootResponseBody;
+        let stored = StoreBody {
+            envelope: Some(item(1)),
+            meta: meta(),
+            ..Default::default()
+        };
+        let last = StoreBody {
+            meta: meta(),
+            next_index: Some(5),
+            ..Default::default()
+        };
+        for (bodies, whole) in [(vec![stored.clone(), last], true), (vec![stored], false)] {
+            let hello = Stored::hello(server_hello(&link));
+            let bodies = bodies.into_iter().map(Stored::body);
+            let frames: Vec<_> = std::iter::once(hello).chain(bodies).map(Ok).collect();
+            let part = read_part(&link, futures::stream::iter(frames), Half::Store).await;
+            if whole {
+                assert_eq!(served(part), (vec![33], 5));
+            } else {
+                assert_eq!(part.unwrap_err().kind, "contract");
+            }
+        }
+
+        type Live = chain::PayloadEnvelopesByRootResponse;
+        type ChainBody = chain::PayloadEnvelopesByRootResponseBody;
+        let live = ChainBody {
+            item: Some(chain::ResponseChunk {
+                result: Some(chain::response_chunk::Result::Chunk(item(1))),
+            }),
+            next_index: None,
+        };
+        let last = ChainBody {
+            item: None,
+            next_index: Some(5),
+        };
+        for (bodies, whole) in [(vec![live.clone(), last], true), (vec![live], false)] {
+            let hello = Live::hello(server_hello(&link));
+            let bodies = bodies.into_iter().map(Live::body);
+            let frames: Vec<_> = std::iter::once(hello).chain(bodies).map(Ok).collect();
+            let part = read_part(&link, futures::stream::iter(frames), Half::Chain).await;
+            if whole {
+                assert_eq!(served(part), (vec![33], 5));
+            } else {
+                assert_eq!(part.unwrap_err().kind, "contract");
+            }
+        }
     }
 
     /// #146: an envelope whose fork digest is not its slot's epoch's, or whose type is not

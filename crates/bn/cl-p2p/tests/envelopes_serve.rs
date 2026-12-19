@@ -1,6 +1,6 @@
-//! ExecutionPayloadEnvelopesByRange v1 through the whole stack: the real cl-store `StoreServer` and
+//! ExecutionPayloadEnvelopesByRange v1 and ByRoot v1 through the whole stack: the real cl-store `StoreServer` and
 //! the real cl-chain `ReqRespServer` serve one env over Unix sockets, our swarm answers with the
-//! production responder over the production IPC client, and a peer reads the answer.
+//! production responders over the production IPC client, and a peer reads the answer.
 
 use cl_chain::core::publish::ChainView;
 use cl_chain::core::Head;
@@ -31,12 +31,13 @@ use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, PeerId, Swarm, SwarmBuilder};
 use network_config::{ForkName, ForkSchedule, ScheduledFork};
 use p2p_wire::rpc::codec::ContextTable;
-use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, StatusV2};
+use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, EnvelopesByRootV1Request, StatusV2};
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
 use p2p_wire::testkit::{fulu_block, gloas_block, gloas_envelope, FULU_DIGEST, GLOAS_DIGEST};
 use prometheus_client::registry::Registry;
 use ssz::Encode;
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +81,9 @@ fn contexts() -> Arc<ContextTable> {
     Arc::new(table)
 }
 
+/// The root of the block at each slot.
+type Roots = BTreeMap<u64, [u8; 32]>;
+
 #[derive(Clone)]
 struct Shared(Arc<WriterEnv>);
 
@@ -109,8 +113,8 @@ impl ServeClock for Clock {
 
 /// Blocks on each other at 31 (Fulu), 32, 34, 35, 36, 38 and 40. The one at 36 builds on the payload
 /// of 34, so 35 is EMPTY. Each Gloas block has a stored envelope, also the EMPTY one, but not the
-/// one at `lost`. The root of the head.
-fn seed(dir: &Path, lost: Option<u64>) -> (Shared, [u8; 32]) {
+/// one at `lost`. The roots by slot.
+fn seed(dir: &Path, lost: Option<u64>) -> (Shared, Roots) {
     let payload = |slot: u64| [u8::try_from(slot).unwrap(); 32];
     let env = test_writer(dir).unwrap();
     let txn = txn::begin(&env).unwrap();
@@ -118,7 +122,7 @@ fn seed(dir: &Path, lost: Option<u64>) -> (Shared, [u8; 32]) {
     first.message.parent_root = [7; 32].into();
     let first = forked::SignedBeaconBlock::Fulu(first).as_ssz_bytes();
     let (_, mut parent) = store_schema::blocks::put::<E>(&txn, &schedule(), &first).unwrap();
-    let mut finalized = parent;
+    let mut roots = Roots::from([(31, parent)]);
     for (slot, builds_on) in [(32, 31), (34, 32), (35, 34), (36, 34), (38, 36), (HEAD, 38)] {
         let mut block = gloas_block::<E>(slot);
         block.message.parent_root = parent.into();
@@ -127,9 +131,7 @@ fn seed(dir: &Path, lost: Option<u64>) -> (Shared, [u8; 32]) {
         bid.parent_block_hash = payload(builds_on).into();
         let ssz = block.as_ssz_bytes();
         (_, parent) = store_schema::blocks::put::<E>(&txn, &schedule(), &ssz).unwrap();
-        if slot == FINALIZED {
-            finalized = parent;
-        }
+        roots.insert(slot, parent);
         if Some(slot) != lost {
             let mut envelope = gloas_envelope::<E>(slot, vec![]).message;
             envelope.beacon_block_root = parent.into();
@@ -146,11 +148,11 @@ fn seed(dir: &Path, lost: Option<u64>) -> (Shared, [u8; 32]) {
         head_seq: 1,
         head_root: parent,
         head_slot: HEAD,
-        finalized_root: finalized,
+        finalized_root: roots[&FINALIZED],
         finalized_slot: FINALIZED,
     };
     txn::commit(txn, Update::New(stamp)).unwrap();
-    (Shared(Arc::new(env)), parent)
+    (Shared(Arc::new(env)), roots)
 }
 
 /// The view of a core whose head is the block `root`, FULL or EMPTY.
@@ -224,11 +226,23 @@ async fn serve_without_envelopes(
     ipc::uds::connect_path(&path, uid).await.unwrap()
 }
 
-/// Our node over the fixture without the envelope at `lost`, and a peer connected to it. Without
-/// `mounted`, the method ACL of cl-chain refuses the envelope calls.
+/// Our node over the fixture without the envelope at `lost`, and a peer connected to it that asks by
+/// range. Without `mounted`, the method ACL of cl-chain refuses the envelope calls.
 async fn node(lost: Option<u64>, head: PayloadStatus, mounted: bool) -> (Peer, PeerId, Dirs) {
+    let (peer, id, dirs, _) = node_for(Protocol::EnvelopesByRangeV1, lost, head, mounted).await;
+    (peer, id, dirs)
+}
+
+/// [`node`] with a peer that asks on `protocol`, and the roots of the blocks.
+async fn node_for(
+    protocol: Protocol,
+    lost: Option<u64>,
+    head: PayloadStatus,
+    mounted: bool,
+) -> (Peer, PeerId, Dirs, Roots) {
     let dirs: Dirs = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (env, root) = seed(dirs[0].path(), lost);
+    let (env, roots) = seed(dirs[0].path(), lost);
+    let root = roots[&HEAD];
     let reader = Arc::new(cl_store::Reader::over(env.clone()));
     let store = cl_store::StoreServer::new(link(), reader);
     let store = serve(dirs[1].path(), "cl-store.sock", store.routes()).await;
@@ -267,6 +281,7 @@ async fn node(lost: Option<u64>, head: PayloadStatus, mounted: bool) -> (Peer, P
     cfg.status = status;
     cfg.contexts = contexts();
     let control = Control::<E>::new(cfg, RpcMetrics::register(&mut registry))
+        .with_envelope_root_responder(Arc::new(responder.root_responder()))
         .with_envelope_responder(Arc::new(responder));
     let transport = TransportMetrics::register(&mut registry);
     let mut cfg = SwarmConfig::new(MuxerBudget::with_defaults(&transport));
@@ -286,7 +301,7 @@ async fn node(lost: Option<u64>, head: PayloadStatus, mounted: bool) -> (Peer, P
     });
 
     let codec = RpcCodec::<E>::new(contexts(), Deadlines::default());
-    let behaviour = cl_p2p::rpc::outbound_behaviour(Protocol::EnvelopesByRangeV1, codec);
+    let behaviour = cl_p2p::rpc::outbound_behaviour(protocol, codec);
     let mut peer = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -308,7 +323,7 @@ async fn node(lost: Option<u64>, head: PayloadStatus, mounted: bool) -> (Peer, P
     })
     .await
     .expect("connected");
-    (peer, id, dirs)
+    (peer, id, dirs, roots)
 }
 
 /// The slots of the envelopes `node` answers with, and the code of an error chunk.
@@ -319,6 +334,22 @@ async fn ask(
     count: u64,
 ) -> (Vec<u64>, Option<ResultCode>) {
     let request = Request::EnvelopesByRange(EnvelopesByRangeV1Request { start_slot, count });
+    answer(peer, node, request).await
+}
+
+/// [`ask`] for the envelopes of the blocks at `roots`.
+async fn ask_roots(
+    peer: &mut Peer,
+    node: PeerId,
+    roots: &[[u8; 32]],
+) -> (Vec<u64>, Option<ResultCode>) {
+    let roots: Vec<_> = roots.iter().map(|root| (*root).into()).collect();
+    let request = EnvelopesByRootV1Request(roots.try_into().unwrap());
+    answer(peer, node, Request::EnvelopesByRoot(request)).await
+}
+
+/// What `node` answers `request` with, as [`ask`].
+async fn answer(peer: &mut Peer, node: PeerId, request: Request) -> (Vec<u64>, Option<ResultCode>) {
     peer.behaviour_mut()
         .send_request(&node, RpcRequest::Valid(request));
     let chunks = tokio::time::timeout(WAIT, async {
@@ -388,4 +419,39 @@ async fn a_missing_envelope_is_never_an_empty_block() {
     assert_eq!(ask(&mut peer, id, 32, 16).await, (vec![32, 34], None));
     let failed = (vec![], Some(ResultCode::ServerError));
     assert_eq!(ask(&mut peer, id, FINALIZED, 8).await, failed);
+}
+
+/// By root, the answer has the stored envelopes from both sides of finality, each once and in the
+/// order of the request. An unknown root, a block before Gloas and a block without its envelope have
+/// no chunk, and none of them ends the answer. A cl-chain that refuses the call takes nothing from
+/// what cl-store has, and with nothing found the answer is `2`. The payload of the block at 35 came,
+/// so its envelope is served by root, also when the chain went on without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelopes_by_root_from_both_sides_of_finality() {
+    let by_root = Protocol::EnvelopesByRootV1;
+    let full = PayloadStatus::Full;
+    let (mut peer, id, _dirs, roots) = node_for(by_root, Some(34), full, true).await;
+    let unknown = [0xee; 32];
+    let at = |slot: u64| roots[&slot];
+    let asked = [
+        at(HEAD),
+        at(32),
+        unknown,
+        at(31),
+        at(34),
+        at(38),
+        at(32),
+        at(FINALIZED),
+        at(35),
+    ];
+    let served = vec![HEAD, 32, 38, FINALIZED, 35];
+    assert_eq!(ask_roots(&mut peer, id, &asked).await, (served, None));
+    let none = [unknown, at(34), at(31)];
+    assert_eq!(ask_roots(&mut peer, id, &none).await, (vec![], None));
+
+    let (mut peer, id, _dirs, roots) = node_for(by_root, None, full, false).await;
+    let asked = [roots[&38], roots[&32]];
+    assert_eq!(ask_roots(&mut peer, id, &asked).await, (vec![32], None));
+    let failed = (vec![], Some(ResultCode::ServerError));
+    assert_eq!(ask_roots(&mut peer, id, &asked[..1]).await, failed);
 }

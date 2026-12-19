@@ -41,8 +41,9 @@
 //!   BlocksByRange request is `3: ResourceUnavailable` and every BlocksByHead request an empty
 //!   success. The probe units leave them out: probe mode stores only its anchor block.
 //! - **`serve_envelopes`**: serves ExecutionPayloadEnvelopesByRange v1
-//!   ([`crate::rpc::envelopes_range`]). Set it only when cl-store and cl-chain serve their envelope
-//!   calls to cl-p2p. When it is off, cl-p2p does not listen for the protocol and makes no such call.
+//!   ([`crate::rpc::envelopes_range`]) and ExecutionPayloadEnvelopesByRoot v1
+//!   ([`crate::rpc::envelopes_root`]). Set it only when cl-store and cl-chain serve their envelope
+//!   calls to cl-p2p. When it is off, cl-p2p listens for neither protocol and makes no such call.
 //! - **`mode`** is the IP rule of the candidates' addresses (`p2p_wire::ip::ip_rule`), the
 //!   rule of cl-discv5's `mode`: give both the same value. The static peers do not obey it.
 

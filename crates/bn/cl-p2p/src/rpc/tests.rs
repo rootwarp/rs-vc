@@ -9,6 +9,7 @@
 mod columns;
 mod limits;
 
+use super::blocks_head::NoBlocks;
 use super::codec::{Answer, Deadline, Deadlines, ReceivedChunk, RpcCodec, RpcRequest};
 use super::inbound::{
     ControlConfig, ControlEvent, DuplexEvent, Protocols, ProtocolsEvent, Relevance, SharedStatus,
@@ -16,7 +17,7 @@ use super::inbound::{
 };
 use super::metrics::{RpcMetrics, StatusValidity};
 use super::unsupported::Unsupported;
-use crate::behaviour::{BehaviourEvent, ProbeSpec, SpecBehaviour};
+use crate::behaviour::{BehaviourEvent, ProbeSpec, ReqRespSlot, SpecBehaviour};
 use crate::testkit;
 use crate::transport::{
     build_swarm, muxer_upgrades, with_negotiating_inbound_streams, Direction, MuxerBudget,
@@ -117,14 +118,23 @@ impl Node {
 
     /// A node whose connections close after `idle` without an open stream.
     async fn spawn_idle(cfg: ControlConfig, idle: Duration) -> Self {
+        Self::spawn_with(cfg, idle, |control| control).await
+    }
+
+    /// [`Self::spawn_idle`] with the responders that `serving` adds.
+    async fn spawn_with(
+        cfg: ControlConfig,
+        idle: Duration,
+        serving: impl FnOnce(ReqRespSlot) -> ReqRespSlot,
+    ) -> Self {
         let mut registry = Registry::default();
         let transport = TransportMetrics::register(&mut registry);
         let mut swarm_cfg = SwarmConfig::new(MuxerBudget::with_defaults(&transport));
         swarm_cfg.listen_addrs = vec![loopback()];
         swarm_cfg.idle_connection_timeout = idle;
         let (req_resp, metrics) = testkit::control(&mut registry, cfg);
-        let swarm =
-            build_swarm(Keypair::generate_secp256k1(), &swarm_cfg, req_resp).expect("swarm");
+        let swarm = build_swarm(Keypair::generate_secp256k1(), &swarm_cfg, serving(req_resp))
+            .expect("swarm");
         Self::start(swarm, metrics).await
     }
 
@@ -508,7 +518,8 @@ impl RawPeer {
             | ProtocolsEvent::DataColumnsByRoot(e)
             | ProtocolsEvent::BlocksByHead(e)
             | ProtocolsEvent::BlocksByRoot(e)
-            | ProtocolsEvent::EnvelopesByRange(e) => e,
+            | ProtocolsEvent::EnvelopesByRange(e)
+            | ProtocolsEvent::EnvelopesByRootServed(e) => e,
         };
         match event {
             DuplexEvent::Inbound(Event::Message {
@@ -1688,12 +1699,11 @@ async fn envelopes_by_range_need_a_responder() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Unsupported protocols: written probe deviations
+// The protocols that are off by default
 
-/// The guard: the protocols the spec makes MUST-support that the probe leaves unregistered.
-/// Registering one (closing [6.19b]) means taking it off this list, off [`Unsupported`] and
-/// out of the README's §Deviations, together. [6.42] registered BeaconBlocksByHead v1 (#230):
-/// it is off all three.
+/// The guard: the protocols the spec makes MUST-support that are served only with their responders.
+/// To serve one always means to take it off this list, off [`Unsupported`] and out of the README's
+/// §Deviations, together. [6.42] registered BeaconBlocksByHead v1 (#230): it is off all three.
 #[test]
 fn unsupported_ids_stay_unregistered() {
     assert_eq!(
@@ -1708,10 +1718,14 @@ fn unsupported_ids_stay_unregistered() {
         Protocol::ALL.iter().any(|p| p.id() == by_head),
         "a protocol"
     );
-    // Envelopes by range are served only with a responder ([`Control::with_envelope_responder`]).
-    let by_range = Protocol::EnvelopesByRangeV1;
+    // [6.19b] gave both a responder ([`Control::with_envelope_responder`],
+    // [`Control::with_envelope_root_responder`]).
     for protocol in Protocol::ALL {
-        let want = (protocol == by_range).then_some(Unsupported::EnvelopesByRangeV1);
+        let want = match protocol {
+            Protocol::EnvelopesByRangeV1 => Some(Unsupported::EnvelopesByRangeV1),
+            Protocol::EnvelopesByRootV1 => Some(Unsupported::EnvelopesByRootV1),
+            _ => None,
+        };
         assert_eq!(Unsupported::from_id(protocol.id()), want, "{protocol}");
     }
     let readme = include_str!("../../README.md");
@@ -1972,8 +1986,35 @@ async fn blocks_by_head_served() {
     );
 }
 
+/// [6.19b] (replaces [3.14]'s `envelopes_rejected`): with its responder, a peer's
+/// ExecutionPayloadEnvelopesByRoot request negotiates and is answered. 129 roots are `1:
+/// InvalidRequest`. Envelopes by range have a responder of their own.
 #[tokio::test]
-async fn envelopes_rejected() {
+async fn envelopes_by_root_served() {
+    let cfg = config(status_with(DIGEST), 1, 4);
+    let serving = |control: ReqRespSlot| control.with_envelope_root_responder(Arc::new(NoBlocks));
+    let ours = Node::spawn_with(cfg, WAIT, serving).await;
+    let by_root = Protocol::EnvelopesByRootV1;
+    for roots in [0, 2, 128] {
+        let request = encode_chunk(&vec![0x22; roots * 32]).unwrap();
+        let wire = send_bytes(&ours, by_root, request).await.unwrap();
+        assert!(wire.is_empty(), "{roots} unknown roots: an empty success");
+    }
+    assert_eq!(ours.metrics.invalid_data_count(Direction::Inbound), 0);
+    let over = encode_chunk(&[0x22; 129 * 32]).unwrap();
+    let wire = send_bytes(&ours, by_root, over).await.unwrap();
+    assert_eq!(result_code(by_root, &wire), ResultCode::InvalidRequest);
+    let request = encode_chunk(&[64u64.to_le_bytes(), 32u64.to_le_bytes()].concat()).unwrap();
+    let refused = send_bytes(&ours, Protocol::EnvelopesByRangeV1, request).await;
+    assert!(
+        matches!(refused, Err(OutboundFailure::UnsupportedProtocols)),
+        "{refused:?}"
+    );
+}
+
+/// Without their responders nobody listens for the envelope protocols.
+#[tokio::test]
+async fn envelopes_refused_without_a_responder() {
     assert_refused_cleanly(&[
         Unsupported::EnvelopesByRangeV1,
         Unsupported::EnvelopesByRootV1,

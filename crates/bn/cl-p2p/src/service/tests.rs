@@ -4,13 +4,14 @@ use super::*;
 use crate::rpc::blocks::{Blocks, Half, Lookup, RootItems};
 use crate::rpc::codec::{Deadlines, ReceivedChunk, RpcCodec, RpcRequest};
 use crate::rpc::envelopes_range::EnvelopePart;
+use crate::rpc::envelopes_root::EnvelopeRootPart;
 use crate::rpc::inbound::SharedStatus;
 use consensus_types::das::CUSTODY_REQUIREMENT;
 use ipc::testkit::devnet::{kurtosis_config, DEVNET_GENESIS};
 use libp2p::request_response::{Event, Message, OutboundFailure};
 use p2p_wire::gossip::{GossipKind, GossipTopic};
-use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, StatusV2};
-use p2p_wire::rpc::protocols::{Protocol, Request, ResponseChunk, ResultCode};
+use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, EnvelopesByRootV1Request, StatusV2};
+use p2p_wire::rpc::protocols::{Request, ResponseChunk, ResultCode};
 use prometheus_client::registry::Registry;
 
 fn body(columns: Vec<u64>, digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
@@ -752,10 +753,18 @@ impl BlockSource for NoPayloads {
             ..Default::default()
         })))
     }
+
+    fn envelopes_by_root(&self, _: Half, roots: Vec<[u8; 32]>) -> Lookup<EnvelopeRootPart> {
+        let next_index = roots.len();
+        Box::pin(std::future::ready(Ok(EnvelopeRootPart {
+            next_index,
+            ..Default::default()
+        })))
+    }
 }
 
-/// The serving swarm listens for ExecutionPayloadEnvelopesByRange only with a source of envelopes,
-/// and refuses a finalized start below the window of the envelopes. The network is at its genesis
+/// The serving swarm listens for the two envelope protocols only with a source of envelopes, and
+/// refuses a finalized start below the window of the envelopes. The network is at its genesis
 /// here, so the window of the blocks starts at slot 0 and that of the envelopes at the Gloas fork.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_swarm_serves_envelopes_only_from_their_source() {
@@ -764,10 +773,26 @@ async fn the_swarm_serves_envelopes_only_from_their_source() {
     let mut genesis = network.genesis().unwrap();
     genesis.genesis_time = u64::try_from(ipc::hello::system_ms() / 1000).unwrap();
     let source = || Some(Arc::new(NoPayloads) as Arc<dyn BlockSource>);
-    for (envelopes, start_slot, want) in [
-        (None, 0, None),
-        (source(), 0, Some(vec![ResultCode::ResourceUnavailable])),
-        (source(), 101, Some(vec![])),
+    let range = |start_slot| {
+        Request::EnvelopesByRange(EnvelopesByRangeV1Request {
+            start_slot,
+            count: 4,
+        })
+    };
+    let roots = || {
+        let roots = vec![[7; 32].into(), [8; 32].into()];
+        Request::EnvelopesByRoot(EnvelopesByRootV1Request(roots.try_into().unwrap()))
+    };
+    for (envelopes, request, want) in [
+        (None, range(0), None),
+        (None, roots(), None),
+        (
+            source(),
+            range(0),
+            Some(vec![ResultCode::ResourceUnavailable]),
+        ),
+        (source(), range(101), Some(vec![])),
+        (source(), roots(), Some(vec![])),
     ] {
         let status = StatusV2 {
             earliest_available_slot: 0,
@@ -807,14 +832,10 @@ async fn the_swarm_serves_envelopes_only_from_their_source() {
                 libp2p::yamux::Config::default,
             )
             .unwrap()
-            .with_behaviour(|_| crate::rpc::outbound_behaviour(Protocol::EnvelopesByRangeV1, codec))
+            .with_behaviour(|_| crate::rpc::outbound_behaviour(request.protocol(), codec))
             .unwrap()
             .with_swarm_config(|c| c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT))
             .build();
-        let request = Request::EnvelopesByRange(EnvelopesByRangeV1Request {
-            start_slot,
-            count: 4,
-        });
         let node = *ours.local_peer_id();
         let exchange = async {
             loop {
@@ -850,9 +871,9 @@ async fn the_swarm_serves_envelopes_only_from_their_source() {
             (Err(OutboundFailure::UnsupportedProtocols), None) => {}
             (Ok(chunks), Some(want)) => {
                 let codes: Vec<_> = chunks.into_iter().map(code).collect();
-                assert_eq!(codes, want, "start {start_slot}");
+                assert_eq!(codes, want, "{request:?}");
             }
-            (got, want) => panic!("start {start_slot}: {got:?}, not {want:?}"),
+            (got, want) => panic!("{request:?}: {got:?}, not {want:?}"),
         }
     }
 }

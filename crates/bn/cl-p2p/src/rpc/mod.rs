@@ -29,12 +29,15 @@
 //!   and Goodbye, serving the custody columns, and BlocksByRange, BlocksByHead and BlocksByRoot
 //!   through responders ([`inbound::Control`]). [`inbound::Control::ask_blocks`] asks a peer for
 //!   blocks by root. [`inbound::Control::ask_envelopes`] asks for execution payload envelopes
-//!   by root, outbound only.
+//!   by root.
 //! - [`by_root`]: the pool, the peer and the per-chunk checks of our column and block requests
 //!   ([`by_root::BlocksAsk`]).
-//! - [`envelopes`]: outbound `ExecutionPayloadEnvelopesByRoot` v1. Inbound stays unregistered.
+//! - [`envelopes`]: our own `ExecutionPayloadEnvelopesByRoot` v1 requests.
 //! - [`envelopes_range`]: ExecutionPayloadEnvelopesByRange v1 answers
 //!   ([`envelopes_range::EnvelopeRangeResponder`]) over the source of the blocks.
+//! - [`envelopes_root`]: ExecutionPayloadEnvelopesByRoot v1 answers
+//!   ([`envelopes_root::EnvelopeRootResponder`]) over the same source: cl-chain's unfinalized
+//!   envelopes, then cl-store's finalized ones.
 //! - [`by_range`]: the two-answer cap and the slot, order and fork-digest checks of our
 //!   BeaconBlocksByRange requests ([`by_range::RangeAsk`]).
 //! - [`limits`]: the per-peer rate limit, the outbound semaphore, the bounded IGNORE queues and
@@ -53,8 +56,8 @@
 //! pinned rust-libp2p set.
 //! - [`store_status`]: the result code of an answer that a failed cl-store call ends
 //!   (`UNAVAILABLE` is `3: ResourceUnavailable`).
-//! - [`unsupported`]: the MUST-support protocols the probe leaves unregistered (written
-//!   deviations), and the count of peers' proposals of them.
+//! - [`unsupported`]: the payload envelope protocols while they are off, and the count of peers'
+//!   proposals of them.
 
 pub mod answer_bucket;
 pub mod blocks;
@@ -68,6 +71,7 @@ pub mod codec;
 pub mod columns;
 pub mod envelopes;
 pub mod envelopes_range;
+pub mod envelopes_root;
 pub mod inbound;
 pub mod limits;
 pub mod metrics;

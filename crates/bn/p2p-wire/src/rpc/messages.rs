@@ -15,8 +15,8 @@
 //!
 //! Every type here is fixed-size except [`ErrorMessage`], whose bound is
 //! [`MAX_ERROR_MESSAGE_LEN`], and the by-root and column requests, whose lists are bounded by
-//! `NUMBER_OF_COLUMNS` and `MAX_REQUEST_BLOCKS_DENEB`; [`crate::rpc::protocols`] holds the length
-//! bounds the codec checks before decoding.
+//! `NUMBER_OF_COLUMNS`, `MAX_REQUEST_BLOCKS_DENEB` and `MAX_REQUEST_PAYLOADS`;
+//! [`crate::rpc::protocols`] holds the length bounds the codec checks before decoding.
 
 use consensus_types::codec::DecodeError;
 use consensus_types::envelope::EnvelopeKey;
@@ -116,6 +116,12 @@ pub struct EnvelopesByRangeV1Request {
     pub count: u64,
 }
 
+/// The `ExecutionPayloadEnvelopesByRoot` v1 request (`gloas/p2p-interface.md` L1446):
+/// `List[Root, MAX_REQUEST_PAYLOADS]`, the roots of the blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[ssz(struct_behaviour = "transparent")]
+pub struct EnvelopesByRootV1Request(pub VariableList<Root, MaxRequestPayloads>);
+
 /// The SSZ of a `SignedExecutionPayloadEnvelope`, checked in place and not decoded: a decoded
 /// one can take 21 times its SSZ.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +158,9 @@ pub type NumberOfColumns = U128;
 
 /// `MAX_REQUEST_BLOCKS_DENEB` as a type: the `DataColumnsByRootIdentifiers` limit (L85–94).
 pub type MaxRequestBlocksDeneb = U128;
+
+/// `MAX_REQUEST_PAYLOADS` as a type: the limit of an [`EnvelopesByRootV1Request`].
+pub type MaxRequestPayloads = U128;
 
 /// `DataColumnIndices` (`fulu/p2p-interface.md` L74–83): `List[ColumnIndex, NUMBER_OF_COLUMNS]`.
 pub type DataColumnIndices = VariableList<u64, NumberOfColumns>;

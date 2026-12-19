@@ -8,7 +8,8 @@
 //! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `ListPeers`, `ReportPeer`,
 //! `ConfirmDataColumns`, `DisconnectPeer`, and for cl-api `GetNodeIdentity` and `ListNodePeers`. Every other RPC is a
 //! stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`. `RequestPayloadEnvelopesByRoot` dials
-//! `execution_payload_envelopes_by_root/1` and does not listen for it.
+//! `execution_payload_envelopes_by_root/1`. The service listens for it, and for the same by range,
+//! only with `serve_envelopes` in its config.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.
 //!

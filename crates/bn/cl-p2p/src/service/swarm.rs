@@ -69,8 +69,9 @@ pub struct Sources {
     /// answers every BlocksByRange request `3: ResourceUnavailable` and every BlocksByHead and
     /// BlocksByRoot request an empty success.
     pub blocks: Option<Arc<dyn BlockSource>>,
-    /// The source of the payload envelopes, served by an [`EnvelopeRangeResponder`]. With `None`
-    /// the swarm does not listen for ExecutionPayloadEnvelopesByRange.
+    /// The source of the payload envelopes, served by an [`EnvelopeRangeResponder`] and by its
+    /// [`EnvelopeRangeResponder::root_responder`]. With `None` the swarm listens for neither
+    /// ExecutionPayloadEnvelopesByRange nor ExecutionPayloadEnvelopesByRoot.
     pub envelopes: Option<Arc<dyn BlockSource>>,
 }
 
@@ -213,7 +214,9 @@ pub fn serving_swarm_in<E: EthSpec>(
             &plan.limits,
             Some(metrics.clone()),
         );
-        control = control.with_envelope_responder(Arc::new(envelopes));
+        control = control
+            .with_envelope_root_responder(Arc::new(envelopes.root_responder()))
+            .with_envelope_responder(Arc::new(envelopes));
     }
     if let Some(source) = sources.blocks {
         let responder = ByRangeResponder::new(source, sources.status, max_lookups, Some(metrics))

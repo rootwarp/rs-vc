@@ -1,14 +1,15 @@
-//! The req/resp protocols the spec makes MUST-support that the probe does not listen for:
+//! The req/resp protocols the spec makes MUST-support that are off by default:
 //! `ExecutionPayloadEnvelopesByRange` v1 and `ExecutionPayloadEnvelopesByRoot` v1
-//! (`gloas/p2p-interface.md` L1396, L1446). Written probe deviations (the README's
-//! §Deviations), closed by [6.19b]. `BeaconBlocksByHead` v1 was one until [6.42] (#230)
-//! registered it ([`super::blocks_head`]).
+//! (`gloas/p2p-interface.md` L1396, L1446). Their responders are [`super::envelopes_range`] and
+//! [`super::envelopes_root`], and `serve_envelopes` turns both on (the README's §Deviations). The
+//! probe leaves them off. `BeaconBlocksByHead` v1 was not served until [6.42] (#230) registered it
+//! ([`super::blocks_head`]).
 //!
 //! # Rejection
 //!
-//! No inbound behaviour offers these ids. The probe dials
-//! `execution_payload_envelopes_by_root/1` and does not listen for it; by-range stays
-//! unoffered. A peer's proposal of either id still gets `na` from multistream-select
+//! While they are off, no inbound behaviour offers these ids. Our own requests dial
+//! `execution_payload_envelopes_by_root/1` all the same. A peer's proposal of either id gets `na`
+//! from multistream-select
 //! (`phase0/p2p-interface.md` L187–196): no
 //! handler sees a stream, nothing is read or written past the negotiation, and the connection
 //! stays up. No error chunk goes out: `3: ResourceUnavailable` is valid only where a protocol
@@ -50,18 +51,17 @@ const REJECTING: &str = "Listener: rejecting protocol";
 /// message, so a longer value cannot be one of them.
 const MAX_FIELD_LEN: usize = 96;
 
-/// A protocol the probe does not listen for.
+/// A protocol that we do not listen for while `serve_envelopes` is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unsupported {
-    /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas), while
-    /// `serve_envelopes` is off ([`super::envelopes_range`]).
+    /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas).
     EnvelopesByRangeV1,
     /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy` (Gloas).
     EnvelopesByRootV1,
 }
 
 impl Unsupported {
-    /// Every protocol the probe leaves unregistered.
+    /// Both protocols.
     pub const ALL: [Self; 2] = [Self::EnvelopesByRangeV1, Self::EnvelopesByRootV1];
 
     /// The multistream protocol ID.

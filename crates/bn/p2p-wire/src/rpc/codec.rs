@@ -45,8 +45,8 @@
 use crate::rpc::messages::{
     BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request,
     DataColumnsByRangeV1Request, DataColumnsByRootV1Request, EnvelopeSsz,
-    EnvelopesByRangeV1Request, ErrorMessage, ForkDigest, Goodbye, MetaDataV3, Ping, StatusV2,
-    MAX_ERROR_MESSAGE_LEN,
+    EnvelopesByRangeV1Request, EnvelopesByRootV1Request, ErrorMessage, ForkDigest, Goodbye,
+    MetaDataV3, Ping, StatusV2, MAX_ERROR_MESSAGE_LEN,
 };
 use crate::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode, SszBounds};
 use consensus_types::caps::{NetworkCaps, ObjectKind, MAX_PAYLOAD_SIZE};
@@ -653,6 +653,9 @@ pub fn decode_request(protocol: Protocol, buf: &[u8]) -> Result<Request, CodecEr
         Protocol::EnvelopesByRangeV1 => {
             Request::EnvelopesByRange(EnvelopesByRangeV1Request::from_ssz_bytes(&ssz)?)
         }
+        Protocol::EnvelopesByRootV1 => {
+            Request::EnvelopesByRoot(EnvelopesByRootV1Request::from_ssz_bytes(&ssz)?)
+        }
     })
 }
 
@@ -817,7 +820,9 @@ pub fn decode_response_chunk<E: EthSpec>(
             )?))
         }
         Protocol::GoodbyeV1 => Response::Goodbye(Goodbye::from_ssz_bytes(&ssz)?),
-        Protocol::EnvelopesByRangeV1 => Response::Envelope(EnvelopeSsz::new::<E>(ssz)?),
+        Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1 => {
+            Response::Envelope(EnvelopeSsz::new::<E>(ssz)?)
+        }
         Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
             let fork = head.fork.ok_or(CodecError::MissingContext(protocol))?;
             let network = contexts.network_caps().ok_or(CodecError::MissingContext(protocol))?;

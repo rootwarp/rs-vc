@@ -7,7 +7,7 @@ use consensus_types::caps::NetworkCaps;
 use consensus_types::Minimal;
 use libp2p::request_response::Codec as _;
 use p2p_wire::rpc::messages::StatusV2;
-use p2p_wire::rpc::protocols::{Protocol, ResponseChunk};
+use p2p_wire::rpc::protocols::ResponseChunk;
 use p2p_wire::testkit::{self as wire, GLOAS_DIGEST};
 use ssz::Encode as _;
 use std::collections::BTreeMap;
@@ -15,7 +15,6 @@ use std::net::Ipv4Addr;
 use std::sync::Mutex;
 
 type E = Minimal;
-const ENVELOPES: Protocol = Protocol::EnvelopesByRangeV1;
 
 /// What the chain of the head has at a slot.
 #[derive(Clone, Copy, PartialEq)]
@@ -180,21 +179,31 @@ async fn serve_to(
     start: u64,
     count: u64,
 ) -> (Vec<u64>, Option<ResultCode>) {
-    let request = range(start, count);
+    answer_to(responder, ip, range(start, count)).await
+}
+
+/// The answer to `request` as a requester at `ip` reads it: the slots served, then the code of an
+/// error chunk.
+pub(in crate::rpc) async fn answer_to(
+    responder: &Arc<dyn Responder<E>>,
+    ip: Option<IpAddr>,
+    request: Request,
+) -> (Vec<u64>, Option<ResultCode>) {
+    let protocol = request.protocol();
     let (stream, _, _) = testing::start_from(responder, ip, request.clone(), 1 << 20);
     let contexts = testing::serving_table(NetworkCaps::PRESET_BOUND);
     let codec = RpcCodec::<E>::new(contexts, Deadlines::default());
     let mut sent = futures::io::Cursor::new(Vec::new());
     let answer = Answer::streamed(stream, None, None);
     let mut writer = InboundCodec::new(codec.clone());
-    let written = writer.write_response(&ENVELOPES, &mut sent, answer).await;
+    let written = writer.write_response(&protocol, &mut sent, answer).await;
     written.unwrap();
     let mut reader = codec;
     let mut sink = futures::io::sink();
-    let asked = reader.write_request(&ENVELOPES, &mut sink, RpcRequest::Valid(request));
+    let asked = reader.write_request(&protocol, &mut sink, RpcRequest::Valid(request));
     asked.await.unwrap();
     let wire = sent.into_inner();
-    let chunks = reader.read_response(&ENVELOPES, &mut &wire[..]).await;
+    let chunks = reader.read_response(&protocol, &mut &wire[..]).await;
     let (mut slots, mut code) = (Vec::new(), None);
     for received in chunks.unwrap() {
         match received.chunk {

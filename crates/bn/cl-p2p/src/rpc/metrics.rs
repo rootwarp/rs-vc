@@ -27,10 +27,12 @@
 //!   goes to its stream.
 //! - `rpc_inbound_streams_refused_total`: inbound streams answered `2: ServerError` because
 //!   `max_inbound_streams` streamed answers were open ([`crate::rpc::limits::RpcLimits`]).
-//! - `rpc_block_lookup_failures_total{half, kind}`: BeaconBlocksByRange and BeaconBlocksByHead
-//!   lookups that ended an answer ([`crate::rpc::blocks`], [`crate::rpc::blocks_head`]: every
-//!   parent walk is `store`), by half (`store`, `chain`) and kind (`status`, `refused`,
-//!   `contract`, `timeout`, the chain breaks `order`, `link`, `decode`, and `window`: a start
+//! - `rpc_block_lookup_failures_total{half, kind}`: lookups of blocks and of payload envelopes that
+//!   failed, for every block protocol and envelope protocol that we serve ([`crate::rpc::blocks`],
+//!   [`crate::rpc::blocks_head`]: every parent walk is `store`, [`crate::rpc::blocks_root`],
+//!   [`crate::rpc::envelopes_range`], [`crate::rpc::envelopes_root`]). A failure ends the answer, but
+//!   an answer by root goes on with what the other half has. By half (`store`, `chain`) and kind
+//!   (`status`, `refused`, `contract`, `timeout`, the chain breaks `order`, `link`, `decode`, and `window`: a start
 //!   at or below the store's finalized slot, or a walk's block, below the start of the block
 //!   serve window).
 //! - `rpc_block_window_gap_slots`: slots from the start of the block serve window to our
@@ -164,6 +166,7 @@ pub fn protocol_label(protocol: Protocol) -> &'static str {
         Protocol::BlocksByHeadV1 => "beacon_blocks_by_head",
         Protocol::BlocksByRootV2 => "beacon_blocks_by_root",
         Protocol::EnvelopesByRangeV1 => "execution_payload_envelopes_by_range",
+        Protocol::EnvelopesByRootV1 => "execution_payload_envelopes_by_root",
     }
 }
 
@@ -346,7 +349,7 @@ impl RpcMetrics {
         );
         registry.register(
             "rpc_block_lookup_failures",
-            "BeaconBlocksByRange lookups that ended an answer, by half and kind",
+            "Failed lookups of blocks and payload envelopes for a peer's request, by half and kind",
             metrics.block_lookup_failures.clone(),
         );
         registry.register(
@@ -373,7 +376,7 @@ impl RpcMetrics {
         self.inbound_streams_refused.get()
     }
 
-    /// Counts a BeaconBlocksByRange lookup of `half` that failed with `kind`.
+    /// Counts a lookup of blocks or payload envelopes in `half` that failed with `kind`.
     pub(crate) fn block_lookup_failed(&self, half: &'static str, kind: &'static str) {
         self.block_lookup_failures
             .get_or_create(&BlockLookupLabels { half, kind })

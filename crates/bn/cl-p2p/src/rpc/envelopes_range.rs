@@ -36,7 +36,8 @@
 //! cl-store and cl-chain cut a stream that is not read for 2 s. So a part is read in full, under
 //! [`BLOCK_LOOKUP_TIMEOUT`], and a slow peer holds back only the send. At most
 //! [`MAX_ENVELOPE_CALLS`] calls run at once, one for the peers of one IP, because each server has 4
-//! places for all of its callers.
+//! places for all of its callers. The answers by root ([`super::envelopes_root`]) take the same
+//! places and calls.
 //!
 //! The sends of an answer may wait [`SEND_WAIT`] in all, and the time that the chunks sent need at
 //! the pace of a column answer ([`RpcLimits::max_column_response_bytes`] in
@@ -45,10 +46,11 @@
 //! Past that the answer ends and its place is free, so peers that do not read cannot hold the places.
 //!
 //! A part is at most [`MAX_PART_BYTES`]. An answer holds one part, and one more chunk of that size
-//! can wait in the stream's queue: 20 MiB, so 160 MiB for all answers, and the copy that is encoded.
+//! can wait in the stream's queue: 20 MiB, so 160 MiB for 8 answers, and the copy that is encoded.
 
 use super::blocks::{BlockSource, Failed, Half, Out, WindowStart, BLOCK_LOOKUP_TIMEOUT};
 use super::blocks_head::StoreStreams;
+use super::envelopes_root::EnvelopeRootResponder;
 use super::inbound::StatusSource;
 use super::limits::RpcLimits;
 use super::metrics::RpcMetrics;
@@ -62,7 +64,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// The envelope answers at once \[est\].
+/// The envelope answers at once, by range and by root together \[est\].
 pub const MAX_ENVELOPE_ANSWERS: usize = 8;
 
 /// The envelope answers at once for the peers of one IP \[est\].
@@ -105,11 +107,11 @@ pub struct EnvelopePart {
 /// Serves ExecutionPayloadEnvelopesByRange v1 from a [`BlockSource`] (see the module docs).
 #[derive(Clone)]
 pub struct EnvelopeRangeResponder {
-    source: Arc<dyn BlockSource>,
+    pub(super) source: Arc<dyn BlockSource>,
     status: Arc<dyn StatusSource>,
-    window: WindowStart,
-    places: StoreStreams,
-    calls: StoreStreams,
+    pub(super) window: WindowStart,
+    pub(super) places: StoreStreams,
+    pub(super) calls: StoreStreams,
     pace: Pace,
     metrics: Option<RpcMetrics>,
 }
@@ -143,6 +145,12 @@ impl EnvelopeRangeResponder {
         limits: &RpcLimits,
         metrics: Option<RpcMetrics>,
     ) -> Self {
+        let rate = &limits.rate;
+        // The slower of the two, because both protocols have this pace.
+        let period = rate
+            .envelopes_by_range
+            .period
+            .max(rate.envelopes_by_root.period);
         Self {
             source,
             status,
@@ -152,14 +160,51 @@ impl EnvelopeRangeResponder {
             pace: Pace {
                 bytes: limits.max_column_response_bytes,
                 window: limits.column_answer_window,
-                period: limits.rate.envelopes_by_range.period,
+                period,
             },
             metrics,
         }
     }
 
+    /// The ExecutionPayloadEnvelopesByRoot responder over the same source and window, under the same
+    /// limits: an answer of either takes one of the same places.
+    #[must_use]
+    pub fn root_responder(&self) -> EnvelopeRootResponder {
+        EnvelopeRootResponder::new(self.clone())
+    }
+
+    /// Sends `envelope` of `half` as the next chunk of `out`. The send may wait for `patience`, which
+    /// becomes the time that the next one has.
+    pub(super) async fn send<E: EthSpec>(
+        &self,
+        half: Half,
+        envelope: EnvelopeSsz,
+        patience: &mut Duration,
+        out: &mut Out<E>,
+    ) -> Result<(), Failed> {
+        let (began, bytes) = (Instant::now(), envelope.as_bytes().len());
+        let send = out.sink.send(Response::Envelope(envelope));
+        let wait = if out.sent == 0 {
+            (*patience).max(self.pace.of(MAX_PART_BYTES))
+        } else {
+            *patience
+        };
+        match tokio::time::timeout(wait, send).await {
+            Ok(Ok(())) => out.sent += 1,
+            Ok(Err(_)) => return Err(Failed::server_error("closed", "the answer has ended")),
+            Err(_) => {
+                let slow = Failed::server_error("slow", "the peer does not read");
+                return Err(self.failed(half, slow));
+            }
+        }
+        *patience = patience
+            .saturating_sub(began.elapsed())
+            .saturating_add(self.pace.of(bytes));
+        Ok(())
+    }
+
     /// Counts and logs `failed` of `half`, and hands it back.
-    fn failed(&self, half: Half, failed: Failed) -> Failed {
+    pub(super) fn failed(&self, half: Half, failed: Failed) -> Failed {
         tracing::debug!(half = half.label(), kind = failed.kind, why = %failed.why,
             "envelope lookup failed");
         if let Some(metrics) = &self.metrics {
@@ -228,26 +273,7 @@ impl EnvelopeRangeResponder {
                 let slot = envelope.slot;
                 let checked = check::<E>(envelope, from..part.next_slot, &mut head);
                 let envelope = checked.map_err(|f| self.failed(half, f))?;
-                let (began, bytes) = (Instant::now(), envelope.as_bytes().len());
-                let send = out.sink.send(Response::Envelope(envelope));
-                let wait = if out.sent == 0 {
-                    patience.max(self.pace.of(MAX_PART_BYTES))
-                } else {
-                    patience
-                };
-                match tokio::time::timeout(wait, send).await {
-                    Ok(Ok(())) => out.sent += 1,
-                    Ok(Err(_)) => {
-                        return Err(Failed::server_error("closed", "the answer has ended"))
-                    }
-                    Err(_) => {
-                        let slow = Failed::server_error("slow", "the peer does not read");
-                        return Err(self.failed(half, slow));
-                    }
-                }
-                patience = patience
-                    .saturating_sub(began.elapsed())
-                    .saturating_add(self.pace.of(bytes));
+                self.send(half, envelope, &mut patience, out).await?;
                 from = slot + 1;
             }
             if part.next_slot > next && !gap {
@@ -273,6 +299,19 @@ fn unavailable(kind: &'static str, why: String) -> Failed {
     }
 }
 
+/// The SSZ of `envelope`, if it is an envelope of the block that it was handed over for.
+pub(super) fn of_its_block<E: EthSpec>(envelope: ServedEnvelope) -> Result<EnvelopeSsz, Failed> {
+    let ServedEnvelope { slot, root, ssz } = envelope;
+    let envelope = EnvelopeSsz::new::<E>(ssz)
+        .map_err(|e| Failed::server_error("decode", format!("slot {slot}: {e:?}")))?;
+    let key = envelope.key();
+    if key.slot != slot || key.beacon_block_root.0 != root {
+        let why = "an envelope of another block";
+        return Err(Failed::server_error("decode", why));
+    }
+    Ok(envelope)
+}
+
 /// `envelope` as the next chunk, if it is: its slot in `slots`, its SSZ that of the block it was
 /// handed over for, and its payload on the one of `head`, the `block_hash` before it. `head`
 /// moves to it.
@@ -281,20 +320,13 @@ fn check<E: EthSpec>(
     slots: std::ops::Range<u64>,
     head: &mut Option<[u8; 32]>,
 ) -> Result<EnvelopeSsz, Failed> {
-    let ServedEnvelope { slot, root, ssz } = envelope;
+    let slot = envelope.slot;
     if !slots.contains(&slot) {
         let why = format!("slot {slot} out of order or outside {slots:?}");
         return Err(Failed::server_error("order", why));
     }
-    let envelope = EnvelopeSsz::new::<E>(ssz)
-        .map_err(|e| Failed::server_error("decode", format!("slot {slot}: {e:?}")))?;
+    let envelope = of_its_block::<E>(envelope)?;
     let key = envelope.key();
-    if key.slot != slot || key.beacon_block_root.0 != root {
-        return Err(Failed::server_error(
-            "decode",
-            "an envelope of another block",
-        ));
-    }
     if head.is_some_and(|head| head != key.parent_hash.0) {
         let why = format!("slot {slot}: parent_hash is not the payload before");
         return Err(Failed::server_error("link", why));
@@ -331,4 +363,4 @@ impl<E: EthSpec> Responder<E> for EnvelopeRangeResponder {
 
 #[cfg(test)]
 #[path = "envelopes_range_tests.rs"]
-mod tests;
+pub(super) mod tests;

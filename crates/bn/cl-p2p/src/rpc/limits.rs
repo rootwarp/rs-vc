@@ -130,6 +130,8 @@ pub struct RateLimits {
     /// `ExecutionPayloadEnvelopesByRange`, in envelopes asked for: as blocks by range, in a bucket
     /// of its own.
     pub envelopes_by_range: Quota,
+    /// `ExecutionPayloadEnvelopesByRoot`, in roots named: as by range, in a bucket of its own.
+    pub envelopes_by_root: Quota,
 }
 
 impl Default for RateLimits {
@@ -144,6 +146,7 @@ impl Default for RateLimits {
             blocks_by_head: Quota::new(128, Duration::from_millis(20)),
             blocks_by_root: Quota::new(128, Duration::from_millis(20)),
             envelopes_by_range: Quota::new(128, Duration::from_millis(20)),
+            envelopes_by_root: Quota::new(128, Duration::from_millis(20)),
         }
     }
 }
@@ -163,6 +166,7 @@ impl RateLimits {
             Protocol::BlocksByHeadV1 => Some(self.blocks_by_head),
             Protocol::BlocksByRootV2 => Some(self.blocks_by_root),
             Protocol::EnvelopesByRangeV1 => Some(self.envelopes_by_range),
+            Protocol::EnvelopesByRootV1 => Some(self.envelopes_by_root),
         }
     }
 }
@@ -419,6 +423,7 @@ impl RpcLimits {
             ("rate.blocks_by_head", self.rate.blocks_by_head),
             ("rate.blocks_by_root", self.rate.blocks_by_root),
             ("rate.envelopes_by_range", self.rate.envelopes_by_range),
+            ("rate.envelopes_by_root", self.rate.envelopes_by_root),
         ] {
             let first_token = quota.period.saturating_mul(booked);
             if first_token > BLOCK_LOOKUP_BY {
@@ -1717,6 +1722,7 @@ pub fn outbound_queue_name(protocol: Protocol) -> &'static str {
         Protocol::BlocksByHeadV1 => "rpc_outbound_blocks_by_head",
         Protocol::BlocksByRootV2 => "rpc_outbound_blocks_by_root",
         Protocol::EnvelopesByRangeV1 => "rpc_outbound_envelopes_by_range",
+        Protocol::EnvelopesByRootV1 => "rpc_outbound_envelopes_by_root",
     }
 }
 

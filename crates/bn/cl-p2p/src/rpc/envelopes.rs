@@ -1,10 +1,10 @@
-//! Outbound `ExecutionPayloadEnvelopesByRoot` v1.
+//! Our own `ExecutionPayloadEnvelopesByRoot` v1 requests.
 //!
 //! The behaviour dials `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy`
-//! and does not listen for it. A peer's request still fails negotiation. The request is the
-//! same `List[Root, MAX_REQUEST_PAYLOADS]` as `BeaconBlocksByRoot` v2. Each success chunk is a
-//! Gloas `SignedExecutionPayloadEnvelope` under the fork digest of its context bytes. An error
-//! chunk ends the answer. More chunks than roots, or bytes after the error chunk, are a fault.
+//! and does not listen for it. [`super::envelopes_root`] answers the requests of the peers, when
+//! `serve_envelopes` is on. The request is the same `List[Root, MAX_REQUEST_PAYLOADS]` as
+//! `BeaconBlocksByRoot` v2. Each success chunk is a Gloas `SignedExecutionPayloadEnvelope` under the
+//! fork digest of its context bytes. An error chunk ends the answer. More chunks than roots, or bytes after the error chunk, are a fault.
 //! A stream that closes before any byte is a miss.
 //!
 //! # Memory
@@ -61,7 +61,7 @@ use p2p_wire::rpc::codec::{
 use p2p_wire::rpc::messages::{
     BlocksByRootV2Request, ErrorMessage, ForkDigest, MAX_ERROR_MESSAGE_LEN,
 };
-use p2p_wire::rpc::protocols::{Request, ResultCode, MAX_REQUEST_PAYLOADS};
+use p2p_wire::rpc::protocols::{Protocol, Request, ResultCode, MAX_REQUEST_PAYLOADS};
 use ssz::Decode as _;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -103,13 +103,14 @@ const _: () = assert!(
         < ENVELOPE_REQUEST_TIME.as_secs()
 );
 
-/// The outbound protocol id. Not one of `Protocol::ALL`, which has the ids with a responder.
+/// The protocol of our own requests: the id of [`Protocol::EnvelopesByRootV1`], with the codec of
+/// this module. The requests of the peers have the codec of the other protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnvelopeProtocol;
 
 impl AsRef<str> for EnvelopeProtocol {
     fn as_ref(&self) -> &str {
-        crate::rpc::unsupported::Unsupported::EnvelopesByRootV1.id()
+        Protocol::EnvelopesByRootV1.id()
     }
 }
 
@@ -514,7 +515,7 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "execution_payload_envelopes_by_root is outbound only",
+            "this codec is only for our own execution_payload_envelopes_by_root requests",
         ))
     }
 
@@ -592,7 +593,7 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "execution_payload_envelopes_by_root is outbound only",
+            "this codec is only for our own execution_payload_envelopes_by_root requests",
         ))
     }
 }

@@ -56,6 +56,7 @@ use super::blocks_head::{
 use super::blocks_root::ByRootResponder;
 use super::columns::fixed_message;
 use super::envelopes_range::EnvelopePart;
+use super::envelopes_root::EnvelopeRootPart;
 use super::inbound::StatusSource;
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
@@ -163,11 +164,24 @@ pub trait BlockSource: Send + Sync + 'static {
     /// goes ([`super::envelopes_range`]). A source without envelopes has none available.
     fn envelopes(&self, half: Half, start: u64, count: u64) -> Lookup<EnvelopePart> {
         let _ = (half, start, count);
-        Box::pin(std::future::ready(Err(Failed {
-            code: ResultCode::ResourceUnavailable,
-            kind: "refused",
-            why: "a source without envelopes".into(),
-        })))
+        Box::pin(std::future::ready(Err(without_envelopes())))
+    }
+
+    /// The payload envelopes that `half` has of the blocks at `roots`, in their order, as far as one
+    /// answer of it goes ([`super::envelopes_root`]): cl-chain those above its finalized slot on any
+    /// branch, cl-store the finalized ones. A source without envelopes has none available.
+    fn envelopes_by_root(&self, half: Half, roots: Vec<[u8; 32]>) -> Lookup<EnvelopeRootPart> {
+        let _ = (half, roots);
+        Box::pin(std::future::ready(Err(without_envelopes())))
+    }
+}
+
+/// What a [`BlockSource`] without payload envelopes answers.
+fn without_envelopes() -> Failed {
+    Failed {
+        code: ResultCode::ResourceUnavailable,
+        kind: "refused",
+        why: "a source without envelopes".into(),
     }
 }
 

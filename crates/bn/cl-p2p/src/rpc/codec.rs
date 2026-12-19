@@ -693,7 +693,7 @@ fn check_response<E: EthSpec>(protocol: Protocol, chunks: &[ReceivedChunk<E>]) -
         Protocol::DataColumnsByRangeV1 | Protocol::DataColumnsByRootV1 => {
             MAX_REQUEST_DATA_COLUMN_SIDECARS as usize
         }
-        Protocol::EnvelopesByRangeV1 => MAX_REQUEST_PAYLOADS as usize,
+        Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1 => MAX_REQUEST_PAYLOADS as usize,
         // Goodbye too: its response is one chunk (`phase0/p2p-interface.md` L1483).
         _ => 1,
     };

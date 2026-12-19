@@ -17,7 +17,6 @@ use crate::m2a_session::PinnedPeer;
 use crate::rpc::codec::Deadlines;
 use crate::rpc::inbound::{ControlConfig, SharedMetaData, SharedStatus};
 use crate::rpc::metrics::RpcMetrics;
-use crate::rpc::unsupported::Unsupported;
 use ethswarm_proto::discv5 as dpb;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use ipc::stub::StubStream;
@@ -282,12 +281,12 @@ enum Reply {
     Blocks(BlocksReply),
 }
 
-/// A protocol the fixture listens for. Envelopes stay off [`Protocol`].
+/// A protocol the fixture listens for. Envelopes have a codec of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spoken {
     /// One of the served req/resp ids.
     Spec(Protocol),
-    /// `execution_payload_envelopes_by_root/1`, inbound on this fixture only.
+    /// `execution_payload_envelopes_by_root/1`.
     Envelopes,
 }
 
@@ -295,7 +294,7 @@ impl AsRef<str> for Spoken {
     fn as_ref(&self) -> &str {
         match self {
             Self::Spec(protocol) => protocol.id(),
-            Self::Envelopes => Unsupported::EnvelopesByRootV1.id(),
+            Self::Envelopes => Protocol::EnvelopesByRootV1.id(),
         }
     }
 }
