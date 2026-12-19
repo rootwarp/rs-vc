@@ -12,7 +12,7 @@ use fork_choice::fcr::{
     get_ancestor_roots, get_block_epoch, get_block_slot, get_checkpoint_for_block,
     get_current_balance_source, get_current_target, get_fast_confirmation_store, get_node_for_root,
     get_previous_balance_source, get_pulled_up_head_state, get_slot_committee,
-    is_start_slot_at_epoch, update_fast_confirmation_variables, BalanceSources,
+    is_start_slot_at_epoch, update_fast_confirmation_variables, BalanceSource, BalanceSources,
     FastConfirmationStore, COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR,
     CONFIRMATION_BYZANTINE_THRESHOLD,
 };
@@ -24,6 +24,7 @@ use fork_choice::{
     get_forkchoice_store, get_head, on_block, on_tick, optional_config_values,
     store_target_checkpoint_state, Error, PayloadStatus, StateProvider, Store,
 };
+use state_transition::accessors::get_total_active_balance;
 use state_transition::caches::CommitteeCache;
 use state_transition::testing::{genesis_state, signed_block};
 use state_transition::{state_root, StfError};
@@ -361,8 +362,8 @@ impl StateProvider<E> for Counted {
     }
 }
 
-/// [`BalanceSources`] makes the state of a checkpoint that a prune dropped one time, and lets it go
-/// when the checkpoint is no longer an observed one.
+/// [`BalanceSources`] makes the state of a checkpoint that a prune dropped one time and reads each
+/// registry one time, and lets them go when the checkpoint is no longer an observed one.
 #[test]
 fn a_dropped_balance_source_is_made_one_time_and_leaves_with_its_checkpoint() {
     let (mut store, anchor) = new_store();
@@ -395,15 +396,58 @@ fn a_dropped_balance_source_is_made_one_time_and_leaves_with_its_checkpoint() {
         provider.0.set(0);
         for _ in 0..3 {
             let got = sources.previous(&store, &fcr, &provider).unwrap();
-            assert_eq!(got, want.as_ref());
+            assert_eq!(got.state(), want.as_ref());
             let current = sources.current(&store, &fcr, &provider).unwrap();
-            assert_eq!(Some(current), store.checkpoint_state(&target));
-            assert_eq!(sources.made(), 1, "epoch {epoch}");
+            assert_eq!(Some(current.state()), store.checkpoint_state(&target));
+            assert_eq!((sources.made(), sources.kept()), (1, 2), "epoch {epoch}");
+            assert_eq!(sources.scans() as u64, epoch + 1, "epoch {epoch}");
         }
         // The genesis state is already at the start of its epoch.
         let calls = usize::from(epoch > 1);
         assert_eq!(provider.0.get(), calls, "epoch {epoch}");
     }
+}
+
+/// The totals are of the active validators of each source, and the proposer score leaves out the
+/// slashed ones. The totals of one source are never those of the other one.
+#[test]
+fn a_balance_source_has_the_totals_of_its_own_state() {
+    let (mut store, anchor) = new_store();
+    let edit = Provider(|state: &mut BeaconState<E>| {
+        state.validators.get_mut(0).unwrap().exit_epoch = 0;
+        state.validators.get_mut(1).unwrap().slashed = true;
+    });
+    let mut fcr = get_fast_confirmation_store(&store);
+    let (_, root) = extend(&mut store, &edit, &anchor, 8, 1);
+    let target = checkpoint(1, root);
+    store_target_checkpoint_state(&mut store, &PLAIN, &target).unwrap();
+    set_unrealized_justified_checkpoint(&mut store, target);
+    for slot in [15, 16] {
+        tick(&mut store, slot);
+        update_fast_confirmation_variables(&store, &mut fcr).unwrap();
+    }
+    const ETH: u64 = 1_000_000_000;
+    let mut sources = BalanceSources::default();
+    for _ in 0..2 {
+        // 40 % of the balance of a slot: 2048 ETH / 8, and 62 validators of 32 ETH / 8.
+        let previous = sources.previous(&store, &fcr, &PLAIN).unwrap();
+        assert_eq!(previous.total_active_balance(), 2048 * ETH);
+        assert_eq!(previous.proposer_score(), Ok(102_400_000_000));
+        let current = sources.current(&store, &fcr, &PLAIN).unwrap();
+        assert_eq!(current.total_active_balance(), 2016 * ETH);
+        assert_eq!(current.proposer_score(), Ok(99_200_000_000));
+        let total = get_total_active_balance(current.state());
+        assert_eq!(total, Ok(current.total_active_balance()));
+    }
+    assert_eq!(sources.scans(), 2);
+    // `get_total_balance` is at least one increment.
+    let mut empty = store.block_state(root).unwrap().clone();
+    for i in 0..VALIDATORS {
+        empty.validators.get_mut(i).unwrap().exit_epoch = 0;
+    }
+    let empty = BalanceSource::new(&empty).unwrap();
+    assert_eq!(empty.total_active_balance(), ETH);
+    assert_eq!(empty.proposer_score(), Ok(ETH / 8 * 40 / 100));
 }
 
 /// The spec's store keeps each block, so the walk to a checkpoint block goes below the finalized

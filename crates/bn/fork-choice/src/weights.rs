@@ -319,7 +319,7 @@ pub(crate) fn weight<E: Preset>(
 /// It keeps the answer for each block that a walk passed, and a later walk stops at the first
 /// such block, as [`CheckpointBlocks`] does.
 #[derive(Default)]
-struct Invalidated(HashMap<Root, bool>);
+pub(crate) struct Invalidated(HashMap<Root, bool>);
 
 impl Invalidated {
     /// Whether `node` is on an invalidated FULL branch: a FULL node whose payload is not in
@@ -434,7 +434,7 @@ impl Boost {
 ///
 /// Not in the spec: a message whose supported node is on an invalidated FULL branch counts for
 /// no node ([`Invalidated`]). The message stays in `store.latest_messages`.
-fn get_attestation_score<E: Preset>(
+pub(crate) fn get_attestation_score<E: Preset>(
     store: &Store<E>,
     node: &ForkChoiceNode,
     state: &BeaconState<E>,
@@ -513,7 +513,10 @@ fn calculate_committee_fraction<E: Preset>(
 }
 
 /// [`calculate_committee_fraction`] of the total balance.
-fn committee_fraction<E: Preset>(total: Gwei, committee_percent: u64) -> Result<Gwei, Error> {
+pub(crate) fn committee_fraction<E: Preset>(
+    total: Gwei,
+    committee_percent: u64,
+) -> Result<Gwei, Error> {
     let committee_weight = total / E::slots_per_epoch();
     committee_weight
         .checked_mul(committee_percent)

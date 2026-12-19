@@ -12,40 +12,56 @@
 //! The runner does not compare the keys of [`NOT_CHECKED`]: they are results of
 //! `get_latest_confirmed`, which is not ported.
 //!
-//! The vectors do not have the support between slots or the adversarial weight, which only
-//! `get_latest_confirmed` reads. So for the handlers [`WITH_SUPPORT`], each update also compares them
-//! for the block of the head with `fast_confirmation_support.txt`: the values that the pyspec of the
-//! same tag gives when it makes these cases (`scripts/gen_fcr_support.py`).
+//! The vectors do not have the results of the helpers that only `get_latest_confirmed` reads: the
+//! support between slots, the safety threshold, the one-block confirmation and the FFG helpers. So
+//! for the handlers [`WITH_SUPPORT`], the updates also compare them for the block of the head with
+//! `fast_confirmation_support.txt`: the values that the pyspec of the same tag gives when it makes
+//! these cases (`scripts/gen_fcr_support.py`). A case has a row for each update from its first row on.
 
 use crate::coverage::Reads;
 use crate::fixture;
 use crate::fork_choice::{apply_step, checkpoint, equal, root, Start, MINIMAL_SLOT_DURATION_MS};
 use crate::plan::{Case, CaseKey};
 use ::fork_choice::fcr::{
+    compute_honest_ffg_support_for_current_target, compute_safety_threshold,
     estimate_committee_weight_between_slots, get_adversarial_weight, get_block_slot,
-    get_fast_confirmation_store, get_node_for_root, get_node_support_between_slots,
-    update_fast_confirmation_variables, BalanceSources, FastConfirmationStore,
+    get_current_target_score, get_fast_confirmation_store, get_node_for_root,
+    get_node_support_between_slots, get_support_discount, is_confirmed_chain_safe,
+    is_one_confirmed, update_fast_confirmation_variables, will_current_target_be_justified,
+    will_no_conflicting_checkpoint_be_justified, BalanceSource, BalanceSources, CurrentTarget,
+    ExecutionStatus, FastConfirmationStore,
 };
 use ::fork_choice::{get_ancestor, get_current_slot, get_head, Error, StateProvider, Store};
-use consensus_types::gloas::BeaconState;
 use consensus_types::Minimal;
-use state_transition::accessors::get_total_active_balance;
 use state_transition::caches::TransitionCaches;
 use state_transition::Preset;
 use yaml_rust2::Yaml;
 
 /// The Gloas handler directories that this runner runs.
-pub const RUNNABLE: [&str; 3] = ["variables", "basic", "empty_slots"];
-
-/// The handlers whose cases have rows in `fast_confirmation_support.txt`.
-pub const WITH_SUPPORT: [&str; 2] = ["basic", "empty_slots"];
-
-/// The known Gloas handler directories that this runner does not run, and that
-/// `testing/skip.toml` must skip.
-pub const NOT_RUN: [&str; 7] = [
+pub const RUNNABLE: [&str; 6] = [
+    "variables",
+    "basic",
+    "empty_slots",
     "is_one_confirmed",
     "ffg",
     "current_epoch",
+];
+
+/// The handlers whose cases have rows in `fast_confirmation_support.txt`.
+pub const WITH_SUPPORT: [&str; 5] = [
+    "basic",
+    "empty_slots",
+    "is_one_confirmed",
+    "ffg",
+    "current_epoch",
+];
+
+/// Those of [`WITH_SUPPORT`] whose rows must have the values of [`safety`].
+const WITH_SAFETY: [&str; 3] = ["is_one_confirmed", "ffg", "current_epoch"];
+
+/// The known Gloas handler directories that this runner does not run, and that
+/// `testing/skip.toml` must skip.
+pub const NOT_RUN: [&str; 4] = [
     "previous_epoch",
     "reconfirmation",
     "revert_finality",
@@ -120,7 +136,7 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
     support.map_or(Ok(()), |support| support.finish())
 }
 
-/// The support and the weights of the block of the head after one update.
+/// The results of the helpers for the block of the head after one update.
 #[derive(Debug, PartialEq)]
 struct Row {
     current_slot: u64,
@@ -133,13 +149,17 @@ struct Row {
     /// `estimate_committee_weight_between_slots` from the slot after the parent.
     maximum_support: u64,
     adversarial_weight: u64,
+    /// Those of [`safety`], in the rows of a handler that has only the last updates of a case.
+    safety: Option<[u64; 8]>,
 }
 
 /// The rows of one case that no update compared yet, and the caches of the case.
 struct Support {
-    rows: std::vec::IntoIter<Row>,
+    rows: std::iter::Peekable<std::vec::IntoIter<Row>>,
     caches: TransitionCaches,
     sources: BalanceSources<Minimal>,
+    /// Whether an update compared a row: then each later one has a row too.
+    started: bool,
 }
 
 impl Support {
@@ -149,20 +169,26 @@ impl Support {
             return Ok(None);
         }
         let case = key.case.trim_start_matches("pyspec_tests/");
-        let rows = rows(&format!("{}/{case}", key.handler))?;
+        let rows = rows(
+            include_str!("fast_confirmation_support.txt"),
+            &key.handler,
+            case,
+        )?;
         if rows.is_empty() {
             return Err(format!(
                 "fast_confirmation_support.txt has no row for {key}"
             ));
         }
         Ok(Some(Self {
-            rows: rows.into_iter(),
+            rows: rows.into_iter().peekable(),
             caches: TransitionCaches::default(),
             sources: BalanceSources::default(),
+            started: false,
         }))
     }
 
-    /// Compares the next row. The anchor has no parent in the store and no row.
+    /// Compares the next row, if the update is not before the first one. The anchor has no parent in
+    /// the store and no row.
     fn check(
         &mut self,
         store: &Store<Minimal>,
@@ -172,10 +198,22 @@ impl Support {
         if fcr_store.current_slot_head() == store.anchor_root() {
             return Ok(());
         }
-        let source = self.sources.current(store, fcr_store, provider);
-        let source = source.map_err(|e| format!("get_current_balance_source: {e}"))?;
-        let got = row(store, &mut self.caches, source).map_err(|e| format!("support: {e}"))?;
-        match self.rows.next() {
+        let slot = get_current_slot(store);
+        if !self.started && self.rows.peek().is_some_and(|row| row.current_slot > slot) {
+            return Ok(());
+        }
+        self.started = true;
+        let (caches, sources) = (&mut self.caches, &mut self.sources);
+        let want = self.rows.next();
+        let got = (|| {
+            let mut got = row(store, caches, &sources.current(store, fcr_store, provider)?)?;
+            if want.as_ref().is_some_and(|want| want.safety.is_some()) {
+                got.safety = Some(safety(store, caches, fcr_store, sources, provider)?);
+            }
+            Ok::<_, Error>(got)
+        })()
+        .map_err(|e| format!("support: {e}"))?;
+        match want {
             Some(want) if got == want => Ok(()),
             want => Err(format!("support: got {got:?}, want {want:?}")),
         }
@@ -189,18 +227,26 @@ impl Support {
     }
 }
 
-/// The rows of `case` (`<handler>/<case>`) in `fast_confirmation_support.txt`.
-fn rows(case: &str) -> Result<Vec<Row>, String> {
-    include_str!("fast_confirmation_support.txt")
-        .lines()
+/// The rows of `<handler>/<case>` in `text`, which is `fast_confirmation_support.txt`.
+fn rows(text: &str, handler: &str, case: &str) -> Result<Vec<Row>, String> {
+    let case = &format!("{handler}/{case}");
+    text.lines()
         .filter_map(|line| line.strip_prefix(case)?.strip_prefix(' '))
         .map(|line| {
             let values: Result<Vec<u64>, _> = line.split(' ').map(str::parse).collect();
             let values = values.map_err(|e| format!("{case} {line}: {e}"))?;
-            let &[current_slot, block_slot, parent_slot, support, empty, maximum, adversarial] =
-                values.as_slice()
-            else {
-                return Err(format!("{case} {line}: not 7 numbers"));
+            let (
+                &[current_slot, block_slot, parent_slot, support, empty, maximum, adversarial],
+                rest,
+            ) = values
+                .split_first_chunk::<7>()
+                .ok_or(format!("{case} {line}: not 7 numbers"))?;
+            let safety = match rest {
+                [] if WITH_SAFETY.contains(&handler) => {
+                    return Err(format!("{case} {line}: no safety values"));
+                }
+                [] => None,
+                rest => Some(rest.try_into().map_err(|e| format!("{case} {line}: {e}"))?),
             };
             Ok(Row {
                 current_slot,
@@ -210,6 +256,7 @@ fn rows(case: &str) -> Result<Vec<Row>, String> {
                 parent_support_in_empty_slots: empty,
                 maximum_support: maximum,
                 adversarial_weight: adversarial,
+                safety,
             })
         })
         .collect()
@@ -219,7 +266,7 @@ fn rows(case: &str) -> Result<Vec<Row>, String> {
 fn row<E: Preset>(
     store: &Store<E>,
     caches: &mut TransitionCaches,
-    source: &BeaconState<E>,
+    source: &BalanceSource<'_, E>,
 ) -> Result<Row, Error> {
     let root = get_head(store)?.root;
     let block = store.block(root).ok_or(Error::UnknownBlock(root))?;
@@ -228,9 +275,9 @@ fn row<E: Preset>(
     let parent = get_ancestor(store, node, parent_slot)?;
     let current_slot = get_current_slot(store);
     let (last, first_empty) = (current_slot - 1, parent_slot + 1);
-    let total = get_total_active_balance(source).map_err(Error::Stf)?;
+    let (total, state) = (source.total_active_balance(), source.state());
     let mut support =
-        |node, start, end| get_node_support_between_slots(store, caches, source, node, start, end);
+        |node, start, end| get_node_support_between_slots(store, caches, state, node, start, end);
     Ok(Row {
         current_slot,
         block_slot: block.slot,
@@ -239,7 +286,35 @@ fn row<E: Preset>(
         parent_support_in_empty_slots: support(&parent, first_empty, block.slot - 1)?,
         maximum_support: estimate_committee_weight_between_slots::<E>(total, first_empty, last)?,
         adversarial_weight: get_adversarial_weight(store, caches, source, root)?,
+        safety: None,
     })
+}
+
+/// The values of the block of the head that the rows of the last updates have after those of
+/// [`row`]. Each block is VALID, as the pyspec takes it.
+fn safety<E: Preset>(
+    store: &Store<E>,
+    caches: &mut TransitionCaches,
+    fcr_store: &FastConfirmationStore,
+    sources: &mut BalanceSources<E>,
+    provider: &impl StateProvider<E>,
+) -> Result<[u64; 8], Error> {
+    let root = get_head(store)?.root;
+    let status = |_| Some(ExecutionStatus::Valid);
+    let chain_is_safe =
+        is_confirmed_chain_safe(store, caches, fcr_store, sources, provider, &status, root)?;
+    let source = &sources.current(store, fcr_store, provider)?;
+    let target = &CurrentTarget::new(store, provider)?;
+    Ok([
+        get_support_discount(store, caches, source, root)?,
+        compute_safety_threshold(store, caches, source, root)?,
+        is_one_confirmed(store, caches, source, &status, root)?.into(),
+        chain_is_safe.into(),
+        get_current_target_score(target)?,
+        compute_honest_ffg_support_for_current_target(target, caches)?,
+        will_no_conflicting_checkpoint_be_justified(target, caches)?.into(),
+        will_current_target_be_justified(target, caches)?.into(),
+    ])
 }
 
 /// `step` without the keys of the fast confirmation store, and those keys of a `checks` step that
@@ -296,4 +371,22 @@ fn check_update<E: Preset>(
         root(want).ok_or_else(|| format!("{key}: cannot read {want:?}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rows_without_safety_values_fail_the_handlers_that_need_them() {
+        for handler in WITH_SUPPORT {
+            let got = rows(&format!("{handler}/a 3 2 1 4 5 6 7"), handler, "a");
+            if ["basic", "empty_slots"].contains(&handler) {
+                assert_eq!(got.map(|rows| rows.len()), Ok(1), "{handler}");
+            } else {
+                let want = format!("{handler}/a 3 2 1 4 5 6 7: no safety values");
+                assert_eq!(got, Err(want));
+            }
+        }
+    }
 }

@@ -111,7 +111,7 @@ fn shuffling_case(root: &Path) {
 /// networking runner that a minimal set must hold, each with a handler that its runner knows.
 /// The networking runner needs each gossip handler that it runs. A mainnet set must hold the same
 /// trees without `fast_confirmation`.
-const M3_TREES: [(&str, &str); 20] = [
+const M3_TREES: [(&str, &str); 23] = [
     ("sanity", "blocks"),
     ("epoch_processing", "justification_and_finalization"),
     ("operations", "attestation"),
@@ -122,6 +122,9 @@ const M3_TREES: [(&str, &str); 20] = [
     ("fast_confirmation", "variables"),
     ("fast_confirmation", "basic"),
     ("fast_confirmation", "empty_slots"),
+    ("fast_confirmation", "is_one_confirmed"),
+    ("fast_confirmation", "ffg"),
+    ("fast_confirmation", "current_epoch"),
     ("networking", "gossip_attester_slashing"),
     ("networking", "gossip_beacon_aggregate_and_proof"),
     ("networking", "gossip_beacon_attestation"),
@@ -234,7 +237,7 @@ fn coverage_passes_on_a_fully_read_tree() {
     );
     assert_eq!(placeholders.len(), M3_TREES.len());
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (8, 30));
+    assert_eq!((covered.read, covered.total), (8, 33));
 }
 
 #[test]
@@ -769,7 +772,7 @@ fn fork_choice_case_runs_through_the_suite_and_every_file_is_read() {
     );
     run_all(&suite);
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (13, 35));
+    assert_eq!((covered.read, covered.total), (13, 38));
 }
 
 #[test]
@@ -834,8 +837,11 @@ fn fast_confirmation_handler_directories_must_be_known() {
         trial.unwrap().outcome
     };
     assert!(matches!(outcome("variables", ""), Outcome::Run(_)));
-    assert!(matches!(outcome("ffg", ""), Outcome::Unaccounted));
-    assert!(matches!(outcome("ffg", &skip("ffg")), Outcome::Skip(_)));
+    assert!(matches!(outcome("restart_gu", ""), Outcome::Unaccounted));
+    assert!(matches!(
+        outcome("restart_gu", &skip("restart_gu")),
+        Outcome::Skip(_)
+    ));
     match with("new_handler", &skip("new_handler")) {
         Err(SuiteError::Setup(msg)) => assert!(
             msg.contains("unknown fast_confirmation handler directory `new_handler`"),

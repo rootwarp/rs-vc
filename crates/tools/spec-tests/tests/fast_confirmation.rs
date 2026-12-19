@@ -118,7 +118,8 @@ fn failure(case: &CaseDir) -> String {
 
 #[test]
 fn the_runner_classifies_each_gloas_handler() {
-    assert_eq!(RUNNABLE, ["variables", "basic", "empty_slots"]);
+    assert_eq!(RUNNABLE[0], "variables");
+    assert_eq!(RUNNABLE[1..], WITH_SUPPORT);
     for handler in RUNNABLE {
         assert_eq!(handler_runs(handler), Ok(true), "{handler}");
         assert!(supported("gloas", "minimal", handler), "{handler}");
@@ -216,7 +217,14 @@ fn a_case_without_fast_confirmation_checks_fails() {
 /// The cases of the handlers with support rows fail if an update has no row, or a row no update.
 #[test]
 fn a_case_with_support_rows_compares_each_of_them() {
-    assert_eq!(WITH_SUPPORT, ["basic", "empty_slots"]);
+    let with_support = [
+        "basic",
+        "empty_slots",
+        "is_one_confirmed",
+        "ffg",
+        "current_epoch",
+    ];
+    assert_eq!(WITH_SUPPORT, with_support);
     let dir = CaseDir::new(|anchor| slot_steps(1, anchor));
     let error = |handler: &str, name: &str| {
         let mut case = dir.case();

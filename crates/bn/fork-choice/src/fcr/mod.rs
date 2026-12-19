@@ -6,6 +6,9 @@
 //!   the state helpers.
 //! - [`support`]: the support of a node between two slots, and the weight that an adversary can have
 //!   in the committees of those slots.
+//! - [`safety`]: the safety threshold of a block, and whether a block or the confirmed chain is safe.
+//! - [`ffg`]: whether the checkpoint of the current epoch, or one that conflicts with it, can be
+//!   justified.
 //! - [`update`]: the function [`update_fast_confirmation_variables`].
 //!
 //! The rule itself (`get_latest_confirmed`) is not ported yet, so
@@ -17,15 +20,25 @@
 //! Each ported function cites its spec lines: FC `phase0/fast-confirmation.md`, GFC
 //! `gloas/fast-confirmation.md`.
 
+pub mod ffg;
+pub mod safety;
 pub mod store;
 pub mod support;
 pub mod update;
 
+pub use ffg::{
+    compute_honest_ffg_support_for_current_target, get_current_target_score,
+    will_current_target_be_justified, will_no_conflicting_checkpoint_be_justified, CurrentTarget,
+};
+pub use safety::{
+    compute_empty_slot_support_discount, compute_safety_threshold, get_support_discount,
+    is_confirmed_chain_safe, is_one_confirmed, ExecutionStatus,
+};
 pub use store::{
     get_ancestor_roots, get_block_epoch, get_block_slot, get_checkpoint_for_block,
     get_current_balance_source, get_current_target, get_fast_confirmation_store, get_node_for_root,
     get_previous_balance_source, get_pulled_up_head_state, get_slot_committee,
-    is_start_slot_at_epoch, BalanceSources, FastConfirmationStore,
+    is_start_slot_at_epoch, BalanceSource, BalanceSources, FastConfirmationStore,
 };
 pub use support::{
     adjust_committee_weight_estimate_to_ensure_safety, compute_adversarial_weight,

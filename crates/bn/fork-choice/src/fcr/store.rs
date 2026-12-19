@@ -5,12 +5,13 @@ use crate::store::{
     compute_slots_since_epoch_start, compute_start_slot_at_epoch, get_current_store_epoch,
     ForkChoiceNode, PayloadStatus, Store,
 };
-use crate::weights::get_head;
-use crate::Error;
+use crate::weights::{committee_fraction, get_head};
+use crate::{Error, PROPOSER_SCORE_BOOST};
 use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint};
-use consensus_types::primitives::{Epoch, Root, Slot, ValidatorIndex};
-use state_transition::accessors::get_current_epoch;
+use consensus_types::primitives::{Epoch, Gwei, Root, Slot, ValidatorIndex};
+use state_transition::accessors::{get_current_epoch, is_active_validator};
 use state_transition::caches::CommitteeCache;
+use state_transition::preset::EFFECTIVE_BALANCE_INCREMENT;
 use state_transition::Preset;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -218,24 +219,119 @@ pub fn get_current_balance_source<'s, E: Preset, P: StateProvider<E> + ?Sized>(
     checkpoint_state(store, checkpoint, provider)
 }
 
-/// The balance sources for a caller that reads them many times. [`get_previous_balance_source`] and
-/// [`get_current_balance_source`] make a state that a prune dropped again on each call. This keeps
-/// such a state while its checkpoint is one of the two observed checkpoints, so it has at most two.
+/// The sums over the registry of a state that a threshold needs for each block.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Totals {
+    /// The effective balances of the active validators.
+    active: Gwei,
+    /// The same without the slashed ones.
+    unslashed: Gwei,
+}
+
+impl Totals {
+    /// One pass over the registry of `state`.
+    pub(super) fn of<E: Preset>(state: &BeaconState<E>) -> Result<Self, Error> {
+        let epoch = get_current_epoch(state);
+        let (mut active, mut slashed): (Gwei, Gwei) = (0, 0);
+        for validator in state.validators.iter() {
+            if !is_active_validator(validator, epoch) {
+                continue;
+            }
+            let balance = validator.effective_balance;
+            active = active.checked_add(balance).ok_or(Error::Overflow)?;
+            if validator.slashed {
+                slashed = slashed.checked_add(balance).ok_or(Error::Overflow)?;
+            }
+        }
+        let unslashed = active.checked_sub(slashed).ok_or(Error::Overflow)?;
+        Ok(Self { active, unslashed })
+    }
+}
+
+/// A state that gives the balances, with the total balances of its registry. Each threshold reads
+/// the totals, and the spec sums the registry again for each of them. They are always those of the
+/// state, because nothing can change the state while this borrows it.
+#[derive(Debug)]
+pub struct BalanceSource<'s, E: Preset> {
+    state: &'s BeaconState<E>,
+    totals: Totals,
+}
+
+impl<'s, E: Preset> BalanceSource<'s, E> {
+    /// Reads the registry of `state` one time.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Overflow`] if the sum of the balances is not a `u64`.
+    pub fn new(state: &'s BeaconState<E>) -> Result<Self, Error> {
+        Ok(Self::with(state, Totals::of(state)?))
+    }
+
+    /// `totals` must be those of `state`.
+    pub(super) fn with(state: &'s BeaconState<E>, totals: Totals) -> Self {
+        Self { state, totals }
+    }
+
+    /// The state.
+    pub fn state(&self) -> &'s BeaconState<E> {
+        self.state
+    }
+
+    /// `get_total_active_balance(state)`.
+    pub fn total_active_balance(&self) -> Gwei {
+        self.totals.active.max(EFFECTIVE_BALANCE_INCREMENT)
+    }
+
+    /// `compute_proposer_score(state)`.
+    pub fn proposer_score(&self) -> Result<Gwei, Error> {
+        let total = self.totals.unslashed.max(EFFECTIVE_BALANCE_INCREMENT);
+        committee_fraction::<E>(total, PROPOSER_SCORE_BOOST)
+    }
+}
+
+/// The balance sources for a caller that reads them many times, with their total balances.
+///
+/// [`get_previous_balance_source`] and [`get_current_balance_source`] make a state that a prune
+/// dropped again on each call. This keeps such a state, and the totals of each source. An entry
+/// leaves when its checkpoint is no longer one of the two observed checkpoints, so there are at most
+/// two. Use one for each fork choice store.
 #[derive(Debug, Clone)]
 pub struct BalanceSources<E: Preset> {
-    made: Vec<(Checkpoint, BeaconState<E>)>,
+    kept: Vec<KeptSource<E>>,
+    scans: usize,
+}
+
+#[derive(Debug, Clone)]
+struct KeptSource<E: Preset> {
+    checkpoint: Checkpoint,
+    /// The state, if a prune dropped it from the store.
+    made: Option<BeaconState<E>>,
+    totals: Option<Totals>,
 }
 
 impl<E: Preset> Default for BalanceSources<E> {
     fn default() -> Self {
-        Self { made: Vec::new() }
+        Self {
+            kept: Vec::new(),
+            scans: 0,
+        }
     }
 }
 
 impl<E: Preset> BalanceSources<E> {
+    /// The number of checkpoints that it keeps an entry for.
+    pub fn kept(&self) -> usize {
+        self.kept.len()
+    }
+
     /// The number of states that it keeps.
     pub fn made(&self) -> usize {
-        self.made.len()
+        self.kept.iter().filter(|kept| kept.made.is_some()).count()
+    }
+
+    /// The number of times that it read a registry for the total balances.
+    pub fn scans(&self) -> usize {
+        self.scans
     }
 
     /// [`get_previous_balance_source`].
@@ -244,9 +340,9 @@ impl<E: Preset> BalanceSources<E> {
         store: &'s Store<E>,
         fcr_store: &FastConfirmationStore,
         provider: &P,
-    ) -> Result<&'s BeaconState<E>, Error> {
+    ) -> Result<BalanceSource<'s, E>, Error> {
         let checkpoint = &fcr_store.previous_epoch_observed_justified_checkpoint;
-        self.state(store, fcr_store, checkpoint, provider)
+        self.source(store, fcr_store, checkpoint, provider)
     }
 
     /// [`get_current_balance_source`].
@@ -255,34 +351,49 @@ impl<E: Preset> BalanceSources<E> {
         store: &'s Store<E>,
         fcr_store: &FastConfirmationStore,
         provider: &P,
-    ) -> Result<&'s BeaconState<E>, Error> {
+    ) -> Result<BalanceSource<'s, E>, Error> {
         let checkpoint = &fcr_store.current_epoch_observed_justified_checkpoint;
-        self.state(store, fcr_store, checkpoint, provider)
+        self.source(store, fcr_store, checkpoint, provider)
     }
 
-    fn state<'s, P: StateProvider<E> + ?Sized>(
+    fn source<'s, P: StateProvider<E> + ?Sized>(
         &'s mut self,
         store: &'s Store<E>,
         fcr_store: &FastConfirmationStore,
         checkpoint: &Checkpoint,
         provider: &P,
-    ) -> Result<&'s BeaconState<E>, Error> {
-        self.made.retain(|(made, _)| {
-            *made == fcr_store.previous_epoch_observed_justified_checkpoint
-                || *made == fcr_store.current_epoch_observed_justified_checkpoint
+    ) -> Result<BalanceSource<'s, E>, Error> {
+        self.kept.retain(|kept| {
+            kept.checkpoint == fcr_store.previous_epoch_observed_justified_checkpoint
+                || kept.checkpoint == fcr_store.current_epoch_observed_justified_checkpoint
         });
-        if let Some(state) = store.checkpoint_state(checkpoint) {
-            return Ok(state);
-        }
-        let at = match self.made.iter().position(|(made, _)| made == checkpoint) {
+        let at = match self.kept.iter().position(|k| k.checkpoint == *checkpoint) {
             Some(at) => at,
             None => {
-                let state = checkpoint_state(store, checkpoint, provider)?.into_owned();
-                self.made.push((checkpoint.clone(), state));
-                self.made.len() - 1
+                self.kept.push(KeptSource {
+                    checkpoint: checkpoint.clone(),
+                    made: None,
+                    totals: None,
+                });
+                self.kept.len() - 1
             }
         };
-        Ok(&self.made[at].1)
+        let KeptSource { made, totals, .. } = &mut self.kept[at];
+        let state = match (store.checkpoint_state(checkpoint), made) {
+            (Some(state), _) => state,
+            (None, Some(made)) => made,
+            (None, made) => {
+                made.insert(checkpoint_state(store, checkpoint, provider)?.into_owned())
+            }
+        };
+        let totals = match totals {
+            Some(totals) => *totals,
+            None => {
+                self.scans += 1;
+                *totals.insert(Totals::of(state)?)
+            }
+        };
+        Ok(BalanceSource::with(state, totals))
     }
 }
 

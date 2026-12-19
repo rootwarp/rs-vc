@@ -7,7 +7,7 @@
 //! [`MAX_KEPT_COMMITTEES`](state_transition::caches::MAX_KEPT_COMMITTEES) epochs, the last used
 //! ones. The result is the same for any caches.
 
-use super::store::{block, get_block_epoch};
+use super::store::{block, get_block_epoch, BalanceSource};
 use super::{COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR, CONFIRMATION_BYZANTINE_THRESHOLD};
 use crate::store::{
     compute_slots_since_epoch_start, compute_start_slot_at_epoch, get_current_slot, ForkChoiceNode,
@@ -18,9 +18,7 @@ use crate::Error;
 use consensus_types::common::Validator;
 use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::{Gwei, Root, Slot, ValidatorIndex};
-use state_transition::accessors::{
-    get_current_epoch, get_total_active_balance, is_active_validator,
-};
+use state_transition::accessors::{get_current_epoch, is_active_validator};
 use state_transition::caches::TransitionCaches;
 use state_transition::{Preset, StfError};
 use std::collections::BTreeSet;
@@ -70,7 +68,7 @@ fn slots_between(start_slot: Slot, end_slot: Slot) -> Result<Range<Slot>, Error>
 }
 
 /// `balance_source.validators[index]`. An index that the registry does not have is an error.
-fn validator_of<E: Preset>(
+pub(super) fn validator_of<E: Preset>(
     balance_source: &BeaconState<E>,
     index: ValidatorIndex,
 ) -> Result<&Validator, Error> {
@@ -226,18 +224,20 @@ pub fn get_equivocation_score<E: Preset>(
 pub fn compute_adversarial_weight<E: Preset>(
     store: &Store<E>,
     caches: &mut TransitionCaches,
-    balance_source: &BeaconState<E>,
+    balance_source: &BalanceSource<'_, E>,
     start_slot: Slot,
     end_slot: Slot,
 ) -> Result<Gwei, Error> {
-    let total_active_balance = get_total_active_balance(balance_source).map_err(Error::Stf)?;
-    let maximum_weight =
-        estimate_committee_weight_between_slots::<E>(total_active_balance, start_slot, end_slot)?;
+    let maximum_weight = estimate_committee_weight_between_slots::<E>(
+        balance_source.total_active_balance(),
+        start_slot,
+        end_slot,
+    )?;
     let max_adversarial_weight = (maximum_weight / 100)
         .checked_mul(CONFIRMATION_BYZANTINE_THRESHOLD)
         .ok_or(Error::Overflow)?;
     let equivocation_score =
-        get_equivocation_score(store, caches, balance_source, start_slot, end_slot)?;
+        get_equivocation_score(store, caches, balance_source.state(), start_slot, end_slot)?;
     // Zero if the validators that equivocated have more.
     Ok(max_adversarial_weight.saturating_sub(equivocation_score))
 }
@@ -248,7 +248,7 @@ pub fn compute_adversarial_weight<E: Preset>(
 pub fn get_adversarial_weight<E: Preset>(
     store: &Store<E>,
     caches: &mut TransitionCaches,
-    balance_source: &BeaconState<E>,
+    balance_source: &BalanceSource<'_, E>,
     block_root: Root,
 ) -> Result<Gwei, Error> {
     let end_slot = get_current_slot(store)

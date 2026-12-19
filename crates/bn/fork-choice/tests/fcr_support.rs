@@ -11,6 +11,7 @@ use fork_choice::fcr::{
     adjust_committee_weight_estimate_to_ensure_safety, compute_adversarial_weight,
     estimate_committee_weight_between_slots, get_adversarial_weight, get_equivocation_score,
     get_node_support_between_slots, get_slot_committee, is_full_validator_set_covered,
+    BalanceSource,
 };
 use fork_choice::testing::{add_equivocating_index, mark_payload_verified, set_latest_message};
 use fork_choice::{
@@ -132,6 +133,10 @@ fn genesis_source(store: &Store<E>) -> BeaconState<E> {
     store.block_state(store.anchor_root()).unwrap().clone()
 }
 
+fn balances(state: &BeaconState<E>) -> BalanceSource<'_, E> {
+    BalanceSource::new(state).unwrap()
+}
+
 /// The slots `start..=end` through the spec-literal `get_slot_committee`.
 fn literal_members(store: &Store<E>, start: Slot, end: Slot) -> BTreeSet<ValidatorIndex> {
     (start..=end)
@@ -251,7 +256,7 @@ fn checked_math() {
     assert_eq!(get_equivocation_score(&store, caches, &source, 2, 1), Ok(0));
     // Slot 0 has no slot before it.
     assert_eq!(
-        get_adversarial_weight(&store, caches, &source, root),
+        get_adversarial_weight(&store, caches, &balances(&source), root),
         Err(Error::Overflow)
     );
     tick(&mut store, 3);
@@ -275,10 +280,7 @@ fn checked_math() {
         get_equivocation_score(&store, caches, &rich, 1, 2),
         Err(Error::Overflow)
     );
-    assert!(matches!(
-        compute_adversarial_weight(&store, caches, &rich, 1, 2),
-        Err(Error::Stf(StfError::StateArithmetic { .. }))
-    ));
+    assert_eq!(BalanceSource::new(&rich).err(), Some(Error::Overflow));
 }
 
 /// Only a message that supports exactly the node counts, of a validator in the committees of the
@@ -353,7 +355,7 @@ fn unknown_nodes_have_no_support_and_unknown_validators_fail() {
         Err(Error::UnknownBlock(unknown.root))
     );
     assert_eq!(
-        get_adversarial_weight(&store, caches, &source, unknown.root),
+        get_adversarial_weight(&store, caches, &balances(&source), unknown.root),
         Err(Error::UnknownBlock(unknown.root))
     );
 
@@ -375,7 +377,7 @@ fn unknown_nodes_have_no_support_and_unknown_validators_fail() {
     assert_eq!(support(&store, caches, &short, &anchor), error);
     let score = get_equivocation_score(&store, caches, &short, 0, 7);
     assert_eq!(score, error);
-    let weight = compute_adversarial_weight(&store, caches, &short, 0, 7);
+    let weight = compute_adversarial_weight(&store, caches, &balances(&short), 0, 7);
     assert_eq!(weight, error);
 }
 
@@ -390,7 +392,7 @@ fn equivocating_validators_lower_the_adversarial_weight() {
     let weights = |store: &Store<E>, caches: &mut _, source: &_, end| {
         (
             get_equivocation_score(store, caches, source, 1, end).unwrap(),
-            compute_adversarial_weight(store, caches, source, 1, end).unwrap(),
+            compute_adversarial_weight(store, caches, &balances(source), 1, end).unwrap(),
         )
     };
     let of_slot = |slot| -> Vec<_> { literal_members(&store, slot, slot).into_iter().collect() };
@@ -446,7 +448,8 @@ fn the_adversarial_range_starts_at_the_epoch_for_a_block_that_crosses_it() {
     tick(&mut store, 13);
     let source = genesis_source(&store);
     let caches = &mut TransitionCaches::default();
-    let mut weight = |root| get_adversarial_weight(&store, caches, &source, root).unwrap();
+    let mut weight =
+        |root| get_adversarial_weight(&store, caches, &balances(&source), root).unwrap();
     // Slots 8 to 12 for `b`, and 11 to 12 for `c`.
     assert_eq!(weight(b_root), 5 * SLOT_WEIGHT / 4);
     assert_eq!(weight(c_root), 2 * SLOT_WEIGHT / 4);
@@ -456,7 +459,7 @@ fn the_adversarial_range_starts_at_the_epoch_for_a_block_that_crosses_it() {
     // The spec divides first: 799 Gwei more are 99 for each slot, 198 for two, and 198 // 100 * 25.
     let mut source = source;
     source.validators.get_mut(0).unwrap().effective_balance += 799;
-    let weight = get_adversarial_weight(&store, caches, &source, c_root);
+    let weight = get_adversarial_weight(&store, caches, &balances(&source), c_root);
     assert_eq!(weight, Ok(2 * SLOT_WEIGHT / 4 + 25));
 }
 
@@ -477,7 +480,7 @@ fn a_range_shuffles_each_epoch_one_time() {
     add_equivocating_index(&mut store, 1);
     support(&store, caches);
     get_equivocation_score(&store, caches, &source, 0, 21).unwrap();
-    get_adversarial_weight(&store, caches, &source, a_root).unwrap();
+    get_adversarial_weight(&store, caches, &balances(&source), a_root).unwrap();
     let (_, head) = extend(&mut store, &a, 22, 2);
     assert_eq!(get_head(&store).unwrap().root, head);
     support(&store, caches);
@@ -666,6 +669,7 @@ proptest! {
         let world = World::new();
         let (store, source) = world.apply(&case);
         let total = get_total_active_balance(&source).unwrap();
+        let source = balances(&source);
         let caches = &mut TransitionCaches::default();
         let mut weights = Vec::new();
         for (start, end) in &case.ranges {
