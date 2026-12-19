@@ -34,7 +34,7 @@ use crate::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use crate::import::install::arm_core;
 use crate::import::store::ImportStore;
 use crate::persist::budget::{Budget, Caps};
-use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, PayloadStatus};
+use crate::persist::durable::{BaseFiles, Checkpoint, FileSet, Loaded, PayloadStatus};
 use crate::testing::Spec;
 use crate::verify::client::UnixClock;
 
@@ -424,16 +424,25 @@ pub(crate) fn arm_told(
     slot: u64,
     progress: Progress,
 ) -> Result<ChainCore<Spec>, String> {
+    let millis = Arc::new(AtomicU64::new(0));
+    clock_at(&millis, slot);
+    let files = FileSet::open(chain.dir.path()).unwrap();
+    arm_with(chain, files, millis, progress)
+}
+
+/// [`arm_told`] on the open file set, with the clock `millis`.
+pub(crate) fn arm_with(
+    chain: &Driven,
+    (files, loaded): (FileSet, Loaded),
+    millis: Arc<AtomicU64>,
+    progress: Progress,
+) -> Result<ChainCore<Spec>, String> {
     let config = ChainConfig::load(Network::Sepolia).unwrap();
     let schedule = gloas_at_genesis(&config);
-    let (files, loaded) = FileSet::open(chain.dir.path()).unwrap();
     let base = loaded.base.expect("anchor base");
     let anchor = SignedBeaconBlock::<Spec>::from_ssz_bytes(&base.block).expect("anchor block");
     let state = BeaconState::<Spec>::from_ssz_bytes(&base.state).expect("anchor state");
     let imports = ImportStore::new(Arc::clone(&chain.env), files, schedule).unwrap();
-    let genesis_ms = GENESIS_TIME.saturating_mul(1000);
-    let slot_ms = config.slot_duration_ms();
-    let millis = Arc::new(AtomicU64::new(genesis_ms + slot * slot_ms));
     let core = ChainCore::from_anchor(state, anchor, config)
         .unwrap()
         .with_restore_progress(progress)

@@ -32,6 +32,7 @@ pub use advance::{
     MAX_ADVANCE_EPOCHS_PER_SLOT, MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT,
 };
 pub use anchor::{MAX_HELD_ANCHOR_BLOCKS, MAX_HELD_ANCHOR_BYTES, MISSING_ALERT_SLOTS};
+pub(crate) use committees::Committees;
 pub use da_metrics::DaMetrics;
 pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
 pub use park::{
@@ -40,4 +41,5 @@ pub use park::{
 };
 pub(crate) use shares::Place;
 pub use shares::{MAX_BLOCK_CHECKS_PER_PEER, MAX_GOSSIP_DECODED_BYTES};
+pub(crate) use votes::Votes;
 pub use votes::{MAX_HELD_SINGLE_VOTES, MAX_HELD_VOTES};

@@ -1,6 +1,7 @@
 //! The disk writes of one block import: the `blocks` commit, then its `import.log` record
 //! ([`super`] has the order of an import, and what a crash leaves).
 
+use super::base::BaseWriter;
 use crate::persist::budget::{Branch, Budget};
 use crate::persist::confirmed_root;
 use crate::persist::deposit_verdicts;
@@ -9,7 +10,7 @@ use crate::persist::envelopes;
 use crate::persist::fc_snapshot;
 use crate::persist::state_snapshot::{self, Retain, KEPT_EPOCHS};
 use consensus_types::gloas::{BeaconState, SignedBeaconBlock};
-use consensus_types::primitives::Root;
+use consensus_types::primitives::{Root, Slot};
 use consensus_types::{EthSpec, ForkSchedule};
 use ssz::Encode;
 use state_transition::SignatureSet;
@@ -19,6 +20,10 @@ use store_schema::blocks;
 use store_schema::env::WriterEnv;
 use store_schema::stamp::{self, Stamp};
 use store_schema::txn::{self, Update};
+
+/// The time from the start of a write of the restart base that fails to the next one \[est\]: 8 slots.
+/// One write is a whole state.
+pub(crate) const BASE_RETRY_MS: u64 = 96_000;
 
 /// Why an import is not on disk.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +45,9 @@ pub enum StoreError {
     /// The block is in `blocks`, but `import.log` does not record it.
     #[error("the import record: {0}")]
     Record(#[from] crate::persist::durable::Error),
+    /// The finalized block is not the restart base.
+    #[error("the restart base: {0}")]
+    Base(#[source] crate::persist::durable::Error),
     /// The epoch snapshot could not be encoded or stored. Nothing of this import is committed.
     #[error("the state snapshot: {0}")]
     Snapshot(#[from] crate::persist::state_snapshot::Error),
@@ -54,6 +62,9 @@ pub enum StoreError {
     /// this error: startup replays onto the anchor store. No durable anchor is this error.
     #[error("fork choice was not restored: {0}")]
     Restore(String),
+    /// A block that must be stored is not.
+    #[error("block {0} is not stored")]
+    NoBlock(Root),
     /// A test stopped the import before its `blocks` commit.
     #[cfg(feature = "test-hooks")]
     #[error("a test stopped the import before the blocks commit")]
@@ -122,6 +133,12 @@ struct Disk {
     pruned_through: u64,
     /// The last stamp of [`ImportStore::put_stamp`].
     stamped: Option<Stamp>,
+    /// The restart base, once this store wrote it or found it.
+    base: Option<[u8; 32]>,
+    /// The next one, while its write runs.
+    base_writer: Option<BaseWriter>,
+    /// The time before which no write of a base starts, in Unix milliseconds.
+    base_not_before: u64,
     #[cfg(feature = "test-hooks")]
     before_commit: Option<BeforeCommit>,
     metrics: envelopes::EnvelopeMetrics,
@@ -165,6 +182,9 @@ impl ImportStore {
                 schedule,
                 pruned_through: 0,
                 stamped: None,
+                base: None,
+                base_writer: None,
+                base_not_before: 0,
                 #[cfg(feature = "test-hooks")]
                 before_commit: None,
                 metrics: envelopes::EnvelopeMetrics::default(),
@@ -204,6 +224,86 @@ impl ImportStore {
             disk.stamped = Some(stamp);
         }
         Ok(())
+    }
+
+    /// Ends a write of the restart base that is done, and gives the finalized block of the last
+    /// [`Self::put_stamp`] if its write must start now ([`Self::start_base`]): it is not the base, no
+    /// write runs, and [`BASE_RETRY_MS`] went by since the start of one that failed. `now_ms` is Unix
+    /// time. `Err` tells the failure of a write one time.
+    pub(crate) fn poll_base(&mut self, now_ms: u64) -> Result<Option<Root>, StoreError> {
+        let Some(disk) = &mut self.disk else {
+            return Ok(None);
+        };
+        if disk.base_writer.as_ref().is_some_and(|w| !w.is_done()) {
+            return Ok(None);
+        }
+        if let Some(writer) = disk.base_writer.take() {
+            let (root, slot) = writer.finish().map_err(StoreError::Base)?;
+            disk.base = Some(root.0);
+            disk.base_not_before = 0;
+            // A replay on the base needs no other record.
+            let above = |record: &ImportRecord| record.slot > slot || record.root == root.0;
+            if let Err(error) = disk.files.compact_log(above) {
+                tracing::warn!(%error, "import.log keeps the records below the restart base");
+            }
+        }
+        let finalized = disk.stamped.map(|stamp| stamp.finalized_root);
+        let Some(root) = finalized.filter(|root| disk.base != Some(*root)) else {
+            return Ok(None);
+        };
+        if now_ms < disk.base_not_before {
+            return Ok(None);
+        }
+        disk.base_not_before = now_ms.saturating_add(BASE_RETRY_MS);
+        match disk.files.base_root().map_err(StoreError::Base)? {
+            Some((base, _)) if base != root => Ok(Some(Root::from(root))),
+            // Without an anchor there is no base to advance.
+            base => {
+                disk.base = base.map(|(root, _)| root);
+                disk.base_not_before = 0;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Starts the write that makes `root` the restart base. Call it only for a block of
+    /// [`Self::poll_base`]: it is stored at `slot`, and `state` is its post-state. `is_on` tells if a block
+    /// is on the chain of `root`.
+    ///
+    /// First the log loses each import above `slot` on another branch. Such a branch can leave the chain
+    /// below the base before `root`, and a start on `root` does not walk that far.
+    pub(crate) fn start_base<E: EthSpec>(
+        &mut self,
+        root: Root,
+        slot: Slot,
+        state: BeaconState<E>,
+        is_on: impl Fn(Root) -> bool,
+    ) -> Result<(), StoreError> {
+        let Some(disk) = &mut self.disk else {
+            return Ok(());
+        };
+        let keep = |record: &ImportRecord| record.slot <= slot || is_on(Root::from(record.root));
+        disk.files.compact_log(keep).map_err(StoreError::Base)?;
+        let write = disk.files.begin_finality(root.0);
+        let writer = write.and_then(|write| {
+            let env = Arc::clone(&disk.env);
+            Ok(BaseWriter::start(write, env, (root, slot), state)?)
+        });
+        disk.base_writer = Some(writer.map_err(StoreError::Base)?);
+        Ok(())
+    }
+
+    /// Waits for the write that runs. `false` without one.
+    #[cfg(test)]
+    pub(crate) fn wait_base_for_test(&self) -> bool {
+        let writer = self
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.base_writer.as_ref());
+        while writer.is_some_and(|writer| !writer.is_done()) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        writer.is_some()
     }
 
     /// A store that keeps nothing, for the tests of a core whose imports need no disk.

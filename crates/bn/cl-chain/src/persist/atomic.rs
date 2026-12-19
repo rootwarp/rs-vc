@@ -3,7 +3,8 @@
 //! - [`AtomicDir::write_file`]: `<name>.tmp` written and fsync'd, renamed onto `<name>`, the
 //!   directory fsync'd. A crash leaves the old content or the new, never a mix.
 //! - [`AtomicDir::write_dir`]: `.tmp-<name>/` built (each file written and fsync'd, the dir
-//!   fsync'd), renamed onto `<name>/`, the directory fsync'd.
+//!   fsync'd), renamed onto `<name>/`, the directory fsync'd. After an I/O error the temp dir goes: a
+//!   full disk needs the space.
 //!
 //! Each step reports to the [`Hooks`]; with the `test-hooks` feature a hook can stop the write
 //! there ([`super::durable::Error::Crashed`]), leaving the disk as it is. An [`AppendFault`]
@@ -12,14 +13,20 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
-use super::durable::Result;
+use super::durable::{Error, Result};
 
 const TMP_SUFFIX: &str = ".tmp";
 const TMP_DIR_PREFIX: &str = ".tmp-";
+
+/// The buffer of a file that is written in pieces.
+pub(crate) const PIECE_BYTES: usize = 64 * 1024;
+
+/// Writes the bytes of one file. It can give them in pieces.
+pub(super) type Content<'a> = &'a dyn Fn(&mut dyn Write) -> io::Result<()>;
 
 /// A point of a durable write where a test injects a crash
 /// ([`FileSet::open_crashing`](super::durable::FileSet::open_crashing), feature `test-hooks`).
@@ -101,7 +108,7 @@ impl AtomicDir {
     /// Writes the file `name` atomically.
     pub(super) fn write_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let tmp = self.join(&format!("{name}{TMP_SUFFIX}"));
-        self.write_synced(&tmp, name, bytes)?;
+        self.write_synced(&tmp, name, &|out| out.write_all(bytes))?;
         fs::rename(&tmp, self.join(name))?;
         self.at(Step::Renamed, name)?;
         sync_dir(&self.path)
@@ -109,14 +116,18 @@ impl AtomicDir {
 
     /// Writes the directory `name` holding `files` atomically. A directory of that name left by
     /// a crashed write is replaced; the caller never names one it still needs.
-    pub(super) fn write_dir(&self, name: &str, files: &[(&'static str, &[u8])]) -> Result<()> {
+    pub(super) fn write_dir(
+        &self,
+        name: &str,
+        files: &[(&'static str, Content<'_>)],
+    ) -> Result<()> {
         let tmp = self.join(&format!("{TMP_DIR_PREFIX}{name}"));
         remove_dir_if_any(&tmp)?;
-        fs::create_dir(&tmp)?;
-        for (file, bytes) in files {
-            self.write_synced(&tmp.join(file), file, bytes)?;
+        let built = self.build_dir(&tmp, files);
+        if let Err(Error::Io(_)) = built {
+            let _ = fs::remove_dir_all(&tmp);
         }
-        sync_dir(&tmp)?;
+        built?;
         self.at(Step::Synced, name)?;
         let target = self.join(name);
         remove_dir_if_any(&target)?;
@@ -125,11 +136,20 @@ impl AtomicDir {
         sync_dir(&self.path)
     }
 
-    fn write_synced(&self, path: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-        let mut file = File::create(path)?;
-        file.write_all(bytes)?;
+    fn build_dir(&self, dir: &Path, files: &[(&'static str, Content<'_>)]) -> Result<()> {
+        fs::create_dir(dir)?;
+        for (file, content) in files {
+            self.write_synced(&dir.join(file), file, *content)?;
+        }
+        sync_dir(dir)
+    }
+
+    fn write_synced(&self, path: &Path, name: &str, content: Content<'_>) -> Result<()> {
+        let mut file = BufWriter::with_capacity(PIECE_BYTES, File::create(path)?);
+        content(&mut file)?;
+        file.flush()?;
         self.at(Step::Written, name)?;
-        file.sync_all()?;
+        file.get_ref().sync_all()?;
         self.at(Step::Synced, name)
     }
 }

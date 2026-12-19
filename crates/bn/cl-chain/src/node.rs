@@ -32,8 +32,9 @@
 //!    key feeds start with the registries of the finalized state ([`Installer::resume`]).
 //! 5. The socket serves.
 //!
-//! Step 4 replays the imports since the anchor or since the last snapshot, so it has no bound. While
-//! it goes forward it asks systemd for more time (`EXTEND_TIMEOUT_USEC`). `cl-node launch` does not
+//! Step 4 replays the imports since the last snapshot, or since the restart base if no snapshot is
+//! good. The base follows finality, so there is no bound on a chain that does not finalize. While the
+//! replay goes forward it asks systemd for more time (`EXTEND_TIMEOUT_USEC`). `cl-node launch` does not
 //! read that: there `--ready-timeout` is the bound.
 //!
 //! A stop during step 2 to 4 ends the process at once. The files are safe at each point of a write.
@@ -77,7 +78,8 @@
 //! | `Validate` ([`crate::gossip`]) | 5 frames of 10.1, 102 for their decoded votes, 64 for the decoded blocks and envelopes | 216 |
 //! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block | 168 |
 //! | Blocks that wait for the payload of the anchor (`core/anchor.rs`) | 20 of SSZ, kept decoded | 40 |
-//! | Sum | | 1,536 |
+//! | The write of the restart base ([`crate::persist::durable`]) | a piece of 64 KiB. The block is read from the map of the store, and the state is the one of fork choice | 1 |
+//! | Sum of the parts before they are rounded up | | 1,536 |
 //!
 //! A frame is one copy. The decoder of a frame has a second copy while it reads the frame, which is
 //! not in the sum. Nor is a block that gossip accepted and that waits for its import: it has a
@@ -700,6 +702,7 @@ mod tests {
         use crate::gossip::server::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
         use crate::gossip::MAX_ENVELOPE_DECODED_PER_BYTE;
         use crate::import::service::MAX_IMPORT_REQUEST_BYTES;
+        use crate::persist::atomic::PIECE_BYTES;
         use crate::reqresp::{DEFAULT_MAX_RESPONSE_BYTES, MAX_COLUMN_ANSWERS};
         use crate::reqresp::{MAX_BLOCK_ANSWERS, MAX_ENVELOPE_ANSWERS};
         use consensus_types::caps::{
@@ -733,10 +736,18 @@ mod tests {
         const IMPORT: usize =
             MAX_IMPORT_STREAMS * (MAX_IMPORT_REQUEST_BYTES + BLOCK_DECODED * MAX_PAYLOAD_SIZE);
         let all = [
-            PARK, columns, ENVELOPES, BLOCKS, ANSWERS, VALIDATE, IMPORT, ON_ANCHOR,
+            PARK,
+            columns,
+            ENVELOPES,
+            BLOCKS,
+            ANSWERS,
+            VALIDATE,
+            IMPORT,
+            ON_ANCHOR,
+            PIECE_BYTES,
         ];
         let mib = all.map(|bytes| bytes.div_ceil(MIB));
-        assert_eq!(mib, [194, 290, 292, 72, 264, 216, 168, 40]);
+        assert_eq!(mib, [194, 290, 292, 72, 264, 216, 168, 40, 1]);
         assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
     }
 

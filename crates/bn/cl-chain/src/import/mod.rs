@@ -17,7 +17,8 @@
 //! 5. **`record_import`.** One frame of `import.log`, fsync'd. Now the block is imported.
 //! 6. **The core's own state**: the pre-states, the committed roots, the head and its
 //!    forkchoiceUpdated. The EL never hears of a head that a restart would not find. Then the stamp
-//!    of that head, in a transaction of its own, and its events.
+//!    of that head, in a transaction of its own, and its events. If finality moved, another thread then
+//!    makes the finalized block the restart base ([`crate::persist::durable`]).
 //! 7. **The acknowledgement.**
 //!
 //! What a crash or an error leaves between each two steps:
@@ -64,6 +65,7 @@
 //!
 //! [`bootstrap`] takes the anchor that all of this starts from, and [`install`] installs it.
 
+mod base;
 pub mod block;
 pub mod bootstrap;
 pub mod install;

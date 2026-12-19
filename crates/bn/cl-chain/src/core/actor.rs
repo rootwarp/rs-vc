@@ -502,7 +502,7 @@ use crate::import::block::{
     check_proposer_signature, check_proposer_signature_in, import_block, process_empty_slots,
     schedule_proposer_domain, NotImported, PayloadImportGate,
 };
-use crate::import::store::{EpochSnap, FcSnap, ImportStore};
+use crate::import::store::{EpochSnap, FcSnap, ImportStore, StoreError};
 use crate::persist::budget::{
     Branch as DiskBranch, Budget as DiskAccount, EnvelopeWindow, FloorWatcher,
 };
@@ -1341,7 +1341,8 @@ pub struct ChainCore<E: Preset> {
     finalized: Checkpoint,
     /// The EL did not find the finalized payload VALID before `statuses` dropped it.
     finalized_optimistic: bool,
-    /// The slot of the block of [`Self::from_anchor`].
+    /// The slot of the block of [`Self::from_anchor`]. After a restart on a finalized block, the slot
+    /// of the anchor of the operator.
     anchor_slot: Slot,
     /// That block, and what waits for its payload (see [The anchor payload](#the-anchor-payload)).
     anchor: Anchor<E>,
@@ -1594,6 +1595,7 @@ impl<E: Preset> ChainCore<E> {
                 .map_err(|err| crate::import::store::StoreError::Restore(err.to_string()))?
         };
         self.restore_stats = outcome.stats;
+        self.keep_operator_anchor()?;
         if let Some(store) = outcome.store {
             return self
                 .adopt_store(store, &outcome.payloads)
@@ -1619,6 +1621,28 @@ impl<E: Preset> ChainCore<E> {
         }
         self.bind_store(&caught.payloads)
             .map_err(crate::import::store::StoreError::Restore)
+    }
+
+    /// The core of a finalized base still has the anchor of the operator: its status, the envelopes
+    /// that the disk keeps, and the payload that it waits for follow that one, as before the restart.
+    fn keep_operator_anchor(&mut self) -> Result<(), StoreError> {
+        let Some((env, files, _)) = self.imports.as_mut().and_then(ImportStore::disk_mut) else {
+            return Ok(());
+        };
+        let anchor = match files.base_root()? {
+            Some((base, anchor)) if base != anchor.root => Root::from(anchor.root),
+            _ => return Ok(()),
+        };
+        let slot = {
+            let txn = env.begin_ro_txn()?;
+            let stored = store_schema::blocks::stored(&txn, &anchor.0)?;
+            let block = stored.ok_or(StoreError::NoBlock(anchor))?;
+            block.slot
+        };
+        self.anchor_slot = slot;
+        self.envelope_window = envelopes::window(&self.config, E::slots_per_epoch(), slot);
+        self.anchor = Anchor::new(anchor);
+        Ok(())
     }
 
     fn adopt_store(
@@ -3632,12 +3656,14 @@ impl<E: Preset> ChainCore<E> {
         keep_justified(&mut self.store)?;
         on_block(&mut self.store, &CopyPost { post }, block).map_err(|err| err.to_string())?;
         keep_justified(&mut self.store)?;
+        let root = block.message.tree_hash_root();
+        self.votes
+            .take_block(&mut self.committees, &mut self.store, block, root);
         if let Some(checkpoint) = finalized_unpruned {
             fork_choice::testing::set_justified_checkpoint(&mut self.store, checkpoint.clone());
             fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint.clone());
             self.pull_unrealized_for_test(checkpoint);
         }
-        let root = block.message.tree_hash_root();
         self.head = store_head(&self.store).map_err(|err| err.to_string())?;
         self.finalized = self.store.finalized_checkpoint().clone();
         self.committed.insert(root);
@@ -3755,6 +3781,32 @@ impl<E: Preset> ChainCore<E> {
     #[cfg(test)]
     pub(crate) fn set_finalized_for_test(&mut self, checkpoint: Checkpoint) {
         fork_choice::testing::set_finalized_checkpoint(&mut self.store, checkpoint);
+    }
+
+    /// [`Self::with_publisher`] on a core that the test goes on with.
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&mut self, publisher: Publisher) {
+        let imports = self.imports.as_ref().expect("an import store");
+        publisher.resume(imports).expect("the stamp");
+        self.publisher = Some(publisher);
+        self.announce();
+    }
+
+    /// Waits for the write of a restart base, and for each one that its end starts.
+    #[cfg(test)]
+    pub(crate) fn settle_base_for_test(&mut self) -> Result<(), String> {
+        while self.wait_base_for_test() {
+            self.advance_base()?;
+        }
+        Ok(())
+    }
+
+    /// [`ImportStore::wait_base_for_test`].
+    #[cfg(test)]
+    pub(crate) fn wait_base_for_test(&self) -> bool {
+        self.imports
+            .as_ref()
+            .is_some_and(ImportStore::wait_base_for_test)
     }
 
     #[cfg(test)]
@@ -3992,6 +4044,39 @@ impl<E: Preset> ChainCore<E> {
                 anchor_slot: self.anchor_slot,
             });
         }
+        if let Err(why) = self.advance_base() {
+            tracing::warn!(
+                %why,
+                "the finalized block is not the restart base yet: a restart uses the base before it"
+            );
+        }
+    }
+
+    /// Starts the write that makes the finalized block the restart base, once the head stamp that names it
+    /// is on disk. So it runs after the publisher, and also at a start after a crash between the two. The
+    /// write has a thread of its own, and a call here sees its end: each slot start gives one.
+    fn advance_base(&mut self) -> Result<(), String> {
+        let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+        let Some(imports) = &mut self.imports else {
+            return Ok(());
+        };
+        let Some(root) = imports.poll_base(now).map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let (Some(block), Some(state)) = (self.store.block(root), self.store.block_state(root))
+        else {
+            return Err(format!("fork choice has no state of block {root}"));
+        };
+        if let Some(floor) = &self.floor {
+            let bytes = state.ssz_bytes_len() as u64;
+            floor.before_write(bytes).map_err(|e| e.to_string())?;
+        }
+        // `on_block` keeps the state under the block whose `state_root` it has.
+        imports
+            .start_base(root, block.slot, state.clone(), |at| {
+                fc_restore::descends(&self.store, at, root)
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// The EL did not find the payload `hash`, or one that builds on it, VALID. The zero hash is no

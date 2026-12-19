@@ -323,7 +323,7 @@ async fn each_post_state_of_a_sepolia_epoch_has_the_state_root_of_its_block() {
 }
 
 /// A restart on the disk of a node that imported the segment and was killed: the newest snapshot
-/// has only the anchor, so the restore reads its state from the `states` row and replays one whole
+/// has only the anchor, so the restore reads its state from the durable anchor and replays one whole
 /// epoch and its transition. The head has the state root that Sepolia has for the last block. The times are printed for the record:
 /// `cargo test --release --locked -p cl-chain --test sepolia_epoch restart -- --nocapture`
 #[test]
@@ -341,14 +341,13 @@ fn a_restart_replays_a_sepolia_epoch_to_the_same_head() {
     let env = open_writer(&dir.path().join("env"), WriterOptions { max_size }).unwrap();
     let (mut files, _) = FileSet::open(dir.path()).unwrap();
     let root = anchor.message.tree_hash_root();
-    // The operator anchor is the parent, so the state of `anchor` can only come from its row.
     let operator = Checkpoint {
-        root: anchor.message.parent_root.0,
-        epoch: epoch - 1,
+        root: root.0,
+        epoch,
     };
     let base = BaseFiles {
-        block: &[],
-        state: &[],
+        block: &anchor.as_ssz_bytes(),
+        state: &ssz,
         envelope: None,
     };
     files.install_anchor(operator, &base).unwrap();

@@ -60,6 +60,8 @@ pub struct Base {
     pub root: [u8; 32],
     /// The operator anchor, carried from the anchor dir.
     pub anchor: Checkpoint,
+    /// The base before this one, which is on its chain. Of an operator anchor: itself.
+    pub before: [u8; 32],
     /// The block's SSZ.
     pub block: Vec<u8>,
     /// Its post-state's SSZ.
@@ -75,6 +77,7 @@ impl fmt::Debug for Base {
             .field("kind", &self.kind)
             .field("root", &hex::encode(self.root))
             .field("anchor", &self.anchor)
+            .field("before", &hex::encode(self.before))
             .field("block_len", &self.block.len())
             .field("state_len", &self.state.len())
             .field("envelope_len", &self.envelope.as_ref().map(Vec::len))

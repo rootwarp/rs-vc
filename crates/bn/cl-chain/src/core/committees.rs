@@ -128,7 +128,7 @@ impl Entry {
 
 /// The kept committees (see the module docs).
 #[derive(Default)]
-pub(super) struct Committees {
+pub(crate) struct Committees {
     /// The one that the head asked for last, or that a message started last, is the last one.
     entries: Vec<Entry>,
 }

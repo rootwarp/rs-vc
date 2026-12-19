@@ -110,7 +110,7 @@ pub(super) fn frame(record: &ImportRecord) -> [u8; FRAME_LEN] {
 }
 
 /// The record of a whole, good frame at the start of `rest`.
-fn record_at(rest: &[u8]) -> Option<ImportRecord> {
+pub(super) fn record_at(rest: &[u8]) -> Option<ImportRecord> {
     let frame = rest.get(..FRAME_LEN)?;
     let (len, crc, body) = (&frame[..4], &frame[4..8], &frame[8..]);
     if *len != (RECORD_LEN as u32).to_le_bytes() || *crc != crc32c(body).to_le_bytes() {

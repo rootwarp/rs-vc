@@ -526,7 +526,8 @@ fn file_set_versioned_not_mdbx() {
 }
 
 /// The anchor format #106 adopts, pinned: the dir name is `anchor-` and the 64 lowercase hex
-/// characters of the root, CURRENT names it with one newline, and `anchor` is `root ‖ epoch BE`.
+/// characters of the root, CURRENT names it with one newline, and `anchor` is `root ‖ epoch BE`. In a
+/// `finalized-` dir the root of the base before it follows.
 #[test]
 fn the_anchor_dir_name_is_pinned() {
     let datadir = tempfile::tempdir().unwrap();
@@ -566,7 +567,11 @@ fn the_anchor_dir_name_is_pinned() {
         fs::read(dir.join("CURRENT")).unwrap(),
         format!("{finalized}\n").into_bytes()
     );
-    assert_eq!(fs::read(dir.join(&finalized).join("anchor")).unwrap(), want);
+    let with_before = [want.as_slice(), &root].concat();
+    assert_eq!(
+        fs::read(dir.join(&finalized).join("anchor")).unwrap(),
+        with_before
+    );
     assert!(!dir.join(&finalized).join("envelope.ssz").exists());
     assert!(dir.join(name).is_dir(), "the anchor dir is kept");
     assert_eq!(fs::read(dir.join(name).join("anchor")).unwrap(), want);
@@ -576,7 +581,7 @@ fn the_anchor_dir_name_is_pinned() {
     drop(set);
     let (_, loaded) = open(datadir.path());
     let base = loaded.base.unwrap();
-    assert_eq!(base.anchor, anchor);
+    assert_eq!((base.anchor, base.before), (anchor, root));
     assert_eq!(base.envelope, None);
 }
 

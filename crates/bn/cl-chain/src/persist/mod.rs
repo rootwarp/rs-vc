@@ -16,7 +16,7 @@
 //! payload, and prunes it in the import transaction that moves finality. [`fc_restore`] reads those rows back at startup.
 //! [`confirmed_root`] keeps the latest confirmed block of the fast confirmation rule.
 
-mod atomic;
+pub(crate) mod atomic;
 mod base;
 pub mod budget;
 pub mod confirmed_root;
@@ -27,6 +27,7 @@ pub mod envelopes;
 pub mod fc_restore;
 pub mod fc_snapshot;
 mod import_log;
+pub(crate) mod state_file;
 pub mod state_snapshot;
 #[cfg(test)]
 pub(crate) mod verdict_frame;

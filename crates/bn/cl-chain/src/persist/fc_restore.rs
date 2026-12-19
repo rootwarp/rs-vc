@@ -8,14 +8,28 @@
 //! root is checked against the root it was stored under. A database error, a tick that fails, a
 //! recorded import that will not replay, or no durable anchor fails the startup.
 //!
+//! **The operator anchor.** The stored blocks must lead from the restart base down to the base before
+//! it, which the base names: that one led to the anchor of the operator when it was the base. Each block
+//! of the walk must have its root, and a lower slot than its child. Where they do not lead there, the
+//! startup fails with [`Error::BrokenAncestry`]: the weak-subjectivity checkpoint says nothing about such
+//! a chain. The replay takes only descendants of the base or of a snapshot on the chain of the base. A
+//! recorded import on another branch, which finality left, is skipped. If a block of that branch is lost,
+//! nothing says which branch it was, and the startup fails too.
+//!
+//! **The log.** `import.log` has no record at or below the slot of the base but those of the base
+//! ([`super::durable`]). So a snapshot from before the base must have the block of the base.
+//!
+//! **The votes.** They come from the snapshot and from the attestations and the attester slashings of each
+//! replayed block, as at its import. A vote of gossip that is in neither is lost.
+//!
 //! No usable row still replays `import.log` onto that anchor store and ticks it to the wall
 //! clock. [`restore_latest`] returns no store for that case. The caller runs `catch_up`.
 //!
 //! The snapshot has no block bodies and no states. Those come from `blocks`, from the
-//! snappy `states` rows, and from the durable anchor when that anchor is still the
-//! snapshot's anchor. Only a block that opens an epoch has a `states` row. The state of another
-//! block is rebuilt: the stored blocks after the nearest row are replayed on it. The anchor, the
-//! justified block, the parent of each replayed import, the head, and each block of the newest
+//! snappy `states` rows, and from the files of the restart base and of the operator anchor. Only a
+//! block that opens an epoch has a `states` row. The state of another block is rebuilt: the stored
+//! blocks after the nearest row are replayed on it. The anchor, the justified block, the parent of
+//! each replayed import, the head, and each block of the newest
 //! three epochs of the snapshot get a state that way. With normal finality these are all its
 //! blocks. A chain that does not finalize has older ones, and they stay without a state.
 //!
@@ -31,6 +45,7 @@
 //! the wall clock is an error, and again after.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fmt::Display;
 
 use consensus_types::forked::SignedBeaconBlock as ForkedBlock;
@@ -60,9 +75,10 @@ use store_schema::tables::{FC_SNAPSHOT, STATES};
 use store_schema::txn::ReadTxn;
 use tree_hash::TreeHash;
 
+use crate::core::{Committees, Votes};
 use crate::import::block::Aggregator;
 use crate::persist::deposit_verdicts;
-use crate::persist::durable::{Base, ElStatus, FileSet};
+use crate::persist::durable::{Base, BaseKind, ElStatus, FileSet, ImportRecord};
 use crate::persist::state_snapshot::{self, DecodeError};
 
 /// What startup should do with the anchor store.
@@ -140,6 +156,18 @@ pub enum Error {
     /// The durable file set has no anchor.
     #[error("no durable anchor")]
     NoAnchor,
+    /// The stored blocks do not lead from the restart base to the base before it, or a block below a
+    /// recorded import is lost.
+    #[error(
+        "block {from} does not lead to the operator anchor {operator}: a stored block is lost, or the \
+         data directory was changed. Start with a new data directory from a checkpoint"
+    )]
+    BrokenAncestry {
+        /// Where the walk started.
+        from: Root,
+        /// The anchor of the operator.
+        operator: Root,
+    },
 }
 
 /// The newest snapshot that checks out, with imports after it replayed to `now_ms`.
@@ -151,8 +179,9 @@ pub enum Error {
 ///
 /// # Errors
 ///
-/// A database or file error, a tick failure, a replay failure, or no durable anchor. A row
-/// that does not check out is a fallback, not an error.
+/// A database or file error, a tick failure, a replay failure, no durable anchor, or a base or an
+/// import that does not lead to the operator anchor. A row that does not check out is a fallback, not
+/// an error.
 pub fn restore_latest<E: Preset>(
     env: &WriterEnv,
     files: &mut FileSet,
@@ -165,13 +194,7 @@ pub fn restore_latest<E: Preset>(
         return Err(Error::NoAnchor);
     };
     let rows = snapshot_rows(env)?;
-    if rows.is_empty() {
-        return Ok(Outcome {
-            store: None,
-            stats: RestoreStats::default(),
-            payloads: Vec::new(),
-        });
-    }
+    let records = files.read_imports()?;
     let mut fallbacks = 0u64;
     let mut corrupt_states = 0u64;
     let txn = env.begin_ro_txn()?;
@@ -179,11 +202,22 @@ pub fn restore_latest<E: Preset>(
         txn: &txn,
         schedule,
         config,
+        files,
+        operator: Root::from(base.anchor.root),
+        before: Root::from(base.before),
         base: Some(&base),
         progress,
     };
+    disk.check_base::<E>(&base)?;
+    if rows.is_empty() {
+        return Ok(Outcome {
+            store: None,
+            stats: RestoreStats::default(),
+            payloads: Vec::new(),
+        });
+    }
     for (epoch, bytes) in rows {
-        match apply_snapshot::<E, _>(&disk, files, now_ms, &base, &bytes) {
+        match apply_snapshot::<E, _>(&disk, &records, now_ms, &bytes) {
             Err(Refusal::Startup(err)) => return Err(err),
             Err(Refusal::Unusable | Refusal::NotReplayed(_)) => {
                 fallbacks = fallbacks.saturating_add(1);
@@ -222,10 +256,12 @@ pub fn restore_latest<E: Preset>(
 }
 
 /// Replays `import.log` onto `store` and ticks it to `now_ms`. `store` is the anchor store.
+/// [`restore_latest`] checked the base of that store.
 ///
 /// # Errors
 ///
-/// A database or file error, a tick failure, or a replay failure.
+/// A database or file error, a tick failure, a replay failure, no durable anchor, or an import that
+/// does not lead to the operator anchor.
 pub(crate) fn catch_up<E: Preset>(
     env: &WriterEnv,
     files: &mut FileSet,
@@ -237,16 +273,21 @@ pub(crate) fn catch_up<E: Preset>(
 ) -> Result<CaughtUp, Error> {
     let tip = tip_slot(store);
     let now = now_ms.max(store.time_ms());
+    let (anchor, before) = files.current_anchor()?.ok_or(Error::NoAnchor)?;
+    let records = files.read_imports()?;
     let txn = env.begin_ro_txn()?;
     let disk = Disk {
         txn: &txn,
         schedule,
         config,
+        files,
+        operator: Root::from(anchor.root),
+        before: Root::from(before),
         base: None,
         progress,
     };
     let (replayed, payloads) =
-        tick_and_replay(&disk, store, files, now, tip).map_err(|refusal| match refusal {
+        tick_and_replay(&disk, store, &records, now, tip).map_err(|refusal| match refusal {
             Refusal::Startup(err) => err,
             Refusal::CorruptState(err) => Error::Replay(err.to_string()),
             Refusal::Unusable => Error::Replay("a block has no state".into()),
@@ -259,7 +300,8 @@ pub(crate) fn catch_up<E: Preset>(
     })
 }
 
-fn descends<E: Preset>(store: &Store<E>, mut current: Root, ancestor: Root) -> bool {
+/// The blocks of `store` lead from `current` to `ancestor`.
+pub(crate) fn descends<E: Preset>(store: &Store<E>, mut current: Root, ancestor: Root) -> bool {
     let mut slot = u64::MAX;
     loop {
         let Some(block) = store.block(current) else {
@@ -276,34 +318,26 @@ fn descends<E: Preset>(store: &Store<E>, mut current: Root, ancestor: Root) -> b
     }
 }
 
-/// `current` descends from the anchor `operator`. Each block of the walk is a step: the walk gets longer
-/// with the age of the node.
-fn from_operator<E: Preset>(
+/// The anchor of the snapshot `store` is on the chain of `base`, and the store has each block that
+/// `import.log` lost when `base` became the restart base.
+fn is_on_chain_of<E: Preset>(
     disk: &Disk<'_, impl ReadTxn>,
     store: &Store<E>,
-    mut current: Root,
-    operator: Root,
+    base: &Base,
 ) -> Result<bool, Error> {
-    let mut slot = u64::MAX;
-    loop {
-        if current == operator {
-            return Ok(true);
-        }
-        (disk.progress)();
-        let next = match store.block(current) {
-            Some(block) => Some((block.parent_root, block.slot)),
-            None => store_schema::blocks::stored(disk.txn, &current.0)?
-                .map(|row| (Root::from(row.parent), row.slot)),
-        };
-        let Some((parent, at)) = next else {
-            return Ok(false);
-        };
-        if at >= slot {
-            return Ok(false);
-        }
-        slot = at;
-        current = parent;
-    }
+    let (base, anchor) = (Root::from(base.root), store.anchor_root());
+    let (Some((base_slot, _)), Some(block)) = (disk.header::<E>(base)?, store.block(anchor)) else {
+        return Ok(false);
+    };
+    let (from, to, floor) = if block.slot > base_slot {
+        (anchor, base, base_slot)
+    } else if store.block(base).is_some() {
+        (base, anchor, block.slot)
+    } else {
+        return Ok(false);
+    };
+    let end = disk.walk_down::<E>(from, floor, |root| root == to)?;
+    Ok(matches!(end, WalkEnd::Met(_)))
 }
 
 struct Done<E: Preset> {
@@ -333,16 +367,18 @@ impl<T: Into<Error>> From<T> for Refusal {
 
 fn apply_snapshot<E: Preset, T: ReadTxn>(
     disk: &Disk<'_, T>,
-    files: &mut FileSet,
+    records: &[ImportRecord],
     now_ms: u64,
-    base: &Base,
     bytes: &[u8],
 ) -> Result<Done<E>, Refusal> {
     let mut store = persist::decode_snapshot::<E>(bytes).map_err(|_| Refusal::Unusable)?;
-    let anchor = store.anchor_root();
-    if !descends(&store, store.finalized_checkpoint().root, anchor)
-        || persist::check_ancestry(&store).is_err()
-        || !from_operator(disk, &store, anchor, Root::from(base.anchor.root))?
+    let base = disk.base.ok_or(Refusal::Unusable)?;
+    if !descends(
+        &store,
+        store.finalized_checkpoint().root,
+        store.anchor_root(),
+    ) || persist::check_ancestry(&store).is_err()
+        || !is_on_chain_of(disk, &store, base)?
     {
         return Err(Refusal::Unusable);
     }
@@ -352,7 +388,7 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
     persist::clear_proposer_boost(&mut store);
     let tip = tip_slot(&store);
     let now = now_ms.max(store.time_ms());
-    let (replayed, payloads) = tick_and_replay(disk, &mut store, files, now, tip)?;
+    let (replayed, payloads) = tick_and_replay(disk, &mut store, records, now, tip)?;
     let head = get_head(&store).map_err(|_| Refusal::Unusable)?.root;
     disk.ensure_state(&mut store, head)?;
     Ok(Done {
@@ -388,13 +424,106 @@ struct Disk<'a, T> {
     txn: &'a T,
     schedule: &'a ForkSchedule,
     config: &'a ChainConfig,
-    /// The restart base: its state is a file, not a `states` row.
+    files: &'a FileSet,
+    /// The anchor of the operator.
+    operator: Root,
+    /// The base before the restart base, where each walk ends. Of an operator anchor: itself.
+    before: Root,
+    /// The restart base: its state is a file, not a `states` row. `None` if the store has it already.
     base: Option<&'a Base>,
     /// Told of each read.
     progress: &'a dyn Fn(),
 }
 
+/// How [`Disk::walk_down`] ends.
+enum WalkEnd {
+    /// At this block, which it looks for.
+    Met(Root),
+    /// At the floor or below it.
+    Passed,
+    /// A block is not stored, its bytes have another root, or its slot is not below the one of its child.
+    Broken,
+}
+
 impl<T: ReadTxn> Disk<'_, T> {
+    /// The slot and the parent of the stored block `root`, from its bytes. `None` if it is not stored, or
+    /// if the bytes have another root.
+    fn header<E: Preset>(&self, root: Root) -> Result<Option<(Slot, Root)>, Error> {
+        let Some(stored) = store_schema::blocks::stored(self.txn, &root.0)? else {
+            return Ok(None);
+        };
+        let block = ForkedBlock::<E>::from_ssz_bytes_by_slot(&stored.ssz, self.schedule);
+        let block = block.ok().filter(|block| block.message_root() == root);
+        Ok(block.map(|block| (block.slot(), Root::from(stored.parent))))
+    }
+
+    /// Walks the stored blocks from `from` down, to the first one that `is_end` takes, and not below the
+    /// slot `floor`. Each block is a step: without finality the walk is long.
+    fn walk_down<E: Preset>(
+        &self,
+        from: Root,
+        floor: Slot,
+        is_end: impl Fn(Root) -> bool,
+    ) -> Result<WalkEnd, Error> {
+        let (mut at, mut below) = (from, Slot::MAX);
+        loop {
+            (self.progress)();
+            let Some((slot, parent)) = self.header::<E>(at)?.filter(|(slot, _)| *slot < below)
+            else {
+                return Ok(WalkEnd::Broken);
+            };
+            if is_end(at) {
+                return Ok(WalkEnd::Met(at));
+            }
+            if slot <= floor {
+                return Ok(WalkEnd::Passed);
+            }
+            (at, below) = (parent, slot);
+        }
+    }
+
+    fn broken(&self, from: Root) -> Error {
+        Error::BrokenAncestry {
+            from,
+            operator: self.operator,
+        }
+    }
+
+    /// The stored blocks lead from `base` to the base before it. The anchor of the operator is the first
+    /// base.
+    fn check_base<E: Preset>(&self, base: &Base) -> Result<(), Error> {
+        if base.kind == BaseKind::Anchor {
+            return Ok(());
+        }
+        self.walk_to_before::<E>(Root::from(base.root), |_| false)?;
+        Ok(())
+    }
+
+    /// Walks from `from` down to the first block that `is_end` takes, or to the base before the restart
+    /// base. Gives the block where it ends, or the error that it meets none of them.
+    fn walk_to_before<E: Preset>(
+        &self,
+        from: Root,
+        is_end: impl Fn(Root) -> bool,
+    ) -> Result<Root, Error> {
+        let Some((floor, _)) = self.header::<E>(self.before)? else {
+            return Err(self.broken(from));
+        };
+        match self.walk_down::<E>(from, floor, |at| at == self.before || is_end(at))? {
+            WalkEnd::Met(at) => Ok(at),
+            WalkEnd::Passed | WalkEnd::Broken => Err(self.broken(from)),
+        }
+    }
+
+    /// `true` if finality left the branch of block `root`, which is not in `store`: it meets no block of
+    /// `store`, and it leads to the base before the restart base. `false` if it meets one, so the log lost an
+    /// import between the two. A branch that leads to neither is an error: finality leaves no branch below
+    /// the anchor of the operator.
+    fn is_left<E: Preset>(&self, store: &Store<E>, root: Root) -> Result<bool, Error> {
+        let end = self.walk_to_before::<E>(root, |at| store.block(at).is_some())?;
+        Ok(store.block(end).is_none())
+    }
+
     /// A block that is not stored, or is not a Gloas block, makes the snapshot unusable.
     fn block<E: Preset>(&self, root: Root) -> Result<SignedBeaconBlock<E>, Refusal> {
         (self.progress)();
@@ -405,7 +534,8 @@ impl<T: ReadTxn> Disk<'_, T> {
         }
     }
 
-    /// The post-state of `block` from the restart base or from its `states` row, if it has one.
+    /// The post-state of `block` from the restart base, from the operator anchor beside it, or from its
+    /// `states` row, if it has one.
     fn state<E: Preset>(
         &self,
         root: Root,
@@ -413,10 +543,20 @@ impl<T: ReadTxn> Disk<'_, T> {
     ) -> Result<Option<BeaconState<E>>, Refusal> {
         (self.progress)();
         let state_root = &block.state_root.0;
-        if let Some(base) = self.base.filter(|base| base.root == root.0) {
-            return state_snapshot::decode_ssz(state_root, &base.state)
+        let decoded = |ssz: &[u8]| {
+            state_snapshot::decode_ssz(state_root, ssz)
                 .map(Some)
-                .map_err(Refusal::CorruptState);
+                .map_err(Refusal::CorruptState)
+        };
+        if let Some(base) = self.base {
+            if base.root == root.0 {
+                return decoded(&base.state);
+            }
+            if self.operator == root {
+                if let Some(ssz) = self.files.anchor_state(root.0)? {
+                    return decoded(&ssz);
+                }
+            }
         }
         let table = self
             .txn
@@ -627,7 +767,7 @@ fn tip_root<E: Preset>(store: &Store<E>) -> Root {
 fn tick_and_replay<E: Preset, T: ReadTxn>(
     disk: &Disk<'_, T>,
     store: &mut Store<E>,
-    files: &mut FileSet,
+    records: &[ImportRecord],
     now: u64,
     tip: u64,
 ) -> Result<(Vec<u64>, Vec<PayloadNote>), Refusal> {
@@ -637,7 +777,7 @@ fn tick_and_replay<E: Preset, T: ReadTxn>(
         disk.keep_justified(store)
     };
     tick(store)?;
-    let replayed = replay(disk, store, files, tip)?;
+    let replayed = replay(disk, store, records, tip)?;
     tick(store)?;
     Ok(replayed)
 }
@@ -645,11 +785,13 @@ fn tick_and_replay<E: Preset, T: ReadTxn>(
 fn replay<E: Preset, T: ReadTxn>(
     disk: &Disk<'_, T>,
     store: &mut Store<E>,
-    files: &mut FileSet,
+    records: &[ImportRecord],
     tip: u64,
 ) -> Result<(Vec<u64>, Vec<PayloadNote>), Refusal> {
-    let records = files.read_imports()?;
     let wall = get_current_slot(store);
+    // The imports on a branch that finality left.
+    let mut left = HashSet::new();
+    let (mut votes, mut committees) = (Votes::default(), Committees::default());
     let mut replayed = Vec::new();
     let mut payloads = Vec::new();
     for record in records {
@@ -657,7 +799,7 @@ fn replay<E: Preset, T: ReadTxn>(
         // A block the snapshot holds is not imported again. One at or before the tip that
         // the snapshot dropped stays out. A later block is imported once, on its first frame.
         if store.block(root).is_none() {
-            if record.slot <= tip {
+            if record.slot <= tip || left.contains(&root) {
                 continue;
             }
             if record.slot > wall {
@@ -687,6 +829,10 @@ fn replay<E: Preset, T: ReadTxn>(
             let parent = signed.message.parent_root;
             if store.block(parent).is_some() {
                 disk.ensure_state(store, parent)?;
+            } else if left.contains(&parent) || disk.is_left(store, parent)? {
+                tracing::debug!(%root, slot = record.slot, "finality left the branch of an import");
+                left.insert(root);
+                continue;
             }
             // The anchor envelope can have no verdict frame. The live `on_block` took this block
             // before the import was recorded, and it refuses a block on the FULL payload of a
@@ -715,6 +861,7 @@ fn replay<E: Preset, T: ReadTxn>(
             on_block(store, &provider, &signed)
                 .map_err(|err| Error::Replay(provider.deposits.explain(record.slot, root, &err)))?;
             disk.keep_justified(store)?;
+            votes.take_block(&mut committees, store, &signed, root);
             replayed.push(record.slot);
         }
         // A later frame carries the verdict, including for a block the snapshot holds.
@@ -922,7 +1069,11 @@ impl Collector for RestoreStats {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    #[cfg(feature = "test-hooks")]
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(feature = "test-hooks")]
+    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
     use consensus_types::common::PendingDeposit;
@@ -936,18 +1087,28 @@ mod tests {
     use ssz::{Decode, Encode};
     use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
     use store_schema::keys::{epoch_key, epoch_state_key, slot_root_key};
-    use store_schema::tables::{BLOCKS, DEPOSIT_VERDICTS, FC_SNAPSHOT, STATES};
+    #[cfg(feature = "test-hooks")]
+    use store_schema::stamp;
+    use store_schema::tables::{BLOCKS, BLOCK_INDEX, DEPOSIT_VERDICTS, FC_SNAPSHOT, STATES};
     use store_schema::txn::{self, Update};
     use tree_hash::TreeHash;
 
     use super::{FileSet, RestoreStats};
+    use crate::core::publish::Publisher;
     use crate::core::ChainCore;
     use crate::engine::verdict::ExecutionStatus;
-    use crate::persist::durable::{self, BaseFiles, ElStatus, ImportRecord, PayloadStatus};
+    use crate::events::ChainEvents;
+    #[cfg(feature = "test-hooks")]
+    use crate::import::store::BASE_RETRY_MS;
+    #[cfg(feature = "test-hooks")]
+    use crate::persist::durable::Step;
+    use crate::persist::durable::{
+        self, BaseFiles, BaseKind, ElStatus, ImportRecord, PayloadStatus,
+    };
     use crate::persist::verdict_frame::{
-        advanced, arm_at, arm_told, chained, child, clock_at, drive_and, drive_with_deposits,
-        gloas_at_genesis, import_voting, restart, root_at, tip_root, Drive, Driven, GENESIS_TIME,
-        INVALID_SIGNATURE,
+        advanced, arm_at, arm_told, arm_with, chained, child, clock_at, drive_and,
+        drive_with_deposits, gloas_at_genesis, import_voting, produce, restart, root_at, tip_root,
+        Drive, Driven, GENESIS_TIME, INVALID_SIGNATURE,
     };
     use crate::testing::Spec;
 
@@ -1086,9 +1247,9 @@ mod tests {
         }
     }
 
-    /// The walk from a snapshot down to the anchor of the operator tells each block.
+    /// The walk down the stored blocks tells each block.
     #[test]
-    fn each_block_down_to_the_operator_is_a_step() {
+    fn each_block_of_a_walk_is_a_step() {
         let chain = drive(&[1, 2, 3]);
         let config = ChainConfig::load(Network::Sepolia).unwrap();
         let steps = std::cell::Cell::new(0);
@@ -1096,12 +1257,16 @@ mod tests {
             txn: &chain.env.begin_ro_txn().unwrap(),
             schedule: &gloas_at_genesis(&config),
             config: &config,
+            files: &FileSet::open(chain.dir.path()).unwrap().0,
+            operator: chain.live.anchor_root(),
+            before: chain.live.anchor_root(),
             base: None,
             progress: &|| steps.set(steps.get() + 1),
         };
-        let (tip, operator) = (tip_root(&chain.live), chain.live.anchor_root());
-        assert!(super::from_operator(&disk, &chain.live, tip, operator).unwrap());
-        assert_eq!(steps.get(), 3);
+        let tip = tip_root(&chain.live);
+        let end = disk.walk_down::<Spec>(tip, 0, |root| root == disk.operator);
+        assert!(matches!(end, Ok(super::WalkEnd::Met(at)) if at == disk.operator));
+        assert_eq!(steps.get(), 4);
     }
 
     #[test]
@@ -1134,6 +1299,426 @@ mod tests {
         .unwrap();
         assert!(outcome.store.is_none());
         assert!(outcome.stats.fallbacks >= 1);
+    }
+
+    /// The base that `CURRENT` names.
+    fn base_of(chain: &Driven) -> durable::Base {
+        let base = FileSet::open(chain.dir.path()).unwrap().1.base;
+        base.expect("a base")
+    }
+
+    fn publisher() -> Publisher {
+        Publisher::new(ChainEvents::new(8)).0
+    }
+
+    /// A chain with full votes to slot 33, so that slot 16 is finalized. The core does not publish, so
+    /// the base is the anchor.
+    fn voted() -> Driven {
+        let chain = drive_and(chained(&[1], false, None), |core, millis, _| {
+            (2..34).for_each(|slot| import_voting(core, millis, slot));
+        });
+        assert_eq!(base_of(&chain).kind, BaseKind::Anchor);
+        chain
+    }
+
+    /// The chain of [`voted`] and then `more`, with a core that publishes, so it moved the restart base.
+    fn finalized_and(more: impl FnOnce(&mut ChainCore<Spec>, &AtomicU64)) -> Driven {
+        drive_and(chained(&[1], false, None), |core, millis, _| {
+            (2..34).for_each(|slot| import_voting(core, millis, slot));
+            core.publish_for_test(publisher());
+            core.settle_base_for_test().unwrap();
+            more(core, millis);
+        })
+    }
+
+    fn finalized() -> Driven {
+        let chain = finalized_and(|_, _| {});
+        let root = chain.live.finalized_checkpoint().root;
+        assert_eq!(chain.live.block(root).unwrap().slot, 16);
+        let base = base_of(&chain);
+        assert_eq!((base.kind, base.root), (BaseKind::Finalized, root.0));
+        assert_eq!(base.anchor.root, operator(&chain).0);
+        chain
+    }
+
+    /// The anchor that [`drive_and`] installs, whose block is at slot 0.
+    fn operator(chain: &Driven) -> Root {
+        let names = std::fs::read_dir(chain.dir.path().join("durable")).unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let anchors: Vec<_> = names
+            .filter_map(|name| name.strip_prefix("anchor-").map(str::to_owned))
+            .collect();
+        assert_eq!(anchors.len(), 1, "{anchors:?}");
+        Root::from_slice(&hex::decode(&anchors[0]).unwrap())
+    }
+
+    /// No snapshot of the chain is good, so the base is what a restart has.
+    fn spoil_snapshots(chain: &Driven) {
+        (0..5).for_each(|epoch| put_snapshot(&chain.env, epoch, &[0; 4]));
+    }
+
+    /// A restart on the finalized base gives the live chain with a snapshot and without one, and then it
+    /// replays only what is above the base.
+    #[test]
+    fn a_finalized_base_restores_the_live_chain() {
+        let chain = finalized();
+        let base = base_of(&chain);
+        let root = Root::from(base.root);
+        assert_eq!(base.before, operator(&chain).0);
+        // The log lost the records that no replay on this base needs.
+        let log = FileSet::open(chain.dir.path()).unwrap().1.imports;
+        assert!(log.iter().any(|record| record.root == base.root));
+        assert!(log.iter().all(|r| r.slot > 16 || r.root == base.root));
+
+        for with_snapshot in [true, false] {
+            if !with_snapshot {
+                spoil_snapshots(&chain);
+            }
+            let restored = restart(&chain);
+            let stats = restored.restore_stats();
+            assert_eq!(stats.snapshot_epoch.is_some(), with_snapshot);
+            if !with_snapshot {
+                assert_eq!(stats.replayed_from_slot, Some(17));
+            }
+            let (store, live) = (restored.fork_choice_store(), &chain.live);
+            assert_eq!(head(store).root, head(live).root);
+            assert_eq!(store.finalized_checkpoint(), live.finalized_checkpoint());
+            assert_eq!(store.justified_checkpoint(), live.justified_checkpoint());
+            assert_own_state(store, head(store).root);
+            assert!(is_payload_verified(store, root));
+        }
+    }
+
+    /// The status and the envelopes of the disk follow the anchor of the operator, not the base.
+    #[test]
+    fn the_operator_anchor_survives_a_restart_on_a_finalized_base() {
+        let chain = finalized();
+        let (publisher, views) = Publisher::new(ChainEvents::new(8));
+        let _core = restart(&chain).with_publisher(publisher).unwrap();
+        let view = views.borrow().clone().expect("a view");
+        assert_eq!((view.anchor_slot, view.finalized_slot), (0, 16));
+    }
+
+    /// A crash between the stamp and the base leaves the old base. The next start moves it.
+    #[test]
+    fn a_start_moves_a_base_that_a_crash_left_behind() {
+        let chain = voted();
+        let mut core = restart(&chain).with_publisher(publisher()).unwrap();
+        core.settle_base_for_test().unwrap();
+        let finalized = core.fork_choice_store().finalized_checkpoint().root;
+        drop(core);
+        assert_eq!(base_of(&chain).root, finalized.0);
+    }
+
+    /// The imports go on while a base is written, and only the newest finalized block waits for it. The
+    /// stamp that names a base finalized is on disk before its write ends.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn imports_go_on_while_a_base_is_written() {
+        let chain = voted();
+        let (reached, at_state) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let swapped = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&swapped);
+        let files = FileSet::open_crashing(chain.dir.path(), move |step, name| {
+            match (step, name) {
+                (Step::Written, "state.ssz") => {
+                    let _ = reached.send(());
+                    // Until the test drops the sender, also in a panic.
+                    let _ = held.lock().unwrap().recv();
+                }
+                (Step::Swapped, _) => seen.lock().unwrap().push(name.to_owned()),
+                _ => {}
+            }
+            false
+        });
+        let millis = Arc::new(AtomicU64::new(0));
+        clock_at(&millis, 33);
+        let core = arm_with(&chain, files.unwrap(), Arc::clone(&millis), Arc::new(|| ()));
+        let mut core = core.unwrap().with_publisher(publisher()).unwrap();
+        // Dropped before the core, which waits for the write.
+        let let_go = release;
+
+        at_state.recv().unwrap();
+        let first = root_at(core.fork_choice_store(), 16);
+        let stamp = stamp::read(&chain.env.begin_ro_txn().unwrap()).unwrap();
+        assert_eq!(stamp.unwrap().finalized_root, first.0);
+        for slot in 34..50 {
+            import_voting(&mut core, &millis, slot);
+            core.refresh_for_test();
+        }
+        let store = core.fork_choice_store();
+        assert_eq!(store.block(core.head().block_root).unwrap().slot, 49);
+        let last = store.finalized_checkpoint().root;
+        assert_eq!(store.block(last).unwrap().slot, 32);
+        assert!(swapped.lock().unwrap().is_empty());
+
+        drop(let_go);
+        core.settle_base_for_test().unwrap();
+        let names = [first, last].map(|root| format!("finalized-{}", hex::encode(root.0)));
+        assert_eq!(*swapped.lock().unwrap(), names);
+        drop(core);
+        let base = base_of(&chain);
+        assert_eq!((base.root, base.before), (last.0, first.0));
+    }
+
+    /// A write that fails is in the log, and comes again after a pause for the same finalized block.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_failed_write_of_a_base_is_tried_again() {
+        let chain = voted();
+        let failed = AtomicBool::new(false);
+        let files = FileSet::open_crashing(chain.dir.path(), move |step, name| {
+            (step, name) == (Step::Written, "state.ssz") && !failed.swap(true, Ordering::Relaxed)
+        });
+        let millis = Arc::new(AtomicU64::new(0));
+        let slot_ms = clock_at(&millis, 33).slot_duration_ms();
+        let core = arm_with(&chain, files.unwrap(), Arc::clone(&millis), Arc::new(|| ()));
+        let mut core = core.unwrap().with_publisher(publisher()).unwrap();
+        let finalized = core.fork_choice_store().finalized_checkpoint().clone();
+
+        assert!(core.wait_base_for_test());
+        let log = Errors::default();
+        tracing::subscriber::with_default(log.clone(), || core.refresh_for_test());
+        let logged = log.0.lock().unwrap().join("\n");
+        for text in ["is not the restart base yet", "injected crash"] {
+            assert!(logged.contains(text), "{logged}");
+        }
+        core.refresh_for_test();
+        assert!(!core.wait_base_for_test(), "no pause");
+
+        clock_at(&millis, 34 + BASE_RETRY_MS / slot_ms);
+        core.refresh_for_test();
+        core.settle_base_for_test().unwrap();
+        assert_eq!(*core.fork_choice_store().finalized_checkpoint(), finalized);
+        drop(core);
+        assert_eq!(base_of(&chain).root, finalized.root.0);
+    }
+
+    /// Two branches above the finalized block, and only the votes in the blocks decide between them: a
+    /// restart without a snapshot has the same head.
+    #[test]
+    fn the_votes_of_the_replayed_blocks_give_the_same_head() {
+        let mut roots = Vec::new();
+        let chain = finalized_and(|core, millis| {
+            let one = import_from(core, millis, (34, 33), true);
+            let other = import_from(core, millis, (35, 33), false);
+            // Without votes the higher root wins, so the votes are for the lower one.
+            let (voted_for, higher) = if one < other { (34, other) } else { (35, one) };
+            import_from(core, millis, (36, voted_for), true);
+            import_from(core, millis, (37, 36), true);
+            let tip = import_from(core, millis, (38, 37), true);
+            roots = vec![tip, higher];
+        });
+        assert_eq!(head(&chain.live).root, roots[0]);
+        spoil_snapshots(&chain);
+        // No block of the replay is in the current slot, so none has the proposer boost.
+        let restored = arm_at(&chain, 39).unwrap();
+        assert_eq!(restored.restore_stats().snapshot_epoch, None);
+        let store = restored.fork_choice_store();
+        assert!(store.block(roots[1]).is_some(), "both branches are there");
+        assert_eq!(head(store).root, roots[0]);
+    }
+
+    /// A chain on a finalized base, whose only good snapshot is the one of `slot`.
+    fn with_early_snapshot(slot: u64) -> Driven {
+        let mut early = Vec::new();
+        let chain = drive_and(chained(&[1], false, None), |core, millis, _| {
+            (2..=slot).for_each(|slot| import_voting(core, millis, slot));
+            early = fork_choice::persist::encode_snapshot(core.fork_choice_store());
+            fork_choice::persist::set_header_epoch(&mut early, 0).unwrap();
+            (slot + 1..34).for_each(|slot| import_voting(core, millis, slot));
+            core.publish_for_test(publisher());
+            core.settle_base_for_test().unwrap();
+        });
+        spoil_snapshots(&chain);
+        put_snapshot(&chain.env, 0, &early);
+        chain
+    }
+
+    /// A snapshot from before the first finality builds on the state of the operator anchor, which has
+    /// no row. Its dir is kept beside the finalized base. The snapshot has the block of that base.
+    #[test]
+    fn a_snapshot_on_the_operator_anchor_reads_the_kept_anchor() {
+        let chain = with_early_snapshot(20);
+        assert_eq!(base_of(&chain).kind, BaseKind::Finalized);
+        let restored = restart(&chain);
+        assert_eq!(restored.restore_stats().snapshot_epoch, Some(0));
+        let store = restored.fork_choice_store();
+        assert_eq!(head(store).root, head(&chain.live).root);
+    }
+
+    /// A chain with two imports on a branch that forks below slot 16, which is the restart base, and then
+    /// `more`. Gives their slots and roots. Each slot that the chain skips loses votes: with one more in an
+    /// epoch, finality stops.
+    fn left_by_finality(
+        more: impl FnOnce(&mut ChainCore<Spec>, &AtomicU64),
+    ) -> (Driven, Vec<(u64, Root)>) {
+        let mut beside = Vec::new();
+        let chain = drive_and(chained(&[1], false, None), |core, millis, _| {
+            (2..20).for_each(|slot| import_voting(core, millis, slot));
+            beside.push((20, import_from(core, millis, (20, 14), false)));
+            import_from(core, millis, (21, 19), true);
+            (22..28).for_each(|slot| import_voting(core, millis, slot));
+            beside.push((28, import_from(core, millis, (28, 20), false)));
+            import_from(core, millis, (29, 27), true);
+            (30..34).for_each(|slot| import_voting(core, millis, slot));
+            core.publish_for_test(publisher());
+            core.settle_base_for_test().unwrap();
+            more(core, millis);
+        });
+        spoil_snapshots(&chain);
+        (chain, beside)
+    }
+
+    /// The advance takes the imports of the other branches out of the log. A log that has them still is no
+    /// error.
+    #[test]
+    fn an_import_that_finality_left_is_not_replayed() {
+        let (chain, beside) = left_by_finality(|_, _| {});
+        assert_eq!(base_of(&chain).root, root_at(&chain.live, 16).0);
+        let loaded = FileSet::open(chain.dir.path()).unwrap().1;
+        assert!(beside.iter().all(|(_, root)| !loaded.is_imported(&root.0)));
+        for (slot, root) in &beside {
+            record(&chain, *slot, *root);
+        }
+        let restored = restart(&chain);
+        let store = restored.fork_choice_store();
+        assert_eq!(head(store).root, head(&chain.live).root);
+        assert!(beside.iter().all(|(_, root)| store.block(*root).is_none()));
+    }
+
+    /// The block of slot 28 is above the base, and its branch forks below the base before that one.
+    #[test]
+    fn a_branch_from_below_the_base_before_does_not_stop_a_start() {
+        let mut before = Root::ZERO;
+        let (chain, _) = left_by_finality(|core, millis| {
+            before = root_at(core.fork_choice_store(), 16);
+            (34..42).for_each(|slot| import_voting(core, millis, slot));
+            core.refresh_for_test();
+            core.settle_base_for_test().unwrap();
+        });
+        let base = base_of(&chain);
+        let want = (root_at(&chain.live, 24).0, before.0);
+        assert_eq!((base.root, base.before), want);
+        let restored = arm_at(&chain, 41).unwrap();
+        assert_eq!(restored.restore_stats().snapshot_epoch, None);
+        let store = restored.fork_choice_store();
+        assert_eq!(head(store).root, head(&chain.live).root);
+    }
+
+    /// The stored parent of an import is at the slot of the anchor or of the base, and it leads nowhere.
+    #[test]
+    fn an_import_on_a_foreign_block_stops_the_start() {
+        for (chain, slot) in [(voted(), 0), (finalized(), 16), (finalized(), 0)] {
+            spoil_snapshots(&chain);
+            let foreign = copy_on(&chain, slot, Root::repeat_byte(0x77));
+            record(&chain, 33, copy_on(&chain, 33, foreign));
+            let err = arm_at(&chain, 33).err().unwrap();
+            let want = super::Error::BrokenAncestry {
+                from: foreign,
+                operator: operator(&chain),
+            };
+            assert!(err.contains(&want.to_string()), "slot {slot}: {err}");
+        }
+    }
+
+    /// Stores the head block of `chain` again, at `slot` and on `parent`. Gives its root.
+    fn copy_on(chain: &Driven, slot: u64, parent: Root) -> Root {
+        let mut message = chain.live.block(head(&chain.live).root).unwrap().clone();
+        (message.slot, message.parent_root) = (slot, parent);
+        let signature = [0; 96];
+        let ssz = SignedBeaconBlock { message, signature }.as_ssz_bytes();
+        let schedule = gloas_at_genesis(&ChainConfig::load(Network::Sepolia).unwrap());
+        let txn = txn::begin(&chain.env).unwrap();
+        let (_, root) = store_schema::blocks::put::<Spec>(&txn, &schedule, &ssz).unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        Root::from(root)
+    }
+
+    fn record(chain: &Driven, slot: u64, root: Root) {
+        let record = ImportRecord {
+            root: root.0,
+            slot,
+            payload_status: PayloadStatus::Pending,
+            el_status: ElStatus::NotVerified,
+        };
+        let mut files = FileSet::open(chain.dir.path()).unwrap().0;
+        files.record_import(&record).unwrap();
+    }
+
+    /// A snapshot without the block of the base is not used: the log lost the imports between them.
+    #[test]
+    fn a_snapshot_from_before_the_base_is_not_used() {
+        let chain = with_early_snapshot(8);
+        let restored = restart(&chain);
+        assert_eq!(restored.restore_stats().snapshot_epoch, None);
+        let store = restored.fork_choice_store();
+        assert_eq!(head(store).root, head(&chain.live).root);
+    }
+
+    /// A start checks the blocks from the base down to the base before it, and none below. Each must have
+    /// its root.
+    #[test]
+    fn a_start_walks_to_the_base_before() {
+        let chain = finalized_and(|core, millis| {
+            (34..42).for_each(|slot| import_voting(core, millis, slot));
+            core.refresh_for_test();
+            core.settle_base_for_test().unwrap();
+        });
+        spoil_snapshots(&chain);
+        let base = base_of(&chain);
+        assert_eq!(base.root, root_at(&chain.live, 24).0);
+        let between = parent_of(&chain, base.root);
+        let below = parent_of(&chain, base.before);
+
+        let txn = txn::begin(&chain.env).unwrap();
+        let table = txn.open_table(Some(BLOCK_INDEX)).unwrap();
+        assert!(txn.del(&table, below, None).unwrap());
+        txn::commit(txn, Update::Carry).unwrap();
+        assert_eq!(arm_at(&chain, 41).err(), None);
+
+        let txn = txn::begin(&chain.env).unwrap();
+        let table = txn.open_table(Some(BLOCKS)).unwrap();
+        let key = slot_root_key(23, &between);
+        let ssz = txn.get::<Vec<u8>>(&table, &key).unwrap().unwrap();
+        let mut block = SignedBeaconBlock::<Spec>::from_ssz_bytes(&ssz).unwrap();
+        block.message.proposer_index += 1;
+        txn.put(&table, key, block.as_ssz_bytes(), WriteFlags::UPSERT)
+            .unwrap();
+        txn::commit(txn, Update::Carry).unwrap();
+        let err = arm_at(&chain, 41).err().expect("a start on a broken chain");
+        let want = super::Error::BrokenAncestry {
+            from: Root::from(base.root),
+            operator: operator(&chain),
+        };
+        assert!(err.contains(&want.to_string()), "{err}");
+    }
+
+    /// The walk from the base to the operator anchor needs each block between them.
+    #[test]
+    fn a_base_that_does_not_lead_to_the_operator_anchor_is_refused() {
+        let chain = finalized();
+        let base = Root::from(base_of(&chain).root);
+        assert!(arm_at(&chain, 33).is_ok());
+        let parent = parent_of(&chain, base.0);
+        let txn = txn::begin(&chain.env).unwrap();
+        let table = txn.open_table(Some(BLOCK_INDEX)).unwrap();
+        assert!(txn.del(&table, parent, None).unwrap());
+        txn::commit(txn, Update::Carry).unwrap();
+        let err = arm_at(&chain, 33).err().unwrap();
+        let want = super::Error::BrokenAncestry {
+            from: base,
+            operator: operator(&chain),
+        };
+        assert!(err.contains(&want.to_string()), "{err}");
+    }
+
+    fn parent_of(chain: &Driven, root: [u8; 32]) -> [u8; 32] {
+        let txn = chain.env.begin_ro_txn().unwrap();
+        let stored = store_schema::blocks::stored(&txn, &root).unwrap();
+        stored.unwrap().parent
     }
 
     #[test]
@@ -1613,13 +2198,13 @@ mod tests {
         assert!(used.contains("chain_fc_restore_corrupt_states_total 1"));
     }
 
-    /// The fields of each error logged on the thread it is the default of.
+    /// The fields of each error and warning logged on the thread it is the default of.
     #[derive(Clone, Default)]
     struct Errors(Arc<Mutex<Vec<String>>>);
 
     impl tracing::Subscriber for Errors {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() == tracing::Level::ERROR
+            *metadata.level() <= tracing::Level::WARN
         }
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -1800,18 +2385,28 @@ mod tests {
 
     /// Imports a block at `slot` on the FULL payload of the block at `parent`, then its payload.
     fn import_on(core: &mut ChainCore<Spec>, millis: &AtomicU64, slot: u64, parent: u64) {
+        import_from(core, millis, (slot, parent), false);
+    }
+
+    /// [`import_on`], with the votes of the slot before if `voting`. Gives the root.
+    fn import_from(
+        core: &mut ChainCore<Spec>,
+        millis: &AtomicU64,
+        (slot, parent): (u64, u64),
+        voting: bool,
+    ) -> Root {
+        let store = core.fork_choice_store();
         // The clock does not go back for a late block.
-        let newest = core
-            .fork_choice_store()
-            .block(tip_root(core.fork_choice_store()))
-            .unwrap()
-            .slot;
+        let newest = store.block(tip_root(store)).unwrap().slot;
         let config = clock_at(millis, slot.max(newest));
-        let (block, post) = child(core, slot, parent, &config);
+        let state = store.block_state(root_at(store, parent)).unwrap();
+        let hash = state.latest_execution_payload_bid.block_hash;
+        let (block, post) = produce(state, slot, &config, hash, voting);
         core.import_prepared_for_test(&block, &post, parent, None)
             .unwrap();
-        core.note_payload_for_test(block.message.tree_hash_root(), false)
-            .unwrap();
+        let root = block.message.tree_hash_root();
+        core.note_payload_for_test(root, false).unwrap();
+        root
     }
 
     fn plant_garbage(env: &store_schema::env::WriterEnv) {

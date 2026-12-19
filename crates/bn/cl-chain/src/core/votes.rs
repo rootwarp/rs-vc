@@ -9,7 +9,8 @@
 //! A single attestation goes to fork choice as the attestation with the one bit of its attester
 //! ([`of_one`]). It waits as it came, as its position needs the committees.
 //!
-//! Nothing here runs a shuffle, `process_slots` or a BLS check:
+//! Nothing here runs `process_slots` or a BLS check, and only the replay at a start
+//! ([`Votes::take_block`]) runs a shuffle:
 //!
 //! - the committees are kept ones ([`super::committees`]), of the state that the store has for the
 //!   target ([`Store::committee_state`]). A vote waits until they are there;
@@ -34,11 +35,11 @@
 //! ([`slash_in_block`]). Each weight leaves out the validators that they name, also for a vote that
 //! still waits.
 
-use super::committees::{shuffling, Committees, Shuffling};
+use super::committees::{shuffling, Committees, For, Shuffle, Shuffling};
 use super::gossip::ValidPtcVote;
 use consensus_types::common::{AttestationData, SingleAttestation};
 use consensus_types::gloas::{Attestation, BeaconState, Checkpoint, SignedBeaconBlock};
-use consensus_types::primitives::Slot;
+use consensus_types::primitives::{Root, Slot};
 use fork_choice::{
     get_current_slot, get_current_store_epoch, on_attestation_with, on_attester_slashing, Error,
     SignatureVerifier, Store,
@@ -94,7 +95,7 @@ pub(crate) struct ValidVote<E: Preset> {
 }
 
 /// The votes that wait for fork choice (see the module docs).
-pub(super) struct Votes<E: Preset> {
+pub(crate) struct Votes<E: Preset> {
     /// The first to come is the first.
     held: VecDeque<ValidVote<E>>,
     /// Accepted single attestations, the first to come first. Each is [`Checked::InGossip`].
@@ -238,6 +239,32 @@ impl<E: Preset> Votes<E> {
         }
     }
 
+    /// Gives the attestations and the attester slashings of `block`, which the replay of its import put in
+    /// `store`, to fork choice as that import did. The shuffles run here.
+    pub(crate) fn take_block(
+        &mut self,
+        committees: &mut Committees,
+        store: &mut Store<E>,
+        block: &SignedBeaconBlock<E>,
+        root: Root,
+    ) {
+        let Some(post) = store.block_state(root).cloned() else {
+            return;
+        };
+        self.hold_block(block, &post);
+        // One target at a time: the kept committees have a limit.
+        for _ in 0..block.message.body.attestations.len() {
+            let Some((target, state)) = self.first_unasked(store, committees) else {
+                break;
+            };
+            let run_now = |shuffle: Shuffle| shuffle();
+            committees.get(state, target.epoch, For::Message, run_now);
+            self.apply(store, committees);
+        }
+        self.apply(store, committees);
+        slash_in_block(store, block, &post);
+    }
+
     fn count_refused(&mut self, applied: Result<(), Error>, from_block: bool) {
         if let Err(error) = applied {
             tracing::debug!(%error, from_block, "fork choice refused a vote");
@@ -361,10 +388,9 @@ impl<E: Preset> SignatureVerifier<E> for InBlock<'_, E> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::committees::{For, Shuffle};
     use super::*;
     use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
-    use consensus_types::primitives::{Root, ValidatorIndex};
+    use consensus_types::primitives::ValidatorIndex;
     use consensus_types::Minimal;
     use fork_choice::{get_forkchoice_store, on_tick, LatestMessage};
     use state_transition::state_root;
@@ -732,5 +758,19 @@ mod tests {
             let got = w.store.equivocating_indices();
             assert_eq!(*got, want.into_iter().collect());
         }
+
+        // A replay gives them too, with the votes of the block and no shuffle before it.
+        let mut block = signed_block::<E>(20, 0);
+        block.message.body.attester_slashings = vec![slashing(6)].try_into().unwrap();
+        block.message.body.attestations = vec![w.vote(1).0.attestation].try_into().unwrap();
+        w.tick(20);
+        let root = w.root;
+        w.votes
+            .take_block(&mut w.committees, &mut w.store, &block, root);
+        assert_eq!((w.held(), w.votes.dropped()), (0, 0));
+        assert_eq!(
+            *w.store.equivocating_indices(),
+            [5, 6].into_iter().collect()
+        );
     }
 }

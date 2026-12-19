@@ -14,14 +14,35 @@
 //!     block.ssz          the block, SSZ (opaque here, never decoded)
 //!     state.ssz          its post-state, SSZ
 //!     envelope.ssz       optional: its Gloas payload envelope, SSZ
-//!     anchor             the operator anchor checkpoint: root (32) ‖ epoch (u64 BE)
+//!     anchor             the operator anchor checkpoint: root (32) ‖ epoch (u64 BE). In finalized-*
+//!                        then the root (32) of the base before it
 //!   import.log           one frame per imported block, plus a later payload-verdict frame (see import_log)
 //! ```
 //!
 //! `<root>` is exactly the 64 lowercase hex characters of the 32-byte block root, always
 //! formatted from the root's bytes. CURRENT names exactly one base dir. `anchor` is carried into
 //! every `finalized-*` dir, so the ancestry check against the operator anchor (#192) survives
-//! finality advances.
+//! finality advances. Each restart does that check ([`super::fc_restore`]). A finalized base also names
+//! the base before it, so the check walks only between these two: the start on the older base, or the
+//! finality of fork choice above it, is the check of the rest.
+//!
+//! # How long a base is kept
+//!
+//! The chain core advances the base when finality moves, after the block and the head stamp that names
+//! it finalized are in MDBX. So a restart never finds a base that MDBX does not have. The new dir has no
+//! `envelope.ssz`: `import.log` has the verdict on that payload, and MDBX the envelope.
+//!
+//! Another thread writes the base, one at a time, and the imports go on. If finality moves meanwhile,
+//! only the newest block waits. A write that fails is tried again after a pause. A stop ends a write
+//! before CURRENT names the new base, and waits for one after it.
+//!
+//! - `finalized-<root>/` is kept until the next advance.
+//! - `anchor-<root>/` is kept as long as the datadir has this anchor. A fork-choice snapshot from
+//!   before the first finality builds on the state of the anchor, which no MDBX table has. Only
+//!   [`FileSet::install_anchor`] of another anchor removes it. Do not remove it by hand.
+//! - `import.log` loses the frames of the other branches before the write of a base. After it, it loses
+//!   the frames at or below the slot of the base, but not those of the base. A crash between the two
+//!   leaves a longer log, which the next advance cuts.
 //!
 //! # Writes
 //!
@@ -60,11 +81,12 @@
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use super::atomic::{is_leftover, sync_dir, AtomicDir, Hooks};
+use super::atomic::{is_leftover, sync_dir, AtomicDir, Content, Hooks};
 #[cfg(feature = "test-hooks")]
 pub use super::atomic::{AppendFault, Step};
 #[cfg(not(feature = "test-hooks"))]
@@ -85,6 +107,8 @@ const BLOCK: &str = "block.ssz";
 const STATE: &str = "state.ssz";
 const ENVELOPE: &str = "envelope.ssz";
 const ANCHOR: &str = "anchor";
+/// The checkpoint in an `anchor` file.
+const ANCHOR_LEN: usize = 32 + 8;
 
 /// Errors of the durable file set.
 #[derive(Debug, thiserror::Error)]
@@ -185,7 +209,8 @@ impl Loaded {
 
 /// The durable file set of one datadir. Its writes take `&mut self`: one writer.
 pub struct FileSet {
-    dir: AtomicDir,
+    /// Shared with the thread of a [`BaseWrite`].
+    dir: Arc<AtomicDir>,
     /// What the next [`Self::record_import`] injects (`test-hooks`); nothing without the
     /// feature.
     fault: AppendFault,
@@ -222,7 +247,7 @@ impl FileSet {
 
     fn open_with(datadir: &Path, hooks: Hooks) -> Result<(Self, Loaded)> {
         let mut set = Self {
-            dir: AtomicDir::new(datadir.join(DIR), hooks),
+            dir: Arc::new(AtomicDir::new(datadir.join(DIR), hooks)),
             fault: AppendFault::default(),
             poisoned: false,
             log_synced: false,
@@ -233,9 +258,9 @@ impl FileSet {
             .iter()
             .flat_map(|base| kept(BaseName::of(base), base.anchor))
             .collect();
-        set.clean(&keep)?;
+        clean(&set.dir, &keep)?;
         if base.is_some() {
-            set.sync_current()?;
+            sync_current(&set.dir)?;
         }
         let imports = set.load_log()?;
         Ok((set, Loaded { base, imports }))
@@ -251,21 +276,74 @@ impl FileSet {
             kind: BaseKind::Anchor,
             root: anchor.root,
         };
-        self.swap_base(old, new, anchor, files)
+        let (block, state) = (bytes(files.block), bytes(files.state));
+        swap_base(
+            &self.dir,
+            old,
+            new,
+            anchor,
+            [&block, &state],
+            files.envelope,
+        )
     }
 
     /// Makes the finalized block `root` the restart base: writes `finalized-<root>/` with
     /// `files` and the current base's anchor, swaps CURRENT to it, then deletes the previous
     /// `finalized-*` dir. `anchor-<root>/` of the carried anchor is kept.
     pub fn advance_finality(&mut self, root: [u8; 32], files: &BaseFiles<'_>) -> Result<()> {
+        let (block, state) = (bytes(files.block), bytes(files.state));
+        self.begin_finality(root)?
+            .run(&block, &state, files.envelope)
+    }
+
+    /// [`Self::advance_finality`] for another thread. Until it ends, this set can append to `import.log`
+    /// and nothing else.
+    pub(crate) fn begin_finality(&self, root: [u8; 32]) -> Result<BaseWrite> {
         self.writable()?;
         let old = self.current()?.ok_or(Error::NoBase)?;
-        let anchor = self.read_anchor(old)?;
-        let new = BaseName {
-            kind: BaseKind::Finalized,
-            root,
+        Ok(BaseWrite {
+            dir: Arc::clone(&self.dir),
+            old,
+            new: BaseName {
+                kind: BaseKind::Finalized,
+                root,
+            },
+            anchor: self.read_anchor(old)?.0,
+        })
+    }
+
+    /// Rewrites `import.log` atomically with only the frames that `keep` takes, in their order. It reads
+    /// the old log frame by frame.
+    pub(crate) fn compact_log(&mut self, keep: impl Fn(&ImportRecord) -> bool) -> Result<()> {
+        self.writable()?;
+        let mut log = match File::open(self.dir.join(IMPORT_LOG)) {
+            Ok(file) => BufReader::new(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
-        self.swap_base(Some(old), new, anchor, files)
+        let (mut kept, mut offset) = (Vec::new(), 0);
+        let mut frame = [0; import_log::FRAME_LEN];
+        loop {
+            match log.read_exact(&mut frame) {
+                Ok(()) => {}
+                // A failed append is cut back off, so this is the end and not a torn frame.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            let record = import_log::record_at(&frame).ok_or(Error::CorruptImportLog { offset })?;
+            if keep(&record) {
+                kept.extend_from_slice(&frame);
+            }
+            offset += import_log::FRAME_LEN as u64;
+        }
+        if kept.len() as u64 == offset {
+            return Ok(());
+        }
+        // If the last fsync fails, the next append does it.
+        self.log_synced = false;
+        self.dir.write_file(IMPORT_LOG, &kept)?;
+        self.log_synced = true;
+        Ok(())
     }
 
     /// Appends `record` to `import.log` and fsyncs it.
@@ -319,13 +397,6 @@ impl FileSet {
         self.dir.at(Step::DirSynced, DIR)
     }
 
-    /// fsyncs `durable/` again. The fsync after the rename of CURRENT can have failed, and the caller
-    /// is about to commit to MDBX what needs that CURRENT.
-    fn sync_current(&self) -> Result<()> {
-        sync_dir(self.dir.path())?;
-        self.dir.at(Step::DirSynced, CURRENT)
-    }
-
     /// Whether a restart can find the base `root`: CURRENT names it, or CURRENT does not read.
     pub(crate) fn may_name(&self, root: [u8; 32]) -> bool {
         self.current()
@@ -371,6 +442,29 @@ impl FileSet {
         self.current()?.map(|name| self.read_base(name)).transpose()
     }
 
+    /// The root of the base CURRENT names and the operator anchor that it carries, without the block
+    /// and the state. `None` before the first anchor.
+    pub(crate) fn base_root(&self) -> Result<Option<([u8; 32], Checkpoint)>> {
+        self.current()?
+            .map(|name| Ok((name.root, self.read_anchor(name)?.0)))
+            .transpose()
+    }
+
+    /// The operator anchor that the base CURRENT names carries, and the base before that base.
+    pub(crate) fn current_anchor(&self) -> Result<Option<(Checkpoint, [u8; 32])>> {
+        let name = self.current()?;
+        name.map(|name| self.read_anchor(name)).transpose()
+    }
+
+    /// The SSZ of the state in `anchor-<root>/`, which is kept beside a finalized base.
+    pub(crate) fn anchor_state(&self, root: [u8; 32]) -> Result<Option<Vec<u8>>> {
+        let name = BaseName {
+            kind: BaseKind::Anchor,
+            root,
+        };
+        read_optional(&self.dir.join(&name.to_string()).join(STATE))
+    }
+
     /// `import.log` in append order. A torn tail is cut, as on open.
     pub(crate) fn read_imports(&mut self) -> Result<Vec<ImportRecord>> {
         self.load_log()
@@ -399,48 +493,32 @@ impl FileSet {
         Ok(Some(name))
     }
 
-    /// Removes temp files and dirs, and base dirs not in `keep`: a crash's leftovers, or the
-    /// bases a base change replaced.
-    fn clean(&self, keep: &[BaseName]) -> Result<()> {
-        let mut removed = false;
-        for entry in fs::read_dir(self.dir.path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let stale = name
-                .to_str()
-                .and_then(BaseName::parse)
-                .is_some_and(|base| !keep.contains(&base));
-            if !stale && !is_leftover(&name) {
-                continue;
+    /// The operator anchor that `name` carries, and the base before `name`.
+    fn read_anchor(&self, name: BaseName) -> Result<(Checkpoint, [u8; 32])> {
+        let bytes = read_optional(&self.dir.join(&name.to_string()).join(ANCHOR))?;
+        let parsed = bytes.as_deref().and_then(|bytes| match name.kind {
+            BaseKind::Anchor => {
+                let anchor = Checkpoint::decode(bytes)?;
+                (anchor.root == name.root).then_some((anchor, name.root))
             }
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
+            BaseKind::Finalized => {
+                let (anchor, before) = bytes.split_at_checked(ANCHOR_LEN)?;
+                let before: [u8; 32] = before.try_into().ok()?;
+                (before != name.root).then_some((Checkpoint::decode(anchor)?, before))
             }
-            removed = true;
-        }
-        if removed {
-            sync_dir(self.dir.path())?;
-        }
-        Ok(())
-    }
-
-    fn read_anchor(&self, name: BaseName) -> Result<Checkpoint> {
-        read_optional(&self.dir.join(&name.to_string()).join(ANCHOR))?
-            .as_deref()
-            .and_then(Checkpoint::decode)
-            .filter(|anchor| name.kind == BaseKind::Finalized || anchor.root == name.root)
-            .ok_or_else(|| bad_base(name, ANCHOR))
+        });
+        parsed.ok_or_else(|| bad_base(name, ANCHOR))
     }
 
     fn read_base(&self, name: BaseName) -> Result<Base> {
         let dir = self.dir.join(&name.to_string());
         let required = |file| read_optional(&dir.join(file))?.ok_or_else(|| bad_base(name, file));
+        let (anchor, before) = self.read_anchor(name)?;
         Ok(Base {
             kind: name.kind,
             root: name.root,
-            anchor: self.read_anchor(name)?,
+            anchor,
+            before,
             block: required(BLOCK)?,
             state: required(STATE)?,
             envelope: read_optional(&dir.join(ENVELOPE))?,
@@ -465,29 +543,97 @@ impl FileSet {
         self.sync_log_entry()?;
         Ok(records)
     }
+}
 
-    fn swap_base(
-        &mut self,
-        old: Option<BaseName>,
-        new: BaseName,
-        anchor: Checkpoint,
-        files: &BaseFiles<'_>,
+/// One finality advance, which can run beside the appends to `import.log`
+/// ([`FileSet::begin_finality`]).
+pub(crate) struct BaseWrite {
+    dir: Arc<AtomicDir>,
+    old: BaseName,
+    new: BaseName,
+    anchor: Checkpoint,
+}
+
+impl BaseWrite {
+    /// Writes the base and swaps CURRENT. `block` and `state` write their SSZ.
+    pub(crate) fn run(
+        self,
+        block: Content<'_>,
+        state: Content<'_>,
+        envelope: Option<&[u8]>,
     ) -> Result<()> {
-        let name = new.to_string();
-        if old == Some(new) {
-            self.sync_current()?;
-            return Err(Error::BaseIsCurrent { name });
-        }
-        let encoded = anchor.encode();
-        let mut contents = vec![(BLOCK, files.block), (STATE, files.state)];
-        contents.extend(files.envelope.map(|envelope| (ENVELOPE, envelope)));
-        contents.push((ANCHOR, &encoded));
-        self.dir.write_dir(&name, &contents)?;
-        self.dir
-            .write_file(CURRENT, format!("{name}\n").as_bytes())?;
-        self.dir.at(Step::Swapped, &name)?;
-        self.clean(&kept(new, anchor))
+        let (old, new) = (Some(self.old), self.new);
+        swap_base(&self.dir, old, new, self.anchor, [block, state], envelope)
     }
+}
+
+fn swap_base(
+    dir: &AtomicDir,
+    old: Option<BaseName>,
+    new: BaseName,
+    anchor: Checkpoint,
+    [block, state]: [Content<'_>; 2],
+    envelope: Option<&[u8]>,
+) -> Result<()> {
+    let name = new.to_string();
+    if old == Some(new) {
+        sync_current(dir)?;
+        return Err(Error::BaseIsCurrent { name });
+    }
+    let mut encoded = anchor.encode().to_vec();
+    if let (BaseKind::Finalized, Some(old)) = (new.kind, old) {
+        encoded.extend_from_slice(&old.root);
+    }
+    let encoded = bytes(&encoded);
+    let envelope = envelope.map(bytes);
+    let mut contents: Vec<(&'static str, Content<'_>)> = vec![(BLOCK, block), (STATE, state)];
+    if let Some(envelope) = &envelope {
+        contents.push((ENVELOPE, envelope));
+    }
+    contents.push((ANCHOR, &encoded));
+    dir.write_dir(&name, &contents)?;
+    dir.write_file(CURRENT, format!("{name}\n").as_bytes())?;
+    dir.at(Step::Swapped, &name)?;
+    clean(dir, &kept(new, anchor))
+}
+
+/// The [`Content`] of a file that is in memory.
+fn bytes(bytes: &[u8]) -> impl Fn(&mut dyn Write) -> io::Result<()> + '_ {
+    move |out| out.write_all(bytes)
+}
+
+/// fsyncs `durable/` again. The fsync after the rename of CURRENT can have failed, and the caller
+/// is about to commit to MDBX what needs that CURRENT.
+fn sync_current(dir: &AtomicDir) -> Result<()> {
+    sync_dir(dir.path())?;
+    dir.at(Step::DirSynced, CURRENT)
+}
+
+/// Removes temp files and dirs, and base dirs not in `keep`: a crash's leftovers, or the
+/// bases a base change replaced.
+fn clean(dir: &AtomicDir, keep: &[BaseName]) -> Result<()> {
+    let mut removed = false;
+    for entry in fs::read_dir(dir.path())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let stale = name
+            .to_str()
+            .and_then(BaseName::parse)
+            .is_some_and(|base| !keep.contains(&base));
+        if !stale && !is_leftover(&name) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        removed = true;
+    }
+    if removed {
+        sync_dir(dir.path())?;
+    }
+    Ok(())
 }
 
 fn parse_version(bytes: &[u8]) -> Result<()> {
