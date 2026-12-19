@@ -4,6 +4,7 @@
 //!
 //! - `gossip_beacon_aggregate_and_proof` (topic `beacon_aggregate_and_proof`):
 //!   `validate_beacon_aggregate_and_proof_gossip`.
+//! - `gossip_beacon_attestation` (topic `beacon_attestation`): `validate_beacon_attestation_gossip`.
 //! - `gossip_beacon_block` (topic `beacon_block`): `validate_beacon_block_gossip`.
 //! - `gossip_data_column_sidecar` (topic `data_column_sidecar`):
 //!   `validate_data_column_sidecar_gossip`.
@@ -41,16 +42,17 @@
 //!    `valid` is ACCEPT, `ignore` IGNORE, `reject` REJECT. The format makes `reason`
 //!    informational, so the runner does not compare it.
 //!
-//! An aggregate reads the state of its target. If the store gives none, because the target is more
-//! than one epoch after its block, the runner keeps `store.checkpoint_states[target]` first, as
-//! `on_attestation` does. An aggregate also reads the `payload_status` of the `blocks` entries.
+//! An aggregate and an attestation read the state of their target, also for the keys of the
+//! signatures. If the store gives none, because the target is more than one epoch after its block,
+//! the runner keeps `store.checkpoint_states[target]` first, as `on_attestation` does. They also
+//! read the `payload_status` of the `blocks` entries.
 //!
 //! Each input that the runner does not give fails the case: an unknown key of `meta.yaml`, of a
 //! `blocks` or `messages` entry or of `finalized_checkpoint`, `payload_status` for a topic that
 //! does not read it, a non-empty `seen_partial_data_column_headers`, `column_index` and `group_id`,
-//! `subnet_id` for a topic other than `data_column_sidecar`, and `current_time_ms` for an envelope
-//! or a slashing, whose validation takes no time. Thus a case that needs more than the runner does
-//! cannot pass.
+//! `subnet_id` for a topic other than `data_column_sidecar` and `beacon_attestation`, and
+//! `current_time_ms` for an envelope or a slashing, whose validation takes no time. Thus a case
+//! that needs more than the runner does cannot pass.
 //!
 //! An envelope whose payload withdrawals or execution request lists are longer than the bounds
 //! of consensus-types does not decode. Decoded with the unbounded lists of the spec, it has the
@@ -83,6 +85,7 @@ use crate::fork_choice::{
 use crate::kzg;
 use crate::operations::SpecExecutionRequests;
 use crate::plan::Case;
+use consensus_types::common::{AttestationData, SingleAttestation};
 use consensus_types::gloas::{
     Attestation, AttesterSlashing, BeaconBlock, BeaconBlockBody, BeaconState, BlockAccessList,
     Checkpoint, DataColumnSidecar, Deposit, Eth1Data, ExecutionRequests, PayloadAttestation,
@@ -103,12 +106,13 @@ use fork_choice::{
 };
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
-    validate_beacon_block_gossip, validate_data_column_sidecar_gossip,
-    validate_execution_payload_bid_gossip, validate_execution_payload_envelope_gossip,
-    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
-    validate_voluntary_exit_gossip, verify_block_limits, verify_execution_requests_limits,
-    verify_withdrawals_limit, BodyOperationCounts, KzgProofSet, PayloadValidationStatus,
-    RejectReason, RequestCounts, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
+    validate_beacon_attestation_gossip, validate_beacon_block_gossip,
+    validate_data_column_sidecar_gossip, validate_execution_payload_bid_gossip,
+    validate_execution_payload_envelope_gossip, validate_payload_attestation_message_gossip,
+    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, verify_block_limits,
+    verify_execution_requests_limits, verify_withdrawals_limit, BodyOperationCounts, KzgProofSet,
+    PayloadValidationStatus, RejectReason, RequestCounts, Seen, StoreView, Verdict,
+    MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use ssz::{BitVector, Decode};
 use ssz_types::typenum::U0;
@@ -124,9 +128,10 @@ use tree_hash::TreeHash;
 use yaml_rust2::Yaml;
 
 /// The Gloas gossip handler directories that this runner runs.
-pub const RUNNABLE: [&str; 9] = [
+pub const RUNNABLE: [&str; 10] = [
     "gossip_attester_slashing",
     "gossip_beacon_aggregate_and_proof",
+    "gossip_beacon_attestation",
     "gossip_beacon_block",
     "gossip_data_column_sidecar",
     "gossip_execution_payload_bid",
@@ -139,8 +144,7 @@ pub const RUNNABLE: [&str; 9] = [
 /// The Gloas gossip handler directories of v1.7.0-beta.4 that this runner does not run, and
 /// that `testing/skip.toml` must skip: `crates/bn/gossip-validation` has no validation of their
 /// topics.
-pub const NOT_RUN: [&str; 6] = [
-    "gossip_beacon_attestation",
+pub const NOT_RUN: [&str; 5] = [
     "gossip_bls_to_execution_change",
     "gossip_partial_data_column_sidecar",
     "gossip_proposer_preferences",
@@ -206,6 +210,14 @@ pub struct GossipStore<E: Preset> {
     pub requests: HashMap<Root, ExecutionRequests<E>>,
     /// The state of each bid, by its parent block and its slot.
     pub bid_states: HashMap<(Root, Slot), BeaconState<E>>,
+}
+
+impl<E: Preset> GossipStore<E> {
+    /// `block_payload_statuses.get(root, PAYLOAD_STATUS_NOT_VALIDATED)`.
+    fn payload_status(&self, root: Root) -> PayloadValidationStatus {
+        let status = self.payload_statuses.get(&root).copied();
+        status.unwrap_or(PayloadValidationStatus::NotValidated)
+    }
 }
 
 impl<E: Preset> StoreView<E> for GossipStore<E> {
@@ -276,6 +288,7 @@ impl<E: Preset> StoreView<E> for GossipStore<E> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Topic {
     AggregateAndProof,
+    Attestation,
     BeaconBlock,
     DataColumnSidecar,
     ExecutionPayload,
@@ -290,6 +303,7 @@ impl Topic {
     fn of(handler: &str) -> Result<Self, String> {
         match handler {
             "gossip_beacon_aggregate_and_proof" => Ok(Self::AggregateAndProof),
+            "gossip_beacon_attestation" => Ok(Self::Attestation),
             "gossip_beacon_block" => Ok(Self::BeaconBlock),
             "gossip_data_column_sidecar" => Ok(Self::DataColumnSidecar),
             "gossip_execution_payload_envelope" => Ok(Self::ExecutionPayload),
@@ -306,6 +320,7 @@ impl Topic {
     fn name(self) -> &'static str {
         match self {
             Self::AggregateAndProof => "beacon_aggregate_and_proof",
+            Self::Attestation => "beacon_attestation",
             Self::BeaconBlock => "beacon_block",
             Self::DataColumnSidecar => "data_column_sidecar",
             Self::ExecutionPayload => "execution_payload",
@@ -390,7 +405,8 @@ fn setup<E: Preset>(reads: &Reads, case: &Case, slot_duration_ms: u64) -> Result
         &meta["blocks"],
         slot_duration,
     )?;
-    if topic != Topic::AggregateAndProof && !store.payload_statuses.is_empty() {
+    let reads_status = matches!(topic, Topic::AggregateAndProof | Topic::Attestation);
+    if !reads_status && !store.payload_statuses.is_empty() {
         let topic = topic.name();
         return Err(format!(
             "payload_status: the {topic} topic does not read it"
@@ -741,7 +757,8 @@ fn validate<E: Preset>(
             .ok_or_else(|| format!("{key} {value:?}")),
     };
     let (time, subnet) = (number("current_time_ms")?, number("subnet_id")?);
-    if subnet.is_some() && setup.topic != Topic::DataColumnSidecar {
+    let takes_subnet = matches!(setup.topic, Topic::DataColumnSidecar | Topic::Attestation);
+    if subnet.is_some() && !takes_subnet {
         let topic = setup.topic.name();
         return Err(format!("subnet_id: the {topic} topic takes no subnet"));
     }
@@ -769,6 +786,10 @@ fn validate<E: Preset>(
     let verdict = match (topic, time) {
         (Topic::AggregateAndProof, Some(time)) => {
             aggregate_verdict(reads, case, setup, seen, name, time)?
+        }
+        (Topic::Attestation, Some(time)) => {
+            let subnet = subnet.ok_or("missing `subnet_id`")?;
+            attestation_verdict(reads, case, setup, seen, name, (time, subnet))?
         }
         (Topic::BeaconBlock, Some(time)) => block_verdict(reads, case, setup, seen, name, time)?,
         (Topic::DataColumnSidecar, Some(time)) => {
@@ -818,6 +839,7 @@ fn validate<E: Preset>(
         }
         (
             Topic::AggregateAndProof
+            | Topic::Attestation
             | Topic::BeaconBlock
             | Topic::DataColumnSidecar
             | Topic::ExecutionPayloadBid
@@ -870,15 +892,9 @@ fn aggregate_verdict<E: Preset>(
 ) -> Result<Verdict, String> {
     let message: SignedAggregateAndProof<E> = object(reads, case, name)?;
     let data = &message.message.aggregate.data;
-    // Another target epoch is REJECT before anything reads the state.
-    if E::epoch_at_slot(data.slot) == data.target.epoch {
-        keep_target_state(case, setup, &data.target)?;
-    }
+    keep_target_state(case, setup, data)?;
     let store = &setup.store;
-    let status = |root| {
-        let status = store.payload_statuses.get(&root).copied();
-        status.unwrap_or(PayloadValidationStatus::NotValidated)
-    };
+    let status = |root| store.payload_status(root);
     let verdict = validate_beacon_aggregate_and_proof_gossip(seen, store, &message, time, &status);
     resolve_with_keys_of(setup.bls, seen, verdict, || {
         let state = store.target_state(&data.target);
@@ -886,13 +902,39 @@ fn aggregate_verdict<E: Preset>(
     })
 }
 
-/// Keeps the state of `target` in the store of `setup`, if its block has a post-state that does not
-/// serve the target epoch (see the module docs).
+/// The verdict of the attestation of the file `name`, which came at `time` on `subnet`, after
+/// `Seen::resolve` for a pending verdict.
+fn attestation_verdict<E: Preset>(
+    reads: &Reads,
+    case: &Case,
+    setup: &mut Setup<E>,
+    seen: &mut Seen,
+    name: &Yaml,
+    (time, subnet): (u64, u64),
+) -> Result<Verdict, String> {
+    let message: SingleAttestation = object(reads, case, name)?;
+    keep_target_state(case, setup, &message.data)?;
+    let store = &setup.store;
+    let status = |root| store.payload_status(root);
+    let verdict = validate_beacon_attestation_gossip(seen, store, &message, time, subnet, &status);
+    resolve_with_keys_of(setup.bls, seen, verdict, || {
+        let state = store.target_state(&message.data.target);
+        state.ok_or("the store has no state of the target")
+    })
+}
+
+/// Keeps the state of the target of `data` in the store of `setup`, if its block has a post-state
+/// that does not serve the target epoch (see the module docs).
 fn keep_target_state<E: Preset>(
     case: &Case,
     setup: &mut Setup<E>,
-    target: &Checkpoint,
+    data: &AttestationData,
 ) -> Result<(), String> {
+    let target = &data.target;
+    // Another target epoch is REJECT before anything reads the state.
+    if E::epoch_at_slot(data.slot) != target.epoch {
+        return Ok(());
+    }
     let store = &mut setup.store;
     if store.target_state(target).is_some() || store.block_state(target.root).is_none() {
         return Ok(());
@@ -1158,7 +1200,6 @@ mod tests {
     use crate::config::tests::config_yaml;
     use crate::fork_choice::MINIMAL_SLOT_DURATION_MS;
     use crate::plan::{CaseFile, CaseKey};
-    use consensus_types::common::AttestationData;
     use consensus_types::gloas::{
         AggregateAndProof, Attestation, ExecutionPayload, ExecutionPayloadEnvelope,
         PayloadAttestationData, VoluntaryExit, WithdrawalRequest,
@@ -1193,6 +1234,7 @@ mod tests {
     const ENVELOPE: &str = "gossip_execution_payload_envelope";
     const PTC: &str = "gossip_payload_attestation_message";
     const AGGREGATE: &str = "gossip_beacon_aggregate_and_proof";
+    const ATTESTATION: &str = "gossip_beacon_attestation";
     const COLUMN: &str = "gossip_data_column_sidecar";
     const BID: &str = "gossip_execution_payload_bid";
 
@@ -2194,6 +2236,48 @@ mod tests {
         let name = Yaml::String(name);
         let verdict = aggregate_verdict(&reads, &case, &mut setup, &mut seen, &name, time_at(1));
         assert_eq!(verdict, Ok(Verdict::Accept));
+    }
+
+    /// A signed attestation with the keys of its target. The runner gives the subnet of the message to
+    /// the validation, and a message without one fails the case.
+    #[test]
+    fn an_attestation_needs_its_subnet() {
+        let w = world();
+        let committees = CommitteeCache::new(&w.post, 0).unwrap();
+        let data = AttestationData {
+            slot: 1,
+            index: 0,
+            beacon_block_root: block_root(),
+            source: w.post.current_justified_checkpoint.clone(),
+            target: Checkpoint {
+                epoch: 0,
+                root: w.anchor.message.tree_hash_root(),
+            },
+        };
+        let domain = get_domain(&w.post, DOMAIN_BEACON_ATTESTER, Some(0));
+        let attestation = SingleAttestation {
+            committee_index: 1,
+            attester_index: committees.committee(1, 1).unwrap()[0],
+            signature: sign(compute_signing_root(&data, domain)),
+            data,
+        };
+        let mut case = CaseDir::new();
+        case.config("0", &[]);
+        let name = case.object("single_attestation", &attestation);
+        let mut judge = |subnet: &str, want: &str| {
+            let meta = format!(
+                "topic: beacon_attestation\n{}messages:\n- {{{subnet}current_time_ms: {}, \
+                 message: {name}, expected: {want}}}\n",
+                blocks(""),
+                time_at(1)
+            );
+            case.run(ATTESTATION, &meta)
+        };
+        // 2 committees in each slot: committee 1 of slot 1 is the fourth of the epoch.
+        assert_eq!(judge("subnet_id: 3, ", "valid"), Ok(()));
+        assert_eq!(judge("subnet_id: 2, ", "reject"), Ok(()));
+        let err = judge("", "valid").unwrap_err();
+        assert!(err.contains("missing `subnet_id`"), "{err}");
     }
 
     #[test]

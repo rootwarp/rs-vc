@@ -1,14 +1,16 @@
 //! The validation of gossip messages, by topic.
 //!
-//! `beacon_block`, `beacon_aggregate_and_proof`, `payload_attestation_message`, `voluntary_exit`,
-//! `proposer_slashing`, `attester_slashing` and `execution_payload` have a validation. Each other
+//! `beacon_block`, `beacon_aggregate_and_proof`, `beacon_attestation_{subnet_id}`,
+//! `payload_attestation_message`, `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
+//! `execution_payload` have a validation. Each other
 //! topic is IGNORE, and its payload is not decoded. A validation goes like this:
 //!
 //! 1. The payload is decoded by the fork of the slot of its envelope, for which the contract layer
 //!    checked the fork digest. The slot in a block must be that slot: a block of another slot is
-//!    IGNORE and is never decoded. The slot of the votes of an aggregate and of a payload
-//!    attestation must be that slot too, else it is IGNORE. An operation has no block slot. The slots
-//!    and epochs in it are content, and can be of an earlier fork, so they never select the schema.
+//!    IGNORE and is never decoded. The slot of the votes of an aggregate, of an attestation and of a
+//!    payload attestation must be that slot too, else it is IGNORE. An operation has no block slot.
+//!    The slots and epochs in it are content, and can be of an earlier fork, so they never select
+//!    the schema.
 //! 2. The chain core runs each check that needs no BLS, on its own thread: the function of the
 //!    topic in [`gossip_validation`].
 //! 3. The signatures go to cl-verify. The core does not wait for them, so a slow cl-verify holds no
@@ -21,8 +23,8 @@
 //! A block is not imported. An execution payload envelope is handed to envelope import after it is
 //! accepted: the core parks it until its data is available, or queues the import when the data
 //! already is. ACCEPT does not wait for the data or the EL. No other message goes to a pool.
-//! An attester slashing, an aggregate, a payload attestation and that envelope have an effect
-//! ([`crate::core::actor`]).
+//! An attester slashing, an aggregate, an attestation, a payload attestation and that envelope have
+//! an effect ([`crate::core::actor`]).
 //!
 //! # The deadline
 //!
@@ -41,10 +43,12 @@ use crate::core::{CoreSender, GossipAnswer, Operation, SubmitError};
 use crate::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
+use consensus_types::das::ATTESTATION_SUBNET_COUNT;
 use consensus_types::forked::{
     fork_at_slot, AttesterSlashing, SignedAggregateAndProof, SignedBeaconBlock,
 };
 use consensus_types::gloas::{self, SignedExecutionPayloadEnvelope};
+use consensus_types::ForkName;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict as Wire};
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
@@ -84,6 +88,11 @@ fn rule(topic: i32) -> Option<(&'static str, PayloadType, ObjectKind)> {
             "gloas/beacon_aggregate_and_proof",
             PayloadType::SignedAggregateAndProof,
             ObjectKind::SignedAggregateAndProof,
+        ),
+        pb::Topic::BeaconAttestation => (
+            "gloas/beacon_attestation",
+            PayloadType::SingleAttestation,
+            ObjectKind::SingleAttestation,
         ),
         pb::Topic::PayloadAttestationMessage => (
             "gloas/payload_attestation_message",
@@ -220,18 +229,23 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
                 return (Wire::Ignore, why);
             }
         };
-        match self.object(kind, envelope, deadline).await {
+        match self
+            .object(kind, envelope, message.subnet_id, deadline)
+            .await
+        {
             Ok(()) => (Wire::Accept, format!("{rule}: ACCEPT")),
             Err(Refusal::Ignore(why)) => (Wire::Ignore, format!("{rule}: IGNORE {why}")),
             Err(Refusal::Reject(why)) => (Wire::Reject, format!("{rule}: REJECT {why}")),
         }
     }
 
-    /// The validation of a `kind` (see the module docs). `Ok` is ACCEPT: its key is in `Seen`.
+    /// The validation of a `kind` that came on `subnet_id` (see the module docs). `Ok` is ACCEPT:
+    /// its key is in `Seen`.
     async fn object(
         &self,
         kind: ObjectKind,
         envelope: &Envelope,
+        subnet_id: u32,
         deadline: Instant,
     ) -> Result<(), Refusal> {
         if Instant::now() >= deadline {
@@ -245,7 +259,7 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             let block = self.decode_block(envelope)?;
             self.core.check_gossip_block(block, deadline)
         } else {
-            let operation = decode_operation(kind, envelope, &self.schedule)?;
+            let operation = decode_operation(kind, envelope, subnet_id, &self.schedule)?;
             kept = Some(operation.clone());
             self.core.check_gossip_operation(operation, deadline)
         };
@@ -339,10 +353,11 @@ fn decode_payload_envelope<E: Preset>(
 }
 
 /// The [`Operation`] of `envelope`, decoded by the fork of the slot of the envelope (see the module
-/// docs).
+/// docs). Only an attestation has a `subnet_id`.
 fn decode_operation<E: Preset>(
     kind: ObjectKind,
     envelope: &Envelope,
+    subnet_id: u32,
     schedule: &ForkSchedule,
 ) -> Result<Operation<E>, Refusal> {
     let fork = fork_at_slot::<E>(schedule, envelope.slot)?;
@@ -364,6 +379,18 @@ fn decode_operation<E: Preset>(
         Object::SignedAggregateAndProof(SignedAggregateAndProof::Gloas(signed)) => {
             of_envelope(signed.message.aggregate.data.slot)?;
             Ok(Operation::Aggregate(Arc::new(signed)))
+        }
+        // The object of Fulu has the same shape and other rules.
+        Object::SingleAttestation(attestation) if fork == ForkName::Gloas => {
+            of_envelope(attestation.data.slot)?;
+            let subnet_id = u64::from(subnet_id);
+            if subnet_id >= ATTESTATION_SUBNET_COUNT {
+                return Err(ignore(format!("no attestation subnet {subnet_id}")));
+            }
+            Ok(Operation::Attestation {
+                attestation: Box::new(attestation),
+                subnet_id,
+            })
         }
         Object::PayloadAttestationMessage(message) => {
             of_envelope(message.data.slot)?;
@@ -429,7 +456,7 @@ mod tests {
     use super::*;
     use crate::core::{queue, ChainCore};
     use crate::import::store::ImportStore;
-    use consensus_types::common::{AttestationData, Checkpoint};
+    use consensus_types::common::{AttestationData, Checkpoint, SingleAttestation};
     use consensus_types::gloas::IndexedAttestation;
     use consensus_types::primitives::{Root, ValidatorIndex};
     use consensus_types::{fulu, Mainnet, Minimal};
@@ -621,7 +648,7 @@ mod tests {
                 ssz,
                 ..Default::default()
             };
-            decode_operation::<Mainnet>(ObjectKind::AttesterSlashing, &envelope, schedule)
+            decode_operation::<Mainnet>(ObjectKind::AttesterSlashing, &envelope, 0, schedule)
         };
         // Empty index lists: the schemas of the two forks have the same bytes.
         let vote = || fulu::IndexedAttestation::<Mainnet> {
@@ -642,6 +669,38 @@ mod tests {
                 "{slot}"
             );
         }
+    }
+
+    /// A single attestation of Fulu has the same bytes and other rules, so it has no validation:
+    /// IGNORE.
+    #[test]
+    fn a_single_attestation_is_decoded_by_the_fork_of_its_envelope() {
+        let config = ChainConfig::load(Network::Sepolia).unwrap();
+        let schedule = config.fork_schedule();
+        let gloas_slot = schedule.fork_epoch(ForkName::Gloas).unwrap() * 32;
+        let decoded = |slot| {
+            let mut data = double_vote().attestation_1.data;
+            data.slot = slot;
+            let vote = SingleAttestation {
+                committee_index: 0,
+                attester_index: 5,
+                data,
+                signature: [1; 96],
+            };
+            let envelope = Envelope {
+                slot,
+                ssz: vote.as_ssz_bytes(),
+                ..Default::default()
+            };
+            let kind = ObjectKind::SingleAttestation;
+            decode_operation::<Mainnet>(kind, &envelope, 63, schedule)
+        };
+        let taken = decoded(gloas_slot);
+        assert!(matches!(
+            taken,
+            Ok(Operation::Attestation { subnet_id: 63, .. })
+        ));
+        assert!(matches!(decoded(gloas_slot - 1), Err(Refusal::Ignore(_))));
     }
 
     /// Gloas adds the payload attestation messages: one of an earlier slot has no shape. IGNORE.
@@ -668,7 +727,7 @@ mod tests {
                 ..Default::default()
             };
             let kind = ObjectKind::PayloadAttestationMessage;
-            decode_operation::<Mainnet>(kind, &envelope, schedule)
+            decode_operation::<Mainnet>(kind, &envelope, 0, schedule)
         };
         let taken = decoded(gloas_slot, gloas_slot);
         assert!(matches!(taken, Ok(Operation::PayloadAttestation(_))));

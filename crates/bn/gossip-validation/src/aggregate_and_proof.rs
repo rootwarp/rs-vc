@@ -51,16 +51,18 @@ use crate::seen::{AggregateKey, Seen, SeenKey};
 use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
 use crate::StoreView;
 use consensus_types::common::AttestationData;
-use consensus_types::gloas::SignedAggregateAndProof;
+use consensus_types::gloas::{BeaconState, SignedAggregateAndProof};
 use consensus_types::primitives::{BLSSignature, Epoch, Root, Slot};
 use consensus_types::signing::{
     compute_signing_root, SignatureSet, SignerRef, DOMAIN_AGGREGATE_AND_PROOF,
     DOMAIN_SELECTION_PROOF,
 };
 use state_transition::accessors::{get_committee_indices, get_domain};
+use state_transition::caches::CommitteeCache;
 use state_transition::per_block::attestation::get_indexed_attestation_with;
 use state_transition::signatures::indexed_attestation_signature_set;
 use state_transition::Preset;
+use std::sync::Arc;
 use tree_hash::TreeHash;
 
 /// `TARGET_AGGREGATORS_PER_COMMITTEE` (`phase0/validator.md` L105).
@@ -99,7 +101,7 @@ where
         let aggregate_and_proof = &signed_aggregate_and_proof.message;
         let aggregate = &aggregate_and_proof.aggregate;
         let (data, bits) = (&aggregate.data, &aggregate.aggregation_bits);
-        let (slot, target) = (data.slot, &data.target);
+        let (slot, epoch) = (data.slot, data.target.epoch);
         // [REJECT] The aggregate attestation's data index is 0 or 1
         if data.index > 1 {
             return Err(RejectReason::AggregateDataIndex(data.index).into());
@@ -113,52 +115,12 @@ where
         // [IGNORE] This is the first valid aggregate for this epoch and aggregator
         let data_root = data.tree_hash_root();
         let aggregator_index = aggregate_and_proof.aggregator_index;
-        seen.check_aggregate(target.epoch, aggregator_index, (data_root, index), bits)?;
-        // [IGNORE] The block being voted for has been seen
-        let block_root = data.beacon_block_root;
-        if store.block(block_root).is_none() {
-            return Err(IgnoreReason::UnknownBlock(block_root).into());
-        }
-        // [REJECT] The block being voted for passes validation
-        if store.block_state(block_root).is_none() {
-            return Err(RejectReason::BlockNotValid(block_root).into());
-        }
-        // [IGNORE] The aggregate attestation's slot is not from a future slot
-        if is_future_slot(store, slot, current_time_ms) {
-            return Err(IgnoreReason::FutureSlot(slot).into());
-        }
-        // [IGNORE] The aggregate attestation's epoch is either the current or previous epoch
-        let epoch = E::epoch_at_slot(slot);
-        let oldest_epoch = oldest_previous_epoch(store, current_time_ms);
-        if epoch < oldest_epoch.max(seen.min_aggregate_epoch()) {
-            return Err(IgnoreReason::NotCurrentOrPreviousEpoch(epoch).into());
-        }
-        // [REJECT] The aggregate attestation's epoch matches its target
-        if target.epoch != epoch {
-            let target = target.epoch;
-            return Err(RejectReason::TargetEpochMismatch { target, slot }.into());
-        }
-        // [REJECT] The target block is an ancestor of the LMD vote block
-        let checkpoint_block = target_block(store, block_root, E::start_slot_at_epoch(epoch))?;
-        if checkpoint_block != target.root {
-            let target = target.root;
-            return Err(RejectReason::TargetNotAncestor {
-                target,
-                checkpoint_block,
-            }
-            .into());
-        }
-
-        let no_state = || IgnoreReason::NoTargetState {
-            epoch,
-            root: target.root,
-        };
-        let state = store.target_state(target).ok_or_else(no_state)?;
-        let committees = store.committees(state, epoch).ok_or_else(no_state)?;
-        // Committees of another state would make an honest aggregate REJECT below.
-        committees
-            .check_state(state, slot)
-            .map_err(IgnoreReason::NotChecked)?;
+        seen.check_aggregate(epoch, aggregator_index, (data_root, index), bits)?;
+        let Vote {
+            state,
+            committees,
+            oldest_epoch,
+        } = check_vote(store, data, current_time_ms, seen.min_aggregate_epoch())?;
         // [REJECT] The committee index is within the expected range
         let count = committees.committees_per_slot();
         if index >= count {
@@ -227,8 +189,84 @@ where
     check().unwrap_or_else(Verdict::from)
 }
 
-/// The checks after the signatures (L794-802).
-fn after_signatures<E, S>(
+/// What [`check_vote`] gives for the checks of the committee.
+pub(crate) struct Vote<'s, E: Preset> {
+    /// The state of the target.
+    pub(crate) state: &'s BeaconState<E>,
+    /// The committees of the target epoch, which is the epoch of the slot.
+    pub(crate) committees: Arc<CommitteeCache>,
+    /// The oldest epoch that a vote can have at this time.
+    pub(crate) oldest_epoch: Epoch,
+}
+
+/// The checks before the signature that both vote topics have and that read no committee: of the
+/// block, the slot, the epoch and the target. Then the state and the committees of the target.
+/// `min_epoch` is the floor of the topic in [`Seen`].
+pub(crate) fn check_vote<'s, E, S>(
+    store: &'s S,
+    data: &AttestationData,
+    current_time_ms: u64,
+    min_epoch: Epoch,
+) -> Result<Vote<'s, E>, Failure>
+where
+    E: Preset,
+    S: StoreView<E> + ?Sized,
+{
+    let (slot, target) = (data.slot, &data.target);
+    // [IGNORE] The block being voted for has been seen
+    let block_root = data.beacon_block_root;
+    if store.block(block_root).is_none() {
+        return Err(IgnoreReason::UnknownBlock(block_root).into());
+    }
+    // [REJECT] The block being voted for passes validation
+    if store.block_state(block_root).is_none() {
+        return Err(RejectReason::BlockNotValid(block_root).into());
+    }
+    // [IGNORE] The attestation's slot is not from a future slot
+    if is_future_slot(store, slot, current_time_ms) {
+        return Err(IgnoreReason::FutureSlot(slot).into());
+    }
+    // [IGNORE] The attestation's epoch is either the current or previous epoch
+    let epoch = E::epoch_at_slot(slot);
+    let oldest_epoch = oldest_previous_epoch(store, current_time_ms);
+    if epoch < oldest_epoch.max(min_epoch) {
+        return Err(IgnoreReason::NotCurrentOrPreviousEpoch(epoch).into());
+    }
+    // [REJECT] The attestation's epoch matches its target
+    if target.epoch != epoch {
+        let target = target.epoch;
+        return Err(RejectReason::TargetEpochMismatch { target, slot }.into());
+    }
+    // [REJECT] The target block is an ancestor of the LMD vote block
+    let checkpoint_block = target_block(store, block_root, E::start_slot_at_epoch(epoch))?;
+    if checkpoint_block != target.root {
+        let target = target.root;
+        return Err(RejectReason::TargetNotAncestor {
+            target,
+            checkpoint_block,
+        }
+        .into());
+    }
+
+    let no_state = || IgnoreReason::NoTargetState {
+        epoch,
+        root: target.root,
+    };
+    let state = store.target_state(target).ok_or_else(no_state)?;
+    let committees = store.committees(state, epoch).ok_or_else(no_state)?;
+    // Committees of another state would make an honest vote REJECT later.
+    committees
+        .check_state(state, slot)
+        .map_err(IgnoreReason::NotChecked)?;
+    Ok(Vote {
+        state,
+        committees,
+        oldest_epoch,
+    })
+}
+
+/// The checks after the signatures (L794-802), which both vote topics have.
+pub(crate) fn after_signatures<E, S>(
     store: &S,
     data: &AttestationData,
     block_payload_status: &dyn Fn(Root) -> PayloadValidationStatus,

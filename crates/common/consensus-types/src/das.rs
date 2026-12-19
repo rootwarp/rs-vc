@@ -9,13 +9,15 @@
 //!   and subscribes to.
 //! - [`compute_subscribed_subnets`]: the attestation subnets of the backbone that a node
 //!   subscribes to at an epoch (`phase0/p2p-interface.md`, "Attestation subnet subscription").
+//! - [`compute_subnet_for_attestation`]: the `beacon_attestation_{subnet_id}` subnet of a committee
+//!   (`phase0/validator.md`).
 //!
 //! The spec functions `assert` their inputs; here an out-of-range input is a [`DasError`]. A
 //! discv5 node id (32 bytes) is the big-endian encoding of the spec's `NodeID` (`uint256`):
 //! pass `U256::from_be_bytes(node_id.raw())`.
 
 use crate::preset::EthSpec;
-use crate::primitives::{ColumnIndex, Epoch, U256};
+use crate::primitives::{ColumnIndex, CommitteeIndex, Epoch, Slot, U256};
 use crate::shuffling::compute_shuffled_index;
 use sha2::{Digest, Sha256};
 
@@ -121,6 +123,29 @@ pub fn compute_columns_for_custody_group(
 #[must_use]
 pub fn compute_subnet_for_data_column_sidecar(column_index: ColumnIndex) -> u64 {
     column_index % DATA_COLUMN_SIDECAR_SUBNET_COUNT
+}
+
+/// `compute_subnet_for_attestation(committees_per_slot, slot, committee_index)`
+/// (`phase0/validator.md` "Broadcast attestation"): the committees of an epoch go round the subnets.
+///
+/// ```
+/// use consensus_types::{das::compute_subnet_for_attestation, Mainnet};
+///
+/// // 32 slots of 64 committees: each slot starts at subnet 0 again.
+/// assert_eq!(compute_subnet_for_attestation::<Mainnet>(64, 33, 5), 5);
+/// assert_eq!(compute_subnet_for_attestation::<Mainnet>(3, 33, 2), 5);
+/// ```
+#[must_use]
+pub fn compute_subnet_for_attestation<E: EthSpec>(
+    committees_per_slot: u64,
+    slot: Slot,
+    committee_index: CommitteeIndex,
+) -> u64 {
+    const COUNT: u64 = ATTESTATION_SUBNET_COUNT;
+    let slots_since_epoch_start = slot % E::slots_per_epoch();
+    // Each term modulo the count first, so nothing overflows.
+    let committees_since_epoch_start = (committees_per_slot % COUNT) * slots_since_epoch_start;
+    (committees_since_epoch_start % COUNT + committee_index % COUNT) % COUNT
 }
 
 /// Every column of every custody group of `node_id` at `custody_group_count`, sorted and
@@ -236,6 +261,20 @@ mod tests {
         assert_eq!(compute_subnet_for_data_column_sidecar(127), 127);
         assert_eq!(compute_subnet_for_data_column_sidecar(128), 0);
         assert_eq!(compute_subnet_for_data_column_sidecar(300), 44);
+    }
+
+    /// The `subnet_id` of `gossip_beacon_attestation` cases of the beta.4 minimal vectors, with 2
+    /// committees in each slot, and the wrap past `ATTESTATION_SUBNET_COUNT`.
+    #[test]
+    fn the_attestation_subnet_counts_the_committees_of_the_epoch() {
+        for (slot, index, want) in [(16, 0, 0), (1, 0, 2), (2, 0, 4), (23, 0, 14), (23, 1, 15)] {
+            assert_eq!(compute_subnet_for_attestation::<Minimal>(2, slot, index), want, "{slot}");
+        }
+        assert_eq!(compute_subnet_for_attestation::<Mainnet>(5, 31, 3), 158 % 64);
+        assert_eq!(compute_subnet_for_attestation::<Mainnet>(64, 31, 63), 63);
+        // The spec raises on an overflow. Here it gives a subnet.
+        let most = compute_subnet_for_attestation::<Mainnet>(u64::MAX, u64::MAX, u64::MAX);
+        assert!(most < ATTESTATION_SUBNET_COUNT);
     }
 
     #[test]

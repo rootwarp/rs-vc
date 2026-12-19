@@ -153,6 +153,7 @@ pub const SETS: [VectorSet; 7] = [
             "tests/minimal/gloas/networking",
             "tests/minimal/gloas/networking/gossip_attester_slashing",
             "tests/minimal/gloas/networking/gossip_beacon_aggregate_and_proof",
+            "tests/minimal/gloas/networking/gossip_beacon_attestation",
             "tests/minimal/gloas/networking/gossip_beacon_block",
             "tests/minimal/gloas/networking/gossip_data_column_sidecar",
             "tests/minimal/gloas/networking/gossip_execution_payload_bid",
@@ -180,6 +181,7 @@ pub const SETS: [VectorSet; 7] = [
             "tests/mainnet/gloas/networking",
             "tests/mainnet/gloas/networking/gossip_attester_slashing",
             "tests/mainnet/gloas/networking/gossip_beacon_aggregate_and_proof",
+            "tests/mainnet/gloas/networking/gossip_beacon_attestation",
             "tests/mainnet/gloas/networking/gossip_beacon_block",
             "tests/mainnet/gloas/networking/gossip_data_column_sidecar",
             "tests/mainnet/gloas/networking/gossip_execution_payload_bid",
@@ -759,11 +761,12 @@ pub fn gossip_counts(trials: &[Trial]) -> Counts {
 }
 
 /// The runnable official gossip cases of one preset set in the pinned vectors
-/// (consensus-specs v1.7.0-beta.4): 39 `gossip_beacon_aggregate_and_proof`, 46
-/// `gossip_beacon_block`, 10 `gossip_data_column_sidecar`, 44 `gossip_execution_payload_bid`, 20
-/// `gossip_execution_payload_envelope`, 13 `gossip_payload_attestation_message`, 14 `gossip_voluntary_exit`, 9
-/// `gossip_proposer_slashing` and 12 `gossip_attester_slashing` cases.
-pub const MIN_OFFICIAL_GOSSIP_RUNS: usize = 207;
+/// (consensus-specs v1.7.0-beta.4): 39 `gossip_beacon_aggregate_and_proof`, 30
+/// `gossip_beacon_attestation`, 46 `gossip_beacon_block`, 10 `gossip_data_column_sidecar`, 44
+/// `gossip_execution_payload_bid`, 20 `gossip_execution_payload_envelope`, 13
+/// `gossip_payload_attestation_message`, 14 `gossip_voluntary_exit`, 9 `gossip_proposer_slashing` and
+/// 12 `gossip_attester_slashing` cases.
+pub const MIN_OFFICIAL_GOSSIP_RUNS: usize = 237;
 
 /// Why an unfiltered run is short of official gossip cases: each scanned preset set
 /// (`minimal`, `mainnet`) with fewer than [`MIN_OFFICIAL_GOSSIP_RUNS`] to run. `None` if none is.

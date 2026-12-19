@@ -898,8 +898,7 @@ expires = "2026-11-30"
 
 /// The plan item in the `issue` of the entry of each Gloas gossip handler that does not run, and the
 /// GitHub issue that its reason names. `none`: rootwarp/rvc#1554 keeps the entry.
-const GOSSIP_ISSUES: [(&str, &str, &str); 6] = [
-    ("gossip_beacon_attestation", "6.43", "rootwarp/rvc#1622 "),
+const GOSSIP_ISSUES: [(&str, &str, &str); 5] = [
     (
         "gossip_bls_to_execution_change",
         "6.20a",

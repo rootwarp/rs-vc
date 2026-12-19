@@ -140,8 +140,8 @@ pub enum IgnoreReason {
         /// `block.proposer_index`.
         proposer_index: ValidatorIndex,
     },
-    /// The block or the column is from a future slot, with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`. It MAY
-    /// wait until its slot.
+    /// The block, the column or the vote is from a future slot, with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`.
+    /// It MAY wait until its slot.
     FutureSlot(Slot),
     /// The block is from the finalized slot or an earlier slot.
     NotAfterFinalizedSlot {
@@ -188,7 +188,7 @@ pub enum IgnoreReason {
     /// Each validator that is in both attestations of the attester slashing is already seen in a
     /// valid one, or no validator is in both.
     AttesterSlashingAlreadySeen,
-    /// A check of an operation or of an aggregate failed in a way that proves nothing against it
+    /// A check of an operation or of a vote failed in a way that proves nothing against it
     /// ([`StfError::proves_invalid`]).
     NotChecked(StfError),
     /// A valid aggregate of this data and committee with each of these bits is already seen.
@@ -205,12 +205,19 @@ pub enum IgnoreReason {
         /// `aggregator_index`.
         aggregator_index: ValidatorIndex,
     },
-    /// The epoch of the aggregate is neither the current nor the previous one, with
-    /// `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, or it is before the floor of the aggregates of `Seen`
-    /// ([`crate::Seen::min_aggregate_epoch`]).
+    /// A valid attestation of this target epoch from this validator is already seen.
+    AttestationAlreadySeen {
+        /// `attestation.data.target.epoch`.
+        epoch: Epoch,
+        /// `attestation.attester_index`.
+        validator_index: ValidatorIndex,
+    },
+    /// The epoch of the aggregate or of the attestation is neither the current nor the previous one,
+    /// with `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, or it is before the floor of its topic in `Seen`
+    /// ([`crate::Seen::min_aggregate_epoch`], [`crate::Seen::min_attestation_epoch`]).
     NotCurrentOrPreviousEpoch(Epoch),
     /// The store gives no state with the committees of this target
-    /// ([`crate::StoreView::target_state`]): not a proof against the aggregate.
+    /// ([`crate::StoreView::target_state`]): not a proof against the vote.
     NoTargetState {
         /// `data.target.epoch`.
         epoch: Epoch,
@@ -473,16 +480,18 @@ pub enum RejectReason {
     InvalidOperation(StfError),
     /// `data.index` of the aggregate is neither 0 nor 1.
     AggregateDataIndex(u64),
+    /// `data.index` of the attestation is neither 0 nor 1.
+    AttestationDataIndex(u64),
     /// The committee bits of the aggregate name this number of committees, not one.
     NotOneCommittee(usize),
-    /// The slot of the aggregate has no such committee.
+    /// The slot of the aggregate or of the attestation has no such committee.
     CommitteeOutOfRange {
-        /// The committee of `aggregate.committee_bits`.
+        /// The committee of `aggregate.committee_bits`, or `attestation.committee_index`.
         index: CommitteeIndex,
         /// `get_committee_count_per_slot` of the target epoch.
         count: u64,
     },
-    /// The target epoch is not the epoch of the slot of the aggregate.
+    /// The target epoch is not the epoch of the slot of the vote.
     TargetEpochMismatch {
         /// `data.target.epoch`.
         target: Epoch,
@@ -500,7 +509,7 @@ pub enum RejectReason {
     NoParticipants,
     /// The selection proof does not select the validator as an aggregator.
     NotAggregator(ValidatorIndex),
-    /// The aggregator is not a member of the committee.
+    /// The aggregator or the attester is not a member of the committee.
     NotInCommittee(ValidatorIndex),
     /// The target block is not the checkpoint block of the target epoch on the chain of the block
     /// of the vote.
@@ -514,11 +523,12 @@ pub enum RejectReason {
     SameSlotPayloadVote(Root),
     /// The vote is for the payload of this block, and the execution layer found it invalid.
     PayloadInvalid(Root),
-    /// The column sidecar came on another subnet than the one of its index.
+    /// The column sidecar or the attestation came on another subnet than its own.
     WrongSubnet {
         /// `subnet_id`.
         subnet_id: u64,
-        /// `compute_subnet_for_data_column_sidecar(sidecar.index)`.
+        /// `compute_subnet_for_data_column_sidecar(sidecar.index)`, or
+        /// `compute_subnet_for_attestation` of the slot and the committee.
         expected: u64,
     },
     /// The slot of the column sidecar is not the slot of its block.

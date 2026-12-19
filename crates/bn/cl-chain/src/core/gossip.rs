@@ -7,7 +7,7 @@ use super::actor::GossipAnswer;
 use super::committees::{Committees, For};
 use super::votes::{Checked, ValidVote};
 use crate::engine::verdict::{ExecutionStatus, ExecutionStatuses};
-use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit};
+use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit, SingleAttestation};
 use consensus_types::gloas::{
     AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, PayloadAttestationMessage,
     SignedAggregateAndProof,
@@ -17,8 +17,9 @@ use consensus_types::ForkName;
 use fork_choice::{on_attester_slashing, on_payload_attestation_message, SignatureVerifier, Store};
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
-    validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
-    validate_voluntary_exit_gossip, PayloadValidationStatus, Seen, StoreView,
+    validate_beacon_attestation_gossip, validate_payload_attestation_message_gossip,
+    validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, PayloadValidationStatus,
+    Seen, StoreView,
 };
 use network_config::ChainConfig;
 use state_transition::caches::CommitteeCache;
@@ -29,8 +30,8 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 
 /// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic, an
-/// aggregate of the `beacon_aggregate_and_proof` topic, or a message of the
-/// `payload_attestation_message` topic.
+/// aggregate of the `beacon_aggregate_and_proof` topic, an attestation of a
+/// `beacon_attestation_{subnet_id}` topic, or a message of the `payload_attestation_message` topic.
 #[derive(Clone)]
 pub(crate) enum Operation<E: Preset> {
     VoluntaryExit(SignedVoluntaryExit),
@@ -39,6 +40,12 @@ pub(crate) enum Operation<E: Preset> {
     AttesterSlashing(Arc<AttesterSlashing<E>>),
     /// Its votes go to fork choice ([`ValidVote`]).
     Aggregate(Arc<SignedAggregateAndProof<E>>),
+    /// Its vote goes to fork choice, as the votes of an aggregate do.
+    Attestation {
+        attestation: Box<SingleAttestation>,
+        /// The subnet that it came on.
+        subnet_id: u64,
+    },
     /// Its vote goes to fork choice ([`ValidPtcVote`]).
     PayloadAttestation(Box<PayloadAttestationMessage>),
 }
@@ -47,6 +54,7 @@ pub(crate) enum Operation<E: Preset> {
 pub(crate) enum Effect<E: Preset> {
     Slashing(ValidSlashing<E>),
     Vote(Box<ValidVote<E>>),
+    SingleVote(Box<SingleAttestation>),
     PtcVote(ValidPtcVote),
 }
 
@@ -61,6 +69,7 @@ impl<E: Preset> Operation<E> {
                 attestation: Arc::unwrap_or_clone(signed).message.aggregate,
                 checked: Checked::InGossip,
             }))),
+            Self::Attestation { attestation, .. } => Some(Effect::SingleVote(attestation)),
             Self::PayloadAttestation(message) => {
                 Some(Effect::PtcVote(ValidPtcVote { message, sets }))
             }
@@ -91,6 +100,21 @@ impl<E: Preset> Operation<E> {
             Self::Aggregate(signed) => {
                 let status = |root| store.payload_status(root);
                 validate_beacon_aggregate_and_proof_gossip(seen, store, signed, now_ms, &status)
+            }
+            Self::Attestation {
+                attestation,
+                subnet_id,
+            } => {
+                let status = |root| store.payload_status(root);
+                let subnet = *subnet_id;
+                validate_beacon_attestation_gossip(
+                    seen,
+                    store,
+                    attestation,
+                    now_ms,
+                    subnet,
+                    &status,
+                )
             }
             Self::PayloadAttestation(message) => {
                 let gloas = config.fork_schedule().fork_epoch(ForkName::Gloas);

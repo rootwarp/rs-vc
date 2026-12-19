@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! `GossipService/Validate` of the chain core over a Unix socket: the `beacon_block`,
-//! `beacon_aggregate_and_proof` and `payload_attestation_message` topics and the three operation
-//! topics, with a fake cl-verify for the signatures. The block is the slot 1 block of the pinned
-//! export, on its genesis anchor. Each test settles the fences of its verdicts as
-//! cl-p2p does.
+//! `beacon_aggregate_and_proof`, `beacon_attestation_{subnet_id}` and `payload_attestation_message`
+//! topics and the three operation topics, with a fake cl-verify for the signatures. The block is
+//! the slot 1 block of the pinned export, on its genesis anchor. Each test settles the fences of
+//! its verdicts as cl-p2p does.
 
 #[allow(dead_code)]
 mod support;
@@ -17,8 +17,9 @@ use cl_chain::probe::service::{chain_link, ProbeNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::common::{
     AttestationData, BeaconBlockHeader, Checkpoint, ProposerSlashing, SignedBeaconBlockHeader,
-    SignedVoluntaryExit, VoluntaryExit,
+    SignedVoluntaryExit, SingleAttestation, VoluntaryExit,
 };
+use consensus_types::das::{compute_subnet_for_attestation, ATTESTATION_SUBNET_COUNT};
 use consensus_types::gloas::{
     AggregateAndProof, Attestation, AttesterSlashing, BeaconState, IndexedAttestation,
     PayloadAttestationData, PayloadAttestationMessage, SignedAggregateAndProof, SignedBeaconBlock,
@@ -833,8 +834,16 @@ impl Served {
         &mut self,
         signed: &SignedAggregateAndProof<Minimal>,
     ) -> (Verdict, String) {
+        self.judge_vote(|served| served.aggregate(signed)).await
+    }
+
+    /// The verdict and the reason of the vote `message`, once the first shuffle of the core is done.
+    async fn judge_vote(
+        &mut self,
+        message: impl Fn(&mut Self) -> pb::GossipMessage,
+    ) -> (Verdict, String) {
         for _ in 0..40 {
-            let message = self.aggregate(signed);
+            let message = message(self);
             let (verdict, why) = self.judge(message).await;
             if !why.contains("NoTargetState") {
                 return (verdict, why);
@@ -1070,6 +1079,210 @@ async fn a_late_aggregate_votes_at_once() {
         assert_eq!(core.fork_choice().latest_message(index), Some(&vote));
     }
     assert_eq!(core.dropped_votes(), 0);
+}
+
+/// The attestation of the first member of committee 0 of slot 1 for the anchor of `f`, whose data
+/// index is `index`, and its subnet.
+fn single(f: &Fixture, index: u64) -> (SingleAttestation, u32) {
+    let (signed, committee) = aggregate(f, index);
+    let state = f.core.state(&f.anchor.block_root).unwrap();
+    let count = CommitteeCache::new(state, 0).unwrap().committees_per_slot();
+    let subnet = compute_subnet_for_attestation::<Minimal>(count, SLOT, 0);
+    assert_ne!(subnet, 0, "0 is also the subnet of a message without one");
+    let attestation = SingleAttestation {
+        committee_index: 0,
+        attester_index: committee[0],
+        data: signed.message.aggregate.data,
+        signature: [4; 96],
+    };
+    (attestation, u32::try_from(subnet).unwrap())
+}
+
+impl Served {
+    /// The message of `vote` on its subnet, received now.
+    fn single(&mut self, (vote, subnet_id): &(SingleAttestation, u32)) -> pb::GossipMessage {
+        let (topic, kind) = (pb::Topic::BeaconAttestation, PayloadType::SingleAttestation);
+        pb::GossipMessage {
+            subnet_id: *subnet_id,
+            ..self.message_of(topic, kind, vote.data.slot, vote.as_ssz_bytes())
+        }
+    }
+
+    async fn judge_single(&mut self, vote: &(SingleAttestation, u32)) -> (Verdict, String) {
+        self.judge_vote(|served| served.single(vote)).await
+    }
+}
+
+/// One VerifyBls call has the one signature set, with the index of the attester and no key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_attestation_is_accepted_once() {
+    let f = at_slot_2();
+    let vote = single(&f, 0);
+    let attester = vote.0.attester_index;
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let accept = "gloas/beacon_attestation: ACCEPT".to_owned();
+    assert_eq!(served.judge_single(&vote).await, (Verdict::Accept, accept));
+    let calls = verify.calls();
+    let [set] = &calls.concat()[..] else {
+        panic!("one set, got {calls:?}");
+    };
+    let signer = Signer {
+        validator_index: attester,
+        namespace: KeyNamespace::Validator as i32,
+        ..Default::default()
+    };
+    assert_eq!(set.signers, vec![signer]);
+    let (verdict, why) = served.judge_single(&vote).await;
+    assert_eq!(verdict, Verdict::Ignore);
+    assert!(why.contains("AttestationAlreadySeen"), "{why}");
+    assert_eq!(verify.calls().len(), 1, "a copy costs no VerifyBls call");
+    let core = served.into_core().await;
+    assert!(core.seen().has_attestation(0, attester));
+}
+
+/// An INVALID signature is REJECT, and no verdict is IGNORE. Both leave `Seen` and fork choice as they
+/// were, and the same core then takes a valid copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attestation_without_a_valid_signature_changes_nothing() {
+    for (answer, want, reason) in [
+        (Answer::Invalid, Verdict::Reject, "InvalidSignature"),
+        (Answer::Late, Verdict::Ignore, "no verdict by the deadline"),
+    ] {
+        let f = at_slot_2();
+        let (vote, anchor) = (single(&f, 0), f.anchor);
+        let (block, config) = (f.block.clone(), f.config.clone());
+        let mut served = Served::new(f, FakeVerify::new(answer)).await;
+        let (verdict, why) = served.judge_single(&vote).await;
+        assert_eq!(verdict, want, "{why}");
+        assert!(why.contains(reason), "{why}");
+        let core = served.into_core().await;
+        assert_eq!(core.seen(), &Seen::default(), "{answer:?}");
+        assert_eq!(weight(core.fork_choice(), anchor.block_root), 0);
+
+        let f = Fixture {
+            core,
+            anchor,
+            block,
+            config,
+        };
+        let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+        assert_eq!(served.judge_single(&vote).await.0, Verdict::Accept);
+    }
+}
+
+/// The verdicts of an attestation that need no signature check. A subnet that does not exist is a
+/// fault of the caller, so it is no proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attestation_is_judged_before_its_signature() {
+    let f = at_slot_2();
+    let vote = single(&f, 0);
+    let verify = FakeVerify::new(Answer::Valid);
+    let mut served = Served::new(f, Arc::clone(&verify)).await;
+    let mut other_index = vote.clone();
+    other_index.0.data.index = 2;
+    // The first verdict that needs the committees waits for them.
+    let wrong_subnet = (vote.0.clone(), vote.1 + 1);
+    let (verdict, why) = served.judge_single(&wrong_subnet).await;
+    assert_eq!(verdict, Verdict::Reject, "{why}");
+    assert!(why.contains("WrongSubnet"), "{why}");
+    let no_subnet = (
+        vote.0.clone(),
+        u32::try_from(ATTESTATION_SUBNET_COUNT).unwrap(),
+    );
+    let mut other_type = served.single(&vote);
+    envelope(&mut other_type).payload_type = PayloadType::Attestation as i32;
+    let mut no_ssz = served.single(&vote);
+    envelope(&mut no_ssz).ssz.truncate(7);
+    let mut other_slot = served.single(&vote);
+    envelope(&mut other_slot).slot = SLOT + 1;
+    let mut waited = served.single(&vote);
+    waited.received_unix_ms -= u64::try_from(TIMEOUT.as_millis()).unwrap();
+    for (message, want, reason) in [
+        (other_type, Verdict::Ignore, "no payload of the topic"),
+        (no_ssz, Verdict::Reject, "REJECT ssz:"),
+        (other_slot, Verdict::Ignore, "the slot of its envelope"),
+        (waited, Verdict::Ignore, "deadline"),
+        (
+            served.single(&no_subnet),
+            Verdict::Ignore,
+            "no attestation subnet",
+        ),
+        (
+            served.single(&other_index),
+            Verdict::Reject,
+            "AttestationDataIndex",
+        ),
+    ] {
+        let (verdict, why) = served.judge(message).await;
+        assert_eq!(verdict, want, "{why}");
+        assert!(why.contains(reason), "{why}");
+    }
+    assert_eq!(verify.calls().len(), 0);
+    let core = served.into_core().await;
+    assert_eq!(core.seen(), &Seen::default());
+}
+
+/// A vote for a payload takes its verdict from the EL's verdicts of the core, after the signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attestation_for_a_payload_takes_the_verdict_of_the_el() {
+    let f = at_slot_2();
+    let vote = single(&f, 1);
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    let (verdict, why) = served.judge_single(&vote).await;
+    assert_eq!(verdict, Verdict::Ignore, "{why}");
+    assert!(why.contains("PayloadOptimistic"), "{why}");
+}
+
+/// An accepted attestation of slot 1 has no weight in slot 1. Once slot 1 is over, it has the weight
+/// that the spec's `on_attestation` gives for its one attester, and a copy adds nothing. The clock is
+/// stopped, so no turn of the core waits for a slot start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_attestation_changes_the_fork_choice_weights() {
+    for over in [false, true] {
+        let mut f = fixture();
+        let root = f.anchor.block_root;
+        let slot = if over { SLOT + 1 } else { SLOT };
+        let start = support::slot_start(&f, slot);
+        let tick = u64::try_from(start).unwrap();
+        f.core = f
+            .core
+            .with_clock(support::clock_at(start))
+            .with_fork_choice(|store| fork_choice::on_tick(store, tick).unwrap());
+        let vote = single(&f, 0);
+        let attester = vote.0.attester_index;
+        let mut spec = f.core.fork_choice().clone();
+        assert_eq!(weight(&spec, root), 0);
+        if over {
+            // The aggregate of the same data with the bit of the first member only.
+            let (signed, committee) = aggregate(&f, 0);
+            let mut one = signed.message.aggregate;
+            one.aggregation_bits = ProgressiveBitList::with_capacity(committee.len());
+            one.aggregation_bits.set(0, true).unwrap();
+            on_attestation(&mut spec, &Spec, &one, false).unwrap();
+            let validator = f
+                .core
+                .state(&root)
+                .unwrap()
+                .validators
+                .get(attester as usize);
+            assert_eq!(weight(&spec, root), validator.unwrap().effective_balance);
+        }
+
+        let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+        let (verdict, why) = served.judge_single(&vote).await;
+        assert_eq!(verdict, Verdict::Accept, "{why}");
+        assert_eq!(served.judge_single(&vote).await.0, Verdict::Ignore);
+        let core = served.into_core().await;
+        let store = core.fork_choice();
+        assert_eq!(core.dropped_votes(), 0);
+        assert_eq!(weight(store, root), weight(&spec, root), "over: {over}");
+        assert_eq!(
+            store.latest_message(attester),
+            spec.latest_message(attester)
+        );
+        assert_eq!(get_head(store), get_head(&spec));
+    }
 }
 
 /// The PTC of [`SLOT`] on [`ptc_anchor`]. Validator 12 has three positions.

@@ -1,9 +1,13 @@
-//! The votes of accepted aggregates and of imported blocks, until fork choice has them ([`Votes`]).
+//! The votes of accepted aggregates, of accepted single attestations and of imported blocks, until
+//! fork choice has them ([`Votes`]).
 //!
-//! `on_attestation` refuses a vote of the current slot, and an aggregate comes in its own slot. So
-//! the core holds each vote, and gives it to fork choice one time, once its slot is over: at the
-//! next slot start before `get_head`. A late aggregate goes in the next turn of the core, and a vote
-//! in a block in its import, after `on_block`, as in the spec.
+//! `on_attestation` refuses a vote of the current slot, and a vote of gossip comes in its own slot.
+//! So the core holds each vote, and gives it to fork choice one time, once its slot is over: at the
+//! next slot start before `get_head`. A late one goes in the next turn of the core, and a vote in a
+//! block in its import, after `on_block`, as in the spec.
+//!
+//! A single attestation goes to fork choice as the attestation with the one bit of its attester
+//! ([`of_one`]). It waits as it came, as its position needs the committees.
 //!
 //! Nothing here runs a shuffle, `process_slots` or a BLS check:
 //!
@@ -13,11 +17,13 @@
 //!
 //! A vote leaves without a place in fork choice, and [`Votes::dropped`] counts it, if
 //!
-//! - [`MAX_HELD_VOTES`] votes wait, and it has the oldest slot;
+//! - [`MAX_HELD_VOTES`] votes wait, or for a single attestation [`MAX_HELD_SINGLE_VOTES`] of them,
+//!   and it has the oldest slot. The two limits are apart, so single attestations push out no
+//!   aggregate;
 //! - the store has no state for its target: the target block is unknown, or more than one epoch
 //!   before the target. The spec runs `process_slots` there, which one block could ask for several
 //!   times with old targets;
-//! - fork choice refuses it, for example an aggregate whose target epoch is over.
+//! - fork choice refuses it, for example a vote of gossip whose target epoch is over.
 //!
 //! Such a loss changes neither the gossip verdict nor the import.
 //!
@@ -30,24 +36,35 @@
 
 use super::committees::{shuffling, Committees, Shuffling};
 use super::gossip::ValidPtcVote;
+use consensus_types::common::{AttestationData, SingleAttestation};
 use consensus_types::gloas::{Attestation, BeaconState, Checkpoint, SignedBeaconBlock};
+use consensus_types::primitives::Slot;
 use fork_choice::{
-    get_current_slot, get_current_store_epoch, on_attestation_with, on_attester_slashing,
+    get_current_slot, get_current_store_epoch, on_attestation_with, on_attester_slashing, Error,
     SignatureVerifier, Store,
 };
+use ssz::{BitVector, ProgressiveBitList};
+use state_transition::caches::CommitteeCache;
 use state_transition::{BackendError, Preset, SignatureSet, SignerRef};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// The most votes that wait for fork choice \[est\]: two slots of mainnet, each with 16 aggregators
 /// in each of 64 committees. On Hoodi one has about 100 bytes of aggregation bits and less than 1 kB
 /// in all, so 2 MB.
 pub const MAX_HELD_VOTES: usize = 2_048;
 
+/// The most single attestations that wait for fork choice \[est\]. One has 240 bytes, so 1 MB. A
+/// slot of a network with a million validators has 488 on each subnet, so this is four slots of the 2
+/// subnets of a node (`SUBNETS_PER_NODE`). A node on more than 8 subnets fills it in one slot: it
+/// loses some of these votes, and their aggregates still count.
+pub const MAX_HELD_SINGLE_VOTES: usize = 4_096;
+
 /// Why the signature of a vote is valid.
 pub(crate) enum Checked {
-    /// An accepted aggregate: cl-verify found each of its sets VALID. Their signers are of the
-    /// committees of [`Store::committee_state`] of its target, as here. A target has one shuffling, so
-    /// they are the same, and the sets (45 kB each on Hoodi) are not kept.
+    /// An accepted aggregate or single attestation: cl-verify found each of its sets VALID. Their
+    /// signers are of the committees of [`Store::committee_state`] of its target, as here. A target
+    /// has one shuffling, so they are the same, and the sets (45 kB each on Hoodi) are not kept.
     InGossip,
     /// An attestation of an imported block: its import checked the signature with the committees of
     /// this shuffling. A target of another branch can have another one, so other signers.
@@ -80,6 +97,8 @@ pub(crate) struct ValidVote<E: Preset> {
 pub(super) struct Votes<E: Preset> {
     /// The first to come is the first.
     held: VecDeque<ValidVote<E>>,
+    /// Accepted single attestations, the first to come first. Each is [`Checked::InGossip`].
+    singles: VecDeque<SingleAttestation>,
     dropped: u64,
 }
 
@@ -87,6 +106,7 @@ impl<E: Preset> Default for Votes<E> {
     fn default() -> Self {
         Self {
             held: VecDeque::new(),
+            singles: VecDeque::new(),
             dropped: 0,
         }
     }
@@ -112,8 +132,8 @@ impl<E: Preset> Votes<E> {
     ) -> impl Iterator<Item = (&'a Checkpoint, Option<&'a BeaconState<E>>)> {
         let slot = get_current_slot(store);
         let mut targets: Vec<&Checkpoint> = Vec::new();
-        for vote in &self.held {
-            let data = &vote.attestation.data;
+        let held = self.held.iter().map(|vote| &vote.attestation.data);
+        for data in held.chain(self.singles.iter().map(|vote| &vote.data)) {
             if data.slot < slot && !targets.contains(&&data.target) {
                 targets.push(&data.target);
             }
@@ -148,15 +168,21 @@ impl<E: Preset> Votes<E> {
         self.trim();
     }
 
-    /// Drops the votes past the limit, those of the oldest slot first. So late votes cannot push out
-    /// the votes of the current slot.
+    /// Keeps the accepted single attestation `vote` for [`Self::apply`], at most
+    /// [`MAX_HELD_SINGLE_VOTES`].
+    pub(super) fn hold_single(&mut self, vote: SingleAttestation) {
+        self.singles.push_back(vote);
+        self.trim();
+    }
+
+    /// Drops the votes past the limits ([`trim`]).
     fn trim(&mut self) {
-        while self.held.len() > MAX_HELD_VOTES {
-            let slot = |at: &usize| self.held[*at].attestation.data.slot;
-            let oldest = (0..self.held.len()).min_by_key(slot);
-            self.held.remove(oldest.unwrap_or_default());
-            self.dropped += 1;
-        }
+        self.dropped += trim(&mut self.held, MAX_HELD_VOTES, |vote| {
+            vote.attestation.data.slot
+        });
+        self.dropped += trim(&mut self.singles, MAX_HELD_SINGLE_VOTES, |vote| {
+            vote.data.slot
+        });
     }
 
     /// Keeps the attestations of `block`, whose import gave the post-state `post`. They can pass the
@@ -177,32 +203,32 @@ impl<E: Preset> Votes<E> {
 
     /// Gives each vote of a slot before the one of `store` to fork choice.
     pub(super) fn apply(&mut self, store: &mut Store<E>, committees: &Committees) {
-        let (slot, epoch) = (get_current_slot(store), get_current_store_epoch(store));
         let before = self.dropped;
         for vote in std::mem::take(&mut self.held) {
-            let data = &vote.attestation.data;
-            if data.slot >= slot {
-                self.held.push_back(vote);
-                continue;
-            }
-            let target = &data.target;
-            let Some(state) = store.committee_state(target) else {
-                self.dropped += 1;
-                continue;
-            };
             let from_block = matches!(vote.checked, Checked::InBlock(_));
-            let Some(kept) = committees.kept(state, target.epoch) else {
-                if from_block || target.epoch.saturating_add(1) >= epoch {
-                    self.held.push_back(vote);
-                } else {
-                    self.dropped += 1;
+            match turn(store, committees, &vote.attestation.data, from_block) {
+                Turn::Wait => self.held.push_back(vote),
+                Turn::Drop => self.dropped += 1,
+                Turn::Now(kept) => {
+                    let (checked, vote) = (&vote.checked, &vote.attestation);
+                    let applied = on_attestation_with(store, checked, vote, from_block, &kept);
+                    self.count_refused(applied, from_block);
                 }
-                continue;
-            };
-            let (checked, vote) = (&vote.checked, &vote.attestation);
-            if let Err(error) = on_attestation_with(store, checked, vote, from_block, &kept) {
-                tracing::debug!(%error, from_block, "fork choice refused a vote");
-                self.dropped += 1;
+            }
+        }
+        for vote in std::mem::take(&mut self.singles) {
+            match turn(store, committees, &vote.data, false) {
+                Turn::Wait => self.singles.push_back(vote),
+                Turn::Drop => self.dropped += 1,
+                Turn::Now(kept) => {
+                    let Some(vote) = of_one::<E>(&vote, &kept) else {
+                        self.dropped += 1;
+                        continue;
+                    };
+                    let applied =
+                        on_attestation_with(store, &Checked::InGossip, &vote, false, &kept);
+                    self.count_refused(applied, false);
+                }
             }
         }
         self.trim();
@@ -211,6 +237,79 @@ impl<E: Preset> Votes<E> {
             tracing::warn!(total, "votes did not reach fork choice");
         }
     }
+
+    fn count_refused(&mut self, applied: Result<(), Error>, from_block: bool) {
+        if let Err(error) = applied {
+            tracing::debug!(%error, from_block, "fork choice refused a vote");
+            self.dropped += 1;
+        }
+    }
+}
+
+/// Drops the votes of `queue` past `max`, those of the oldest slot first, and gives their number. So
+/// late votes cannot push out the votes of the current slot.
+fn trim<T>(queue: &mut VecDeque<T>, max: usize, slot: impl Fn(&T) -> Slot) -> u64 {
+    let mut dropped = 0;
+    while queue.len() > max {
+        let oldest = (0..queue.len()).min_by_key(|at| slot(&queue[*at]));
+        queue.remove(oldest.unwrap_or_default());
+        dropped += 1;
+    }
+    dropped
+}
+
+/// What [`Votes::apply`] does with a vote.
+enum Turn {
+    /// Its slot is not over, or its committees are not there.
+    Wait,
+    /// It has no state, or its target epoch went by without committees.
+    Drop,
+    /// It goes to fork choice with these committees.
+    Now(Arc<CommitteeCache>),
+}
+
+/// The turn of a vote for `data`.
+fn turn<E: Preset>(
+    store: &Store<E>,
+    committees: &Committees,
+    data: &AttestationData,
+    from_block: bool,
+) -> Turn {
+    if data.slot >= get_current_slot(store) {
+        return Turn::Wait;
+    }
+    let target = &data.target;
+    let Some(state) = store.committee_state(target) else {
+        return Turn::Drop;
+    };
+    match committees.kept(state, target.epoch) {
+        Some(kept) => Turn::Now(kept),
+        None if from_block => Turn::Wait,
+        None if target.epoch.saturating_add(1) >= get_current_store_epoch(store) => Turn::Wait,
+        None => Turn::Drop,
+    }
+}
+
+/// The attestation with the one bit of the attester of `vote`, and the signature of `vote`. `None` if
+/// the attester is not in its committee of `committees`.
+fn of_one<E: Preset>(
+    vote: &SingleAttestation,
+    committees: &CommitteeCache,
+) -> Option<Attestation<E>> {
+    let committee = committees.committee(vote.data.slot, vote.committee_index);
+    let committee = committee.ok()?;
+    let position = committee.iter().position(|&m| m == vote.attester_index)?;
+    let mut aggregation_bits = ProgressiveBitList::with_capacity(committee.len());
+    aggregation_bits.set(position, true).ok()?;
+    let mut committee_bits = BitVector::new();
+    let index = usize::try_from(vote.committee_index).ok()?;
+    committee_bits.set(index, true).ok()?;
+    Some(Attestation {
+        aggregation_bits,
+        data: vote.data.clone(),
+        signature: vote.signature,
+        committee_bits,
+    })
 }
 
 /// `on_attester_slashing` for each attester slashing of `block`, whose import gave the post-state
@@ -264,13 +363,10 @@ impl<E: Preset> SignatureVerifier<E> for InBlock<'_, E> {
 mod tests {
     use super::super::committees::{For, Shuffle};
     use super::*;
-    use consensus_types::common::AttestationData;
     use consensus_types::gloas::{AttesterSlashing, IndexedAttestation};
-    use consensus_types::primitives::{Root, Slot, ValidatorIndex};
+    use consensus_types::primitives::{Root, ValidatorIndex};
     use consensus_types::Minimal;
     use fork_choice::{get_forkchoice_store, on_tick, LatestMessage};
-    use ssz::{BitVector, ProgressiveBitList};
-    use state_transition::caches::CommitteeCache;
     use state_transition::state_root;
     use state_transition::testing::{genesis_state, signed_block};
     use std::num::NonZeroU64;
@@ -352,6 +448,16 @@ mod tests {
             )
         }
 
+        /// The single attestation of `attester` with the data of [`Self::vote`].
+        fn single(&self, slot: Slot, attester: ValidatorIndex) -> SingleAttestation {
+            SingleAttestation {
+                committee_index: 0,
+                attester_index: attester,
+                data: self.vote(slot).0.attestation.data,
+                signature: [1; 96],
+            }
+        }
+
         fn apply(&mut self) {
             self.votes.apply(&mut self.store, &self.committees);
         }
@@ -389,6 +495,72 @@ mod tests {
         w.apply();
         assert_eq!((w.held(), w.counted(&members, 1)), (0, members.len()));
         assert_eq!(w.votes.dropped(), 0);
+    }
+
+    /// Only the attester of a single attestation votes, once its slot is over and its committees are
+    /// there. Without committees the target is due, so the core asks for its shuffle.
+    #[test]
+    fn a_single_attestation_votes_for_its_attester_alone() {
+        let mut w = world();
+        w.tick(1);
+        let (_, members) = w.vote(1);
+        w.votes.hold_single(w.single(1, members[2]));
+        w.apply();
+        assert!(w.votes.first_unasked(&w.store, &w.committees).is_none());
+        assert_eq!(w.votes.singles.len(), 1, "slot 1 is not over");
+        w.tick(2);
+        w.apply();
+        assert_eq!(w.votes.singles.len(), 1, "no committees");
+        let next = w.votes.first_unasked(&w.store, &w.committees);
+        assert_eq!(next.map(|(target, _)| target.epoch), Some(0));
+        w.shuffle(0);
+        assert!(w.votes.is_ready(&w.store, &w.committees));
+        w.apply();
+        assert_eq!((w.votes.singles.len(), w.votes.dropped()), (0, 0));
+        assert_eq!(w.counted(&members, 1), 1);
+        assert_eq!(w.counted(&members[2..3], 1), 1);
+    }
+
+    /// Without committees a single attestation leaves with its epoch. One whose attester is not in
+    /// the committee has no bit.
+    #[test]
+    fn a_single_attestation_without_a_place_is_dropped_and_counted() {
+        let mut w = world();
+        let member = w.vote(1).1[0];
+        w.votes.hold_single(w.single(1, member));
+        for (slot, want) in [(15, (1, 0)), (16, (0, 1))] {
+            w.tick(slot);
+            w.apply();
+            let got = (w.votes.singles.len(), w.votes.dropped());
+            assert_eq!(got, want, "slot {slot}");
+        }
+
+        let mut w = world();
+        w.shuffle(0);
+        w.votes.hold_single(w.single(1, 64));
+        w.tick(2);
+        w.apply();
+        assert_eq!((w.votes.singles.len(), w.votes.dropped()), (0, 1));
+    }
+
+    /// Single attestations have a limit of their own: the oldest slot goes first, and no aggregate
+    /// leaves for one.
+    #[test]
+    fn single_attestations_past_their_limit_push_out_no_aggregate() {
+        let mut w = world();
+        for _ in 0..MAX_HELD_VOTES {
+            w.votes.hold(w.vote(1).0);
+        }
+        let (old, new) = (w.single(2, 0), w.single(3, 0));
+        w.votes.hold_single(new.clone());
+        w.votes.hold_single(old);
+        for _ in 1..MAX_HELD_SINGLE_VOTES {
+            w.votes.hold_single(new.clone());
+        }
+        let singles = &w.votes.singles;
+        assert_eq!(singles.len(), MAX_HELD_SINGLE_VOTES);
+        assert!(singles.iter().all(|vote| vote.data.slot == 3));
+        assert_eq!((w.held(), w.votes.dropped()), (MAX_HELD_VOTES, 1));
     }
 
     /// The vote of the oldest slot goes first, also if it came last: late aggregates cannot push out

@@ -357,11 +357,11 @@
 //!   weight of the equivocating validators from the store. The head moves with the next head of
 //!   the core, at the latest at the next slot start.
 //!
-//! The check of an aggregate reads the committees of its target. The core keeps those of the epochs
-//! of its head, and a blocking thread of the runtime makes them, never the core thread
-//! (`core/committees.rs`). An aggregate whose committees are not there is IGNORE. The votes of an
-//! accepted one reach fork choice once their slot is over, normally at the next slot start
-//! (`core/votes.rs`).
+//! The check of an aggregate or of a single attestation reads the committees of its target. The
+//! core keeps those of the epochs of its head, and a blocking thread of the runtime makes them,
+//! never the core thread (`core/committees.rs`). A vote whose committees are not there is IGNORE.
+//! The votes of an accepted one reach fork choice once their slot is over, normally at the next
+//! slot start (`core/votes.rs`).
 //!
 //! The vote of an accepted payload attestation message goes to `on_payload_attestation_message` in the
 //! turn of its commit, as the spec takes it only in its own slot. It has an effect on the head from the
@@ -1732,6 +1732,7 @@ impl<E: Preset> ChainCore<E> {
         match accepted {
             Some(Effect::Slashing(slashing)) => slashing.apply(&mut self.store),
             Some(Effect::Vote(vote)) => self.votes.hold(*vote),
+            Some(Effect::SingleVote(vote)) => self.votes.hold_single(*vote),
             Some(Effect::PtcVote(vote)) => self.votes.apply_ptc(&vote, &mut self.store),
             None => {}
         }

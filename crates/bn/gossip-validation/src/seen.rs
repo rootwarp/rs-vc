@@ -22,6 +22,12 @@
 //! a signature that a validator cannot choose, and it selects about 16 members of a committee
 //! (each one, if the committee is below 32). That is about 32,768 for a mainnet epoch.
 //!
+//! The attestations ([`crate::attestation`]) are kept by target epoch too, with the same rule and a
+//! floor of their own ([`Seen::min_attestation_epoch`]), so `Seen` keeps at most three epochs. In an
+//! epoch each ACCEPT is of another validator, a member of the one committee that it signs for, so an
+//! epoch has at most one index of 8 bytes for each active validator. A node gets only the
+//! validators of the subnets that it subscribes to.
+//!
 //! The column keys ([`crate::data_column_sidecar`]) are one entry of 128 bits for each block root,
 //! with the slot of the block. An entry needs a block with a post-state in the store and a column
 //! with valid proofs, so a column of a made-up root adds nothing. A valid column first removes
@@ -185,6 +191,11 @@ pub struct Seen {
     /// The oldest target epoch of `aggregates`: the floor. It only increases, and the epochs
     /// before it are removed.
     min_aggregate_epoch: Epoch,
+    /// `seen.attestation_validator_epochs`, by target epoch.
+    attestations: BTreeMap<Epoch, HashSet<ValidatorIndex>>,
+    /// The oldest target epoch of `attestations`: the floor. It only increases, and the epochs
+    /// before it are removed.
+    min_attestation_epoch: Epoch,
     /// `seen.data_column_sidecar_tuples`, by block root.
     data_column_sidecars: HashMap<Root, BlockColumns>,
     /// The oldest slot of `data_column_sidecars`: the floor. It only increases, and the blocks of
@@ -312,6 +323,8 @@ enum Key {
     AttesterSlashing(Vec<ValidatorIndex>),
     /// The two keys of an aggregate.
     Aggregate(Box<AggregateKey>),
+    /// The key of an attestation, `attestation_epoch_key`.
+    Attestation(AttestationKey),
     /// The key of a column sidecar, `sidecar_key`.
     DataColumnSidecar {
         /// The slot of the block.
@@ -349,6 +362,18 @@ pub(crate) struct AggregateKey {
     pub(crate) prune_before: Epoch,
     /// The result of the checks that the spec has after the signatures, as for a block.
     pub(crate) after_signatures: Result<(), Failure>,
+}
+
+/// The key of an attestation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AttestationKey {
+    /// The target epoch.
+    pub(crate) epoch: Epoch,
+    pub(crate) validator_index: ValidatorIndex,
+    /// As for an aggregate.
+    pub(crate) prune_before: Epoch,
+    /// The result of the checks that run after the signature, as for a block.
+    pub(crate) after_signature: Result<(), Failure>,
 }
 
 impl SeenKey {
@@ -426,6 +451,10 @@ impl SeenKey {
 
     pub(crate) fn aggregate(key: AggregateKey) -> Self {
         Self(Key::Aggregate(Box::new(key)))
+    }
+
+    pub(crate) fn attestation(key: AttestationKey) -> Self {
+        Self(Key::Attestation(key))
     }
 
     /// The key of a column sidecar that passed the check of its index, for the block `block_root`
@@ -575,6 +604,23 @@ impl Seen {
             });
         }
         Ok(())
+    }
+
+    /// `(epoch, validator_index) in seen.attestation_validator_epochs`.
+    pub fn has_attestation(&self, epoch: Epoch, validator_index: ValidatorIndex) -> bool {
+        let kept = self.attestations.get(&epoch);
+        kept.is_some_and(|validators| validators.contains(&validator_index))
+    }
+
+    /// The number of attestation keys, in all epochs.
+    pub fn attestation_count(&self) -> usize {
+        self.attestations.values().map(HashSet::len).sum()
+    }
+
+    /// The floor of the attestations: the oldest target epoch that `Seen` can keep. An attestation
+    /// of an earlier epoch is IGNORE. It does not decrease.
+    pub fn min_attestation_epoch(&self) -> Epoch {
+        self.min_attestation_epoch
     }
 
     /// `validator_index in seen.voluntary_exit_indices`.
@@ -867,9 +913,10 @@ impl Seen {
     }
 
     /// Adds the key of a fully valid message ("Mark this envelope as seen and store its
-    /// payload", L881-883; "Mark this payload_attestation as seen", L952-953; "Mark this block
-    /// as seen", L668-669; "Mark this data column sidecar as seen", L1348-1349; "Mark this bid as
-    /// seen", L1081-1083; and the last step of each function of [`crate::ops`]). Only [`Seen::resolve`] calls it, after a valid
+    /// payload", L881-883; "Mark this attestation as seen", L1280-1281; "Mark this
+    /// payload_attestation as seen", L952-953; "Mark this block as seen", L668-669; "Mark this data
+    /// column sidecar as seen", L1348-1349; "Mark this bid as seen", L1081-1083; and the last step
+    /// of each function of [`crate::ops`]). Only [`Seen::resolve`] calls it, after a valid
     /// signature or valid KZG proofs.
     fn commit(&mut self, SeenKey(key): SeenKey) -> Verdict {
         match key {
@@ -1053,6 +1100,34 @@ impl Seen {
                 let lists = kept.bits.entry(data).or_default();
                 lists.retain(|prior| !has_each_bit(&bits, prior));
                 lists.push(bits);
+                Verdict::Accept
+            }
+            Key::Attestation(key) => {
+                let AttestationKey {
+                    epoch,
+                    validator_index,
+                    prune_before,
+                    after_signature,
+                } = key;
+                if let Err(failure) = after_signature {
+                    return failure.into();
+                }
+                if prune_before > self.min_attestation_epoch {
+                    self.min_attestation_epoch = prune_before;
+                    self.attestations = self.attestations.split_off(&prune_before);
+                }
+                // The epoch went before the floor after the check. Another copy can have accepted
+                // before that.
+                if epoch < self.min_attestation_epoch {
+                    return Verdict::Ignore(IgnoreReason::NotCurrentOrPreviousEpoch(epoch));
+                }
+                let validators = self.attestations.entry(epoch).or_default();
+                if !validators.insert(validator_index) {
+                    return Verdict::Ignore(IgnoreReason::AttestationAlreadySeen {
+                        epoch,
+                        validator_index,
+                    });
+                }
                 Verdict::Accept
             }
             Key::DataColumnSidecar {

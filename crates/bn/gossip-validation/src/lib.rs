@@ -3,6 +3,8 @@
 //!
 //! - [`aggregate_and_proof`]: the `beacon_aggregate_and_proof` topic,
 //!   [`validate_beacon_aggregate_and_proof_gossip`] (L681-808).
+//! - [`attestation`]: the `beacon_attestation_{subnet_id}` topics,
+//!   [`validate_beacon_attestation_gossip`] (L1187-1281).
 //! - [`beacon_block`]: the `beacon_block` topic, [`validate_beacon_block_gossip`] (L565-669).
 //! - [`data_column_sidecar`]: the `data_column_sidecar_{subnet_id}` topic,
 //!   [`validate_data_column_sidecar_gossip`] (L1297-1349), and the same content checks for the
@@ -19,7 +21,8 @@
 //! - [`seen`]: the spec's `Seen` (L188-219), for the topics of this crate, with bounds by slot
 //!   on the envelope keys and payloads, on the payload attestation keys, on the block keys and on
 //!   the column keys, and with at most one entry for each validator in each set of [`ops`], and
-//!   with the aggregates of at most three epochs and the bids of the current and the next slot.
+//!   with the aggregates and the attestations of at most three epochs and the bids of the current
+//!   and the next slot.
 //! - [`verdict`]: the [`Verdict`] of a message, and why it is IGNORE or REJECT.
 //!
 //! The crate does no I/O and links no BLS library. A validation function runs each check that
@@ -33,11 +36,13 @@
 //! the message IGNORE, never ACCEPT. REJECT is only for a proven spec violation.
 //!
 //! The gossip dispatch of cl-chain calls [`validate_beacon_block_gossip`],
-//! [`validate_beacon_aggregate_and_proof_gossip`], [`validate_payload_attestation_message_gossip`] and
-//! the three functions of [`ops`]. Nothing calls [`validate_execution_payload_envelope_gossip`],
-//! [`validate_execution_payload_bid_gossip`] and the two functions of [`data_column_sidecar`] yet.
+//! [`validate_beacon_aggregate_and_proof_gossip`], [`validate_beacon_attestation_gossip`],
+//! [`validate_payload_attestation_message_gossip`] and the three functions of [`ops`]. Nothing
+//! calls [`validate_execution_payload_envelope_gossip`], [`validate_execution_payload_bid_gossip`]
+//! and the two functions of [`data_column_sidecar`] yet.
 
 pub mod aggregate_and_proof;
+pub mod attestation;
 pub mod beacon_block;
 pub mod data_column_sidecar;
 pub mod execution_payload;
@@ -51,6 +56,7 @@ pub use aggregate_and_proof::{
     validate_beacon_aggregate_and_proof_gossip, PayloadValidationStatus,
     TARGET_AGGREGATORS_PER_COMMITTEE,
 };
+pub use attestation::validate_beacon_attestation_gossip;
 pub use beacon_block::{
     lookahead_proposer, validate_beacon_block_gossip, verify_block_limits, BodyOperationCounts,
 };
@@ -150,14 +156,14 @@ pub trait StoreView<E: Preset> {
 
     /// A state with the committees and the fork of `target`: `store.checkpoint_states[target]`, or a
     /// state that gives the same ([`aggregate_and_proof`]). `None` if the view has none, as this
-    /// default: each aggregate of the target is then IGNORE. A view must not compute a state here:
+    /// default: each vote for the target is then IGNORE. A view must not compute a state here:
     /// the message has no checked signature.
     fn target_state(&self, _target: &Checkpoint) -> Option<&BeaconState<E>> {
         None
     }
 
     /// The committees of `epoch` on `state`, a state of [`Self::target_state`]. `None` if the view
-    /// does not have them, as this default: the aggregate is then IGNORE.
+    /// does not have them, as this default: the vote is then IGNORE.
     ///
     /// A [`CommitteeCache`] shuffles each active validator, in the order of seconds for the registry
     /// of Hoodi. A view that serves unsigned messages must keep the cache of each epoch and seed,

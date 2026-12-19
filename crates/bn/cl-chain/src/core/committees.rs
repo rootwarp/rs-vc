@@ -13,10 +13,10 @@
 //!   seed is final since the end of `e - 1`. So the shuffle of an epoch starts about one epoch
 //!   before the first vote of it, also if the start of an epoch adds validators
 //!   ([`same_active_set`]). After a start of the node and after a reorg across an epoch, the
-//!   aggregates of `e` are IGNORE until the shuffle ends.
+//!   votes of gossip for `e` are IGNORE until the shuffle ends.
 //! - The core, once the epoch `e` of its head is over: for `e + 2`, which the start of `e + 1` needs
 //!   for the PTC window. `e` is over with a block in its last slot, or at the start of `e + 1`.
-//! - An aggregate with no checked signature, if its target is not on the chain of the head: the
+//! - A vote of gossip with no checked signature, if its target is not on the chain of the head: the
 //!   checks before it leave only the checkpoint block of a vote block that the node imported, for
 //!   the current or the previous epoch.
 //!
@@ -279,7 +279,7 @@ impl Committees {
                     let _ = shuffled.set(Arc::new(committees));
                 }
                 Err(error) => {
-                    tracing::error!(%error, epoch, "no committees: each aggregate is IGNORE");
+                    tracing::error!(%error, epoch, "no committees: each vote is IGNORE");
                 }
             }
         }));
