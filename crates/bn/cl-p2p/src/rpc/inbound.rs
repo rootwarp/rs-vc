@@ -301,7 +301,7 @@ use super::columns::{
 };
 use super::envelopes::{
     behaviour as envelope_behaviour, EnvelopeNotAsked, EnvelopePool, EnvelopesAsk, EnvelopesAsked,
-    FetchedEnvelope, OpenEnvelopes,
+    FetchedEnvelopes, OpenEnvelopes,
 };
 use super::limits::{
     shared_limiter, Admit, AnswerPermit, BookedChunks, ChunkPacer, ColumnPlaces, OutboundSemaphore,
@@ -1148,8 +1148,7 @@ pub struct Control<E: EthSpec> {
     /// Our envelope requests in flight, by that behaviour's request ID. Not in [`Self::in_flight`]:
     /// request IDs repeat across behaviours, and this request holds no outbound-semaphore slot.
     envelopes_in_flight: HashMap<OutboundRequestId, OpenEnvelopes>,
-    /// At most [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) answers, each
-    /// holding [`MAX_ENVELOPE_RESPONSE_BYTES`](super::envelopes::MAX_ENVELOPE_RESPONSE_BYTES).
+    /// At most [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) answers.
     envelope_pool: EnvelopePool,
     /// The bytes that they and their answers hold.
     block_pool: BlockPool,
@@ -1973,9 +1972,9 @@ impl<E: EthSpec> Control<E> {
     /// Asks one peer for the envelopes of `ask`.
     ///
     /// At most [`MAX_CONCURRENT_REQUESTS`] of these are open to one peer, and at most
-    /// [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) over every peer. Each
-    /// holds [`MAX_ENVELOPE_RESPONSE_BYTES`](super::envelopes::MAX_ENVELOPE_RESPONSE_BYTES) until
-    /// the answer is dropped. Past that the request is refused. It holds no
+    /// [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) over every peer. Past
+    /// that the request is refused. The answer takes its part of
+    /// [`MAX_ENVELOPE_BYTES`](super::envelopes::MAX_ENVELOPE_BYTES) as its chunks come. It holds no
     /// outbound-semaphore slot and is not recorded in the protocol in-flight set: its behaviour
     /// numbers requests on its own. Inbound stays unregistered.
     ///
@@ -2011,7 +2010,7 @@ impl<E: EthSpec> Control<E> {
             }
         }
         let (peer, _) = best.ok_or(EnvelopeNotAsked::NoPeer)?;
-        let bytes = self
+        let place = self
             .envelope_pool
             .reserve()
             .ok_or(EnvelopeNotAsked::Overloaded)?;
@@ -2024,12 +2023,12 @@ impl<E: EthSpec> Control<E> {
             .send_request(&peer, request.clone());
         let (reply, answer) = oneshot::channel();
         self.envelopes_in_flight
-            .insert(id, (peer, reply, bytes.clone()));
+            .insert(id, (peer, reply, place.clone()));
         Ok(EnvelopesAsked {
             peer,
             request,
             answer,
-            bytes,
+            place,
         })
     }
 
@@ -2045,7 +2044,7 @@ impl<E: EthSpec> Control<E> {
     fn envelopes_done(
         &mut self,
         id: OutboundRequestId,
-        outcome: Result<Vec<FetchedEnvelope>, OutboundError>,
+        outcome: Result<FetchedEnvelopes, OutboundError>,
     ) {
         if let Some((_, reply, _held)) = self.envelopes_in_flight.remove(&id) {
             let _ = reply.send(outcome);
@@ -3262,7 +3261,7 @@ impl<E: EthSpec> Control<E> {
         &mut self,
         event: request_response::Event<
             p2p_wire::rpc::messages::BlocksByRootV2Request,
-            Vec<FetchedEnvelope>,
+            FetchedEnvelopes,
         >,
     ) {
         use request_response::{Event, Message, OutboundFailure};
@@ -4103,7 +4102,7 @@ mod tests {
             .find(|(_, (peer, ..))| *peer == first.peer)
             .unwrap()
             .0;
-        control.envelopes_done(id, Ok(Vec::new()));
+        control.envelopes_done(id, Ok(FetchedEnvelopes::default()));
         let still = control.ask_envelopes(&ask(peers[2])).unwrap_err();
         assert_eq!(still, EnvelopeNotAsked::Overloaded);
         drop(first);

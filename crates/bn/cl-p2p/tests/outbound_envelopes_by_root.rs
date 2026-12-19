@@ -11,17 +11,18 @@ use cl_p2p::testkit::{
     StatusPeer, StatusReply,
 };
 use cl_p2p::transport::{build_swarm, MuxerBudget, SwarmConfig, TransportMetrics};
-use consensus_types::caps::NetworkCaps;
+use consensus_types::caps::{NetworkCaps, MAX_PAYLOAD_SIZE};
 use consensus_types::gloas::{
     ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedExecutionPayloadEnvelope,
 };
 use consensus_types::primitives::{Address, Hash32, Root, U256};
 use consensus_types::Minimal;
-use ethswarm_proto::common::{Hello, PayloadType};
+use ethswarm_proto::common::{Envelope, Error as StreamError, ErrorCode, Hello, PayloadType};
 use ethswarm_proto::p2p as pb;
 use futures::StreamExt as _;
 use ipc::envelope::DigestTable;
 use ipc::frame::Inbound;
+use ipc::link::Guarded;
 use ipc::Link;
 use libp2p::identity::Keypair;
 use libp2p::swarm::SwarmEvent;
@@ -39,6 +40,7 @@ use std::time::Duration;
 use tonic::transport::Channel;
 
 type E = Minimal;
+type Answer = Guarded<tonic::Streaming<pb::RequestPayloadEnvelopesByRootResponse>>;
 
 const WAIT: Duration = Duration::from_secs(30);
 /// A Gloas slot on this test's schedule (epoch 5). The contract layer drops a chunk whose
@@ -116,13 +118,14 @@ fn signed(root: Root) -> SignedExecutionPayloadEnvelope<E> {
     }
 }
 
-async fn peer(root: Root, ssz: Vec<u8>) -> StatusPeer {
+/// A peer that has the envelope of each root of `has`.
+async fn peer(has: Vec<(Root, Vec<u8>)>) -> StatusPeer {
     let reply = move |asked: &BlocksByRootV2Request, _| {
         let chunks = asked
             .0
             .iter()
-            .filter(|asked| **asked == root)
-            .map(|_| (GLOAS_DIGEST, ssz.clone()))
+            .filter_map(|asked| has.iter().find(|(root, _)| root == asked))
+            .map(|(_, ssz)| (GLOAS_DIGEST, ssz.clone()))
             .collect();
         Some(BlocksReply::Blocks(chunks))
     };
@@ -144,13 +147,15 @@ async fn peer(root: Root, ssz: Vec<u8>) -> StatusPeer {
 struct Node {
     client: NetworkServiceClient<Channel>,
     link: Link,
-    socket: tempfile::TempDir,
+    _socket: tempfile::TempDir,
 }
 
 async fn connect(socket: &tempfile::TempDir) -> NetworkServiceClient<Channel> {
     let uid = rustix::process::geteuid().as_raw();
     let channel = ipc::uds::connect_path(socket.path().join(SOCKET), uid).await;
+    // The limit that cl-chain sets: one object and its frame.
     NetworkServiceClient::new(channel.unwrap())
+        .max_decoding_message_size(MAX_PAYLOAD_SIZE + (64 << 10))
 }
 
 impl Node {
@@ -204,48 +209,117 @@ impl Node {
         Self {
             client: connect(&socket).await,
             link,
-            socket,
+            _socket: socket,
         }
+    }
+
+    /// Asks `peer` for the envelopes of `roots`.
+    async fn ask(&self, peer: &StatusPeer, roots: &[Root]) -> Answer {
+        let request = pb::RequestPayloadEnvelopesByRootRequest {
+            target: Some(pb::PeerTarget {
+                peer: Some(ethswarm_proto::common::PeerId {
+                    id: peer.id.to_base58(),
+                }),
+                timeout_ms: 0,
+                exclude: Vec::new(),
+            }),
+            roots: roots.iter().map(|root| root.to_vec()).collect(),
+            hello: Some(self.link.local()),
+        };
+        let mut client = self.client.clone();
+        let stream = tokio::time::timeout(WAIT, client.request_payload_envelopes_by_root(request))
+            .await
+            .expect("the call returns")
+            .expect("the call is accepted");
+        self.link
+            .open(Inbound::from_server(stream.into_inner()))
+            .await
+            .expect("hello")
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn roundtrip() {
-    let root = Root::repeat_byte(9);
-    let envelope = signed(root);
-    let ssz = envelope.as_ssz_bytes();
-    let peer = peer(root, ssz.clone()).await;
-    let node = Node::with(&peer).await;
-    let request = pb::RequestPayloadEnvelopesByRootRequest {
-        target: Some(pb::PeerTarget {
-            peer: Some(ethswarm_proto::common::PeerId {
-                id: peer.id.to_base58(),
-            }),
-            timeout_ms: 0,
-            exclude: Vec::new(),
-        }),
-        roots: vec![root.to_vec()],
-        hello: Some(node.link.local()),
-    };
-    let mut client = node.client.clone();
-    let stream = tokio::time::timeout(WAIT, client.request_payload_envelopes_by_root(request))
-        .await
-        .expect("the call returns")
-        .expect("the call is accepted");
-    let mut frames = node
-        .link
-        .open(Inbound::from_server(stream.into_inner()))
-        .await
-        .expect("hello");
+/// The envelopes of `frames`, and the error at the end.
+async fn read(mut frames: Answer) -> (Vec<Envelope>, Option<StreamError>) {
     let mut got = Vec::new();
     while let Some(accepted) = frames.body().await.expect("a frame") {
         assert!(accepted.dropped.is_empty(), "{:?}", accepted.dropped);
         let item = accepted.body.item.expect("an item");
         match item.result.expect("a result") {
             Item::Chunk(chunk) => got.push(chunk),
-            Item::Error(error) => panic!("error {} {}", error.code, error.detail),
+            Item::Error(error) => return (got, Some(error)),
         }
     }
+    (got, None)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roundtrip() {
+    let root = Root::repeat_byte(9);
+    fetches(root, signed(root).as_ssz_bytes()).await;
+}
+
+/// The largest envelope that the network carries comes by root too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_envelope_of_max_payload_size_comes_by_root() {
+    // kat_exempt: fetches an envelope by its block root, not a container hash_tree_root
+    let root = Root::repeat_byte(9);
+    fetches(root, sized(root, MAX_PAYLOAD_SIZE)).await;
+}
+
+/// An answer past our memory has the envelopes that came, and an error that names our limit. Its
+/// memory is free again once the caller drops the stream, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_past_our_memory_is_cut_and_holds_it_until_it_is_dropped() {
+    let roots = [1, 2, 3].map(Root::repeat_byte);
+    let has = roots.map(|root| (root, sized(root, 7 << 20))).to_vec();
+    let peer = peer(has).await;
+    let node = Node::with(&peer).await;
+    let ours = "does not fit a share";
+
+    let (got, error) = read(node.ask(&peer, &roots).await).await;
+    assert_eq!(got.len(), 2);
+    let error = error.expect("the third did not come");
+    assert_eq!(error.code, ErrorCode::ResourceUnavailable as i32);
+    assert!(
+        error.detail.starts_with("2 of 3 envelopes came"),
+        "{error:?}"
+    );
+    assert!(error.detail.contains(ours), "{error:?}");
+
+    let unread = node.ask(&peer, &roots).await;
+    let (got, error) = read(node.ask(&peer, &roots[2..]).await).await;
+    assert!(got.is_empty(), "the unread answer has the memory");
+    assert!(error.unwrap().detail.contains(ours));
+    drop(unread);
+    tokio::time::timeout(WAIT, async {
+        while read(node.ask(&peer, &roots[2..]).await).await.0.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the dropped answer gives its memory back");
+}
+
+/// The SSZ of an envelope of `root` with one transaction that brings it to `len` bytes.
+fn sized(root: Root, len: usize) -> Vec<u8> {
+    let mut envelope = signed(root);
+    let mut with = |len: usize| {
+        let transaction = vec![7; len].try_into().unwrap();
+        envelope.message.payload.transactions = vec![transaction].try_into().unwrap();
+        envelope.as_ssz_bytes()
+    };
+    let rest = len - with(0).len();
+    let ssz = with(rest);
+    assert_eq!(ssz.len(), len);
+    ssz
+}
+
+/// Asks a peer that has the envelope `ssz` of block `root` for it, and gets the same bytes.
+async fn fetches(root: Root, ssz: Vec<u8>) {
+    let peer = peer(vec![(root, ssz.clone())]).await;
+    let node = Node::with(&peer).await;
+    let (got, error) = read(node.ask(&peer, &[root]).await).await;
+    assert!(error.is_none(), "{error:?}");
     assert_eq!(got.len(), 1);
     let chunk = &got[0];
     assert_eq!(
@@ -255,11 +329,10 @@ async fn roundtrip() {
     assert_eq!(chunk.fork_digest, GLOAS_DIGEST.to_vec());
     assert_eq!(chunk.slot, PAYLOAD_SLOT);
     assert_eq!(chunk.root, root.to_vec());
-    assert_eq!(chunk.ssz, ssz);
+    assert!(chunk.ssz == ssz, "the bytes of the peer");
     assert_eq!(chunk.seq, 1);
     let asked = peer.envelope_requests();
     assert_eq!(asked.len(), 1);
     assert_eq!(&*asked[0].0, &[root][..]);
     assert!(peer.block_root_requests().is_empty());
-    let _ = node.socket;
 }

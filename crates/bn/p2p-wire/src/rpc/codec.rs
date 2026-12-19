@@ -311,7 +311,8 @@ impl Scan {
 }
 
 /// `max_compressed_len(n)` = `32 + n + n / 6` (`phase0/p2p-interface.md`): the snappy worst case.
-pub fn max_compressed_len(n: usize) -> usize {
+#[must_use]
+pub const fn max_compressed_len(n: usize) -> usize {
     n.saturating_add(n / 6).saturating_add(32)
 }
 

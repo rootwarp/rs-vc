@@ -8,13 +8,22 @@
 //! the queued block's slot. `payload.slot_number` is not that slot.
 //!
 //! [`disposition`] reads how `RequestPayloadEnvelopesByRoot` ended. A full pool or no free peer
-//! is [`Answer::NotSent`]: the attempt is not used, and the roots wait [`RETRY_EVERY`]. A share
-//! that does not fit is [`Answer::DoesNotFit`]: the next batch is half the size, down to one
-//! root, and one root that still does not fit is given up. A checked envelope stays pending
-//! until [`EnvelopeFetch::imported`] or [`EnvelopeFetch::refuse`].
+//! is [`Answer::NotSent`]: the attempt is not used, and the roots wait [`RETRY_EVERY`]. An answer
+//! that cl-p2p cut at its memory limit keeps its envelopes, and the other roots go out again at
+//! once, with no attempt used. One envelope of `MAX_PAYLOAD_SIZE` always fits alone
+//! (`cl_p2p::rpc::envelopes`), so no root is given up for its size. A checked envelope stays
+//! pending until [`EnvelopeFetch::imported`] or [`EnvelopeFetch::refuse`].
+//!
+//! # Memory
+//!
+//! cl-p2p cuts an answer at 32 MiB, which holds 14.7 MiB of SSZ at most. A checked envelope is kept
+//! as SSZ, and [`ReadyEnvelope::decode`] makes the decoded form, which can take 21 times that
+//! (`consensus_types::caps`): 210 MiB for one of `MAX_PAYLOAD_SIZE`. So decode one, submit it, and
+//! only then decode the next.
 
 use super::P2pBlocks;
 use crate::core::{CoreSender, Served, SubmitError};
+use consensus_types::codec::DecodeError;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::EthSpec;
@@ -28,6 +37,7 @@ use prometheus_client::registry::Registry;
 use ssz::Decode as _;
 use state_transition::Preset;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -127,11 +137,12 @@ pub enum Answer {
         peer: Option<String>,
         /// The chunks, in order.
         chunks: Vec<GotEnvelope>,
+        /// cl-p2p ended the answer at its own memory limit. The roots with no chunk are not missed.
+        cut: bool,
     },
-    /// cl-p2p did not ask a peer. The pool is full, or no peer was free.
+    /// cl-p2p did not ask a peer, or had no memory for the first chunk. The pool is full, or no peer
+    /// was free.
     NotSent,
-    /// The declared length does not fit a share. The next batch is smaller.
-    DoesNotFit,
 }
 
 /// Why import did not take an envelope the wire checks had accepted.
@@ -155,14 +166,25 @@ pub struct EnvelopeQuery {
 }
 
 /// An envelope the checks accepted.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReadyEnvelope<E: EthSpec> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyEnvelope {
     /// The beacon block it belongs to.
     pub root: Root,
     /// The slot that was queued with that block.
     pub slot: Slot,
-    /// The envelope.
-    pub envelope: SignedExecutionPayloadEnvelope<E>,
+    /// The SSZ of `SignedExecutionPayloadEnvelope`.
+    pub ssz: Vec<u8>,
+}
+
+impl ReadyEnvelope {
+    /// The envelope. Decode one at a time (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// The SSZ does not decode. The checks of the answer exclude it.
+    pub fn decode<E: EthSpec>(&self) -> Result<SignedExecutionPayloadEnvelope<E>, DecodeError> {
+        Ok(SignedExecutionPayloadEnvelope::from_ssz_bytes(&self.ssz)?)
+    }
 }
 
 /// How cl-p2p ended `RequestPayloadEnvelopesByRoot`.
@@ -172,23 +194,27 @@ pub enum Disposition {
     Fault,
     /// Chunks that arrived are kept. A short answer is this.
     Partial,
+    /// The chunks that arrived are kept, and our limit ended the answer before the next one.
+    Cut,
     /// Our limit, or no peer was free. The attempt is not used.
     NotSent,
-    /// A share that does not fit. The next batch is smaller.
-    DoesNotFit,
     /// The peer was asked and did not answer.
     Miss,
 }
 
 /// The class of a terminal error on `RequestPayloadEnvelopesByRoot`.
 ///
-/// A share that does not fit is [`Disposition::DoesNotFit`]. A full pool and no free peer are
-/// [`Disposition::NotSent`]. `Invalid` and an unspecified code are a peer fault. A short answer
+/// A share that does not fit is [`Disposition::Cut`] after some envelopes, else
+/// [`Disposition::NotSent`], as are a full pool and no free peer. `Invalid` and an unspecified code are a peer fault. A short answer
 /// keeps its chunks. A deadline is a miss.
 #[must_use]
 pub fn disposition(code: i32, detail: &str) -> Disposition {
     if detail.contains("does not fit a share") {
-        return Disposition::DoesNotFit;
+        return if detail.contains("envelopes came") {
+            Disposition::Cut
+        } else {
+            Disposition::NotSent
+        };
     }
     if code == ErrorCode::Overloaded as i32 || detail.contains("no connected peer") {
         return Disposition::NotSent;
@@ -214,8 +240,6 @@ struct Entry {
     excluded: Vec<String>,
     /// `None` means the root can be asked now.
     retry_at: Option<Instant>,
-    /// Roots from this entry's group in one request.
-    batch_cap: usize,
     pad: Vec<u8>,
 }
 
@@ -233,8 +257,9 @@ pub struct EnvelopeFetch<E: EthSpec> {
     flight: Option<Flight>,
     filled: HashSet<Root>,
     filled_order: VecDeque<Root>,
-    ready: Vec<ReadyEnvelope<E>>,
+    ready: Vec<ReadyEnvelope>,
     abandoned: Counter,
+    _spec: PhantomData<fn() -> E>,
 }
 
 impl<E: EthSpec> EnvelopeFetch<E> {
@@ -261,6 +286,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             filled_order: VecDeque::new(),
             ready: Vec::new(),
             abandoned,
+            _spec: PhantomData,
         }
     }
 
@@ -292,7 +318,6 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 awaiting: false,
                 excluded: Vec::new(),
                 retry_at: None,
-                batch_cap: self.limits.max_roots.max(1),
                 pad: vec![0; PAD],
             },
         );
@@ -324,17 +349,15 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         due.sort_unstable();
         let first = self.pending.get(&due[0].2)?;
         let exclude = first.excluded.clone();
-        let batch_cap = first.batch_cap;
-        let cap = batch_cap.min(self.limits.max_roots).max(1);
         let roots: Vec<Root> = due
             .into_iter()
             .map(|(_, _, root)| root)
             .filter(|root| {
                 self.pending
                     .get(root)
-                    .is_some_and(|entry| entry.excluded == exclude && entry.batch_cap == batch_cap)
+                    .is_some_and(|entry| entry.excluded == exclude)
             })
-            .take(cap)
+            .take(self.limits.max_roots.max(1))
             .collect();
         if roots.is_empty() {
             return None;
@@ -363,7 +386,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     /// block's, or SSZ that is not that envelope, drops every chunk. The peers of those
     /// roots are used up by one. An empty answer does the same and imports nothing.
     /// [`Answer::NotSent`] waits [`RETRY_EVERY`] and does not use the attempt.
-    /// [`Answer::DoesNotFit`] does that and halves the next batch.
+    /// The roots that a cut answer does not have go out again at once, and no attempt is used.
     /// A chunk that passes the wire checks waits for [`Self::imported`] or [`Self::refuse`].
     pub fn on_answer(&mut self, answer: Answer, now: Instant) -> Option<Reject> {
         let flight = self.flight.take()?;
@@ -372,15 +395,11 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 self.backoff(&flight.roots, now);
                 None
             }
-            Answer::DoesNotFit => {
-                self.shrink(&flight.roots, now);
-                None
-            }
             Answer::Missed { peer } => {
                 self.fail(&flight.roots, peer.as_deref());
                 None
             }
-            Answer::Chunks { peer, chunks } => match self.check(&flight.roots, &chunks) {
+            Answer::Chunks { peer, chunks, cut } => match self.check(&flight.roots, chunks) {
                 Ok(ready) => {
                     let got: HashSet<Root> = ready.iter().map(|item| item.root).collect();
                     for item in ready {
@@ -395,7 +414,11 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                         .into_iter()
                         .filter(|root| !got.contains(root))
                         .collect();
-                    self.fail(&missed, peer.as_deref());
+                    if cut {
+                        self.release(&missed, None);
+                    } else {
+                        self.fail(&missed, peer.as_deref());
+                    }
                     None
                 }
                 Err(why) => {
@@ -419,7 +442,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     }
 
     /// Envelopes the checks accepted, in the order they came.
-    pub fn take_ready(&mut self) -> Vec<ReadyEnvelope<E>> {
+    pub fn take_ready(&mut self) -> Vec<ReadyEnvelope> {
         std::mem::take(&mut self.ready)
     }
 
@@ -453,7 +476,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         self.filled.contains(&root)
     }
 
-    /// Roots that used their peers, or that could not fit one share.
+    /// Roots that used their peers.
     #[must_use]
     pub fn abandoned(&self) -> u64 {
         self.abandoned.get()
@@ -484,8 +507,8 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     fn check(
         &self,
         asked: &[Root],
-        chunks: &[GotEnvelope],
-    ) -> Result<Vec<ReadyEnvelope<E>>, Reject> {
+        chunks: Vec<GotEnvelope>,
+    ) -> Result<Vec<ReadyEnvelope>, Reject> {
         let asked_set: HashSet<Root> = asked.iter().copied().collect();
         let mut seen = HashSet::new();
         let mut ready = Vec::with_capacity(chunks.len());
@@ -503,15 +526,15 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             if chunk.digest != want {
                 return Err(Reject::WrongContext);
             }
-            let envelope = SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&chunk.ssz)
+            let key = SignedExecutionPayloadEnvelope::<E>::check_ssz(&chunk.ssz)
                 .map_err(|_| Reject::Undecoded)?;
-            if envelope.message.beacon_block_root != chunk.beacon_block_root {
+            if key.beacon_block_root != chunk.beacon_block_root {
                 return Err(Reject::Undecoded);
             }
             ready.push(ReadyEnvelope {
                 root: chunk.beacon_block_root,
                 slot: entry.slot,
-                envelope,
+                ssz: chunk.ssz,
             });
         }
         Ok(ready)
@@ -548,34 +571,18 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     }
 
     fn backoff(&mut self, roots: &[Root], now: Instant) {
-        let retry_at = now + self.limits.retry_every;
+        self.release(roots, Some(now + self.limits.retry_every));
+    }
+
+    /// `roots` can go out again at `retry_at`, or now. No attempt is used.
+    fn release(&mut self, roots: &[Root], retry_at: Option<Instant>) {
         for root in roots {
             let Some(entry) = self.pending.get_mut(root) else {
                 continue;
             };
             entry.inflight = false;
             entry.awaiting = false;
-            entry.retry_at = Some(retry_at);
-        }
-    }
-
-    /// Half the next batch. One root that does not fit is given up.
-    fn shrink(&mut self, roots: &[Root], now: Instant) {
-        if roots.len() <= 1 {
-            for root in roots {
-                self.abandon(*root);
-            }
-            return;
-        }
-        let next_cap = (roots.len() / 2).max(1);
-        let retry_at = now + self.limits.retry_every;
-        for root in roots {
-            let Some(entry) = self.pending.get_mut(root) else {
-                continue;
-            };
-            entry.inflight = false;
-            entry.batch_cap = next_cap;
-            entry.retry_at = Some(retry_at);
+            entry.retry_at = retry_at;
         }
     }
 
@@ -631,14 +638,22 @@ fn ended(
         if chunks.is_empty() {
             return Answer::Missed { peer };
         }
-        return Answer::Chunks { peer, chunks };
+        return Answer::Chunks {
+            peer,
+            chunks,
+            cut: false,
+        };
     }
-    match disposition(code, detail) {
+    let disposition = disposition(code, detail);
+    match disposition {
         Disposition::NotSent => Answer::NotSent,
-        Disposition::DoesNotFit => Answer::DoesNotFit,
         Disposition::Fault => Answer::Missed { peer },
-        Disposition::Partial if chunks.is_empty() => Answer::Missed { peer },
-        Disposition::Partial => Answer::Chunks { peer, chunks },
+        Disposition::Partial | Disposition::Cut if chunks.is_empty() => Answer::Missed { peer },
+        Disposition::Partial | Disposition::Cut => Answer::Chunks {
+            peer,
+            chunks,
+            cut: disposition == Disposition::Cut,
+        },
         Disposition::Miss
             if chunks.is_empty()
                 && peer.is_none()
@@ -747,7 +762,14 @@ mod tests {
                 ErrorCode::ResourceUnavailable as i32,
                 "an envelope response of 10 bytes does not fit a share of 4"
             ),
-            Disposition::DoesNotFit
+            Disposition::NotSent
+        );
+        assert_eq!(
+            disposition(
+                ErrorCode::ResourceUnavailable as i32,
+                "1 of 2 envelopes came, and the next one does not fit a share"
+            ),
+            Disposition::Cut
         );
         assert_eq!(
             disposition(
@@ -786,6 +808,31 @@ mod tests {
             disposition(ErrorCode::DeadlineExceeded as i32, "after 10s"),
             Disposition::Miss
         );
+    }
+
+    /// The roots that a cut answer does not have are not missed.
+    #[test]
+    fn an_answer_cut_at_our_limit_says_so() {
+        let chunk = || GotEnvelope {
+            digest: [1; 4],
+            beacon_block_root: Root::repeat_byte(1),
+            ssz: vec![1],
+        };
+        let code = ErrorCode::ResourceUnavailable as i32;
+        for (detail, want) in [
+            ("1 of 2 envelopes came", false),
+            (
+                "1 of 2 envelopes came, and the next one does not fit a share",
+                true,
+            ),
+        ] {
+            match ended(code, detail, None, vec![chunk()], false) {
+                Answer::Chunks { chunks, cut, .. } => {
+                    assert_eq!((chunks, cut), (vec![chunk()], want), "{detail}");
+                }
+                other => panic!("{detail}: {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod caps;
 pub mod codec;
 pub mod common;
 pub mod das;
+pub mod envelope;
 pub mod forked;
 pub mod fulu;
 pub mod gloas;

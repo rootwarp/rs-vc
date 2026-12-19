@@ -7,10 +7,27 @@
 //! chunk ends the answer. More chunks than roots, or bytes after the error chunk, are a fault.
 //! A stream that closes before any byte is a miss.
 //!
-//! At most [`MAX_ENVELOPE_REQUESTS`] answers are open, and together they hold at most
-//! [`MAX_ENVELOPE_BYTES`]. Each reserves [`MAX_ENVELOPE_RESPONSE_BYTES`] until the caller drops
-//! the answer. A request past that is refused and does not wait. A response whose chunks' decode
-//! share exceeds that cap is cut off before the rest of the body is read: that is our limit.
+//! # Memory
+//!
+//! At most [`MAX_ENVELOPE_REQUESTS`] answers are open, and a request past that is refused and does
+//! not wait. Together the answers hold at most [`MAX_ENVELOPE_BYTES`] (32 MiB), however many roots
+//! they name. An answer takes the [`envelope_share`] of each chunk once its length prefix is there,
+//! before the body is read, and has it until the caller drops the answer. An envelope of
+//! [`MAX_PAYLOAD_SIZE`](caps::MAX_PAYLOAD_SIZE) has a share of 21.7 MiB, so one always fits when no
+//! other answer is open. Two such answers do not fit together: the second one is refused.
+//!
+//! A chunk that does not fit is our limit and no fault of the peer. The answer then ends before that
+//! chunk, with the envelopes that came ([`FetchedEnvelopes::cut`]). If none came it is an error, and
+//! the caller asks again later.
+//!
+//! The share is the SSZ and one more copy of it: the compressed chunk while it is read, and the gRPC
+//! frame while it is sent. There is no decoded envelope here, which could take 21 times the SSZ:
+//! [`SignedExecutionPayloadEnvelope::check_ssz`] checks the bytes in place, and the caller decodes
+//! them. The read of an envelope of 10 MiB peaks at 21.8 MiB, its share and the frame buffers of
+//! snappy. Two answers of 7 MiB at once peak at 23.1 MiB (measured, `tests/envelope_memory.rs`).
+//!
+//! # Faults
+//!
 //! A root that was not asked, a repeated root, a context that is not the digest of the envelope
 //! slot's epoch, and a known digest that is not Gloas are faults of the peer.
 
@@ -18,6 +35,7 @@ use super::codec::{Deadline, Deadlines, ReadError};
 use super::outbound::OutboundError;
 use super::{MAX_CONCURRENT_REQUESTS, REQUEST_TIMEOUT};
 use consensus_types::caps::{self, ObjectKind};
+use consensus_types::envelope::EnvelopeKey;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::Root;
 use consensus_types::{EthSpec, ForkName};
@@ -25,7 +43,8 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::PeerId;
 use p2p_wire::rpc::codec::{
-    decode_chunk, encode_request, ChunkScanner, CodecError, ContextTable, Scan, CONTEXT_BYTES_LEN,
+    decode_chunk, encode_request, max_compressed_len, ChunkScanner, CodecError, ContextTable, Scan,
+    CONTEXT_BYTES_LEN,
 };
 use p2p_wire::rpc::messages::{
     BlocksByRootV2Request, ErrorMessage, ForkDigest, MAX_ERROR_MESSAGE_LEN,
@@ -47,20 +66,14 @@ pub const MAX_ENVELOPE_REQUESTS: usize = 2;
 /// [`super::by_root`]: two answers under `MemoryMax=768M`.
 pub const MAX_ENVELOPE_BYTES: usize = 32 << 20;
 
-/// The most one answer may hold. A declared length whose [`envelope_share`] does not fit in what
-/// is left is not read.
-pub const MAX_ENVELOPE_RESPONSE_BYTES: usize = MAX_ENVELOPE_BYTES / MAX_ENVELOPE_REQUESTS;
-
-const _: () = assert!(MAX_ENVELOPE_REQUESTS == 2);
-const _: () = assert!(MAX_ENVELOPE_RESPONSE_BYTES == 16 << 20);
-
-/// The bytes one envelope of SSZ length `ssz_len` is taken to hold: the decode peak, the SSZ
-/// that is kept, and a sixth for the compressed wire.
+/// The bytes that an envelope of SSZ length `ssz_len` takes of [`MAX_ENVELOPE_BYTES`]: the SSZ, and
+/// the largest compressed form of it.
 #[must_use]
-pub fn envelope_share(ssz_len: usize) -> usize {
-    let decode = ssz_len.saturating_mul(caps::ENVELOPE_DECODE_PEAK_HEAP_MODEL_PER_INPUT_BYTE);
-    decode.saturating_add(ssz_len).saturating_add(ssz_len / 6)
+pub const fn envelope_share(ssz_len: usize) -> usize {
+    ssz_len.saturating_add(max_compressed_len(ssz_len))
 }
+
+const _: () = assert!(envelope_share(caps::MAX_PAYLOAD_SIZE) <= MAX_ENVELOPE_BYTES);
 
 /// The outbound protocol id. Not one of `Protocol::ALL`, which stays the nine served ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +98,20 @@ pub struct FetchedEnvelope {
     pub ssz: Vec<u8>,
 }
 
+/// The envelopes of one answer.
+#[derive(Debug, Default)]
+pub struct FetchedEnvelopes {
+    /// The envelopes, in the order of the peer.
+    pub envelopes: Vec<FetchedEnvelope>,
+    /// The peer had one more, and it did not fit in what was left of [`MAX_ENVELOPE_BYTES`].
+    pub cut: bool,
+    /// Their part of [`MAX_ENVELOPE_BYTES`]. Keep it as long as the envelopes.
+    pub bytes: Option<EnvelopeBytes>,
+}
+
+/// A part of [`MAX_ENVELOPE_BYTES`], given back when it is dropped.
+pub type EnvelopeBytes = OwnedSemaphorePermit;
+
 /// One request of a caller. Roots are in the caller's order.
 #[derive(Debug, Clone, Default)]
 pub struct EnvelopesAsk {
@@ -96,11 +123,11 @@ pub struct EnvelopesAsk {
     pub roots: Vec<Root>,
 }
 
-/// One outbound envelope request: the peer, where its answer goes, and the bytes it holds.
+/// One outbound envelope request: the peer, where its answer goes, and its place.
 pub(crate) type OpenEnvelopes = (
     PeerId,
-    oneshot::Sender<Result<Vec<FetchedEnvelope>, OutboundError>>,
-    EnvelopeBytes,
+    oneshot::Sender<Result<FetchedEnvelopes, OutboundError>>,
+    EnvelopePlace,
 );
 
 /// A request that went out.
@@ -111,16 +138,15 @@ pub struct EnvelopesAsked {
     /// What it was asked for.
     pub request: BlocksByRootV2Request,
     /// The envelopes, or why there are none. Dropping it gives the answer up.
-    pub answer: oneshot::Receiver<Result<Vec<FetchedEnvelope>, OutboundError>>,
+    pub answer: oneshot::Receiver<Result<FetchedEnvelopes, OutboundError>>,
     /// Held until this value, and every clone, is dropped.
-    pub bytes: EnvelopeBytes,
+    pub place: EnvelopePlace,
 }
 
-/// What is left of [`MAX_ENVELOPE_BYTES`], and of [`MAX_ENVELOPE_REQUESTS`].
+/// What is left of [`MAX_ENVELOPE_REQUESTS`]. The codec has the bytes.
 #[derive(Debug)]
 pub(crate) struct EnvelopePool {
     requests: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
 }
 
 impl EnvelopePool {
@@ -128,28 +154,22 @@ impl EnvelopePool {
     pub(crate) fn new() -> Self {
         Self {
             requests: Arc::new(Semaphore::new(MAX_ENVELOPE_REQUESTS)),
-            bytes: Arc::new(Semaphore::new(MAX_ENVELOPE_BYTES)),
         }
     }
 
-    /// One answer's place; `None` when the requests or the bytes are full.
-    pub(crate) fn reserve(&self) -> Option<EnvelopeBytes> {
+    /// One answer's place; `None` when [`MAX_ENVELOPE_REQUESTS`] are open.
+    pub(crate) fn reserve(&self) -> Option<EnvelopePlace> {
         let request = Arc::clone(&self.requests).try_acquire_owned().ok()?;
-        let bytes = Arc::clone(&self.bytes)
-            .try_acquire_many_owned(u32::try_from(MAX_ENVELOPE_RESPONSE_BYTES).ok()?)
-            .ok()?;
-        Some(EnvelopeBytes {
+        Some(EnvelopePlace {
             _request: Arc::new(request),
-            _bytes: Arc::new(bytes),
         })
     }
 }
 
-/// One answer's place in the pool, given back with the last clone.
+/// One of [`MAX_ENVELOPE_REQUESTS`], given back with the last clone.
 #[derive(Debug, Clone)]
-pub struct EnvelopeBytes {
+pub struct EnvelopePlace {
     _request: Arc<OwnedSemaphorePermit>,
-    _bytes: Arc<OwnedSemaphorePermit>,
 }
 
 /// Why no peer was asked.
@@ -164,11 +184,12 @@ pub enum EnvelopeNotAsked {
 }
 
 /// The codec of one outbound stream. `request_response` clones it per stream, and
-/// `write_request` then `read_response` run on that clone.
+/// `write_request` then `read_response` run on that clone. The clones share [`MAX_ENVELOPE_BYTES`].
 #[derive(Debug, Clone)]
 pub struct EnvelopeCodec<E: EthSpec> {
     contexts: Arc<ContextTable>,
     deadlines: Deadlines,
+    bytes: Arc<Semaphore>,
     expected: Option<usize>,
     /// Each root written, and whether a chunk for it has come.
     asked: Option<HashMap<Root, bool>>,
@@ -182,6 +203,7 @@ impl<E: EthSpec> EnvelopeCodec<E> {
         Self {
             contexts,
             deadlines,
+            bytes: Arc::new(Semaphore::new(MAX_ENVELOPE_BYTES)),
             expected: None,
             asked: None,
             _spec: PhantomData,
@@ -242,41 +264,20 @@ async fn read_more<T: AsyncRead + Unpin>(
     Ok(())
 }
 
-/// The roots still owed, and how much of one answer's byte cap is used.
-struct AnswerLimit<'a> {
-    asked: &'a mut HashMap<Root, bool>,
-    used: &'a mut usize,
-    cap: usize,
-}
-
-/// `declared` SSZ bytes do not fit in what this answer has left. The body stays unread.
-fn ensure_share(declared: usize, used: usize, cap: usize) -> Result<(), ReadError> {
-    let next = used.saturating_add(envelope_share(declared));
-    if next > cap {
-        Err(ReadError::EnvelopeShare {
-            len: next,
-            share: cap,
+/// Takes the share of an envelope of `declared` SSZ bytes from `pool`. Never waits.
+fn take_share(pool: &Arc<Semaphore>, declared: usize) -> Result<EnvelopeBytes, ReadError> {
+    let len = envelope_share(declared);
+    u32::try_from(len)
+        .ok()
+        .and_then(|n| Arc::clone(pool).try_acquire_many_owned(n).ok())
+        .ok_or_else(|| ReadError::EnvelopeShare {
+            len,
+            share: pool.available_permits(),
         })
-    } else {
-        Ok(())
-    }
-}
-
-/// A success chunk whose SSZ length is known must fit before any more of it is read.
-fn refuse_declared(
-    success: bool,
-    declared: Option<usize>,
-    used: usize,
-    cap: usize,
-) -> Result<(), ReadError> {
-    match (success, declared) {
-        (true, Some(declared)) => ensure_share(declared, used, cap),
-        _ => Ok(()),
-    }
 }
 
 enum One {
-    Success(FetchedEnvelope),
+    Success(FetchedEnvelope, EnvelopeBytes),
     Error,
 }
 
@@ -285,7 +286,8 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     io: &mut T,
     contexts: &ContextTable,
     max_ssz: usize,
-    limit: &mut AnswerLimit<'_>,
+    pool: &Arc<Semaphore>,
+    asked: &mut HashMap<Root, bool>,
 ) -> Result<Option<One>, ReadError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1];
@@ -309,14 +311,19 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     } else {
         (1, false, [0; 4], ChunkScanner::new(MAX_ERROR_MESSAGE_LEN))
     };
+    let mut share = None;
     let len = loop {
-        match scanner.scan(&buf[head..])? {
-            Scan::Complete { len } => {
-                refuse_declared(success, scanner.declared_len(), *limit.used, limit.cap)?;
-                break len;
-            }
+        let scan = scanner.scan(&buf[head..])?;
+        // The body is read only with the share of its declared length.
+        if let Some(declared) = scanner
+            .declared_len()
+            .filter(|_| success && share.is_none())
+        {
+            share = Some(take_share(pool, declared)?);
+        }
+        match scan {
+            Scan::Complete { len } => break len,
             Scan::Incomplete { need, max_len } => {
-                refuse_declared(success, scanner.declared_len(), *limit.used, limit.cap)?;
                 read_more(io, &mut buf, need, head.saturating_add(max_len)).await?;
             }
         }
@@ -329,39 +336,32 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
             MAX_ERROR_MESSAGE_LEN
         },
     )?;
-    if !success {
+    let Some(share) = share else {
         let _: ErrorMessage = ErrorMessage::from_ssz_bytes(&ssz).map_err(CodecError::from)?;
         return Ok(Some(One::Error));
-    }
-    let envelope =
-        SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&ssz).map_err(CodecError::from)?;
-    let root = envelope.message.beacon_block_root;
-    match limit.asked.get_mut(&root) {
+    };
+    let EnvelopeKey {
+        beacon_block_root: root,
+        slot,
+    } = SignedExecutionPayloadEnvelope::<E>::check_ssz(&ssz).map_err(CodecError::from)?;
+    match asked.get_mut(&root) {
         None => return Err(ReadError::EnvelopeUnrequested { root }),
         Some(true) => return Err(ReadError::EnvelopeDuplicate { root }),
         Some(seen) => *seen = true,
     }
-    let slot = envelope.message.payload.slot_number;
     let want = contexts
         .at_epoch(slot / E::slots_per_epoch())
         .map(|(digest, _)| digest);
     if Some(digest) != want {
         return Err(ReadError::EnvelopeContext { slot });
     }
-    let next = limit.used.saturating_add(envelope_share(ssz.len()));
-    if next > limit.cap {
-        return Err(ReadError::EnvelopeShare {
-            len: next,
-            share: limit.cap,
-        });
-    }
-    *limit.used = next;
-    Ok(Some(One::Success(FetchedEnvelope {
+    let envelope = FetchedEnvelope {
         context: digest,
         root,
         slot,
         ssz,
-    })))
+    };
+    Ok(Some(One::Success(envelope, share)))
 }
 
 async fn at_end<T: AsyncRead + Unpin>(io: &mut T) -> Result<bool, ReadError> {
@@ -375,17 +375,12 @@ async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
     expected: usize,
     per_chunk: Duration,
     max_ssz: usize,
+    pool: &Arc<Semaphore>,
     asked: &mut HashMap<Root, bool>,
-) -> Result<Vec<FetchedEnvelope>, ReadError> {
-    let mut used = 0;
-    let mut limit = AnswerLimit {
-        asked,
-        used: &mut used,
-        cap: MAX_ENVELOPE_RESPONSE_BYTES,
-    };
-    let mut out = Vec::new();
+) -> Result<FetchedEnvelopes, ReadError> {
+    let mut out = FetchedEnvelopes::default();
     loop {
-        if out.len() == expected {
+        if out.envelopes.len() == expected {
             let ended = within(per_chunk, Deadline::PerChunk, at_end(io)).await?;
             if !ended {
                 return Err(ReadError::TooManyChunks {
@@ -395,19 +390,30 @@ async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
             break;
         }
         let chunk = within(per_chunk, Deadline::PerChunk, async {
-            read_one::<E, _>(io, contexts, max_ssz, &mut limit).await
+            read_one::<E, _>(io, contexts, max_ssz, pool, asked).await
         })
-        .await?;
+        .await;
         match chunk {
-            None => break,
-            Some(One::Error) => {
+            Err(ReadError::EnvelopeShare { .. }) if !out.envelopes.is_empty() => {
+                out.cut = true;
+                break;
+            }
+            Err(e) => return Err(e),
+            Ok(None) => break,
+            Ok(Some(One::Error)) => {
                 let ended = within(per_chunk, Deadline::PerChunk, at_end(io)).await?;
                 if !ended {
                     return Err(ReadError::DataAfterError);
                 }
                 break;
             }
-            Some(One::Success(envelope)) => out.push(envelope),
+            Ok(Some(One::Success(envelope, share))) => {
+                out.envelopes.push(envelope);
+                match &mut out.bytes {
+                    Some(bytes) => bytes.merge(share),
+                    None => out.bytes = Some(share),
+                }
+            }
         }
     }
     Ok(out)
@@ -416,7 +422,7 @@ async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
 impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
     type Protocol = EnvelopeProtocol;
     type Request = BlocksByRootV2Request;
-    type Response = Vec<FetchedEnvelope>;
+    type Response = FetchedEnvelopes;
 
     async fn read_request<T>(&mut self, _: &Self::Protocol, _: &mut T) -> io::Result<Self::Request>
     where
@@ -449,6 +455,7 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
                 .expect("a gloas envelope has an SSZ bound");
         let deadlines = self.deadlines;
         let contexts = Arc::clone(&self.contexts);
+        let pool = Arc::clone(&self.bytes);
         let exchange = async {
             let mut first = [0u8; 1];
             let n = within(deadlines.ttfb, Deadline::Ttfb, async {
@@ -456,7 +463,7 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
             })
             .await?;
             if n == 0 {
-                return Ok(Vec::new());
+                return Ok(FetchedEnvelopes::default());
             }
             let mut stream = (&first[..n]).chain(&mut *io);
             read_chunks::<E, _>(
@@ -465,6 +472,7 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
                 expected,
                 deadlines.per_chunk,
                 max_ssz,
+                &pool,
                 &mut asked,
             )
             .await
@@ -597,8 +605,20 @@ mod tests {
         out
     }
 
-    async fn read(roots: Vec<Root>, wire: Vec<u8>) -> io::Result<Vec<FetchedEnvelope>> {
+    async fn read(roots: Vec<Root>, wire: Vec<u8>) -> io::Result<FetchedEnvelopes> {
+        read_within(MAX_ENVELOPE_BYTES, roots, wire).await
+    }
+
+    /// Reads `wire` while other answers leave `free` bytes of the pool.
+    async fn read_within(
+        free: usize,
+        roots: Vec<Root>,
+        wire: Vec<u8>,
+    ) -> io::Result<FetchedEnvelopes> {
         let mut codec = EnvelopeCodec::<E>::new(contexts(), Deadlines::default());
+        let pool = Arc::clone(&codec.bytes);
+        let held = u32::try_from(MAX_ENVELOPE_BYTES - free).unwrap();
+        let _others = pool.try_acquire_many(held).unwrap();
         let request = BlocksByRootV2Request(roots.try_into().unwrap());
         codec
             .write_request(&EnvelopeProtocol, &mut Cursor::new(Vec::new()), request)
@@ -619,25 +639,39 @@ mod tests {
         }
     }
 
-    /// The first chunk fits. The second chunk's declared length is under the SSZ bound, and the
-    /// two shares together are over one response. The read stops instead of buffering the body.
+    /// The first chunk fits. The share of the second one, known from its length prefix, is one byte
+    /// too large. The answer ends there with the first envelope, and the body, which is not there, is
+    /// not read.
     #[tokio::test]
-    async fn a_response_past_its_byte_cap_is_cut_off() {
+    async fn an_answer_past_the_pool_ends_before_the_chunk_that_does_not_fit() {
         let root = Root::repeat_byte(1);
-        let first = chunk(GLOAS_DIGEST, &signed(root, gloas_slot()));
-        let wire = [first, declared(GLOAS_DIGEST, 1 << 20)].concat();
-        let err = read(vec![root, Root::repeat_byte(2)], wire)
+        let roots = vec![root, Root::repeat_byte(2)];
+        let ssz = signed(root, gloas_slot());
+        let free = envelope_share(ssz.len()) + envelope_share(1 << 20);
+        let wire = [chunk(GLOAS_DIGEST, &ssz), declared(GLOAS_DIGEST, 1 << 20)].concat();
+        let answer = read_within(free - 1, roots.clone(), wire.clone())
             .await
-            .expect_err("the second share does not fit");
-        let cutoff = matches!(
-            err.get_ref()
-                .and_then(|inner| inner.downcast_ref::<ReadError>()),
-            Some(ReadError::EnvelopeShare { .. })
-        );
-        assert!(
-            cutoff,
-            "summed response bytes over the cap are cut off, got {err}"
-        );
+            .expect("what came is kept");
+        assert!(answer.cut);
+        assert_eq!(answer.envelopes.len(), 1);
+        assert_eq!(answer.envelopes[0].ssz, ssz);
+        // With one byte more the body is read, and it is missing.
+        assert!(peer_fault(
+            read_within(free, roots, wire).await.unwrap_err()
+        ));
+    }
+
+    /// The first chunk does not fit: our limit, and no fault of the peer.
+    #[tokio::test]
+    async fn a_first_chunk_that_does_not_fit_is_our_limit() {
+        let root = Root::repeat_byte(1);
+        let wire = declared(GLOAS_DIGEST, 1 << 20);
+        let err = read_within(envelope_share(1 << 20) - 1, vec![root], wire)
+            .await
+            .unwrap_err();
+        let failure = outbound_failure(OutboundFailure::Io(err));
+        assert!(!failure.is_peer_fault(), "{failure}");
+        assert!(failure.to_string().contains("does not fit a share"));
     }
 
     /// A Gloas digest on a slot whose epoch has another digest is the peer's fault.

@@ -97,6 +97,7 @@ fn chunks(items: Vec<GotEnvelope>, peer: &str) -> Answer {
     Answer::Chunks {
         peer: Some(peer.to_owned()),
         chunks: items,
+        cut: false,
     }
 }
 
@@ -190,13 +191,14 @@ async fn accepted_goes_to_import() {
     assert!(fetch.contains(asked));
     let ready = fetch.take_ready();
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].envelope.message.beacon_block_root, asked);
-    assert_eq!(ready[0].envelope.message.payload.slot_number, PAYLOAD_SLOT);
+    let decoded = ready[0].decode::<E>().expect("the check accepted it");
+    assert_eq!(decoded.message.beacon_block_root, asked);
+    assert_eq!(decoded.message.payload.slot_number, PAYLOAD_SLOT);
     fetch.imported(asked);
     assert!(fetch.filled(asked));
     assert!(!fetch.contains(asked));
     let (core, _queue) = core::queue::<E>(1);
-    let sent = cl_chain::fetch::envelopes::submit_envelope(&core, ready[0].envelope.clone());
+    let sent = cl_chain::fetch::envelopes::submit_envelope(&core, decoded);
     assert!(sent.is_ok());
     let _ = core;
 }
@@ -271,35 +273,49 @@ async fn our_limit_keeps_the_attempt() {
     assert_eq!(again.roots, vec![asked]);
 }
 
-/// A batch that does not fit a share waits, and a root that was not in it goes out.
-/// One root that still does not fit is given up, so it does not hold the queue.
+/// An answer that cl-p2p cut at its memory limit keeps what came. The other roots go out again at
+/// once, of any peer: they were not missed.
 #[tokio::test]
-async fn a_share_miss_does_not_spin_and_other_roots_go_out() {
-    let mut fetch = limited(Limits {
-        max_roots: 2,
-        ..Limits::default()
-    });
-    fetch.enqueue(root(1), BLOCK_SLOT);
-    fetch.enqueue(root(2), BLOCK_SLOT);
-    fetch.enqueue(root(3), BLOCK_SLOT);
+async fn a_cut_answer_keeps_its_envelopes_and_asks_for_the_rest_at_once() {
+    let mut fetch = fetch();
+    for byte in 1..=3 {
+        fetch.enqueue(root(byte), BLOCK_SLOT);
+    }
     let now = tokio::time::Instant::now();
-    let first = fetch.next_query(now).expect("a pair");
-    assert_eq!(first.roots, vec![root(1), root(2)]);
-    fetch.on_answer(Answer::DoesNotFit, now);
-    let other = fetch.next_query(now).expect("the root that was waiting");
-    assert_eq!(other.roots, vec![root(3)]);
-    assert!(fetch.next_query(now).is_none(), "the pair waits");
-    fetch.on_answer(Answer::Missed { peer: None }, now);
-    let later = now + RETRY_EVERY;
-    let shrunk = fetch.next_query(later).expect("half the pair");
-    assert_eq!(shrunk.roots.len(), 1);
-    assert!(first.roots.contains(&shrunk.roots[0]));
-    fetch.on_answer(Answer::DoesNotFit, later);
-    assert_eq!(fetch.abandoned(), 1);
-    assert!(!fetch.contains(shrunk.roots[0]));
-    let rest = fetch.next_query(later).expect("the other half");
-    assert_eq!(rest.roots.len(), 1);
-    assert_ne!(rest.roots, shrunk.roots);
+    let mut asked = vec![root(1), root(2), root(3)];
+    while let Some(first) = asked.first().copied() {
+        let query = fetch.next_query(now).expect("the roots that are left");
+        assert_eq!(query.roots, asked);
+        assert!(query.exclude.is_empty(), "the peer has no fault");
+        let answer = Answer::Chunks {
+            peer: Some("p".to_owned()),
+            chunks: vec![chunk(first, BLOCK_DIGEST)],
+            cut: true,
+        };
+        assert_eq!(fetch.on_answer(answer, now), None);
+        let ready = fetch.take_ready();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].root, first);
+        asked.remove(0);
+    }
+    assert_eq!(fetch.abandoned(), 0);
+}
+
+/// One root that finds no memory in cl-p2p waits, however often, and is not given up.
+#[tokio::test]
+async fn one_root_that_finds_no_memory_is_not_given_up() {
+    let mut fetch = fetch();
+    let asked = root(1);
+    fetch.enqueue(asked, BLOCK_SLOT);
+    let mut now = tokio::time::Instant::now();
+    for _ in 0..10 {
+        assert_eq!(fetch.next_query(now).expect("the root").roots, vec![asked]);
+        fetch.on_answer(Answer::NotSent, now);
+        assert!(fetch.next_query(now).is_none(), "the retry waits");
+        now += RETRY_EVERY;
+    }
+    assert!(fetch.contains(asked));
+    assert_eq!(fetch.abandoned(), 0);
 }
 
 /// A forged envelope is not filled. Import refuses it, and another peer is asked.

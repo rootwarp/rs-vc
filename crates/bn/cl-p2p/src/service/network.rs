@@ -26,7 +26,9 @@ use crate::rpc::by_root::{
     BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked,
 };
 use crate::rpc::codec::ReadError;
-use crate::rpc::envelopes::{EnvelopeBytes, EnvelopeNotAsked, EnvelopesAsk, EnvelopesAsked};
+use crate::rpc::envelopes::{
+    EnvelopeBytes, EnvelopeNotAsked, EnvelopePlace, EnvelopesAsk, EnvelopesAsked, FetchedEnvelopes,
+};
 use crate::rpc::inbound::Control;
 use crate::rpc::inbound::{ListedPeer, PeerReport, ReportMiss, DISCONNECT_DELTA, PENALTY_DELTA};
 use crate::rpc::outbound::OutboundError;
@@ -82,6 +84,10 @@ pub struct BlocksCall<E: EthSpec> {
     ask: BlocksAsk,
     asked: oneshot::Sender<Result<BlocksAsked<E>, BlockNotAsked>>,
 }
+
+/// What an envelope answer holds until its stream is dropped: its place, and its part of
+/// [`MAX_ENVELOPE_BYTES`](crate::rpc::envelopes::MAX_ENVELOPE_BYTES).
+pub type HeldEnvelopes = (EnvelopePlace, Option<EnvelopeBytes>);
 
 /// One envelope call on its way to the owner of the swarm.
 #[derive(Debug)]
@@ -524,13 +530,14 @@ impl<E: EthSpec> NetworkServer<E> {
     /// The envelopes of the answer to `ask`, within `wait`, and the bytes to hold with them.
     ///
     /// A peer that sends fewer than it was asked is `C of N envelopes came`. That is not a fault.
+    /// If the next one did not fit our limit, the error says so too.
     /// A peer that breaks the wire format is `ERROR_CODE_INVALID` and no envelope is returned.
     /// `peer` stays inside the exchange, so a deadline still reports no peer.
     async fn envelopes(
         &self,
         ask: EnvelopesAsk,
         wait: Duration,
-    ) -> (Vec<pb::ResponseChunk>, Option<EnvelopeBytes>) {
+    ) -> (Vec<pb::ResponseChunk>, Option<HeldEnvelopes>) {
         if unique_roots(&ask.roots).is_empty() {
             return (Vec::new(), None);
         }
@@ -547,7 +554,7 @@ impl<E: EthSpec> NetworkServer<E> {
         }
         // The permit moves out only on success. A deadline drops it with this future, and the
         // peer stays unnamed: it is not stored outside the exchange.
-        let mut held = None;
+        let mut place = None;
         let exchange = async {
             let asked = match reply.await {
                 Ok(Ok(asked)) => asked,
@@ -561,13 +568,13 @@ impl<E: EthSpec> NetworkServer<E> {
             };
             let peer = asked.peer;
             let asked_n = asked.request.0.len();
-            held = Some(asked.bytes);
+            place = Some(asked.place);
             let outcome = asked
                 .answer
                 .await
                 .unwrap_or(Err(OutboundError::Disconnected));
             outcome
-                .map(|envelopes| (peer, asked_n, envelopes))
+                .map(|fetched| (peer, asked_n, fetched))
                 .map_err(|e| {
                     let code = if e.is_peer_fault() {
                         ErrorCode::Invalid
@@ -582,13 +589,18 @@ impl<E: EthSpec> NetworkServer<E> {
             .unwrap_or_else(|_| {
                 Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"), None))
             });
-        let (peer, asked_n, envelopes) = match fetched {
+        let (peer, asked_n, fetched) = match fetched {
             Ok(fetched) => fetched,
             Err((code, why, peer)) => {
                 tracing::debug!(?peer, ?code, %why, "no envelopes by root");
                 return (vec![error(peer, code, &why)], None);
             }
         };
+        let FetchedEnvelopes {
+            envelopes,
+            cut,
+            bytes,
+        } = fetched;
         let came = envelopes.len();
         let mut items: Vec<_> = (1..)
             .zip(envelopes)
@@ -606,10 +618,13 @@ impl<E: EthSpec> NetworkServer<E> {
             })
             .collect();
         if came < asked_n {
-            let why = format!("{came} of {asked_n} envelopes came");
+            let mut why = format!("{came} of {asked_n} envelopes came");
+            if cut {
+                why.push_str(", and the next one does not fit a share");
+            }
             items.push(error(Some(peer), ErrorCode::ResourceUnavailable, &why));
         }
-        (items, held)
+        (items, place.map(|place| (place, bytes)))
     }
 }
 
@@ -1304,7 +1319,7 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
     }
 
     type RequestPayloadEnvelopesByRootStream =
-        HeldAnswer<pb::RequestPayloadEnvelopesByRootResponse, EnvelopeBytes>;
+        HeldAnswer<pb::RequestPayloadEnvelopesByRootResponse, HeldEnvelopes>;
 
     async fn request_payload_envelopes_by_root(
         &self,
