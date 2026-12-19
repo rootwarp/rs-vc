@@ -1,6 +1,6 @@
 //! The chain core: the single writer of cl-chain's chain state and fork choice ([`actor`]), its
 //! pre-states ([`snapshot`]), its walks over empty slots ([`advance`]), the blocks it refused
-//! (`seen`), the hooks of its envelope import (`envelope`), its gossip items (`gossip`), and what it
+//! (`seen`), the share of each peer in its block queue (`shares`), the hooks of its envelope import (`envelope`), its gossip items (`gossip`), and what it
 //! tells the other services ([`publish`]).
 
 pub mod actor;
@@ -11,6 +11,7 @@ mod gossip;
 mod park;
 pub mod publish;
 mod seen;
+mod shares;
 pub mod snapshot;
 mod votes;
 
@@ -26,9 +27,10 @@ pub use advance::{
     MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT,
     MAX_ADVANCE_EPOCHS_PER_SLOT, MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT,
 };
-pub(crate) use gossip::{AcceptedBlock, Effect, Operation};
+pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
 pub use park::{
     MAX_IMPORT_TRIES, MAX_PARKED_AGE_SLOTS, MAX_PARKED_BYTES, MAX_PARKED_BYTES_PER_PROPOSER,
     MAX_PARKED_ENVELOPES, MAX_PARKED_PER_PROPOSER,
 };
+pub use shares::MAX_BLOCK_CHECKS_PER_PEER;
 pub use votes::{MAX_HELD_SINGLE_VOTES, MAX_HELD_VOTES};

@@ -9,7 +9,7 @@
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{queue, ChainCore, CoreSender};
+use cl_chain::core::{queue, ChainCore, CoreSender, MAX_BLOCK_CHECKS_PER_PEER};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::gossip::{Dispatch, GossipServer, MAX_BATCH_MESSAGES};
@@ -27,7 +27,7 @@ use consensus_types::gloas::{
 use consensus_types::primitives::{Gwei, Root, ValidatorIndex};
 use consensus_types::{EthSpec, Minimal};
 use ethswarm_proto::chain as pb;
-use ethswarm_proto::common::{Envelope, PayloadType, Verdict};
+use ethswarm_proto::common::{Envelope, PayloadType, PeerId, Verdict};
 use ethswarm_proto::engine::{ForkchoiceUpdatedResponse, PayloadStatus, PayloadStatusKind};
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
 use fork_choice::testing::{remove_checkpoint_state, set_latest_message};
@@ -301,7 +301,7 @@ struct Direct<V> {
 impl<V: BlsVerifier + 'static> Direct<V> {
     /// The core of `f`, whose own VerifyBls calls go to `imports`. `verifier` has those of gossip.
     fn new<I: BlsVerifier + 'static>(f: Fixture, imports: Arc<I>, verifier: Arc<V>) -> Self {
-        let (core, items) = queue::<Minimal>(QUEUE);
+        let (core, items) = queue::<Minimal>(4 * MAX_BLOCK_CHECKS_PER_PEER);
         let chain = f.core.with_verify_timeout(Duration::from_secs(30));
         let writer = chain.spawn(items, imports, Handle::current()).unwrap();
         let dispatch = Dispatch::new(core.clone(), verifier, *f.config.fork_schedule());
@@ -317,7 +317,17 @@ impl<V: BlsVerifier + 'static> Direct<V> {
         &self,
         block: &SignedBeaconBlock<Minimal>,
     ) -> tokio::task::JoinHandle<(Verdict, String)> {
+        self.verdict_from("", block)
+    }
+
+    /// [`Self::verdict`], where the block comes from the peer `id`.
+    fn verdict_from(
+        &self,
+        id: &str,
+        block: &SignedBeaconBlock<Minimal>,
+    ) -> tokio::task::JoinHandle<(Verdict, String)> {
         let message = pb::GossipMessage {
+            propagation_source: Some(PeerId { id: id.to_owned() }),
             topic: pb::Topic::BeaconBlock as i32,
             payload: Some(Envelope {
                 slot: block.message.slot,
@@ -417,6 +427,60 @@ async fn a_block_with_no_place_for_its_import_is_ignored() {
     last.await.unwrap();
     gate.open.notify_one();
     let (verdict, why) = direct.verdict(&block).await.unwrap();
+    assert_eq!(verdict, Verdict::Accept, "{why}");
+}
+
+/// `true` if `verdict` still waits, for a core that does not answer now.
+async fn waits(verdict: &mut tokio::task::JoinHandle<(Verdict, String)>) -> bool {
+    let time = Duration::from_millis(100);
+    tokio::time::timeout(time, verdict).await.is_err()
+}
+
+/// While an import holds the core, one peer has only its share of blocks in the queue, and the block
+/// of another peer waits for its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_past_its_share_is_ignored_and_another_peer_is_not() {
+    let f = fixture();
+    let (block, imports) = (f.block.clone(), Hold::new());
+    let direct = Direct::new(f, Arc::clone(&imports), FakeVerify::new(Answer::Valid));
+    let first = direct.core.import(signed_again(&block)).unwrap();
+    imports.is_called().await;
+    let mut of_one = tokio::task::JoinSet::new();
+    for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
+        let verdict = direct.verdict_from("a", &block);
+        of_one.spawn(async move { verdict.await.unwrap() });
+    }
+    let (verdict, why) = of_one.join_next().await.unwrap().unwrap();
+    assert_eq!(verdict, Verdict::Ignore);
+    assert!(why.contains("share"), "{why}");
+    let mut other = direct.verdict_from("b", &block);
+    assert!(waits(&mut other).await);
+
+    imports.open.send_replace(true);
+    first.await.unwrap();
+    let mut verdicts = vec![other.await.unwrap()];
+    verdicts.extend(of_one.join_all().await);
+    let accepted = verdicts.iter().filter(|(v, _)| *v == Verdict::Accept);
+    assert_eq!(accepted.count(), 1, "{verdicts:?}");
+    assert!(verdicts.iter().all(|(_, why)| !why.contains("share")));
+}
+
+/// A queue that is full of other messages does not refuse the commit of a valid block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_gossip_queue_does_not_stop_a_valid_block() {
+    let f = fixture();
+    let (block, imports, gate) = (f.block.clone(), Hold::new(), Arc::new(Gate::default()));
+    let direct = Direct::new(f, Arc::clone(&imports), Arc::clone(&gate));
+    let mut verdict = direct.verdict(&block);
+    gate.is_called().await;
+    let first = direct.core.import(signed_again(&block)).unwrap();
+    imports.is_called().await;
+    while direct.core.gossip().is_ok() {}
+    gate.open.notify_one();
+    assert!(waits(&mut verdict).await);
+    imports.open.send_replace(true);
+    first.await.unwrap();
+    let (verdict, why) = verdict.await.unwrap();
     assert_eq!(verdict, Verdict::Accept, "{why}");
 }
 

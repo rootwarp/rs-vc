@@ -7,6 +7,7 @@ use super::actor::GossipAnswer;
 use super::committees::{Committees, For};
 use super::votes::{Checked, ValidVote};
 use crate::engine::verdict::{ExecutionStatus, ExecutionStatuses};
+use crate::verify::client::UnixClock;
 use consensus_types::common::{ProposerSlashing, SignedVoluntaryExit, SingleAttestation};
 use consensus_types::gloas::{
     AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, PayloadAttestationMessage,
@@ -19,7 +20,7 @@ use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
     validate_beacon_attestation_gossip, validate_payload_attestation_message_gossip,
     validate_proposer_slashing_gossip, validate_voluntary_exit_gossip, PayloadValidationStatus,
-    Seen, StoreView,
+    RejectReason, Seen, StoreView, Verdict,
 };
 use network_config::ChainConfig;
 use state_transition::caches::CommitteeCache;
@@ -66,8 +67,50 @@ pub(crate) enum Effect<E: Preset> {
 pub(crate) struct AcceptedBlock {
     /// The slot of the block.
     pub(crate) slot: Slot,
-    /// Gets the time until the block can be imported.
-    pub(crate) start: oneshot::Sender<Duration>,
+    /// Gets the time from which the block can be imported.
+    pub(crate) start: oneshot::Sender<SlotStart>,
+}
+
+/// The start of the slot of an accepted block, on the wall clock of the core.
+pub(crate) struct SlotStart {
+    start_ms: u128,
+    clock: UnixClock,
+}
+
+impl SlotStart {
+    /// The most that one timer waits before the clock is read again: how early gossip takes a block.
+    const MAX_TIMER_MS: u128 = 500;
+
+    /// The time `start_ms` on `clock`, in Unix milliseconds.
+    pub(crate) fn new(start_ms: u128, clock: UnixClock) -> Self {
+        Self { start_ms, clock }
+    }
+
+    /// Waits until the clock is there. The clock can go back during a timer, so only the clock ends
+    /// the wait.
+    pub(crate) async fn wait(self) {
+        loop {
+            let left = self.start_ms.saturating_sub((self.clock)());
+            if left == 0 {
+                return;
+            }
+            let timer = left.min(Self::MAX_TIMER_MS);
+            tokio::time::sleep(Duration::from_millis(timer as u64)).await;
+        }
+    }
+}
+
+/// `answer`, or IGNORE if it says REJECT because the store has the block that the message names, and
+/// not its post-state. The spec reads that as a block that failed its validation. This store takes
+/// only blocks that passed it, and can be without the state of an old one after a restart
+/// ([`crate::persist::fc_restore`]), so it proves nothing about the message.
+pub(super) fn missing_state_ignores(answer: GossipAnswer) -> GossipAnswer {
+    match answer {
+        Ok(Verdict::Reject(RejectReason::ParentNotValid(_) | RejectReason::BlockNotValid(_))) => {
+            Err("the core has no state of the block that the message names")
+        }
+        answer => answer,
+    }
 }
 
 impl<E: Preset> Operation<E> {
@@ -281,6 +324,7 @@ mod tests {
     use fork_choice::get_forkchoice_store;
     use state_transition::state_root;
     use state_transition::testing::{genesis_state, signed_block};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// The status that the EL gave the payload of a block is the one of a vote for that payload.
     #[tokio::test]
@@ -319,5 +363,21 @@ mod tests {
             };
             assert_eq!(view.payload_status(root), want, "{verdict:?}");
         }
+    }
+
+    /// A clock that goes back during the timer gives the wait more time.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_clock_ends_the_wait_for_a_slot() {
+        let now = Arc::new(AtomicU64::new(1_000));
+        let read = Arc::clone(&now);
+        let clock: UnixClock = Arc::new(move || u128::from(read.load(Ordering::SeqCst)));
+        let wait = tokio::spawn(SlotStart::new(1_300, clock).wait());
+        tokio::task::yield_now().await;
+        now.store(1_290, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(305)).await;
+        assert!(!wait.is_finished(), "the clock is 10 ms before the slot");
+        now.store(1_300, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(wait.is_finished());
     }
 }

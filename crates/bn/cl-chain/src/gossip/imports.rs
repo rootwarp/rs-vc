@@ -16,7 +16,7 @@
 //! without a verdict on it comes back only from cl-sync or as the parent of another block.
 
 use super::server::stopped;
-use crate::core::{AcceptedBlock, CoreSender, Effect, Outcome, Source};
+use crate::core::{AcceptedBlock, CoreSender, Effect, Outcome, SlotStart, Source};
 use consensus_types::gloas::SignedBeaconBlock;
 use state_transition::Preset;
 use std::future::Future;
@@ -64,16 +64,16 @@ impl Imports {
         let (slot, proposer) = (block.message.slot, block.message.proposer_index);
         let reserved = core.reserve_import(block, source);
         let (import, answer) = reserved.map_err(|e| e.to_string())?;
-        let (start, started) = oneshot::channel();
+        let (start, started) = oneshot::channel::<SlotStart>();
         let mut stop = self.stop.clone();
         ipc::spawn_in_span(async move {
             let _place = place;
             // Else there was no ACCEPT, or the core finds the end of this task and logs it.
-            let Some(Ok(wait)) = before_stop(&mut stop, started).await else {
+            let Some(Ok(start)) = before_stop(&mut stop, started).await else {
                 return;
             };
             let imported = async {
-                tokio::time::sleep(wait).await;
+                start.wait().await;
                 import.send();
                 answer.await.ok()
             };
@@ -162,11 +162,12 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         let imports = Imports::new().stopping(stopped);
         let mut waits = Vec::new();
-        for wait in [Duration::from_secs(3_600), Duration::ZERO] {
+        for start_ms in [u128::MAX, 0] {
             let Ok(Effect::Import(block)) = reserve(&imports, &core) else {
                 panic!("the effect of a block is its import");
             };
-            block.start.send(wait).unwrap();
+            let start = SlotStart::new(start_ms, Arc::new(|| 0));
+            assert!(block.start.send(start).is_ok());
             waits.push(reserve(&imports, &core).unwrap());
         }
         stop.send_replace(true);

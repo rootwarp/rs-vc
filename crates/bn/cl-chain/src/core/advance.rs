@@ -242,7 +242,7 @@ pub enum Source {
 
 /// The ID of a gossip peer, as cl-p2p writes it. An ID that is missing, or longer than
 /// [`MAX_PEER_ID_BYTES`], is the key of one unknown peer, which all such messages share.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PeerKey(Box<str>);
 
 impl PeerKey {

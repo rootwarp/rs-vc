@@ -65,7 +65,7 @@
 
 use crate::compiled_config::check_compiled_config;
 use crate::core::publish::Publisher;
-use crate::core::{queue, ChainCore, Progress};
+use crate::core::{queue, ChainCore, Progress, MAX_BLOCK_CHECKS_PER_PEER};
 use crate::da::custody::{Advertise, Custody, CustodyStore};
 use crate::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
@@ -114,9 +114,13 @@ pub const STORE_DIR: &str = "store";
 pub const DATA_DIR_MODE: u32 = 0o700;
 
 /// The room in each queue of the core \[est\]. Each import stream waits for its block, so more than
-/// the streams of cl-sync and the blocks of gossip together is enough.
+/// the streams of cl-sync and the blocks of gossip together is enough. The blocks of gossip have a queue
+/// of their own, where [`MAX_GOSSIP_IMPORTS`] places are for the commits. A queue that is full is an
+/// overload: IGNORE.
 const CORE_QUEUE: usize = 64;
 const _: () = assert!(MAX_GOSSIP_IMPORTS + MAX_IMPORT_STREAMS < CORE_QUEUE);
+const _: () = assert!(MAX_GOSSIP_IMPORTS <= CORE_QUEUE / 2);
+const _: () = assert!(MAX_BLOCK_CHECKS_PER_PEER < CORE_QUEUE - MAX_GOSSIP_IMPORTS);
 
 /// The network of `net` has the config values that the state transition compiles in.
 ///

@@ -36,8 +36,11 @@
 //! deadline holds for each step, the core's included: a late verdict of cl-verify does not reach
 //! the core, and a core that is late does not change `Seen`.
 //!
-//! An overload, a core that stopped, and cl-verify without a verdict are IGNORE. REJECT is only
-//! for bytes that are not the object, an INVALID signature and a [`RejectReason`].
+//! A message on a block whose post-state the core does not have is IGNORE. A block is also IGNORE
+//! while the core still has [`MAX_BLOCK_CHECKS_PER_PEER`](crate::core::MAX_BLOCK_CHECKS_PER_PEER)
+//! blocks of its peer to check. An overload, a core that stopped, and cl-verify without a verdict
+//! are IGNORE. REJECT is only for bytes that are not the object, an INVALID signature and any other
+//! [`RejectReason`].
 
 use super::imports::Imports;
 use super::server::{Judge, Judged};
@@ -267,7 +270,8 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         let checked = if kind == ObjectKind::SignedBeaconBlock {
             let decoded = Arc::new(self.decode_block(envelope)?);
             block = Some(Arc::clone(&decoded));
-            self.core.check_gossip_block(decoded, deadline)
+            self.core
+                .check_gossip_block(decoded, peer(message), deadline)
         } else {
             let operation = decode_operation(kind, envelope, message.subnet_id, &self.schedule)?;
             kept = Some(operation.clone());
@@ -299,7 +303,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         block: Arc<gloas::SignedBeaconBlock<E>>,
         message: &pb::GossipMessage,
     ) -> Result<Effect<E>, Refusal> {
-        let import = self.imports.reserve(&self.core, block, source(message));
+        let import = self
+            .imports
+            .reserve(&self.core, block, Source::Peer(peer(message)));
         import.map_err(ignore)
     }
 
@@ -351,9 +357,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
 }
 
 /// The peer that cl-p2p got `message` from.
-fn source(message: &pb::GossipMessage) -> Source {
+fn peer(message: &pb::GossipMessage) -> PeerKey {
     let peer = message.propagation_source.as_ref();
-    Source::Peer(PeerKey::new(peer.map_or("", |peer| &peer.id)))
+    PeerKey::new(peer.map_or("", |peer| &peer.id))
 }
 
 /// The Gloas envelope of `envelope`, decoded by the fork of its slot. A payload slot that is
@@ -483,9 +489,10 @@ fn gossip_set(set: &SignatureSet) -> Result<BlsSet, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{queue, ChainCore};
+    use crate::core::{queue, ChainCore, SlotStart};
     use crate::import::store::ImportStore;
-    use crate::testing::{gloas_block, Spec};
+    use crate::persist::envelopes::envelope_of;
+    use crate::testing::{gloas_block, gloas_block_on, Spec};
     use consensus_types::common::{AttestationData, Checkpoint, SingleAttestation};
     use consensus_types::gloas::IndexedAttestation;
     use consensus_types::primitives::{Root, ValidatorIndex};
@@ -584,6 +591,43 @@ mod tests {
         assert_eq!(answer, Ok(Verdict::Accept));
         assert!(core.seen().has_attester_slashing(5));
         assert_eq!(core.fork_choice().equivocating_indices(), &[5].into());
+    }
+
+    /// The core has the block of the anchor and not its post-state: no proof against a block on it, or
+    /// against its envelope. With the state, the same messages are Pending or a proof.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_on_a_block_without_a_state_is_ignored() {
+        for has_state in [true, false] {
+            let core = core();
+            let root = core.head().block_root;
+            let anchor = core.fork_choice().block(root).unwrap();
+            let mut signed = envelope_of(anchor, root, 0);
+            let now = u128::from(core.state(&root).unwrap().genesis_time) * 1_000 + 9 * 6_000;
+            let mut core = core.with_clock(Arc::new(move || now));
+            if !has_state {
+                core = core.without_states();
+            }
+            let (sender, items) = queue::<Minimal>(4);
+            let writer = core.spawn(items, Arc::new(NoCall), Handle::current());
+            let deadline = Instant::now() + MINUTE;
+            let block = Arc::new(gloas_block_on(9, &[], *root).0);
+            let block = sender.check_gossip_block(block, PeerKey::new(""), deadline);
+            signed.message.payload.slot_number = 9;
+            let envelope = sender.check_gossip_envelope(signed, Arc::default(), deadline);
+            let block = block.unwrap().await.unwrap();
+            let envelope = envelope.unwrap().await.unwrap();
+            if has_state {
+                assert!(matches!(block, Ok(Verdict::Pending { .. })), "{block:?}");
+                assert!(matches!(envelope, Ok(Verdict::Reject(_))), "{envelope:?}");
+            } else {
+                for answer in [block, envelope] {
+                    assert!(answer.unwrap_err().contains("no state"));
+                }
+            }
+            drop(sender);
+            let end = tokio::task::spawn_blocking(move || writer.unwrap().join().unwrap());
+            end.await.unwrap();
+        }
     }
 
     /// Fork choice takes no set that cl-verify did not check. The verdict stays.
@@ -790,19 +834,19 @@ mod tests {
         let Ok(Effect::Import(block)) = dispatch.import_of(block, &message) else {
             panic!("the effect of a block is its import");
         };
-        block.start.send(Duration::ZERO).unwrap();
+        let start = SlotStart::new(0, Arc::new(|| 0));
+        assert!(block.start.send(start).is_ok());
         let peer = Source::Peer(PeerKey::new("16Uiu2HAm"));
         assert_eq!(items.import_source().await, peer);
     }
 
     #[test]
-    fn the_source_of_a_message_is_its_peer() {
+    fn the_key_of_a_message_is_its_peer() {
         let mut message = pb::GossipMessage::default();
-        let peer = |id| Source::Peer(PeerKey::new(id));
-        assert_eq!(source(&message), peer(""));
+        assert_eq!(peer(&message), PeerKey::new(""));
         let id = "16Uiu2HAm".to_owned();
         message.propagation_source = Some(PeerId { id });
-        assert_eq!(source(&message), peer("16Uiu2HAm"));
-        assert_ne!(source(&message), peer(""));
+        assert_eq!(peer(&message), PeerKey::new("16Uiu2HAm"));
+        assert_ne!(peer(&message), PeerKey::new(""));
     }
 }

@@ -9,15 +9,16 @@
 //! IGNOREs it. The verdict of a newPayload call that ran off the core comes first, then the tick of
 //! a slot start (see [Fork choice](#fork-choice)), then the blocks that waited for a verdict (see
 //! [Envelope import](#envelope-import)). When more than one queue holds an item, the thread serves
-//! block import first, then envelope, then gossip commit. An envelope accepted on gossip that can be
-//! tried now takes a turn of its own, and it and the items of those queues take turns: an item
-//! waits for one such envelope, and an envelope for one item. A data-availability wake, the end of
-//! a newPayload call and a slot start end the wait of the envelopes parked for it. The tick of a
-//! store that catches up with
-//! the wall clock comes last (see [Fork choice](#fork-choice)). Once each sender is gone, the thread
-//! still applies the verdicts of the calls out, imports the blocks that waited for them, and
-//! tries the accepted envelopes that can be tried now, before it returns. It drops an envelope that
-//! waits for something else rather than stay up for it.
+//! block import first, then envelope, then a block of gossip, then each other gossip message. Blocks
+//! have a gossip queue of their own, with a limit on the checks of each peer and of all peers, so the
+//! commit of a valid block always has a place (`core/shares.rs`). An envelope accepted on gossip that
+//! can be tried now takes a turn of its own, and it and the items of those queues take turns: an item
+//! waits for one such envelope, and an envelope for one item. A data-availability wake, the end of a
+//! newPayload call and a slot start end the wait of the envelopes parked for it. The tick of a store
+//! that catches up with the wall clock comes last (see [Fork choice](#fork-choice)). Once each sender
+//! is gone, the thread still applies the verdicts of the calls out, imports the blocks that waited
+//! for them, and tries the accepted envelopes that can be tried now, before it returns. It drops an
+//! envelope that waits for something else rather than stay up for it.
 //!
 //! A block import first takes its deadline: the time of [`ChainCore::with_verify_timeout`]
 //! ([`DEFAULT_VERIFY_TIMEOUT`] if not set) from the start of the import, or the next slot start
@@ -427,15 +428,16 @@
 //! store.
 
 use super::advance::{
-    advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, Source,
+    advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, PeerKey, Source,
     MAX_ADVANCED_STATES,
 };
 use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
-use super::gossip::{AcceptedBlock, Effect, HeadView, Operation};
+use super::gossip::{missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart};
 use super::park::{Admit, EnvelopePark, Kept, Wait, MAX_PARKED_BYTES};
 use super::publish::{Publisher, Turn};
 use super::seen::Refused;
+use super::shares::{Place, Shares};
 use super::snapshot::{max_pre_states, Snapshots, PRE_STATE_EPOCHS};
 use super::votes::{slash_in_block, Votes};
 use crate::da::fetch::{ColumnFetch, DaStatuses};
@@ -664,6 +666,9 @@ pub enum SubmitError {
     /// The queue of the item is full.
     #[error("the chain core queue is full")]
     Full,
+    /// [`MAX_BLOCK_CHECKS_PER_PEER`](super::MAX_BLOCK_CHECKS_PER_PEER) blocks of the peer wait.
+    #[error("the peer has its share of the chain core queue")]
+    PeerShare,
     /// The core stopped.
     #[error("the chain core stopped")]
     Stopped,
@@ -699,6 +704,8 @@ struct GossipItem<E: Preset> {
     work: GossipWork<E>,
     deadline: Instant,
     reply: oneshot::Sender<GossipAnswer>,
+    /// Of the check of a block. It is back with the end of its turn.
+    _place: Option<Place>,
 }
 
 /// What a gossip item asks (see [Gossip](#gossip)).
@@ -728,7 +735,7 @@ enum GossipWork<E: Preset> {
 
 /// An item of the gossip queue.
 enum GossipQueued<E: Preset> {
-    Item(GossipItem<E>),
+    Item(Box<GossipItem<E>>),
     /// [`CoreSender::gossip`].
     #[cfg(feature = "test-hooks")]
     Empty(Reply),
@@ -841,6 +848,11 @@ enum Wake {
 pub struct CoreSender<E: Preset> {
     import: mpsc::Sender<ImportItem<E>>,
     envelope: mpsc::Sender<EnvelopeItem<E>>,
+    /// The blocks of gossip: their checks and their commits.
+    block: mpsc::Sender<GossipQueued<E>>,
+    /// The share of each peer in `block`.
+    shares: Shares,
+    /// The other messages of gossip.
     gossip: mpsc::Sender<GossipQueued<E>>,
     /// Wakes the core to read data availability again. One wake is enough.
     data_ready: mpsc::Sender<()>,
@@ -850,6 +862,7 @@ pub struct CoreSender<E: Preset> {
 pub struct CoreQueue<E: Preset> {
     import: mpsc::Receiver<ImportItem<E>>,
     envelope: mpsc::Receiver<EnvelopeItem<E>>,
+    block: mpsc::Receiver<GossipQueued<E>>,
     gossip: mpsc::Receiver<GossipQueued<E>>,
     /// The matching side of [`CoreSender::notify_data`].
     data_ready: mpsc::Receiver<()>,
@@ -893,18 +906,22 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
     let capacity = capacity.max(1);
     let (import, import_rx) = mpsc::channel(capacity);
     let (envelope, envelope_rx) = mpsc::channel(capacity);
+    let (block, block_rx) = mpsc::channel(capacity);
     let (gossip, gossip_rx) = mpsc::channel(capacity);
     let (data_ready, data_ready_rx) = mpsc::channel(1);
     (
         CoreSender {
             import,
             envelope,
+            block,
+            shares: Shares::of_queue(capacity),
             gossip,
             data_ready,
         },
         CoreQueue {
             import: import_rx,
             envelope: envelope_rx,
+            block: block_rx,
             gossip: gossip_rx,
             data_ready: data_ready_rx,
         },
@@ -964,13 +981,15 @@ impl<E: Preset> CoreSender<E> {
         })
     }
 
-    /// Queues the gossip checks of `block` that need no BLS (see [Gossip](#gossip)).
+    /// Queues the gossip checks of `block` from `peer` that need no BLS (see [Gossip](#gossip)).
     pub(crate) fn check_gossip_block(
         &self,
         block: Arc<SignedBeaconBlock<E>>,
+        peer: PeerKey,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(GossipWork::Check(block), deadline)
+        let place = self.shares.take(peer)?;
+        submit_gossip(&self.block, GossipWork::Check(block), deadline, Some(place))
     }
 
     /// Queues the gossip checks of `operation` that need no BLS (see [Gossip](#gossip)).
@@ -984,14 +1003,19 @@ impl<E: Preset> CoreSender<E> {
 
     /// Queues the commit of `seen_key`, the key of a gossip message, with what the message does to
     /// fork choice. The caller must have a VALID verdict of cl-verify for each signature set of the
-    /// message.
+    /// message. The commit of a block needs no share of its peer: it has a signature of its proposer,
+    /// and a place for its import.
     pub(crate) fn commit_seen(
         &self,
         seen_key: SeenKey,
         effect: Option<Effect<E>>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(GossipWork::Commit(seen_key, effect), deadline)
+        let queue = match effect {
+            Some(Effect::Import(_)) => &self.block,
+            _ => &self.gossip,
+        };
+        submit_gossip(queue, GossipWork::Commit(seen_key, effect), deadline, None)
     }
 
     fn submit_gossip(
@@ -999,13 +1023,7 @@ impl<E: Preset> CoreSender<E> {
         work: GossipWork<E>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        submit(&self.gossip, |reply| {
-            GossipQueued::Item(GossipItem {
-                work,
-                deadline,
-                reply,
-            })
-        })
+        submit_gossip(&self.gossip, work, deadline, None)
     }
 
     /// Queues the gossip checks of `envelope` that need no BLS. The core writes the wire sets
@@ -1052,6 +1070,23 @@ impl<E: Preset> CoreSender<E> {
     pub fn gossip(&self) -> Result<oneshot::Receiver<Served>, SubmitError> {
         submit(&self.gossip, GossipQueued::Empty)
     }
+}
+
+/// Queues `work` in `queue`, with the place of its peer.
+fn submit_gossip<E: Preset>(
+    queue: &mpsc::Sender<GossipQueued<E>>,
+    work: GossipWork<E>,
+    deadline: Instant,
+    place: Option<Place>,
+) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
+    submit(queue, |reply| {
+        GossipQueued::Item(Box::new(GossipItem {
+            work,
+            deadline,
+            reply,
+            _place: place,
+        }))
+    })
 }
 
 /// Puts the item that `item` makes for its reply channel into `queue`, without a wait.
@@ -1362,6 +1397,14 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_disk_budget(mut self, budget: Arc<DiskAccount>) -> Self {
         self.disk_budget = Some(budget);
+        self
+    }
+
+    /// The same core, whose store has its blocks and no post-state, as after a restart.
+    #[cfg(test)]
+    pub(crate) fn without_states(mut self) -> Self {
+        let bytes = fork_choice::persist::encode_snapshot(&self.store);
+        self.store = fork_choice::persist::decode_snapshot(&bytes).unwrap();
         self
     }
 
@@ -1887,7 +1930,7 @@ impl<E: Preset> ChainCore<E> {
                     self.answer_envelope(item, turn, verifier, runtime);
                 }
                 Event::Item(Item::Gossip(GossipQueued::Item(item))) => {
-                    self.serve_gossip(item, runtime);
+                    self.serve_gossip(*item, runtime);
                 }
                 #[cfg(feature = "test-hooks")]
                 Event::Item(Item::Gossip(GossipQueued::Empty(reply))) => {
@@ -1984,6 +2027,7 @@ impl<E: Preset> ChainCore<E> {
             work,
             deadline,
             reply,
+            _place,
         } = item;
         // On the clock of the runtime, as the deadline.
         let late = {
@@ -2028,7 +2072,7 @@ impl<E: Preset> ChainCore<E> {
             }
         };
         // The answer first: it has a deadline.
-        let _ = reply.send(answer);
+        let _ = reply.send(missing_state_ignores(answer));
         match accepted {
             Some(Effect::Import(block)) => self.start_import(block),
             Some(Effect::Slashing(slashing)) => slashing.apply(&mut self.store),
@@ -2044,9 +2088,8 @@ impl<E: Preset> ChainCore<E> {
     fn start_import(&self, block: AcceptedBlock) {
         let slot_ms = u128::from(self.config.slot_duration_ms());
         let start = u128::from(self.genesis_time) * 1000 + u128::from(block.slot) * slot_ms;
-        let wait = start.saturating_sub((self.clock)());
-        let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(u64::MAX));
-        if block.start.send(wait).is_err() {
+        let start = SlotStart::new(start, Arc::clone(&self.clock));
+        if block.start.send(start).is_err() {
             tracing::info!(
                 slot = block.slot,
                 "the stop came before the import of an accepted block of gossip"
@@ -4256,6 +4299,7 @@ async fn queued<E: Preset>(queue: &mut CoreQueue<E>) -> Option<Event<E>> {
         Some(()) = queue.data_ready.recv() => Some(Event::DataReady),
         Some(item) = queue.import.recv() => Some(Event::Item(Item::Import(item))),
         Some(item) = queue.envelope.recv() => Some(Event::Item(Item::Envelope(item))),
+        Some(item) = queue.block.recv() => Some(Event::Item(Item::Gossip(item))),
         Some(item) = queue.gossip.recv() => Some(Event::Item(Item::Gossip(item))),
         else => None,
     }
@@ -4425,6 +4469,54 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::MAX_BLOCK_CHECKS_PER_PEER;
+    use crate::testing::{gloas_block, Spec};
+    use consensus_types::common::{SignedVoluntaryExit, VoluntaryExit};
+
+    /// One peer fills the queue of the other messages, and its share of the blocks. The block of
+    /// another peer has a place, and goes before them.
+    #[tokio::test]
+    async fn one_peer_does_not_take_the_place_of_a_block_of_another() {
+        let (core, mut items) = queue::<Spec>(2 * (MAX_BLOCK_CHECKS_PER_PEER + 1));
+        let deadline = Instant::now();
+        let exit = || {
+            Operation::VoluntaryExit(SignedVoluntaryExit {
+                message: VoluntaryExit {
+                    epoch: 0,
+                    validator_index: 0,
+                },
+                signature: [0; 96],
+            })
+        };
+        while core.check_gossip_operation(exit(), deadline).is_ok() {}
+        let check = |peer, slot| {
+            let block = Arc::new(gloas_block(slot, &[]).0);
+            core.check_gossip_block(block, PeerKey::new(peer), deadline)
+        };
+        for _ in 0..MAX_BLOCK_CHECKS_PER_PEER {
+            check("a", 9).expect("the share of the peer");
+        }
+        assert_eq!(check("a", 9).unwrap_err(), SubmitError::PeerShare);
+        check("b", 10).expect("a place of another peer");
+        assert_eq!(check("c", 9).unwrap_err(), SubmitError::Full);
+        // For the commits.
+        assert_eq!(core.block.capacity(), MAX_BLOCK_CHECKS_PER_PEER + 1);
+
+        let mut slots = Vec::new();
+        for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
+            let Some(Event::Item(Item::Gossip(GossipQueued::Item(item)))) =
+                queued(&mut items).await
+            else {
+                panic!("a gossip item");
+            };
+            let GossipWork::Check(block) = item.work else {
+                panic!("a block goes first");
+            };
+            slots.push(block.message.slot);
+        }
+        assert_eq!(slots.last(), Some(&10));
+        check("a", 9).expect("the share is back");
+    }
 
     /// The slots count from genesis, in milliseconds. A genesis 5 s after a multiple of the slot
     /// length moves each slot start by 5 s.

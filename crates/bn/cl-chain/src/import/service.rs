@@ -567,7 +567,9 @@ async fn core_answer(
 ) -> Result<(), Failure> {
     let mut needs = None;
     let (code, why) = match answer {
-        Err(SubmitError::Full) => (ErrorCode::Overloaded, SubmitError::Full.to_string()),
+        Err(why @ (SubmitError::Full | SubmitError::PeerShare)) => {
+            (ErrorCode::Overloaded, why.to_string())
+        }
         Err(SubmitError::Stopped) => (
             ErrorCode::ResourceUnavailable,
             SubmitError::Stopped.to_string(),
