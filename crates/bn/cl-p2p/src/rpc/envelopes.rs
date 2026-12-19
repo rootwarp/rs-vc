@@ -17,8 +17,8 @@
 //! other answer is open. Two such answers do not fit together: the second one is refused.
 //!
 //! A chunk that does not fit is our limit and no fault of the peer. The answer then ends before that
-//! chunk, with the envelopes that came ([`FetchedEnvelopes::cut`]). If none came it is an error, and
-//! the caller asks again later.
+//! chunk, with the envelopes that came ([`AnswerEnd::NoRoom`]). If none came it is an error, and the
+//! caller asks again later.
 //!
 //! The share is the SSZ and one more copy of it: the compressed chunk while it is read, and the gRPC
 //! frame while it is sent. There is no decoded envelope here, which could take 21 times the SSZ:
@@ -26,14 +26,26 @@
 //! them. The read of an envelope of 10 MiB peaks at 21.8 MiB, its share and the frame buffers of
 //! snappy. Two answers of 7 MiB at once peak at 23.1 MiB (measured, `tests/envelope_memory.rs`).
 //!
+//! # Time
+//!
+//! The first byte has [`Deadlines::ttfb`]. A chunk has [`Deadlines::per_chunk`], and more time as its
+//! bytes come: one second for each [`MIN_CHUNK_RATE`]. So an envelope of any size comes from a peer
+//! that sends that fast, and a peer that sends nothing has no more time for a large length prefix.
+//! [`Deadlines::total`] ends the answer when an envelope came. No exchange takes longer than
+//! [`ENVELOPE_REQUEST_TIME`].
+//!
 //! # Faults
 //!
 //! A root that was not asked, a repeated root, a context that is not the digest of the envelope
-//! slot's epoch, and a known digest that is not Gloas are faults of the peer.
+//! slot's epoch, and a known digest that is not Gloas are faults of the peer. A stream that ends
+//! inside a chunk is not: the peer left, or it ended an exchange that was too slow for it.
+//!
+//! A fault, a deadline or a stream that fails ends the answer. The envelopes before it are kept, and
+//! [`FetchedEnvelopes::end`] says why there are no more. It is an error only if none came.
 
 use super::codec::{Deadline, Deadlines, ReadError};
 use super::outbound::OutboundError;
-use super::{MAX_CONCURRENT_REQUESTS, REQUEST_TIMEOUT};
+use super::{MAX_CONCURRENT_REQUESTS, PER_CHUNK_TIMEOUT, TTFB_TIMEOUT};
 use consensus_types::caps::{self, ObjectKind};
 use consensus_types::envelope::EnvelopeKey;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
@@ -52,12 +64,12 @@ use p2p_wire::rpc::messages::{
 use p2p_wire::rpc::protocols::{Request, ResultCode, MAX_REQUEST_PAYLOADS};
 use ssz::Decode as _;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::io;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 /// Open envelope answers, over every peer.
 pub const MAX_ENVELOPE_REQUESTS: usize = 2;
@@ -74,6 +86,22 @@ pub const fn envelope_share(ssz_len: usize) -> usize {
 }
 
 const _: () = assert!(envelope_share(caps::MAX_PAYLOAD_SIZE) <= MAX_ENVELOPE_BYTES);
+
+/// The bytes a second that a peer must send of a chunk once [`Deadlines::per_chunk`] is over
+/// \[est\]: 512 KiB, or 4 Mbit. The spec has no limit for the time of an answer.
+pub const MIN_CHUNK_RATE: usize = 512 << 10;
+
+/// The time of one exchange, above each deadline of the codec. An envelope of `MAX_PAYLOAD_SIZE`
+/// that comes at [`MIN_CHUNK_RATE`] takes 34 s with the first byte.
+pub const ENVELOPE_REQUEST_TIME: Duration = Duration::from_secs(40);
+
+const _: () = assert!(
+    TTFB_TIMEOUT.as_secs()
+        + PER_CHUNK_TIMEOUT.as_secs()
+        + (max_compressed_len(caps::MAX_PAYLOAD_SIZE) / MIN_CHUNK_RATE) as u64
+        + 1
+        < ENVELOPE_REQUEST_TIME.as_secs()
+);
 
 /// The outbound protocol id. Not one of `Protocol::ALL`, which stays the nine served ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,10 +131,26 @@ pub struct FetchedEnvelope {
 pub struct FetchedEnvelopes {
     /// The envelopes, in the order of the peer.
     pub envelopes: Vec<FetchedEnvelope>,
-    /// The peer had one more, and it did not fit in what was left of [`MAX_ENVELOPE_BYTES`].
-    pub cut: bool,
+    /// Why there are no more.
+    pub end: AnswerEnd,
     /// Their part of [`MAX_ENVELOPE_BYTES`]. Keep it as long as the envelopes.
     pub bytes: Option<EnvelopeBytes>,
+}
+
+/// Why an answer has no more envelopes.
+#[derive(Debug, Default)]
+pub enum AnswerEnd {
+    /// The stream ended or failed.
+    #[default]
+    Closed,
+    /// The peer sent an error chunk with this code.
+    Refused(ResultCode),
+    /// The next one did not fit in what was left of [`MAX_ENVELOPE_BYTES`].
+    NoRoom,
+    /// The time was over.
+    Late(Deadline),
+    /// The peer broke a rule after these envelopes.
+    Fault(ReadError),
 }
 
 /// A part of [`MAX_ENVELOPE_BYTES`], given back when it is dropped.
@@ -190,7 +234,6 @@ pub struct EnvelopeCodec<E: EthSpec> {
     contexts: Arc<ContextTable>,
     deadlines: Deadlines,
     bytes: Arc<Semaphore>,
-    expected: Option<usize>,
     /// Each root written, and whether a chunk for it has come.
     asked: Option<HashMap<Root, bool>>,
     _spec: PhantomData<fn() -> E>,
@@ -204,14 +247,13 @@ impl<E: EthSpec> EnvelopeCodec<E> {
             contexts,
             deadlines,
             bytes: Arc::new(Semaphore::new(MAX_ENVELOPE_BYTES)),
-            expected: None,
             asked: None,
             _spec: PhantomData,
         }
     }
 }
 
-/// An outbound-only behaviour: two streams per connection, 10 s for the exchange.
+/// An outbound-only behaviour: two streams per connection, [`ENVELOPE_REQUEST_TIME`] for the exchange.
 #[must_use]
 pub fn behaviour<E: EthSpec>(
     contexts: Arc<ContextTable>,
@@ -221,47 +263,71 @@ pub fn behaviour<E: EthSpec>(
         EnvelopeCodec::new(contexts, deadlines),
         [(EnvelopeProtocol, ProtocolSupport::Outbound)],
         request_response::Config::default()
-            .with_request_timeout(REQUEST_TIMEOUT)
+            .with_request_timeout(ENVELOPE_REQUEST_TIME)
             .with_max_concurrent_streams(MAX_CONCURRENT_REQUESTS),
     )
 }
 
-async fn within<F, T>(limit: Duration, which: Deadline, fut: F) -> Result<T, ReadError>
-where
-    F: Future<Output = Result<T, ReadError>>,
-{
-    match tokio::time::timeout(limit, fut).await {
-        Ok(result) => result,
-        Err(_) => Err(ReadError::Deadline(which)),
-    }
+/// The time of one chunk (see the module docs).
+struct Pace {
+    start: Instant,
+    per_chunk: Duration,
+    came: usize,
 }
 
-/// Grows `buf` by `n` bytes, and never past twice its capacity up to `max_len`.
-async fn read_more<T: AsyncRead + Unpin>(
-    io: &mut T,
-    buf: &mut Vec<u8>,
-    n: usize,
-    max_len: usize,
-) -> Result<(), ReadError> {
-    let start = buf.len();
-    let end = start + n;
-    if end > buf.capacity() {
-        let target = buf
-            .capacity()
-            .saturating_mul(2)
-            .clamp(end, max_len.max(end));
-        buf.reserve_exact(target - start);
-    }
-    buf.resize(end, 0);
-    let mut filled = start;
-    while filled < buf.len() {
-        match io.read(&mut buf[filled..]).await.map_err(ReadError::Io)? {
-            0 => return Err(CodecError::Truncated.into()),
-            got => filled += got,
+impl Pace {
+    fn new(per_chunk: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            per_chunk,
+            came: 0,
         }
-        tokio::task::consume_budget().await;
     }
-    Ok(())
+
+    async fn read<T: AsyncRead + Unpin>(
+        &mut self,
+        io: &mut T,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
+        let sending = Duration::from_secs_f64(self.came as f64 / MIN_CHUNK_RATE as f64);
+        let until = self.start + self.per_chunk + sending;
+        let got = tokio::time::timeout_at(until, io.read(buf))
+            .await
+            .map_err(|_| ReadError::Deadline(Deadline::PerChunk))?
+            .map_err(ReadError::Io)?;
+        self.came += got;
+        Ok(got)
+    }
+
+    /// Reads `n` more bytes to the end of `buf`, which grows to no more than twice its capacity, up
+    /// to `max_len`.
+    async fn read_more<T: AsyncRead + Unpin>(
+        &mut self,
+        io: &mut T,
+        buf: &mut Vec<u8>,
+        n: usize,
+        max_len: usize,
+    ) -> Result<(), ReadError> {
+        let start = buf.len();
+        let end = start + n;
+        if end > buf.capacity() {
+            let target = buf
+                .capacity()
+                .saturating_mul(2)
+                .clamp(end, max_len.max(end));
+            buf.reserve_exact(target - start);
+        }
+        buf.resize(end, 0);
+        let mut filled = start;
+        while filled < buf.len() {
+            match self.read(io, &mut buf[filled..]).await? {
+                0 => return Err(ReadError::Io(io::ErrorKind::UnexpectedEof.into())),
+                got => filled += got,
+            }
+            tokio::task::consume_budget().await;
+        }
+        Ok(())
+    }
 }
 
 /// Takes the share of an envelope of `declared` SSZ bytes from `pool`. Never waits.
@@ -278,20 +344,27 @@ fn take_share(pool: &Arc<Semaphore>, declared: usize) -> Result<EnvelopeBytes, R
 
 enum One {
     Success(FetchedEnvelope, EnvelopeBytes),
-    Error,
+    Error(ResultCode),
+}
+
+/// The largest SSZ of one envelope.
+fn max_ssz<E: EthSpec>() -> usize {
+    caps::max_size::<E>(ObjectKind::SignedExecutionPayloadEnvelope, ForkName::Gloas)
+        .expect("a gloas envelope has an SSZ bound")
 }
 
 /// One chunk. `Ok(None)` is a clean end before any byte of it.
 async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     io: &mut T,
     contexts: &ContextTable,
-    max_ssz: usize,
+    per_chunk: Duration,
     pool: &Arc<Semaphore>,
     asked: &mut HashMap<Root, bool>,
 ) -> Result<Option<One>, ReadError> {
+    let mut pace = Pace::new(per_chunk);
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1];
-    match io.read(&mut tmp).await.map_err(ReadError::Io)? {
+    match pace.read(io, &mut tmp).await? {
         0 => return Ok(None),
         n => buf.extend_from_slice(&tmp[..n]),
     }
@@ -300,14 +373,14 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
         let need = 1 + CONTEXT_BYTES_LEN;
         if buf.len() < need {
             let missing = need - buf.len();
-            read_more(io, &mut buf, missing, need).await?;
+            pace.read_more(io, &mut buf, missing, need).await?;
         }
         let raw: ForkDigest = buf[1..need].try_into().expect("4 context bytes");
         let fork = contexts.fork(&raw).ok_or(CodecError::UnknownContext(raw))?;
         if fork != ForkName::Gloas {
             return Err(ReadError::EnvelopeNotGloas);
         }
-        (need, true, raw, ChunkScanner::new(max_ssz))
+        (need, true, raw, ChunkScanner::new(max_ssz::<E>()))
     } else {
         (1, false, [0; 4], ChunkScanner::new(MAX_ERROR_MESSAGE_LEN))
     };
@@ -324,21 +397,22 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
         match scan {
             Scan::Complete { len } => break len,
             Scan::Incomplete { need, max_len } => {
-                read_more(io, &mut buf, need, head.saturating_add(max_len)).await?;
+                pace.read_more(io, &mut buf, need, head.saturating_add(max_len))
+                    .await?;
             }
         }
     };
     let ssz = decode_chunk(
         &buf[head..head + len],
         if success {
-            max_ssz
+            max_ssz::<E>()
         } else {
             MAX_ERROR_MESSAGE_LEN
         },
     )?;
     let Some(share) = share else {
         let _: ErrorMessage = ErrorMessage::from_ssz_bytes(&ssz).map_err(CodecError::from)?;
-        return Ok(Some(One::Error));
+        return Ok(Some(One::Error(code)));
     };
     let EnvelopeKey {
         beacon_block_root: root,
@@ -364,50 +438,44 @@ async fn read_one<E: EthSpec, T: AsyncRead + Unpin>(
     Ok(Some(One::Success(envelope, share)))
 }
 
-async fn at_end<T: AsyncRead + Unpin>(io: &mut T) -> Result<bool, ReadError> {
-    let mut probe = [0u8; 1];
-    Ok(io.read(&mut probe).await.map_err(ReadError::Io)? == 0)
-}
-
+/// Reads the chunks of an answer into `out`. After the first envelope, `until` is the end of it.
 async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
     io: &mut T,
     contexts: &ContextTable,
-    expected: usize,
     per_chunk: Duration,
-    max_ssz: usize,
+    until: Instant,
     pool: &Arc<Semaphore>,
     asked: &mut HashMap<Root, bool>,
-) -> Result<FetchedEnvelopes, ReadError> {
-    let mut out = FetchedEnvelopes::default();
+    out: &mut FetchedEnvelopes,
+) -> Result<AnswerEnd, ReadError> {
+    let max = asked.len();
     loop {
-        if out.envelopes.len() == expected {
-            let ended = within(per_chunk, Deadline::PerChunk, at_end(io)).await?;
-            if !ended {
-                return Err(ReadError::TooManyChunks {
-                    max: expected as u64,
-                });
+        let full = out.envelopes.len() == max;
+        let read = async {
+            if full {
+                return match Pace::new(per_chunk).read(io, &mut [0]).await? {
+                    0 => Ok(None),
+                    _ => Err(ReadError::TooManyChunks { max: max as u64 }),
+                };
             }
-            break;
-        }
-        let chunk = within(per_chunk, Deadline::PerChunk, async {
-            read_one::<E, _>(io, contexts, max_ssz, pool, asked).await
-        })
-        .await;
-        match chunk {
-            Err(ReadError::EnvelopeShare { .. }) if !out.envelopes.is_empty() => {
-                out.cut = true;
-                break;
-            }
-            Err(e) => return Err(e),
-            Ok(None) => break,
-            Ok(Some(One::Error)) => {
-                let ended = within(per_chunk, Deadline::PerChunk, at_end(io)).await?;
-                if !ended {
-                    return Err(ReadError::DataAfterError);
+            read_one::<E, _>(io, contexts, per_chunk, pool, asked).await
+        };
+        let one = if out.envelopes.is_empty() {
+            read.await?
+        } else {
+            tokio::time::timeout_at(until, read)
+                .await
+                .map_err(|_| ReadError::Deadline(Deadline::Total))??
+        };
+        match one {
+            None => return Ok(AnswerEnd::Closed),
+            Some(One::Error(code)) => {
+                return match Pace::new(per_chunk).read(io, &mut [0]).await? {
+                    0 => Ok(AnswerEnd::Refused(code)),
+                    _ => Err(ReadError::DataAfterError),
                 }
-                break;
             }
-            Ok(Some(One::Success(envelope, share))) => {
+            Some(One::Success(envelope, share)) => {
                 out.envelopes.push(envelope);
                 match &mut out.bytes {
                     Some(bytes) => bytes.merge(share),
@@ -416,6 +484,21 @@ async fn read_chunks<E: EthSpec, T: AsyncRead + Unpin>(
             }
         }
     }
+}
+
+/// The answer whose read ended with `read`: `out`, or the error if no envelope came.
+fn finish(
+    read: Result<AnswerEnd, ReadError>,
+    mut out: FetchedEnvelopes,
+) -> Result<FetchedEnvelopes, ReadError> {
+    out.end = match read {
+        Ok(end) => end,
+        Err(error) if out.envelopes.is_empty() => return Err(error),
+        Err(ReadError::EnvelopeShare { .. }) => AnswerEnd::NoRoom,
+        Err(ReadError::Deadline(which)) => AnswerEnd::Late(which),
+        Err(ReadError::Io(_)) => AnswerEnd::Closed,
+        Err(error) => AnswerEnd::Fault(error),
+    };
     Ok(out)
 }
 
@@ -442,44 +525,34 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let expected = self
-            .expected
-            .take()
-            .ok_or_else(|| io::Error::other("read_response before write_request"))?;
         let mut asked = self
             .asked
             .take()
             .ok_or_else(|| io::Error::other("read_response before write_request"))?;
-        let max_ssz =
-            caps::max_size::<E>(ObjectKind::SignedExecutionPayloadEnvelope, ForkName::Gloas)
-                .expect("a gloas envelope has an SSZ bound");
         let deadlines = self.deadlines;
         let contexts = Arc::clone(&self.contexts);
         let pool = Arc::clone(&self.bytes);
-        let exchange = async {
-            let mut first = [0u8; 1];
-            let n = within(deadlines.ttfb, Deadline::Ttfb, async {
-                io.read(&mut first).await.map_err(ReadError::Io)
-            })
-            .await?;
-            if n == 0 {
-                return Ok(FetchedEnvelopes::default());
-            }
-            let mut stream = (&first[..n]).chain(&mut *io);
-            read_chunks::<E, _>(
-                &mut stream,
-                &contexts,
-                expected,
-                deadlines.per_chunk,
-                max_ssz,
-                &pool,
-                &mut asked,
-            )
+        let until = Instant::now() + deadlines.total;
+        let mut first = [0u8; 1];
+        let n = tokio::time::timeout(deadlines.ttfb, io.read(&mut first))
             .await
-        };
-        within(deadlines.total, Deadline::Total, exchange)
-            .await
-            .map_err(io::Error::from)
+            .map_err(|_| io::Error::from(ReadError::Deadline(Deadline::Ttfb)))??;
+        let mut out = FetchedEnvelopes::default();
+        if n == 0 {
+            return Ok(out);
+        }
+        let mut stream = (&first[..n]).chain(&mut *io);
+        let read = read_chunks::<E, _>(
+            &mut stream,
+            &contexts,
+            deadlines.per_chunk,
+            until,
+            &pool,
+            &mut asked,
+            &mut out,
+        )
+        .await;
+        finish(read, out).map_err(io::Error::from)
     }
 
     async fn write_request<T>(
@@ -503,7 +576,6 @@ impl<E: EthSpec> request_response::Codec for EnvelopeCodec<E> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         io.write_all(&bytes).await?;
         io.flush().await?;
-        self.expected = Some(n);
         self.asked = Some(asked);
         Ok(())
     }
@@ -652,13 +724,12 @@ mod tests {
         let answer = read_within(free - 1, roots.clone(), wire.clone())
             .await
             .expect("what came is kept");
-        assert!(answer.cut);
+        assert!(matches!(answer.end, AnswerEnd::NoRoom), "{answer:?}");
         assert_eq!(answer.envelopes.len(), 1);
         assert_eq!(answer.envelopes[0].ssz, ssz);
-        // With one byte more the body is read, and it is missing.
-        assert!(peer_fault(
-            read_within(free, roots, wire).await.unwrap_err()
-        ));
+        // With one byte more the body is read, and the stream ends before it.
+        let answer = read_within(free, roots, wire).await.unwrap();
+        assert!(matches!(answer.end, AnswerEnd::Closed), "{:?}", answer.end);
     }
 
     /// The first chunk does not fit: our limit, and no fault of the peer.
@@ -710,10 +781,18 @@ mod tests {
     async fn a_repeated_envelope_is_a_peer_fault() {
         let root = Root::repeat_byte(5);
         let one = chunk(GLOAS_DIGEST, &signed(root, gloas_slot()));
-        let err = read(vec![root, root], [one.clone(), one].concat())
+        let roots = vec![root, Root::repeat_byte(6)];
+        let answer = read(roots, [one.clone(), one].concat())
             .await
-            .expect_err("the second copy is refused");
-        assert!(peer_fault(err), "a repeated envelope is a peer fault");
+            .expect("the first copy is good");
+        assert_eq!(answer.envelopes.len(), 1);
+        let AnswerEnd::Fault(error) = answer.end else {
+            panic!("{answer:?}");
+        };
+        assert!(
+            peer_fault(error.into()),
+            "a repeated envelope is a peer fault"
+        );
     }
 
     /// A root that was not in the request ends the answer and is the peer's fault.
@@ -724,5 +803,163 @@ mod tests {
             .await
             .expect_err("an unrequested root is refused");
         assert!(peer_fault(err), "an unrequested envelope is a peer fault");
+    }
+
+    /// Reads the answer to `roots` from a peer that sends each piece after its delay. After the last
+    /// one the stream stays open.
+    async fn read_slowly(
+        roots: Vec<Root>,
+        pieces: Vec<(Duration, Vec<u8>)>,
+    ) -> io::Result<FetchedEnvelopes> {
+        use futures::{stream, StreamExt as _, TryStreamExt as _};
+        let sent = stream::iter(pieces).then(|(delay, piece)| async move {
+            tokio::time::sleep(delay).await;
+            Ok::<_, io::Error>(piece)
+        });
+        let mut io = Box::pin(sent.chain(stream::pending())).into_async_read();
+        let mut codec = EnvelopeCodec::<E>::new(contexts(), Deadlines::default());
+        let request = BlocksByRootV2Request(roots.try_into().unwrap());
+        codec
+            .write_request(&EnvelopeProtocol, &mut Cursor::new(Vec::new()), request)
+            .await
+            .unwrap();
+        codec.read_response(&EnvelopeProtocol, &mut io).await
+    }
+
+    fn small(root: Root) -> Vec<u8> {
+        chunk(GLOAS_DIGEST, &signed(root, gloas_slot()))
+    }
+
+    /// A chunk of `len` bytes of SSZ or a few more that snappy does not make smaller.
+    fn incompressible(root: Root, len: usize) -> Vec<u8> {
+        let mut envelope =
+            SignedExecutionPayloadEnvelope::<E>::from_ssz_bytes(&signed(root, gloas_slot()))
+                .unwrap();
+        let mut word = 1u64;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
+            word as u8
+        })
+        .take(len)
+        .collect();
+        envelope.message.payload.transactions = vec![noise.try_into().unwrap()].try_into().unwrap();
+        chunk(GLOAS_DIGEST, &envelope.as_ssz_bytes())
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// The peer stops after the first envelope, or it is slow. What came in the time is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_keeps_the_envelopes_that_came() {
+        let roots: Vec<Root> = (1..=5).map(Root::repeat_byte).collect();
+        let stops = vec![(SECOND, small(roots[0]))];
+        let answer = read_slowly(roots.clone(), stops).await.expect("one came");
+        assert_eq!(answer.envelopes.len(), 1);
+        assert!(matches!(answer.end, AnswerEnd::Late(Deadline::PerChunk)));
+
+        let slow = roots.iter().map(|root| (3 * SECOND, small(*root)));
+        let answer = read_slowly(roots.clone(), slow.collect())
+            .await
+            .expect("three came in 10 s");
+        assert_eq!(answer.envelopes.len(), 3);
+        assert!(matches!(answer.end, AnswerEnd::Late(Deadline::Total)));
+    }
+
+    /// Each root has its envelope, and the peer does not close the stream.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_with_each_envelope_does_not_need_the_end_of_the_stream() {
+        let root = Root::repeat_byte(1);
+        let answer = read_slowly(vec![root], vec![(SECOND, small(root))])
+            .await
+            .expect("it came");
+        assert_eq!(answer.envelopes.len(), 1);
+    }
+
+    /// 8 MiB at 640 KiB a second take more than the time of the whole answer. The bytes come fast
+    /// enough, so the envelope is read to its end. At a quarter of that rate it is not, and a peer
+    /// that sends nothing after the length has only the first seconds.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_of_a_chunk_follows_its_bytes() {
+        let root = Root::repeat_byte(1);
+        let wire = incompressible(root, 8 << 20);
+        let at = |delay: Duration| -> Vec<_> {
+            let pieces = wire.chunks(64 << 10);
+            pieces.map(|piece| (delay, piece.to_vec())).collect()
+        };
+        let answer = read_slowly(vec![root], at(SECOND / 10))
+            .await
+            .expect("640 KiB a second is fast enough");
+        assert_eq!(answer.envelopes.len(), 1);
+
+        let start = tokio::time::Instant::now();
+        assert!(read_slowly(vec![root], at(SECOND / 2)).await.is_err());
+        assert!(start.elapsed() < 10 * SECOND, "{:?}", start.elapsed());
+
+        let start = tokio::time::Instant::now();
+        let silent = vec![(SECOND, declared(GLOAS_DIGEST, 8 << 20))];
+        assert!(read_slowly(vec![root], silent).await.is_err());
+        assert!(start.elapsed() <= 7 * SECOND, "{:?}", start.elapsed());
+    }
+
+    /// The stream ends inside a chunk: the peer left, or it ended an exchange that took too long. That
+    /// is no proof of a fault, at no place of the chunk.
+    #[tokio::test]
+    async fn a_stream_that_ends_inside_a_chunk_is_no_fault() {
+        let roots = vec![Root::repeat_byte(1), Root::repeat_byte(2)];
+        let (first, next) = (small(roots[0]), small(roots[1]));
+        for cut in 1..next.len() {
+            let cut = &next[..cut];
+            let answer = read(roots.clone(), [&first, cut].concat())
+                .await
+                .expect("the first one is good");
+            assert_eq!(answer.envelopes.len(), 1);
+            assert!(matches!(answer.end, AnswerEnd::Closed), "{:?}", answer.end);
+
+            let err = read(roots.clone(), cut.to_vec()).await.unwrap_err();
+            let failure = outbound_failure(OutboundFailure::Io(err));
+            assert!(!failure.is_peer_fault(), "{failure}");
+        }
+    }
+
+    /// An error chunk ends the answer, and its code is known.
+    #[tokio::test]
+    async fn an_error_chunk_gives_its_code() {
+        let roots = vec![Root::repeat_byte(1), Root::repeat_byte(2)];
+        let refused =
+            p2p_wire::rpc::codec::encode_error_chunk(ResultCode::ResourceUnavailable, b"later")
+                .unwrap();
+        for (wire, came) in [
+            (refused.clone(), 0),
+            ([small(roots[0]), refused.clone()].concat(), 1),
+        ] {
+            let answer = read(roots.clone(), wire).await.unwrap();
+            assert_eq!(answer.envelopes.len(), came);
+            let AnswerEnd::Refused(code) = answer.end else {
+                panic!("{answer:?}");
+            };
+            assert_eq!(code, ResultCode::ResourceUnavailable);
+        }
+    }
+
+    /// A chunk that breaks a rule ends the answer. The envelopes before it are kept.
+    #[tokio::test]
+    async fn a_fault_keeps_the_envelopes_before_it() {
+        let root = Root::repeat_byte(1);
+        let roots = vec![root, Root::repeat_byte(2)];
+        for bad in [
+            small(Root::repeat_byte(9)),
+            small(root),
+            chunk(FULU_DIGEST, &signed(roots[1], 1)),
+            vec![9],
+        ] {
+            let answer = read(roots.clone(), [small(root), bad].concat())
+                .await
+                .expect("the first one is good");
+            assert_eq!(answer.envelopes.len(), 1);
+            assert_eq!(answer.envelopes[0].root, root);
+            assert!(matches!(answer.end, AnswerEnd::Fault(_)), "{answer:?}");
+        }
     }
 }

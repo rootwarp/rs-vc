@@ -273,6 +273,19 @@ message RequestPayloadEnvelopesByRootResponse {
   }
 }
 
+// One envelope, or why there are no more. p2p checks the SSZ, the root and the context of each
+// envelope, and no signature. The envelopes that came are given, whatever ended the answer.
+//
+// If not each asked envelope came, or a chunk after them broke a rule, the last item is an error,
+// with the peer if one was asked. Its detail starts with `C of N envelopes came` if C is not 0:
+// - ERROR_CODE_RESOURCE_UNAVAILABLE: the peer did not send them, it left, the exchange failed, or
+//   the next envelope did not fit our share. This proves nothing against the peer. Without a peer:
+//   no connected peer can be asked. After an error chunk of the peer the detail ends with
+//   `the peer sent error R`, and R is its result code.
+// - ERROR_CODE_DEADLINE_EXCEEDED: the time was over. timeout_ms is at most 40 s, which 0 means too.
+//   p2p ends a slow answer before that. A shorter timeout_ms can lose the envelopes that came.
+// - ERROR_CODE_INVALID: the next chunk broke a rule that p2p checks.
+// - ERROR_CODE_OVERLOADED: p2p has too many open envelope requests. No peer was asked.
 message RequestPayloadEnvelopesByRootResponseBody {
   ResponseChunk item = 1;
 }

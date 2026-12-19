@@ -300,8 +300,8 @@ use super::columns::{
     ColumnSource, Requested,
 };
 use super::envelopes::{
-    behaviour as envelope_behaviour, EnvelopeNotAsked, EnvelopePool, EnvelopesAsk, EnvelopesAsked,
-    FetchedEnvelopes, OpenEnvelopes,
+    behaviour as envelope_behaviour, AnswerEnd, EnvelopeNotAsked, EnvelopePool, EnvelopesAsk,
+    EnvelopesAsked, FetchedEnvelopes, OpenEnvelopes,
 };
 use super::limits::{
     shared_limiter, Admit, AnswerPermit, BookedChunks, ChunkPacer, ColumnPlaces, OutboundSemaphore,
@@ -1014,7 +1014,8 @@ struct PeerState<E: EthSpec> {
     columns_asked: u64,
     /// How many block-by-root requests of ours it got.
     blocks_asked: u64,
-    /// How many envelope-by-root requests of ours it got.
+    /// How many envelope-by-root requests of ours it got, from the lowest count of the others when
+    /// it connected.
     envelopes_asked: u64,
     /// Whether our GetMetaData request is open (in flight or waiting for a slot).
     metadata_open: bool,
@@ -1969,7 +1970,8 @@ impl<E: EthSpec> Control<E> {
         })
     }
 
-    /// Asks one peer for the envelopes of `ask`.
+    /// Asks one peer for the envelopes of `ask`: the one with the fewest open requests, and of those
+    /// the one that was asked least often.
     ///
     /// At most [`MAX_CONCURRENT_REQUESTS`] of these are open to one peer, and at most
     /// [`MAX_ENVELOPE_REQUESTS`](super::envelopes::MAX_ENVELOPE_REQUESTS) over every peer. Past
@@ -1990,26 +1992,19 @@ impl<E: EthSpec> Control<E> {
             return Err(EnvelopeNotAsked::NoPeer);
         }
         let request = blocks_request_of(&roots).ok_or(EnvelopeNotAsked::Overloaded)?;
-        let mut best: Option<(PeerId, u64)> = None;
-        for (peer, state) in &self.peers {
+        let can_ask = self.peers.iter().filter_map(|(peer, state)| {
             let named = ask
                 .target
                 .map_or(!ask.exclude.contains(peer), |target| target == *peer);
-            if !named
-                || state.status_valid != Some(true)
-                || state.leaving()
-                || self.envelopes_open(*peer) >= MAX_CONCURRENT_REQUESTS
-            {
-                continue;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|(_, asked)| state.envelopes_asked < *asked)
-            {
-                best = Some((*peer, state.envelopes_asked));
-            }
-        }
-        let (peer, _) = best.ok_or(EnvelopeNotAsked::NoPeer)?;
+            let open = self.envelopes_open(*peer);
+            (named
+                && state.status_valid == Some(true)
+                && !state.leaving()
+                && open < MAX_CONCURRENT_REQUESTS)
+                .then_some(((open, state.envelopes_asked), *peer))
+        });
+        let best = can_ask.min_by_key(|(order, _)| *order);
+        let (_, peer) = best.ok_or(EnvelopeNotAsked::NoPeer)?;
         let place = self
             .envelope_pool
             .reserve()
@@ -2030,6 +2025,17 @@ impl<E: EthSpec> Control<E> {
             answer,
             place,
         })
+    }
+
+    /// The lowest count of envelope requests of the peers that can be asked. A new peer begins there:
+    /// from 0 it would go before each other peer.
+    fn lowest_envelopes_asked(&self) -> u64 {
+        let counts = self
+            .peers
+            .values()
+            .filter(|state| state.status_valid == Some(true) && !state.leaving())
+            .map(|state| state.envelopes_asked);
+        counts.min().unwrap_or(0)
     }
 
     /// Our envelope requests in flight to `peer`.
@@ -3274,7 +3280,14 @@ impl<E: EthSpec> Control<E> {
                         ..
                     },
                 ..
-            } => self.envelopes_done(request_id, Ok(response)),
+            } => {
+                match &response.end {
+                    AnswerEnd::Late(which) => self.metrics.timed_out(*which),
+                    AnswerEnd::Fault(_) => self.metrics.invalid_data(Direction::Outbound),
+                    AnswerEnd::Closed | AnswerEnd::Refused(_) | AnswerEnd::NoRoom => {}
+                }
+                self.envelopes_done(request_id, Ok(response));
+            }
             Event::OutboundFailure {
                 request_id, error, ..
             } => {
@@ -3449,6 +3462,7 @@ impl<E: EthSpec> NetworkBehaviour for Control<E> {
         match event {
             FromSwarm::ConnectionEstablished(c) if c.other_established == 0 => {
                 let direction = Direction::of(c.endpoint.is_dialer());
+                let envelopes_asked = self.lowest_envelopes_asked();
                 self.peers.insert(
                     c.peer_id,
                     PeerState {
@@ -3466,7 +3480,7 @@ impl<E: EthSpec> NetworkBehaviour for Control<E> {
                         custody: None,
                         columns_asked: 0,
                         blocks_asked: 0,
-                        envelopes_asked: 0,
+                        envelopes_asked,
                         metadata_open: false,
                         metadata_announced: None,
                         goodbye_sent: false,
@@ -4107,6 +4121,45 @@ mod tests {
         assert_eq!(still, EnvelopeNotAsked::Overloaded);
         drop(first);
         assert!(control.ask_envelopes(&ask(peers[2])).is_ok());
+    }
+
+    /// The peer that was asked least often goes first. A new peer begins at the lowest count of those
+    /// that can be asked, so a new connection does not put a peer before all the others.
+    #[test]
+    fn a_new_peer_does_not_go_before_each_other_peer() {
+        let (mut control, _, peers) =
+            control_with(crate::testkit::control_config(Some(testkit::status())), 3);
+        // The third one has no judged Status, so it is not asked and does not count.
+        for (peer, asked) in peers[..2].iter().zip([7, 5]) {
+            control.judge(*peer, testkit::status(), StatusVia::Response);
+            control.peers.get_mut(peer).unwrap().envelopes_asked = asked;
+        }
+        let new = PeerId::random();
+        connection(&mut control, new, 3, true);
+        assert_eq!(control.peers[&new].envelopes_asked, 5);
+    }
+
+    /// While a request is open, the next one goes to a peer with none, also if that one was asked more
+    /// often. With no other peer it goes to the same one.
+    #[test]
+    fn a_second_envelope_request_goes_to_another_peer() {
+        let (mut control, _, peers) =
+            control_with(crate::testkit::control_config(Some(testkit::status())), 2);
+        control.judge(peers[0], testkit::status(), StatusVia::Response);
+        let ask = EnvelopesAsk {
+            roots: vec![consensus_types::primitives::Root::repeat_byte(1)],
+            ..Default::default()
+        };
+        let first = control.ask_envelopes(&ask).unwrap();
+        let second = control.ask_envelopes(&ask).unwrap();
+        assert_eq!((first.peer, second.peer), (peers[0], peers[0]));
+        drop(second);
+        let last = control.envelopes_in_flight.keys().max().copied().unwrap();
+        control.envelopes_done(last, Ok(FetchedEnvelopes::default()));
+
+        control.judge(peers[1], testkit::status(), StatusVia::Response);
+        control.peers.get_mut(&peers[1]).unwrap().envelopes_asked = 9;
+        assert_eq!(control.ask_envelopes(&ask).unwrap().peer, peers[1]);
     }
 
     #[test]

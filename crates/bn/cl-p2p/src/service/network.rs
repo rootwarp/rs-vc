@@ -27,7 +27,8 @@ use crate::rpc::by_root::{
 };
 use crate::rpc::codec::ReadError;
 use crate::rpc::envelopes::{
-    EnvelopeBytes, EnvelopeNotAsked, EnvelopePlace, EnvelopesAsk, EnvelopesAsked, FetchedEnvelopes,
+    AnswerEnd, EnvelopeBytes, EnvelopeNotAsked, EnvelopePlace, EnvelopesAsk, EnvelopesAsked,
+    FetchedEnvelopes, ENVELOPE_REQUEST_TIME,
 };
 use crate::rpc::inbound::Control;
 use crate::rpc::inbound::{ListedPeer, PeerReport, ReportMiss, DISCONNECT_DELTA, PENALTY_DELTA};
@@ -530,9 +531,10 @@ impl<E: EthSpec> NetworkServer<E> {
     /// The envelopes of the answer to `ask`, within `wait`, and the bytes to hold with them.
     ///
     /// A peer that sends fewer than it was asked is `C of N envelopes came`. That is not a fault.
-    /// If the next one did not fit our limit, the error says so too.
-    /// A peer that breaks the wire format is `ERROR_CODE_INVALID` and no envelope is returned.
-    /// `peer` stays inside the exchange, so a deadline still reports no peer.
+    /// The envelopes that came are returned, whatever ended the answer, and the error says what it
+    /// was: our memory limit, the time (`ERROR_CODE_DEADLINE_EXCEEDED`), or a chunk that broke a rule
+    /// (`ERROR_CODE_INVALID`). The codec ends an answer within [`ENVELOPE_REQUEST_TIME`], so a
+    /// shorter `wait` can lose the envelopes that came. The error names the peer that was asked.
     async fn envelopes(
         &self,
         ask: EnvelopesAsk,
@@ -552,60 +554,57 @@ impl<E: EthSpec> NetworkServer<E> {
             };
             return (vec![error(None, code, why)], None);
         }
-        // The permit moves out only on success. A deadline drops it with this future, and the
-        // peer stays unnamed: it is not stored outside the exchange.
+        // The answer of a call past its time is given up, and its place with it. The error still
+        // names the peer, so that the caller asks another one.
         let mut place = None;
+        let mut peer = None;
         let exchange = async {
             let asked = match reply.await {
                 Ok(Ok(asked)) => asked,
                 Ok(Err(e @ EnvelopeNotAsked::NoPeer)) => {
-                    return Err((ErrorCode::ResourceUnavailable, e.to_string(), None))
+                    return Err((ErrorCode::ResourceUnavailable, e.to_string()))
                 }
                 Ok(Err(e @ EnvelopeNotAsked::Overloaded)) => {
-                    return Err((ErrorCode::Overloaded, e.to_string(), None))
+                    return Err((ErrorCode::Overloaded, e.to_string()))
                 }
-                Err(_) => return Err((ErrorCode::ResourceUnavailable, "stopping".into(), None)),
+                Err(_) => return Err((ErrorCode::ResourceUnavailable, "stopping".into())),
             };
-            let peer = asked.peer;
+            peer = Some(asked.peer);
             let asked_n = asked.request.0.len();
             place = Some(asked.place);
             let outcome = asked
                 .answer
                 .await
                 .unwrap_or(Err(OutboundError::Disconnected));
-            outcome
-                .map(|fetched| (peer, asked_n, fetched))
-                .map_err(|e| {
-                    let code = if e.is_peer_fault() {
-                        ErrorCode::Invalid
-                    } else {
-                        ErrorCode::ResourceUnavailable
-                    };
-                    (code, e.to_string(), Some(peer))
-                })
+            outcome.map(|fetched| (asked_n, fetched)).map_err(|e| {
+                let code = if e.is_peer_fault() {
+                    ErrorCode::Invalid
+                } else {
+                    ErrorCode::ResourceUnavailable
+                };
+                (code, e.to_string())
+            })
         };
         let fetched = tokio::time::timeout(wait, exchange)
             .await
-            .unwrap_or_else(|_| {
-                Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"), None))
-            });
-        let (peer, asked_n, fetched) = match fetched {
+            .unwrap_or_else(|_| Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"))));
+        let (asked_n, fetched) = match fetched {
             Ok(fetched) => fetched,
-            Err((code, why, peer)) => {
+            Err((code, why)) => {
                 tracing::debug!(?peer, ?code, %why, "no envelopes by root");
                 return (vec![error(peer, code, &why)], None);
             }
         };
         let FetchedEnvelopes {
             envelopes,
-            cut,
+            end,
             bytes,
         } = fetched;
         let came = envelopes.len();
         let mut items: Vec<_> = (1..)
             .zip(envelopes)
             .map(|(seq, envelope)| pb::ResponseChunk {
-                peer: wire_peer(Some(peer)),
+                peer: wire_peer(peer),
                 result: Some(Item::Chunk(Envelope {
                     fork_digest: envelope.context.to_vec(),
                     slot: envelope.slot,
@@ -617,12 +616,29 @@ impl<E: EthSpec> NetworkServer<E> {
                 })),
             })
             .collect();
-        if came < asked_n {
+        if came < asked_n || matches!(end, AnswerEnd::Fault(_)) {
             let mut why = format!("{came} of {asked_n} envelopes came");
-            if cut {
-                why.push_str(", and the next one does not fit a share");
-            }
-            items.push(error(Some(peer), ErrorCode::ResourceUnavailable, &why));
+            let code = match end {
+                AnswerEnd::Closed => ErrorCode::ResourceUnavailable,
+                AnswerEnd::Refused(code) => {
+                    why.push_str(&format!(", and the peer sent error {}", code.as_byte()));
+                    ErrorCode::ResourceUnavailable
+                }
+                AnswerEnd::NoRoom => {
+                    why.push_str(", and the next one does not fit a share");
+                    ErrorCode::ResourceUnavailable
+                }
+                AnswerEnd::Late(_) => {
+                    why.push_str(", and the time is over");
+                    ErrorCode::DeadlineExceeded
+                }
+                AnswerEnd::Fault(e) => {
+                    tracing::debug!(?peer, %e, "an envelope answer broke a rule");
+                    why.push_str(", and the next chunk broke a rule");
+                    ErrorCode::Invalid
+                }
+            };
+            items.push(error(peer, code, &why));
         }
         (items, place.map(|place| (place, bytes)))
     }
@@ -712,14 +728,14 @@ fn error(peer: Option<PeerId>, code: ErrorCode, why: &str) -> pb::ResponseChunk 
 
 /// The peer, the excluded peers and the wait of `target`.
 ///
-/// `timeout_ms` is at most [`REQUEST_TIMEOUT`], which 0 means too. `exclude` is not applied when
-/// a peer is named: [`ColumnsAsk`] and [`BlocksAsk`] ignore it then.
+/// `timeout_ms` is at most `most`, which 0 means too. `exclude` is not applied when a peer is named: [`ColumnsAsk`] and [`BlocksAsk`] ignore it then.
 ///
 /// # Errors
 ///
 /// A contract violation: a peer ID that is none, or more excluded peers than [`MAX_EXCLUDED`].
 fn peer_target(
     target: Option<&pb::PeerTarget>,
+    most: Duration,
 ) -> Result<(Option<PeerId>, HashSet<PeerId>, Duration), ContractError> {
     let peer_id = |peer: &common::PeerId| {
         peer.id
@@ -727,12 +743,12 @@ fn peer_target(
             .map_err(|e| ContractError::violation(format!("a peer ID: {e}")))
     };
     let Some(target) = target else {
-        return Ok((None, HashSet::new(), REQUEST_TIMEOUT));
+        return Ok((None, HashSet::new(), most));
     };
     let wait = if target.timeout_ms > 0 {
-        REQUEST_TIMEOUT.min(Duration::from_millis(target.timeout_ms.into()))
+        most.min(Duration::from_millis(target.timeout_ms.into()))
     } else {
-        REQUEST_TIMEOUT
+        most
     };
     if target.exclude.len() > MAX_EXCLUDED {
         let n = target.exclude.len();
@@ -755,7 +771,7 @@ fn peer_target(
 fn parse(
     request: &pb::RequestDataColumnsByRootRequest,
 ) -> Result<(ColumnsAsk, Duration), ContractError> {
-    let (target, exclude, wait) = peer_target(request.target.as_ref())?;
+    let (target, exclude, wait) = peer_target(request.target.as_ref(), REQUEST_TIMEOUT)?;
     let mut ask = ColumnsAsk {
         target,
         exclude,
@@ -791,7 +807,7 @@ fn parse(
 fn parse_blocks(
     request: &pb::RequestBlocksByRootRequest,
 ) -> Result<(BlocksAsk, Duration), ContractError> {
-    let (target, exclude, wait) = peer_target(request.target.as_ref())?;
+    let (target, exclude, wait) = peer_target(request.target.as_ref(), REQUEST_TIMEOUT)?;
     if request.roots.len() as u64 > MAX_REQUEST_BLOCKS_DENEB {
         let n = request.roots.len();
         return Err(ContractError::violation(format!("{n} roots")));
@@ -820,7 +836,7 @@ fn parse_blocks(
 fn parse_envelopes(
     request: &pb::RequestPayloadEnvelopesByRootRequest,
 ) -> Result<(EnvelopesAsk, Duration), ContractError> {
-    let (target, exclude, wait) = peer_target(request.target.as_ref())?;
+    let (target, exclude, wait) = peer_target(request.target.as_ref(), ENVELOPE_REQUEST_TIME)?;
     if request.roots.len() as u64 > MAX_REQUEST_PAYLOADS {
         let n = request.roots.len();
         return Err(ContractError::violation(format!("{n} roots")));
@@ -850,7 +866,7 @@ fn parse_envelopes(
 fn parse_range(
     request: &pb::RequestBlocksByRangeRequest,
 ) -> Result<(RangeAsk, Duration), ContractError> {
-    let (peer, _, wait) = peer_target(request.target.as_ref())?;
+    let (peer, _, wait) = peer_target(request.target.as_ref(), REQUEST_TIMEOUT)?;
     let Some(peer) = peer else {
         return Err(ContractError::violation("a range request names its peer"));
     };

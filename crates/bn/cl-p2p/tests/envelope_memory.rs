@@ -8,7 +8,8 @@
 
 use cl_p2p::rpc::codec::{Deadlines, ReadError};
 use cl_p2p::rpc::envelopes::{
-    envelope_share, EnvelopeCodec, EnvelopeProtocol, FetchedEnvelopes, MAX_ENVELOPE_BYTES,
+    envelope_share, AnswerEnd, EnvelopeCodec, EnvelopeProtocol, FetchedEnvelopes,
+    MAX_ENVELOPE_BYTES,
 };
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::gloas::{
@@ -247,7 +248,7 @@ fn one_envelope_of_max_payload_size_fits_within_its_share() {
         let answer = outcomes.remove(0).expect("one envelope always fits");
         println!("{} bytes of SSZ: peak {peak}", ssz.len());
         assert_eq!(answer.envelopes.len(), 1);
-        assert!(!answer.cut);
+        assert!(matches!(answer.end, AnswerEnd::Closed));
         assert!(answer.envelopes[0].ssz == ssz, "the bytes of the peer");
         assert!(peak <= envelope_share(ssz.len()) + SLACK, "peak {peak}");
     }
@@ -296,7 +297,7 @@ fn an_answer_past_the_pool_keeps_what_came() {
     let (mut outcomes, peak) = measure(&codec(), &roots, vec![chunks]);
     println!("eight of 4 MiB: peak {peak}");
     let answer = outcomes.remove(0).expect("a cut answer is no error");
-    assert!(answer.cut);
+    assert!(matches!(answer.end, AnswerEnd::NoRoom));
     let came: Vec<Root> = answer.envelopes.iter().map(|e| e.root).collect();
     assert_eq!(came, roots[..3]);
     assert!(peak <= MAX_ENVELOPE_BYTES + 2 * SLACK, "peak {peak}");

@@ -266,6 +266,35 @@ async fn an_envelope_of_max_payload_size_comes_by_root() {
     fetches(root, sized(root, MAX_PAYLOAD_SIZE)).await;
 }
 
+/// The second chunk is an envelope that was not asked. The first one is given, and the error names
+/// the fault and the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_keeps_the_envelopes_before_it_and_names_the_peer() {
+    let roots = [1, 2].map(Root::repeat_byte);
+    let good = signed(roots[0]).as_ssz_bytes();
+    let other = signed(Root::repeat_byte(9)).as_ssz_bytes();
+    let peer = peer(vec![(roots[0], good.clone()), (roots[1], other)]).await;
+    let node = Node::with(&peer).await;
+    let mut frames = node.ask(&peer, &roots).await;
+    let mut items = Vec::new();
+    while let Some(accepted) = frames.body().await.expect("a frame") {
+        items.push(accepted.body.item.expect("an item"));
+    }
+    assert_eq!(items.len(), 2);
+    let who = items[0].peer.clone();
+    assert!(who.is_some());
+    assert_eq!(items[1].peer, who);
+    assert!(matches!(&items[0].result, Some(Item::Chunk(chunk)) if chunk.ssz == good));
+    let Some(Item::Error(error)) = &items[1].result else {
+        panic!("{:?}", items[1].result);
+    };
+    assert_eq!(error.code, ErrorCode::Invalid as i32);
+    assert!(
+        error.detail.starts_with("1 of 2 envelopes came"),
+        "{error:?}"
+    );
+}
+
 /// An answer past our memory has the envelopes that came, and an error that names our limit. Its
 /// memory is free again once the caller drops the stream, and not before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
