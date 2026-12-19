@@ -48,6 +48,7 @@ use p2p_wire::rpc::protocols::{
 use pb::network_service_server::{NetworkService, NetworkServiceServer};
 use pb::response_chunk::Result as Item;
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -138,13 +139,50 @@ pub enum OutboundCall<E: EthSpec> {
     Disconnect(DisconnectCall),
 }
 
+/// A peer that a call cut off: its Goodbye is on its way, and the owner must ban it and then
+/// [`Self::settle`] the call.
+#[derive(Debug)]
+pub struct Fault {
+    /// The peer.
+    pub peer: PeerId,
+    /// The address it is connected from.
+    pub ip: Option<IpAddr>,
+    /// Why: [`INVALID_KZG`], or the reason of the report.
+    pub reason: String,
+    done: oneshot::Sender<Result<(), ReportMiss>>,
+}
+
+impl Fault {
+    /// Answers the call with success.
+    pub fn settle(self) {
+        let _ = self.done.send(Ok(()));
+    }
+
+    /// The fault of `peer`, and what ends when it is settled.
+    #[cfg(test)]
+    pub(crate) fn for_test(peer: PeerId) -> (Self, oneshot::Receiver<Result<(), ReportMiss>>) {
+        let (done, reply) = oneshot::channel();
+        let fault = Self {
+            peer,
+            ip: None,
+            reason: INVALID_KZG.to_owned(),
+            done,
+        };
+        (fault, reply)
+    }
+}
+
+/// The reason of a ban for `DISCONNECT_REASON_INVALID_KZG`.
+pub const INVALID_KZG: &str = "invalid_kzg";
+
 /// Asks a peer for `call` on `control`, or applies a report. `gossip` publishes a penalty when
-/// the slot is set. Neither arm waits.
+/// the slot is set. Neither arm waits. A call that cut a peer off is not answered yet: it is the
+/// [`Fault`] returned.
 pub fn answer<E: EthSpec>(
     control: &mut Control<E>,
     gossip: Option<&mut IgnoreAll>,
     call: OutboundCall<E>,
-) {
+) -> Option<Fault> {
     match call {
         OutboundCall::Columns(call) => {
             if !call.asked.is_closed() {
@@ -174,14 +212,32 @@ pub fn answer<E: EthSpec>(
         OutboundCall::Report(call) => {
             if !call.done.is_closed() {
                 let outcome = control.report_peer(gossip, call.peer, call.action, &call.reason);
+                if outcome.is_ok() && call.action == PeerReport::Disconnect {
+                    return Some(Fault {
+                        peer: call.peer,
+                        ip: control.remote_ip(&call.peer),
+                        reason: call.reason,
+                        done: call.done,
+                    });
+                }
                 let _ = call.done.send(outcome);
             }
         }
-        OutboundCall::Disconnect(call) => {
-            let outcome = control.disconnect_invalid_kzg(call.peer);
-            let _ = call.done.send(outcome);
-        }
+        OutboundCall::Disconnect(call) => match control.disconnect_invalid_kzg(call.peer) {
+            Ok(true) => {
+                return Some(Fault {
+                    peer: call.peer,
+                    ip: control.remote_ip(&call.peer),
+                    reason: INVALID_KZG.to_owned(),
+                    done: call.done,
+                })
+            }
+            outcome => {
+                let _ = call.done.send(outcome.map(drop));
+            }
+        },
     }
+    None
 }
 
 /// The service (see the module docs).
@@ -920,7 +976,7 @@ fn range_items(
 
 /// `ReportPeer.reason`, cut at 256 bytes on a char boundary. Logged, never sent to the peer.
 fn short_reason(reason: &str) -> String {
-    const MAX_REASON_BYTES: usize = 256;
+    use crate::peers::bans::MAX_REASON_BYTES;
     if reason.len() <= MAX_REASON_BYTES {
         return reason.to_owned();
     }
@@ -1454,7 +1510,7 @@ mod tests {
         control.testing_connect(peer, Some(wire::status()));
         let drive = tokio::spawn(async move {
             while let Some(call) = calls.recv().await {
-                answer(&mut control, None, call);
+                assert!(answer(&mut control, None, call).is_none());
             }
         });
 
@@ -1525,6 +1581,52 @@ mod tests {
 
         drop(server);
         drive.await.unwrap();
+    }
+
+    /// Only a call that cut a peer off is a fault, with the peer's address and the reason; the call
+    /// is answered when the fault is settled, not before. A penalty, a report of an absent peer
+    /// and a second DisconnectPeer of a resting peer are no fault and are answered at once.
+    #[test]
+    fn only_a_cut_off_peer_is_a_fault() {
+        let mut control = Control::<consensus_types::Minimal>::new(
+            testkit::control_config(Some(wire::status())),
+            RpcMetrics::register(&mut prometheus_client::registry::Registry::default()),
+        );
+        let [one, two, three, absent] = [(); 4].map(|()| PeerId::random());
+        for peer in [one, two, three] {
+            control.testing_connect(peer, Some(wire::status()));
+        }
+        // Who is at fault and why, and the answer that did not wait for the fault to be settled.
+        let mut ask = |peer, action: Option<PeerReport>| {
+            let (done, mut reply) = oneshot::channel();
+            let reason = "wrong_parent".into();
+            let call = match action {
+                None => OutboundCall::Disconnect(DisconnectCall { peer, done }),
+                Some(action) => OutboundCall::Report(ReportCall {
+                    peer,
+                    action,
+                    reason,
+                    done,
+                }),
+            };
+            let fault = answer(&mut control, None, call);
+            let early = reply.try_recv().ok();
+            let why = fault.map(|fault| {
+                let why = (fault.peer, fault.reason.clone());
+                fault.settle();
+                assert_eq!(reply.try_recv(), Ok(Ok(())), "settled");
+                why
+            });
+            (why, early)
+        };
+        let (fatal, kzg) = (Some(PeerReport::Disconnect), None);
+        let refused = |miss| (None, Some(Err(miss)));
+        assert_eq!(ask(one, Some(PeerReport::Penalty)), (None, Some(Ok(()))));
+        assert_eq!(ask(absent, fatal), refused(ReportMiss::Unknown));
+        assert_eq!(ask(one, fatal), (Some((one, "wrong_parent".into())), None));
+        assert_eq!(ask(two, kzg), (Some((two, INVALID_KZG.into())), None));
+        assert_eq!(ask(two, kzg), (None, Some(Ok(()))), "it rests");
+        assert_eq!(ask(three, kzg), refused(ReportMiss::Overloaded));
     }
 
     fn named(peer: &PeerId) -> common::PeerId {

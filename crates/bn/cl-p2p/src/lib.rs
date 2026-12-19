@@ -24,7 +24,8 @@
 //! [`peers`] records what the probe learns of its peers: the Goodbye ledger
 //! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour,
 //! and the DA candidate cooldown ([`peers::manager::DaCandidates`]). It
-//! also sets how gossipsub scores them ([`peers::scoring`]).
+//! also sets how gossipsub scores them ([`peers::scoring`]), and holds the banned peers
+//! ([`peers::bans`]), which [`persist`] keeps across a restart.
 
 pub mod behaviour;
 pub mod custody;
@@ -34,6 +35,7 @@ pub mod identity;
 pub mod m2a_session;
 pub mod peer_caps;
 pub mod peers;
+pub mod persist;
 pub mod rpc;
 pub mod service;
 #[cfg(any(test, feature = "testkit"))]

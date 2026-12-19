@@ -16,6 +16,9 @@
 //!   has in its MetaData, and answers with the record. The same subnets again change nothing. A
 //!   request with another field set, or with `attnets` not of 8 bytes, is `INVALID_ARGUMENT` and
 //!   changes nothing: this process keeps the other fields itself.
+//! - **`SetBannedNodes`**: the nodes that cl-p2p bans now, in place of the ones before. More than
+//!   [`MAX_BANNED_NODES`], a node ID not of 32 bytes or a ban of no time or of more than
+//!   [`MAX_BAN`] is `INVALID_ARGUMENT` and changes nothing.
 //!
 //! A candidate ([`candidate`]) carries the record, its libp2p peer ID ([`peer_id_text`]: the
 //! identity multihash of the protobuf-encoded secp256k1 key, base58btc, as libp2p prints it),
@@ -46,6 +49,12 @@ use tonic::{Request, Response, Status};
 /// The candidates the feed holds for a slow watcher at most \[est\]: a few lookups' worth.
 pub const FEED_CAPACITY: usize = 256;
 
+/// The nodes of one `SetBannedNodes` at most (`discovery.proto`).
+pub const MAX_BANNED_NODES: usize = 1024;
+
+/// The longest ban that `SetBannedNodes` takes (`discovery.proto`).
+pub const MAX_BAN: Duration = Duration::from_secs(86_400);
+
 /// What the server reads from discv5.
 pub trait PeerSource: Send + Sync + 'static {
     /// The local record now.
@@ -60,6 +69,10 @@ pub trait PeerSource: Send + Sync + 'static {
     ///
     /// The record refused them, and is as it was.
     fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError>;
+    /// Bans exactly `nodes`, each for the time given with it.
+    fn set_banned(&self, nodes: &[(NodeId, Duration)]);
+    /// Whether `node` is banned now.
+    fn is_banned(&self, node: &NodeId) -> bool;
     /// A lookup for at most `max` records that pass the IP rules, have our exact `eth2` fork
     /// digest and that `query` matches.
     fn find_matching(
@@ -84,6 +97,14 @@ impl PeerSource for Discovery {
 
     fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
         Discovery::set_attnets(self, attnets)
+    }
+
+    fn set_banned(&self, nodes: &[(NodeId, Duration)]) {
+        Discovery::set_banned(self, nodes);
+    }
+
+    fn is_banned(&self, node: &NodeId) -> bool {
+        Discovery::is_banned(self, node)
     }
 
     /// Towards a random node ID, as the periodic lookups.
@@ -297,6 +318,26 @@ fn attnets_of(request: &pb::UpdateEnrRequest) -> Result<u64, Status> {
     decode_attnets(&request.attnets).map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
+/// The nodes of a `SetBannedNodes` request, checked (see the module docs).
+fn banned_nodes(request: &pb::SetBannedNodesRequest) -> Result<Vec<(NodeId, Duration)>, Status> {
+    if request.nodes.len() > MAX_BANNED_NODES {
+        return Err(Status::invalid_argument(format!(
+            "{} nodes, at most {MAX_BANNED_NODES}",
+            request.nodes.len()
+        )));
+    }
+    let node = |node: &pb::BannedNode| {
+        let id = <[u8; 32]>::try_from(&node.node_id[..])
+            .map_err(|_| Status::invalid_argument("a node_id is 32 bytes"))?;
+        let left = Duration::from_millis(node.remaining_ms);
+        if left.is_zero() || left > MAX_BAN {
+            return Err(Status::invalid_argument("remaining_ms: want 1 to 86400000"));
+        }
+        Ok((NodeId::new(&id), left))
+    };
+    request.nodes.iter().map(node).collect()
+}
+
 /// Until `stop` turns true or its sender goes.
 async fn stopped(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
@@ -316,7 +357,8 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
         let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
         // Subscribed before the snapshot, so no record falls between the two.
         let mut feed = self.feed.subscribe();
-        let table = self.source.table_records();
+        let source = Arc::clone(&self.source);
+        let table = source.table_records();
         let mut stop = self.stop.clone();
         let (tx, rx) = mpsc::channel(16);
         ipc::spawn_in_span(async move {
@@ -329,6 +371,9 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
             {
                 return;
             }
+            // A node can be banned after the table or the feed gave its record.
+            let candidate =
+                |enr: &Enr| candidate(enr).filter(|_| !source.is_banned(&enr.node_id()));
             for c in table.iter().filter_map(candidate) {
                 if tx.send(Ok(body(c))).await.is_err() {
                     return;
@@ -394,7 +439,8 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
             {
                 return;
             }
-            let lookup = || async move { source.find_matching(query, MAX_TARGET).await };
+            let asked = Arc::clone(&source);
+            let lookup = || async move { asked.find_matching(query, MAX_TARGET).await };
             let found = tokio::select! {
                 biased;
                 () = stopped(stop) => Err(stopping()),
@@ -403,7 +449,9 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
             };
             match found {
                 Ok(found) => {
-                    for c in found.iter().filter_map(candidate).take(target) {
+                    // The peers can be cached from before a ban.
+                    let found = found.iter().filter(|e| !source.is_banned(&e.node_id()));
+                    for c in found.filter_map(candidate).take(target) {
                         let body = pb::FindPeersResponseBody { candidate: Some(c) };
                         if tx
                             .send(Ok(pb::FindPeersResponse::body(body)))
@@ -442,6 +490,17 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
                 text: enr.to_base64(),
             }),
         }))
+    }
+
+    async fn set_banned_nodes(
+        &self,
+        request: Request<pb::SetBannedNodesRequest>,
+    ) -> Result<Response<pb::SetBannedNodesResponse>, Status> {
+        self.link.check_unary(&[]).map_err(|e| e.to_status())?;
+        let nodes = banned_nodes(request.get_ref())?;
+        self.source.set_banned(&nodes);
+        tracing::debug!(nodes = nodes.len(), "cl-p2p's bans");
+        Ok(Response::new(pb::SetBannedNodesResponse {}))
     }
 
     async fn get_local_enr(

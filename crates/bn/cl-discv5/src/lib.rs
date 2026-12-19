@@ -5,8 +5,8 @@
 //! - [`service`]: discv5 with the routing-table IP rules and lookups filtered by fork digest;
 //!   table records that fail either are evicted on their event and by a periodic sweep.
 //! - [`metrics`], the routing-table eviction counter `discv5_table_evictions_total{reason}`.
-//! - [`server`]: `ethswarm.discv5.v1` `WatchPeers`, `GetLocalEnr` and `FindPeers` from the
-//!   running discv5, for cl-p2p.
+//! - [`server`]: `ethswarm.discv5.v1` `WatchPeers`, `GetLocalEnr`, `FindPeers`, `UpdateEnr` and
+//!   `SetBannedNodes` on the running discv5, for cl-p2p.
 //! - [`subnet_query`]: `FindPeers`' query (attestation and sync-committee subnets, custody
 //!   columns), its ranking, the bound on its lookups and its per-slot cache.
 //! - [`process`]: the `cl-discv5` process that `ops/probe/ethswarm-discv5.service` runs.
@@ -57,6 +57,7 @@ ipc::stub_service!(Discv5Stub => DiscoveryService {
     unary: [
         update_enr(pb::UpdateEnrRequest) -> pb::UpdateEnrResponse,
         get_local_enr(pb::GetLocalEnrRequest) -> pb::GetLocalEnrResponse,
+        set_banned_nodes(pb::SetBannedNodesRequest) -> pb::SetBannedNodesResponse,
     ],
     unary_envelopes: [
     ],

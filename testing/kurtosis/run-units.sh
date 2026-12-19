@@ -508,6 +508,7 @@ cl-p2p = $uid_p2p
 "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/FindPeers" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/UpdateEnr" = ["cl-p2p"]
+"/ethswarm.discv5.v1.DiscoveryService/SetBannedNodes" = ["cl-p2p"]
 
 [discv5]
 mode = "devnet"

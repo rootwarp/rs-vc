@@ -2,8 +2,8 @@
 
 discv5 0.12.0 peer discovery with the `eth2`/`cgc`/`nfd` local record (`src/enr.rs`), and the
 `ethswarm.discv5.v1` service. `src/service.rs` is the discovery itself; its module docs are the
-detailed reference. `src/server.rs` serves `WatchPeers`, `GetLocalEnr`, `FindPeers`
-and `UpdateEnr` (the attestation subnets only) to cl-p2p, and `src/process.rs` is the `cl-discv5` process that
+detailed reference. `src/server.rs` serves `WatchPeers`, `GetLocalEnr`, `FindPeers`,
+`UpdateEnr` (the attestation subnets only) and `SetBannedNodes` to cl-p2p, and `src/process.rs` is the `cl-discv5` process that
 `ops/probe/ethswarm-discv5.service` runs.
 
 ## FindPeers
@@ -28,6 +28,12 @@ nor one on our digest before a change while its grace lasts: the status handshak
   request's deadline passes or its client goes first. The ranked peers of up to 64 queries are cached for the rest of the slot (from
   the network config's genesis time and slot duration) and our fork digest; a full cache drops
   its oldest query.
+
+## Bans
+
+cl-p2p sends the nodes that it bans (`SetBannedNodes`), each 12 s and at each change. cl-discv5
+keeps them in memory only, drops their packets and their table records, and names them in no
+`WatchPeers` or `FindPeers` answer. The ACL may leave the method out: then no ban gets here.
 
 ## Routing-table rules
 

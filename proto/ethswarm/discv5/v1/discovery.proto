@@ -92,9 +92,31 @@ message GetLocalEnrResponse {
   Enr enr = 1;
 }
 
+message BannedNode {
+  // 32 bytes: the discv5 node ID, keccak256 of the uncompressed secp256k1 public key.
+  bytes node_id = 1;
+  // How long the ban still lasts from this call, in milliseconds: 1 to 86400000 (one day). It is a
+  // duration, so a step of the wall clock changes no ban.
+  uint64 remaining_ms = 2;
+}
+
+// Every node that cl-p2p bans now. The list replaces the one before: a node that is not in it is
+// no longer banned. An empty list ends every ban. cl-discv5 keeps the list in memory only, so
+// cl-p2p sends it again at each change and at an interval.
+message SetBannedNodesRequest {
+  // At most 1024. More, a node_id that is not 32 bytes, or a remaining_ms out of its range is
+  // INVALID_ARGUMENT and changes nothing.
+  repeated BannedNode nodes = 1;
+}
+
+message SetBannedNodesResponse {}
+
 service DiscoveryService {
   rpc WatchPeers(WatchPeersRequest) returns (stream WatchPeersResponse);
   rpc FindPeers(FindPeersRequest) returns (stream FindPeersResponse);
   rpc UpdateEnr(UpdateEnrRequest) returns (UpdateEnrResponse);
   rpc GetLocalEnr(GetLocalEnrRequest) returns (GetLocalEnrResponse);
+  // Unary. No Hello. cl-discv5 drops the packets of a banned node, removes its record from the
+  // routing table and does not return it from WatchPeers or FindPeers.
+  rpc SetBannedNodes(SetBannedNodesRequest) returns (SetBannedNodesResponse);
 }

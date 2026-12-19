@@ -213,6 +213,10 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
     let updated: cl_discv5::enr::Enr = updated.enr.unwrap().text.parse().unwrap();
     let read = cl_discv5::enr::EnrFields::read(&updated).unwrap();
     assert_eq!(read.attnets, attnets);
+    // The config is from before `SetBannedNodes`: the service starts, and denies that method.
+    let bans = client.set_banned_nodes(pb::SetBannedNodesRequest::default());
+    let denied = bans.await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied:?}");
     let network = Arc::new(ipc::testkit::devnet::kurtosis_hello("test"));
     let link = ipc::Link::network(network, 1).unwrap();
     let mut found = client

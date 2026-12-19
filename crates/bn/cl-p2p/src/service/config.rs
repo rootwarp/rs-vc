@@ -10,6 +10,7 @@
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID of ethswarm-store
 //! gossip_topics = "/etc/ethswarm/gossip-topics.toml"     # optional, this default
+//! state_dir = "/var/lib/ethswarm-p2p"                    # optional, this default
 //! target_peers = 32                                      # optional: 1 to 32, our dials
 //! static_peers = ["/ip4/10.0.0.2/tcp/9000/p2p/16Uiu2…"]  # optional: always dialled
 //! answer_prefix_v4 = 24                                  # optional: 1 to 32
@@ -27,6 +28,8 @@
 //! - **`gossip_topics`** is read as the config file is: only if root owns it and its path, and
 //!   the service user can write none of them (`svc_runtime::owned`). It is
 //!   `ops/probe/gossip-topics.toml` ([`TopicList`]).
+//! - **`state_dir`** is a directory that only this service writes: the unit's `StateDirectory`. It
+//!   keeps the ban list ([`crate::peers::bans::BANS_FILE`]).
 //! - **`static_peers`** are `/ip4|ip6/<addr>/tcp/<port>/p2p/<peer id>` ([`PinnedPeer`]): the
 //!   reference nodes. They are dialled at start and again after each disconnect, and the
 //!   connection caps do not apply to them.
@@ -58,6 +61,9 @@ pub const DEFAULT_DISCV5_SOCKET: &str = "/run/ethswarm/cl-discv5/cl-discv5.sock"
 
 /// The topic list unless `gossip_topics` says otherwise.
 pub const DEFAULT_GOSSIP_TOPICS: &str = "/etc/ethswarm/gossip-topics.toml";
+
+/// The state directory unless `state_dir` says otherwise.
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/ethswarm-p2p";
 
 /// The TCP listen address unless `listen` says otherwise.
 pub const DEFAULT_TCP_LISTEN: &str = "/ip4/0.0.0.0/tcp/9000";
@@ -92,6 +98,7 @@ struct P2pTable {
     store_socket: Option<PathBuf>,
     store_uid: Option<u32>,
     gossip_topics: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     target_peers: Option<usize>,
     #[serde(default)]
     static_peers: Vec<String>,
@@ -120,6 +127,8 @@ pub struct P2pSettings {
     pub discv5_uid: u32,
     /// The configured gossip topics.
     pub topics: TopicList,
+    /// Where the ban list is kept.
+    pub state_dir: PathBuf,
     /// The peers the dialer keeps connected.
     pub target_peers: usize,
     /// The reference nodes, always dialled.
@@ -212,6 +221,7 @@ impl P2pSettings {
         let chain_socket = absolute("chain_socket", raw.chain_socket, DEFAULT_CHAIN_SOCKET)?;
         let discv5_socket = absolute("discv5_socket", raw.discv5_socket, DEFAULT_DISCV5_SOCKET)?;
         let topics_path = absolute("gossip_topics", raw.gossip_topics, DEFAULT_GOSSIP_TOPICS)?;
+        let state_dir = absolute("state_dir", raw.state_dir, DEFAULT_STATE_DIR)?;
         let together = "give store_socket and store_uid together";
         let store = match (raw.store_socket, raw.store_uid) {
             (None, None) => None,
@@ -271,6 +281,7 @@ impl P2pSettings {
             discv5_socket,
             discv5_uid,
             topics,
+            state_dir,
             target_peers,
             static_peers,
             answer_prefixes,
@@ -375,6 +386,7 @@ mod tests {
         assert_eq!(s.goodbye_ledger, GoodbyeLedgerConfig::default());
         assert_eq!(s.score_thresholds, ScoreThresholds::default());
         assert_eq!(s.topics.kinds().len(), 11);
+        assert_eq!(s.state_dir, Path::new(DEFAULT_STATE_DIR));
         assert_eq!(s.mode, NetworkMode::Public);
     }
 
@@ -389,7 +401,7 @@ mod tests {
             &format!(
                 "listen = [\"/ip4/127.0.0.1/tcp/0\"]\ntarget_peers = 3\n\
                  static_peers = [\"{peer}\"]\nanswer_prefix_v4 = 32\nanswer_prefix_v6 = 128\n\
-                 chain_wait_ms = 500\nmode = \"local\"\n\
+                 chain_wait_ms = 500\nmode = \"local\"\nstate_dir = \"/var/lib/p2p\"\n\
                  [goodbye_ledger]\ngoodbye3_threshold_pct = 4.0\n\
                  [score_thresholds]\ngossip = -10.5\npublish = -20\ngraylist = -30\n"
             ),
@@ -417,6 +429,7 @@ mod tests {
             }
         );
         assert_eq!(s.mode, NetworkMode::Local);
+        assert_eq!(s.state_dir, Path::new("/var/lib/p2p"));
         let devnet = settings("mode = \"devnet\"", &t).unwrap();
         assert_eq!(devnet.mode, NetworkMode::Devnet);
     }
@@ -439,11 +452,12 @@ mod tests {
     #[test]
     fn bad_tables_are_refused() {
         let t = topics(TOPICS);
-        let cases: [(&str, &str); 16] = [
+        let cases: [(&str, &str); 17] = [
             ("listen = [\"nowhere\"]", "listen"),
             ("listen = []", "listen"),
             ("chain_socket = \"run/cl-chain.sock\"", "chain_socket"),
             ("discv5_socket = \"cl-discv5.sock\"", "discv5_socket"),
+            ("state_dir = \"state\"", "state_dir"),
             ("target_peers = 0", "target_peers"),
             ("target_peers = 33", "target_peers"),
             (

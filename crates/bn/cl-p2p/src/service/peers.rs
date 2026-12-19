@@ -225,7 +225,8 @@ impl Dialer {
         }
     }
 
-    fn forget(&mut self, peer: &PeerId) {
+    /// Drops the candidate `peer`: it is not dialled again unless cl-discv5 finds it again.
+    pub fn forget(&mut self, peer: &PeerId) {
         self.candidates.remove(peer);
         self.order.retain(|p| p != peer);
     }

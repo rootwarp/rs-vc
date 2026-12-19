@@ -78,6 +78,12 @@ impl PeerSource for Table {
         unreachable!("no UpdateEnr in these tests")
     }
 
+    fn set_banned(&self, _: &[(cl_discv5::enr::NodeId, Duration)]) {}
+
+    fn is_banned(&self, _: &cl_discv5::enr::NodeId) -> bool {
+        false
+    }
+
     async fn find_matching(
         &self,
         query: SubnetQuery,

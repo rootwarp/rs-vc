@@ -362,6 +362,12 @@ impl PeerSource for Lookups {
         unreachable!("no UpdateEnr in these tests")
     }
 
+    fn set_banned(&self, _: &[(cl_discv5::enr::NodeId, Duration)]) {}
+
+    fn is_banned(&self, _: &cl_discv5::enr::NodeId) -> bool {
+        false
+    }
+
     /// Started when asked for, in a task of its own (discv5's service); the future only waits
     /// for its answer.
     fn find_matching(

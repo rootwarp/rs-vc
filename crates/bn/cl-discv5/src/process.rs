@@ -15,11 +15,12 @@
 //! [callers]
 //! cl-p2p = 991                            # the UID of ethswarm-p2p
 //!
-//! [methods]                               # exactly these four, to cl-p2p only
+//! [methods]                               # exactly these five, to cl-p2p only
 //! "/ethswarm.discv5.v1.DiscoveryService/WatchPeers" = ["cl-p2p"]
 //! "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr" = ["cl-p2p"]
 //! "/ethswarm.discv5.v1.DiscoveryService/FindPeers" = ["cl-p2p"]
 //! "/ethswarm.discv5.v1.DiscoveryService/UpdateEnr" = ["cl-p2p"]
+//! "/ethswarm.discv5.v1.DiscoveryService/SetBannedNodes" = ["cl-p2p"]
 //!
 //! [discv5]
 //! mode = "public"                  # public, devnet or local: the routing table's IP rules
@@ -38,11 +39,14 @@
 //!   each fork or BPO digest change ([`Discovery::set_fork_fields`], checked every
 //!   [`FORK_CHECK`]). cl-p2p gives it the attestation subnets (`UpdateEnr`): none until the first
 //!   call after a start. It logs its node ID and record at start: both are public.
+//! - **Bans** come from cl-p2p (`SetBannedNodes`) and are in memory only: none until the first
+//!   call after a start.
 //! - **Lookups** run every `lookup_interval_ms` towards a random node ID. Every record found,
 //!   and every record discv5 reports, goes to the watchers ([`PeerFeed`]). `FindPeers` runs
 //!   lookups of its own ([`crate::subnet_query`]), cached by the wall-clock slot (`genesis_time`
 //!   and the slot duration of the network config; slot 0 before genesis).
-//! - **The ACL** must be exactly [`discv5_acl`] of the `cl-p2p` caller.
+//! - **The ACL** must be exactly [`discv5_acl`] of the `cl-p2p` caller. It may leave out
+//!   [`SET_BANNED_NODES`].
 //!
 //! Exit codes, which `RestartPreventExitStatus=1 2 64` reads: 0 a clean stop; 1 a refused
 //! credential or a start that a restart cannot fix (discv5's UDP socket, the service socket's
@@ -90,12 +94,17 @@ pub const BUILD: &str = concat!("cl-discv5/", env!("CARGO_PKG_VERSION"));
 /// The one caller.
 pub const P2P_CALLER: &str = "cl-p2p";
 
+/// The method that an ACL may leave out, as the configs from before it do: cl-p2p's bans then do
+/// not reach this process, and cl-p2p logs that.
+pub const SET_BANNED_NODES: &str = "/ethswarm.discv5.v1.DiscoveryService/SetBannedNodes";
+
 /// The methods cl-p2p calls, and only those.
-pub const DISCV5_METHODS: [&str; 4] = [
+pub const DISCV5_METHODS: [&str; 5] = [
     "/ethswarm.discv5.v1.DiscoveryService/WatchPeers",
     "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr",
     "/ethswarm.discv5.v1.DiscoveryService/FindPeers",
     "/ethswarm.discv5.v1.DiscoveryService/UpdateEnr",
+    SET_BANNED_NODES,
 ];
 
 /// A refused credential, or a start or run that a restart cannot fix.
@@ -172,9 +181,14 @@ pub struct Discv5Settings {
 ///
 /// The ACL does not load (it always does).
 pub fn discv5_acl(caller_uid: u32) -> Result<MethodAcl, String> {
+    acl_of(caller_uid, &DISCV5_METHODS)
+}
+
+/// The ACL that gives `methods` to [`P2P_CALLER`] at `caller_uid`.
+fn acl_of(caller_uid: u32, methods: &[&str]) -> Result<MethodAcl, String> {
     let tables = AclTables {
         callers: [(P2P_CALLER.to_owned(), caller_uid)].into(),
-        methods: DISCV5_METHODS
+        methods: methods
             .iter()
             .map(|m| ((*m).to_owned(), vec![P2P_CALLER.to_owned()]))
             .collect(),
@@ -222,10 +236,12 @@ pub fn settings(config: &Config) -> Result<Discv5Settings, String> {
         .callers
         .get(P2P_CALLER)
         .ok_or_else(|| format!("[callers] has no {P2P_CALLER}"))?;
-    if config.acl != discv5_acl(caller_uid)? {
+    let mut old = DISCV5_METHODS.to_vec();
+    old.retain(|m| *m != SET_BANNED_NODES);
+    if config.acl != discv5_acl(caller_uid)? && config.acl != acl_of(caller_uid, &old)? {
         return Err(format!(
             "the method ACL must give exactly {DISCV5_METHODS:?} to {P2P_CALLER} and to nobody \
-             else"
+             else ({SET_BANNED_NODES} may be left out)"
         ));
     }
     let genesis = config.genesis.ok_or_else(|| {
@@ -728,24 +744,26 @@ mod tests {
         assert!(![1, 2, 64].contains(&EXIT_SOFTWARE));
     }
 
-    /// cl-p2p may call `FindPeers` and `UpdateEnr`, and nobody else may; a config whose ACL leaves
-    /// one out is refused.
+    /// cl-p2p may call each method, and nobody else may. A config whose ACL leaves one out is
+    /// refused, except for `SetBannedNodes`: an old config keeps starting.
     #[test]
     fn each_method_is_in_the_acl() {
         let acl = discv5_acl(991).unwrap();
-        for method in ["FindPeers", "UpdateEnr"] {
-            let method = format!("/ethswarm.discv5.v1.DiscoveryService/{method}");
-            assert!(acl.allows(&method, 991));
-            assert!(!acl.allows(&method, 995));
+        for method in DISCV5_METHODS {
+            assert!(acl.allows(method, 991));
+            assert!(!acl.allows(method, 995));
             assert!(acl.methods().any(|m| m == method));
             let without: Vec<&str> = DISCV5_METHODS
                 .iter()
                 .copied()
                 .filter(|m| *m != method)
                 .collect();
-            assert!(parse(&text(&without, ""))
-                .unwrap_err()
-                .contains("method ACL"));
+            let parsed = parse(&text(&without, "")).map(|s| s.caller_uid);
+            if method == SET_BANNED_NODES {
+                assert_eq!(parsed, Ok(991));
+            } else {
+                assert!(parsed.unwrap_err().contains("method ACL"), "{method}");
+            }
         }
         assert!(parse(&text(&DISCV5_METHODS, "")).is_ok());
     }

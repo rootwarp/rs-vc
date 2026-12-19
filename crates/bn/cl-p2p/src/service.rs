@@ -34,6 +34,10 @@
 //!   `data_column_sidecar_*` message, and they go to cl-chain's `GossipService/Validate`, from
 //!   which cl-chain stores its custody columns. Every message is reported IGNORE before that,
 //!   so cl-chain's verdicts change nothing.
+//! - **The bans** ([`crate::peers::bans`], [`bans`]): a peer that a fatal `ReportPeer` or
+//!   `DisconnectPeer` cuts off is banned for an hour. The list is in `state_dir`, replaced at
+//!   each change before the call is answered. The start reads it before the swarm is built, so
+//!   the bans hold from the first dial and the first accept. cl-discv5 gets the list too.
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction,transport}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
@@ -54,9 +58,11 @@
 //! `cgc`; 64 an argument; 69 cl-chain or a configured cl-store (its directory included) not
 //! there within `chain_wait_ms`, or a
 //! clock before genesis (restarted); 70 a fault of the run that a restart can fix, such as a
-//! topic set that cannot follow the fork digests (restarted); 71 no log writer (restarted).
+//! topic set that cannot follow the fork digests, or a `state_dir` that cannot be read
+//! or written (restarted); 71 no log writer (restarted).
 
 pub mod backoff;
+pub mod bans;
 pub mod config;
 pub mod digests;
 pub mod feed;
@@ -68,6 +74,7 @@ pub mod validate;
 
 use crate::behaviour::{log_identify, SpecBehaviour, SpecBehaviourEvent};
 use crate::custody::CustodySubscriptions;
+use crate::peers::bans::{Ban, BanFile};
 use crate::peers::manager::GoodbyeLedger;
 use crate::rpc::blocks::BlockSource;
 use crate::rpc::blocks_ipc::IpcBlocks;
@@ -76,7 +83,7 @@ use crate::rpc::chain_status::{ChainStatus, ChainStatusSource, DEFAULT_STATUS_RE
 use crate::rpc::columns::ChainColumns;
 use crate::rpc::inbound::{MetaDataSource as _, SharedMetaData, StatusSource};
 use crate::rpc::limits::{RpcLimits, MAX_COLUMN_RESPONSE_BYTES};
-use crate::transport::{DialSteps, Fallback, PeerMetrics};
+use crate::transport::{BuildError, DialSteps, Fallback, PeerMetrics};
 use config::P2pSettings;
 use consensus_types::das::{
     custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
@@ -439,6 +446,10 @@ pub async fn serve<E: EthSpec>(
     let link = Link::network(Arc::clone(&network), 1)
         .map_err(|e| ServeError::Failed(format!("the digest schedule: {e}")))?;
     let node = node_id(&key).ok_or_else(|| ServeError::Failed("not a secp256k1 key".into()))?;
+    // Before the swarm: the bans must hold from its first dial and its first accept.
+    let ban_file = BanFile::new(&settings.state_dir);
+    let statics = settings.static_peers.iter().map(|p| p.peer_id).collect();
+    let bans = bans::load(&ban_file, statics)?;
     let (stop_tx, stop) = watch::channel(false);
 
     // cl-chain first: our Status, our custody, our column answers.
@@ -525,7 +536,8 @@ pub async fn serve<E: EthSpec>(
         blocks,
     };
     let plan = swarm::SwarmPlan {
-        listen: settings.listen.clone(),
+        // Below, once the swarm has its bans.
+        listen: Vec::new(),
         idle: IDLE_CONNECTION_TIMEOUT,
         bypass: settings.static_peers.iter().map(|p| p.peer_id).collect(),
         muxer_observer: None,
@@ -545,7 +557,7 @@ pub async fn serve<E: EthSpec>(
         thresholds: settings.score_thresholds,
     };
     let genesis = network.genesis();
-    let swarm = swarm::serving_swarm_in::<E>(
+    let mut swarm = swarm::serving_swarm_in::<E>(
         network.config(),
         &genesis,
         key,
@@ -555,6 +567,14 @@ pub async fn serve<E: EthSpec>(
         &mut hooks.unprefixed,
     )
     .map_err(ServeError::Failed)?;
+    let (banned, banned_rx) = watch::channel(bans.active());
+    swarm.behaviour_mut().bans = bans;
+    for addr in &settings.listen {
+        let listening = swarm.listen_on(addr.clone());
+        let addr = addr.clone();
+        let refused = listening.map_err(|source| BuildError::Listen { addr, source });
+        refused.map_err(|e| ServeError::Failed(e.to_string()))?;
+    }
     // The column hand-off: the bridge thread ends with the swarm's tap, the task at the stop.
     let (columns_tx, columns_rx) = mpsc::channel(validate::COLUMN_QUEUE);
     validate::bridge_tap::<E>(tap_reader, columns_tx, handoff_metrics.clone())
@@ -591,6 +611,14 @@ pub async fn serve<E: EthSpec>(
         attnets_rx,
         stop.clone(),
     ));
+    let telling_bans = tokio::spawn(bans::keep_told(
+        discv5.clone(),
+        record::TELL_EVERY,
+        banned_rx.clone(),
+        stop.clone(),
+    ));
+    let (faulted, faulted_rx) = mpsc::channel(bans::MAX_UNSAVED);
+    let saving_bans = tokio::spawn(bans::keep_saved(ban_file, banned_rx, faulted_rx));
     let watching_peers = tokio::spawn(fail_on(
         fatal.clone(),
         peers::watch_peers(discv5, link.clone(), candidates_tx, stop.clone()),
@@ -613,6 +641,8 @@ pub async fn serve<E: EthSpec>(
         node,
         groups,
         fallbacks: Fallback::new(),
+        banned,
+        faulted,
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
@@ -636,6 +666,8 @@ pub async fn serve<E: EthSpec>(
     let ended = tasks_end(
         async {
             let _ = driving.await;
+            let _ = saving_bans.await;
+            let _ = telling_bans.await;
             let _ = feeding.await;
             let _ = watching_peers.await;
             let _ = telling_attnets.await;
@@ -797,6 +829,10 @@ pub struct Owner<E: EthSpec> {
     groups: u64,
     /// TCP addresses to dial after a peer's QUIC dial fails.
     fallbacks: Fallback,
+    /// The bans that did not end, after each new one: to the disk and to cl-discv5.
+    banned: watch::Sender<Vec<Ban>>,
+    /// The calls that wait for their ban to be on disk ([`bans::keep_saved`]).
+    faulted: mpsc::Sender<network::Fault>,
 }
 
 impl<E: EthSpec> Owner<E> {
@@ -830,9 +866,11 @@ impl<E: EthSpec> Owner<E> {
                         gossipsub,
                         ..
                     } = self.swarm.behaviour_mut();
-                    network::answer(req_resp, gossipsub.as_mut(), call);
+                    if let Some(fault) = network::answer(req_resp, gossipsub.as_mut(), call) {
+                        self.ban(fault);
+                    }
                 }
-                Some(candidate) = candidates.recv() => self.dialer.add(candidate),
+                Some(candidate) = candidates.recv() => self.add_candidate(candidate),
                 Some(body) = subscriptions.recv() => {
                     if let Err(e) = self.check(&body) {
                         break Err(e);
@@ -855,6 +893,31 @@ impl<E: EthSpec> Owner<E> {
         };
         self.goodbye().await;
         ended
+    }
+
+    /// Gives `candidate` to the dialer, unless it is banned: cl-discv5 can learn a ban late.
+    fn add_candidate(&mut self, candidate: peers::Candidate) {
+        if !self.swarm.behaviour().bans.is_banned(&candidate.peer) {
+            self.dialer.add(candidate);
+        }
+    }
+
+    /// Bans the peer of `fault` and gives the call to [`bans::keep_saved`], which answers it. A
+    /// static peer is not banned, and its call is answered at once.
+    fn ban(&mut self, fault: network::Fault) {
+        let peer = fault.peer;
+        let bans = &mut self.swarm.behaviour_mut().bans;
+        if !bans.ban(peer, fault.ip, fault.reason.clone()) {
+            tracing::warn!(%peer, reason = ?fault.reason, "a static peer is cut off, not banned");
+            fault.settle();
+            return;
+        }
+        self.banned.send_replace(bans.active());
+        self.dialer.forget(&peer);
+        tracing::warn!(%peer, ip = ?fault.ip, reason = ?fault.reason, "peer banned");
+        if let Err(e) = self.faulted.try_send(fault) {
+            e.into_inner().settle();
+        }
     }
 
     /// Holds a subscriptions body to our key ([`check_custody`]) and to the group count of our

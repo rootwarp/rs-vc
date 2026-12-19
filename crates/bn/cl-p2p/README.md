@@ -462,16 +462,33 @@ What else moves a score:
 - **GRAFTs within a PRUNE backoff**: past 836 counts, which decay to 1 % in an epoch.
 - **The application score**: `PeerPenalties`. `ReportPeer` with delta `-1` records one penalty:
   the peer leaves every mesh, the connection stays, and a later dial is allowed. The score is
-  kept until it decays. The minimum `int32` sends Goodbye 3 once and leaves the score as it was.
-  There is no ban list, so a later dial is allowed. `DisconnectPeer` with reason `INVALID_KZG`
-  sends that same Goodbye and rests the peer out of the column candidate set for one epoch.
-  It does not change the score. At most 2 such disconnects a second. A peer that is not
+  kept until it decays. The minimum `int32` sends Goodbye 3 once, bans the peer ([Bans](#bans))
+  and leaves the score as it was. `DisconnectPeer` with reason `INVALID_KZG`
+  sends that same Goodbye, bans the peer, and rests it out of the column candidate set for one
+  epoch. It does not change the score. At most 2 such disconnects a second. A peer that is not
   connected is not recorded. The last peer a column request can still ask is left connected.
   The cooldown table holds at most 1024 peers. A response chunk withheld over a quota is
   not a penalty, because a syncing peer meets that in normal use.
 
 `score_per_mesh{hash}` on `/metrics` is the histogram of the mesh peers' scores at each heartbeat,
 one per topic, with the thresholds as bounds and no peer label.
+
+### Bans
+
+A peer that a fatal `ReportPeer` or a `DisconnectPeer` cut off is banned for 1 h \[est\]
+(`peers::bans`), by its peer ID: cl-p2p does not dial it, and closes a connection from it after the
+Noise handshake. Its address is only recorded, because peers can share one. Static peers are never
+banned. A disconnect that sent no Goodbye, and a graylisted score, ban nobody.
+
+The list has at most 1,024 peers. One more takes the place of the ban that ends first in the IPv4
+/24 or IPv6 /48 with the most bans, so one subnet can push out only its own bans. An attacker with
+bans in 1,024 other subnets can push out the ban of a peer that is alone in its subnet.
+
+Each change replaces `bans.json` in `state_dir` (`persist`) before the call is answered, so the ban
+survives a `kill -9`. The start reads the file first, and exits 70 if it cannot read or write it. A
+file that is not a ban list is logged at ERROR and is as no bans; the first one stays as
+`bans.json.bad`. A later write that fails is logged at ERROR and tried again each 5 s. cl-discv5
+gets the list (`SetBannedNodes`) at the start, at each change and each 12 s.
 
 ### Dials
 

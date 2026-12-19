@@ -33,6 +33,10 @@
 //!   through [`Discovery::add_enr`] (a boot node) is exempt from the fork rule, never from the
 //!   IP rules. A pending entry (a full bucket's candidate) is out of reach: discv5 0.12 can show
 //!   it but not clear it, so it is judged once promoted.
+//! - **Bans** ([`Discovery::set_banned`]): cl-p2p's bans, as a whole list. discv5 drops the
+//!   unsolicited packets of a banned node and its table record (`Discv5::ban_node`), but a lookup
+//!   can still bring its record from another node, so [`Discovery::table_records`], the lookups
+//!   and [`Events::next`] leave it out too.
 //!
 //! **What is guaranteed.** A record that fails the IP rules or is on another fork digest is never
 //! returned by [`Discovery::find_peers`] and never surfaced by [`Events::next`], and no session
@@ -73,7 +77,7 @@ use discv5::kbucket::{Entry, KBucketsTable, Key};
 use discv5::{ConfigBuilder, Discv5, Event, ListenConfig};
 use p2p_wire::enr::{encode_cgc, ForkFields, ATTNETS_KEY, CGC_KEY, ETH2_KEY, NFD_KEY};
 use p2p_wire::rpc::messages::ForkDigest;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -337,6 +341,9 @@ struct TableGuard {
     grace: Duration,
     /// Exempt from the fork rule, never from the IP rules. Only [`Discovery::add_enr`] grows it.
     added: Arc<Mutex<HashSet<NodeId>>>,
+    /// The nodes cl-p2p bans, and when each ban ends. Never held with another lock of this
+    /// type; [`Discovery::set_banned`] takes the table's lock under it.
+    banned: Arc<Mutex<HashMap<NodeId, std::time::Instant>>>,
     metrics: EvictionMetrics,
 }
 
@@ -348,12 +355,28 @@ impl TableGuard {
             previous: Arc::default(),
             grace: FORK_GRACE,
             added: Arc::default(),
+            banned: Arc::default(),
             metrics: EvictionMetrics::default(),
         }
     }
 
     fn added(&self) -> MutexGuard<'_, HashSet<NodeId>> {
         self.added.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn banned(&self) -> MutexGuard<'_, HashMap<NodeId, std::time::Instant>> {
+        self.banned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_banned(&self, node_id: &NodeId) -> bool {
+        let now = std::time::Instant::now();
+        self.banned().get(node_id).is_some_and(|until| now < *until)
+    }
+
+    /// `enrs` without the records of banned nodes, in order.
+    fn retain_unbanned(&self, mut enrs: Vec<Enr>) -> Vec<Enr> {
+        enrs.retain(|enr| !self.is_banned(&enr.node_id()));
+        enrs
     }
 
     /// The filter of the local record as it is now: its fork digest follows a local-record
@@ -647,15 +670,32 @@ impl Discovery {
         Ok(changed)
     }
 
-    /// The routing table's records that pass the filter now (our fork digest, the IP rules):
-    /// what a new watcher of the peers starts from.
+    /// The routing table's records that pass the filter now (our fork digest, the IP rules) and
+    /// are of no banned node: what a new watcher of the peers starts from.
     pub fn table_records(&self) -> Vec<Enr> {
-        let filter = self.filter();
-        self.discv5
-            .table_entries_enr()
-            .into_iter()
-            .filter(|enr| filter.accepts(enr))
-            .collect()
+        let table = self.filter().retain(self.discv5.table_entries_enr());
+        self.guard.retain_unbanned(table)
+    }
+
+    /// Bans exactly `nodes`, each for the time given with it (at most a day, which
+    /// `SetBannedNodes` checks): a node banned before and not in `nodes` is no longer banned. The
+    /// record of each leaves the routing table.
+    pub fn set_banned(&self, nodes: &[(NodeId, Duration)]) {
+        let now = std::time::Instant::now();
+        let next: HashMap<_, _> = nodes.iter().map(|(id, left)| (*id, now + *left)).collect();
+        let mut banned = self.guard.banned();
+        for over in banned.keys().filter(|id| !next.contains_key(id)) {
+            self.discv5.ban_node_remove(over);
+        }
+        for (id, left) in nodes {
+            self.discv5.ban_node(id, Some(*left));
+        }
+        *banned = next;
+    }
+
+    /// Whether [`Self::set_banned`] bans `node` now.
+    pub fn is_banned(&self, node: &NodeId) -> bool {
+        self.guard.is_banned(node)
     }
 
     /// Adds a known record (a boot node) to the routing table, subject to the IP rules. The
@@ -687,7 +727,7 @@ impl Discovery {
         let filter = self.filter();
         let accepted = Box::new(move |enr: &Enr| filter.accepts(enr));
         let found = self.lookup(target, accepted, max_peers).await?;
-        Ok(filter.retain(found))
+        Ok(self.guard.retain_unbanned(filter.retain(found)))
     }
 
     /// As [`Self::find_peers`], for `FindPeers`: every peer has our exact `eth2.fork_digest`
@@ -707,7 +747,7 @@ impl Discovery {
         let found = self.lookup(target, wanted, max_peers).await?;
         let mut found = self.filter().retain_exact(found);
         found.retain(|enr| predicate(enr));
-        Ok(found)
+        Ok(self.guard.retain_unbanned(found))
     }
 
     /// A `find_node_predicate` lookup.
@@ -776,6 +816,14 @@ impl PeerEvent {
             _ => None,
         }
     }
+
+    /// The node the event is about; none for an event about ours.
+    fn node_id(&self) -> Option<NodeId> {
+        match self {
+            Self::Discovered(enr) | Self::SessionEstablished(enr, _) => Some(enr.node_id()),
+            Self::SocketUpdated(_) => None,
+        }
+    }
 }
 
 /// The service's event stream, filtered to [`PeerEvent`]s. It holds the service weakly: the
@@ -803,7 +851,9 @@ impl Events {
                 None => self.guard.last_filter(),
             };
             if let Some(event) = PeerEvent::classify(event, &filter) {
-                return Some(event);
+                if event.node_id().is_none_or(|id| !self.guard.is_banned(&id)) {
+                    return Some(event);
+                }
             }
         }
     }
@@ -2143,6 +2193,60 @@ mod tests {
             }
         }
         assert!(seen.contains(&b_id), "{seen:?}");
+    }
+
+    /// A banned node leaves the table and is in no answer, although another node still hands out
+    /// its record, and its own packets bring it back into neither. A later list without it ends
+    /// the ban, as its time does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_banned_node_is_in_no_answer_until_its_ban_ends() {
+        let ours = sepolia_fields(274_175);
+        let (a, mut a_events) = node(&ours).await;
+        let (b, _b_events) = node(&ours).await;
+        let (c, _c_events) = node(&ours).await;
+        let (b_id, c_id) = (b.local_enr().node_id(), c.local_enr().node_id());
+        a.add_enr(b.local_enr()).unwrap();
+        a.add_enr(c.local_enr()).unwrap();
+        b.add_enr(c.local_enr()).unwrap();
+        c.add_enr(a.local_enr()).unwrap();
+        assert!(ids(&a.table_records()).contains(&c_id));
+
+        a.set_banned(&[(c_id, Duration::from_secs(3600))]);
+        assert!(!in_table(&a, &c_id), "the ban drops the table record");
+        // The control: `b` hands out `c`'s record, so only our filter keeps it out below.
+        let unfiltered = ids(&a.discv5.find_node(c_id).await.unwrap());
+        assert!(unfiltered.contains(&c_id), "{unfiltered:?}");
+        let found = ids(&a.find_peers(c_id, 16).await.unwrap());
+        assert!(found.contains(&b_id) && !found.contains(&c_id), "{found:?}");
+        let any = |_: &Enr| true;
+        let found = ids(&a.find_peers_matching(c_id, any, 16).await.unwrap());
+        assert!(found.contains(&b_id) && !found.contains(&c_id), "{found:?}");
+        let _ = insert_unchecked(&a, &c.local_enr());
+        assert!(in_table(&a, &c_id));
+        assert!(!ids(&a.table_records()).contains(&c_id));
+        a.set_banned(&[(c_id, Duration::from_secs(3600))]);
+        // `a` drops the packets of `c`: no answer, so no table record and no event.
+        let ping = async || c.discv5.send_ping(a.local_enr()).await;
+        assert!(ping().await.is_err());
+        assert!(!in_table(&a, &c_id));
+        // An event of `d` ends the events until now.
+        let (d, _d_events) = node(&ours).await;
+        d.discv5.send_ping(a.local_enr()).await.unwrap();
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(60), a_events.next());
+            let event = next.await.unwrap().unwrap();
+            assert_ne!(event.node_id(), Some(c_id), "{event:?}");
+            if event.node_id() == Some(d.local_enr().node_id()) {
+                break;
+            }
+        }
+
+        a.set_banned(&[(b_id, Duration::ZERO)]);
+        assert!(!a.is_banned(&b_id), "its time is over");
+        assert!(!a.is_banned(&c_id), "not in the list");
+        ping()
+            .await
+            .expect("not in the list, `c` gets an answer again");
     }
 
     /// discv5 0.12 returns the first record it saw for a node, which can be the stale table

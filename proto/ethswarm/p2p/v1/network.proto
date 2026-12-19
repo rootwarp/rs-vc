@@ -280,13 +280,15 @@ message ReportPeerRequest {
   ethswarm.common.v1.PeerId peer = 1;
   // The action, applied once. -1 is one penalty: the peer leaves every mesh, the connection
   // stays, and a later dial is allowed (the score is kept until it decays). -2147483648 is one
-  // Goodbye 3, once per connection. The score is unchanged. There is no ban list, so a later
-  // dial is allowed. 0 and any other value is ERROR_CODE_CONTRACT_VIOLATION and changes
+  // Goodbye 3, once per connection. The score is unchanged. The peer is banned for one hour, also
+  // across a restart of p2p: each later connection is refused. A static peer of p2p's config is
+  // not banned. 0 and any other value is ERROR_CODE_CONTRACT_VIOLATION and changes
   // nothing. A peer that is not connected is ERROR_CODE_NOT_FOUND and is not recorded. At most
   // 8 reports and 2 disconnects in one second; one more is ERROR_CODE_OVERLOADED and changes
   // nothing. A refused disconnect does not use a report.
   int32 delta = 2;
-  // At most 256 bytes. A longer reason is cut, not refused. Logged, never sent to the peer.
+  // At most 256 bytes. A longer reason is cut, not refused. Logged, and kept with a ban; never
+  // sent to the peer.
   string reason = 3;
 }
 
@@ -306,7 +308,7 @@ enum DisconnectReason {
   // one of them. A request that names the peer does not. At most 2 such
   // disconnects in one second, the same window as ReportPeer; one more is
   // ERROR_CODE_OVERLOADED and changes nothing. The cooldown table holds at most
-  // 1024 peers.
+  // 1024 peers. A peer that got the Goodbye is also banned, as by ReportPeer.
   DISCONNECT_REASON_INVALID_KZG = 1;
 }
 

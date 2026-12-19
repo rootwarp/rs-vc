@@ -322,11 +322,17 @@ pub(crate) fn node_id_of(key: PublicKey) -> Option<U256> {
     Some(U256::from_be_bytes(keccak256(&point[1..]).0))
 }
 
+/// The 32 bytes of `peer`'s discv5 node ID; `None` for a peer ID with no secp256k1 key inside.
+pub(crate) fn peer_node_id(peer: &PeerId) -> Option<[u8; 32]> {
+    let key = PublicKey::try_decode_protobuf(peer.as_ref().digest()).ok()?;
+    Some(node_id_of(key)?.to_be_bytes())
+}
+
 /// The columns that `peer` custodies with `custody_group_count` groups; `None` for a peer ID with
 /// no secp256k1 key inside, or a count that the spec does not allow.
 pub(crate) fn peer_custody(peer: &PeerId, custody_group_count: u64) -> Option<Vec<ColumnIndex>> {
-    let key = PublicKey::try_decode_protobuf(peer.as_ref().digest()).ok()?;
-    custody_columns(node_id_of(key)?, custody_group_count).ok()
+    let node = U256::from_be_bytes(peer_node_id(peer)?);
+    custody_columns(node, custody_group_count).ok()
 }
 
 /// Holds each chunk of an answer to the rules of the module docs, as it comes.

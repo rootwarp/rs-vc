@@ -9,10 +9,14 @@
 
 use crate::service::peers::Discv5Peer;
 use ethswarm_proto::discv5 as pb;
+use futures::future::BoxFuture;
+use futures::FutureExt as _;
 use pb::discovery_service_client::DiscoveryServiceClient;
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tonic::transport::Channel;
+use tonic::Status;
 
 /// How often cl-discv5 is told the same subnets again \[est\]: one mainnet slot, short against the
 /// 256 epochs that a subnet stays.
@@ -21,45 +25,85 @@ pub const TELL_EVERY: Duration = Duration::from_secs(12);
 /// The limit of one call, with its connection \[est\]: cl-discv5 only signs a record.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often the log says again that cl-discv5 does not take a live value \[est\].
+const WARN_EVERY: Duration = Duration::from_secs(3600);
+
+/// A client of cl-discv5; clones share its connection.
+pub(crate) type Client = DiscoveryServiceClient<Channel>;
+
 /// Tells the cl-discv5 at `discv5` each value of `attnets` (bit `i` is subnet `i`) at once and then
 /// each `every` ([`TELL_EVERY`] in production), until `stop` turns true or either sender goes.
 pub async fn keep_attnets(
     discv5: Discv5Peer,
     every: Duration,
-    mut attnets: watch::Receiver<u64>,
-    mut stop: watch::Receiver<bool>,
+    attnets: watch::Receiver<u64>,
+    stop: watch::Receiver<bool>,
 ) {
-    let mut client = None;
-    // What the last call came to, so a repeated failure is logged once.
-    let mut told: Option<Result<u64, String>> = None;
+    let call = |mut client: Client, attnets: u64| -> BoxFuture<'static, Result<(), Status>> {
+        let request = pb::UpdateEnrRequest {
+            attnets: attnets.to_le_bytes().to_vec(),
+            ..Default::default()
+        };
+        async move { client.update_enr(request).await.map(drop) }.boxed()
+    };
+    let (what, live) = ("attestation subnets", |_: &u64| true);
+    keep_told(discv5, every, what, attnets, stop, live, call).await;
+}
+
+/// Gives the cl-discv5 at `discv5` each value of `values` in one `call`, at once and then each
+/// `every`, until `stop` turns true or either sender goes. `what` names the values in the log. A
+/// failure is logged once, and again each [`WARN_EVERY`] while the value is `live`.
+pub(crate) async fn keep_told<T: Clone + PartialEq>(
+    discv5: Discv5Peer,
+    every: Duration,
+    what: &'static str,
+    mut values: watch::Receiver<T>,
+    mut stop: watch::Receiver<bool>,
+    live: impl Fn(&T) -> bool,
+    call: impl Fn(Client, T) -> BoxFuture<'static, Result<(), Status>>,
+) {
+    let mut client: Option<Client> = None;
+    // What the last call came to, and the last warning about a live value.
+    let mut told: Option<Result<T, String>> = None;
+    let mut warned: Option<Instant> = None;
     while !*stop.borrow_and_update() {
-        let wanted = *attnets.borrow_and_update();
+        let wanted = values.borrow_and_update().clone();
+        let telling = async {
+            let client = match &client {
+                Some(client) => client.clone(),
+                None => client.insert(connect(&discv5).await?).clone(),
+            };
+            call(client, wanted.clone())
+                .await
+                .map_err(|e| e.message().to_owned())
+        };
         let result = tokio::select! {
-            result = tokio::time::timeout(CALL_TIMEOUT, tell(&mut client, &discv5, wanted)) => {
+            result = tokio::time::timeout(CALL_TIMEOUT, telling) => {
                 result.unwrap_or_else(|_| Err(format!("no answer in {CALL_TIMEOUT:?}")))
             }
             _ = stop.changed() => return,
         };
-        let result = result.map(|()| wanted);
-        if told.as_ref() != Some(&result) {
-            match &result {
-                Ok(_) => tracing::info!(
-                    attnets = %format_args!("{wanted:#018x}"),
-                    "cl-discv5's record has our attestation subnets"
-                ),
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "cl-discv5 did not take our attestation subnets: trying again"
-                ),
-            }
-        }
         if result.is_err() {
             client = None;
+        }
+        let missed = result.is_err() && live(&wanted);
+        let again = missed && warned.is_none_or(|at| at.elapsed() >= WARN_EVERY);
+        let result = result.map(|()| wanted);
+        if again || told.as_ref() != Some(&result) {
+            warned = if missed { Some(Instant::now()) } else { warned };
+            match &result {
+                Ok(_) => tracing::info!(what, "cl-discv5 has what we told it"),
+                Err(e) => tracing::warn!(
+                    what,
+                    error = %e,
+                    "cl-discv5 did not take what we told it: trying again"
+                ),
+            }
         }
         told = Some(result);
         tokio::select! {
             () = tokio::time::sleep(every) => {}
-            changed = attnets.changed() => if changed.is_err() {
+            changed = values.changed() => if changed.is_err() {
                 return;
             },
             changed = stop.changed() => if changed.is_err() {
@@ -69,30 +113,11 @@ pub async fn keep_attnets(
     }
 }
 
-/// One `UpdateEnr`, on the connection of `client` or a new one.
-async fn tell(
-    client: &mut Option<DiscoveryServiceClient<Channel>>,
-    discv5: &Discv5Peer,
-    attnets: u64,
-) -> Result<(), String> {
-    let client = match client {
-        Some(client) => client,
-        None => {
-            let channel = ipc::uds::connect_path(&discv5.socket, discv5.uid)
-                .await
-                .map_err(|e| format!("cl-discv5 at {}: {e}", discv5.socket.display()))?;
-            client.insert(DiscoveryServiceClient::new(channel))
-        }
-    };
-    let request = pb::UpdateEnrRequest {
-        attnets: attnets.to_le_bytes().to_vec(),
-        ..Default::default()
-    };
-    client
-        .update_enr(request)
+async fn connect(discv5: &Discv5Peer) -> Result<Client, String> {
+    ipc::uds::connect_path(&discv5.socket, discv5.uid)
         .await
-        .map(drop)
-        .map_err(|e| format!("UpdateEnr: {}", e.message()))
+        .map(DiscoveryServiceClient::new)
+        .map_err(|e| format!("cl-discv5 at {}: {e}", discv5.socket.display()))
 }
 
 #[cfg(test)]

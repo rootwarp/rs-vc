@@ -105,6 +105,7 @@ struct Fixed {
     local: Mutex<Enr>,
     table: Mutex<Vec<Enr>>,
     fail: std::sync::atomic::AtomicBool,
+    banned: Mutex<Vec<(NodeId, Duration)>>,
 }
 
 impl PeerSource for Fixed {
@@ -115,6 +116,14 @@ impl PeerSource for Fixed {
     fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
         crate::enr::set_attnets(&mut self.local.lock().unwrap(), &self.key, attnets)
             .map_err(|e| ServiceError::UpdateEnr(e.to_string()))
+    }
+
+    fn set_banned(&self, nodes: &[(NodeId, Duration)]) {
+        *self.banned.lock().unwrap() = nodes.to_vec();
+    }
+
+    fn is_banned(&self, node: &NodeId) -> bool {
+        self.banned.lock().unwrap().iter().any(|(id, _)| id == node)
     }
 
     fn table_records(&self) -> Vec<Enr> {
@@ -152,6 +161,7 @@ fn server(table: Vec<Enr>) -> Served {
         key,
         table: Mutex::new(table),
         fail: false.into(),
+        banned: Mutex::default(),
     })
     .0
 }
@@ -202,6 +212,10 @@ async fn watch_peers_sends_the_table_then_the_feed() {
     let found = record(Ipv4Addr::new(10, 0, 0, 4), 9000);
     // No TCP address: not sent; the next one is.
     feed.send(record(Ipv4Addr::UNSPECIFIED, 9000));
+    // Nor is a node that was banned after the feed took it.
+    let banned = record(Ipv4Addr::new(10, 0, 0, 5), 9000);
+    server.source.set_banned(&[(banned.node_id(), MAX_BAN)]);
+    feed.send(banned);
     feed.send(found.clone());
     assert_eq!(
         peer_of(stream.next().await.unwrap()),
@@ -264,6 +278,49 @@ async fn update_enr_sets_the_attestation_subnets_only() {
     assert_eq!(server.source.local_enr(), held);
 }
 
+/// `SetBannedNodes` gives the source the whole list, and an empty one too. A list past a limit of
+/// `discovery.proto` changes nothing.
+#[tokio::test]
+async fn set_banned_nodes_replaces_the_list_within_its_limits() {
+    let (server, _feed, _stop, _link) = server(Vec::new());
+    let set = async |nodes: Vec<pb::BannedNode>| {
+        let request = Request::new(pb::SetBannedNodesRequest { nodes });
+        server.set_banned_nodes(request).await.map(drop)
+    };
+    let held = || server.source.banned.lock().unwrap().clone();
+    let node = |id: Vec<u8>, remaining_ms| pb::BannedNode {
+        node_id: id,
+        remaining_ms,
+    };
+    let day = MAX_BAN.as_millis() as u64;
+    set(vec![node(vec![1; 32], 1), node(vec![2; 32], day)])
+        .await
+        .unwrap();
+    let want = vec![
+        (NodeId::new(&[1; 32]), Duration::from_millis(1)),
+        (NodeId::new(&[2; 32]), MAX_BAN),
+    ];
+    assert_eq!(held(), want);
+    for bad in [
+        vec![node(vec![3; 32], 0)],
+        vec![node(vec![3; 32], day + 1)],
+        vec![node(vec![3; 31], 1)],
+        vec![node(vec![3; 32], 1), node(Vec::new(), 1)],
+        vec![node(vec![3; 32], 1); MAX_BANNED_NODES + 1],
+    ] {
+        let shown = format!("{} nodes, the last {:?}", bad.len(), bad.last());
+        let err = set(bad).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{shown}");
+        assert_eq!(held(), want, "{shown}");
+    }
+    set(vec![node(vec![3; 32], 1); MAX_BANNED_NODES])
+        .await
+        .unwrap();
+    assert_eq!(held().len(), MAX_BANNED_NODES);
+    set(Vec::new()).await.unwrap();
+    assert_eq!(held(), []);
+}
+
 #[tokio::test]
 async fn get_local_enr_and_the_hello_rule() {
     let (server, _feed, _stop, _link) = server(Vec::new());
@@ -297,6 +354,24 @@ fn find(
         hello,
         ..Default::default()
     })
+}
+
+/// A `FindPeers` answer cached for the slot does not name a node that was banned after it.
+#[tokio::test]
+async fn find_peers_leaves_a_banned_node_out_of_a_cached_answer() {
+    let on = |last| on_subnets(Ipv4Addr::new(10, 0, 0, last), 9000, Some(0b10));
+    let (banned, other) = (on(3), on(4));
+    let (server, _feed, _stop, link) = server(vec![banned.clone(), other.clone()]);
+    let ask = async || {
+        let request = find(&[1], 16, Some(link.local()));
+        let answer = server.find_peers(request).await.unwrap().into_inner();
+        let mut peers: Vec<_> = answer.skip(1).map(found).collect().await;
+        peers.sort();
+        peers
+    };
+    assert_eq!(ask().await.len(), 2);
+    server.source.set_banned(&[(banned.node_id(), MAX_BAN)]);
+    assert_eq!(ask().await, [peer_id_text(&other).unwrap()]);
 }
 
 fn found(frame: Result<pb::FindPeersResponse, Status>) -> String {
@@ -424,6 +499,7 @@ async fn find_peers_ends_unavailable_when_the_lookup_fails() {
         local: Mutex::new(record(Ipv4Addr::new(10, 0, 0, 1), 9000)),
         table: Mutex::new(vec![on_0.clone()]),
         fail: true.into(),
+        banned: Mutex::default(),
     });
     let mut stream = server
         .find_peers(find(&[0], 1, Some(link.local())))

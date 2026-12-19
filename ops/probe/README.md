@@ -175,8 +175,8 @@ routing table from `bootnodes` and does a lookup every `lookup_interval_ms`. At 
 it keeps the records that announce the new digest as their next one (`nfd`), and keeps the
 records of the old digest for two epochs, as long as the old gossip topics stay, while peers
 update their records. Only cl-p2p's UID
-can call its three methods: `WatchPeers` (the table's records, then each record found),
-`GetLocalEnr` and `FindPeers` (a lookup for the peers that serve the wanted attestation or
+can call its five methods: `WatchPeers` (the table's records, then each record found),
+`GetLocalEnr`, `UpdateEnr`, `SetBannedNodes` and `FindPeers` (a lookup for the peers that serve the wanted attestation or
 sync-committee subnets or custody columns, best coverage first, at most 16, cached for the
 slot; at most two such lookups run at once). Its `cgc` must be cl-chain's custody group count:
 cl-p2p refuses another.
@@ -192,11 +192,12 @@ group = 992                             # the GID of ethswarm-discv5
 [callers]
 cl-p2p = 991                            # the UID of ethswarm-p2p
 
-[methods]                               # exactly these four, to cl-p2p only
+[methods]                               # exactly these five, to cl-p2p only (SetBannedNodes may be missing)
 "/ethswarm.discv5.v1.DiscoveryService/WatchPeers" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/GetLocalEnr" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/FindPeers" = ["cl-p2p"]
 "/ethswarm.discv5.v1.DiscoveryService/UpdateEnr" = ["cl-p2p"]
+"/ethswarm.discv5.v1.DiscoveryService/SetBannedNodes" = ["cl-p2p"]
 
 [discv5]
 mode = "public"                  # public, devnet or local: the routing table's IP rules
@@ -217,7 +218,10 @@ ignore-all gossipsub to the topics of `gossip_topics`, to the two attestation su
 ID and to the custody column subnets, under every fork digest that cl-chain names, and to the
 topics of a new digest ahead of its change. The attestation subnets change once each 256 epochs.
 cl-p2p then puts the new ones in its MetaData, with the next `seq_number`, and gives them to
-cl-discv5 for the record (`UpdateEnr`).
+cl-discv5 for the record (`UpdateEnr`). It gives its bans to cl-discv5 too (`SetBannedNodes`), and
+keeps them in `state_dir` across a restart. A cl-discv5.toml from before that method still starts;
+cl-p2p then logs at WARN each hour that a ban does not reach cl-discv5. To upgrade, install the new cl-discv5
+first and then add the method: the old cl-discv5 refuses it (exit 2).
 The topics of a digest that cl-chain no longer names leave two epochs after the change
 (`altair/p2p-interface.md`, "Transitioning the gossip"), so the topic set stays within its
 bound (418 topics) at every fork and BPO change. Its Status, its
@@ -259,6 +263,7 @@ discv5_uid = 992                        # the UID of ethswarm-discv5
 # chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"
 # discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"
 # gossip_topics = "/etc/ethswarm/gossip-topics.toml"   (read only if root owns it)
+# state_dir = "/var/lib/ethswarm-p2p"    # the unit's StateDirectory: bans.json
 # target_peers = 32  (1 to 32: our own dials)  static_peers = []
 # answer_prefix_v4 = 24  answer_prefix_v6 = 48  chain_wait_ms = 30000
 # mode = "public"                       # public, devnet or local: as cl-discv5's mode
@@ -276,7 +281,8 @@ credential is checked before the config. cl-p2p exits 2 also for custody columns
 key or of another group count, at the start or later, and for a cl-discv5 record of another
 `cgc`; 69 when cl-chain (its directory included) did not accept or send its subscriptions within
 `chain_wait_ms`, and 1 when the server on cl-chain's socket runs as another user. Both exit 70
-for a fault of the run that a restart can fix. A server of another user on cl-discv5's socket
+for a fault of the run that a restart can fix; cl-p2p also for a `bans.json` in `state_dir`
+that it cannot read or write. A server of another user on cl-discv5's socket
 does not stop cl-p2p: it is logged at ERROR at each try, and cl-p2p dials only its static
 peers.
 

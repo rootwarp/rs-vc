@@ -415,7 +415,7 @@ pub const GOODBYE_FAULT: u64 = 3;
 pub const PENALTY_DELTA: i32 = -1;
 
 /// `ReportPeer.delta` for one disconnect: Goodbye [`GOODBYE_FAULT`], then the connection closes.
-/// Once per connection. There is no ban list, so a later dial is allowed, and the application
+/// Once per connection. The service then bans the peer ([`crate::peers::bans`]). The application
 /// score is left as it was.
 pub const DISCONNECT_DELTA: i32 = i32::MIN;
 
@@ -1415,27 +1415,33 @@ impl<E: EthSpec> Control<E> {
     /// [`ReportMiss::Overloaded`] when this window already took [`MAX_PEER_DISCONNECTS`].
     /// Nothing is recorded. The same window as [`Self::report_peer`].
     ///
-    /// `Ok(())` without a Goodbye when `peer` is the last Status-valid peer that is not already
-    /// leaving or resting: a column request still has someone to ask. A second call while the
-    /// peer already rests is success and does not use another disconnect.
-    pub(crate) fn disconnect_invalid_kzg(&mut self, peer: PeerId) -> Result<(), ReportMiss> {
+    /// `Ok(true)` when the Goodbye went out. `Ok(false)` without a Goodbye when `peer` is the last
+    /// Status-valid peer that is not already leaving or resting: a column request still has
+    /// someone to ask. A second call while the peer already rests is `Ok(false)` too and does not
+    /// use another disconnect.
+    pub(crate) fn disconnect_invalid_kzg(&mut self, peer: PeerId) -> Result<bool, ReportMiss> {
         self.open_report_window();
         if !self.peers.contains_key(&peer) {
             return Err(ReportMiss::Unknown);
         }
         if self.da.resting(&peer, Instant::now()) {
-            return Ok(());
+            return Ok(false);
         }
         if self.disconnects_left == 0 {
             return Err(ReportMiss::Overloaded);
         }
         if !self.another_column_candidate(peer) {
-            return Ok(());
+            return Ok(false);
         }
         self.disconnects_left -= 1;
         self.goodbye(peer, GOODBYE_FAULT);
         self.da.disconnect_invalid_kzg(peer, Instant::now());
-        Ok(())
+        Ok(true)
+    }
+
+    /// The address that `peer` is connected from.
+    pub(crate) fn remote_ip(&self, peer: &PeerId) -> Option<std::net::IpAddr> {
+        self.peers.get(peer)?.remote_ip
     }
 
     /// Whether some other Status-valid peer can still be asked for columns.
@@ -3981,7 +3987,7 @@ mod tests {
             .expect("the column request of peers[16]")
             .0;
         control.on_outbound_failure(peers[16], p, open_id, OutboundFailure::ConnectionClosed);
-        assert_eq!(control.disconnect_invalid_kzg(peers[16]), Ok(()));
+        assert_eq!(control.disconnect_invalid_kzg(peers[16]), Ok(true));
         control.peers.get_mut(&peers[16]).unwrap().goodbye_sent = false;
         assert_eq!(
             control.ask_columns(&to(peers[16])).unwrap_err(),

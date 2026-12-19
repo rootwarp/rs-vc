@@ -3,10 +3,12 @@
 //! - [`manager`]: the Goodbye ledger ([`manager::GoodbyeLedger`]), reason-3 Goodbyes from
 //!   Status-valid peers per hour against a threshold, and the DA candidate cooldown
 //!   ([`manager::DaCandidates`]).
+//! - [`bans`]: the banned peers, the refusal of their connections, and their file.
 //! - [`context`]: what is logged next to each reason-3 Goodbye.
 //! - [`scoring`]: gossipsub's peer score: its parameters, its thresholds and the application
 //!   score.
 
+pub mod bans;
 pub mod context;
 pub mod da;
 pub mod manager;

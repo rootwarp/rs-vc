@@ -306,6 +306,8 @@ fn sepolia_owner(
         node,
         groups: CUSTODY_REQUIREMENT,
         fallbacks: Fallback::new(),
+        banned: watch::channel(Vec::new()).0,
+        faulted: mpsc::channel(1).0,
     };
     (owner, feed_rx)
 }
@@ -497,6 +499,56 @@ async fn the_owner_takes_the_column_requests() {
         }
         chunk => panic!("{chunk:?}"),
     }
+}
+
+/// The owner bans the peer that a fatal report cuts off: the list goes to the disk and to
+/// cl-discv5, the call waits for the disk, the peer is no longer a candidate, and it does not
+/// become one again. A static peer is cut off and its call answered, with no ban.
+#[tokio::test]
+async fn the_owner_bans_a_cut_off_peer() {
+    use crate::peers::bans::Bans;
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
+    let (mut owner, _feed) = sepolia_owner(status, U256::ZERO, &mut Registry::default());
+    let key = || Keypair::generate_secp256k1().public().to_peer_id();
+    let (peer, fixed) = (key(), key());
+    let statics = std::collections::HashSet::from([fixed]);
+    owner.swarm.behaviour_mut().bans = Bans::new(Vec::new(), statics);
+    let (faulted, mut unsaved) = mpsc::channel(1);
+    owner.faulted = faulted;
+    let mut banned = owner.banned.subscribe();
+    let candidate = |peer| peers::Candidate {
+        peer,
+        addrs: vec!["/ip4/203.0.113.7/tcp/9000".parse().unwrap()],
+    };
+    owner.add_candidate(candidate(peer));
+
+    let (fault, settled) = network::Fault::for_test(fixed);
+    owner.ban(fault);
+    settled.await.unwrap().unwrap();
+    assert!(!banned.has_changed().unwrap() && unsaved.try_recv().is_err());
+
+    let (fault, settled) = network::Fault::for_test(peer);
+    owner.ban(fault);
+    let told: Vec<_> = banned.borrow_and_update().iter().map(|b| b.peer).collect();
+    assert_eq!(told, [peer]);
+    assert_eq!(unsaved.try_recv().unwrap().peer, peer, "the call waits");
+    assert!(settled.await.is_err(), "nobody else answered it");
+    owner.add_candidate(candidate(peer));
+    assert_eq!(owner.dialer.due(tokio::time::Instant::now()), []);
+    let other = key();
+    owner.add_candidate(candidate(other));
+    let due = owner.dialer.due(tokio::time::Instant::now());
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, other);
+
+    // The disk does not keep up: the call is answered, and the ban is in the list all the same.
+    let (one, two) = (key(), key());
+    let (fault, _waits) = network::Fault::for_test(one);
+    owner.ban(fault);
+    let (fault, settled) = network::Fault::for_test(two);
+    owner.ban(fault);
+    settled.await.unwrap().unwrap();
+    assert_eq!(banned.borrow().len(), 3);
 }
 
 /// cl-chain's socket that is not there yet is a restart (69); a server of another user is a

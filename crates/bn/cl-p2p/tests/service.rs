@@ -15,6 +15,8 @@
 //!   it starts, reads the record and watches the peers, `/metrics` shows the swarm's names
 //!   without a prefix, and SIGTERM ends it with Goodbye to every peer, exit 0 and no socket
 //!   left. Its log never shows the key.
+//! - A peer that `ReportPeer` banned is still banned after a `kill -9` and a new start, and the new
+//!   process gives the ban to cl-discv5.
 //! - With cl-chain's custody of another key (cl-chain's `node_id` is wrong): exit 2.
 //! - With cl-discv5's record of another `cgc` than cl-chain's custody: exit 2.
 
@@ -29,20 +31,27 @@ use cl_p2p::testkit::FakeDiscovery;
 use consensus_types::das::{compute_subscribed_subnets, CUSTODY_REQUIREMENT};
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
+use ethswarm_proto::common::ErrorCode;
+use ethswarm_proto::p2p::{network_service_client::NetworkServiceClient, ReportPeerRequest};
 use ethswarm_proto::verify::KzgCellProof;
 use futures::StreamExt as _;
 use ipc::testkit::devnet::{
     devnet_genesis_state, write_network_file, DEVNET_GENESIS, KURTOSIS_CONFIG,
 };
-use libp2p::{gossipsub, noise, tcp, yamux, Multiaddr, SwarmBuilder};
+use ipc::ContractError;
+use libp2p::identity::Keypair;
+use libp2p::swarm::{dummy, SwarmEvent};
+use libp2p::{gossipsub, noise, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use network_config::ChainConfig;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use svc_runtime::owned::testkit::{config_root, write_read_only, Sealed};
+use tokio::sync::watch;
 
 const SECRET: [u8; 32] = [0x42; 32];
 const WAIT: Duration = Duration::from_secs(60);
@@ -188,6 +197,7 @@ impl Host {
         mkdir(&root.join("chain"), 0o700);
         mkdir(&root.join("discv5"), 0o700);
         mkdir(&root.join("state"), 0o700);
+        mkdir(&root.join("p2p"), 0o700);
         let credentials = root.join("credentials");
         mkdir(&credentials, 0o700);
         let key = credentials.join(node_key::CREDENTIAL);
@@ -202,16 +212,18 @@ impl Host {
         let text = format!(
             "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = 5000\n\n\
              [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\ncl-sync = {uid}\n\n[methods]\n\
-             \"/ethswarm.p2p.v1.NetworkService/ListPeers\" = [\"cl-sync\"]\n\n\
+             \"/ethswarm.p2p.v1.NetworkService/ListPeers\" = [\"cl-sync\"]\n\
+             \"/ethswarm.p2p.v1.NetworkService/ReportPeer\" = [\"cl-sync\"]\n\n\
              [p2p]\nlisten = [\"/ip4/127.0.0.1/tcp/0\"]\nchain_socket = \"{}\"\n\
              chain_uid = {uid}\ndiscv5_socket = \"{}\"\ndiscv5_uid = {uid}\n\
-             gossip_topics = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n\n\
+             gossip_topics = \"{}\"\nstate_dir = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n\n\
              [p2p.score_thresholds]\ngossip = -51\npublish = -52\ngraylist = -53\n",
             net.display(),
             root.join("run").display(),
             chain_socket.display(),
             root.join("discv5/cl-discv5.sock").display(),
-            topics.display()
+            topics.display(),
+            root.join("p2p").display()
         );
         let config = root.join("cl-p2p.toml");
         write_read_only(&config, &text);
@@ -460,6 +472,128 @@ async fn the_score_histogram_is_on_metrics() {
     assert!(bucket(&metrics, "0.0") > Some(0), "{metrics}");
     peer.abort();
     chain.abort();
+}
+
+/// A peer that dials the last address of `addr` again each 100 ms while it is not connected,
+/// until the process ends: its ID, and how many of its connections the other side closed.
+fn stubborn_peer(addr: watch::Receiver<Option<Multiaddr>>) -> (PeerId, Arc<AtomicUsize>) {
+    let key = Keypair::generate_secp256k1();
+    let id = key.public().to_peer_id();
+    let mut swarm = SwarmBuilder::with_existing_identity(key)
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|_| dummy::Behaviour)
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(WAIT * 2))
+        .build();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&closed);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let to = addr.borrow().clone();
+                    if let (Some(to), 0) = (to, swarm.connected_peers().count()) {
+                        let _ = swarm.dial(to);
+                    }
+                }
+                event = swarm.select_next_some() => {
+                    if matches!(event, SwarmEvent::ConnectionClosed { .. }) {
+                        count.fetch_add(1, SeqCst);
+                    }
+                }
+            }
+        }
+    });
+    (id, closed)
+}
+
+/// The listen address of `child`, once it is ready.
+async fn listen_addr(child: &Owned) -> Multiaddr {
+    let by = Instant::now() + WAIT;
+    loop {
+        let log = child.log();
+        let addr = log.split(r#""address":""#).nth(1);
+        if let (Some(_), Some(addr)) = (metrics_addr(&log), addr) {
+            return addr[..addr.find('"').unwrap()].parse().unwrap();
+        }
+        assert!(Instant::now() < by, "never ready:\n{log}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `ReportPeer` of `peer` with `delta`, again while the peer is not connected, until `by`; whether
+/// it was.
+async fn report(host: &Host, peer: PeerId, delta: i32, by: Instant) -> bool {
+    let channel = ipc::uds::connect_path(&host.p2p_socket, me().0)
+        .await
+        .unwrap();
+    let mut client = NetworkServiceClient::new(channel);
+    loop {
+        let request = ReportPeerRequest {
+            peer: Some(ethswarm_proto::common::PeerId {
+                id: peer.to_base58(),
+            }),
+            delta,
+            reason: "wrong_parent".into(),
+        };
+        match client.report_peer(request).await {
+            Ok(_) => return true,
+            Err(e) if ContractError::from_status(&e).code() != ErrorCode::NotFound => {
+                panic!("{e:?}")
+            }
+            Err(_) if Instant::now() > by => return false,
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// #1564: a ban survives `kill -9`. The peer is banned with a fatal `ReportPeer`, the process is
+/// killed as soon as the call is answered, and the banned peer dials the new one again and again.
+/// The new process closes each connection of it and takes another peer, and cl-discv5, started
+/// again with no bans, gets the ban.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_banned_peer_is_still_banned_after_a_kill_9() {
+    let host = Host::new();
+    let chain = host.chain(our_node_id());
+    let (first_fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
+    let mut child = host.start();
+    let (addr, addr_rx) = watch::channel(Some(listen_addr(&child).await));
+    let (banned, closed) = stubborn_peer(addr_rx.clone());
+    let (other, _) = stubborn_peer(addr_rx);
+    assert!(report(&host, banned, i32::MIN, Instant::now() + WAIT).await);
+    child.child.kill().unwrap();
+    assert_eq!(child.wait(), None, "killed by a signal:\n{}", child.log());
+    addr.send_replace(None);
+    drop(first_fake);
+    discv5.abort();
+    let _ = discv5.await;
+    std::fs::remove_file(&host.discv5_socket).unwrap();
+
+    let (fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
+    let child = host.start();
+    let restarted = listen_addr(&child).await;
+    let before = closed.load(SeqCst);
+    addr.send_replace(Some(restarted));
+    let nodes = fake.wait_for_bans(&[banned]).await;
+    let hour = cl_p2p::peers::bans::BAN_DURATION.as_millis() as u64;
+    assert!((1..=hour).contains(&nodes[0].remaining_ms), "{nodes:?}");
+    let by = Instant::now() + WAIT;
+    assert!(report(&host, other, -1, by).await, "{}", child.log());
+    while closed.load(SeqCst) < before + 5 {
+        assert!(Instant::now() < by, "not refused:\n{}", child.log());
+        let connected = report(&host, banned, -1, Instant::now()).await;
+        assert!(!connected, "the banned peer is connected:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    chain.abort();
+    discv5.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

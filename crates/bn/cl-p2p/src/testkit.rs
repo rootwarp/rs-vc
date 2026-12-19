@@ -880,7 +880,7 @@ fn refused(addr: std::net::SocketAddr) -> Result<std::net::SocketAddr, String> {
 }
 
 /// cl-discv5 as cl-p2p uses it: its record from `GetLocalEnr`, the subnets it takes from
-/// `UpdateEnr`, and a `WatchPeers` stream that sends its hello and fails. `FindPeers` is a stub.
+/// `UpdateEnr`, the bans it takes from `SetBannedNodes`, and a `WatchPeers` stream that sends its hello and fails. `FindPeers` is a stub.
 #[derive(Debug, Clone)]
 pub struct FakeDiscovery {
     link: ipc::Link,
@@ -889,6 +889,8 @@ pub struct FakeDiscovery {
     asked: Arc<AtomicU32>,
     /// The `attnets` of the last `UpdateEnr`.
     attnets: tokio::sync::watch::Sender<Option<u64>>,
+    /// The nodes of the last `SetBannedNodes`.
+    banned: tokio::sync::watch::Sender<Vec<dpb::BannedNode>>,
 }
 
 impl FakeDiscovery {
@@ -899,6 +901,7 @@ impl FakeDiscovery {
             records,
             asked: Arc::default(),
             attnets: tokio::sync::watch::Sender::new(None),
+            banned: tokio::sync::watch::Sender::new(Vec::new()),
         }
     }
 
@@ -922,6 +925,25 @@ impl FakeDiscovery {
         let told = told.wait_for(|told| *told == Some(attnets));
         let waited = tokio::time::timeout(Duration::from_secs(60), told).await;
         assert!(waited.is_ok(), "no UpdateEnr with {attnets:#x}");
+    }
+
+    /// Waits until the last `SetBannedNodes` named exactly the nodes of `peers`, in any order;
+    /// its nodes.
+    ///
+    /// # Panics
+    ///
+    /// None came in 60 s, or a peer has no node ID.
+    pub async fn wait_for_bans(&self, peers: &[PeerId]) -> Vec<dpb::BannedNode> {
+        let id = |peer| crate::rpc::by_root::peer_node_id(peer).expect("a secp256k1 peer");
+        let wanted: Vec<_> = peers.iter().map(id).collect();
+        let mut told = self.banned.subscribe();
+        let named = |nodes: &Vec<dpb::BannedNode>| {
+            let is_wanted = |n: &dpb::BannedNode| wanted.iter().any(|id| *id == n.node_id[..]);
+            nodes.len() == wanted.len() && nodes.iter().all(is_wanted)
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(60), told.wait_for(named)).await;
+        assert!(waited.is_ok(), "no SetBannedNodes with these peers");
+        self.banned.borrow().clone()
     }
 }
 
@@ -953,6 +975,14 @@ impl dpb::discovery_service_server::DiscoveryService for FakeDiscovery {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         self.attnets.send_replace(Some(attnets));
         Ok(Response::new(dpb::UpdateEnrResponse::default()))
+    }
+
+    async fn set_banned_nodes(
+        &self,
+        request: tonic::Request<dpb::SetBannedNodesRequest>,
+    ) -> Result<Response<dpb::SetBannedNodesResponse>, Status> {
+        self.banned.send_replace(request.into_inner().nodes);
+        Ok(Response::new(dpb::SetBannedNodesResponse {}))
     }
 
     async fn get_local_enr(
