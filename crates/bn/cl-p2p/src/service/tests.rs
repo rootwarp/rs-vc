@@ -10,7 +10,9 @@ use consensus_types::das::CUSTODY_REQUIREMENT;
 use ipc::testkit::devnet::{kurtosis_config, DEVNET_GENESIS};
 use libp2p::request_response::{Event, Message, OutboundFailure};
 use p2p_wire::gossip::{GossipKind, GossipTopic};
-use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, EnvelopesByRootV1Request, StatusV2};
+use p2p_wire::rpc::messages::{
+    BlocksByRangeV2Request, EnvelopesByRangeV1Request, EnvelopesByRootV1Request, StatusV2,
+};
 use p2p_wire::rpc::protocols::{Request, ResponseChunk, ResultCode};
 use prometheus_client::registry::Registry;
 
@@ -924,8 +926,9 @@ impl BlockSource for NoPayloads {
 /// The serving swarm listens for the two envelope protocols only with a source of envelopes, and
 /// refuses a finalized start below the window of the envelopes. The network is at its genesis
 /// here, so the window of the blocks starts at slot 0 and that of the envelopes at the Gloas fork.
+/// It listens for BlocksByRange only with a source of blocks (#1858); with one, `step` 0 gets `1`.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_swarm_serves_envelopes_only_from_their_source() {
+async fn the_swarm_serves_ranges_and_envelopes_only_from_their_source() {
     let network = network_config::Network::Sepolia;
     let config = network_config::ChainConfig::load(network).unwrap();
     let mut genesis = network.genesis().unwrap();
@@ -941,16 +944,31 @@ async fn the_swarm_serves_envelopes_only_from_their_source() {
         let roots = vec![[7; 32].into(), [8; 32].into()];
         Request::EnvelopesByRoot(EnvelopesByRootV1Request(roots.try_into().unwrap()))
     };
-    for (envelopes, request, want) in [
-        (None, range(0), None),
-        (None, roots(), None),
+    let blocks = |step| {
+        Request::BlocksByRange(BlocksByRangeV2Request {
+            start_slot: 0,
+            count: 4,
+            step,
+        })
+    };
+    for (stored, envelopes, request, want) in [
+        (None, None, blocks(1), None),
         (
+            source(),
+            None,
+            blocks(0),
+            Some(vec![ResultCode::InvalidRequest]),
+        ),
+        (source(), None, range(0), None),
+        (source(), None, roots(), None),
+        (
+            source(),
             source(),
             range(0),
             Some(vec![ResultCode::ResourceUnavailable]),
         ),
-        (source(), range(101), Some(vec![])),
-        (source(), roots(), Some(vec![])),
+        (source(), source(), range(101), Some(vec![])),
+        (source(), source(), roots(), Some(vec![])),
     ] {
         let status = StatusV2 {
             earliest_available_slot: 0,
@@ -960,7 +978,7 @@ async fn the_swarm_serves_envelopes_only_from_their_source() {
             status: Arc::new(SharedStatus::new(Some(status))),
             metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
             columns: None,
-            blocks: source(),
+            blocks: stored,
             envelopes,
         };
         let plan = swarm::SwarmPlan {
@@ -1033,5 +1051,86 @@ async fn the_swarm_serves_envelopes_only_from_their_source() {
             }
             (got, want) => panic!("{request:?}: {got:?}, not {want:?}"),
         }
+    }
+}
+
+/// #1858: Identify names BlocksByRange only when the swarm has a source of blocks, so a peer does
+/// not choose a node without one for its range sync. BlocksByHead is named with and without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn identify_names_blocks_by_range_only_with_a_source() {
+    use libp2p::identify;
+    for (blocks, listed) in [
+        (None, false),
+        (Some(Arc::new(NoPayloads) as Arc<dyn BlockSource>), true),
+    ] {
+        let sources = swarm::Sources {
+            status: Arc::new(SharedStatus::new(None)),
+            metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
+            columns: None,
+            blocks,
+            envelopes: None,
+        };
+        let plan = swarm::SwarmPlan {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            idle: IDLE_CONNECTION_TIMEOUT,
+            bypass: Vec::new(),
+            muxer_observer: None,
+            ping_interval: crate::rpc::inbound::PING_INTERVAL,
+            gossip: None,
+            limits: RpcLimits::default(),
+        };
+        let mut ours = swarm::serving_swarm::<Minimal>(
+            &kurtosis_config(),
+            &DEVNET_GENESIS,
+            Keypair::generate_secp256k1(),
+            sources,
+            plan,
+            None,
+            &mut Registry::default(),
+        )
+        .unwrap();
+        let mut peer = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                Default::default(),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|key| {
+                let version = crate::behaviour::IDENTIFY_PROTOCOL_VERSION.to_owned();
+                identify::Behaviour::new(identify::Config::new(version, key.public()))
+            })
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(IDLE_CONNECTION_TIMEOUT))
+            .build();
+        let told = async {
+            loop {
+                tokio::select! {
+                    event = ours.select_next_some() => {
+                        if let SwarmEvent::NewListenAddr { address, .. } = event {
+                            peer.dial(address).unwrap();
+                        }
+                    }
+                    event = peer.select_next_some() => {
+                        if let SwarmEvent::Behaviour(identify::Event::Received { info, .. }) = event {
+                            return info.protocols;
+                        }
+                    }
+                }
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+        let told: Vec<String> = told.unwrap().iter().map(ToString::to_string).collect();
+        let names = |id: &str| told.iter().any(|p| p == id);
+        assert_eq!(
+            names("/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy"),
+            listed,
+            "{told:?}"
+        );
+        assert!(
+            names("/eth2/beacon_chain/req/beacon_blocks_by_head/1/ssz_snappy"),
+            "{told:?}"
+        );
     }
 }

@@ -111,8 +111,10 @@ message GetPayloadEnvelopeResponse {
 
 // Finalized blocks only: those of the stamp's finalized chain at or below its finalized slot, found
 // in the finalized slot index cl-chain writes with the stamp, at any depth. A range that starts
-// below the index's floor (what cl-chain has not indexed yet) fails UNAVAILABLE
-// (ERROR_CODE_RESOURCE_UNAVAILABLE) before any block is read.
+// below the index's floor (what cl-chain has not indexed yet) fails OUT_OF_RANGE
+// (ERROR_CODE_RESOURCE_UNAVAILABLE) before any block is read, and cl-p2p answers its peer
+// 3: ResourceUnavailable. With nothing stamped, or an env that cannot be read now, it fails
+// UNAVAILABLE (ERROR_CODE_RESOURCE_UNAVAILABLE), and cl-p2p answers 2: ServerError.
 message GetBlocksByRangeRequest {
   uint64 start_slot = 1;
   // <= MAX_REQUEST_BLOCKS_DENEB = 128.
@@ -167,8 +169,10 @@ message GetChainHeadResponse {
 // DEADLINE_EXCEEDED after the bodies already sent, and a frame the client has not taken by then
 // ends the stream with OK after the frames queued. It ends with OK after `count` blocks, at a
 // parent that is not stored, after slot 0, or with no body at all for an unknown `root`. At most
-// 32 streams are open at once: a call past them fails UNAVAILABLE
-// (ERROR_CODE_RESOURCE_UNAVAILABLE) before any read.
+// 32 streams are open at once: a call past them fails RESOURCE_EXHAUSTED (ERROR_CODE_OVERLOADED)
+// before any read, and cl-p2p answers its peer 2: ServerError. It fails UNAVAILABLE
+// (ERROR_CODE_RESOURCE_UNAVAILABLE) when nothing is stamped or the env cannot be read now, and
+// cl-p2p answers 2: ServerError for that too.
 message GetBlocksByHeadRequest {
   // 32 bytes. Block root (hash_tree_root of the BeaconBlock).
   bytes root = 1;
@@ -241,7 +245,7 @@ message GetBlocksByRootResponseBody {
 // answer: the next block is above finality, so ethswarm.chain.v1 PayloadEnvelopesByRange decides it.
 // One read transaction: a body for each envelope, in ascending slot order, then one last body with
 // `next_slot` and no envelope. A range that starts below the floor of the finalized slot index, or
-// below the first stored block (the anchor), fails UNAVAILABLE (ERROR_CODE_RESOURCE_UNAVAILABLE).
+// below the first stored block (the anchor), fails OUT_OF_RANGE (ERROR_CODE_RESOURCE_UNAVAILABLE).
 message GetEnvelopesByRangeRequest {
   uint64 start_slot = 1;
   // <= MAX_REQUEST_PAYLOADS = 128. More is ERROR_CODE_INVALID.

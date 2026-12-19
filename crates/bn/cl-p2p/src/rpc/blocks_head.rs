@@ -17,12 +17,13 @@
 //!    `network_config::window`, the Gloas formula from `GLOAS_FORK_EPOCH` on). When it is
 //!    unknown (before genesis, or a config without its values) no window applies: every block
 //!    held is served, and that is logged once.
-//! 2. **A store-stream permit** (`StoreStreams`, the range responder's), taken at once or not
-//!    at all, before the lookup slot: at most [`MAX_BYHEAD_STORE_STREAMS`] (24) answers hold a
+//! 2. **A store-stream permit** (`StoreStreams`, the range responder's), before the lookup
+//!    slot: at most [`MAX_BYHEAD_STORE_STREAMS`] (24) answers hold a
 //!    cl-store stream at once, at most [`MAX_BYHEAD_STORE_STREAMS_PER_IP`] (4) of them for the
-//!    peers of one IP (an IPv4 address or an IPv6 /58, [`BYHEAD_IP_PREFIXES`]). One past either is
-//!    `3: ResourceUnavailable` before any chunk, as cl-store answers a walk past its own cap,
-//!    reading nothing and holding nothing (counted, kind `streams` or `ip_streams`). The
+//!    peers of one IP (an IPv4 address or an IPv6 /58, [`BYHEAD_IP_PREFIXES`]). One past either
+//!    waits up to [`STORE_STREAM_WAIT`], reading nothing and holding nothing, then is
+//!    `2: ServerError` before any chunk (counted, kind `streams` or `ip_streams`). It is never
+//!    `3`: we can hold the block, and a peer can ban a node for `3`. The
 //!    permit goes with the store stream, dropped with it: at the count, an end or a reset.
 //! 3. **A lookup slot** from the range responder's pool, for each store read: at most
 //!    [`super::limits::RpcLimits::max_block_lookups`] answers of either protocol hold IPC calls
@@ -44,9 +45,10 @@
 //!    go out one at a time as the sink takes them, never collected: a slow reader holds the
 //!    store back.
 //!
-//! A failed lookup ends the answer with its code before the first chunk (cl-store's
-//! `UNAVAILABLE` is `3`, any other failure `2`), else cleanly at the last whole chunk, counted in
-//! `rpc_block_lookup_failures_total{half="store", kind}`.
+//! A failed lookup ends the answer with `2` before the first chunk, whatever cl-store failed with
+//! (a walk past its own cap, nothing stamped, an env that it cannot read): the window alone is `3`
+//! (L836–838). After the first chunk the answer ends cleanly at the last whole chunk. Each failure is
+//! counted in `rpc_block_lookup_failures_total{half="store", kind}`.
 
 use super::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use super::blocks::{decode, BlockSource, Failed, Half, Out, WindowStart, BLOCK_LOOKUP_TIMEOUT};
@@ -78,6 +80,9 @@ pub const MAX_BYHEAD_STORE_STREAMS: usize = 24;
 /// filling the pool takes 6 IPs, and one peer still has both its streams on each of two
 /// connections.
 pub const MAX_BYHEAD_STORE_STREAMS_PER_IP: usize = 4;
+
+/// How long an answer waits for its store-stream permit \[est\].
+pub const STORE_STREAM_WAIT: Duration = Duration::from_secs(1);
 
 /// What one IP is for [`MAX_BYHEAD_STORE_STREAMS_PER_IP`]: an IPv4 address or an IPv6 /58, the
 /// buckets of the per-IP connection cap (`peer_caps`), with an IPv4-mapped IPv6 address counted
@@ -127,8 +132,8 @@ impl StoreStreams {
     }
 
     /// A permit for the store stream of an answer to a peer at `ip` (`None`: not counted per
-    /// IP), at once; `3: ResourceUnavailable` if the pool or `ip`'s share of it is full.
-    pub(super) fn take(&self, ip: Option<IpAddr>) -> Result<StreamPermit, Failed> {
+    /// IP), at once; `2: ServerError` if the pool or `ip`'s share of it is full.
+    fn take(&self, ip: Option<IpAddr>) -> Result<StreamPermit, Failed> {
         let bucket = ip.map(|ip| BYHEAD_IP_PREFIXES.bucket(ip));
         let mut held = self.lock();
         let of_ip = bucket.map_or(0, |b| held.per_ip.get(&b).copied().unwrap_or(0));
@@ -144,11 +149,8 @@ impl StoreStreams {
             let streams = self.clone();
             return Ok(StreamPermit { streams, bucket });
         };
-        Err(Failed {
-            code: ResultCode::ResourceUnavailable,
-            kind,
-            why: format!("no store stream free ({kind})"),
-        })
+        let why = format!("no store stream free ({kind})");
+        Err(Failed::server_error(kind, why))
     }
 
     /// [`Self::take`], waiting up to `wait` for a permit; `2: ServerError` past it.
@@ -159,6 +161,7 @@ impl StoreStreams {
     ) -> Result<StreamPermit, Failed> {
         let taken = async {
             loop {
+                // Gets each `notify_waiters` from here on, before its first poll too (tokio's docs).
                 let freed = self.0.freed.notified();
                 if let Ok(permit) = self.take(ip) {
                     return permit;
@@ -168,15 +171,12 @@ impl StoreStreams {
         };
         match tokio::time::timeout(wait, taken).await {
             Ok(permit) => Ok(permit),
-            Err(_) => self.take(ip).map_err(|failed| Failed {
-                code: ResultCode::ServerError,
-                ..failed
-            }),
+            Err(_) => self.take(ip),
         }
     }
 }
 
-/// One store stream's permit ([`StoreStreams::take`]), given back on drop.
+/// One store stream's permit ([`StoreStreams::take_within`]), given back on drop.
 pub(super) struct StreamPermit {
     streams: StoreStreams,
     bucket: Option<AnswerBucket>,
@@ -250,6 +250,12 @@ impl ByHeadResponder {
         failed
     }
 
+    /// [`Self::failed`] for a failure of the source: `2`, never `3`, which is the window's alone.
+    fn source_failed(&self, failed: Failed) -> Failed {
+        let code = ResultCode::ServerError;
+        self.failed(Failed { code, ..failed })
+    }
+
     /// One of the shared lookup slots, waited for up to [`BLOCK_LOOKUP_TIMEOUT`].
     async fn lookup(&self) -> Result<OwnedSemaphorePermit, Failed> {
         let slot = Arc::clone(&self.lookups).acquire_owned();
@@ -268,11 +274,12 @@ impl ByHeadResponder {
     ) -> Result<(), Failed> {
         let count = head.count.min(MAX_REQUEST_BLOCKS_DENEB);
         let floor = self.window_start();
-        let permit = self.streams.take(ip).map_err(|f| self.failed(f))?;
+        let permit = self.streams.take_within(ip, STORE_STREAM_WAIT).await;
+        let permit = permit.map_err(|f| self.failed(f))?;
         let mut slot = Some(self.lookup().await?);
         let opened = self.source.by_head(head.beacon_root.0, count).await;
         // The permit goes with the store stream: dropped with it, never before.
-        let mut walk = Some((opened.map_err(|f| self.failed(f))?, permit));
+        let mut walk = Some((opened.map_err(|f| self.source_failed(f))?, permit));
         // The root the next block must have, and the slot it must be below.
         let (mut want, mut above) = (head.beacon_root.0, None);
         while (out.sent as u64) < count {
@@ -288,7 +295,7 @@ impl ByHeadResponder {
                 break;
             };
             drop(held);
-            let block = next.map_err(|f| self.failed(f))?;
+            let block = next.map_err(|f| self.source_failed(f))?;
             if block.root != want || above.is_some_and(|slot| block.slot >= slot) {
                 let why = format!("slot {}: not the block the walk asked for", block.slot);
                 return Err(self.failed(Failed::server_error("link", why)));
@@ -362,7 +369,7 @@ impl<E: EthSpec> Responder<E> for ByHeadResponder {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP};
+    use super::{MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT};
     use crate::rpc::blocks::testing::{self as fixture, failed, Act, Call, Fake, Step};
     use crate::rpc::blocks::{ByRangeResponder, Half, ServedBlock, BLOCK_LOOKUP_TIMEOUT};
     use crate::rpc::codec::{Answer, Deadlines, InboundCodec, ReceivedChunk, RpcCodec, RpcRequest};
@@ -689,8 +696,8 @@ mod tests {
 
     /// #230 D9: a walk ends cleanly where the store's walk ends (a parent it does not hold,
     /// after slot 0); a failed store step after `k` chunks ends the answer at those `k`,
-    /// counted; one before the first chunk ends it with its code (cl-store's `UNAVAILABLE` is
-    /// `3`, anything else `2`). Each gives its lookup slot back.
+    /// counted; one before the first chunk ends it with `2`, whatever code the source gave
+    /// (#1858). Each gives its lookup slot back.
     #[tokio::test(start_paused = true)]
     async fn byhead_stops_cleanly() {
         let metrics = metrics();
@@ -715,13 +722,14 @@ mod tests {
         for (step, code) in [
             (Step::Open(Half::Store), ResultCode::ResourceUnavailable),
             (Step::Open(Half::Store), ResultCode::ServerError),
-            (Step::Item(Half::Store, 0), ResultCode::ServerError),
+            (Step::Item(Half::Store, 0), ResultCode::ResourceUnavailable),
         ] {
             let fake = Fake::new();
             fake.script(step, Act::Fail(failed(code, "status")));
             let (responder, range) = responders(&fake, None, &metrics);
             let (chunks, _) = serve(&responder, head(root, 8)).await;
-            assert_eq!(only_error(&chunks), Some(code), "{step:?}");
+            let got = only_error(&chunks);
+            assert_eq!(got, Some(ResultCode::ServerError), "{step:?}, {code:?}");
             closed(&fake).await;
             assert_eq!(range.free_lookups(), LOOKUPS);
         }
@@ -934,9 +942,9 @@ mod tests {
     /// store streams, below cl-store's `MAX_HEAD_STREAMS` (32, checked when this compiles), so
     /// stalled answers can never take the stream cl-store has for another peer's walk.
     /// Stalled answers (128 blocks, none read) from 12 IPs, two each so none is at its per-IP
-    /// cap, hold all 24; one more, from an IP of its own, is `3: ResourceUnavailable` before
-    /// any chunk, never reaching the store, and counted. Once a stalled answer goes, its
-    /// permit is back and the next peer is served whole.
+    /// cap, hold all 24; one more, from an IP of its own, waits [`STORE_STREAM_WAIT`] and is
+    /// `2: ServerError` before any chunk (#1858: never `3`), never reaching the store, and
+    /// counted. When a stalled answer goes during the wait, the peer is served whole.
     #[tokio::test(start_paused = true)]
     async fn byhead_store_stream_pool() {
         const _: () = assert!(MAX_BYHEAD_STORE_STREAMS < cl_store::server::MAX_HEAD_STREAMS);
@@ -954,8 +962,9 @@ mod tests {
         assert_eq!(fake.calls().len(), MAX_BYHEAD_STORE_STREAMS);
 
         let late = Some(ipv4(1000));
-        let (chunks, _) = serve_from(&responder, late, head(root, 4)).await;
-        assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+        let (chunks, took) = serve_from(&responder, late, head(root, 4)).await;
+        assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
+        assert_eq!(took, STORE_STREAM_WAIT, "waited for a permit");
         assert_eq!(fake.calls(), [], "never reached the store");
         assert_eq!(
             fake.open(),
@@ -965,18 +974,64 @@ mod tests {
         assert_eq!(metrics.block_lookup_failures("store", "streams"), 1);
         assert_eq!(range.free_lookups(), LOOKUPS);
 
-        drop(stalled.pop());
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(range.held_store_streams(), MAX_BYHEAD_STORE_STREAMS - 1);
-        let (chunks, _) = serve_from(&responder, late, head(root, 4)).await;
+        let last = stalled.pop();
+        let gone = async {
+            tokio::time::sleep(STORE_STREAM_WAIT / 2).await;
+            drop(last);
+        };
+        let ((chunks, took), ()) = tokio::join!(serve_from(&responder, late, head(root, 4)), gone);
         assert_eq!(
             walked(&chunks),
             ancestry(40, 4),
             "served once a permit is back"
         );
+        assert!(
+            (STORE_STREAM_WAIT / 2..STORE_STREAM_WAIT).contains(&took),
+            "{took:?}"
+        );
+        assert_eq!(metrics.block_lookup_failures("store", "streams"), 1);
+        assert_eq!(range.held_store_streams(), MAX_BYHEAD_STORE_STREAMS - 1);
         drop(stalled);
         closed(&fake).await;
         assert_eq!(range.held_store_streams(), 0);
+    }
+
+    /// #1858: the share of one IP, as the whole pool: with it held by stalled answers, one more from
+    /// that IP waits [`STORE_STREAM_WAIT`] and is `2`, and a permit of the IP that comes back during
+    /// the wait serves it. An answer to another IP does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn byhead_ip_share_frees_in_the_wait() {
+        let metrics = metrics();
+        let fake = Fake::new();
+        let (responder, range) = responders(&fake, None, &metrics);
+        let root = fixture::at(40).root;
+        let (ip, other) = (Some(ipv4(1)), Some(ipv4(2)));
+        let mut stalled: Vec<_> = (0..MAX_BYHEAD_STORE_STREAMS_PER_IP)
+            .map(|_| testing::start_from(&responder, ip, head(root, 128), ROOMY))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(range.held_store_streams(), MAX_BYHEAD_STORE_STREAMS_PER_IP);
+
+        let (chunks, took) = serve_from(&responder, ip, head(root, 4)).await;
+        assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
+        assert_eq!(took, STORE_STREAM_WAIT);
+        assert_eq!(metrics.block_lookup_failures("store", "ip_streams"), 1);
+        let (chunks, took) = serve_from(&responder, other, head(root, 4)).await;
+        assert_eq!(walked(&chunks), ancestry(40, 4));
+        assert!(took < STORE_STREAM_WAIT, "another IP: {took:?}");
+
+        let last = stalled.pop();
+        let gone = async {
+            tokio::time::sleep(STORE_STREAM_WAIT / 2).await;
+            drop(last);
+        };
+        let ((chunks, took), ()) = tokio::join!(serve_from(&responder, ip, head(root, 4)), gone);
+        assert_eq!(walked(&chunks), ancestry(40, 4));
+        assert!(
+            (STORE_STREAM_WAIT / 2..STORE_STREAM_WAIT).contains(&took),
+            "{took:?}"
+        );
+        assert_eq!(metrics.block_lookup_failures("store", "ip_streams"), 1);
     }
 
     /// #230 B1 (Ezra's ruling): an answer's store-stream permit is taken before cl-store's
@@ -1041,7 +1096,7 @@ mod tests {
         let refused = failed(ResultCode::ResourceUnavailable, "status");
         fake.script(Step::Open(Half::Store), Act::Fail(refused));
         let (chunks, _) = serve_from(&responder, ip, head(root, 4)).await;
-        assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+        assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
         assert_eq!(range.held_store_streams(), 0, "back when the open fails");
     }
 }

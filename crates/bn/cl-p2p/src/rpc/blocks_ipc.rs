@@ -14,8 +14,9 @@
 //! - **The read stamp.** cl-p2p links no cl-store (`scripts/check-m2a-deps.sh`), so it checks
 //!   cl-store's `ReadMeta` itself, as `cl_store::stamp::check_read_meta` does: a store answer or
 //!   body without its full stamp breaks the contract.
-//! - **Codes.** A store call cl-store failed `UNAVAILABLE` (nothing stamped to serve) is
-//!   `3: ResourceUnavailable`, any other failed call `2` ([`super::store_status`]). cl-chain's
+//! - **Codes.** A range that cl-store refuses `OUT_OF_RANGE` (below what it has) is
+//!   `3: ResourceUnavailable`, any other failed store call `2`, one with nothing stamped or with an
+//!   env that cannot be read included ([`super::store_status`]). cl-chain's
 //!   error chunk `ERROR_CODE_RESOURCE_UNAVAILABLE` is `3`, any other `2`, `ERROR_CODE_INVALID`
 //!   included: cl-p2p built the request, so an invalid one is ours, not the peer's (unlike a
 //!   column request's).
@@ -262,7 +263,7 @@ fn store_part_body(
     next: Option<u64>,
 ) -> Result<PartBody, Failed> {
     match (envelope, error, next) {
-        (_, Some(e), _) => Err(refused(e.code, &e.detail)),
+        (_, Some(e), _) => Err(store_refused(&e)),
         (Some(envelope), None, None) => Ok(PartBody::Envelope(envelope)),
         (None, None, Some(next)) => Ok(PartBody::End(next)),
         _ => Err(contract("a store body of no known shape")),
@@ -398,7 +399,12 @@ pub(crate) trait BlockBody {
     fn envelope(self) -> Result<Envelope, Failed>;
 }
 
-/// An error a server sent in the stream: `ERROR_CODE_RESOURCE_UNAVAILABLE` is `3`, any other
+/// An error cl-store sent in the stream, after it accepted the call: a failure of the store, `2`.
+fn store_refused(error: &ethswarm_proto::common::Error) -> Failed {
+    Failed::server_error("refused", format!("refused: {}", error.detail))
+}
+
+/// An error cl-chain sent in the stream: `ERROR_CODE_RESOURCE_UNAVAILABLE` is `3`, any other
 /// `2`.
 fn refused(code: i32, detail: &str) -> Failed {
     let code = match ErrorCode::try_from(code) {
@@ -416,7 +422,7 @@ impl BlockBody for store::GetBlocksByRangeResponseBody {
     fn envelope(self) -> Result<Envelope, Failed> {
         check_read_meta(self.meta.as_ref())?;
         if let Some(e) = self.error {
-            return Err(refused(e.code, &e.detail));
+            return Err(store_refused(&e));
         }
         self.item
             .ok_or_else(|| contract("a store body without its block"))
@@ -427,7 +433,7 @@ impl BlockBody for store::GetBlocksByHeadResponseBody {
     fn envelope(self) -> Result<Envelope, Failed> {
         check_read_meta(self.meta.as_ref())?;
         if let Some(e) = self.error {
-            return Err(refused(e.code, &e.detail));
+            return Err(store_refused(&e));
         }
         self.block
             .ok_or_else(|| contract("a store body without its block"))
@@ -438,7 +444,7 @@ impl BlockBody for store::GetBlocksByRootResponseBody {
     fn envelope(self) -> Result<Envelope, Failed> {
         check_read_meta(self.meta.as_ref())?;
         if let Some(e) = self.error {
-            return Err(refused(e.code, &e.detail));
+            return Err(store_refused(&e));
         }
         self.block
             .ok_or_else(|| contract("a store body without its block"))
@@ -474,7 +480,7 @@ pub(crate) fn finalized_slot(head: &store::GetChainHeadResponse) -> Result<u64, 
 }
 
 /// What a call of `half` that failed with `status` ends the answer with: cl-store's own
-/// `UNAVAILABLE` is `3`, any other failure `2`.
+/// `OUT_OF_RANGE` is `3`, any other failure `2`.
 pub(crate) fn call_failed(half: Half, status: &Status) -> Failed {
     let code = match half {
         Half::Store => store_result_code(status),
@@ -834,12 +840,15 @@ mod tests {
             meta: meta(),
             error: Some(Error {
                 code: ErrorCode::ResourceUnavailable as i32,
-                detail: "below the anchor".into(),
+                detail: "from cl-store".into(),
             }),
             ..Default::default()
         };
         let failed = read(vec![refused]).await.unwrap_err();
-        assert_eq!(failed.code, ResultCode::ResourceUnavailable);
+        assert_eq!(
+            (failed.code, failed.kind),
+            (ResultCode::ServerError, "refused")
+        );
     }
 
     /// An envelope answer by root of either half is the envelopes and the `next_index` of its last
@@ -991,22 +1000,25 @@ mod tests {
         }
     }
 
-    /// #146: a store call that cl-store failed `UNAVAILABLE` with its
-    /// `ERROR_CODE_RESOURCE_UNAVAILABLE` (nothing stamped to serve) is `3`; any other failure,
-    /// the transport's own `UNAVAILABLE` included, is `2` (`store_status::store_result_code`).
+    /// #1858: a store call that cl-store failed `OUT_OF_RANGE` with its
+    /// `ERROR_CODE_RESOURCE_UNAVAILABLE` (a range below what it has) is `3`; any other failure, its
+    /// `UNAVAILABLE` (nothing stamped, or an env that cannot be read) and the transport's included,
+    /// is `2` (`store_status::store_result_code`).
     #[test]
-    fn store_unavailable_is_resource_unavailable() {
-        let details = to_status(&wire_error(ErrorCode::ResourceUnavailable, "no stamp"))
-            .details()
-            .to_vec();
-        let from_store =
-            Status::with_details(Code::Unavailable, "store unavailable", details.into());
-        let failed = call_failed(Half::Store, &from_store);
+    fn only_a_range_below_the_store_is_resource_unavailable() {
+        let from_store = |code| {
+            let details = to_status(&wire_error(ErrorCode::ResourceUnavailable, "from cl-store"))
+                .details()
+                .to_vec();
+            Status::with_details(code, "from cl-store", details.into())
+        };
+        let failed = call_failed(Half::Store, &from_store(Code::OutOfRange));
         assert_eq!(
             (failed.code, failed.kind),
             (ResultCode::ResourceUnavailable, "status")
         );
         for status in [
+            from_store(Code::Unavailable),
             Status::unavailable("connection refused"),
             Status::deadline_exceeded("late"),
         ] {
@@ -1021,9 +1033,8 @@ mod tests {
     /// #230: a `GetBlocksByHead` stream reads as the store half does: each body's envelope is
     /// a block, held to its slot's fork digest, newest first as the store walks; no body at
     /// all (a root the store does not hold) is no block. A body without the full read stamp,
-    /// or with neither block nor error, breaks the contract (`2`); a body's error is `3` for
-    /// `ERROR_CODE_RESOURCE_UNAVAILABLE`, else `2`. A failed call maps as every store call
-    /// does: cl-store's own `UNAVAILABLE` is `3`, anything else `2`.
+    /// or with neither block nor error, breaks the contract (`2`); a body's error is `2`,
+    /// and so is a failed call: cl-store's own `UNAVAILABLE` too.
     #[tokio::test]
     async fn by_head_reads_store_stream() {
         use crate::rpc::blocks::testing::at;
@@ -1062,7 +1073,7 @@ mod tests {
             (
                 "unavailable",
                 head_body(None, meta(), error(ErrorCode::ResourceUnavailable)),
-                ResultCode::ResourceUnavailable,
+                ResultCode::ServerError,
             ),
             (
                 "deadline",
@@ -1081,7 +1092,7 @@ mod tests {
         let unstamped =
             Status::with_details(Code::Unavailable, "store unavailable", details.into());
         for (status, code) in [
-            (unstamped, ResultCode::ResourceUnavailable),
+            (unstamped, ResultCode::ServerError),
             (Status::deadline_exceeded("late"), ResultCode::ServerError),
             (Status::internal("walk"), ResultCode::ServerError),
             (
@@ -1172,7 +1183,7 @@ mod tests {
             ..Default::default()
         });
         let failed = read(vec![hello(), refused]).await.unwrap_err();
-        assert_eq!(failed.code, ResultCode::ResourceUnavailable);
+        assert_eq!(failed.code, ResultCode::ServerError);
 
         let chain_hello = || chain::BlocksByRootResponse::hello(server_hello(&link));
         let chunk = |item| {

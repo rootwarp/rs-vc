@@ -35,7 +35,7 @@
 //!    cl-chain, so a later store read still holds every finalized block up to `F0`, and
 //!    cl-chain's head descends from `F0`'s block: no gap and no duplicate, whatever finality
 //!    does meanwhile. A start inside the window that cl-store has not indexed yet (its backfill
-//!    still under way) is its `UNAVAILABLE`: `3`.
+//!    still under way) is its `OUT_OF_RANGE`: `3`.
 //! 4. **One chain**: blocks go out in ascending slot order inside the range, each block's
 //!    `parent_root` the root of the block before it (L1558–1572). A block that breaks that ends
 //!    the answer at the last whole chunk (L1574–1575: the view changed), counted, never an
@@ -45,10 +45,11 @@
 //!    the digest of its own epoch ([`super::responder`]): codec only, no state transition.
 //!
 //! `step` above 1 is answered with at most the block at `start_slot` (L1514–1515), and costs
-//! one token. A failed lookup ([`Failed`]: cl-store's `UNAVAILABLE` and cl-chain's
-//! `RESOURCE_UNAVAILABLE` are `3`, any other failure, a contract break or a step past its
-//! timeout `2`) ends the answer with its code before the first chunk, and cleanly at the last
-//! whole chunk after it; each is counted in `rpc_block_lookup_failures_total{half, kind}`.
+//! one token. A failed lookup ([`Failed`]: cl-store's `OUT_OF_RANGE` and cl-chain's
+//! `RESOURCE_UNAVAILABLE`, a range that they do not have, are `3`; any other failure, a store that
+//! cannot be read, a contract break or a step past its timeout `2`) ends the answer with its code
+//! before the first chunk, and cleanly at the last whole chunk after it; each is counted in
+//! `rpc_block_lookup_failures_total{half, kind}`.
 
 use super::blocks_head::{
     ByHeadResponder, StoreStreams, MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP,
@@ -392,7 +393,11 @@ impl ByRangeResponder {
             return Err(Failed::server_error("busy", "no lookup slot in time"));
         };
         let finalized = self.source.finalized_slot().await;
-        let finalized = finalized.map_err(|f| self.failed(Half::Store, f))?;
+        // Says nothing about the range, so it is never `3`.
+        let finalized = finalized.map_err(|f| {
+            let code = ResultCode::ServerError;
+            self.failed(Half::Store, Failed { code, ..f })
+        })?;
         self.finalized.fetch_max(finalized, Ordering::Relaxed);
         if let Some(window) = below.filter(|_| start <= finalized) {
             return Err(self.expired(start, window, finalized));

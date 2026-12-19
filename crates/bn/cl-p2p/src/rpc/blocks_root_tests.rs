@@ -5,7 +5,9 @@
 use super::{cost, Held};
 use crate::rpc::blocks::testing::{self as fixture, block, failed, Act, Fake, Step};
 use crate::rpc::blocks::{ByRangeResponder, Half, ServedBlock};
-use crate::rpc::blocks_head::MAX_BYHEAD_STORE_STREAMS;
+use crate::rpc::blocks_head::{
+    MAX_BYHEAD_STORE_STREAMS, MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT,
+};
 use crate::rpc::codec::{Answer, Deadlines, InboundCodec, ReceivedChunk, RpcCodec, RpcRequest};
 use crate::rpc::inbound::SharedStatus;
 use crate::rpc::limits::DEFAULT_MAX_QUEUED_BYTES_PER_PEER;
@@ -15,7 +17,9 @@ use consensus_types::caps::NetworkCaps;
 use consensus_types::{forked, ForkName, Minimal};
 use libp2p::request_response::Codec as _;
 use p2p_wire::rpc::codec::max_response_chunk_len;
-use p2p_wire::rpc::messages::{BlocksByHeadV1Request, BlocksByRootV2Request, StatusV2};
+use p2p_wire::rpc::messages::{
+    BlocksByHeadV1Request, BlocksByRangeV2Request, BlocksByRootV2Request, StatusV2,
+};
 use p2p_wire::rpc::protocols::{Protocol, Request, Response, ResponseChunk, ResultCode};
 use p2p_wire::testkit::{self as wire, FULU_BPO_DIGEST, FULU_DIGEST, GLOAS_DIGEST};
 use prometheus_client::registry::Registry;
@@ -243,9 +247,8 @@ async fn byroot_retry_once_when_finality_moved() {
 }
 
 /// A half that fails adds nothing and is counted; the other half's blocks still go out.
-/// With none found the first failure's code is the answer: cl-chain's `2`, cl-store's `3`
-/// (`UNAVAILABLE`). A half that answers a block of a root it was not asked for breaks the
-/// contract: none of its blocks is served.
+/// With none found the answer is `2`, whatever code the source gave (#1858). A half that answers a
+/// block of a root it was not asked for breaks the contract: none of its blocks is served.
 #[tokio::test(start_paused = true)]
 async fn byroot_half_failures() {
     let metrics = metrics();
@@ -268,14 +271,14 @@ async fn byroot_half_failures() {
     let chunks = serve(&responder, by_root(&asked)).await;
     assert_eq!(roots_of(&chunks), [at(30)], "the chain's half");
     let chunks = serve(&responder, by_root(&[at(10)])).await;
-    assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+    assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
     assert_eq!(metrics.block_lookup_failures("store", "status"), 2);
     fake.script(Step::Open(Half::Chain), Act::Fail(chain_down));
     let chunks = serve(&responder, by_root(&asked)).await;
     assert_eq!(
         only_error(&chunks),
         Some(ResultCode::ServerError),
-        "cl-chain's first"
+        "both failed"
     );
 
     let fake = Fake::new();
@@ -313,8 +316,9 @@ async fn byroot_deadline_mid_request() {
 }
 
 /// The cl-store call takes a permit of the BlocksByHead pool: with all of it held by
-/// stalled ByHead walks, a by-root answer that needs cl-store is `3` (counted as
-/// `{store, streams}`), or its cl-chain blocks alone; one cl-chain serves whole needs none.
+/// stalled ByHead walks, a by-root answer that needs cl-store waits [`STORE_STREAM_WAIT`] and
+/// is `2` (#1858: never `3`; counted as `{store, streams}`), or its cl-chain blocks alone; one
+/// cl-chain serves whole is served whole after that wait, and nothing is counted.
 #[tokio::test(start_paused = true)]
 async fn byroot_store_stream_pool() {
     let metrics = metrics();
@@ -334,8 +338,10 @@ async fn byroot_store_stream_pool() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(range.held_store_streams(), MAX_BYHEAD_STORE_STREAMS);
     let ip = Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)));
+    let start = Instant::now();
     let chunks = serve_from(&responder, ip, by_root(&[at(10)])).await;
-    assert_eq!(only_error(&chunks), Some(ResultCode::ResourceUnavailable));
+    assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
+    assert_eq!(Instant::now() - start, STORE_STREAM_WAIT);
     assert_eq!(metrics.block_lookup_failures("store", "streams"), 1);
     let chunks = serve_from(&responder, ip, by_root(&[at(30), at(10)])).await;
     assert_eq!(roots_of(&chunks), [at(30)]);
@@ -347,6 +353,94 @@ async fn byroot_store_stream_pool() {
     let chunks = serve_from(&responder, ip, by_root(&[at(30), at(10)])).await;
     assert_eq!(roots_of(&chunks), [at(30), at(10)]);
     assert_eq!(range.held_store_streams(), 0, "given back after the call");
+}
+
+/// `n` ByHead walks of 128 blocks from `ip` that nobody reads, each with its store stream.
+async fn stalled_walks(
+    range: &ByRangeResponder,
+    ip: IpAddr,
+    n: usize,
+) -> Vec<(
+    StreamedAnswer,
+    Arc<tokio::sync::Semaphore>,
+    crate::rpc::responder::PeerBytes,
+)> {
+    let head: Arc<dyn Responder<E>> = Arc::new(range.head_responder());
+    let walk = Request::BlocksByHead(BlocksByHeadV1Request {
+        beacon_root: at(40).into(),
+        count: 128,
+    });
+    let before = range.held_store_streams();
+    let stalled = (0..n)
+        .map(|_| testing::start_from(&head, Some(ip), walk.clone(), ROOMY))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(range.held_store_streams(), before + n);
+    stalled
+}
+
+/// #1858 (review): an answer that waits for a store stream holds no lookup slot. One IP with its
+/// share of the streams full sends as many by-root requests as there are lookup slots: every slot
+/// stays free, and a peer at another IP is served at once, by root and by range.
+#[tokio::test(start_paused = true)]
+async fn byroot_waits_for_a_stream_without_a_lookup_slot() {
+    let fake = Fake::new();
+    let (responder, range) = responders(&fake, &metrics());
+    let (crowd, other) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+    let stalled = stalled_walks(&range, crowd.into(), MAX_BYHEAD_STORE_STREAMS_PER_IP).await;
+    let _ = fake.root_calls();
+    let waiting: Vec<_> = (0..LOOKUPS)
+        .map(|_| testing::start_from(&responder, Some(crowd.into()), by_root(&[at(10)]), ROOMY))
+        .collect();
+    tokio::time::sleep(STORE_STREAM_WAIT / 2).await;
+    assert_eq!(fake.root_calls(), [], "all of them wait");
+    assert_eq!(range.free_lookups(), LOOKUPS, "and hold no lookup slot");
+
+    let start = Instant::now();
+    let chunks = serve_from(&responder, Some(other.into()), by_root(&[at(30), at(10)])).await;
+    assert_eq!(roots_of(&chunks), [at(30), at(10)]);
+    let ranges: Arc<dyn Responder<E>> = Arc::new(range.clone());
+    let request = Request::BlocksByRange(BlocksByRangeV2Request {
+        start_slot: 10,
+        count: 1,
+        step: 1,
+    });
+    let (stream, _, _) = testing::start_from(&ranges, Some(other.into()), request, ROOMY);
+    assert_eq!(write(stream).await.first(), Some(&0), "a block by range");
+    let took = Instant::now() - start;
+    assert!(took < STORE_STREAM_WAIT / 2, "no wait: {took:?}");
+    drop((waiting, stalled));
+}
+
+/// #1858 (review): a by-root answer counts against the share of its peer's IP. With the share held
+/// by stalled walks it waits [`STORE_STREAM_WAIT`] and is `2`, counted as `{store, ip_streams}`; a
+/// permit that comes back during the wait serves it.
+#[tokio::test(start_paused = true)]
+async fn byroot_ip_share_frees_in_the_wait() {
+    let metrics = metrics();
+    let fake = Fake::new();
+    let (responder, range) = responders(&fake, &metrics);
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let mut stalled = stalled_walks(&range, ip, MAX_BYHEAD_STORE_STREAMS_PER_IP).await;
+    let start = Instant::now();
+    let chunks = serve_from(&responder, Some(ip), by_root(&[at(10)])).await;
+    assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
+    assert_eq!(Instant::now() - start, STORE_STREAM_WAIT);
+    assert_eq!(metrics.block_lookup_failures("store", "ip_streams"), 1);
+
+    let last = stalled.pop();
+    let gone = async {
+        tokio::time::sleep(STORE_STREAM_WAIT / 2).await;
+        drop(last);
+    };
+    let start = Instant::now();
+    let (chunks, ()) = tokio::join!(
+        serve_from(&responder, Some(ip), by_root(&[at(30), at(10)])),
+        gone
+    );
+    assert_eq!(roots_of(&chunks), [at(30), at(10)]);
+    assert!(Instant::now() - start < STORE_STREAM_WAIT);
+    assert_eq!(metrics.block_lookup_failures("store", "ip_streams"), 1);
 }
 
 /// One token per root named, duplicates included.

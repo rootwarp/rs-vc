@@ -55,7 +55,7 @@ impl Reader {
     ///
     /// # Errors
     ///
-    /// [`ReadError`]: [`ReadError::Unavailable`] too for a range that starts below the floor of the
+    /// [`ReadError`]: [`ReadError::BelowFloor`] for a range that starts below the floor of the
     /// finalized slot index, or below the first block of the stored chain (the anchor).
     pub fn finalized_envelopes(
         &self,
@@ -74,7 +74,7 @@ impl Reader {
                 return Ok(answer);
             }
             if !snap.indexed(start)? {
-                return Err(ReadError::Unavailable);
+                return Err(ReadError::BelowFloor);
             }
             // The Gloas block before, with the `block_hash` of its bid.
             let mut before: Option<(u64, Root, Root)> = None;
@@ -86,7 +86,7 @@ impl Reader {
                 if std::mem::take(&mut first) && slot > start.max(gloas_from) {
                     let parent = snap.stored(&root)?.ok_or(ReadError::Internal)?.parent;
                     if snap.stored(&parent)?.is_none() {
-                        return Err(ReadError::Unavailable);
+                        return Err(ReadError::BelowFloor);
                     }
                 }
                 let bid = if slot >= gloas_from {

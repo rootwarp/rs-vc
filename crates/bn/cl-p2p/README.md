@@ -49,8 +49,8 @@ chars.
 (consensus-specs v1.7.0-beta.4, `phase0`/`fulu` `p2p-interface.md`), one `rpc::inbound::Duplex`
 per protocol: an inbound-only and an outbound-only `request_response` behaviour, each at most 2
 open streams per connection, so the peer's two and our two never take each other's slots and
-a peer's third concurrent stream is reset. Those, plus `BeaconBlocksByRange` v2,
-`BeaconBlocksByHead` v1, `BeaconBlocksByRoot` v2 and the column protocols
+a peer's third concurrent stream is reset. Those, plus `BeaconBlocksByRange` v2 (only with the
+store socket), `BeaconBlocksByHead` v1, `BeaconBlocksByRoot` v2 and the column protocols
 `DataColumnSidecarsByRange` v1 and
 `DataColumnSidecarsByRoot` v1, are the only protocols offered by default: any other fails
 multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-support
@@ -155,8 +155,8 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
     (`NetworkCaps::from_config`): without them every column answer would be
     `2: ServerError`.
 - **Streamed answers** (`rpc::responder`, #234): a `Responder` given with
-  `Control::with_blocks_responder` serves `BeaconBlocksByRange`; without one it stays
-  `3: ResourceUnavailable`. The request is checked first (a `count` above 128 or `step` 0 is
+  `Control::with_blocks_responder` serves `BeaconBlocksByRange`; without one cl-p2p does not
+  listen for the protocol. The request is checked first (a `count` above 128 or `step` 0 is
   `1: InvalidRequest`, never clamped, before any read), then its cost (by default the blocks it
   asks for) is booked on the peer's bucket, and the responder runs on its own task once the
   first booked token is due (a peer over its quota gets no store read, nor an empty answer,
@@ -191,10 +191,13 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   `rpc_block_lookup_failures_total{half, kind}`). Blocks go out as stored, decoded by their
   slot's fork, with their own epoch's digest (Fulu, BPO, Gloas). Each IPC step runs under
   2 s, at most 16 answers hold IPC calls (`RpcLimits::max_block_lookups` \[est\], one past them
-  waits 2 s, then `2`), and cl-store's `UNAVAILABLE` and cl-chain's `RESOURCE_UNAVAILABLE`
-  are `3`, any other failure `2` (before the first chunk; after it the answer ends cleanly).
-  `step` above 1 is at most the block at `start_slot`. Without the store socket it stays `3`;
-  the probe units leave it out (probe mode stores only its anchor).
+  waits 2 s, then `2`). `3` is for a range that we cannot serve: a start below what cl-store has
+  (its `OUT_OF_RANGE`), or cl-chain's `RESOURCE_UNAVAILABLE`. Any other failure is `2`, a cl-store
+  with nothing stamped or one that cannot read its env included (before the first chunk; after it
+  the answer ends cleanly).
+  `step` above 1 is at most the block at `start_slot`. Without the store socket cl-p2p does not
+  listen for the protocol, because a peer can ban a node that answers `3` to each request. The
+  probe units leave the socket out (probe mode stores only its anchor).
 - **BeaconBlocksByHead v1 from the store** (`rpc::blocks_head`, #230; `fulu/p2p-interface.md`
   L796–863): with the store socket, `ByHeadResponder` (`ByRangeResponder::head_responder`) over
   the same `IpcBlocks`. One cl-store `GetBlocksByHead` walk per answer, finalized and
@@ -208,8 +211,12 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   that reaches an ancestor below it ends with success before it. The walk stops at
   `min(count, 128)` blocks whatever the store sends, streams block by block, and takes a
   lookup slot from the range responder's pool (16 for both) for each store read, none while the
-  peer reads, so slow readers cannot starve range lookups; cl-store holds at most 32 such walks
-  open, each until 10 s at the latest, and one past them is `3`. Its quota is its own bucket with
+  peer reads, so slow readers cannot starve range lookups. At most 24 answers hold a cl-store
+  stream, 4 for the peers of one IP (`MAX_BYHEAD_STORE_STREAMS`,
+  `MAX_BYHEAD_STORE_STREAMS_PER_IP` \[est\]). One past either waits 1 s (`STORE_STREAM_WAIT`
+  \[est\]) and is then `2`. cl-store holds at most 32 such walks open, each until 10 s at the
+  latest. It refuses one past them `RESOURCE_EXHAUSTED`, which is `2` too, as is each other
+  failure of cl-store: only a `beacon_root` below the window is `3`. Its quota is its own bucket with
   BlocksByRange's values, so a held root's first block goes out whole at its token, never
   later than 5.1 s in (`RpcLimits::validate`). Without the store socket every request is an
   empty success at the peer's token: we hold nothing we can reach.
@@ -219,13 +226,16 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   the request's SSZ bound: `1: InvalidRequest`. Each root is looked up once: one cl-chain
   `BlocksByRoot` call for all of them (every block it stores above its finalized slot, on any
   branch, orphans included), then one cl-store `GetBlocksByRoot` call for the rest (the
-  finalized chain), under a permit of the BlocksByHead store-stream pool. A root cl-store holds
+  finalized chain), under a permit of the BlocksByHead store-stream pool. The answer takes that
+  permit first and its lookup slot second, as a BlocksByHead answer does, so one that waits for a
+  permit holds no slot. With no permit free after 1 s the cl-store half fails: the answer is
+  cl-chain's blocks, or `2` if there are none. A root cl-store holds
   above its own finalized slot that cl-chain did not serve means finality moved between the
   two calls: cl-store is asked once more for those roots. The blocks go out in request order,
   a duplicate once, each with its own epoch's digest; a root neither serves gets no chunk. A
   half that fails or breaks the contract adds nothing and is counted
-  (`rpc_block_lookup_failures_total{half, kind}`); with nothing found the answer is that
-  failure's code. The answer holds the blocks it found, as stored, until the last one is read,
+  (`rpc_block_lookup_failures_total{half, kind}`); with nothing found the answer is `2`,
+  never `3`. The answer holds the blocks it found, as stored, until the last one is read,
   and never more than the peer's send budget of them (`max_queued_bytes_per_peer`, a block
   over it alone): it is the request-order prefix of the blocks found that fits, and neither
   half's stream is read past it. The answer holds a lookup slot to its end, as a range answer
@@ -266,13 +276,14 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   too), and so does a
   `BeaconBlocksByRange` request with `step` 0 or a `count` above `MAX_REQUEST_BLOCKS_DENEB` (128;
   semantically invalid, `phase0` L1286, L1514, `deneb` L876; the connection stays). `3:
-  ResourceUnavailable` goes out only where the protocol specifies it: `BeaconBlocksByRange`,
-  answered so on every other request when no store socket is configured (the probe stores no
-  blocks), `BeaconBlocksByHead` (a `beacon_root` below the serve window),
-  `BeaconBlocksByRoot` (no store stream free), `ExecutionPayloadEnvelopesByRange` (a missing
-  envelope, or a start below the window), and the two column protocols. `ExecutionPayloadEnvelopesByRoot`
-  never gets it from us. A Status we cannot
-  answer (no Status of ours yet) gets `2: ServerError`. Error chunks carry no context bytes.
+  ResourceUnavailable` goes out only where the protocol specifies it: `BeaconBlocksByRange`
+  (a start below the serve window or `earliest_available_slot`, or a range that cl-store or
+  cl-chain does not have), `BeaconBlocksByHead` (a `beacon_root` below the serve window),
+  `ExecutionPayloadEnvelopesByRange` (a missing envelope, or a start below the window), and the
+  two column protocols. `BeaconBlocksByRoot` and `ExecutionPayloadEnvelopesByRoot` never get it
+  from us. An overload of cl-p2p or cl-store, and a cl-store that cannot read, is
+  `2: ServerError` for every block and envelope protocol. A Status we cannot answer (no Status of
+  ours yet) gets `2: ServerError`. Error chunks carry no context bytes.
 - **Deadlines** (in the codec, `tokio::time::timeout`, both directions): 5 s to the first
   byte, 5 s per chunk, 10 s in total. Those are this client's own policy \[est\], taken from
   the historical phase0 values; v1.7.0-beta.4 does not define them. Phase0 (<= v1.4) allowed
@@ -612,6 +623,12 @@ call it for gossip. `peers::scoring::tests::invalid_snappy_penalised` and
 that changes this fails them. The research note of the plan (its recommendation 3)
 asks for this entry; it is not in this repository, so the source above is the citation. No issue
 closes this: it needs a change in rust-libp2p.
+
+### BeaconBlocksByRange not listened for without a store
+
+The spec makes each node serve the blocks of the serve window. A node without `store_socket` (the
+probe, the devnet tools) has no blocks to serve, so it does not listen for `BeaconBlocksByRange` v2
+(#1858). It answered `3` to each request before, and a peer can ban a node for that.
 
 ### The execution payload envelope protocols off by default
 

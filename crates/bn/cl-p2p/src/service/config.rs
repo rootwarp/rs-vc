@@ -38,8 +38,8 @@
 //! - **`store_socket`** and **`store_uid`** (both or neither): cl-store's socket and the UID its
 //!   server must run as. With them cl-p2p serves BeaconBlocksByRange v2 from cl-store's
 //!   finalized blocks and cl-chain's above them ([`crate::rpc::blocks`]), and BeaconBlocksByHead
-//!   v1 from cl-store's parent walk ([`crate::rpc::blocks_head`]); without them every
-//!   BlocksByRange request is `3: ResourceUnavailable` and every BlocksByHead request an empty
+//!   v1 from cl-store's parent walk ([`crate::rpc::blocks_head`]); without them
+//!   cl-p2p does not listen for BlocksByRange, and every BlocksByHead request is an empty
 //!   success. The probe units leave them out: probe mode stores only its anchor block.
 //! - **`serve_envelopes`**: serves ExecutionPayloadEnvelopesByRange v1
 //!   ([`crate::rpc::envelopes_range`]) and ExecutionPayloadEnvelopesByRoot v1

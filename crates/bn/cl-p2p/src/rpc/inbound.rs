@@ -1,6 +1,6 @@
 //! The control protocols, both ways: Status v2, MetaData v3, Ping v1 and Goodbye v1, plus
 //! `BeaconBlocksByRange` v2, served by a [`Responder`] if one is given
-//! ([`Control::with_blocks_responder`]) and else answered `3: ResourceUnavailable` (the probe
+//! ([`Control::with_blocks_responder`]) and else not listened for (the probe
 //! stores no blocks), `BeaconBlocksByHead` v1, served by a [`Responder`] if one is given
 //! ([`Control::with_head_responder`]) and else answered an empty success, `BeaconBlocksByRoot`
 //! v2 the same way ([`Control::with_root_responder`]), and the custody columns served by
@@ -49,8 +49,8 @@
 //!   first, and is dropped if that close has not finished [`CLOSE_DEADLINE`] later. Counted
 //!   and logged as one `goodbye_received` event. Our own Goodbye accepts an answer of one chunk
 //!   or none (Lighthouse sends none).
-//! - **BeaconBlocksByRange**: `3: ResourceUnavailable` without a responder, which that protocol
-//!   specifies for blocks the responder does not have (`phase0` L1540). A request with `step`
+//! - **BeaconBlocksByRange**: not listened for without a responder: a `3: ResourceUnavailable`
+//!   to every request can cost us a ban. A request with `step`
 //!   0 or a `count` above `MAX_REQUEST_BLOCKS_DENEB` (128) is semantically invalid and gets
 //!   `1: InvalidRequest` (`phase0` L1286–1288, L1514; `deneb` L876); the connection stays.
 //!   The service's responder is [`super::blocks::ByRangeResponder`] (#146): cl-store's
@@ -61,7 +61,7 @@
 //!   (L820–821; Ezra's ruling of 2026-11-01). The service's responder is
 //!   [`super::blocks_head::ByHeadResponder`]: the ancestry of `beacon_root`, newest first, from
 //!   one cl-store walk (see [`super::blocks_head`]), whose store streams are capped overall
-//!   and per IP (`3: ResourceUnavailable` past either). With none (no block source) it is
+//!   and per IP (`2: ServerError` past either, after a short wait). With none (no block source) it is
 //!   `NoBlocks`: an empty success at the peer's token, since we hold nothing we can reach.
 //!   Either way the answer is streamed, as below.
 //! - **BeaconBlocksByRoot** (`phase0/p2p-interface.md` L1577–1626): more than
@@ -871,6 +871,8 @@ pub struct Protocols<E: EthSpec> {
     pub metadata: Duplex<E>,
     pub ping: Duplex<E>,
     pub goodbye: Duplex<E>,
+    /// The peers' requests are listened for only with a responder
+    /// ([`Control::with_blocks_responder`]); ours go out either way.
     pub blocks_by_range: Duplex<E>,
     pub data_columns_by_range: Duplex<E>,
     pub data_columns_by_root: Duplex<E>,
@@ -905,7 +907,7 @@ impl<E: EthSpec> Protocols<E> {
             metadata: Duplex::new(Protocol::MetaDataV3, &codec),
             ping: Duplex::new(Protocol::PingV1, &codec),
             goodbye: Duplex::new(Protocol::GoodbyeV1, &codec),
-            blocks_by_range: Duplex::new(Protocol::BlocksByRangeV2, &codec),
+            blocks_by_range: Duplex::listening(None, Protocol::BlocksByRangeV2, &codec),
             data_columns_by_range: Duplex::new(Protocol::DataColumnsByRangeV1, &codec),
             data_columns_by_root: Duplex::new(Protocol::DataColumnsByRootV1, &codec),
             blocks_by_head: Duplex::new(Protocol::BlocksByHeadV1, &codec),
@@ -1204,7 +1206,7 @@ pub struct Control<E: EthSpec> {
     column_queue: VecDeque<QueuedColumn<E>>,
     /// Wakes the behaviour when the next queued column request is due or times out.
     queue_timer: Option<Pin<Box<Sleep>>>,
-    /// Serves BlocksByRange with streamed answers; `None` answers `3: ResourceUnavailable`.
+    /// Serves BlocksByRange with streamed answers; with `None` the protocol is not listened for.
     blocks_responder: Option<Arc<dyn Responder<E>>>,
     /// Serves BlocksByHead with streamed answers: [`NoBlocks`]' empty success unless
     /// [`Self::with_head_responder`] gave one.
@@ -1586,10 +1588,11 @@ impl<E: EthSpec> Control<E> {
         self.range_byte_cap = Some(cap);
     }
 
-    /// The same behaviour, serving BlocksByRange with `responder`'s streamed answers (see the
-    /// module docs) instead of `3: ResourceUnavailable`.
+    /// The same behaviour, that also listens for BlocksByRange and serves it with `responder`'s
+    /// streamed answers (see the module docs).
     #[must_use]
     pub fn with_blocks_responder(mut self, responder: Arc<dyn Responder<E>>) -> Self {
+        self.inner.blocks_by_range = self.listener(Protocol::BlocksByRangeV2);
         self.blocks_responder = Some(responder);
         self
     }
@@ -2742,28 +2745,12 @@ impl<E: EthSpec> Control<E> {
                     self.on_goodbye(peer, reason);
                 }
             }
-            Request::BlocksByRange(range) if self.blocks_responder.is_some() => {
-                let responder = self.blocks_responder.clone();
-                let request = Request::BlocksByRange(range);
-                let answer =
-                    responder.and_then(|r| self.answer_streamed(peer, protocol, request, &r));
-                if let Some(answer) = answer {
-                    self.send_answer(protocol, channel, answer);
-                }
-            }
-            Request::BlocksByRange(range) => {
-                let answer = match out_of_bounds(&range) {
-                    Some(why) => {
-                        tracing::debug!(%peer, %why, "BlocksByRange request out of bounds");
-                        error_chunk(ResultCode::InvalidRequest, &why)
-                    }
-                    None => error_chunk(ResultCode::ResourceUnavailable, "no blocks stored"),
-                };
-                self.respond(peer, protocol, channel, answer);
-            }
-            request @ (Request::EnvelopesByRange(_) | Request::EnvelopesByRoot(_)) => {
+            request @ (Request::BlocksByRange(_)
+            | Request::EnvelopesByRange(_)
+            | Request::EnvelopesByRoot(_)) => {
                 // Without a responder no such request comes: the protocol is not listened for.
                 let responder = match request {
+                    Request::BlocksByRange(_) => self.blocks_responder.clone(),
                     Request::EnvelopesByRoot(_) => self.envelope_root_responder.clone(),
                     _ => self.envelope_responder.clone(),
                 };
@@ -7403,9 +7390,10 @@ mod tests {
     }
 
     /// #146: a failed store or chain call before the first chunk ends the answer with its code
-    /// (cl-store's `UNAVAILABLE` and cl-chain's `RESOURCE_UNAVAILABLE` are `3`, anything else
-    /// `2`); after the first chunk the answer ends cleanly at its last whole chunk, never with
-    /// an error chunk mid-stream. Each failure is counted by half and kind.
+    /// (cl-store's `OUT_OF_RANGE` and cl-chain's `RESOURCE_UNAVAILABLE` are `3`, anything else
+    /// `2`), and a failed read of the finalized slot with `2` whatever its code (#1858); after the
+    /// first chunk the answer ends cleanly at its last whole chunk, never with an error chunk
+    /// mid-stream. Each failure is counted by half and kind.
     #[tokio::test(start_paused = true)]
     async fn byrange_store_and_chain_errors() {
         let (mut control, metrics, peers) = serving(1, |_| {});
@@ -7438,7 +7426,11 @@ mod tests {
             fake.script(step, Act::Fail(failed(code, "status")));
             let (responder, held) = by_range(&fake, Some(0), 16, &metrics);
             let (chunks, _) = serve_blocks(&mut control, peer, request, &responder).await;
-            assert_eq!(only_error(&chunks), Some(code), "{step:?}");
+            let want = match step {
+                Step::Head => ResultCode::ServerError,
+                _ => code,
+            };
+            assert_eq!(only_error(&chunks), Some(want), "{step:?}");
             closed(&fake).await;
             assert_eq!(held.free_lookups(), 16);
         }
@@ -7573,7 +7565,7 @@ mod tests {
 
     // --- BeaconBlocksByHead dispatched (#230 part B2) ---
 
-    use super::super::blocks_head::MAX_BYHEAD_STORE_STREAMS_PER_IP;
+    use super::super::blocks_head::{MAX_BYHEAD_STORE_STREAMS_PER_IP, STORE_STREAM_WAIT};
     use p2p_wire::rpc::messages::BlocksByHeadV1Request;
 
     const HEAD: Protocol = Protocol::BlocksByHeadV1;
@@ -7816,8 +7808,8 @@ mod tests {
     /// [`MAX_BYHEAD_STORE_STREAMS_PER_IP`] (4) ByHead store streams, the IP an IPv4 address (an
     /// IPv4-mapped IPv6 one counted as it) or an IPv6 /58. Four peers on 203.0.113.7 with
     /// stalled answers (128 blocks, none read) hold four; a fifth peer there, and one at
-    /// `::ffff:203.0.113.7`, get `3: ResourceUnavailable` before any chunk and never reach the
-    /// store, while a peer on 203.0.113.8 is served. The same for four peers spread over the
+    /// `::ffff:203.0.113.7`, get `2: ServerError` before any chunk and never reach the store,
+    /// while a peer on 203.0.113.8 is served. The same for four peers spread over the
     /// /58 `2001:db8:0:0::` to `2001:db8:0:3f::`, a fifth in it, and one on the next /58.
     #[tokio::test(start_paused = true)]
     async fn byhead_store_streams_per_ip() {
@@ -7861,9 +7853,12 @@ mod tests {
             let _ = fake.calls();
             for from in refused {
                 let peer = at(&mut control, from);
+                let start = Instant::now();
                 let chunks = dispatch_head(&mut control, peer, head(root, 4)).await;
+                let took = Instant::now() - start;
+                assert!(took >= STORE_STREAM_WAIT, "{from}: waited {took:?}");
                 let code = only_error(&chunks);
-                assert_eq!(code, Some(ResultCode::ResourceUnavailable), "{from}");
+                assert_eq!(code, Some(ResultCode::ServerError), "{from}");
                 assert_eq!(fake.calls(), [], "{from}: never reached the store");
             }
             let peer = at(&mut control, served);

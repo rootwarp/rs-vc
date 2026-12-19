@@ -42,7 +42,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use store_schema::env::{test_writer, Env, RoTxn, WriterEnv};
+use store_schema::keys::FINALIZED_INDEX_FROM_KEY;
 use store_schema::stamp::Stamp;
+use store_schema::tables::META;
 use store_schema::txn::{self, Update};
 use tokio::net::UnixListener;
 
@@ -536,4 +538,90 @@ async fn by_head_walks_the_store_over_ipc() {
     branch.extend(ancestry(35, 2));
     assert_eq!(as_stored(walk(fork.message_root().0, 3).await), branch);
     assert!(walk([0xee; 32], 8).await.is_empty(), "a root not stored");
+}
+
+/// #1858: what the production `IpcBlocks` gives a peer for a failed cl-store call, over the real
+/// cl-store and its socket. A range that starts below the floor of the store's index is
+/// `3: ResourceUnavailable`. A store with nothing stamped is `2: ServerError` for each call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_range_below_the_store_is_resource_unavailable() {
+    const FLOOR: u64 = 10;
+    let env_dir = tempfile::tempdir().unwrap();
+    let (env, chain) = seeded(env_dir.path());
+    let floor = FLOOR.to_be_bytes();
+    txn::seed_unstamped(&env.0, META, &[(FINALIZED_INDEX_FROM_KEY, &floor[..])]).unwrap();
+    let sockets = tempfile::tempdir().unwrap();
+    let store = cl_store::StoreServer::new(link(), Arc::new(cl_store::Reader::over(env)));
+    let store = serve(sockets.path(), "cl-store.sock", store.routes()).await;
+    let source = IpcBlocks::new(store.clone(), store, link());
+    assert_eq!(source.finalized_slot().await, Ok(FINALIZED));
+    let below = source.blocks(Half::Store, FLOOR - 1, 4).await.err();
+    assert_eq!(below.unwrap().code, ResultCode::ResourceUnavailable);
+    let served = source.blocks(Half::Store, FLOOR, 4).await.ok().unwrap();
+    assert_eq!(
+        served
+            .filter(|b| std::future::ready(b.is_ok()))
+            .count()
+            .await,
+        4
+    );
+
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty = Shared(Arc::new(test_writer(empty_dir.path()).unwrap()));
+    let store = cl_store::StoreServer::new(link(), Arc::new(cl_store::Reader::over(empty)));
+    let store = serve(sockets.path(), "unstamped.sock", store.routes()).await;
+    let source = IpcBlocks::new(store.clone(), store, link());
+    let root = chain[0].message_root().0;
+    for (call, failed) in [
+        ("head", source.finalized_slot().await.err()),
+        ("range", source.blocks(Half::Store, FLOOR, 4).await.err()),
+        ("by head", source.by_head(root, 4).await.err()),
+        (
+            "by root",
+            source.by_root(Half::Store, vec![root]).await.err(),
+        ),
+    ] {
+        assert_eq!(failed.unwrap().code, ResultCode::ServerError, "{call}");
+    }
+}
+
+/// #1858: past cl-store's own cap of open walks, `IpcBlocks::by_head` fails with
+/// `2: ServerError`, never `3`, over the real cl-store and its socket. The walks are held open by a
+/// client with a small HTTP/2 window that reads none of them. Once they are gone, the next is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_past_the_store_cap_is_server_error() {
+    let env_dir = tempfile::tempdir().unwrap();
+    let (env, chain) = seeded(env_dir.path());
+    let sockets = tempfile::tempdir().unwrap();
+    let store = cl_store::StoreServer::new(link(), Arc::new(cl_store::Reader::over(env)));
+    serve(sockets.path(), "cl-store.sock", store.routes()).await;
+    let uid = rustix::process::geteuid().as_raw();
+    let path = sockets.path().join("cl-store.sock");
+    let stalling = tonic::transport::Endpoint::from_static("http://localhost")
+        .initial_stream_window_size(1024u32)
+        .connect_with_connector(ipc::uds::PeerCheckedConnector::new(path, uid))
+        .await
+        .unwrap();
+    let source = IpcBlocks::new(stalling.clone(), stalling, link());
+    let head = chain.last().unwrap().message_root().0;
+    let mut held = Vec::new();
+    for n in 0..cl_store::server::MAX_HEAD_STREAMS {
+        let walk = source.by_head(head, 128).await;
+        held.push(walk.unwrap_or_else(|e| panic!("walk {n}: {e:?}")));
+    }
+    let refused = source.by_head(head, 1).await.err().unwrap();
+    assert_eq!(
+        (refused.code, refused.kind),
+        (ResultCode::ServerError, "status"),
+        "{refused:?}"
+    );
+    assert!(refused.why.contains("overloaded"), "the cap: {refused:?}");
+    drop(held);
+    tokio::time::timeout(WAIT, async {
+        while source.by_head(head, 1).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("served once the walks are gone");
 }

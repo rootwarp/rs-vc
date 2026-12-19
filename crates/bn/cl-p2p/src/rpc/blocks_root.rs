@@ -14,26 +14,29 @@
 //! On the answer's own task:
 //!
 //! 1. **The roots**: each once, in request order.
-//! 2. **A lookup slot** from the range responder's pool, held to the answer's end as a range
+//! 2. **A store-stream permit** for the cl-store call, before the lookup slot, as a ByHead answer
+//!    takes them: an answer that waits for a permit holds no slot, so one IP with its share full
+//!    cannot take the slots of the other peers. Past the pool or the IP's share it waits up to
+//!    [`STORE_STREAM_WAIT`] and goes on without one. It goes back before the first block goes out.
+//! 3. **A lookup slot** from the range responder's pool, held to the answer's end as a range
 //!    answer's is (its blocks are held until they went out); one past them waits up to
 //!    [`BLOCK_LOOKUP_TIMEOUT`], then is `2` (`busy`).
-//! 3. **cl-chain first**: one call for every root ([`BlockSource::by_root`], chain.v1
+//! 4. **cl-chain first**: one call for every root ([`BlockSource::by_root`], chain.v1
 //!    `BlocksByRoot`), the blocks it stores above its finalized slot on any branch, orphans it
 //!    still holds included.
-//! 4. **cl-store for the rest**: one call (store.v1 `GetBlocksByRoot`) under a store-stream
-//!    permit (`3` past the pool or the IP's share, counted as kind `streams` or `ip_streams`),
-//!    the finalized blocks. A root cl-store holds above its own finalized slot that cl-chain
-//!    answered without was finalized by cl-chain meanwhile: cl-store is asked once more for
-//!    those roots.
-//! 5. **Request order**: the blocks go out in the order of their roots in the request, each
+//! 5. **cl-store for the rest**: one call (store.v1 `GetBlocksByRoot`), the finalized blocks.
+//!    Without a permit the half fails (kind `streams` or `ip_streams`). A root cl-store holds above
+//!    its own finalized slot that cl-chain answered without was finalized by cl-chain meanwhile:
+//!    cl-store is asked once more for those roots.
+//! 6. **Request order**: the blocks go out in the order of their roots in the request, each
 //!    decoded by the fork of its slot and sent with the digest of its own epoch. A root neither
 //!    half serves gets no chunk (L1598–1600).
 //!
-//! A half whose call fails (cl-store's `UNAVAILABLE` and cl-chain's `RESOURCE_UNAVAILABLE` are
-//! `3`, any other failure `2`), or that answers a root it was not asked for, one twice, or a
+//! A half whose call fails, or that answers a root it was not asked for, one twice, or a
 //! block that does not decode by the fork of its slot, adds nothing and is counted in
 //! `rpc_block_lookup_failures_total{half, kind}`: the answer is what the other half found, or
-//! the first failure's code if neither found anything. Each IPC step runs under
+//! `2: ServerError` if neither found anything, never `3`: a failure says nothing about the block, and
+//! a peer can ban a node for `3`. Each IPC step runs under
 //! [`BLOCK_LOOKUP_TIMEOUT`], and the stream's writer cuts the answer at its deadlines.
 //!
 //! # The send budget
@@ -60,14 +63,14 @@
 use super::blocks::{
     decode, BlockSource, Failed, Half, Out, RootItem, ServedBlock, BLOCK_LOOKUP_TIMEOUT,
 };
-use super::blocks_head::StoreStreams;
+use super::blocks_head::{StoreStreams, StreamPermit, STORE_STREAM_WAIT};
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
 use consensus_types::EthSpec;
 use futures::StreamExt as _;
 use libp2p::PeerId;
 use p2p_wire::rpc::codec::max_response_chunk_len;
-use p2p_wire::rpc::protocols::{Request, Response};
+use p2p_wire::rpc::protocols::{Request, Response, ResultCode};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -192,14 +195,15 @@ impl ByRootResponder {
         }
     }
 
-    /// Counts and logs `failed` of `half`, and hands it back.
+    /// Counts and logs `failed` of `half`, and hands it back as `2: ServerError`.
     fn failed(&self, half: Half, failed: Failed) -> Failed {
         tracing::debug!(half = half.label(), kind = failed.kind, why = %failed.why,
             "block lookup failed");
         if let Some(metrics) = &self.metrics {
             metrics.block_lookup_failed(half.label(), failed.kind);
         }
-        failed
+        let code = ResultCode::ServerError;
+        Failed { code, ..failed }
     }
 
     /// `half`'s blocks of `roots` into `held` while they fit, all or none: a failure takes back
@@ -248,19 +252,16 @@ impl ByRootResponder {
         Ok(unfinalized)
     }
 
-    /// cl-store's blocks of `misses` into `held`, under a store-stream permit for a peer at
-    /// `ip`: once more for the roots it holds unfinalized if `retry`.
+    /// cl-store's blocks of `misses` into `held`, under `permit`: once more for the roots it holds
+    /// unfinalized if `retry`.
     async fn ask_store<E: EthSpec>(
         &self,
+        permit: Result<StreamPermit, Failed>,
         misses: Vec<[u8; 32]>,
-        ip: Option<IpAddr>,
         retry: bool,
         held: &mut Held,
     ) -> Result<(), Failed> {
-        let _permit = self
-            .streams
-            .take(ip)
-            .map_err(|f| self.failed(Half::Store, f))?;
+        let _permit = permit.map_err(|f| self.failed(Half::Store, f))?;
         let unfinalized = self.ask::<E>(Half::Store, misses, held).await?;
         if !retry || unfinalized.is_empty() {
             return Ok(());
@@ -287,6 +288,7 @@ impl ByRootResponder {
                 wanted.push(root);
             }
         }
+        let permit = self.streams.take_within(ip, STORE_STREAM_WAIT).await;
         let slot = Arc::clone(&self.lookups).acquire_owned();
         let Ok(Ok(_slot)) = tokio::time::timeout(BLOCK_LOOKUP_TIMEOUT, slot).await else {
             return Err(Failed::server_error("busy", "no lookup slot in time"));
@@ -297,8 +299,10 @@ impl ByRootResponder {
             .await;
         let misses = held.misses();
         let mut failure = chain.as_ref().err().cloned();
-        if !misses.is_empty() {
-            let store = self.ask_store::<E>(misses, ip, chain.is_ok(), &mut held);
+        if misses.is_empty() {
+            drop(permit);
+        } else {
+            let store = self.ask_store::<E>(permit, misses, chain.is_ok(), &mut held);
             failure = failure.or(store.await.err());
         }
         if let Some(failed) = failure.filter(|_| held.is_empty()) {

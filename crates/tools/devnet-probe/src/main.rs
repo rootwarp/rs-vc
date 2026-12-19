@@ -1760,7 +1760,7 @@ mod tests {
         "connect: PASS",
         // A 1 s hold is no acceptance hold.
         "status: DIAGNOSTIC",
-        // The stand-in stores no blocks: it answers 3: ResourceUnavailable ([`UNAVAILABLE`]).
+        // The stand-in stores no blocks: it does not listen for BlocksByRange ([`NOT_SERVED`]).
         "fetch-epoch: FAIL",
     ];
 
@@ -1784,22 +1784,22 @@ mod tests {
             .collect()
     }
 
-    /// Whether `line` is a fetch-epoch failure in which every request was refused with
-    /// `3: ResourceUnavailable`, as the fixture reference CL (which stores no blocks) refuses.
-    fn every_fetch_unavailable(line: &str) -> bool {
+    /// Whether `line` is a fetch-epoch failure in which every request was refused in
+    /// negotiation, as the fixture reference CL (which stores no blocks) refuses.
+    fn every_fetch_refused(line: &str) -> bool {
         let mut parts = line.split("; ");
         let _epoch = parts.next();
         let failures: Vec<&str> = parts.collect();
         !failures.is_empty()
-            && failures
-                .iter()
-                .all(|f| f.contains(": error response ResourceUnavailable: "))
+            && failures.iter().all(|f| {
+                f.ends_with(": request failed: The remote supports none of the requested protocols")
+            })
     }
 
     /// Whether an `all` run with `--discv5-listen listen` lost nothing but its port: our node
     /// found `listen` itself taken and that is discover's only failure (an `--api` identity
     /// failure recorded on the same check is a result), fetch-epoch failed only with the
-    /// fixture's `3: ResourceUnavailable`, and every check other than discover reported what
+    /// fixture's refusal in negotiation, and every check other than discover reported what
     /// [`ALL_EXPECTED`] says. Only such a run is run again; any other is a result.
     fn only_the_port_was_taken(out: &str, listen: &str) -> bool {
         let ours = format!("discover: FAIL discv5 on {listen}: ");
@@ -1807,9 +1807,9 @@ mod tests {
             fail_details(out, discover::NAME).as_slice(),
             [line] if line.starts_with(&ours) && fixtures::port_taken(line)
         );
-        let fetch_unavailable = matches!(
+        let fetch_refused = matches!(
             fail_details(out, fetch::NAME).as_slice(),
-            [line] if every_fetch_unavailable(line)
+            [line] if every_fetch_refused(line)
         );
         let summaries = summaries(out);
         let rest_as_expected = summaries.len() == ALL_EXPECTED.len()
@@ -1817,15 +1817,16 @@ mod tests {
                 .iter()
                 .zip(ALL_EXPECTED)
                 .all(|(line, want)| want.starts_with("discover:") || line.starts_with(want));
-        only_taken && fetch_unavailable && rest_as_expected
+        only_taken && fetch_refused && rest_as_expected
     }
 
     /// The fixture reference CL's answer to fetch-epoch, as the check reports it: it stores no
-    /// blocks, so every request for them gets `3: ResourceUnavailable`.
-    const UNAVAILABLE: &str = "fetch-epoch: FAIL epoch 3 (slots 24..=31): no peer left to ask for \
-                               the blocks from slot 24 (2 failed requests); 16Uiu2HAmPeer: error \
-                               response ResourceUnavailable: no blocks stored; 16Uiu2HAmPeer: \
-                               error response ResourceUnavailable: no blocks stored";
+    /// blocks, so it does not listen for BlocksByRange.
+    const NOT_SERVED: &str = "fetch-epoch: FAIL epoch 3 (slots 24..=31): no peer left to ask for \
+                               the blocks from slot 24 (2 failed requests); 16Uiu2HAmPeer: request \
+                               failed: The remote supports none of the requested protocols; \
+                               16Uiu2HAmPeer: request failed: The remote supports none of the \
+                               requested protocols";
 
     /// An `all` run's output: `discover` is its discover lines, and every other check reports
     /// `connect` for connect, `fetch` as fetch-epoch's failure and what [`ALL_EXPECTED`] says
@@ -1857,14 +1858,14 @@ mod tests {
 
     #[test]
     fn an_all_run_that_lost_only_its_port_is_run_again() {
-        let out = all_output(&[TAKEN, "discover: FAIL (0/1)"], "PASS", UNAVAILABLE);
+        let out = all_output(&[TAKEN, "discover: FAIL (0/1)"], "PASS", NOT_SERVED);
         assert!(only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
     }
 
     /// A taken port must not hide a real failure elsewhere in the same run.
     #[test]
     fn an_all_run_with_a_taken_port_and_another_failure_is_a_result() {
-        let out = all_output(&[TAKEN, "discover: FAIL (0/1)"], "FAIL", UNAVAILABLE);
+        let out = all_output(&[TAKEN, "discover: FAIL (0/1)"], "FAIL", NOT_SERVED);
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
         // A check that never reported is no match either.
         let short: String = out.lines().take(4).map(|l| format!("{l}\n")).collect();
@@ -1877,16 +1878,16 @@ mod tests {
     /// The taken port must be this run's own listen address.
     #[test]
     fn an_all_run_whose_taken_port_is_not_its_own_is_a_result() {
-        let out = all_output(&[TAKEN, "discover: FAIL (0/1)"], "PASS", UNAVAILABLE);
+        let out = all_output(&[TAKEN, "discover: FAIL (0/1)"], "PASS", NOT_SERVED);
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9101"), "{out}");
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:910"), "{out}");
         // A discover failure that is not a taken port is a result.
         let other = "discover: FAIL discv5 on 127.0.0.1:9100: discv5 did not start: refused";
-        let out = all_output(&[other, "discover: FAIL (0/1)"], "PASS", UNAVAILABLE);
+        let out = all_output(&[other, "discover: FAIL (0/1)"], "PASS", NOT_SERVED);
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
         // AddrInUse from another check, with discover passing, is a result.
         let elsewhere = "discover: PASS kind: AddrInUse";
-        let out = all_output(&[elsewhere, "discover: PASS (1/1)"], "PASS", UNAVAILABLE);
+        let out = all_output(&[elsewhere, "discover: PASS (1/1)"], "PASS", NOT_SERVED);
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
     }
 
@@ -1898,26 +1899,27 @@ mod tests {
         let out = all_output(
             &[TAKEN, identity, "discover: FAIL (0/2)"],
             "PASS",
-            UNAVAILABLE,
+            NOT_SERVED,
         );
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
         let out = all_output(
             &[identity, TAKEN, "discover: FAIL (0/2)"],
             "PASS",
-            UNAVAILABLE,
+            NOT_SERVED,
         );
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
     }
 
-    /// fetch-epoch fails against the fixture only with `3: ResourceUnavailable` (it stores no
+    /// fetch-epoch fails against the fixture only with a refusal in negotiation (it stores no
     /// blocks): any other fetch failure in an attempt with a taken port is a result.
     #[test]
     fn an_all_run_with_a_taken_port_and_another_fetch_failure_is_a_result() {
         let discover = [TAKEN, "discover: FAIL (0/1)"];
         let timed_out = "fetch-epoch: FAIL epoch 3 (slots 24..=31): not fetched within 5s";
         let mixed = "fetch-epoch: FAIL epoch 3 (slots 24..=31): no peer left to ask for the \
-                     blocks from slot 24 (2 failed requests); 16Uiu2HAmPeer: error response \
-                     ResourceUnavailable: no blocks stored; 16Uiu2HAmPeer: request failed: timeout";
+                     blocks from slot 24 (2 failed requests); 16Uiu2HAmPeer: request failed: \
+                     The remote supports none of the requested protocols; 16Uiu2HAmPeer: request \
+                     failed: Timeout while waiting for a response";
         let server_error = "fetch-epoch: FAIL epoch 3 (slots 24..=31): no peer left to ask for \
                             the blocks from slot 24 (1 failed requests); 16Uiu2HAmPeer: error \
                             response ServerError: busy";
@@ -1926,7 +1928,7 @@ mod tests {
             assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
         }
         // A second fetch failure beside the expected one is a result too.
-        let twice = format!("{UNAVAILABLE}\nfetch-epoch: FAIL unconfirmed: slots 24..32");
+        let twice = format!("{NOT_SERVED}\nfetch-epoch: FAIL unconfirmed: slots 24..32");
         let out = all_output(&discover, "PASS", &twice);
         assert!(!only_the_port_was_taken(&out, "127.0.0.1:9100"), "{out}");
     }

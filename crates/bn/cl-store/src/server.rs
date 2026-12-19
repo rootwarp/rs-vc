@@ -8,13 +8,15 @@
 //!   details: `UNAVAILABLE` (`ERROR_CODE_RESOURCE_UNAVAILABLE`: nothing stamped to serve, or
 //!   the env cannot be read now), `NOT_FOUND`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`
 //!   (`ERROR_CODE_OVERLOADED`: validator JSON over 16 MiB, an env that is busy or has no free
-//!   reader slot, or no place for an envelope read); a malformed request is `INVALID_ARGUMENT`
-//!   (`ERROR_CODE_INVALID`); anything else is `INTERNAL`.
+//!   reader slot, no place for an envelope read, or [`MAX_HEAD_STREAMS`] walks open); a malformed
+//!   request is `INVALID_ARGUMENT` (`ERROR_CODE_INVALID`); anything else is `INTERNAL`.
 //! - `GetBlock` (a root, a slot, `head` or `finalized`) and `GetChainHead` answer from one read
 //!   transaction and its stamp. A slot below the floor of the finalized slot index (what cl-chain
 //!   has not indexed yet) is `UNAVAILABLE` (`ERROR_CODE_RESOURCE_UNAVAILABLE`).
 //! - `GetBlocksByRange` serves finalized blocks only, at most [`MAX_BLOCKS`], from that index at
-//!   any depth; a range that starts below its floor is `UNAVAILABLE`, unread. One transaction
+//!   any depth; a range that starts below its floor is `OUT_OF_RANGE`
+//!   (`ERROR_CODE_RESOURCE_UNAVAILABLE`), unread, so that a client can tell it from a store that
+//!   cannot be read (`UNAVAILABLE`). `GetEnvelopesByRange` does the same. One transaction
 //!   reads the stamp and the index rows before the stream opens. Each block is then read when the
 //!   client has room for it, in a transaction of its own under a call timeout of its own: a stalled
 //!   client holds the one block on its way, no transaction and no reader. A read that fails ends
@@ -30,7 +32,7 @@
 //!   `finalized` is a lookup in the finalized slot index, `false` below the index's floor (not
 //!   proven). Each frame waits for the client until the
 //!   stream's end at most, so a stalled client holds nothing past it, and at most
-//!   [`MAX_HEAD_STREAMS`] streams are open at once: a call past them is `UNAVAILABLE`, unread.
+//!   [`MAX_HEAD_STREAMS`] streams are open at once: a call past them is `RESOURCE_EXHAUSTED`, unread.
 //!   It waits only while the walk's reader is sound: once a read finds it broken (the env
 //!   wants recovery), the stream takes no further step, drops the walk and its reader at once
 //!   (so the env can reopen: MDBX refuses a second open in one process while one lives), and
@@ -187,7 +189,7 @@ pub const HEAD_WALK_TIMEOUT: Duration = Duration::from_secs(10);
 /// `GetBlocksByHead` streams open at once \[est\]: 32, twice cl-p2p's block lookups. Each holds
 /// its walk and at most two blocks (one queued, one in hand) until it ends, by
 /// [`HEAD_WALK_TIMEOUT`] at the latest, or at once once its reader is found broken; a call past
-/// them is `UNAVAILABLE` before any read.
+/// them is `RESOURCE_EXHAUSTED` (`ERROR_CODE_OVERLOADED`) before any read.
 pub const MAX_HEAD_STREAMS: usize = 32;
 
 /// Column range reads at once: 8, the same bound cl-chain uses. Each holds at most one
@@ -661,7 +663,7 @@ fn validator_error(
     err: ReadError,
 ) -> pb::GetValidatorsResponseBody {
     let code = match err {
-        ReadError::Unavailable => ErrorCode::ResourceUnavailable,
+        ReadError::Unavailable | ReadError::BelowFloor => ErrorCode::ResourceUnavailable,
         ReadError::NotFound => ErrorCode::NotFound,
         ReadError::DeadlineExceeded => ErrorCode::DeadlineExceeded,
         ReadError::Overloaded => ErrorCode::Overloaded,
@@ -678,6 +680,7 @@ fn validator_error(
 fn status(err: ReadError) -> Status {
     let (code, error) = match err {
         ReadError::Unavailable => (Code::Unavailable, ErrorCode::ResourceUnavailable),
+        ReadError::BelowFloor => (Code::OutOfRange, ErrorCode::ResourceUnavailable),
         ReadError::NotFound => (Code::NotFound, ErrorCode::NotFound),
         ReadError::DeadlineExceeded => (Code::DeadlineExceeded, ErrorCode::DeadlineExceeded),
         ReadError::Overloaded => (Code::ResourceExhausted, ErrorCode::Overloaded),
@@ -1183,7 +1186,7 @@ impl StoreService for Rpc {
         // Held by the stream's task to its end; past the cap the call reads nothing.
         let place = Arc::clone(&self.head_streams)
             .try_acquire_owned()
-            .map_err(|_| status(ReadError::Unavailable))?;
+            .map_err(|_| status(ReadError::Overloaded))?;
         let (store, timeout, lives) = (Arc::clone(&self.store), self.timeout, self.walk);
         let lives = lives.max(timeout);
         let until = tokio::time::Instant::now() + lives;
@@ -2097,7 +2100,8 @@ mod tests {
     /// stream holds it no longer than the stream lives: each frame waits for the client until
     /// then at most, and the stream ends there, after what was queued, freeing its walk, its
     /// block and its place. The server holds a place per open stream, at most
-    /// `with_head_streams` (here 1): a call past them is `UNAVAILABLE` before any read; once the
+    /// `with_head_streams` (here 1): a call past them is `RESOURCE_EXHAUSTED`
+    /// (`ERROR_CODE_OVERLOADED`, #1858) before any read; once the
     /// stalled stream ended a call is served again, and a stream read to its end gives its
     /// place back.
     #[tokio::test(flavor = "multi_thread")]
@@ -2123,7 +2127,9 @@ mod tests {
             loop {
                 match server.get_blocks_by_head(request()).await {
                     Ok(stream) => return stream.into_inner(),
-                    Err(status) => assert_eq!(status.code(), Code::Unavailable, "{status:?}"),
+                    Err(status) => {
+                        assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+                    }
                 }
                 assert!(start.elapsed() < Duration::from_secs(5), "no place in 5 s");
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2135,7 +2141,11 @@ mod tests {
         let stalled = placed().await;
         let refused = server.get_blocks_by_head(request()).await.err();
         let refused = refused.expect("a call past the cap");
-        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
+        assert_eq!(
+            ipc::error::error_from_status(&refused).code,
+            ErrorCode::Overloaded as i32,
+        );
         let served = placed().await;
         assert!(
             called.elapsed() >= lives,
@@ -2153,6 +2163,23 @@ mod tests {
         assert_eq!(frames.len(), 9, "the hello and 8 bodies");
         assert!(frames.iter().all(Result::is_ok));
         drop(placed().await);
+    }
+
+    /// #1858: a range below what is stored and a store that cannot be read have one error code, and
+    /// a gRPC code each. cl-p2p gives its peer `3` for the first and `2` for the second.
+    #[test]
+    fn a_range_below_the_floor_has_its_own_grpc_code() {
+        for (err, code) in [
+            (ReadError::BelowFloor, Code::OutOfRange),
+            (ReadError::Unavailable, Code::Unavailable),
+        ] {
+            let failed = status(err);
+            assert_eq!(failed.code(), code);
+            assert_eq!(
+                ipc::error::error_from_status(&failed).code,
+                ErrorCode::ResourceUnavailable as i32,
+            );
+        }
     }
 
     /// A `GetBlocksByHead` request for `count` blocks down from `root`, with its hello.

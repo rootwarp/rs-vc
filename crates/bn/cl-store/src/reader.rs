@@ -118,10 +118,13 @@ impl Deadline {
 pub enum ReadError {
     /// The snapshot has no stamp row (nothing is stamped yet, so nothing is served), or the
     /// env cannot be read now (wants recovery, or down until it reopens: [`crate::recover`]), or a
-    /// slot, or the start of a range, is below the floor of the finalized slot index (what cl-chain
-    /// has not indexed yet).
+    /// slot is below the floor of the finalized slot index (what cl-chain has not indexed yet).
     #[error("store unavailable")]
     Unavailable,
+    /// A range of finalized blocks or envelopes starts below what is stored: below the floor of the
+    /// finalized slot index, or for envelopes below the anchor. The store itself can be read.
+    #[error("range below the first slot served")]
+    BelowFloor,
     /// No such block in the snapshot, none on the stamp's chain at that slot, or no stored
     /// beacon-state snapshot for the state that was asked for.
     #[error("not found")]

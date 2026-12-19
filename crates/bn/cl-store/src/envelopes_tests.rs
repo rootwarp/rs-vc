@@ -75,20 +75,20 @@ fn a_range_serves_the_full_blocks_below_the_finalized_one() {
     let floor = 13u64.to_be_bytes();
     let row = (&b"finalized_index_from"[..], &floor[..]);
     txn::seed_unstamped(store.writer(), META, &[row]).unwrap();
-    assert_eq!(range(&store, 12, 128), Err(ReadError::Unavailable));
+    assert_eq!(range(&store, 12, 128), Err(ReadError::BelowFloor));
     assert_eq!(range(&store, 13, 128), Ok((vec![13], 15)));
 }
 
 /// The slots below the anchor are not stored, so nothing there is decided. A chain from genesis has no
 /// such slots: those before its first blocks are skipped.
 #[test]
-fn a_range_below_the_anchor_is_unavailable() {
+fn a_range_below_the_anchor_is_refused() {
     let store = Store::new();
     gloas_chain(&store, 8, &[(4, true), (5, true)]);
     assert_eq!(range(&store, 12, 1), Ok((vec![12], 13)), "the anchor");
     for (start, count) in [(11, 1), (11, 128), (0, 1), (8, 2)] {
         let refused = range(&store, start, count);
-        assert_eq!(refused, Err(ReadError::Unavailable), "{start}+{count}");
+        assert_eq!(refused, Err(ReadError::BelowFloor), "{start}+{count}");
     }
 
     let store = Store::new();

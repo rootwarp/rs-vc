@@ -55,7 +55,7 @@
 //! backstop and the reset handling `request_response` already has, plus another crate in the
 //! pinned rust-libp2p set.
 //! - [`store_status`]: the result code of an answer that a failed cl-store call ends
-//!   (`UNAVAILABLE` is `3: ResourceUnavailable`).
+//!   (`3: ResourceUnavailable` only for a range below what cl-store has).
 //! - [`unsupported`]: the payload envelope protocols while they are off, and the count of peers'
 //!   proposals of them.
 

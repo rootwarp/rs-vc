@@ -2,26 +2,25 @@
 //!
 //! BeaconBlocksByRange's finalized half reads cl-store ([`super::blocks_ipc`], #146), and so
 //! does the parent walk of `BeaconBlocksByHead` ([`super::blocks_head`], #230); a failed store
-//! call is mapped through here. cl-store fails a read `UNAVAILABLE`, with
-//! `ERROR_CODE_RESOURCE_UNAVAILABLE` in the status details, when it has nothing stamped to serve
-//! from: the responder does not have the data, `3: ResourceUnavailable`, never
-//! `2: ServerError`.
+//! call is mapped through here. Only a range that starts below what cl-store has is
+//! `3: ResourceUnavailable`: cl-store fails it `OUT_OF_RANGE`, with
+//! `ERROR_CODE_RESOURCE_UNAVAILABLE` in the status details. A store with nothing stamped, or whose
+//! env cannot be read now, is `UNAVAILABLE`. That says nothing about the blocks, and a peer can ban
+//! a node for `3`, so it is `2: ServerError`.
 
 use ethswarm_proto::common::ErrorCode;
 use ipc::error::error_from_status;
 use p2p_wire::rpc::protocols::ResultCode;
 use tonic::{Code, Status};
 
-/// The result code for a store call that failed with `status`: cl-store's own `UNAVAILABLE`
-/// is `3: ResourceUnavailable`. Anything else, and a call that failed without cl-store's
-/// error in the details (the transport's `UNAVAILABLE`, a store that cannot be reached), is
-/// `2: ServerError`.
+/// The result code for a store call that failed with `status`: cl-store's own `OUT_OF_RANGE` (a
+/// range below what it has) is `3: ResourceUnavailable`. Anything else is `2: ServerError`.
 #[must_use]
 pub fn store_result_code(status: &Status) -> ResultCode {
     let from_store = !status.details().is_empty();
     let error = error_from_status(status).code;
     if from_store
-        && status.code() == Code::Unavailable
+        && status.code() == Code::OutOfRange
         && error == ErrorCode::ResourceUnavailable as i32
     {
         ResultCode::ResourceUnavailable
@@ -45,22 +44,24 @@ mod tests {
         Status::with_details(code, "from cl-store", details.into())
     }
 
-    /// cl-store's own `UNAVAILABLE` (no stamp, env not readable now) is
-    /// `3: ResourceUnavailable`; its other failures, and a store call that failed without
-    /// cl-store's answer (the transport's own `UNAVAILABLE` included), are `2: ServerError`.
+    /// cl-store's own `OUT_OF_RANGE` (a range below what it has) is `3: ResourceUnavailable`.
+    /// Its other failures (`UNAVAILABLE` too: no stamp, or an env that cannot be read now), and a
+    /// store call that failed without cl-store's answer, are `2: ServerError`.
     #[test]
-    fn store_unavailable_is_resource_unavailable() {
+    fn only_a_range_below_the_store_is_resource_unavailable() {
         assert_eq!(
             store_result_code(&store_status(
-                Code::Unavailable,
+                Code::OutOfRange,
                 ErrorCode::ResourceUnavailable
             )),
             ResultCode::ResourceUnavailable
         );
         for (code, error) in [
+            (Code::Unavailable, ErrorCode::ResourceUnavailable),
             (Code::NotFound, ErrorCode::NotFound),
             (Code::DeadlineExceeded, ErrorCode::DeadlineExceeded),
             (Code::InvalidArgument, ErrorCode::Invalid),
+            (Code::ResourceExhausted, ErrorCode::Overloaded),
         ] {
             assert_eq!(
                 store_result_code(&store_status(code, error)),
@@ -70,6 +71,7 @@ mod tests {
         }
         for status in [
             Status::unavailable("connection refused"),
+            Status::out_of_range("not from cl-store"),
             Status::internal("store read failed"),
         ] {
             assert_eq!(

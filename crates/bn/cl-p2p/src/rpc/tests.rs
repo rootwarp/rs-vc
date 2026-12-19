@@ -1636,27 +1636,22 @@ async fn malformed_requests_get_invalid_request() {
     assert_eq!(ours.metrics.invalid_data_count(Direction::Inbound), 5);
 }
 
+/// Without a responder nobody listens for blocks by range (#1858): a `3` to each request would cost
+/// us score with a peer.
 #[tokio::test]
-async fn unservable_blocks_by_range_gets_resource_unavailable() {
+async fn blocks_by_range_need_a_responder() {
     let ours = Node::spawn(config(status_with(DIGEST), 1, 4)).await;
     let request = Request::BlocksByRange(BlocksByRangeV2Request {
         start_slot: 64,
         count: 32,
         step: 1,
     });
-    let wire = send_bytes(
-        &ours,
-        Protocol::BlocksByRangeV2,
-        encode_request(&request).unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        result_code(Protocol::BlocksByRangeV2, &wire),
-        ResultCode::ResourceUnavailable
+    let bytes = encode_request(&request).unwrap();
+    let refused = send_bytes(&ours, Protocol::BlocksByRangeV2, bytes).await;
+    assert!(
+        matches!(refused, Err(OutboundFailure::UnsupportedProtocols)),
+        "{refused:?}"
     );
-    // The error chunk carries no context bytes: the payload follows the result byte.
-    assert_eq!(wire[1..], encode_chunk(b"no blocks stored").unwrap()[..]);
 }
 
 #[tokio::test]
@@ -2150,7 +2145,8 @@ async fn goodbye_metrics() {
 
 #[tokio::test]
 async fn blocks_by_range_out_of_bounds_gets_invalid_request() {
-    let mut ours = Node::spawn(config(status_with(DIGEST), 1, 4)).await;
+    let serving = |control: ReqRespSlot| control.with_blocks_responder(Arc::new(NoBlocks));
+    let mut ours = Node::spawn_with(config(status_with(DIGEST), 1, 4), WAIT, serving).await;
     let mut peer = bytes_peer(Protocol::BlocksByRangeV2.id());
     bytes_connect(&mut peer, ours.addr.clone()).await;
     let range = |count, step| {
@@ -2162,23 +2158,20 @@ async fn blocks_by_range_out_of_bounds_gets_invalid_request() {
         .unwrap()
     };
     // `step` 0 and `count` above MAX_REQUEST_BLOCKS_DENEB are invalid requests; the largest
-    // valid count, and a deprecated `step` above 1, are merely unservable here.
+    // valid count, and a deprecated `step` above 1, get the responder's empty answer.
     for (count, step, want) in [
-        (32, 0, ResultCode::InvalidRequest),
-        (129, 1, ResultCode::InvalidRequest),
-        (u64::MAX, 1, ResultCode::InvalidRequest),
-        (128, 1, ResultCode::ResourceUnavailable),
-        (32, 2, ResultCode::ResourceUnavailable),
+        (32, 0, Some(ResultCode::InvalidRequest)),
+        (129, 1, Some(ResultCode::InvalidRequest)),
+        (u64::MAX, 1, Some(ResultCode::InvalidRequest)),
+        (128, 1, None),
+        (32, 2, None),
     ] {
         let id = peer
             .behaviour_mut()
             .send_request(&ours.peer, Some(range(count, step)));
         let wire = bytes_outcome(&mut peer, id).await.unwrap();
-        assert_eq!(
-            result_code(Protocol::BlocksByRangeV2, &wire),
-            want,
-            "count {count}, step {step}"
-        );
+        let got = (!wire.is_empty()).then(|| result_code(Protocol::BlocksByRangeV2, &wire));
+        assert_eq!(got, want, "count {count}, step {step}");
     }
     // A clean reject: well-formed, so no invalid data, and the connection stays.
     assert_eq!(ours.metrics.invalid_data_count(Direction::Inbound), 0);

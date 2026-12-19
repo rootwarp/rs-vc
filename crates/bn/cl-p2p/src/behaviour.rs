@@ -70,7 +70,7 @@ impl Default for ConnectionCaps {
 pub type ProbeSpec = consensus_types::Mainnet;
 
 /// The req/resp slot of [`Behaviour`]: Status, MetaData, Ping, Goodbye, BlocksByRange
-/// (answered `3: ResourceUnavailable`) and the custody columns by range and by root.
+/// (listened for only with a responder) and the custody columns by range and by root.
 pub type ReqRespSlot = Control<ProbeSpec>;
 
 /// The gossipsub slot: ignore-all gossipsub, or nothing.

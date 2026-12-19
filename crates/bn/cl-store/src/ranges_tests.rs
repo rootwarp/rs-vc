@@ -62,7 +62,7 @@ const F: u64 = 100_000;
 /// Cole B1, Vera N1: a range is found in the finalized slot index, at any depth below the
 /// finalized slot: a one-block range 99,999 slots down is served (the 2,048-slot cap is gone).
 /// One that starts below the index's floor (the part a backfill has not reached yet) is
-/// `Unavailable` before any block is read, even when its end reaches into what is served
+/// `BelowFloor` before any block is read, even when its end reaches into what is served
 /// (never a part of it); one that starts at the floor is served.
 #[test]
 fn deep_range_unavailable() {
@@ -85,12 +85,12 @@ fn deep_range_unavailable() {
     assert_eq!(slots(&reader, 100, 1), Ok(vec![100]), "at the floor");
     assert_eq!(
         slots(&reader, 99, 2),
-        Err(ReadError::Unavailable),
+        Err(ReadError::BelowFloor),
         "one below"
     );
     assert_eq!(
         slots(&reader, 1, 128),
-        Err(ReadError::Unavailable),
+        Err(ReadError::BelowFloor),
         "never a part"
     );
 }

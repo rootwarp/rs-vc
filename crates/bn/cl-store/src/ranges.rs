@@ -9,7 +9,7 @@
 //! writes with the stamp that finalizes them ([`store_schema::finalized`]): a fork block the
 //! writer still holds at a finalized slot is never served. A range costs one seek and a row per
 //! block, at any depth below the finalized slot. One that starts below the index's floor (what
-//! cl-chain's backfill has not reached yet) is [`ReadError::Unavailable`], unread.
+//! cl-chain's backfill has not reached yet) is [`ReadError::BelowFloor`], unread.
 //!
 //! By root ([`Reader::blocks_by_root`], `GetBlocksByRoot`): a point lookup per root in
 //! `block_index` and one in the index, in one read transaction; only a finalized block is
@@ -69,7 +69,7 @@ impl Reader {
     ///
     /// # Errors
     ///
-    /// [`ReadError`]: [`ReadError::Unavailable`] too for a range that starts below the floor of
+    /// [`ReadError`]: [`ReadError::BelowFloor`] for a range that starts below the floor of
     /// the finalized slot index, before any block is read.
     pub fn finalized_rows(
         &self,
@@ -84,7 +84,7 @@ impl Reader {
             let mut rows = Vec::new();
             if start < end {
                 if !snap.indexed(start)? {
-                    return Err(ReadError::Unavailable);
+                    return Err(ReadError::BelowFloor);
                 }
                 snap.finalized_range(start, end, |slot, root, _| {
                     rows.push(FinalizedRow { slot, root });
