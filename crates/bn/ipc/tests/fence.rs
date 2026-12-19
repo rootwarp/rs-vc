@@ -11,9 +11,9 @@ use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ethswarm_proto::verify::verify_service_server::{VerifyService, VerifyServiceServer};
 use ethswarm_proto::verify::{
     bls_result, BlsResult, BlsSet, BuilderKeyFeedRequest, BuilderKeyFeedResponse,
-    PubkeyFeedRequest, PubkeyFeedResponse, VerifyBlsRequest, VerifyBlsRequestBody,
-    VerifyBlsResponse, VerifyBlsResponseBody, VerifyKzgRequest, VerifyKzgResponse, VerifyOrigin,
-    VerifyStatus,
+    PubkeyFeedRequest, PubkeyFeedResponse, RecoverCellsRequest, RecoverCellsResponse,
+    VerifyBlsRequest, VerifyBlsRequestBody, VerifyBlsResponse, VerifyBlsResponseBody,
+    VerifyKzgRequest, VerifyKzgResponse, VerifyOrigin, VerifyStatus,
 };
 use ipc::deadline::{Calls, Delivery, FenceMetrics, Ignored, Pending};
 use ipc::fence::{check_request, message_hash, FencedRequest, FencedResult, RequestTag};
@@ -132,6 +132,7 @@ impl VerifyService for FakeVerify {
     type VerifyKzgStream = ReceiverStream<Result<VerifyKzgResponse, Status>>;
     type PubkeyFeedStream = ReceiverStream<Result<PubkeyFeedResponse, Status>>;
     type BuilderKeyFeedStream = ReceiverStream<Result<BuilderKeyFeedResponse, Status>>;
+    type RecoverCellsStream = ReceiverStream<Result<RecoverCellsResponse, Status>>;
 
     async fn verify_bls(
         &self,
@@ -186,6 +187,13 @@ impl VerifyService for FakeVerify {
         &self,
         _: Request<Streaming<BuilderKeyFeedRequest>>,
     ) -> Result<Response<Self::BuilderKeyFeedStream>, Status> {
+        Err(Status::unimplemented("fake serves VerifyBls only"))
+    }
+
+    async fn recover_cells(
+        &self,
+        _: Request<Streaming<RecoverCellsRequest>>,
+    ) -> Result<Response<Self::RecoverCellsStream>, Status> {
         Err(Status::unimplemented("fake serves VerifyBls only"))
     }
 }

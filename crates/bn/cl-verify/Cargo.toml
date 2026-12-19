@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 cl-verify-cache = { workspace = true }
 blst = { workspace = true }
-crypto-kzg = { workspace = true }
+crypto-kzg = { workspace = true, features = ["recover"] }
 network-config = { workspace = true }
 ethswarm-proto = { workspace = true }
 ipc = { workspace = true }

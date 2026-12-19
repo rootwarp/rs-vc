@@ -10,6 +10,9 @@
 //! further call. Naming the invalid columns is a separate, costlier path ([`verify_columns`]):
 //! only a batch that fails is bisected by column, at most `2n - 1` calls for `n` columns (255 for
 //! 128 columns that all fail).
+//!
+//! Recovery ([`recover_rows_gated`]) gives data and no verdict: c-kzg does not check that the cells
+//! of a row belong to one blob.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,7 +24,7 @@ use crypto_kzg::{
 };
 
 use crate::proto::common::{Error, ErrorCode};
-use crate::proto::verify::{KzgCellProof, VerifyStatus};
+use crate::proto::verify::{KzgCellProof, RecoverCellsRow, RecoveredRow, VerifyStatus};
 use crate::wire::{wire_error, Deadline, WallClock};
 
 /// `NUMBER_OF_COLUMNS` (fulu/das-core.md); a `cell_index` must be below it.
@@ -71,12 +74,23 @@ impl PreparedCells {
 }
 
 mod backend {
-    use super::{KzgFailure, PreparedCells};
+    use super::{Cell, KzgFailure, PreparedCells, RecoveredRow};
 
-    /// The batch check behind [`super::verify_columns`] and [`super::verify_cells`]; injected so
-    /// tests can stand in a failing verifier.
+    /// The batch check behind [`super::verify_columns`] and [`super::verify_cells`], and the
+    /// recovery behind [`super::recover_rows_gated`]; injected so tests can stand in a failing
+    /// verifier.
     pub trait KzgBackend: Send + Sync + 'static {
         fn verify(&self, cells: &PreparedCells) -> Result<bool, KzgFailure>;
+
+        /// Every cell and proof of the blob whose cells at `cell_indices` are `cells`.
+        fn recover(
+            &self,
+            cell_indices: &[u64],
+            cells: &[Cell],
+        ) -> Result<RecoveredRow, KzgFailure> {
+            let _ = (cell_indices, cells);
+            Err(KzgFailure::Internal("this backend cannot recover".into()))
+        }
     }
 }
 
@@ -87,7 +101,7 @@ pub use backend::KzgBackend;
 #[cfg(not(any(test, feature = "test-backends")))]
 pub(crate) use backend::KzgBackend;
 
-/// `verify_cell_kzg_proof_batch` over the digest-pinned trusted setup.
+/// The batch check and the recovery of crypto-kzg over the digest-pinned trusted setup.
 pub struct PinnedKzgBackend {
     setup: TrustedSetup,
 }
@@ -108,13 +122,24 @@ impl KzgBackend for PinnedKzgBackend {
             .verify_cell_kzg_proof_batch(&c.commitments, &c.cell_indices, &c.cells, &c.proofs)
             .map_err(classify)
     }
+
+    fn recover(&self, cell_indices: &[u64], cells: &[Cell]) -> Result<RecoveredRow, KzgFailure> {
+        let (cells, proofs) = self
+            .setup
+            .recover_cells_and_kzg_proofs(cell_indices, cells)
+            .map_err(classify)?;
+        Ok(RecoveredRow {
+            cells: cells.iter().map(|c| c.to_bytes().to_vec()).collect(),
+            proofs: proofs.iter().map(|p| p.to_bytes().to_vec()).collect(),
+        })
+    }
 }
 
 fn classify(err: KzgError) -> KzgFailure {
     match err {
-        KzgError::LengthMismatch { .. } | KzgError::CellIndexOutOfRange { .. } => {
-            KzgFailure::BadInput
-        }
+        KzgError::LengthMismatch { .. }
+        | KzgError::CellIndexOutOfRange { .. }
+        | KzgError::RecoverInput(_) => KzgFailure::BadInput,
         KzgError::Backend(e) => classify_backend(e),
     }
 }
@@ -346,6 +371,17 @@ impl From<KzgFailure> for Halt {
     }
 }
 
+/// Whether a gated job may go on: its stream is open and so is its deadline, on both clocks.
+fn gate(deadline: &Deadline, closed: &AtomicBool, clock: &dyn WallClock) -> Result<(), Halt> {
+    if closed.load(Ordering::SeqCst) {
+        Err(Halt::Closed)
+    } else if deadline.open(clock) {
+        Ok(())
+    } else {
+        Err(Halt::Late)
+    }
+}
+
 /// [`verify_cells`] for a job admitted with `deadline`, run on a blocking thread: `None` if its
 /// stream closed before it ran (nothing is answered), `DEADLINE_EXCEEDED` with no KZG work if the
 /// deadline is no longer open on both clocks (the job may have waited for a thread past it, and a
@@ -359,19 +395,10 @@ pub fn verify_cells_gated(
     clock: &dyn WallClock,
     backend: &dyn KzgBackend,
 ) -> Option<(VerifyStatus, Option<Error>)> {
-    let gate = || {
-        if closed.load(Ordering::SeqCst) {
-            Err(Halt::Closed)
-        } else if deadline.open(clock) {
-            Ok(())
-        } else {
-            Err(Halt::Late)
-        }
-    };
     let run = || -> Result<VerifyStatus, Halt> {
-        gate()?;
+        gate(deadline, closed, clock)?;
         let status = batch_status(cells, backend)?;
-        gate()?;
+        gate(deadline, closed, clock)?;
         Ok(status)
     };
     match run() {
@@ -380,6 +407,57 @@ pub fn verify_cells_gated(
         Err(Halt::Closed) => None,
         Err(Halt::Late) => Some((VerifyStatus::DeadlineExceeded, None)),
     }
+}
+
+/// Every cell and proof of each of `rows`, for a job admitted with `deadline`, run on a blocking
+/// thread: all the rows, or the error that stopped them. `None` if the stream closed (nothing is
+/// answered). The stream and the deadline are checked before each row and after the last one, so a
+/// job runs at most one row past its deadline.
+///
+/// A row with a field element that is not canonical is `ERROR_CODE_INVALID`. The shape of the rows
+/// is the caller's check ([`crate::caps::check_recover`]).
+pub fn recover_rows_gated(
+    rows: &[RecoverCellsRow],
+    deadline: &Deadline,
+    closed: &AtomicBool,
+    clock: &dyn WallClock,
+    backend: &dyn KzgBackend,
+) -> Option<Result<Vec<RecoveredRow>, Error>> {
+    let run = || -> Result<Vec<RecoveredRow>, Halt> {
+        let mut recovered = Vec::with_capacity(rows.len());
+        for row in rows {
+            gate(deadline, closed, clock)?;
+            let cells: Vec<Cell> = row
+                .cells
+                .iter()
+                .map(|c| Cell::from_bytes(c).map_err(|_| KzgFailure::BadInput))
+                .collect::<Result<_, _>>()?;
+            recovered.push(backend.recover(&row.cell_indices, &cells)?);
+        }
+        gate(deadline, closed, clock)?;
+        Ok(recovered)
+    };
+    match run() {
+        Ok(recovered) => Some(Ok(recovered)),
+        Err(Halt::Closed) => None,
+        Err(Halt::Late) => Some(Err(recovery_late())),
+        Err(Halt::Failed(KzgFailure::BadInput)) => Some(Err(wire_error(
+            ErrorCode::Invalid,
+            "a cell does not decode to canonical field elements",
+        ))),
+        Err(Halt::Failed(KzgFailure::Internal(detail))) => {
+            Some(Err(wire_error(ErrorCode::ResourceUnavailable, detail)))
+        }
+    }
+}
+
+/// The answer to a recovery that was not finished by its deadline.
+#[must_use]
+pub fn recovery_late() -> Error {
+    wire_error(
+        ErrorCode::DeadlineExceeded,
+        "not recovered by the request's deadline",
+    )
 }
 
 /// The no-verdict answer: `OVERLOADED` plus `ERROR_CODE_RESOURCE_UNAVAILABLE`.
@@ -394,6 +472,10 @@ pub fn unavailable(detail: &str) -> (VerifyStatus, Option<Error>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::proto::verify::verify_service_client::VerifyServiceClient;
+    use crate::proto::verify::{
+        recover_cells_response, RecoverCellsRequest, RecoverCellsRequestBody,
+    };
     use std::sync::OnceLock;
 
     /// crypto-kzg's vendored consensus-specs v1.7.0-beta.4 mainnet setup.
@@ -879,5 +961,185 @@ pub(crate) mod tests {
             ))),
             KzgFailure::Internal(_)
         ));
+    }
+
+    /// 64 cells whose bytes are all `fill`.
+    fn half(fill: u8) -> RecoverCellsRow {
+        RecoverCellsRow {
+            cell_indices: (0..64).collect(),
+            cells: vec![vec![fill; BYTES_PER_CELL]; 64],
+        }
+    }
+
+    /// Answers each row with its first cell only, and then runs `after` with the count of calls.
+    struct Rows<F> {
+        calls: std::sync::atomic::AtomicUsize,
+        after: F,
+    }
+
+    impl<F: Fn(usize) + Send + Sync + 'static> Rows<F> {
+        fn new(after: F) -> Self {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            Self { calls, after }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl<F: Fn(usize) + Send + Sync + 'static> KzgBackend for Rows<F> {
+        fn verify(&self, _: &PreparedCells) -> Result<bool, KzgFailure> {
+            Ok(false)
+        }
+        fn recover(&self, _: &[u64], cells: &[Cell]) -> Result<RecoveredRow, KzgFailure> {
+            (self.after)(self.calls.fetch_add(1, Ordering::SeqCst) + 1);
+            Ok(RecoveredRow {
+                cells: vec![cells[0].to_bytes().to_vec()],
+                proofs: vec![],
+            })
+        }
+    }
+
+    /// [`recover_rows_gated`] with an open stream and a far deadline.
+    fn recover(
+        rows: &[RecoverCellsRow],
+        backend: &dyn KzgBackend,
+    ) -> Result<Vec<RecoveredRow>, Error> {
+        let clock = Manual(std::sync::atomic::AtomicU64::new(1_000));
+        let deadline = Deadline::new(60_000, &clock).unwrap();
+        recover_rows_gated(rows, &deadline, &AtomicBool::new(false), &clock, backend)
+            .expect("the stream is open")
+    }
+
+    #[test]
+    fn each_row_is_recovered_in_request_order() {
+        let got = recover(&[half(1), half(2)], &Rows::new(|_| {})).unwrap();
+        let first: Vec<u8> = got.iter().map(|row| row.cells[0][0]).collect();
+        assert_eq!(first, [1, 2]);
+    }
+
+    #[test]
+    fn a_row_that_is_not_canonical_is_invalid_and_a_library_failure_is_unavailable() {
+        let err = recover(&[half(0), half(0xff)], backend()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Invalid, "no row of the request");
+        let err = recover(&[half(0)], &Counting::default()).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ResourceUnavailable);
+    }
+
+    /// The deadline passes or the stream closes while row `at` of three runs: no row follows it,
+    /// and no row is answered, not even when `at` is the last one.
+    #[test]
+    fn a_recovery_stops_between_rows() {
+        use std::sync::{atomic::AtomicU64, Arc};
+        for (close, at) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
+            let clock = Arc::new(Manual(AtomicU64::new(1_000)));
+            let closed = Arc::new(AtomicBool::new(false));
+            let (late, end) = (clock.clone(), closed.clone());
+            let backend = Rows::new(move |calls| {
+                if calls == at && close {
+                    end.store(true, Ordering::SeqCst);
+                } else if calls == at {
+                    late.0.store(60_001, Ordering::SeqCst);
+                }
+            });
+            let deadline = Deadline::new(60_000, clock.as_ref()).unwrap();
+            let rows = vec![half(0); 3];
+            let got = recover_rows_gated(&rows, &deadline, &closed, clock.as_ref(), &backend);
+            let got = got.map(|r| r.map_err(|e| e.code()));
+            let want = (!close).then_some(Err(ErrorCode::DeadlineExceeded));
+            assert_eq!(got, want, "close: {close}, at {at}");
+            assert_eq!(backend.calls(), at, "close: {close}, at {at}");
+        }
+    }
+
+    /// Sends `rows` as request 1 of a new RecoverCells stream to `client`, padded to `total`
+    /// encoded bytes through its last cell if given, and returns the error the stream fails with.
+    async fn refused(
+        mut client: VerifyServiceClient<tonic::transport::Channel>,
+        hello: crate::proto::common::Hello,
+        rows: Vec<RecoverCellsRow>,
+        total: Option<usize>,
+    ) -> Error {
+        use crate::frame::OutFrame;
+        use prost::Message;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tx.send(RecoverCellsRequest::hello(hello)).await.unwrap();
+        let frames = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let mut replies = client.recover_cells(frames).await.unwrap().into_inner();
+        let generation = match replies.message().await.unwrap().unwrap().frame {
+            Some(recover_cells_response::Frame::Hello(h)) => h.generation,
+            other => panic!("expected the server hello, got {other:?}"),
+        };
+        let mut body = RecoverCellsRequestBody {
+            request_id: 1,
+            rows,
+            deadline_unix_ms: crate::wire::now_unix_ms() + 60_000,
+            generation,
+        };
+        while let Some(total) = total {
+            let len = RecoverCellsRequest::body(body.clone()).encoded_len();
+            if len == total {
+                break;
+            }
+            let cell = body.rows.last_mut().unwrap().cells.last_mut().unwrap();
+            cell.resize(cell.len() + total - len, 0);
+        }
+        tx.send(RecoverCellsRequest::body(body)).await.unwrap();
+        let failed = replies.message().await.expect_err("the stream fails");
+        crate::wire::error_from_status(&failed)
+    }
+
+    /// An oversize RecoverCells request never reaches the KZG library. A message over 8 MiB is
+    /// refused from the gRPC frame header, before the protobuf is decoded. One of exactly 8 MiB
+    /// is decoded, and then refused for its cell of the wrong length. One row over the blob limit
+    /// is refused before a cell is decoded.
+    #[tokio::test]
+    async fn recover_oversize() {
+        use crate::caps::MAX_KZG_MESSAGE_BYTES;
+        use crate::server::{serve_uds, Limits, ServerConfig, VerifyServer};
+        let hello = crate::proto::common::Hello {
+            api_version: 1,
+            min_api_version: 1,
+            max_api_version: 1,
+            blob_schedule: vec![crate::proto::common::BlobScheduleEntry {
+                epoch: 0,
+                max_blobs_per_block: 21,
+            }],
+            ..Default::default()
+        };
+        let uid = ipc::uds::Ownership::current().uid;
+        let dir = tempfile::tempdir().unwrap();
+        let kzg = std::sync::Arc::new(Rows::new(|_| {}));
+        let server = VerifyServer::with_backends(
+            ServerConfig {
+                handshake: crate::handshake::Handshake::new(hello.clone(), 1),
+                peer_uid: uid,
+                trusted_setup: setup_config(),
+                limits: Limits::default(),
+                pubkey_snapshot: dir.path().join("pubkeys.bin"),
+                snapshot_interval: crate::server::DEFAULT_SNAPSHOT_INTERVAL,
+            },
+            crate::feed::SharedCache::default(),
+            std::sync::Arc::new(crate::bls::BlstBackend),
+            kzg.clone(),
+        );
+        let socket = dir.path().join("verify.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(serve_uds(listener, server.clone(), std::future::pending()));
+        let channel = ipc::uds::connect_path(&socket, uid).await.unwrap();
+        let client = VerifyServiceClient::new(channel);
+
+        for (rows, total, why) in [
+            (1, Some(MAX_KZG_MESSAGE_BYTES + 1), "message cap"),
+            (1, Some(MAX_KZG_MESSAGE_BYTES), "at position 63"),
+            (22, None, "22 rows"),
+        ] {
+            let rows = vec![half(0); rows];
+            let err = refused(client.clone(), hello.clone(), rows, total).await;
+            assert_eq!(err.code(), ErrorCode::ContractViolation, "{why}");
+            assert!(err.detail.contains(why), "{why}: {}", err.detail);
+        }
+        assert_eq!(kzg.calls(), 0);
+        assert_eq!(server.contract_violations(), 3);
     }
 }

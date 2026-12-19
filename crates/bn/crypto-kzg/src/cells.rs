@@ -15,6 +15,9 @@ pub enum KzgError {
     LengthMismatch { commitments: usize, cell_indices: usize, cells: usize, proofs: usize },
     #[error("cell_indices[{position}] = {cell_index} is not below {CELLS_PER_EXT_BLOB}")]
     CellIndexOutOfRange { position: usize, cell_index: u64 },
+    #[cfg(feature = "recover")]
+    #[error("recovery input: {0}")]
+    RecoverInput(#[from] crate::recover::RecoverInputError),
     /// c-kzg refused the input: a non-canonical blob field element, or bytes that are not a
     /// valid compressed G1 point.
     #[error("c-kzg: {0}")]

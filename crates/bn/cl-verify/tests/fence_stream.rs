@@ -185,6 +185,7 @@ impl VerifyService for RewritingProxy {
     type VerifyKzgStream = Streaming<VerifyKzgResponse>;
     type PubkeyFeedStream = Streaming<PubkeyFeedResponse>;
     type BuilderKeyFeedStream = Streaming<BuilderKeyFeedResponse>;
+    type RecoverCellsStream = Streaming<RecoverCellsResponse>;
 
     async fn verify_bls(
         &self,
@@ -260,6 +261,13 @@ impl VerifyService for RewritingProxy {
         VerifyServiceClient::new(self.upstream.clone())
             .builder_key_feed(requests)
             .await
+    }
+
+    async fn recover_cells(
+        &self,
+        _: Request<Streaming<RecoverCellsRequest>>,
+    ) -> Result<Response<Self::RecoverCellsStream>, Status> {
+        Err(Status::unimplemented("not rewritten"))
     }
 }
 

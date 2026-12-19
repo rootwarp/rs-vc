@@ -11,28 +11,28 @@
 use crate::coverage::Reads;
 use crate::fixture::{self, compare, field, nullable};
 use crypto_kzg::{
-    Blob, Bytes48, Cell, TrustedSetup, BYTES_PER_BLOB, BYTES_PER_CELL, BYTES_PER_PROOF,
+    Blob, Bytes48, Cell, KzgProof, TrustedSetup, BYTES_PER_BLOB, BYTES_PER_CELL, BYTES_PER_PROOF,
 };
 use std::path::Path;
 use std::sync::OnceLock;
 use yaml_rust2::Yaml;
 
 /// Handlers this runner executes.
-pub const RUNNABLE: [&str; 3] = [
+pub const RUNNABLE: [&str; 4] = [
     "compute_cells",
     "compute_cells_and_kzg_proofs",
+    "recover_cells_and_kzg_proofs",
     "verify_cell_kzg_proof_batch",
 ];
 
 /// Handlers known to exist but not run: blob-level KZG, which cl-verify does not use since
 /// Fulu, and cell functions `crypto-kzg` does not expose. Each needs a `skip.toml` entry.
-pub const NOT_RUN: [&str; 9] = [
+pub const NOT_RUN: [&str; 8] = [
     "blob_to_kzg_commitment",
     "compute_blob_kzg_proof",
     "compute_challenge",
     "compute_kzg_proof",
     "compute_verify_cell_kzg_proof_batch_challenge",
-    "recover_cells_and_kzg_proofs",
     "verify_blob_kzg_proof",
     "verify_blob_kzg_proof_batch",
     "verify_kzg_proof",
@@ -94,20 +94,12 @@ pub fn run(reads: &Reads, handler: &str, data: &Path) -> Result<(), String> {
         "compute_cells_and_kzg_proofs" => {
             let got = blob(field(input, "blob")?)?
                 .and_then(|b| setup.compute_cells_and_kzg_proofs(&b).ok())
-                .map(|(cells, proofs)| {
-                    (
-                        cells.iter().map(Cell::to_bytes).collect::<Vec<_>>(),
-                        proofs.iter().map(|p| *p.to_bytes()).collect::<Vec<_>>(),
-                    )
-                });
-            let want = nullable(output, |o| {
-                let [cells, proofs] = fixture::list(o)? else {
-                    return Err("expected [cells, proofs]".into());
-                };
-                Ok(fixture::hex_arrays::<BYTES_PER_CELL>(cells)?
-                    .zip(fixture::hex_arrays::<BYTES_PER_PROOF>(proofs)?))
-            })?;
-            compare(got, want)
+                .map(|(cells, proofs)| to_bytes(&*cells, &*proofs));
+            compare(got, nullable(output, cells_and_proofs)?)
+        }
+        "recover_cells_and_kzg_proofs" => {
+            let got = recover(setup, input)?;
+            compare(got, nullable(output, cells_and_proofs)?)
         }
         "verify_cell_kzg_proof_batch" => {
             let got = verify_batch(setup, input)?;
@@ -128,6 +120,35 @@ fn blob(y: &Yaml) -> Result<Option<Box<Blob>>, String> {
         .filter(|b| b.len() == BYTES_PER_BLOB)
         .and_then(|b| Blob::from_bytes(&b).ok())
         .map(Box::new))
+}
+
+/// The bytes of cells and of their proofs.
+type CellsAndProofs = (Vec<[u8; BYTES_PER_CELL]>, Vec<[u8; BYTES_PER_PROOF]>);
+
+fn to_bytes(cells: &[Cell], proofs: &[KzgProof]) -> CellsAndProofs {
+    (
+        cells.iter().map(Cell::to_bytes).collect(),
+        proofs.iter().map(|p| *p.to_bytes()).collect(),
+    )
+}
+
+/// An `output` of `[cells, proofs]`.
+fn cells_and_proofs(output: &Yaml) -> Result<Option<CellsAndProofs>, String> {
+    let [cells, proofs] = fixture::list(output)? else {
+        return Err("expected [cells, proofs]".into());
+    };
+    Ok(fixture::hex_arrays::<BYTES_PER_CELL>(cells)?
+        .zip(fixture::hex_arrays::<BYTES_PER_PROOF>(proofs)?))
+}
+
+/// `recover_cells_and_kzg_proofs` on the case input; `None` where the spec raises.
+fn recover(setup: &TrustedSetup, input: &Yaml) -> Result<Option<CellsAndProofs>, String> {
+    let indices = fixture::u64_list(field(input, "cell_indices")?)?;
+    let cells = fixture::hex_arrays::<BYTES_PER_CELL>(field(input, "cells")?)?;
+    let cells: Option<Vec<Cell>> = cells.map(|c| c.into_iter().map(Cell::new).collect());
+    Ok(cells
+        .and_then(|cells| setup.recover_cells_and_kzg_proofs(&indices, &cells).ok())
+        .map(|(cells, proofs)| to_bytes(&*cells, &*proofs)))
 }
 
 /// `verify_cell_kzg_proof_batch` on the case input; `None` where the spec raises.
@@ -169,6 +190,7 @@ mod tests {
     #[test]
     fn handler_classification() {
         assert_eq!(handler_runs("compute_cells"), Ok(true));
+        assert_eq!(handler_runs("recover_cells_and_kzg_proofs"), Ok(true));
         assert_eq!(handler_runs("verify_kzg_proof"), Ok(false));
         let err = handler_runs("compute_cells_v2").unwrap_err();
         assert!(err.contains("compute_cells_v2"), "{err}");

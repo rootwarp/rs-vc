@@ -1,6 +1,7 @@
 //! Request caps, checked on the received message before any point or cell is decoded.
 //!
-//! The message caps (8 MiB for a VerifyKzg request, 4 MiB for any other) are enforced by the
+//! The message caps (8 MiB for a VerifyKzg or RecoverCells request, 4 MiB for any other) are
+//! enforced by the
 //! tonic codec from the gRPC frame header, before the protobuf is decoded at all (see
 //! [`crate::server::VerifyServer::into_service`]). The other caps run on the decoded protobuf but
 //! before any BLS point, KZG commitment, cell or proof is touched, and before anything is
@@ -10,22 +11,30 @@
 use std::collections::HashSet;
 
 pub use cl_verify_cache::MAX_INLINE_KEYS_PER_BATCH;
+use crypto_kzg::recover::{check_input, RecoverInputError};
+use crypto_kzg::BYTES_PER_CELL;
 
 use crate::proto::common::{Error, ErrorCode, Hello};
 use crate::proto::verify::{
-    KeyNamespace, Signer, VerifyBlsRequestBody, VerifyKzgRequestBody, VerifyOrigin,
+    KeyNamespace, RecoverCellsRequestBody, Signer, VerifyBlsRequestBody, VerifyKzgRequestBody,
+    VerifyOrigin,
 };
 use crate::wire::wire_error;
 
 /// Max BLS sets in one `VerifyBlsRequestBody` (verify.proto: "At most 256 sets").
 pub const MAX_BLS_SETS: usize = 256;
-/// Max encoded size of one request message of every method but VerifyKzg (VerifyBls and the key
-/// feeds), checked from the gRPC frame header before decode.
+/// Max encoded size of one request message of every method but VerifyKzg and RecoverCells
+/// (VerifyBls and the key feeds), checked from the gRPC frame header before decode.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-/// Max encoded size of one VerifyKzg request message, checked the same way. A block's columns at
+/// Max encoded size of one VerifyKzg or RecoverCells message, checked the same way.
+/// A block's columns at
 /// 21 blobs (128 * 21 cells of `BYTES_PER_CELL`, each with a 48-byte commitment and proof: about
 /// 5.5 MiB encoded) do not fit in [`MAX_MESSAGE_BYTES`].
 pub const MAX_KZG_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Max rows in one `RecoverCellsRequestBody`, whatever the blob limit of the handshake. A recovered
+/// row is about 263 KiB, so the response of one row more does not fit in
+/// [`MAX_KZG_MESSAGE_BYTES`].
+pub const MAX_RECOVER_ROWS: usize = 31;
 /// Max distinct columns (`cell_index` values) in one `VerifyKzgRequestBody`: one block's worth,
 /// `NUMBER_OF_COLUMNS` = 128 (fulu/das-core.md).
 pub const MAX_KZG_COLUMNS: usize = 128;
@@ -80,6 +89,17 @@ pub enum CapError {
     TooManyCells { got: usize, max: usize },
     #[error("{got} KZG columns exceed the cap of {max}")]
     TooManyColumns { got: usize, max: usize },
+    #[error("RecoverCells request has no rows")]
+    NoRows,
+    #[error("{got} rows to recover exceed the cap of {max}")]
+    TooManyRows { got: usize, max: usize },
+    #[error("row {row} cannot be recovered: {source}")]
+    RecoverRow {
+        row: usize,
+        source: RecoverInputError,
+    },
+    #[error("row {row} has a cell of {got} bytes at position {cell}")]
+    RecoverCellLength { row: usize, cell: usize, got: usize },
 }
 
 impl CapError {
@@ -200,6 +220,19 @@ fn is_external(signer: &Signer) -> bool {
 /// blob count clamped to `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
 #[must_use]
 pub fn max_kzg_cells(hello: &Hello) -> usize {
+    MAX_KZG_COLUMNS * max_blobs(hello)
+}
+
+/// Most rows one RecoverCells request may carry: one per blob of a block at the same largest blob
+/// count, and at most [`MAX_RECOVER_ROWS`].
+#[must_use]
+pub fn max_recover_rows(hello: &Hello) -> usize {
+    max_blobs(hello).min(MAX_RECOVER_ROWS)
+}
+
+/// The largest blob count in the handshake's fork and BPO schedules, clamped to
+/// `MAX_BLOB_COMMITMENTS_PER_BLOCK`.
+fn max_blobs(hello: &Hello) -> usize {
     let blobs = hello
         .fork_schedule
         .iter()
@@ -208,7 +241,7 @@ pub fn max_kzg_cells(hello: &Hello) -> usize {
         .max()
         .unwrap_or(0)
         .min(MAX_BLOB_COMMITMENTS_PER_BLOCK);
-    MAX_KZG_COLUMNS * usize::try_from(blobs).unwrap_or(usize::MAX)
+    usize::try_from(blobs).unwrap_or(usize::MAX)
 }
 
 /// Request-level checks for VerifyKzg: at least one cell, at most `max_cells`, and at most
@@ -237,11 +270,36 @@ pub fn check_kzg(body: &VerifyKzgRequestBody, max_cells: usize) -> Result<(), Ca
     Ok(())
 }
 
+/// Request-level checks for RecoverCells: at least one row and at most `max_rows`, and in each row
+/// the cell indices that recovery needs ([`check_input`]) and cells of `BYTES_PER_CELL`.
+pub fn check_recover(body: &RecoverCellsRequestBody, max_rows: usize) -> Result<(), CapError> {
+    let got = body.rows.len();
+    if got == 0 {
+        return Err(CapError::NoRows);
+    }
+    if got > max_rows {
+        return Err(CapError::TooManyRows { got, max: max_rows });
+    }
+    for (row, r) in body.rows.iter().enumerate() {
+        check_input(&r.cell_indices, r.cells.len())
+            .map_err(|source| CapError::RecoverRow { row, source })?;
+        if let Some(cell) = r.cells.iter().position(|c| c.len() != BYTES_PER_CELL) {
+            let got = r.cells[cell].len();
+            return Err(CapError::RecoverCellLength { row, cell, got });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::proto::common::{BlobScheduleEntry, ForkScheduleEntry};
-    use crate::proto::verify::{BlsSet, BuilderSigner, KzgCellProof, Signer, VerifyOrigin};
+    use crate::proto::verify::{
+        BlsSet, BuilderSigner, KzgCellProof, RecoverCellsRow, RecoveredRow, RecoveredRows, Signer,
+        VerifyOrigin,
+    };
+    use prost::Message;
 
     fn bls(n: usize) -> VerifyBlsRequestBody {
         VerifyBlsRequestBody {
@@ -601,5 +659,81 @@ mod tests {
         let err = check_bls(&bls(257)).unwrap_err().to_wire();
         assert_eq!(err.code(), ErrorCode::ContractViolation);
         assert!(err.detail.contains("257"));
+    }
+
+    /// The vectors' shape: `cells` of 2,048 bytes at the first indices.
+    fn row(cells: u64) -> RecoverCellsRow {
+        RecoverCellsRow {
+            cell_indices: (0..cells).collect(),
+            cells: vec![vec![0; 2048]; cells as usize],
+        }
+    }
+
+    fn recover(rows: Vec<RecoverCellsRow>) -> RecoverCellsRequestBody {
+        RecoverCellsRequestBody {
+            rows,
+            ..RecoverCellsRequestBody::default()
+        }
+    }
+
+    #[test]
+    fn recover_rows_are_capped_at_the_blob_limit_and_at_what_a_response_holds() {
+        let hello = |max_blobs_per_block| Hello {
+            blob_schedule: vec![BlobScheduleEntry {
+                epoch: 0,
+                max_blobs_per_block,
+            }],
+            ..Hello::default()
+        };
+        assert_eq!(max_recover_rows(&hello(21)), 21);
+        assert_eq!(max_recover_rows(&hello(32)), 31);
+        assert_eq!(check_recover(&recover(vec![]), 21), Err(CapError::NoRows));
+        assert_eq!(check_recover(&recover(vec![row(64); 21]), 21), Ok(()));
+        // The row cap is checked before any row.
+        assert_eq!(
+            check_recover(&recover(vec![row(0); 22]), 21),
+            Err(CapError::TooManyRows { got: 22, max: 21 })
+        );
+    }
+
+    /// 31 recovered rows fit in a message, with 128 bytes to spare for the ids and the fence; 32 do
+    /// not.
+    #[test]
+    fn the_row_cap_is_the_largest_response_that_fits() {
+        let row = RecoveredRow {
+            cells: vec![vec![0xff; 2048]; 128],
+            proofs: vec![vec![0xff; 48]; 128],
+        };
+        let size = |n| {
+            RecoveredRows {
+                rows: vec![row.clone(); n],
+            }
+            .encoded_len()
+        };
+        assert!(size(MAX_RECOVER_ROWS) + 128 <= MAX_KZG_MESSAGE_BYTES);
+        assert!(size(MAX_RECOVER_ROWS + 1) > MAX_KZG_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn every_row_needs_recoverable_indices_and_cells_of_2048_bytes() {
+        assert_eq!(
+            check_recover(&recover(vec![row(128), row(63)]), 21),
+            Err(CapError::RecoverRow {
+                row: 1,
+                source: RecoverInputError::TooFewCells { got: 63 }
+            })
+        );
+        let mut short = row(64);
+        short.cells[9].pop();
+        let refused = check_recover(&recover(vec![row(64), short]), 21).unwrap_err();
+        assert_eq!(
+            refused,
+            CapError::RecoverCellLength {
+                row: 1,
+                cell: 9,
+                got: 2047
+            }
+        );
+        assert_eq!(refused.to_wire().code(), ErrorCode::ContractViolation);
     }
 }

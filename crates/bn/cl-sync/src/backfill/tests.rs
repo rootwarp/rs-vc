@@ -312,6 +312,7 @@ impl VerifyService for Ver {
     type VerifyKzgStream = ReceiverStream<Result<VerifyKzgResponse, Status>>;
     type PubkeyFeedStream = StubStream<verify::PubkeyFeedResponse>;
     type BuilderKeyFeedStream = StubStream<verify::BuilderKeyFeedResponse>;
+    type RecoverCellsStream = StubStream<verify::RecoverCellsResponse>;
 
     async fn verify_bls(
         &self,
@@ -390,6 +391,13 @@ impl VerifyService for Ver {
         _: Request<Streaming<verify::BuilderKeyFeedRequest>>,
     ) -> Result<Response<Self::BuilderKeyFeedStream>, Status> {
         Err(Status::unimplemented("feed"))
+    }
+
+    async fn recover_cells(
+        &self,
+        _: Request<Streaming<verify::RecoverCellsRequest>>,
+    ) -> Result<Response<Self::RecoverCellsStream>, Status> {
+        Err(Status::unimplemented("recover"))
     }
 }
 

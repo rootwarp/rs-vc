@@ -1569,7 +1569,7 @@ mod unit_tests {
         assert!(lints, "cl-verify must opt in to workspace lints");
         for dep in [
             "cl-verify-cache = { workspace = true }",
-            "crypto-kzg = { workspace = true }",
+            "crypto-kzg = { workspace = true, features = [\"recover\"] }",
             "network-config = { workspace = true }",
             "ethswarm-proto = { workspace = true }",
             "ipc = { workspace = true }",
@@ -1807,7 +1807,7 @@ mod unit_tests {
             "fork-choice = { workspace = true }",
             "gossip-validation = { workspace = true }",
             "network-config = { workspace = true }",
-            "crypto-kzg = { workspace = true }",
+            "crypto-kzg = { workspace = true, features = [\"recover\"] }",
             "crypto-bls = { workspace = true, features = [\"verify\", \"aggregate\", \"test-vectors\"] }",
             "yaml-rust2.workspace = true",
             "libtest-mimic.workspace = true",

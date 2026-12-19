@@ -9,6 +9,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# `recover`: a blob's cells and proofs from at least half of its cells. cl-verify serves it.
+recover = []
+
 [dependencies]
 c-kzg.workspace = true
 hex.workspace = true

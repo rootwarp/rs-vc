@@ -294,6 +294,16 @@ impl Stamp for VerifyKzgRequest {
     }
 }
 
+impl Stamp for RecoverCellsRequest {
+    fn stamp(&mut self, generation: u64) {
+        if let Some(recover_cells_request::Frame::Body(b)) = &mut self.frame {
+            if b.generation == 0 {
+                b.generation = generation;
+            }
+        }
+    }
+}
+
 impl Stamp for PubkeyFeedRequest {
     fn stamp(&mut self, _: u64) {}
 }
@@ -1010,4 +1020,101 @@ pub async fn bls_outcomes(
     let mut b = bls_open(h).await;
     b.send(bls_body(bls_request_from(1, sets, origin))).await;
     outcomes(&bls_reply(&mut b).await)
+}
+
+pub type RecoverStream = Bidi<RecoverCellsRequest, RecoverCellsResponse>;
+
+/// A RecoverCells stream of `client` after the hello exchange.
+pub async fn recover_open<T>(client: &mut VerifyServiceClient<T>, hello: Hello) -> RecoverStream
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    let (tx, rx) = mpsc::channel(8);
+    let frame = Some(recover_cells_request::Frame::Hello(hello));
+    tx.send(RecoverCellsRequest { frame }).await.unwrap();
+    let rx = client
+        .recover_cells(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut s = Bidi {
+        tx,
+        rx,
+        generation: 0,
+    };
+    match s.next().await.unwrap().and_then(|r| r.frame) {
+        Some(recover_cells_response::Frame::Hello(h)) => s.generation = h.generation,
+        other => panic!("expected the server hello, got {other:?}"),
+    }
+    s
+}
+
+/// Request `request_id` for `rows`, with the generation left to [`Stamp`].
+pub fn recover_request(
+    request_id: u64,
+    rows: Vec<RecoverCellsRow>,
+    deadline_unix_ms: u64,
+) -> RecoverCellsRequest {
+    let body = RecoverCellsRequestBody {
+        request_id,
+        rows,
+        deadline_unix_ms,
+        generation: 0,
+    };
+    let frame = Some(recover_cells_request::Frame::Body(body));
+    RecoverCellsRequest { frame }
+}
+
+/// The next RecoverCells reply, its fence checked against `request_id` and the stream.
+pub async fn recover_reply(
+    s: &mut RecoverStream,
+    request_id: u64,
+) -> Result<Vec<RecoveredRow>, ErrorCode> {
+    let body = match s.next().await.unwrap().and_then(|r| r.frame) {
+        Some(recover_cells_response::Frame::Body(b)) => b,
+        other => panic!("expected a RecoverCells body, got {other:?}"),
+    };
+    assert_eq!(body.request_id, request_id);
+    let fence = body.fence.expect("every reply carries a fence");
+    assert_eq!(
+        (fence.request_id, fence.generation, fence.index),
+        (request_id, s.generation, 0)
+    );
+    match body.result.expect("rows or an error") {
+        recover_cells_response_body::Result::Recovered(r) => Ok(r.rows),
+        recover_cells_response_body::Result::Err(e) => Err(e.code()),
+    }
+}
+
+/// The cells of `whole` at `cell_indices`.
+pub fn recover_row(whole: &RecoveredRow, cell_indices: Vec<u64>) -> RecoverCellsRow {
+    RecoverCellsRow {
+        cells: cell_indices
+            .iter()
+            .map(|&i| whole.cells[i as usize].clone())
+            .collect(),
+        cell_indices,
+    }
+}
+
+/// Every cell and proof of one blob: the `output` of cryptography-specs v0.1.0
+/// `compute_cells_and_kzg_proofs_case_valid_2`, which crypto-kzg vendors.
+pub fn recovered_case() -> RecoveredRow {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../crypto-kzg/tests/data/compute_cells_and_kzg_proofs_case_valid_2/data.yaml");
+    let text = std::fs::read_to_string(path).expect("the vendored case");
+    // `input.blob`, then 128 cells, then 128 proofs.
+    let values: Vec<Vec<u8>> = text
+        .split('\'')
+        .filter(|s| s.starts_with("0x"))
+        .map(unhex)
+        .collect();
+    assert_eq!(values.len(), 1 + 2 * 128);
+    RecoveredRow {
+        cells: values[1..129].to_vec(),
+        proofs: values[129..].to_vec(),
+    }
 }

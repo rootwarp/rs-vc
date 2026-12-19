@@ -18,7 +18,7 @@ fork-choice = { workspace = true }
 # The gossip runner: the Gloas topics of `RUNNABLE` in src/gossip.rs.
 gossip-validation = { workspace = true }
 network-config = { workspace = true }
-crypto-kzg = { workspace = true }
+crypto-kzg = { workspace = true, features = ["recover"] }
 # `test-vectors` (sign, aggregate_signatures, aggregate_verify) is for this runner only;
 # scripts/check-bls-features.sh keeps every other crate off it.
 crypto-bls = { workspace = true, features = ["verify", "aggregate", "test-vectors"] }

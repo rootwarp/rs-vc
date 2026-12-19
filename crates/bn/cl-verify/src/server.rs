@@ -3,12 +3,16 @@
 //! Every RPC first checks the Unix-socket peer's UID against the configured cl-chain UID and takes
 //! a slot from the server-wide stream limit; then the stream must open with the hello exchange
 //! ([`crate::handshake`], [`crate::frame`]) within the hello timeout. Our hello carries a fresh
-//! non-zero server generation for each stream. BLS and KZG request bodies must carry strictly
+//! non-zero server generation for each stream. The bodies of a fenced method must carry strictly
 //! increasing `request_id`s and that generation, are checked against [`crate::caps`], and are then
 //! verified concurrently on the blocking pool, with at most `max_outstanding_per_stream` requests
 //! per stream between being read and having their response queued. Responses carry the request's
-//! `request_id` and may arrive out of order; every `BlsResult` and `VerifyKzgResponseBody` carries
-//! the `common.v1.Fence` of the request item it answers ([`ipc::fence`]).
+//! `request_id` and may arrive out of order; every `BlsResult`, `VerifyKzgResponseBody` and
+//! `RecoverCellsResponseBody` carries the `common.v1.Fence` of the request item it answers
+//! ([`ipc::fence`]).
+//!
+//! RecoverCells runs on the same loop, with at most [`Limits::max_recoveries`] requests at once:
+//! its messages are up to 8 MiB in each direction. Its answer is data or an `err`, never a status.
 //!
 //! A request whose deadline has passed is answered `DEADLINE_EXCEEDED` without being verified, one
 //! that finds no free verifier slot is answered `OVERLOADED`, and work that finishes at or after
@@ -73,15 +77,18 @@ use crate::handshake::Handshake;
 use crate::kzg::{self, KzgBackend, PinnedKzgBackend, TrustedSetupConfig};
 use crate::metrics::FeedLagMetrics;
 use crate::proto::common::{Error, ErrorCode};
+use crate::proto::verify::recover_cells_response_body::Result as Recovery;
 use crate::proto::verify::verify_service_server::{
     VerifyService, VerifyServiceServer, SERVICE_NAME,
 };
 use crate::proto::verify::{
-    bls_result, verify_bls_response, verify_kzg_response, BuilderKeyFeedRequest,
-    BuilderKeyFeedRequestBody, BuilderKeyFeedResponse, BuilderKeyFeedResponseBody,
-    PubkeyFeedRequest, PubkeyFeedRequestBody, PubkeyFeedResponse, PubkeyFeedResponseBody,
-    VerifyBlsRequest, VerifyBlsRequestBody, VerifyBlsResponse, VerifyBlsResponseBody,
-    VerifyKzgRequest, VerifyKzgRequestBody, VerifyKzgResponse, VerifyKzgResponseBody, VerifyStatus,
+    bls_result, recover_cells_response, verify_bls_response, verify_kzg_response,
+    BuilderKeyFeedRequest, BuilderKeyFeedRequestBody, BuilderKeyFeedResponse,
+    BuilderKeyFeedResponseBody, PubkeyFeedRequest, PubkeyFeedRequestBody, PubkeyFeedResponse,
+    PubkeyFeedResponseBody, RecoverCellsRequest, RecoverCellsRequestBody, RecoverCellsResponse,
+    RecoverCellsResponseBody, RecoveredRows, VerifyBlsRequest, VerifyBlsRequestBody,
+    VerifyBlsResponse, VerifyBlsResponseBody, VerifyKzgRequest, VerifyKzgRequestBody,
+    VerifyKzgResponse, VerifyKzgResponseBody, VerifyStatus,
 };
 use crate::wire::{by_deadline, to_status, wire_error, Deadline, SystemClock, WallClock};
 use ipc::fence::{check_request, FencedRequest, FencedResult};
@@ -108,6 +115,11 @@ pub struct Limits {
     /// stops reading the stream until one completes, so a peer that stops reading cannot pile up
     /// work.
     pub max_outstanding_per_stream: usize,
+    /// RecoverCells requests running at once across all streams (at least 1); each also takes one
+    /// of the `max_in_flight` slots. A request that finds none free is answered `OVERLOADED`. It
+    /// is also the most requests of one RecoverCells stream that are outstanding, and the most
+    /// responses that stream queues: a request and its response hold up to 8 MiB each.
+    pub max_recoveries: usize,
     /// Open RPC streams across all connections; more are refused with `OVERLOADED`.
     pub max_streams: usize,
     /// HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` per connection.
@@ -127,6 +139,7 @@ impl Default for Limits {
         Self {
             max_in_flight: 64,
             max_outstanding_per_stream: 32,
+            max_recoveries: 4,
             max_streams: 16,
             max_concurrent_streams_per_connection: 16,
             hello_timeout: Duration::from_secs(5),
@@ -169,6 +182,7 @@ struct Inner {
     peer_uid: u32,
     limits: Limits,
     max_kzg_cells: usize,
+    max_recover_rows: usize,
     cache: SharedCache,
     /// The builder key cache: memory only, empty at start, filled by BuilderKeyFeed.
     builders: SharedBuilderCache,
@@ -182,6 +196,7 @@ struct Inner {
     bls: Arc<dyn BlsBackend>,
     kzg: Arc<dyn KzgBackend>,
     permits: Arc<Semaphore>,
+    recoveries: Arc<Semaphore>,
     streams: Arc<Semaphore>,
     clock: Arc<dyn WallClock>,
     contract_violations: AtomicU64,
@@ -253,6 +268,7 @@ impl VerifyServer {
         clock: Arc<dyn WallClock>,
     ) -> Self {
         let max_kzg_cells = caps::max_kzg_cells(config.handshake.ours());
+        let max_recover_rows = caps::max_recover_rows(config.handshake.ours());
         let restored = cache
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -265,9 +281,11 @@ impl VerifyServer {
                 handshake: config.handshake,
                 peer_uid: config.peer_uid,
                 permits: Arc::new(Semaphore::new(config.limits.max_in_flight.max(1))),
+                recoveries: Arc::new(Semaphore::new(config.limits.max_recoveries.max(1))),
                 streams: Arc::new(Semaphore::new(config.limits.max_streams)),
                 limits: config.limits,
                 max_kzg_cells,
+                max_recover_rows,
                 cache,
                 builders: SharedBuilderCache::default(),
                 builder_writer: Mutex::new(0),
@@ -334,7 +352,8 @@ impl VerifyServer {
     }
 
     /// The tonic service, with the message caps enforced from the frame header before decode:
-    /// [`MAX_KZG_MESSAGE_BYTES`] for VerifyKzg, [`MAX_MESSAGE_BYTES`] for every other method.
+    /// [`MAX_KZG_MESSAGE_BYTES`] for VerifyKzg and RecoverCells, [`MAX_MESSAGE_BYTES`] for every
+    /// other method.
     #[must_use]
     pub fn into_service(self) -> CappedService {
         let server = Arc::new(self);
@@ -350,11 +369,14 @@ impl VerifyServer {
     }
 }
 
-/// The VerifyKzg method path.
-const VERIFY_KZG_PATH: &str = "/ethswarm.verify.v1.VerifyService/VerifyKzg";
+/// The paths of the methods that carry cells.
+const CELL_PATHS: [&str; 2] = [
+    "/ethswarm.verify.v1.VerifyService/VerifyKzg",
+    "/ethswarm.verify.v1.VerifyService/RecoverCells",
+];
 
 /// The Verify service with a message cap per method ([`VerifyServer::into_service`]). tonic
-/// applies one cap to a whole service, so VerifyKzg calls go to a copy of the service under the
+/// applies one cap to a whole service, so calls that carry cells go to a copy under the
 /// KZG cap and every other call to one under [`MAX_MESSAGE_BYTES`]; both share the server.
 #[derive(Clone)]
 pub struct CappedService {
@@ -381,7 +403,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        if request.uri().path() == VERIFY_KZG_PATH {
+        if CELL_PATHS.contains(&request.uri().path()) {
             self.kzg.call(request)
         } else {
             self.rest.call(request)
@@ -541,7 +563,7 @@ impl<F: Send> QueueItem for Result<F, Status> {
     }
 }
 
-/// A queued VerifyBls or VerifyKzg response frame and the admission deadline of the request it
+/// A queued response frame of a fenced method and the admission deadline of the request it
 /// answers (`None` for a hello, a stream error, or an answer given without admission).
 struct Queued<F> {
     frame: Result<F, Status>,
@@ -603,6 +625,13 @@ fn expire_kzg(frame: &mut VerifyKzgResponse) {
     if let Some(verify_kzg_response::Frame::Body(body)) = &mut frame.frame {
         body.status = VerifyStatus::DeadlineExceeded as i32;
         body.err = None;
+    }
+}
+
+/// A recovery response body becomes `DEADLINE_EXCEEDED` with no rows; its fence is kept.
+fn expire_recover(frame: &mut RecoverCellsResponse) {
+    if let Some(recover_cells_response::Frame::Body(body)) = &mut frame.frame {
+        body.result = Some(Recovery::Err(kzg::recovery_late()));
     }
 }
 
@@ -945,9 +974,86 @@ impl Inner {
         };
         Some((response, admitted))
     }
+
+    /// As [`Self::verify_kzg`], for the rows of one RecoverCells request.
+    async fn recover_cells(
+        self: Arc<Self>,
+        body: RecoverCellsRequestBody,
+        closed: Arc<AtomicBool>,
+    ) -> Option<(RecoverCellsResponseBody, Option<Deadline>)> {
+        let request_id = body.request_id;
+        let admitted = self.admit(body.deadline_unix_ms).and_then(|slot| {
+            let recovery = Arc::clone(&self.recoveries).try_acquire_owned();
+            Ok((slot, recovery.map_err(|_| VerifyStatus::Overloaded)?))
+        });
+        let (recovered, deadline) = match admitted {
+            Err(VerifyStatus::Overloaded) => {
+                let full = "as many recoveries run as cl-verify allows";
+                (Err(wire_error(ErrorCode::Overloaded, full)), None)
+            }
+            Err(_) => (Err(kzg::recovery_late()), None),
+            Ok(((deadline, permit), recovery)) => {
+                let inner = Arc::clone(&self);
+                let work = spawn_blocking(move || {
+                    let _held = (permit, recovery);
+                    kzg::recover_rows_gated(
+                        &body.rows,
+                        &deadline,
+                        &closed,
+                        inner.clock.as_ref(),
+                        inner.kzg.as_ref(),
+                    )
+                });
+                let recovered = match by_deadline(&deadline, self.clock.as_ref(), work).await {
+                    Some(Ok(Some(recovered))) => recovered,
+                    Some(Ok(None)) => return None,
+                    Some(Err(join)) => {
+                        tracing::error!(error = %join, "cell recovery failed");
+                        let failed = "cell recovery failed";
+                        Err(wire_error(ErrorCode::ResourceUnavailable, failed))
+                    }
+                    None => Err(kzg::recovery_late()),
+                };
+                (recovered, Some(deadline))
+            }
+        };
+        let response = RecoverCellsResponseBody {
+            request_id,
+            result: Some(match recovered {
+                Ok(rows) => Recovery::Recovered(RecoveredRows { rows }),
+                Err(err) => Recovery::Err(err),
+            }),
+            fence: None,
+        };
+        Some((response, deadline))
+    }
 }
 
-/// Shared loop for the two verification RPCs: hello (with this stream's server generation), then
+/// What one request stream may hold in memory at once.
+struct Window {
+    /// Requests read whose response is not yet queued.
+    outstanding: usize,
+    /// Responses queued that the peer has not taken.
+    queued: usize,
+}
+
+impl Window {
+    fn verify(limits: &Limits) -> Self {
+        Self {
+            outstanding: limits.max_outstanding_per_stream.max(1),
+            queued: RESPONSE_BUFFER,
+        }
+    }
+
+    fn recover(limits: &Limits) -> Self {
+        Self {
+            outstanding: limits.max_recoveries.max(1),
+            queued: limits.max_recoveries.max(1),
+        }
+    }
+}
+
+/// Shared loop for the fenced RPCs: hello (with this stream's server generation), then
 /// for each body a per-stream slot is taken before it is read, its `request_id` must exceed the
 /// previous one, its `generation` must be the stream's, it is cap-checked, and it is handed to
 /// `verify` on its own task, which stamps the response with the request's fences
@@ -965,6 +1071,7 @@ fn spawn_verify_stream<Req, Resp, Cap, Run, Fut>(
     inner: Arc<Inner>,
     stream_slot: OwnedSemaphorePermit,
     inbound: Streaming<Req>,
+    window: Window,
     cap: Cap,
     verify: Run,
     expire: fn(&mut Resp),
@@ -978,7 +1085,7 @@ where
     Run: Fn(Arc<Inner>, Req::Body, Arc<AtomicBool>) -> Fut + Send + 'static,
     Fut: Future<Output = Option<(Resp::Body, Option<Deadline>)>> + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel::<Queued<Resp>>(RESPONSE_BUFFER);
+    let (tx, rx) = mpsc::channel::<Queued<Resp>>(window.queued);
     let responses = ResponseStream {
         rx,
         clock: Arc::clone(&inner.clock),
@@ -999,7 +1106,7 @@ where
             })
         };
         let close = |closed: &AtomicBool| closed.store(true, Ordering::SeqCst);
-        let outstanding_max = inner.limits.max_outstanding_per_stream.max(1);
+        let outstanding_max = window.outstanding;
         let outstanding = Arc::new(Semaphore::new(outstanding_max));
         let mut last_id: Option<u64> = None;
         let closing = inner.closing.subscribe();
@@ -1271,6 +1378,7 @@ impl VerifyService for VerifyServer {
     type VerifyKzgStream = ResponseStream<VerifyKzgResponse>;
     type PubkeyFeedStream = ReceiverStream<Result<PubkeyFeedResponse, Status>>;
     type BuilderKeyFeedStream = ReceiverStream<Result<BuilderKeyFeedResponse, Status>>;
+    type RecoverCellsStream = ResponseStream<RecoverCellsResponse>;
 
     async fn verify_bls(
         &self,
@@ -1281,6 +1389,7 @@ impl VerifyService for VerifyServer {
             Arc::clone(&self.inner),
             slot,
             request.into_inner(),
+            Window::verify(&self.inner.limits),
             |_, body| caps::check_bls(body),
             Inner::verify_bls,
             expire_bls,
@@ -1296,9 +1405,26 @@ impl VerifyService for VerifyServer {
             Arc::clone(&self.inner),
             slot,
             request.into_inner(),
+            Window::verify(&self.inner.limits),
             |inner, body| caps::check_kzg(body, inner.max_kzg_cells),
             Inner::verify_kzg,
             expire_kzg,
+        )))
+    }
+
+    async fn recover_cells(
+        &self,
+        request: Request<Streaming<RecoverCellsRequest>>,
+    ) -> Result<Response<Self::RecoverCellsStream>, Status> {
+        let slot = self.inner.admit_stream(&request)?;
+        Ok(Response::new(spawn_verify_stream(
+            Arc::clone(&self.inner),
+            slot,
+            request.into_inner(),
+            Window::recover(&self.inner.limits),
+            |inner, body| caps::check_recover(body, inner.max_recover_rows),
+            Inner::recover_cells,
+            expire_recover,
         )))
     }
 
@@ -1470,6 +1596,30 @@ mod tests {
         };
         assert_eq!(body.status, VerifyStatus::DeadlineExceeded as i32);
         assert_eq!((body.err, body.fence), (None, fence()));
+
+        let (recover_tx, rx) = mpsc::channel(8);
+        let mut recover = ResponseStream {
+            rx,
+            clock: clock.clone(),
+            expire: expire_recover,
+        };
+        let recovered = RecoverCellsResponseBody {
+            request_id: 7,
+            result: Some(Recovery::Recovered(RecoveredRows::default())),
+            fence: fence(),
+        };
+        let queued = Queued {
+            frame: Ok(RecoverCellsResponse::body(recovered)),
+            deadline: Some(deadline),
+        };
+        recover_tx.send(queued).await.unwrap();
+        let got = next(&mut recover).await;
+        let Some(recover_cells_response::Frame::Body(body)) = got.frame else {
+            panic!("a body")
+        };
+        assert_eq!(body.result, Some(Recovery::Err(kzg::recovery_late())));
+        assert_eq!(body.fence, fence());
+
         drop(tx);
         let end = std::future::poll_fn(|cx| Pin::new(&mut kzg).poll_next(cx)).await;
         assert!(end.is_none(), "the stream ends with its queue");

@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 
 /// Fixed-base MSM precomputation passed to c-kzg. `0` keeps the settings at their minimum size;
 /// `8` would add ~96 MiB per process, against cl-verify's 512 MiB `MemoryMax`.
+///
+/// Measured on 2026-12-19 for one `recover_cells_and_kzg_proofs` call from 64 cells (release build,
+/// Apple silicon): 242 ms of CPU with `0` and 173 ms with `8`, which took 97 MiB more. `0` stays.
 pub const PRECOMPUTE: u64 = 0;
 /// G1 points in each of `g1_monomial` and `g1_lagrange` (`FIELD_ELEMENTS_PER_BLOB`).
 pub const NUM_G1_POINTS: usize = c_kzg::FIELD_ELEMENTS_PER_BLOB;

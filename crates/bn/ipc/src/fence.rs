@@ -23,10 +23,10 @@
 //!
 //! Item bytes: an item is the request's i-th repeated element when the request has one result
 //! per element (`VerifyBlsRequestBody.sets`, `ValidateBatch.messages`), else the whole request
-//! body (`VerifyKzgRequestBody`, `ImportBatchRequestBody`, index 0), or the first message of a
-//! request in more than one frame (`BootstrapStart`, index 0). Its bytes are its
-//! deterministic protobuf encoding, as prost encodes it (fields in field-number order, defaults
-//! omitted, no unknown fields), so both sides compute the same hash from the message they hold
+//! body (`VerifyKzgRequestBody`, `RecoverCellsRequestBody`, `ImportBatchRequestBody`, index 0),
+//! or the first message of a request in more than one frame (`BootstrapStart`, index 0). Its
+//! bytes are its deterministic protobuf encoding, as prost encodes it (fields in field-number
+//! order, defaults omitted, no unknown fields), so both sides compute the same hash from the message they hold
 //! ([`FencedRequest`], [`FencedResult`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -224,6 +224,15 @@ impl FencedRequest for verify::VerifyKzgRequestBody {
     }
 }
 
+impl FencedRequest for verify::RecoverCellsRequestBody {
+    fn wire_tag(&self) -> (u64, u64) {
+        (self.request_id, self.generation)
+    }
+    fn item_hashes(&self) -> Vec<ItemHash> {
+        vec![message_hash(self)]
+    }
+}
+
 impl FencedRequest for chain::ValidateBatch {
     fn wire_tag(&self) -> (u64, u64) {
         (self.request_id, self.generation)
@@ -283,6 +292,23 @@ impl FencedResult for verify::VerifyBlsResponseBody {
 }
 
 impl FencedResult for verify::VerifyKzgResponseBody {
+    fn request_id(&self) -> u64 {
+        self.request_id
+    }
+    fn fences(&self) -> Result<Vec<Fence>, FenceError> {
+        named_by(
+            self.request_id,
+            vec![Fence::from_wire(self.fence.as_ref())?],
+        )
+    }
+    fn stamp(&mut self, fences: &[Fence]) {
+        if let Some(fence) = fences.first() {
+            self.fence = Some(fence.to_wire());
+        }
+    }
+}
+
+impl FencedResult for verify::RecoverCellsResponseBody {
     fn request_id(&self) -> u64 {
         self.request_id
     }
@@ -770,6 +796,31 @@ mod tests {
         };
         kzg.stamp(&[Fence::new(tag, 0, item_hash(b"k"))]);
         assert!(matches!(kzg.fences(), Err(FenceError::Substituted { .. })));
+    }
+
+    /// A RecoverCells request is one item: the whole body.
+    #[test]
+    fn a_recover_cells_request_is_one_fenced_item() {
+        let request = verify::RecoverCellsRequestBody {
+            request_id: 1,
+            generation: 9,
+            rows: vec![verify::RecoverCellsRow::default()],
+            ..Default::default()
+        };
+        assert_eq!(check_request(&request, generation(9)), Ok(()));
+        assert!(check_request(&request, generation(8)).is_err());
+        let mut reply = verify::RecoverCellsResponseBody {
+            request_id: 1,
+            ..Default::default()
+        };
+        assert!(matches!(reply.fences(), Err(FenceError::Malformed(_))));
+        reply.stamp(&request.result_fences());
+        assert_eq!(reply.fences(), Ok(request.result_fences()));
+        reply.request_id = 2;
+        assert!(matches!(
+            reply.fences(),
+            Err(FenceError::Substituted { .. })
+        ));
     }
 
     #[test]

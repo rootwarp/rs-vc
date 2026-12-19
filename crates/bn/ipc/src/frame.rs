@@ -109,7 +109,8 @@ use store::{
 };
 use verify::{
     builder_key_feed_request, builder_key_feed_response, pubkey_feed_request, pubkey_feed_response,
-    verify_bls_request, verify_bls_response, verify_kzg_request, verify_kzg_response,
+    recover_cells_request, recover_cells_response, verify_bls_request, verify_bls_response,
+    verify_kzg_request, verify_kzg_response,
 };
 
 framed!(
@@ -172,6 +173,8 @@ framed!(verify:
     PubkeyFeedResponse / pubkey_feed_response / PubkeyFeedResponseBody,
     BuilderKeyFeedRequest / builder_key_feed_request / BuilderKeyFeedRequestBody,
     BuilderKeyFeedResponse / builder_key_feed_response / BuilderKeyFeedResponseBody,
+    RecoverCellsRequest / recover_cells_request / RecoverCellsRequestBody,
+    RecoverCellsResponse / recover_cells_response / RecoverCellsResponseBody,
 );
 
 hello_field!(chain:

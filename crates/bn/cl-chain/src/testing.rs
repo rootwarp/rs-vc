@@ -12,7 +12,8 @@
 //!   Unix socket in a temp dir.
 //! - [`StubVerify`]: a VerifyKzg server that misbehaves on purpose (silent, mute, hangs up). In
 //!   [`Stub::Silent`] mode it also opens VerifyBls streams and never answers on them; in
-//!   [`Stub::ValidAfter`] mode it answers each VerifyBls request VALID after a wait.
+//!   [`Stub::ValidAfter`] mode it answers each VerifyBls request VALID after a wait, and in
+//!   [`Stub::Recovers`] mode each RecoverCells request with rows of zeros.
 //!   [`StubVerify::start_network`] checks each client hello as cl-verify does, with the
 //!   network hello at the time of a [`ManualClock`] ([`Handshake::accept`]).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -29,10 +30,12 @@ use ethswarm_proto::common::{
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ethswarm_proto::verify::verify_service_server::{VerifyService, VerifyServiceServer};
 use ethswarm_proto::verify::{
-    bls_result, verify_bls_request, verify_bls_response, verify_kzg_request, verify_kzg_response,
-    BlsResult, BuilderKeyFeedRequest, BuilderKeyFeedResponse, PubkeyFeedRequest,
-    PubkeyFeedResponse, VerifyBlsRequest, VerifyBlsResponse, VerifyBlsResponseBody,
-    VerifyKzgRequest, VerifyKzgResponse, VerifyKzgResponseBody, VerifyStatus,
+    bls_result, recover_cells_request, recover_cells_response, recover_cells_response_body,
+    verify_bls_request, verify_bls_response, verify_kzg_request, verify_kzg_response, BlsResult,
+    BuilderKeyFeedRequest, BuilderKeyFeedResponse, PubkeyFeedRequest, PubkeyFeedResponse,
+    RecoverCellsRequest, RecoverCellsResponse, RecoverCellsResponseBody, RecoveredRow,
+    RecoveredRows, VerifyBlsRequest, VerifyBlsResponse, VerifyBlsResponseBody, VerifyKzgRequest,
+    VerifyKzgResponse, VerifyKzgResponseBody, VerifyStatus,
 };
 use ipc::fence::{FencedRequest, FencedResult};
 use std::collections::BTreeMap;
@@ -192,7 +195,7 @@ pub type Handshakes = Arc<Mutex<Vec<Result<Vec<u8>, ErrorCode>>>>;
 /// A server task on a Unix socket in its own temp dir, stopped when this is dropped.
 pub struct Served {
     pub socket: PathBuf,
-    /// VerifyKzg and VerifyBls streams the server has answered (counted by [`StubVerify`] only).
+    /// Verify and RecoverCells streams the server has answered (counted by [`StubVerify`] only).
     opened: Arc<AtomicUsize>,
     /// VerifyBls request bodies the server has read (counted by [`StubVerify`] only).
     bls_requests: Arc<AtomicUsize>,
@@ -257,7 +260,7 @@ impl Served {
         BlsClient::gossip(VerifyServiceClient::new(channel), hello())
     }
 
-    /// VerifyKzg and VerifyBls streams opened so far.
+    /// VerifyKzg, VerifyBls and RecoverCells streams opened so far.
     pub fn streams_opened(&self) -> usize {
         self.opened.load(Ordering::SeqCst)
     }
@@ -329,6 +332,9 @@ pub enum Stub {
     /// VerifyBls only: answers each request `VERIFY_STATUS_VALID` for each set, with its
     /// fences, after this wait. A VerifyKzg stream is silent.
     ValidAfter(std::time::Duration),
+    /// RecoverCells only: answers each request with this many recovered rows of zeros and its
+    /// fence. The other streams are silent.
+    Recovers(usize),
 }
 
 /// A VerifyKzg server scripted by [`Stub`]. Its senders live as long as the server, so a silent
@@ -340,6 +346,8 @@ pub struct StubVerify {
     open: Mutex<Vec<mpsc::Sender<Result<VerifyKzgResponse, Status>>>>,
     /// The senders of the silent VerifyBls streams.
     open_bls: Mutex<Vec<mpsc::Sender<Result<VerifyBlsResponse, Status>>>>,
+    /// The senders of the RecoverCells streams.
+    open_recover: Mutex<Vec<mpsc::Sender<Result<RecoverCellsResponse, Status>>>>,
     /// cl-verify's side of the handshake and its clock: each client hello is checked against
     /// it before the stub answers ([`Self::start_network`]).
     network: Option<(Handshake, Arc<ManualClock>)>,
@@ -354,6 +362,7 @@ impl VerifyService for StubVerify {
     type VerifyKzgStream = ReceiverStream<Result<VerifyKzgResponse, Status>>;
     type PubkeyFeedStream = Frames<PubkeyFeedResponse>;
     type BuilderKeyFeedStream = Frames<BuilderKeyFeedResponse>;
+    type RecoverCellsStream = ReceiverStream<Result<RecoverCellsResponse, Status>>;
 
     /// [`Stub::Silent`]: the hello, then every request read and none answered.
     /// [`Stub::ValidAfter`]: the hello, then each request answered after the wait.
@@ -513,6 +522,50 @@ impl VerifyService for StubVerify {
     ) -> Result<Response<Self::BuilderKeyFeedStream>, Status> {
         Err(Status::unimplemented("stub"))
     }
+
+    /// [`Stub::Recovers`] answers each request; in any other mode the stream is silent.
+    async fn recover_cells(
+        &self,
+        request: Request<Streaming<RecoverCellsRequest>>,
+    ) -> Result<Response<Self::RecoverCellsStream>, Status> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        let mut inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(16);
+        let server_hello = RecoverCellsResponse {
+            frame: Some(recover_cells_response::Frame::Hello(Hello {
+                generation: 0x5eed,
+                ..hello()
+            })),
+        };
+        tx.send(Ok(server_hello)).await.unwrap();
+        self.open_recover.lock().unwrap().push(tx.clone());
+        let mode = self.mode;
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = inbound.message().await {
+                let (Some(recover_cells_request::Frame::Body(body)), Stub::Recovers(rows)) =
+                    (frame.frame, mode)
+                else {
+                    continue;
+                };
+                let row = RecoveredRow {
+                    cells: vec![vec![0; BYTES_PER_CELL]; 128],
+                    proofs: vec![vec![0; BYTES_PER_PROOF]; 128],
+                };
+                let recovered = RecoveredRows {
+                    rows: vec![row; rows],
+                };
+                let mut answer = RecoverCellsResponseBody {
+                    request_id: body.request_id,
+                    result: Some(recover_cells_response_body::Result::Recovered(recovered)),
+                    fence: None,
+                };
+                answer.stamp(&body.result_fences());
+                let frame = Some(recover_cells_response::Frame::Body(answer));
+                let _ = tx.send(Ok(RecoverCellsResponse { frame })).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
 }
 
 impl StubVerify {
@@ -538,6 +591,7 @@ impl StubVerify {
             bls_requests: Arc::clone(&bls_requests),
             open: Mutex::default(),
             open_bls: Mutex::default(),
+            open_recover: Mutex::default(),
             network,
             handshakes: Arc::clone(&handshakes),
         };

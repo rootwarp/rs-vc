@@ -81,8 +81,8 @@ import "ethswarm/common/v1/error.proto";
 // ERROR_CODE_CONTRACT_VIOLATION, which correctly signals a cl-chain bug.
 //
 // Shape checks first: cl-verify checks a request's shape (VerifyBls: set count, signers per set and per
-// request, zero signers, origin, inline-pubkey rules and caps; VerifyKzg: zero cells and the cell caps)
-// BEFORE its deadline. A malformed request therefore fails the call or stream with
+// request, zero signers, origin, inline-pubkey rules and caps; VerifyKzg: zero cells and the cell caps;
+// RecoverCells: the row cap, and the cell indices and cell lengths of each row) BEFORE its deadline. A malformed request therefore fails the call or stream with
 // ERROR_CODE_CONTRACT_VIOLATION even if its deadline_unix_ms is 0 or already past; it is never answered
 // VERIFY_STATUS_DEADLINE_EXCEEDED.
 //
@@ -100,7 +100,7 @@ import "ethswarm/common/v1/error.proto";
 // Streams: every stream opens with exactly one `hello` frame from each side, then only `body` frames.
 // A first frame that is not hello, or a hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
 //
-// Fencing (VerifyBls, VerifyKzg; proto/README.md, request fencing): cl-verify's hello carries a fresh
+// Fencing (VerifyBls, VerifyKzg, RecoverCells; proto/README.md, request fencing): cl-verify's hello carries a fresh
 // non-zero generation for each stream, every request carries it back with its request_id, and every
 // result carries a common.v1 Fence. cl-chain sends no request on a stream before it has read
 // cl-verify's hello there. At a request's deadline, or when cl-chain replaces the stream, cl-chain
@@ -545,9 +545,87 @@ message BuilderKeyFeedResponse {
   }
 }
 
+// RecoverCells: every cell and proof of a blob from at least half of its cells (recover_matrix,
+// fulu/das-core.md; recover_cells_and_kzg_proofs, fulu/polynomial-commitments-sampling.md).
+//
+// The answer is data, not a verdict, so it has no VerifyStatus. cl-verify does not check that the cells of a
+// row belong to one blob: cells that do not give a wrong row, without an error. cl-chain MUST send only cells
+// that VerifyKzg answered VERIFY_STATUS_VALID for.
+// cl-verify recovers the rows of one request one after the other, and runs few requests at once, also over
+// all streams. cl-chain can split the rows of a block over several requests.
+
+// The known cells of one blob: one row of the data matrix.
+message RecoverCellsRow {
+  // Strictly ascending, each < NUMBER_OF_COLUMNS = 128. At least 64, thus at least half of the cells.
+  repeated uint64 cell_indices = 1;
+  // BYTES_PER_CELL = 2048 bytes each. cells[i] is the cell at cell_indices[i]: 64 to 128 cells.
+  repeated bytes cells = 2;
+}
+
+message RecoverCellsRequestBody {
+  uint64 request_id = 1;
+  // One row per blob. At least 1, and at most the largest max_blobs_per_block of the handshake's fork and
+  // blob schedules, but never more than 31: the response of 31 rows is the largest that fits in 8 MiB.
+  // Anything else, or a row that breaks the rules of RecoverCellsRow, fails the stream with
+  // ERROR_CODE_CONTRACT_VIOLATION.
+  // Encoded message: at most 8 MiB, checked before decode.
+  repeated RecoverCellsRow rows = 2;
+  // Wall-clock ms since the Unix epoch. 0, or already past when cl-verify reads the request:
+  // ERROR_CODE_DEADLINE_EXCEEDED, with no KZG work (see deadline semantics). The shape checks run first.
+  uint64 deadline_unix_ms = 3;
+  // The server generation of this stream (common.v1 Hello.generation of cl-verify's hello). Any other
+  // value is ERROR_CODE_CONTRACT_VIOLATION. The request is one item: the whole body.
+  uint64 generation = 4;
+}
+
+// Every cell of one extended blob, with its proof.
+message RecoveredRow {
+  // CELLS_PER_EXT_BLOB = 128 cells in index order, 2048 bytes each.
+  repeated bytes cells = 1;
+  // The proof of each cell, in the same order: 128 proofs, 48 bytes each.
+  repeated bytes proofs = 2;
+}
+
+message RecoveredRows {
+  // One per request row, same order.
+  repeated RecoveredRow rows = 1;
+}
+
+message RecoverCellsResponseBody {
+  uint64 request_id = 1;
+  // Required. All the rows, or none.
+  oneof result {
+    RecoveredRows recovered = 2;
+    // ERROR_CODE_INVALID: a cell holds a field element that is not canonical.
+    // ERROR_CODE_DEADLINE_EXCEEDED: not finished by deadline_unix_ms.
+    // ERROR_CODE_OVERLOADED: cl-verify runs as many recoveries as it can.
+    // ERROR_CODE_RESOURCE_UNAVAILABLE: the KZG library failed.
+    ethswarm.common.v1.Error err = 3;
+  }
+  // Required, with err too. request_id and generation of the request, index 0, item_hash = SHA-256 of the
+  // request body's protobuf encoding (request_id and generation included). A missing or mismatched fence is
+  // ERROR_CODE_CONTRACT_VIOLATION, and the response is dropped.
+  ethswarm.common.v1.Fence fence = 4;
+}
+
+message RecoverCellsRequest {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    RecoverCellsRequestBody body = 2;
+  }
+}
+
+message RecoverCellsResponse {
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    RecoverCellsResponseBody body = 2;
+  }
+}
+
 service VerifyService {
   rpc VerifyBls(stream VerifyBlsRequest) returns (stream VerifyBlsResponse);
   rpc VerifyKzg(stream VerifyKzgRequest) returns (stream VerifyKzgResponse);
   rpc PubkeyFeed(stream PubkeyFeedRequest) returns (stream PubkeyFeedResponse);
   rpc BuilderKeyFeed(stream BuilderKeyFeedRequest) returns (stream BuilderKeyFeedResponse);
+  rpc RecoverCells(stream RecoverCellsRequest) returns (stream RecoverCellsResponse);
 }

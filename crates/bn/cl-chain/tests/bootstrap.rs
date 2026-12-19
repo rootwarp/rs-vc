@@ -45,8 +45,9 @@ use ethswarm_proto::verify::verify_service_server::{VerifyService, VerifyService
 use ethswarm_proto::verify::{
     bls_result, builder_key_feed_response, verify_bls_request, verify_bls_response, BlsResult,
     BlsSet, BuilderKeyFeedRequest, BuilderKeyFeedResponse, KeyNamespace, PubkeyFeedRequest,
-    PubkeyFeedResponse, Signer, VerifyBlsRequest, VerifyBlsRequestBody, VerifyBlsResponse,
-    VerifyBlsResponseBody, VerifyKzgRequest, VerifyKzgResponse, VerifyOrigin, VerifyStatus,
+    PubkeyFeedResponse, RecoverCellsRequest, RecoverCellsResponse, Signer, VerifyBlsRequest,
+    VerifyBlsRequestBody, VerifyBlsResponse, VerifyBlsResponseBody, VerifyKzgRequest,
+    VerifyKzgResponse, VerifyOrigin, VerifyStatus,
 };
 use ipc::fence::{FencedRequest, FencedResult, Outstanding};
 use ipc::frame::OutFrame;
@@ -1500,6 +1501,7 @@ impl VerifyService for Recorder {
     type VerifyKzgStream = Frames<VerifyKzgResponse>;
     type PubkeyFeedStream = Frames<PubkeyFeedResponse>;
     type BuilderKeyFeedStream = Frames<BuilderKeyFeedResponse>;
+    type RecoverCellsStream = Frames<RecoverCellsResponse>;
 
     async fn verify_bls(
         &self,
@@ -1557,6 +1559,13 @@ impl VerifyService for Recorder {
         &self,
         _: tonic::Request<tonic::Streaming<BuilderKeyFeedRequest>>,
     ) -> Result<tonic::Response<Self::BuilderKeyFeedStream>, Status> {
+        Err(Status::unimplemented("recorder"))
+    }
+
+    async fn recover_cells(
+        &self,
+        _: tonic::Request<tonic::Streaming<RecoverCellsRequest>>,
+    ) -> Result<tonic::Response<Self::RecoverCellsStream>, Status> {
         Err(Status::unimplemented("recorder"))
     }
 }

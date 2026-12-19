@@ -1,6 +1,6 @@
 //! The ipc contract suite against cl-verify: every rule in process and over a Unix socket, plus
-//! the builder key feed rules ([`builder_key_feed_rules`]) and the VerifyKzg rules
-//! ([`verify_kzg_rules`]) both ways.
+//! the builder key feed rules ([`builder_key_feed_rules`]), the VerifyKzg rules
+//! ([`verify_kzg_rules`]) and the RecoverCells rules ([`recover_cells`]) both ways.
 //!
 //! cl-verify serves only cl-chain's UID. Over UDS the kernel supplies this process's
 //! credentials; in process, where no socket exists, the same credentials (read once from a
@@ -27,7 +27,8 @@ use cl_verify::server::{serve_uds, Limits, ServerConfig, VerifyServer, DEFAULT_S
 use cl_verify::wire::error_from_status;
 use common::{
     bls_body, bls_hello, builder_body, builder_frame, builder_hello, builder_set, builder_signer,
-    far_deadline, kzg_body, kzg_case, kzg_cells_request, kzg_hello, outcomes, zero_block,
+    far_deadline, kzg_body, kzg_case, kzg_cells_request, kzg_hello, outcomes, recover_open,
+    recover_reply, recover_request, recover_row, recovered_case, zero_block,
 };
 use ipc::testkit::{fixture, probe, Mode, Server, Target};
 use ipc::Link;
@@ -38,7 +39,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Routes;
 use tonic::transport::server::UdsConnectInfo;
 
-/// Only [`verify_kzg_rules`] sends KZG work, to a server of its own over the pinned setup; for
+/// Only [`verify_kzg_rules`] and [`recover_cells`] send KZG work, to servers of their own; for
 /// the rest a verifier that refuses everything keeps the trusted setup out of these tests.
 struct NoKzg;
 
@@ -244,6 +245,60 @@ async fn verify_kzg_rules(mode: Mode) {
     assert_eq!(server.contract_violations(), 1);
 }
 
+/// RecoverCells against the production server (the pinned trusted setup), `mode` either way: 64
+/// cells of the vector give back all its cells and proofs, for each row in request order. A cell
+/// that is not canonical is an in-band `INVALID` and the stream goes on. Fewer than 64 distinct
+/// indices fail the stream as a contract violation, and the server still answers the next stream.
+async fn recover_cells(mode: Mode) {
+    let link = fixture::v1_link();
+    let dir = tempfile::tempdir().expect("snapshot dir");
+    let config = ServerConfig {
+        trusted_setup: common::setup_config(),
+        ..server_config(&link, &dir)
+    };
+    let server = VerifyServer::new(config, SharedCache::default()).expect("the pinned setup");
+    let connection = mode.connect(served(server.clone())).await;
+    let mut client = VerifyServiceClient::new(connection.transport.clone());
+    let whole = recovered_case();
+    let odd = recover_row(&whole, (1..128).step_by(2).collect());
+
+    let mut s = recover_open(&mut client, link.local()).await;
+    let first_half = recover_row(&whole, (0..64).collect());
+    s.send(recover_request(
+        1,
+        vec![first_half, odd.clone()],
+        far_deadline(),
+    ))
+    .await;
+    assert_eq!(
+        recover_reply(&mut s, 1).await,
+        Ok(vec![whole.clone(), whole.clone()])
+    );
+
+    let mut not_canonical = odd.clone();
+    not_canonical.cells[0] = vec![0xff; 2048];
+    s.send(recover_request(
+        2,
+        vec![odd.clone(), not_canonical],
+        far_deadline(),
+    ))
+    .await;
+    assert_eq!(recover_reply(&mut s, 2).await, Err(ErrorCode::Invalid));
+
+    let mut duplicate = odd.clone();
+    duplicate.cell_indices[63] = duplicate.cell_indices[62];
+    for (violations, short) in [(1, recover_row(&whole, (0..63).collect())), (2, duplicate)] {
+        s.send(recover_request(3, vec![short], far_deadline()))
+            .await;
+        let err = s.expect_failure().await;
+        assert_eq!(err.code(), ErrorCode::ContractViolation);
+        assert_eq!(server.contract_violations(), violations);
+        s = recover_open(&mut client, link.local()).await;
+    }
+    s.send(recover_request(1, vec![odd], far_deadline())).await;
+    assert_eq!(recover_reply(&mut s, 1).await, Ok(vec![whole]));
+}
+
 type Client = VerifyServiceClient<ipc::testkit::Transport>;
 
 async fn open_kzg(
@@ -340,4 +395,4 @@ async fn open_bls(
     (tx, results, generation)
 }
 
-ipc::contract_suite!(target, extra: [builder_key_feed_rules, verify_kzg_rules]);
+ipc::contract_suite!(target, extra: [builder_key_feed_rules, verify_kzg_rules, recover_cells]);

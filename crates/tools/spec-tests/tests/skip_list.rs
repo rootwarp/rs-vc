@@ -279,11 +279,13 @@ fn kzg_bls_and_light_client_skips_point_at_their_milestone() {
         "verify_blob_kzg_proof",
         "verify_blob_kzg_proof_batch",
         "verify_kzg_proof",
-        "recover_cells_and_kzg_proofs",
     ] {
         let k = key("cryptography-specs", "none", "none", "kzg", handler);
         assert_eq!(issue_of(&skips, &k), "6.7", "{k}");
     }
+    let handler = "recover_cells_and_kzg_proofs";
+    let k = key("cryptography-specs", "none", "none", "kzg", handler);
+    assert!(skips.skipped_by(&k).is_none(), "{k} is skipped");
     let k = key(
         "cryptography-specs",
         "none",

@@ -295,6 +295,8 @@ no_envelopes!(
     ethswarm_proto::verify::PubkeyFeedResponseBody,
     ethswarm_proto::verify::BuilderKeyFeedRequestBody,
     ethswarm_proto::verify::BuilderKeyFeedResponseBody,
+    ethswarm_proto::verify::RecoverCellsRequestBody,
+    ethswarm_proto::verify::RecoverCellsResponseBody,
     ethswarm_proto::engine::ForkchoiceUpdatedGatedRequestBody,
     ethswarm_proto::engine::ForkchoiceUpdatedGatedResponseBody,
 );

@@ -9,6 +9,8 @@
 //! format is not what the spec ships, and an embedded setup escapes the digest pin.
 
 mod cells;
+#[cfg(feature = "recover")]
+pub mod recover;
 mod setup;
 
 pub use c_kzg::{

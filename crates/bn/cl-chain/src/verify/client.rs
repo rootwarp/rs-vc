@@ -1,5 +1,5 @@
-//! cl-chain's `ethswarm.verify.v1` stream clients: `VerifyKzg` ([`KzgClient`]) and `VerifyBls`
-//! ([`BlsClient`]).
+//! cl-chain's `ethswarm.verify.v1` stream clients: `VerifyKzg` ([`KzgClient`]), `RecoverCells`
+//! ([`KzgClient::recover_cells`]) and `VerifyBls` ([`BlsClient`]).
 //!
 //! cl-chain never runs KZG or BLS itself: it sends cells or signature sets to cl-verify and maps
 //! the answer to a [`KzgOutcome`] or a [`BlsOutcome`]. Only `VERIFY_STATUS_VALID` is valid;
@@ -9,7 +9,8 @@
 //! `UNKNOWN_INDEX`, `UNSPECIFIED` or a status this build does not know (`proto/README.md`: a
 //! timeout, overload or unavailable core is never ACCEPT).
 //!
-//! Each client has one stream at a time. It is opened at the first call: our hello first, then
+//! Each client has one stream at a time for each method. It is opened at the first call: our
+//! hello first, then
 //! cl-verify's, compared in full ([`ipc::hello::negotiate`]) and carrying the stream's server
 //! generation. A network client ([`KzgClient::network`]) computes its hello again at each
 //! stream open, with the fork digest of the wall clock at that time
@@ -62,6 +63,10 @@
 //! goes as an external signer (`external_signer`), which the key feeds say nothing about. The client also
 //! gives the deposit verdicts ([`DepositVerifier`](crate::verify::deposits::DepositVerifier)): one for each
 //! set, as an invalid deposit proves nothing about the others.
+
+mod recover;
+
+pub use recover::{RecoverOutcome, MAX_RECOVER_MESSAGE_BYTES, MAX_RECOVER_ROWS};
 
 use crate::verify::key_feeds::{FeedStatus, KeyFeeds};
 use consensus_types::primitives::BLSPubkey;
@@ -300,6 +305,7 @@ fn outbound_frames<M: Method>(
 pub type UnixClock = Arc<dyn Fn() -> u128 + Send + Sync>;
 
 /// The hello a client opens each stream with.
+#[derive(Clone)]
 enum OurHello {
     /// The same hello on every stream.
     Fixed(Hello),
@@ -325,6 +331,7 @@ impl OurHello {
 /// cl-chain's VerifyKzg client (see the module docs).
 pub struct KzgClient {
     streams: Streams<Kzg>,
+    recoveries: Streams<recover::Recover>,
 }
 
 /// cl-chain's VerifyBls client for block import, or for gossip (see the module docs).
@@ -563,8 +570,19 @@ impl KzgClient {
     /// network; a client of a network is [`Self::network`].
     #[must_use]
     pub fn new(client: VerifyServiceClient<Channel>, hello: Hello) -> Self {
+        Self::with_hello(client, OurHello::Fixed(hello))
+    }
+
+    fn with_hello(client: VerifyServiceClient<Channel>, hello: OurHello) -> Self {
+        let streams = Streams::new(client.clone(), hello.clone());
+        let recoveries = Streams {
+            max_outstanding: recover::MAX_OUTSTANDING,
+            metrics: Arc::clone(&streams.metrics),
+            ..Streams::new(client, hello)
+        };
         Self {
-            streams: Streams::new(client, OurHello::Fixed(hello)),
+            streams,
+            recoveries,
         }
     }
 
@@ -582,9 +600,7 @@ impl KzgClient {
         network: Arc<NetworkHello>,
         clock: UnixClock,
     ) -> Self {
-        Self {
-            streams: Streams::new(client, OurHello::Network { network, clock }),
-        }
+        Self::with_hello(client, OurHello::Network { network, clock })
     }
 
     /// The fencing counters of every stream this client opened: late results, violations and
