@@ -548,7 +548,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tree_hash::TreeHash;
@@ -844,6 +844,8 @@ impl<E: Preset> ReservedImport<E> {
 /// An envelope to import, and where its answer goes.
 struct EnvelopeItem<E: Preset> {
     envelope: Box<SignedExecutionPayloadEnvelope<E>>,
+    /// [`CoreSender::envelope_with`].
+    decoding: Option<OwnedSemaphorePermit>,
     reply: Reply,
 }
 
@@ -1022,8 +1024,19 @@ impl<E: Preset> CoreSender<E> {
         &self,
         envelope: SignedExecutionPayloadEnvelope<E>,
     ) -> Result<oneshot::Receiver<Served>, SubmitError> {
+        self.envelope_with(envelope, None)
+    }
+
+    /// [`Self::envelope`] with the permit of its decode: it is back when the core is done with the
+    /// envelope, also if the caller stopped waiting.
+    pub fn envelope_with(
+        &self,
+        envelope: SignedExecutionPayloadEnvelope<E>,
+        decoding: Option<OwnedSemaphorePermit>,
+    ) -> Result<oneshot::Receiver<Served>, SubmitError> {
         submit(&self.envelope, |reply| EnvelopeItem {
             envelope: Box::new(envelope),
+            decoding,
             reply,
         })
     }
@@ -1211,7 +1224,8 @@ struct Call<E: Preset> {
 /// Who has the envelope of a newPayload call.
 enum Owner {
     /// The caller of a direct import, which waits for the answer. It can send the envelope again.
-    Caller(Reply),
+    /// With the permit of [`CoreSender::envelope_with`].
+    Caller(Reply, Option<OwnedSemaphorePermit>),
     /// The park: gossip accepted the envelope.
     Core,
 }
@@ -2393,7 +2407,7 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) {
         let bytes = match owner {
-            Owner::Caller(_) => signed.ssz_bytes_len(),
+            Owner::Caller(..) => signed.ssz_bytes_len(),
             Owner::Core => 0,
         };
         let envelope = &signed.message;
@@ -2440,7 +2454,7 @@ impl<E: Preset> ChainCore<E> {
         }
         match call.owner {
             // Applied also if the caller stopped waiting: the verdict is the EL's.
-            Owner::Caller(reply) => {
+            Owner::Caller(reply, _decoding) => {
                 answer(reply, turn, applied.unwrap_or_else(EnvelopeFail::outcome));
             }
             Owner::Core => {
@@ -3027,7 +3041,11 @@ impl<E: Preset> ChainCore<E> {
         verifier: &Arc<V>,
         runtime: &Handle,
     ) {
-        let EnvelopeItem { envelope, reply } = item;
+        let EnvelopeItem {
+            envelope,
+            decoding,
+            reply,
+        } = item;
         if let Some(why) = self.no_room() {
             return answer(reply, turn, Outcome::Ignored(why.into()));
         }
@@ -3037,7 +3055,8 @@ impl<E: Preset> ChainCore<E> {
                 answer(reply, turn, Outcome::Ignored(why.into()));
             }
             Ok(start) => {
-                self.send_new_payload(Arc::from(envelope), start, Owner::Caller(reply), runtime);
+                let owner = Owner::Caller(reply, decoding);
+                self.send_new_payload(Arc::from(envelope), start, owner, runtime);
             }
             Err(fail) => {
                 self.note_refused(envelope.message.beacon_block_root, &fail, false);
@@ -3665,7 +3684,7 @@ impl<E: Preset> ChainCore<E> {
                 envelope,
                 hash: bid.block_hash,
                 parent: bid.parent_block_hash,
-                owner: Owner::Caller(reply),
+                owner: Owner::Caller(reply, None),
                 bytes: 0,
                 held: Vec::new(),
             },

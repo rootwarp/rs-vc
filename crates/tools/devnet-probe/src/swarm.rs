@@ -40,6 +40,7 @@ pub fn probe_swarm<E: EthSpec>(
     let gossip = plan.gossip.map(|digest| Gossip {
         topics: vec![GossipTopic::new(digest, GossipKind::BeaconBlock)],
         tap: None,
+        handler: None,
         thresholds: ScoreThresholds::default(),
     });
     let sources = Sources {

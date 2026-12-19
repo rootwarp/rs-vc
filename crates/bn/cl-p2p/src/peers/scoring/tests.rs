@@ -8,7 +8,7 @@ use super::*;
 use crate::behaviour::{Behaviour, ConnectionCaps};
 use crate::gossip::config::MAX_TOPICS;
 use crate::gossip::config::{message_id, topic_hash, GossipConfig, WireTransform};
-use crate::gossip::{capture_tap, GossipError, IgnoreAllEvent, TopicList, TopicSet};
+use crate::gossip::{capture_tap, GossipError, Handler, IgnoreAllEvent, TopicList, TopicSet};
 use crate::rpc::metrics::RpcMetrics;
 use crate::service::digests::{tests as devnet, DigestTopics};
 use cl_chain::probe::service::Subscriptions;
@@ -227,22 +227,32 @@ struct Net {
     known: TopicSet,
     registry: Registry,
     ignored: Vec<(PeerId, MessageId)>,
+    /// The messages whose verdicts our node waits for ([`Net::judged`]).
+    handed: Vec<(PeerId, MessageId)>,
 }
 
 impl Net {
     /// The four nodes, every peer connected to ours and in its mesh of each topic of `cfg`.
     async fn meshed(cfg: &GossipConfig) -> Self {
-        Self::start(cfg, None).await
+        Self::start(cfg, None, None).await
     }
 
     /// [`Self::meshed`], with a peer ([`LIAR`]) whose messages are all invalid.
     async fn with_liar(cfg: &GossipConfig) -> Self {
-        Self::start(cfg, Some(LIAR)).await
+        Self::start(cfg, Some(LIAR), None).await
     }
 
-    async fn start(cfg: &GossipConfig, liar: Option<usize>) -> Self {
+    /// [`Self::meshed`], where the test reports the verdicts.
+    async fn judged(cfg: &GossipConfig) -> Self {
+        Self::start(cfg, None, Some(Box::new(|_| true))).await
+    }
+
+    async fn start(cfg: &GossipConfig, liar: Option<usize>, handler: Option<Handler>) -> Self {
         let mut registry = Registry::default();
-        let gossip = IgnoreAll::new(cfg, &mut registry).unwrap();
+        let mut gossip = IgnoreAll::new(cfg, &mut registry).unwrap();
+        if let Some(handler) = handler {
+            gossip = gossip.with_handler(handler);
+        }
         let mut node = swarm(Keypair::generate_secp256k1(), gossip);
         node.listen_on("/memory/0".parse().unwrap()).unwrap();
         let addr = loop {
@@ -265,6 +275,7 @@ impl Net {
             known,
             registry,
             ignored: Vec::new(),
+            handed: Vec::new(),
         };
         for i in 0..3 {
             net.peers[i].dial(net.addr.clone()).unwrap();
@@ -310,8 +321,14 @@ impl Net {
             let peers = select_all(self.peers.iter_mut().map(|p| p.select_next_some().boxed()));
             tokio::select! {
                 event = self.node.select_next_some() => {
-                    if let SwarmEvent::Behaviour(IgnoreAllEvent::Ignored { source, message_id, .. }) = event {
-                        self.ignored.push((source, message_id));
+                    match event {
+                        SwarmEvent::Behaviour(IgnoreAllEvent::Ignored { source, message_id, .. }) => {
+                            self.ignored.push((source, message_id));
+                        }
+                        SwarmEvent::Behaviour(IgnoreAllEvent::Handed { source, message_id, .. }) => {
+                            self.handed.push((source, message_id));
+                        }
+                        _ => {}
                     }
                 }
                 _ = peers => {}
@@ -1526,4 +1543,32 @@ async fn invalid_snappy_gets_no_message_id() {
         calls.load(Relaxed) > 0
     })
     .await;
+}
+
+/// A REJECT costs the peer that sent the message its score. An IGNORE and an ACCEPT do not.
+#[tokio::test]
+async fn reject_scores() {
+    use gossipsub::MessageAcceptance as A;
+    let digest = [1; 4];
+    let block = GossipTopic::new(digest, GossipKind::BeaconBlock);
+    let mut net = Net::judged(&scored_config(digest)).await;
+    net.until("a score for the time in the mesh", |net| {
+        net.scores().iter().all(|s| *s > 0.0)
+    })
+    .await;
+    for (i, verdict) in [A::Ignore, A::Accept, A::Reject].into_iter().enumerate() {
+        let id = net.publish_on(i, &block, format!("block {i}").as_bytes());
+        net.until("the message", |net| {
+            net.handed.iter().any(|(_, m)| *m == id)
+        })
+        .await;
+        let (source, id) = net.handed.drain(..).next_back().unwrap();
+        assert_eq!(source, net.id(i));
+        assert!(net.node.behaviour_mut().report(&id, &source, verdict));
+    }
+    net.heartbeats(1).await;
+    let [ignored, accepted, rejected] = net.scores();
+    assert!(ignored >= 0.0 && accepted >= 0.0, "{ignored} {accepted}");
+    assert!(rejected < 0.0, "{rejected}");
+    assert!(net.ignored.is_empty(), "no verdict but those of the test");
 }

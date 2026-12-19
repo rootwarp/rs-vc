@@ -6,7 +6,7 @@
 //! The service ([`super`]) and `devnet-probe` build it the same way ([`serving_swarm`]).
 
 use crate::behaviour::SpecBehaviour;
-use crate::gossip::{CaptureTap, GossipConfig, IgnoreAll};
+use crate::gossip::{CaptureTap, GossipConfig, Handler, IgnoreAll};
 use crate::peers::scoring::{self, ScoreThresholds};
 use crate::rpc::blocks::{BlockSource, ByRangeResponder, WindowStart};
 use crate::rpc::codec::Deadlines;
@@ -87,12 +87,15 @@ pub fn fixed_metadata(custody_group_count: u64) -> Arc<SharedMetaData> {
     }))
 }
 
-/// The ignore-all gossipsub's topics, and the tap each message also goes to.
+/// The gossipsub's topics, and where each message goes.
 pub struct Gossip {
     /// The topics it subscribes.
     pub topics: Vec<GossipTopic>,
     /// Every message, as gossipsub delivers it.
     pub tap: Option<CaptureTap>,
+    /// Takes every message in place of the tap, if cl-chain gives the verdicts
+    /// ([`super::validate::lanes`]). Without it every message is IGNORE.
+    pub handler: Option<Handler>,
     /// The thresholds of the peer score.
     pub thresholds: ScoreThresholds,
 }
@@ -245,6 +248,9 @@ pub fn serving_swarm_in<E: EthSpec>(
                 IgnoreAll::new(&gossip_cfg, registry).map_err(|e| format!("gossipsub: {e}"))?;
             if let Some(tap) = gossip.tap {
                 ignore_all = ignore_all.with_tap(tap);
+            }
+            if let Some(handler) = gossip.handler {
+                ignore_all = ignore_all.with_handler(handler);
             }
             build_swarm_with_gossip(key, &cfg, control, ignore_all).map_err(|e| e.to_string())
         }

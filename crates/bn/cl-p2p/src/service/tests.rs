@@ -14,7 +14,7 @@ use p2p_wire::rpc::messages::{EnvelopesByRangeV1Request, EnvelopesByRootV1Reques
 use p2p_wire::rpc::protocols::{Request, ResponseChunk, ResultCode};
 use prometheus_client::registry::Registry;
 
-fn body(columns: Vec<u64>, digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
+pub(super) fn body(columns: Vec<u64>, digests: &[[u8; 4]]) -> pb::WatchSubscriptionsResponseBody {
     pb::WatchSubscriptionsResponseBody {
         custody_columns: columns,
         fork_digests: digests.iter().map(|d| d.to_vec()).collect(),
@@ -132,6 +132,7 @@ async fn the_metric_names_the_reports_read() {
     let gossip = swarm::Gossip {
         topics: vec![GossipTopic::new(digest, GossipKind::BeaconBlock)],
         tap: None,
+        handler: None,
         thresholds: crate::peers::scoring::ScoreThresholds {
             graylist: -17_000.5,
             ..Default::default()
@@ -225,6 +226,7 @@ async fn static_peers_make_room_on_an_ip() {
                 swarm::Gossip {
                     topics: vec![GossipTopic::new([1; 4], GossipKind::BeaconBlock)],
                     tap: None,
+                    handler: None,
                     thresholds,
                 },
                 mode,
@@ -288,29 +290,27 @@ fn exit_codes_follow_the_unit() {
     );
 }
 
-/// An owner of a swarm on Sepolia with no gossip, for the key of `node` with
-/// `CUSTODY_REQUIREMENT` groups; its feed's receiver.
-fn sepolia_owner(
+/// A swarm on Sepolia with `CUSTODY_REQUIREMENT` groups that listens on `listen`.
+pub(super) fn sepolia_swarm(
     status: Arc<dyn StatusSource>,
-    node: U256,
+    listen: Vec<libp2p::Multiaddr>,
+    gossip: Option<swarm::Gossip>,
     registry: &mut Registry,
-) -> (Owner<Mainnet>, mpsc::Receiver<feed::FeedEvent>) {
+) -> Swarm<SpecBehaviour<Mainnet>> {
     let network = network_config::Network::Sepolia;
-    let config = network_config::ChainConfig::load(network).unwrap();
-    let genesis = network.genesis().unwrap();
-    let swarm = swarm::serving_swarm::<Mainnet>(
-        &config,
-        &genesis,
+    swarm::serving_swarm::<Mainnet>(
+        &network_config::ChainConfig::load(network).unwrap(),
+        &network.genesis().unwrap(),
         Keypair::generate_secp256k1(),
         swarm::Sources {
-            status: Arc::clone(&status),
+            status,
             metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
             columns: None,
             blocks: None,
             envelopes: None,
         },
         swarm::SwarmPlan {
-            listen: Vec::new(),
+            listen,
             idle: IDLE_CONNECTION_TIMEOUT,
             bypass: Vec::new(),
             muxer_observer: None,
@@ -318,10 +318,20 @@ fn sepolia_owner(
             gossip: None,
             limits: RpcLimits::default(),
         },
-        None,
+        gossip,
         registry,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// An owner of a swarm on Sepolia with no gossip, for the key of `node` with
+/// `CUSTODY_REQUIREMENT` groups; its feed's receiver.
+pub(super) fn sepolia_owner(
+    status: Arc<dyn StatusSource>,
+    node: U256,
+    registry: &mut Registry,
+) -> (Owner<Mainnet>, mpsc::Receiver<feed::FeedEvent>) {
+    let swarm = sepolia_swarm(Arc::clone(&status), Vec::new(), None, registry);
     let (feed_tx, feed_rx) = mpsc::channel(64);
     let first = CustodySubscriptions::from_chain(&body(Vec::new(), &[[1; 4]])).unwrap();
     let owner = Owner {
@@ -347,6 +357,7 @@ fn sepolia_owner(
         fallbacks: Fallback::new(),
         banned: watch::channel(Vec::new()).0,
         faulted: mpsc::channel(1).0,
+        verdicts: mpsc::unbounded_channel().1,
     };
     (owner, feed_rx)
 }

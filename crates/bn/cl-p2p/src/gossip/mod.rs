@@ -1,11 +1,13 @@
-//! The probe's gossipsub: subscribed to the configured topics (`beacon_block` by default), it
-//! reports IGNORE for every message, so it forwards no data message at all.
+//! The gossipsub of cl-p2p, subscribed to the configured topics (`beacon_block` by default). It
+//! reports IGNORE for every message, as the probe does, and forwards no data message at all. With a
+//! [`Handler`], it reports the verdicts of cl-chain, and forwards what cl-chain ACCEPTs.
 //!
 //! - [`config`]: [`GossipConfig`] (topics, caps, timings), the gossipsub settings it builds
 //!   (StrictNoSign, manual validation, the Altair message-id) and [`WireTransform`], the
 //!   bounded snappy transform from `p2p-wire`.
 //! - [`ignore_all`]: [`IgnoreAll`], the behaviour that wraps gossipsub, reports IGNORE for each
-//!   message and exposes no way to publish, with an optional bounded [`CaptureTap`].
+//!   message, or its verdict, and exposes no way to publish, with an optional bounded
+//!   [`CaptureTap`].
 //! - [`topics`]: [`TopicList`], the configured topic names (`ops/probe/gossip-topics.toml`),
 //!   each loaded through `GossipTopic::parse`, and their [`ByteBudget`].
 //!
@@ -18,11 +20,11 @@ pub mod ignore_all;
 pub mod topics;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use config::{GossipConfig, TopicSet, WireTransform};
 pub use ignore_all::{
-    capture_tap, capture_tap_counted, CaptureReader, CaptureTap, Captured, IgnoreAll,
+    capture_tap, capture_tap_counted, CaptureReader, CaptureTap, Captured, Handler, IgnoreAll,
     IgnoreAllEvent, ProbeGossipsub, ValidationSink,
 };
 pub use topics::{ByteBudget, TopicList, TopicListError, MAX_FORK_DIGESTS};

@@ -75,7 +75,7 @@ use tokio::time::Instant;
 pub const MAX_ENVELOPE_REQUESTS: usize = 2;
 
 /// Bytes our envelope answers hold together. The 32 MiB row of the req/resp table in
-/// [`super::by_root`]: two answers under `MemoryMax=768M`.
+/// [`super::by_root`]: two answers under `MemoryMax=1G`.
 pub const MAX_ENVELOPE_BYTES: usize = 32 << 20;
 
 /// The bytes that an envelope of SSZ length `ssz_len` takes of [`MAX_ENVELOPE_BYTES`]: the SSZ, and

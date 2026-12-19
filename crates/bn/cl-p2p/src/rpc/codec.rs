@@ -251,20 +251,20 @@ where
 
 /// The most bytes one response may hold: the wire bytes of its chunks plus their estimated
 /// decoded size (the SSZ bytes, plus [`PER_TRANSACTION_HEAP`] per Fulu transaction; twice the
-/// SSZ bytes for a Gloas block). 256 MiB \[est\]: 128 typical blocks fit many times over,
+/// SSZ bytes for a Gloas block). 192 MiB \[est\]: 128 typical blocks fit many times over,
 /// while a peer cannot make one exchange hold more. Exceeding it is
 /// [`ReadError::ResponseTooLarge`].
 ///
 /// Across streams: `Control` reads two kinds of response with more than one small chunk. It opens
 /// at most [`MAX_CONCURRENT_REQUESTS`](super::MAX_CONCURRENT_REQUESTS) `BeaconBlocksByRange`
-/// streams over all peers, so they hold at most 2 × 256 MiB, plus one chunk being decoded per
+/// streams over all peers, so they hold at most 2 × 192 MiB, plus one chunk being decoded per
 /// stream (`consensus_types::caps` bounds its decode heap). A response to
 /// [`RpcRequest::Columns`] does not use this limit: all of them share
 /// [`MAX_COLUMN_BYTES`](super::by_root::MAX_COLUMN_BYTES). [`RpcRequest::Blocks`] does not
 /// either: all of them share [`MAX_BLOCK_BYTES`](super::by_root::MAX_BLOCK_BYTES), where the
 /// sum of the three is. [`RpcRequest::Range`] does use it, and also refuses one block whose
 /// declared length does not fit [`BLOCK_UNIT`].
-pub const MAX_RESPONSE_BYTES: usize = 256 << 20;
+pub const MAX_RESPONSE_BYTES: usize = 192 << 20;
 
 /// Heap one transaction of a Fulu block adds once decoded beyond its SSZ bytes: a 24-byte list
 /// header, doubled for list growth, and an allocation of at least
@@ -2265,7 +2265,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, ReadError::ResponseTooLarge { .. }), "{err}");
-        assert_eq!(MAX_RESPONSE_BYTES, 256 << 20);
+        assert_eq!(MAX_RESPONSE_BYTES, 192 << 20);
     }
 
     /// The decoded estimate of a block chunk, for the budget tests.

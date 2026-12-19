@@ -332,10 +332,10 @@ async fn the_hello_is_checked_and_the_stop_ends_the_stream() {
     assert_eq!(status.code(), tonic::Code::Unavailable);
 }
 
-/// At most four `Validate` streams are open at once: the fifth is `RESOURCE_EXHAUSTED`, and a
-/// stream that its client closes gives its place back.
+/// At most [`MAX_VALIDATE_STREAMS`] streams are open at once: the next one is
+/// `RESOURCE_EXHAUSTED`, and a stream that its client closes gives its place back.
 #[tokio::test]
-async fn a_fifth_stream_waits_for_a_closed_one() {
+async fn one_stream_too_many_waits_for_a_closed_one() {
     use crate::probe::service::MAX_VALIDATE_STREAMS;
     let mut served = served().await;
     let mut open = Vec::new();

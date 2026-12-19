@@ -82,20 +82,21 @@ pub const MAX_COLUMN_REQUESTS: usize = 32;
 /// The most bytes that our column requests hold together \[est\]: the open streams, the chunk each
 /// one decodes, and the answers that their callers have not read.
 ///
-/// The req/resp memory of cl-p2p, against its `MemoryMax=768M` (`cl-node`, `units.rs`):
+/// The memory of cl-p2p, against its `MemoryMax=1G` (`cl-node`, `units.rs`):
 ///
 /// | what | most |
 /// |---|---|
-/// | our blocks by range: 2 streams over all peers ([`MAX_RESPONSE_BYTES`](super::codec::MAX_RESPONSE_BYTES)) | 512 MiB |
+/// | our blocks by range: 2 streams over all peers ([`MAX_RESPONSE_BYTES`](super::codec::MAX_RESPONSE_BYTES)) | 384 MiB |
 /// | our answers to column requests ([`DEFAULT_MAX_COLUMN_ANSWERS`](super::limits::DEFAULT_MAX_COLUMN_ANSWERS)) | 68 MiB |
 /// | our column requests | 64 MiB |
 /// | our block requests ([`MAX_BLOCK_BYTES`]) | 64 MiB |
 /// | our envelope requests ([`MAX_ENVELOPE_BYTES`](super::envelopes::MAX_ENVELOPE_BYTES)) | 32 MiB |
 /// | their unread stream windows: 32 × 256 KiB of yamux | 8 MiB |
-/// | sum | 748 MiB |
+/// | gossip with `validate_gossip` ([`GOSSIP_BYTES`](crate::service::validate::lanes::GOSSIP_BYTES)) | 331 MiB |
+/// | sum | 951 MiB |
 ///
 /// The blocks by range are the service's RequestBlocksByRange: two streams, each capped here.
-/// The other 20 MiB are for the rest of the process. The muxer has its own budget for each
+/// The other 73 MiB are for the rest of the process. The muxer has its own budget for each
 /// connection ([`MuxerBudget`](crate::transport::MuxerBudget)), which is not in this sum.
 ///
 /// It is enough for 32 requests of 4 columns, or 10 of 128, at 21 blobs.
@@ -481,7 +482,7 @@ pub fn fetched<E: EthSpec>(chunks: Vec<ReceivedChunk<E>>) -> FetchedColumns {
 /// [`ROOTS_PER_REQUEST`] roots. A Fulu block is charged from its declared length before the body
 /// is read, at [`PER_TRANSACTION_HEAP`] for every four bytes, which is what an empty transaction
 /// costs. That model makes one honest Fulu block of [`MAX_PAYLOAD_SIZE`] about 210 MiB, which does
-/// not fit in the 20 MiB left under `MemoryMax=768M` once the table above is counted. A declared
+/// not fit in the 73 MiB left under `MemoryMax=1G` once the table above is counted. A declared
 /// length whose model is past [`BLOCK_UNIT`] is not read and is not a fault of the peer. The caller
 /// asks for fewer roots instead; one root always fits.
 pub const MAX_BLOCK_BYTES: usize = 64 << 20;
@@ -755,6 +756,25 @@ pub fn fetched_blocks<E: EthSpec>(chunks: Vec<ReceivedChunk<E>>) -> FetchedBlock
 mod tests {
     use super::*;
     use libp2p::identity::Keypair;
+
+    /// The table at [`MAX_COLUMN_BYTES`].
+    #[test]
+    fn the_memory_table_fits_in_the_limit_of_the_unit() {
+        let answers = crate::rpc::limits::DEFAULT_MAX_COLUMN_ANSWERS;
+        let windows = MAX_COLUMN_REQUESTS * (256 << 10);
+        let rows = [
+            crate::rpc::by_range::MAX_RANGE_STREAMS * crate::rpc::codec::MAX_RESPONSE_BYTES,
+            answers * (17 << 19),
+            MAX_COLUMN_BYTES,
+            MAX_BLOCK_BYTES,
+            crate::rpc::envelopes::MAX_ENVELOPE_BYTES,
+            windows,
+            crate::service::validate::lanes::GOSSIP_BYTES,
+        ]
+        .map(|bytes| bytes.div_ceil(1 << 20));
+        assert_eq!(rows, [384, 68, 64, 64, 32, 8, 331]);
+        assert_eq!(rows.iter().sum::<usize>(), 951);
+    }
 
     fn table(blobs: u64) -> ContextTable {
         ContextTable::new().with_network_caps(NetworkCaps::from_blob_schedule(blobs, &[]))

@@ -18,6 +18,14 @@
 //! the queue holds at most its capacity of messages of those topics. A topic that is not in the
 //! subscribed set, as after we left it ([`IgnoreAll::unsubscribe`]) or its fork digest retired
 //! ([`IgnoreAll::retire_digest`]), never reaches the tap either.
+//!
+//! # With verdicts
+//!
+//! A node whose cl-chain validates gossip gives the behaviour a [`Handler`]
+//! ([`IgnoreAll::with_handler`]). The handler takes each message of a subscribed topic, and the
+//! poll then reports nothing. The owner reports the verdict with [`IgnoreAll::report`], and
+//! gossipsub forwards the message only after ACCEPT. A message that the handler does not take is
+//! IGNORE in the poll, as without a handler.
 
 use super::config::{digest_of, topic_hash, HEARTBEAT_INTERVAL};
 use super::{GossipConfig, GossipError, TopicSet};
@@ -91,6 +99,10 @@ pub struct Captured {
     /// The decompressed SSZ bytes (the data transform has already run).
     pub data: Vec<u8>,
 }
+
+/// Takes a message whose verdict comes later, through [`IgnoreAll::report`]. It must not wait.
+/// `false` says that it has no place for the message, which is then IGNORE at once.
+pub type Handler = Box<dyn FnMut(Captured) -> bool + Send>;
 
 /// The sending side of a bounded capture queue: [`CaptureTap::offer`] never waits.
 #[derive(Clone, Debug)]
@@ -191,11 +203,21 @@ pub enum IgnoreAllEvent {
         /// report is made in the same poll).
         in_cache: bool,
     },
+    /// A message arrived, and the [`Handler`] took it. Its verdict comes later.
+    Handed {
+        /// The peer it came from.
+        source: PeerId,
+        /// Its message-id.
+        message_id: MessageId,
+        /// Its topic.
+        topic: TopicHash,
+    },
     /// Any other gossipsub event: subscriptions, slow peers, peers without gossipsub.
     Gossipsub(gossipsub::Event),
 }
 
-/// Gossipsub that reports IGNORE for every message; see the module docs.
+/// Gossipsub that reports IGNORE for every message, or the verdicts of its [`Handler`]; see the
+/// module docs.
 ///
 /// [`IgnoreAll::new`] is the only way to build one outside this module, so the gossipsub
 /// inside always has manual validation, StrictNoSign and the subscription filter: one built
@@ -219,6 +241,7 @@ pub struct IgnoreAll<G = ProbeGossipsub> {
     /// Its graylist threshold.
     graylist: f64,
     tap: Option<CaptureTap>,
+    handler: Option<Handler>,
     ignored: u64,
 }
 
@@ -427,6 +450,7 @@ impl<G> IgnoreAll<G> {
             heartbeat: HEARTBEAT_INTERVAL,
             graylist: DEFAULT_GRAYLIST_THRESHOLD,
             tap: None,
+            handler: None,
             ignored: 0,
         }
     }
@@ -438,7 +462,15 @@ impl<G> IgnoreAll<G> {
         self
     }
 
-    /// Messages reported IGNORE so far.
+    /// Gives every received message of a subscribed topic to `handler`, and not to the tap. The
+    /// owner then reports each one that the handler took ([`Self::report`]).
+    #[must_use]
+    pub fn with_handler(mut self, handler: Handler) -> Self {
+        self.handler = Some(handler);
+        self
+    }
+
+    /// Messages reported IGNORE in the poll that delivered them, so far.
     pub fn ignored(&self) -> u64 {
         self.ignored
     }
@@ -465,7 +497,19 @@ impl<G> IgnoreAll<G> {
 }
 
 impl<G: ValidationSink> IgnoreAll<G> {
-    fn ignore(
+    /// Reports the verdict of a message that the [`Handler`] took: gossipsub forwards it after
+    /// ACCEPT, and REJECT costs each peer that sent it its score (P4). `false` if the message was
+    /// no longer in the cache. Call it once for each message.
+    pub fn report(
+        &mut self,
+        id: &MessageId,
+        source: &PeerId,
+        acceptance: MessageAcceptance,
+    ) -> bool {
+        self.inner.report_validation(id, source, acceptance)
+    }
+
+    fn deliver(
         &mut self,
         source: PeerId,
         message_id: MessageId,
@@ -473,35 +517,41 @@ impl<G: ValidationSink> IgnoreAll<G> {
     ) -> IgnoreAllEvent {
         let recv_mono = Instant::now();
         let recv_wall = SystemTime::now();
-        let in_cache =
-            self.inner
-                .report_validation(&message_id, &source, MessageAcceptance::Ignore);
+        let gossipsub::Message { topic, data, .. } = message;
+        let captured = |topic: String| Captured {
+            recv_mono,
+            recv_wall,
+            topic,
+            message_id: message_id.0.clone(),
+            source,
+            data,
+        };
+        // Only a topic still subscribed (its digest live, not retired) reaches the handler or the
+        // tap.
+        let live = self.topics.contains(&topic);
+        if let Some(handler) = self.handler.as_mut().filter(|_| live) {
+            if handler(captured(topic.to_string())) {
+                return IgnoreAllEvent::Handed {
+                    source,
+                    message_id,
+                    topic,
+                };
+            }
+        } else if let Some(tap) = self.tap.as_ref().filter(|_| live) {
+            let topic = topic.to_string();
+            if tap.wants(&topic) {
+                tap.offer(captured(topic));
+            }
+        }
+        let in_cache = self.report(&message_id, &source, MessageAcceptance::Ignore);
         self.ignored += 1;
         if !in_cache {
             tracing::warn!(%message_id, peer = %source, "ignored message was not in the cache");
         }
-        // Only a topic still subscribed (its digest live, not retired) reaches the tap.
-        if let Some(tap) = self
-            .tap
-            .as_ref()
-            .filter(|_| self.topics.contains(&message.topic))
-        {
-            let topic = message.topic.to_string();
-            if tap.wants(&topic) {
-                tap.offer(Captured {
-                    recv_mono,
-                    recv_wall,
-                    topic,
-                    message_id: message_id.0.clone(),
-                    source,
-                    data: message.data,
-                });
-            }
-        }
         IgnoreAllEvent::Ignored {
             source,
             message_id,
-            topic: message.topic,
+            topic,
             in_cache,
         }
     }
@@ -594,7 +644,7 @@ where
                 propagation_source,
                 message_id,
                 message,
-            })) => Poll::Ready(ToSwarm::GenerateEvent(self.ignore(
+            })) => Poll::Ready(ToSwarm::GenerateEvent(self.deliver(
                 propagation_source,
                 message_id,
                 message,
@@ -824,6 +874,49 @@ mod tests {
             .extend(&[TopicHash::from_raw(TOPIC)])
             .unwrap();
         behaviour
+    }
+
+    /// A message that the handler takes is reported only with its verdict. One that it has no place
+    /// for, and one of a topic that is not subscribed, is IGNORE in the poll.
+    #[test]
+    fn a_handed_message_is_reported_only_with_its_verdict() {
+        let peer = PeerId::random();
+        let mut inner = Scripted {
+            cached: true,
+            ..Default::default()
+        };
+        for i in 0..2 {
+            inner.events.push_back(message(i, peer));
+        }
+        let (handed, taken) = mpsc::channel();
+        let handler: Handler = Box::new(move |captured: Captured| {
+            let first = captured.message_id == [0];
+            handed.send(captured).unwrap();
+            first
+        });
+        let mut behaviour = live(IgnoreAll::with_inner(inner).with_handler(handler));
+        let events = drain(&mut behaviour);
+        let ids = [MessageId::new(&[0]), MessageId::new(&[1])];
+        assert!(
+            matches!(&events[..], [IgnoreAllEvent::Handed { source, message_id, topic },
+                IgnoreAllEvent::Ignored { message_id: refused, .. }]
+                if *source == peer && *message_id == ids[0] && topic.as_str() == TOPIC
+                    && *refused == ids[1]),
+            "{events:?}"
+        );
+        let first = taken.try_recv().unwrap();
+        assert_eq!((first.topic.as_str(), first.data), (TOPIC, vec![0; 3]));
+        let ignored = (ids[1].clone(), peer, MessageAcceptance::Ignore);
+        assert_eq!(behaviour.gossipsub().reports.len(), 1);
+        assert!(behaviour.report(&ids[0], &peer, MessageAcceptance::Accept));
+        let accepted = (ids[0].clone(), peer, MessageAcceptance::Accept);
+        assert_eq!(behaviour.gossipsub().reports, [ignored, accepted]);
+
+        assert_eq!(behaviour.topics.remove_digest([0; 4]), 1);
+        behaviour.inner.events.push_back(message(0, peer));
+        let late = drain(&mut behaviour);
+        assert!(matches!(late[..], [IgnoreAllEvent::Ignored { .. }]));
+        assert_eq!(taken.try_iter().count(), 1, "only the second message");
     }
 
     /// The tap follows the live digests: a message of a topic that is not (or no longer) in the

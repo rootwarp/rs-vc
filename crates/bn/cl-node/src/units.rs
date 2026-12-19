@@ -218,7 +218,7 @@ impl Service {
             RvcSigner | Rvc => return None,
             Chain => (Some("2G"), "3G", true),
             P2p if supernode => (Some("1G"), "1536M", false),
-            P2p => (None, "768M", false),
+            P2p => (None, "1G", false),
             Verify | Store => (None, "512M", false),
             Engine => (None, "256M", false),
             Discv5 => (None, "128M", false),

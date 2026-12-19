@@ -155,7 +155,7 @@ impl<E: Preset> ImportServer<E> {
     }
 
     /// The same server that decodes a payload envelope only with a permit of `decoding`, and keeps
-    /// it until the answer of the core. A semaphore of one permit that the envelope fetch has too
+    /// it until the core is done with the envelope. A semaphore of one permit that the envelope fetch has too
     /// ([`crate::fetch::envelopes::EnvelopeFetch::with_decoding`]) lets one envelope of both be
     /// decoded.
     #[must_use]
@@ -446,11 +446,12 @@ impl<E: Preset> Importer<E> {
         failed: &mut Vec<(Slot, Failure)>,
     ) {
         for (at, wire, dropped) in payloads {
-            let _decoding = self.decoding.acquire().await;
+            // It goes with the envelope, because the stream can end before the core is done with it.
+            let decoding = Arc::clone(&self.decoding).acquire_owned().await.ok();
             let imported = match self.payload(&wire, dropped) {
                 Ok(payload) => {
                     let root = payload.message.beacon_block_root;
-                    core_answer(self.core.envelope(payload), root).await
+                    core_answer(self.core.envelope_with(payload, decoding), root).await
                 }
                 Err(failure) => Err(failure),
             };

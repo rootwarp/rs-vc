@@ -13,11 +13,12 @@
 //! thresholds are. So each part of the score starts past what an honest peer does:
 //!
 //! - **P1** (time in the mesh) and **P2** (first deliveries): never below 0. P2 counts only
-//!   messages that we ACCEPT, so it is 0 for now.
+//!   messages that we ACCEPT, so it is 0 without the verdicts of cl-chain.
 //! - **P3** (too few mesh deliveries): off, because it would count what our own IGNORE hides and
 //!   what a quiet topic does not have ([`topic_params`]).
-//! - **P4** (invalid messages): an honest peer sends none. A message that is late for a topic
-//!   that we left is not one ([`IgnoreAll::unsubscribe`], [`IgnoreAll::retire_digest`]).
+//! - **P4** (invalid messages, also one that cl-chain REJECTs): an honest peer sends none. A
+//!   message that is late for a topic that we left is not one ([`IgnoreAll::unsubscribe`],
+//!   [`IgnoreAll::retire_digest`]).
 //! - **P5** (application score): 0 until `ReportPeer` records a penalty. A withheld response
 //!   chunk (`rpc_rate_limited_total`) is pacing that a syncing peer meets in normal use, so it
 //!   is not a penalty.

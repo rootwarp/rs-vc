@@ -52,7 +52,7 @@ use crate::reqresp::{
 use crate::verify::client::{KzgClient, KzgVerifier};
 use crate::{finalized_index, ChainStub};
 use cl_chain_columns::{ColumnReader, ColumnWriter, WriterOptions};
-use consensus_types::caps::NetworkCaps;
+use consensus_types::caps::{NetworkCaps, MAX_PAYLOAD_SIZE};
 use consensus_types::das::compute_subscribed_subnets;
 use consensus_types::primitives::U256;
 use consensus_types::{forked, EthSpec, ForkSchedule};
@@ -110,14 +110,14 @@ pub const NODE_ID_FILE: &str = "node-id";
 /// reconnect may briefly hold a second.
 pub const MAX_WATCHERS: usize = 4;
 
-/// The `Validate` streams open at once at most \[est\]: cl-p2p holds one, and a reconnect may
-/// briefly hold a second.
-pub const MAX_VALIDATE_STREAMS: usize = 4;
+/// The `Validate` streams open at once at most \[est\]: cl-p2p holds four (the blocks, the
+/// envelopes, the columns and the votes), and a reconnect may briefly hold one more.
+pub const MAX_VALIDATE_STREAMS: usize = 5;
 
 /// The largest `Validate` request frame cl-chain decodes: one message of `MAX_PAYLOAD_SIZE`
-/// (10 MiB, the cap of `Envelope.ssz`) and its framing. cl-p2p sends smaller batches
-/// (a few MiB), and a larger sidecar alone.
-pub const MAX_GOSSIP_REQUEST_BYTES: usize = 12 * 1024 * 1024;
+/// (10 MiB, the cap of `Envelope.ssz`) and 128 KiB for its framing. cl-p2p sends smaller batches
+/// (2 MiB of SSZ), and a larger message alone.
+pub const MAX_GOSSIP_REQUEST_BYTES: usize = MAX_PAYLOAD_SIZE + 128 * 1024;
 
 /// How long cl-verify may take for one column's cells \[est\].
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);

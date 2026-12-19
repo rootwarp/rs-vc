@@ -10,6 +10,7 @@
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID of ethswarm-store
 //! serve_envelopes = false                                # optional: needs store_socket
+//! validate_gossip = false                                # optional: needs a cl-chain in node mode
 //! gossip_topics = "/etc/ethswarm/gossip-topics.toml"     # optional, this default
 //! state_dir = "/var/lib/ethswarm-p2p"                    # optional, this default
 //! target_peers = 32                                      # optional: 1 to 32, our dials
@@ -44,6 +45,11 @@
 //!   ([`crate::rpc::envelopes_range`]) and ExecutionPayloadEnvelopesByRoot v1
 //!   ([`crate::rpc::envelopes_root`]). Set it only when cl-store and cl-chain serve their envelope
 //!   calls to cl-p2p. When it is off, cl-p2p listens for neither protocol and makes no such call.
+//! - **`validate_gossip`**: cl-chain validates every gossip message, and gossipsub forwards what it
+//!   ACCEPTs and lowers the score of a peer for what it REJECTs
+//!   ([`crate::service::validate::lanes`]). Set it only with a cl-chain in node mode, and name
+//!   every topic of the node in `gossip_topics`. When it is off, every message is IGNORE and none
+//!   is forwarded, as the probe needs.
 //! - **`mode`** is the IP rule of the candidates' addresses (`p2p_wire::ip::ip_rule`), the
 //!   rule of cl-discv5's `mode`: give both the same value. The static peers do not obey it.
 
@@ -104,6 +110,8 @@ struct P2pTable {
     store_uid: Option<u32>,
     #[serde(default)]
     serve_envelopes: bool,
+    #[serde(default)]
+    validate_gossip: bool,
     gossip_topics: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     target_peers: Option<usize>,
@@ -134,6 +142,8 @@ pub struct P2pSettings {
     pub discv5_uid: u32,
     /// Whether the payload envelopes are served: only with [`Self::store`].
     pub serve_envelopes: bool,
+    /// Whether gossipsub uses the verdicts of cl-chain. Else every message is IGNORE.
+    pub validate_gossip: bool,
     /// The configured gossip topics.
     pub topics: TopicList,
     /// Where the ban list is kept.
@@ -293,6 +303,7 @@ impl P2pSettings {
             discv5_socket,
             discv5_uid,
             serve_envelopes: raw.serve_envelopes,
+            validate_gossip: raw.validate_gossip,
             topics,
             state_dir,
             target_peers,
@@ -552,6 +563,18 @@ mod tests {
         assert!(
             matches!(&err, P2pConfigError::Key { key, .. } if *key == "serve_envelopes"),
             "{err}"
+        );
+    }
+
+    /// Without the key no message is forwarded, as before there was one.
+    #[test]
+    fn gossip_is_not_validated_by_default() {
+        let t = topics(TOPICS);
+        assert!(!settings("", &t).unwrap().validate_gossip);
+        assert!(
+            settings("validate_gossip = true", &t)
+                .unwrap()
+                .validate_gossip
         );
     }
 

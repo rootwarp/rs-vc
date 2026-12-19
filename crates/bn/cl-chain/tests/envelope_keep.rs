@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture, QUEUE};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 /// The time of a slot.
 const SLOT: Duration = Duration::from_secs(6);
@@ -460,6 +460,25 @@ async fn a_gossip_copy_outlives_the_failed_call_of_a_direct_import() {
     live.call().await.answer(ElVerdict::Valid).await;
     let core = live.stop().await;
     assert!(core.payload_verified(&root(&p.0)));
+}
+
+/// The permit of the decode of a direct import goes with its envelope: it is back after the verdict,
+/// and not when the caller stops waiting.
+#[tokio::test(start_paused = true)]
+async fn the_decode_permit_stays_with_the_envelope_in_the_core() {
+    let f = fixture();
+    let p = payload_block(&f, 0x72, 1);
+    let mut live = Live::start(f, &[&p.0], EARLY).await;
+    let decoding = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&decoding).try_acquire_owned().unwrap();
+    let signed = envelope_of(&p.0, &p.1, &live.config);
+    drop(live.sender.envelope_with(signed, Some(permit)).unwrap());
+    let call = live.call().await;
+    assert_eq!(decoding.available_permits(), 0);
+    call.answer(ElVerdict::Valid).await;
+    let core = live.stop().await;
+    assert!(core.payload_verified(&root(&p.0)));
+    assert_eq!(decoding.available_permits(), 1);
 }
 
 /// With each newPayload call out, an accepted envelope waits for the next slot start.

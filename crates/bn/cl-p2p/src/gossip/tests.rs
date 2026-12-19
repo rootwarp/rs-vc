@@ -261,7 +261,7 @@ impl Probe {
     }
 
     /// The probe's metrics as scraped now.
-    pub(super) fn metrics(&self) -> Metrics {
+    pub(crate) fn metrics(&self) -> Metrics {
         Metrics::scrape(&self.registry)
     }
 }
@@ -343,7 +343,7 @@ where
 #[derive(Debug)]
 /// A scrape of a registry in the text format. prometheus-client writes a labelled family only
 /// once it has a series, so a counter that never moved is absent and reads 0 here.
-pub(super) struct Metrics(String);
+pub(crate) struct Metrics(String);
 
 impl Metrics {
     fn scrape(registry: &Registry) -> Self {
@@ -363,7 +363,7 @@ impl Metrics {
     }
 
     /// The sum of the samples of `name` whose line contains `needle`.
-    pub(super) fn sum_matching(&self, name: &str, needle: &str) -> u64 {
+    pub(crate) fn sum_matching(&self, name: &str, needle: &str) -> u64 {
         self.0
             .lines()
             .filter(|l| !l.starts_with('#') && l.contains(needle))
@@ -569,7 +569,7 @@ struct MeshView {
 }
 
 /// A forwarding gossipsub neighbour on its own task, its transport tapped, on one topic.
-pub(super) struct Neighbour {
+pub(crate) struct Neighbour {
     pub peer: PeerId,
     addr: Multiaddr,
     cmds: mpsc::UnboundedSender<Cmd>,
@@ -584,7 +584,7 @@ impl Neighbour {
     }
 
     /// A neighbour subscribed to `topic`, publishing there.
-    pub(super) async fn spawn_on(topic: GossipTopic) -> Self {
+    pub(crate) async fn spawn_on(topic: GossipTopic) -> Self {
         let topic = IdentTopic::new(topic.to_string());
         let taps: Taps = Arc::default();
         let mut registry = Registry::default();
@@ -657,13 +657,13 @@ impl Neighbour {
     }
 
     /// The neighbour's gossipsub metrics, registered exactly as the probe's are.
-    pub(super) fn metrics(&self) -> Metrics {
+    pub(crate) fn metrics(&self) -> Metrics {
         Metrics::scrape(&self.registry)
     }
 
     /// Dials `addr` and returns once the connection is established. A dial that fails fails
     /// the test with its error, so a missing connection is never reported as a missing mesh.
-    pub(super) async fn dial(&self, addr: Multiaddr) {
+    pub(crate) async fn dial(&self, addr: Multiaddr) {
         let (tx, rx) = oneshot::channel();
         self.cmds
             .unbounded_send(Cmd::Dial(addr.clone(), tx))
@@ -677,7 +677,7 @@ impl Neighbour {
     }
 
     /// Publishes `ssz` and returns its id.
-    pub(super) async fn publish(&self, ssz: Vec<u8>) -> MessageId {
+    pub(crate) async fn publish(&self, ssz: Vec<u8>) -> MessageId {
         let (tx, rx) = oneshot::channel();
         self.cmds.unbounded_send(Cmd::Publish(ssz, tx)).unwrap();
         rx.await.unwrap().expect("publish")
@@ -691,7 +691,7 @@ impl Neighbour {
 
     /// Waits until `peer` is in this neighbour's mesh for the topic, for at most [`WAIT`]; the
     /// failure names the mesh it had and the peers it was connected to.
-    pub(super) async fn wait_for_mesh_with(&self, peer: PeerId) {
+    pub(crate) async fn wait_for_mesh_with(&self, peer: PeerId) {
         let deadline = tokio::time::Instant::now() + WAIT;
         loop {
             let view = self.mesh().await;

@@ -380,6 +380,7 @@ pub async fn p2p_swarm<E: EthSpec>(
     let gossip = Gossip {
         topics,
         tap: Some(tap),
+        handler: None,
         thresholds: ScoreThresholds::default(),
     };
     let swarm = serving_swarm(devnet, key, sources, plan, Some(gossip))?;

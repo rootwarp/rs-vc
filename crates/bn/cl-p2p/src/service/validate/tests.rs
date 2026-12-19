@@ -10,6 +10,7 @@ use cl_chain::probe::service::{
 };
 use consensus_types::Minimal;
 use ethswarm_proto::common::Hello;
+use ethswarm_proto::common::{Envelope, PayloadType};
 use ipc::fence::FencedResult;
 use ipc::hello::stream_hello;
 use ipc::stub::StubStream;
@@ -23,11 +24,11 @@ use tonic::{Request, Response, Status, Streaming};
 
 const WAIT: Duration = Duration::from_secs(30);
 
-fn net() -> ProbeNetwork {
+pub(super) fn net() -> ProbeNetwork {
     ProbeNetwork::new("test", kurtosis_config(), DEVNET_GENESIS).unwrap()
 }
 
-fn link(net: &ProbeNetwork) -> Link {
+pub(super) fn link(net: &ProbeNetwork) -> Link {
     chain_link::<Minimal>(net, ipc::hello::system_ms()).unwrap()
 }
 
@@ -132,7 +133,7 @@ impl ColumnHandOff for Recorded {
 }
 
 /// Serves `routes` on a new socket; the channel to it.
-async fn serve(routes: tonic::service::Routes) -> (Channel, tempfile::TempDir) {
+pub(super) async fn serve(routes: tonic::service::Routes) -> (Channel, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("chain.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -148,7 +149,7 @@ async fn serve(routes: tonic::service::Routes) -> (Channel, tempfile::TempDir) {
 }
 
 /// Waits until `done` holds.
-async fn eventually(mut done: impl FnMut() -> bool) {
+pub(super) async fn eventually(mut done: impl FnMut() -> bool) {
     tokio::time::timeout(WAIT, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -178,7 +179,7 @@ async fn the_columns_reach_cl_chain_and_are_answered() {
     let metrics = HandOffMetrics::register(&mut registry);
     let (tx, rx) = mpsc::channel(8);
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(hand_off_columns(
+    let task = tokio::spawn(hand_off(
         channel,
         link,
         rx,
@@ -206,21 +207,36 @@ async fn the_columns_reach_cl_chain_and_are_answered() {
 
 /// How a fake cl-chain answers the batches of a `Validate` stream.
 #[derive(Clone, Copy)]
-enum Answer {
+pub(super) enum Answer {
     /// Never.
     Silent,
     /// With the fences of another item.
     Substituted,
-    /// Correctly, after this long.
+    /// With the verdict that the last byte of each message names, after this long.
     Late(Duration),
+    /// As [`Self::Late`] at once, but never for the messages of this topic.
+    NotFor(pb::Topic),
+    /// Not even with a stream.
+    NoStream,
 }
 
 /// A cl-chain whose `Validate` answers as `answer`, counting its streams.
 #[derive(Clone)]
-struct FakeChain {
-    link: Link,
-    answer: Answer,
-    streams: Arc<AtomicUsize>,
+pub(super) struct FakeChain {
+    pub link: Link,
+    pub answer: Answer,
+    pub streams: Arc<AtomicUsize>,
+}
+
+/// The verdict that the last byte of `message` names. A column gets IGNORE, as in the probe.
+fn named(message: &pb::GossipMessage) -> pb::GossipVerdict {
+    let ssz = message.payload.as_ref().map(|p| &p.ssz);
+    let last = ssz.and_then(|ssz| ssz.last()).map_or(0, |b| i32::from(*b));
+    let column = message.topic() == pb::Topic::DataColumnSidecar;
+    pb::GossipVerdict {
+        verdict: if column { Verdict::Ignore as i32 } else { last },
+        ..Default::default()
+    }
 }
 
 #[tonic::async_trait]
@@ -236,6 +252,9 @@ impl GossipService for FakeChain {
         self.streams.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(8);
         let (link, answer) = (self.link.clone(), self.answer);
+        if matches!(answer, Answer::NoStream) {
+            std::future::pending::<()>().await;
+        }
         tokio::spawn(async move {
             let Ok(mut guarded) = link.open(Inbound::new(request.into_inner())).await else {
                 return;
@@ -251,13 +270,18 @@ impl GossipService for FakeChain {
             while let Ok(Some(accepted)) = guarded.body().await {
                 let batch = accepted.body;
                 let mut verdicts = pb::VerdictBatch {
-                    verdicts: vec![pb::GossipVerdict::default(); batch.messages.len()],
+                    verdicts: batch.messages.iter().map(named).collect(),
                     request_id: batch.request_id,
                 };
                 let mut fences = batch.result_fences();
                 match answer {
-                    Answer::Silent => continue,
+                    Answer::Silent | Answer::NoStream => continue,
                     Answer::Substituted => fences[0].item_hash = [0x5a; 32],
+                    Answer::NotFor(topic) => {
+                        if batch.messages[0].topic() == topic {
+                            continue;
+                        }
+                    }
                     Answer::Late(after) => tokio::time::sleep(after).await,
                 }
                 verdicts.stamp(&fences);
@@ -325,7 +349,7 @@ async fn against(
     let metrics = HandOffMetrics::default();
     let (tx, rx) = mpsc::channel(8);
     let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(hand_off_columns(
+    let task = tokio::spawn(hand_off(
         channel,
         link,
         rx,
@@ -351,6 +375,7 @@ async fn a_silent_cl_chain_makes_every_batch_ignore_and_the_stream_open_again() 
         deadline: Duration::from_millis(100),
         max_outstanding: 1,
         first_backoff: Duration::from_millis(10),
+        ..HandOffLimits::default()
     };
     let (tx, metrics, stop, task, _dir) = against(fake.clone(), limits).await;
     let digest = net.digest_at(3).unwrap();
@@ -484,15 +509,31 @@ fn the_bridge_keeps_the_columns_and_ends_with_the_tap() {
 #[test]
 fn a_closed_stream_counts_what_it_held() {
     let metrics = HandOffMetrics::default();
-    let mut stream = OpenStream::new(&metrics, HandOffLimits::default());
+    let mut rejects = RejectLog::default();
+    let mut stream = OpenStream::new(&metrics, HandOffLimits::default(), &mut rejects);
     assert!(stream.batcher.push(message(1), Instant::now()).is_none());
     assert!(stream.batcher.push(message(1), Instant::now()).is_none());
     stream.open.push_back(Open {
         id: 1,
         deadline: Instant::now(),
         messages: 3,
+        tickets: Vec::new(),
     });
     stream.close();
     assert_eq!((metrics.unsent(), metrics.ignored()), (2, 3));
     assert!(stream.batcher.is_empty() && stream.open.is_empty());
+}
+
+/// One REJECT in [`REJECT_LOG_EVERY`] has a log line, which counts those before it.
+#[test]
+fn rejects_have_one_log_line_in_an_interval() {
+    let start = Instant::now();
+    let mut log = RejectLog::default();
+    assert_eq!(log.due(start), Some(0));
+    for _ in 0..3 {
+        assert_eq!(log.due(start + REJECT_LOG_EVERY / 2), None);
+    }
+    assert_eq!(log.due(start + REJECT_LOG_EVERY), Some(3));
+    assert_eq!(log.due(start + REJECT_LOG_EVERY), None);
+    assert_eq!(log.due(start + 2 * REJECT_LOG_EVERY), Some(1));
 }

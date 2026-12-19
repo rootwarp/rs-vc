@@ -17,11 +17,12 @@
 //!
 //! gossipsub counts a delivery, the first (P2) as well as one within the mesh window (P3), only
 //! when the application reports ACCEPT (`PeerScore::deliver_message`). [`crate::gossip::IgnoreAll`]
-//! reports IGNORE for every message, so both counters stay at 0 for every peer. With any weight on
-//! P3, each honest peer of a mesh would fall below 0 one activation window after its GRAFT. P3
-//! needs both of these before it gets a weight:
+//! reports IGNORE for every message, unless cl-chain gives the verdicts
+//! ([`crate::service::validate::lanes`]), so both counters can stay at 0 for every peer. With any
+//! weight on P3, each honest peer of a mesh would fall below 0 one activation window after its
+//! GRAFT. P3 needs both of these before it gets a weight:
 //!
-//! - our node reports ACCEPT for valid messages (#1555);
+//! - our node reports ACCEPT for valid messages of every topic, always (#1555);
 //! - thresholds from measured rates (#1550), low enough for empty slots and for a devnet with few
 //!   validators.
 //!

@@ -233,8 +233,8 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   request is an empty success.
 - **ExecutionPayloadEnvelopesByRange v1** (`rpc::envelopes_range`; `gloas/p2p-interface.md`
   L1396): off by default. `serve_envelopes = true` in `[p2p]` turns it on and needs the store
-  socket. Set it only when cl-store and cl-chain give their envelope calls to cl-p2p: cl-chain does
-  not mount them yet (#1503). When it is off, cl-p2p does not listen for the protocol and makes no
+  socket. Set it only when cl-store and cl-chain give their envelope calls to cl-p2p: cl-chain
+  mounts them in node mode. When it is off, cl-p2p does not listen for the protocol and makes no
   envelope call. cl-store serves the range below its finalized slot, and cl-chain serves the rest
   for the chain of its head. A block has a chunk only if its payload is on that chain. An answer ends
   before a block whose payload is on the chain and whose envelope is not stored. If that is the first
@@ -446,6 +446,28 @@ What this crate bounds in the probe's gossipsub:
 
 gossipsub's other internal per-peer state is bounded only by upstream's own limits.
 
+### The verdicts of cl-chain
+
+By default every message is IGNORE and cl-p2p forwards none. `validate_gossip = true` in `[p2p]`
+gives every message to cl-chain (`service::validate::lanes`). Set it only with a cl-chain in node
+mode, and name all topics of the node in `gossip_topics`.
+
+- cl-p2p forwards a message after ACCEPT only. REJECT lowers the score of the peer that sent it. No
+  verdict by the deadline, no stream, no room and an unknown verdict are IGNORE. A late ACCEPT
+  changes nothing.
+- An unspecified verdict breaks the contract. cl-p2p records it, the batch is IGNORE, and the
+  stream is opened again.
+- There are four lanes: blocks, payload envelopes, columns, and all others. Each lane has its own
+  `Validate` stream, because cl-chain answers the batches of one stream in order. Thus votes or an
+  envelope that wait do not hold up a block.
+- The lanes hold at most 12, 12, 4 and 3 MiB of messages \[est\], and one peer has a quarter of a
+  lane. With the copies of gossipsub, this is 331 of the 1,024 MiB of `MemoryMax` (the table is at
+  `rpc::by_root::MAX_COLUMN_BYTES`).
+- `p2p_gossip_handoff_total{lane,result}` counts the messages, and
+  `p2p_gossip_verdicts_total{lane,verdict}` counts the verdicts. `p2p_gossip_stream_open{lane}` is 1
+  while the stream is open. The log has the reason of a REJECT at most one time each minute for each
+  lane.
+
 ### Peer score
 
 `peers::scoring` sets gossipsub v1.1's peer score. The thresholds come from
@@ -462,12 +484,12 @@ topic gives a peer:
 
 - **Up to 5 points** for an epoch in the mesh.
 - **Up to 20 points** for first deliveries, at twice its share of the expected rate. gossipsub
-  counts only the messages that we ACCEPT, so this is 0 while we report IGNORE.
+  counts only the messages that we ACCEPT, so this is 0 without `validate_gossip`.
 - **Nothing for a missing message.** The mesh delivery penalties have weight 0. With IGNORE no
   delivery counts, so they would take every honest peer below 0. They need ACCEPT (#1555) and
   thresholds from measured rates (#1550).
-- **−875 × n²** for n invalid messages, which is more than all topics of every live digest can
-  give. They are forgotten in an epoch.
+- **−875 × n²** for n invalid messages, also those that cl-chain REJECTs, which is more than all
+  topics of every live digest can give. They are forgotten in an epoch.
 
 One subnet gives a 64th (attestations) or a 128th (columns) of the 5 and the 20 points, so all
 subnets of a kind together give as much as one other topic. An invalid message costs the same on a
@@ -594,9 +616,9 @@ closes this: it needs a change in rust-libp2p.
 ### The execution payload envelope protocols off by default
 
 [6.19b] closed the deviation of [3.14] that these protocols are not served: `serve_envelopes` turns
-on a responder for both (#1553, #1609). It is off by default, because cl-chain does not mount its
-envelope calls yet (#1503), and the probe leaves it off. The protocols are MUST-support, so this
-entry stays until the default is on:
+on a responder for both (#1553, #1609). It is off by default, because only a cl-chain
+in node mode mounts its envelope calls, and the probe leaves it off. The protocols are MUST-support,
+so this entry stays until the default is on:
 
 - `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy`:
   `gloas/p2p-interface.md` (consensus-specs v1.7.0-beta.4, §ExecutionPayloadEnvelopesByRange

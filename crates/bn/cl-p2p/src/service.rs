@@ -35,7 +35,9 @@
 //! - **The column hand-off** ([`validate`]): the gossipsub's capture tap gives a copy of each
 //!   `data_column_sidecar_*` message, and they go to cl-chain's `GossipService/Validate`, from
 //!   which cl-chain stores its custody columns. Every message is reported IGNORE before that,
-//!   so cl-chain's verdicts change nothing.
+//!   so cl-chain's verdicts change nothing. With `validate_gossip` there is no tap: every message
+//!   waits for the verdict of cl-chain ([`validate::lanes`]), and gossipsub forwards what cl-chain
+//!   ACCEPTs.
 //! - **The bans** ([`crate::peers::bans`], [`bans`]): a peer that a fatal `ReportPeer` or
 //!   `DisconnectPeer` cuts off, or whose score is graylisted
 //!   ([`crate::peers::manager::GraylistWatch`]), is banned for an hour. The list is in
@@ -559,12 +561,38 @@ pub async fn serve<E: EthSpec>(
         gossip: None,
         limits,
     };
-    let handoff_metrics = validate::HandOffMetrics::register(&mut hooks.unprefixed);
-    let (tap, tap_reader) =
-        crate::gossip::capture_tap_counted(TAP_CAPACITY, handoff_metrics.tap_counter());
+    // The hand-off of gossip ends at the stop, and the bridge thread with the swarm's tap.
+    let (tap, handler, verdicts, handing_off) = if settings.validate_gossip {
+        let judging = validate::lanes::start::<E>(
+            &chain,
+            &link,
+            current_slot(&network),
+            validate::HandOffLimits::lanes(),
+            &mut hooks.unprefixed,
+            &stop,
+        );
+        (None, Some(judging.handler), judging.verdicts, judging.tasks)
+    } else {
+        let metrics = validate::HandOffMetrics::register(&mut hooks.unprefixed);
+        let (tap, reader) = crate::gossip::capture_tap_counted(TAP_CAPACITY, metrics.tap_counter());
+        let (columns, handed) = mpsc::channel(validate::COLUMN_QUEUE);
+        validate::bridge_tap::<E>(reader, columns, metrics.clone())
+            .map_err(|e| ServeError::Software(format!("the column hand-off thread: {e}")))?;
+        let task = tokio::spawn(validate::hand_off(
+            chain.clone(),
+            link.clone(),
+            handed,
+            metrics,
+            validate::HandOffLimits::default(),
+            stop.clone(),
+        ));
+        let tap = tap.keeping(validate::is_column_topic);
+        (Some(tap), None, mpsc::unbounded_channel().1, vec![task])
+    };
     let gossip = swarm::Gossip {
         topics,
-        tap: Some(tap.keeping(validate::is_column_topic)),
+        tap,
+        handler,
         thresholds: settings.score_thresholds,
     };
     let genesis = network.genesis();
@@ -586,18 +614,6 @@ pub async fn serve<E: EthSpec>(
         let refused = listening.map_err(|source| BuildError::Listen { addr, source });
         refused.map_err(|e| ServeError::Failed(e.to_string()))?;
     }
-    // The column hand-off: the bridge thread ends with the swarm's tap, the task at the stop.
-    let (columns_tx, columns_rx) = mpsc::channel(validate::COLUMN_QUEUE);
-    validate::bridge_tap::<E>(tap_reader, columns_tx, handoff_metrics.clone())
-        .map_err(|e| ServeError::Software(format!("the column hand-off thread: {e}")))?;
-    let handing_off = tokio::spawn(validate::hand_off_columns(
-        chain,
-        link.clone(),
-        columns_rx,
-        handoff_metrics,
-        validate::HandOffLimits::default(),
-        stop.clone(),
-    ));
     let peer_metrics = PeerMetrics::register(&mut hooks.unprefixed);
     let ledger = GoodbyeLedger::new(settings.goodbye_ledger)
         .map_err(|e| ServeError::Config(format!("goodbye_ledger: {e}")))?;
@@ -661,6 +677,7 @@ pub async fn serve<E: EthSpec>(
         fallbacks: Fallback::new(),
         banned,
         faulted,
+        verdicts,
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
@@ -698,7 +715,7 @@ pub async fn serve<E: EthSpec>(
             let _ = watching_peers.await;
             let _ = telling_attnets.await;
             let _ = watching_subs.await;
-            let _ = handing_off.await;
+            futures::future::join_all(handing_off).await;
         },
         limit,
     )
@@ -709,6 +726,16 @@ pub async fn serve<E: EthSpec>(
     }
     result.map_err(ServeError::from)?;
     ended
+}
+
+/// The slot of the wall clock on `network`: 0 before genesis.
+fn current_slot(network: &NetworkHello) -> impl Fn() -> u64 + Send + 'static {
+    let genesis_ms = u128::from(network.genesis().genesis_time) * 1000;
+    let slot_ms = u128::from(network.config().slot_duration_ms().max(1));
+    move || {
+        let since = ipc::hello::system_ms().saturating_sub(genesis_ms);
+        u64::try_from(since / slot_ms).unwrap_or(u64::MAX)
+    }
 }
 
 /// Runs `task`; its fault goes to `fatal`, which stops the process (the first fault wins).
@@ -875,6 +902,8 @@ pub struct Owner<E: EthSpec> {
     banned: watch::Sender<Vec<Ban>>,
     /// The calls that wait for their ban to be on disk ([`bans::keep_saved`]).
     faulted: mpsc::Sender<network::Fault>,
+    /// The verdicts of the gossip messages that cl-chain validates; closed if it validates none.
+    verdicts: mpsc::UnboundedReceiver<validate::lanes::Judged>,
 }
 
 impl<E: EthSpec> Owner<E> {
@@ -902,6 +931,7 @@ impl<E: EthSpec> Owner<E> {
                     }
                 }
                 event = self.swarm.select_next_some() => self.on_event(event),
+                Some(judged) = self.verdicts.recv() => self.report(&judged),
                 Some(call) = self.calls.recv() => {
                     let SpecBehaviour {
                         req_resp,
@@ -937,6 +967,17 @@ impl<E: EthSpec> Owner<E> {
         };
         self.goodbye().await;
         ended
+    }
+
+    /// Gives gossipsub the verdict of a message: it forwards the message after ACCEPT.
+    fn report(&mut self, judged: &validate::lanes::Judged) {
+        let Some(gossip) = self.swarm.behaviour_mut().gossipsub.as_mut() else {
+            return;
+        };
+        let acceptance = judged.acceptance;
+        if !gossip.report(&judged.id, &judged.source, acceptance) {
+            tracing::debug!(id = %judged.id, "a verdict on a message that gossipsub dropped");
+        }
     }
 
     /// Answers a read of cl-api with a copy of what the owner has now. The handler of the read

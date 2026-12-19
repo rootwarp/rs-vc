@@ -3,7 +3,7 @@
 //! One call names one peer. The count is `1..=MAX_REQUEST_BLOCKS_DENEB`, the step on the wire is
 //! 1, and `start_slot + count` must not overflow. At most [`MAX_RANGE_STREAMS`] answers are open
 //! at once. Each stream's codec holds at most
-//! [`MAX_RESPONSE_BYTES`], so the two of them are the 512 MiB
+//! [`MAX_RESPONSE_BYTES`], so the two of them are the 384 MiB
 //! row of the req/resp memory table. A third call is refused before a peer is asked.
 //!
 //! The permit stays with the answer until the caller drops it, including when the caller never
@@ -33,7 +33,7 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 pub const MAX_RANGE_STREAMS: usize = MAX_CONCURRENT_REQUESTS;
 
 const _: () = assert!(MAX_RANGE_STREAMS == 2);
-const _: () = assert!(MAX_RESPONSE_BYTES == 256 << 20);
+const _: () = assert!(MAX_RESPONSE_BYTES == 192 << 20);
 
 /// The two range answers. One permit is one answer, held until its last [`RangeBytes`] drops.
 pub(crate) struct RangePool {

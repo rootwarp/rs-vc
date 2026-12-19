@@ -72,10 +72,10 @@
 //! | Envelope fetch ([`crate::fetch::envelopes`]) | 62 of SSZ, 210 for the one that this fetch or `ImportBatch` decodes, 20 for the queue | 292 |
 //! | Block fetch ([`crate::fetch`]) | 32 of SSZ, 20 for the answer that comes, 20 for one block that is decoded | 72 |
 //! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10 | 200 |
-//! | `Validate` ([`crate::gossip`]) | 4 frames of 12, 96 for their decoded votes, 64 for the decoded blocks and envelopes | 208 |
+//! | `Validate` ([`crate::gossip`]) | 5 frames of 10.1, 102 for their decoded votes, 64 for the decoded blocks and envelopes | 216 |
 //! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block | 168 |
 //! | Blocks that wait for the payload of the anchor (`core/anchor.rs`) | 20 of SSZ, kept decoded | 40 |
-//! | Sum | | 1,528 |
+//! | Sum | | 1,536 |
 //!
 //! A frame is one copy. The decoder of a frame has a second copy while it reads the frame, which is
 //! not in the sum. Nor is a block that gossip accepted and that waits for its import: it has a
@@ -707,7 +707,7 @@ mod tests {
             PARK, columns, ENVELOPES, BLOCKS, ANSWERS, VALIDATE, IMPORT, ON_ANCHOR,
         ];
         let mib = all.map(|bytes| bytes.div_ceil(MIB));
-        assert_eq!(mib, [194, 354, 292, 72, 200, 208, 168, 40]);
+        assert_eq!(mib, [194, 354, 292, 72, 200, 216, 168, 40]);
         assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
     }
 
