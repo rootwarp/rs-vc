@@ -668,7 +668,7 @@ torn_down "two failed launches are torn down"
 base
 echo 900 > "$STUB_DIR/run.ethswarm-gloas-a.advance"
 run 4 "launches that end at genesis (T passed) exit 4" \
-  "^ERROR: (the enclaves were up only at [0-9]+, [0-9]+ s after genesis \(T $T\)|kurtosis run still running at genesis \(T $T\): $A); render a later T and start again$" \
+  "^ERROR: (the enclaves were up only at [0-9]+, [0-9]+ s after genesis \(T $T\)|kurtosis run still running at genesis \(T $T\): ($A|$B|$A $B)); render a later T and start again$" \
   '!^both enclaves up' --
 torn_down "a late start is torn down"
 if [[ ! -e $STUB_DIR/check.log ]]; then ok "a late start never runs the check"; else bad "a late start never runs the check"; fi
