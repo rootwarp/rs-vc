@@ -617,6 +617,10 @@ impl KzgClient {
         unix_ms: u64,
         held: Held,
     ) -> KzgOutcome {
+        // `timeout_at` polls before its timer, so a call without time would open a stream.
+        if Instant::now() >= deadline {
+            return no_verdict_by_the_deadline();
+        }
         match tokio::time::timeout_at(deadline, self.live()).await {
             Ok(Ok(link)) => link.request(cells, deadline, unix_ms, held).await,
             Ok(Err(why)) => KzgOutcome::NoVerdict(why),
@@ -1089,7 +1093,9 @@ impl KzgVerifier for KzgClient {
             // An empty batch verifies vacuously; it is never sent and never valid.
             return KzgOutcome::NoVerdict("no cells".into());
         }
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return KzgOutcome::NoVerdict(format!("not sent: no deadline {timeout:?} from now"));
+        };
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         self.call(
             cells,
@@ -1174,6 +1180,7 @@ mod tests {
     use crate::testing::{blobs, ClVerify, ManualClock, Served, Stub, StubVerify};
     use cl_verify::handshake::Handshake;
     use ipc::testkit::devnet::{devnet_hello, devnet_ms};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1652,6 +1659,46 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(served.streams_opened(), 0);
+    }
+
+    /// A clock at the devnet's genesis, and how often it was read. A network client reads it for
+    /// the hello of each stream open, also of a stream that is dropped at once.
+    pub(super) fn counted_clock() -> (UnixClock, Arc<AtomicUsize>) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let clock = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            u128::from(devnet_ms(0))
+        });
+        (clock, reads)
+    }
+
+    /// The outcome of a call with `timeout` on a new client, and how many streams it opened.
+    async fn outcome_and_stream_opens(timeout: Duration) -> (KzgOutcome, usize) {
+        let served = StubVerify::start(Stub::Silent);
+        let (clock, opens) = counted_clock();
+        let client = served
+            .network_kzg_client_on(devnet_hello("cl-chain/test"), clock)
+            .await;
+        let outcome = client.verify_cells(column(1), timeout).await;
+        (outcome, opens.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn a_call_without_time_opens_no_stream() {
+        let (outcome, opens) = outcome_and_stream_opens(Duration::ZERO).await;
+        assert_eq!(outcome, KzgOutcome::NoVerdict(LATE.into()));
+        assert_eq!(opens, 0);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_deadline_is_no_verdict_and_opens_no_stream() {
+        let (outcome, opens) = outcome_and_stream_opens(Duration::MAX).await;
+        match outcome {
+            KzgOutcome::NoVerdict(why) => assert!(why.contains("not sent"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(opens, 0);
     }
 
     #[test]

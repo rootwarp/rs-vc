@@ -313,6 +313,20 @@ async fn an_expired_deadline_sends_nothing_and_keeps_the_stream() {
     );
 }
 
+#[tokio::test]
+async fn an_expired_deadline_opens_no_stream() {
+    let served = StubVerify::start(Stub::Silent);
+    let (clock, opens) = super::tests::counted_clock();
+    let mut client = served.bls_client().await;
+    client.streams.hello = OurHello::Network {
+        network: Arc::new(ipc::testkit::devnet::devnet_hello("cl-chain/test")),
+        clock,
+    };
+    let outcome = client.verify_sets(vec![set(1, true)], Instant::now()).await;
+    assert_eq!(outcome, BlsOutcome::NoVerdict(LATE.into()));
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 /// Polls `call` `polls` times, each time finding it still waiting, then drops it.
 async fn drop_while_pending<F: Future>(call: F, polls: usize)
 where
