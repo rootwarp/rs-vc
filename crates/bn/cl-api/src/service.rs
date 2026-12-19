@@ -25,6 +25,7 @@
 //! http_request_timeout_ms = 30000                        # optional, this default
 //! http_write_timeout_ms = 30000                          # optional, this default
 //! http_max_connections = 64                              # optional, this default
+//! http_max_event_streams = 32                            # optional, half of the connections
 //! http_allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]  # optional, this default
 //! store_socket = "/run/ethswarm/cl-store/cl-store.sock"  # optional, with store_uid
 //! store_uid = 994                                        # the UID cl-store runs as
@@ -41,7 +42,10 @@
 //!   shutdown. `http_max_connections` caps open connections, at 4096 or less. Each one
 //!   holds a file descriptor, so keep the file limit of the process (`LimitNOFILE` of its systemd
 //!   unit) well above the cap. At that limit cl-api can accept no connection, and can open none
-//!   to the other services. A request for a host that is not one of `http_allowed_hosts` (any
+//!   to the other services. `http_max_event_streams` caps the open `/eth/v1/events` streams, and
+//!   one more answers 503. It must be below `http_max_connections`, so that streams leave
+//!   connections for the other routes, and 0 refuses every stream. The cap is for all clients
+//!   together: there is no share for each, so one client can take every stream. A request for a host that is not one of `http_allowed_hosts` (any
 //!   port) answers 421. A non-loopback `http_listen` needs the names its clients use added here.
 //!   An IPv6 address is in brackets.
 //! - **cl-chain** is reached on `chain_socket` only if its server runs as `chain_uid`
@@ -96,7 +100,7 @@ use crate::routes::config::{ConfigData, ConfigDataError};
 use crate::server::{
     is_bare_host, router, ApiState, BindError, HttpBind, HttpLimits, MAX_CONNECTIONS,
 };
-use crate::sse::EventHub;
+use crate::sse::{EventHub, CLIENT_QUEUE_EVENTS};
 use crate::ApiStub;
 
 /// The exit code of a config that does not load.
@@ -167,6 +171,9 @@ pub struct ApiSettings {
     /// [`HttpLimits::max_connections`].
     #[serde(default = "default_http_max_connections")]
     pub http_max_connections: usize,
+    /// `/eth/v1/events` streams open at once ([`Self::max_event_streams`]).
+    #[serde(default)]
+    pub http_max_event_streams: Option<usize>,
     /// [`HttpLimits::allowed_hosts`].
     #[serde(default = "default_http_allowed_hosts")]
     pub http_allowed_hosts: Vec<String>,
@@ -240,7 +247,8 @@ impl ApiSettings {
     ///
     /// The table does not parse, has no `chain_uid`, or has a zero poll interval or a relative
     /// `chain_socket`. Or an HTTP limit is out of range: a zero timeout, a connection cap outside
-    /// `1..=`[`MAX_CONNECTIONS`], no allowed host, or an allowed host that is not a bare host.
+    /// `1..=`[`MAX_CONNECTIONS`], a stream cap that is not below it, no allowed host, or an
+    /// allowed host that is not a bare host.
     pub fn load(config: &Config) -> Result<Self, ServiceError> {
         let settings: Self = config
             .section()
@@ -270,6 +278,12 @@ impl ApiSettings {
         if !(1..=MAX_CONNECTIONS).contains(&cap) {
             return Err(ServiceError::Config(format!(
                 "[api] http_max_connections {cap} is outside 1..={MAX_CONNECTIONS}"
+            )));
+        }
+        let streams = settings.max_event_streams();
+        if streams >= cap {
+            return Err(ServiceError::Config(format!(
+                "[api] http_max_event_streams {streams} is not below http_max_connections {cap}"
             )));
         }
         if settings.http_allowed_hosts.is_empty() {
@@ -333,6 +347,14 @@ impl ApiSettings {
     #[must_use]
     pub fn poll_interval(&self) -> Duration {
         Duration::from_millis(self.poll_interval_ms)
+    }
+
+    /// The `/eth/v1/events` streams open at once: `http_max_event_streams`, or half of
+    /// `http_max_connections`.
+    #[must_use]
+    pub fn max_event_streams(&self) -> usize {
+        self.http_max_event_streams
+            .unwrap_or(self.http_max_connections / 2)
     }
 
     /// The Beacon API's limits.
@@ -409,7 +431,7 @@ pub async fn start_http(
         settings.poll_interval(),
         stopped(stop.clone()),
     ));
-    let events = EventHub::new();
+    let events = EventHub::with_limits(CLIENT_QUEUE_EVENTS, settings.max_event_streams());
     let states_link = link.clone();
     let follower = tokio::spawn(events.clone().follow(
         EventsServiceClient::new(channel.clone()),
@@ -632,6 +654,7 @@ mod tests {
                 http_request_timeout_ms: 30000,
                 http_write_timeout_ms: 30000,
                 http_max_connections: 64,
+                http_max_event_streams: None,
                 http_allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()],
                 store_socket: None,
                 store_uid: None,
@@ -644,6 +667,11 @@ mod tests {
         assert_eq!(settings.bind(), HttpBind::default());
         assert_eq!(settings.poll_interval(), Duration::from_secs(1));
         assert_eq!(settings.limits(), HttpLimits::default());
+        assert_eq!(settings.max_event_streams(), 32);
+        assert_eq!(
+            settings.max_event_streams(),
+            crate::sse::DEFAULT_MAX_EVENT_STREAMS
+        );
         assert_eq!(
             HttpLimits::default(),
             HttpLimits {
@@ -658,6 +686,7 @@ mod tests {
                     chain_socket = \"/run/x/chain.sock\"\nchain_uid = 7\npoll_interval_ms = 250\n\
                     http_header_read_timeout_ms = 100\nhttp_request_timeout_ms = 200\n\
                     http_write_timeout_ms = 300\nhttp_max_connections = 3\n\
+                    http_max_event_streams = 2\n\
                     http_allowed_hosts = [\"beacon.internal\", \"10.0.0.1\", \"[fd00::1]\"]\n";
         let settings = ApiSettings::load(&config(root, full)).unwrap();
         assert_eq!(
@@ -669,6 +698,7 @@ mod tests {
         );
         assert_eq!(settings.chain_socket, Path::new("/run/x/chain.sock"));
         assert_eq!(settings.poll_interval(), Duration::from_millis(250));
+        assert_eq!(settings.max_event_streams(), 2);
         assert_eq!(
             settings.limits(),
             HttpLimits {
@@ -697,6 +727,7 @@ mod tests {
             "[api]\nchain_uid = 1\nhttp_write_timeout_ms = 0\n",
             "[api]\nchain_uid = 1\nhttp_max_connections = 0\n",
             "[api]\nchain_uid = 1\nhttp_max_connections = 4097\n",
+            "[api]\nchain_uid = 1\nhttp_max_event_streams = 64\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = []\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"localhost:5052\"]\n",
             "[api]\nchain_uid = 1\nhttp_allowed_hosts = [\"user@localhost\"]\n",
@@ -717,6 +748,10 @@ mod tests {
         let most = "[api]\nchain_uid = 1\nhttp_max_connections = 4096\n";
         let settings = ApiSettings::load(&config(root, most)).unwrap();
         assert_eq!(settings.limits().max_connections, 4096);
+        // One connection is left for the other routes.
+        let one = "[api]\nchain_uid = 1\nhttp_max_connections = 1\n";
+        let settings = ApiSettings::load(&config(root, one)).unwrap();
+        assert_eq!(settings.max_event_streams(), 0);
         let with_p2p =
             format!("[api]\nchain_uid = 1\np2p_socket = \"{DEFAULT_P2P_SOCKET}\"\np2p_uid = 5\n");
         let settings = ApiSettings::load(&config(root, &with_p2p)).unwrap();
@@ -966,8 +1001,13 @@ mod tests {
 
     /// The Beacon API on a free loopback port, reaching cl-chain on `chain_socket`.
     async fn api_for(chain_socket: &Path, stop: watch::Receiver<bool>) -> Http {
+        api_with(chain_socket, "", stop).await
+    }
+
+    /// [`api_for`] with the `extra` lines in `[api]`.
+    async fn api_with(chain_socket: &Path, extra: &str, stop: watch::Receiver<bool>) -> Http {
         let api = format!(
-            "[api]\nhttp_listen = \"127.0.0.1:0\"\nchain_socket = \"{}\"\nchain_uid = {}\n",
+            "[api]\nhttp_listen = \"127.0.0.1:0\"\nchain_socket = \"{}\"\nchain_uid = {}\n{extra}",
             chain_socket.display(),
             ipc::peercred::effective_uid()
         );
@@ -1186,6 +1226,22 @@ mod tests {
         }
     }
 
+    /// `http_max_event_streams` is the cap of the served route: one stream more answers 503.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_event_stream_cap_is_the_configured_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_socket = tmp.path().join("cl-chain.sock");
+        let chain = cl_chain::ChainStub::new(testing::link());
+        let (_, _chain) = serve_chain(&chain_socket, chain.routes(), &CHAIN_METHODS);
+        let (_stop, stopped) = watch::channel(false);
+        let http = api_with(&chain_socket, "http_max_event_streams = 1\n", stopped).await;
+        let _first = live_client(http.addr, "topics=head").await;
+        let over = SseClient::connect(http.addr, "/eth/v1/events?topics=head").await;
+        assert_eq!(over.status, 503);
+        let body = String::from_utf8(over.bytes().await).unwrap();
+        assert!(body.contains("Too many event streams"), "{body}");
+    }
+
     type Root = consensus_types::primitives::Root;
     type Slot = consensus_types::primitives::Slot;
 
@@ -1210,7 +1266,7 @@ mod tests {
 
     /// End to end over the Unix socket: cl-chain's own `EventsService` (its routes, behind a
     /// method ACL that gives cl-api [`CHAIN_METHODS`]) publishes a head, a Gloas block, the head
-    /// turning full, a finalized checkpoint and a re-org; one `/eth/v1/events` client on every
+    /// turning full (`head_v2` only), a finalized checkpoint and a re-org; one `/eth/v1/events` client on every
     /// topic gets them as the beacon APIs write them. Shutdown ends the stream.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chain_events_reach_sse_over_uds() {
@@ -1258,7 +1314,7 @@ mod tests {
         });
         events.head(head(2, s + 1, PayloadStatus::Empty), &tree);
 
-        let got = client.take(9).await;
+        let got = client.take(8).await;
         let names: Vec<&str> = got.iter().map(|e| e.event.as_str()).collect();
         assert_eq!(
             names,
@@ -1266,7 +1322,6 @@ mod tests {
                 "head",
                 "head_v2",
                 "block",
-                "head",
                 "head_v2",
                 "finalized_checkpoint",
                 "chain_reorg",
@@ -1312,10 +1367,10 @@ mod tests {
                 "block_hash": hex(0xab),
             })
         );
-        assert_eq!(got[3].json()["block"], hex(1));
-        assert_eq!(got[4].json()["data"]["payload_status"], "full");
+        assert_eq!(got[3].json()["data"]["block"], hex(1));
+        assert_eq!(got[3].json()["data"]["payload_status"], "full");
         assert_eq!(
-            got[5].json(),
+            got[4].json(),
             serde_json::json!({
                 "block": hex(9),
                 "state": hex(0x89),
@@ -1324,7 +1379,7 @@ mod tests {
             })
         );
         assert_eq!(
-            got[6].json(),
+            got[5].json(),
             serde_json::json!({
                 "slot": (s + 1).to_string(),
                 "depth": "1",
@@ -1336,8 +1391,8 @@ mod tests {
                 "execution_optimistic": false,
             })
         );
-        assert_eq!(got[7].json()["block"], hex(2));
-        assert_eq!(got[8].json()["data"]["block"], hex(2));
+        assert_eq!(got[6].json()["block"], hex(2));
+        assert_eq!(got[7].json()["data"]["block"], hex(2));
         assert_eq!(denied.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // Shutdown: the stream ends and the server returns.

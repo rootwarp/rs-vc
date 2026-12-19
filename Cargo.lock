@@ -1106,6 +1106,7 @@ dependencies = [
  "p2p-wire",
  "serde",
  "serde_json",
+ "socket2",
  "ssz_types",
  "state-transition",
  "svc-runtime",

@@ -8,6 +8,7 @@
 //! - **Content negotiation** ([`negotiate`]). Without `Accept`, the answer is JSON. A route that
 //!   can produce none of the accepted types answers 406. The v1 beacon routes take [`JsonOnly`].
 //!   `/eth/v2/beacon/blocks/{block_id}` also produces `application/octet-stream`.
+//!   `/eth/v1/events` produces `text/event-stream` only ([`accepts`]).
 //! - **`Eth-Consensus-Version`** ([`with_consensus_version`]): set on fork-versioned responses.
 //!   Genesis, headers and the block root are not fork-versioned. The v2 block route is.
 //! - **Host** ([`serve`]). DNS rebinding is the threat: a page on `evil.example` that re-resolves
@@ -29,7 +30,9 @@
 //!   for a non-streaming handler that is too slow. The write timeout closes a connection whose
 //!   writes have made no progress for that long: a client that stopped reading would otherwise
 //!   hold its slot forever, and shutdown would wait on it, since neither of the other timers runs
-//!   while a response write is blocked.
+//!   while a response write is blocked. On Linux, TCP closes a connection whose client has not
+//!   acknowledged data for 30 s, or for the write timeout if that is longer. This finds a client
+//!   that vanished while the writes to it still fit the socket buffer.
 //! - **Streaming (SSE).** Neither the header-read nor the request timeout can end a stream that
 //!   is still being sent. hyper only runs the header-read timer while it waits for a request
 //!   head: from accept, and again once a response is fully written and the connection is idle.
@@ -38,6 +41,8 @@
 //!   merged after it. Even on a timed route it would only bound the wait for the response head,
 //!   not the body. The write timeout ends a stream only once its client has stopped reading: its
 //!   clock runs only while a write is blocked, and starts over at every write that completes.
+//!   Streams have a cap of their own below the connection cap ([`crate::sse`]), so they cannot
+//!   take every slot.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -62,7 +67,7 @@ use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use network_config::{ForkName, ForkSchedule};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tonic::transport::Channel;
@@ -162,6 +167,15 @@ impl ApiError {
     pub fn bad_request(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
+
+    /// 406: the route can produce none of the accepted types.
+    #[must_use]
+    pub fn not_acceptable() -> Self {
+        Self::new(
+            StatusCode::NOT_ACCEPTABLE,
+            "Accepted media type not supported",
+        )
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -217,13 +231,7 @@ pub enum Encoding {
 ///
 /// 406 when the route can produce none of the accepted types.
 pub fn negotiate(headers: &HeaderMap, ssz: bool) -> Result<Encoding, ApiError> {
-    let ranges: Vec<(String, u16)> = headers
-        .get_all(ACCEPT)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(media_range)
-        .collect();
+    let ranges = accepted(headers);
     if ranges.is_empty() {
         return Ok(Encoding::Json);
     }
@@ -236,11 +244,27 @@ pub fn negotiate(headers: &HeaderMap, ssz: bool) -> Result<Encoding, ApiError> {
     match (json, ssz) {
         (json, ssz) if ssz.0 > 0 && ssz > json => Ok(Encoding::Ssz),
         ((q, _), _) if q > 0 => Ok(Encoding::Json),
-        _ => Err(ApiError::new(
-            StatusCode::NOT_ACCEPTABLE,
-            "Accepted media type not supported",
-        )),
+        _ => Err(ApiError::not_acceptable()),
     }
+}
+
+/// Whether the request's `Accept` headers take `media`, by the rules of [`negotiate`]: no usable
+/// range at all takes it.
+#[must_use]
+pub fn accepts(headers: &HeaderMap, media: &str) -> bool {
+    let ranges = accepted(headers);
+    ranges.is_empty() || preference(&ranges, media).0 > 0
+}
+
+/// The ranges of the `Accept` headers that parse.
+fn accepted(headers: &HeaderMap) -> Vec<(String, u16)> {
+    headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(media_range)
+        .collect()
 }
 
 /// One `type/subtype; q=...` range: the lowercase type and q in thousandths.
@@ -489,19 +513,20 @@ fn same_host(a: &str, b: &str) -> bool {
 }
 
 /// The shortest time between two warnings of one [`WarnLimit`].
-const WARN_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Limits one repeated warning: a client that reconnects in a loop must not fill the log. The
 /// first event is logged at once. The next ones are counted, and the count is logged when the
 /// interval ends ([`Self::due`]) or at shutdown.
-struct WarnLimit<T> {
+#[derive(Debug)]
+pub(crate) struct WarnLimit<T> {
     last: Option<Instant>,
     /// The events that are not logged yet, and the latest of them.
     pending: Option<(u64, T)>,
 }
 
 impl<T> WarnLimit<T> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             last: None,
             pending: None,
@@ -509,7 +534,7 @@ impl<T> WarnLimit<T> {
     }
 
     /// Counts an event at `now`. What to log, if a warning is due.
-    fn record(&mut self, now: Instant, latest: T) -> Option<(u64, T)> {
+    pub(crate) fn record(&mut self, now: Instant, latest: T) -> Option<(u64, T)> {
         let count = self.pending.take().map_or(0, |(count, _)| count) + 1;
         self.pending = Some((count, latest));
         if self.due().is_some_and(|due| now < due) {
@@ -519,13 +544,13 @@ impl<T> WarnLimit<T> {
     }
 
     /// When the events that are not logged yet must be logged. `None` without one.
-    fn due(&self) -> Option<Instant> {
+    pub(crate) fn due(&self) -> Option<Instant> {
         self.pending.as_ref()?;
         self.last.map(|last| last + WARN_INTERVAL)
     }
 
     /// Takes the events that are not logged yet, to log them at `now`.
-    fn take(&mut self, now: Instant) -> Option<(u64, T)> {
+    pub(crate) fn take(&mut self, now: Instant) -> Option<(u64, T)> {
         let pending = self.pending.take()?;
         self.last = Some(now);
         Some(pending)
@@ -629,6 +654,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<S> {
     }
 }
 
+/// The least time that TCP waits for a client to acknowledge data \[est\].
+const MIN_UNACKED_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The next connection of `listener`. On Linux, TCP closes it once data has waited `unacked` for
+/// the client's acknowledgement (`TCP_USER_TIMEOUT`).
+async fn accept_connection(
+    listener: &TcpListener,
+    unacked: Duration,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    limit_unacked(&stream, unacked);
+    Ok((stream, peer))
+}
+
+#[cfg(target_os = "linux")]
+fn limit_unacked(stream: &TcpStream, unacked: Duration) {
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_user_timeout(Some(unacked)) {
+        tracing::debug!(error = %e, "cannot set TCP_USER_TIMEOUT on a Beacon API connection");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_unacked(_: &TcpStream, _: Duration) {}
+
 /// Serves `router` on `listener` under `limits` until `shutdown`. Then it stops accepting, lets
 /// the open requests finish, and returns once every connection is closed.
 ///
@@ -652,6 +701,7 @@ pub async fn serve(
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
     let write_timeout = limits.write_timeout;
+    let unacked = write_timeout.max(MIN_UNACKED_TIMEOUT);
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     // Each connection holds a receiver. A send starts their graceful shutdown, and `closed`
     // resolves once the last one has dropped its receiver.
@@ -686,7 +736,7 @@ pub async fn serve(
                 }
                 continue;
             }
-            accepted = listener.accept() => match accepted {
+            accepted = accept_connection(&listener, unacked) => match accepted {
                 Ok(accepted) => accepted,
                 Err(e) => {
                     if let Some(events) = failed.record(Instant::now(), e) {
@@ -743,7 +793,6 @@ mod tests {
     use http::header::{ACCEPT, ALLOW, CONTENT_TYPE};
     use http::{HeaderValue, Method, Request};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     fn bind(addr: &str, allow_non_loopback: bool) -> HttpBind {
         HttpBind {
@@ -1231,6 +1280,21 @@ mod tests {
             assert!(start.elapsed() < WITHIN, "no slot freed");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Each accepted connection has the limit on unacknowledged data.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_connections_limit_unacknowledged_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, client) = tokio::join!(
+            accept_connection(&listener, MIN_UNACKED_TIMEOUT),
+            TcpStream::connect(addr)
+        );
+        let (_client, (stream, _)) = (client.unwrap(), accepted.unwrap());
+        let timeout = socket2::SockRef::from(&stream).tcp_user_timeout().unwrap();
+        assert_eq!(timeout, Some(Duration::from_secs(30)));
     }
 
     /// The first event is logged at once. The next ones are counted until the interval ends, and

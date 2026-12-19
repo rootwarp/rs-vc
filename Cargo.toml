@@ -137,6 +137,9 @@ http-body-util = "0.1"
 http = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = "0.13"
+# TCP_USER_TIMEOUT on the Beacon API connections of cl-api (Linux). tokio already locks this
+# version. `all` gives the options that not every platform has.
+socket2 = { version = "0.6", features = ["all"] }
 
 # OpenTelemetry
 opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }

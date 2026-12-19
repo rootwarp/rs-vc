@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -337,6 +337,7 @@ enum Feed {
 pub struct FakeEvents {
     link: Link,
     subscribes: Arc<AtomicUsize>,
+    hang_first: Arc<AtomicBool>,
     kinds: Arc<Mutex<Vec<i32>>>,
     feed: broadcast::Sender<Feed>,
 }
@@ -352,9 +353,15 @@ impl FakeEvents {
         Self {
             link: link(),
             subscribes: Arc::default(),
+            hang_first: Arc::default(),
             kinds: Arc::default(),
             feed: broadcast::channel(1 << 14).0,
         }
+    }
+
+    /// Never answers the first `Subscribe`.
+    pub fn hang_first_subscribe(&self) {
+        self.hang_first.store(true, Ordering::SeqCst);
     }
 
     /// The `Subscribe` calls so far.
@@ -396,6 +403,9 @@ impl EventsService for FakeEvents {
             .accept_hello_field(request.hello.as_ref())
             .map_err(|e| e.to_status())?;
         self.subscribes.fetch_add(1, Ordering::SeqCst);
+        if self.hang_first.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         *self.kinds.lock().unwrap() = request.kinds;
         let (_, hello) = stream_hello(&self.link.local()).unwrap();
         let mut feed = self.feed.subscribe();

@@ -47,6 +47,11 @@ tokio = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# TCP_USER_TIMEOUT on each accepted connection. The version is already in the dependency graph
+# through tokio, so this adds no crate.
+socket2 = { workspace = true }
+
 [dev-dependencies]
 # The end-to-end test of /eth/v1/events: cl-chain's own EventsService and its event types.
 cl-chain = { workspace = true }
