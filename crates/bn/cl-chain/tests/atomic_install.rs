@@ -666,6 +666,22 @@ fn a_restart_keeps_a_stamp_that_moved_on() {
     }
 }
 
+/// The core of an install and that of a restart get the payload envelope of the provider, and the file
+/// set still has it.
+#[test]
+fn the_core_gets_the_payload_envelope_of_its_anchor() {
+    let anchor = Anchor::at(SLOT);
+    let dir = tempfile::tempdir().unwrap();
+    let parked = |node: &Node<'_>| node.cores.lock().unwrap()[0].parked_envelopes();
+    let node = Node::start(dir.path());
+    node.assert_installs(&anchor, 1, "the install");
+    assert_eq!(parked(&node), 1);
+    drop(node);
+    let node = Node::start(dir.path());
+    assert_eq!(parked(&node), 1, "after a restart");
+    assert_eq!(node.base.unwrap().envelope, anchor.envelope);
+}
+
 /// What the install writes is the format of `persist::durable`, byte for byte: the names, `CURRENT`,
 /// `anchor` (the root and the epoch, big-endian), and each SSZ as it came.
 #[test]

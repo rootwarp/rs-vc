@@ -68,13 +68,14 @@
 //! | What | Parts | MiB |
 //! |---|---|---|
 //! | Accepted envelopes and their newPayload calls (`core/park.rs`) | 20 of SSZ, 80 decoded, 80 of JSON, 4 of requests, 10 for the store | 194 |
-//! | Column fetch ([`crate::da::fetch`]) | 16 answers of 16, 128 of gossip, 2 for the block table | 386 |
+//! | Column fetch ([`crate::da::fetch`]) | 16 answers of 16, 96 of gossip, 2 for the block table | 354 |
 //! | Envelope fetch ([`crate::fetch::envelopes`]) | 62 of SSZ, 210 for the one that this fetch or `ImportBatch` decodes, 20 for the queue | 292 |
 //! | Block fetch ([`crate::fetch`]) | 32 of SSZ, 20 for the answer that comes, 20 for one block that is decoded | 72 |
 //! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10 | 200 |
 //! | `Validate` ([`crate::gossip`]) | 4 frames of 12, 96 for their decoded votes, 64 for the decoded blocks and envelopes | 208 |
 //! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block | 168 |
-//! | Sum | | 1,520 |
+//! | Blocks that wait for the payload of the anchor (`core/anchor.rs`) | 20 of SSZ, kept decoded | 40 |
+//! | Sum | | 1,528 |
 //!
 //! A frame is one copy. The decoder of a frame has a second copy while it reads the frame, which is
 //! not in the sum. Nor is a block that gossip accepted and that waits for its import: it has a
@@ -103,7 +104,7 @@ pub use columns::COLUMNS_DIR;
 use crate::compiled_config::check_compiled_config;
 use crate::core::clock::steady;
 use crate::core::publish::{ChainViews, Publisher};
-use crate::core::{queue, ChainCore, Progress, MAX_BLOCK_CHECKS_PER_PEER};
+use crate::core::{queue, ChainCore, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER};
 use crate::da::fetch::{until_payload_due, CommittedBlock};
 use crate::da::source::P2pColumns;
 use crate::engine::client::{
@@ -278,6 +279,7 @@ pub async fn serve<E: Preset>(
     );
 
     let envelopes = EnvelopeMetrics::register(metrics);
+    let waiting = DaMetrics::register(metrics);
 
     let runtime = Handle::current();
     let (core, items) = queue::<E>(CORE_QUEUE);
@@ -305,6 +307,7 @@ pub async fn serve<E: Preset>(
                 let core = core
                     .with_payload_gate(PermitAll)
                     .with_envelope_metrics(envelopes)
+                    .with_da_metrics(waiting)
                     .with_floor(floor)
                     .with_verify_timeout(verify_timeout)
                     .with_engine(payloads)
@@ -663,7 +666,7 @@ mod tests {
     /// The table of the module docs, from the constants.
     #[test]
     fn the_caps_leave_memory_for_the_states() {
-        use crate::core::{MAX_GOSSIP_DECODED_BYTES, MAX_PARKED_BYTES};
+        use crate::core::{MAX_GOSSIP_DECODED_BYTES, MAX_HELD_ANCHOR_BYTES, MAX_PARKED_BYTES};
         use crate::da::fetch::{fetcher_memory, FetchLimits, CHAIN_MEMORY_HIGH};
         use crate::fetch::envelopes::{MAX_REQUESTS, MAX_WAITING_BYTES};
         use crate::fetch::MAX_PENDING_BYTES;
@@ -689,6 +692,8 @@ mod tests {
         /// cl-p2p asks for two blocks at once.
         const BLOCKS: usize = MAX_PENDING_BYTES + (2 + BLOCK_DECODED) * MAX_PAYLOAD_SIZE;
         const ANSWERS: usize = (MAX_ENVELOPE_ANSWERS + MAX_BLOCK_ANSWERS) * MAX_PAYLOAD_SIZE;
+        /// Only the decoded form is kept.
+        const ON_ANCHOR: usize = MAX_HELD_ANCHOR_BYTES * BLOCK_DECODED;
         /// The peers in the block table of the column fetch.
         const PEERS: usize = 256 * 64 * 64;
         // The commitments of the largest blob limit of a network of today.
@@ -698,9 +703,11 @@ mod tests {
             MAX_VALIDATE_STREAMS * MAX_GOSSIP_REQUEST_BYTES * (1 + 2) + MAX_GOSSIP_DECODED_BYTES;
         const IMPORT: usize =
             MAX_IMPORT_STREAMS * (MAX_IMPORT_REQUEST_BYTES + BLOCK_DECODED * MAX_PAYLOAD_SIZE);
-        let all = [PARK, columns, ENVELOPES, BLOCKS, ANSWERS, VALIDATE, IMPORT];
+        let all = [
+            PARK, columns, ENVELOPES, BLOCKS, ANSWERS, VALIDATE, IMPORT, ON_ANCHOR,
+        ];
         let mib = all.map(|bytes| bytes.div_ceil(MIB));
-        assert_eq!(mib, [194, 386, 292, 72, 200, 208, 168]);
+        assert_eq!(mib, [194, 354, 292, 72, 200, 208, 168, 40]);
         assert!(all.iter().sum::<usize>() + 512 * MIB <= CHAIN_MEMORY_HIGH);
     }
 

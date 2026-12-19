@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cl_chain::core::{Head, Outcome, MAX_BLOCK_CHECKS_PER_PEER};
+use cl_chain::core::{
+    ChainCore, DaMetrics, Head, Outcome, DATA_ALERT_SLOTS, MAX_BLOCK_CHECKS_PER_PEER,
+};
 use cl_chain::da::fetch::{
     ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs, ROUND_WAIT,
 };
@@ -26,6 +28,8 @@ use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::{ColumnSource, Fetched, P2pColumns};
 use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::gossip::Dispatch;
+use cl_chain::import::block::PermitAll;
+use cl_chain::import::store::ImportStore;
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier, KzgOutcome, KzgVerifier};
 use cl_chain_columns::ColumnWriter;
 use consensus_types::gloas::{
@@ -35,7 +39,8 @@ use consensus_types::gloas::{
 use consensus_types::primitives::{Address, Bytes32, ColumnIndex, Hash32, Root, Slot, U256};
 use consensus_types::{ForkName, Minimal};
 use el::{
-    block_item, commit_all, full_child, hash, root, sealed, step, Block, El, State, ENGINE_TIMEOUT,
+    block_item, commit_all, full_child, hash, root, sealed, step, Block, El, Item, State,
+    ENGINE_TIMEOUT,
 };
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{PayloadType, PeerId, Verdict as Wire};
@@ -597,10 +602,10 @@ async fn the_core_tells_the_fetch_of_a_block_beside_the_head() {
     until_status(&fetch, root(side), DaStatus::Unavailable).await;
 }
 
-fn metric_text(fetch: &ColumnFetch, core: &cl_chain::core::ChainCore<Minimal>) -> String {
+fn metric_text(fetch: &ColumnFetch, core: ChainCore<Minimal>) -> String {
     let mut registry = Registry::default();
     fetch.register_metrics(&mut registry);
-    core.register_da_metrics(&mut registry);
+    let _core = core.with_da_metrics(DaMetrics::register(&mut registry));
     let mut text = String::new();
     encode(&mut text, &registry).unwrap();
     text
@@ -625,7 +630,7 @@ async fn withheld_column_envelope_never_accepted() {
         }
     );
     assert_eq!(fetch.is_data_available(root), DaStatus::Unavailable);
-    let text = metric_text(&fetch, &core);
+    let text = metric_text(&fetch, core);
     assert!(text.contains("da_jobs_gave_up_total"), "{text}");
     assert!(text.contains("da_envelopes_parked 1"), "{text}");
 }
@@ -748,8 +753,47 @@ fn park_queue_bounded() {
     assert_eq!(core.envelope_park_dropped(), 1);
     assert_eq!(core.parked_envelopes(), 2);
     let mut registry = Registry::default();
-    core.register_da_metrics(&mut registry);
+    let _core = core.with_da_metrics(DaMetrics::register(&mut registry));
     let mut text = String::new();
     encode(&mut text, &registry).unwrap();
     assert!(text.contains("da_envelopes_parked 2"), "{text}");
+}
+
+/// The alert for the columns of the anchor, with the fetch of node mode: none while they are pending, none
+/// after the first round, and one once they did not come for some rounds while a block waits for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withheld_columns_of_the_anchor_are_an_alert_after_some_rounds() {
+    let f = fixture();
+    let (block, post) = blob_block(&f, 0xb4, 1);
+    let child = full_child(&f, &block, &post, 0xb5).0;
+    let anchor = root(&block);
+    let envelope = envelope_of(&block, &post, &f.config);
+    let at = |slot: u64| clock_at(support::slot_start(&f, slot));
+    let late = 2 + DATA_ALERT_SLOTS;
+    let clocks = [2, late, late + DATA_ALERT_SLOTS].map(at);
+    let mut peers = Peers::withhold(anchor, block.message.slot, &["a", "b", "c"]);
+    let (go, hold) = watch::channel(false);
+    peers.hold = Some(hold);
+    let (fetch, _dir) = open_fetch(peers);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = ChainCore::from_anchor(post, block, f.config.clone())
+        .unwrap()
+        .with_import_store(ImportStore::memory_only())
+        .with_payload_gate(PermitAll)
+        .with_column_fetch(fetch.clone())
+        .with_anchor_envelope(envelope);
+    let [first, later, due] = clocks;
+
+    let (_, core) = step(core.with_clock(first), block_item(&child), &verify).await;
+    assert_eq!(core.blocks_on_anchor(), 1);
+    let (_, core) = step(core.with_clock(later), Item::Gossip, &verify).await;
+    assert_eq!(fetch.is_data_available(anchor), DaStatus::Pending);
+    assert_eq!(core.anchor_alerts(), 0, "the columns are pending");
+
+    go.send_replace(true);
+    until_status(&fetch, anchor, DaStatus::Unavailable).await;
+    let (_, core) = step(core, Item::Gossip, &verify).await;
+    assert_eq!(core.anchor_alerts(), 0, "one round is not enough");
+    let (_, core) = step(core.with_clock(due), Item::Gossip, &verify).await;
+    assert_eq!(core.anchor_alerts(), 1);
 }

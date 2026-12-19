@@ -343,7 +343,7 @@
 //! the block import again from the start, in a turn of its own after the other verdicts that landed
 //! and before the queues: after VALID, SYNCING or ACCEPTED it can commit, after INVALID or a
 //! timeout it is IGNORE, never REJECT. A block on a payload that is not verified and has no call
-//! out is IGNORE at once.
+//! out is IGNORE at once. The core keeps a copy of it only if that payload is the one of the anchor.
 //!
 //! An imported envelope makes its block's payload verified (VALID, or SYNCING or ACCEPTED: the
 //! table keeps which). A refused one changes nothing but the record of a verdict the EL gave,
@@ -357,6 +357,38 @@
 //! envelope and block import is IGNORE before any state processing or VerifyBls call, and starts
 //! no newPayload call. The task of a call that started before can still send it, and each later
 //! verdict of a call still out is IGNORE: nothing changes.
+//!
+//! # The anchor payload
+//!
+//! Fork choice starts with no verified payload, as `get_forkchoice_store` says. So a block on the
+//! FULL payload of the anchor does not import before an envelope of the anchor passed the checks of
+//! [Envelope import](#envelope-import), its data and the EL included. A block on the EMPTY node of
+//! the anchor imports at once. The genesis block has no envelope, so nothing of this is for it.
+//!
+//! The envelope comes from the provider of the anchor or from the disk
+//! ([`ChainCore::with_anchor_envelope`]), else by root. The core tells the hook of
+//! [`ChainCore::with_lost_envelopes`] the anchor, and asks for its columns, when a block needs the
+//! payload, and at its start only if the anchor is the head. With a later head the chain went on over
+//! the EMPTY node, and the payload can be one that its builder withheld: no peer has it. The envelope
+//! that the core has is in the park (`core/park.rs`) as one that gossip accepted, but its signature is
+//! not checked yet, and neither finality nor age drops it. If it is refused, the hook is told.
+//!
+//! A block on that payload is IGNORE, and after a valid proposer signature the core keeps it
+//! (`core/anchor.rs`): at most [`MAX_HELD_ANCHOR_BLOCKS`](super::MAX_HELD_ANCHOR_BLOCKS) with
+//! [`MAX_HELD_ANCHOR_BYTES`](super::MAX_HELD_ANCHOR_BYTES), each one once, and
+//! [`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`] of one slot and proposer. It is imported in a turn of its
+//! own right after the payload is verified, with no caller, and again at a later slot if that import
+//! has no verdict. A core that stops starts no such import. The caller of the block does not wait for
+//! this, as a fetch has no time limit. While the newPayload call of the anchor is out, the caller
+//! waits for the verdict, as for each other call.
+//!
+//! The wait ends without the payload when finality moves past the anchor, or if the EL calls the
+//! payload INVALID. An alert is a log line at level `error` and one more in
+//! `da_anchor_payload_alerts_total`, once for each cause: the envelope of the provider is refused, the
+//! payload is INVALID, or a block or an envelope waits for the data, which did not come for
+//! [`DATA_ALERT_SLOTS`](super::DATA_ALERT_SLOTS). A later loss of the data is an alert again. The
+//! blocks stay, but for an INVALID payload. A bad envelope from a peer is a warning, and no verdict of
+//! the EL is neither.
 //!
 //! # Accepted envelopes
 //!
@@ -438,8 +470,10 @@ use super::advance::{
     advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, PeerKey, Source,
     MAX_ADVANCED_STATES,
 };
+use super::anchor::Anchor;
 use super::clock::steady;
 use super::committees::{Committees, For};
+use super::da_metrics::DaMetrics;
 use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart};
 use super::park::{Admit, EnvelopePark, Kept, Wait, MAX_PARKED_BYTES};
@@ -498,6 +532,7 @@ use prometheus_client::registry::Registry;
 use ssz::Encode;
 use state_transition::accessors::{get_current_epoch, get_domain};
 use state_transition::caches::TransitionCaches;
+use state_transition::preset::GENESIS_SLOT;
 use state_transition::{state_root, BackendError, Preset, StfError};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1258,6 +1293,8 @@ pub struct ChainCore<E: Preset> {
     finalized_optimistic: bool,
     /// The slot of the block of [`Self::from_anchor`].
     anchor_slot: Slot,
+    /// That block, and what waits for its payload (see [The anchor payload](#the-anchor-payload)).
+    anchor: Anchor<E>,
     /// Which finalized payload envelopes the disk keeps.
     envelope_window: EnvelopeWindow,
     /// `None` until [`Self::with_publisher`]: no status, no events, and the stamp stays.
@@ -1371,6 +1408,7 @@ impl<E: Preset> ChainCore<E> {
             finalized: store.finalized_checkpoint().clone(),
             finalized_optimistic: true,
             anchor_slot: head.slot,
+            anchor: Anchor::new(head.block_root),
             envelope_window,
             publisher: None,
             store,
@@ -1452,6 +1490,14 @@ impl<E: Preset> ChainCore<E> {
         if let Some(imports) = &mut self.imports {
             imports.set_envelope_metrics(metrics);
         }
+        self
+    }
+
+    /// The same core, whose parked envelopes and alerts of the anchor payload count in `metrics`.
+    #[must_use]
+    pub fn with_da_metrics(mut self, metrics: DaMetrics) -> Self {
+        self.park.set_metric(metrics.parked);
+        self.anchor.set_metric(metrics.anchor_alerts);
         self
     }
 
@@ -1621,11 +1667,33 @@ impl<E: Preset> ChainCore<E> {
     /// [`MAX_PARKED_AGE_SLOTS`](super::MAX_PARKED_AGE_SLOTS), past a cap of the park, or because the
     /// EL refuses that envelope and not the payload. A later gossip copy does not come or is IGNORE.
     /// The block is in fork choice, and its payload is not verified and not known as INVALID. Each
-    /// block is told once.
+    /// block is told once. The anchor is told at the start of the core too, if it is the head and the
+    /// core has no envelope of it, and it can be told again: it is not after finality.
     /// `lost` runs on the core thread, so it must not wait.
     #[must_use]
     pub fn with_lost_envelopes(mut self, lost: impl Fn(Root, Slot) + Send + 'static) -> Self {
         self.lost_hook = Some(Box::new(lost));
+        self
+    }
+
+    /// The same core that has `envelope` for the payload of its anchor, as the provider of the anchor
+    /// gave it or as the disk kept it. Nothing of it is trusted: the core imports it in a turn of its
+    /// own (see [The anchor payload](crate::core::actor#the-anchor-payload)). Nothing if the core does
+    /// not wait for that payload. Call it after the restore of fork choice.
+    #[must_use]
+    pub fn with_anchor_envelope(mut self, envelope: SignedExecutionPayloadEnvelope<E>) -> Self {
+        let root = envelope.message.beacon_block_root;
+        match self.waiting_anchor() {
+            Some(anchor) if anchor == root => {
+                let proposer = self.proposer_of(&envelope);
+                self.park.hold_unverified(envelope, proposer, Wait::Turn);
+            }
+            Some(_) => {
+                let why = format!("the envelope is of block {root}");
+                self.anchor.alert("other block", &why);
+            }
+            None => {}
+        }
         self
     }
 
@@ -1712,7 +1780,7 @@ impl<E: Preset> ChainCore<E> {
     /// it.
     #[cfg(feature = "test-hooks")]
     pub fn plant_unverified_envelope(&mut self, envelope: SignedExecutionPayloadEnvelope<E>) {
-        self.park.plant_unverified(envelope);
+        self.park.hold_unverified(envelope, 0, Wait::Data);
     }
 
     /// The same core whose park drops the oldest envelope once `cap` are held.
@@ -1873,9 +1941,16 @@ impl<E: Preset> ChainCore<E> {
         self.park.len()
     }
 
-    /// Registers `da_envelopes_parked` in `registry`.
-    pub fn register_da_metrics(&self, registry: &mut Registry) {
-        self.park.register(registry);
+    /// How many blocks wait for the payload of the anchor, at most
+    /// [`MAX_HELD_ANCHOR_BLOCKS`](super::MAX_HELD_ANCHOR_BLOCKS).
+    pub fn blocks_on_anchor(&self) -> usize {
+        self.anchor.held()
+    }
+
+    /// How many alerts there were because the payload of the anchor is not verified (see
+    /// [The anchor payload](crate::core::actor#the-anchor-payload)).
+    pub fn anchor_alerts(&self) -> u64 {
+        self.anchor.alerts()
     }
 
     /// The EL's verdicts that the core recorded, and whether the EL contradicted itself.
@@ -1919,6 +1994,13 @@ impl<E: Preset> ChainCore<E> {
         let mut behind = false;
         // `true` after a turn of an accepted envelope: an item of the queues goes before the next.
         let mut item_first = false;
+        // Before a block needs it: the envelope can take some rounds to come. With a later head, the
+        // chain went on without that payload, which can be withheld.
+        let head = self.head.block_root;
+        if let Some(anchor) = self.waiting_anchor().filter(|anchor| *anchor == head) {
+            self.need_payload(anchor);
+            self.report_lost();
+        }
         while open || !self.calls.is_empty() || !self.retry.is_empty() || self.park.has_turn() {
             self.shuffle_ahead(runtime);
             let kept = self.park.next_turn(self.room_for_calls());
@@ -1979,6 +2061,7 @@ impl<E: Preset> ChainCore<E> {
                     answer(reply, turn, Outcome::Ignored("an empty gossip item".into()));
                 }
             }
+            self.settle_anchor(queue.import.is_closed());
             self.report_lost();
             behind = self.is_behind(behind);
         }
@@ -2029,6 +2112,80 @@ impl<E: Preset> ChainCore<E> {
         }
         if let Some((columns, block)) = self.missing_columns(root) {
             columns.needed(block);
+        }
+    }
+
+    /// The anchor, while the core waits for its payload: it is the finalized block, and its payload is
+    /// not verified and not known as INVALID. The genesis block has no envelope.
+    fn waiting_anchor(&self) -> Option<Root> {
+        let root = self.anchor.root();
+        let waits = self.anchor_slot > GENESIS_SLOT
+            && !is_payload_verified(&self.store, root)
+            && self.store.finalized_checkpoint().root == root
+            && !self.is_payload_invalid(root);
+        waits.then_some(root)
+    }
+
+    /// After a turn, what the anchor needs (`core/anchor.rs`). Once its payload is verified, the blocks
+    /// that waited for it are the next to import, but not while the core `stops`: each import can take
+    /// some seconds, and the stop has a deadline.
+    fn settle_anchor(&mut self, stops: bool) {
+        let now = self.wall_slot().unwrap_or(0);
+        self.anchor.take_answers(now);
+        if let Some(root) = self.waiting_anchor() {
+            let waits = self.anchor.held() > 0 || self.park.waits_for_data(&root);
+            let is_missing = waits && self.data_gave_up(root);
+            return self.anchor.note_data(is_missing, now);
+        }
+        let root = self.anchor.root();
+        let is_final = self.store.finalized_checkpoint().root == root;
+        if !is_final || !is_payload_verified(&self.store, root) {
+            return self.anchor.clear();
+        }
+        self.anchor.verified();
+        if !stops {
+            let released = self.anchor.release(now).into_iter();
+            self.retry.extend(released.map(|released| ImportItem {
+                block: released.block,
+                source: released.source,
+                reply: released.reply,
+            }));
+        }
+    }
+
+    /// `true` if the data of block `root` is not available, and the fetch gave up a round of it or there
+    /// is none.
+    fn data_gave_up(&self, root: Root) -> bool {
+        match &self.columns {
+            Some(columns) => columns.is_data_available(root) == DaStatus::Unavailable,
+            None => self.data.is_some() && !self.has_data(root),
+        }
+    }
+
+    /// Tells the operator that `fail` refuses an envelope of the anchor, if `root` is the anchor. An
+    /// alert if the envelope is the one `of_provider`, or if the EL calls the payload of the bid INVALID,
+    /// which holds whoever sent the envelope. Else a warning: a later copy can be good.
+    fn note_refused(&mut self, root: Root, fail: &EnvelopeFail, of_provider: bool) {
+        if root != self.anchor.root() || self.anchor_slot == GENESIS_SLOT {
+            return;
+        }
+        let (cause, why) = match fail {
+            EnvelopeFail::NotThisOne(Outcome::InvalidEnvelope(bad))
+            | EnvelopeFail::Done(Outcome::InvalidEnvelope(bad)) => {
+                let cause = match bad {
+                    BadEnvelope::Signature(_) => "signature",
+                    BadEnvelope::Contents(_) => "contents",
+                    BadEnvelope::Payload(_) => "payload",
+                };
+                (cause, bad.to_string())
+            }
+            EnvelopeFail::NotThisOne(Outcome::EnvelopeNotTaken(why)) => ("not taken", why.clone()),
+            _ => return,
+        };
+        if of_provider || cause == "payload" {
+            self.anchor.alert(cause, &why);
+        } else {
+            tracing::warn!(anchor = %root, cause, %why, "an envelope of the anchor is refused");
         }
     }
 
@@ -2169,12 +2326,17 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
-    /// `true` if the block `block_root` can wait for the verdict of a newPayload call: one is out
-    /// for the payload of its parent, the block does not wait already, and it has a place
-    /// ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`], [`MAX_HELD_BLOCKS`]). A block whose caller stopped
-    /// waiting is IGNORE after the verdict, so it has no place here: the same block can come from
-    /// another caller.
+    /// `true` if the block `block_root` can wait for the payload of its parent. If the parent is the
+    /// anchor and no newPayload call is out for it, [`Anchor::has_place`] says so. Else one is out, the
+    /// block does not wait already, and it has a place ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`],
+    /// [`MAX_HELD_BLOCKS`]). A block whose caller stopped waiting is IGNORE after the verdict, so it has
+    /// no place here: the same block can come from another caller.
     fn can_wait(&self, block_root: Root, block: &SignedBeaconBlock<E>) -> bool {
+        let parent = block.message.parent_root;
+        if !self.calls.contains_key(&parent) {
+            return self.waiting_anchor() == Some(parent)
+                && self.anchor.has_place(block_root, block);
+        }
         let (mut held, mut of_proposer) = (0, 0);
         for (root, item) in self.calls.values().flat_map(|call| &call.held) {
             if item.reply.is_closed() {
@@ -2186,20 +2348,24 @@ impl<E: Preset> ChainCore<E> {
             held += 1;
             of_proposer += usize::from(proposal(&item.block) == proposal(block));
         }
-        self.calls.contains_key(&block.message.parent_root)
-            && of_proposer < MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT
-            && held < MAX_HELD_BLOCKS
+        of_proposer < MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT && held < MAX_HELD_BLOCKS
     }
 
     /// Holds `item`, the block `block_root`, for the verdict of the newPayload call that is out
     /// for the payload it builds on (see [Envelope import](#envelope-import)). Its import found a
     /// place for it ([`Self::can_wait`]) and then its proposer signature valid. Only this thread
-    /// takes places, so that place is still free. `item` is given back if no such call is out.
+    /// takes places, so that place is still free. `item` is given back if no such call is out. Then its
+    /// parent is the anchor, which keeps the block ([`Anchor::hold`]), and its caller does not wait.
     fn hold(&mut self, block_root: Root, item: ImportItem<E>) -> Option<ImportItem<E>> {
         for call in self.calls.values_mut() {
             call.held.retain(|(_, item)| !item.reply.is_closed());
         }
-        let Some(call) = self.calls.get_mut(&item.block.message.parent_root) else {
+        let parent = item.block.message.parent_root;
+        let Some(call) = self.calls.get_mut(&parent) else {
+            if self.waiting_anchor() == Some(parent) {
+                let block = Arc::clone(&item.block);
+                self.anchor.hold(block_root, block, item.source.clone());
+            }
             return Some(item);
         };
         call.held.push((block_root, item));
@@ -2255,9 +2421,12 @@ impl<E: Preset> ChainCore<E> {
             return;
         };
         let applied = self.apply(landed.root, &call, &landed.verdict);
-        if applied.is_ok() {
+        let of_provider =
+            matches!(call.owner, Owner::Core) && !self.park.contains_verified(&landed.root);
+        match &applied {
             // Also the copy that waited for the call of a direct import.
-            self.park.finish(&landed.root);
+            Ok(_) => self.park.finish(&landed.root),
+            Err(fail) => self.note_refused(landed.root, fail, of_provider),
         }
         match call.owner {
             // Applied also if the caller stopped waiting: the verdict is the EL's.
@@ -2860,7 +3029,10 @@ impl<E: Preset> ChainCore<E> {
             Ok(start) => {
                 self.send_new_payload(Arc::from(envelope), start, Owner::Caller(reply), runtime);
             }
-            Err(fail) => answer(reply, turn, fail.outcome()),
+            Err(fail) => {
+                self.note_refused(envelope.message.beacon_block_root, &fail, false);
+                answer(reply, turn, fail.outcome());
+            }
         }
     }
 
@@ -2919,6 +3091,7 @@ impl<E: Preset> ChainCore<E> {
                 self.send_new_payload(kept.envelope, start, Owner::Core, runtime);
             }
             Err(fail) => {
+                self.note_refused(root, &fail, !kept.preverified);
                 if matches!(fail, EnvelopeFail::NoVerdict(_)) {
                     self.park.count_try(&root);
                 }
@@ -2952,6 +3125,7 @@ impl<E: Preset> ChainCore<E> {
             let slot = block.slot;
             if self.is_payload_invalid(root)
                 || self.envelope_retained(root)
+                || (root == self.anchor.root() && self.park.contains(&root))
                 || self.told.insert(root, slot).is_some()
             {
                 continue;
@@ -3799,10 +3973,12 @@ impl<E: Preset> ChainCore<E> {
         self.prune_park();
     }
 
-    /// Drops the parked envelopes that finality or age has passed.
+    /// Drops the parked envelopes that finality or age has passed, but for that of the anchor while the
+    /// core waits for it.
     fn prune_park(&mut self) {
         let finalized = E::start_slot_at_epoch(self.store.finalized_checkpoint().epoch);
-        self.park.expire(finalized, get_current_slot(&self.store));
+        let current = get_current_slot(&self.store);
+        self.park.expire(finalized, current, self.waiting_anchor());
         self.told.retain(|_, slot| *slot > finalized);
     }
 
@@ -4248,7 +4424,7 @@ impl<E: Preset> ForkchoiceView for View<'_, E> {
 
 /// The slot and the proposer index of `block`: what its place is counted for while it waits for a
 /// newPayload call ([`MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT`]).
-fn proposal<E: Preset>(block: &SignedBeaconBlock<E>) -> (Slot, ValidatorIndex) {
+pub(super) fn proposal<E: Preset>(block: &SignedBeaconBlock<E>) -> (Slot, ValidatorIndex) {
     (block.message.slot, block.message.proposer_index)
 }
 

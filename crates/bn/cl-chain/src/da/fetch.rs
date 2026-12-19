@@ -136,7 +136,7 @@
 //! |---|---|
 //! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut. |
 //! | Those answers at once | [`FetchLimits::max_jobs`] (12), so 192 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
-//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (128 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
+//! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (96 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
 //! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
 //!
@@ -258,7 +258,7 @@ pub const CHAIN_MEMORY_MAX: usize = 3 << 30;
 pub const MAX_ANSWER_BYTES: usize = 16 << 20;
 
 /// Gossip column SSZ the fetcher retains at once: queued, waiting for a block, and writing.
-pub const RETAINED_COLUMN_BYTES: usize = 128 << 20;
+pub const RETAINED_COLUMN_BYTES: usize = 96 << 20;
 
 /// Gossip column writes in flight. The rest wait in the channel (256), which is what
 /// pushes back on [`ColumnFetch::gossip`].

@@ -1,13 +1,15 @@
 //! The chain core: the single writer of cl-chain's chain state and fork choice ([`actor`]), its
 //! pre-states ([`snapshot`]), its walks over empty slots ([`advance`]), the blocks it refused
-//! (`seen`), the share of each peer in its block queue (`shares`), its wall clock (`clock`), the hooks
+//! (`seen`), the blocks that wait for the payload of its anchor (`anchor`), the share of each peer in its block queue (`shares`), its wall clock (`clock`), the hooks
 //! of its envelope import (`envelope`), its gossip items (`gossip`), and what it tells the other
 //! services ([`publish`]).
 
 pub mod actor;
 pub mod advance;
+mod anchor;
 pub(crate) mod clock;
 mod committees;
+mod da_metrics;
 mod envelope;
 mod gossip;
 mod park;
@@ -29,6 +31,8 @@ pub use advance::{
     MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT,
     MAX_ADVANCE_EPOCHS_PER_SLOT, MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT,
 };
+pub use anchor::{DATA_ALERT_SLOTS, MAX_HELD_ANCHOR_BLOCKS, MAX_HELD_ANCHOR_BYTES};
+pub use da_metrics::DaMetrics;
 pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
 pub use park::{
     MAX_IMPORT_TRIES, MAX_PARKED_AGE_SLOTS, MAX_PARKED_BYTES, MAX_PARKED_BYTES_PER_PROPOSER,

@@ -7,14 +7,16 @@
 //! its place, and its share of the caps, while its try and its newPayload call are out. It leaves
 //! with a verdict ([`EnvelopePark::finish`]).
 //!
-//! An unverified envelope is not held. One block root takes one place. The caps of one proposer drop
+//! An unverified envelope is not held, but for the one that came with the anchor
+//! ([`EnvelopePark::hold_unverified`]): the core checks its signature in its turn. One block root takes one place. The caps of one proposer drop
 //! the new envelope: a peer cannot push out another proposer's envelope by filling its own share. At
 //! a global cap an envelope that waits makes room: first the oldest one that is not on the chain of
 //! the head, or whose payload that chain skipped. Only an envelope on that chain pushes out another
 //! one that is on it. If there is no
 //! room then, the new one is dropped. An envelope at or before the finalized slot, or
 //! older than [`MAX_PARKED_AGE_SLOTS`], is dropped. Each drop but the one at finality goes to
-//! [`EnvelopePark::take_lost`]. The core drops what still waits when it stops; it does not stay
+//! [`EnvelopePark::take_lost`]. Finality and age do not drop the envelope of the anchor while the core
+//! waits for it: finality starts at the anchor. The core drops what still waits when it stops; it does not stay
 //! up to wait.
 //!
 //! # Memory
@@ -48,7 +50,6 @@ use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Hash32, Root, Slot, ValidatorIndex};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::gauge::Gauge;
-use prometheus_client::registry::Registry;
 use ssz::{Decode, Encode};
 use state_transition::Preset;
 use std::collections::VecDeque;
@@ -183,14 +184,10 @@ impl EnvelopePark {
         }
     }
 
-    /// Registers `da_envelopes_parked` in `registry`.
-    pub(super) fn register(&self, registry: &mut Registry) {
-        registry.register(
-            "da_envelopes_parked",
-            "Execution payload envelopes parked until the data of the block, the end of a \
-             newPayload call, the next slot start or their turn",
-            self.parked.clone(),
-        );
+    /// Counts the envelopes that wait in `parked`.
+    pub(super) fn set_metric(&mut self, parked: ParkedGauge) {
+        self.parked = parked;
+        self.sync_parked();
     }
 
     /// The global count cap. At this many, the oldest envelope is dropped.
@@ -211,6 +208,18 @@ impl EnvelopePark {
         self.held
             .iter()
             .any(|held| held.preverified && held.root == *root)
+    }
+
+    /// `true` if an envelope of `root` is held, verified or not.
+    pub(super) fn contains(&self, root: &Root) -> bool {
+        self.held.iter().any(|held| held.root == *root)
+    }
+
+    /// `true` if an envelope of `root` waits for the data of its block.
+    pub(super) fn waits_for_data(&self, root: &Root) -> bool {
+        self.held
+            .iter()
+            .any(|held| held.root == *root && held.wait == Wait::Data && !held.out)
     }
 
     /// `true` if `bytes` of `proposer` fit. A root that is already held needs no room.
@@ -443,13 +452,18 @@ impl EnvelopePark {
     }
 
     /// Drops an envelope that waits at or before `finalized_slot`, or more than
-    /// [`MAX_PARKED_AGE_SLOTS`] before `current_slot`.
-    pub(super) fn expire(&mut self, finalized_slot: Slot, current_slot: Slot) {
+    /// [`MAX_PARKED_AGE_SLOTS`] before `current_slot`, but not the one of block `anchor`.
+    pub(super) fn expire(
+        &mut self,
+        finalized_slot: Slot,
+        current_slot: Slot,
+        anchor: Option<Root>,
+    ) {
         let (bytes, lost) = (&mut self.bytes, &mut self.lost);
         self.held.retain(|held| {
             let live = held.slot > finalized_slot;
-            let keep =
-                held.out || live && current_slot.saturating_sub(held.slot) <= MAX_PARKED_AGE_SLOTS;
+            let young = current_slot.saturating_sub(held.slot) <= MAX_PARKED_AGE_SLOTS;
+            let keep = held.out || Some(held.root) == anchor || live && young;
             if !keep {
                 *bytes = bytes.saturating_sub(held.ssz.len());
                 if live {
@@ -461,18 +475,19 @@ impl EnvelopePark {
         self.sync_parked();
     }
 
-    /// Holds `envelope` with no signature check. A test plants the copy a verified envelope must
-    /// replace.
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub(super) fn plant_unverified<E: Preset>(
+    /// Holds `envelope` of `proposer`, whose signature nobody checked, until `wait`. No cap refuses it:
+    /// it is the one of the anchor, and the park is empty when a core starts.
+    pub(super) fn hold_unverified<E: Preset>(
         &mut self,
         envelope: SignedExecutionPayloadEnvelope<E>,
+        proposer: ValidatorIndex,
+        wait: Wait,
     ) {
         let kept = Kept {
             envelope: Arc::new(envelope),
             preverified: false,
         };
-        let held = Held::new(&kept, 0, Wait::Data);
+        let held = Held::new(&kept, proposer, wait);
         self.bytes = self.bytes.saturating_add(held.ssz.len());
         self.held.push_back(held);
         self.sync_parked();
@@ -655,7 +670,7 @@ mod tests {
         assert_eq!(put(&mut park, signed(1, 1), 1), Admit::Take);
         assert!(park.take::<Minimal>(&root).is_some());
         assert_eq!(put(&mut park, signed(2, 1), 2), Admit::Full);
-        park.expire(9, 100);
+        park.expire(9, 100, None);
         assert!(park.contains_verified(&root));
         assert_eq!(park.take_lost(), Vec::<Root>::new());
         park.put_back(&root, Wait::Data);
@@ -701,7 +716,7 @@ mod tests {
         let admit = park.insert(&unverified, 7, Wait::Data, |_| true);
         assert_eq!(admit, Admit::Full);
         assert_eq!(park.len(), 0);
-        park.plant_unverified((*signed(1, 1)).clone());
+        park.hold_unverified((*signed(1, 1)).clone(), 7, Wait::Data);
         assert!(!park.contains_verified(&Root::repeat_byte(1)));
         let verified = signed(1, 8);
         assert_eq!(put(&mut park, Arc::clone(&verified), 7), Admit::Take);
@@ -746,12 +761,12 @@ mod tests {
         let mut park = EnvelopePark::new();
         assert_eq!(put(&mut park, signed_at(1, 1, 10), 1), Admit::Take);
         assert_eq!(put(&mut park, signed_at(2, 1, 40), 2), Admit::Take);
-        park.expire(0, 40);
+        park.expire(0, 40, None);
         assert_eq!(park.len(), 2, "both are inside the age and after finality");
-        park.expire(0, 10 + MAX_PARKED_AGE_SLOTS + 1);
+        park.expire(0, 10 + MAX_PARKED_AGE_SLOTS + 1, None);
         assert_eq!(park.len(), 1, "the old envelope leaves");
         assert_eq!(park.take_lost(), vec![Root::repeat_byte(1)]);
-        park.expire(40, 10 + MAX_PARKED_AGE_SLOTS + 1);
+        park.expire(40, 10 + MAX_PARKED_AGE_SLOTS + 1, None);
         assert_eq!(park.len(), 0, "finality drops the rest");
         assert_eq!(park.bytes(), 0);
         assert_eq!(
@@ -759,5 +774,18 @@ mod tests {
             Vec::<Root>::new(),
             "a final block needs no envelope"
         );
+    }
+
+    /// Finality starts at the anchor, and a checkpoint is older than the age of the park.
+    #[test]
+    fn the_envelope_of_the_anchor_outlives_finality_and_age() {
+        let mut park = EnvelopePark::new();
+        park.hold_unverified((*signed_at(1, 1, 10)).clone(), 1, Wait::Data);
+        let anchor = Root::repeat_byte(1);
+        park.expire(10, 10 + MAX_PARKED_AGE_SLOTS + 1, Some(anchor));
+        assert!(park.contains(&anchor) && !park.contains_verified(&anchor));
+        park.expire(10, 10, None);
+        assert_eq!((park.len(), park.bytes()), (0, 0));
+        assert_eq!(park.take_lost(), Vec::<Root>::new());
     }
 }

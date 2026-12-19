@@ -13,7 +13,7 @@
 //!
 //! Both hellos, the start with the block, and then the chunks. The answer can come at any time: an early
 //! one ends the sending. It must carry the fence of the start, and its status must have the anchor.
-//! anchor-fetch gets no payload envelope, so the start has none (#1513).
+//! anchor-fetch gets no payload envelope, so the start has none: cl-chain asks for it by root.
 //!
 //! # When the anchor goes again
 //!

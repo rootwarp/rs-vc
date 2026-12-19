@@ -8,9 +8,10 @@
 //! 3. **The state.** It must be of this network (genesis, and each field of `fork`) and at the slot of
 //!    the block. An older state is refused, and so is one that was advanced through empty slots (see
 //!    below).
-//! 4. **The payload envelope**, if there is one. It must be of the block and at its slot. It is kept with the anchor
-//!    and it is not applied: fork choice starts with no verified payload, as `get_forkchoice_store`
-//!    says (#1513 does the rest).
+//! 4. **The payload envelope**, if there is one. It must be of the block and at its slot. It is kept with the anchor.
+//!    The install does not apply it: fork choice starts with no verified payload, as
+//!    `get_forkchoice_store` says. The core that starts checks and imports it, also after a restart
+//!    ([`ChainCore::with_anchor_envelope`]). With none, the core asks for it by root.
 //! 5. **The core** ([`ChainCore::from_anchor`]), which computes the root of the state again. It must be
 //!    `block.state_root`.
 //! 6. **The checkpoint** (`check_checkpoint`), on a copy of the state that is then dropped.
@@ -285,6 +286,7 @@ impl<E: Preset> Installer<E> {
             .with_restore_progress(progress);
         let store = ImportStore::new(Arc::clone(&parts.env), files, schedule)?;
         let core = arm_core(core, store, &parts.env, Arc::clone(&parts.disk_budget))?;
+        let core = with_payload(core, base.envelope.as_deref());
         let (head, stats) = (core.head(), core.restore_stats());
         let (finalized, epoch) = finalized_state(core.fork_choice(), state);
         start(core).map_err(|e| failed(format!("the core did not start: {e}")))?;
@@ -667,6 +669,8 @@ impl<E: Preset> Installer<E> {
             Arc::clone(&self.parts.disk_budget),
         )
         .map_err(|e| unavailable(&e))?;
+        let payload = anchor.payload_envelope.as_ref();
+        let armed = with_payload(armed, payload.map(|e| e.ssz.as_slice()));
         start(armed).map_err(|e| unavailable(&format!("the core did not start: {e}")))?;
         *chain = Chain::Anchored(root);
         self.parts
@@ -765,6 +769,24 @@ fn check_payload<E: Preset>(wire: &Envelope, root: Root, slot: Slot) -> Result<(
         return Err(BootstrapError::OtherPayload { got, anchor: root });
     }
     same_slot(what, envelope.message.payload.slot_number, wire)
+}
+
+/// `core` with the payload envelope `ssz` of its anchor, if there is one. [`check_payload`] decoded it
+/// before it went to the disk. If it does not decode now, the core asks for another one.
+fn with_payload<E: Preset>(core: ChainCore<E>, ssz: Option<&[u8]>) -> ChainCore<E> {
+    let Some(ssz) = ssz else {
+        return core;
+    };
+    match SignedExecutionPayloadEnvelope::from_ssz_bytes(ssz) {
+        Ok(envelope) => core.with_anchor_envelope(envelope),
+        Err(error) => {
+            tracing::error!(
+                ?error,
+                "the kept payload envelope of the anchor does not decode"
+            );
+            core
+        }
+    }
 }
 
 /// The status of a chain that has only the anchor `block`: it is the head and it is finalized. It is
