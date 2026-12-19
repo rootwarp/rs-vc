@@ -19,6 +19,8 @@ test = false
 
 [dependencies]
 ethswarm-proto = { workspace = true }
+# The Engine API method names (engine_api::methods) only.
+engine-api = { workspace = true }
 ipc = { workspace = true }
 # The binary: the config from /etc/ethswarm/cl-engine.toml (read only if root owns it and its
 # path), the socket, /metrics, JSON logs through the bounded stderr writer, sd_notify and the

@@ -18,7 +18,7 @@ pub mod methods;
 pub mod new_payload;
 pub mod payload;
 
-pub use encoding::{Data, DataRef, FixedData, Quantity, Quantity256};
+pub use encoding::{BoundedData, Data, DataRef, FixedData, Quantity, Quantity256};
 pub use methods::{engine_methods, EngineMethods};
 pub use new_payload::{
     get_execution_requests_list, kzg_commitment_to_versioned_hash, new_payload_v5_params,
@@ -26,5 +26,5 @@ pub use new_payload::{
 };
 pub use payload::{
     payload_v4_ref, ExecutionPayloadV4, PayloadStatusV1, TransactionsRef, ValidationStatus,
-    WithdrawalV1,
+    WithdrawalV1, MAX_EXTRA_DATA_BYTES,
 };

@@ -501,7 +501,7 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "fork-choice",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "fork-choice", "Gloas fork choice"),
     ),
-    // Ordered Engine API transport. Edges to ethswarm-proto, ipc, and svc-runtime.
+    // Ordered Engine API transport. Edges to engine-api, ethswarm-proto, ipc, and svc-runtime.
     (
         "cl-engine",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-engine", "Engine API transport"),

@@ -79,6 +79,45 @@ fn data_is_two_digits_per_byte() {
     assert_eq!(decodes::<FixedData<2>>("0xde"), None);
     assert_eq!(decodes::<FixedData<2>>("0xdeadbe"), None);
     assert_eq!(decodes::<FixedData<0>>("0x"), Some(FixedData([])));
+    for bad in ["dead", "0xdea", "0xzzzz", "0x0x12", "0XDEAD"] {
+        assert_eq!(decodes::<FixedData<2>>(bad), None, "{bad:?}");
+    }
+}
+
+fn error<T: DeserializeOwned + std::fmt::Debug>(s: &str) -> String {
+    serde_json::from_value::<T>(Value::from(s)).unwrap_err().to_string()
+}
+
+/// The digits are not hex, so an error about the length shows that the length is checked first.
+#[test]
+fn data_length_is_checked_before_the_digits() {
+    for len in [0, 63, 65, 66, 100_000] {
+        let err = error::<FixedData<32>>(&format!("0x{}", "z".repeat(len)));
+        assert_eq!(err, format!("DATA of {len} hex digits, want 64"));
+    }
+    assert_eq!(error::<FixedData<32>>(&format!("0x{}", "z".repeat(64))), "not a hex digit");
+
+    for len in [65, 66, 100_000] {
+        let err = error::<BoundedData<32>>(&format!("0x{}", "z".repeat(len)));
+        assert_eq!(err, format!("DATA of {len} hex digits, want at most 64"));
+    }
+    assert_eq!(error::<BoundedData<32>>(&format!("0x{}", "z".repeat(64))), "not a hex digit");
+}
+
+#[test]
+fn bounded_data_takes_at_most_max_bytes() {
+    for len in [0, 1, 31, 32] {
+        let data = BoundedData::<32>::new(vec![0xab; len]).unwrap();
+        assert_eq!(data.as_bytes(), vec![0xab; len]);
+        let json = format!("0x{}", "ab".repeat(len));
+        assert_eq!(serde_json::to_value(&data).unwrap(), json);
+        assert_eq!(decodes(&json), Some(data));
+    }
+    assert_eq!(BoundedData::<32>::new(vec![0xab; 33]), None);
+    assert_eq!(decodes::<BoundedData<32>>(&format!("0x{}", "ab".repeat(33))), None);
+    for bad in ["", "00", "0x0", "0xzz", "0X00", "0x0x12"] {
+        assert_eq!(decodes::<BoundedData<32>>(bad), None, "{bad:?}");
+    }
 }
 
 #[test]

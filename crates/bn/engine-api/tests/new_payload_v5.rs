@@ -94,7 +94,7 @@ fn payload_fields_carried_over() {
         gas_limit: Quantity(30_000_000),
         gas_used: Quantity(0),
         timestamp: Quantity(0x6553_f100),
-        extra_data: Data(b"ethswarm".to_vec()),
+        extra_data: BoundedData::new(b"ethswarm".to_vec()).unwrap(),
         base_fee_per_gas: Quantity256(U256::from(7u64)),
         block_hash: FixedData([0x77; 32]),
         transactions: vec![Data(vec![0x02, 0xf8, 0x6c]), Data(vec![0x03, 0x00])],

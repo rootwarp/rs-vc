@@ -1226,6 +1226,7 @@ dependencies = [
  "cl-engine",
  "cl-node",
  "data-encoding",
+ "engine-api",
  "ethswarm-proto",
  "hmac 0.13.0",
  "http",

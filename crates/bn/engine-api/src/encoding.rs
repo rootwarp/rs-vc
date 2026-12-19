@@ -25,6 +25,11 @@ pub struct DataRef<'a>(pub &'a [u8]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FixedData<const N: usize>(pub [u8; N]);
 
+/// `DATA` of at most `MAX` bytes. [`BoundedData::new`] and decoding are the only ways to make one,
+/// and both refuse more bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BoundedData<const MAX: usize>(Vec<u8>);
+
 /// `QUANTITY`, 64 bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Quantity(pub u64);
@@ -45,9 +50,26 @@ impl From<Address> for FixedData<20> {
     }
 }
 
+impl<const MAX: usize> BoundedData<MAX> {
+    /// `None` if `bytes` is longer than `MAX`.
+    pub fn new(bytes: Vec<u8>) -> Option<Self> {
+        (bytes.len() <= MAX).then_some(Self(bytes))
+    }
+
+    /// The bytes, at most `MAX`.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// What follows the mandatory `0x` prefix.
+fn strip_prefix(s: &str) -> Result<&str, &'static str> {
+    s.strip_prefix("0x").ok_or("missing the 0x prefix")
+}
+
 /// The hex digits after the mandatory `0x` prefix, all of them hex.
 fn digits(s: &str) -> Result<&str, &'static str> {
-    let digits = s.strip_prefix("0x").ok_or("missing the 0x prefix")?;
+    let digits = strip_prefix(s)?;
     if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("not a hex digit");
     }
@@ -126,19 +148,44 @@ impl<'de> Deserialize<'de> for Data {
     }
 }
 
+impl<const MAX: usize> Serialize for BoundedData<MAX> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        DataRef(&self.0).serialize(s)
+    }
+}
+
+/// Checks the length before it reads the digits.
+impl<'de, const MAX: usize> Deserialize<'de> for BoundedData<MAX> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = string(d)?;
+        let len = strip_prefix(&s).map_err(Error::custom)?.len();
+        if len > 2 * MAX {
+            return Err(Error::custom(format_args!(
+                "DATA of {len} hex digits, want at most {}",
+                2 * MAX
+            )));
+        }
+        decode_data(&s).map(Self).map_err(Error::custom)
+    }
+}
+
 impl<const N: usize> Serialize for FixedData<N> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&hex::encode_prefixed(self.0))
     }
 }
 
+/// Checks the length before it reads the digits.
 impl<'de, const N: usize> Deserialize<'de> for FixedData<N> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let bytes = decode_data(&string(d)?).map_err(Error::custom)?;
-        let len = bytes.len();
-        let bytes = bytes
-            .try_into()
-            .map_err(|_| Error::custom(format_args!("DATA of {len} bytes, want {N}")))?;
+        let s = string(d)?;
+        let len = strip_prefix(&s).map_err(Error::custom)?.len();
+        if len != 2 * N {
+            return Err(Error::custom(format_args!("DATA of {len} hex digits, want {}", 2 * N)));
+        }
+        let digits = digits(&s).map_err(Error::custom)?;
+        let mut bytes = [0; N];
+        hex::decode_to_slice(digits, &mut bytes).map_err(|_| Error::custom("not a hex digit"))?;
         Ok(Self(bytes))
     }
 }

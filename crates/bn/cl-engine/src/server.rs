@@ -43,6 +43,10 @@ use crate::client::{
     NEW_PAYLOAD_TIMEOUT, NEW_PAYLOAD_V5_TIMEOUT,
 };
 use crate::queue::{self, Gate, GateAsk, GatePrompt, Queue, GATE_REPLY_TIMEOUT};
+use engine_api::methods::{
+    FORKCHOICE_UPDATED_V3, FORKCHOICE_UPDATED_V4, GET_BLOBS_V2, GET_BLOBS_V3, GET_BLOBS_V4,
+    GET_PAYLOAD_V5, GET_PAYLOAD_V6, NEW_PAYLOAD_V4, NEW_PAYLOAD_V5,
+};
 use ethswarm_proto::common::ErrorCode;
 use ethswarm_proto::engine as pb;
 use ipc::acl::{AclLayer, MethodAcl};
@@ -1075,18 +1079,18 @@ fn timeout_of(override_ms: u32, spec: Duration, ceiling: Duration) -> Duration {
 /// The execution-apis timeout of `method`, one of the methods this server routes.
 fn spec_timeout(method: &str) -> Duration {
     match method {
-        "engine_newPayloadV5" => NEW_PAYLOAD_V5_TIMEOUT,
-        "engine_newPayloadV4" => NEW_PAYLOAD_TIMEOUT,
-        "engine_forkchoiceUpdatedV4" | "engine_forkchoiceUpdatedV3" => FORKCHOICE_UPDATED_TIMEOUT,
-        "engine_getPayloadV6" | "engine_getPayloadV5" => GET_PAYLOAD_TIMEOUT,
+        NEW_PAYLOAD_V5 => NEW_PAYLOAD_V5_TIMEOUT,
+        NEW_PAYLOAD_V4 => NEW_PAYLOAD_TIMEOUT,
+        FORKCHOICE_UPDATED_V4 | FORKCHOICE_UPDATED_V3 => FORKCHOICE_UPDATED_TIMEOUT,
+        GET_PAYLOAD_V6 | GET_PAYLOAD_V5 => GET_PAYLOAD_TIMEOUT,
         _ => GET_BLOBS_TIMEOUT,
     }
 }
 
 fn new_payload_method(version: i32) -> Result<&'static str, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok("engine_newPayloadV5"),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok("engine_newPayloadV4"),
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(NEW_PAYLOAD_V5),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(NEW_PAYLOAD_V4),
         Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
             Err(contract("newPayload version is unspecified"))
         }
@@ -1095,8 +1099,8 @@ fn new_payload_method(version: i32) -> Result<&'static str, Status> {
 
 fn forkchoice_method(version: i32) -> Result<&'static str, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok("engine_forkchoiceUpdatedV4"),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok("engine_forkchoiceUpdatedV3"),
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(FORKCHOICE_UPDATED_V4),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(FORKCHOICE_UPDATED_V3),
         Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
             Err(contract("forkchoiceUpdated version is unspecified"))
         }
@@ -1105,8 +1109,8 @@ fn forkchoice_method(version: i32) -> Result<&'static str, Status> {
 
 fn get_payload_method(version: i32) -> Result<&'static str, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok("engine_getPayloadV6"),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok("engine_getPayloadV5"),
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(GET_PAYLOAD_V6),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(GET_PAYLOAD_V5),
         Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
             Err(contract("getPayload version is unspecified"))
         }
@@ -1138,7 +1142,7 @@ fn get_blobs_params(method: &str, req: &pb::GetBlobsRequest) -> Result<Value, St
         return Err(contract("getBlobs versioned hash is not 32 bytes"));
     }
     let hashes: Vec<String> = req.versioned_hashes.iter().map(|h| hex_id(h)).collect();
-    if method == "engine_getBlobsV4" {
+    if method == GET_BLOBS_V4 {
         if req.indices_bitarray.len() != INDICES_BITARRAY_BYTES {
             return Err(contract("getBlobsV4 indices_bitarray is not 16 bytes"));
         }
@@ -1152,9 +1156,9 @@ fn get_blobs_params(method: &str, req: &pb::GetBlobsRequest) -> Result<Value, St
 
 fn get_blobs_method(version: i32, partial: bool) -> Result<&'static str, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok("engine_getBlobsV4"),
-        Ok(pb::EngineMethodVersion::FuluOsaka) if partial => Ok("engine_getBlobsV3"),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok("engine_getBlobsV2"),
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(GET_BLOBS_V4),
+        Ok(pb::EngineMethodVersion::FuluOsaka) if partial => Ok(GET_BLOBS_V3),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(GET_BLOBS_V2),
         Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
             Err(contract("getBlobs version is unspecified"))
         }
@@ -1212,7 +1216,7 @@ fn forkchoice_params(method: &str, req: &pb::ForkchoiceUpdatedRequest) -> Result
         _ => Value::Null,
     };
     let custody = &req.custody_columns;
-    match (method == "engine_forkchoiceUpdatedV4", custody.len()) {
+    match (method == FORKCHOICE_UPDATED_V4, custody.len()) {
         (true, 0) => Ok(serde_json::json!([state, attributes, Value::Null])),
         (true, CUSTODY_COLUMNS_BYTES) => {
             Ok(serde_json::json!([state, attributes, hex_id(custody)]))
@@ -1310,19 +1314,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn data_or_null(value: Option<&Value>, len: usize) -> Option<Vec<u8>> {
     match value {
         None | Some(Value::Null) => Some(Vec::new()),
-        Some(value) => value
-            .as_str()
-            .and_then(decode_hex)
-            .filter(|bytes| bytes.len() == len),
+        Some(value) => value.as_str().and_then(|text| decode_hex(text, len)),
     }
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
+/// The `len` bytes of `0x`-hex `text`. The length is checked before a digit is read.
+fn decode_hex(text: &str, len: usize) -> Option<Vec<u8>> {
     let text = text.strip_prefix("0x")?;
-    if text.len() % 2 != 0 {
+    if text.len() != 2 * len {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut out = Vec::with_capacity(len);
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
@@ -1652,21 +1654,40 @@ mod tests {
 
     #[test]
     fn versions_name_the_method_the_caller_asked_for() {
-        assert_eq!(
-            new_payload_method(pb::EngineMethodVersion::GloasAmsterdam as i32).unwrap(),
-            "engine_newPayloadV5"
-        );
-        assert_eq!(
-            new_payload_method(pb::EngineMethodVersion::FuluOsaka as i32).unwrap(),
-            "engine_newPayloadV4"
-        );
-        assert!(new_payload_method(pb::EngineMethodVersion::Unspecified as i32).is_err());
-        assert_eq!(
-            forkchoice_method(pb::EngineMethodVersion::GloasAmsterdam as i32).unwrap(),
-            "engine_forkchoiceUpdatedV4"
-        );
+        let fulu = pb::EngineMethodVersion::FuluOsaka as i32;
+        let gloas = pb::EngineMethodVersion::GloasAmsterdam as i32;
+        for (method, want) in [
+            (new_payload_method(fulu), "engine_newPayloadV4"),
+            (new_payload_method(gloas), "engine_newPayloadV5"),
+            (forkchoice_method(fulu), "engine_forkchoiceUpdatedV3"),
+            (forkchoice_method(gloas), "engine_forkchoiceUpdatedV4"),
+            (get_payload_method(fulu), "engine_getPayloadV5"),
+            (get_payload_method(gloas), "engine_getPayloadV6"),
+            (get_blobs_method(fulu, false), "engine_getBlobsV2"),
+            (get_blobs_method(fulu, true), "engine_getBlobsV3"),
+            (get_blobs_method(gloas, false), "engine_getBlobsV4"),
+            (get_blobs_method(gloas, true), "engine_getBlobsV4"),
+        ] {
+            assert_eq!(method.unwrap(), want);
+        }
+        let unspecified = pb::EngineMethodVersion::Unspecified as i32;
+        assert!(new_payload_method(unspecified).is_err());
         assert!(require_json(pb::PayloadEncoding::Ssz as i32).is_err());
         assert!(require_json(pb::PayloadEncoding::Json as i32).is_ok());
+    }
+
+    /// `payloadId` is `DATA|null`, 8 bytes (paris.md).
+    #[test]
+    fn a_payload_id_has_8_bytes_or_is_null() {
+        let read = |id: &Value| data_or_null(Some(id), PAYLOAD_ID_BYTES);
+        let id = serde_json::json!("0x00000000021af5Bc");
+        assert_eq!(read(&id), Some(vec![0, 0, 0, 0, 0x02, 0x1a, 0xf5, 0xbc]));
+        assert_eq!(read(&Value::Null), Some(Vec::new()));
+        assert_eq!(data_or_null(None, PAYLOAD_ID_BYTES), Some(Vec::new()));
+        for digits in [0, 14, 15, 17, 18, 100_000] {
+            let id = serde_json::json!(format!("0x{}", "1".repeat(digits)));
+            assert_eq!(read(&id), None, "{digits}");
+        }
     }
 
     #[test]

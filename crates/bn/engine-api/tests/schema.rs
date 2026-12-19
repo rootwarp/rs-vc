@@ -7,6 +7,7 @@ use common::*;
 use consensus_types::ForkName;
 use engine_api::*;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 fn params() -> NewPayloadV5Params {
     new_payload_v5_params(&envelope(all_requests()), &bid(vec![[0x01; 48], [0x02; 48]]))
@@ -18,6 +19,32 @@ fn fixture_is_the_pinned_method() {
     assert_eq!(pinned.pin(), "ethereum/execution-apis fd2ba6a6139406d13cf28bb97d88008b2f597db3");
     assert_eq!(pinned.method()["name"], methods::NEW_PAYLOAD_V5);
     assert_eq!(pinned.method()["name"], engine_methods(ForkName::Gloas).new_payload);
+}
+
+/// An edit of the fixture must follow `tests/fixtures/README.md`, which gives its source.
+#[test]
+fn fixture_has_the_recorded_digest() {
+    let fixture = include_bytes!("fixtures/engine_newPayloadV5.json");
+    let digest = format!("{:x}", Sha256::digest(fixture));
+    assert_eq!(digest, "e526cd25bd30b47f3407299615b830f7f9f15585c519c70dc568b81062370fd0");
+    assert!(include_str!("fixtures/README.md").contains(&digest));
+}
+
+/// `extraData` has 0 to 32 bytes (`amsterdam.md`): the decoder and the pinned schema agree.
+#[test]
+fn extra_data_bound_is_the_one_of_the_schema() {
+    let pinned = Pinned::load();
+    let good = serde_json::to_value(params()).unwrap();
+    for (len, ok) in [(0, true), (32, true), (33, false)] {
+        let mut v = good.clone();
+        v[0]["extraData"] = json!(format!("0x{}", "ab".repeat(len)));
+        assert_eq!(pinned.check_params(&v).is_ok(), ok, "{len}");
+        let decoded = serde_json::from_value::<NewPayloadV5Params>(v.clone());
+        assert_eq!(decoded.is_ok(), ok, "{len}");
+        if let Ok(decoded) = decoded {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), v);
+        }
+    }
 }
 
 #[test]

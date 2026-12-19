@@ -1,7 +1,7 @@
 //! `ExecutionPayloadV4` (`amsterdam.md`), `WithdrawalV1` (`shanghai.md`) and `PayloadStatusV1`
 //! (`paris.md`), with their JSON field names.
 
-use crate::encoding::{Data, DataRef, FixedData, Quantity, Quantity256};
+use crate::encoding::{BoundedData, Data, DataRef, FixedData, Quantity, Quantity256};
 use consensus_types::gloas::{ExecutionPayload, Transaction, Withdrawal};
 use consensus_types::EthSpec;
 use serde::{Deserialize, Serialize, Serializer};
@@ -9,6 +9,8 @@ use typenum::Unsigned;
 
 /// `BYTES_PER_LOGS_BLOOM`: `logsBloom` is `DATA`, 256 bytes.
 pub const BYTES_PER_LOGS_BLOOM: usize = 256;
+/// `MAX_EXTRA_DATA_BYTES`: `extraData` is `DATA`, 0 to 32 bytes.
+pub const MAX_EXTRA_DATA_BYTES: usize = 32;
 
 /// `WithdrawalV1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +25,7 @@ pub struct WithdrawalV1 {
 
 /// `ExecutionPayloadV4`: `ExecutionPayloadV3` with `blockAccessList` and `slotNumber`. `D` is its
 /// `DATA` of any length and `T` its transactions: owned, or borrowed ([`payload_v4_ref`]).
+/// `extraData` is always owned: it is 32 bytes at most.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutionPayloadV4<D = Data, T = Vec<D>> {
@@ -36,7 +39,7 @@ pub struct ExecutionPayloadV4<D = Data, T = Vec<D>> {
     pub gas_limit: Quantity,
     pub gas_used: Quantity,
     pub timestamp: Quantity,
-    pub extra_data: D,
+    pub extra_data: BoundedData<MAX_EXTRA_DATA_BYTES>,
     pub base_fee_per_gas: Quantity256,
     pub block_hash: FixedData<32>,
     pub transactions: T,
@@ -72,25 +75,22 @@ impl Serialize for TransactionsRef<'_> {
 impl<E: EthSpec> From<&ExecutionPayload<E>> for ExecutionPayloadV4 {
     fn from(p: &ExecutionPayload<E>) -> Self {
         let transactions = p.transactions.iter().map(|t| Data(t.to_vec())).collect();
-        Self::with(p, |bytes| Data(bytes.to_vec()), transactions)
+        Self::with(p, Data(p.block_access_list.to_vec()), transactions)
     }
 }
 
-/// The payload `p`, with its transactions, `extra_data` and block access list borrowed.
+/// The payload `p`, with its transactions and block access list borrowed.
 pub fn payload_v4_ref<E: EthSpec>(
     p: &ExecutionPayload<E>,
 ) -> ExecutionPayloadV4<DataRef<'_>, TransactionsRef<'_>> {
-    ExecutionPayloadV4::with(p, DataRef, TransactionsRef(&p.transactions))
+    ExecutionPayloadV4::with(p, DataRef(&p.block_access_list), TransactionsRef(&p.transactions))
 }
 
 impl<D, T> ExecutionPayloadV4<D, T> {
-    fn with<'a, E: EthSpec>(
-        p: &'a ExecutionPayload<E>,
-        data: impl Fn(&'a [u8]) -> D,
-        transactions: T,
-    ) -> Self {
-        // `BYTES_PER_LOGS_BLOOM` is the same in every preset; checked when `E` is instantiated.
+    fn with<E: EthSpec>(p: &ExecutionPayload<E>, block_access_list: D, transactions: T) -> Self {
+        // Both are the same in every preset; checked when `E` is instantiated.
         const { assert!(E::BytesPerLogsBloom::USIZE == BYTES_PER_LOGS_BLOOM) };
+        const { assert!(E::MaxExtraDataBytes::USIZE == MAX_EXTRA_DATA_BYTES) };
         let mut logs_bloom = [0; BYTES_PER_LOGS_BLOOM];
         logs_bloom.copy_from_slice(&p.logs_bloom);
         Self {
@@ -104,14 +104,15 @@ impl<D, T> ExecutionPayloadV4<D, T> {
             gas_limit: Quantity(p.gas_limit),
             gas_used: Quantity(p.gas_used),
             timestamp: Quantity(p.timestamp),
-            extra_data: data(&p.extra_data),
+            extra_data: BoundedData::new(p.extra_data.to_vec())
+                .expect("the SSZ list holds at most MAX_EXTRA_DATA_BYTES"),
             base_fee_per_gas: Quantity256(p.base_fee_per_gas),
             block_hash: p.block_hash.into(),
             transactions,
             withdrawals: p.withdrawals.iter().map(WithdrawalV1::from).collect(),
             blob_gas_used: Quantity(p.blob_gas_used),
             excess_blob_gas: Quantity(p.excess_blob_gas),
-            block_access_list: data(&p.block_access_list),
+            block_access_list,
             slot_number: Quantity(p.slot_number),
         }
     }

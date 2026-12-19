@@ -31,8 +31,8 @@
 //! and `crypto-bls` in `common`, and on `p2p-wire`, `engine-api`, `ipc`,
 //! `ethswarm-proto`, and `state-transition` in `bn`. It dev-depends on itself and
 //! on `ipc` for `socket_tempdir`.
-//! `cl-engine` is in `crates/bn`. It depends on `ethswarm-proto`, `ipc`, and
-//! `svc-runtime` in `bn`. It dev-depends on `cl-node`, `ipc`, and `svc-runtime` in
+//! `cl-engine` is in `crates/bn`. It depends on `engine-api`, `ethswarm-proto`,
+//! `ipc`, and `svc-runtime` in `bn`. It dev-depends on `cl-node`, `ipc`, and `svc-runtime` in
 //! `bn`, on `testkit` in `tools`, and on itself.
 //! `gossip-validation` is in `crates/bn`. It depends on `consensus-types` in
 //! `common` and on `fork-choice` and `state-transition` in `bn`. It dev-depends
@@ -554,6 +554,7 @@ fn cl_engine_depends_on_bn_and_tools_and_not_on_vc() {
     let deps = group_deps_from_metadata(&root, packages).expect("group edges");
     let mine: Vec<_> = deps.iter().filter(|dep| dep.from == "cl-engine").collect();
     for (to, group, kind) in [
+        ("engine-api", Group::Bn, DepKind::Normal),
         ("ethswarm-proto", Group::Bn, DepKind::Normal),
         ("ipc", Group::Bn, DepKind::Normal),
         ("svc-runtime", Group::Bn, DepKind::Normal),

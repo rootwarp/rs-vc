@@ -13,6 +13,10 @@ fn data(max: usize) -> impl Strategy<Value = Data> {
     vec(any::<u8>(), 0..=max).prop_map(Data)
 }
 
+fn extra_data() -> impl Strategy<Value = BoundedData<MAX_EXTRA_DATA_BYTES>> {
+    vec(any::<u8>(), 0..=MAX_EXTRA_DATA_BYTES).prop_map(|b| BoundedData::new(b).unwrap())
+}
+
 /// Shifted right by a random amount, so short encodings (and zero) come up often.
 fn quantity() -> impl Strategy<Value = Quantity> {
     (any::<u64>(), 0..=64u32).prop_map(|(v, shift)| Quantity(v.checked_shr(shift).unwrap_or(0)))
@@ -48,7 +52,7 @@ fn payload() -> impl Strategy<Value = ExecutionPayloadV4> {
         quantity(),
     );
     let tail = (
-        data(32),
+        extra_data(),
         quantity256(),
         fixed::<32>(),
         vec(data(64), 0..4),
