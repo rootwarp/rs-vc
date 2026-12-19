@@ -98,6 +98,20 @@ fn layout_runners_are_skipped_with_reasons() {
     }
 }
 
+/// The pinned tag has no Gloas `sync` vectors. Those of a later tag must fail the run until there
+/// is a runner or an entry for them.
+#[test]
+fn gloas_sync_cases_are_not_skipped() {
+    let skips = committed();
+    for preset in ["minimal", "mainnet"] {
+        let gloas = consensus("gloas", preset, "sync", "optimistic");
+        assert!(skips.skipped_by(&gloas).is_none(), "{gloas}");
+        let fulu = consensus("fulu", preset, "sync", "optimistic");
+        let reason = skips.skipped_by(&fulu).unwrap().reason;
+        assert!(reason.contains("rootwarp/rvc#1835"), "{fulu}: {reason}");
+    }
+}
+
 #[test]
 fn state_transition_skips_point_at_their_milestone() {
     let skips = committed();

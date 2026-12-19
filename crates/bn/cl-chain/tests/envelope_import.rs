@@ -22,8 +22,9 @@ use consensus_types::gloas::{ExecutionPayloadBid, ExecutionPayloadEnvelope};
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use el::{
-    commit_all, envelope, freeze, full_child, hash, invalid_on, payload_block, ready, root, step,
-    within_wall, Block, Data, El, Item, State, WALL_LIMIT,
+    block_item, commit_all, empty_child, envelope, freeze, full_child, full_child_at, hash,
+    invalid_on, payload_block, ready, root, step, within_wall, Block, Data, El, Item, State,
+    WALL_LIMIT,
 };
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{PayloadType, Verdict as Wire};
@@ -135,10 +136,11 @@ async fn a_valid_answer_verifies_the_payload_and_a_block_on_it_commits() {
 }
 
 /// An INVALID answer with a `latestValidHash` rejects the envelope and records its payload
-/// `Invalid`. A block whose bid builds on that payload, or claims it, is then IGNORE before
-/// cl-verify, and the core keeps no refusal of it.
+/// `Invalid`. A block whose bid builds on that payload is then IGNORE before cl-verify, and the
+/// core keeps no refusal of it. `on_block` has no rule for the `block_hash` of the bid, so a
+/// sibling that claims the same payload commits, and only its payload is never verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_invalid_answer_rejects_the_envelope_and_refuses_blocks_on_its_payload_hash() {
+async fn an_invalid_answer_rejects_the_envelope_and_refuses_blocks_that_build_on_its_payload() {
     let el = El::start().await;
     let f = fixture();
     let (p, post) = payload_block(&f, 0x41, 1);
@@ -158,7 +160,7 @@ async fn an_invalid_answer_rejects_the_envelope_and_refuses_blocks_on_its_payloa
     let roots = [root(&p), root(&claims), root(&builds_on)];
     let before = observe(&core, &roots);
 
-    let (outcome, mut core) = step(core, envelope(&config, &p, &post), &verify).await;
+    let (outcome, core) = step(core, envelope(&config, &p, &post), &verify).await;
     assert!(
         matches!(outcome, Outcome::InvalidEnvelope(_)),
         "{outcome:?}"
@@ -173,18 +175,60 @@ async fn an_invalid_answer_rejects_the_envelope_and_refuses_blocks_on_its_payloa
         "a REJECT changes no core state"
     );
 
-    for block in [builds_on, claims] {
-        let calls = verify.calls().len();
-        let (outcome, next) = step(core, Item::Block(Box::new(block)), &verify).await;
-        assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
-        assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
-        assert_eq!(
-            observe(&next, &roots),
-            before,
-            "nothing kept, nothing committed"
-        );
-        core = next;
-    }
+    let calls = verify.calls().len();
+    let (outcome, core) = step(core, block_item(&builds_on), &verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert_eq!(verify.calls().len(), calls, "no VerifyBls call");
+    assert_eq!(
+        observe(&core, &roots),
+        before,
+        "nothing kept, nothing committed"
+    );
+
+    let core = commit_all(core, &[&claims], &verify).await;
+    assert!(!core.payload_verified(&root(&claims)));
+}
+
+/// `on_block` asks only for the payload that a block builds on. So a block whose own bid names a
+/// payload that the EL found INVALID commits, and so does a block on its EMPTY node. Its payload is
+/// never verified: the EL refuses its envelope, and a block on its FULL node is IGNORE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_whose_own_bid_names_an_invalid_payload_commits_and_stays_empty() {
+    let el = El::start().await;
+    let f = fixture();
+    let (a, a_post) = payload_block(&f, 0x41, 1);
+    let (c, c_post) = empty_child(&f.config, &a, &a_post, 3, 0x41);
+    let (on_empty, _) = empty_child(&f.config, &c, &c_post, 4, 0x43);
+    let (on_full, _) = full_child_at(&f.config, &c, &c_post, 4, 0x44);
+    let Fixture { core, config, .. } = f;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(ready(core, &el), &[&a], &verify).await;
+    el.answer(hash(0x41), invalid_on(&a_post));
+    let (outcome, core) = step(core, envelope(&config, &a, &a_post), &verify).await;
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
+    );
+
+    let core = commit_all(core, &[&c], &verify).await;
+    let (outcome, core) = step(core, envelope(&config, &c, &c_post), &verify).await;
+    assert!(
+        matches!(outcome, Outcome::InvalidEnvelope(_)),
+        "{outcome:?}"
+    );
+    assert!(!core.payload_verified(&root(&c)));
+    let (outcome, core) = step(core, block_item(&on_full), &verify).await;
+    assert_eq!(
+        outcome,
+        Outcome::ParentPayloadUnverified {
+            parent_root: root(&c),
+            parent_slot: 3
+        }
+    );
+
+    let core = commit_all(core, &[&on_empty], &verify).await;
+    assert_eq!(core.head().block_root, root(&on_empty));
+    assert!(!core.execution_statuses().el_contradiction());
 }
 
 /// SYNCING imports the payload optimistically: the table permits it. The same answer for a

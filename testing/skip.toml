@@ -110,11 +110,11 @@ expires = "2027-07-01"
 
 [[skip]]
 source  = "consensus-specs"
-fork    = "*"
+fork    = "fulu"
 preset  = "*"
 runner  = "sync"
 handler = "*"
-reason  = "No sync (optimistic sync) runner yet; it lands with cl-chain's engine integration. Fulu only among in-scope forks at this pin"
+reason  = "No sync (optimistic sync) runner yet: rootwarp/rvc#1835 plans it. Among the in-scope forks, only Fulu has these vectors at this pin"
 owner   = "ian"
 issue   = "none"
 expires = "2027-07-01"
