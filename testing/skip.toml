@@ -269,8 +269,8 @@ expires = "2027-07-01"
 # handlers of crates/tools/spec-tests/src/gossip.rs RUNNABLE: no entry may reach them. Each other
 # Gloas gossip handler (gossip.rs NOT_RUN) has its own entry, whose reason names its GitHub issue.
 # A new Gloas handler fails setup until gossip.rs classifies it. The fast confirmation vectors are
-# minimal only. The Gloas handlers of RUNNABLE in crates/tools/spec-tests/src/fast_confirmation.rs
-# run, and each other one has its own entry until that file runs it.
+# minimal only. Each Gloas handler runs (RUNNABLE in crates/tools/spec-tests/src/fast_confirmation.rs),
+# and no entry may reach one.
 
 [[skip]]
 source  = "consensus-specs"
@@ -281,50 +281,6 @@ handler = "*"
 reason  = "No Fulu fast confirmation: it runs on the fork-choice crate, which is Gloas only"
 owner   = "ian"
 issue   = "none"
-expires = "2027-07-01"
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "minimal"
-runner  = "fast_confirmation"
-handler = "previous_epoch"
-reason  = "get_latest_confirmed is not ported (rootwarp/rvc#1517)"
-owner   = "ian"
-issue   = "5.18a"
-expires = "2027-07-01"
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "minimal"
-runner  = "fast_confirmation"
-handler = "reconfirmation"
-reason  = "get_latest_confirmed is not ported (rootwarp/rvc#1517)"
-owner   = "ian"
-issue   = "5.18a"
-expires = "2027-07-01"
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "minimal"
-runner  = "fast_confirmation"
-handler = "revert_finality"
-reason  = "get_latest_confirmed is not ported (rootwarp/rvc#1517)"
-owner   = "ian"
-issue   = "5.18a"
-expires = "2027-07-01"
-
-[[skip]]
-source  = "consensus-specs"
-fork    = "gloas"
-preset  = "minimal"
-runner  = "fast_confirmation"
-handler = "restart_gu"
-reason  = "get_latest_confirmed is not ported (rootwarp/rvc#1517)"
-owner   = "ian"
-issue   = "5.18a"
 expires = "2027-07-01"
 
 [[skip]]

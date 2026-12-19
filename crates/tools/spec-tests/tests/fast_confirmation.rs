@@ -7,7 +7,7 @@ use consensus_types::primitives::{Root, Slot};
 use consensus_types::Minimal;
 use spec_tests::coverage::Reads;
 use spec_tests::fast_confirmation::{
-    handler_runs, run, supported, NOT_CHECKED, NOT_RUN, RUNNABLE, WITH_SUPPORT,
+    handler_runs, run, supported, NOT_CHECKED, RUNNABLE, WITH_SUPPORT,
 };
 use spec_tests::plan::{Case, CaseFile, CaseKey};
 use ssz::Encode;
@@ -81,6 +81,8 @@ fn hex_root(root: Root) -> String {
 /// The `tick` step of `slot`, and the `checks` step that the generator writes after
 /// `on_fast_confirmation` for a store that has only the anchor.
 fn slot_steps(slot: Slot, anchor: &str) -> String {
+    let bid = signed_block::<Minimal>(0, 0).message.body;
+    let safe_hash = bid.signed_execution_payload_bid.message.parent_block_hash;
     let time = slot * SLOT_SECONDS;
     let checkpoint = format!("{{epoch: 0, root: {anchor}}}");
     format!(
@@ -95,7 +97,7 @@ fn slot_steps(slot: Slot, anchor: &str) -> String {
          current_slot_head: {anchor}\n    \
          confirmed_root: {anchor}\n    \
          safe_execution_block_hash: {}\n",
-        hex_root(Root::repeat_byte(0x11))
+        hex_root(safe_hash)
     )
 }
 
@@ -119,18 +121,22 @@ fn failure(case: &CaseDir) -> String {
 #[test]
 fn the_runner_classifies_each_gloas_handler() {
     assert_eq!(RUNNABLE[0], "variables");
-    assert_eq!(RUNNABLE[1..], WITH_SUPPORT);
+    assert_eq!(RUNNABLE[1..6], WITH_SUPPORT);
+    let compared_by_the_vectors = [
+        "previous_epoch",
+        "reconfirmation",
+        "revert_finality",
+        "restart_gu",
+    ];
+    assert_eq!(RUNNABLE[6..], compared_by_the_vectors);
     for handler in RUNNABLE {
-        assert_eq!(handler_runs(handler), Ok(true), "{handler}");
+        assert_eq!(handler_runs(handler), Ok(()), "{handler}");
         assert!(supported("gloas", "minimal", handler), "{handler}");
     }
     // The vectors are minimal only, and fork choice is Gloas only.
     assert!(!supported("gloas", "mainnet", "variables"));
     assert!(!supported("fulu", "minimal", "variables"));
-    for handler in NOT_RUN {
-        assert_eq!(handler_runs(handler), Ok(false), "{handler}");
-        assert!(!supported("gloas", "minimal", handler), "{handler}");
-    }
+    assert!(!supported("gloas", "minimal", "restart"));
     let unknown = handler_runs("restart").unwrap_err();
     assert!(
         unknown.contains("unknown fast_confirmation handler directory `restart`"),
@@ -151,6 +157,7 @@ fn a_case_of_the_anchor_passes_and_every_file_is_read() {
 
 #[test]
 fn a_wrong_variable_fails_the_case() {
+    assert!(NOT_CHECKED.is_empty());
     let other = hex_root(Root::repeat_byte(0x22));
     for key in [
         "previous_epoch_observed_justified_checkpoint",
@@ -161,25 +168,14 @@ fn a_wrong_variable_fails_the_case() {
         let err = error_with(&from, &format!("{key}: {{epoch: 1"));
         assert!(err.contains(&format!("{key}: got")), "{err}");
     }
-    for key in ["previous_slot_head", "current_slot_head"] {
+    for key in [
+        "previous_slot_head",
+        "current_slot_head",
+        "confirmed_root",
+        "safe_execution_block_hash",
+    ] {
         let err = error_with(&format!("{key}: '0x"), &format!("{key}: {other} # '0x"));
         assert!(err.contains(&format!("{key}: got")), "{err}");
-    }
-}
-
-/// `get_latest_confirmed` is not ported: the runner reads these two keys and does not compare
-/// them. This test must change with the port.
-#[test]
-fn the_confirmed_block_is_read_and_not_compared() {
-    assert_eq!(NOT_CHECKED, ["confirmed_root", "safe_execution_block_hash"]);
-    for key in NOT_CHECKED {
-        let other = hex_root(Root::repeat_byte(0x22));
-        let case = CaseDir::new(|anchor| {
-            slot_steps(1, anchor).replace(&format!("{key}: '0x"), &format!("{key}: {other} # '0x"))
-        });
-        assert_eq!(case.run(), Ok(()), "{key}");
-        let err = error_with(&format!("{key}: '0x"), &format!("{key}: '0x11' # '0x"));
-        assert!(err.contains(&format!("{key}: cannot read")), "{err}");
     }
 }
 

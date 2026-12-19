@@ -95,6 +95,10 @@ pub const FINALIZED_INDEX_FROM_KEY: &[u8] = b"finalized_index_from";
 /// [`SCHEMA_VERSION_KEY`], the only row that open may add then.
 pub const CONTIGUOUS_FROM_KEY: &[u8] = b"contiguous_from";
 
+/// `meta` row of the latest confirmed block of the fast confirmation rule: its root, 32 bytes. Only
+/// cl-chain writes and reads it. None before the first confirmed block.
+pub const CONFIRMED_ROOT_KEY: &[u8] = b"confirmed_root";
+
 #[cfg(test)]
 mod tests {
     use super::*;

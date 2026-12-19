@@ -13,10 +13,12 @@
 //! that same transaction, and prunes it there to the last two epochs above finality plus the
 //! finalized epoch. `deposit_verdicts` keeps the verdict of each deposit signature of an import,
 //! in that same transaction. [`fc_restore`] reads those rows back at startup.
+//! [`confirmed_root`] keeps the latest confirmed block of the fast confirmation rule.
 
 mod atomic;
 mod base;
 pub mod budget;
+pub mod confirmed_root;
 mod crc32c;
 pub(crate) mod deposit_verdicts;
 pub mod durable;

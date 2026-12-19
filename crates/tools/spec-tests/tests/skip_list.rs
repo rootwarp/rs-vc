@@ -836,30 +836,19 @@ fn no_wildcard_entry_reaches_the_run_fork_choice_handlers() {
     }
 }
 
-/// The Gloas `fast_confirmation` handlers: no entry may reach one that runs, and each other one
-/// has its own entry with the plan item that removes it. The vectors are minimal only.
+/// No entry may reach a Gloas `fast_confirmation` case: each handler runs, and a new one needs a
+/// decision. The vectors are minimal only.
 #[test]
-fn gloas_fast_confirmation_handlers_run_or_name_their_plan_item() {
+fn each_gloas_fast_confirmation_handler_runs() {
     let skips = committed();
     let gloas = |handler: &str| consensus("gloas", "minimal", "fast_confirmation", handler);
-    for handler in spec_tests::fast_confirmation::RUNNABLE {
+    for handler in spec_tests::fast_confirmation::RUNNABLE
+        .iter()
+        .chain(&["new_handler"])
+    {
         let skip = skips.skips_some_case_of(&gloas(handler));
         assert!(skip.is_none(), "{handler} is skipped: {skip:?}");
     }
-    let items = [
-        ("previous_epoch", "5.18a"),
-        ("reconfirmation", "5.18a"),
-        ("revert_finality", "5.18a"),
-        ("restart_gu", "5.18a"),
-    ];
-    assert_eq!(
-        items.map(|(handler, _)| handler),
-        spec_tests::fast_confirmation::NOT_RUN
-    );
-    for (handler, item) in items {
-        assert_eq!(issue_of(&skips, &gloas(handler)), item, "{handler}");
-    }
-    assert!(skips.skipped_by(&gloas("new_handler")).is_none());
     let fulu = consensus("fulu", "minimal", "fast_confirmation", "variables");
     assert_eq!(issue_of(&skips, &fulu), "none");
 }

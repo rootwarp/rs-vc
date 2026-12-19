@@ -157,6 +157,10 @@ pub const SETS: [VectorSet; 7] = [
             "tests/minimal/gloas/fast_confirmation/is_one_confirmed",
             "tests/minimal/gloas/fast_confirmation/ffg",
             "tests/minimal/gloas/fast_confirmation/current_epoch",
+            "tests/minimal/gloas/fast_confirmation/previous_epoch",
+            "tests/minimal/gloas/fast_confirmation/reconfirmation",
+            "tests/minimal/gloas/fast_confirmation/revert_finality",
+            "tests/minimal/gloas/fast_confirmation/restart_gu",
             "tests/minimal/gloas/networking",
             "tests/minimal/gloas/networking/gossip_attester_slashing",
             "tests/minimal/gloas/networking/gossip_beacon_aggregate_and_proof",
@@ -509,9 +513,7 @@ fn handler_check(k: &CaseKey) -> Result<(), String> {
                 .map_err(|e| e + &at())
         }
         "fast_confirmation" if k.source == "consensus-specs" && k.fork == "gloas" => {
-            fast_confirmation::handler_runs(&k.handler)
-                .map(drop)
-                .map_err(|e| e + &at())
+            fast_confirmation::handler_runs(&k.handler).map_err(|e| e + &at())
         }
         "fork_choice_compliance" if k.source == "comptests" && k.fork == "gloas" => {
             fork_choice::compliance_handler(&k.handler)

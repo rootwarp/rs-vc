@@ -557,8 +557,9 @@ fn an_update_takes_the_checkpoints_only_around_an_epoch_boundary() {
     assert_eq!(fcr.confirmed_root(), anchor_root);
 }
 
+/// The last slot of an epoch is the only one that takes the greatest unrealized checkpoint.
 #[test]
-fn a_failed_update_leaves_the_store_as_it_was() {
+fn a_failed_update_changes_only_the_checkpoints_of_the_slot() {
     let (mut store, anchor) = new_store();
     let root = anchor.tree_hash_root();
     let mut fcr = get_fast_confirmation_store(&store);
@@ -566,7 +567,7 @@ fn a_failed_update_leaves_the_store_as_it_was() {
     extend(&mut store, &PLAIN, &anchor, 2, 2);
     extend(&mut store, &PLAIN, &a, 3, 3);
     let (justified, unrealized) = (checkpoint(0, root), checkpoint(1, root));
-    set_unrealized_justified_checkpoint(&mut store, unrealized);
+    set_unrealized_justified_checkpoint(&mut store, unrealized.clone());
     remove_checkpoint_state(&mut store, &justified);
     tick(&mut store, 7);
     let before = fcr.clone();
@@ -574,5 +575,15 @@ fn a_failed_update_leaves_the_store_as_it_was() {
         update_fast_confirmation_variables(&store, &mut fcr),
         Err(Error::MissingCheckpointState { epoch: 0, root })
     );
-    assert_eq!(fcr, before);
+    assert_eq!(
+        *fcr.previous_epoch_greatest_unrealized_checkpoint(),
+        unrealized
+    );
+    assert_eq!(
+        *fcr.current_epoch_observed_justified_checkpoint(),
+        justified
+    );
+    assert_eq!(fcr.previous_slot_head(), before.previous_slot_head());
+    assert_eq!(fcr.current_slot_head(), before.current_slot_head());
+    assert_eq!(fcr.confirmed_root(), before.confirmed_root());
 }

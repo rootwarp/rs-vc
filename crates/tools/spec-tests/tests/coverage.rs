@@ -111,7 +111,7 @@ fn shuffling_case(root: &Path) {
 /// networking runner that a minimal set must hold, each with a handler that its runner knows.
 /// The networking runner needs each gossip handler that it runs. A mainnet set must hold the same
 /// trees without `fast_confirmation`.
-const M3_TREES: [(&str, &str); 23] = [
+const M3_TREES: [(&str, &str); 27] = [
     ("sanity", "blocks"),
     ("epoch_processing", "justification_and_finalization"),
     ("operations", "attestation"),
@@ -125,6 +125,10 @@ const M3_TREES: [(&str, &str); 23] = [
     ("fast_confirmation", "is_one_confirmed"),
     ("fast_confirmation", "ffg"),
     ("fast_confirmation", "current_epoch"),
+    ("fast_confirmation", "previous_epoch"),
+    ("fast_confirmation", "reconfirmation"),
+    ("fast_confirmation", "revert_finality"),
+    ("fast_confirmation", "restart_gu"),
     ("networking", "gossip_attester_slashing"),
     ("networking", "gossip_beacon_aggregate_and_proof"),
     ("networking", "gossip_beacon_attestation"),
@@ -237,7 +241,7 @@ fn coverage_passes_on_a_fully_read_tree() {
     );
     assert_eq!(placeholders.len(), M3_TREES.len());
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (8, 33));
+    assert_eq!((covered.read, covered.total), (8, 37));
 }
 
 #[test]
@@ -772,7 +776,7 @@ fn fork_choice_case_runs_through_the_suite_and_every_file_is_read() {
     );
     run_all(&suite);
     let covered = suite.guard.check(&suite.reads).unwrap();
-    assert_eq!((covered.read, covered.total), (13, 38));
+    assert_eq!((covered.read, covered.total), (13, 42));
 }
 
 #[test]
@@ -816,8 +820,8 @@ fn fork_choice_handler_directories_must_be_known() {
     }
 }
 
-/// The setup knows each `fast_confirmation` handler: one without a runner needs a skip entry, and
-/// an unknown one fails, also with a skip entry for it.
+/// The setup knows each `fast_confirmation` handler: each one runs, and an unknown one fails, also with
+/// a skip entry for it.
 #[test]
 fn fast_confirmation_handler_directories_must_be_known() {
     let with = |handler: &str, skip: &str| {
@@ -830,18 +834,15 @@ fn fast_confirmation_handler_directories_must_be_known() {
         let source = "consensus-specs";
         entry(source, "gloas", "minimal", "fast_confirmation", handler, "")
     };
-    let outcome = |handler: &str, skip: &str| {
+    let outcome = |handler: &str| {
         let name = format!("gloas_fast_confirmation_minimal::{handler}::pyspec_tests::case_0");
-        let suite = with(handler, skip).unwrap();
+        let suite = with(handler, "").unwrap();
         let trial = suite.trials.into_iter().find(|t| t.name == name);
         trial.unwrap().outcome
     };
-    assert!(matches!(outcome("variables", ""), Outcome::Run(_)));
-    assert!(matches!(outcome("restart_gu", ""), Outcome::Unaccounted));
-    assert!(matches!(
-        outcome("restart_gu", &skip("restart_gu")),
-        Outcome::Skip(_)
-    ));
+    for handler in spec_tests::fast_confirmation::RUNNABLE {
+        assert!(matches!(outcome(handler), Outcome::Run(_)), "{handler}");
+    }
     match with("new_handler", &skip("new_handler")) {
         Err(SuiteError::Setup(msg)) => assert!(
             msg.contains("unknown fast_confirmation handler directory `new_handler`"),

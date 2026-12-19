@@ -21,6 +21,7 @@
 //! `meta` rows: [`keys::SCHEMA_VERSION_KEY`] (`u64 BE`, [`version`]); [`keys::STAMP_KEY`], the
 //! head/finalized [`stamp`], 88 bytes, that every write transaction commits ([`txn::commit`]);
 //! [`keys::FINALIZED_INDEX_FROM_KEY`], the lowest slot `finalized_slots` covers (`u64 BE`);
+//! [`keys::CONFIRMED_ROOT_KEY`], the root of the latest confirmed block (32 bytes);
 //! cl-chain-columns' custody and watermark rows (`cgc`, `finalized_slot`, ...); the
 //! non-finality disk budget's counters ([`budget`]: `budget_<kind>`, 16 bytes). The version
 //! check reads only its own row, so a new row never needs a migration.

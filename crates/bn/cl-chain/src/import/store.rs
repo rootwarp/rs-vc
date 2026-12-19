@@ -2,6 +2,7 @@
 //! ([`super`] has the order of an import, and what a crash leaves).
 
 use crate::persist::budget::{Branch, Budget};
+use crate::persist::confirmed_root;
 use crate::persist::deposit_verdicts;
 use crate::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
 use crate::persist::fc_snapshot;
@@ -44,6 +45,9 @@ pub enum StoreError {
     /// committed. A budget IGNORE is not this error: the block still commits.
     #[error("the fork-choice snapshot: {0}")]
     ForkChoice(#[from] crate::persist::fc_snapshot::Error),
+    /// The confirmed root is not stored.
+    #[error("the confirmed root: {0}")]
+    ConfirmedRoot(#[source] store_schema::Error),
     /// Startup could not restore fork choice. A snapshot that fails its checks is not
     /// this error: startup replays onto the anchor store. No durable anchor is this error.
     #[error("fork choice was not restored: {0}")]
@@ -320,6 +324,19 @@ impl ImportStore {
             el_status,
         })?;
         Ok(())
+    }
+
+    /// Stores `root`, the latest confirmed block of the fast confirmation rule
+    /// ([`confirmed_root`]). It is durable once this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ConfirmedRoot`] if the commit failed. The row then has the root of before.
+    pub fn record_confirmed_root(&mut self, root: Root) -> Result<(), StoreError> {
+        match &self.disk {
+            Some(disk) => confirmed_root::write(&disk.env, root).map_err(StoreError::ConfirmedRoot),
+            None => Ok(()),
+        }
     }
 }
 

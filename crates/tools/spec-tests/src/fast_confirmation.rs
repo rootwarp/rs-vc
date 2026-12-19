@@ -5,12 +5,10 @@
 //! The format is the one of [`crate::fork_choice`] with more checks, so each step runs through
 //! that runner. The format has no step for `on_fast_confirmation`: the generator calls it at the
 //! start of each slot, after the attestations of the past slots, and writes the variables only
-//! in the `checks` step after that call. So [`run`] calls `update_fast_confirmation_variables`
-//! at each `checks` step with one of the variables, and then compares them. Such a step must have
-//! every variable, and there can be only one in a slot. A case without one fails.
-//!
-//! The runner does not compare the keys of [`NOT_CHECKED`]: they are results of
-//! `get_latest_confirmed`, which is not ported.
+//! in the `checks` step after that call. So [`run`] calls `on_fast_confirmation` at each `checks`
+//! step with one of the variables, and then compares each variable, the confirmed block and the
+//! safe execution block hash. Such a step must have every one of them, and there can be only one in
+//! a slot. A case without one fails. Each block is VALID, as the pyspec takes it.
 //!
 //! The vectors do not have the results of the helpers that only `get_latest_confirmed` reads: the
 //! support between slots, the safety threshold, the one-block confirmation and the FFG helpers. So
@@ -26,25 +24,30 @@ use ::fork_choice::fcr::{
     compute_honest_ffg_support_for_current_target, compute_safety_threshold,
     estimate_committee_weight_between_slots, get_adversarial_weight, get_block_slot,
     get_current_target_score, get_fast_confirmation_store, get_node_for_root,
-    get_node_support_between_slots, get_support_discount, is_confirmed_chain_safe,
-    is_one_confirmed, update_fast_confirmation_variables, will_current_target_be_justified,
-    will_no_conflicting_checkpoint_be_justified, BalanceSource, BalanceSources, CurrentTarget,
-    ExecutionStatus, FastConfirmationStore,
+    get_node_support_between_slots, get_safe_execution_block_hash, get_support_discount,
+    is_confirmed_chain_safe, is_one_confirmed, on_fast_confirmation,
+    will_current_target_be_justified, will_no_conflicting_checkpoint_be_justified, BalanceSource,
+    BalanceSources, CurrentTarget, ExecutionStatus, FastConfirmationStore,
 };
 use ::fork_choice::{get_ancestor, get_current_slot, get_head, Error, StateProvider, Store};
+use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use state_transition::caches::TransitionCaches;
 use state_transition::Preset;
 use yaml_rust2::Yaml;
 
 /// The Gloas handler directories that this runner runs.
-pub const RUNNABLE: [&str; 6] = [
+pub const RUNNABLE: [&str; 10] = [
     "variables",
     "basic",
     "empty_slots",
     "is_one_confirmed",
     "ffg",
     "current_epoch",
+    "previous_epoch",
+    "reconfirmation",
+    "revert_finality",
+    "restart_gu",
 ];
 
 /// The handlers whose cases have rows in `fast_confirmation_support.txt`.
@@ -59,18 +62,9 @@ pub const WITH_SUPPORT: [&str; 5] = [
 /// Those of [`WITH_SUPPORT`] whose rows must have the values of [`safety`].
 const WITH_SAFETY: [&str; 3] = ["is_one_confirmed", "ffg", "current_epoch"];
 
-/// The known Gloas handler directories that this runner does not run, and that
-/// `testing/skip.toml` must skip.
-pub const NOT_RUN: [&str; 4] = [
-    "previous_epoch",
-    "reconfirmation",
-    "revert_finality",
-    "restart_gu",
-];
-
-/// The keys that the runner reads as 32 bytes and does not compare. Plan item 5.18a ports
-/// `get_latest_confirmed` and `get_safe_execution_block_hash`, and empties this list.
-pub const NOT_CHECKED: [&str; 2] = ["confirmed_root", "safe_execution_block_hash"];
+/// The keys that the runner reads as 32 bytes and does not compare: none. A key that is not here and
+/// that the runner does not know fails the case.
+pub const NOT_CHECKED: [&str; 0] = [];
 
 /// The checkpoints that the runner compares, in the order of `FastConfirmationStore`.
 const CHECKPOINTS: [&str; 3] = [
@@ -79,16 +73,20 @@ const CHECKPOINTS: [&str; 3] = [
     "previous_epoch_greatest_unrealized_checkpoint",
 ];
 
-/// The block roots that the runner compares, in the order of `FastConfirmationStore`.
-const HEADS: [&str; 2] = ["previous_slot_head", "current_slot_head"];
+/// The hashes that the runner compares: the block roots in the order of `FastConfirmationStore`, then
+/// the result of `get_safe_execution_block_hash`.
+const HASHES: [&str; 4] = [
+    "previous_slot_head",
+    "current_slot_head",
+    "confirmed_root",
+    "safe_execution_block_hash",
+];
 
-/// Whether this runner runs a Gloas handler directory. `Err` for a directory that it does not
-/// know: the suite fails setup on it, so a new handler gets a decision.
-pub fn handler_runs(handler: &str) -> Result<bool, String> {
+/// `Err` for a Gloas handler directory that this runner does not know: the suite fails setup on it,
+/// so a new handler gets a decision.
+pub fn handler_runs(handler: &str) -> Result<(), String> {
     if RUNNABLE.contains(&handler) {
-        Ok(true)
-    } else if NOT_RUN.contains(&handler) {
-        Ok(false)
+        Ok(())
     } else {
         Err(format!(
             "unknown fast_confirmation handler directory `{handler}`: classify it in crates/tools/spec-tests/src/fast_confirmation.rs"
@@ -98,7 +96,7 @@ pub fn handler_runs(handler: &str) -> Result<bool, String> {
 
 /// Whether this runner takes `handler` of `fork` and `preset`.
 pub fn supported(fork: &str, preset: &str, handler: &str) -> bool {
-    fork == "gloas" && preset == "minimal" && handler_runs(handler) == Ok(true)
+    fork == "gloas" && preset == "minimal" && handler_runs(handler).is_ok()
 }
 
 /// Runs one case. `Err` describes a failure.
@@ -113,6 +111,8 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
         steps,
     } = Start::<Minimal>::new(reads, case, MINIMAL_SLOT_DURATION_MS)?;
     let mut fcr_store = get_fast_confirmation_store(&store);
+    let caches = &mut TransitionCaches::default();
+    let sources = &mut BalanceSources::default();
     let mut last_update = None;
     let mut support = Support::of(key)?;
     for (i, step) in steps.iter().enumerate() {
@@ -124,7 +124,9 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
             if last_update.replace(slot) == Some(slot) {
                 return Err(at(format!("second update in slot {slot}")));
             }
-            check_update(&store, &mut fcr_store, &variables).map_err(at)?;
+            on_fast_confirmation(&store, caches, &mut fcr_store, sources, &provider, &valid)
+                .map_err(|e| at(format!("on_fast_confirmation: {e}")))?;
+            check_update(&store, &fcr_store, &variables).map_err(at)?;
             if let Some(support) = &mut support {
                 support.check(&store, &fcr_store, &provider).map_err(at)?;
             }
@@ -134,6 +136,11 @@ pub fn run(reads: &Reads, case: &Case) -> Result<(), String> {
         return Err("steps.yaml runs no fast confirmation check".into());
     }
     support.map_or(Ok(()), |support| support.finish())
+}
+
+/// The execution status of each block in the pyspec.
+fn valid(_: Root) -> Option<ExecutionStatus> {
+    Some(ExecutionStatus::Valid)
 }
 
 /// The results of the helpers for the block of the head after one update.
@@ -291,7 +298,7 @@ fn row<E: Preset>(
 }
 
 /// The values of the block of the head that the rows of the last updates have after those of
-/// [`row`]. Each block is VALID, as the pyspec takes it.
+/// [`row`].
 fn safety<E: Preset>(
     store: &Store<E>,
     caches: &mut TransitionCaches,
@@ -300,15 +307,14 @@ fn safety<E: Preset>(
     provider: &impl StateProvider<E>,
 ) -> Result<[u64; 8], Error> {
     let root = get_head(store)?.root;
-    let status = |_| Some(ExecutionStatus::Valid);
     let chain_is_safe =
-        is_confirmed_chain_safe(store, caches, fcr_store, sources, provider, &status, root)?;
+        is_confirmed_chain_safe(store, caches, fcr_store, sources, provider, &valid, root)?;
     let source = &sources.current(store, fcr_store, provider)?;
     let target = &CurrentTarget::new(store, provider)?;
     Ok([
         get_support_discount(store, caches, source, root)?,
         compute_safety_threshold(store, caches, source, root)?,
-        is_one_confirmed(store, caches, source, &status, root)?.into(),
+        is_one_confirmed(store, caches, source, &valid, root)?.into(),
         chain_is_safe.into(),
         get_current_target_score(target)?,
         compute_honest_ffg_support_for_current_target(target, caches)?,
@@ -325,7 +331,7 @@ fn split(step: &Yaml) -> (Yaml, Option<Yaml>) {
     };
     let is_variable = |key: &Yaml| {
         key.as_str().is_some_and(|key| {
-            CHECKPOINTS.contains(&key) || HEADS.contains(&key) || NOT_CHECKED.contains(&key)
+            CHECKPOINTS.contains(&key) || HASHES.contains(&key) || NOT_CHECKED.contains(&key)
         })
     };
     let (variables, others): (Vec<_>, Vec<_>) = checks
@@ -342,14 +348,12 @@ fn split(step: &Yaml) -> (Yaml, Option<Yaml>) {
     (Yaml::Hash(step), Some(variables))
 }
 
-/// `update_fast_confirmation_variables`, then the check of each variable.
+/// The check of each variable after an update.
 fn check_update<E: Preset>(
     store: &Store<E>,
-    fcr_store: &mut FastConfirmationStore,
+    fcr_store: &FastConfirmationStore,
     want: &Yaml,
 ) -> Result<(), String> {
-    update_fast_confirmation_variables(store, fcr_store)
-        .map_err(|e| format!("update_fast_confirmation_variables: {e}"))?;
     let checkpoints = [
         fcr_store.previous_epoch_observed_justified_checkpoint(),
         fcr_store.current_epoch_observed_justified_checkpoint(),
@@ -359,11 +363,15 @@ fn check_update<E: Preset>(
         equal(got.clone(), fixture::field(want, key)?, checkpoint)
             .map_err(|e| format!("{key}: {e}"))?;
     }
-    let heads = [
+    let safe_hash = get_safe_execution_block_hash(store, fcr_store)
+        .map_err(|e| format!("get_safe_execution_block_hash: {e}"))?;
+    let hashes = [
         fcr_store.previous_slot_head(),
         fcr_store.current_slot_head(),
+        fcr_store.confirmed_root(),
+        safe_hash,
     ];
-    for (key, got) in HEADS.into_iter().zip(heads) {
+    for (key, got) in HASHES.into_iter().zip(hashes) {
         equal(got, fixture::field(want, key)?, root).map_err(|e| format!("{key}: {e}"))?;
     }
     for key in NOT_CHECKED {

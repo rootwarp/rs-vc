@@ -14,6 +14,9 @@
 //! (each validator and each message once). It also gives the size of the index. The votes come
 //! through a test seam that calls the code of `on_attestation`, without its checks.
 //!
+//! It also times `is_one_confirmed` of the fast confirmation rule for each block of the chain. The rule
+//! can call it for each block of two epochs in one slot.
+//!
 //! Once a validator has equivocated, the spec's `is_head_weak` reads the committees of the slot of
 //! the parent. The last lines time `get_head` then: again for one head, and with a new block for
 //! each call, which is the first call for a new head. Its maximum is the first call of an epoch, which
@@ -22,6 +25,7 @@
 use consensus_types::gloas::{BeaconBlock, BeaconState, SignedBeaconBlock};
 use consensus_types::primitives::{Root, Slot};
 use consensus_types::Mainnet;
+use fork_choice::fcr::{is_one_confirmed, BalanceSource, ExecutionStatus};
 use fork_choice::testing::{
     add_equivocating_index, remove_checkpoint_state, set_justified_checkpoint, set_latest_message,
     vote_index_size,
@@ -29,6 +33,7 @@ use fork_choice::testing::{
 use fork_choice::{
     get_forkchoice_store, get_head, on_block, on_tick, LatestMessage, StateProvider, Store,
 };
+use state_transition::caches::TransitionCaches;
 use state_transition::testing::{registry_state, signed_block};
 use state_transition::{state_root, StfError};
 use std::num::NonZeroU64;
@@ -151,6 +156,26 @@ fn report(name: &str, mut times: Vec<Duration>) {
     );
 }
 
+/// The times of `is_one_confirmed` for each block of the chain, at the slot after the last one.
+fn confirmations(store: &mut Store<E>, blocks: &[(Slot, Root)]) -> Vec<Duration> {
+    on_tick(store, (BLOCKS + 1) * SLOT_MS).expect("tick");
+    let state = store
+        .checkpoint_state(store.justified_checkpoint())
+        .expect("justified state");
+    let source = BalanceSource::new(state).expect("balances");
+    let valid = |_| Some(ExecutionStatus::Valid);
+    let caches = &mut TransitionCaches::default();
+    let chain = blocks[1..].iter();
+    chain
+        .map(|(_, root)| {
+            let (confirmed, time) =
+                timed(|| is_one_confirmed(store, caches, &source, &valid, *root).expect("block"));
+            std::hint::black_box(confirmed);
+            time
+        })
+        .collect()
+}
+
 fn main() {
     let validators = env("GET_HEAD_BENCH_VALIDATORS", 1_664_885);
     let samples = env("GET_HEAD_BENCH_SLOTS", 300);
@@ -166,6 +191,10 @@ fn main() {
     }
     report("get_head", heads);
     report("move every vote", moves);
+    report(
+        "is_one_confirmed, for one block",
+        confirmations(&mut store, &blocks),
+    );
 
     let justified = store.justified_checkpoint().clone();
     let rebases = (0..20).map(|_| {

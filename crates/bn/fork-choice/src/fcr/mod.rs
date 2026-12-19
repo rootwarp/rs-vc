@@ -9,10 +9,8 @@
 //! - [`safety`]: the safety threshold of a block, and whether a block or the confirmed chain is safe.
 //! - [`ffg`]: whether the checkpoint of the current epoch, or one that conflicts with it, can be
 //!   justified.
-//! - [`update`]: the function [`update_fast_confirmation_variables`].
-//!
-//! The rule itself (`get_latest_confirmed`) is not ported yet, so
-//! [`FastConfirmationStore::confirmed_root`] stays the finalized block of the start.
+//! - [`update`]: [`on_fast_confirmation`], which moves [`FastConfirmationStore::confirmed_root`] one
+//!   time for each slot, and [`get_safe_execution_block_hash`].
 //!
 //! The spec's `FastConfirmationStore` holds a reference to the fork choice `Store`. Here the
 //! caller owns both, and each function takes the [`Store`](crate::Store) as an argument.
@@ -45,7 +43,10 @@ pub use support::{
     estimate_committee_weight_between_slots, get_adversarial_weight, get_equivocation_score,
     get_node_support_between_slots, is_full_validator_set_covered,
 };
-pub use update::update_fast_confirmation_variables;
+pub use update::{
+    find_latest_confirmed_descendant, get_latest_confirmed, get_safe_execution_block_hash,
+    on_fast_confirmation, update_fast_confirmation_variables,
+};
 
 /// `COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR` (FC L75), per mille.
 pub const COMMITTEE_WEIGHT_ESTIMATION_ADJUSTMENT_FACTOR: u64 = 5;

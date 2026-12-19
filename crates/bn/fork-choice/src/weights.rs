@@ -187,7 +187,10 @@ impl CheckpointBlocks {
 }
 
 /// `get_voting_source` (P0 L397-410).
-fn get_voting_source<E: Preset>(store: &Store<E>, block_root: Root) -> Result<Checkpoint, Error> {
+pub(crate) fn get_voting_source<E: Preset>(
+    store: &Store<E>,
+    block_root: Root,
+) -> Result<Checkpoint, Error> {
     let block = store.get_block(block_root)?;
     if get_current_store_epoch(store) > E::epoch_at_slot(block.slot) {
         store
