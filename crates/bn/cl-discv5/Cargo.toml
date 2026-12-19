@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-discv5: discv5 peer discovery with the eth2/cgc/nfd ENR, and the ethswarm.discv5.v1 service (stub: contract layer only, every RPC answers UNIMPLEMENTED)."
+description = "cl-discv5: discv5 peer discovery with the eth2/cgc/nfd ENR, and the ethswarm.discv5.v1 service for cl-p2p."
 
 [lints]
 workspace = true

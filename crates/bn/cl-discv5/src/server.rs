@@ -9,8 +9,11 @@
 //! - **`FindPeers`**: our hello, then one `PeerCandidate` per peer that serves a wanted
 //!   attestation subnet, sync-committee subnet or custody column ([`crate::subnet_query`]), at
 //!   most the request's `target`, then the end of the stream. A malformed request is refused
-//!   before any frame (`INVALID_ARGUMENT`; another fork digest `FAILED_PRECONDITION`); a failed
-//!   lookup ends the stream with `UNAVAILABLE`.
+//!   before any frame (`INVALID_ARGUMENT`; another fork digest `FAILED_PRECONDITION`), as is one
+//!   past [`MAX_PENDING_REQUESTS`](crate::subnet_query::MAX_PENDING_REQUESTS)
+//!   (`RESOURCE_EXHAUSTED`); a failed lookup ends the stream with `UNAVAILABLE`, and a request
+//!   that got no peers in its `grpc-timeout`, or in [`MAX_REQUEST_TIME`], with
+//!   `DEADLINE_EXCEEDED`.
 //! - **`GetLocalEnr`**: the local record as it is now, in its `enr:` text form.
 //! - **`UpdateEnr`**: sets `attnets` of the local record, the attestation subnets that cl-p2p
 //!   has in its MetaData, and answers with the record. The same subnets again change nothing. A
@@ -20,6 +23,8 @@
 //!   [`MAX_BANNED_NODES`], a node ID not of 32 bytes or a ban of no time or of more than
 //!   [`MAX_BAN`] is `INVALID_ARGUMENT` and changes nothing.
 //!
+//! A request of more than [`MAX_REQUEST_BYTES`] is refused before it is decoded (`OUT_OF_RANGE`).
+//!
 //! A candidate ([`candidate`]) carries the record, its libp2p peer ID ([`peer_id_text`]: the
 //! identity multihash of the protobuf-encoded secp256k1 key, base58btc, as libp2p prints it),
 //! its QUIC addresses (`/ip4|ip6/<addr>/udp/<port>/quic-v1`, from `quic` and `quic6`) and its
@@ -28,7 +33,7 @@
 
 use crate::enr::{quic4, quic6, CombinedPublicKey, Enr, EnrFields, NodeId};
 use crate::service::{Discovery, ServiceError};
-use crate::subnet_query::{Finder, SlotClock, SubnetQuery, MAX_TARGET};
+use crate::subnet_query::{Finder, SlotClock, SubnetQuery, Wanted, MAX_REQUEST_TIME, MAX_TARGET};
 use ethswarm_proto::discv5 as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
@@ -52,6 +57,10 @@ pub const FEED_CAPACITY: usize = 256;
 /// The nodes of one `SetBannedNodes` at most (`discovery.proto`).
 pub const MAX_BANNED_NODES: usize = 1024;
 
+/// The most bytes of one request. The largest that the contract allows, a `SetBannedNodes` of
+/// [`MAX_BANNED_NODES`], takes about 42 KB.
+pub const MAX_REQUEST_BYTES: usize = 64 << 10;
+
 /// The longest ban that `SetBannedNodes` takes (`discovery.proto`).
 pub const MAX_BAN: Duration = Duration::from_secs(86_400);
 
@@ -74,10 +83,10 @@ pub trait PeerSource: Send + Sync + 'static {
     /// Whether `node` is banned now.
     fn is_banned(&self, node: &NodeId) -> bool;
     /// A lookup for at most `max` records that pass the IP rules, have our exact `eth2` fork
-    /// digest and that `query` matches.
+    /// digest and that `wanted` matches.
     fn find_matching(
         &self,
-        query: SubnetQuery,
+        wanted: Wanted,
         max: usize,
     ) -> impl Future<Output = Result<Vec<Enr>, ServiceError>> + Send;
 }
@@ -108,12 +117,8 @@ impl PeerSource for Discovery {
     }
 
     /// Towards a random node ID, as the periodic lookups.
-    async fn find_matching(
-        &self,
-        query: SubnetQuery,
-        max: usize,
-    ) -> Result<Vec<Enr>, ServiceError> {
-        let wanted = move |enr: &Enr| query.matches(enr);
+    async fn find_matching(&self, wanted: Wanted, max: usize) -> Result<Vec<Enr>, ServiceError> {
+        let wanted = move |enr: &Enr| wanted.matches(enr);
         self.find_peers_matching(NodeId::random(), wanted, max)
             .await
     }
@@ -270,10 +275,10 @@ impl<S: PeerSource> DiscoveryServer<S> {
         }
     }
 
-    /// The tonic service.
+    /// The tonic service, which refuses a request of more than [`MAX_REQUEST_BYTES`].
     #[must_use]
     pub fn into_service(self) -> DiscoveryServiceServer<Self> {
-        DiscoveryServiceServer::new(self)
+        DiscoveryServiceServer::new(self).max_decoding_message_size(MAX_REQUEST_BYTES)
     }
 }
 
@@ -282,26 +287,31 @@ fn stopping() -> Status {
     Status::unavailable("cl-discv5 is stopping")
 }
 
-/// The deadline of a call: its `grpc-timeout` (gRPC over HTTP/2: 1 to 8 digits, then `H`, `M`,
-/// `S`, `m`, `u` or `n`) from now; none without one or for one that does not parse, as tonic's
-/// server reads it.
-fn deadline(metadata: &MetadataMap) -> Option<Instant> {
+/// The deadline of a `FindPeers` call: its `grpc-timeout` from now, at most [`MAX_REQUEST_TIME`],
+/// which is also that of a call without one.
+fn deadline(metadata: &MetadataMap) -> Instant {
+    let timeout = grpc_timeout(metadata).unwrap_or(MAX_REQUEST_TIME);
+    Instant::now() + timeout.min(MAX_REQUEST_TIME)
+}
+
+/// The `grpc-timeout` of a call (gRPC over HTTP/2: 1 to 8 digits, then `H`, `M`, `S`, `m`, `u` or
+/// `n`); none without one or for one that does not parse, as tonic's server reads it.
+fn grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
     let text = metadata.get("grpc-timeout")?.to_str().ok()?;
     let (digits, unit) = text.split_at(text.len().checked_sub(1)?);
     if !(1..=8).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let n: u64 = digits.parse().ok()?;
-    let timeout = match unit {
-        "H" => Duration::from_secs(n * 3600),
-        "M" => Duration::from_secs(n * 60),
-        "S" => Duration::from_secs(n),
-        "m" => Duration::from_millis(n),
-        "u" => Duration::from_micros(n),
-        "n" => Duration::from_nanos(n),
-        _ => return None,
-    };
-    Instant::now().checked_add(timeout)
+    match unit {
+        "H" => Some(Duration::from_secs(n * 3600)),
+        "M" => Some(Duration::from_secs(n * 60)),
+        "S" => Some(Duration::from_secs(n)),
+        "m" => Some(Duration::from_millis(n)),
+        "u" => Some(Duration::from_micros(n)),
+        "n" => Some(Duration::from_nanos(n)),
+        _ => None,
+    }
 }
 
 /// The subnets of an `UpdateEnr` request (see the module docs).
@@ -426,12 +436,15 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
         let digest = self.source.fork_digest();
         let (query, target) = SubnetQuery::parse(&request, digest)?;
         let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
+        let place = self.finder.admit()?;
         let (source, finder) = (Arc::clone(&self.source), Arc::clone(&self.finder));
         let stop = self.stop.clone();
-        let (tx, rx) = mpsc::channel(16);
+        // Our hello and the whole answer fit, so a client that does not read holds no place.
+        let (tx, rx) = mpsc::channel(1 + MAX_TARGET);
         // The wait for a lookup runs after our hello, in the stream: tonic's own `grpc-timeout`
         // covers the handler only, and would end the call `CANCELLED`.
         ipc::spawn_in_span(async move {
+            let _place = place;
             if tx
                 .send(Ok(pb::FindPeersResponse::hello(ours)))
                 .await
@@ -440,7 +453,8 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
                 return;
             }
             let asked = Arc::clone(&source);
-            let lookup = || async move { asked.find_matching(query, MAX_TARGET).await };
+            let lookup =
+                |wanted: Wanted| async move { asked.find_matching(wanted, MAX_TARGET).await };
             let found = tokio::select! {
                 biased;
                 () = stopped(stop) => Err(stopping()),

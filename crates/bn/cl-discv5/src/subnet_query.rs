@@ -5,7 +5,8 @@
 //!   subnets below `ATTESTATION_SUBNET_COUNT` (64), sync-committee subnets below
 //!   `SYNC_COMMITTEE_SUBNET_COUNT` (4) and custody columns below `NUMBER_OF_COLUMNS` (128), at
 //!   least one of them; `target` at least 1, capped at [`MAX_TARGET`]; `fork_digest` empty
-//!   (ours) or ours. Order and repeats do not matter.
+//!   (ours) or ours. Order and repeats do not matter, but a list has at most as many entries as
+//!   there are indexes (64, 4, 128).
 //! - [`SubnetQuery::coverage`]: how many wanted subnets and columns a record serves: its
 //!   `attnets` and `syncnets` bits (`phase0/p2p-interface.md`, `altair/p2p-interface.md`) and
 //!   its custody columns, `get_custody_groups` of its node ID and `cgc` (`fulu/das-core.md`). A
@@ -13,19 +14,25 @@
 //!   [`crate::service::Discovery::find_peers_matching`] ANDs with the IP rules and our exact
 //!   `eth2` fork digest); the peers found are ranked by coverage, most first, ties in node ID
 //!   order.
-//! - The finder (crate-internal, one per server): at most [`MAX_CONCURRENT_LOOKUPS`] lookups at
-//!   once. A request waits for a slot until its deadline; once it holds one, its lookup runs in a
-//!   task of its own that holds the slot until the lookup ends, whatever becomes of the request
-//!   (discv5 cannot cancel a lookup it started; it ends at its query timeout). So the deadline
-//!   bounds the request, not its lookup, and a request cancelled while it waits leaves the
-//!   queue without starting one. Each lookup asks for [`MAX_TARGET`] peers whatever the
-//!   request's `target`, and its ranked peers are cached by query for the rest of the slot
-//!   ([`SlotClock`]) at our fork digest: a hit runs no lookup. A new slot or fork digest empties
-//!   the cache; it holds at most [`MAX_CACHE_ENTRIES`] queries and drops the oldest first (a hit
-//!   does not refresh one). A failed lookup, one that ends in a later slot, or one whose request
-//!   is gone (its peers are dropped) is not cached.
+//! - [`Wanted`]: a query as a lookup gets it, with the custody masks that its server remembers.
+//!   The predicate, the check of the results and the ranking judge the same record, and
+//!   `get_custody_groups` hashes at least once for each group. So the mask of a node ID and `cgc`
+//!   is computed once and kept, at most [`MAX_CUSTODY_MASKS`] of them: one more empties the
+//!   memory first.
+//! - The finder (crate-internal, one per server): at most [`MAX_PENDING_REQUESTS`] requests at
+//!   once, one more is `RESOURCE_EXHAUSTED`, and at most [`MAX_CONCURRENT_LOOKUPS`] lookups at
+//!   once. A request waits for a slot until its deadline, at most [`MAX_REQUEST_TIME`] after it
+//!   came; once it holds one, its lookup runs in a task of its own that holds the slot until the
+//!   lookup ends, whatever becomes of the request (discv5 cannot cancel a lookup it started; it
+//!   ends at its query timeout). So the deadline bounds the request, not its lookup, and a request
+//!   cancelled while it waits leaves the queue without starting one. Each lookup asks for
+//!   [`MAX_TARGET`] peers whatever the request's `target`, and its ranked peers are cached by
+//!   query for the rest of the slot ([`SlotClock`]) at our fork digest: a hit runs no lookup. A
+//!   new slot or fork digest empties the cache; it holds at most [`MAX_CACHE_ENTRIES`] queries and
+//!   drops the oldest first (a hit does not refresh one). A failed lookup, one that ends in a
+//!   later slot, or one whose request is gone (its peers are dropped) is not cached.
 
-use crate::enr::{Enr, EnrFields};
+use crate::enr::{Enr, EnrFields, NodeId};
 use crate::service::ServiceError;
 use consensus_types::das::{
     self, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS, NUMBER_OF_CUSTODY_GROUPS,
@@ -35,10 +42,11 @@ use ethswarm_proto::discv5 as pb;
 use p2p_wire::enr::SYNC_COMMITTEE_SUBNET_COUNT;
 use p2p_wire::gossip::topic::ATTESTATION_SUBNET_COUNT;
 use p2p_wire::rpc::messages::ForkDigest;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::sync::Semaphore;
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tonic::{Code, Status};
 
@@ -47,8 +55,15 @@ use tonic::{Code, Status};
 pub const MAX_TARGET: usize = 16;
 /// The most `FindPeers` lookups that run at once; the periodic lookups are not counted.
 pub const MAX_CONCURRENT_LOOKUPS: usize = 2;
+/// The most `FindPeers` requests that wait or run at once \[est\].
+pub const MAX_PENDING_REQUESTS: usize = 16;
+/// The longest that a `FindPeers` request waits for its peers, whatever its `grpc-timeout`:
+/// discv5's own `query_timeout`, after which a lookup ends.
+pub const MAX_REQUEST_TIME: Duration = Duration::from_secs(60);
 /// The most queries whose peers the cache holds within a slot.
 pub const MAX_CACHE_ENTRIES: usize = 64;
+/// The most custody masks that a server remembers \[est\].
+pub const MAX_CUSTODY_MASKS: usize = 1024;
 
 /// The wall-clock slot now.
 pub type SlotClock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -70,6 +85,16 @@ pub enum QueryError {
     /// A column not below `NUMBER_OF_COLUMNS`.
     #[error("custody column {0} is not below {NUMBER_OF_COLUMNS}")]
     Column(u64),
+    /// A list with more entries than there are indexes.
+    #[error("{len} {field}, at most {max}")]
+    TooMany {
+        /// The request's field.
+        field: &'static str,
+        /// Its entries.
+        len: usize,
+        /// The entries it can have.
+        max: u64,
+    },
     /// No subnet and no column.
     #[error("the request wants no subnet and no column")]
     NothingWanted,
@@ -82,6 +107,9 @@ pub enum QueryError {
     /// A `fork_digest` that is not our current one.
     #[error("fork_digest is not our current fork digest")]
     OtherFork,
+    /// [`MAX_PENDING_REQUESTS`] requests wait or run already.
+    #[error("{MAX_PENDING_REQUESTS} requests wait or run already")]
+    Busy,
     /// The request's deadline passed before a lookup could run and end (the lookup runs on).
     #[error("the deadline passed before the lookup ended")]
     Deadline,
@@ -91,11 +119,13 @@ pub enum QueryError {
 }
 
 /// `INVALID_ARGUMENT` for a malformed request, `FAILED_PRECONDITION` for another fork digest,
-/// `DEADLINE_EXCEEDED` and `UNAVAILABLE` for a lookup that did not end or failed.
+/// `RESOURCE_EXHAUSTED` for one request too many, `DEADLINE_EXCEEDED` and `UNAVAILABLE` for a
+/// lookup that did not end or failed.
 impl From<QueryError> for Status {
     fn from(e: QueryError) -> Self {
         let code = match e {
             QueryError::OtherFork => Code::FailedPrecondition,
+            QueryError::Busy => Code::ResourceExhausted,
             QueryError::Deadline => Code::DeadlineExceeded,
             QueryError::Lookup(_) => Code::Unavailable,
             _ => Code::InvalidArgument,
@@ -118,12 +148,29 @@ impl SubnetQuery {
     ///
     /// # Errors
     ///
-    /// An index out of range, nothing wanted, `target` 0 or a `fork_digest` of another length
-    /// than 4 is malformed; another 4-byte digest is [`QueryError::OtherFork`].
+    /// A list too long, an index out of range, nothing wanted, `target` 0 or a `fork_digest` of
+    /// another length than 4 is malformed; another 4-byte digest is [`QueryError::OtherFork`].
     pub fn parse(
         request: &pb::FindPeersRequest,
         ours: ForkDigest,
     ) -> Result<(Self, usize), QueryError> {
+        for (field, len, max) in [
+            ("attnets", request.attnets.len(), ATTESTATION_SUBNET_COUNT),
+            (
+                "syncnets",
+                request.syncnets.len(),
+                SYNC_COMMITTEE_SUBNET_COUNT,
+            ),
+            (
+                "custody_columns",
+                request.custody_columns.len(),
+                NUMBER_OF_COLUMNS,
+            ),
+        ] {
+            if len as u64 > max {
+                return Err(QueryError::TooMany { field, len, max });
+            }
+        }
         let mut query = Self::default();
         for &subnet in &request.attnets {
             if u64::from(subnet) >= ATTESTATION_SUBNET_COUNT {
@@ -160,12 +207,17 @@ impl SubnetQuery {
     }
 
     /// How many of the wanted subnets and columns `enr` serves; 0 for a record whose fields do
-    /// not decode ([`EnrFields::read`]). Its custody follows its `cgc`: without one, the
-    /// `CUSTODY_REQUIREMENT` (4) every node keeps (`fulu/das-core.md`: a larger custody extends
-    /// it); empty (0) or below 4, as advertised; above `NUMBER_OF_CUSTODY_GROUPS`, nothing at all
-    /// matches.
+    /// not decode ([`EnrFields::read`]: one malformed field refuses the record). Its custody
+    /// follows its `cgc`: without one, the `CUSTODY_REQUIREMENT` (4) every node keeps
+    /// (`fulu/das-core.md`: a larger custody extends it); empty (0) or below 4, as advertised;
+    /// above `NUMBER_OF_CUSTODY_GROUPS`, nothing at all matches.
     #[must_use]
     pub fn coverage(&self, enr: &Enr) -> u32 {
+        self.coverage_by(enr, custody)
+    }
+
+    /// [`Self::coverage`], with the custody mask of a record and its `cgc` from `custody`.
+    fn coverage_by(&self, enr: &Enr, custody: impl FnOnce(&Enr, u64) -> u128) -> u32 {
         let Ok(fields) = EnrFields::read(enr) else {
             return 0;
         };
@@ -188,6 +240,28 @@ impl SubnetQuery {
     pub fn matches(&self, enr: &Enr) -> bool {
         self.coverage(enr) > 0
     }
+}
+
+/// A query as a lookup gets it, with the custody masks that its server remembers (see the module
+/// docs).
+#[derive(Debug, Clone)]
+pub struct Wanted {
+    query: SubnetQuery,
+    custody: Arc<CustodyMasks>,
+}
+
+impl Wanted {
+    /// [`SubnetQuery::matches`].
+    #[must_use]
+    pub fn matches(&self, enr: &Enr) -> bool {
+        self.coverage(enr) > 0
+    }
+
+    /// [`SubnetQuery::coverage`].
+    fn coverage(&self, enr: &Enr) -> u32 {
+        self.query
+            .coverage_by(enr, |enr, cgc| self.custody.of(enr, cgc))
+    }
 
     /// The records of `found` that match, most coverage first, ties in node ID order (a stable,
     /// total order: a node ID is unique).
@@ -202,10 +276,38 @@ impl SubnetQuery {
     }
 }
 
-/// The lookups of `FindPeers`: at most [`MAX_CONCURRENT_LOOKUPS`] at once, their results cached
-/// for the rest of the slot (see the module docs).
+/// The custody masks of up to [`MAX_CUSTODY_MASKS`] node IDs at a `cgc`.
+#[derive(Debug, Default)]
+struct CustodyMasks(Mutex<HashMap<(NodeId, u64), u128>>);
+
+impl CustodyMasks {
+    /// [`custody`], computed unless it is remembered. The lock is free while it computes.
+    fn of(&self, enr: &Enr, cgc: u64) -> u128 {
+        let key = (enr.node_id(), cgc);
+        let known = self.masks().get(&key).copied();
+        known.unwrap_or_else(|| {
+            let mask = custody(enr, cgc);
+            let mut masks = self.masks();
+            if masks.len() >= MAX_CUSTODY_MASKS {
+                masks.clear();
+            }
+            masks.insert(key, mask);
+            mask
+        })
+    }
+
+    fn masks(&self) -> MutexGuard<'_, HashMap<(NodeId, u64), u128>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The requests and the lookups of `FindPeers`: at most [`MAX_PENDING_REQUESTS`] and
+/// [`MAX_CONCURRENT_LOOKUPS`] at once, the results cached for the rest of the slot (see the
+/// module docs).
 pub(crate) struct Finder {
+    pending: Arc<Semaphore>,
     permits: Arc<Semaphore>,
+    custody: Arc<CustodyMasks>,
     cache: Mutex<Cache>,
     slots: SlotClock,
 }
@@ -234,16 +336,30 @@ impl Finder {
     #[must_use]
     pub(crate) fn new(slots: SlotClock) -> Self {
         Self {
+            pending: Arc::new(Semaphore::new(MAX_PENDING_REQUESTS)),
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_LOOKUPS)),
+            custody: Arc::default(),
             cache: Mutex::new(Cache::default()),
             slots,
         }
     }
 
+    /// A place for one more request, held until it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryError::Busy`] if [`MAX_PENDING_REQUESTS`] are held.
+    pub(crate) fn admit(&self) -> Result<OwnedSemaphorePermit, QueryError> {
+        Arc::clone(&self.pending)
+            .try_acquire_owned()
+            .map_err(|_| QueryError::Busy)
+    }
+
     /// The peers for `query` while our fork digest is `ours`: those cached at this slot and
     /// digest, else those `lookup` finds once a permit is free, then cached. `deadline` bounds
     /// the wait for the permit and the lookup together; the lookup itself, once started, runs
-    /// to its end in a task that holds the permit, even if this future is dropped first.
+    /// to its end in a task that holds the permit, even if this future is dropped first. None
+    /// starts once `deadline` is over.
     ///
     /// # Errors
     ///
@@ -253,11 +369,11 @@ impl Finder {
         &self,
         query: SubnetQuery,
         ours: ForkDigest,
-        deadline: Option<Instant>,
+        deadline: Instant,
         lookup: F,
     ) -> Result<Arc<[Enr]>, QueryError>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Wanted) -> Fut,
         Fut: Future<Output = Result<Vec<Enr>, ServiceError>> + Send + 'static,
     {
         let at = ((self.slots)(), ours);
@@ -267,27 +383,38 @@ impl Finder {
         if let Some(found) = hit {
             return Ok(found);
         }
+        let wanted = Wanted {
+            query,
+            custody: Arc::clone(&self.custody),
+        };
+        let over = || Instant::now() >= deadline;
         let run = async {
+            // `timeout_at` polls this before it looks at the clock.
+            if over() {
+                return Err(QueryError::Deadline);
+            }
             // The wait is ours: dropped while it waits, a request starts no lookup. `acquire`
             // fails only once the semaphore is closed, and this one never is.
             let permit = Arc::clone(&self.permits).acquire_owned().await.ok();
-            let lookup = lookup();
+            // The deadline can end in the wait, and nothing can cancel a lookup.
+            if over() {
+                return Err(QueryError::Deadline);
+            }
+            let lookup = lookup(wanted.clone());
             // The task, not this future, holds the permit until the lookup ends: dropping this
             // future (the deadline, the client gone) detaches the task and frees no slot.
-            ipc::spawn_in_span(async move {
+            let found = ipc::spawn_in_span(async move {
                 let _permit = permit;
                 lookup.await
             })
             .await
+            .map_err(|e| ServiceError::Query(e.to_string()))?;
+            Ok(found?)
         };
-        let found = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, run)
-                .await
-                .map_err(|_| QueryError::Deadline)?,
-            None => run.await,
-        };
-        let found = found.map_err(|e| ServiceError::Query(e.to_string()))??;
-        let found: Arc<[Enr]> = query.rank(found).into();
+        let found = tokio::time::timeout_at(deadline, run)
+            .await
+            .map_err(|_| QueryError::Deadline)??;
+        let found: Arc<[Enr]> = wanted.rank(found).into();
         // Cached only at the slot it was looked up in.
         if (self.slots)() == at.0 {
             let mut cache = self.cache();
@@ -317,6 +444,14 @@ fn custody(enr: &Enr, cgc: u64) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enr::{build_local_enr, CombinedKey, LocalAddr};
+    use ipc::testkit::devnet::{devnet_config, DEVNET_GENESIS};
+    use p2p_wire::enr::ForkFields;
+    use std::future::poll_fn;
+    use std::net::Ipv4Addr;
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::task::Poll;
     use tonic::Code;
 
     const OURS: ForkDigest = [1, 2, 3, 4];
@@ -335,6 +470,14 @@ mod tests {
             fork_digest: Vec::new(),
             hello: None,
         }
+    }
+
+    /// A record with `cgc` 4.
+    fn record() -> Enr {
+        let root = &DEVNET_GENESIS.genesis_validators_root;
+        let fork = ForkFields::from_schedule(&devnet_config(), root, 3).unwrap();
+        let addr = LocalAddr::new(Ipv4Addr::LOCALHOST);
+        build_local_enr(&CombinedKey::generate_secp256k1(), &fork, 4, &addr).unwrap()
     }
 
     fn code(request: &pb::FindPeersRequest) -> Code {
@@ -369,6 +512,124 @@ mod tests {
             request(&[1], &[], &[], 0),
         ] {
             assert_eq!(code(&bad), Code::InvalidArgument, "{bad:?}");
+        }
+    }
+
+    /// A list holds at most as many entries as there are indexes, repeats counted.
+    #[test]
+    fn a_list_longer_than_its_indexes_is_refused() {
+        let full = request(&[1; 64], &[1; 4], &[1; 128], 1);
+        let (query, _) = SubnetQuery::parse(&full, OURS).unwrap();
+        assert_eq!(
+            query,
+            SubnetQuery::parse(&request(&[1], &[1], &[1], 1), OURS)
+                .unwrap()
+                .0
+        );
+        for (long, field, max) in [
+            (request(&[1; 65], &[], &[], 1), "attnets", 64),
+            (request(&[], &[1; 5], &[], 1), "syncnets", 4),
+            (request(&[], &[], &[1; 129], 1), "custody_columns", 128),
+        ] {
+            let len = max as usize + 1;
+            assert_eq!(
+                SubnetQuery::parse(&long, OURS),
+                Err(QueryError::TooMany { field, len, max })
+            );
+            assert_eq!(code(&long), Code::InvalidArgument, "{field}");
+        }
+    }
+
+    /// The custody mask of a record is computed once: what a lookup checks records with, and the
+    /// ranking after it, read the mask that the finder remembers.
+    #[tokio::test(start_paused = true)]
+    async fn the_custody_of_a_record_is_computed_once() {
+        let finder = Finder::new(Arc::new(|| 1));
+        let enr = record();
+        let mine = custody(&enr, 4);
+        let find = async |column: u32| {
+            let columns = request(&[], &[], &[u64::from(column)], 1);
+            let (query, _) = SubnetQuery::parse(&columns, OURS).unwrap();
+            let deadline = Instant::now() + MAX_REQUEST_TIME;
+            let enr = enr.clone();
+            let lookup = |wanted: Wanted| async move {
+                assert!(wanted.matches(&enr), "the lookup's check");
+                Ok(vec![enr])
+            };
+            finder.find(query, OURS, deadline, lookup).await.unwrap()
+        };
+        assert_eq!(find(mine.trailing_zeros()).await.len(), 1);
+        let key = (enr.node_id(), 4);
+        assert_eq!(*finder.custody.masks(), HashMap::from([(key, mine)]));
+
+        // Only the memory has this column: a mask computed again does not.
+        let outside = mine.trailing_ones();
+        finder.custody.masks().insert(key, 1 << outside);
+        assert_eq!(find(outside).await.len(), 1, "the ranking");
+    }
+
+    /// The memory holds at most [`MAX_CUSTODY_MASKS`] masks: one more empties it first.
+    #[test]
+    fn the_remembered_custody_is_bounded() {
+        let masks = CustodyMasks::default();
+        let fill = |n: usize| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            masks.masks().insert((NodeId::new(&id), 4), 0);
+        };
+        (1..MAX_CUSTODY_MASKS).for_each(fill);
+        let (last, next) = (record(), record());
+        assert_eq!(masks.of(&last, 4), custody(&last, 4));
+        assert_eq!(masks.masks().len(), MAX_CUSTODY_MASKS);
+        assert_eq!(masks.of(&next, 4), custody(&next, 4));
+        assert_eq!(masks.masks().len(), 1);
+    }
+
+    /// A lookup that panics fails its request and gives its slot back: more of them than there
+    /// are slots still leave each slot free.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_that_panics_gives_its_slot_back() {
+        async fn panics(_: Wanted) -> Result<Vec<Enr>, ServiceError> {
+            panic!("a lookup that panics")
+        }
+        let finder = Finder::new(Arc::new(|| 1));
+        let (query, _) = SubnetQuery::parse(&request(&[1], &[], &[], 1), OURS).unwrap();
+        for _ in 0..=MAX_CONCURRENT_LOOKUPS {
+            let deadline = Instant::now() + MAX_REQUEST_TIME;
+            let found = finder.find(query, OURS, deadline, panics).await;
+            assert!(matches!(found, Err(QueryError::Lookup(_))), "{found:?}");
+        }
+        assert_eq!(finder.permits.available_permits(), MAX_CONCURRENT_LOOKUPS);
+    }
+
+    /// A request whose deadline ends while it waits for a slot starts no lookup, also if it gets
+    /// the slot before its timer runs, and gives the slot back. Just before the deadline it does.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_that_ends_in_the_wait_starts_no_lookup() {
+        let ms = Duration::from_millis;
+        let (query, _) = SubnetQuery::parse(&request(&[1], &[], &[], 1), OURS).unwrap();
+        for (waited, started, error) in [
+            (ms(1999), 1, None),
+            (ms(2000), 0, Some(QueryError::Deadline)),
+            (ms(2001), 0, Some(QueryError::Deadline)),
+        ] {
+            let finder = Finder::new(Arc::new(|| 1));
+            let slots = MAX_CONCURRENT_LOOKUPS as u32;
+            let held = finder.permits.try_acquire_many(slots).unwrap();
+            let lookups = AtomicUsize::new(0);
+            let lookup = |_: Wanted| {
+                lookups.fetch_add(1, SeqCst);
+                async { Ok(Vec::new()) }
+            };
+            let deadline = Instant::now() + ms(2000);
+            let mut find = pin!(finder.find(query, OURS, deadline, lookup));
+            let waits = poll_fn(|cx| Poll::Ready(find.as_mut().poll(cx).is_pending())).await;
+            assert!(waits, "no slot is free");
+            tokio::time::advance(waited).await;
+            drop(held);
+            assert_eq!(find.await.err(), error, "{waited:?}");
+            assert_eq!(lookups.load(SeqCst), started, "{waited:?}");
+            assert_eq!(finder.permits.available_permits(), MAX_CONCURRENT_LOOKUPS);
         }
     }
 

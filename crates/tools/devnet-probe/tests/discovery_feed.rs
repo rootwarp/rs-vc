@@ -9,7 +9,7 @@
 use cl_discv5::enr::{build_local_enr, fork_id, CombinedKey, Enr, LocalAddr, DEFAULT_QUIC_PORT};
 use cl_discv5::server::{peer_id_text, DiscoveryServer, PeerFeed, PeerSource};
 use cl_discv5::service::ServiceError;
-use cl_discv5::subnet_query::SubnetQuery;
+use cl_discv5::subnet_query::Wanted;
 use cl_p2p::service::peers::{watch_peers, Candidate, Discv5Peer};
 use ipc::testkit::devnet::{devnet_config, devnet_hello, DEVNET_GENESIS};
 use ipc::Link;
@@ -84,15 +84,11 @@ impl PeerSource for Table {
         false
     }
 
-    async fn find_matching(
-        &self,
-        query: SubnetQuery,
-        max: usize,
-    ) -> Result<Vec<Enr>, ServiceError> {
+    async fn find_matching(&self, wanted: Wanted, max: usize) -> Result<Vec<Enr>, ServiceError> {
         Ok(self
             .0
             .iter()
-            .filter(|enr| query.matches(enr))
+            .filter(|enr| wanted.matches(enr))
             .take(max)
             .cloned()
             .collect())

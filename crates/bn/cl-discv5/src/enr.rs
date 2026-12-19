@@ -240,7 +240,10 @@ pub struct EnrFields {
 
 impl EnrFields {
     /// Reads `eth2`, `cgc`, `nfd`, `attnets` and `syncnets`. A present field that does not
-    /// decode is an error, never a default.
+    /// decode is an error, never a default, and that is so for `attnets` and `syncnets` too: a
+    /// record with one malformed field is refused as a whole. It leaves the routing table, it is
+    /// in no `WatchPeers` or `FindPeers` answer, and it is no boot node. Only the node that signs
+    /// the record can put such a field in it.
     pub fn read(enr: &Enr) -> Result<Self, FieldError> {
         if !matches!(enr.public_key(), CombinedPublicKey::Secp256k1(_)) {
             return Err(FieldError::NotSecp256k1);

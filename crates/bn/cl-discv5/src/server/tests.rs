@@ -3,7 +3,7 @@
 use super::*;
 use crate::enr::{build_local_enr, quic4, CombinedKey, Enr, LocalAddr, DEFAULT_QUIC_PORT};
 use crate::service::ServiceError;
-use crate::subnet_query::SubnetQuery;
+use crate::subnet_query::Wanted;
 use ethswarm_proto::common::ErrorCode;
 use ipc::testkit::devnet::{devnet_config, devnet_hello, DEVNET_GENESIS};
 use p2p_wire::enr::ForkFields;
@@ -134,19 +134,15 @@ impl PeerSource for Fixed {
         fork().eth2.fork_digest
     }
 
-    /// The table's records that `query` matches, as a lookup that finds the whole table.
-    async fn find_matching(
-        &self,
-        query: SubnetQuery,
-        max: usize,
-    ) -> Result<Vec<Enr>, ServiceError> {
+    /// The table's records that `wanted` matches, as a lookup that finds the whole table.
+    async fn find_matching(&self, wanted: Wanted, max: usize) -> Result<Vec<Enr>, ServiceError> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(ServiceError::Query("no session".into()));
         }
         let table = self.table.lock().unwrap().clone();
         Ok(table
             .into_iter()
-            .filter(|enr| query.matches(enr))
+            .filter(|enr| wanted.matches(enr))
             .take(max)
             .collect())
     }
@@ -319,6 +315,36 @@ async fn set_banned_nodes_replaces_the_list_within_its_limits() {
     assert_eq!(held().len(), MAX_BANNED_NODES);
     set(Vec::new()).await.unwrap();
     assert_eq!(held(), []);
+}
+
+/// A request of more than [`MAX_REQUEST_BYTES`] is refused before it is decoded, and the largest
+/// `SetBannedNodes` of the contract is not.
+#[tokio::test]
+async fn an_oversized_request_is_refused() {
+    let (server, _feed, _stop, link) = server(Vec::new());
+    let source = Arc::clone(&server.source);
+    let mut client =
+        pb::discovery_service_client::DiscoveryServiceClient::new(server.into_service());
+    let node = pb::BannedNode {
+        node_id: vec![1; 32],
+        remaining_ms: MAX_BAN.as_millis() as u64,
+    };
+    let nodes = vec![node; MAX_BANNED_NODES];
+    client
+        .set_banned_nodes(pb::SetBannedNodesRequest { nodes })
+        .await
+        .unwrap();
+    assert_eq!(source.banned.lock().unwrap().len(), MAX_BANNED_NODES);
+
+    // A small one gets the answer of the server: a list too long.
+    for (entries, code) in [
+        (65, tonic::Code::InvalidArgument),
+        (MAX_REQUEST_BYTES, tonic::Code::OutOfRange),
+    ] {
+        let request = find(&vec![1; entries], 1, Some(link.local()));
+        let refused = client.find_peers(request).await.err();
+        assert_eq!(refused.map(|s| s.code()), Some(code), "{entries} entries");
+    }
 }
 
 #[tokio::test]
@@ -553,26 +579,25 @@ async fn find_peers_ends_unavailable_at_the_stop() {
     assert!(stream.next().await.is_none());
 }
 
-/// The deadline is the call's `grpc-timeout` from now (1 to 8 digits and a unit, as tonic's
-/// server reads it); none without one or for one that does not parse.
-#[tokio::test(start_paused = true)]
-async fn the_deadline_is_the_grpc_timeout() {
-    let now = tokio::time::Instant::now();
+/// The `grpc-timeout` is 1 to 8 digits and a unit, as tonic's server reads it; none without one
+/// or for one that does not parse.
+#[test]
+fn the_grpc_timeout_is_parsed_as_tonic_does() {
     let mut request = Request::new(());
-    assert_eq!(deadline(request.metadata()), None);
-    request.set_timeout(std::time::Duration::from_millis(1500));
+    assert_eq!(grpc_timeout(request.metadata()), None);
+    request.set_timeout(Duration::from_millis(1500));
     assert_eq!(
-        deadline(request.metadata()),
-        Some(now + std::time::Duration::from_millis(1500))
+        grpc_timeout(request.metadata()),
+        Some(Duration::from_millis(1500))
     );
-    let secs = std::time::Duration::from_secs;
+    let secs = Duration::from_secs;
     for (value, want) in [
         ("2H", Some(secs(7200))),
         ("3M", Some(secs(180))),
         ("4S", Some(secs(4))),
-        ("5m", Some(std::time::Duration::from_millis(5))),
-        ("6u", Some(std::time::Duration::from_micros(6))),
-        ("7n", Some(std::time::Duration::from_nanos(7))),
+        ("5m", Some(Duration::from_millis(5))),
+        ("6u", Some(Duration::from_micros(6))),
+        ("7n", Some(Duration::from_nanos(7))),
         ("99999999S", Some(secs(99_999_999))),
         ("123456789S", None),
         ("", None),
@@ -583,14 +608,36 @@ async fn the_deadline_is_the_grpc_timeout() {
         ("-5S", None),
         ("5 S", None),
     ] {
-        let mut request = Request::new(());
-        request
-            .metadata_mut()
-            .insert("grpc-timeout", value.parse().unwrap());
-        assert_eq!(
-            deadline(request.metadata()),
-            want.map(|d| now + d),
-            "{value:?}"
-        );
+        let request = with_timeout(value);
+        assert_eq!(grpc_timeout(request.metadata()), want, "{value:?}");
+    }
+}
+
+fn with_timeout(value: &str) -> Request<()> {
+    let mut request = Request::new(());
+    request
+        .metadata_mut()
+        .insert("grpc-timeout", value.parse().unwrap());
+    request
+}
+
+/// The deadline is the call's `grpc-timeout` from now, at most [`MAX_REQUEST_TIME`], which is
+/// also that of a call without one or with one that does not parse.
+#[tokio::test(start_paused = true)]
+async fn the_deadline_is_the_grpc_timeout_up_to_the_limit() {
+    let now = Instant::now();
+    assert_eq!(MAX_REQUEST_TIME, Duration::from_secs(60));
+    let none = Request::new(());
+    assert_eq!(deadline(none.metadata()), now + MAX_REQUEST_TIME);
+    for (value, secs) in [
+        ("4S", 4),
+        ("59S", 59),
+        ("61S", 60),
+        ("99999999H", 60),
+        ("x", 60),
+    ] {
+        let request = with_timeout(value);
+        let want = now + Duration::from_secs(secs);
+        assert_eq!(deadline(request.metadata()), want, "{value:?}");
     }
 }

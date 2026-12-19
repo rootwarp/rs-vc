@@ -2249,46 +2249,52 @@ mod tests {
             .expect("not in the list, `c` gets an answer again");
     }
 
-    /// discv5 0.12 returns the first record it saw for a node, which can be the stale table
-    /// copy rather than the newer one the predicate passed. `find_peers` checks every result
-    /// again, so the stale off-fork copy is dropped.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn find_peers_checks_every_result_again() {
-        let ours = sepolia_fields(274_175);
-        let other = sepolia_fields(274_176);
-        let (a, _a_events) = node(&ours).await;
-        let (x, _x_events) = node(&other).await;
-        // `b` runs on our fork (`fresh`); `a` holds an older off-fork copy of its record.
-        let (b, _b_events, stale, fresh) = start_on_free_port(|port| {
-            let (ours, other) = (&ours, &other);
-            async move {
-                let b_key = CombinedKey::generate_secp256k1();
-                let mut stale = loopback_enr(&b_key, ours, port);
-                stale
-                    .insert(
-                        ETH2_KEY,
-                        &alloy_rlp::Bytes::from(other.eth2.to_bytes().to_vec()),
-                        &b_key,
-                    )
-                    .unwrap();
-                // The stale copy must look older to `a`'s query than the one `x` hands out.
-                let mut fresh = stale.clone();
-                fresh
-                    .insert(
-                        ETH2_KEY,
-                        &alloy_rlp::Bytes::from(ours.eth2.to_bytes().to_vec()),
-                        &b_key,
-                    )
-                    .unwrap();
-                assert!(fresh.seq() > stale.seq());
-                let b_config = DiscoveryConfig {
-                    udp_port: port,
-                    ..DiscoveryConfig::new(Ipv4Addr::LOCALHOST.into(), NetworkMode::Devnet)
-                };
-                let mut b = Discovery::new(fresh.clone(), b_key, &b_config).unwrap();
-                let b_events = b.start().await?;
-                Ok((b, b_events, stale, fresh))
-            }
+    /// The values that a test puts in a record.
+    type Values = [(&'static str, Vec<u8>)];
+
+    /// Three started nodes. The table of `a` has `x` and an older record (`stale`) of `b` than
+    /// the one that `b` runs on and that `x` hands out (`fresh`).
+    struct StaleCopy {
+        a: Discovery,
+        stale: Enr,
+        fresh: Enr,
+        /// A lookup of `a` for one peer towards this ID asks `x` first, alone, and gets `fresh`
+        /// from it.
+        target: NodeId,
+        _others: [Discovery; 2],
+        _events: [Events; 3],
+    }
+
+    /// [`StaleCopy`] with `a` on `ours` and `x` on `x_fork`. `stale` is a record on `ours` with
+    /// the values `stale`, and `fresh` is that record with the values `fresh` on top.
+    async fn stale_copy(
+        ours: &ForkFields,
+        x_fork: &ForkFields,
+        stale: &Values,
+        fresh: &Values,
+    ) -> StaleCopy {
+        let (a, a_events) = node(ours).await;
+        let (x, x_events) = node(x_fork).await;
+        let (b, b_events, stale, fresh) = start_on_free_port(|port| async move {
+            let b_key = CombinedKey::generate_secp256k1();
+            let with = |mut enr: Enr, values: &Values| {
+                for (key, value) in values {
+                    let value = alloy_rlp::Bytes::copy_from_slice(value);
+                    enr.insert(key, &value, &b_key).unwrap();
+                }
+                enr
+            };
+            let stale = with(loopback_enr(&b_key, ours, port), stale);
+            let fresh = with(stale.clone(), fresh);
+            // The stale copy must look older to `a`'s query than the one `x` hands out.
+            assert!(fresh.seq() > stale.seq());
+            let b_config = DiscoveryConfig {
+                udp_port: port,
+                ..DiscoveryConfig::new(Ipv4Addr::LOCALHOST.into(), NetworkMode::Devnet)
+            };
+            let mut b = Discovery::new(fresh.clone(), b_key, &b_config).unwrap();
+            let b_events = b.start().await?;
+            Ok((b, b_events, stale, fresh))
         })
         .await;
 
@@ -2303,17 +2309,43 @@ mod tests {
         let bit = k - 2;
         let mut target = x_raw;
         target[31 - bit / 8] ^= 1 << (bit % 8);
-        let target = NodeId::new(&target);
 
         a.add_enr(x.local_enr()).unwrap();
         a.add_enr(stale.clone()).unwrap();
         x.add_enr(fresh.clone()).unwrap();
-        let found = a.find_peers(target, 1).await.unwrap();
-        let filter = a.filter();
-        for enr in &found {
-            assert!(filter.accepts(enr), "{enr}");
+        StaleCopy {
+            a,
+            stale,
+            fresh,
+            target: NodeId::new(&target),
+            _others: [x, b],
+            _events: [a_events, x_events, b_events],
         }
-        drop(b);
+    }
+
+    /// The `attnets` of attestation subnet 0.
+    fn subnet_0() -> (&'static str, Vec<u8>) {
+        ("attnets", vec![1, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    fn wants_subnet_0(enr: &Enr) -> bool {
+        crate::enr::EnrFields::read(enr).is_ok_and(|f| f.attnets & 1 != 0)
+    }
+
+    /// discv5 0.12 returns the first record it saw for a node, which can be the stale table
+    /// copy rather than the newer one the predicate passed. `find_peers` checks every result
+    /// again, so the stale off-fork copy is dropped. The next lookup returns the fresh one,
+    /// which the first put in the table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn find_peers_checks_every_result_again() {
+        let ours = sepolia_fields(274_175);
+        let other = sepolia_fields(274_176);
+        let eth2 = |fork: &ForkFields| (ETH2_KEY, fork.eth2.to_bytes().to_vec());
+        let nodes = stale_copy(&ours, &other, &[eth2(&other)], &[eth2(&ours)]).await;
+        let find = async || nodes.a.find_peers(nodes.target, 1).await.unwrap();
+        assert!(!nodes.a.filter().accepts(&nodes.stale));
+        assert_eq!(find().await, []);
+        assert_eq!(find().await, std::slice::from_ref(&nodes.fresh));
     }
 
     /// As above, for a lookup with a predicate of its own: the stale copy is on our fork but
@@ -2322,58 +2354,50 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn find_peers_matching_checks_every_result_against_the_predicate_again() {
         let ours = sepolia_fields(274_175);
-        let (a, _a_events) = node(&ours).await;
-        let (x, _x_events) = node(&ours).await;
-        let (b, _b_events, stale, fresh) = start_on_free_port(|port| {
-            let ours = &ours;
-            async move {
-                let b_key = CombinedKey::generate_secp256k1();
-                let stale = loopback_enr(&b_key, ours, port);
-                let mut fresh = stale.clone();
-                fresh
-                    .insert(
-                        "attnets",
-                        &alloy_rlp::Bytes::from(vec![1, 0, 0, 0, 0, 0, 0, 0]),
-                        &b_key,
-                    )
-                    .unwrap();
-                assert!(fresh.seq() > stale.seq());
-                let b_config = DiscoveryConfig {
-                    udp_port: port,
-                    ..DiscoveryConfig::new(Ipv4Addr::LOCALHOST.into(), NetworkMode::Devnet)
-                };
-                let mut b = Discovery::new(fresh.clone(), b_key, &b_config).unwrap();
-                let b_events = b.start().await?;
-                Ok((b, b_events, stale, fresh))
+        let nodes = stale_copy(&ours, &ours, &[], &[subnet_0()]).await;
+        let (a, target) = (&nodes.a, nodes.target);
+        assert!(wants_subnet_0(&nodes.fresh) && !wants_subnet_0(&nodes.stale));
+        // The verdicts on `b`, in order.
+        let verdicts = Arc::new(Mutex::new(Vec::new()));
+        let (log, b_id) = (Arc::clone(&verdicts), nodes.fresh.node_id());
+        let wanted = move |enr: &Enr| {
+            let verdict = wants_subnet_0(enr);
+            if enr.node_id() == b_id {
+                log.lock().unwrap().push(verdict);
             }
-        })
-        .await;
-        let wants_subnet_0 =
-            |enr: &Enr| crate::enr::EnrFields::read(enr).is_ok_and(|f| f.attnets & 1 != 0);
-        assert!(wants_subnet_0(&fresh) && !wants_subnet_0(&stale));
-
-        let (x_raw, b_raw) = (x.local_enr().node_id().raw(), fresh.node_id().raw());
-        let xor: [u8; 32] = std::array::from_fn(|i| x_raw[i] ^ b_raw[i]);
-        let first = xor.iter().position(|&byte| byte != 0).unwrap();
-        let k = 256 - (first * 8 + xor[first].leading_zeros() as usize);
-        assert!(k >= 2, "log2 distance {k}");
-        let bit = k - 2;
-        let mut target = x_raw;
-        target[31 - bit / 8] ^= 1 << (bit % 8);
-        let target = NodeId::new(&target);
-
-        a.add_enr(x.local_enr()).unwrap();
-        a.add_enr(stale.clone()).unwrap();
-        x.add_enr(fresh.clone()).unwrap();
-        let found = a
-            .find_peers_matching(target, wants_subnet_0, 1)
-            .await
-            .unwrap();
-        let filter = a.filter();
-        for enr in &found {
-            assert!(filter.accepts(enr) && wants_subnet_0(enr), "{enr}");
+            verdict
+        };
+        let found = a.find_peers_matching(target, wanted.clone(), 1).await;
+        assert_eq!(found.unwrap(), []);
+        {
+            let verdicts = verdicts.lock().unwrap();
+            assert!(verdicts.contains(&true), "`x` gave no fresh copy");
+            assert_eq!(verdicts.last(), Some(&false), "discv5 gave no stale copy");
         }
-        drop(b);
+        let found = a.find_peers_matching(target, wanted, 1).await.unwrap();
+        assert_eq!(found, std::slice::from_ref(&nodes.fresh));
+    }
+
+    /// As above, for the fork digest of a `FindPeers` lookup: the stale copy has what the
+    /// predicate wants, and the table keeps it (its `nfd` is our digest), but its `eth2` is not
+    /// exactly ours.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn find_peers_matching_checks_the_exact_digest_of_every_result_again() {
+        let ours = sepolia_fields(274_175);
+        let other = sepolia_fields(274_176);
+        let stale = [
+            subnet_0(),
+            (ETH2_KEY, other.eth2.to_bytes().to_vec()),
+            (p2p_wire::enr::NFD_KEY, ours.eth2.fork_digest.to_vec()),
+        ];
+        let fresh = [(ETH2_KEY, ours.eth2.to_bytes().to_vec())];
+        let nodes = stale_copy(&ours, &ours, &stale, &fresh).await;
+        let (a, target) = (&nodes.a, nodes.target);
+        let filter = a.filter();
+        assert!(filter.accepts(&nodes.stale) && !filter.accepts_exact(&nodes.stale));
+        let find = async || a.find_peers_matching(target, wants_subnet_0, 1).await;
+        assert_eq!(find().await.unwrap(), []);
+        assert_eq!(find().await.unwrap(), std::slice::from_ref(&nodes.fresh));
     }
 
     /// The lookup predicate passes a record only when the filter (fork digest, IP rules) and

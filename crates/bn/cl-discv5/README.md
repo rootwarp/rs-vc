@@ -17,17 +17,31 @@ and our exact `eth2.fork_digest` inside the lookup, and every result is checked 
 again. Unlike the routing table, `FindPeers` takes no peer on another digest whose `nfd` is ours,
 nor one on our digest before a change while its grace lasts: the status handshake would drop it.
 
-- **Request.** Every index below its count (64, 4, 128), at least one wanted, `target` at least
-  1 (capped at 16); otherwise `INVALID_ARGUMENT`, before any frame. `fork_digest` empty means
-  ours; another 4-byte digest is `FAILED_PRECONDITION`, another length `INVALID_ARGUMENT`.
-- **Answer.** Our hello, then the dialable candidates ranked by coverage (how many wanted
-  subnets and columns each serves, ties in node ID order), at most `target`, then the end.
-- **Bounds.** At most two lookups run at once (the periodic lookups are not counted); a request
-  waits for one until its `grpc-timeout` passes (`DEADLINE_EXCEEDED`), or without one until the
-  client goes. A lookup holds its slot until it ends (discv5 cannot cancel it), even when its
-  request's deadline passes or its client goes first. The ranked peers of up to 64 queries are cached for the rest of the slot (from
-  the network config's genesis time and slot duration) and our fork digest; a full cache drops
-  its oldest query.
+- **Request.** Every index below its count (64, 4, 128), no list with more entries than its count,
+  at least one index wanted, `target` at least 1 (capped at 16); otherwise `INVALID_ARGUMENT`,
+  before any frame. A message of more than 64 KiB, to any method, is `OUT_OF_RANGE`. `fork_digest`
+  empty means ours; another 4-byte digest is `FAILED_PRECONDITION`, another length
+  `INVALID_ARGUMENT`.
+- **Answer.** Our hello, then the dialable candidates ranked by coverage (how many wanted subnets
+  and columns each serves, ties in node ID order), at most `target`, then the end.
+- **Bounds.** At most 16 requests wait or run at once; one more is `RESOURCE_EXHAUSTED`, before any
+  frame. At most two lookups run at once (the periodic lookups are not counted); a request waits
+  for one until its `grpc-timeout` passes, at most 60 s, which is also the limit without one
+  (`DEADLINE_EXCEEDED`). No lookup starts for a request whose time is over. A lookup holds its slot
+  until it ends (discv5 cannot cancel it), even when its request's deadline passes or its client
+  goes first. The ranked peers of up to 64 queries are cached for the rest of the slot (from the
+  network config's genesis time and slot duration) and our fork digest; a full cache drops its
+  oldest query.
+- **Custody.** The lookup, the check of its results and the ranking judge the same record, so the
+  server remembers the columns of up to 1,024 node IDs at a `cgc` and computes them once.
+
+## Malformed records
+
+A record with one consensus field that does not decode (`eth2`, `cgc`, `nfd`, `attnets`,
+`syncnets`) is refused as a whole, and not read as "serves none". It leaves the routing table, no
+`WatchPeers` or `FindPeers` answer has it, and the config refuses it as a boot node. The spec does
+not ask for this. Only the node that signs a record can put such a field in it, so the rule costs no
+other node its place.
 
 ## Bans
 

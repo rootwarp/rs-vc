@@ -9,8 +9,11 @@
 use alloy_rlp::Bytes;
 use cl_discv5::enr::{CombinedKey, Enr};
 use cl_discv5::server::{DiscoveryServer, PeerFeed, PeerSource};
-use cl_discv5::service::{lookup_predicate, NetworkMode, PeerFilter, ServiceError};
-use cl_discv5::subnet_query::{SubnetQuery, MAX_CACHE_ENTRIES, MAX_CONCURRENT_LOOKUPS, MAX_TARGET};
+use cl_discv5::service::{lookup_predicate, EvictionReason, NetworkMode, PeerFilter, ServiceError};
+use cl_discv5::subnet_query::{
+    SubnetQuery, Wanted, MAX_CACHE_ENTRIES, MAX_CONCURRENT_LOOKUPS, MAX_PENDING_REQUESTS,
+    MAX_REQUEST_TIME, MAX_TARGET,
+};
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_COLUMNS};
 use consensus_types::primitives::U256;
 use ethswarm_proto::discv5 as pb;
@@ -139,6 +142,23 @@ fn predicate_matches_syncnets() {
     assert!(!query(&[0], &[2], &[]).matches(&stray));
     // Kinds mix: a syncnet it serves matches a query that also wants an attnet it does not.
     assert!(query(&[9], &[2], &[]).matches(&enr));
+}
+
+/// A malformed `attnets` or `syncnets` refuses the whole record, and not only for the subnet
+/// queries: the table drops it, and no answer has it.
+#[test]
+fn a_malformed_subnet_field_refuses_the_record() {
+    let (filter, _) = in_grace();
+    let good = record(Some(&fork()), &[("attnets", &[1, 0, 0, 0, 0, 0, 0, 0])]);
+    assert!(filter.accepts(&good) && filter.accepts_exact(&good));
+    assert_eq!(filter.eviction_reason(&good, false), None);
+    for (key, value) in [("attnets", &[0xff; 7][..]), ("syncnets", &[0b1_0000][..])] {
+        let enr = record(Some(&fork()), &[(key, value)]);
+        assert!(!filter.accepts(&enr), "{key}");
+        assert!(!filter.accepts_exact(&enr), "{key}");
+        let reason = filter.eviction_reason(&enr, false);
+        assert_eq!(reason, Some(EvictionReason::ForkDigest), "{key}");
+    }
 }
 
 /// No `cgc`: judged at `CUSTODY_REQUIREMENT` (4), the custody every honest node has
@@ -308,7 +328,7 @@ fn find_peers_rechecks_our_exact_eth2_digest() {
 /// the service, apart from the future that waits for it, so dropping that future does not end
 /// the lookup (discv5 cannot cancel a query; it ends at its `query_timeout`). Lookups are
 /// numbered from 0 as they are asked for, and lookup `n` ends once `open` is above `n`; it then
-/// finds every record of `records` that the query matches (all of them, whatever `max` it is
+/// finds every record of `records` that `wanted` matches (all of them, whatever `max` it is
 /// asked for). It counts the lookups asked for, those running, the most that ran at once and
 /// the `max` each was asked for.
 struct Lookups {
@@ -372,7 +392,7 @@ impl PeerSource for Lookups {
     /// for its answer.
     fn find_matching(
         &self,
-        query: SubnetQuery,
+        wanted: Wanted,
         max: usize,
     ) -> impl Future<Output = Result<Vec<Enr>, ServiceError>> + Send {
         let n = self.started.fetch_add(1, SeqCst);
@@ -381,7 +401,7 @@ impl PeerSource for Lookups {
             .fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
         self.asked.lock().unwrap().push(max);
         let found: Vec<Enr> = (self.records.iter())
-            .filter(|enr| query.matches(enr))
+            .filter(|enr| wanted.matches(enr))
             .cloned()
             .collect();
         let mut open = self.open.clone();
@@ -471,10 +491,10 @@ fn everywhere() -> Enr {
 }
 
 /// `target` 0 is refused and a larger one is capped at 16; at most two lookups run at once,
-/// and a third waits for one until its deadline passes (`DEADLINE_EXCEEDED`), or, without one,
-/// until a lookup ends; a repeat in the same slot (and on the same fork digest) is served from
-/// the cache, without a lookup; the next slot, or another fork digest, looks up again; and the
-/// cache holds at most 64 queries a slot, dropping the oldest first.
+/// and a third waits for one until its deadline passes (`DEADLINE_EXCEEDED`) or a lookup ends;
+/// a repeat in the same slot (and on the same fork digest) is served from the cache, without a
+/// lookup; the next slot, or another fork digest, looks up again; and the cache holds at most 64
+/// queries a slot, dropping the oldest first.
 #[tokio::test(start_paused = true)]
 async fn query_bounded() {
     let (open, gate) = watch::channel(0);
@@ -574,7 +594,7 @@ async fn cancelled_callers_keep_their_lookup_slots() {
     assert!(by_deadline.next().await.is_none());
 
     let mut third = opened(&server, find(&[3], &[], 1, &link)).await;
-    let wait = Duration::from_secs(30);
+    let wait = Duration::from_secs(10);
     assert!(timeout(wait, third.next()).await.is_err(), "no frame yet");
     assert_eq!(
         lookups.started(),
@@ -591,6 +611,100 @@ async fn cancelled_callers_keep_their_lookup_slots() {
     open.send_replace(usize::MAX);
     assert_eq!(candidates(&mut third).await.len(), 1);
     assert_eq!(lookups.most.load(SeqCst), MAX_CONCURRENT_LOOKUPS);
+}
+
+/// Each request ends at the server's limit, [`MAX_REQUEST_TIME`], and not before: one without a
+/// `grpc-timeout` whose lookup runs, one with a longer one, and one that waits for a slot.
+#[tokio::test(start_paused = true)]
+async fn a_request_ends_at_the_servers_limit() {
+    let (_open, gate) = watch::channel(0);
+    let lookups = Lookups::new(vec![everywhere()], gate);
+    let slot = Arc::new(AtomicU64::new(1));
+    let (server, link, _stop) = serve(&lookups, &slot);
+    let since = Instant::now();
+    let mut long = find(&[2], &[], 1, &link);
+    long.set_timeout(MAX_REQUEST_TIME * 60);
+    let mut streams = [
+        opened(&server, find(&[1], &[], 1, &link)).await,
+        opened(&server, long).await,
+        opened(&server, find(&[3], &[], 1, &link)).await,
+    ];
+    assert_eq!(lookups.started(), 2);
+    let just_before = MAX_REQUEST_TIME - Duration::from_millis(1);
+    let first = timeout(just_before, streams[0].next()).await;
+    assert!(first.is_err(), "before the limit: {first:?}");
+    for stream in &mut streams {
+        let refused = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(refused.code(), Code::DeadlineExceeded, "{refused:?}");
+        assert!(stream.next().await.is_none());
+        assert_eq!(since.elapsed(), MAX_REQUEST_TIME);
+    }
+    assert_eq!(lookups.started(), 2, "the third got no slot");
+}
+
+/// A request with a `grpc-timeout` of 0 starts no lookup, so it leaves every slot free for the
+/// requests after it.
+#[tokio::test(start_paused = true)]
+async fn a_request_without_time_starts_no_lookup() {
+    let (open, gate) = watch::channel(0);
+    let lookups = Lookups::new(vec![everywhere()], gate);
+    let slot = Arc::new(AtomicU64::new(1));
+    let (server, link, _stop) = serve(&lookups, &slot);
+    for attnet in 0..=MAX_CONCURRENT_LOOKUPS as u32 {
+        let mut request = find(&[attnet], &[], 1, &link);
+        request.set_timeout(Duration::ZERO);
+        let mut stream = opened(&server, request).await;
+        let refused = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(refused.code(), Code::DeadlineExceeded, "{refused:?}");
+        assert!(stream.next().await.is_none());
+    }
+    assert_eq!(lookups.started(), 0);
+    let mut next = opened(&server, find(&[1], &[], 1, &link)).await;
+    open.send_replace(usize::MAX);
+    assert_eq!(candidates(&mut next).await.len(), 1);
+    assert_eq!(lookups.started(), 1);
+}
+
+/// Time for every task to run as far as it can.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// At most [`MAX_PENDING_REQUESTS`] requests wait or run: one more is `RESOURCE_EXHAUSTED`,
+/// before any frame. A request whose client goes away gives its place back, and so does one
+/// whose answer is complete, also if its client has read nothing of it.
+#[tokio::test(start_paused = true)]
+async fn pending_requests_are_bounded() {
+    let (open, gate) = watch::channel(0);
+    let lookups = Lookups::new((0..20).map(|_| everywhere()).collect(), gate);
+    let slot = Arc::new(AtomicU64::new(1));
+    let (server, link, _stop) = serve(&lookups, &slot);
+    let ask = |attnet| server.find_peers(find(&[attnet], &[], u32::MAX, &link));
+    let refused = async || ask(63).await.err().map(|status| status.code());
+
+    let mut pending = Vec::new();
+    for attnet in 0..MAX_PENDING_REQUESTS as u32 {
+        pending.push(ask(attnet).await.unwrap().into_inner());
+    }
+    settle().await;
+    assert_eq!(refused().await, Some(Code::ResourceExhausted));
+    assert_eq!(lookups.started(), MAX_CONCURRENT_LOOKUPS);
+
+    drop(pending.pop());
+    settle().await;
+    pending.push(ask(62).await.unwrap().into_inner());
+    assert_eq!(refused().await, Some(Code::ResourceExhausted));
+
+    open.send_replace(usize::MAX);
+    settle().await;
+    let mut more = Vec::new();
+    for _ in 0..MAX_PENDING_REQUESTS {
+        more.push(ask(1).await.unwrap());
+    }
+    for stream in pending {
+        let frames: Vec<_> = stream.collect().await;
+        assert_eq!(frames.len(), 1 + MAX_TARGET, "a hello and the peers");
+    }
 }
 
 /// Peers come most-covering first: the number of wanted subnets and columns each serves, kinds
