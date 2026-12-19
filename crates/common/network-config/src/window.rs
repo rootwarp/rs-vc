@@ -6,19 +6,9 @@
 //! CHURN_LIMIT_QUOTIENT // 2` (`phase0` L427–431; 33,024 epochs on mainnet values, 272 on
 //! minimal) and, from Gloas (EIP-8061, `gloas/p2p-interface.md` L246–262), the arithmetic of
 //! `compute_weak_subjectivity_period` (14,299 on mainnet values, 262 on minimal). Its inputs are
-//! config values, read from the network's config ([`ChainConfig::get`]).
+//! config values, read from the network's config ([`ChainConfig::required_uint`]).
 
 use crate::{ChainConfig, ConfigError, Epoch, ForkName};
-
-/// The uint64 config value of `key`.
-fn uint(config: &ChainConfig, key: &'static str) -> Result<u64, ConfigError> {
-    let text = config.get(key).ok_or(ConfigError::Missing(key))?;
-    text.parse().map_err(|_| ConfigError::Invalid {
-        key,
-        value: text.to_owned(),
-        reason: "expected a uint64".into(),
-    })
-}
 
 /// `compute_min_epochs_for_block_requests()` of the fork of `epoch`: the phase0 formula before
 /// `GLOAS_FORK_EPOCH`, the Gloas one from it.
@@ -30,14 +20,14 @@ pub fn min_epochs_for_block_requests(
     config: &ChainConfig,
     epoch: Epoch,
 ) -> Result<Epoch, ConfigError> {
-    let delay = uint(config, "MIN_VALIDATOR_WITHDRAWABILITY_DELAY")?;
+    let delay = config.required_uint("MIN_VALIDATOR_WITHDRAWABILITY_DELAY")?;
     let gloas = config.fork_schedule().fork_epoch(ForkName::Gloas);
     if gloas.is_none_or(|gloas| epoch < gloas) {
-        return Ok(delay.saturating_add(uint(config, "CHURN_LIMIT_QUOTIENT")? / 2));
+        return Ok(delay.saturating_add(config.required_uint("CHURN_LIMIT_QUOTIENT")? / 2));
     }
     // [Modified in Gloas:EIP8061]
-    let exit = u128::from(uint(config, "CHURN_LIMIT_QUOTIENT_GLOAS")?);
-    let consolidation = u128::from(uint(config, "CONSOLIDATION_CHURN_LIMIT_QUOTIENT")?);
+    let exit = u128::from(config.required_uint("CHURN_LIMIT_QUOTIENT_GLOAS")?);
+    let consolidation = u128::from(config.required_uint("CONSOLIDATION_CHURN_LIMIT_QUOTIENT")?);
     let numerator = (3 * exit).saturating_mul(consolidation);
     let denominator = 2 * consolidation + 3 * exit;
     if denominator == 0 {
@@ -112,6 +102,15 @@ mod tests {
             Err(ConfigError::Missing("CHURN_LIMIT_QUOTIENT_GLOAS"))
         );
         assert_eq!(min_epochs_for_block_requests(&missing, 0).unwrap(), 33_024);
+        for value in ["", " []", "\n  - EPOCH: 1"] {
+            let key = "CHURN_LIMIT_QUOTIENT_GLOAS";
+            let config = edited(&[(&format!("{key}: 32768"), &format!("{key}:{value}"))]);
+            let result = min_epochs_for_block_requests(&config, gloas);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { key: k, .. }) if k == key),
+                "{value:?}: {result:?}"
+            );
+        }
         let zero = edited(&[
             ("CHURN_LIMIT_QUOTIENT_GLOAS: 32768", "CHURN_LIMIT_QUOTIENT_GLOAS: 0"),
             ("CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 65536", "CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 0"),

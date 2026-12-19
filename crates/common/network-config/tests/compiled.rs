@@ -63,6 +63,19 @@ fn a_missing_key_fails() {
 }
 
 #[test]
+fn a_key_with_no_value_or_with_a_list_is_invalid_not_missing() {
+    for value in ["", " []", "\n  - EPOCH: 1"] {
+        let yaml = CONFIG
+            .replace("SHARD_COMMITTEE_PERIOD: 256", &format!("SHARD_COMMITTEE_PERIOD:{value}"));
+        let result = parse(&yaml).check_compiled_values(&COMPILED);
+        assert!(
+            matches!(result, Err(ConfigError::Invalid { key: "SHARD_COMMITTEE_PERIOD", .. })),
+            "{value:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn an_optional_key_is_compared_only_if_the_config_has_it() {
     let check = |yaml: &str| parse(yaml).check_compiled_values_if_present(&COMPILED);
     assert_eq!(check(CONFIG), Ok(()));

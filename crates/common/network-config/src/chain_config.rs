@@ -383,31 +383,65 @@ impl ChainConfig {
     }
 
     /// A required uint64 scalar.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Missing`] if the key is absent, or an error of [`Self::optional_uint`].
     pub fn required_uint(&self, key: &'static str) -> Result<u64, ConfigError> {
-        let text = self.get(key).ok_or(ConfigError::Missing(key))?;
-        text.parse().map_err(|_| invalid(key, text, "expected a uint64"))
+        self.optional_uint(key)?.ok_or(ConfigError::Missing(key))
     }
 
     /// A required `0x` fork version.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Missing`] if the key is absent, or an error of [`Self::optional_version`].
     pub fn required_version(&self, key: &'static str) -> Result<Version, ConfigError> {
-        let text = self.get(key).ok_or(ConfigError::Missing(key))?;
-        parse_version(text).ok_or_else(|| invalid(key, text, "expected 0x and 8 hex digits"))
+        self.optional_version(key)?.ok_or(ConfigError::Missing(key))
     }
 
-    /// `None` when `key` is absent.
+    /// An optional uint64 scalar: `None` when `key` is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] if the key has no value, a list, or a value that is not a uint64.
     pub fn optional_uint(&self, key: &'static str) -> Result<Option<u64>, ConfigError> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(_) => self.required_uint(key).map(Some),
-        }
+        self.optional_scalar(key, "a uint64")?
+            .map(|text| text.parse().map_err(|_| invalid(key, text, "expected a uint64")))
+            .transpose()
     }
 
-    /// `None` when `key` is absent.
+    /// An optional `0x` fork version: `None` when `key` is absent.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Invalid`] if the key has no value, a list, or a value that is not `0x` and
+    /// 8 hex digits.
     pub fn optional_version(&self, key: &'static str) -> Result<Option<Version>, ConfigError> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(_) => self.required_version(key).map(Some),
+        let expected = "expected 0x and 8 hex digits";
+        self.optional_scalar(key, "0x and 8 hex digits")?
+            .map(|text| parse_version(text).ok_or_else(|| invalid(key, text, expected)))
+            .transpose()
+    }
+
+    /// Whether the config has `key` without a scalar: with no value, or with a list. The parser
+    /// reads a key with no value as an empty list. [`Self::get`] gives `None` for such a key, the
+    /// same as for a missing key.
+    pub fn is_blank_or_list(&self, key: &str) -> bool {
+        self.lists.contains_key(key)
+    }
+
+    /// The scalar of `key` as written, or `None` when `key` is absent.
+    fn optional_scalar(
+        &self,
+        key: &'static str,
+        expected: &str,
+    ) -> Result<Option<&str>, ConfigError> {
+        if self.is_blank_or_list(key) {
+            let reason = format!("expected {expected}, not a list or an empty value");
+            return Err(invalid(key, "", &reason));
         }
+        Ok(self.get(key))
     }
 
     /// Every scalar key and its value as written (without quotes), sorted by key.
@@ -438,8 +472,7 @@ impl ChainConfig {
         compiled: &[(&'static str, u64)],
     ) -> Result<(), ConfigError> {
         for &(key, compiled) in compiled {
-            let text = self.get(key).ok_or(ConfigError::Missing(key))?;
-            check_compiled_value(key, text, compiled)?;
+            check_compiled_value(key, self.required_uint(key)?, compiled)?;
         }
         Ok(())
     }
@@ -456,10 +489,8 @@ impl ChainConfig {
         compiled: &[(&'static str, u64)],
     ) -> Result<(), ConfigError> {
         for &(key, compiled) in compiled {
-            if let Some(text) = self.get(key) {
-                check_compiled_value(key, text, compiled)?;
-            } else if self.lists.contains_key(key) {
-                return Err(invalid(key, "", "expected a uint64, not a list or an empty value"));
+            if let Some(config) = self.optional_uint(key)? {
+                check_compiled_value(key, config, compiled)?;
             }
         }
         Ok(())
@@ -477,9 +508,8 @@ impl ChainConfig {
     }
 }
 
-/// Compares the value `text` of `key` with `compiled`.
-fn check_compiled_value(key: &'static str, text: &str, compiled: u64) -> Result<(), ConfigError> {
-    let config: u64 = text.parse().map_err(|_| invalid(key, text, "expected a uint64"))?;
+/// Compares the value `config` of `key` with `compiled`.
+fn check_compiled_value(key: &'static str, config: u64, compiled: u64) -> Result<(), ConfigError> {
     if config != compiled {
         return Err(ConfigError::CompiledMismatch { key, config, compiled });
     }

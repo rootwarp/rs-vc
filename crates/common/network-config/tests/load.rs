@@ -136,6 +136,80 @@ fn one_gloas_key_without_the_other_is_missing() {
     assert_eq!(parse(&no_version).unwrap_err(), ConfigError::Missing("GLOAS_FORK_VERSION"));
 }
 
+/// What a key can hold that is not a scalar: no value, an empty list, a list of records.
+const NOT_SCALARS: [&str; 3] = ["", " []", "\n  - EPOCH: 1"];
+
+/// A key with no value or with a list is in the config. It is not a missing key.
+#[test]
+fn a_key_without_a_valid_scalar_is_invalid_not_missing() {
+    const EPOCH: &str = "SOME_EPOCH";
+    const VERSION: &str = "SOME_VERSION";
+    let absent = parse(MINIMAL_CONFIG).unwrap();
+    assert_eq!(absent.optional_uint(EPOCH), Ok(None));
+    assert_eq!(absent.optional_version(VERSION), Ok(None));
+    assert_eq!(absent.required_uint(EPOCH), Err(ConfigError::Missing(EPOCH)));
+    assert_eq!(absent.required_version(VERSION), Err(ConfigError::Missing(VERSION)));
+    let with = |epoch: &str, version: &str| {
+        parse(&format!("{MINIMAL_CONFIG}{EPOCH}:{epoch}\n{VERSION}:{version}\n")).unwrap()
+    };
+    let present = with(" 7", " 0x07000001");
+    assert_eq!(present.optional_uint(EPOCH), Ok(Some(7)));
+    assert_eq!(present.optional_version(VERSION), Ok(Some([0x07, 0, 0, 0x01])));
+    assert_eq!(present.required_uint(EPOCH), Ok(7));
+    assert_eq!(present.required_version(VERSION), Ok([0x07, 0, 0, 0x01]));
+    for value in NOT_SCALARS.into_iter().chain([" ''", " 0x07"]) {
+        let config = with(value, value);
+        for (key, error) in [
+            (EPOCH, config.optional_uint(EPOCH).err()),
+            (EPOCH, config.required_uint(EPOCH).err()),
+            (VERSION, config.optional_version(VERSION).err()),
+            (VERSION, config.required_version(VERSION).err()),
+        ] {
+            assert!(
+                matches!(error, Some(ConfigError::Invalid { key: k, .. }) if k == key),
+                "{key}:{value:?}: {error:?}"
+            );
+        }
+    }
+}
+
+/// `is_blank_or_list` tells a key without a scalar from a missing key, for a key that is not
+/// `'static`.
+#[test]
+fn is_blank_or_list_is_false_for_a_scalar_and_for_a_missing_key() {
+    for value in NOT_SCALARS {
+        let config = parse(&format!("{MINIMAL_CONFIG}SOME_KEY:{value}\n")).unwrap();
+        assert!(config.is_blank_or_list(&String::from("SOME_KEY")), "{value:?}");
+    }
+    let config = parse(&format!("{MINIMAL_CONFIG}SOME_KEY: ''\n")).unwrap();
+    assert!(!config.is_blank_or_list("SOME_KEY"));
+    assert!(!config.is_blank_or_list("NO_SUCH_KEY"));
+}
+
+/// A fork key with no value or with a list fails the load. Gloas is not left unscheduled.
+#[test]
+fn a_fork_key_without_a_scalar_fails_the_load() {
+    const EPOCH: &str = "GLOAS_FORK_EPOCH: 20";
+    const VERSION: &str = "GLOAS_FORK_VERSION: 0x07000001";
+    for value in NOT_SCALARS {
+        let epoch = format!("GLOAS_FORK_EPOCH:{value}");
+        let version = format!("GLOAS_FORK_VERSION:{value}");
+        let both = MINIMAL_CONFIG.replace(EPOCH, &epoch).replace(VERSION, &version);
+        for (yaml, key) in [
+            (both, "GLOAS_FORK_EPOCH"),
+            (MINIMAL_CONFIG.replace(EPOCH, &epoch), "GLOAS_FORK_EPOCH"),
+            (MINIMAL_CONFIG.replace(VERSION, &version), "GLOAS_FORK_VERSION"),
+            (format!("{MINIMAL_CONFIG}CAPELLA_FORK_VERSION:{value}\n"), "CAPELLA_FORK_VERSION"),
+        ] {
+            let result = parse(&yaml);
+            assert!(
+                matches!(result, Err(ConfigError::Invalid { key: k, .. }) if k == key),
+                "{key}:{value:?}: {result:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn get_blob_parameters_follows_schedule() {
     let config = ChainConfig::load(Network::Sepolia).unwrap();
