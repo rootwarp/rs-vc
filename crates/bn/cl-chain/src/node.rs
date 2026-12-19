@@ -51,13 +51,19 @@
 //!   signatures have streams of their own to cl-verify, so a late one closes no stream of an import.
 //! - The req/resp of cl-p2p ([`crate::reqresp`]): our Status from the head of the core
 //!   ([`ViewStatus`]), and the stored blocks and payload envelopes.
+//! - The fetch of the blocks that are missing ([`crate::fetch`]), from peers through the socket of
+//!   cl-p2p: the parent that a block of cl-sync needs, and a gossip block whose parent is not known, with
+//!   its ancestors. cl-p2p waits for cl-chain at its start, so the channel connects at its first call,
+//!   and again after a break. While cl-p2p is away each lookup waits.
 //!
 //! # Not here yet (#1503)
 //!
 //! - There is no column store. The node serves no data column, so its Status claims no slot before the
 //!   head, and no peer syncs a range from it.
 //! - The core has no data availability check, so each payload envelope is IGNORE, from gossip too. The
-//!   column fetch needs the socket of cl-p2p, which the config does not have.
+//!   column fetch needs the column store. The envelope fetch waits for that check: without it the core
+//!   takes no envelope that a peer sends.
+//! - A peer that sends a block that is not valid is only logged, and not asked again for that block.
 //! - `WatchSubscriptions` names no attestation subnet. They go with a MetaData `seq_number` that a
 //!   restart must not take back, and there is no column env to keep it in.
 //! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
@@ -70,13 +76,14 @@
 
 use crate::compiled_config::check_compiled_config;
 use crate::core::clock::steady;
-use crate::core::publish::Publisher;
+use crate::core::publish::{ChainViews, Publisher};
 use crate::core::{queue, ChainCore, Progress, MAX_BLOCK_CHECKS_PER_PEER};
 use crate::da::custody::{Advertise, Custody, CustodyStore};
 use crate::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
 };
 use crate::events::{ChainEvents, EventsServer};
+use crate::fetch::{self, submit_import, wanted_parents, P2pBlocks, ParentFetch};
 use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
 use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
@@ -95,10 +102,12 @@ use crate::verify::client::BlsClient;
 use crate::verify::key_feeds::KeyFeeds;
 use crate::ChainStub;
 use cl_chain_columns::{CustodyRecord, Error as ColumnError};
+use consensus_types::primitives::{Root, Slot};
 use consensus_types::{Mainnet, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::hello::Preset as PresetBase;
-use ipc::uds::Ownership;
+use ipc::uds::{Ownership, PeerCheckedConnector};
+use ipc::Link;
 use state_transition::Preset;
 use std::fmt::Display;
 use std::future::{pending, Future};
@@ -106,13 +115,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use store_schema::blocks;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions};
 use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks};
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 /// The store env under `data_dir`: cl-store's `store_dir`.
 pub const STORE_DIR: &str = "store";
@@ -185,6 +195,7 @@ pub async fn serve<E: Preset>(
     let Mode::Node {
         data_dir,
         engine_uid,
+        p2p_socket,
         store_map_gib,
     } = &settings.mode
     else {
@@ -297,8 +308,30 @@ pub async fn serve<E: Preset>(
         restored.register(&mut hooks.unprefixed);
     }
 
+    let schedule = *net.config().fork_schedule();
+    let p2p = p2p_channel(p2p_socket, settings.caller_uid);
+    let (parents, wanted) = wanted_parents();
+    let fetching = {
+        let view = missing_blocks::<E>(&link, Arc::clone(&env), views.clone());
+        let fetch = ParentFetch::<E>::new(schedule, view, &mut hooks.unprefixed);
+        let (peers, core) = (P2pBlocks::new(p2p, link.clone()), core.clone());
+        let ask = move |query: fetch::BlocksQuery| {
+            let peers = peers.clone();
+            async move { peers.by_roots(&query).await }
+        };
+        let import = move |block: fetch::HeldBlock| {
+            let core = core.clone();
+            async move {
+                let imported = submit_import(&core, &block.ssz, &schedule).await;
+                (block, imported)
+            }
+        };
+        tokio::spawn(fetch.run(ask, import, wanted))
+    };
+
     let (stop, stopped) = watch::channel(false);
-    let dispatch = Dispatch::new(core.clone(), Arc::new(judge), *net.config().fork_schedule());
+    let dispatch =
+        Dispatch::new(core.clone(), Arc::new(judge), schedule).with_parent_fetch(parents.clone());
     let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
         .with_subscriptions(Subscriptions::new(net, columns), Arc::new(system_ms));
     let imports = ImportServer::new(link.clone(), core, stopped.clone());
@@ -307,6 +340,7 @@ pub async fn serve<E: Preset>(
     });
     let imports = imports
         .with_anchor_install(Arc::new(installer))
+        .with_parent_fetch(parents)
         .with_status(views.clone());
     let events = EventsServer::new(link.clone(), bus).stopping(stopped.clone());
     let env: Arc<dyn BlockStore> = env;
@@ -333,10 +367,53 @@ pub async fn serve<E: Preset>(
     let looks = tokio::spawn(floor.run(slot));
     let served = svc_runtime::run_with(config, services, hooks).await;
     looks.abort();
-    // The services are gone, and with them each sender of the core: its thread ends.
+    // It has a sender of the core.
+    fetching.abort();
+    let _ = fetching.await;
+    // The services are gone, and with them each other sender of the core: its thread ends.
     let closed = core_closed(ended, STORE_CLOSE).await;
     served.map_err(ServeError::from)?;
     closed
+}
+
+/// The channel to cl-p2p at `socket`, whose server must run as `uid`. It connects at the first call, and
+/// again after a break.
+fn p2p_channel(socket: &Path, uid: u32) -> Channel {
+    let connector = PeerCheckedConnector::new(socket, uid);
+    // The authority routes nothing: the connector picks the socket.
+    Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector)
+}
+
+/// What the parent fetch reads of the chain in `env` and `views`. Each block in `env` is imported.
+/// Without an anchor each slot is final, so nothing is asked for.
+fn missing_blocks<E: Preset>(
+    link: &Link,
+    env: Arc<WriterEnv>,
+    views: ChainViews,
+) -> fetch::ChainView {
+    let link = link.clone();
+    let stored = move |root: Root| {
+        let txn = env.begin_ro_txn().map_err(|e| e.to_string())?;
+        let block = blocks::stored(&txn, &root.0).map_err(|e| e.to_string())?;
+        Ok::<_, String>(block.is_some())
+    };
+    let heads = views.clone();
+    fetch::ChainView {
+        // A slot without a digest has no block: the zeros match none.
+        digest_at: Arc::new(move |slot| link.fork_digest_at_slot(slot).unwrap_or_default()),
+        known: Arc::new(move |root| {
+            stored(root).unwrap_or_else(|why| {
+                tracing::warn!(%root, why, "the store does not say if it has a block");
+                false
+            })
+        }),
+        finalized: Arc::new(move || {
+            views.borrow().as_ref().map_or(Slot::MAX, |view| {
+                E::start_slot_at_epoch(view.finalized.epoch).max(view.anchor_slot)
+            })
+        }),
+        head: Arc::new(move || heads.borrow().as_ref().map_or(0, |view| view.head.slot)),
+    }
 }
 
 /// The chain on an open data directory.

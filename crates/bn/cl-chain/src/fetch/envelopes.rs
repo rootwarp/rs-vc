@@ -57,7 +57,7 @@
 //! (`consensus_types::caps`): 210 MiB for one of `MAX_PAYLOAD_SIZE`.
 //! So [`EnvelopeFetch::run`] decodes one, and no other before it has the answer of the core for it.
 
-use super::P2pBlocks;
+use super::{done, P2pBlocks};
 use crate::core::{BadEnvelope, CoreSender, Outcome, Served, SubmitError};
 use consensus_types::codec::DecodeError;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
@@ -995,14 +995,6 @@ fn end_round(entry: &mut Entry, now: Instant) {
     }
     entry.not_now.clear();
     entry.state = State::Due(Some(now + wait));
-}
-
-/// The output of `call`, or nothing for ever while there is none.
-async fn done<F: Future>(call: &mut Option<Pin<Box<F>>>) -> F::Output {
-    match call {
-        Some(call) => call.await,
-        None => std::future::pending().await,
-    }
 }
 
 /// The output of the first of `calls` that ends, which leaves them. Nothing for ever while there is

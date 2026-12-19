@@ -25,14 +25,19 @@ use cl_verify::server::{
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
-use ethswarm_proto::common::{Envelope, Error as WireError, ErrorCode, PayloadType, Verdict};
+use ethswarm_proto::common::{
+    Envelope, Error as WireError, ErrorCode, PayloadType, PeerId, Verdict,
+};
+use ethswarm_proto::p2p;
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use fork_choice::execution_payload_envelope_signature_set;
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
-use ipc::hello::Generation;
+use ipc::hello::{stream_hello, Generation};
+use ipc::stub::StubStream;
 use ipc::Link;
 use network_config::{ChainConfig, Genesis};
+use p2p::network_service_server::{NetworkService, NetworkServiceServer};
 use pb::bootstrap_stream_request_body::Part;
 use pb::events_service_client::EventsServiceClient;
 use pb::gossip_service_client::GossipServiceClient;
@@ -43,8 +48,10 @@ use ssz::{Decode, Encode};
 use state_transition::signatures::randao_signature_set;
 use state_transition::{state_root, SignatureSet};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store_schema::env::{open_reader, open_writer, WriterOptions};
@@ -55,8 +62,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::{Channel, Endpoint};
+use tonic::{Request, Response, Status};
 use tree_hash::TreeHash;
 
 /// The compared keys that the config of the export leaves out, with the compiled values
@@ -83,8 +91,6 @@ pub struct Net {
     pub genesis: Vec<u8>,
     pub state: State,
     pub anchor: Block,
-    /// The key of the proposer of slot 1.
-    key: SecretKey,
 }
 
 impl Net {
@@ -98,8 +104,9 @@ impl Net {
         // The export has a zero payload hash here, the same as the parent hash of slot 1. With
         // another one, a block can build on the EMPTY node of the anchor.
         let payload = el::hash(9);
-        let key = SecretKey::key_gen(&[7; 32], &[]).unwrap();
-        sign_as(&mut state, 1, &key);
+        for slot in SIGNED_SLOTS {
+            give_key(&mut state, slot);
+        }
         state.latest_execution_payload_bid.block_hash = payload;
         let body = &mut anchor.message.body;
         let bid = &mut body.signed_execution_payload_bid.message;
@@ -111,7 +118,6 @@ impl Net {
             genesis: state.as_ssz_bytes(),
             state,
             anchor,
-            key,
         }
     }
 
@@ -172,12 +178,33 @@ impl Net {
 
     /// [`Self::child`] with the signatures of its proposer.
     pub fn signed_child(&self, n: u8) -> (Block, State) {
-        let (mut block, _) = self.child(n);
-        let randao = randao_signature_set(&self.state, &block.message.body).unwrap();
-        block.message.body.randao_reveal = self.sign(randao.signing_root().as_slice());
-        let (mut block, post) = el::sealed(&self.state, block, &self.config());
-        block.signature = self.sign(&proposer_set(&self.state, &block).signing_root);
+        self.signed_on(&self.anchor, &self.state, 1, n)
+    }
+
+    /// The block at `slot`, one of [`SIGNED_SLOTS`], on the EMPTY node of `parent`, whose post-state is
+    /// `pre`. It has the payload `hash(n)` and the signatures of its proposer.
+    fn signed_on(&self, parent: &Block, pre: &State, slot: u64, n: u8) -> (Block, State) {
+        let (mut block, _) = el::empty_child(&self.config(), parent, pre, slot, n);
+        let key = key_of(block.message.proposer_index);
+        let randao = randao_signature_set(pre, &block.message.body).unwrap();
+        block.message.body.randao_reveal = sign(&key, randao.signing_root().as_slice());
+        let (mut block, post) = el::sealed(pre, block, &self.config());
+        block.signature = sign(&key, &proposer_set(pre, &block).signing_root);
         (block, post)
+    }
+
+    /// A signed block at each of [`SIGNED_SLOTS`], each one on the one before.
+    pub fn signed_chain(&self) -> Vec<Block> {
+        let mut chain: Vec<Block> = Vec::new();
+        let mut state = self.state.clone();
+        for slot in SIGNED_SLOTS {
+            let parent = chain.last().unwrap_or(&self.anchor);
+            let n = 10 + u8::try_from(slot).unwrap();
+            let (block, post) = self.signed_on(parent, &state, slot, n);
+            chain.push(block);
+            state = post;
+        }
+        chain
     }
 
     /// The envelope of `block`, a [`Self::signed_child`] with the post-state `post`, with the signature
@@ -185,19 +212,31 @@ impl Net {
     pub fn signed_envelope(&self, block: &Block, post: &State) -> el::Envelope {
         let mut signed = envelope_of(block, post, &self.config());
         let set = execution_payload_envelope_signature_set(post, &signed).unwrap();
-        signed.signature = self.sign(set.signing_root().as_slice());
+        let key = key_of(block.message.proposer_index);
+        signed.signature = sign(&key, set.signing_root().as_slice());
         signed
-    }
-
-    fn sign(&self, root: &[u8]) -> [u8; 96] {
-        self.key.sign(root, crypto_bls::DST, &[]).to_bytes()
     }
 }
 
-/// Gives the proposer of `slot`, in the first epoch, the public key of `key`.
-fn sign_as(state: &mut State, slot: usize, key: &SecretKey) {
+/// The slots, in the first epoch, whose proposers have a key here.
+const SIGNED_SLOTS: std::ops::RangeInclusive<u64> = 1..=4;
+
+/// The key of a proposer of one of [`SIGNED_SLOTS`].
+fn key_of(proposer: u64) -> SecretKey {
+    let mut seed = [7; 32];
+    seed[..8].copy_from_slice(&proposer.to_le_bytes());
+    SecretKey::key_gen(&seed, &[]).unwrap()
+}
+
+fn sign(key: &SecretKey, root: &[u8]) -> [u8; 96] {
+    key.sign(root, crypto_bls::DST, &[]).to_bytes()
+}
+
+/// Gives the proposer of `slot` the public key of [`key_of`].
+fn give_key(state: &mut State, slot: u64) {
+    let slot = usize::try_from(slot).unwrap();
     let proposer = *state.proposer_lookahead.get(slot).unwrap();
-    let new = key.sk_to_pk().to_bytes();
+    let new = key_of(proposer).sk_to_pk().to_bytes();
     let validator = state.validators.get_mut(usize::try_from(proposer).unwrap());
     let old = std::mem::replace(&mut validator.unwrap().pubkey, new);
     for committee in [
@@ -236,9 +275,87 @@ pub fn host(network: &Net, extra: &str) -> Host {
         {
             text += &line.replace("columns_dir", "data_dir");
             text += "\n";
+            if line.starts_with("verify_socket") {
+                text += &line.replace("verify", "p2p").replace("/p2p/", "/verify/");
+                text += "\n";
+            }
         }
         text + &format!("verify_wait_ms = 30000\n\n[chain.engine]\nuid = {uid}\n{extra}")
     })
+}
+
+/// cl-p2p with one peer, which has `blocks`. A request gets those that it names.
+pub struct OnePeer {
+    link: Link,
+    blocks: Vec<Block>,
+}
+
+impl OnePeer {
+    /// Serves at the `p2p_socket` of `host`, until the runtime of the test ends.
+    pub fn start(host: &Host, network: &Net, blocks: Vec<Block>) {
+        let listener = UnixListener::bind(host.verify.with_file_name("cl-p2p.sock")).unwrap();
+        let link = network.link();
+        let server = NetworkServiceServer::new(Self { link, blocks });
+        let server = tonic::transport::Server::builder().add_service(server);
+        tokio::spawn(server.serve_with_incoming(UnixListenerStream::new(listener)));
+    }
+}
+
+macro_rules! not_here {
+    ($($rpc:ident($request:ident) -> $answer:ty;)*) => {$(
+        fn $rpc<'a, 'b>(&'a self, _: Request<p2p::$request>)
+            -> Pin<Box<dyn Future<Output = Result<Response<$answer>, Status>> + Send + 'b>>
+        where 'a: 'b, Self: 'b {
+            Box::pin(async { Err(Status::unimplemented("not here")) })
+        }
+    )*};
+}
+
+#[rustfmt::skip]
+#[tonic::async_trait]
+impl NetworkService for OnePeer {
+    type RequestBlocksByRangeStream = StubStream<p2p::RequestBlocksByRangeResponse>;
+    type RequestBlocksByRootStream = StubStream<p2p::RequestBlocksByRootResponse>;
+    type RequestDataColumnsByRangeStream = StubStream<p2p::RequestDataColumnsByRangeResponse>;
+    type RequestDataColumnsByRootStream = StubStream<p2p::RequestDataColumnsByRootResponse>;
+    type RequestPayloadEnvelopesByRangeStream = StubStream<p2p::RequestPayloadEnvelopesByRangeResponse>;
+    type RequestPayloadEnvelopesByRootStream = StubStream<p2p::RequestPayloadEnvelopesByRootResponse>;
+    not_here! {
+        list_peers(ListPeersRequest) -> p2p::ListPeersResponse;
+        request_blocks_by_range(RequestBlocksByRangeRequest) -> Self::RequestBlocksByRangeStream;
+        request_data_columns_by_range(RequestDataColumnsByRangeRequest) -> Self::RequestDataColumnsByRangeStream;
+        request_data_columns_by_root(RequestDataColumnsByRootRequest) -> Self::RequestDataColumnsByRootStream;
+        request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest) -> Self::RequestPayloadEnvelopesByRangeStream;
+        request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest) -> Self::RequestPayloadEnvelopesByRootStream;
+        report_peer(ReportPeerRequest) -> p2p::ReportPeerResponse;
+        confirm_data_columns(ConfirmDataColumnsRequest) -> p2p::ConfirmDataColumnsResponse;
+        disconnect_peer(DisconnectPeerRequest) -> p2p::DisconnectPeerResponse;
+        get_node_identity(GetNodeIdentityRequest) -> p2p::GetNodeIdentityResponse;
+        list_node_peers(ListNodePeersRequest) -> p2p::ListNodePeersResponse;
+    }
+
+    async fn request_blocks_by_root(
+        &self,
+        request: Request<p2p::RequestBlocksByRootRequest>,
+    ) -> Result<Response<Self::RequestBlocksByRootStream>, Status> {
+        let request = request.into_inner();
+        self.link.accept_hello_field(request.hello.as_ref()).map_err(|e| e.to_status())?;
+        let (_, hello) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
+        let mut frames = vec![Ok(p2p::RequestBlocksByRootResponse::hello(hello))];
+        let found = self.blocks.iter().filter(|block| request.roots.contains(&el::root(block).to_vec()));
+        for (block, seq) in found.zip(1..) {
+            let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
+            let mut envelope = wire(&self.link, PayloadType::SignedBeaconBlock, slot, seq, ssz);
+            envelope.root = el::root(block).to_vec();
+            let item = p2p::ResponseChunk {
+                peer: Some(PeerId { id: "peer".into() }),
+                result: Some(p2p::response_chunk::Result::Chunk(envelope)),
+            };
+            let body = p2p::RequestBlocksByRootResponseBody { item: Some(item) };
+            frames.push(Ok(p2p::RequestBlocksByRootResponse::body(body)));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }
 }
 
 /// The `data_dir` of a [`host`].
@@ -440,11 +557,22 @@ impl Validate {
         payload_type: PayloadType,
         ssz: Vec<u8>,
     ) -> (Verdict, String) {
+        self.verdict_at(1, topic, payload_type, ssz).await
+    }
+
+    /// [`Self::verdict`] for an object at `slot`.
+    pub async fn verdict_at(
+        &mut self,
+        slot: u64,
+        topic: pb::Topic,
+        payload_type: PayloadType,
+        ssz: Vec<u8>,
+    ) -> (Verdict, String) {
         self.seq += 1;
         let message = pb::GossipMessage {
             message_id: vec![u8::try_from(self.seq).unwrap(); 20],
             topic: topic as i32,
-            payload: Some(wire(&self.link, payload_type, 1, self.seq, ssz)),
+            payload: Some(wire(&self.link, payload_type, slot, self.seq, ssz)),
             received_unix_ms: u64::try_from(system_ms()).unwrap(),
             ..Default::default()
         };

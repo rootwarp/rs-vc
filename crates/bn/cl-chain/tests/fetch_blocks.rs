@@ -5,9 +5,11 @@
 #![allow(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use cl_chain::core::PeerKey;
 use cl_chain::fetch::{
-    AnswerEnd, BlocksGot, ChainView, FetchEnd, GapWhy, GotBlock, Limits, ParentFetch, RangeGap,
-    MAX_PENDING_BYTES, MAX_ROOTS_PER_REQUEST,
+    wanted_parents, AnswerEnd, BlocksGot, BlocksQuery, ChainView, FetchEnd, GapWhy, GotBlock,
+    HeldBlock, ImportRefusal, Limits, ParentFetch, RangeGap, MAX_DEPTH, MAX_GOSSIP_LOOKUPS,
+    MAX_LOOKUPS_PER_PEER, MAX_PENDING_BYTES, MAX_ROOTS_PER_REQUEST,
 };
 use consensus_types::fulu;
 use consensus_types::primitives::{Root, Slot};
@@ -17,9 +19,11 @@ use p2p_wire::testkit::{fulu_block, gloas_block};
 use prometheus_client::registry::Registry;
 use ssz::Encode;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tree_hash::TreeHash;
 
 type E = Minimal;
@@ -81,6 +85,7 @@ fn machine(known: Root, finalized: Slot) -> ParentFetch<E> {
         digest_at: Arc::new(|_slot| DIGEST),
         known: Arc::new(move |root| root == known),
         finalized: Arc::new(move || finalized),
+        head: Arc::new(move || finalized),
     };
     ParentFetch::new(schedule(), view, &mut registry)
 }
@@ -154,7 +159,7 @@ fn unrequested_root_rejected() {
     let _ = fetch.next_query(now).unwrap();
     fetch.on_answer(got("peer-a", vec![ssz, extra], AnswerEnd::Done), now);
     assert_eq!(fetch.pending_bytes(), 0);
-    assert!(fetch.next_import().is_none());
+    assert!(fetch.next_import(now).is_none());
     assert_eq!(fetch.faults().len(), 1);
     assert_eq!(fetch.faults()[0].why, "was not asked");
     assert_eq!(fetch.faults()[0].peer, "peer-a");
@@ -237,11 +242,11 @@ fn three_unknown_parents_fetched() {
         assert_eq!(deliver(&mut fetch, ssz.clone(), "peer", now), *root);
     }
     for (root, _) in &blocks {
-        let ready = fetch.next_import().expect("a parent is ready");
+        let ready = fetch.next_import(now).expect("a parent is ready");
         assert_eq!(ready.root, *root);
         fetch.imported(ready.root);
     }
-    assert!(fetch.next_import().is_none());
+    assert!(fetch.next_import(now).is_none());
     assert!(fetch.faults().is_empty());
 }
 
@@ -449,14 +454,14 @@ fn a_bad_import_drops_descendants() {
         let peer = format!("peer-{i}");
         assert_eq!(deliver(&mut fetch, ssz.clone(), &peer, now), *root);
     }
-    let oldest = fetch.next_import().unwrap();
+    let oldest = fetch.next_import(now).unwrap();
     assert_eq!(oldest.root, blocks[0].0);
     fetch.imported(oldest.root);
-    let bad = fetch.next_import().unwrap();
+    let bad = fetch.next_import(now).unwrap();
     assert_eq!(bad.root, blocks[1].0);
     assert_eq!(bad.peer, "peer-1");
     fetch.refuse(&bad, "the block is invalid");
-    assert!(fetch.next_import().is_none());
+    assert!(fetch.next_import(now).is_none());
     assert!(!fetch.contains(blocks[2].0));
     assert_eq!(fetch.faults().len(), 1);
     assert_eq!(fetch.faults()[0].peer, "peer-1");
@@ -545,4 +550,227 @@ fn pending_blocks_stay_within_32_mib() {
     assert!(fetch.pending_bytes() <= MAX_PENDING_BYTES);
     assert!(fetch.gaps().iter().any(|gap| gap.why == GapWhy::Bytes));
     assert!(fetch.range_syncs() >= 1);
+}
+
+/// A gossip block gets a lookup only near the head. One peer fills its share and not the one of another,
+/// all peers together leave room, and import needs no share.
+#[test]
+fn the_lookups_of_gossip_are_bounded() {
+    let mut fetch = machine(root_n(1), 10);
+    let now = Instant::now();
+    let far = 10 + u64::from(MAX_DEPTH) + 1;
+    for slot in [10, far] {
+        fetch.want_block(root_n(2), slot, PeerKey::new("a"), now);
+        assert!(fetch.is_empty(), "slot {slot}");
+    }
+    let mut roots = (100..).map(root_n);
+    let mut fill = |fetch: &mut ParentFetch<E>, peer: &str| {
+        for root in roots.by_ref().take(MAX_LOOKUPS_PER_PEER + 1) {
+            fetch.want_block(root, far - 1, PeerKey::new(peer), now);
+        }
+        fetch.len()
+    };
+    assert_eq!(fill(&mut fetch, "a"), MAX_LOOKUPS_PER_PEER);
+    assert_eq!(fill(&mut fetch, "b"), 2 * MAX_LOOKUPS_PER_PEER);
+    for peer in 0..MAX_GOSSIP_LOOKUPS {
+        fill(&mut fetch, &peer.to_string());
+    }
+    assert_eq!(fetch.len(), MAX_GOSSIP_LOOKUPS);
+    fetch.want(root_n(8), root_n(9), 12, now);
+    assert!(fetch.contains(root_n(9)));
+}
+
+/// The parent that import needs is in the next request when gossip has all of its lookups, and so is the
+/// ancestor of that parent.
+#[test]
+fn import_goes_before_gossip() {
+    let blocks = chain(2, 24);
+    let mut fetch = machine(root_n(1), 0);
+    let now = Instant::now();
+    let gossip = |fetch: &mut ParentFetch<E>, roots: std::ops::Range<u64>| {
+        for n in roots {
+            let peer = PeerKey::new(&(n / 8).to_string());
+            fetch.want_block(root_n(n), 24, peer, now);
+        }
+    };
+    gossip(&mut fetch, 1000..1128);
+    assert_eq!(fetch.len(), MAX_GOSSIP_LOOKUPS);
+    fetch.want(root_n(9), blocks[1].0, 48, now);
+    for (root, ssz) in blocks.iter().rev() {
+        let query = fetch.next_query(now).unwrap();
+        assert_eq!(query.roots[0], *root);
+        // cl-p2p takes two roots of a request.
+        let end = AnswerEnd::Cut { asked: 2 };
+        fetch.on_answer(got("p", vec![ssz.clone()], end), now);
+        gossip(&mut fetch, 2000..2128);
+    }
+    assert_eq!(fetch.next_import(now).unwrap().root, blocks[0].0);
+}
+
+/// The ancestors of a gossip block count for its peer, and for gossip. They leave that share when import
+/// needs them.
+#[test]
+fn the_ancestors_of_a_gossip_block_are_of_gossip() {
+    let blocks = chain(u64::from(MAX_DEPTH), 24);
+    let mut fetch = machine(root_n(1), 0);
+    let now = Instant::now();
+    let (last, _) = blocks.last().unwrap();
+    fetch.want_block(*last, 24, PeerKey::new("a"), now);
+    for (_, ssz) in blocks.iter().rev().take(MAX_LOOKUPS_PER_PEER - 1) {
+        deliver(&mut fetch, ssz.clone(), "p", now);
+    }
+    assert_eq!(fetch.len(), MAX_LOOKUPS_PER_PEER);
+    fetch.want_block(root_n(70), 24, PeerKey::new("a"), now);
+    assert!(!fetch.contains(root_n(70)), "the share of the peer is full");
+    fetch.want(root_n(9), *last, 48, now);
+    fetch.want_block(root_n(70), 24, PeerKey::new("a"), now);
+    assert!(fetch.contains(root_n(70)), "the walk is of import");
+}
+
+/// The blocks of gossip have half of the bytes, and leave when import needs them.
+#[test]
+fn import_takes_the_bytes_of_gossip() {
+    let blocks = anchored(8, 24);
+    let mut fetch = machine(root_n(1), 0).with_limits(Limits {
+        max_bytes: 4 * blocks[0].1.len(),
+        ..Limits::default()
+    });
+    let now = Instant::now();
+    let (gossip, import) = blocks.split_at(3);
+    let bodies = |blocks: &[(Root, Vec<u8>)]| blocks.iter().map(|(_, ssz)| ssz.clone()).collect();
+    for (root, _) in gossip {
+        fetch.want_block(*root, 24, PeerKey::new("a"), now);
+    }
+    let _ = fetch.next_query(now).unwrap();
+    fetch.on_answer(got("p", bodies(gossip), AnswerEnd::Done), now);
+    assert_eq!(fetch.len(), 2);
+    for (root, _) in import {
+        fetch.want(root_n(9), *root, 48, now);
+    }
+    let _ = fetch.next_query(now).unwrap();
+    fetch.on_answer(got("p", bodies(import), AnswerEnd::Done), now);
+    assert!(gossip.iter().all(|(root, _)| !fetch.contains(*root)));
+    let held = import.iter().filter(|(root, _)| fetch.contains(*root));
+    assert_eq!(held.count(), 4);
+    assert_eq!(fetch.pending_bytes(), 4 * blocks[0].1.len());
+}
+
+/// The root of a block does not commit to its signature. So a block with an invalid one costs an attempt
+/// and its peer, and another peer is asked. The blocks on it stay until no attempt is left.
+#[test]
+fn a_bad_signature_asks_another_peer() {
+    let blocks = chain(2, 24);
+    for peers in [&["bad", "good"][..], &["bad", "worse", "worst"]] {
+        let mut fetch = machine(root_n(1), 0);
+        let now = Instant::now();
+        fetch.want(root_n(9), blocks[1].0, 48, now);
+        deliver(&mut fetch, blocks[1].1.clone(), "p", now);
+        for (n, peer) in peers.iter().enumerate() {
+            let query = fetch.next_query(now).unwrap();
+            assert_eq!(query.roots, [blocks[0].0]);
+            assert_eq!(query.exclude, peers[..n]);
+            fetch.on_answer(got(peer, vec![blocks[0].1.clone()], AnswerEnd::Done), now);
+            let block = fetch.next_import(now).unwrap();
+            assert_eq!(block.root, blocks[0].0);
+            if *peer == "good" {
+                fetch.imported(block.root);
+                assert_eq!(fetch.next_import(now).unwrap().root, blocks[1].0);
+            } else {
+                fetch.bad_signature(&block, now);
+                assert_eq!(fetch.faults()[n].peer, *peer);
+            }
+        }
+        assert!(fetch.is_empty());
+    }
+}
+
+/// A block that the core did not take waits longer after each try, and leaves with its lookup. No peer is
+/// at fault.
+#[test]
+fn a_block_that_the_core_did_not_take_is_tried_again() {
+    let blocks = chain(2, 24);
+    let start = Instant::now();
+    let end = start + Limits::default().job_time;
+    let held = || {
+        let mut fetch = machine(root_n(1), 0);
+        fetch.want(root_n(9), blocks[1].0, 48, start);
+        deliver(&mut fetch, blocks[1].1.clone(), "p", start);
+        deliver(&mut fetch, blocks[0].1.clone(), "p", start);
+        fetch
+    };
+    let left = |fetch: &ParentFetch<E>| {
+        assert!(fetch.is_empty(), "its child leaves too");
+        assert_eq!(fetch.pending_bytes(), 0);
+        assert!(fetch.faults().is_empty());
+    };
+    let mut fetch = held();
+    let (mut now, mut waits) = (start, Vec::new());
+    while now < end {
+        let block = fetch.next_import(now).expect("a try");
+        assert_eq!(block.root, blocks[0].0);
+        fetch.want(root_n(9), block.root, 48, now);
+        assert!(!fetch.contains(block.root), "one lookup for a block");
+        fetch.put_back(block, now);
+        assert!(fetch.next_import(now).is_none());
+        let next = fetch.next_wake(now).expect("a next try");
+        waits.push((next - now).as_millis());
+        now = next;
+    }
+    assert_eq!(waits[..6], [500, 1000, 2000, 4000, 8000, 8000]);
+    assert!(fetch.next_query(now).is_none());
+    left(&fetch);
+
+    // The answer of the core comes after the time of the lookup.
+    let mut fetch = held();
+    let block = fetch.next_import(start).unwrap();
+    fetch.put_back(block, end);
+    left(&fetch);
+}
+
+/// The driver asks for a gossip block and then for its parent, and imports the parent first. A refusal
+/// that proves nothing is tried again. It ends with the last handle.
+#[tokio::test(start_paused = true)]
+async fn the_driver_imports_a_gossip_block_after_its_parent() {
+    let blocks = chain(2, 24);
+    let imported = Arc::new(Mutex::new(HashSet::from([root_n(1)])));
+    let known = Arc::clone(&imported);
+    let view = ChainView {
+        digest_at: Arc::new(|_| DIGEST),
+        known: Arc::new(move |root| known.lock().unwrap().contains(&root)),
+        finalized: Arc::new(|| 0),
+        head: Arc::new(|| 0),
+    };
+    let fetch = ParentFetch::<E>::new(schedule(), view, &mut Registry::default());
+    let has: HashMap<Root, Vec<u8>> = blocks.iter().cloned().collect();
+    let ask = move |query: BlocksQuery| {
+        let found = query.roots.iter().filter_map(|root| has.get(root).cloned());
+        std::future::ready(got("p", found.collect(), AnswerEnd::Done))
+    };
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let refused = Mutex::new(false);
+    let import = move |block: HeldBlock| {
+        let first = !std::mem::replace(&mut *refused.lock().unwrap(), true);
+        let outcome = if first {
+            Err(ImportRefusal::NotImported)
+        } else {
+            imported.lock().unwrap().insert(block.root);
+            Ok(())
+        };
+        tell.send((block.root, outcome)).unwrap();
+        std::future::ready((block, outcome))
+    };
+    let (parents, wanted) = wanted_parents();
+    let run = tokio::spawn(fetch.run(ask, import, wanted));
+    parents.want_block(blocks[1].0, 24, PeerKey::new("a"));
+    for want in [
+        (blocks[0].0, Err(ImportRefusal::NotImported)),
+        (blocks[0].0, Ok(())),
+        (blocks[1].0, Ok(())),
+    ] {
+        let next = tokio::time::timeout(Duration::from_secs(5), told.recv());
+        assert_eq!(next.await.unwrap(), Some(want));
+    }
+    drop(parents);
+    let ended = tokio::time::timeout(Duration::from_secs(5), run).await;
+    ended.expect("no handle is left").unwrap();
 }

@@ -25,6 +25,9 @@
 //! accepted: the core parks it until its data is available, or queues the import when the data
 //! already is. ACCEPT does not wait for the data or the EL. A core without a data availability check
 //! accepts no envelope: each one is IGNORE. No other message goes to a pool.
+//!
+//! A block whose parent is not known is IGNORE, and goes to the parent fetch
+//! ([`Dispatch::with_parent_fetch`]).
 //! A block, an attester slashing, an aggregate, an attestation, a payload attestation and that envelope have
 //! an effect ([`crate::core::actor`]).
 //!
@@ -46,6 +49,7 @@ use super::imports::Imports;
 use super::server::{Judge, Judged};
 use crate::core::actor::verdict_by;
 use crate::core::{CoreSender, Effect, GossipAnswer, Operation, PeerKey, Source, SubmitError};
+use crate::fetch::ParentHandle;
 use crate::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
@@ -58,7 +62,7 @@ use consensus_types::ForkName;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict as Wire};
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer};
-use gossip_validation::{RejectReason, Verdict};
+use gossip_validation::{IgnoreReason, RejectReason, Verdict};
 use ipc::hello::system_ms;
 use network_config::ForkSchedule;
 use state_transition::{Preset, SignatureSet, SignerRef};
@@ -68,6 +72,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tree_hash::TreeHash;
 
 /// The time a message has for its verdict, from its receipt by cl-p2p \[est\]: the 500 ms of
 /// cl-p2p, less the way there and back and [`COMMIT_GRACE`].
@@ -148,6 +153,8 @@ pub struct Dispatch<E: Preset, V> {
     schedule: ForkSchedule,
     timeout: Duration,
     imports: Imports,
+    /// `None` until [`Self::with_parent_fetch`].
+    parents: Option<ParentHandle>,
 }
 
 impl<E: Preset, V> Clone for Dispatch<E, V> {
@@ -158,6 +165,7 @@ impl<E: Preset, V> Clone for Dispatch<E, V> {
             schedule: self.schedule,
             timeout: self.timeout,
             imports: self.imports.clone(),
+            parents: self.parents.clone(),
         }
     }
 }
@@ -172,7 +180,16 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             schedule,
             timeout: VALIDATE_TIMEOUT,
             imports: Imports::new(),
+            parents: None,
         }
+    }
+
+    /// The same dispatch, which tells `parents` of each block whose parent is not known. The block is
+    /// IGNORE, and gossip does not bring it again: the fetch gets and imports it with its ancestors.
+    #[must_use]
+    pub fn with_parent_fetch(mut self, parents: ParentHandle) -> Self {
+        self.parents = Some(parents);
+        self
     }
 
     /// The same dispatch, which waits for no import once `stop` turns true or its sender is dropped.
@@ -279,7 +296,14 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         };
         let (sets, seen_key) = match core_answer(checked, deadline).await? {
             Verdict::Pending { bls_sets, seen_key } => (bls_sets, seen_key),
-            verdict => return settled(verdict),
+            verdict => {
+                let unknown = matches!(verdict, Verdict::Ignore(IgnoreReason::UnknownParent(_)));
+                if let (true, Some(block), Some(parents)) = (unknown, block, &self.parents) {
+                    let root = block.message.tree_hash_root();
+                    parents.want_block(root, block.message.slot, peer(message));
+                }
+                return settled(verdict);
+            }
         };
         let wire_sets = sets.iter().map(gossip_set).collect::<Result<_, _>>()?;
         match verdict_by(&*self.verifier, wire_sets, deadline).await {
@@ -498,7 +522,7 @@ mod tests {
     use consensus_types::primitives::{Root, ValidatorIndex};
     use consensus_types::{fulu, Mainnet, Minimal};
     use ethswarm_proto::common::PeerId;
-    use gossip_validation::{IgnoreReason, Seen};
+    use gossip_validation::Seen;
     use network_config::{ChainConfig, Network};
     use ssz::Encode;
     use testkit::anchor::fixtures::{pinned_export, AnchorFiles};

@@ -906,6 +906,73 @@ async fn node_mode_imports_the_blocks_that_gossip_accepts() {
     assert_eq!(code, Some(0), "{log}");
 }
 
+/// The node asks the peers of cl-p2p, which starts after it, for what is missing. A block of cl-sync
+/// without its parent is NOT_FOUND, and the node gets the parent. A gossip block without its parent is
+/// IGNORE, and the node gets both and imports them.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_gets_the_blocks_that_are_missing() {
+    use ethswarm_proto::common::{PayloadType, Verdict};
+    use ssz::Encode;
+    let network = node::Net::new();
+    let floor = "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let host = node::host(&network, floor);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let mut heads = node::subscribe(&channel, &network).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+    let mut reach = async |root: Root| loop {
+        let head = tokio::time::timeout(WAIT, heads.message()).await;
+        let head = head.unwrap_or_else(|_| panic!("no head {root}:\n{}", child.log()));
+        match head.unwrap().unwrap().frame.unwrap() {
+            Frame::Body(body) if body.root == root.to_vec() => break,
+            Frame::Body(_) => {}
+            Frame::Hello(hello) => panic!("an event, got {hello:?}"),
+        }
+    };
+
+    let chain = network.signed_chain();
+    let missing = node::import(&channel, &network, &chain[1]).await;
+    assert_eq!(missing, (0, Some(ErrorCode::NotFound)));
+    let by = Instant::now() + WAIT;
+    while !child
+        .log()
+        .contains("cl-p2p does not take RequestBlocksByRoot")
+    {
+        assert!(Instant::now() < by, "no warning:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    node::OnePeer::start(&host, &network, chain.clone());
+    reach(el::root(&chain[0])).await;
+    let mut imported = 0;
+    // The deadline of an import is the next slot start at the latest, so one try can be too late.
+    for _ in 0..5 {
+        imported = node::import(&channel, &network, &chain[1]).await.0;
+        if imported == 1 {
+            break;
+        }
+    }
+    assert_eq!(imported, 1, "{}", child.log());
+
+    let mut gossip = node::Validate::open(&channel, &network).await;
+    let (topic, kind) = (pb::Topic::BeaconBlock, PayloadType::SignedBeaconBlock);
+    let last = &chain[3];
+    let verdict = gossip.verdict_at(last.message.slot, topic, kind, last.as_ssz_bytes());
+    let (verdict, why) = verdict.await;
+    assert_eq!(verdict, Verdict::Ignore, "{why}");
+    assert!(why.contains("UnknownParent"), "{why}");
+    reach(el::root(last)).await;
+    let log = child.log();
+    assert!(
+        log.contains("cl-p2p takes RequestBlocksByRoot again"),
+        "{log}"
+    );
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
 /// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it
 /// again, and that start completes the install.
 #[tokio::test(flavor = "multi_thread")]

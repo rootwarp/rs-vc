@@ -51,6 +51,9 @@
 //!   - `data_dir` is a key of node mode only: the directory of all that the node stores
 //!     ([`DEFAULT_DATA_DIR`] unless given), an absolute path. [`crate::node`] has its layout and
 //!     what cl-store needs to read it.
+//!   - `p2p_socket` is a key of node mode only: cl-p2p's socket ([`DEFAULT_P2P_SOCKET`] unless given),
+//!     through which cl-chain asks peers for blocks. Its server must run as the `cl-p2p` of
+//!     `[callers]`. The start does not wait for it, because cl-p2p waits for cl-chain.
 //!   - `store_map_gib` is a key of node mode only: the size that the store can grow to, in GiB
 //!     ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
 //!     before a start with another value: MDBX cannot change it while a reader has the store open,
@@ -177,6 +180,9 @@ pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
 /// `[chain.engine] socket` says otherwise.
 pub const DEFAULT_ENGINE_SOCKET: &str = "/run/ethswarm/cl-engine/cl-engine.sock";
 
+/// cl-p2p's socket on the node, unless `[chain] p2p_socket` says otherwise.
+pub const DEFAULT_P2P_SOCKET: &str = "/run/ethswarm/cl-p2p/cl-p2p.sock";
+
 /// The environment variable that names the config of the test binary `cl-chain-test`. The
 /// `cl-chain` binary never reads it.
 pub const TEST_CONFIG_ENV: &str = "CL_CHAIN_TEST_CONFIG";
@@ -228,6 +234,7 @@ struct ChainTable {
     verify_socket: PathBuf,
     verify_uid: u32,
     columns_dir: Option<PathBuf>,
+    p2p_socket: Option<PathBuf>,
     store_map_gib: Option<u32>,
     verify_timeout_ms: Option<u64>,
     verify_wait_ms: Option<u64>,
@@ -270,6 +277,8 @@ pub enum Mode {
         data_dir: PathBuf,
         /// The UID cl-engine runs as.
         engine_uid: u32,
+        /// cl-p2p's socket. Its server runs as [`ChainSettings::caller_uid`].
+        p2p_socket: PathBuf,
         /// The upper limit of the memory map of the store, in GiB (`store_map_gib`).
         store_map_gib: u32,
     },
@@ -358,7 +367,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         None => Ok(path),
         Some(why) => Err(key(name, why)),
     };
-    let dir = |name: &'static str, given: Option<PathBuf>, default: &str| {
+    let path_or = |name: &'static str, given: Option<PathBuf>, default: &str| {
         path(name, given.unwrap_or_else(|| PathBuf::from(default)))
     };
     let verify_socket = path("verify_socket", table.verify_socket)?;
@@ -366,6 +375,9 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         ModeKey::Probe => {
             if table.data_dir.is_some() {
                 return Err(key("data_dir", "is only for mode = \"node\""));
+            }
+            if table.p2p_socket.is_some() {
+                return Err(key("p2p_socket", "is only for mode = \"node\""));
             }
             if table.store_map_gib.is_some() {
                 return Err(key("store_map_gib", "is only for mode = \"node\""));
@@ -375,7 +387,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
                 .ok_or_else(|| key("reference_api_url", "missing: mode = \"probe\" needs it"))?;
             Mode::Probe {
                 reference: reference_api(&url).map_err(|why| key("reference_api_url", &why))?,
-                columns_dir: dir("columns_dir", table.columns_dir, DEFAULT_COLUMNS_DIR)?,
+                columns_dir: path_or("columns_dir", table.columns_dir, DEFAULT_COLUMNS_DIR)?,
             }
         }
         ModeKey::Node => {
@@ -387,11 +399,12 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
                 return Err(key("columns_dir", only_probe));
             }
             Mode::Node {
-                data_dir: dir("data_dir", table.data_dir, DEFAULT_DATA_DIR)?,
+                data_dir: path_or("data_dir", table.data_dir, DEFAULT_DATA_DIR)?,
                 engine_uid: table
                     .engine
                     .uid
                     .ok_or_else(|| key("engine.uid", "missing: mode = \"node\" needs it"))?,
+                p2p_socket: path_or("p2p_socket", table.p2p_socket, DEFAULT_P2P_SOCKET)?,
                 store_map_gib: match table.store_map_gib.unwrap_or(DEFAULT_STORE_MAP_GIB) {
                     0 => return Err(key("store_map_gib", "want 1 or more")),
                     gib => gib,
@@ -1206,8 +1219,15 @@ mod tests {
                 Mode::Node {
                     data_dir,
                     engine_uid,
+                    p2p_socket,
                     store_map_gib,
-                } => Ok((data_dir, engine_uid, s.engine_socket, store_map_gib)),
+                } => Ok((
+                    data_dir,
+                    engine_uid,
+                    s.engine_socket,
+                    p2p_socket,
+                    store_map_gib,
+                )),
                 Mode::Probe { .. } => panic!("node mode, got {:?}", s.mode),
             }
         };
@@ -1217,22 +1237,32 @@ mod tests {
                 DEFAULT_DATA_DIR.into(),
                 994,
                 DEFAULT_ENGINE_SOCKET.into(),
+                DEFAULT_P2P_SOCKET.into(),
                 6144
             )
         );
         assert_eq!(
             node(
-                "data_dir = \"/srv/chain\"\nstore_map_gib = 1\n",
+                "data_dir = \"/srv/chain\"\np2p_socket = \"/srv/p2p.sock\"\nstore_map_gib = 1\n",
                 "uid = 7\nsocket = \"/srv/engine.sock\"\n"
             )
             .unwrap(),
-            ("/srv/chain".into(), 7, "/srv/engine.sock".into(), 1)
+            (
+                "/srv/chain".into(),
+                7,
+                "/srv/engine.sock".into(),
+                "/srv/p2p.sock".into(),
+                1
+            )
         );
+        let p2p = ipc::uds::SocketDir::new("cl-p2p").unwrap().socket_path();
+        assert_eq!(p2p, Path::new(DEFAULT_P2P_SOCKET));
         assert!(Path::new(DEFAULT_COLUMNS_DIR).starts_with(DEFAULT_DATA_DIR));
         for (extra, engine, want) in [
             ("", "", "engine.uid"),
             ("store_map_gib = 0\n", "uid = 994\n", "store_map_gib"),
             ("data_dir = \"chain\"\n", "uid = 994\n", "data_dir"),
+            ("p2p_socket = \"p2p.sock\"\n", "uid = 994\n", "p2p_socket"),
             ("columns_dir = \"/srv/c\"\n", "uid = 994\n", "columns_dir"),
             (
                 "reference_api_url = \"http://127.0.0.1:5052\"\n",
@@ -1256,6 +1286,7 @@ mod tests {
             chain_table("").replace("reference_api_url = \"http://127.0.0.1:5052\"\n", "");
         for (table, want) in [
             (chain_table("data_dir = \"/srv/chain\"\n"), "data_dir"),
+            (chain_table("p2p_socket = \"/srv/p.sock\"\n"), "p2p_socket"),
             (no_reference, "reference_api_url"),
         ] {
             let err = parse(&text(&CHAIN_METHODS, &table)).unwrap_err();

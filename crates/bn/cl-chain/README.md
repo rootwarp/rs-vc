@@ -111,3 +111,10 @@ file can grow to. It reserves address space, not disk.
   `chain_envelope_map_full_total` counts it. A block that does not fit is not imported.
 - **A change of the value.** Stop cl-store first. MDBX cannot change the size while another process
   has the file open, and then cl-chain does not start. cl-store takes the size from the file.
+
+## Blocks that are missing
+
+Node mode asks peers for a block that it does not have, through the socket of cl-p2p. `p2p_socket` in
+`[chain]` is that socket, default `/run/ethswarm/cl-p2p/cl-p2p.sock`. Its server must run as the `cl-p2p`
+of `[callers]`, and the `[methods]` of cl-p2p must give cl-chain `RequestBlocksByRoot`. The start does
+not wait for cl-p2p.

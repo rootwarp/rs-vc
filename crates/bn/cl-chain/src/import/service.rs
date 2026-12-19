@@ -162,8 +162,8 @@ impl<E: Preset> ImportServer<E> {
     }
 
     /// The same server that tells `parents` when a block's parent is missing. The import still
-    /// answers `NOT_FOUND`. Nothing here asks a peer or starts range sync: whoever calls
-    /// [`crate::fetch::ParentFetch::next_query`] does.
+    /// answers `NOT_FOUND`. [`crate::fetch::ParentFetch::run`] asks for it, and nothing starts range
+    /// sync.
     #[must_use]
     pub fn with_parent_fetch(mut self, parents: ParentHandle) -> Self {
         self.importer.parents = Some(parents);
@@ -412,7 +412,7 @@ impl<E: Preset> Importer<E> {
         if let Err(failure) = &imported {
             if failure.code == ErrorCode::NotFound {
                 if let Some(parents) = &self.parents {
-                    parents.want(root, parent, slot);
+                    parents.want(parent, slot);
                 }
             }
         }
