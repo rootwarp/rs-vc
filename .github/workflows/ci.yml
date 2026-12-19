@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of the replaced commit. A push
+# to develop or main is never cancelled. Each push run has a group of its own,
+# because a group keeps only one waiting run.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -23,7 +30,7 @@ jobs:
   # The changes job selects an area. A required check still reports when its
   # work job is skipped.
   # A beacon-node pull request also runs check, test-all-features,
-  # arch-gates, and spec-vectors. The first three compile, lint, test, and
+  # and spec-vectors. The first two compile, lint, test, and
   # apply the architecture gates. spec-vectors fetches one archive cache and
   # runs spec-tests and rvc-spec-vectors. The bn-check job is the beacon-node
   # area.
@@ -59,11 +66,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       # fetch-depth: 0 so the T19 step below can print the difference between
       # a pinned file and its A-12 blob.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +99,7 @@ jobs:
         with:
           shared-key: check
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -405,6 +408,11 @@ jobs:
           done
           exit "$fail"
 
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
+
   # OQ-3 / #612. Default nextest does not enable test-utils, dvt, or gcp-*.
   # `cargo test --workspace` deadlocks here; the invariant is nextest (#488).
   # Do not set RVC_SPEC_VECTORS_REQUIRED: missing vector archives must stay
@@ -416,11 +424,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -435,6 +438,7 @@ jobs:
         with:
           shared-key: test-all-features
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -447,9 +451,33 @@ jobs:
       - name: Run workspace tests (all features)
         run: cargo nextest run --workspace --all-features --locked
 
+      # The workspace run above includes the Gloas fork-transition tests and the
+      # rvc-bin Gloas smoke. This step fails when a rename or a removal leaves none.
+      - name: Check that the fork-transition tests exist
+        if: ${{ !cancelled() }}
+        run: make check-fork-transition
+
       # nextest does not run doctests (#789-12).
       - name: Run doctests (all features)
         run: cargo test --workspace --all-features --doc --locked
+
+      # ARCH-7j / M5: enumeration gate under `--features dvt`. The crate is
+      # selected alone, so this run links rvc-signer without test-utils, and the
+      # production arms run. The workspace run above cannot do that. The env makes
+      # tests/signer_production_arms.rs fail if test-utils is ever on here (#949).
+      # `--final-status-level pass` lists the passed names, so an empty
+      # feature-gated suite cannot hide in a green summary.
+      # A red workspace run must not hide this gate.
+      - name: Run signer-server DVT enumeration gate
+        if: ${{ !cancelled() }}
+        env:
+          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
+        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
+
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
 
   # Runs on pull requests and on pushes to develop and main.
   secret-scan:
@@ -530,11 +558,12 @@ jobs:
         with:
           shared-key: secret-scan
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
 
-      # The arch-gates job has no gitleaks, so this test skips its scan there.
+      # The test-all-features job has no gitleaks, so this test skips its scan there.
       # Here gitleaks is installed, and REQUIRE_GITLEAKS makes a skip a failure.
       - name: Gitleaks — architecture gate with gitleaks required
         env:
@@ -576,130 +605,7 @@ jobs:
           present "bn_url=https://beacon.example.com:5052/" "URL"
           exit "$fail"
 
-  coverage:
-    name: Coverage (validator client)
-    needs: changes
-    if: "github.event_name == 'pull_request' && needs.changes.outputs.vc_selected == 'true'"
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    permissions:
-      contents: read
-      pull-requests: write
-    env:
-      # llvm-tools-preview is installed on the stable toolchain directory.
-      # rust-toolchain.toml selects 1.100.1, a different directory.
-      RUSTUP_TOOLCHAIN: stable
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-          components: llvm-tools-preview
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: coverage
-          cache-all-crates: "false"
-
-      - name: Install protoc
-        uses: ./.github/actions/install-protoc
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest
-
-      - name: Generate coverage report
-        run: cargo llvm-cov nextest --locked --workspace --lcov --output-path lcov.info
-
-      - name: Generate coverage summary
-        id: coverage
-        run: |
-          cargo llvm-cov report --json --output-path coverage.json
-          bash -eo pipefail scripts/coverage-summary.sh
-
-      - name: Post coverage comment
-        uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
-        with:
-          header: coverage
-          path: coverage-summary.md
-
-  arch-gates:
-    name: Architecture gates (validator client)
-    needs: changes
-    if: "github.event_name == 'pull_request' && (needs.changes.outputs.vc_selected == 'true' || needs.changes.outputs.bn_selected == 'true')"
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: arch-gates
-          cache-all-crates: "false"
-
-      - name: Install protoc
-        uses: ./.github/actions/install-protoc
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
-        with:
-          tool: nextest
-
-      # G-3 (`tests/env_allowlist.rs`: env allow-list + figment absence) is in this package.
-      - name: Run architecture tests
-        run: cargo nextest run --locked -p rvc-architecture-tests
-
-      # ARCH-7j / M5: enumeration gate under `--features dvt`.
-      # protoc is already installed above (signer-proto build.rs).
-      # Clippy `--features dvt` stays on the check job (Gate 1 secret-sink);
-      # this step is the test run those cfg(dvt) gates need.
-      # `--final-status-level pass` lists passed names so a vacuous empty
-      # feature-gated suite cannot hide in a green summary.
-      # #949: this run links rvc-signer without test-utils. The env makes
-      # tests/signer_production_arms.rs fail if test-utils is ever on here.
-      - name: Run signer-server DVT enumeration gate
-        env:
-          RVC_TEST_EXPECT_SIGNER_PRODUCTION_ARMS: "1"
-        run: cargo nextest run --locked -p rvc-signer-server --features dvt --final-status-level pass
-
-      # 7.5: Gloas boundary suite + rvc-bin Gloas-head smoke. Whole packages
-      # (a fork_transition filter would drop the binary smoke). Non-skippable.
-      # Run even if architecture-tests is red (unrelated class-1 inventory debt
-      # must not hide this gate).
-      - name: Run fork-transition gate
-        if: ${{ !cancelled() }}
-        run: make test-fork-transition
-
-  # REQUIRED is job-local: coverage runs --workspace without fetching vectors
+  # REQUIRED is job-local: the workspace runs do not fetch vectors
   # and must keep skipping (3.3b). A top-level env would turn that skip into RED.
   # One cache and one consensus-specs pin for spec-tests and rvc-spec-vectors.
   # cargo test (not nextest) keeps the spec-tests coverage guard on.
@@ -713,11 +619,6 @@ jobs:
       RVC_SPEC_VECTORS_REQUIRED: "1"
       PRESETS: general minimal
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -730,8 +631,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: spec-vectors
+          shared-key: test-all-features
           cache-all-crates: "false"
+          save-if: "false"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
@@ -770,6 +672,11 @@ jobs:
 
       - name: Run rvc-spec-vectors
         run: cargo nextest run -p rvc-spec-vectors --locked --final-status-level pass
+
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
 
   # P1-A5 / issue 1.6: no Rust toolchain. Issue 6.5 widens pytest to
   # scripts/tests/ (validator_perf + attach + devnet). No cargo, no live job.
@@ -902,6 +809,7 @@ jobs:
         with:
           shared-key: kurtosis-units
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Kurtosis devnet images pinned by tag and digest
         run: bash scripts/check-kurtosis-pins.sh
@@ -923,11 +831,6 @@ jobs:
     env:
       OTEL_TRACES_SAMPLER_ARG: "1.0"
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -940,8 +843,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: trace-e2e
+          shared-key: test-all-features
           cache-all-crates: "false"
+          save-if: "false"
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -969,6 +873,11 @@ jobs:
           path: target/trace-e2e/spans.json
           if-no-files-found: ignore
           retention-days: 7
+
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
 
   # Buf 1.74.0 built proto/.baseline/v1.binpb. fetch-depth 0 so breaking
   # can read refs/remotes/origin/develop. Until that commit has proto/buf.yaml,
@@ -1051,6 +960,7 @@ jobs:
         with:
           shared-key: credential-root-tests
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
       - name: Credential shapes, ACL decoding and log hygiene
         run: cargo test -p node-key --locked
 
@@ -1061,11 +971,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1080,6 +985,7 @@ jobs:
         with:
           shared-key: vc-bn-e2e
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -1091,6 +997,11 @@ jobs:
 
       - name: Run the in-process validator client against the beacon node
         run: cargo nextest run -p vc-bn-e2e --locked
+
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
 
   bn-check:
     name: Check (beacon node work)
@@ -1114,6 +1025,7 @@ jobs:
         with:
           shared-key: bn-check
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -1179,6 +1091,7 @@ jobs:
         with:
           shared-key: root-tests
           cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
 
       - name: Install protoc
         uses: ./.github/actions/install-protoc
@@ -1219,11 +1132,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker image prune -af
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1262,6 +1170,11 @@ jobs:
           bash scripts/tests/check-gate2b.test.sh
           bash scripts/tests/prefilter-gate.test.sh
 
+      # The job deletes nothing from the runner image. This gives the free space.
+      - name: Disk use
+        if: always()
+        run: df -h /
+
   check-result:
     name: Check
     needs: [changes, check]
@@ -1294,25 +1207,11 @@ jobs:
           WORK_RESULT: ${{ needs.test-all-features.result }}
         run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
 
-  coverage-result:
-    name: Coverage
-    needs: [changes, coverage]
-    if: "always() && !cancelled() && github.event_name == 'pull_request'"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Report the required check
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.coverage.result }}
-        run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
-
+  # rvc-architecture-tests, the signer DVT gate and the fork-transition check
+  # are steps of test-all-features, so this check has the result of that job.
   arch-result:
     name: Architecture Gates
-    needs: [changes, arch-gates]
+    needs: [changes, test-all-features]
     if: "always() && !cancelled() && github.event_name == 'pull_request'"
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1323,7 +1222,7 @@ jobs:
       - name: Report the required check
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
-          WORK_RESULT: ${{ needs.arch-gates.result }}
+          WORK_RESULT: ${{ needs.test-all-features.result }}
         run: scripts/ci-area-result.sh "$CHANGES_RESULT" "$WORK_RESULT"
 
   spec-result:

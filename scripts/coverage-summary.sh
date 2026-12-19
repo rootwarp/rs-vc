@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Write coverage.json into the sticky-comment body and $GITHUB_OUTPUT.
+# Write coverage.json into the job-summary text and $GITHUB_OUTPUT.
 # The workflow runs `cargo llvm-cov report` first. The markdown lives here
 # because a run line that holds `*` or a `$` after `)` can spell cargo, and
 # check-locked then refuses the quotes this formatting needs.

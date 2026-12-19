@@ -1,0 +1,86 @@
+# Line coverage of the workspace. This is also the only run of the workspace
+# tests with default features: ci.yml tests with --all-features. A failed test
+# makes this run red.
+name: Coverage
+
+on:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+# A newer push cancels the older coverage run. ci.yml has a different group, so
+# its run of the older push continues.
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
+  # The line numbers of a report come from the coverage map, not from debug
+  # info. The numbers are the same, and the 550 test binaries link faster.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # llvm-tools-preview is installed on the stable toolchain directory.
+  # rust-toolchain.toml selects 1.100.1, a different directory.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  coverage:
+    name: Coverage (default features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      # This job does not run before a merge, so it has no measured disk use yet.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
+          cache-all-crates: "false"
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: nextest
+
+      - name: Run the workspace tests with coverage
+        run: cargo llvm-cov nextest --locked --workspace --no-report
+
+      - name: Generate coverage summary
+        id: coverage
+        run: |
+          cargo llvm-cov report --json --summary-only --output-path coverage.json
+          bash -eo pipefail scripts/coverage-summary.sh
+
+      - name: Write the job summary
+        run: cat coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disk use
+        if: always()
+        run: df -h /

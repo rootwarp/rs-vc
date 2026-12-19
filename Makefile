@@ -1,7 +1,7 @@
 .PHONY: build build-release check fmt clippy test test-fast coverage clean \
        docker-rvc docker-signer docker-keygen docker-bn docker-all architecture-doc \
        spec-vectors spec-vectors-verify spec-vectors-regen spec-kat \
-       test-fork-transition
+       test-fork-transition check-fork-transition
 
 # Build
 build:
@@ -75,6 +75,12 @@ test-fork-transition:
 	fi; \
 	echo "gloas smoke tests: $$smoke"; \
 	cargo nextest run --locked -p rvc -p rvc-bin --final-status-level pass
+
+# CI runs these tests in the workspace run of the test-all-features job. This
+# target fails when a filter matches no test. It uses the build of that run.
+check-fork-transition:
+	cargo nextest run --locked --workspace --all-features --no-tests fail -E 'package(rvc) & test(fork_transition)'
+	cargo nextest run --locked --workspace --all-features --no-tests fail -E 'package(rvc-bin) & test(test_startup_reaches_ready_against_gloas_mock_bn)'
 
 # Fast tests via cargo-nextest (install once: cargo install cargo-nextest --locked).
 # Falls back to plain cargo test if nextest is missing.

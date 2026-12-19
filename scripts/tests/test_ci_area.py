@@ -487,8 +487,7 @@ def _workflow() -> dict:
 REPORTERS = [
     ("check-result", "Check", "check", False),
     ("test-result", "Test (all features)", "test-all-features", False),
-    ("coverage-result", "Coverage", "coverage", True),
-    ("arch-result", "Architecture Gates", "arch-gates", True),
+    ("arch-result", "Architecture Gates", "test-all-features", True),
     ("spec-result", "Spec Vectors", "spec-vectors", True),
     ("scripts-result", "Scripts", "scripts", True),
     ("bn-result", "Check (beacon node)", "bn-check", False),
@@ -497,12 +496,10 @@ REPORTERS = [
 VC_JOBS = (
     "check",
     "test-all-features",
-    "coverage",
-    "arch-gates",
     "spec-vectors",
     "trace-e2e",
 )
-PR_ONLY_VC = {"coverage", "arch-gates", "spec-vectors", "trace-e2e"}
+PR_ONLY_VC = {"spec-vectors", "trace-e2e"}
 
 
 def test_changes_job_reads_a_full_clone_and_publishes_the_area():
@@ -526,8 +523,8 @@ def test_changes_job_reads_a_full_clone_and_publishes_the_area():
 
 # These jobs compile, lint, test, or apply architecture gates, or they run
 # the shared spec-vector cache. A beacon-node pull request runs them too.
-# Coverage and the trace job stay on the validator-client area.
-COMPILE_JOBS = {"check", "test-all-features", "arch-gates"}
+# The trace job stays on the validator-client area.
+COMPILE_JOBS = {"check", "test-all-features"}
 BOTH_AREA_JOBS = COMPILE_JOBS | {"spec-vectors"}
 
 
