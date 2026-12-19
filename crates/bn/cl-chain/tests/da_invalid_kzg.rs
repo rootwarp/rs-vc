@@ -141,6 +141,7 @@ impl ColumnSource for World {
         Fetched {
             peer: Some(name),
             columns: served(&peer, &self.link, root, columns).await,
+            none_left: false,
         }
     }
 
@@ -473,7 +474,7 @@ impl ColumnSource for EmptyUntilDue {
         *self.asks.lock().unwrap() += 1;
         Fetched {
             peer: Some("honest".to_owned()),
-            columns: Vec::new(),
+            ..Fetched::default()
         }
     }
 

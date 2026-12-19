@@ -98,7 +98,7 @@ impl ColumnSource for Rec {
         if !self.answer {
             return Fetched {
                 peer: Some("p".into()),
-                columns: Vec::new(),
+                ..Fetched::default()
             };
         }
         let columns = columns
@@ -108,6 +108,7 @@ impl ColumnSource for Rec {
         Fetched {
             peer: Some("p".into()),
             columns,
+            none_left: false,
         }
     }
 }

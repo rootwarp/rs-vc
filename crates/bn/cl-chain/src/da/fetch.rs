@@ -7,20 +7,34 @@
 //! block whose bid has blob commitments gets one `ColumnJob`. A root that no committed block has
 //! never gets one, so made-up roots cost nothing.
 //!
-//! `AwaitGossip -> ByRoot{attempt} -> Complete | GaveUp`
+//! `AwaitGossip -> ByRoot{attempt} -> Complete | GaveUp`, and after `GaveUp` the next round.
 //!
 //! - **`AwaitGossip`** lasts until the payload of the slot is due ([`until_payload_due`]). The
 //!   builder sends the columns with the payload, so before that time no peer has them and a request
 //!   only uses up a peer. A bad gossip column in this wait disconnects its sender and does not
 //!   start a request. A block of an earlier slot does not wait.
-//! - **`ByRoot`** asks one peer after the other for the columns still missing, at most
-//!   [`FetchLimits::max_attempts`] (3), each another peer. A timeout, a short answer and a bad
-//!   column all go to the next peer.
+//! - **`ByRoot`** asks one peer after the other for the columns still missing. A timeout, a short
+//!   answer and a bad column all go to the next peer. A round ends after
+//!   [`FetchLimits::max_attempts`] (3) peers that brought no new column. A peer that brought one
+//!   uses no attempt, so a round sends at most 3 requests and one for each missing column.
 //! - If no peer was asked (cl-p2p is overloaded, away, or has no peer with the columns), the same
-//!   attempt is tried again after [`FetchLimits::retry_every`]. Hostile peers that do not answer can
-//!   hold all the bytes that cl-p2p has for columns for up to 10 s, so this is normal under attack.
+//!   attempt is tried again after [`FetchLimits::retry_every`]. The bytes that cl-p2p has for
+//!   columns can be in use for up to 10 s.
 //! - Each job has one absolute deadline ([`FetchLimits::job_time`] after the gossip wait), so no job
 //!   lives for ever. It has room for 10 s of overload and then three silent peers.
+//!
+//! # Rounds
+//!
+//! A job is one round. `GaveUp` ends the round and not the fetch: a block that is not final can
+//! still be the head, so it gets a new job until it is complete or final. Between rounds it has no
+//! job, so it holds no place and no answer.
+//!
+//! - The wait after a round is [`ROUND_WAIT`] (1 s), and it doubles up to [`MAX_ROUND_WAIT`] (64 s).
+//! - A block that becomes the head waits at most [`ROUND_WAIT`] after its last round. One whose
+//!   payload another block needs ([`ColumnFetch::needed`]) waits at most [`NEEDED_WAIT`].
+//! - Each round leaves out the peers of the rounds before it. Once cl-p2p has no other peer, the
+//!   list starts again: a peer can have the columns later.
+//! - The result stays `GaveUp`, and the status Unavailable, until the block is complete.
 //!
 //! # What counts
 //!
@@ -47,7 +61,7 @@
 //! # The result
 //!
 //! The block is imported before its job starts, and nothing of it waits for the job.
-//! [`ColumnFetch::results`] holds [`FetchResult`] for each block whose fetch ended.
+//! [`ColumnFetch::results`] holds [`FetchResult`] for each block whose first round ended.
 //! [`ColumnFetch::statuses`] holds the [`DaStatus`] of each known root, which is what
 //! [`ColumnFetch::is_data_available`] reads. A block without commitments is `Complete` and
 //! [`DaStatus::Available`] at once, and no request is sent. A column that comes after `GaveUp`
@@ -56,10 +70,14 @@
 //!
 //! # A full table
 //!
-//! At most [`FetchLimits::max_jobs`] jobs run. Past it a new block gets no job, and its result is
-//! `GaveUp`. The head is the exception: it takes the place of the job with the oldest slot. The
-//! head is read when the table is full, and again at each change of the head, so a block that
-//! becomes the head later gets its job then.
+//! At most [`FetchLimits::max_jobs`] jobs run. Past it a block can take the place of the job with
+//! the most rounds, and of those the oldest slot: the head always, another block only if that job
+//! has more rounds than it. So the block with the fewest rounds always gets a whole round. A block
+//! without a place has the result `GaveUp` and tries again after its wait, and so does one that
+//! lost its place.
+//!
+//! The table of blocks has [`FetchLimits::max_blocks`] records. A new block takes the record of the
+//! oldest block that is complete or final, and only then that of the oldest one between rounds.
 //!
 //! # Finality and restart
 //!
@@ -91,7 +109,7 @@
 //! | Those answers at once | [`FetchLimits::max_jobs`] (32), so 512 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort the task, so a finished job does not keep its 16 MiB until the 45 s deadline. |
 //! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (256 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
-//! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments. |
+//! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
 //!
 //! Sampling asks for 8 groups, not the 4 custody groups, one column per group here. Eight columns
 //! of a configured network fit in one answer; the 16 MiB cap is unchanged, and it is what bounds
@@ -123,6 +141,7 @@ use fork_choice::PAYLOAD_ATTESTATION_DUE_BPS;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::registry::Registry;
 use ssz::Decode;
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -165,6 +184,24 @@ const PENDING_LINK_SLOTS: u64 = 8;
 /// How much longer than cl-p2p the fetcher waits for an answer \[est\]: the answer of cl-p2p at the
 /// end of its time names the silent peer, which the next attempt must leave out.
 const ANSWER_GRACE: Duration = Duration::from_secs(1);
+
+/// The wait after the first round of a block \[est\]. It doubles with each round.
+pub const ROUND_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest wait between two rounds \[est\].
+pub const MAX_ROUND_WAIT: Duration = Duration::from_secs(64);
+
+/// The longest wait after a round of a block whose payload another block needs \[est\].
+pub const NEEDED_WAIT: Duration = Duration::from_secs(8);
+
+/// Peers that the next request for a block leaves out \[est\]. Past it the first one is asked again.
+const MAX_TRIED: usize = 64;
+
+/// The wait after round number `rounds`.
+fn round_wait(rounds: u32) -> Duration {
+    let doubled = 2u32.saturating_pow(rounds.saturating_sub(1));
+    ROUND_WAIT.saturating_mul(doubled).min(MAX_ROUND_WAIT)
+}
 
 /// The time cl-verify has for one column \[est\].
 const VERIFY_TIME: Duration = Duration::from_secs(2);
@@ -307,7 +344,7 @@ pub struct FetchLimits {
     pub max_jobs: usize,
     /// Blocks remembered, for their results and their links \[est\].
     pub max_blocks: usize,
-    /// Peers asked for one block.
+    /// Peers without a new column in one round.
     pub max_attempts: usize,
     /// The time of one request: `RESP_TIMEOUT`.
     pub request_time: Duration,
@@ -359,7 +396,8 @@ pub struct Inputs {
 pub enum FetchResult {
     /// Each sampling column of the block is stored.
     Complete,
-    /// Some did not come. This says nothing about the block.
+    /// Some did not come yet. This says nothing about the block, and the next round can end as
+    /// [`Self::Complete`].
     GaveUp,
 }
 
@@ -456,11 +494,12 @@ fn early_bytes(early: &VecDeque<EarlyColumn>) -> usize {
 pub struct ColumnFetch {
     blocks: mpsc::Sender<CommittedBlock>,
     columns: mpsc::Sender<GossipColumn>,
+    needed: mpsc::Sender<Root>,
     results: watch::Receiver<FetchResults>,
     statuses: watch::Receiver<DaStatuses>,
     retained: Arc<AtomicUsize>,
     early: EarlyColumns,
-    /// `da_jobs_gave_up_total`: jobs that ended with a sampling column still missing.
+    /// `da_jobs_gave_up_total`: blocks whose result became `GaveUp`.
     gave_up: Counter,
     #[cfg(test)]
     writes: Arc<AtomicUsize>,
@@ -474,6 +513,13 @@ impl ColumnFetch {
         if let Err(e) = self.blocks.try_send(block) {
             tracing::warn!(slot, error = %e, "no column fetch for a block");
         }
+    }
+
+    /// A block builds on the payload of `root`, so its columns do not wait for the whole time
+    /// between rounds. Changes nothing for a block that is not known or that misses no column.
+    /// Never waits: past the queue it is dropped.
+    pub fn needed(&self, root: Root) {
+        let _ = self.needed.try_send(root);
     }
 
     /// Gossip brought `column`. [`GossipColumn::source`] `None` means the checks already passed.
@@ -516,7 +562,7 @@ impl ColumnFetch {
         }
     }
 
-    /// The result of each block whose fetch ended.
+    /// The result of each block whose first round ended.
     #[must_use]
     pub fn results(&self) -> watch::Receiver<FetchResults> {
         self.results.clone()
@@ -548,12 +594,12 @@ impl ColumnFetch {
     pub fn register_metrics(&self, registry: &mut Registry) {
         registry.register(
             "da_jobs_gave_up",
-            "Column fetch jobs that ended with a sampling column still missing",
+            "Blocks whose first column fetch round ended with a sampling column still missing",
             self.gave_up.clone(),
         );
     }
 
-    /// How many jobs have given up.
+    /// How many blocks got the result `GaveUp`. A later round does not count again.
     #[must_use]
     pub fn gave_up_total(&self) -> u64 {
         self.gave_up.get()
@@ -593,15 +639,17 @@ enum Phase {
     Retry(Instant),
 }
 
-/// The fetch of one block.
+/// One round of the fetch of a block.
 #[derive(Debug)]
 struct ColumnJob {
     /// Tells this job from an earlier one of the same block.
     id: u64,
     wanted: BTreeSet<ColumnIndex>,
     deadline: Instant,
+    /// Peers of this round that brought no new column.
     attempts: usize,
-    peers_tried: Vec<String>,
+    /// Peers of this round.
+    asked: usize,
     phase: Phase,
     /// The request or the check in flight. Aborted when the job ends, so the task does not
     /// keep its answer until the deadline.
@@ -632,8 +680,32 @@ struct Block {
     /// The columns stored.
     have: Have,
     job: Option<ColumnJob>,
-    /// No job starts again: one ran to its end, or the block is final.
+    /// No job starts again: the block is complete, final or pruned.
     closed: bool,
+    /// When the payload is due, from which time peers have the columns.
+    due: Instant,
+    /// Rounds that ended without each column.
+    rounds: u32,
+    /// The end of the last of them.
+    ended: Option<Instant>,
+    /// The start of the next round. `None` while a job runs, and for a closed block.
+    again: Option<Instant>,
+    /// The peers asked, in this round and before, the oldest first.
+    tried: VecDeque<String>,
+}
+
+impl Block {
+    /// No later round.
+    fn close(&mut self) {
+        self.closed = true;
+        self.again = None;
+        self.tried.clear();
+    }
+
+    /// `true` between rounds, and while the block waits for a place.
+    fn is_idle(&self) -> bool {
+        self.job.is_none() && !self.closed
+    }
 }
 
 /// What a task of the fetcher brings back for a block.
@@ -740,6 +812,7 @@ where
     pub fn spawn(self) -> ColumnFetch {
         let (blocks, blocks_rx) = mpsc::channel(QUEUE);
         let (columns, columns_rx) = mpsc::channel(QUEUE);
+        let (needed, needed_rx) = mpsc::channel(QUEUE);
         let results = self.results.subscribe();
         let statuses = self.statuses.subscribe();
         let retained = Arc::clone(&self.retained);
@@ -747,10 +820,11 @@ where
         let gave_up = self.gave_up.clone();
         #[cfg(test)]
         let writes = Arc::clone(&self.writes);
-        ipc::spawn_in_span(self.run(blocks_rx, columns_rx));
+        ipc::spawn_in_span(self.run(blocks_rx, columns_rx, needed_rx));
         ColumnFetch {
             blocks,
             columns,
+            needed,
             results,
             statuses,
             retained,
@@ -765,6 +839,7 @@ where
         mut self,
         mut blocks: mpsc::Receiver<CommittedBlock>,
         mut columns: mpsc::Receiver<GossipColumn>,
+        mut needed: mpsc::Receiver<Root>,
     ) {
         loop {
             let timer = tokio::time::sleep_until(self.next_due());
@@ -787,6 +862,7 @@ where
                 }
                 Ok(()) = self.inputs.sampling.changed() => self.on_sampling(),
                 Some(column) = columns.recv(), if self.gossip_room() => self.on_gossip(column),
+                Some(root) = needed.recv() => self.hasten(root, NEEDED_WAIT),
                 Ok(()) = self.inputs.head.changed() => self.on_head(),
                 Ok(()) = self.inputs.finalized.changed() => self.on_finalized(),
                 () = timer => self.on_timer(),
@@ -794,14 +870,17 @@ where
         }
     }
 
-    /// When the next job or the oldest early column is due; some later time with neither.
+    /// When the next job, the next round or the oldest early column is due; some later time with neither.
     fn next_due(&self) -> Instant {
         let ttl = self.limits.job_time;
-        let jobs = self.blocks.values().filter_map(|block| block.job.as_ref());
-        let job_at = jobs
-            .map(|job| match job.phase {
-                Phase::AwaitGossip(at) | Phase::Retry(at) => at.min(job.deadline),
-                Phase::ByRoot => job.deadline,
+        let blocks = self.blocks.values();
+        let job_at = blocks
+            .filter_map(|block| match &block.job {
+                Some(job) => Some(match job.phase {
+                    Phase::AwaitGossip(at) | Phase::Retry(at) => at.min(job.deadline),
+                    Phase::ByRoot => job.deadline,
+                }),
+                None => block.again,
             })
             .min();
         let early_at = self
@@ -955,6 +1034,7 @@ where
         };
         let no_blobs = block.commitments.is_empty();
         let finalized = block.slot <= *self.inputs.finalized.borrow();
+        let due = Instant::now() + (self.gossip_wait)(block.slot);
         self.make_room();
         self.blocks.insert(
             root,
@@ -965,6 +1045,11 @@ where
                 have: Have(Arc::new(Mutex::new(have))),
                 job: None,
                 closed: no_blobs || finalized,
+                due,
+                rounds: 0,
+                ended: None,
+                again: None,
+                tried: VecDeque::new(),
             },
         );
         if finalized {
@@ -981,90 +1066,132 @@ where
         self.drain_early();
     }
 
-    /// Forgets the oldest block without a job once [`FetchLimits::max_blocks`] are known.
+    /// Forgets a block without a job once [`FetchLimits::max_blocks`] are known: the oldest closed
+    /// one, or else the oldest one.
     fn make_room(&mut self) {
         if self.blocks.len() < self.limits.max_blocks {
             return;
         }
         let idle = self.blocks.iter().filter(|(_, block)| block.job.is_none());
-        if let Some(oldest) = idle.min_by_key(|(_, block)| block.slot).map(|(r, _)| *r) {
+        let oldest = idle.min_by_key(|(_, block)| (!block.closed, block.slot));
+        if let Some(oldest) = oldest.map(|(root, _)| *root) {
             self.blocks.remove(&oldest);
             self.publish(oldest, None);
             self.note(oldest, None);
         }
     }
 
-    /// Starts the job of `root`, if it has a place (see the module docs, "A full table").
+    /// The block whose job makes place for one of `root`, if there is one (see the module docs, "A
+    /// full table").
+    fn victim(&self, root: Root) -> Option<Root> {
+        let head = *self.inputs.head.borrow();
+        let own = self.blocks.get(&root)?.rounds;
+        let jobs = self.blocks.iter().filter(|(_, block)| block.job.is_some());
+        let others = jobs.filter(|(other, _)| Some(**other) != head);
+        let (victim, block) =
+            others.max_by_key(|(_, block)| (block.rounds, Reverse(block.slot)))?;
+        (head == Some(root) || block.rounds > own).then_some(*victim)
+    }
+
+    /// Starts the next round of `root`, or the first one, if it has a place.
     fn start(&mut self, root: Root) {
-        let running = || self.blocks.iter().filter(|(_, block)| block.job.is_some());
-        if running().count() >= self.limits.max_jobs {
-            let oldest = running().min_by_key(|(_, block)| block.slot);
-            let oldest = oldest.map(|(root, _)| *root);
-            let is_head = *self.inputs.head.borrow() == Some(root);
-            let Some(oldest) = oldest.filter(|_| is_head) else {
-                tracing::debug!(%root, "the column fetch table is full: a block is ignored");
-                self.gave_up.inc();
-                self.publish(root, Some(FetchResult::GaveUp));
-                self.note(root, Some(DaStatus::Unavailable));
+        let jobs = self.blocks.values().filter(|block| block.job.is_some());
+        if jobs.count() >= self.limits.max_jobs {
+            let Some(victim) = self.victim(root) else {
+                tracing::debug!(%root, "the column fetch table is full: a block waits");
+                if let Some(block) = self.blocks.get_mut(&root) {
+                    block.again = Some(Instant::now() + round_wait(block.rounds));
+                }
+                self.gave_up(root);
                 return;
             };
-            if let Some(block) = self.blocks.get_mut(&oldest) {
-                // Not closed: a later head can start this block again.
-                Self::abort_job(block);
-            }
-            self.gave_up.inc();
-            self.publish(oldest, Some(FetchResult::GaveUp));
-            self.note(oldest, Some(DaStatus::Unavailable));
+            self.finish(victim, FetchResult::GaveUp);
         }
         let Some(block) = self.blocks.get_mut(&root) else {
             return;
         };
         Self::abort_job(block);
-        let until = Instant::now() + (self.gossip_wait)(block.slot);
+        let until = block.due.max(Instant::now());
+        block.again = None;
         block.job = Some(ColumnJob {
             id: self.next_job,
             wanted: self.inputs.sampling.borrow().clone(),
             deadline: until + self.limits.job_time,
             attempts: 0,
-            peers_tried: Vec::new(),
+            asked: 0,
             phase: Phase::AwaitGossip(until),
             task: None,
         });
         self.next_job += 1;
-        self.publish(root, None);
-        self.note(root, Some(DaStatus::Pending));
+        // Later rounds leave the result: the core tries an envelope again at each change.
+        if block.rounds == 0 {
+            self.publish(root, None);
+            self.note(root, Some(DaStatus::Pending));
+        }
         self.finish_if_complete(root);
     }
 
-    /// Ends the job of `root` with `result` and aborts whatever it still has in flight.
+    /// Starts a round of `root` at most `wait` after its last one, or now if it had none.
+    fn hasten(&mut self, root: Root, wait: Duration) {
+        let Some(block) = self.blocks.get_mut(&root).filter(|block| block.is_idle()) else {
+            return;
+        };
+        let now = Instant::now();
+        let soon = block.ended.map_or(now, |ended| ended + wait);
+        let again = block.again.map_or(soon, |again| again.min(soon));
+        block.again = Some(again);
+        if again <= now {
+            self.start(root);
+        }
+    }
+
+    /// Ends the job of `root` with `result` and aborts whatever it still has in flight. After
+    /// [`FetchResult::GaveUp`] the block waits for its next round.
     fn finish(&mut self, root: Root, result: FetchResult) {
         let ended = self.blocks.get_mut(&root).map(|block| {
             tracing::debug!(%root, slot = block.slot, ?result, "a column fetch ended");
             Self::abort_job(block);
-            block.closed = true;
-        });
-        if ended.is_none() {
-            return;
-        }
-        let status = match result {
-            FetchResult::Complete => DaStatus::Available,
-            FetchResult::GaveUp => {
-                self.gave_up.inc();
-                DaStatus::Unavailable
+            match result {
+                FetchResult::Complete => {
+                    block.close();
+                    block.rounds = 0;
+                    block.ended = None;
+                }
+                FetchResult::GaveUp => {
+                    let now = Instant::now();
+                    block.rounds = block.rounds.saturating_add(1);
+                    block.ended = Some(now);
+                    block.again = Some(now + round_wait(block.rounds));
+                }
             }
-        };
-        self.publish(root, Some(result));
-        self.note(root, Some(status));
+        });
+        match (ended, result) {
+            (None, _) => {}
+            (Some(()), FetchResult::GaveUp) => self.gave_up(root),
+            (Some(()), FetchResult::Complete) => {
+                self.publish(root, Some(result));
+                self.note(root, Some(DaStatus::Available));
+            }
+        }
     }
 
-    fn publish(&self, root: Root, result: Option<FetchResult>) {
+    /// Says that `root` is not complete after a round, or without a place for one.
+    fn gave_up(&self, root: Root) {
+        if self.publish(root, Some(FetchResult::GaveUp)) {
+            self.gave_up.inc();
+        }
+        self.note(root, Some(DaStatus::Unavailable));
+    }
+
+    /// Returns `true` if the result of `root` changed.
+    fn publish(&self, root: Root, result: Option<FetchResult>) -> bool {
         self.results.send_if_modified(|results| {
             let before = match result {
                 Some(result) => results.insert(root, result),
                 None => results.remove(&root),
             };
             before != result
-        });
+        })
     }
 
     /// Ends the fetch of `root` as complete if each wanted column is stored.
@@ -1225,8 +1352,8 @@ where
         }
     }
 
-    /// The sampling set changed. Running jobs want the new columns. A block whose fetch ended
-    /// is opened again when a new column is not stored yet.
+    /// The sampling set changed. Running jobs want the new columns. Each other block that misses a
+    /// column of the new set starts a round now, also one that was complete.
     fn on_sampling(&mut self) {
         let sampling = self.inputs.sampling.borrow_and_update().clone();
         let running = self
@@ -1245,8 +1372,7 @@ where
             .blocks
             .iter()
             .filter(|(_, block)| {
-                block.closed
-                    && !block.commitments.is_empty()
+                !block.commitments.is_empty()
                     && block.slot > finalized
                     && block.job.is_none()
                     && !block.have.missing(&sampling).is_empty()
@@ -1256,20 +1382,19 @@ where
         for root in reopen {
             if let Some(block) = self.blocks.get_mut(&root) {
                 block.closed = false;
+                // Who had no old column can have a new one.
+                block.tried.clear();
             }
             self.start(root);
         }
     }
 
-    /// The new head gets a job if it has none because the table was full.
+    /// The new head does not wait for its next round, or for a place.
     fn on_head(&mut self) {
         let Some(head) = *self.inputs.head.borrow_and_update() else {
             return;
         };
-        let waits = |block: &Block| block.job.is_none() && !block.closed;
-        if self.blocks.get(&head).is_some_and(waits) {
-            self.start(head);
-        }
+        self.hasten(head, ROUND_WAIT);
     }
 
     fn on_finalized(&mut self) {
@@ -1284,7 +1409,7 @@ where
         for root in roots {
             if let Some(block) = self.blocks.get_mut(&root) {
                 Self::abort_job(block);
-                block.closed = true;
+                block.close();
             }
             self.results
                 .send_if_modified(|results| results.remove(&root).is_some());
@@ -1295,7 +1420,7 @@ where
     fn on_timer(&mut self) {
         self.expire_early();
         let now = Instant::now();
-        let (mut late, mut due) = (Vec::new(), Vec::new());
+        let (mut late, mut due, mut rounds) = (Vec::new(), Vec::new(), Vec::new());
         for (root, block) in &self.blocks {
             match &block.job {
                 Some(job) if job.deadline <= now => late.push(*root),
@@ -1303,6 +1428,9 @@ where
                     phase: Phase::AwaitGossip(at) | Phase::Retry(at),
                     ..
                 }) if *at <= now => due.push(*root),
+                None if block.again.is_some_and(|at| at <= now) => {
+                    rounds.push((block.rounds, Reverse(block.slot), *root));
+                }
                 _ => {}
             }
         }
@@ -1311,6 +1439,11 @@ where
         }
         for root in due {
             self.ask(root);
+        }
+        // The fewest rounds first, and of those the newest block.
+        rounds.sort_unstable();
+        for (_, _, root) in rounds {
+            self.start(root);
         }
     }
 
@@ -1333,7 +1466,7 @@ where
         }
         job.phase = Phase::ByRoot;
         let left = job.deadline.saturating_duration_since(Instant::now());
-        let (id, exclude) = (job.id, job.peers_tried.clone());
+        let (id, exclude) = (job.id, block.tried.iter().cloned().collect());
         let (source, time) = (Arc::clone(&self.source), self.limits.request_time.min(left));
         let task = self.tasks.spawn(async move {
             let request = source.by_root(root, missing, exclude, time);
@@ -1352,16 +1485,33 @@ where
             return;
         };
         // cl-p2p itself is silent, so the peer, if any, is not known.
-        let Some(Fetched { peer, columns }) = answer else {
+        let Some(Fetched {
+            peer,
+            columns,
+            none_left,
+        }) = answer
+        else {
             job.attempts += 1;
             return self.ask(root);
         };
         let Some(peer) = peer else {
+            if none_left && !block.tried.is_empty() {
+                // Each peer had its turn. This round ends if it asked one of them.
+                block.tried.clear();
+                if job.asked > 0 {
+                    return self.finish(root, FetchResult::GaveUp);
+                }
+                return self.ask(root);
+            }
             job.phase = Phase::Retry(Instant::now() + self.limits.retry_every);
             return;
         };
         job.attempts += 1;
-        job.peers_tried.push(peer.clone());
+        job.asked += 1;
+        if block.tried.len() >= MAX_TRIED {
+            block.tried.pop_front();
+        }
+        block.tried.push_back(peer.clone());
         let (slot, deadline) = (block.slot, job.deadline);
         let (mut wanted, have) = (job.wanted.clone(), block.have.clone());
         let commitments = Arc::clone(&block.commitments);
@@ -1431,10 +1581,20 @@ where
             let Some(block) = self.blocks.get_mut(&root) else {
                 return;
             };
-            block.have.with(|have| have.extend(stored));
+            let new = block
+                .have
+                .with(|have| stored.iter().filter(|index| have.insert(**index)).count());
+            // A peer that brought a new column uses no attempt.
+            if let Some(job) = block
+                .job
+                .as_mut()
+                .filter(|job| new > 0 && Some(job.id) == id)
+            {
+                job.attempts = job.attempts.saturating_sub(1);
+            }
             if pruned {
                 Self::abort_job(block);
-                block.closed = true;
+                block.close();
             } else if let Some(e) = &error {
                 tracing::warn!(%root, error = %e, "the columns of a block are not stored");
             }
@@ -1612,6 +1772,7 @@ mod tests {
             Fetched {
                 peer: Some("peer".into()),
                 columns: columns.collect(),
+                none_left: false,
             }
         }
     }

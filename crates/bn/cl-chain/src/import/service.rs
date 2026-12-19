@@ -410,6 +410,9 @@ impl<E: Preset> Importer<E> {
         let told = columns.map(|columns| (columns, CommittedBlock::new(root, &block)));
         let imported = core_answer(self.core.import(block), root).await;
         if let Err(failure) = &imported {
+            if let (Some(columns), Some(needed)) = (columns, failure.needs) {
+                columns.needed(needed.0);
+            }
             if failure.code == ErrorCode::NotFound {
                 if let Some(parents) = &self.parents {
                     parents.want(root, parent, slot);

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use cl_chain::core::Head;
 use cl_chain::da::fetch::{
-    ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs,
+    ColumnFetch, CommittedBlock, FetchLimits, Fetcher, GossipColumn, Inputs, ROUND_WAIT,
 };
 use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::{ColumnSource, Fetched, P2pColumns};
@@ -182,8 +182,8 @@ impl ColumnSource for Peers {
             .find(|(name, _)| !exclude.iter().any(|id| id == name))
         else {
             return Fetched {
-                peer: None,
-                columns: Vec::new(),
+                none_left: true,
+                ..Fetched::default()
             };
         };
         let got = served(peer, &self.link, root, columns.clone()).await;
@@ -202,6 +202,7 @@ impl ColumnSource for Peers {
                 .into_iter()
                 .map(|index| gloas(root, self.chain_slot, index))
                 .collect(),
+            none_left: false,
         }
     }
 }
@@ -449,12 +450,12 @@ async fn timeout_never_promotes() {
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(fetch.is_data_available(root), DaStatus::Pending);
-    tokio::time::sleep(JOB + Duration::from_secs(1)).await;
+    tokio::time::sleep(JOB + ROUND_WAIT / 2).await;
     assert_eq!(fetch.is_data_available(root), DaStatus::Unavailable);
     let gave_up = fetch.gave_up_total();
     assert!(gave_up >= 1, "the deadline gives the job up");
     go.send_replace(true);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(ROUND_WAIT / 4).await;
     assert_eq!(
         fetch.is_data_available(root),
         DaStatus::Unavailable,
@@ -468,6 +469,12 @@ async fn timeout_never_promotes() {
     assert!(
         text.contains(&format!("da_jobs_gave_up_total {gave_up}")),
         "{text}"
+    );
+    tokio::time::sleep(ROUND_WAIT).await;
+    assert_eq!(
+        fetch.is_data_available(root),
+        DaStatus::Available,
+        "the next round asks again"
     );
 }
 

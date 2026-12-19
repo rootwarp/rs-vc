@@ -1,7 +1,7 @@
 //! Where the column fetch gets columns by root: cl-p2p, over `ethswarm.p2p.v1`.
 
 use consensus_types::primitives::{ColumnIndex, Root};
-use ethswarm_proto::common::{PayloadType, PeerId};
+use ethswarm_proto::common::{ErrorCode, PayloadType, PeerId};
 use ethswarm_proto::p2p as pb;
 use ipc::frame::Inbound;
 use ipc::{ContractError, Link};
@@ -21,6 +21,9 @@ pub struct Fetched {
     pub peer: Option<String>,
     /// The SSZ of each sidecar it sent.
     pub columns: Vec<Vec<u8>>,
+    /// No peer was asked, because each one that can have the columns is in `exclude`, or there is
+    /// none. `false` if a later try can ask one, as when cl-p2p is overloaded.
+    pub none_left: bool,
 }
 
 /// Asks peers for columns.
@@ -101,6 +104,7 @@ where
                 let Some(item) = accepted.body.item else {
                     continue;
                 };
+                let no_peer = item.peer.is_none();
                 if let Some(peer) = item.peer {
                     got.peer = Some(peer.id);
                 }
@@ -112,6 +116,7 @@ where
                         got.columns.push(envelope.ssz);
                     }
                     Some(Item::Error(e)) => {
+                        got.none_left |= no_peer && e.code == ErrorCode::ResourceUnavailable as i32;
                         tracing::debug!(code = e.code, why = e.detail, "columns are missing");
                     }
                     _ => {}

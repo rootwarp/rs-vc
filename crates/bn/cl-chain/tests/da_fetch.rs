@@ -250,8 +250,12 @@ fn block(n: u8) -> CommittedBlock {
     }
 }
 
+/// The wait after the first round.
+const ROUND_WAIT: Duration = Duration::from_secs(1);
+
 struct Node {
     fetch: ColumnFetch,
+    peers: Arc<Mutex<Vec<(&'static str, Act)>>>,
     asked: Arc<Mutex<Vec<Asked>>>,
     busy_until: Arc<Mutex<Option<Instant>>>,
     kzg: Arc<FakeKzg>,
@@ -292,6 +296,7 @@ impl Node {
             busy_until: Arc::default(),
         };
         let (asked, busy_until) = (Arc::clone(&p2p.asked), Arc::clone(&p2p.busy_until));
+        let peers = Arc::clone(&p2p.peers);
         let routes = tonic::service::Routes::new(NetworkServiceServer::new(p2p));
         let p2p = Mode::InProcess.connect(Server::new(routes)).await;
         let source = P2pColumns::new(p2p.transport.clone(), link);
@@ -318,6 +323,7 @@ impl Node {
             .spawn();
         Self {
             fetch,
+            peers,
             asked,
             busy_until,
             kzg,
@@ -354,7 +360,8 @@ impl Node {
     async fn completes(&self, n: u8) {
         let mut results = self.fetch.results();
         let complete = results.wait_for(|r| r.get(&root(n)) == Some(&FetchResult::Complete));
-        complete.await.unwrap();
+        let complete = tokio::time::timeout(Duration::from_secs(600), complete).await;
+        complete.expect("the block is given up").unwrap();
     }
 
     fn now(&self, n: u8) -> Option<FetchResult> {
@@ -399,18 +406,131 @@ async fn gossip_then_by_root() {
     assert_eq!(*node.kzg.0.lock().unwrap(), [87, 102]);
 }
 
+/// A round asks three peers. The block is not final, so the next rounds ask the others.
 #[tokio::test(start_paused = true)]
-async fn max_three_peers() {
-    let peers = ["a", "b", "c", "d", "e"].map(|peer| (peer, has([])));
+async fn a_round_asks_three_peers_and_the_next_one_asks_others() {
+    let mut peers = ["a", "b", "c", "d", "e", "f", "g"].map(|peer| (peer, has([])));
+    peers[6].1 = has(CUSTODY);
     let node = Node::new(peers.into()).await;
     node.fetch.committed(block(1));
 
     assert_eq!(node.result(1).await, FetchResult::GaveUp);
-    // No fourth peer later either.
-    tokio::time::sleep(Duration::from_secs(120)).await;
-
     assert_eq!(node.peers(), ["a", "b", "c"]);
+    node.completes(1).await;
+
+    assert_eq!(node.peers(), ["a", "b", "c", "d", "e", "f", "g"]);
+    let asked = node.asked.lock().unwrap();
+    assert!(asked[3].at - asked[2].at >= ROUND_WAIT);
+    assert!(asked[6].at - asked[5].at >= 2 * ROUND_WAIT);
     assert!(node.bad.lock().unwrap().is_empty(), "an honest peer");
+}
+
+/// No peer has the columns. The rounds go on with longer waits, so the requests stay few, and they
+/// end with finality.
+#[tokio::test(start_paused = true)]
+async fn the_rounds_of_a_block_without_columns_back_off_until_finality() {
+    let node = Node::new(vec![("a", has([])), ("b", has([]))]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let times: Vec<_> = node.asked.lock().unwrap().iter().map(|a| a.at).collect();
+    assert_eq!(times.len() % 2, 0, "each round asks both");
+    let waits: Vec<_> = times.windows(2).map(|w| w[1] - w[0]).step_by(2).collect();
+    assert!(waits.iter().all(|wait| *wait < ROUND_WAIT), "{waits:?}");
+    let rounds: Vec<_> = times.iter().step_by(2).collect();
+    let waits: Vec<_> = rounds
+        .windows(2)
+        .map(|w| (*w[1] - *w[0]).as_secs())
+        .collect();
+    assert_eq!(waits[..8], [1, 2, 4, 8, 16, 32, 64, 64]);
+    assert_eq!(node.now(1), Some(FetchResult::GaveUp));
+
+    node.finalized.send_replace(slot_of(root(1)));
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(node.asked.lock().unwrap().len(), times.len());
+}
+
+/// After long waits, a block that becomes the head is asked for again at once.
+#[tokio::test(start_paused = true)]
+async fn a_new_head_starts_a_round() {
+    let node = Node::new(vec![("a", has([]))]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    let before = node.asked.lock().unwrap().len();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(node.asked.lock().unwrap().len(), before);
+    *node.peers.lock().unwrap() = vec![("a", has(CUSTODY))];
+    node.head.send_replace(Some(root(1)));
+    tokio::time::timeout(Duration::from_secs(2), node.completes(1))
+        .await
+        .expect("the head does not wait");
+}
+
+/// So does one whose payload another block needs, after a shorter wait than the next round has.
+#[tokio::test(start_paused = true)]
+async fn a_block_that_another_one_needs_starts_a_round() {
+    let node = Node::new(vec![("a", has([]))]).await;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    let before = node.asked.lock().unwrap().len();
+    for n in [1, 9] {
+        node.fetch.needed(root(n));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(node.asked.lock().unwrap().len(), before + 1);
+    // Told again and again, it waits between the rounds.
+    for _ in 0..80 {
+        node.fetch.needed(root(1));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let more = node.asked.lock().unwrap().len() - before;
+    assert!((2..=3).contains(&more), "{more} rounds");
+}
+
+/// Blocks without columns hold every place, and their later rounds make room for a new block.
+#[tokio::test(start_paused = true)]
+async fn a_new_block_goes_before_the_later_rounds_of_others() {
+    let limits = FetchLimits {
+        max_jobs: 2,
+        ..FetchLimits::default()
+    };
+    let node = Node::with(vec![("a", Act::Silent)], limits, &[]).await;
+    for n in 1..=8 {
+        node.fetch.committed(block(n));
+    }
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    node.fetch.committed(block(20));
+    tokio::time::sleep(GOSSIP_WAIT + Duration::from_secs(1)).await;
+    let last = node.asked.lock().unwrap().last().unwrap().root.clone();
+    assert_eq!(last, root(20).to_vec());
+    for n in 1..=8 {
+        let of = root(n).to_vec();
+        let asked = node
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.root == of)
+            .count();
+        assert!(asked >= 1, "block {n} never had a round");
+    }
+}
+
+/// An answer with a column that was missing uses no attempt: six peers with one or two each are one
+/// round.
+#[tokio::test(start_paused = true)]
+async fn a_new_column_uses_no_attempt() {
+    let node = Node::new(vec![
+        ("a", has([CUSTODY[0]])),
+        ("b", has([CUSTODY[1]])),
+        ("c", has([])),
+        ("d", has([CUSTODY[2]])),
+        ("e", has([])),
+        ("f", has([CUSTODY[3]])),
+    ])
+    .await;
+    node.fetch.committed(block(1));
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    assert_eq!(node.peers(), ["a", "b", "c", "d", "e", "f"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -443,7 +563,7 @@ async fn one_job_per_root() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn global_cap_ignores_new() {
+async fn a_block_without_a_place_waits_for_one() {
     let limits = FetchLimits {
         max_jobs: 2,
         ..FetchLimits::default()
@@ -452,7 +572,7 @@ async fn global_cap_ignores_new() {
     for n in 1..=3 {
         node.fetch.committed(block(n));
     }
-    // Full: block 3 is ignored, and the first two keep their jobs.
+    // Full: block 3 waits, and the first two keep their jobs.
     assert_eq!(node.result(3).await, FetchResult::GaveUp);
     assert_eq!((node.now(1), node.now(2)), (None, None));
 
@@ -465,9 +585,10 @@ async fn global_cap_ignores_new() {
     node.fetch.committed(block(4));
     assert_eq!(node.result(2).await, FetchResult::GaveUp);
 
-    node.completes(3).await;
-    node.completes(4).await;
-    assert_eq!((node.stored(1), node.stored(2)), (vec![], vec![]));
+    // A block that lost its place gets one again.
+    for n in [3, 4, 1, 2] {
+        node.completes(n).await;
+    }
 }
 
 /// A bad answer names its peer and column, and the good columns beside it are kept. One without a
