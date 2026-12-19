@@ -32,16 +32,20 @@
 //! states of the parents that it prunes.
 //!
 //! - after the proposer signature, the chain core reads its clock again, and the walk must fit
-//!   in the admission budget of that slot of the clock ([`AdvanceBudget`]): at most
-//!   [`MAX_ADVANCE_EPOCHS_PER_SLOT`] epochs of walk in each slot for all proposers, and one walk
-//!   of at most [`MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT`] epochs in each slot for each
-//!   proposer. Else it is IGNORE, with no `process_slots`.
+//!   in the admission budget of that slot of the clock ([`AdvanceBudget`]). Else it is IGNORE, with
+//!   no `process_slots`.
 //!
-//! The fairness key of the budget is the claimed `proposer_index` of the block, not a peer: an
-//! import carries no peer. A walk costs a valid signature of that proposer first, and one
+//! The budget has two fairness keys: the claimed `proposer_index` of the block, and the peer of a
+//! block of gossip ([`Source`]). A walk costs a valid signature of that proposer first, and one
 //! proposer has one walk in each slot, so several short walks of one proposer cannot take the
-//! budget of all proposers. One walk of the cap still takes it: the budget of all proposers
-//! holds one such walk in each slot.
+//! budget of all proposers. The blocks of gossip have a budget of their own, and one peer cannot
+//! take all of it, so no peer keeps cl-sync from the walks of other proposers. The one walk of a
+//! proposer is for all sources: after a walk for its block of gossip, its block from cl-sync waits
+//! for the next slot. One walk of the cap from cl-sync still takes the budget of cl-sync for the slot.
+//!
+//! The gossip rules want the proposer of a block from the lookahead of its parent state, which ends
+//! with the next epoch. So a block that gossip accepts needs no walk today. The budget of gossip
+//! holds also when a caller with a wider view accepts more.
 //!
 //! No refusal of the walk is a proof about the block: each is IGNORE, and the core does not
 //! keep it. The block can import later from a nearer state, or with more time.
@@ -62,9 +66,9 @@ pub const MAX_ADVANCE_EPOCHS: u64 = 8;
 /// The most states that the walks keep \[est\]. Past it, the least recently used goes first.
 pub const MAX_ADVANCED_STATES: usize = 64;
 
-/// The most epochs of walk that the core admits for each slot of its clock, and the most that
-/// the admission budget holds \[est\]: one walk of [`MAX_ADVANCE_EPOCHS`] epochs, or several
-/// shorter ones.
+/// The most epochs of walk for the blocks of cl-sync that the core admits for each slot of its
+/// clock, and the most that their admission budget holds \[est\]: one walk of
+/// [`MAX_ADVANCE_EPOCHS`] epochs, or several shorter ones.
 pub const MAX_ADVANCE_EPOCHS_PER_SLOT: u64 = 8;
 
 /// The most epochs of walk that the core admits for one proposer in each slot of its clock
@@ -72,10 +76,24 @@ pub const MAX_ADVANCE_EPOCHS_PER_SLOT: u64 = 8;
 /// proposer for the slot, so one proposer has one walk in each slot.
 pub const MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT: u64 = 8;
 
-/// The most proposers that the admission budget keeps a budget for \[est\]. Past it, the
-/// proposer charged least recently goes first. A later walk of that proposer starts from a full
-/// budget of its own, and the budget of all proposers still bounds it.
+/// The most epochs of walk for the blocks of gossip, of all peers, that the core admits for each slot
+/// of its clock \[est\]: the walks of two peers.
+pub const MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT: u64 = 6;
+
+/// The most epochs of walk that the core admits for the blocks of one gossip peer in each slot of its
+/// clock \[est\]: one walk of the shortest kind, which is more than
+/// [`PRE_STATE_EPOCHS`](super::snapshot::PRE_STATE_EPOCHS) epochs of slots. A block that needs more
+/// comes from cl-sync.
+pub const MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT: u64 = 3;
+
+/// The most proposers, and the most peers, that the admission budget keeps a budget for \[est\].
+/// Past it, the one charged least recently goes first. A later walk of it starts from a full
+/// budget of its own, and the budget of all of them still bounds it.
 pub const MAX_ADVANCE_BUDGET_PROPOSERS: usize = 128;
+
+/// The most bytes of a peer ID \[est\]: base58 of the longest multihash of a key (66 bytes) has less
+/// than 100.
+pub const MAX_PEER_ID_BYTES: usize = 128;
 
 /// `process_slots` on a state to a slot. `Err` (why, for the log) is IGNORE.
 pub(crate) type Walk<'a, E> = dyn Fn(&mut BeaconState<E>, Slot) -> Result<(), String> + 'a;
@@ -179,20 +197,84 @@ impl Bucket {
     }
 }
 
+/// The buckets of the last [`MAX_ADVANCE_BUDGET_PROPOSERS`] keys, the least recently charged first.
+#[derive(Clone, Debug)]
+struct Buckets<K>(Vec<(K, Bucket)>);
+
+impl<K> Default for Buckets<K> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: PartialEq> Buckets<K> {
+    /// `true` if the bucket of `key` is full at slot `now`. A walk takes a full bucket: one walk for
+    /// each slot.
+    fn is_full(&self, now: Slot, key: &K) -> bool {
+        let kept = self.0.iter().find(|(kept, _)| kept == key);
+        let bucket = kept.map_or_else(Bucket::default, |(_, bucket)| *bucket);
+        bucket.refill(now, 1).epochs == 1
+    }
+
+    /// Empties the bucket of `key` at slot `now`. Past the bound, the least recently charged goes.
+    fn empty(&mut self, now: Slot, key: K) {
+        let at = self.0.iter().position(|(kept, _)| *kept == key);
+        let bucket = at.map_or_else(Bucket::default, |at| self.0.remove(at).1);
+        let bucket = Bucket {
+            epochs: 0,
+            ..bucket.refill(now, 1)
+        };
+        self.0.push((key, bucket));
+        if self.0.len() > MAX_ADVANCE_BUDGET_PROPOSERS {
+            self.0.remove(0);
+        }
+    }
+}
+
+/// Who gave the core a block to import. It is the fairness key of the [`AdvanceBudget`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// cl-sync, or the parent fetch of cl-chain.
+    Sync,
+    /// Gossip: the peer that cl-p2p got the block from.
+    Peer(PeerKey),
+}
+
+/// The ID of a gossip peer, as cl-p2p writes it. An ID that is missing, or longer than
+/// [`MAX_PEER_ID_BYTES`], is the key of one unknown peer, which all such messages share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerKey(Box<str>);
+
+impl PeerKey {
+    /// The key of the peer `id`.
+    pub fn new(id: &str) -> Self {
+        let known = id.len() <= MAX_PEER_ID_BYTES;
+        Self(if known { id } else { "" }.into())
+    }
+}
+
 /// The admission budget of the walks, on the slots of the clock of the core. The core is the
 /// single writer, so the budget bounds the work of the walks in one slot, not their concurrency.
 ///
-/// It has a bucket of [`MAX_ADVANCE_EPOCHS_PER_SLOT`] epochs for all proposers, and a bucket of
-/// [`MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT`] epochs for each proposer, with the same refill
-/// on the same clock: the first take of a bucket fills it, and each later slot of the clock
-/// fills it again. A clock that goes back adds nothing and empties nothing. The budget keeps the
-/// buckets of at most [`MAX_ADVANCE_BUDGET_PROPOSERS`] proposers.
+/// Its buckets all refill on the same clock: the first take of a bucket fills it, and each later
+/// slot of the clock fills it again. A clock that goes back adds nothing and empties nothing.
+///
+/// - [`Source::Sync`] has [`MAX_ADVANCE_EPOCHS_PER_SLOT`] epochs for all its walks.
+/// - The peers of gossip together have [`MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT`] epochs of their own, so
+///   no peer takes the room of cl-sync. Each peer has one walk for each slot, of at most
+///   [`MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT`] epochs, so one peer leaves room for another.
+/// - Each proposer has one walk for each slot, whoever gives its blocks.
+///
+/// The budget keeps the buckets of at most [`MAX_ADVANCE_BUDGET_PROPOSERS`] proposers, and of as many
+/// peers.
 #[derive(Clone, Debug, Default)]
 pub struct AdvanceBudget {
-    /// The bucket of all proposers.
-    all: Bucket,
-    /// The bucket of each proposer, the least recently charged first.
-    proposers: Vec<(ValidatorIndex, Bucket)>,
+    /// The bucket of cl-sync.
+    sync: Bucket,
+    /// The bucket of all peers.
+    gossip: Bucket,
+    proposers: Buckets<ValidatorIndex>,
+    peers: Buckets<PeerKey>,
 }
 
 impl AdvanceBudget {
@@ -201,48 +283,62 @@ impl AdvanceBudget {
         Self::default()
     }
 
-    /// Takes a walk of `epochs` epochs for a block of `proposer` at slot `now` of the clock,
-    /// and returns `true`, if both buckets hold it after the refill of `now`: `epochs` from the
-    /// bucket of all proposers, and the full bucket of `proposer`. Else it takes nothing from
-    /// either bucket, and returns `false`. A walk that stops early gives nothing back. A walk of
-    /// no epoch takes nothing.
-    pub fn take(&mut self, now: Slot, proposer: ValidatorIndex, epochs: u64) -> bool {
+    /// Takes a walk of `epochs` epochs for a block of `proposer` from `source` at slot `now` of the
+    /// clock, and returns `true`, if each of its buckets holds it after the refill of `now`. Else it
+    /// takes nothing, and returns `false`. A walk that stops early gives nothing back. A walk of no
+    /// epoch takes nothing.
+    pub fn take(
+        &mut self,
+        now: Slot,
+        source: &Source,
+        proposer: ValidatorIndex,
+        epochs: u64,
+    ) -> bool {
         if epochs == 0 {
             return true;
         }
-        let at = self
-            .proposers
-            .iter()
-            .position(|(index, _)| *index == proposer);
-        let own = at
-            .map_or_else(Bucket::default, |at| self.proposers[at].1)
-            .refill(now, MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT);
-        let all = self.all.refill(now, MAX_ADVANCE_EPOCHS_PER_SLOT);
-        // The walk takes the full bucket of its proposer: one walk for each slot.
-        let own_epochs = epochs.max(MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT);
-        if epochs > all.epochs || own_epochs > own.epochs {
+        let (all, size, most) = match source {
+            Source::Sync => (
+                &mut self.sync,
+                MAX_ADVANCE_EPOCHS_PER_SLOT,
+                MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT,
+            ),
+            Source::Peer(_) => (
+                &mut self.gossip,
+                MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT,
+                MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT,
+            ),
+        };
+        let left = all.refill(now, size);
+        let peer = match source {
+            Source::Sync => None,
+            Source::Peer(peer) => Some(peer),
+        };
+        if epochs > left.epochs.min(most)
+            || !self.proposers.is_full(now, &proposer)
+            || peer.is_some_and(|peer| !self.peers.is_full(now, peer))
+        {
             return false;
         }
-        self.all = Bucket {
-            epochs: all.epochs - epochs,
-            ..all
+        *all = Bucket {
+            epochs: left.epochs - epochs,
+            ..left
         };
-        if let Some(at) = at {
-            self.proposers.remove(at);
-        }
-        // A bucket holds at most its size, and the walk takes its full size, so the check
-        // above leaves `own.epochs == own_epochs`: the walk empties the bucket.
-        let own = Bucket { epochs: 0, ..own };
-        self.proposers.push((proposer, own));
-        if self.proposers.len() > MAX_ADVANCE_BUDGET_PROPOSERS {
-            self.proposers.remove(0);
+        self.proposers.empty(now, proposer);
+        if let Some(peer) = peer {
+            self.peers.empty(now, peer.clone());
         }
         true
     }
 
     /// The number of proposers that the budget keeps a bucket for.
     pub fn proposers(&self) -> usize {
-        self.proposers.len()
+        self.proposers.0.len()
+    }
+
+    /// The number of peers that the budget keeps a bucket for.
+    pub fn peers(&self) -> usize {
+        self.peers.0.len()
     }
 }
 

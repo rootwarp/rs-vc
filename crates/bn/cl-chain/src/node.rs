@@ -46,13 +46,20 @@
 //! - The [`FloorWatcher`], one look for each slot. Below the floor the core takes no block and no
 //!   envelope, and no anchor is installed.
 //! - The key feeds to cl-verify.
+//! - The gossip of cl-p2p ([`crate::gossip`]): `Validate`, which imports a block after its ACCEPT, and
+//!   `WatchSubscriptions`, with the custody columns of the node ID and the fork digests. Its
+//!   signatures have streams of their own to cl-verify, so a late one closes no stream of an import.
 //!
 //! # Not here yet (#1503)
 //!
-//! - The core has no data availability check, so each payload envelope is IGNORE. The column fetch
-//!   needs the socket of cl-p2p, which the config does not have.
-//! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe` and the head of
-//!   `GetStateSummary` do their work. The other methods check the contract and answer
+//! - The core has no data availability check, so each payload envelope is IGNORE, from gossip too. The
+//!   column fetch needs the socket of cl-p2p, which the config does not have.
+//! - `WatchSubscriptions` names no attestation subnet. They go with a MetaData `seq_number` that a
+//!   restart must not take back, and there is no column env to keep it in.
+//! - A block that gossip accepted, and whose import ended without a verdict on it, is not imported
+//!   again. A later copy is IGNORE, so it comes from cl-sync.
+//! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
+//!   `WatchSubscriptions` and the head of `GetStateSummary` do their work. The other methods check the contract and answer
 //!   `UNIMPLEMENTED`.
 //! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
@@ -64,14 +71,17 @@ use crate::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
 };
 use crate::events::{ChainEvents, EventsServer};
+use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
 use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
-use crate::import::service::ImportServer;
+use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS};
 use crate::persist::budget::{Budget, BudgetMetrics, FloorWatcher, Statvfs, GIB};
 use crate::persist::durable::FileSet;
 use crate::persist::envelopes::EnvelopeMetrics;
 use crate::persist::fc_restore::RestoreStats;
-use crate::probe::service::{chain_link, open_own_dir, system_ms, NoEnr, ProbeNetwork};
+use crate::probe::service::{
+    chain_link, open_own_dir, system_ms, NoEnr, ProbeNetwork, Subscriptions,
+};
 use crate::query::QueryServer;
 use crate::service::{ChainSettings, Mode, ServeError, STORE_CLOSE};
 use crate::verify::client::BlsClient;
@@ -104,8 +114,9 @@ pub const STORE_DIR: &str = "store";
 pub const DATA_DIR_MODE: u32 = 0o700;
 
 /// The room in each queue of the core \[est\]. Each import stream waits for its block, so more than
-/// the streams of cl-sync and of gossip together is enough.
+/// the streams of cl-sync and the blocks of gossip together is enough.
 const CORE_QUEUE: usize = 64;
+const _: () = assert!(MAX_GOSSIP_IMPORTS + MAX_IMPORT_STREAMS < CORE_QUEUE);
 
 /// The network of `net` has the config values that the state transition compiles in.
 ///
@@ -176,6 +187,7 @@ pub async fn serve<E: Preset>(
     let link = chain_link::<E>(net, system_ms()).map_err(ServeError::Unavailable)?;
     let custody = Custody::open(NoColumns, NoEnr, settings.node_id, Advertise::Custody, 0)
         .map_err(|e| ServeError::Failed(format!("the custody: {e}")))?;
+    let columns = custody.custody_columns();
 
     let floor = settings.disk_budget.floor();
     let floor = Arc::new(FloorWatcher::new(data_dir, Box::new(Statvfs), floor));
@@ -187,6 +199,7 @@ pub async fn serve<E: Preset>(
     // Not the stop of the streams: the imports of the drain still need the keys.
     let (_feeding, fed) = watch::channel(false);
     let feeds = KeyFeeds::new(verify.clone(), link.clone(), fed);
+    let judge = BlsClient::network(verify.clone(), Arc::clone(net.hello())).for_gossip();
     let verifier = BlsClient::network(verify, Arc::clone(net.hello()));
     let verifier = Arc::new(verifier.with_key_feeds(feeds.clone()));
 
@@ -270,6 +283,9 @@ pub async fn serve<E: Preset>(
     }
 
     let (stop, stopped) = watch::channel(false);
+    let dispatch = Dispatch::new(core.clone(), Arc::new(judge), *net.config().fork_schedule());
+    let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
+        .with_subscriptions(Subscriptions::new(net, columns), Arc::new(system_ms));
     let imports = ImportServer::new(link.clone(), core, stopped.clone());
     let installer = installer.with_on_dead(move || {
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
@@ -281,7 +297,7 @@ pub async fn serve<E: Preset>(
     let services = ChainStub::new(link.clone())
         .serving_events(events)
         .serving_queries(QueryServer::new(link, views))
-        .services_importing(imports);
+        .services_of_node(imports, gossip);
 
     let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(pending()));
     let early = ended.clone();

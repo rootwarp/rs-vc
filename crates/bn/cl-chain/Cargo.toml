@@ -120,6 +120,8 @@ p2p-wire = { workspace = true, features = ["testkit"] }
 # the verify.v1 client talks to over a Unix socket. cl-verify links blst directly, never
 # crypto-bls (scripts/check-cl-chain-features.sh).
 cl-verify = { workspace = true }
+# tests/support/node.rs: the signatures of a block that the real cl-verify finds VALID.
+blst = { workspace = true }
 # tests/kzg_fixture.rs: the fixture blobs' cells and proofs, from the pinned setup.
 crypto-kzg = { workspace = true }
 # tests/da_sampling.rs: custody columns are a subset of the sampling columns.

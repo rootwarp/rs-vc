@@ -16,14 +16,16 @@
 //! 3. The signatures go to cl-verify. The core does not wait for them, so a slow cl-verify holds no
 //!    import. A gossip signer carries its index only, never a key (`VERIFY_ORIGIN_GOSSIP`): give
 //!    [`Dispatch::new`] a client of that origin
-//!    ([`BlsClient::gossip`](crate::verify::client::BlsClient::gossip)).
+//!    ([`BlsClient::for_gossip`](crate::verify::client::BlsClient::for_gossip)).
 //! 4. After a VALID verdict only, the core adds the key of the message to `Seen`, and the message
 //!    is ACCEPT.
 //!
-//! A block is not imported. An execution payload envelope is handed to envelope import after it is
+//! A block is imported after it is accepted, and its verdict does not wait for that
+//! ([`super::imports`]). An execution payload envelope is handed to envelope import after it is
 //! accepted: the core parks it until its data is available, or queues the import when the data
-//! already is. ACCEPT does not wait for the data or the EL. No other message goes to a pool.
-//! An attester slashing, an aggregate, an attestation, a payload attestation and that envelope have
+//! already is. ACCEPT does not wait for the data or the EL. A core without a data availability check
+//! accepts no envelope: each one is IGNORE. No other message goes to a pool.
+//! A block, an attester slashing, an aggregate, an attestation, a payload attestation and that envelope have
 //! an effect ([`crate::core::actor`]).
 //!
 //! # The deadline
@@ -37,9 +39,10 @@
 //! An overload, a core that stopped, and cl-verify without a verdict are IGNORE. REJECT is only
 //! for bytes that are not the object, an INVALID signature and a [`RejectReason`].
 
+use super::imports::Imports;
 use super::server::{Judge, Judged};
 use crate::core::actor::verdict_by;
-use crate::core::{CoreSender, GossipAnswer, Operation, SubmitError};
+use crate::core::{CoreSender, Effect, GossipAnswer, Operation, PeerKey, Source, SubmitError};
 use crate::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
@@ -59,7 +62,7 @@ use state_transition::{Preset, SignatureSet, SignerRef};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -141,6 +144,7 @@ pub struct Dispatch<E: Preset, V> {
     verifier: Arc<V>,
     schedule: ForkSchedule,
     timeout: Duration,
+    imports: Imports,
 }
 
 impl<E: Preset, V> Clone for Dispatch<E, V> {
@@ -150,6 +154,7 @@ impl<E: Preset, V> Clone for Dispatch<E, V> {
             verifier: Arc::clone(&self.verifier),
             schedule: self.schedule,
             timeout: self.timeout,
+            imports: self.imports.clone(),
         }
     }
 }
@@ -163,7 +168,14 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             verifier,
             schedule,
             timeout: VALIDATE_TIMEOUT,
+            imports: Imports::new(),
         }
+    }
+
+    /// The same dispatch, which waits for no import once `stop` turns true or its sender is dropped.
+    pub(super) fn stopping(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.imports = self.imports.stopping(stop);
+        self
     }
 
     /// The same dispatch where each message has `timeout`, in place of [`VALIDATE_TIMEOUT`].
@@ -229,23 +241,20 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
                 return (Wire::Ignore, why);
             }
         };
-        match self
-            .object(kind, envelope, message.subnet_id, deadline)
-            .await
-        {
+        match self.object(kind, envelope, message, deadline).await {
             Ok(()) => (Wire::Accept, format!("{rule}: ACCEPT")),
             Err(Refusal::Ignore(why)) => (Wire::Ignore, format!("{rule}: IGNORE {why}")),
             Err(Refusal::Reject(why)) => (Wire::Reject, format!("{rule}: REJECT {why}")),
         }
     }
 
-    /// The validation of a `kind` that came on `subnet_id` (see the module docs). `Ok` is ACCEPT:
-    /// its key is in `Seen`.
+    /// The validation of `envelope`, a `kind` in `message` (see the module docs). `Ok` is ACCEPT: its
+    /// key is in `Seen`.
     async fn object(
         &self,
         kind: ObjectKind,
         envelope: &Envelope,
-        subnet_id: u32,
+        message: &pb::GossipMessage,
         deadline: Instant,
     ) -> Result<(), Refusal> {
         if Instant::now() >= deadline {
@@ -254,12 +263,13 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         if kind == ObjectKind::SignedExecutionPayloadEnvelope {
             return self.execution_payload(envelope, deadline).await;
         }
-        let mut kept = None;
+        let (mut block, mut kept) = (None, None);
         let checked = if kind == ObjectKind::SignedBeaconBlock {
-            let block = self.decode_block(envelope)?;
-            self.core.check_gossip_block(block, deadline)
+            let decoded = Arc::new(self.decode_block(envelope)?);
+            block = Some(Arc::clone(&decoded));
+            self.core.check_gossip_block(decoded, deadline)
         } else {
-            let operation = decode_operation(kind, envelope, subnet_id, &self.schedule)?;
+            let operation = decode_operation(kind, envelope, message.subnet_id, &self.schedule)?;
             kept = Some(operation.clone());
             self.core.check_gossip_operation(operation, deadline)
         };
@@ -275,9 +285,22 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             }
             BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
         }
-        let effect = kept.and_then(|operation| operation.effect(sets));
+        let effect = match block {
+            Some(block) => Some(self.import_of(block, message)?),
+            None => kept.and_then(|operation| operation.effect(sets)),
+        };
         let added = self.core.commit_seen(seen_key, effect, deadline);
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
+    }
+
+    /// The import of `block`, which came in `message`. It starts with the commit to `Seen`.
+    fn import_of(
+        &self,
+        block: Arc<gloas::SignedBeaconBlock<E>>,
+        message: &pb::GossipMessage,
+    ) -> Result<Effect<E>, Refusal> {
+        let import = self.imports.reserve(&self.core, block, source(message));
+        import.map_err(ignore)
     }
 
     /// The Gloas block of `envelope`, decoded by the fork of its slot.
@@ -325,6 +348,12 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         let added = self.core.admit_gossip_envelope(seen_key, signed, deadline);
         settled(core_answer(added, deadline + COMMIT_GRACE).await?)
     }
+}
+
+/// The peer that cl-p2p got `message` from.
+fn source(message: &pb::GossipMessage) -> Source {
+    let peer = message.propagation_source.as_ref();
+    Source::Peer(PeerKey::new(peer.map_or("", |peer| &peer.id)))
 }
 
 /// The Gloas envelope of `envelope`, decoded by the fork of its slot. A payload slot that is
@@ -456,10 +485,12 @@ mod tests {
     use super::*;
     use crate::core::{queue, ChainCore};
     use crate::import::store::ImportStore;
+    use crate::testing::{gloas_block, Spec};
     use consensus_types::common::{AttestationData, Checkpoint, SingleAttestation};
     use consensus_types::gloas::IndexedAttestation;
     use consensus_types::primitives::{Root, ValidatorIndex};
     use consensus_types::{fulu, Mainnet, Minimal};
+    use ethswarm_proto::common::PeerId;
     use gossip_validation::{IgnoreReason, Seen};
     use network_config::{ChainConfig, Network};
     use ssz::Encode;
@@ -742,5 +773,36 @@ mod tests {
                 "{slot} {envelope_slot}"
             );
         }
+    }
+
+    /// The core gets the import of a block from the peer of its message.
+    #[tokio::test]
+    async fn an_import_comes_from_the_peer_of_its_message() {
+        let (core, mut items) = queue::<Spec>(1);
+        let config = ChainConfig::load(Network::Mainnet).unwrap();
+        let dispatch = Dispatch::new(core, Arc::new(NoCall), *config.fork_schedule());
+        let id = "16Uiu2HAm".to_owned();
+        let message = pb::GossipMessage {
+            propagation_source: Some(PeerId { id }),
+            ..Default::default()
+        };
+        let block = Arc::new(gloas_block(9, &[]).0);
+        let Ok(Effect::Import(block)) = dispatch.import_of(block, &message) else {
+            panic!("the effect of a block is its import");
+        };
+        block.start.send(Duration::ZERO).unwrap();
+        let peer = Source::Peer(PeerKey::new("16Uiu2HAm"));
+        assert_eq!(items.import_source().await, peer);
+    }
+
+    #[test]
+    fn the_source_of_a_message_is_its_peer() {
+        let mut message = pb::GossipMessage::default();
+        let peer = |id| Source::Peer(PeerKey::new(id));
+        assert_eq!(source(&message), peer(""));
+        let id = "16Uiu2HAm".to_owned();
+        message.propagation_source = Some(PeerId { id });
+        assert_eq!(source(&message), peer("16Uiu2HAm"));
+        assert_ne!(source(&message), peer(""));
     }
 }

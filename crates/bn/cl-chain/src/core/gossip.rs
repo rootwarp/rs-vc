@@ -12,7 +12,7 @@ use consensus_types::gloas::{
     AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, PayloadAttestationMessage,
     SignedAggregateAndProof,
 };
-use consensus_types::primitives::{Epoch, Root};
+use consensus_types::primitives::{Epoch, Root, Slot};
 use consensus_types::ForkName;
 use fork_choice::{on_attester_slashing, on_payload_attestation_message, SignatureVerifier, Store};
 use gossip_validation::{
@@ -27,7 +27,9 @@ use state_transition::{BackendError, Preset, SignatureSet};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 /// An operation of the `voluntary_exit`, `proposer_slashing` or `attester_slashing` topic, an
 /// aggregate of the `beacon_aggregate_and_proof` topic, an attestation of a
@@ -50,12 +52,22 @@ pub(crate) enum Operation<E: Preset> {
     PayloadAttestation(Box<PayloadAttestationMessage>),
 }
 
-/// What an accepted message does to fork choice.
+/// What an accepted message does to the chain.
 pub(crate) enum Effect<E: Preset> {
+    Import(AcceptedBlock),
     Slashing(ValidSlashing<E>),
     Vote(Box<ValidVote<E>>),
     SingleVote(Box<SingleAttestation>),
     PtcVote(ValidPtcVote),
+}
+
+/// A block that gossip judges, and the task that waits to queue its import
+/// ([`crate::gossip::imports`]). Dropped without an ACCEPT, it ends that task.
+pub(crate) struct AcceptedBlock {
+    /// The slot of the block.
+    pub(crate) slot: Slot,
+    /// Gets the time until the block can be imported.
+    pub(crate) start: oneshot::Sender<Duration>,
 }
 
 impl<E: Preset> Operation<E> {

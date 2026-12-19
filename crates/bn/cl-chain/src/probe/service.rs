@@ -38,6 +38,7 @@
 use crate::da::custody::{subnets_of, Advertise, Custody, EnrCgc, EnrError};
 use crate::events::{ChainEvents, EventsServer};
 use crate::gossip::server::{serve_stream, validate_place};
+use crate::gossip::subscriptions::WatchSubscriptions;
 use crate::persist::budget::{Budget, BudgetMetrics, DiskBudget};
 use crate::probe::{
     ApiError, BeaconApi, BlockApi, ColumnContract, ColumnIngest, ColumnMetrics, GossipColumn,
@@ -58,8 +59,7 @@ use consensus_types::{forked, EthSpec, ForkSchedule};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::acl::{AclTables, MethodAcl};
-use ipc::frame::OutFrame;
-use ipc::hello::{stream_hello, NetworkHello, NetworkHelloError, Preset};
+use ipc::hello::{NetworkHello, NetworkHelloError, Preset};
 use ipc::stub::StubStream;
 use ipc::Link;
 use network_config::digest::{compute_fork_digest, current_epoch, digest_schedule, DigestError};
@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use store_schema::{blocks, stamp::Stamp, txn::RwTxn};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
@@ -1266,18 +1266,13 @@ pub type WallMs = ipc::hello::Clock;
 /// and, once it is given a column hand-off ([`Self::validating`]), `Validate` ([`validate`]);
 /// the rest are stubs (contract checks, then `UNIMPLEMENTED`).
 ///
-/// A `WatchSubscriptions` stream sends our hello, then the body, then a new body each time it
-/// changes (checked at each epoch start of the wall clock `clock`, and each [`CLOCK_CHECK`]). It
-/// ends with `UNAVAILABLE` when `stop` turns true or its sender is dropped (the service stops),
-/// and ends when the client goes. A `Validate` stream ends the same way.
+/// A `WatchSubscriptions` stream is the one of [`crate::gossip::subscriptions`]. A `Validate` stream
+/// ends the same way.
 #[derive(Clone)]
 pub struct GossipServer {
     link: Link,
-    subscriptions: Arc<Subscriptions>,
-    clock: WallMs,
+    watch: WatchSubscriptions,
     stop: watch::Receiver<bool>,
-    /// A place per open `WatchSubscriptions` stream ([`MAX_WATCHERS`]).
-    watchers: Arc<tokio::sync::Semaphore>,
     /// A place per open `Validate` stream ([`MAX_VALIDATE_STREAMS`]).
     validators: Arc<tokio::sync::Semaphore>,
     columns: Option<Arc<dyn ColumnHandOff>>,
@@ -1287,7 +1282,7 @@ impl std::fmt::Debug for GossipServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GossipServer")
             .field("link", &self.link)
-            .field("subscriptions", &self.subscriptions)
+            .field("watch", &self.watch)
             .field("validating", &self.columns.is_some())
             .finish_non_exhaustive()
     }
@@ -1304,10 +1299,8 @@ impl GossipServer {
     ) -> Self {
         Self {
             link,
-            subscriptions: Arc::new(subscriptions),
-            clock,
+            watch: WatchSubscriptions::new(subscriptions, clock, stop.clone()),
             stop,
-            watchers: Arc::new(tokio::sync::Semaphore::new(MAX_WATCHERS)),
             validators: Arc::new(tokio::sync::Semaphore::new(MAX_VALIDATE_STREAMS)),
             columns: None,
         }
@@ -1326,11 +1319,6 @@ impl GossipServer {
     pub fn into_service(self) -> GossipServiceServer<Self> {
         GossipServiceServer::new(self).max_decoding_message_size(MAX_GOSSIP_REQUEST_BYTES)
     }
-}
-
-/// The status a `WatchSubscriptions` stream ends with when cl-chain stops.
-fn stopping() -> Status {
-    Status::unavailable("cl-chain is stopping")
 }
 
 #[tonic::async_trait]
@@ -1357,61 +1345,7 @@ impl GossipService for GossipServer {
         &self,
         request: Request<pb::WatchSubscriptionsRequest>,
     ) -> Result<Response<Self::WatchSubscriptionsStream>, Status> {
-        self.link
-            .accept_hello_field(request.get_ref().hello.as_ref())
-            .map_err(|e| e.to_status())?;
-        let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
-        // Held by the stream's task until the stream ends.
-        let place = Arc::clone(&self.watchers)
-            .try_acquire_owned()
-            .map_err(|_| {
-                Status::resource_exhausted(format!(
-                    "{MAX_WATCHERS} WatchSubscriptions streams are open already"
-                ))
-            })?;
-        let (tx, rx) = mpsc::channel(2);
-        let subscriptions = Arc::clone(&self.subscriptions);
-        let clock = Arc::clone(&self.clock);
-        let mut stop = self.stop.clone();
-        ipc::spawn_in_span(async move {
-            let _place = place;
-            if tx
-                .send(Ok(pb::WatchSubscriptionsResponse::hello(ours)))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let mut sent = None;
-            loop {
-                if *stop.borrow_and_update() {
-                    let _ = tx.send(Err(stopping())).await;
-                    return;
-                }
-                let now = clock();
-                // Off the runtime's workers: new attestation subnets are stored first.
-                let read = Arc::clone(&subscriptions);
-                let body = tokio::task::spawn_blocking(move || read.body_at(now)).await;
-                if let Ok(Some(body)) = body {
-                    if sent.as_ref() != Some(&body) {
-                        let frame = pb::WatchSubscriptionsResponse::body(body.clone());
-                        if tx.send(Ok(frame)).await.is_err() {
-                            return;
-                        }
-                        sent = Some(body);
-                    }
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(subscriptions.wait_from(now).min(CLOCK_CHECK)) => {}
-                    changed = stop.changed() => if changed.is_err() {
-                        let _ = tx.send(Err(stopping())).await;
-                        return;
-                    },
-                    () = tx.closed() => return,
-                }
-            }
-        });
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        self.watch.serve(&self.link, request.get_ref())
     }
 
     type ValidateStream = StubStream<pb::ValidateResponse>;

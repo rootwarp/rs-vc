@@ -675,15 +675,19 @@ impl BlsClient {
         self
     }
 
+    /// [`Self::new`] for gossip validation ([`Self::for_gossip`]).
+    #[must_use]
+    pub fn gossip(client: VerifyServiceClient<Channel>, hello: Hello) -> Self {
+        Self::new(client, hello).for_gossip()
+    }
+
     /// The same client for gossip validation: each request has `VERIFY_ORIGIN_GOSSIP`, and no
     /// signer of it may carry a key inline. Gossip needs a client of its own, so that a late
     /// gossip call closes no stream of an import.
     #[must_use]
-    pub fn gossip(client: VerifyServiceClient<Channel>, hello: Hello) -> Self {
-        Self {
-            origin: VerifyOrigin::Gossip,
-            ..Self::new(client, hello)
-        }
+    pub fn for_gossip(mut self) -> Self {
+        self.origin = VerifyOrigin::Gossip;
+        self
     }
 
     /// `sets` as the requests that can go out now: without the keys that the feeds send, and within the

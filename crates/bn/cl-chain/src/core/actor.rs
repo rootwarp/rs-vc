@@ -98,10 +98,9 @@
 //!   that signature only), IGNORE on no verdict;
 //! - the slot checks again, after that VerifyBls call, at the wall clock then: IGNORE;
 //! - the walk does not fit in the admission budget of that slot of the wall clock
-//!   ([`AdvanceBudget`]): at most
-//!   [`MAX_ADVANCE_EPOCHS_PER_SLOT`](super::advance::MAX_ADVANCE_EPOCHS_PER_SLOT) epochs of walk
-//!   in each slot for all proposers, and one walk in each slot for the proposer of the block.
-//!   Charged to both in full before the walk: IGNORE, with no walk and no charge;
+//!   ([`AdvanceBudget`]), which has the epochs of cl-sync apart from those of the gossip peers, and
+//!   one walk in each slot for each peer and for each proposer. A walk that fits is charged in full
+//!   before it starts. Else it is IGNORE, with no walk and no charge;
 //! - the walk: the deadline, a caller that stopped waiting, no deposit verdict, or an error in
 //!   the walk is IGNORE;
 //! - the caller stopped waiting: IGNORE;
@@ -365,7 +364,7 @@
 //!   while the newPayload call is out;
 //! - for the end of the newPayload call that is out for its block or for its payload hash. Two
 //!   blocks can name one payload, and each has an envelope of its own;
-//! - for the next slot start after each other end: too late in the slot for a call,
+//! - for the next slot start after each other end: no room on the disk, too late in the slot for a call,
 //!   [`MAX_NEW_PAYLOAD_CALLS`] calls out, no answer, an error or an unknown answer of the EL, or a
 //!   verdict that did not get to the disk.
 //!
@@ -417,21 +416,23 @@
 //! an equivocation (up to 0.33 s). The time of a whole import at that size is not measured.
 //!
 //! Both have the deadline of the message. Past it, once the caller dropped the receiver, or once
-//! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. A block is not
-//! imported. An execution payload envelope is: after a VALID signature the core parks it, or
-//! queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or the EL.
-//! A park that refuses the envelope (the proposer already holds its share) is IGNORE and `Seen`
+//! the EL contradicted itself, the answer is IGNORE and `Seen` does not change. The turn that accepts a
+//! block starts its import ([`crate::gossip::imports`]), which is an item of the import queue from
+//! [`Source::Peer`]. An execution payload envelope is imported too: after a VALID signature the core
+//! parks it, or queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or
+//! the EL. A park that refuses the envelope (the proposer already holds its share) is IGNORE and `Seen`
 //! does not change, so a later copy can be accepted. Its signature is checked first, unless the hook
 //! of [`ChainCore::with_lost_envelopes`] already has the block. At a global cap a parked envelope
 //! makes room, first one that is not on the chain of the head. The gossip turn does not tick the
 //! store.
 
 use super::advance::{
-    advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, MAX_ADVANCED_STATES,
+    advance, block_proposer, walk_slots, walk_start, AdvanceBudget, Advanced, Source,
+    MAX_ADVANCED_STATES,
 };
 use super::committees::{Committees, For};
 use super::envelope::{record, EnvelopeHooks};
-use super::gossip::{Effect, HeadView, Operation};
+use super::gossip::{AcceptedBlock, Effect, HeadView, Operation};
 use super::park::{Admit, EnvelopePark, Kept, Wait, MAX_PARKED_BYTES};
 use super::publish::{Publisher, Turn};
 use super::seen::Refused;
@@ -703,7 +704,7 @@ struct GossipItem<E: Preset> {
 /// What a gossip item asks (see [Gossip](#gossip)).
 enum GossipWork<E: Preset> {
     /// The checks of a block that need no BLS.
-    Check(Box<SignedBeaconBlock<E>>),
+    Check(Arc<SignedBeaconBlock<E>>),
     /// The checks of any other message that need no BLS.
     Operation(Operation<E>),
     /// The key of a message whose signatures are VALID, and what it does to fork choice.
@@ -766,8 +767,24 @@ impl Hooks {
 
 /// A block to import, and where its answer goes.
 struct ImportItem<E: Preset> {
-    block: Box<SignedBeaconBlock<E>>,
+    block: Arc<SignedBeaconBlock<E>>,
+    /// Who gave it, for the admission budget of the walks.
+    source: Source,
     reply: Reply,
+}
+
+/// A block with a place in the import queue ([`CoreSender::reserve_import`]). It holds a sender of the
+/// queue, so a task that keeps it must drop it at the stop.
+pub struct ReservedImport<E: Preset> {
+    place: mpsc::OwnedPermit<ImportItem<E>>,
+    item: ImportItem<E>,
+}
+
+impl<E: Preset> ReservedImport<E> {
+    /// Queues the import.
+    pub fn send(self) {
+        self.place.send(self.item);
+    }
 }
 
 /// An envelope to import, and where its answer goes.
@@ -839,6 +856,12 @@ pub struct CoreQueue<E: Preset> {
 }
 
 impl<E: Preset> CoreQueue<E> {
+    /// The source of the next import that comes.
+    #[cfg(test)]
+    pub(crate) async fn import_source(&mut self) -> Source {
+        self.import.recv().await.expect("an import").source
+    }
+
     /// The same queues, once `ready` resolves, for the time before a core serves them. Until then each
     /// item gets its answer at once: IGNORE, because of `why`.
     pub async fn ignore_until(mut self, ready: impl Future<Output = ()>, why: &str) -> Self {
@@ -900,9 +923,31 @@ impl<E: Preset> CoreSender<E> {
         block: SignedBeaconBlock<E>,
     ) -> Result<oneshot::Receiver<Served>, SubmitError> {
         submit(&self.import, |reply| ImportItem {
-            block: Box::new(block),
+            block: Arc::new(block),
+            source: Source::Sync,
             reply,
         })
+    }
+
+    /// Takes a place for the import of `block` from `source`. [`ReservedImport::send`] queues it, and
+    /// cannot fail. The answer comes as for [`Self::import`].
+    pub fn reserve_import(
+        &self,
+        block: Arc<SignedBeaconBlock<E>>,
+        source: Source,
+    ) -> Result<(ReservedImport<E>, oneshot::Receiver<Served>), SubmitError> {
+        let place = self.import.clone().try_reserve_owned();
+        let place = place.map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SubmitError::Full,
+            mpsc::error::TrySendError::Closed(_) => SubmitError::Stopped,
+        })?;
+        let (reply, answer) = oneshot::channel();
+        let item = ImportItem {
+            block,
+            source,
+            reply,
+        };
+        Ok((ReservedImport { place, item }, answer))
     }
 
     /// Queues `envelope` for import (see the module docs). The answer comes on the receiver; a
@@ -922,10 +967,10 @@ impl<E: Preset> CoreSender<E> {
     /// Queues the gossip checks of `block` that need no BLS (see [Gossip](#gossip)).
     pub(crate) fn check_gossip_block(
         &self,
-        block: SignedBeaconBlock<E>,
+        block: Arc<SignedBeaconBlock<E>>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        self.submit_gossip(GossipWork::Check(Box::new(block)), deadline)
+        self.submit_gossip(GossipWork::Check(block), deadline)
     }
 
     /// Queues the gossip checks of `operation` that need no BLS (see [Gossip](#gossip)).
@@ -1335,9 +1380,9 @@ impl<E: Preset> ChainCore<E> {
     /// that opens an epoch, with a state to store, looks at the free space itself
     /// ([`FloorWatcher::before_write`]). Without it, no floor binds.
     ///
-    /// An envelope of gossip is not checked at its admission, and not when it waited for its data
-    /// or its turn. #1654 connects gossip to the core, and it must add that check. The gate of
-    /// the last look is checked before the row of each envelope is written.
+    /// An envelope of gossip is IGNORE too, before its VerifyBls call and again before its place in
+    /// `Seen`. One that the core accepted before waits for room, at most as long as the park keeps
+    /// it. The gate of the last look is also checked before the row of each envelope is written.
     #[must_use]
     pub fn with_floor(mut self, floor: Arc<FloorWatcher>) -> Self {
         self.floor = Some(floor);
@@ -1877,7 +1922,7 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) {
         let mut waits = None;
-        let outcome = self.import(&item.block, &item.reply, &mut waits, verifier, runtime);
+        let outcome = self.import(&item, &mut waits, verifier, runtime);
         let item = match waits {
             Some(block_root) => self.hold(block_root, item),
             None => Some(item),
@@ -1985,11 +2030,27 @@ impl<E: Preset> ChainCore<E> {
         // The answer first: it has a deadline.
         let _ = reply.send(answer);
         match accepted {
+            Some(Effect::Import(block)) => self.start_import(block),
             Some(Effect::Slashing(slashing)) => slashing.apply(&mut self.store),
             Some(Effect::Vote(vote)) => self.votes.hold(*vote),
             Some(Effect::SingleVote(vote)) => self.votes.hold_single(*vote),
             Some(Effect::PtcVote(vote)) => self.votes.apply_ptc(&vote, &mut self.store),
             None => {}
+        }
+    }
+
+    /// Starts the import of a block that this turn accepted, at the start of its slot: gossip takes a
+    /// block up to 500 ms before it, and an import does not.
+    fn start_import(&self, block: AcceptedBlock) {
+        let slot_ms = u128::from(self.config.slot_duration_ms());
+        let start = u128::from(self.genesis_time) * 1000 + u128::from(block.slot) * slot_ms;
+        let wait = start.saturating_sub((self.clock)());
+        let wait = Duration::from_millis(u64::try_from(wait).unwrap_or(u64::MAX));
+        if block.start.send(wait).is_err() {
+            tracing::info!(
+                slot = block.slot,
+                "the stop came before the import of an accepted block of gossip"
+            );
         }
     }
 
@@ -2307,12 +2368,16 @@ impl<E: Preset> ChainCore<E> {
     /// outcome is its answer only if it does not.
     fn import<V: BlsVerifier + 'static>(
         &mut self,
-        block: &SignedBeaconBlock<E>,
-        reply: &Reply,
+        item: &ImportItem<E>,
         waits: &mut Option<Root>,
         verifier: &Arc<V>,
         runtime: &Handle,
     ) -> Outcome {
+        let ImportItem {
+            block,
+            source,
+            reply,
+        } = item;
         let deadline = self.deadline(runtime);
         if let Some(why) = self.halted() {
             return Outcome::Ignored(why.into());
@@ -2494,11 +2559,11 @@ impl<E: Preset> ChainCore<E> {
                 Ok(wall_slot) => wall_slot,
                 Err(why) => return Outcome::Ignored(why),
             };
-            // The walk is charged in full before it starts, to the budget of all proposers and
-            // to the budget of its proposer, and gives nothing back if it stops early. A block
+            // The walk is charged in full before it starts, to the budgets of its source and of
+            // its proposer, and gives nothing back if it stops early. A block
             // over the budget can come again in a later slot, or from a nearer kept state.
             let epochs = gap.div_ceil(E::slots_per_epoch());
-            if !self.budget.take(wall_slot, proposer, epochs) {
+            if !self.budget.take(wall_slot, source, proposer, epochs) {
                 return Outcome::Ignored(format!(
                     "the walk of {epochs} epochs of proposer {proposer} is over the admission \
                      budget of slot {wall_slot}"
@@ -2660,8 +2725,8 @@ impl<E: Preset> ChainCore<E> {
         runtime: &Handle,
     ) {
         let EnvelopeItem { envelope, reply } = item;
-        if let Some(Err(why)) = self.floor.as_ref().map(|floor| floor.gate().check()) {
-            return answer(reply, turn, Outcome::Ignored(why.to_string()));
+        if let Some(why) = self.no_room() {
+            return answer(reply, turn, Outcome::Ignored(why.into()));
         }
         match self.import_envelope(&envelope, false, verifier, runtime) {
             Ok(_) if envelope.ssz_bytes_len() > self.room_for_calls() => {
@@ -2679,6 +2744,12 @@ impl<E: Preset> ChainCore<E> {
     fn room_for_calls(&self) -> usize {
         let direct: usize = self.calls.values().map(|call| call.bytes).sum();
         MAX_PARKED_BYTES.saturating_sub(self.park.bytes_out().saturating_add(direct))
+    }
+
+    /// Why no envelope comes in now, at the last look at the free space ([`Self::with_floor`]).
+    fn no_room(&self) -> Option<&'static str> {
+        let gate = self.floor.as_ref()?.gate();
+        (!gate.is_open()).then_some("the free space is below the reserved floor")
     }
 
     /// Gives a turn to each parked envelope whose wait `wake` ended.
@@ -2709,6 +2780,11 @@ impl<E: Preset> ChainCore<E> {
         // verdict.
         if self.is_payload_invalid(root) {
             return self.park.finish(&root);
+        }
+        if let Some(why) = self.no_room() {
+            // Not a try: only the age of the park bounds this wait.
+            let fail = EnvelopeFail::NoVerdict(Outcome::Ignored(why.into()));
+            return self.keep_envelope(&root, &fail);
         }
         let Some(kept) = self.park.take(&root) else {
             return;
@@ -2781,6 +2857,9 @@ impl<E: Preset> ChainCore<E> {
     ) -> GossipAnswer {
         let verdict = validate_execution_payload_envelope_gossip(&self.seen, &self.store, envelope);
         if let Verdict::Pending { ref bls_sets, .. } = verdict {
+            if let Some(why) = self.no_room() {
+                return Err(why);
+            }
             self.stash_wire(envelope, bls_sets, wire)?;
             // The hook has the block, so a valid signature changes nothing.
             if self.told.contains_key(&envelope.message.beacon_block_root)
@@ -2799,7 +2878,7 @@ impl<E: Preset> ChainCore<E> {
         seen_key: SeenKey,
         envelope: Box<SignedExecutionPayloadEnvelope<E>>,
     ) -> GossipAnswer {
-        if let Some(why) = self.halted() {
+        if let Some(why) = self.halted().or_else(|| self.no_room()) {
             return Err(why);
         }
         let root = envelope.message.beacon_block_root;

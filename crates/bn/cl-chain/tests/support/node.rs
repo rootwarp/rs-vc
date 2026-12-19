@@ -2,8 +2,9 @@
 //! config of a node on it, a real cl-verify, and cl-sync's side of `ImportService`.
 
 use crate::el::{self, Block, El, State};
-use crate::support::{slot_start_clock, Answer, FakeVerify};
+use crate::support::{envelope_of, proposer_set, slot_start_clock, Answer, FakeVerify};
 use crate::{me, Host, SHARED_UID, WAIT};
+use blst::min_pk::SecretKey;
 use cl_chain::core::{ChainCore, Outcome};
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::bootstrap::InstallAnchor;
@@ -24,8 +25,9 @@ use cl_verify::server::{
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
-use ethswarm_proto::common::{Envelope, Error as WireError, ErrorCode, PayloadType};
+use ethswarm_proto::common::{Envelope, Error as WireError, ErrorCode, PayloadType, Verdict};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
+use fork_choice::execution_payload_envelope_signature_set;
 use ipc::fence::{FencedRequest, Outstanding};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
@@ -33,9 +35,11 @@ use ipc::Link;
 use network_config::{ChainConfig, Genesis};
 use pb::bootstrap_stream_request_body::Part;
 use pb::events_service_client::EventsServiceClient;
+use pb::gossip_service_client::GossipServiceClient;
 use pb::import_service_client::ImportServiceClient;
 use pb::query_service_client::QueryServiceClient;
 use ssz::Encode;
+use state_transition::signatures::randao_signature_set;
 use state_transition::{state_root, SignatureSet};
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -78,6 +82,8 @@ pub struct Net {
     pub genesis: Vec<u8>,
     pub state: State,
     pub anchor: Block,
+    /// The key of the proposer of slot 1.
+    key: SecretKey,
 }
 
 impl Net {
@@ -91,6 +97,8 @@ impl Net {
         // The export has a zero payload hash here, the same as the parent hash of slot 1. With
         // another one, a block can build on the EMPTY node of the anchor.
         let payload = el::hash(9);
+        let key = SecretKey::key_gen(&[7; 32], &[]).unwrap();
+        sign_as(&mut state, 1, &key);
         state.latest_execution_payload_bid.block_hash = payload;
         let body = &mut anchor.message.body;
         let bid = &mut body.signed_execution_payload_bid.message;
@@ -102,6 +110,7 @@ impl Net {
             genesis: state.as_ssz_bytes(),
             state,
             anchor,
+            key,
         }
     }
 
@@ -136,6 +145,44 @@ impl Net {
     /// post-state. Its signature is of another block.
     pub fn child(&self, n: u8) -> (Block, State) {
         el::empty_child(&self.config(), &self.anchor, &self.state, 1, n)
+    }
+
+    /// [`Self::child`] with the signatures of its proposer.
+    pub fn signed_child(&self, n: u8) -> (Block, State) {
+        let (mut block, _) = self.child(n);
+        let randao = randao_signature_set(&self.state, &block.message.body).unwrap();
+        block.message.body.randao_reveal = self.sign(randao.signing_root().as_slice());
+        let (mut block, post) = el::sealed(&self.state, block, &self.config());
+        block.signature = self.sign(&proposer_set(&self.state, &block).signing_root);
+        (block, post)
+    }
+
+    /// The envelope of `block`, a [`Self::signed_child`] with the post-state `post`, with the signature
+    /// of its proposer.
+    pub fn signed_envelope(&self, block: &Block, post: &State) -> el::Envelope {
+        let mut signed = envelope_of(block, post, &self.config());
+        let set = execution_payload_envelope_signature_set(post, &signed).unwrap();
+        signed.signature = self.sign(set.signing_root().as_slice());
+        signed
+    }
+
+    fn sign(&self, root: &[u8]) -> [u8; 96] {
+        self.key.sign(root, crypto_bls::DST, &[]).to_bytes()
+    }
+}
+
+/// Gives the proposer of `slot`, in the first epoch, the public key of `key`.
+fn sign_as(state: &mut State, slot: usize, key: &SecretKey) {
+    let proposer = *state.proposer_lookahead.get(slot).unwrap();
+    let new = key.sk_to_pk().to_bytes();
+    let validator = state.validators.get_mut(usize::try_from(proposer).unwrap());
+    let old = std::mem::replace(&mut validator.unwrap().pubkey, new);
+    for committee in [
+        &mut state.current_sync_committee,
+        &mut state.next_sync_committee,
+    ] {
+        let keys = committee.pubkeys.iter_mut().filter(|key| **key == old);
+        keys.for_each(|key| *key = new);
     }
 }
 
@@ -327,6 +374,103 @@ pub async fn try_bootstrap(
             pb::bootstrap_stream_response_body::Result::Error(error) => Ok(Err(error)),
         },
         other => panic!("an answer, got {other:?}"),
+    }
+}
+
+/// Cl-p2p's side of an open `Validate` stream.
+pub struct Validate {
+    link: Link,
+    tx: mpsc::Sender<pb::ValidateRequest>,
+    answers: tonic::Streaming<pb::ValidateResponse>,
+    out: Outstanding,
+    seq: u64,
+}
+
+impl Validate {
+    pub async fn open(channel: &Channel, network: &Net) -> Self {
+        let link = network.link();
+        let (tx, rx) = mpsc::channel(8);
+        let hello = pb::ValidateRequest::hello(link.local());
+        tx.send(hello).await.unwrap();
+        let mut answers = GossipServiceClient::new(channel.clone())
+            .validate(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let hello = match answers.message().await.unwrap().unwrap().frame {
+            Some(pb::validate_response::Frame::Hello(hello)) => hello,
+            other => panic!("a hello, got {other:?}"),
+        };
+        Self {
+            link,
+            tx,
+            answers,
+            out: Outstanding::new(Generation::from_hello(&hello).unwrap(), 1),
+            seq: 0,
+        }
+    }
+
+    /// The verdict and the reason of `ssz`, the object of `topic` at slot 1.
+    pub async fn verdict(
+        &mut self,
+        topic: pb::Topic,
+        payload_type: PayloadType,
+        ssz: Vec<u8>,
+    ) -> (Verdict, String) {
+        self.seq += 1;
+        let message = pb::GossipMessage {
+            message_id: vec![u8::try_from(self.seq).unwrap(); 20],
+            topic: topic as i32,
+            payload: Some(wire(&self.link, payload_type, 1, self.seq, ssz)),
+            received_unix_ms: u64::try_from(system_ms()).unwrap(),
+            ..Default::default()
+        };
+        let (_, batch) = self
+            .out
+            .issue(|tag| {
+                let batch = pb::ValidateBatch {
+                    messages: vec![message],
+                    request_id: tag.request_id,
+                    generation: tag.generation.get(),
+                };
+                let hashes = batch.item_hashes();
+                (batch, hashes)
+            })
+            .unwrap();
+        self.tx
+            .send(pb::ValidateRequest::body(batch))
+            .await
+            .unwrap();
+        let frame = self.answers.message().await.unwrap().unwrap().frame;
+        let Some(pb::validate_response::Frame::Verdicts(mut batch)) = frame else {
+            panic!("verdicts, got {frame:?}");
+        };
+        self.out.settle_body(&batch).unwrap();
+        let one = batch.verdicts.remove(0);
+        (one.verdict(), one.reason)
+    }
+}
+
+/// An open `WatchSubscriptions` stream, and its first body.
+pub async fn subscriptions(
+    channel: &Channel,
+    network: &Net,
+) -> (
+    tonic::Streaming<pb::WatchSubscriptionsResponse>,
+    pb::WatchSubscriptionsResponseBody,
+) {
+    let request = pb::WatchSubscriptionsRequest {
+        hello: Some(network.link().local()),
+    };
+    let mut stream = GossipServiceClient::new(channel.clone())
+        .watch_subscriptions(request)
+        .await
+        .unwrap()
+        .into_inner();
+    stream.message().await.unwrap().expect("a hello");
+    match stream.message().await.unwrap().unwrap().frame {
+        Some(pb::watch_subscriptions_response::Frame::Body(body)) => (stream, body),
+        other => panic!("a body, got {other:?}"),
     }
 }
 

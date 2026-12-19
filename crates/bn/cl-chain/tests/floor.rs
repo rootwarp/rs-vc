@@ -8,15 +8,24 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{ChainCore, Outcome};
+use cl_chain::core::{queue, ChainCore, Outcome};
+use cl_chain::gossip::Dispatch;
 use cl_chain::persist::budget::{Floor, FloorWatcher, FsSpace, FsStats, GIB, MIB};
+use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
+use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use el::{block_item, commit_all, empty_child, envelope, payload_block, root, step, El};
+use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::{Envelope, PayloadType, Verdict};
+use ethswarm_proto::verify::BlsSet;
+use fork_choice::{DataAvailability, DataAvailabilityCheck};
 use ssz::Encode;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use support::{fixture, slot_start, Answer, FakeVerify, SetClock};
+use std::time::{Duration, Instant};
+use support::{envelope_of, fixture, slot_start, Answer, FakeVerify, SetClock, QUEUE};
+use tokio::runtime::Handle;
 
 /// The free bytes of a 100 GiB volume, and how many times someone looked.
 #[derive(Debug, Default)]
@@ -154,4 +163,125 @@ async fn an_envelope_with_no_room_on_the_volume_does_not_verify_its_payload() {
     let (outcome, _) = step(core, envelope(&f.config, &block, &post), &verify).await;
     let block_root = root(&block);
     assert_eq!(outcome, Outcome::PayloadVerified { block_root });
+}
+
+/// The data of each block, once the test opens it.
+#[derive(Clone, Default)]
+struct Data(Arc<AtomicBool>);
+
+impl DataAvailabilityCheck for Data {
+    fn is_data_available(&self, _: Root) -> DataAvailability {
+        if self.0.load(Ordering::SeqCst) {
+            DataAvailability::Available
+        } else {
+            DataAvailability::Unavailable
+        }
+    }
+}
+
+/// A cl-verify whose first call takes the free space. Each answer is VALID.
+struct Closes {
+    fake: Arc<Fake>,
+    watcher: Arc<FloorWatcher>,
+    calls: AtomicUsize,
+}
+
+impl BlsVerifier for Closes {
+    async fn verify_sets(&self, _: Vec<BlsSet>, _: tokio::time::Instant) -> BlsOutcome {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.fake.free.store(GIB, Ordering::SeqCst);
+            assert!(!self.watcher.tick().unwrap());
+        }
+        BlsOutcome::Valid
+    }
+}
+
+/// Below the floor an envelope of gossip is IGNORE, before its VerifyBls call and after it, and a later
+/// copy is ACCEPT. One that the core accepted before waits for room: its data is no reason to ask the
+/// EL. With room again, it gets its call at the next slot start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_envelope_of_gossip_comes_in_below_the_floor() {
+    for room_again in [false, true] {
+        gossip_at_the_floor(room_again).await;
+    }
+}
+
+async fn gossip_at_the_floor(room_again: bool) {
+    let f = fixture();
+    let (fake, watcher) = floor(16 * MIB);
+    let slot_2 = slot_start(&f, 2);
+    let clock = SetClock::at(slot_2 - 2_500);
+    let (block, post) = payload_block(&f, 1, 0);
+    let (el, data) = (El::start().await, Data::default());
+    let core = el::ready(f.core, &el)
+        .with_data_availability(data.clone())
+        .with_clock(clock.clock())
+        .with_floor(Arc::clone(&watcher));
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&block], &verify).await;
+
+    let (sender, items) = queue::<Minimal>(QUEUE);
+    let closes = Arc::new(Closes {
+        fake: Arc::clone(&fake),
+        watcher: Arc::clone(&watcher),
+        calls: AtomicUsize::new(0),
+    });
+    let dispatch = Dispatch::new(
+        sender.clone(),
+        Arc::clone(&closes),
+        *f.config.fork_schedule(),
+    )
+    .with_timeout(Duration::from_secs(20));
+    let writer = core.spawn(items, verify, Handle::current()).unwrap();
+    let signed = envelope_of(&block, &post, &f.config);
+    let message = pb::GossipMessage {
+        topic: pb::Topic::ExecutionPayload as i32,
+        payload: Some(Envelope {
+            slot: 1,
+            payload_type: PayloadType::SignedExecutionPayloadEnvelope as i32,
+            ssz: signed.as_ssz_bytes(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let look = |free| {
+        fake.free.store(free, Ordering::SeqCst);
+        watcher.tick().unwrap()
+    };
+    // The floor closes during the VerifyBls call, and then it is closed before one.
+    for calls in [1, 1] {
+        let (verdict, why) = dispatch.verdict(message.clone()).await;
+        assert_eq!(verdict, Verdict::Ignore);
+        assert!(why.contains("reserved floor"), "{why}");
+        assert_eq!(closes.calls.load(Ordering::SeqCst), calls);
+    }
+    assert!(look(20 * GIB));
+    let (verdict, why) = dispatch.verdict(message).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}");
+
+    // It waits for its data in the core. The floor closes, and then the data comes.
+    assert!(!look(GIB));
+    data.0.store(true, Ordering::SeqCst);
+    sender.notify_data();
+    for _ in 0..3 {
+        sender.gossip().unwrap().await.unwrap();
+    }
+    if room_again {
+        assert!(look(20 * GIB));
+        clock.set(slot_2 + 1_000);
+    }
+    let by = Instant::now() + Duration::from_secs(30);
+    while room_again && el.new_payloads().is_empty() {
+        assert!(
+            Instant::now() < by,
+            "the envelope must get its newPayload call"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop((sender, dispatch));
+    let join = tokio::task::spawn_blocking(move || writer.join().unwrap());
+    // The core ends after each call that is out.
+    let core = join.await.unwrap();
+    assert_eq!(core.payload_verified(&root(&block)), room_again);
+    assert_eq!(el.new_payloads().len(), usize::from(room_again));
 }

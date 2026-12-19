@@ -766,6 +766,61 @@ async fn node_mode_tells_its_head_to_its_callers() {
     assert_eq!(stop(child).await.0, Some(0));
 }
 
+/// cl-p2p gets the subscriptions and the verdicts of node mode. A block is IGNORE without a chain, and
+/// ACCEPT with one, after the real cl-verify found its signature VALID. Then the block is the head. Its
+/// envelope is IGNORE: node mode has no data availability check. The stop is clean with each stream open.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_imports_the_blocks_that_gossip_accepts() {
+    use ethswarm_proto::common::{PayloadType, Verdict};
+    use ssz::Encode;
+    let network = node::Net::new();
+    // The free space of the host of the test is not the question.
+    let floor = "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let host = node::host(&network, floor);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let (_open, told) = node::subscriptions(&channel, &network).await;
+    // The least custody: a group for each column.
+    assert_eq!(told.custody_columns.len(), 4);
+    let digest = network.link().local().current_fork_digest;
+    assert_eq!(told.fork_digests, vec![digest]);
+    assert!(told.attnets.is_empty() && told.metadata_seq == 0);
+
+    let (block, post) = network.signed_child(7);
+    let mut gossip = node::Validate::open(&channel, &network).await;
+    let kind = (pb::Topic::BeaconBlock, PayloadType::SignedBeaconBlock);
+    let mut heads = node::subscribe(&channel, &network).await;
+    let (verdict, why) = gossip.verdict(kind.0, kind.1, block.as_ssz_bytes()).await;
+    assert_eq!(verdict, Verdict::Ignore, "{why}");
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+
+    let mut forged = block.clone();
+    forged.signature = network.child(7).0.signature;
+    let (verdict, why) = gossip.verdict(kind.0, kind.1, forged.as_ssz_bytes()).await;
+    assert_eq!(verdict, Verdict::Reject, "{why}");
+    let (verdict, why) = gossip.verdict(kind.0, kind.1, block.as_ssz_bytes()).await;
+    assert_eq!(verdict, Verdict::Accept, "{why}");
+    for root in [network.anchor_root(), el::root(&block)] {
+        let head = tokio::time::timeout(WAIT, heads.message()).await.unwrap();
+        match head.unwrap().unwrap().frame.unwrap() {
+            Frame::Body(body) => assert_eq!(body.root, root.to_vec()),
+            Frame::Hello(hello) => panic!("an event, got {hello:?}"),
+        }
+    }
+
+    let signed = network.signed_envelope(&block, &post);
+    let kind = PayloadType::SignedExecutionPayloadEnvelope;
+    let topic = pb::Topic::ExecutionPayload;
+    let (verdict, why) = gossip.verdict(topic, kind, signed.as_ssz_bytes()).await;
+    assert_eq!(verdict, Verdict::Ignore, "{why}");
+    assert!(why.contains("no data availability check"), "{why}");
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
 /// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it
 /// again, and that start completes the install.
 #[tokio::test(flavor = "multi_thread")]

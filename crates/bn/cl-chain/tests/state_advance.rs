@@ -31,11 +31,13 @@
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::advance::{AdvanceBudget, Advanced};
+use cl_chain::core::advance::{AdvanceBudget, Advanced, MAX_PEER_ID_BYTES};
 use cl_chain::core::snapshot::PRE_STATE_EPOCHS;
 use cl_chain::core::{
-    queue, ChainCore, Head, Outcome, Served, MAX_ADVANCED_STATES, MAX_ADVANCE_BUDGET_PROPOSERS,
-    MAX_ADVANCE_EPOCHS, MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_SLOT,
+    queue, ChainCore, Head, Outcome, PeerKey, Served, Source, MAX_ADVANCED_STATES,
+    MAX_ADVANCE_BUDGET_PROPOSERS, MAX_ADVANCE_EPOCHS, MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT,
+    MAX_ADVANCE_EPOCHS_PER_PROPOSER_PER_SLOT, MAX_ADVANCE_EPOCHS_PER_SLOT,
+    MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT,
 };
 use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::import::block::PermitAll;
@@ -109,7 +111,7 @@ fn the_admission_budget_refills_with_the_clock_up_to_one_slot() {
     let mut budget = AdvanceBudget::new();
     // Each take is for another proposer, so the budget of all proposers is the bound.
     let mut proposers = 0..;
-    let mut take = |now, epochs| budget.take(now, proposers.next().unwrap(), epochs);
+    let mut take = |now, epochs| budget.take(now, &Source::Sync, proposers.next().unwrap(), epochs);
     // The first take fills the bucket.
     assert!(take(10, 5));
     assert!(take(10, 3));
@@ -134,24 +136,27 @@ fn the_admission_budget_refills_with_the_clock_up_to_one_slot() {
 fn one_proposer_has_one_walk_in_each_slot_of_the_clock() {
     let mut budget = AdvanceBudget::new();
     // A walk takes the full budget of its proposer, also a short walk.
-    assert!(budget.take(10, 1, 3));
+    assert!(budget.take(10, &Source::Sync, 1, 3));
     assert!(
-        !budget.take(10, 1, 1),
+        !budget.take(10, &Source::Sync, 1, 1),
         "a second walk of proposer 1 in the slot"
     );
     // Another proposer can take the rest of the budget of all proposers.
-    assert!(!budget.take(10, 2, 6));
-    assert!(budget.take(10, 2, 5));
-    assert!(!budget.take(10, 3, 1), "eight epochs in one slot");
-    // The next slot fills both budgets again. A walk of no epoch takes nothing.
-    assert!(budget.take(11, 1, 8));
-    assert!(budget.take(11, 1, 0));
-    assert!(!budget.take(11, 1, 1));
-    // A clock that goes back adds nothing to the budget of a proposer.
-    assert!(budget.take(13, 2, 1));
-    assert!(!budget.take(12, 2, 1));
+    assert!(!budget.take(10, &Source::Sync, 2, 6));
+    assert!(budget.take(10, &Source::Sync, 2, 5));
     assert!(
-        budget.take(12, 3, 1),
+        !budget.take(10, &Source::Sync, 3, 1),
+        "eight epochs in one slot"
+    );
+    // The next slot fills both budgets again. A walk of no epoch takes nothing.
+    assert!(budget.take(11, &Source::Sync, 1, 8));
+    assert!(budget.take(11, &Source::Sync, 1, 0));
+    assert!(!budget.take(11, &Source::Sync, 1, 1));
+    // A clock that goes back adds nothing to the budget of a proposer.
+    assert!(budget.take(13, &Source::Sync, 2, 1));
+    assert!(!budget.take(12, &Source::Sync, 2, 1));
+    assert!(
+        budget.take(12, &Source::Sync, 3, 1),
         "a refused take keeps no budget of its proposer"
     );
 }
@@ -162,7 +167,10 @@ fn the_admission_budget_keeps_the_proposers_charged_last() {
     let bound = u64::try_from(MAX_ADVANCE_BUDGET_PROPOSERS).unwrap();
     // One walk of each proposer, each in its own slot of the clock.
     for proposer in 0..=bound {
-        assert!(budget.take(proposer, proposer, 1), "proposer {proposer}");
+        assert!(
+            budget.take(proposer, &Source::Sync, proposer, 1),
+            "proposer {proposer}"
+        );
     }
     assert_eq!(
         budget.proposers(),
@@ -171,13 +179,69 @@ fn the_admission_budget_keeps_the_proposers_charged_last() {
     );
     // A clock that goes back adds nothing to the budget of a proposer that stays. Proposer 0,
     // charged first, went: a later walk of it starts from a full budget of its own.
-    assert!(!budget.take(1, 1, 1), "proposer 1 stays");
-    assert!(budget.take(0, 0, 1), "proposer 0 went");
+    assert!(!budget.take(1, &Source::Sync, 1, 1), "proposer 1 stays");
+    assert!(budget.take(0, &Source::Sync, 0, 1), "proposer 0 went");
     assert_eq!(budget.proposers(), MAX_ADVANCE_BUDGET_PROPOSERS);
     assert!(
-        budget.take(1, 1, 1),
+        budget.take(1, &Source::Sync, 1, 1),
         "proposer 1 went after proposer 0 came back"
     );
+}
+
+fn peer(id: &str) -> Source {
+    Source::Peer(PeerKey::new(id))
+}
+
+/// No peer, and no proposer whose blocks come from peers, takes the walks of cl-sync or of all the
+/// other peers.
+#[test]
+fn one_peer_leaves_room_for_the_others_and_for_cl_sync() {
+    // The shortest walk that the core charges fits, and the walks of two peers.
+    assert_eq!(MAX_ADVANCE_EPOCHS_PER_PEER_PER_SLOT, PRE_STATE_EPOCHS + 1);
+    assert_eq!(MAX_GOSSIP_ADVANCE_EPOCHS_PER_SLOT, 6);
+    let mut budget = AdvanceBudget::new();
+    let mut proposers = 0..;
+    let mut take =
+        |now, source: &Source, epochs| budget.take(now, source, proposers.next().unwrap(), epochs);
+    let (a, b, c) = (peer("a"), peer("b"), peer("c"));
+    assert!(!take(10, &a, 4), "over the walk of one peer");
+    assert!(take(10, &a, 1));
+    assert!(!take(10, &a, 1), "a second walk of the peer in the slot");
+    assert!(take(10, &b, 3));
+    assert!(!take(10, &c, 3), "six epochs for all peers");
+    assert!(take(10, &c, 2));
+    assert!(take(10, &Source::Sync, 8), "cl-sync has its own epochs");
+    // The next slot fills each budget again.
+    assert!(take(11, &a, 3));
+    // A refused walk spends nothing of its peer.
+    assert!(take(11, &b, 3));
+    assert!(!take(11, &c, 1));
+    assert!(take(12, &c, 3));
+}
+
+/// A proposer has one walk in each slot, whoever gives its blocks.
+#[test]
+fn a_proposer_has_one_walk_over_all_sources() {
+    let mut budget = AdvanceBudget::new();
+    assert!(budget.take(10, &peer("a"), 1, 3));
+    assert!(!budget.take(10, &peer("b"), 1, 3));
+    assert!(!budget.take(10, &Source::Sync, 1, 3));
+    assert!(budget.take(10, &peer("b"), 2, 3), "b spent nothing");
+}
+
+/// The budget keeps a bounded number of peers. A message without a usable peer ID is of one unknown
+/// peer.
+#[test]
+fn the_budget_bounds_the_peers() {
+    let mut budget = AdvanceBudget::new();
+    let bound = u64::try_from(MAX_ADVANCE_BUDGET_PROPOSERS).unwrap();
+    for n in 0..=bound {
+        assert!(budget.take(n, &peer(&n.to_string()), n, 1));
+    }
+    assert_eq!(budget.peers(), MAX_ADVANCE_BUDGET_PROPOSERS);
+    let long = "x".repeat(MAX_PEER_ID_BYTES + 1);
+    assert_eq!(peer(&long), peer(""));
+    assert_ne!(peer(&long[1..]), peer(""));
 }
 
 #[test]
@@ -1181,6 +1245,49 @@ async fn one_slot_of_the_core_clock_admits_eight_epochs_of_walk() {
     let (outcome, core, _) = import_one(core, next.clone(), Answer::Valid).await;
     assert_eq!(outcome, committed(&next));
     assert_eq!(core.head(), head_of(&next));
+}
+
+/// Imports `block` from `source` on `core`.
+async fn import_from(
+    core: ChainCore<Minimal>,
+    block: &Block,
+    source: Source,
+) -> (Outcome, ChainCore<Minimal>) {
+    let (sender, queue) = queue::<Minimal>(QUEUE);
+    let reserved = sender.reserve_import(Arc::new(block.clone()), source);
+    let (import, answer) = reserved.expect("the import queue must have room");
+    import.send();
+    let verify = FakeVerify::new(Answer::Valid);
+    let writer = core.spawn(queue, verify, Handle::current()).unwrap();
+    let served = answer.await.expect("the core must answer");
+    drop(sender);
+    (served.outcome, writer.join().unwrap())
+}
+
+/// The core charges a walk to the source of the block: a peer has one in each slot, and another peer
+/// and cl-sync still have theirs.
+#[tokio::test]
+async fn a_peer_has_one_walk_in_each_slot_of_the_core_clock() {
+    let f = fixture();
+    let wall = Wall::of(&f);
+    let anchor = anchor_state(&f);
+    let last = 3 * epoch_slots();
+    let far = |slot| moved(&f.block, &anchor, slot, &f.config).0;
+    let blocks = [last - 2, last - 1, last].map(far);
+    let proposers = blocks.each_ref().map(|block| block.message.proposer_index);
+    assert!(proposers[1..].iter().all(|other| *other != proposers[0]));
+    let core = f.core.with_clock(wall.at(last));
+    let (outcome, core) = import_from(core, &blocks[0], peer("a")).await;
+    assert_eq!(outcome, committed(&blocks[0]));
+    let (outcome, core) = import_from(core, &blocks[1], peer("a")).await;
+    assert!(
+        matches!(&outcome, Outcome::Ignored(why) if why.contains("admission budget")),
+        "{outcome:?}"
+    );
+    let (outcome, core) = import_from(core, &blocks[1], peer("b")).await;
+    assert_eq!(outcome, committed(&blocks[1]));
+    let (outcome, _) = import_from(core, &blocks[2], Source::Sync).await;
+    assert_eq!(outcome, committed(&blocks[2]));
 }
 
 #[tokio::test]

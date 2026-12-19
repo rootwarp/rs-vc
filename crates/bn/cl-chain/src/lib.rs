@@ -41,8 +41,9 @@
 //!
 //! [`gossip`] validates gossip messages for `GossipService/Validate`: the checks on the `Seen` set
 //! and the fork choice store of the chain core, then the signature through cl-verify.
-//! `beacon_block` is validated and not imported. An `execution_payload` envelope is validated
-//! and handed to envelope import. Nothing in the service mounts gossip yet.
+//! A `beacon_block` is validated, and imported after its ACCEPT. An `execution_payload` envelope is
+//! validated and handed to envelope import. Node mode mounts it
+//! ([`ChainStub::services_of_node`]).
 //!
 //! [`engine`] is cl-chain's side of `ethswarm.engine.v1`: the forkchoiceUpdated arguments and
 //! their ordered, latest-wins sender, and the newPayload client and the execution statuses that
@@ -103,8 +104,8 @@ use tonic::service::Routes;
 
 /// The `cl-chain` service: contract checks, then `UNIMPLEMENTED`, except `ReqRespService`
 /// once it is given the probe's column server ([`Self::serving`]), `GossipService` once it
-/// is given the probe's custody subscriptions and column hand-off ([`Self::serving_gossip`]),
-/// and `EventsService`, always served from its event bus ([`Self::events`]).
+/// is given the probe's custody subscriptions and column hand-off ([`Self::serving_gossip`]) or the
+/// gossip of node mode ([`Self::services_of_node`]), and `EventsService`, always served from its event bus ([`Self::events`]).
 #[derive(Clone, Debug)]
 pub struct ChainStub {
     link: Link,
@@ -182,7 +183,8 @@ impl ChainStub {
     #[must_use]
     pub fn routes(self) -> Routes {
         let imports = ImportServiceServer::new(self.clone());
-        self.services_with(imports).into_routes()
+        let gossip = self.gossip_service();
+        self.services_with(gossip, imports).into_routes()
     }
 
     /// [`Self::routes`] with `ImportService` served by `imports` instead of the stub.
@@ -197,14 +199,36 @@ impl ChainStub {
         self,
         imports: import::service::ImportServer<E>,
     ) -> Services {
-        self.services_with(imports.into_service())
+        let gossip = self.gossip_service();
+        self.services_with(gossip, imports.into_service())
     }
 
-    fn services_with<I: ImportService>(self, imports: ImportServiceServer<I>) -> Services {
-        let services = match self.gossip.clone() {
+    /// [`Self::services_importing`] with `GossipService` served by `gossip`, the validation on the
+    /// chain core.
+    #[must_use]
+    pub fn services_of_node<E: Preset, V: verify::client::BlsVerifier + 'static>(
+        self,
+        imports: import::service::ImportServer<E>,
+        gossip: gossip::GossipServer<E, V>,
+    ) -> Services {
+        let gossip = Services::new().add_service(gossip.into_service());
+        self.services_with(gossip, imports.into_service())
+    }
+
+    /// `GossipService` of probe mode, or the stub.
+    fn gossip_service(&self) -> Services {
+        match self.gossip.clone() {
             Some(server) => Services::new().add_service(server.into_service()),
             None => Services::new().add_service(GossipServiceServer::new(self.clone())),
-        };
+        }
+    }
+
+    /// `services`, which has `GossipService`, with each other service.
+    fn services_with<I: ImportService>(
+        self,
+        services: Services,
+        imports: ImportServiceServer<I>,
+    ) -> Services {
         let services = match self.req_resp.clone() {
             Some(server) => services.add_service(server.into_service()),
             None => services.add_service(ReqRespServiceServer::new(self.clone())),

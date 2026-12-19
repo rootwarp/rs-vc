@@ -18,10 +18,14 @@
 //! when cl-p2p closes its side. A batch without its verdicts then gets none, which cl-p2p takes
 //! as IGNORE.
 //!
-//! [`GossipServer`] serves `Validate` through a [`Dispatch`]. The service does not mount it yet.
+//! [`GossipServer`] serves `Validate` through a [`Dispatch`], and `WatchSubscriptions`. Node mode mounts
+//! it ([`crate::node`]).
 
 use super::dispatch::Dispatch;
-use crate::probe::service::{MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS};
+use super::subscriptions::WatchSubscriptions;
+use crate::probe::service::{
+    Subscriptions, WallMs, MAX_GOSSIP_REQUEST_BYTES, MAX_VALIDATE_STREAMS,
+};
 use crate::verify::client::BlsVerifier;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::Verdict;
@@ -63,14 +67,16 @@ pub(crate) trait Judge: Send + Sync + 'static {
     ) -> impl Future<Output = Vec<Judged>> + Send;
 }
 
-/// `ethswarm.chain.v1.GossipService` with `Validate` served by a [`Dispatch`]. The rest are stubs
-/// (contract checks, then `UNIMPLEMENTED`).
+/// `ethswarm.chain.v1.GossipService` with `Validate` served by a [`Dispatch`], and
+/// `WatchSubscriptions` once it has them ([`Self::with_subscriptions`]). The rest are stubs (contract
+/// checks, then `UNIMPLEMENTED`).
 pub struct GossipServer<E: Preset, V> {
     link: Link,
     dispatch: Dispatch<E, V>,
     stop: watch::Receiver<bool>,
     /// A place per open `Validate` stream ([`MAX_VALIDATE_STREAMS`]).
     places: Arc<Semaphore>,
+    watch: Option<WatchSubscriptions>,
 }
 
 impl<E: Preset, V: BlsVerifier + 'static> GossipServer<E, V> {
@@ -80,10 +86,19 @@ impl<E: Preset, V: BlsVerifier + 'static> GossipServer<E, V> {
     pub fn new(link: Link, dispatch: Dispatch<E, V>, stop: watch::Receiver<bool>) -> Self {
         Self {
             link,
-            dispatch,
+            dispatch: dispatch.stopping(stop.clone()),
             stop,
             places: Arc::new(Semaphore::new(MAX_VALIDATE_STREAMS)),
+            watch: None,
         }
+    }
+
+    /// The same server with `WatchSubscriptions` served from `subscriptions` at the wall clock `clock`.
+    #[must_use]
+    pub fn with_subscriptions(mut self, subscriptions: Subscriptions, clock: WallMs) -> Self {
+        let stop = self.stop.clone();
+        self.watch = Some(WatchSubscriptions::new(subscriptions, clock, stop));
+        self
     }
 
     /// The tonic service. It decodes request frames of up to [`MAX_GOSSIP_REQUEST_BYTES`].
@@ -117,7 +132,10 @@ impl<E: Preset, V: BlsVerifier + 'static> GossipService for GossipServer<E, V> {
         &self,
         request: Request<pb::WatchSubscriptionsRequest>,
     ) -> Result<Response<Self::WatchSubscriptionsStream>, Status> {
-        ipc::stub::server_stream(&self.link, "watch_subscriptions", request.get_ref())
+        match &self.watch {
+            Some(watch) => watch.serve(&self.link, request.get_ref()),
+            None => ipc::stub::server_stream(&self.link, "watch_subscriptions", request.get_ref()),
+        }
     }
 
     type ValidateStream = StubStream<pb::ValidateResponse>;
@@ -146,7 +164,7 @@ pub(crate) fn validate_place(places: &Arc<Semaphore>) -> Result<OwnedSemaphorePe
     })
 }
 
-/// The status a `Validate` or `ImportBatch` stream ends with when cl-chain stops.
+/// The status a `Validate`, `WatchSubscriptions` or `ImportBatch` stream ends with when cl-chain stops.
 pub(crate) fn stopping() -> Status {
     Status::unavailable("cl-chain is stopping")
 }
