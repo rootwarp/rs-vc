@@ -12,9 +12,12 @@
 //! Shutdown, on SIGTERM or SIGINT ([`termination`]):
 //! 1. the socket path is removed and the server stops accepting connections, so new calls
 //!    fail; then `STOPPING=1`;
-//! 2. calls already in flight get the drain deadline (`drain_timeout_ms`) to finish;
+//! 2. calls already in flight get the drain deadline (`drain_timeout_ms`) to finish. A
+//!    connection then closes once its client has read the last frame and closed too
+//!    ([`ipc::linger`]);
 //! 3. `run` returns `Ok` (exit 0) once they have, or [`RuntimeError::DrainTimeout`] (exit 1)
-//!    as soon as the deadline passes; the process then exits, which drops the calls still
+//!    as soon as the deadline passes. A deadline that finds only connections waiting for
+//!    their client's close is `Ok` too. The process then exits, which drops the calls still
 //!    running. The instance lock is released last.
 //! 4. [`run`] first logs an error [`run_with`] did not, then gives the log queue up to
 //!    [`LOG_FLUSH_DEADLINE`] to reach stderr, measured from then. Logging, panics included,
@@ -30,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ipc::acl::{AclLayer, MethodAcl};
+use ipc::linger::Linger;
 use ipc::uds::{self, BindError};
 use prometheus_client::registry::Registry;
 use tokio::net::UnixListener;
@@ -37,6 +41,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::UnixListenerStream;
+use tokio_stream::StreamExt as _;
 use tower::ServiceBuilder;
 
 use crate::config::Config;
@@ -194,6 +199,7 @@ pub async fn run_with(
             acl,
             metrics,
             stop,
+            linger,
         } = served;
         let denied = metrics.acl_denied.clone();
         let layers = ServiceBuilder::new()
@@ -202,12 +208,14 @@ pub async fn run_with(
             .layer(AclLayer::new(acl).on_denied(move |_| {
                 denied.inc();
             }));
+        let incoming =
+            UnixListenerStream::new(listener).map(move |peer| peer.map(|peer| linger.wrap(peer)));
         tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .layer(layers)
             .add_routes(services.into_routes())
-            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), stop)
+            .serve_with_incoming_shutdown(incoming, stop)
     })
     .await
 }
@@ -222,11 +230,14 @@ pub struct Served {
     pub metrics: RuntimeMetrics,
     /// Resolves when the server must stop accepting and drain.
     pub stop: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// The close of the connections. The server must wrap each one ([`Linger::wrap`]).
+    pub linger: Linger,
 }
 
 /// [`run_with`] for a service with its own accept loop (cl-engine): the same socket, `/metrics`,
 /// READY, STOPPING and drain, around the server that `serve` returns. That server applies the
-/// ACL and the trace and metrics layers itself. It must end once [`Served::stop`] resolves and
+/// ACL and the trace and metrics layers itself, and wraps each connection with [`Served::linger`], so
+/// that a client can read the last frames. It must end once [`Served::stop`] resolves and
 /// its calls in flight are done. An ACL path that it does not serve is the caller's to refuse.
 pub async fn run_server<F, S>(config: Config, hooks: Hooks, serve: F) -> Result<(), RuntimeError>
 where
@@ -282,6 +293,7 @@ where
     }
 
     let (stop_serving, serving_stopped) = oneshot::channel::<()>();
+    let linger = Linger::new(config.linger);
     let mut server = tokio::spawn(serve(Served {
         listener,
         acl: Arc::new(config.acl),
@@ -289,6 +301,7 @@ where
         stop: Box::pin(async {
             let _ = serving_stopped.await;
         }),
+        linger: linger.clone(),
     }));
 
     let socket_path = config.socket.socket_path();
@@ -334,6 +347,12 @@ where
     let drained = tokio::time::timeout_at(deadline, &mut server).await;
     let result = match drained {
         Ok(joined) => joined?.map_err(RuntimeError::from),
+        // Every call is answered in full, and only clients that do not close are left.
+        Err(_) if linger.only_waits() => {
+            server.abort();
+            tracing::info!("drain deadline passed; every call has finished");
+            Ok(())
+        }
         Err(_) => {
             server.abort();
             tracing::error!(

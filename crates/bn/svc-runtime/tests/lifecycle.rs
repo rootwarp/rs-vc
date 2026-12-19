@@ -22,6 +22,7 @@ use common::*;
 use ethswarm_proto::engine as pb;
 use ethswarm_proto::engine::engine_service_client::EngineServiceClient;
 use ethswarm_proto::engine::engine_service_server::{EngineService, EngineServiceServer};
+use ipc::testkit::raw::RawPeer;
 use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks, RuntimeError, Services};
 use tonic::{Request, Response, Status};
@@ -525,6 +526,101 @@ async fn lifecycle_sigterm_drains() {
     assert!(handled.starts_with('{'), "{handled}");
     assert!(handled.contains(r#""trace_id":""#), "{handled}");
     assert!(handled.contains("EngineService/NewPayload"), "{handled}");
+}
+
+/// The server has sent its last frame and closed its side, and the client still writes: it
+/// sends a WINDOW_UPDATE for frames that it read. A socket that is closed already fails that
+/// write with a broken pipe, and the client then drops the frames that it has not read yet. The
+/// server waits for the client's close, and then stops cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_write_until_it_has_read_the_last_frame() {
+    let tmp = tempdir();
+    let root = runtime_root(tmp.path());
+    // Far past the test: only the client's close can end the stop.
+    let config = engine_config(tmp.path(), &config_text(&root, 600_000))
+        .unwrap()
+        .with_linger(STEP * 10);
+    let mut running = start(config, slow_routes(SLOW)).await;
+    let mut peer = RawPeer::connect(&running.socket.socket_path()).await;
+    running.terminate();
+    tokio::time::timeout(STEP, peer.read_to_the_end())
+        .await
+        .expect("the server closes its side");
+    for n in 0..100 {
+        let sent = peer.window_update().await;
+        assert!(sent.is_ok(), "write {n} after the last frame: {sent:?}");
+        tokio::task::yield_now().await;
+    }
+    assert!(!running.task.is_finished(), "the server left first");
+    drop(peer);
+    let result = tokio::time::timeout(STEP, running.task).await;
+    assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
+}
+
+/// The drain deadline finds a client that has the end of every answer and does not close. No call
+/// is cut, so the stop is clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_close_is_no_drain_timeout() {
+    let tmp = tempdir();
+    let root = runtime_root(tmp.path());
+    let config = engine_config(tmp.path(), &config_text(&root, 2_000))
+        .unwrap()
+        .with_linger(STEP * 10);
+    let mut running = start(config, slow_routes(SLOW)).await;
+    let mut peer = RawPeer::connect(&running.socket.socket_path()).await;
+    running.terminate();
+    peer.read_to_the_end().await;
+    let result = tokio::time::timeout(STEP, running.task).await;
+    assert!(matches!(result, Ok(Ok(Ok(())))), "{result:?}");
+    drop(peer);
+}
+
+/// A client that does not answer the server's PING keeps its connection from its last frame. So
+/// the drain deadline ends the stop with an error, as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_before_its_last_frame_is_a_drain_timeout() {
+    let tmp = tempdir();
+    let root = runtime_root(tmp.path());
+    let config = engine_config(tmp.path(), &config_text(&root, 200)).unwrap();
+    let mut running = start(config, slow_routes(SLOW)).await;
+    let peer = RawPeer::connect(&running.socket.socket_path()).await;
+    running.terminate();
+    let result = tokio::time::timeout(STEP, running.task).await;
+    assert!(
+        matches!(result, Ok(Ok(Err(RuntimeError::DrainTimeout(_))))),
+        "{result:?}"
+    );
+    drop(peer);
+}
+
+/// A server that hangs with no connection open is not a clean stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_hangs_without_connections_is_a_drain_timeout() {
+    let tmp = tempdir();
+    let root = runtime_root(tmp.path());
+    let config = engine_config(tmp.path(), &config_text(&root, 200)).unwrap();
+    let hooks = Hooks {
+        notifier: Arc::new(Quiet),
+        shutdown: Box::pin(std::future::ready(())),
+        registry: prometheus_client::registry::Registry::default(),
+        unprefixed: prometheus_client::registry::Registry::default(),
+    };
+    let hang = |_served| std::future::pending::<Result<(), tonic::transport::Error>>();
+    let stop = svc_runtime::run_server(config, hooks, hang);
+    let result = tokio::time::timeout(STEP, stop).await;
+    assert!(
+        matches!(result, Ok(Err(RuntimeError::DrainTimeout(_)))),
+        "{result:?}"
+    );
+}
+
+/// Takes each notification and does nothing.
+struct Quiet;
+
+impl Notifier for Quiet {
+    fn notify(&self, _state: &str) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

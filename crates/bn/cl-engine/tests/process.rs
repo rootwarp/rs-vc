@@ -55,6 +55,7 @@ fn el_config(key: [u8; 32]) -> mock_el::Config {
 struct Owned {
     child: Child,
     stderr: Arc<Mutex<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
 }
 
 impl Owned {
@@ -68,7 +69,7 @@ impl Owned {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut pipe = child.stderr.take().unwrap();
         let sink = Arc::clone(&stderr);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
@@ -77,7 +78,11 @@ impl Owned {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        Self { child, stderr }
+        Self {
+            child,
+            stderr,
+            reader,
+        }
     }
 
     fn log(&self) -> String {
@@ -93,11 +98,15 @@ impl Owned {
         }
     }
 
-    /// The exit code, once the child has exited.
+    /// The exit code, once the child has exited and its stderr is read to its end.
     fn wait(&mut self) -> Option<i32> {
         let by = Instant::now() + WAIT;
         while Instant::now() < by {
             if let Some(status) = self.child.try_wait().unwrap() {
+                while !self.reader.is_finished() {
+                    assert!(Instant::now() < by, "stderr stays open:\n{}", self.log());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 return status.code();
             }
             std::thread::sleep(Duration::from_millis(20));

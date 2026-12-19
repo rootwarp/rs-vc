@@ -58,6 +58,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use svc_runtime::owned::testkit::{config_root, write_read_only, Sealed};
 use tokio::sync::watch;
@@ -112,6 +113,7 @@ fn our_node_id() -> U256 {
 struct Owned {
     child: Child,
     stderr: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
 }
 
 impl Owned {
@@ -125,7 +127,7 @@ impl Owned {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut pipe = child.stderr.take().unwrap();
         let sink = Arc::clone(&stderr);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
@@ -134,17 +136,31 @@ impl Owned {
                 sink.lock().unwrap().extend_from_slice(&buf[..n]);
             }
         });
-        Self { child, stderr }
+        Self {
+            child,
+            stderr,
+            reader,
+        }
     }
 
     fn log(&self) -> String {
         String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
     }
 
+    /// The exit code within [`WAIT`], once the child's stderr is read to its end: the child can
+    /// exit before the reader has its last lines, and [`Self::log`] then misses them.
     fn wait(&mut self) -> Option<i32> {
         let by = Instant::now() + WAIT;
         while Instant::now() < by {
             if let Some(status) = self.child.try_wait().unwrap() {
+                while !self.reader.is_finished() {
+                    assert!(
+                        Instant::now() < by,
+                        "the child's stderr did not close in time:\n{}",
+                        self.log()
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 return status.code();
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -260,7 +276,7 @@ impl Host {
             String::new()
         };
         let mut text = format!(
-            "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = 5000\n\n\
+            "network_dir = \"{}\"\nmetrics_port = 9101\ndrain_timeout_ms = {}\n\n\
              [socket]\nroot = \"{}\"\ngroup = {gid}\n\n[callers]\n{}\n[methods]\n\
              \"/ethswarm.p2p.v1.NetworkService/GetNodeIdentity\" = [\"cl-api\"]\n\
              \"/ethswarm.p2p.v1.NetworkService/ListNodePeers\" = [\"cl-api\"]\n\
@@ -271,6 +287,8 @@ impl Host {
              gossip_topics = \"{}\"\nstate_dir = \"{}\"\nchain_wait_ms = {chain_wait_ms}\n{store}\n\
              [p2p.score_thresholds]\ngossip = -51\npublish = -52\ngraylist = -53\n",
             net.display(),
+            // The swarm's tasks may take this long to end: no limit of its own on a busy machine.
+            WAIT.as_millis(),
             root.join("run").display(),
             callers(),
             chain_socket.display(),
@@ -365,6 +383,17 @@ fn metrics_addr(log: &str) -> Option<String> {
     let line = log.lines().find(|l| l.contains(r#""message":"ready""#))?;
     let rest = &line[line.find(r#""metrics":""#)? + r#""metrics":""#.len()..];
     Some(rest[..rest.find('"')?].to_owned())
+}
+
+/// The limit in the "waiting for the swarm's tasks" log line.
+fn tasks_limit_ms(log: &str) -> Option<u64> {
+    let line = log
+        .lines()
+        .find(|l| l.contains("waiting for the swarm's tasks"))?;
+    let rest = line.split_once(r#""limit_ms":"#)?.1;
+    rest[..rest.find(|c: char| !c.is_ascii_digit())?]
+        .parse()
+        .ok()
 }
 
 async fn scrape(addr: &str) -> String {
@@ -467,6 +496,9 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     );
     assert!(log.contains("Goodbye sent to every peer"), "{log}");
     assert!(log.contains(r#""message":"stopped""#), "{log}");
+    // The drain took none of its 60 s to speak of, and the tasks get the rest.
+    let limit = tasks_limit_ms(&log).unwrap_or_else(|| panic!("no limit:\n{log}"));
+    assert!((30_000..=60_000).contains(&limit), "{limit}:\n{log}");
     use data_encoding::{BASE64, HEXLOWER};
     assert!(!log.contains(&HEXLOWER.encode(&SECRET)), "{log}");
     assert!(!log.contains(&BASE64.encode(&SECRET)), "{log}");

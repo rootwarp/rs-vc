@@ -49,6 +49,7 @@ use ipc::acl::{AclLayer, MethodAcl};
 use ipc::error::{to_status, wire_error};
 use ipc::frame::{Inbound, OutFrame};
 use ipc::hello::{stream_hello, Generation};
+use ipc::linger::{Linger, Lingering};
 use ipc::link::{Accepted, Guarded};
 use ipc::{ContractError, Link};
 use pb::engine_service_server::{EngineService, EngineServiceServer};
@@ -681,6 +682,7 @@ pub async fn serve(
         server,
         limits,
         &RuntimeMetrics::default(),
+        Linger::default(),
         shutdown,
     )
     .await
@@ -688,19 +690,27 @@ pub async fn serve(
 
 /// [`serve`] with svc-runtime's telemetry around it, as the process runs it
 /// ([`crate::service`]): an `rpc` span with a trace id for each call, and the calls, those in
-/// flight and the method ACL's refusals counted into `metrics`.
+/// flight and the method ACL's refusals counted into `metrics`. Each connection closes as
+/// `linger` says.
 pub async fn serve_counted(
     listener: UnixListener,
     server: EngineServer,
     limits: Limits,
     metrics: &RuntimeMetrics,
+    linger: Linger,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), tonic::transport::Error> {
     let (tx, rx) = mpsc::channel(1);
     // A `JoinSet` aborts its task when it drops, so the listener closes also when the caller drops
     // this future (svc-runtime at the drain deadline).
     let mut accepting = JoinSet::new();
-    accepting.spawn(accept(listener, Arc::clone(&server.callers), limits, tx));
+    accepting.spawn(accept(
+        listener,
+        Arc::clone(&server.callers),
+        limits,
+        linger,
+        tx,
+    ));
     let acl = Arc::clone(&server.acl);
     let denied = metrics.acl_denied.clone();
     // No `Server::timeout`: it is one deadline for every method. `DeadlineLayer` gives each
@@ -827,6 +837,7 @@ async fn accept(
     listener: UnixListener,
     callers: Arc<BTreeSet<u32>>,
     limits: Limits,
+    linger: Linger,
     tx: mpsc::Sender<io::Result<Admitted>>,
 ) {
     let slots = Arc::new(Semaphore::new(limits.max_connections));
@@ -858,7 +869,7 @@ async fn accept(
             continue;
         };
         let admitted = Admitted {
-            stream,
+            stream: linger.wrap(stream),
             idle: limits.idle_timeout,
             deadline: Box::pin(tokio::time::sleep(limits.idle_timeout)),
             first_request: Some((
@@ -876,7 +887,7 @@ async fn accept(
 /// An accepted connection: holds a connection slot, and fails its read once the peer has sent
 /// nothing for `idle`, or has not sent a first request by its absolute deadline.
 struct Admitted {
-    stream: UnixStream,
+    stream: Lingering<UnixStream>,
     idle: Duration,
     deadline: Pin<Box<Sleep>>,
     /// Until the first request has arrived: where the client's bytes are in it, and the

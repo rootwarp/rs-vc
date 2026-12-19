@@ -231,9 +231,9 @@ pub fn open_writer(path: &Path, opts: WriterOptions) -> Result<WriterEnv> {
 /// laid out again. Only the modes; the files take the directory's group, never changed here.
 /// A mode that cannot be set (not the writer's file) fails the open ([`Error::EnvMode`]).
 ///
-/// Blocking: an `EAGAIN` on the guard or the env is retried for about a second
-/// ([`WRITER_LOCK_ATTEMPTS`] tries, [`WRITER_LOCK_RETRY_INTERVAL`] apart), sleeping the calling
-/// thread. Call it at startup, or from async code through `spawn_blocking`.
+/// Blocking: an `EAGAIN` is retried for about a second on the guard, and then for about a second
+/// more on the env ([`WRITER_LOCK_ATTEMPTS`] tries each, [`WRITER_LOCK_RETRY_INTERVAL`] apart). So
+/// the calling thread can sleep for about two seconds. Call it at startup, or from async code through `spawn_blocking`.
 ///
 /// Why a geometry error and not a resize after open: libmdbx 0.5.6 has no API to change the
 /// geometry of an open env, and calling `mdbx_env_set_geometry` through the C API would run

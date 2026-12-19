@@ -77,8 +77,8 @@ pub fn not_me() -> u32 {
 /// A temp directory whose path can hold a service socket.
 ///
 /// `ipc::uds::socket_tempdir` keeps the macOS path under the cargo target directory.
-/// The default `TMPDIR` is under `/var/folders`, and that path is already too long for
-/// `sun_path` once the private bind directory is appended.
+/// The default `TMPDIR` is under `/var/folders`, and that path leaves little room for a
+/// `sun_path`.
 pub fn tempdir() -> tempfile::TempDir {
     ipc::uds::socket_tempdir(".tmp")
 }
@@ -86,8 +86,8 @@ pub fn tempdir() -> tempfile::TempDir {
 /// A runtime root for one test, mode 0755 so other users can traverse it. Named without
 /// symlinks, which the socket bind refuses.
 ///
-/// Linux uses `<tmp>/run`. macOS `sun_path` is 104 bytes, and `<tmp>/run/<svc>/.{svc}.bind.<hex>/s`
-/// does not fit under the cargo target directory, so the temp directory itself is the root.
+/// Linux uses `<tmp>/run`. macOS `sun_path` is 104 bytes, which the cargo target directory can
+/// nearly fill, so the temp directory itself is the root.
 /// Pass a directory from [`tempdir`].
 pub fn runtime_root(tmp: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;

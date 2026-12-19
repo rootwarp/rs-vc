@@ -52,7 +52,8 @@
 //!   `topic_msg_*`, `p2p_peers`, `p2p_goodbye_received_total`, and the rest.
 //!
 //! On SIGTERM the swarm sends Goodbye 1 (client shutdown) to every peer and gives the Goodbyes
-//! [`GOODBYE_FLUSH`], the socket drains, and the process exits 0. A task that finds a fault of
+//! [`GOODBYE_FLUSH`], the socket drains, and the process exits 0. The swarm's tasks may take what
+//! is left of `drain_timeout_ms` from the signal, 5 s at least. A task that finds a fault of
 //! the run stops the process the same way, with that fault's exit code.
 //!
 //! Exit codes, which `RestartPreventExitStatus=1 2 64` reads: 0 a clean stop; 1 a refused
@@ -107,7 +108,7 @@ use libp2p::{identify, PeerId, Swarm};
 use pb::gossip_service_client::GossipServiceClient;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use svc_runtime::{Config, Hooks, Services};
 use tokio::sync::{mpsc, watch};
 use tonic::transport::Channel;
@@ -388,7 +389,7 @@ pub fn main(build: Build) -> u8 {
     code
 }
 
-/// How long the swarm's tasks get to end after the runtime's drain.
+/// How long the swarm's tasks get to end after the runtime's drain, at least ([`tasks_limit`]).
 const TASKS_END: Duration = Duration::from_secs(5);
 
 /// [`run`] on a new multi-threaded runtime; the exit code.
@@ -449,6 +450,7 @@ pub async fn serve<E: EthSpec>(
     if let Err(e) = network.at(ipc::hello::system_ms()) {
         return Err(ServeError::Unavailable(format!("our fork digest: {e}")));
     }
+    let drain = config.drain_timeout;
     let link = Link::network(Arc::clone(&network), 1)
         .map_err(|e| ServeError::Failed(format!("the digest schedule: {e}")))?;
     let node = node_id(&key).ok_or_else(|| ServeError::Failed("not a secp256k1 key".into()))?;
@@ -660,6 +662,7 @@ pub async fn serve<E: EthSpec>(
     let services = Services::new().add_service(network.into_service());
     // The stop: SIGTERM, or the first fault of a task that must stop the process.
     let (failed_tx, mut failed) = tokio::sync::oneshot::channel::<ServeError>();
+    let (stopped_tx, mut stopped) = tokio::sync::oneshot::channel::<Instant>();
     let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(std::future::pending()));
     hooks.shutdown = Box::pin(async move {
         tokio::select! {
@@ -669,11 +672,18 @@ pub async fn serve<E: EthSpec>(
                 let _ = failed_tx.send(e);
             }
         }
+        let _ = stopped_tx.send(Instant::now());
         stop_tx.send_replace(true);
     });
     let result = svc_runtime::run_with(config, services, hooks).await;
     // The swarm says Goodbye, the feed and the streams end (the stop, or its sender gone),
     // within a limit. Tasks that do not end in time are 70, unless the run itself failed.
+    let since_the_stop = stopped.try_recv().ok().map(|at| at.elapsed());
+    let limit = tasks_limit(drain, since_the_stop);
+    tracing::info!(
+        limit_ms = limit.as_millis() as u64,
+        "waiting for the swarm's tasks"
+    );
     let ended = tasks_end(
         async {
             let _ = driving.await;
@@ -685,7 +695,7 @@ pub async fn serve<E: EthSpec>(
             let _ = watching_subs.await;
             let _ = handing_off.await;
         },
-        TASKS_END,
+        limit,
     )
     .await;
     refresh.abort();
@@ -709,6 +719,14 @@ async fn fail_on(
 /// A fork digest as 8 lowercase hex digits, as in a topic.
 fn hex4(digest: &[u8; 4]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How long the swarm's tasks may still take after the drain: what is left of the `drain`
+/// deadline, which counts from the stop, and [`TASKS_END`] at least. A busy machine can need more
+/// than that for the Goodbyes. `None`: the run ended without a stop.
+fn tasks_limit(drain: Duration, since_the_stop: Option<Duration>) -> Duration {
+    let left = since_the_stop.map_or(Duration::ZERO, |since| drain.saturating_sub(since));
+    left.max(TASKS_END)
 }
 
 /// Waits for `tasks` to end, `limit` at most.

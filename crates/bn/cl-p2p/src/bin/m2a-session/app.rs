@@ -689,12 +689,21 @@ mod tests {
         }
     }
 
-    /// The test's users: `m2a-session` (the default `run_as`) is UID and GID 1000, `test-user`
+    /// The UID of the test's `m2a-session`: 1000, but never the test's own. The test user owns the
+    /// config's directory, and a session that can write there is refused.
+    fn session_uid() -> u32 {
+        match euid() {
+            1000 => 1002,
+            _ => 1000,
+        }
+    }
+
+    /// The test's users: `m2a-session` (the default `run_as`) is [`session_uid`] and GID 1000, `test-user`
     /// the effective UID and GID (for a key file the test owns), and no other user exists.
     fn test_user_of(name: &str) -> Result<UserEntry, UserError> {
         match name {
             "m2a-session" => Ok(UserEntry {
-                uid: 1000,
+                uid: session_uid(),
                 gid: 1000,
             }),
             "test-user" => Ok(UserEntry {
@@ -716,14 +725,11 @@ mod tests {
     /// login user, so it keeps the real gid. Otherwise `run_as = "test-user"` fails the
     /// group check before a dial.
     fn ids(uid: u32) -> ProcessIds {
-        let gid = if uid == euid() && uid != 1000 {
-            egid()
-        } else {
-            match uid {
-                0 => 0,
-                1000 | 1001 => 1000,
-                _ => egid(),
-            }
+        let gid = match uid {
+            0 => 0,
+            _ if uid == euid() => egid(),
+            _ if uid == session_uid() || uid == 1001 => 1000,
+            _ => egid(),
         };
         ProcessIds {
             uids: ProcessUids::same(uid),
@@ -763,22 +769,22 @@ mod tests {
             ..test_env()
         };
         assert_eq!(
-            process_checks(&ids(1000), &macos()),
+            process_checks(&ids(session_uid()), &macos()),
             Err(PreflightError::NotLinux("macos".into()))
         );
         // Root is refused first, as before.
         assert_eq!(process_checks(&ids(0), &macos()), Err(PreflightError::Root));
-        assert_eq!(process_checks(&ids(1000), &test_env()), Ok(()));
+        assert_eq!(process_checks(&ids(session_uid()), &test_env()), Ok(()));
         let test_build = RunEnv {
             test_build: true,
             ..macos()
         };
-        assert_eq!(process_checks(&ids(1000), &test_build), Ok(()));
+        assert_eq!(process_checks(&ids(session_uid()), &test_build), Ok(()));
         // A config path that does not exist: if `run` read the config before the platform
         // check (or had no platform check), it would refuse the config, not the platform.
         let mut out = Vec::new();
         let missing = ["--config", "/nonexistent/m2a-session.toml", "--dial-only"];
-        let (code, logs) = logs_of(|| run(argv(&missing), ids(1000), &mut out, &macos()));
+        let (code, logs) = logs_of(|| run(argv(&missing), ids(session_uid()), &mut out, &macos()));
         assert_eq!(code, EXIT_REFUSED);
         assert!(out.is_empty());
         assert!(
@@ -820,14 +826,18 @@ mod tests {
 
     #[test]
     fn bad_arguments_config_and_preflight_are_refused() {
-        assert_eq!(run_quiet(&["--bogus"], 1000).0, EXIT_REFUSED);
+        assert_eq!(run_quiet(&["--bogus"], session_uid()).0, EXIT_REFUSED);
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.toml");
         let missing = ["--config", missing.to_str().unwrap()];
-        assert_eq!(run_quiet(&missing, 1000).0, EXIT_REFUSED, "no config");
+        assert_eq!(
+            run_quiet(&missing, session_uid()).0,
+            EXIT_REFUSED,
+            "no config"
+        );
         let (_dir, bad) = config("/ip4/127.0.0.1/tcp/9000", "");
         assert_eq!(
-            run_quiet(&["--config", &bad], 1000).0,
+            run_quiet(&["--config", &bad], session_uid()).0,
             EXIT_REFUSED,
             "no /p2p/"
         );
@@ -835,7 +845,7 @@ mod tests {
         assert_eq!(run_quiet(&["--config", &path], 0).0, EXIT_REFUSED, "root");
         let (_dir, path) = config(&closed_port_peer(), "node_key = \"/nonexistent/m2a-key\"");
         assert_eq!(
-            run_quiet(&["--config", &path], 1000).0,
+            run_quiet(&["--config", &path], session_uid()).0,
             EXIT_REFUSED,
             "no key file"
         );
@@ -844,7 +854,7 @@ mod tests {
         for url in ["https://127.0.0.1:5052", "http://192.0.2.10:5052"] {
             let (_dir, path) = config_with_api(&closed_port_peer(), url, "");
             assert_eq!(
-                run_quiet(&["--config", &path, "--gate-file", &gate], 1000).0,
+                run_quiet(&["--config", &path, "--gate-file", &gate], session_uid()).0,
                 EXIT_REFUSED,
                 "{url}"
             );
@@ -972,12 +982,12 @@ mod tests {
         let dial_only = ["--config", path.as_str(), "--dial-only"];
         let mut out = Vec::new();
         assert_eq!(
-            run(argv(&dial_only), ids(1000), &mut out, &env),
+            run(argv(&dial_only), ids(session_uid()), &mut out, &env),
             EXIT_REFUSED
         );
         assert!(out.is_empty());
         // The test build accepts the test user as the config's owner.
-        assert_eq!(run_quiet(&dial_only, 1000).0, EXIT_FAILED);
+        assert_eq!(run_quiet(&dial_only, session_uid()).0, EXIT_FAILED);
     }
 
     /// A process whose effective GID is not the session user's primary GID, or with groups
@@ -995,7 +1005,7 @@ mod tests {
             },
         ] {
             let process = ProcessIds {
-                uids: ProcessUids::same(1000),
+                uids: ProcessUids::same(session_uid()),
                 gids,
             };
             let mut out = Vec::new();
@@ -1003,7 +1013,7 @@ mod tests {
         }
         // Its own group, as a supplementary group too: it dials (and fails, nothing listens).
         let own = ProcessIds {
-            uids: ProcessUids::same(1000),
+            uids: ProcessUids::same(session_uid()),
             gids: ProcessGids {
                 groups: vec![1000],
                 ..ProcessGids::same(1000)
@@ -1053,7 +1063,7 @@ mod tests {
         }
         let (_dir, unknown) = config(&closed_port_peer(), "run_as = \"no-such-user\"");
         assert_eq!(
-            run_quiet(&["--config", &unknown, "--dial-only"], 1000),
+            run_quiet(&["--config", &unknown, "--dial-only"], session_uid()),
             (EXIT_REFUSED, String::new())
         );
     }
@@ -1063,7 +1073,7 @@ mod tests {
         // Loopback only, to a port nothing listens on: no network contact.
         let (dir, path) = config(&closed_port_peer(), "");
         let gate = gate_file(&dir, &passing_gate(&fixture_expected()));
-        let (code, out) = run_quiet(&["--config", &path, "--gate-file", &gate], 1000);
+        let (code, out) = run_quiet(&["--config", &path, "--gate-file", &gate], session_uid());
         assert_eq!(code, EXIT_FAILED);
         let lines: Vec<Value> = out
             .lines()
@@ -1082,7 +1092,7 @@ mod tests {
         assert_eq!(lines[1]["exit_code"], 1);
         assert_eq!(lines[1]["checks"]["blocks_by_range"]["pass"], false);
         let dial_only = ["--config", &path, "--dial-only"];
-        assert_eq!(run_quiet(&dial_only, 1000).0, EXIT_FAILED);
+        assert_eq!(run_quiet(&dial_only, session_uid()).0, EXIT_FAILED);
         let timeout = [
             "--config",
             &path,
@@ -1090,7 +1100,7 @@ mod tests {
             "0",
             "--dial-only",
         ];
-        assert_eq!(run_quiet(&timeout, 1000).0, EXIT_FAILED);
+        assert_eq!(run_quiet(&timeout, session_uid()).0, EXIT_FAILED);
     }
 
     #[test]
@@ -1118,7 +1128,7 @@ mod tests {
         let (_dir, ephemeral) = config(&closed_port_peer(), "");
         let print = ["--config", &ephemeral, "--print-peer-id"];
         assert_eq!(
-            run_quiet(&print, 1000),
+            run_quiet(&print, session_uid()),
             (EXIT_REFUSED, String::new()),
             "ephemeral"
         );
@@ -1162,7 +1172,10 @@ mod tests {
         };
         let mut out = Vec::new();
         let args = ["--config", &path, "--gate-file", &gate];
-        assert_eq!(run(argv(&args), ids(1000), &mut out, &env), EXIT_FAILED);
+        assert_eq!(
+            run(argv(&args), ids(session_uid()), &mut out, &env),
+            EXIT_FAILED
+        );
         let out = String::from_utf8(out).unwrap();
         let lines: Vec<Value> = out
             .lines()
@@ -1193,7 +1206,7 @@ mod tests {
         let mut out = Vec::new();
         let dial_only = ["--config", &path, "--dial-only"];
         assert_eq!(
-            run(argv(&dial_only), ids(1000), &mut out, &env),
+            run(argv(&dial_only), ids(session_uid()), &mut out, &env),
             EXIT_FAILED
         );
         assert!(out.is_empty());
@@ -1551,7 +1564,7 @@ mod tests {
                 let _dir = dir;
                 let mut out = Vec::new();
                 let args = ["--config", &path, "--gate-file", &gate];
-                let code = run(argv(&args), ids(1000), &mut out, &env);
+                let code = run(argv(&args), ids(session_uid()), &mut out, &env);
                 (code, String::from_utf8(out).unwrap())
             })
             .join()
@@ -2268,7 +2281,7 @@ mod tests {
                 let mut out = Vec::new();
                 let mut all = vec!["--config".to_owned(), config];
                 all.extend(args);
-                let code = run(all.into_iter(), ids(1000), &mut out, &env);
+                let code = run(all.into_iter(), ids(session_uid()), &mut out, &env);
                 (code, String::from_utf8(out).unwrap())
             })
             .join()
@@ -2383,7 +2396,12 @@ mod tests {
         let code = tokio::task::spawn_blocking(move || {
             std::thread::spawn(move || {
                 let args = ["--config", path.as_str(), "--gate-file", gate.as_str()];
-                run(argv(&args), ids(1000), &mut Vec::new(), &test_env())
+                run(
+                    argv(&args),
+                    ids(session_uid()),
+                    &mut Vec::new(),
+                    &test_env(),
+                )
             })
             .join()
             .unwrap()
@@ -2402,7 +2420,7 @@ mod tests {
         let code = tokio::task::spawn_blocking(move || {
             std::thread::spawn(move || {
                 let args = ["--config", path.as_str(), "--gate-file", gate.as_str()];
-                run(argv(&args), ids(1000), &mut Vec::new(), &env)
+                run(argv(&args), ids(session_uid()), &mut Vec::new(), &env)
             })
             .join()
             .unwrap()
@@ -2797,10 +2815,10 @@ mod tests {
             assert!(v["detail"].is_string(), "{name}: {v}");
         }
         let detail = |name: &str| line["checks"][name]["detail"].as_str().unwrap().to_owned();
-        assert!(detail("own_os_user").contains("1000"));
+        assert!(detail("own_os_user").contains(&session_uid().to_string()));
         assert!(detail("own_os_user").contains("\"m2a-session\""));
         assert_eq!(line["os_user"], "m2a-session");
-        assert_eq!(line["euid"], 1000);
+        assert_eq!(line["euid"], session_uid());
         assert_eq!(line["test_build"], false);
         assert!(detail("production_build").contains("m2a-session"));
         assert_eq!(line["build_commit"], crate::build_info::FIXTURE_COMMIT);
@@ -2840,7 +2858,10 @@ mod tests {
             std::thread::spawn(move || {
                 let mut out = Vec::new();
                 let args = ["--config", path.as_str(), "--gate-file", gate.as_str()];
-                (run(argv(&args), ids(1000), &mut out, &test_env()), out)
+                (
+                    run(argv(&args), ids(session_uid()), &mut out, &test_env()),
+                    out,
+                )
             })
             .join()
             .unwrap()

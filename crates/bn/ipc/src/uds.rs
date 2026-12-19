@@ -9,8 +9,9 @@
 //! ([`crate::acl`]).
 //!
 //! ## [`bind`]
-//! Nothing that is found wrong is repaired, replaced or removed (the one exception is a stale
-//! socket of the service user, step 5); startup fails instead, naming what was found.
+//! Nothing that is found wrong is repaired, replaced or removed; startup fails instead, naming
+//! what was found. The two exceptions are what a killed start of the service user leaves: its
+//! stale socket (step 5) and its private bind directory (step 6).
 //!
 //! 1. The advertised socket path `<root>/<svc>/<svc>.sock` must fit a Unix socket address
 //!    (`sun_path`: 104 bytes on macOS, 108 on Linux). Clients connect to that path, so a longer
@@ -47,14 +48,16 @@
 //!    owned by the service user that refuses a `connect()` probe is stale and unlinked. A live
 //!    socket fails with `AddrInUse`; a symlink, file, directory, or a socket of another user is
 //!    left in place and fails startup.
-//! 6. The socket is bound in a fresh private directory inside the service directory
-//!    (`.<svc>.bind.<random>`, mode `0700`, this process's user), where nobody else can
-//!    connect to it. Its owner, group and mode (`0660`) are set explicitly and checked there,
-//!    whatever the umask gave it, and only then is it linked to `<svc>.sock` (`linkat`, which
-//!    never replaces a name) and the private directory removed. So the advertised path never
-//!    names a socket that is not finished. A private directory a killed start left behind is
-//!    never looked at. The service directory is writable only by the service user, so nobody
-//!    else can swap the socket afterwards.
+//! 6. The socket is bound in a fresh private directory inside the service directory (`.b<digit>`,
+//!    mode `0700`, this process's user), where nobody else can connect to it. Its path there is
+//!    shorter than the advertised one, so it fits a Unix socket address too. Its owner, group and
+//!    mode (`0660`) are set explicitly and checked there, whatever the umask gave it, and only then
+//!    is it linked to `<svc>.sock` (`linkat`, which never replaces a name) and the private
+//!    directory removed. So the advertised path never names a socket that is not finished. A
+//!    private directory that a killed start of this user left behind is removed first: the instance
+//!    lock says that no other start uses it. Anything else in its place stays, and the next digit
+//!    is used. The service directory is writable only by the service user, so nobody else can swap
+//!    the socket afterwards.
 //!
 //! The returned [`SocketGuard`] unlinks the socket when dropped, but only while the path still
 //! names the socket this process bound (same device and inode).
@@ -983,8 +986,10 @@ pub fn bind(dir: &SocketDir, owner: Ownership) -> Result<BoundSocket, BindError>
         unlinked: false,
         _lock: lock_fd,
     };
-    check_socket(&guard.dir_fd, &guard.name, &guard.path, &guard.bound, owner)?;
+    // Before the guard on every path, because the guard holds the instance lock: without it,
+    // another start can have a private directory of the same name.
     drop(private);
+    check_socket(&guard.dir_fd, &guard.name, &guard.path, &guard.bound, owner)?;
     Ok(BoundSocket { listener, guard })
 }
 
@@ -992,11 +997,15 @@ pub fn bind(dir: &SocketDir, owner: Ownership) -> Result<BoundSocket, BindError>
 /// path, which has to fit a `sun_path`.
 const BOUND_NAME: &str = "s";
 
+/// The [`PrivateDir`]'s name, before its digit. With [`BOUND_NAME`] it makes a path shorter than
+/// the shortest advertised one (`x.sock`).
+const PRIVATE_NAME: &str = ".b";
+
 /// A directory only this process's user can enter (`0700`), made in the service directory
 /// for one bind and removed, with the socket's name in it, when dropped. A socket bound there
 /// can be connected to by nobody else until it is linked to the advertised path, so it never
-/// sits at that path with the mode the umask gave it. A directory a killed start left behind is
-/// never looked at, so it blocks nothing.
+/// sits at that path with the mode the umask gave it. The caller holds the instance lock, so a
+/// directory of that name is a leftover of a killed start.
 struct PrivateDir {
     parent: OwnedFd,
     name: String,
@@ -1008,15 +1017,15 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 
 impl PrivateDir {
     fn create(parent: &OwnedFd, dir: &SocketDir) -> Result<Self, BindError> {
-        const ATTEMPTS: usize = 8;
         let parent = parent.try_clone().map_err(|source| BindError::Io {
             op: "dup",
             path: dir.dir(),
             source,
         })?;
-        for _ in 0..ATTEMPTS {
-            let name = format!(".{}.bind.{:016x}", dir.service(), random_suffix());
+        for digit in 0..10 {
+            let name = format!("{PRIVATE_NAME}{digit}");
             let path = dir.dir().join(&name);
+            Self::clear(&parent, &name, &path);
             match rustix::fs::mkdirat(&parent, name.as_str(), mode(PRIVATE_DIR_MODE)) {
                 Ok(()) => {}
                 Err(Errno::EXIST) => continue,
@@ -1048,6 +1057,28 @@ impl PrivateDir {
             return Ok(private);
         }
         Err(io_err("mkdir", &dir.dir())(Errno::EXIST))
+    }
+
+    /// Removes the private directory `name` of a killed start of this user, with the socket in
+    /// it. Anything else there stays.
+    fn clear(parent: &OwnedFd, name: &str, path: &Path) {
+        let ours =
+            |m: Meta| m.file_type == FileType::Directory && m.uid == peercred::effective_uid();
+        if !lstat_at(parent, name, path).is_ok_and(|found| found.is_some_and(ours)) {
+            return;
+        }
+        let cleared = open_dir(parent, Path::new(name), path).and_then(|fd| {
+            let _ = rustix::fs::unlinkat(&fd, BOUND_NAME, AtFlags::empty());
+            rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(io_err("rmdir", path))
+        });
+        match cleared {
+            Ok(()) => {
+                tracing::info!(dir = %path.display(), "removed the private bind directory of a killed start")
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot remove the private bind directory of a killed start")
+            }
+        }
     }
 }
 
@@ -1527,6 +1558,83 @@ mod tests {
         assert_eq!(entries(&dir), ["svc.lock", "svc.sock"]);
         drop(StdUnixStream::connect(dir.socket_path()).unwrap());
         drop(bound);
+    }
+
+    /// Binds `dir` and drops the socket again: where the private directory was.
+    fn private_dir_of_a_bind(dir: &SocketDir) -> PathBuf {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let record = std::rc::Rc::clone(&seen);
+        AFTER_BIND.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |bound_at: &Path| {
+                let private = std::fs::canonicalize(bound_at.parent().unwrap()).unwrap();
+                *record.borrow_mut() = Some(private);
+            }));
+        });
+        let bound = bind(dir, Ownership::current());
+        AFTER_BIND.with(|hook| hook.borrow_mut().take());
+        drop(bound.unwrap());
+        let private = seen.borrow_mut().take();
+        private.expect("bind(2) ran")
+    }
+
+    /// Off Linux, `bind(2)` takes the private path. It must fit a `sun_path` wherever the
+    /// advertised path does.
+    #[test]
+    fn the_longest_advertised_path_binds() {
+        let tmp = tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        // The shortest service name: the private path has the least room beside it.
+        let under = |pad: usize| SocketDir::under(root.join("p".repeat(pad)), "s").unwrap();
+        let fits = |dir: &SocketDir| check_socket_path(&dir.socket_path()).is_ok();
+        let longest = (1..200).take_while(|pad| fits(&under(*pad))).last();
+        let dir = under(longest.expect("a short temp dir"));
+        std::fs::create_dir(dir.root()).unwrap();
+        let bound = bind(&dir, Ownership::current());
+        assert!(bound.is_ok(), "{:?}", bound.err());
+        drop(StdUnixStream::connect(dir.socket_path()).unwrap());
+        drop(bound);
+    }
+
+    /// A start killed during its bind leaves its private directory, with the socket in it. The
+    /// next start removes them.
+    #[test]
+    fn the_private_directory_of_a_killed_start_is_removed() {
+        let tmp = tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = SocketDir::under(&root, "svc").unwrap();
+        let private = private_dir_of_a_bind(&dir);
+        std::fs::create_dir(&private).unwrap();
+        drop(StdUnixListener::bind(private.join(BOUND_NAME)).unwrap());
+        let bound = bind(&dir, Ownership::current()).unwrap();
+        assert_eq!(entries(&dir), ["svc.lock", "svc.sock"]);
+        drop(bound);
+    }
+
+    /// What is in the way of a private directory and is not a leftover of ours stays as it is,
+    /// and the bind uses another name.
+    #[test]
+    fn a_name_that_is_not_a_leftover_of_ours_stays_and_blocks_nothing() {
+        let tmp = tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = SocketDir::under(&root, "svc").unwrap();
+        let private = private_dir_of_a_bind(&dir);
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(BOUND_NAME), "kept").unwrap();
+
+        std::os::unix::fs::symlink(&elsewhere, &private).unwrap();
+        let bound = bind(&dir, Ownership::current());
+        assert!(bound.is_ok(), "{:?}", bound.err());
+        drop(bound);
+        assert!(private.is_symlink());
+        assert!(elsewhere.join(BOUND_NAME).exists());
+
+        std::fs::remove_file(&private).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("other"), "kept").unwrap();
+        let bound = bind(&dir, Ownership::current());
+        assert!(bound.is_ok(), "{:?}", bound.err());
+        assert!(private.join("other").exists());
     }
 
     /// A bind as our own user and group changes no owner: the new directory, lock and socket

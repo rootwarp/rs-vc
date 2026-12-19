@@ -440,6 +440,16 @@ impl From<StartError> for CallError {
 struct Slot {
     generation: u64,
     sender: SendRequest<Full<Bytes>>,
+    /// The methods the EL listed in the last capability exchange on this connection.
+    listed: Arc<[String]>,
+}
+
+impl Slot {
+    /// Whether the EL takes `method` on this connection. The EL never lists the exchange itself
+    /// (`common.md`), so it is not gated.
+    fn takes(&self, method: &str) -> bool {
+        method == EXCHANGE_CAPABILITIES || self.listed.iter().any(|listed| listed == method)
+    }
 }
 
 struct Inner {
@@ -458,10 +468,10 @@ struct Inner {
     /// ([`Session::reach`]).
     reach: Mutex<Reach>,
     slot: Mutex<Option<Slot>>,
-    /// The methods the EL listed in the capability exchange of the installed connection.
-    listed: Mutex<Arc<[String]>>,
     #[cfg(test)]
     install_gate: Mutex<Option<tests::InstallGate>>,
+    #[cfg(test)]
+    take_gate: Mutex<Option<tests::ReadyGate>>,
     #[cfg(test)]
     ready_gate: Mutex<Option<tests::ReadyGate>>,
     #[cfg(test)]
@@ -556,9 +566,10 @@ impl Session {
                 // Not observable before the exchange below has answered.
                 reach: Mutex::new(Reach::Answered(Instant::now())),
                 slot: Mutex::new(None),
-                listed: Mutex::new(Arc::from([])),
                 #[cfg(test)]
                 install_gate: Mutex::new(None),
+                #[cfg(test)]
+                take_gate: Mutex::new(None),
                 #[cfg(test)]
                 ready_gate: Mutex::new(None),
                 #[cfg(test)]
@@ -600,27 +611,22 @@ impl Session {
         timeout: Duration,
         claim: impl FnOnce() -> F,
     ) -> Result<Value, CallError> {
-        // The EL never lists the exchange itself (`common.md`), so it is not gated.
-        if method != EXCHANGE_CAPABILITIES
-            && !lock(&self.inner.listed)
-                .iter()
-                .any(|listed| listed == method)
-        {
-            return Err(CallError::MissingCaps(format!("missing {method}")));
-        }
+        #[cfg(test)]
+        tests::pass(&self.inner.take_gate).await;
         // `SendRequest` is not `Clone`. Take it for this call so a reconnect can install a
         // new one without sharing the old connection. The old sender stays alive until the
         // body has been read, which is what lets a late reply be discarded instead of applied.
-        let (generation, mut sender) = self.take_sender()?;
+        let mut slot = self.take_slot(method)?;
+        let generation = slot.generation;
         let ready = tokio::time::timeout_at(send_by, async {
             #[cfg(test)]
             self.ready_gate().await;
-            sender.ready().await
+            slot.sender.ready().await
         })
         .await;
         if !matches!(ready, Ok(Ok(()))) {
             // Nothing was sent. A connection that cannot take a request in time is not reused.
-            drop(sender);
+            drop(slot);
             self.drop_if(generation);
             return Err(match ready {
                 Err(_) => CallError::Timeout,
@@ -628,29 +634,35 @@ impl Session {
             });
         }
         if !claim().await {
-            self.restore(generation, sender);
+            self.restore(slot);
             return Err(CallError::Timeout);
         }
         // The EL's wait starts here, so it also covers building the JWT and the JSON body.
         let result =
-            tokio::time::timeout(timeout, self.round_trip(&mut sender, method, params)).await;
+            tokio::time::timeout(timeout, self.round_trip(&mut slot.sender, method, params)).await;
         if self.generation() != generation {
             self.inner.late_dropped.fetch_add(1, Ordering::Relaxed);
             return Err(CallError::StaleConnection);
         }
         match result {
             Err(_) => {
-                drop(sender);
+                drop(slot);
                 self.drop_if(generation);
                 Err(CallError::Timeout)
             }
             Ok(Err(CallError::Transport)) => {
-                drop(sender);
+                drop(slot);
                 self.drop_if(generation);
                 Err(CallError::Transport)
             }
             Ok(other) => {
-                self.restore(generation, sender);
+                if method == EXCHANGE_CAPABILITIES {
+                    // A malformed answer lists nothing: the methods stay as they were.
+                    if let Some(listed) = other.as_ref().ok().and_then(method_list) {
+                        slot.listed = listed;
+                    }
+                }
+                self.restore(slot);
                 if other.is_ok() {
                     #[cfg(test)]
                     tests::pass(&self.inner.answer_gate).await;
@@ -794,29 +806,38 @@ impl Session {
         if self.generation() != generation {
             return false;
         }
-        *lock(&self.inner.listed) = listed;
-        *slot = Some(Slot { generation, sender });
+        *slot = Some(Slot {
+            generation,
+            sender,
+            listed,
+        });
         true
     }
 
-    fn take_sender(&self) -> Result<(u64, SendRequest<Full<Bytes>>), CallError> {
+    /// Takes the connection for a call of `method`. The list is the one of the connection that is
+    /// taken: a reconnect cannot come between the check and the call. A refusal leaves the
+    /// connection in place.
+    fn take_slot(&self, method: &str) -> Result<Slot, CallError> {
         let mut guard = lock(&self.inner.slot);
         let Some(slot) = guard.take() else {
             return Err(CallError::NotConnected);
         };
-        let generation = self.generation();
-        if slot.generation != generation {
+        if slot.generation != self.generation() {
             // Never put a stale connection back: leaving the slot empty makes the next call
             // reconnect.
             return Err(CallError::StaleConnection);
         }
-        Ok((generation, slot.sender))
+        if !slot.takes(method) {
+            *guard = Some(slot);
+            return Err(CallError::MissingCaps(format!("missing {method}")));
+        }
+        Ok(slot)
     }
 
-    fn restore(&self, generation: u64, sender: SendRequest<Full<Bytes>>) {
+    fn restore(&self, slot: Slot) {
         let mut guard = lock(&self.inner.slot);
-        if guard.is_none() && self.generation() == generation {
-            *guard = Some(Slot { generation, sender });
+        if guard.is_none() && self.generation() == slot.generation {
+            *guard = Some(slot);
         }
     }
 
@@ -883,16 +904,7 @@ impl Session {
             CallError::BodyTooLarge { .. } | CallError::Timeout => StartError::BadResponse,
             _ => StartError::Transport,
         })?;
-        let methods = result
-            .as_array()
-            .ok_or(StartError::BadResponse)?
-            .iter()
-            .map(|item| {
-                item.as_str()
-                    .map(str::to_owned)
-                    .ok_or(StartError::BadResponse)
-            })
-            .collect::<Result<Arc<[String]>, _>>()?;
+        let methods = method_list(&result).ok_or(StartError::BadResponse)?;
         capabilities::check(methods.iter().map(String::as_str)).map_err(StartError::MissingCaps)?;
         Ok((sender, methods))
     }
@@ -978,6 +990,16 @@ pub fn health_status(el_offline: bool) -> StatusCode {
     } else {
         StatusCode::OK
     }
+}
+
+/// The method names of an `engine_exchangeCapabilities` result. `None` unless it is an array of
+/// strings.
+fn method_list(result: &Value) -> Option<Arc<[String]>> {
+    result
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn content_length(headers: &http::HeaderMap) -> Option<usize> {
@@ -1266,6 +1288,38 @@ mod tests {
         }
     }
 
+    /// A reconnect replaces the connection right before a call takes it, and the EL no longer
+    /// lists the method. The list comes with the connection, so the call is refused unsent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_is_checked_against_the_list_of_the_connection_it_takes() {
+        const METHOD: &str = "engine_getPayloadV6";
+        let secret = test_secret([0x46; 32]);
+        let mut listed = required_methods();
+        listed.push(METHOD.into());
+        let mock = MockEl::start(secret.expose_secret(), listed).await;
+        let config = Config::new(EngineEndpoint::parse(&mock.url(), false).unwrap(), secret);
+        let session = Session::connect(config).await.unwrap();
+        let (reached, go) = hold(&session.inner.take_gate);
+        let call = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                let params = serde_json::json!(["0x0102030405060708"]);
+                session.call(METHOD, &params, Duration::from_secs(2)).await
+            })
+        };
+        reached.notified().await;
+        mock.set_methods(&capabilities::REQUIRED);
+        session.reconnect().await.unwrap();
+        go.notify_one();
+        let answer = call.await.unwrap();
+        assert!(
+            matches!(answer, Err(CallError::MissingCaps(_))),
+            "{answer:?}"
+        );
+        assert!(mock.seen().iter().all(|seen| seen.method != METHOD));
+        assert!(session.is_connected(), "the refusal keeps the connection");
+    }
+
     /// Two reconnects race, 1,000 times: the installed connection is always the highest
     /// generation, and `is_connected` agrees with whether a call can take the connection.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1295,11 +1349,26 @@ mod tests {
                 .map(|slot| slot.generation);
             assert_eq!(installed, Some(highest), "round {round}");
             let connected = session.is_connected();
-            let taken = session.take_sender();
+            let taken = session.take_slot(capabilities::NEW_PAYLOAD_V5);
             assert_eq!(connected, taken.is_ok(), "round {round}");
-            let (generation, sender) = taken.unwrap();
-            assert_eq!(generation, highest, "round {round}");
-            session.restore(generation, sender);
+            let taken = taken.unwrap();
+            assert_eq!(taken.generation, highest, "round {round}");
+            session.restore(taken);
+        }
+    }
+
+    /// Only an array of strings is a method list. Anything else leaves the methods of a
+    /// connection as they were.
+    #[test]
+    fn a_method_list_is_an_array_of_strings() {
+        let list = method_list(&serde_json::json!(["a", "b"])).unwrap();
+        assert_eq!(*list, ["a", "b"]);
+        for malformed in [
+            serde_json::json!(null),
+            serde_json::json!("a"),
+            serde_json::json!(["a", 1]),
+        ] {
+            assert!(method_list(&malformed).is_none(), "{malformed}");
         }
     }
 

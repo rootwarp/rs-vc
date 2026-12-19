@@ -773,7 +773,7 @@ mod tests {
     async fn serves_http_and_grpc_and_polls_chain() {
         use std::os::unix::fs::PermissionsExt;
         // macOS `sun_path` is 104 bytes. The default temp directory is under
-        // `/var/folders`, and `<tmp>/run/cl-api/.cl-api.bind.<hex>/s` does not fit.
+        // `/var/folders`, which leaves little room for `<tmp>/run/cl-api/cl-api.sock`.
         // `socket_tempdir` keeps the path under the cargo target directory, and on
         // macOS the temp directory itself is the runtime root.
         let tmp = ipc::uds::socket_tempdir(".tmp");

@@ -208,9 +208,9 @@ fn gossip(devnet: &Devnet, chain: &Chain, tap: &CaptureTap, indices: &[u64]) {
 /// A socket root the bind accepts, or a column store's parent `serve` accepts: a fresh
 /// directory named without symlinks (macOS's `/var` is one), short enough for a socket path.
 ///
-/// macOS `sun_path` is 104 bytes. The default temp directory is under `/var/folders`, and
-/// `<tmp>/cl-chain/.cl-chain.bind.<hex>/s` does not fit. `socket_tempdir` keeps the path
-/// under the cargo target directory.
+/// macOS `sun_path` is 104 bytes. The default temp directory is under `/var/folders`, which
+/// leaves little room for a socket path. `socket_tempdir` keeps the path under the cargo target
+/// directory.
 fn socket_root() -> (tempfile::TempDir, PathBuf) {
     let dir = ipc::uds::socket_tempdir("sv-");
     let path = std::fs::canonicalize(dir.path()).unwrap();

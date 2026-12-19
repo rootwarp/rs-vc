@@ -21,6 +21,11 @@ peer's UID at the accept and caps its connections, so it has its own loop. It ca
 `run_server` instead: the same socket, `/metrics`, `READY=1`, `STOPPING=1` and drain, around the
 server it gives.
 
+Each connection closes in two steps (`ipc::linger`), in both loops: the server ends its side after
+the last frame, then waits up to 2 s for the client to close. A drain deadline that finds only such
+connections is a clean stop. Without the wait, a client that
+writes a WINDOW_UPDATE at that moment gets a broken pipe and loses the frames it has not read yet.
+
 ## Two registries on `/metrics`
 
 `Hooks::registry` has the prefix `ethswarm_` and holds the runtime's own metrics.

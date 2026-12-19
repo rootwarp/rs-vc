@@ -62,7 +62,7 @@ use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
-use tokio_stream::Stream;
+use tokio_stream::{Stream, StreamExt as _};
 use tonic::codegen::{http, Body, Service, StdError};
 use tonic::server::NamedService;
 use tonic::transport::server::UdsConnectInfo;
@@ -93,6 +93,7 @@ use crate::proto::verify::{
 use crate::wire::{by_deadline, to_status, wire_error, Deadline, SystemClock, WallClock};
 use ipc::fence::{check_request, FencedRequest, FencedResult};
 use ipc::hello::{stream_hello, Generation};
+use ipc::linger::{Linger, LINGER};
 
 /// Response frames buffered per stream before senders wait.
 const RESPONSE_BUFFER: usize = 64;
@@ -102,7 +103,8 @@ const RESPONSE_BUFFER: usize = 64;
 const CLOSE_SEND: Duration = Duration::from_secs(1);
 
 /// After the drain timeout, how long the connections get to go away once their streams are
-/// closed, before they are dropped.
+/// closed, before they are dropped. [`Limits::linger`] is added to it, so that a connection that
+/// waits for its client's close is not dropped first.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// Resource limits. All of them are configurable; [`Limits::default`] is a starting point.
@@ -132,6 +134,9 @@ pub struct Limits {
     pub restore_frame_timeout: Duration,
     pub http2_keepalive_interval: Duration,
     pub http2_keepalive_timeout: Duration,
+    /// After the last frame of a connection, the longest wait for the client's close
+    /// ([`ipc::linger`]).
+    pub linger: Duration,
 }
 
 impl Default for Limits {
@@ -146,6 +151,7 @@ impl Default for Limits {
             restore_frame_timeout: Duration::from_secs(30),
             http2_keepalive_interval: Duration::from_secs(10),
             http2_keepalive_timeout: Duration::from_secs(20),
+            linger: LINGER,
         }
     }
 }
@@ -460,12 +466,14 @@ async fn serve(
         shutdown.await;
         let _ = begun.send(());
     };
+    let linger = Linger::new(limits.linger);
+    let incoming = UnixListenerStream::new(listener).map(move |peer| peer.map(|p| linger.wrap(p)));
     let serving = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(limits.http2_keepalive_interval))
         .http2_keepalive_timeout(Some(limits.http2_keepalive_timeout))
         .max_concurrent_streams(limits.max_concurrent_streams_per_connection)
         .add_service(server.clone().into_service())
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown);
+        .serve_with_incoming_shutdown(incoming, shutdown);
     let drained = async move {
         match (drain, begun_rx.await) {
             (Some(drain), Ok(())) => tokio::time::sleep(drain).await,
@@ -486,8 +494,9 @@ async fn serve(
                 ?drain,
                 "connections still open after the drain timeout; closed their streams"
             );
-            timeout(CLOSE_GRACE, serving).await.unwrap_or_else(|_| {
-                tracing::warn!(grace = ?CLOSE_GRACE, "connections did not go away; dropping them");
+            let grace = limits.linger + CLOSE_GRACE;
+            timeout(grace, serving).await.unwrap_or_else(|_| {
+                tracing::warn!(?grace, "connections did not go away; dropping them");
                 Ok(())
             })
         }

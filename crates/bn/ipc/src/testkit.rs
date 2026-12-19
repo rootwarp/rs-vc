@@ -20,6 +20,7 @@
 pub mod devnet;
 pub mod fixture;
 pub mod probe;
+pub mod raw;
 pub mod suite;
 pub mod surface;
 

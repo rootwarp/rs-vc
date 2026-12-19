@@ -204,9 +204,9 @@ impl Hooks {
 
 /// The only handle that writes the column env. cl-chain owns it.
 ///
-/// [`ColumnWriter::open`] takes the writer guard first. `EAGAIN`/`EWOULDBLOCK` from that lock
-/// is retried for about a second ([`crate::WRITER_LOCK_ATTEMPTS`] attempts,
-/// [`crate::WRITER_LOCK_RETRY_INTERVAL`] apart). A lock still held after that budget, including
+/// [`ColumnWriter::open`] takes the writer guard first, then the data env. `EAGAIN`/`EWOULDBLOCK`
+/// from each of the two is retried for about a second ([`crate::WRITER_LOCK_ATTEMPTS`] attempts,
+/// [`crate::WRITER_LOCK_RETRY_INTERVAL`] apart), so a restart can block for about two. A lock still held after that budget, including
 /// a live writer in this process or another, fails with [`Error::WriterAlreadyOpen`].
 /// `MDBX_BUSY` is [`Error::EnvBusy`] at once and is not retried. The type is neither
 /// `Clone` nor constructible any other way, and readers ([`ColumnReader`]) have no write
@@ -240,10 +240,10 @@ impl ColumnWriter {
     /// Opens or creates the column env at `path` with default [`WriterOptions`] and creates
     /// every table on first open.
     ///
-    /// Blocking: an `EAGAIN` on the writer guard or the data env is retried for about a second
-    /// ([`WRITER_LOCK_ATTEMPTS`](crate::WRITER_LOCK_ATTEMPTS) tries,
-    /// [`WRITER_LOCK_RETRY_INTERVAL`](crate::WRITER_LOCK_RETRY_INTERVAL) apart), sleeping the
-    /// calling thread. Call it at startup, or from async code through
+    /// Blocking: an `EAGAIN` is retried for about a second on the writer guard, and then for about
+    /// a second more on the data env ([`WRITER_LOCK_ATTEMPTS`](crate::WRITER_LOCK_ATTEMPTS) tries
+    /// each, [`WRITER_LOCK_RETRY_INTERVAL`](crate::WRITER_LOCK_RETRY_INTERVAL) apart). So the
+    /// calling thread can sleep for about two seconds. Call it at startup, or from async code through
     /// `tokio::task::spawn_blocking`, never directly on a runtime worker.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with(path, WriterOptions::default())

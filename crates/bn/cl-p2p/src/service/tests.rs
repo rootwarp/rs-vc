@@ -693,3 +693,25 @@ async fn tasks_that_do_not_end_in_time_are_70() {
     assert_eq!(err.exit_code(), 70);
     assert!(tasks_end(async {}, Duration::from_secs(5)).await.is_ok());
 }
+
+/// The swarm's tasks get what the drain left of its deadline, which counts from the stop. A
+/// drain that used it up leaves them [`TASKS_END`], and so does a run that ended without a stop.
+#[test]
+fn the_swarms_tasks_get_the_rest_of_the_drain_deadline() {
+    let secs = Duration::from_secs;
+    let drain = secs(60);
+    for (since_the_stop, limit) in [
+        (Some(secs(0)), drain),
+        (Some(secs(42)), secs(18)),
+        (Some(drain - TASKS_END), TASKS_END),
+        (Some(drain - secs(1)), TASKS_END),
+        (Some(drain + secs(1)), TASKS_END),
+        (None, TASKS_END),
+    ] {
+        assert_eq!(
+            tasks_limit(drain, since_the_stop),
+            limit,
+            "{since_the_stop:?}"
+        );
+    }
+}

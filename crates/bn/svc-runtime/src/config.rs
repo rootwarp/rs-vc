@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ipc::acl::{AclError, AclTables, MethodAcl};
+use ipc::linger::LINGER;
 use ipc::uds::{BindError, Ownership, SocketDir};
 use network_config::network_dir::{NetworkDir, NetworkDirError};
 use network_config::{ChainConfig, Genesis, Network};
@@ -203,6 +204,9 @@ pub struct Config {
     /// Bounds on `/metrics` connections.
     pub metrics_limits: MetricsLimits,
     pub drain_timeout: Duration,
+    /// How long a connection waits for its client's close ([`ipc::linger`]): [`LINGER`], and
+    /// not a key of the file.
+    pub linger: Duration,
     pub log_level: LevelFilter,
     pub socket: SocketDir,
     /// The socket's owner (this process's user) and group (its allowed callers).
@@ -351,6 +355,7 @@ impl Config {
             metrics_port: file.metrics_port,
             metrics_limits,
             drain_timeout,
+            linger: LINGER,
             log_level,
             socket,
             ownership: Ownership {
@@ -361,6 +366,14 @@ impl Config {
             callers: tables.callers,
             section,
         })
+    }
+
+    /// The same config with `linger` as the wait for a client's close (tests that must not race
+    /// [`LINGER`]).
+    #[must_use]
+    pub fn with_linger(mut self, linger: Duration) -> Self {
+        self.linger = linger;
+        self
     }
 
     /// The same config serving metrics on a port the OS picks (tests run many services).

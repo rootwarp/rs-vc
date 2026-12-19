@@ -6,7 +6,7 @@ mod common;
 use cl_engine::capabilities::{FORKCHOICE_UPDATED_V4, NEW_PAYLOAD_V5};
 use cl_engine::client::{Config, EngineEndpoint};
 use cl_engine::queue::{Queue, GATE_REPLY_TIMEOUT};
-use cl_engine::server::{serve, EngineServer, Limits};
+use cl_engine::server::{serve_counted, EngineServer, Limits};
 use common::{required_methods, test_secret, MockEl};
 use ethswarm_proto::engine as pb;
 use ethswarm_proto::engine::engine_service_client::EngineServiceClient;
@@ -15,6 +15,8 @@ use hyper_util::rt::TokioIo;
 use ipc::acl::{AclTables, MethodAcl};
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
+use ipc::linger::Linger;
+use ipc::testkit::raw::RawPeer;
 use pb::forkchoice_updated_gated_request_body::Step as GatedStep;
 use pb::forkchoice_updated_gated_response::Frame as GatedFrame;
 use pb::forkchoice_updated_gated_response_body::Step as GatedReply;
@@ -22,6 +24,7 @@ use prost::Message as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use svc_runtime::telemetry::RuntimeMetrics;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -32,6 +35,7 @@ use tonic::{Code, Status};
 
 const SECRET: [u8; 32] = [0x22; 32];
 const NEW_PAYLOAD: &str = "/ethswarm.engine.v1.EngineService/NewPayload";
+const EXCHANGE: &str = "/ethswarm.engine.v1.EngineService/ExchangeCapabilities";
 /// The session [`start`] opens, in which the requests of these tests count their `seq`.
 const SESSION: u64 = 0x5e55;
 
@@ -59,10 +63,14 @@ struct Running {
     /// The task that runs `serve`.
     serving: JoinHandle<Result<(), tonic::transport::Error>>,
     _dir: tempfile::TempDir,
-    _stop: oneshot::Sender<()>,
+    stop: oneshot::Sender<()>,
 }
 
 async fn start(acl: Arc<MethodAcl>, limits: Limits) -> Running {
+    start_lingering(acl, limits, Linger::default()).await
+}
+
+async fn start_lingering(acl: Arc<MethodAcl>, limits: Limits, linger: Linger) -> Running {
     let secret = test_secret(SECRET);
     let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
     let config = Config::new(EngineEndpoint::parse(&mock.url(), false).unwrap(), secret);
@@ -73,16 +81,20 @@ async fn start(acl: Arc<MethodAcl>, limits: Limits) -> Running {
     let path = dir.path().join("engine.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let (stop, stopped) = oneshot::channel();
-    let serving = tokio::spawn(serve(listener, server, limits, async {
-        let _ = stopped.await;
-    }));
+    let serving = tokio::spawn(async move {
+        let metrics = RuntimeMetrics::default();
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        serve_counted(listener, server, limits, &metrics, linger, stopped).await
+    });
     Running {
         mock,
         path,
         queue,
         serving,
         _dir: dir,
-        _stop: stop,
+        stop,
     }
 }
 
@@ -504,6 +516,50 @@ async fn a_payload_id_from_the_el_that_is_not_8_bytes_is_an_error() {
     assert_eq!(good.payload_id, [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
+/// An EL that changed its methods without a reconnect: the caller's own exchange replaces the
+/// list that each call is checked against, in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_exchange_renews_the_methods_calls_are_checked_against() {
+    let running = start(
+        acl(me(), &[NEW_PAYLOAD, GET_PAYLOAD, EXCHANGE]),
+        Limits::default(),
+    )
+    .await;
+    let mut client = EngineServiceClient::new(channel(&running.path).await);
+    let get_payload = |seq| pb::GetPayloadRequest {
+        session: SESSION,
+        seq,
+        version: pb::EngineMethodVersion::GloasAmsterdam as i32,
+        payload_id: vec![1; 8],
+        timeout_ms: 0,
+    };
+    let exchange = pb::ExchangeCapabilitiesRequest::default;
+    let refused = client.get_payload(get_payload(1)).await.unwrap();
+    assert!(refused.into_inner().error.is_some(), "not listed yet");
+
+    let with = [NEW_PAYLOAD_V5, FORKCHOICE_UPDATED_V4, "engine_getPayloadV6"];
+    running.mock.set_methods(&with);
+    let renewed = client.exchange_capabilities(exchange()).await.unwrap();
+    assert_eq!(renewed.into_inner().methods, with);
+    let got = client.get_payload(get_payload(2)).await.unwrap();
+    assert_eq!(got.into_inner().error, None, "listed now");
+
+    // A required method is gone: the answer is an error, and the method is refused too.
+    running.mock.set_methods(&[FORKCHOICE_UPDATED_V4]);
+    let renewed = client.exchange_capabilities(exchange()).await.unwrap();
+    assert!(renewed.into_inner().error.is_some(), "a required one");
+    let refused = client.new_payload(new_payload(3, b"[{}]".to_vec())).await;
+    assert!(refused.unwrap().into_inner().error.is_some(), "not listed");
+    assert_eq!(
+        sent(&running.mock),
+        ["engine_getPayloadV6"],
+        "only the listed call went out"
+    );
+}
+
+/// The bytes of [`no_request_bytes`] before its first PING frame.
+const PREFACE_AND_SETTINGS: usize = 24 + 9;
+
 /// The HTTP/2 client preface and an empty SETTINGS frame, then PING frames forever: valid
 /// HTTP/2 that never makes a request.
 fn no_request_bytes() -> impl Iterator<Item = u8> {
@@ -513,11 +569,45 @@ fn no_request_bytes() -> impl Iterator<Item = u8> {
     start.into_iter().chain(ping.into_iter().cycle())
 }
 
+/// A server that stops waits for its client's close, so that the client can write until it has
+/// read the last frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_can_write_until_it_has_read_the_last_frame() {
+    let step = Duration::from_secs(60);
+    // Far past the test: only the client's close can end the stop.
+    let linger = Linger::new(step * 10);
+    let acl = acl(me(), &[NEW_PAYLOAD]);
+    let mut running = start_lingering(acl, Limits::default(), linger).await;
+    let mut peer = RawPeer::connect(&running.path).await;
+    running.stop.send(()).unwrap();
+    tokio::time::timeout(step, peer.read_to_the_end())
+        .await
+        .expect("the server closes its side");
+    for n in 0..100 {
+        let sent = peer.window_update().await;
+        assert!(sent.is_ok(), "write {n} after the last frame: {sent:?}");
+        tokio::task::yield_now().await;
+    }
+    assert!(!running.serving.is_finished(), "the server left first");
+    drop(peer);
+    let served = tokio::time::timeout(step, &mut running.serving).await;
+    assert!(matches!(served, Ok(Ok(Ok(())))), "{served:?}");
+}
+
 /// A permitted peer that sends one byte at a time, each well inside the idle timeout, but never
 /// a request, holds a connection slot only until the first-request deadline; then the slot is
-/// free for cl-chain again.
+/// free for cl-chain again. One peer is still in its preface at the deadline. The other sent its
+/// preface and SETTINGS at once, so the deadline finds it in a PING frame that it has not ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_trickling_peer_without_a_request_is_closed_at_the_first_request_deadline() {
+    for at_once in [0, PREFACE_AND_SETTINGS] {
+        trickle_to_the_first_request_deadline(at_once).await;
+    }
+}
+
+/// A trickling peer whose first `at_once` bytes go in one write.
+async fn trickle_to_the_first_request_deadline(at_once: usize) {
+    const SETTINGS_ACK: [u8; 9] = [0, 0, 0, 0x4, 0x1, 0, 0, 0, 0];
     let limits = Limits {
         idle_timeout: Duration::from_millis(400),
         first_request_timeout: Duration::from_millis(800),
@@ -532,28 +622,30 @@ async fn a_trickling_peer_without_a_request_is_closed_at_the_first_request_deadl
     let trickle = tokio::spawn(async move {
         // The pace of the slow peer, not a wait for the server.
         let mut tick = tokio::time::interval(Duration::from_millis(50));
-        for byte in no_request_bytes() {
+        let mut bytes = no_request_bytes();
+        let start: Vec<u8> = bytes.by_ref().take(at_once).collect();
+        write.write_all(&start).await.unwrap();
+        for byte in bytes {
             tick.tick().await;
             if write.write_all(&[byte]).await.is_err() {
                 return;
             }
         }
     });
-    let mut buf = [0u8; 4096];
-    let closed = tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            match read.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            }
-        }
-    })
+    let mut answered = Vec::new();
+    let closed = tokio::time::timeout(
+        Duration::from_secs(4),
+        // A reset ends it too.
+        read.read_to_end(&mut answered),
+    )
     .await;
     trickle.abort();
     assert!(
         closed.is_ok(),
         "a trickling peer held its slot past the deadline"
     );
+    let acknowledged = answered.windows(9).any(|frame| frame == SETTINGS_ACK);
+    assert_eq!(acknowledged, at_once > 0, "past its SETTINGS: {answered:?}");
     let mut client = EngineServiceClient::new(channel(&running.path).await);
     let reply = client
         .new_payload(new_payload(1, b"[{}]".to_vec()))

@@ -7,7 +7,8 @@
 //! Every other method is checked per call: the caller picks the method version for the fork
 //! of its payload, and a method the EL did not list in the last exchange is refused before it
 //! is sent ([`crate::client::Session::call`]), so the gate follows the fork and the methods
-//! actually called rather than a fixed list.
+//! actually called rather than a fixed list. The last exchange is the one that installed the
+//! connection, or a later one that cl-chain asked for (`ExchangeCapabilities`).
 
 /// `engine_newPayloadV5` (Gloas / Amsterdam).
 pub const NEW_PAYLOAD_V5: &str = "engine_newPayloadV5";

@@ -5,8 +5,9 @@ mod common;
 
 use std::time::Duration;
 
-use cl_verify::server::ServeError;
+use cl_verify::server::{Limits, ServeError};
 use common::*;
+use ipc::testkit::raw::RawPeer;
 
 /// A server that flushes at shutdown only (saves are an hour apart), draining for `drain`.
 fn draining(snapshot: &std::path::Path, drain: Duration) -> Options {
@@ -94,4 +95,52 @@ async fn a_failed_shutdown_flush_is_returned() {
         Err(ServeError::Flush(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
         other => panic!("flush failure not returned: {other:?}"),
     }
+}
+
+/// A server whose connections wait `linger` for the client's close, draining for `drain`.
+async fn lingering(linger: Duration, drain: Duration) -> Harness {
+    start_with(Options {
+        limits: Limits {
+            linger,
+            ..Limits::default()
+        },
+        drain: Some(drain),
+        ..Options::default()
+    })
+    .await
+}
+
+/// As `svc_runtime::run_with`: a client can send a WINDOW_UPDATE while it still reads the last
+/// verdicts. A socket that is closed already fails that write, and the client loses them.
+#[tokio::test]
+async fn a_client_can_write_until_it_has_read_the_last_frame() {
+    // Far past the test: only the client's close can end the stop.
+    let far = Duration::from_secs(600);
+    let mut h = lingering(far, far).await;
+    let mut peer = RawPeer::connect(&h.socket).await;
+    h.begin_shutdown();
+    peer.read_to_the_end().await;
+    for n in 0..100 {
+        let sent = peer.window_update().await;
+        assert!(sent.is_ok(), "write {n} after the last frame: {sent:?}");
+        tokio::task::yield_now().await;
+    }
+    drop(peer);
+    h.served().await.expect("clean shutdown");
+}
+
+/// A client that has the last frame and does not close is left after the limit, which the grace
+/// after the drain covers: the stop is not cut first.
+#[tokio::test]
+async fn the_wait_for_a_client_is_not_cut_by_the_grace() {
+    let linger = Duration::from_secs(4);
+    let mut h = lingering(linger, Duration::from_millis(200)).await;
+    let mut peer = RawPeer::connect(&h.socket).await;
+    h.begin_shutdown();
+    peer.read_to_the_end().await;
+    let sent = std::time::Instant::now();
+    h.served().await.expect("clean shutdown");
+    // The wait began just before the end that the peer read.
+    assert!(sent.elapsed() > linger / 4 * 3, "{:?}", sent.elapsed());
+    drop(peer);
 }

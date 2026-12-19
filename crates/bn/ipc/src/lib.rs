@@ -16,6 +16,8 @@
 //! - [`deadline`]: the client's calls over a fenced stream. At a deadline or a reconnect every
 //!   outstanding call fails locally as IGNORE, and late results are dropped and counted.
 //! - [`link`]: one service's contract configuration and the guarded inbound stream.
+//! - [`linger`]: a server connection whose close waits for the client's, so that the client reads
+//!   the last frames.
 //! - [`peercred`]: the Unix-socket peer's UID, checked by both ends of every link.
 //! - [`uds`]: the service-owned socket directory (`/run/ethswarm/<svc>/`, 0750, socket 0660),
 //!   stale-socket cleanup that never follows a symlink or removes a live or foreign socket, and
@@ -33,6 +35,7 @@ pub mod error;
 pub mod fence;
 pub mod frame;
 pub mod hello;
+pub mod linger;
 pub mod link;
 pub mod peercred;
 pub mod stub;

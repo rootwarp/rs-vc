@@ -328,9 +328,10 @@ pub async fn serve(
             acl,
             metrics,
             stop,
+            linger,
         } = served;
         let server = EngineServer::new(link, acl, queue);
-        serve_counted(listener, server, limits, &metrics, stop).await
+        serve_counted(listener, server, limits, &metrics, linger, stop).await
     })
     .await?;
     Ok(())
