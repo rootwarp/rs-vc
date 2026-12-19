@@ -29,6 +29,7 @@
 //! must not be asked for columns. Peers MAY reject a count below `CUSTODY_REQUIREMENT`
 //! (`fulu/p2p-interface.md`), so the choice is made before the first public advertisement.
 
+use crate::engine::fcu::{custody_column_bits, CUSTODY_COLUMN_BYTES};
 use cl_chain_columns::{ColumnWriter, CustodyRecord};
 use consensus_types::das::{self, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::{ColumnIndex, Slot, U256};
@@ -330,6 +331,16 @@ impl<S, E> Custody<S, E> {
             .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS")
     }
 
+    /// The `custodyColumns` of a forkchoiceUpdated: the columns of the advertised count
+    /// (`gloas/fork-choice.md`, `notify_forkchoice_updated`). They differ from
+    /// [`Self::custody_columns`] while the count is withheld. The EL then samples no column.
+    #[must_use]
+    pub fn forkchoice_custody_bits(&self) -> [u8; CUSTODY_COLUMN_BYTES] {
+        let columns = das::custody_columns(self.node_id, self.advertised_cgc())
+            .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS");
+        custody_column_bits(&columns)
+    }
+
     /// Our MetaData v3 (`ReqRespService/GetMetadata`): the attestation subnets of the backbone,
     /// no sync subnets, and the advertised custody group count.
     #[must_use]
@@ -507,6 +518,27 @@ mod tests {
         assert_eq!(custody.metadata().seq_number, meta_seq);
         assert_eq!(custody.metadata().custody_group_count, 0);
         assert_eq!(custody.enr().enr.seq(), enr_seq);
+    }
+
+    /// The custody bits of a forkchoiceUpdated are the columns of the count that peers are told
+    /// (`gloas/fork-choice.md`, `notify_forkchoice_updated`): none while it is withheld, also
+    /// after a raise, and the custody columns otherwise.
+    #[test]
+    fn the_forkchoice_custody_bits_follow_the_advertised_count() {
+        for (advertise, want) in [(Advertise::Custody, [4, 8]), (Advertise::Withheld, [0, 0])] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut custody = open(&dir, advertise);
+            for (cgc, advertised) in [4, 8].into_iter().zip(want) {
+                custody.set_cgc(cgc, 200).unwrap();
+                let columns = das::custody_columns(NODE, advertised).unwrap();
+                assert_eq!(columns.len() as u64, advertised);
+                assert_eq!(
+                    custody.forkchoice_custody_bits(),
+                    custody_column_bits(&columns),
+                    "{advertise:?} at {cgc}"
+                );
+            }
+        }
     }
 
     /// Turning the switch on across a restart changes the MetaData: one seq bump.

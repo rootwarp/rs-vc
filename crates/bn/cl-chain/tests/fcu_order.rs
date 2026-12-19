@@ -1,16 +1,16 @@
 //! [`FcuSender`] against a mock `ethswarm.engine.v1` server on a Unix socket: latest wins after
-//! a stall, `seq` keeps increasing across a reconnect, the request carries the custody bits and
+//! a stall, a lost call is followed by a new session, the request carries the custody bits and
 //! no payload attributes, a halted sender sends nothing more, the caller takes each answer once,
 //! and a later answer does not replace an unread INVALID. Also the order of the waits on one call
 //! and the `[chain.engine]` config of its socket. These run on real time, except the test of a
-//! slow EL answer. It runs on paused time, held still ([`freeze`]). So only
-//! `tokio::time::advance` moves the clock. The tests of a real cl-engine and `testkit`'s mock EL
+//! slow EL answer and the tests of the retries. They run on paused time, held still ([`freeze`]).
+//! So only `tokio::time::advance` moves the clock. The tests of a real cl-engine and `testkit`'s mock EL
 //! run on paused time too. The mock server serves `ForkchoiceUpdatedGated` as cl-engine does: a
 //! "ready" prompt, then the answer. A call reaches its EL only on "go".
 
 use cl_chain::engine::client::{
     CallOrder, EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, BACKOFF_MAX, BACKOFF_MIN,
-    FCU_CALL_TIMEOUT, FORKCHOICE_UPDATED_TIMEOUT,
+    FCU_CALL_TIMEOUT, FORKCHOICE_UPDATED_TIMEOUT, MAX_UNREAD_INVALID, RETRY_GAP,
 };
 use cl_chain::engine::fcu::{custody_column_bits, ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::probe::service::CHAIN_METHODS;
@@ -23,7 +23,7 @@ use pb::engine_service_server::{EngineService, EngineServiceServer};
 use pb::forkchoice_updated_gated_request_body::Step as Word;
 use pb::forkchoice_updated_gated_response_body::Step as Prompt;
 use prometheus_client::registry::Registry;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,8 @@ const WAIT: Duration = Duration::from_secs(20);
 /// EL until then). The answer is VALID, or the status [`MockEngine::answer`] set for the head
 /// hash.
 /// On anything else it is answered `TIMEOUT` unsent, as cl-engine answers it.
+///
+/// [`MockEngine::script`] sets the fates of the next calls: such a call gets no prompt.
 #[derive(Clone)]
 struct MockEngine {
     seen: Arc<Mutex<Vec<pb::ForkchoiceUpdatedRequest>>>,
@@ -53,17 +55,33 @@ struct MockEngine {
     gate: Arc<Semaphore>,
     statuses: Arc<Mutex<HashMap<Vec<u8>, pb::PayloadStatusKind>>>,
     prompts: Arc<Semaphore>,
-    /// What `OpenSession` gives once `opens` gives it a permit (at once by default).
+    /// What `OpenSession` gives once `opens` gives it a permit (at once by default). The session
+    /// goes up by one for each `OpenSession`, except 0.
     session: Arc<Mutex<Result<u64, tonic::Code>>>,
     opens: Arc<Semaphore>,
     /// `OpenSession` calls that have come.
     opening: Arc<AtomicUsize>,
     /// Answers each gated call `STALE_SESSION`, without a prompt.
     stale: Arc<AtomicBool>,
-    /// Gated calls whose request has come, prompted or not.
-    requested: Arc<AtomicUsize>,
+    /// The gated calls whose request has come, prompted or not, in order.
+    requested: Arc<Mutex<Vec<pb::ForkchoiceUpdatedRequest>>>,
+    /// The fates of the next gated calls: one that is served normally has none.
+    fates: Arc<Mutex<VecDeque<Fate>>>,
     /// The word read on each prompt: "go" or "stop". `None` if the stream ended or broke first.
     words: Arc<Mutex<Vec<Option<bool>>>>,
+}
+
+/// How a gated call ends without a prompt.
+#[derive(Clone, Copy, Debug)]
+enum Fate {
+    /// cl-engine's answer is this `EngineError`.
+    Engine(pb::EngineErrorKind),
+    /// The call fails with this gRPC status.
+    Rpc(tonic::Code),
+    /// The stream ends without an answer.
+    Closed,
+    /// No answer, ever.
+    Stall,
 }
 
 impl MockEngine {
@@ -81,6 +99,7 @@ impl MockEngine {
             opening: Arc::default(),
             stale: Arc::default(),
             requested: Arc::default(),
+            fates: Arc::default(),
             words: Arc::default(),
         };
         (mock, rx)
@@ -133,6 +152,20 @@ impl MockEngine {
         self.statuses.lock().unwrap().insert(head.to_vec(), status);
     }
 
+    /// Gives the next gated calls these fates, one each.
+    fn script(&self, fates: impl IntoIterator<Item = Fate>) {
+        self.fates.lock().unwrap().extend(fates);
+    }
+
+    /// The session, the `seq` and the head of each gated call that has come, in order.
+    fn calls(&self) -> Vec<(u64, u64, Vec<u8>)> {
+        let requested = self.requested.lock().unwrap();
+        requested
+            .iter()
+            .map(|req| (req.session, req.seq, req.head_block_hash.clone()))
+            .collect()
+    }
+
     fn heads(&self) -> Vec<Vec<u8>> {
         let seen = self.seen.lock().unwrap();
         seen.iter().map(|req| req.head_block_hash.clone()).collect()
@@ -155,16 +188,19 @@ fn unsent(seq: u64, kind: pb::EngineErrorKind) -> pb::ForkchoiceUpdatedResponse 
 
 #[tonic::async_trait]
 impl EngineService for MockEngine {
-    /// The mock gives the same session each time, also after a restart: its calls keep counting.
     async fn open_session(
         &self,
         _: Request<pb::OpenSessionRequest>,
     ) -> Result<Response<pb::OpenSessionResponse>, Status> {
         self.opening.fetch_add(1, Ordering::SeqCst);
         self.opens.acquire().await.unwrap().forget();
-        match *self.session.lock().unwrap() {
-            Ok(session) => Ok(Response::new(pb::OpenSessionResponse { session })),
-            Err(code) => Err(Status::new(code, "mock")),
+        match &mut *self.session.lock().unwrap() {
+            Ok(next) => {
+                let session = *next;
+                *next += u64::from(session != 0);
+                Ok(Response::new(pb::OpenSessionResponse { session }))
+            }
+            Err(code) => Err(Status::new(*code, "mock")),
         }
     }
 
@@ -200,7 +236,11 @@ impl EngineService for MockEngine {
         let Some(Word::Request(req)) = step(inbound.body().await.ok().flatten()) else {
             return Err(Status::invalid_argument("no request"));
         };
-        self.requested.fetch_add(1, Ordering::SeqCst);
+        self.requested.lock().unwrap().push(req.clone());
+        let fate = self.fates.lock().unwrap().pop_front();
+        if let Some(Fate::Rpc(code)) = fate {
+            return Err(Status::new(code, "mock"));
+        }
         let (_, hello) = ipc::hello::stream_hello(&link.local()).unwrap();
         let (frames, rx) = mpsc::channel(4);
         frames
@@ -215,6 +255,20 @@ impl EngineService for MockEngine {
             let answer = unsent(req.seq, pb::EngineErrorKind::StaleSession);
             frames.try_send(body(Prompt::Response(answer))).unwrap();
             return Ok(Response::new(ReceiverStream::new(rx)));
+        }
+        match fate {
+            None => {}
+            Some(Fate::Stall) => {
+                tokio::spawn(async move { frames.closed().await });
+                return Ok(Response::new(ReceiverStream::new(rx)));
+            }
+            Some(Fate::Engine(kind)) => {
+                let answer = unsent(req.seq, kind);
+                frames.try_send(body(Prompt::Response(answer))).unwrap();
+                return Ok(Response::new(ReceiverStream::new(rx)));
+            }
+            // The stream ends here.
+            Some(Fate::Closed | Fate::Rpc(_)) => return Ok(Response::new(ReceiverStream::new(rx))),
         }
         let mock = self.clone();
         tokio::spawn(async move {
@@ -385,10 +439,10 @@ async fn latest_wins() {
     server.stop().await;
 }
 
-/// cl-engine goes away and comes back: the sender retries the latest arguments, connects again,
-/// and the calls on the new connection carry `seq` values above every earlier one.
+/// cl-engine goes away and comes back: the sender tries the latest arguments again on a new
+/// connection, in a new session. Its calls count from 1 there.
 #[tokio::test]
-async fn seq_increases_across_reconnect() {
+async fn a_reconnect_after_a_lost_call_counts_in_a_new_session() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("engine.sock");
     let (mock, mut arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
@@ -396,6 +450,7 @@ async fn seq_increases_across_reconnect() {
     let (sender, metrics, _registry) = sender(&path);
     sender.send(args(1));
     let first = next(&mut arrived).await;
+    assert_eq!((first.session, first.seq), (1, 1));
     answered(&sender, first.seq).await;
     server.stop().await;
     std::fs::remove_file(&path).unwrap();
@@ -409,14 +464,14 @@ async fn seq_increases_across_reconnect() {
     .await
     .expect("the sender sees cl-engine gone");
     let (mock, mut arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
+    *mock.session.lock().unwrap() = Ok(2);
     let server = Server::start(&path, mock);
     let second = next(&mut arrived).await;
     assert_eq!(second.head_block_hash, hash(2).to_vec());
-    assert!(second.seq > first.seq, "{} after {}", second.seq, first.seq);
-    answered(&sender, second.seq).await;
+    assert_eq!((second.session, second.seq), (2, 1));
     sender.send(args(3));
     let third = next(&mut arrived).await;
-    assert!(third.seq > second.seq, "{} after {}", third.seq, second.seq);
+    assert_eq!((third.session, third.seq), (2, 2));
     answered(&sender, third.seq).await;
     server.stop().await;
 }
@@ -501,7 +556,7 @@ async fn a_halt_while_the_prompt_is_pending_is_answered_stop() {
     let (sender, metrics, _registry) = sender(&path);
     sender.send(args(1));
     tokio::time::timeout(WAIT, async {
-        while mock.requested.load(Ordering::SeqCst) == 0 {
+        while mock.calls().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1280,7 +1335,7 @@ async fn a_halt_while_the_session_opens_sends_no_call() {
         .await
         .expect("the sender's task ends after the halt");
     assert_eq!(metrics.sent(), 0);
-    assert_eq!(mock.requested.load(Ordering::SeqCst), 0, "a call was sent");
+    assert_eq!(mock.calls(), [], "a call was sent");
     assert_eq!(sender.take_outcome(), None);
     server.stop().await;
 }
@@ -1350,4 +1405,362 @@ async fn a_second_stale_session_in_a_row_waits_for_the_backoff() {
         .expect("a third call after the backoff");
     assert_eq!(mock.opening.load(Ordering::SeqCst), 3, "one session a call");
     server.stop().await;
+}
+
+/// A sender to a mock on paused time, held still. The tests of the retries use it.
+struct Paused {
+    sender: FcuSender,
+    metrics: FcuMetrics,
+    mock: MockEngine,
+    _frozen: Frozen,
+    _server: Server,
+    _dir: tempfile::TempDir,
+}
+
+impl Paused {
+    fn start() -> Self {
+        let frozen = freeze();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.sock");
+        let (mock, _) = MockEngine::new(Semaphore::MAX_PERMITS);
+        let server = Server::start(&path, mock.clone());
+        let (sender, metrics, _) = sender(&path);
+        Self {
+            sender,
+            metrics,
+            mock,
+            _frozen: frozen,
+            _server: server,
+            _dir: dir,
+        }
+    }
+
+    /// The calls that failed so far, of every kind.
+    fn failed(&self) -> u64 {
+        [
+            FcuErrorKind::Connect,
+            FcuErrorKind::Rpc,
+            FcuErrorKind::Engine,
+        ]
+        .map(|kind| self.metrics.errors(kind))
+        .iter()
+        .sum()
+    }
+
+    /// Waits for `done`, while the clock stands still.
+    async fn reaches(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let reached = within_wall(until(|| done(self)), WALL_LIMIT).await;
+        let calls = self.mock.calls();
+        assert!(reached.is_some(), "never: {what}; the calls: {calls:?}");
+        settle().await;
+    }
+
+    /// The `n` calls so far have failed, and the next one comes after `pause`, not before.
+    async fn tries_again_after(&self, n: usize, pause: Duration) {
+        self.reaches("the call fails", |t| t.failed() == n as u64)
+            .await;
+        tokio::time::advance(pause - Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(self.mock.calls().len(), n, "a call before {pause:?}");
+        // Tokio rounds a timer up to the next millisecond.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        self.reaches("a call after the pause", |t| t.mock.calls().len() == n + 1)
+            .await;
+    }
+
+    /// Waits until the caller can take the answer to the head `hash(n)`.
+    async fn answered(&self, n: u8) {
+        self.reaches("an answer", |t| {
+            let outcomes = t.sender.outcomes();
+            let last = outcomes.borrow();
+            last.as_ref().is_some_and(|last| last.args == args(n))
+        })
+        .await;
+    }
+}
+
+/// Lets the other tasks run as far as they can, socket I/O included, while the clock stands still.
+async fn settle() {
+    for _ in 0..256 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The session, the `seq` and the head of a call, as [`MockEngine::calls`] gives them.
+fn call(session: u64, seq: u64, head: u8) -> (u64, u64, Vec<u8>) {
+    (session, seq, hash(head).to_vec())
+}
+
+/// Each failure on the way to the EL is tried again after the backoff, with the same arguments, and
+/// then answered. After an answer of cl-engine the session goes on. After a call that cl-engine
+/// did not answer, its `seq` can be missing there, so the next call goes out in a new session.
+#[tokio::test(start_paused = true)]
+async fn a_failure_on_the_way_to_the_el_is_tried_again() {
+    use tonic::Code;
+    for (fate, kind, next) in [
+        (
+            Fate::Engine(pb::EngineErrorKind::ElUnreachable),
+            FcuErrorKind::Engine,
+            (1, 2),
+        ),
+        (
+            Fate::Engine(pb::EngineErrorKind::Timeout),
+            FcuErrorKind::Engine,
+            (1, 2),
+        ),
+        (Fate::Rpc(Code::Unavailable), FcuErrorKind::Rpc, (2, 1)),
+        (Fate::Rpc(Code::Cancelled), FcuErrorKind::Rpc, (2, 1)),
+        (Fate::Rpc(Code::Unknown), FcuErrorKind::Rpc, (2, 1)),
+        (Fate::Rpc(Code::DeadlineExceeded), FcuErrorKind::Rpc, (2, 1)),
+        (Fate::Closed, FcuErrorKind::Rpc, (2, 1)),
+    ] {
+        let t = Paused::start();
+        t.mock.script([fate]);
+        t.sender.send(args(1));
+        t.tries_again_after(1, BACKOFF_MIN).await;
+        assert_eq!(t.metrics.errors(kind), 1, "{fate:?}");
+        let (session, seq) = next;
+        assert_eq!(
+            t.mock.calls(),
+            [call(1, 1, 1), call(session, seq, 1)],
+            "{fate:?}"
+        );
+        t.answered(1).await;
+        let taken = t.sender.take_outcome().expect("the answer");
+        assert_eq!((taken.args, taken.response.error), (args(1), None));
+        assert_eq!(t.failed(), 1, "{fate:?}");
+    }
+}
+
+/// An `EngineError` that is not on the way to the EL reaches the caller as it is. A gRPC status
+/// that refuses the call gives no answer. Neither is tried again: only newer arguments go out. After
+/// a refused call they go out in a new session, as its `seq` can be missing, and not before
+/// [`RETRY_GAP`].
+#[tokio::test(start_paused = true)]
+async fn any_other_failure_is_not_tried_again() {
+    use pb::EngineErrorKind as Kind;
+    use tonic::Code;
+    let engine = [
+        Kind::UnsupportedFork,
+        Kind::InvalidParams,
+        Kind::InvalidForkchoiceState,
+        Kind::Other,
+    ];
+    let rpc = [
+        Code::PermissionDenied,
+        Code::InvalidArgument,
+        Code::FailedPrecondition,
+        Code::Unimplemented,
+    ];
+    for fate in engine
+        .map(Fate::Engine)
+        .into_iter()
+        .chain(rpc.map(Fate::Rpc))
+    {
+        let t = Paused::start();
+        t.mock.script([fate]);
+        t.sender.send(args(1));
+        t.reaches("the call fails", |t| t.failed() == 1).await;
+        let taken = t.sender.take_outcome();
+        let next = if let Fate::Engine(kind) = fate {
+            let taken = taken.unwrap_or_else(|| panic!("{fate:?} is not reported"));
+            assert_eq!(taken.response, unsent(1, kind));
+            (1, 2)
+        } else {
+            assert_eq!(taken, None, "{fate:?}");
+            (2, 1)
+        };
+        tokio::time::advance(BACKOFF_MAX * 2).await;
+        settle().await;
+        assert_eq!(t.mock.calls().len(), 1, "{fate:?}: tried again");
+        t.sender.send(args(2));
+        t.reaches("the newer head goes out", |t| t.mock.calls().len() == 2)
+            .await;
+        assert_eq!(t.mock.calls()[1], call(next.0, next.1, 2), "{fate:?}");
+    }
+
+    let t = Paused::start();
+    t.mock.script([Fate::Rpc(Code::PermissionDenied)]);
+    t.sender.send(args(1));
+    t.reaches("the call fails", |t| t.failed() == 1).await;
+    t.sender.send(args(2));
+    t.tries_again_after(1, RETRY_GAP).await;
+    assert_eq!(t.mock.calls(), [call(1, 1, 1), call(2, 1, 2)]);
+}
+
+/// cl-engine never answers a call. The sender gives it up at [`FCU_CALL_TIMEOUT`], not before, and
+/// tries again after the backoff.
+#[tokio::test(start_paused = true)]
+async fn a_call_without_an_answer_is_lost_at_the_end_of_its_wait() {
+    let t = Paused::start();
+    t.mock.script([Fate::Stall]);
+    t.sender.send(args(1));
+    t.reaches("the call comes", |t| t.mock.calls().len() == 1)
+        .await;
+    tokio::time::advance(FCU_CALL_TIMEOUT - Duration::from_millis(1)).await;
+    settle().await;
+    assert_eq!(t.failed(), 0, "given up before its wait ended");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    t.tries_again_after(1, BACKOFF_MIN).await;
+    assert_eq!(t.metrics.errors(FcuErrorKind::Rpc), 1);
+    assert_eq!(t.mock.calls(), [call(1, 1, 1), call(2, 1, 1)]);
+}
+
+/// The pause before a retry doubles from [`BACKOFF_MIN`] to [`BACKOFF_MAX`] and stays there. After
+/// an answer it starts from the shortest again.
+#[tokio::test(start_paused = true)]
+async fn the_backoff_doubles_and_starts_again_after_an_answer() {
+    let unreachable = Fate::Engine(pb::EngineErrorKind::ElUnreachable);
+    let t = Paused::start();
+    t.mock.script([unreachable; 5]);
+    t.sender.send(args(1));
+    for (n, seconds) in [1, 2, 4, 8, 8].into_iter().enumerate() {
+        t.tries_again_after(n + 1, Duration::from_secs(seconds))
+            .await;
+    }
+    t.answered(1).await;
+    assert_eq!(t.sender.take_outcome().expect("the answer").args, args(1));
+    t.mock.script([unreachable]);
+    t.sender.send(args(2));
+    t.reaches("the next head fails", |t| t.failed() == 6).await;
+    tokio::time::advance(BACKOFF_MIN + Duration::from_millis(1)).await;
+    t.reaches("a retry after the shortest pause", |t| {
+        t.mock.calls().len() == 8
+    })
+    .await;
+}
+
+/// A newer head ends the pause before a retry, whether it comes in the pause or while the failed
+/// call is still out. It goes out in place of the failed one: at once, but not before [`RETRY_GAP`].
+/// The pause after it is the next one of the backoff.
+#[tokio::test(start_paused = true)]
+async fn a_newer_head_ends_the_pause_before_a_retry() {
+    let t = Paused::start();
+    t.mock
+        .script([Fate::Engine(pb::EngineErrorKind::ElUnreachable); 2]);
+    t.sender.send(args(1));
+    t.reaches("the call fails", |t| t.failed() == 1).await;
+    tokio::time::advance(RETRY_GAP + Duration::from_millis(1)).await;
+    settle().await;
+    t.sender.send(args(2));
+    t.tries_again_after(2, BACKOFF_MIN * 2).await;
+    let calls = [call(1, 1, 1), call(1, 2, 2), call(1, 3, 2)];
+    assert_eq!(t.mock.calls(), calls);
+
+    let t = Paused::start();
+    t.mock.script([Fate::Stall]);
+    t.sender.send(args(1));
+    t.reaches("the call comes", |t| t.mock.calls().len() == 1)
+        .await;
+    t.sender.send(args(2));
+    tokio::time::advance(FCU_CALL_TIMEOUT + Duration::from_millis(1)).await;
+    t.tries_again_after(1, RETRY_GAP).await;
+    assert_eq!(t.mock.calls(), [call(1, 1, 1), call(2, 1, 2)]);
+}
+
+/// The head changes after each failed call. The tries stay [`RETRY_GAP`] apart, and the newer heads
+/// do not reset the backoff: once they stop, the pause is the next one of all the failures.
+#[tokio::test(start_paused = true)]
+async fn heads_that_change_fast_do_not_make_a_storm_of_retries() {
+    let t = Paused::start();
+    t.mock
+        .script([Fate::Engine(pb::EngineErrorKind::ElUnreachable); 4]);
+    t.sender.send(args(1));
+    for n in 1..4 {
+        t.reaches("the call fails", |t| t.failed() == n as u64)
+            .await;
+        for head in [10, 20] {
+            t.sender.send(args(head + n as u8));
+            settle().await;
+        }
+        t.tries_again_after(n, RETRY_GAP).await;
+    }
+    t.tries_again_after(4, BACKOFF_MAX).await;
+    let heads = [1, 21, 22, 23, 23];
+    let calls: Vec<_> = (1..).zip(heads).map(|(seq, n)| call(1, seq, n)).collect();
+    assert_eq!(t.mock.calls(), calls);
+}
+
+/// Each status of the EL reaches the caller as it is, and is counted by its name. None is an error,
+/// and none is tried again, SYNCING included: the EL has the head, and it syncs to it.
+#[tokio::test(start_paused = true)]
+async fn each_status_reaches_the_caller_and_is_counted() {
+    use pb::PayloadStatusKind as Kind;
+    let kinds = [
+        (Kind::Valid, "valid"),
+        (Kind::Invalid, "invalid"),
+        (Kind::Syncing, "syncing"),
+        (Kind::Accepted, "accepted"),
+        (Kind::InvalidBlockHash, "invalid_block_hash"),
+        (Kind::Unspecified, "unknown"),
+    ];
+    for (kind, label) in kinds {
+        let t = Paused::start();
+        t.mock.answer(hash(1), kind);
+        t.sender.send(args(1));
+        t.reaches("an answer", |t| t.sender.outcomes().borrow().is_some())
+            .await;
+        let taken = t.sender.take_outcome().expect("the answer");
+        assert_eq!(taken.response.status.unwrap().status, kind as i32);
+        for (_, other) in kinds {
+            let want = u64::from(other == label);
+            assert_eq!(t.metrics.answers(other), want, "{other} after {label}");
+        }
+        tokio::time::advance(BACKOFF_MAX * 2).await;
+        settle().await;
+        assert_eq!(t.mock.calls().len(), 1, "{label}: tried again");
+        assert_eq!(t.failed(), 0, "{label}");
+    }
+}
+
+/// No unread INVALID replaces another, and no later answer does. The caller takes each of them in
+/// the order of the calls, and then the latest answer.
+#[tokio::test(start_paused = true)]
+async fn each_unread_invalid_is_kept() {
+    let t = Paused::start();
+    for n in [1, 3] {
+        t.mock.answer(hash(n), pb::PayloadStatusKind::Invalid);
+    }
+    for n in [1, 2, 3, 4] {
+        t.sender.send(args(n));
+        t.answered(n).await;
+    }
+    let taken: Vec<_> = std::iter::from_fn(|| t.sender.take_outcome())
+        .map(|outcome| outcome.args)
+        .collect();
+    assert_eq!(taken, [1, 3, 4].map(args));
+}
+
+/// The caller takes no answer, and each one is INVALID. At [`MAX_UNREAD_INVALID`] of them the
+/// sender makes no more calls, so none is lost. Once the caller takes one, the latest head goes
+/// out.
+#[tokio::test(start_paused = true)]
+async fn the_sender_waits_for_a_caller_that_does_not_read_its_invalids() {
+    let t = Paused::start();
+    let max = u8::try_from(MAX_UNREAD_INVALID).unwrap();
+    for n in 1..=max + 2 {
+        t.mock.answer(hash(n), pb::PayloadStatusKind::Invalid);
+    }
+    for n in 1..=max {
+        t.sender.send(args(n));
+        t.reaches("an answer", |t| {
+            t.metrics.answers("invalid") == u64::from(n)
+        })
+        .await;
+    }
+    for n in [max + 1, max + 2] {
+        t.sender.send(args(n));
+        settle().await;
+    }
+    assert_eq!(t.mock.calls().len(), MAX_UNREAD_INVALID, "a call too many");
+    assert_eq!(t.sender.take_outcome().expect("the first").args, args(1));
+    t.reaches("the latest head goes out", |t| {
+        t.metrics.answers("invalid") == u64::from(max) + 1
+    })
+    .await;
+    let taken: Vec<_> = std::iter::from_fn(|| t.sender.take_outcome())
+        .map(|outcome| outcome.args)
+        .collect();
+    let want: Vec<_> = (2..=max).chain([max + 2]).map(args).collect();
+    assert_eq!(taken, want);
 }

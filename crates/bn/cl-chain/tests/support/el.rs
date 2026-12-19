@@ -41,10 +41,12 @@ use state_transition::{
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use testkit::mock_el::{self, MockEl, Reply};
-use tokio::net::UnixListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tree_hash::TreeHash;
@@ -180,8 +182,13 @@ impl El {
 
     /// A new newPayload client of cl-engine's socket.
     pub fn client(&self) -> NewPayloadClient {
+        self.client_at(&self.socket)
+    }
+
+    /// A new newPayload client of the socket at `path`, which leads to cl-engine.
+    pub fn client_at(&self, path: &Path) -> NewPayloadClient {
         NewPayloadClient::new(
-            &self.socket,
+            path,
             ipc::testkit::own_cred().uid(),
             self.seq.clone(),
             NewPayloadMetrics::default(),
@@ -191,13 +198,23 @@ impl El {
     /// A new forkchoiceUpdated sender to cl-engine's socket. Must be called within a Tokio
     /// runtime.
     pub fn fcu(&self) -> FcuSender {
+        self.fcu_at(&self.socket, FcuMetrics::default())
+    }
+
+    /// The same, to the socket at `path`, which leads to cl-engine, with `metrics`.
+    pub fn fcu_at(&self, path: &Path, metrics: FcuMetrics) -> FcuSender {
         FcuSender::spawn(
-            &self.socket,
+            path,
             ipc::testkit::own_cred().uid(),
             ipc::testkit::fixture::v1_link(),
             self.seq.clone(),
-            FcuMetrics::default(),
+            metrics,
         )
+    }
+
+    /// A wire to cl-engine's socket that can lose a call ([`Wire::lose_next`]).
+    pub fn wire(&self) -> Wire {
+        Wire::start(self.socket.clone())
     }
 
     /// The payload hash of each newPayload request that reached the mock EL, in order.
@@ -228,6 +245,75 @@ impl El {
     /// The mock EL answers `reply` to each later newPayload of payload `hash`.
     pub fn answer(&self, hash: Hash32, reply: Reply) {
         self.mock.on_new_payload(hash.0, reply);
+    }
+}
+
+/// A read of fewer bytes than this is no call: it can be an HTTP/2 control frame.
+const CALL_BYTES: usize = 64;
+
+/// A socket that passes each connection on to cl-engine, until it is told to lose one.
+pub struct Wire {
+    path: PathBuf,
+    lose: Arc<AtomicBool>,
+    _dir: tempfile::TempDir,
+}
+
+impl Wire {
+    fn start(engine: PathBuf) -> Self {
+        let dir = ipc::testkit::tempdir();
+        let path = dir.path().join("wire.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let lose = Arc::new(AtomicBool::new(false));
+        let losing = Arc::clone(&lose);
+        tokio::spawn(async move {
+            while let Ok((near, _)) = listener.accept().await {
+                let far = UnixStream::connect(&engine).await.unwrap();
+                tokio::spawn(pass(near, far, Arc::clone(&losing)));
+            }
+        });
+        Self {
+            path,
+            lose,
+            _dir: dir,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The next call from cl-chain does not reach cl-engine, and its connection closes. The
+    /// connections after it are good.
+    pub fn lose_next(&self) {
+        self.lose.store(true, Ordering::SeqCst);
+    }
+
+    /// The call of [`Self::lose_next`] has come, and is lost.
+    pub fn lost(&self) -> bool {
+        !self.lose.load(Ordering::SeqCst)
+    }
+}
+
+/// Passes bytes between cl-chain's side and cl-engine's until one of them closes, or `lose` is set
+/// when a call comes from cl-chain.
+async fn pass(near: UnixStream, far: UnixStream, lose: Arc<AtomicBool>) {
+    let (mut from_chain, mut to_chain) = near.into_split();
+    let (mut from_engine, mut to_engine) = far.into_split();
+    let there = async {
+        let mut bytes = vec![0; 64 * 1024];
+        loop {
+            let n = from_chain.read(&mut bytes).await.unwrap_or(0);
+            if n == 0 || (n >= CALL_BYTES && lose.swap(false, Ordering::SeqCst)) {
+                return;
+            }
+            if to_engine.write_all(&bytes[..n]).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = there => {}
+        _ = tokio::io::copy(&mut from_engine, &mut to_chain) => {}
     }
 }
 

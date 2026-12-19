@@ -116,6 +116,30 @@ fn verdict_io_error_drops_the_full_mark() {
     assert!(chain.live.block(chain.live.anchor_root()).is_some());
 }
 
+/// The store has no block of its finalized checkpoint. The core sends no forkchoiceUpdated for its
+/// head: a zero finalized hash would tell the EL that nothing is finalized. Once the store has the
+/// block, the arguments go out.
+#[test]
+fn a_finalized_block_that_the_store_does_not_have_holds_the_forkchoice_update() {
+    drive_and(chained(&[8, 9], false, None), |core, _, _| {
+        let sent = Sent::default();
+        core.set_forkchoice_sink_for_test(sent.clone());
+        let known = core.fork_choice_store().finalized_checkpoint().clone();
+        core.set_finalized_for_test(consensus_types::gloas::Checkpoint {
+            root: Root::repeat_byte(0xfe),
+            ..known.clone()
+        });
+        core.refresh_for_test();
+        assert_eq!(sent.args(), [], "sent without the finalized block");
+        assert_eq!(core.forkchoice_sent(), None);
+
+        core.set_finalized_for_test(known);
+        core.refresh_for_test();
+        assert_eq!(sent.args().len(), 1, "{:?}", sent.args());
+        assert_eq!(core.forkchoice_sent(), sent.args().first().copied());
+    });
+}
+
 #[test]
 fn off_chain_verdict_is_not_durable() {
     let chain = drive_and(chained(&[8], false, None), |core, millis, dir| {

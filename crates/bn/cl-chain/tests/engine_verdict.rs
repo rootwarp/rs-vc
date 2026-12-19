@@ -586,19 +586,31 @@ async fn status_table() {
         ),
         (Answer::Stall, not_verified(Reason::Timeout)),
     ];
-    let calls = wire.len();
     let block = block(1, 0);
+    // The `seq` of each call: the next one, or 1 in a new session after a call with no answer.
+    let mut seqs = Vec::new();
+    let mut next = 1;
     for (answer, want) in wire {
+        seqs.push(next);
+        let unanswered = matches!(
+            answer,
+            Answer::Rpc(_)
+                | Answer::Stall
+                | Answer::Response {
+                    other_seq: true,
+                    ..
+                }
+        );
+        next = if unanswered { 1 } else { next + 1 };
         let got = s.send(&block, Duration::ZERO, answer.clone()).await;
         assert_eq!(got, want, "{answer:?}");
     }
 
     // Each call is one engine_newPayloadV5 request with the next shared `seq`.
     let seen = s.mock.seen();
-    assert_eq!(seen.len(), calls);
+    assert_eq!(seen.iter().map(|req| req.seq).collect::<Vec<_>>(), seqs);
     let params: NewPayloadV5Params = new_payload_v5_params(&block.envelope, &block.bid);
-    for (i, req) in seen.iter().enumerate() {
-        assert_eq!(req.seq, i as u64 + 1);
+    for req in &seen {
         assert_eq!(req.timeout_ms, 0);
         let data = req.params.as_ref().expect("params");
         assert_eq!(data.version, pb::EngineMethodVersion::GloasAmsterdam as i32);
@@ -1217,6 +1229,26 @@ async fn a_stale_session_is_opened_again_once_in_one_call() {
     assert_eq!(verdict, ElVerdict::Valid);
     let calls: Vec<_> = s.mock.seen().iter().map(|r| (r.session, r.seq)).collect();
     assert_eq!(calls, [(11, 1), (12, 1), (12, 2), (13, 1), (14, 1)]);
+}
+
+/// The caller drops a call that is on its way. cl-engine may not have seen its `seq`, so the next
+/// call goes out in a new session.
+#[tokio::test]
+async fn a_dropped_call_ends_its_session() {
+    let s = setup();
+    let block = block(1, 0);
+    s.mock.opens.lock().unwrap().0 = (11..=12).map(Open::Session).collect();
+    s.mock.answer(Duration::ZERO, Answer::Stall);
+    tokio::select! {
+        verdict = s.client.new_payload(&block.envelope, &block.bid) => {
+            panic!("a stalled call gave {verdict:?}")
+        }
+        () = s.mock.arrived(1) => {}
+    }
+    let verdict = s.send(&block, Duration::ZERO, Answer::Valid).await;
+    assert_eq!(verdict, ElVerdict::Valid);
+    let calls: Vec<_> = s.mock.seen().iter().map(|r| (r.session, r.seq)).collect();
+    assert_eq!(calls, [(11, 1), (12, 1)]);
 }
 
 /// No session, no call: a refused `OpenSession`, session 0, or no answer by the call's deadline.

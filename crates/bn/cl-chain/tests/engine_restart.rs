@@ -9,9 +9,9 @@ mod el;
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::engine::client::{FcuSender, NewPayloadClient};
+use cl_chain::engine::client::{FcuErrorKind, FcuMetrics, FcuSender, NewPayloadClient};
 use cl_chain::engine::fcu::{custody_column_bits, ForkchoiceArgs, ForkchoiceSink};
-use cl_chain::engine::verdict::ElVerdict;
+use cl_chain::engine::verdict::{ElVerdict, Reason};
 use el::{hash, Block, El, Envelope};
 use ethswarm_proto::engine as pb;
 use std::time::Duration;
@@ -53,6 +53,11 @@ impl Chain {
     /// Sends the head `hash(n)`, and waits until the EL has answered it.
     async fn head(&self, n: u8) -> Option<pb::PayloadStatusKind> {
         self.fcu.send(args(n));
+        self.answer(n).await
+    }
+
+    /// Waits until the EL has answered the head `hash(n)`, which was sent.
+    async fn answer(&self, n: u8) -> Option<pb::PayloadStatusKind> {
         let mut outcomes = self.fcu.outcomes();
         let answered =
             outcomes.wait_for(|o| o.as_ref().is_some_and(|outcome| outcome.args == args(n)));
@@ -184,4 +189,55 @@ async fn an_unread_invalid_from_before_a_restart_does_not_hide_the_next_answer()
     assert_eq!((first.args, second.args), (args(1), args(2)));
     assert_eq!(first.seq, second.seq, "the case needs the same seq");
     assert_eq!(chain.fcu.take_outcome(), None, "each answer once");
+}
+
+/// A newPayload is lost between cl-chain and cl-engine, and both stay up. cl-engine never sees its
+/// `seq`. The next head does not wait for that `seq`: it goes out in a new session.
+#[tokio::test]
+async fn a_lost_payload_does_not_hold_up_the_next_head() {
+    let node = El::start().await;
+    let wire = node.wire();
+    let mut chain = Chain::start(&node);
+    chain.payloads = node.client_at(wire.path());
+    assert_eq!(chain.new_payload(1).await, ElVerdict::Valid);
+    wire.lose_next();
+    let lost = chain.new_payload(2).await;
+    assert!(
+        matches!(lost, ElVerdict::NotVerified(Reason::Rpc(_))),
+        "{lost:?}"
+    );
+    assert!(wire.lost());
+
+    assert_eq!(chain.head(3).await, VALID);
+    assert_eq!(chain.new_payload(4).await, ElVerdict::Valid);
+    assert_eq!(node.new_payloads(), [1, 4].map(hash));
+    assert_eq!(heads(&node), [hash(3)]);
+}
+
+/// A forkchoiceUpdated is lost in the same way. The next newPayload gets its verdict inside its
+/// own wait, and the sender tries the head again by itself.
+#[tokio::test]
+async fn a_lost_head_does_not_hold_up_the_next_payload() {
+    let node = El::start().await;
+    let wire = node.wire();
+    let mut chain = Chain::start(&node);
+    let metrics = FcuMetrics::default();
+    chain.fcu = node.fcu_at(wire.path(), metrics.clone());
+    assert_eq!(chain.head(1).await, VALID);
+    wire.lose_next();
+    chain.fcu.send(args(2));
+    let lost = async {
+        while metrics.errors(FcuErrorKind::Rpc) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(SERVED, lost)
+        .await
+        .expect("the sender sees that its call is lost");
+    assert!(wire.lost());
+
+    assert_eq!(chain.new_payload(3).await, ElVerdict::Valid);
+    assert_eq!(chain.answer(2).await, VALID);
+    assert_eq!(node.new_payloads(), [hash(3)]);
+    assert_eq!(heads(&node), [1, 2].map(hash));
 }

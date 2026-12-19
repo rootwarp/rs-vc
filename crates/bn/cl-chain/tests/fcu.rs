@@ -2,8 +2,8 @@
 //! bitmap (consensus-specs v1.7.0-beta.4).
 
 use cl_chain::engine::fcu::{
-    custody_column_bits, forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceView, PayloadStatus,
-    CUSTODY_COLUMN_BYTES,
+    custody_column_bits, forkchoice_args, Bid, ForkchoiceArgs, ForkchoiceView, MissingBid,
+    PayloadStatus, CUSTODY_COLUMN_BYTES,
 };
 use consensus_types::das;
 use consensus_types::primitives::{Hash32, Root, U256};
@@ -103,8 +103,8 @@ fn pending_head_parent_hash() {
 }
 
 /// The finalized hash is the finalized block's bid `parent_block_hash`, one payload behind,
-/// whatever the head's status (`gloas/fork-choice.md` L120). A finalized block the view does not
-/// know, and a genesis block (its bid all zeros), give the zero hash.
+/// whatever the head's status (`gloas/fork-choice.md` L120). A genesis block (its bid all zeros)
+/// gives the zero hash.
 #[test]
 fn finalized_bid_parent_hash() {
     for status in [
@@ -114,9 +114,6 @@ fn finalized_bid_parent_hash() {
     ] {
         assert_eq!(args(&gloas(status)).finalized_block_hash, hash(0xf0));
     }
-    let mut unknown = gloas(PayloadStatus::Full);
-    unknown.bids.remove(&root(FINALIZED));
-    assert_eq!(args(&unknown).finalized_block_hash, Hash32::ZERO);
     let mut genesis = gloas(PayloadStatus::Full);
     genesis.bids.insert(
         root(FINALIZED),
@@ -129,8 +126,8 @@ fn finalized_bid_parent_hash() {
 }
 
 /// Without fast confirmation the safe block is the justified one, and its hash is that block's
-/// bid `parent_block_hash` (`gloas/fast-confirmation.md` L38-41). Unknown: the zero hash. At a
-/// justified block that is also the finalized one, safe and finalized agree.
+/// bid `parent_block_hash` (`gloas/fast-confirmation.md` L38-41). At a justified block that is also
+/// the finalized one, safe and finalized agree.
 #[test]
 fn safe_is_justified_bid_parent_hash() {
     let args_full = args(&gloas(PayloadStatus::Full));
@@ -139,9 +136,6 @@ fn safe_is_justified_bid_parent_hash() {
         args(&gloas(PayloadStatus::Empty)).safe_block_hash,
         hash(0xa0)
     );
-    let mut unknown = gloas(PayloadStatus::Full);
-    unknown.bids.remove(&root(JUSTIFIED));
-    assert_eq!(args(&unknown).safe_block_hash, Hash32::ZERO);
     let mut same = gloas(PayloadStatus::Full);
     same.justified = root(FINALIZED);
     let same = args(&same);
@@ -176,12 +170,19 @@ fn fulu_head_uses_payload_hash() {
     assert_eq!(args.finalized_block_hash, hash(0x43));
 }
 
-/// A head block the view has no bid for gives no arguments, never a zero head.
+/// A head, safe or finalized block that the view has no bid for gives no arguments, and says which
+/// block it is. It never gives a zero hash: to the EL, that is a chain with no finality yet.
 #[test]
-fn unknown_head_has_no_args() {
-    let mut view = gloas(PayloadStatus::Full);
-    view.bids.remove(&root(HEAD));
-    assert_eq!(forkchoice_args(&view, CUSTODY), None);
+fn a_block_without_a_bid_gives_no_arguments() {
+    for (block, missing) in [
+        (HEAD, MissingBid::Head(root(HEAD))),
+        (JUSTIFIED, MissingBid::Safe(root(JUSTIFIED))),
+        (FINALIZED, MissingBid::Finalized(root(FINALIZED))),
+    ] {
+        let mut view = gloas(PayloadStatus::Full);
+        view.bids.remove(&root(block));
+        assert_eq!(forkchoice_args(&view, CUSTODY), Err(missing));
+    }
 }
 
 /// Four custody groups set exactly the bits of their columns (`compute_columns_for_custody_group`)

@@ -11,7 +11,7 @@
 //! are zero), so the forkchoiceUpdated of a head on its EMPTY payload, and its safe and finalized
 //! hashes while the anchor is the justified and the finalized block, are zero hashes.
 //!
-//! The core reads the sender's latest answer at the start of each turn. A gossip commit item
+//! The core reads the sender's answers at the start of each turn. A gossip commit item
 //! (`Item::Gossip`) is a turn that changes nothing else.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -43,6 +43,7 @@ use fork_choice::testing::{
 };
 use fork_choice::{get_head, invalidate_payloads, is_payload_verified};
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -58,13 +59,13 @@ const QUIET: Duration = Duration::from_millis(300);
 
 /// Records each forkchoiceUpdated the core sends and whether the core halted it, and forwards
 /// both to an `FcuSender` if it has one. The core takes the sender's answers through it, after
-/// an answer a test gives it ([`Sink::script`]).
+/// the answers a test gives it ([`Sink::script`]).
 #[derive(Clone, Default)]
 struct Sink {
     sent: Arc<Mutex<Vec<ForkchoiceArgs>>>,
     halted: Arc<AtomicBool>,
     fcu: Option<Arc<FcuSender>>,
-    script: Arc<Mutex<Option<FcuOutcome>>>,
+    script: Arc<Mutex<VecDeque<FcuOutcome>>>,
 }
 
 impl Sink {
@@ -84,9 +85,10 @@ impl Sink {
         self.halted.load(Ordering::SeqCst)
     }
 
-    /// The answer the core takes next, once: one the mock EL cannot give.
+    /// An answer the core takes before those of the sender, once and in the order of the calls: one
+    /// the mock EL cannot give.
     fn script(&self, outcome: FcuOutcome) {
-        *self.script.lock().unwrap() = Some(outcome);
+        self.script.lock().unwrap().push_back(outcome);
     }
 
     /// Waits until the sender has the EL's answer to `args`.
@@ -111,7 +113,7 @@ impl ForkchoiceSink for Sink {
     }
 
     fn take_outcome(&self) -> Option<FcuOutcome> {
-        if let Some(outcome) = self.script.lock().unwrap().take() {
+        if let Some(outcome) = self.script.lock().unwrap().pop_front() {
             return Some(outcome);
         }
         self.fcu.as_ref()?.take_outcome()
@@ -1882,6 +1884,92 @@ async fn a_later_invalid_that_changes_no_status_does_not_scan_the_store() {
     );
     assert_eq!(core.head(), head_of(p, PayloadStatus::Empty));
     assert_eq!(t.sink.sent(), sent, "no forkchoiceUpdated");
+}
+
+/// Two INVALID answers wait for the core: first one for the payload of the FULL head `c`, then one
+/// for the payload of its parent `p`. A SYNCING is the latest answer. One turn takes all three, and
+/// then the head moves once: to the EMPTY node of `p`. No forkchoiceUpdated goes out for the EMPTY node of `c`, which names the payload of
+/// `p`: the second answer refutes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_turn_takes_each_unread_answer_and_moves_the_head_once() {
+    let t = later(Reply::Syncing, |_| Reply::Syncing).await;
+    let ((p, p_post), (c, c_post)) = (&t.p, &t.c);
+    let of_p = t.sink.fcu.as_ref().unwrap().take_outcome().unwrap();
+    assert_eq!(of_p.args.head_block_hash, hash(0x31));
+    let core = commit_all(t.core, &[c], &t.verify).await;
+    t.el.answer(hash(0x32), Reply::Syncing);
+    let (_, core) = step(core, envelope(&t.config, c, c_post), &t.verify).await;
+    assert_eq!(core.head(), head_of(c, PayloadStatus::Full));
+    let sent = t.sink.sent();
+    let mut of_c = of_p.clone();
+    of_c.args = *sent.last().unwrap();
+    assert_eq!(of_c.args.head_block_hash, hash(0x32));
+
+    let syncing = of_p.clone();
+    t.sink.script(invalid_answer(of_c, hash(0x31)));
+    t.sink
+        .script(invalid_answer(of_p, p_post.latest_block_hash));
+    t.sink.script(syncing);
+    let (outcome, core) = step(core, Item::Gossip, &t.verify).await;
+    assert!(matches!(outcome, Outcome::Ignored(_)), "{outcome:?}");
+    assert!(t.sink.script.lock().unwrap().is_empty(), "one turn");
+    let statuses = core.execution_statuses();
+    assert_eq!(
+        [0x31, 0x32].map(|n| statuses.status(&hash(n))),
+        [Some(ExecutionStatus::Invalid); 2]
+    );
+    assert!(!statuses.el_contradiction());
+    assert_eq!(core.head(), head_of(p, PayloadStatus::Empty));
+    let after: Vec<_> = t.sink.sent()[sent.len()..]
+        .iter()
+        .map(|args| args.head_block_hash)
+        .collect();
+    assert_eq!(after, [bid(p).parent_block_hash]);
+}
+
+/// The EL answers INVALID with a null `latestValidHash` to the forkchoiceUpdated of the FULL head
+/// `p`, and VALID to the newPayload of its child `c`. The core takes the INVALID only after the head
+/// moved on to `c`: before that VALID, or after it. In both orders the payload of `p` stays, and the
+/// head is the FULL node of `c`. An INVALID for `p` that is true comes again for `c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_null_latest_valid_hash_for_a_payload_below_the_head_drops_nothing() {
+    for invalid_first in [true, false] {
+        let t = later(Reply::Syncing, |_| Reply::Syncing).await;
+        let ((p, _), (c, c_post)) = (&t.p, &t.c);
+        let mut answer = t.sink.fcu.as_ref().unwrap().take_outcome().unwrap();
+        assert_eq!(answer.args.head_block_hash, hash(0x31));
+        answer.response.status = Some(pb::PayloadStatus {
+            status: pb::PayloadStatusKind::Invalid as i32,
+            ..Default::default()
+        });
+        let mut core = commit_all(t.core, &[c], &t.verify).await;
+        assert_eq!(core.head(), head_of(c, PayloadStatus::Empty));
+        if invalid_first {
+            t.sink.script(answer.clone());
+            (_, core) = step(core, Item::Gossip, &t.verify).await;
+            assert_eq!(core.head(), head_of(c, PayloadStatus::Empty));
+        }
+        t.el.answer(hash(0x32), Reply::Valid);
+        (_, core) = step(core, envelope(&t.config, c, c_post), &t.verify).await;
+        if !invalid_first {
+            t.sink.script(answer);
+            (_, core) = step(core, Item::Gossip, &t.verify).await;
+        }
+        assert!(t.sink.script.lock().unwrap().is_empty(), "the core took it");
+        let order = if invalid_first { "before" } else { "after" };
+        for block in [p, c] {
+            let verified = is_payload_verified(core.fork_choice(), root(block));
+            assert!(verified, "INVALID {order} VALID");
+        }
+        assert_eq!(core.head(), head_of(c, PayloadStatus::Full), "{order}");
+        let statuses = core.execution_statuses();
+        assert_eq!(
+            [0x31, 0x32].map(|n| statuses.status(&hash(n))),
+            [Some(ExecutionStatus::Valid); 2]
+        );
+        assert!(!statuses.el_contradiction());
+        assert!(!t.sink.halted());
+    }
 }
 
 /// Fork choice gets the attester slashing of an imported block after `on_block`, as in the spec:

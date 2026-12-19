@@ -6,19 +6,24 @@
 //! - **Finalized** (`gloas/fork-choice.md` L120, L125-126): the finalized block's bid
 //!   `parent_block_hash`, whatever the status of its own payload.
 //! - **Safe** (`gloas/fork-choice.md` L121, `gloas/fast-confirmation.md` L38-41): the safe
-//!   block's bid `parent_block_hash`. The fast confirmation rule is not wired yet, so the safe
-//!   block is the justified checkpoint's block.
-//! - **Unknown blocks.** A finalized or safe block the view has no bid for gives the zero hash,
-//!   as before any payload is finalized (`bellatrix/fork-choice.md` L84-87). A head without a
-//!   bid gives no arguments: there is nothing to tell the EL.
+//!   block's bid `parent_block_hash`. The fast confirmation rule is not wired yet (#1517), so the
+//!   safe block is the justified checkpoint's block. That is a stand-in: fast confirmation needs
+//!   a confirmed root in [`ForkchoiceView`].
+//! - **Unknown blocks.** A head, safe or finalized block the view has no bid for gives no
+//!   arguments ([`MissingBid`]). The zero hash means that no payload is finalized yet
+//!   (`bellatrix/fork-choice.md` L84-87). Only a known block gives it: the genesis block, whose
+//!   bid is all zeros.
 //! - **Fulu blocks** have no bid. The view gives a Fulu block's payload `block_hash` as both
 //!   fields ([`Bid::fulu`]), so the same rules give the payload hash a Fulu node sends: for the
 //!   head (a Fulu head is FULL), and for the finalized and safe blocks
 //!   (`bellatrix/fast-confirmation.md` L26-28).
-//! - **Custody** (`gloas/fork-choice.md` L131-134, L254-262): the custody columns as the SSZ
-//!   `CustodyColumnBits` ([`custody_column_bits`]). They are always sent, never `null`.
+//! - **Custody** (`gloas/fork-choice.md` L131-134, L254-262): the columns of the advertised
+//!   custody group count as the SSZ `CustodyColumnBits` (`Custody::forkchoice_custody_bits`).
+//!   They are always sent, never `null`.
 //! - **Payload attributes**: none. v1 builds no blocks, so the request has no
-//!   `payload_attributes`, and cl-engine sends `null` with `engine_forkchoiceUpdatedV4`.
+//!   `payload_attributes`, and cl-engine sends `null` with `engine_forkchoiceUpdatedV4`. V4 is
+//!   correct for a Fulu head too: `amsterdam.md` checks the fork only of the attributes, and
+//!   cl-engine needs an EL that has V4.
 
 use super::client::{CallOrder, FcuOutcome};
 pub use crate::persist::durable::PayloadStatus;
@@ -83,8 +88,9 @@ pub struct ForkchoiceArgs {
 pub trait ForkchoiceSink: Send {
     /// Sends `args`, without a wait for the EL.
     fn send(&self, args: ForkchoiceArgs);
-    /// An answered call, each once: an `INVALID` or `INVALID_BLOCK_HASH` answer not taken yet
-    /// first (a later answer does not replace it), else the latest if it was not taken yet.
+    /// An answered call, each once: the `INVALID` and `INVALID_BLOCK_HASH` answers not taken yet
+    /// first, the oldest before the others (no answer replaces one), else the latest answer if it
+    /// was not taken yet.
     fn take_outcome(&self) -> Option<FcuOutcome>;
     /// Stops for good: arguments not sent yet are dropped, and a lost call is not tried again.
     /// No call is cleared after the halt ([`client`](super::client), "The gate"). At most one
@@ -111,35 +117,57 @@ impl ForkchoiceArgs {
     }
 }
 
+/// Why a view gives no [`forkchoice_args`]: it has no bid for one of its blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MissingBid {
+    /// The head block.
+    #[error("no bid for the head block {0}")]
+    Head(Root),
+    /// The safe block.
+    #[error("no bid for the safe block {0}")]
+    Safe(Root),
+    /// The finalized block.
+    #[error("no bid for the finalized block {0}")]
+    Finalized(Root),
+}
+
 /// The arguments for `view`'s head, with `custody_columns` as the custody set (see the module
-/// docs). `None` when the view has no bid for the head block.
-#[must_use]
+/// docs).
+///
+/// Only for a call without payload attributes. The head follows the status of the head node's
+/// payload, which is the rule to tell the EL of a head. A call that starts a payload build takes
+/// its head from `should_build_on_full` (`gloas/validator.md`, `prepare_execution_payload`), which
+/// can differ. So a block builder must not use these arguments as they are.
+///
+/// # Errors
+///
+/// [`MissingBid`] when the view has no bid for the head, safe or finalized block.
 pub fn forkchoice_args(
     view: &impl ForkchoiceView,
     custody_columns: [u8; CUSTODY_COLUMN_BYTES],
-) -> Option<ForkchoiceArgs> {
+) -> Result<ForkchoiceArgs, MissingBid> {
     let (head, status) = view.head();
-    let bid = view.bid_of(&head)?;
+    let bid = view.bid_of(&head).ok_or(MissingBid::Head(head))?;
     let head_block_hash = match status {
         PayloadStatus::Full => bid.block_hash,
         PayloadStatus::Empty | PayloadStatus::Pending => bid.parent_block_hash,
     };
-    let parent_hash = |root: Root| {
+    let parent_hash = |root: Root, missing: fn(Root) -> MissingBid| {
         view.bid_of(&root)
-            .map_or(Hash32::ZERO, |bid| bid.parent_block_hash)
+            .map(|bid| bid.parent_block_hash)
+            .ok_or(missing(root))
     };
-    Some(ForkchoiceArgs {
+    Ok(ForkchoiceArgs {
         head_block_hash,
-        safe_block_hash: parent_hash(view.justified_root()),
-        finalized_block_hash: parent_hash(view.finalized_root()),
+        safe_block_hash: parent_hash(view.justified_root(), MissingBid::Safe)?,
+        finalized_block_hash: parent_hash(view.finalized_root(), MissingBid::Finalized)?,
         custody_columns,
     })
 }
 
-/// `get_custody_column_bits` (`gloas/fork-choice.md` L254-262) of the node's custody
-/// `columns` (`Custody::custody_columns`), as the SSZ `Bitvector[128]`: column `i` is bit
-/// `i % 8` of byte `i / 8`, least significant bit first. An index at or past
-/// `NUMBER_OF_COLUMNS` is not a column and sets nothing.
+/// `get_custody_column_bits` (`gloas/fork-choice.md` L254-262) of the custody `columns`, as the
+/// SSZ `Bitvector[128]`: column `i` is bit `i % 8` of byte `i / 8`, least significant bit first. An
+/// index at or past `NUMBER_OF_COLUMNS` is not a column and sets nothing.
 #[must_use]
 pub fn custody_column_bits(columns: &[ColumnIndex]) -> [u8; CUSTODY_COLUMN_BYTES] {
     let mut bits = [0; CUSTODY_COLUMN_BYTES];
