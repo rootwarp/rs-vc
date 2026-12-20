@@ -5,11 +5,12 @@ mod common;
 use consensus_types::common::{ForkData, SigningData, VoluntaryExit};
 use consensus_types::primitives::*;
 use consensus_types::signing::{
-    compute_domain, compute_fork_data_root, compute_signing_root, envelope_signer, SignatureSet,
-    SignatureSetError, SignerRef, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_ATTESTER,
-    DOMAIN_BEACON_BUILDER, DOMAIN_BEACON_PROPOSER, DOMAIN_VOLUNTARY_EXIT,
+    compute_domain, compute_fork_data_root, compute_signing_root, envelope_signer,
+    proposer_domain_at, SignatureSet, SignatureSetError, SignerRef, BUILDER_INDEX_SELF_BUILD,
+    DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_BUILDER, DOMAIN_BEACON_PROPOSER, DOMAIN_VOLUNTARY_EXIT,
 };
 use consensus_types::Minimal;
+use network_config::{ChainConfig, ForkName, Network};
 use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use tree_hash::TreeHash;
@@ -93,6 +94,36 @@ fn signature_sets_name_their_signers() {
         SignatureSet::aggregate(vec![], root, common::SIG),
         Err(SignatureSetError::NoSigners)
     );
+}
+
+/// Sepolia and Hoodi give the proposer domain of the fork at `GLOAS_FORK_EPOCH - 1`
+/// and at `GLOAS_FORK_EPOCH`. The version comes from the schedule, not from a BPO digest.
+#[test]
+fn domain_per_fork() {
+    for network in [Network::Sepolia, Network::Hoodi] {
+        let config = ChainConfig::load(network).expect("the pinned config loads");
+        let schedule = config.fork_schedule();
+        let genesis = network.genesis().expect("the network has a genesis");
+        let gvr = B256::from(genesis.genesis_validators_root);
+        let gloas = schedule.fork_epoch(ForkName::Gloas).expect("Gloas is scheduled");
+        let fulu_version = schedule.fork_version(ForkName::Fulu);
+        let gloas_version = schedule.fork_version(ForkName::Gloas);
+        let before = proposer_domain_at(gloas - 1, schedule, gvr);
+        let at = proposer_domain_at(gloas, schedule, gvr);
+        let want_fulu = compute_domain(DOMAIN_BEACON_PROPOSER, fulu_version, gvr);
+        let want_gloas = compute_domain(DOMAIN_BEACON_PROPOSER, gloas_version, gvr);
+        assert_eq!(
+            before,
+            Some(want_fulu),
+            "{network}: epoch {} uses the Fulu proposer domain",
+            gloas - 1
+        );
+        assert_eq!(at, Some(want_gloas), "{network}: epoch {gloas} uses the Gloas proposer domain");
+        assert_ne!(
+            want_fulu, want_gloas,
+            "{network}: the Fulu domain and the Gloas domain are not the same"
+        );
+    }
 }
 
 #[test]
