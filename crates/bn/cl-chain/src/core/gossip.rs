@@ -13,9 +13,10 @@ use consensus_types::gloas::{
     AttesterSlashing, BeaconBlock, BeaconState, Checkpoint, DataColumnSidecar,
     PayloadAttestationMessage, SignedAggregateAndProof,
 };
-use consensus_types::primitives::{Epoch, KZGCommitment, Root, Slot};
+use consensus_types::primitives::{Epoch, KZGCommitment, Root, Slot, ValidatorIndex};
 use consensus_types::ForkName;
 use fork_choice::{on_attester_slashing, on_payload_attestation_message, SignatureVerifier, Store};
+use gossip_validation::ops::intersection;
 use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
     validate_beacon_attestation_gossip, validate_data_column_sidecar_gossip,
@@ -24,7 +25,9 @@ use gossip_validation::{
     StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use network_config::ChainConfig;
+use state_transition::accessors::get_current_epoch;
 use state_transition::caches::CommitteeCache;
+use state_transition::per_block::slashings::is_slashable_validator;
 use state_transition::{BackendError, Preset, SignatureSet, StfError};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
@@ -182,6 +185,9 @@ impl<E: Preset> Operation<E> {
     /// The epoch from which an active validator can exit does not change. So an exit that is too early on the
     /// head state is IGNORE if the clock is in that epoch, for a head of each age, and REJECT before it. A
     /// peer that has the first block of the epoch forwards the exit.
+    ///
+    /// The activation epoch of a validator does not change after it is set. So a slashing with no validator that
+    /// is slashable on the head state is IGNORE if the clock is in a later epoch, in which one is slashable.
     pub(super) fn check(
         &self,
         seen: &Seen,
@@ -200,7 +206,40 @@ impl<E: Preset> Operation<E> {
             Verdict::Reject(why) if is_from_head_state(why) && store.is_old(now_ms) => {
                 Err("the head is more than an epoch behind the clock")
             }
+            Verdict::Reject(RejectReason::InvalidOperation(
+                StfError::ValidatorNotSlashable(_) | StfError::NoValidatorSlashed,
+            )) if self.is_slashable_after_head(store, now_ms) => Err(
+                "the head is before the activation of the slashed validator, and the clock is not",
+            ),
             _ => Ok(answer),
+        }
+    }
+
+    /// Whether the epoch of the clock at `now_ms` is after the one of the head state, and the registry of that
+    /// state has a validator that this slashing can slash in the epoch of the clock. The index lists of an
+    /// attester slashing must be sorted and unique: its check rejects another list before it reads a validator.
+    fn is_slashable_after_head(&self, store: &HeadView<'_, E>, now_ms: u64) -> bool {
+        let epoch = store.epoch_at(now_ms);
+        let Some(state) = store.head_state() else {
+            return false;
+        };
+        if epoch <= get_current_epoch(state) {
+            return false;
+        }
+        let is_slashable = |index: ValidatorIndex| {
+            let validator = state.validators.get(index as usize);
+            validator.is_some_and(|validator| is_slashable_validator(validator, epoch))
+        };
+        match self {
+            Self::ProposerSlashing(slashing) => {
+                is_slashable(slashing.signed_header_1.message.proposer_index)
+            }
+            Self::AttesterSlashing(slashing) => {
+                let first = &slashing.attestation_1.attesting_indices;
+                let second = &slashing.attestation_2.attesting_indices;
+                intersection(first, second).into_iter().any(is_slashable)
+            }
+            _ => false,
         }
     }
 

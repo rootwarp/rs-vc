@@ -974,16 +974,26 @@ async fn an_operation_is_judged_before_its_signature() {
 async fn an_old_head_does_not_reject_an_operation_for_its_state() {
     /// Active since the epoch before the one of the head.
     const YOUNG: ValidatorIndex = 6;
-    /// Active from the epoch after the one of the head.
+    /// Active from the second epoch after the one of the head: not slashable for a head that is not old.
     const NEXT: ValidatorIndex = 8;
+    /// Active, and slashed already.
+    const SLASHED: ValidatorIndex = 9;
+    /// Withdrawable since the epoch of the head.
+    const WITHDRAWABLE: ValidatorIndex = 10;
     let epoch = Minimal::epoch_at_slot(AGED_SLOT);
     let unknown = u64::MAX;
+    let not_slashable = [NEXT, SLASHED, WITHDRAWABLE];
     let state_says = [
         (exit(unknown), "UnknownValidator"),
         (exit(NEXT), "ExitNotActive"),
         (Op::Proposer(headers(unknown)), "UnknownValidator"),
         (Op::Proposer(headers(NEXT)), "ValidatorNotSlashable"),
-        (Op::Attester(votes(&[NEXT], &[NEXT])), "NoValidatorSlashed"),
+        (Op::Proposer(headers(SLASHED)), "ValidatorNotSlashable"),
+        (Op::Proposer(headers(WITHDRAWABLE)), "ValidatorNotSlashable"),
+        (
+            Op::Attester(votes(&not_slashable, &not_slashable)),
+            "NoValidatorSlashed",
+        ),
         (Op::Attester(votes(&[5, unknown], &[5])), "UnknownValidator"),
     ];
     let mut same = headers(5);
@@ -1002,10 +1012,15 @@ async fn an_old_head_does_not_reject_an_operation_for_its_state() {
     let spe = Minimal::slots_per_epoch();
     for (slots, is_old) in [(0, false), (spe, false), (spe + 1, true), (9 * spe, true)] {
         let f = anchor_at(AGED_SLOT, |state| {
-            for (index, active_from) in [(YOUNG, epoch - 1), (NEXT, epoch + 1)] {
+            for (index, active_from) in [(YOUNG, epoch - 1), (NEXT, epoch + 2)] {
                 let validator = state.validators.get_mut(index as usize).unwrap();
                 validator.activation_epoch = active_from;
             }
+            let slashed = state.validators.get_mut(SLASHED as usize).unwrap();
+            slashed.slashed = true;
+            let withdrawable = state.validators.get_mut(WITHDRAWABLE as usize).unwrap();
+            withdrawable.exit_epoch = epoch;
+            withdrawable.withdrawable_epoch = epoch;
         });
         let verify = FakeVerify::answers(vec![Answer::Invalid, Answer::Valid]);
         let mut served = Served::new(behind(f, slots), verify).await;
@@ -1113,6 +1128,101 @@ async fn an_exit_of_the_epoch_of_the_clock_waits_for_the_head() {
     }
     let core = served.into_core().await;
     assert!(core.seen().has_voluntary_exit(NOW) && !core.seen().has_voluntary_exit(LATER));
+}
+
+/// The head is the last block of epoch N-1, and the first block of N is late. A slashing of a validator that
+/// becomes active in N is REJECT until a peer can be in N, then IGNORE, and the same slashing is ACCEPT after
+/// the head moves to N. One of a validator that becomes active in N+1 is REJECT at each of these times.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slashing_of_the_epoch_of_the_clock_waits_for_the_head() {
+    /// Active from N on, and from N+1 on.
+    const NOW: ValidatorIndex = 5;
+    const LATER: ValidatorIndex = 6;
+    let start = support::slot_start(&fixture(), EPOCH_SLOT);
+    let clock = support::SetClock::at(support::slot_start(&fixture(), EPOCH_SLOT - 1));
+    let (f, [last, first]) = around_epoch(&clock, |state| {
+        let epoch = Minimal::epoch_at_slot(EPOCH_SLOT);
+        for (index, active_from) in [(NOW, epoch), (LATER, epoch + 1)] {
+            let validator = state.validators.get_mut(index as usize).unwrap();
+            validator.activation_epoch = active_from;
+        }
+    });
+    // Validators 2 and 7 are active, and each is in one attestation only. One slashable validator in both is
+    // enough.
+    let later = [
+        Op::Proposer(headers(LATER)),
+        Op::Attester(votes(&[2, LATER], &[LATER, 7])),
+    ];
+    let now_active = [
+        Op::Proposer(headers(NOW)),
+        Op::Attester(votes(&[2, NOW, LATER], &[NOW, LATER, 7])),
+    ];
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    served.imports(last).await;
+    let not_slashable = ["ValidatorNotSlashable", "NoValidatorSlashed"];
+    let waits = ["before the activation of the slashed validator"; 2];
+    for (now, verdict_now, reasons_now) in [
+        (start - 501, Verdict::Reject, not_slashable),
+        (start - 500, Verdict::Ignore, waits),
+        (start, Verdict::Ignore, waits),
+    ] {
+        clock.set(now);
+        for (ops, want, reasons) in [
+            (&now_active, verdict_now, reasons_now),
+            (&later, Verdict::Reject, not_slashable),
+        ] {
+            for (op, reason) in ops.iter().zip(reasons) {
+                let message = served.operation(op, EPOCH_SLOT - 1);
+                let (verdict, why) = served.judge(message).await;
+                assert_eq!(verdict, want, "{}: {why}", op.name());
+                assert!(why.contains(reason), "{}: {why}", op.name());
+            }
+        }
+    }
+
+    served.imports(first).await;
+    // The key of the second attester slashing has LATER too, so the slashings of LATER come first.
+    for (ops, want) in [(&later, Verdict::Reject), (&now_active, Verdict::Accept)] {
+        for op in ops {
+            let message = served.operation(op, EPOCH_SLOT - 1);
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, want, "{}: {why}", op.name());
+        }
+    }
+    let core = served.into_core().await;
+    assert!(now_active.iter().all(|op| op.is_in(core.seen())));
+    assert!(!core.seen().has_proposer_slashing(LATER));
+}
+
+/// A clock that is behind the head does not make a validator slashable again: one that is withdrawable since
+/// the epoch of the head is REJECT, also with the clock in the epoch before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_behind_the_head_does_not_make_a_validator_slashable() {
+    const WITHDRAWABLE: ValidatorIndex = 5;
+    let epoch = Minimal::epoch_at_slot(AGED_SLOT);
+    for slot in [AGED_SLOT - Minimal::slots_per_epoch(), AGED_SLOT] {
+        let f = anchor_at(AGED_SLOT, |state| {
+            let validator = state.validators.get_mut(WITHDRAWABLE as usize).unwrap();
+            validator.exit_epoch = epoch;
+            validator.withdrawable_epoch = epoch;
+        });
+        let clock = support::clock_at(support::slot_start(&f, slot));
+        let core = f.core.with_clock(clock);
+        let verify = FakeVerify::new(Answer::Valid);
+        let mut served = Served::new(Fixture { core, ..f }, verify).await;
+        for (op, reason) in [
+            (Op::Proposer(headers(WITHDRAWABLE)), "ValidatorNotSlashable"),
+            (
+                Op::Attester(votes(&[WITHDRAWABLE], &[WITHDRAWABLE])),
+                "NoValidatorSlashed",
+            ),
+        ] {
+            let message = served.operation(&op, AGED_SLOT);
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, Verdict::Reject, "slot {slot}: {why}");
+            assert!(why.contains(reason), "slot {slot}: {why}");
+        }
+    }
 }
 
 /// The weight of the block `root`.

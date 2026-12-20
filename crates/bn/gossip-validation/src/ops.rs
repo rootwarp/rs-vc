@@ -216,7 +216,13 @@ fn is_sorted_and_unique(indices: &[ValidatorIndex]) -> bool {
 
 /// `set(first).intersection(set(second))`, sorted, for two lists that are sorted and unique: one walk
 /// over both, with no copy of a list.
-fn intersection(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> Vec<ValidatorIndex> {
+///
+/// ```
+/// use gossip_validation::ops::intersection;
+///
+/// assert_eq!(intersection(&[1, 2, 5], &[2, 3, 5]), [2, 5]);
+/// ```
+pub fn intersection(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> Vec<ValidatorIndex> {
     let mut second = second.iter().copied().peekable();
     let mut both = Vec::new();
     for &index in first {
