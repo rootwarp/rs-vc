@@ -8,7 +8,7 @@
 //! [`budget`] is the non-finality disk budget over that env: the caps on unfinalized data, the
 //! reserved free-space floor and its import gate, the envelope window and their metrics.
 //! [`state_snapshot`] writes one snappy-compressed post-state per epoch into the MDBX `states`
-//! table, in the import transaction, and prunes it when finality moves.
+//! table, in the import transaction, and prunes it when finality moves or a new snapshot is stored.
 //! [`fc_snapshot`] writes one fork-choice snapshot per epoch boundary into `fc_snapshot` in
 //! that same transaction, and prunes it there to the last two epochs above finality plus the
 //! finalized epoch. `deposit_verdicts` keeps the verdict of each deposit signature of an import,

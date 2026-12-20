@@ -575,7 +575,7 @@ use crate::persist::confirmed_root;
 use crate::persist::envelopes;
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
-use crate::persist::state_snapshot::opens_epoch;
+use crate::persist::state_snapshot::{self, opens_epoch};
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
@@ -4113,6 +4113,25 @@ impl<E: Preset> ChainCore<E> {
             epoch: *epoch,
             bytes,
         });
+        let opens_epoch =
+            state_snapshot::opens_epoch(Some(parent_slot), block.message.slot, spe).is_some();
+        let finality_moved = finalized_epoch > imports.pruned_through();
+        // A prune runs when finality moves or this block opens an epoch. Other imports skip
+        // the leaf walk.
+        let leaves = if opens_epoch || finality_moved {
+            state_snapshot::leaf_chains(
+                self.store.block_roots().filter_map(|root| {
+                    self.store
+                        .block(root)
+                        .map(|node| (root.0, node.parent_root.0, node.slot, node.state_root.0))
+                }),
+                spe,
+                finalized_epoch,
+                state_snapshot::KEPT_EPOCHS,
+            )
+        } else {
+            Vec::new()
+        };
         imports
             .write_block_with(
                 block,
@@ -4129,6 +4148,7 @@ impl<E: Preset> ChainCore<E> {
                     fc,
                     trusted,
                     envelopes,
+                    leaves,
                 }),
             )
             .map_err(|e| e.to_string())

@@ -599,6 +599,7 @@ impl Store {
             checkpoint_epoch: 1,
             keep_newest: 2,
             trusted: None,
+            leaves: &[],
         };
         let _ = state_snapshot::prune(&txn, &budget, &retain);
         let _ = finalized::backfill(&txn, 0, finalized::BACKFILL_BATCH);
