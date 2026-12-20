@@ -27,7 +27,7 @@ use ssz_types::FixedVector;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
@@ -63,6 +63,17 @@ struct State {
     import_code: AtomicI32,
     extra: AtomicUsize,
     bodies_sent: AtomicUsize,
+    /// The column sender sets this when its task ends.
+    stream_done: Notify,
+}
+
+/// Marks the end of one column answer. Drop runs on every return of the sender.
+struct StreamEnd(Arc<State>);
+
+impl Drop for StreamEnd {
+    fn drop(&mut self) {
+        self.0.stream_done.notify_one();
+    }
 }
 
 impl State {
@@ -82,6 +93,7 @@ impl State {
             import_code: AtomicI32::new(-1),
             extra: AtomicUsize::new(0),
             bodies_sent: AtomicUsize::new(0),
+            stream_done: Notify::new(),
         }
     }
 }
@@ -181,6 +193,7 @@ impl NetworkService for Net {
         let count = request.count;
         let columns = request.columns;
         tokio::spawn(async move {
+            let _done = StreamEnd(Arc::clone(&state));
             let Ok((_, hello)) = stream_hello(&state.link.local()) else {
                 return;
             };
@@ -245,7 +258,7 @@ impl NetworkService for Net {
                 {
                     return;
                 }
-                state.bodies_sent.fetch_add(1, Ordering::Relaxed);
+                state.bodies_sent.fetch_add(1, Ordering::Release);
             }
             if missing {
                 let item = pb::ResponseChunk {
@@ -772,6 +785,10 @@ async fn an_unspecified_import_code_fails_the_stream() {
     violation(|s| s.import_code.store(0, Ordering::Relaxed), "cl-chain").await;
 }
 
+/// The peer sends more sidecars than the request allows. Backfill cuts the
+/// stream while it reads. The sender then sees that the stream is closed and
+/// ends. The test waits for that end. Then it checks that the sender sent some
+/// extra sidecars and that it did not send all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_over_cap_stream_is_cut_while_it_is_read() {
     let link = v1_link();
@@ -789,7 +806,8 @@ async fn an_over_cap_stream_is_cut_while_it_is_read() {
     )
     .await
     .unwrap();
-    let sent = state.bodies_sent.load(Ordering::Relaxed);
+    state.stream_done.notified().await;
+    let sent = state.bodies_sent.load(Ordering::Acquire);
     assert!(
         sent > 0 && sent < extra,
         "the extra sidecars were read to the end ({sent} of {extra})"
