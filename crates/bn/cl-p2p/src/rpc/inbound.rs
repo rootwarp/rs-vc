@@ -510,6 +510,21 @@ pub trait StatusSource: Send + Sync + 'static {
     }
 }
 
+/// The Status a range answer uses. A source that reads a fresh Status is asked again, so the
+/// floor is not the value that [`ChainStatus::keep_current`] stored up to 12 s ago. A failed
+/// fresh read falls back to the last known Status. A source with no fresh read uses that last
+/// known Status at once.
+///
+/// [`ChainStatus::keep_current`]: super::chain_status::ChainStatus::keep_current
+pub(crate) async fn status_now(source: &dyn StatusSource) -> Option<StatusV2> {
+    if let Some(read) = source.fresh() {
+        if let Some(status) = read.await {
+            return Some(status);
+        }
+    }
+    source.status()
+}
+
 /// A fresh read of our Status ([`StatusSource::fresh`]). It reads when first polled, not when
 /// made: a Status on a dial is asked for at once and read once it has its outbound slot.
 pub type StatusLookup = Pin<Box<dyn Future<Output = Option<StatusV2>> + Send>>;
@@ -7402,6 +7417,131 @@ mod tests {
         let (chunks, _) = serve_blocks(&mut control, peer, range(12, 4), &no_status).await;
         assert_eq!(only_error(&chunks), Some(ResultCode::ServerError));
         assert_eq!(fake.calls(), [], "no IPC call");
+    }
+
+    /// A Status source whose last stored Status is older than a later read.
+    struct StoredThenRead {
+        stored: StatusV2,
+        read: StatusV2,
+    }
+
+    impl StatusSource for StoredThenRead {
+        fn status(&self) -> Option<StatusV2> {
+            Some(self.stored.clone())
+        }
+
+        fn fresh(&self) -> Option<StatusLookup> {
+            let read = self.read.clone();
+            Some(Box::pin(async move { Some(read) }))
+        }
+    }
+
+    /// #1956: the stored Status can keep `earliest_available_slot = head_slot + 1` after the
+    /// column follower has the head. A range that starts at a slot that the node has must
+    /// use a Status that is not older than that head.
+    #[tokio::test(start_paused = true)]
+    async fn byrange_uses_a_status_that_is_not_older_than_the_head() {
+        let (mut control, metrics, peers) = serving(1, |_| {});
+        let fake = Fake::new();
+        let stored = StatusV2 {
+            head_slot: fixture::HEAD,
+            earliest_available_slot: fixture::HEAD + 1,
+            ..testkit::status()
+        };
+        let read = StatusV2 {
+            head_slot: fixture::HEAD,
+            earliest_available_slot: 0,
+            ..testkit::status()
+        };
+        let responder: Arc<dyn Responder<Spec>> = Arc::new(ByRangeResponder::new(
+            Arc::new(fake.clone()),
+            Arc::new(StoredThenRead { stored, read }),
+            16,
+            Some(metrics),
+        ));
+        let (chunks, _) = serve_blocks(&mut control, peers[0], range(10, 4), &responder).await;
+        assert_eq!(
+            block_slots(&chunks),
+            fixture::canonical(10, 14),
+            "the node has these slots"
+        );
+    }
+
+    /// Bytes of one tracing subscriber, for a test that reads a warning.
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// #1956: after a new head, cl-chain can say `earliest_available_slot = head_slot + 1`
+    /// until the column follower has the head. That Status is not a backfill gap. The
+    /// backfill warning must not start.
+    #[tokio::test(start_paused = true)]
+    async fn a_head_the_column_follower_has_not_seen_does_not_start_the_backfill_warning() {
+        let (mut control, metrics, peers) = serving(1, |_| {});
+        let fake = Fake::new();
+        let status = StatusV2 {
+            head_slot: fixture::HEAD,
+            earliest_available_slot: fixture::HEAD + 1,
+            ..testkit::status()
+        };
+        let held = ByRangeResponder::new(
+            Arc::new(fake.clone()),
+            Arc::new(SharedStatus::new(Some(status))),
+            16,
+            Some(metrics),
+        )
+        .with_window(Arc::new(|| Some(1)));
+        let responder: Arc<dyn Responder<Spec>> = Arc::new(held);
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (chunks, _) = serve_blocks(
+            &mut control,
+            peers[0],
+            range(fixture::HEAD + 1, 1),
+            &responder,
+        )
+        .await;
+        assert_eq!(
+            block_slots(&chunks),
+            Vec::<u64>::new(),
+            "no block is past the head"
+        );
+        let text = String::from_utf8(
+            log.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("the log is UTF-8");
+        assert!(
+            !text.contains("until backfill"),
+            "the short time after a new head is not a backfill gap: {text}"
+        );
     }
 
     /// #146 AC: `count` over `MAX_REQUEST_BLOCKS_DENEB` (129, `u64::MAX`) and `step` 0 are

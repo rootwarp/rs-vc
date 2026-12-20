@@ -19,7 +19,8 @@
 //!
 //! # An answer
 //!
-//! 1. **The floor**: a `start_slot` below our Status's `earliest_available_slot` is `3`.
+//! 1. **The floor**: a `start_slot` below our Status's `earliest_available_slot` is `3`. The
+//!    Status is not older than the last head.
 //! 2. **A place**: at most [`MAX_ENVELOPE_ANSWERS`] answers at once, [`MAX_ENVELOPE_ANSWERS_PER_IP`]
 //!    for the peers of one IP. Past either the answer waits [`PLACE_WAIT`], then it is `2`.
 //! 3. **The window**: a start that is finalized and below the window's start is `3`. The window
@@ -51,7 +52,7 @@
 use super::blocks::{BlockSource, Failed, Half, Out, WindowStart, BLOCK_LOOKUP_TIMEOUT};
 use super::blocks_head::StoreStreams;
 use super::envelopes_root::EnvelopeRootResponder;
-use super::inbound::StatusSource;
+use super::inbound::{status_now, StatusSource};
 use super::limits::RpcLimits;
 use super::metrics::RpcMetrics;
 use super::responder::{ChunkSink, Responder, Serving};
@@ -237,9 +238,8 @@ impl EnvelopeRangeResponder {
         out: &mut Out<E>,
     ) -> Result<(), Failed> {
         let start = range.start_slot;
-        let floor = self
-            .status
-            .status()
+        let floor = status_now(self.status.as_ref())
+            .await
             .ok_or_else(|| Failed::server_error("status", "no Status of ours"))?
             .earliest_available_slot;
         if start < floor {
