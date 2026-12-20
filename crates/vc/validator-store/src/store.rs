@@ -264,6 +264,10 @@ struct StoreState {
     /// Live `default_config` overlay. Disk snapshots write `durable`, never
     /// the remote value.
     remote_defaults: RemoteDefaults,
+    /// Pubkeys disabled by slashing in this process. Not persisted. An enable
+    /// must not turn these keys back on. A delete or a new insert of the same
+    /// pubkey clears the mark.
+    slashed: HashSet<[u8; 48]>,
     #[cfg(test)]
     identity: StateIdentity,
 }
@@ -293,6 +297,17 @@ impl Clone for StateIdentity {
 impl StoreState {
     fn insert_validator(&mut self, config: ValidatorConfig) {
         let pubkey = config.pubkey;
+        // A reload replaces a live row. That replace must keep the slashing
+        // mark, or the old file can turn the key back on before persist.
+        // A new row of a pubkey that was deleted starts unmarked.
+        if !self.validators.contains_key(&pubkey) {
+            self.slashed.remove(&pubkey);
+        }
+        let mut config = config;
+        if self.slashed.contains(&pubkey) {
+            config.enabled = false;
+            config.doppelganger_hold_until = None;
+        }
         self.validators.insert(pubkey, config);
         let gen = self.next_validator_gen;
         self.next_validator_gen = self.next_validator_gen.wrapping_add(1);
@@ -302,12 +317,27 @@ impl StoreState {
     fn take_validator(&mut self, pubkey: &[u8; 48]) -> Option<ValidatorConfig> {
         self.validator_gen.remove(pubkey);
         self.url_owned.remove(pubkey);
+        self.slashed.remove(pubkey);
         self.validators.remove(pubkey)
     }
 
-    /// `enabled = true` with the hold cleared. `false` when `pubkey` has no row.
+    /// `enabled = true` with the hold cleared. `false` when `pubkey` has no row
+    /// or slashing already disabled it in this process.
     fn enable_signing(&mut self, pubkey: &[u8; 48]) -> bool {
+        if self.slashed.contains(pubkey) {
+            return false;
+        }
         self.validators.get_mut(pubkey).map(|cfg| set_enabled_fields(cfg, true, None)).is_some()
+    }
+
+    /// Keep a slashed row disabled after a file reload.
+    fn keep_slashed_disabled(&mut self) {
+        for pubkey in &self.slashed {
+            if let Some(cfg) = self.validators.get_mut(pubkey) {
+                cfg.enabled = false;
+                cfg.doppelganger_hold_until = None;
+            }
+        }
     }
 }
 
@@ -379,6 +409,12 @@ impl RemoteDefaultRelease {
     }
 }
 
+/// Guard that keeps the validators-store save lock until it is dropped.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct SaveLockHold<'a> {
+    _guard: parking_lot::MutexGuard<'a, ()>,
+}
+
 pub struct ValidatorStore {
     state: RwLock<StoreState>,
     config_path: Option<PathBuf>,
@@ -425,6 +461,7 @@ impl ValidatorStore {
                 next_validator_gen: 1,
                 url_owned: HashMap::new(),
                 remote_defaults: RemoteDefaults::default(),
+                slashed: HashSet::new(),
                 #[cfg(test)]
                 identity: StateIdentity::default(),
             }),
@@ -432,6 +469,15 @@ impl ValidatorStore {
             save_lock: Mutex::new(()),
             disable_listener: Mutex::new(None),
         }
+    }
+
+    /// Take `save_lock` and keep it until the returned guard is dropped.
+    ///
+    /// Test builds use this to show that a slashing disable does not wait for
+    /// the lock before it clears the live flag.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn hold_save_lock(&self) -> SaveLockHold<'_> {
+        SaveLockHold { _guard: self.save_lock.lock() }
     }
 
     /// Register the hook invoked after a signing disable is published.
@@ -488,6 +534,7 @@ impl ValidatorStore {
                 next_validator_gen,
                 url_owned: HashMap::new(),
                 remote_defaults: RemoteDefaults::default(),
+                slashed: HashSet::new(),
                 #[cfg(test)]
                 identity: StateIdentity::default(),
             }),
@@ -724,7 +771,11 @@ impl ValidatorStore {
     }
 
     pub fn set_enabled(&self, pubkey: &[u8; 48], enabled: bool) {
-        publish_enabled(&mut self.state.write(), pubkey, enabled);
+        let mut state = self.state.write();
+        if enabled && state.slashed.contains(pubkey) {
+            return;
+        }
+        publish_enabled(&mut state, pubkey, enabled);
     }
 
     /// Flip `enabled` under `save_lock`, following the signing-safety direction.
@@ -761,6 +812,9 @@ impl ValidatorStore {
     fn persist_signing_enable(&self, pubkey: &[u8; 48]) -> Result<(), ValidatorStoreError> {
         let _save_guard = self.save_lock.lock();
         if !self.state.read().validators.contains_key(pubkey) {
+            return Ok(());
+        }
+        if self.state.read().slashed.contains(pubkey) {
             return Ok(());
         }
         if self.commit_then_publish(|state| state.enable_signing(pubkey))? {
@@ -906,6 +960,9 @@ impl ValidatorStore {
         if now_unix() < until {
             return Ok(false);
         }
+        if self.state.read().slashed.contains(pubkey) {
+            return Ok(false);
+        }
         if self.commit_then_publish(|state| state.enable_signing(pubkey))? {
             log_validator_enabled(pubkey);
         }
@@ -949,30 +1006,45 @@ impl ValidatorStore {
         open
     }
 
-    /// Publish `enabled = false` for a slashed validator, then persist it.
+    /// Publish `enabled = false` for a slashed validator in memory.
     ///
-    /// Holds `save_lock` across the publish and the write. The write hook
-    /// (tests) runs while the live flag is already `false`. If every persist
-    /// attempt fails, the validator stays disabled in memory and this returns
-    /// `Err`. The previous file is not restored: a post-rename failure already
-    /// has the safer bytes on disk. When the row had a doppelganger hold, that
-    /// failure also moves the validators file off the boot path. An unknown
-    /// pubkey is `Ok(())`.
-    #[tracing::instrument(name = "validator_store.disable_slashed", skip_all)]
-    pub fn disable_slashed(&self, pubkey: &[u8; 48]) -> Result<(), ValidatorStoreError> {
+    /// This does not take `save_lock`. A slashed key stops signing at once,
+    /// also when another save holds that lock. Returns `None` when `pubkey`
+    /// is unknown. Returns `Some(had_hold)` after the live flag is false.
+    /// The caller then persists with [`Self::persist_slashed_disable`].
+    pub fn publish_slashed_disable(&self, pubkey: &[u8; 48]) -> Option<bool> {
+        let mut state = self.state.write();
+        let had_hold = state.validators.get(pubkey)?.doppelganger_hold_until.is_some();
+        state.slashed.insert(*pubkey);
+        publish_enabled(&mut state, pubkey, false);
+        Some(had_hold)
+    }
+
+    /// Persist a slashing disable that [`Self::publish_slashed_disable`] already
+    /// published, then run the disable listener.
+    ///
+    /// Holds `save_lock` across the write. The write hook (tests) runs while
+    /// the live flag is already `false`. The write is retried up to three
+    /// times. If every persist attempt fails, the validator stays disabled in
+    /// memory and this returns `Err`. The previous file is not restored: a
+    /// post-rename failure already has the safer bytes on disk. When
+    /// `had_hold` is true, that failure also moves the validators file off the
+    /// boot path. An unknown pubkey is `Ok(())` and does not run the listener.
+    pub fn persist_slashed_disable(
+        &self,
+        pubkey: &[u8; 48],
+        had_hold: bool,
+    ) -> Result<(), ValidatorStoreError> {
         let result = {
             let _save_guard = self.save_lock.lock();
             if !self.state.read().validators.contains_key(pubkey) {
                 return Ok(());
             }
-            let had_hold = self
-                .state
-                .read()
-                .validators
-                .get(pubkey)
-                .and_then(|cfg| cfg.doppelganger_hold_until)
-                .is_some();
-            publish_enabled(&mut self.state.write(), pubkey, false);
+            {
+                let mut state = self.state.write();
+                state.slashed.insert(*pubkey);
+                publish_enabled(&mut state, pubkey, false);
+            }
             if self.config_path.is_none() {
                 persist_disabled_snapshot(self, pubkey)
             } else {
@@ -1011,6 +1083,23 @@ impl ValidatorStore {
         };
         self.notify_signing_disabled(pubkey);
         result
+    }
+
+    /// Publish `enabled = false` for a slashed validator, then persist it.
+    ///
+    /// The live flag becomes `false` before this waits for `save_lock`. The
+    /// write hook (tests) runs while the live flag is already `false`. If
+    /// every persist attempt fails, the validator stays disabled in memory
+    /// and this returns `Err`. The previous file is not restored: a
+    /// post-rename failure already has the safer bytes on disk. When the row
+    /// had a doppelganger hold, that failure also moves the validators file
+    /// off the boot path. An unknown pubkey is `Ok(())`.
+    #[tracing::instrument(name = "validator_store.disable_slashed", skip_all)]
+    pub fn disable_slashed(&self, pubkey: &[u8; 48]) -> Result<(), ValidatorStoreError> {
+        let Some(had_hold) = self.publish_slashed_disable(pubkey) else {
+            return Ok(());
+        };
+        self.persist_slashed_disable(pubkey, had_hold)
     }
 
     pub fn update_config(
@@ -1367,6 +1456,7 @@ impl ValidatorStore {
         let mut state = self.state.write();
         let existing_count = state.validators.len();
         apply_reloaded_file(&mut state, new_defaults, parsed_validators);
+        state.keep_slashed_disabled();
         #[cfg(test)]
         invoke_reload_hook(&RELOAD_AFTER_APPLY_HOOK);
         let added_count = state.validators.len().saturating_sub(existing_count);
@@ -6182,6 +6272,66 @@ builder_boost_factor = 175
         assert!(
             held.load(std::sync::atomic::Ordering::SeqCst),
             "add_validator_durable must hold save_lock across the write"
+        );
+    }
+
+    /// The live flag of a slashed key becomes false while another save holds
+    /// `save_lock`. The persist of that disable waits for the lock. The live
+    /// flag does not wait.
+    #[test]
+    fn test_disable_slashed_disables_in_memory_while_save_lock_is_held() {
+        let pk = test_pubkey(1);
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("validators.toml");
+        let mut store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.add_validator(ValidatorConfig::new(pk)).unwrap();
+        store.config_path = Some(config_path);
+        store.save_config().unwrap();
+        let store = std::sync::Arc::new(store);
+
+        let held = store.save_lock.lock();
+        let disabling = std::sync::Arc::clone(&store);
+        let worker = std::thread::spawn(move || disabling.disable_slashed(&pk));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while store.is_signing_enabled(&pk) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            !store.is_signing_enabled(&pk),
+            "The slashed key stays enabled in memory while another save holds save_lock."
+        );
+        assert!(
+            store.save_lock.try_lock().is_none(),
+            "The test still holds save_lock when the live flag is checked."
+        );
+
+        drop(held);
+        worker.join().expect("The disable thread must finish.").expect("The persist must succeed.");
+    }
+
+    /// A reload of the old file does not turn a slashed key back on.
+    /// The persist of that disable has not written yet.
+    #[test]
+    fn test_reload_keeps_a_slashed_key_disabled_before_persist() {
+        let pk = test_pubkey(1);
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("validators.toml");
+        let mut store = ValidatorStore::new(test_fee_recipient(1), 30_000_000);
+        store.add_validator(ValidatorConfig::new(pk)).unwrap();
+        store.config_path = Some(config_path);
+        store.save_config().unwrap();
+
+        assert!(store.publish_slashed_disable(&pk).is_some());
+        assert!(
+            !store.is_signing_enabled(&pk),
+            "The slashed key stays enabled after the live disable."
+        );
+
+        store.reload_config().unwrap();
+        assert!(
+            !store.is_signing_enabled(&pk),
+            "A reload turns the slashed key back on before the persist writes."
         );
     }
 

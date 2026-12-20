@@ -16,6 +16,8 @@ mod attestation_disable {
 }
 
 mod slashed_validator_monitor {
+    use std::sync::Arc;
+
     use beacon::{ValidatorData, ValidatorInfo, ValidatorsResponse};
     use bn_manager::MockBeaconNodeClient;
     use rvc::metrics::RvcMetrics;
@@ -52,7 +54,7 @@ mod slashed_validator_monitor {
     /// [`check_slashed_validators`] with handles on a registry of its own.
     pub(super) async fn check(
         beacon: &MockBeaconNodeClient,
-        store: &ValidatorStore,
+        store: Arc<ValidatorStore>,
         action: SlashedAction,
     ) -> SlashedOutcome {
         check_slashed_validators(beacon, store, action, &RvcMetrics::for_test()).await
@@ -62,12 +64,12 @@ mod slashed_validator_monitor {
     async fn slashed_validator_gets_disabled() {
         let pk = test_pubkey();
         let beacon = mock_with_validators(vec![make_validator(&pk, "active_slashed")]);
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
         let metrics = RvcMetrics::for_test();
         let action = SlashedAction::DisableOnly;
-        let outcome = check_slashed_validators(&beacon, &store, action, &metrics).await;
+        let outcome = check_slashed_validators(&beacon, Arc::clone(&store), action, &metrics).await;
 
         assert!(
             !store.list_enabled_pubkeys().contains(&pk),
@@ -85,10 +87,10 @@ mod slashed_validator_monitor {
     async fn healthy_validators_untouched() {
         let pk = test_pubkey();
         let beacon = mock_with_validators(vec![make_validator(&pk, "active_ongoing")]);
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::DisableOnly).await;
 
         assert!(
             store.list_enabled_pubkeys().contains(&pk),
@@ -101,10 +103,10 @@ mod slashed_validator_monitor {
     async fn beacon_error_fails_open() {
         let pk = test_pubkey();
         let beacon = mock_failing();
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::DisableOnly).await;
 
         assert!(
             store.list_enabled_pubkeys().contains(&pk),
@@ -117,10 +119,10 @@ mod slashed_validator_monitor {
     async fn shutdown_mode_sends_signal() {
         let pk = test_pubkey();
         let beacon = mock_with_validators(vec![make_validator(&pk, "exited_slashed")]);
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check(&beacon, &store, SlashedAction::Shutdown).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::Shutdown).await;
 
         assert_eq!(
             outcome,
@@ -133,10 +135,10 @@ mod slashed_validator_monitor {
     async fn none_action_is_noop() {
         let pk = test_pubkey();
         let beacon = mock_with_validators(vec![make_validator(&pk, "active_slashed")]);
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
-        let outcome = check(&beacon, &store, SlashedAction::None).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::None).await;
 
         assert!(store.list_enabled_pubkeys().contains(&pk), "none action should not disable");
         assert_eq!(outcome, SlashedOutcome::NoAction, "none action should not shutdown");
@@ -161,11 +163,11 @@ mod slashed_validator_monitor {
             make_validator(&pk2, "active_ongoing"),
         ]);
 
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk1)).unwrap();
         store.add_validator(validator_store::ValidatorConfig::new(pk2)).unwrap();
 
-        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::DisableOnly).await;
 
         assert!(!store.list_enabled_pubkeys().contains(&pk1), "slashed pk1 should be disabled");
         assert!(store.list_enabled_pubkeys().contains(&pk2), "healthy pk2 should remain enabled");
@@ -333,13 +335,13 @@ mod composition {
         // Slashing disables a specific validator, attestation disable is global
         let pk = test_pubkey();
         let beacon = mock_with_validators(vec![make_validator(&pk, "active_slashed")]);
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
         let attesting_enabled = Arc::new(AtomicBool::new(false));
 
         // Even with attestation globally disabled, slashing monitor still operates
-        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::DisableOnly).await;
 
         assert!(
             !store.list_enabled_pubkeys().contains(&pk),
@@ -378,11 +380,11 @@ mod composition {
 
         let pk = test_pubkey();
         let beacon = mock_with_validators(vec![make_validator(&pk, "active_ongoing")]);
-        let store = ValidatorStore::new([0u8; 20], 100);
+        let store = Arc::new(ValidatorStore::new([0u8; 20], 100));
         store.add_validator(validator_store::ValidatorConfig::new(pk)).unwrap();
 
         // All features operating together: no slashing, no circuit breaker trip, attestation on
-        let outcome = check(&beacon, &store, SlashedAction::DisableOnly).await;
+        let outcome = check(&beacon, Arc::clone(&store), SlashedAction::DisableOnly).await;
 
         assert!(store.list_enabled_pubkeys().contains(&pk));
         assert!(!circuit_breaker.is_tripped());

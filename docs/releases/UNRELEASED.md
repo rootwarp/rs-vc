@@ -1121,6 +1121,12 @@ When the client of `POST /eth/v1/keystores` disconnects during an import with do
 
 Operator action: on this warning, restart rvc, and send the later keystores of the same request again. See "A key import whose client disconnects" in `docs/running-guide.md`.
 
+## Slashing monitor: a slashed key stops signing at once
+
+When `slashed_action` is `disable-only`, rvc now disables a slashed key in memory before it writes the validators file (#1900). The key stops signing at once. This happens also when another save holds the validators-file lock, and also when the blocking pool is full. The file write, its retries, and the cancel of a doppelganger enable task run off the async worker. If every write fails, the retries and the move of the validators file off the boot path stay as they were. The key stays disabled in memory.
+
+Operator action: none.
+
 ## Doppelganger: an import hold that ends late starts a new window
 
 An imported key stays disabled until rvc writes its release to the validators file. When these writes failed for a long time, or when the wall clock stepped back, the release could come long after the doppelganger window of the key. The key then signed at once (#1824).
