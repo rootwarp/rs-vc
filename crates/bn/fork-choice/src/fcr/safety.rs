@@ -33,6 +33,24 @@ pub enum ExecutionStatus {
     Invalid,
 }
 
+/// The most epochs of empty slots before a block that [`is_one_confirmed`] can confirm.
+const MAX_EMPTY_EPOCHS: u64 = 2;
+
+/// Not in the spec, which reads the committees of each empty slot between the parent and the block.
+/// That is one shuffle for each epoch, on the thread of the caller. `true` if there are more of these
+/// slots than [`MAX_EMPTY_EPOCHS`] have. `false` for a block without its parent in the store: the
+/// threshold gives the error.
+///
+/// Without it only the check of a restored block reads such a range: a confirmed block from before the
+/// gap is too old anyway.
+fn is_after_long_gap<E: Preset>(store: &Store<E>, block_root: Root) -> bool {
+    let slots = block(store, block_root)
+        .and_then(|child| Ok((block(store, child.parent_root)?.slot, child.slot)));
+    slots.is_ok_and(|(parent, child)| {
+        child.saturating_sub(parent) > MAX_EMPTY_EPOCHS * E::slots_per_epoch() + 1
+    })
+}
+
 /// Not in the spec, which counts no message of a validator that `state` does not have.
 /// `UnknownValidator` if there is such a message: then `state` is not a state that can give the
 /// weight of the votes.
@@ -157,6 +175,9 @@ fn safety_threshold<E: Preset>(
 /// `execution_status` gives the status of a block by its root. The block is confirmed only if it is
 /// [`ExecutionStatus::Valid`], as the spec says with a MUST. `None` is a block without a status.
 ///
+/// Not in the spec: a block after more than two epochs of empty slots is not confirmed, whatever its
+/// support is. So the number of committees that one call reads has a limit.
+///
 /// # Errors
 ///
 /// `UnknownValidator` if the registry of `balance_source` does not have a validator with a latest
@@ -190,6 +211,9 @@ pub(super) fn one_confirmed<E: Preset>(
         return Ok(false);
     }
     check_voters(sums.store, balance_source.state())?;
+    if is_after_long_gap(sums.store, block_root) {
+        return Ok(false);
+    }
     let support = sums.attestation_score(scores, balance_source, block_root)?;
     Ok(support > safety_threshold(sums, balance_source, block_root)?)
 }

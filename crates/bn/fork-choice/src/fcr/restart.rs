@@ -6,6 +6,12 @@
 //! Until its first full update, and until the chain of a restored block is checked, it gives no
 //! confirmed block. The caller then uses the justified block.
 //!
+//! # An error at the start of an epoch
+//!
+//! The first update of an epoch checks the confirmed chain again. If it has an error, the check is owed,
+//! and an update of a later slot runs it. Until then the confirmed block is not the safe one
+//! ([`FastConfirmation::safe_root`]). An error in another slot leaves it the safe one.
+//!
 //! # A slot without an update
 //!
 //! The last and the first slot of an epoch move the checkpoints of the rule, and with them the balances.
@@ -238,12 +244,23 @@ impl FastConfirmation {
 
     /// The safe block of a forkchoiceUpdated that names the block `head`: [`Self::confirmed_root`] if it
     /// is `head` or an ancestor of it. `None` if not: the head can go to another branch between two
-    /// updates, and the EL refuses a safe block that is not on the chain of the head. The caller then
-    /// uses the justified block, where each head starts.
+    /// updates, and the EL refuses a safe block that is not on the chain of the head. `None` also while
+    /// an error left the check of the confirmed chain owed for the epoch. The caller then uses the
+    /// justified block, where each head starts.
     pub fn safe_root<E: Preset>(&self, store: &Store<E>, head: Root) -> Option<Root> {
+        if self.is_check_owed::<E>() {
+            return None;
+        }
         let (head, confirmed) = (get_node_for_root(head), self.confirmed_root(store)?);
         let is_on_chain = is_ancestor(store, head, get_node_for_root(confirmed));
         (is_on_chain == Ok(true)).then_some(confirmed)
+    }
+
+    /// Whether the epoch of the last update did not get its check of the confirmed chain. `false` at the
+    /// start of an epoch before its first update: that check is due, not owed.
+    fn is_check_owed<E: Preset>(&self) -> bool {
+        self.settled
+            .is_some_and(|slot| self.fcr_store.reconfirmed_epoch < Some(E::epoch_at_slot(slot)))
     }
 
     /// The confirmed block, for the disk. For the EL, see [`Self::safe_root`]. `None` while

@@ -360,8 +360,9 @@ impl ImportStore {
     /// transaction, or the test hook stopping it, leaves neither. The stamp stays `Update::Carry`.
     ///
     /// Finality is the fork-choice epoch in `snap`: the prune runs in this transaction when that
-    /// epoch moves, and `pruned_through` advances only after the commit. The prune keeps the snapshot at or before the block named by
-    /// `snap.checkpoint_epoch`, which is earlier than the checkpoint epoch when that epoch is empty.
+    /// epoch moves, and `pruned_through` advances only after the commit. The prune keeps the
+    /// snapshot at or before the block named by `snap.checkpoint_epoch`, which is earlier than the
+    /// checkpoint epoch when that epoch is empty.
     pub(crate) fn write_block_with<E: EthSpec>(
         &mut self,
         block: &SignedBeaconBlock<E>,

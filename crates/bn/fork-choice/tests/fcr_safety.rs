@@ -234,6 +234,26 @@ fn the_support_of_the_parent_in_empty_slots_lowers_the_threshold() {
     }
 }
 
+/// Two epochs of empty slots before a block are the most that it can have. With one more it is not
+/// confirmed, although each validator votes for it, and nothing shuffles.
+#[test]
+fn a_block_after_more_than_two_epochs_of_empty_slots_is_not_confirmed() {
+    for (slot, confirmed) in [(17, true), (18, false), (400, false)] {
+        let (mut store, anchor) = store_of(&[32 * ETH; 64]);
+        let (_, root) = extend(&mut store, &anchor, slot, 1);
+        tick(&mut store, slot + 1);
+        for validator in 0..64 {
+            vote(&mut store, validator, slot, root, false);
+        }
+        let state = genesis_source(&store);
+        let source = BalanceSource::new(&state).unwrap();
+        let caches = &mut TransitionCaches::default();
+        let got = is_one_confirmed(&store, caches, &source, &valid, root);
+        assert_eq!(got, Ok(confirmed), "{slot}");
+        assert_eq!(caches.shuffles() > 0, confirmed, "{slot}");
+    }
+}
+
 /// The discount cannot make the threshold negative: a large validator votes for the parent in the
 /// empty slot, and slashed validators do not lower the total.
 #[test]

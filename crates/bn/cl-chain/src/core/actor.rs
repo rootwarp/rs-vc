@@ -265,8 +265,8 @@
 //! each slot, and the confirmed block gives the safe hash of the forkchoiceUpdated. The update is a turn
 //! of its own after the tick of the slot start (`core/confirm.rs` has when it runs, and for how long it
 //! holds the core). Without it, the justified block is the safe one. That is also so until the first
-//! good update, while the last good one is more than one epoch old, and after the last or the first slot
-//! of an epoch had no update.
+//! good update, after an error in the first slot of an epoch until the next good update, and after the
+//! last or the first slot of an epoch had no update.
 //!
 //! The rule confirms only a block that is VALID in the sense of the Optimistic sync specification
 //! (`phase0/fast-confirmation.md`, `is_one_confirmed`). That specification reads the payload in the body
@@ -4571,10 +4571,10 @@ impl<E: Preset> ChainCore<E> {
                 let slot = get_current_slot(&self.store);
                 updates.start(slot);
                 let updated = self.update_confirmation(&mut updates, head, slot);
-                updates.end(slot, updated.is_ok());
                 match updated {
                     Ok(()) => self.keep_confirmed_root(&mut updates),
                     Err(error) => {
+                        updates.failed();
                         tracing::warn!(%error, slot, "no fast confirmation in this slot");
                     }
                 }
@@ -4636,15 +4636,10 @@ impl<E: Preset> ChainCore<E> {
         }
     }
 
-    /// The confirmed block, if it can be the safe block of the head. `None` also if the last good update
-    /// is too old, or if a slot that moves the checkpoints of the rule had no update.
+    /// The confirmed block, if it can be the safe block of the head. `None` also if an error left the
+    /// check of its chain owed, or if a slot that moves the checkpoints of the rule had no update.
     fn safe_root(&mut self) -> Option<Root> {
         self.skip_slots();
-        let slot = get_current_slot(&self.store);
-        let updates = self.slot_updates.as_ref();
-        if updates.is_some_and(|updates| !updates.is_fresh(slot)) {
-            return None;
-        }
         self.confirmation
             .safe_root(&self.store, self.head.block_root)
     }

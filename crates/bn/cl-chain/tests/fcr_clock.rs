@@ -269,18 +269,17 @@ async fn optimistic_head_not_safe() {
 }
 
 /// An update with an error leaves the confirmed block, and the core does not call the rule again in that
-/// slot. It does so in the next one. After an error in the first slot of epoch 1, that call runs the check
-/// of the confirmed chain that the epoch still needs: here most votes left the chain, so the rule goes
-/// back to the finalized block.
+/// slot. It does so in the next one. After an error in the first slot of epoch 1, the justified block is
+/// the safe one, and that call runs the check of the confirmed chain that the epoch still needs: here most
+/// votes left the chain, so the rule goes back to the finalized block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_is_tried_again_in_the_next_slot() {
     for (slot, is_epoch_start) in [(3, false), (8, true)] {
         let mut steps = Steps::new(Reply::Valid, true).await;
         let (anchor, c) = (steps.confirmed(), Some(root(&steps.c.0)));
-        let mut safe = Hash32::ZERO;
         if is_epoch_start {
             steps = steps.idle(3, 0).await.idle(7, 0).await;
-            safe = hash(PAYLOAD_OF_P);
+            assert_eq!(steps.safe_at_el().await, hash(PAYLOAD_OF_P));
         }
         let before = steps.confirmed();
         assert_eq!(before, if is_epoch_start { c } else { anchor }, "{slot}");
@@ -294,7 +293,7 @@ async fn an_error_is_tried_again_in_the_next_slot() {
         let mut steps = steps.idle(slot, 100).await;
         assert_eq!(counts(&steps), [1, 1], "{slot}");
         assert_eq!(steps.confirmed(), before, "{slot}");
-        assert_eq!(steps.safe_at_el().await, safe, "{slot}");
+        assert_eq!(steps.safe_at_el().await, Hash32::ZERO, "{slot}");
 
         let voters = steps.c.1.validators.len() as u64;
         let other = LatestMessage {
@@ -344,17 +343,17 @@ async fn a_skipped_slot_at_the_epoch_boundary_gives_the_justified_block() {
     }
 }
 
-/// With an error in each slot, the confirmed block is the safe one for one epoch after the last good
-/// update, in slot 3. After that the justified block is.
+/// With an error in each slot after slot 3, the confirmed block is the safe one until epoch 1 starts at
+/// slot 8. Then its chain needs a check, and the justified block is the safe one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_confirmed_block_without_a_good_update_for_an_epoch_is_not_safe() {
+async fn a_confirmed_block_without_the_check_of_its_epoch_is_not_safe() {
     let steps = Steps::new(Reply::Valid, true).await.slot(3, 0, 0x33).await;
     let mut steps = steps.with_rule_error();
-    for slot in 4..=12 {
+    for slot in 4..=9 {
         steps = steps.idle(slot, 0).await;
         assert_eq!(steps.counts.of("errors_total"), slot - 3);
         assert_eq!(steps.confirmed(), Some(root(&steps.c.0)), "{slot}");
-        let safe = if slot <= 11 {
+        let safe = if slot < 8 {
             hash(PAYLOAD_OF_P)
         } else {
             Hash32::ZERO

@@ -232,7 +232,7 @@ execution layer gets.
 | Value | Safe block |
 |---|---|
 | `false` | the justified block. The fast confirmation rule does not run. |
-| `true` | the confirmed block of the rule. The justified block until the first good update, while the last good one is more than one epoch old, after the last or the first slot of an epoch had no update, and while the confirmed block is not on the chain of the head. |
+| `true` | the confirmed block of the rule. The justified block until the first good update, after an update with an error in the first slot of an epoch until the next good one, after the last or the first slot of an epoch had no update, and while the confirmed block is not on the chain of the head. |
 
 **Leave it `false` until #1841 is done.** The update runs on the thread that imports the blocks, one time in
 each slot. With 1,664,885 validators it holds that thread for about 0.1 s in most slots, and for up to
@@ -245,8 +245,18 @@ In the last and in the first slot of an epoch the update moves the checkpoints o
 has no update, the rule starts again. It gives a confirmed block after the updates of the last slot of an
 epoch and of the first slots of the two epochs after it.
 
+The first update of an epoch checks the chain of the confirmed block again. If it has an error, the next
+slots run that check, and the justified block is the safe one until then. The rule does not confirm a
+block that comes after more than two epochs of empty slots. It goes on from a later justified block,
+normally about two epochs after the chain justifies again.
+
+An update after the first slot of an epoch that has no block yet needs the state at the start of that
+epoch. If a pending deposit with a new key has no kept signature verdict there, each such update has an
+error. The rule does not ask cl-verify for the verdict: the import of the next block does. Until that block
+comes, the confirmed block does not move.
+
 - `chain_fast_confirmation_updates_total` and `chain_fast_confirmation_errors_total`: an update with an
-  error leaves the confirmed block as it was, and the next slot has an update again.
+  error does not move the confirmed block, and the next slot has an update again.
 - `chain_fast_confirmation_skipped_total{reason}`: `late` (the attestations were due), `missed` (the next
   slot came first), `old_head` (the head is older than the previous epoch) and `paused` (an update took
   the whole time that a slot has for it: no update before the last slot of the next epoch).

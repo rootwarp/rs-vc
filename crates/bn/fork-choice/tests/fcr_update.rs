@@ -190,10 +190,21 @@ impl Node {
         slot: Slot,
         is_synced: bool,
     ) -> Result<(FcrState, Option<Root>), Error> {
+        self.on_slot_with(&mut TransitionCaches::default(), rule, slot, is_synced)
+    }
+
+    /// [`Self::on_slot`] with the committees of `caches`.
+    fn on_slot_with(
+        &mut self,
+        caches: &mut TransitionCaches,
+        rule: &mut FastConfirmation,
+        slot: Slot,
+        is_synced: bool,
+    ) -> Result<(FcrState, Option<Root>), Error> {
         self.tick(slot);
         rule.on_slot(
             &self.store,
-            &mut TransitionCaches::default(),
+            caches,
             &mut BalanceSources::default(),
             &Provider,
             &status(self.optimistic),
@@ -422,6 +433,42 @@ fn an_error_at_an_epoch_start_leaves_the_check_of_the_chain_owed() {
     }
 }
 
+/// The confirmed block is not the safe one after an error in the first slot of an epoch, until an update
+/// checked its chain. It is the safe one before the first update of the epoch, and after an error in
+/// another slot.
+#[test]
+fn the_confirmed_block_is_not_safe_while_the_check_of_its_chain_is_owed() {
+    let mut node = Node::new();
+    let chain = node.chain(1..=6);
+    let confirmed = root_at(&chain, 6);
+    node.vote(6, confirmed, false);
+    let mut rule = FastConfirmation::new(&node.store, None);
+    let ready = |root| Ok((FcrState::Ready, Some(root)));
+    assert_eq!(node.on_slot(&mut rule, 7, true), ready(confirmed));
+    let parent = node.store.block(confirmed).unwrap().clone();
+    let (_, head) = node.extend(&parent, 7, Hash32::repeat_byte(0xee));
+    node.vote(7, head, false);
+    let safe = |node: &Node, rule: &FastConfirmation| rule.safe_root(&node.store, head);
+    node.tick(8);
+    assert_eq!(safe(&node, &rule), Some(confirmed), "the check is due");
+
+    let good = node.store.clone();
+    let message = *good.latest_message(0).unwrap();
+    set_latest_message(&mut node.store, VALIDATORS, message);
+    for slot in [8, 9] {
+        assert!(node.on_slot(&mut rule, slot, true).is_err(), "{slot}");
+        assert_eq!(rule.confirmed_root(&node.store), Some(confirmed), "{slot}");
+        assert_eq!(safe(&node, &rule), None, "{slot}");
+    }
+    node.store = good;
+    assert_eq!(node.on_slot(&mut rule, 10, true), ready(head));
+    assert_eq!(safe(&node, &rule), Some(head));
+
+    set_latest_message(&mut node.store, VALIDATORS, message);
+    assert!(node.on_slot(&mut rule, 11, true).is_err());
+    assert_eq!(safe(&node, &rule), Some(head), "the epoch has its check");
+}
+
 /// The checkpoints of an epoch start are those of the spec also if the head has an error in the last
 /// slot of the epoch before and in the first slot.
 #[test]
@@ -548,6 +595,26 @@ fn a_restored_block_is_confirmed_only_after_the_check_of_its_chain() {
         assert_eq!(node.on_slot(&mut rule, 19, true), Ok(ready), "{is_safe}");
         assert_eq!(node.on_slot(&mut rule, 20, true), Ok(ready), "{is_safe}");
     }
+}
+
+/// The check of a restored block goes back to the first block of the previous epoch. If 50 epochs of empty
+/// slots are before that block, the rule does not read their committees: it goes back to the finalized
+/// block.
+#[test]
+fn a_long_gap_before_the_checked_chain_shuffles_nothing() {
+    let mut node = Node::new();
+    let chain = node.chain(400..=409);
+    node.vote(409, root_at(&chain, 409), false);
+    let before = root_at(&chain, 402);
+    let mut rule = FastConfirmation::new(&node.store, Some(before));
+    let caches = &mut TransitionCaches::default();
+    let restored = node.on_slot_with(caches, &mut rule, 410, true);
+    assert_eq!(restored, Ok(REBUILDING));
+    assert_eq!(rule.fcr_store().confirmed_root(), before);
+    let ready = (FcrState::Ready, Some(node.anchor.tree_hash_root()));
+    let checked = node.on_slot_with(caches, &mut rule, 411, true);
+    assert_eq!(checked, Ok(ready));
+    assert_eq!(caches.shuffles(), 0);
 }
 
 /// The check is owed also in epoch 0, which has no epoch before it.

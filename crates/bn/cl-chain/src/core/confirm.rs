@@ -24,6 +24,12 @@
 //! `hoodi` of `state-transition`, not on the reference host. `pulled_up_head_state` of `fork-choice`
 //! measures the second part.
 //!
+//! # An update with an error
+//!
+//! The confirmed block does not move. In the first slot of an epoch such an update leaves the check of the
+//! confirmed chain owed, and the justified block is the safe one until an update without an error. In
+//! another slot the confirmed block stays the safe one, at most until the next epoch starts.
+//!
 //! # A slot without an update
 //!
 //! The last and the first slot of an epoch move the checkpoints of the rule. If one of them has no update,
@@ -83,7 +89,7 @@ impl ConfirmMetrics {
         );
         registry.register(
             "chain_fast_confirmation_errors",
-            "Updates of the fast confirmation rule with an error: the confirmed block stays",
+            "Updates of the fast confirmation rule with an error: the confirmed block does not move",
             metrics.errors.clone(),
         );
         registry.register(
@@ -143,8 +149,6 @@ pub(super) struct SlotUpdates<E: Preset> {
     window: Duration,
     /// The last slot that had its update or was skipped.
     seen: Option<Slot>,
-    /// The slot of the last update without an error.
-    updated: Option<Slot>,
     /// No update before this slot.
     resumes_at: Slot,
     /// The highest slot of a block that this run imported.
@@ -163,7 +167,6 @@ impl<E: Preset> SlotUpdates<E> {
             metrics,
             window: Duration::from_millis(window),
             seen: None,
-            updated: None,
             resumes_at: 0,
             imported: None,
             sources: BalanceSources::default(),
@@ -215,13 +218,9 @@ impl<E: Preset> SlotUpdates<E> {
         self.metrics.updates.inc();
     }
 
-    /// The update of `slot` ended, with or without an error.
-    pub(super) fn end(&mut self, slot: Slot, is_ok: bool) {
-        if is_ok {
-            self.updated = Some(slot);
-        } else {
-            self.metrics.errors.inc();
-        }
+    /// The update ended with an error.
+    pub(super) fn failed(&self) {
+        self.metrics.errors.inc();
     }
 
     /// The update of `slot` held the core for `time`.
@@ -257,14 +256,6 @@ impl<E: Preset> SlotUpdates<E> {
         let newest = self.imported.max(Some(head_slot));
         newest.is_some_and(|newest| newest.saturating_add(1) >= slot)
     }
-
-    /// `true` if the last update without an error is at most one epoch old in `slot`. The check of the
-    /// confirmed chain runs one time in each epoch, so an older confirmed block can have lost it. Only
-    /// errors make it so old: a slot without an update at the start of an epoch starts the rule again.
-    pub(super) fn is_fresh(&self, slot: Slot) -> bool {
-        self.updated
-            .is_some_and(|updated| slot.saturating_sub(updated) <= E::slots_per_epoch())
-    }
 }
 
 #[cfg(test)]
@@ -298,7 +289,6 @@ mod tests {
         fn run(&mut self, slot: Slot, time: Duration) {
             assert!(self.is_due(at(slot, 0)), "{slot}");
             self.start(slot);
-            self.end(slot, true);
             self.held(slot, time);
         }
     }
@@ -357,18 +347,6 @@ mod tests {
             assert_eq!(updates.skipped(), [0, 0, 0, 22 - slow]);
             updates.run(23, Duration::ZERO);
         }
-    }
-
-    #[test]
-    fn a_confirmed_block_is_fresh_for_one_epoch_after_the_last_good_update() {
-        let mut updates = updates();
-        assert!(!updates.is_fresh(0), "no update yet");
-        updates.run(5, Duration::ZERO);
-        updates.start(6);
-        updates.end(6, false);
-        assert!(updates.is_fresh(13));
-        assert!(!updates.is_fresh(14));
-        assert_eq!(updates.metrics.errors.get(), 1);
     }
 
     #[test]
