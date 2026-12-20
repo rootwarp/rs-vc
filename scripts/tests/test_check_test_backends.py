@@ -1,4 +1,4 @@
-"""Only cl-verify's own tests enable cl-verify/test-backends.
+"""Only cl-verify's own tests and the fuzz package enable cl-verify/test-backends.
 
 cargo metadata covers every workspace member, including binaries under bin/.
 The check job runs the bash test and then the script.

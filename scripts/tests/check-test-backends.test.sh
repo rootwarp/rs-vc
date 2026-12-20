@@ -22,6 +22,13 @@ crate "$ws" user '[dependencies]' 'cl-verify = { path = "../cl-verify" }'
 check pass "only cl-verify's own dev-dependency enables it" "$script" "$(workspace ok cl-verify user)" \
   "test-backends OK"
 
+ws="$tmp/fuzz-ok"
+crate "$ws" cl-verify "$feature" "$defined" '[dev-dependencies]' "$self_dev"
+crate "$ws" ethswarm-fuzz '[dependencies]' \
+  'cl-verify = { path = "../cl-verify", features = ["test-backends"] }'
+check pass "the fuzz package enables it" "$script" "$(workspace fuzz-ok cl-verify ethswarm-fuzz)" \
+  "test-backends OK"
+
 ws="$tmp/normal-user"
 crate "$ws" cl-verify "$feature" "$defined" '[dev-dependencies]' "$self_dev"
 crate "$ws" user '[dependencies]' 'cl-verify = { path = "../cl-verify", features = ["test-backends"] }'
@@ -87,6 +94,7 @@ check fail "feature missing (the check would be vacuous)" "$script" "$(workspace
   "no test-backends feature"
 
 check pass "real workspace" "$script" "$repo/Cargo.toml"
+check pass "real fuzz workspace" "$script" "$repo/fuzz/Cargo.toml"
 
 echo "# $passed passed, $failed failed"
 ((failed == 0))
