@@ -4,7 +4,8 @@
 //! The test links `<bin>/cl-<svc>` to this binary, so the service is the name it was run as
 //! (`argv[0]`), and writes `<bin>/fake.conf`: a `log <path>` line and one `<svc> <mode>` line per
 //! scripted service (others are `ready`). Nothing comes through the environment, which cl-node
-//! clears. It appends its events to the log: `start <svc> <pid>`, `env <svc> <names>`,
+//! clears. It appends its events to the log: `start <svc> <pid>`, `args <svc> ...`,
+//! `env <svc> <names>`,
 //! `creds <svc> ...`, `runtime <svc> <dir> <mode>`, `signals <svc> blk=<SigBlk> ign=<SigIgn>`, `ready <svc>` (before READY=1 is sent),
 //! `grandchild <svc> <pid>`, `term <svc>` and `exit <svc>`.
 //!
@@ -14,9 +15,9 @@
 //! `grandchild-die` (that child, then exit 3 before READY=1); `grandchild-ready` (a child of its
 //! own sends READY=1, the service itself never does).
 //!
-//! Run as `rvc` or `rvc-signer`, it stands in for that program: it also logs `args <svc> ...`,
-//! listens on its `--metrics-port`, `--metrics-address` and `--listen-address`, and is ready by
-//! answering HTTP 200 there (503 before that), never by READY=1. More modes: `no-grpc` (leaves
+//! Run as `rvc` or `rvc-signer`, it stands in for that program: it also listens on its
+//! `--metrics-port`, `--metrics-address` and `--listen-address`, and is ready by answering HTTP 200
+//! there (503 before that), never by READY=1. More modes: `no-grpc` (leaves
 //! `--listen-address` unbound), `exit-12` (exits 12 before it listens), `exit-12-after-ready`
 //! (once it answered 200), `slow-stop` (takes 2 s to stop), `exit-12-on-stop`.
 
@@ -169,7 +170,9 @@ fn main() {
     let log_path = log_path.expect("fake.conf names the log");
     let log = |line: String| log(&log_path, &line);
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
     log(format!("start {svc} {}", std::process::id()));
+    log(format!("args {svc} {}", args.join(" ")));
     log(format!("signals {svc} {signals}"));
     let mut names: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
@@ -205,8 +208,6 @@ fn main() {
     static ANSWERED: AtomicBool = AtomicBool::new(false);
     let mut grpc = None;
     if vc {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        log(format!("args {svc} {}", args.join(" ")));
         if mode == "exit-12" {
             exit(12);
         }

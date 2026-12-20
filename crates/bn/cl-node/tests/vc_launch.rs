@@ -3,6 +3,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::fs;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -27,6 +29,7 @@ const CREDENTIALS: [&str; 9] = [
 
 struct Node {
     dir: tempfile::TempDir,
+    _config: support::ConfigDir,
     child: Child,
 }
 
@@ -53,6 +56,7 @@ impl Node {
         let (bin, creds) = (root.join("bin"), root.join("creds"));
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&creds).unwrap();
+        let config = support::ConfigDir::new();
         let fake = env!("CARGO_BIN_EXE_cl-node-fake-service");
         let names = SERVICES.iter().map(|s| format!("cl-{s}"));
         for name in names.chain(["rvc".into(), "rvc-signer".into()]) {
@@ -71,10 +75,14 @@ impl Node {
         cmd.args(["launch", "--foreground", "--network", "mainnet"])
             .arg("--bin-dir")
             .arg(&bin)
+            .arg("--config-dir")
+            .arg(config.path())
             .arg("--credentials-dir")
             .arg(&creds)
             .arg("--runtime-dir")
             .arg(root.join("run"))
+            .arg("--state-dir")
+            .arg(root.join("state"))
             .args(["--ready-timeout", "10", "--stop-grace", "1"]);
         for (program, flag, port) in [
             ("rvc", "--rvc-metrics-port", ports[0]),
@@ -93,7 +101,11 @@ impl Node {
             .stderr(fs::File::create(root.join("stderr")).unwrap())
             .spawn()
             .unwrap();
-        Node { dir, child }
+        Node {
+            dir,
+            _config: config,
+            child,
+        }
     }
 
     fn read(&self, file: &str) -> String {

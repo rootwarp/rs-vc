@@ -4,12 +4,15 @@
 use std::path::{Path, PathBuf};
 
 use cl_node::units::{
-    Config, Service, BN_METRICS_PORTS, DEFAULT_RVC_CONFIG, DEFAULT_RVC_METRICS_PORT,
+    Config, Dirs, Service, BN_METRICS_PORTS, DEFAULT_RVC_CONFIG, DEFAULT_RVC_METRICS_PORT,
     DEFAULT_SIGNER_CONFIG, DEFAULT_SIGNER_METRICS_PORT, DEFAULT_SIGNER_PORT, DOPPELGANGER_EXIT,
 };
 use clap::Parser;
 use rvc::config::StartArgs;
 use signer_server::config::{resolve_config, ServeArgs};
+
+/// The directories of the command lines here.
+const DIRS: Dirs<'static> = Dirs { credentials: "/creds", ..Dirs::UNIT };
 
 const GUIDE: &str = include_str!("../../../../docs/single-host-full-node.md");
 
@@ -37,7 +40,7 @@ fn full_node() -> Config {
 
 /// What rvc makes of its command line and of the guide's config file.
 fn rvc(config: &Config) -> rvc::config::Config {
-    let args = config.args(Service::Rvc, "/creds");
+    let args = config.args(Service::Rvc, &DIRS);
     assert_eq!(args[..3], ["start", "--config", DEFAULT_RVC_CONFIG]);
     let dir = tempfile::tempdir().unwrap();
     rvc::config::Config::load(Some(&sample(&dir, 0)), Rvc::parse_from(args).start).unwrap()
@@ -56,7 +59,7 @@ fn rvc_and_rvc_signer_accept_their_command_lines() {
     assert_eq!(vc.password_file, file("rvc-keystore-passwords"));
     assert_eq!(vc.grpc_signer.url, None);
 
-    let args = full_node().args(Service::RvcSigner, "/creds");
+    let args = full_node().args(Service::RvcSigner, &DIRS);
     assert_eq!(args[..3], ["serve", "--config", DEFAULT_SIGNER_CONFIG]);
     let dir = tempfile::tempdir().unwrap();
     let mut cli = ServeArgs::parse_from(args);

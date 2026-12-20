@@ -12,25 +12,34 @@ use std::time::Duration;
 use rustix::process::Pid;
 
 use crate::units::{
-    Config, Health, Unit, CREDENTIALS_DIR, DEFAULT_BIN_DIR, DEFAULT_NETWORK, DEFAULT_RVC_CONFIG,
-    DEFAULT_RVC_METRICS_PORT, DEFAULT_SIGNER_CONFIG, DEFAULT_SIGNER_METRICS_PORT,
-    DEFAULT_SIGNER_PORT, VC_READY_TIMEOUT_SECS,
+    Config, Health, Unit, CONFIG_DIR, CREDENTIALS_DIR, DEFAULT_BIN_DIR, DEFAULT_NETWORK,
+    DEFAULT_RUNTIME_DIR, DEFAULT_RVC_CONFIG, DEFAULT_RVC_METRICS_PORT, DEFAULT_SIGNER_CONFIG,
+    DEFAULT_SIGNER_METRICS_PORT, DEFAULT_SIGNER_PORT, DEFAULT_STATE_DIR, VC_READY_TIMEOUT_SECS,
 };
 
 pub const USAGE: &str = "\
-usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <dir>] [<vc>]
-       cl-node launch --foreground --network <name> [--bin-dir <dir>] [--credentials-dir <dir>]
-                      [--runtime-dir <dir>] [--ready-timeout <secs>] [--stop-grace <secs>] [<vc>]
+usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <dir>]
+                     [--chain-uid <uid>] [<vc>]
+       cl-node launch --foreground --network <name> [--bin-dir <dir>] [--config-dir <dir>]
+                      [--credentials-dir <dir>] [--runtime-dir <dir>] [--state-dir <dir>]
+                      [--ready-timeout <secs>] [--stop-grace <secs>] [<vc>]
        cl-node wait-ready --pid <pid> --http <addr>/<path> [--tcp <addr>]
 
-  units   write the eight services' systemd units and ethswarm.target into <dir>
+  units   write the eight services' systemd units and ethswarm.target into <dir>, whose path
+          only trusted users may be able to change: a symlinked directory on it is followed
           --network   names the network in Description= (default mainnet)
           --supernode cl-p2p's supernode memory profile (MemoryHigh=1280M, MemoryMax=1536M)
           --bin-dir   where ExecStart= finds cl-<svc> (default /usr/local/bin)
+          --chain-uid the UID of ethswarm-chain, the only caller of cl-verify (default: the one
+                      of this host)
   launch  run the eight services as children, in start order, each ready before the next
           (containers; crates/bn/cl-node/README.md)
+          --config-dir       for tests: where the config files must be, and cl-verify's setup
+                             and network (default /etc/ethswarm, which the others always read)
           --credentials-dir  the jwt and nodekey sources (default /etc/ethswarm/credentials)
           --runtime-dir      the services' runtime directories (default /run/ethswarm)
+          --state-dir        for tests: the parent of ethswarm-verify, the directory of
+                             cl-verify's snapshot (default /var/lib)
           --ready-timeout    seconds for each READY=1 (default 90, the units' TimeoutStartSec=)
           --stop-grace       seconds from SIGTERM to SIGKILL (default 30, TimeoutStopSec=;
                              rvc always gets at least 300)
@@ -49,16 +58,17 @@ usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <di
 Exit status: 0 done (launch: stopped by SIGTERM or SIGINT), 1 a failure, 2 a usage error,
 12 launch: rvc exited 12, a doppelganger was detected (do not restart; docs/running-guide.md).";
 
-/// The runtime directory unless `--runtime-dir` says otherwise (ipc's socket root).
-pub const DEFAULT_RUNTIME_DIR: &str = "/run/ethswarm";
-
 /// What `cl-node launch --foreground` runs with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     /// The network and `--bin-dir`, checked as for the units.
     pub config: Config,
+    /// Where each service's config files must be ([`crate::launch`]).
+    pub config_dir: PathBuf,
     pub credentials_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    /// The parent of cl-verify's state directory.
+    pub state_dir: PathBuf,
     pub ready_timeout: Duration,
     pub stop_grace: Duration,
 }
@@ -73,12 +83,14 @@ pub enum Command {
 }
 
 /// The flags that take a value, by command.
-const UNITS_FLAGS: [&str; 3] = ["--out", "--network", "--bin-dir"];
-const LAUNCH_FLAGS: [&str; 6] = [
+const UNITS_FLAGS: [&str; 4] = ["--out", "--network", "--bin-dir", "--chain-uid"];
+const LAUNCH_FLAGS: [&str; 8] = [
     "--network",
     "--bin-dir",
+    "--config-dir",
     "--credentials-dir",
     "--runtime-dir",
+    "--state-dir",
     "--ready-timeout",
     "--stop-grace",
 ];
@@ -216,10 +228,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
     let bin_dir = take("--bin-dir").unwrap_or_else(|| DEFAULT_BIN_DIR.into());
     let config = Config::new(network, switched && !launch, Path::new(&bin_dir))
         .map_err(|e| e.to_string())?;
-    let config = with_vc(config, &switches, &mut values)?;
+    let mut config = with_vc(config, &switches, &mut values)?;
     let mut take = |f: &str| values.remove(f);
     if !launch {
         let out = take("--out").ok_or("units needs --out <dir>")?;
+        if let Some(uid) = take("--chain-uid") {
+            let uid = uid.to_str().and_then(|uid| uid.parse::<u32>().ok());
+            let uid = uid.ok_or("--chain-uid: want a UID")?;
+            let with = config.with_chain_uid(uid);
+            config = with.map_err(|e| format!("--chain-uid: {e}"))?;
+        }
         return Ok(Command::Units {
             out: out.into(),
             config,
@@ -236,13 +254,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
             Err(format!("{f} {}: not an absolute path", dir.display()))
         }
     };
+    let config_dir = dir("--config-dir", CONFIG_DIR)?;
     let credentials_dir = dir("--credentials-dir", CREDENTIALS_DIR)?;
     let runtime_dir = dir("--runtime-dir", DEFAULT_RUNTIME_DIR)?;
+    let state_dir = dir("--state-dir", DEFAULT_STATE_DIR)?;
     let mut secs = |f: &str, default| seconds(&mut values, f, default).map(Duration::from_secs);
     Ok(Command::Launch(Launch {
         config,
+        config_dir,
         credentials_dir,
         runtime_dir,
+        state_dir,
         ready_timeout: secs("--ready-timeout", crate::units::START_TIMEOUT_SECS)?,
         stop_grace: secs("--stop-grace", crate::units::STOP_TIMEOUT_SECS)?,
     }))

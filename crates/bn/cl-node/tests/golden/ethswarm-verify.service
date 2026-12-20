@@ -10,7 +10,13 @@ TimeoutStartSec=90s
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=5s
-ExecStart=/usr/local/bin/cl-verify
+# --peer-uid is the UID of ethswarm-chain. If that UID changes, generate the units again.
+ExecStart=/usr/local/bin/cl-verify \
+    --trusted-setup /etc/ethswarm/trusted_setup_4096.json \
+    --socket /run/ethswarm/cl-verify/cl-verify.sock \
+    --peer-uid 990 \
+    --pubkey-snapshot /var/lib/ethswarm-verify/pubkeys.bin \
+    --network-dir /etc/ethswarm/network
 User=ethswarm-verify
 Group=ethswarm-verify
 RuntimeDirectory=ethswarm/cl-verify

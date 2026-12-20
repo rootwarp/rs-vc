@@ -4,9 +4,9 @@
 units, or as its child processes in a container. rvc and rvc-signer are opt-in. Their units and
 the reasons for them are in `crates/bn/cl-node/README.md`.
 
-Today this does not bring a whole node up: `cl-node` passes the eight services no configuration
-("Deferred" in that README). cl-sync gives cl-chain its anchor and the blocks up to the head of the
-peers. It does not bring the blocks before the anchor yet.
+Today this does not bring a whole node up: cl-sync gives cl-chain its anchor and the blocks up to
+the head of the peers, but it does not bring the blocks before the anchor yet. Each of the eight
+services needs its config files below `/etc/ethswarm` ("Config files and arguments" in that README).
 The anchor needs `ws_checkpoint` and `checkpoint_config` in `[sync]` of `cl-sync.toml`
 (`crates/bn/cl-sync/src/settings.rs`). The file that `checkpoint_config` names must be
 `root:ethswarm-sync` with mode 0640: cl-sync refuses one that others can read.
@@ -122,7 +122,8 @@ never did, let each program create its database on its first start, then undo th
 
 ## Run
 
-With systemd:
+With systemd. Make the users first: `cl-node units` puts the UID of `ethswarm-chain` in the unit of
+cl-verify. If that UID changes, generate the units again.
 
 ```bash
 cl-node units --out ./units --with-rvc --with-rvc-signer

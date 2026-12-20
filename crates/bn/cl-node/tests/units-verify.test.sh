@@ -73,7 +73,7 @@ for profile in default supernode full-node; do
   flags=() want=9
   [[ $profile == supernode ]] && flags=(--supernode)
   [[ $profile == full-node ]] && flags=(--with-rvc --with-rvc-signer) want=11
-  cl_node units --out "$profile" --network sepolia --bin-dir "$tmp/bin" ${flags[@]+"${flags[@]}"}
+  cl_node units --out "$profile" --network sepolia --bin-dir "$tmp/bin" --chain-uid 990 ${flags[@]+"${flags[@]}"}
   count=$(find "$profile" -type f | wc -l)
   if ((count == want)); then ok "$profile: $want units written"; else bad "$profile: $count units"; fi
   if verify_dir "$profile"; then

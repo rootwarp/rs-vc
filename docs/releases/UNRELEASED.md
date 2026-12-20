@@ -1021,7 +1021,9 @@ The sample names, the labels and the bucket bounds do not change, and this inclu
 
 ## Docker: the `ethswarm-bn` image
 
-The release builds, scans and publishes a fourth image, `ethswarm-bn`, for `linux/amd64` and `linux/arm64` (#1401). It contains the eight beacon-node services and `cl-node`. The entrypoint is `cl-node launch --foreground`, and the container runs as uid 10002. The image does not run a beacon node yet: some services do not serve, and `cl-node launch` does not give cl-verify its arguments. `crates/bn/cl-node/README.md`, "Container image", describes the mounts, the volumes and the health check.
+The release builds, scans and publishes a fourth image, `ethswarm-bn`, for `linux/amd64` and `linux/arm64` (#1401). It contains the eight beacon-node services and `cl-node`. The entrypoint is `cl-node launch --foreground`, and the container runs as uid 10002. `crates/bn/cl-node/README.md`, "Container image", describes the mounts, the volumes and the health check.
+
+`cl-node units` and `cl-node launch` give cl-verify its arguments, and cl-verify reads `trusted_setup_4096.json`, `network/config.yaml` and `network/genesis.ssz` below `/etc/ethswarm` (#1629). `cl-node launch` starts nothing if one of these files or a `cl-<svc>.toml` is missing, or if its service would refuse it (a symlink, or a file that another user than root can change). `cl-node units` needs the user `ethswarm-chain` on the host, or `--chain-uid`.
 
 The base image, the packages, the user and the entrypoint of `rvc`, `rvc-signer` and `rvc-keygen` do not change.
 

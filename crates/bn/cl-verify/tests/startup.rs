@@ -8,7 +8,8 @@
 mod common;
 
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -41,6 +42,8 @@ struct Recorder {
     /// At each READY, whether `socket` accepted a connection: the path also exists between
     /// `bind` and `listen`, when a connect is refused.
     socket_accepted: Mutex<Vec<bool>>,
+    /// The mode of `socket` at each READY.
+    socket_mode: Mutex<Vec<u32>>,
     socket: Option<std::path::PathBuf>,
     woken: Mutex<Option<oneshot::Sender<()>>>,
 }
@@ -51,12 +54,29 @@ impl Readiness for Recorder {
         if let Some(path) = &self.socket {
             let accepted = std::os::unix::net::UnixStream::connect(path).is_ok();
             self.socket_accepted.lock().unwrap().push(accepted);
+            let mode = std::fs::symlink_metadata(path).unwrap().permissions();
+            let mode = std::os::unix::fs::PermissionsExt::mode(&mode) & 0o7777;
+            self.socket_mode.lock().unwrap().push(mode);
         }
         if let Some(tx) = self.woken.lock().unwrap().take() {
             let _ = tx.send(());
         }
         Ok(())
     }
+}
+
+/// The socket of cl-verify below `root`. The bind refuses a symlink on the path, as in the temp
+/// directory of macOS.
+fn socket_in(root: &Path) -> PathBuf {
+    let root = std::fs::canonicalize(root).unwrap();
+    root.join("cl-verify/cl-verify.sock")
+}
+
+/// Makes the directory of `socket` with `mode`.
+fn make_socket_dir(socket: &Path, mode: u32) {
+    let dir = socket.parent().unwrap();
+    std::fs::create_dir(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn startup_config(setup: cl_verify::kzg::TrustedSetupConfig, socket: &Path) -> StartupConfig {
@@ -109,7 +129,7 @@ async fn startup_refuses_bad_setup() {
     let dir = tempfile::tempdir().unwrap();
     let setup = tampered_setup(dir.path());
     let actual: [u8; 32] = Sha256::digest(std::fs::read(&setup.path).unwrap()).into();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let readiness = Recorder::default();
 
     let err = run_with(startup_config(setup, &socket), &readiness, async {})
@@ -134,7 +154,7 @@ async fn missing_setup_fails_before_bind() {
     let setup = cl_verify::kzg::TrustedSetupConfig {
         path: dir.path().join("absent.json"),
     };
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let readiness = Recorder::default();
     let err = run_with(startup_config(setup, &socket), &readiness, async {})
         .await
@@ -150,7 +170,7 @@ async fn missing_setup_fails_before_bind() {
 #[tokio::test]
 async fn pinned_setup_binds_serves_then_reports_ready() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let (woken_tx, woken) = oneshot::channel();
     let readiness = std::sync::Arc::new(Recorder {
         socket: Some(socket.clone()),
@@ -173,6 +193,8 @@ async fn pinned_setup_binds_serves_then_reports_ready() {
         .expect("READY within 30 s")
         .expect("READY sent");
     assert_eq!(*readiness.socket_accepted.lock().unwrap(), [true]);
+    // Whatever the umask: cl-chain connects as a member of the socket's group.
+    assert_eq!(*readiness.socket_mode.lock().unwrap(), [0o660]);
 
     // The server answers a real stream on the socket it reported ready on.
     let mut client = VerifyServiceClient::new(connect(&socket).await);
@@ -210,7 +232,7 @@ async fn pinned_setup_binds_serves_then_reports_ready() {
 async fn socket_replaced_while_serving_is_left_alone() {
     use std::os::unix::fs::MetadataExt;
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let (woken_tx, woken) = oneshot::channel();
     let readiness = std::sync::Arc::new(Recorder {
         woken: Mutex::new(Some(woken_tx)),
@@ -255,7 +277,7 @@ async fn failed_ready_notification_fails_startup() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let err = run_with(
         startup_config(setup_config(), &socket),
         &NoManager,
@@ -270,7 +292,8 @@ async fn failed_ready_notification_fails_startup() {
 #[tokio::test]
 async fn occupied_socket_path_is_a_bind_error() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
+    make_socket_dir(&socket, 0o750);
     std::fs::write(&socket, b"not a socket").unwrap();
     let readiness = Recorder::default();
     let err = run_with(
@@ -285,10 +308,31 @@ async fn occupied_socket_path_is_a_bind_error() {
     assert_eq!(readiness.calls.load(Ordering::SeqCst), 0);
 }
 
+/// In a directory that another user can write, that user could put a link in the place of the socket.
+#[tokio::test]
+async fn a_socket_directory_that_others_can_write_is_a_bind_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(dir.path());
+    make_socket_dir(&socket, 0o770);
+    let readiness = Recorder::default();
+    let never = std::future::pending();
+    let err = run_with(startup_config(setup_config(), &socket), &readiness, never)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StartupError::Bind { source, .. }
+            if source.kind() == io::ErrorKind::PermissionDenied),
+        "{err:?}"
+    );
+    assert!(!socket.exists());
+    assert_eq!(readiness.calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn stale_socket_from_a_previous_run_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
+    make_socket_dir(&socket, 0o750);
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
     assert!(socket.exists());
     let (woken_tx, woken) = oneshot::channel();
@@ -309,7 +353,7 @@ async fn stale_socket_from_a_previous_run_is_replaced() {
 #[tokio::test]
 async fn a_shutdown_during_setup_binds_nothing_and_sends_no_ready() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let readiness = Recorder::default();
     // The signal arrived while the trusted setup was loading: shutdown has already happened.
     run_with(startup_config(setup_config(), &socket), &readiness, async {
@@ -336,7 +380,7 @@ async fn a_shutdown_during_setup_binds_nothing_and_sends_no_ready() {
 #[tokio::test]
 async fn a_second_signal_during_the_drain_returns_at_once_without_the_flush() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let snapshot = dir.path().join("pubkeys.bin");
     let mut cfg = startup_config(setup_config(), &socket);
     cfg.server.pubkey_snapshot = snapshot.clone();
@@ -375,7 +419,7 @@ async fn a_second_signal_during_the_drain_returns_at_once_without_the_flush() {
 #[tokio::test]
 async fn shutdown_flushes_a_dirty_snapshot_within_the_drain_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let snapshot = dir.path().join("pubkeys.bin");
     let mut cfg = startup_config(setup_config(), &socket);
     cfg.server.pubkey_snapshot = snapshot.clone();
@@ -443,7 +487,7 @@ fn binary_exits_nonzero_on_a_tampered_setup_without_binding() {
     let dir = tempfile::tempdir().unwrap();
     let setup = tampered_setup(dir.path());
     let actual: [u8; 32] = Sha256::digest(std::fs::read(&setup.path).unwrap()).into();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     // A manager socket that would receive READY if it were (wrongly) sent.
     let notify_path = dir.path().join("notify.sock");
     let manager = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
@@ -492,7 +536,7 @@ fn spawn_binary_with(
     snapshot: &Path,
     stderr: std::process::Stdio,
 ) -> std::process::Child {
-    let socket = dir.join("verify.sock");
+    let socket = socket_in(dir);
     // The socket file appears at bind(), before listen(): a connect in between is refused. READY
     // comes only once the socket accepts connections, so wait for that instead.
     let notify_path = dir.join("notify.sock");
@@ -577,7 +621,7 @@ fn signal_and_wait(child: &mut std::process::Child, signal: &str) -> std::proces
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_sigterm_flushes_the_snapshot_removes_the_socket_and_exits_0() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let snapshot = dir.path().join("pubkeys.bin");
     let mut child = spawn_binary(dir.path());
     let (client, feed) = feed_dirty_snapshot(&socket, chain_hello(), &snapshot, 3, 5).await;
@@ -592,7 +636,7 @@ async fn binary_sigterm_flushes_the_snapshot_removes_the_socket_and_exits_0() {
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_second_sigterm_exits_3_at_once_without_the_flush() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let snapshot = dir.path().join("pubkeys.bin");
     let mut child = spawn_binary(dir.path());
     // The feed stream stays open, so the first SIGTERM drains for the default 10 s.
@@ -614,7 +658,7 @@ async fn binary_second_sigterm_exits_3_at_once_without_the_flush() {
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_reports_a_failed_shutdown_flush_and_exits_1() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     // The snapshot's directory does not exist: every save, the shutdown flush included, fails.
     let snapshot = dir.path().join("missing").join("pubkeys.bin");
     let mut child = spawn_binary_with(dir.path(), &snapshot, std::process::Stdio::piped());
@@ -649,10 +693,12 @@ async fn binary_reports_a_failed_shutdown_flush_and_exits_1() {
 #[test]
 fn binary_sigint_exits_0_and_removes_the_socket() {
     let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(dir.path());
     let mut child = spawn_binary(dir.path());
+    assert!(socket.exists());
     let status = signal_and_wait(&mut child, "-INT");
     assert_eq!(status.code(), Some(0), "{status:?}");
-    assert!(!dir.path().join("verify.sock").exists(), "socket removed");
+    assert!(!socket.exists(), "socket removed");
 }
 
 /// The binary's hello from `--network-dir` is what cl-chain's side sends for the same files:
@@ -662,7 +708,7 @@ fn binary_sigint_exits_0_and_removes_the_socket() {
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_hello_from_the_network_dir_matches_cl_chain_and_caps_kzg_by_its_blobs() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("verify.sock");
+    let socket = socket_in(dir.path());
     let mut child = spawn_binary(dir.path());
     let mut client = VerifyServiceClient::new(connect(&socket).await);
     let (tx, rx) = mpsc::channel(8);
@@ -744,7 +790,7 @@ fn binary_without_a_network_dir_is_a_usage_error() {
         .arg("--trusted-setup")
         .arg(setup_config().path)
         .arg("--socket")
-        .arg(dir.path().join("verify.sock"))
+        .arg(socket_in(dir.path()))
         .args(["--peer-uid", &my_uid().to_string()])
         .arg("--pubkey-snapshot")
         .arg(dir.path().join("pubkeys.bin"))
@@ -753,7 +799,7 @@ fn binary_without_a_network_dir_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--network-dir is required"), "{stderr}");
-    assert!(!dir.path().join("verify.sock").exists());
+    assert!(!socket_in(dir.path()).exists());
 }
 
 #[test]
@@ -765,7 +811,7 @@ fn binary_exits_1_on_a_network_dir_that_does_not_read_without_binding() {
         .arg("--trusted-setup")
         .arg(setup_config().path)
         .arg("--socket")
-        .arg(dir.path().join("verify.sock"))
+        .arg(socket_in(dir.path()))
         .args(["--peer-uid", &my_uid().to_string()])
         .arg("--pubkey-snapshot")
         .arg(dir.path().join("pubkeys.bin"))
@@ -777,7 +823,7 @@ fn binary_exits_1_on_a_network_dir_that_does_not_read_without_binding() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("network config refused"), "{stderr}");
     assert!(stderr.contains("genesis.ssz"), "{stderr}");
-    assert!(!dir.path().join("verify.sock").exists());
+    assert!(!socket_in(dir.path()).exists());
 }
 
 #[test]

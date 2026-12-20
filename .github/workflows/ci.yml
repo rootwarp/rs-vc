@@ -901,6 +901,9 @@ jobs:
           cache-all-crates: "false"
           save-if: ${{ github.ref == 'refs/heads/develop' }}
 
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+
       - name: Kurtosis devnet images pinned by tag and digest
         run: bash scripts/check-kurtosis-pins.sh
 

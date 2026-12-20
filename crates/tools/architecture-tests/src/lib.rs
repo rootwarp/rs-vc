@@ -579,8 +579,9 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
             "libp2p service and pinned-peer session",
         ),
     ),
-    // Systemd units and the container launcher. No workspace out-edge: it links
-    // no service crate. The launch path is Linux-only.
+    // Systemd units and the container launcher. Edges to svc-runtime in bn and to
+    // network-config in common, for the config loaders of the services. It links no
+    // service crate. The launch path is Linux-only.
     (
         "cl-node",
         class(

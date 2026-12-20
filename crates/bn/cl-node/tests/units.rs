@@ -89,9 +89,8 @@ const ADDRESS_FAMILIES: [(&str, &str); 8] = [
     ("api", "AF_UNIX AF_INET AF_INET6"),
 ];
 
-/// What [`LOOPBACK_ADDRESS_FAMILIES`] may be: AF_INET is required (/metrics on 127.0.0.1),
-/// AF_INET6 is a ruling that may still change. Today's ruling is the first.
-const LOOPBACK_RULINGS: [&str; 2] = ["AF_UNIX AF_INET", "AF_UNIX AF_INET AF_INET6"];
+/// The ruling for [`LOOPBACK_ADDRESS_FAMILIES`]: AF_INET for /metrics on 127.0.0.1, and no AF_INET6.
+const LOOPBACK_RULING: &str = "AF_UNIX AF_INET";
 
 /// The services that talk to the network (the EL, discovery, peers, checkpoint providers, the REST
 /// API). Every other unit is loopback only: exactly `IPAddressAllow=localhost` and
@@ -132,8 +131,17 @@ fn unit_name(svc: &str) -> String {
 
 type Units = BTreeMap<String, String>;
 
+/// The UID of cl-chain in the units here.
+const CHAIN_UID: u32 = 990;
+
+fn with_uid(config: Config) -> Config {
+    config.with_chain_uid(CHAIN_UID).unwrap()
+}
+
+/// The units of `config` with [`CHAIN_UID`].
 fn units(config: &Config) -> Units {
-    generate(config)
+    generate(&with_uid(config.clone()))
+        .unwrap()
         .into_iter()
         .map(|u| (u.name, u.text))
         .collect()
@@ -151,7 +159,8 @@ fn supernode_units() -> Units {
 fn entries(text: &str) -> Vec<(String, String, String)> {
     let mut section = String::new();
     let mut out = Vec::new();
-    for line in text.lines() {
+    // A continued line is one assignment.
+    for line in text.replace(" \\\n    ", " ").lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -581,9 +590,35 @@ fn after(svc: &str) -> BTreeSet<String> {
     let names: &[&str] = match svc {
         "verify" | "engine" => &[],
         "chain" => &["verify", "engine"],
+        "p2p" => &["chain", "store", "discv5"],
+        "sync" => &["chain", "store", "p2p"],
+        "api" => &["chain", "store", "discv5", "p2p", "sync"],
         _ => &["chain"],
     };
-    names.iter().map(|n| unit_name(n)).collect()
+    let mut after: BTreeSet<String> = names.iter().map(|n| unit_name(n)).collect();
+    if NETWORK.contains(&svc) {
+        after.insert(NETWORK_ONLINE.to_owned());
+    }
+    after
+}
+
+/// What the [`NETWORK`] units start after, and want: without `Wants=` nothing pulls it in.
+const NETWORK_ONLINE: &str = "network-online.target";
+
+/// A service starts after each service before it in the start order that it calls.
+#[test]
+fn after_has_each_callee_that_starts_before() {
+    let units = default_units();
+    for (place, svc) in SERVICES.iter().enumerate() {
+        for callee in &SERVICES[..place] {
+            let (_, callers) = CALLERS.iter().find(|(name, _)| name == callee).unwrap();
+            if callers.contains(svc) {
+                let after = values(service_unit(&units, svc), "Unit", "After");
+                let mut names = after.iter().flat_map(|v| v.split_whitespace());
+                assert!(names.any(|n| n == unit_name(callee)), "{svc}: {callee}");
+            }
+        }
+    }
 }
 
 /// Keys that would make one unit's failure take another down, or pull it in.
@@ -607,6 +642,15 @@ fn ordering_findings(units: &Units) -> Vec<String> {
             .collect();
         if got != after(svc) {
             out.push(format!("{svc}: After={got:?}, want {:?}", after(svc)));
+        }
+        let wants = values(text, "Unit", "Wants");
+        let network: &[&str] = if NETWORK.contains(&svc) {
+            &[NETWORK_ONLINE]
+        } else {
+            &[]
+        };
+        if wants != network {
+            out.push(format!("{svc}: Wants={wants:?}, want {network:?}"));
         }
         for (section, key, want) in [("Unit", "PartOf", TARGET), ("Install", "WantedBy", TARGET)] {
             if values(text, section, key) != [want] {
@@ -647,7 +691,8 @@ fn ordering_findings(units: &Units) -> Vec<String> {
 
 #[test]
 fn generates_eight_services_and_the_target_in_start_order() {
-    let names: Vec<String> = generate(&Config::default())
+    let names: Vec<String> = generate(&with_uid(Config::default()))
+        .unwrap()
         .into_iter()
         .map(|u| u.name)
         .collect();
@@ -950,10 +995,7 @@ fn has(families: &str, family: &str) -> bool {
 
 #[test]
 fn address_families() {
-    assert!(
-        LOOPBACK_RULINGS.contains(&LOOPBACK_ADDRESS_FAMILIES),
-        "LOOPBACK_ADDRESS_FAMILIES={LOOPBACK_ADDRESS_FAMILIES:?}, want one of {LOOPBACK_RULINGS:?}"
-    );
+    assert_eq!(LOOPBACK_ADDRESS_FAMILIES, LOOPBACK_RULING);
     for units in [default_units(), supernode_units()] {
         assert_clean(address_family_findings(&units));
         for (svc, families) in ADDRESS_FAMILIES {
@@ -1183,7 +1225,13 @@ fn after_and_part_of_target() {
             "chain",
             "After=ethswarm-verify.service ethswarm-engine.service",
         ),
-        ("api", "After=ethswarm-chain.service"),
+        (
+            "api",
+            "After=ethswarm-chain.service ethswarm-store.service ethswarm-discv5.service \
+             ethswarm-p2p.service ethswarm-sync.service network-online.target",
+        ),
+        ("engine", "After=network-online.target"),
+        ("p2p", "Wants=network-online.target"),
         ("store", "PartOf=ethswarm.target"),
         ("sync", "WantedBy=ethswarm.target"),
     ] {
@@ -1196,6 +1244,8 @@ fn after_and_part_of_target() {
         ("store", "Unit", "Requires=ethswarm-chain.service"),
         ("p2p", "Unit", "BindsTo=ethswarm-chain.service"),
         ("engine", "Unit", "After=ethswarm-chain.service"),
+        ("verify", "Unit", "Wants=network-online.target"),
+        ("chain", "Unit", "After=network-online.target"),
         ("verify", "Install", "WantedBy=multi-user.target"),
     ] {
         let mutated = mutate(&units, svc, |t| with(t, section, extra));
@@ -1216,8 +1266,8 @@ fn after_and_part_of_target() {
 
 #[test]
 fn rendering_is_deterministic() {
-    let a = generate(&Config::default());
-    let b = generate(&Config::default());
+    let a = generate(&with_uid(Config::default())).unwrap();
+    let b = generate(&with_uid(Config::default())).unwrap();
     assert_eq!(a.len(), 9, "eight services and the target");
     assert_eq!(a.len(), b.len());
     for (a, b) in a.iter().zip(&b) {
@@ -1237,7 +1287,8 @@ fn rendering_is_deterministic() {
                 "{}: {line:?}",
                 unit.name
             );
-            assert!(line.len() < 100, "{}: line too long: {line}", unit.name);
+            // The longest is After= of cl-api, with each service before it.
+            assert!(line.len() < 150, "{}: line too long: {line}", unit.name);
         }
     }
     // The network only names itself in the descriptions; everything else is the same.
@@ -1256,15 +1307,72 @@ fn rendering_is_deterministic() {
     }
 }
 
+/// The main of cl-verify takes these flags and has no config file. The main of each other service
+/// refuses every argument (exit 64), and reads the one file that the comment of the unit names.
 #[test]
-fn exec_start_is_the_bin_dir_binary() {
+fn exec_start_is_the_binary_with_what_its_main_takes() {
     let config = Config::new("sepolia", false, Path::new("/opt/ethswarm/bin")).unwrap();
     let units = units(&config);
     for svc in SERVICES {
-        assert_eq!(
-            values(service_unit(&units, svc), "Service", "ExecStart"),
-            [format!("/opt/ethswarm/bin/cl-{svc}")]
-        );
+        let unit = service_unit(&units, svc);
+        let mut want = format!("/opt/ethswarm/bin/cl-{svc}");
+        let file = format!("# It takes no argument: it reads /etc/ethswarm/cl-{svc}.toml.\n");
+        assert_eq!(unit.contains(&file), svc != "verify", "{svc}");
+        if svc == "verify" {
+            want.push_str(
+                " --trusted-setup /etc/ethswarm/trusted_setup_4096.json \
+                 --socket /run/ethswarm/cl-verify/cl-verify.sock --peer-uid 990 \
+                 --pubkey-snapshot /var/lib/ethswarm-verify/pubkeys.bin \
+                 --network-dir /etc/ethswarm/network",
+            );
+        }
+        assert_eq!(values(unit, "Service", "ExecStart"), [want]);
+    }
+}
+
+/// cl-verify serves one UID only: no unit comes out with a guess, or with root.
+#[test]
+fn units_need_the_uid_of_cl_chain() {
+    let err = generate(&Config::default()).unwrap_err().to_string();
+    assert!(err.contains("ethswarm-chain"), "{err}");
+    assert!(err.contains("--chain-uid"), "{err}");
+    for uid in [0, u32::MAX] {
+        let err = Config::default().with_chain_uid(uid).unwrap_err();
+        assert!(err.to_string().contains("ethswarm-chain"), "{err}");
+    }
+    // The unit says whose UID it has.
+    let units = default_units();
+    let unit = service_unit(&units, "verify");
+    assert!(
+        unit.contains("# --peer-uid is the UID of ethswarm-chain."),
+        "{unit}"
+    );
+}
+
+/// Without `--chain-uid` the UID comes from this host, or there are no units.
+#[test]
+fn cli_looks_up_the_uid_of_cl_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("units");
+    let run = cl_node(&["units", "--out", out.to_str().unwrap()]);
+    let users = std::fs::read_to_string("/etc/passwd").unwrap();
+    let uid = users.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields[0] == "ethswarm-chain").then(|| fields[2].to_owned())
+    });
+    match uid {
+        Some(uid) => {
+            assert!(run.status.success(), "{run:?}");
+            let unit = std::fs::read_to_string(out.join("ethswarm-verify.service")).unwrap();
+            assert!(unit.contains(&format!("--peer-uid {uid} \\\n")), "{unit}");
+        }
+        None => {
+            assert_eq!(run.status.code(), Some(1), "{run:?}");
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(stderr.contains("ethswarm-chain"), "{stderr}");
+            assert!(stderr.contains("--chain-uid"), "{stderr}");
+            assert!(!out.exists(), "wrote something");
+        }
     }
 }
 
@@ -1321,6 +1429,8 @@ fn cli_writes_the_generated_units() {
         out.to_str().unwrap(),
         "--network",
         "hoodi",
+        "--chain-uid",
+        "990",
     ]);
     assert!(run.status.success(), "{run:?}");
     let config = Config::new("hoodi", false, Path::new("/usr/local/bin")).unwrap();
@@ -1346,6 +1456,8 @@ fn cli_writes_the_generated_units() {
         "--supernode",
         "--bin-dir",
         "/opt/ethswarm/bin",
+        "--chain-uid",
+        "990",
     ]);
     assert!(run.status.success(), "{run:?}");
     let config = Config::new("hoodi", true, Path::new("/opt/ethswarm/bin")).unwrap();
@@ -1368,7 +1480,13 @@ fn cli_refuses_to_replace_a_non_regular_file() {
     let link = out.join("ethswarm-chain.service");
     std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
     std::fs::create_dir(out.join(TARGET)).unwrap();
-    let run = cl_node(&["units", "--out", out.to_str().unwrap()]);
+    let run = cl_node(&[
+        "units",
+        "--out",
+        out.to_str().unwrap(),
+        "--chain-uid",
+        "990",
+    ]);
     assert!(!run.status.success(), "{run:?}");
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains("not a regular file"), "{stderr}");
@@ -1400,6 +1518,9 @@ fn cli_usage_errors() {
     for args in [
         &["units", "--out", out, "--network", "bad net"][..],
         &["units", "--out", out, "--bin-dir", "relative/bin"][..],
+        &["units", "--out", out, "--chain-uid", "0"][..],
+        &["units", "--out", out, "--chain-uid", "4294967295"][..],
+        &["units", "--out", out, "--chain-uid", "ethswarm-chain"][..],
     ] {
         let run = cl_node(args);
         assert_eq!(run.status.code(), Some(2), "{args:?}: {run:?}");

@@ -25,6 +25,13 @@ pub const TARGET: &str = "ethswarm.target";
 pub const DEFAULT_BIN_DIR: &str = "/usr/local/bin";
 /// The network unless `--network` says otherwise. It only names itself in `Description=`.
 pub const DEFAULT_NETWORK: &str = "mainnet";
+/// Where the config files are: `cl-<svc>.toml` for each service but cl-verify, which has none
+/// ([`TRUSTED_SETUP`], [`NETWORK_DIR`]). The services read this path themselves, so it is no option of the units.
+pub const CONFIG_DIR: &str = "/etc/ethswarm";
+/// The parent of the services' runtime directories (ipc's socket root).
+pub const DEFAULT_RUNTIME_DIR: &str = "/run/ethswarm";
+/// The parent of the services' state directories (`StateDirectory=`).
+pub const DEFAULT_STATE_DIR: &str = "/var/lib";
 /// Where `LoadCredential=` reads the secrets from (root-owned, ADR-009).
 pub const CREDENTIALS_DIR: &str = "/etc/ethswarm/credentials";
 
@@ -167,6 +174,13 @@ impl Service {
         }
     }
 
+    /// Whether this service talks to the network beyond this host: its unit starts after
+    /// [`NETWORK_ONLINE`]. The others are loopback only. rvc and rvc-signer start after cl-api or
+    /// talk to this host only.
+    const fn needs_network(self) -> bool {
+        matches!(self, Engine | Discv5 | P2p | Sync | Api)
+    }
+
     /// ARCH: the services that keep state (`StateDirectory=ethswarm-<svc>`, 0700, and 0710 for
     /// cl-chain, whose store cl-store reads). rvc and
     /// rvc-signer keep their keystores and slashing databases there, rvc its doppelganger
@@ -222,16 +236,58 @@ impl Service {
     }
 
     /// `After=` (ruling: ordering only, no Requires=/BindsTo=, so one service's failure never
-    /// stops another): cl-chain after its two dependencies, everything later after cl-chain, rvc
-    /// after its beacon node and its signer (if that has a unit).
+    /// stops another): each service after the ones before it in [`Self::START_ORDER`] that it
+    /// calls, and rvc after its beacon node and its signer (if that has a unit). cl-chain also calls
+    /// cl-p2p, which starts later: it does not wait for it. cl-discv5 calls no one, and starts after
+    /// cl-chain as in the start order.
     fn after(self) -> &'static [Service] {
         match self {
             Verify | Engine | RvcSigner => &[],
             Chain => &[Verify, Engine],
-            Store | Discv5 | P2p | Sync | Api => &[Chain],
+            Store | Discv5 => &[Chain],
+            P2p => &[Chain, Store, Discv5],
+            Sync => &[Chain, Store, P2p],
+            Api => &[Chain, Store, Discv5, P2p, Sync],
             Rvc => &[Api, RvcSigner],
         }
     }
+}
+
+/// cl-verify's trusted setup and network directory, below [`CONFIG_DIR`].
+pub const TRUSTED_SETUP: &str = "trusted_setup_4096.json";
+pub const NETWORK_DIR: &str = "network";
+
+/// Whether a service can run as the user or group `id`: not root's, and not `u32::MAX`, which is -1
+/// and names nobody.
+#[must_use]
+pub const fn is_service_id(id: u32) -> bool {
+    id != 0 && id != u32::MAX
+}
+
+/// The target that the units of the services on the network start after.
+const NETWORK_ONLINE: &str = "network-online.target";
+
+/// The directories that a command line names ([`Config::args`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dirs<'a> {
+    /// [`CONFIG_DIR`], or `--config-dir` of `launch`.
+    pub config: &'a str,
+    /// [`DEFAULT_RUNTIME_DIR`], or `--runtime-dir` of `launch`.
+    pub runtime: &'a str,
+    /// [`DEFAULT_STATE_DIR`], or `--state-dir` of `launch`.
+    pub state: &'a str,
+    /// The directory of the service's credentials.
+    pub credentials: &'a str,
+}
+
+impl Dirs<'static> {
+    /// The directories in a unit.
+    pub const UNIT: Self = Self {
+        config: CONFIG_DIR,
+        runtime: DEFAULT_RUNTIME_DIR,
+        state: DEFAULT_STATE_DIR,
+        credentials: "${CREDENTIALS_DIRECTORY}",
+    };
 }
 
 /// One listener of [`Config::ports`]: its service, `tcp` or `udp`, the port, and what for.
@@ -267,6 +323,8 @@ pub struct Config {
     bin_dir: String,
     rvc: Option<Vc>,
     signer: Option<Vc>,
+    /// [`Config::with_chain_uid`].
+    chain_uid: Option<u32>,
     /// How long rvc and rvc-signer may take to be ready.
     pub vc_ready_secs: u64,
 }
@@ -334,6 +392,27 @@ impl Config {
         &self.network
     }
 
+    /// Adds the UID that cl-chain runs as, the only one that cl-verify serves. [`generate`] needs it.
+    ///
+    /// # Errors
+    ///
+    /// `uid` is not the UID of a service ([`is_service_id`]).
+    pub fn with_chain_uid(mut self, uid: u32) -> Result<Self, ConfigError> {
+        if !is_service_id(uid) {
+            let user = Chain.user();
+            return Err(ConfigError(format!(
+                "cl-chain cannot run as UID {uid}: want the UID of {user}, not root's"
+            )));
+        }
+        self.chain_uid = Some(uid);
+        Ok(self)
+    }
+
+    /// The UID of [`Config::with_chain_uid`].
+    pub fn chain_uid(&self) -> Option<u32> {
+        self.chain_uid
+    }
+
     /// Adds rvc: its config file and its metrics and health port (on 127.0.0.1).
     pub fn with_rvc(mut self, config: &Path, metrics: u16) -> Result<Self, ConfigError> {
         let config = Self::path("rvc config", config)?;
@@ -399,12 +478,40 @@ impl Config {
         }
     }
 
-    /// The command-line arguments of `svc`, with its credentials in `credentials`. The eight
-    /// take none. rvc and rvc-signer get every address that [`Config::ports`] moves or a health
-    /// check needs here, where it wins over their config file.
-    pub fn args(&self, svc: Service, credentials: &str) -> Vec<String> {
+    /// The command-line arguments of `svc`, with the directories of `dirs`. Of the eight only
+    /// cl-verify takes any, and it gets none (which it refuses) without [`Config::with_chain_uid`]. rvc and
+    /// rvc-signer get every address that [`Config::ports`] moves or a health check needs here, where
+    /// it wins over their config file.
+    pub fn args(&self, svc: Service, dirs: &Dirs<'_>) -> Vec<String> {
+        let Dirs {
+            config,
+            runtime,
+            state,
+            credentials,
+        } = dirs;
         // `@<name>` is a credential. No other word can hold an `@` or a space.
         let line = match svc {
+            Verify => {
+                let Some(uid) = self.chain_uid else {
+                    return Vec::new();
+                };
+                let flags = [
+                    ("--trusted-setup", format!("{config}/{TRUSTED_SETUP}")),
+                    ("--socket", format!("{runtime}/cl-verify/cl-verify.sock")),
+                    ("--peer-uid", uid.to_string()),
+                    // In its `StateDirectory=`: only its own user may be able to write there.
+                    (
+                        "--pubkey-snapshot",
+                        format!("{state}/{}/pubkeys.bin", svc.user()),
+                    ),
+                    ("--network-dir", format!("{config}/{NETWORK_DIR}")),
+                ];
+                // Not through the words below: a directory of `launch` can have a space.
+                return flags
+                    .into_iter()
+                    .flat_map(|(flag, value)| [flag.to_owned(), value])
+                    .collect();
+            }
             Rvc => {
                 let Some(rvc) = &self.rvc else {
                     return Vec::new();
@@ -520,6 +627,7 @@ impl Default for Config {
             bin_dir: DEFAULT_BIN_DIR.into(),
             rvc: None,
             signer: None,
+            chain_uid: None,
             vc_ready_secs: VC_READY_TIMEOUT_SECS,
         }
     }
@@ -659,21 +767,35 @@ SystemCallFilter=~@privileged
 ";
 
 /// The service units in start order, then [`TARGET`].
-pub fn generate(config: &Config) -> Vec<Unit> {
+///
+/// # Errors
+///
+/// `config` has no UID of cl-chain ([`Config::with_chain_uid`]).
+pub fn generate(config: &Config) -> Result<Vec<Unit>, ConfigError> {
+    if config.chain_uid.is_none() {
+        let user = Chain.user();
+        return Err(ConfigError(format!(
+            "the unit of cl-verify needs the UID of {user}: create the user first, or give \
+             --chain-uid <uid>"
+        )));
+    }
     let mut units: Vec<Unit> = config
         .services()
         .into_iter()
         .map(|svc| service_unit(svc, config))
         .collect();
     units.push(target_unit(config));
-    units
+    Ok(units)
 }
 
-/// `After=` of `svc`: the units of `config` it comes after.
+/// `After=` of `svc`: the units of `config` it comes after, and [`NETWORK_ONLINE`].
 fn after(svc: Service, config: &Config) -> String {
     let services = config.services();
     let after = svc.after().iter().filter(|s| services.contains(s));
-    let names: Vec<String> = after.map(|s| s.unit_name()).collect();
+    let mut names: Vec<String> = after.map(|s| s.unit_name()).collect();
+    if svc.needs_network() {
+        names.push(NETWORK_ONLINE.to_owned());
+    }
     names.join(" ")
 }
 
@@ -686,6 +808,9 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
         "[Unit]\nDescription=ETH Swarm ({}): {bin}\n",
         config.network
     );
+    if svc.needs_network() {
+        let _ = writeln!(t, "Wants={NETWORK_ONLINE}");
+    }
     let after = after(svc, config);
     if !after.is_empty() {
         let _ = writeln!(t, "After={after}");
@@ -699,9 +824,23 @@ fn service_unit(svc: Service, config: &Config) -> Unit {
     if matches!(svc, Chain) {
         t.push_str(STORE_PROVISION);
     }
+    let args = config.args(svc, &Dirs::UNIT);
+    if args.is_empty() {
+        let _ = writeln!(
+            t,
+            "# It takes no argument: it reads {CONFIG_DIR}/{bin}.toml."
+        );
+    }
+    if matches!(svc, Verify) {
+        let _ = writeln!(
+            t,
+            "# --peer-uid is the UID of {}. If that UID changes, generate the units again.",
+            Chain.user()
+        );
+    }
     let _ = write!(t, "ExecStart={}/{bin}", config.bin_dir);
     // The subcommand, then one `--flag value` per line.
-    for arg in config.args(svc, "${CREDENTIALS_DIRECTORY}") {
+    for arg in args {
         let gap = if arg.starts_with("--") {
             " \\\n    "
         } else {

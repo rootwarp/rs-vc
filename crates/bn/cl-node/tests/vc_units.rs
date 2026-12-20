@@ -25,7 +25,7 @@ fn cl_node(args: &[&str]) -> Output {
 fn units(flags: &[&str]) -> BTreeMap<String, String> {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().to_str().unwrap();
-    let run = cl_node(&[&["units", "--out", out], flags].concat());
+    let run = cl_node(&[&["units", "--out", out, "--chain-uid", "990"], flags].concat());
     assert!(run.status.success(), "{flags:?}: {run:?}");
     let files = std::fs::read_dir(dir.path()).unwrap().map(|entry| {
         let path = entry.unwrap().path();

@@ -8,11 +8,15 @@
 #![cfg(target_os = "linux")]
 #![allow(unsafe_code)]
 
+mod support;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+
+use support::{ConfigDir, CONFIG_FILES};
 
 const SERVICES: [&str; 8] = [
     "verify", "engine", "chain", "store", "discv5", "p2p", "sync", "api",
@@ -37,8 +41,10 @@ fn non_root(test: &str) -> bool {
 struct Harness {
     _dir: tempfile::TempDir,
     bin: PathBuf,
+    config: ConfigDir,
     creds: PathBuf,
     runtime: PathBuf,
+    state: PathBuf,
     log: PathBuf,
     stderr: PathBuf,
 }
@@ -68,8 +74,10 @@ impl Harness {
         }
         Harness {
             bin,
+            config: ConfigDir::new(),
             creds,
             runtime: root.join("run"),
+            state: root.join("state"),
             log,
             stderr: root.join("stderr"),
             _dir: dir,
@@ -86,10 +94,14 @@ impl Harness {
             "--bin-dir",
         ])
         .arg(&self.bin)
+        .arg("--config-dir")
+        .arg(self.config.path())
         .arg("--credentials-dir")
         .arg(&self.creds)
         .arg("--runtime-dir")
         .arg(&self.runtime)
+        .arg("--state-dir")
+        .arg(&self.state)
         .args(["--ready-timeout", &ready_timeout.to_string()])
         .args(["--stop-grace", &stop_grace.to_string()])
         .stdin(Stdio::null())
@@ -455,6 +467,100 @@ fn credentials_only_for_owners() {
     assert!(h.stderr().contains("nodekey"), "{}", h.stderr());
 }
 
+/// The eight get what their units give them: cl-verify its flags, with the directories of this
+/// launch and the one UID that the children run as, and the others nothing.
+#[test]
+fn children_get_the_arguments_of_their_units() {
+    if !non_root("children_get_the_arguments_of_their_units") {
+        return;
+    }
+    let h = Harness::new(&[]);
+    let mut child = h.spawn(10, 5);
+    h.wait_for_line("ready api");
+    signal(&child, rustix::process::Signal::TERM);
+    assert!(wait(&mut child).success(), "{}", h.stderr());
+    for svc in SERVICES {
+        let want = match svc {
+            "verify" => format!(
+                "--trusted-setup {config}/trusted_setup_4096.json \
+                 --socket {run}/cl-verify/cl-verify.sock --peer-uid {uid} \
+                 --pubkey-snapshot {state}/ethswarm-verify/pubkeys.bin \
+                 --network-dir {config}/network",
+                config = h.config.path().display(),
+                run = h.runtime.display(),
+                state = h.state.display(),
+                uid = rustix::process::geteuid().as_raw(),
+            ),
+            _ => String::new(),
+        };
+        assert_eq!(h.field("args", svc), Some(want), "{svc}");
+    }
+}
+
+/// Starts `h`, which must refuse before any service runs, and returns what it says.
+fn refused(h: &Harness, case: &str) -> String {
+    let mut child = h.spawn(10, 5);
+    assert_eq!(wait(&mut child).code(), Some(1), "{case}");
+    assert_eq!(h.events(), Vec::<String>::new(), "{case}: a child started");
+    assert!(!h.runtime.exists(), "{case}: made a directory");
+    h.stderr()
+}
+
+/// A missing config file refuses the start before any service runs, and the message names each.
+#[test]
+fn a_missing_config_file_refuses_the_start() {
+    if !non_root("a_missing_config_file_refuses_the_start") {
+        return;
+    }
+    for name in CONFIG_FILES {
+        let mut h = Harness::new(&[]);
+        h.config
+            .change(|dir| fs::remove_file(dir.join(name)).unwrap());
+        let path = h.config.path().join(name).display().to_string();
+        let stderr = refused(&h, name);
+        assert!(stderr.contains(&path), "{name}: {stderr}");
+    }
+    let mut h = Harness::new(&[]);
+    h.config.change(|dir| {
+        fs::remove_file(dir.join("cl-sync.toml")).unwrap();
+        fs::remove_file(dir.join("cl-chain.toml")).unwrap();
+        fs::create_dir(dir.join("cl-chain.toml")).unwrap();
+    });
+    let stderr = refused(&h, "two files");
+    let chain = "cl-chain.toml: the config is not a regular file";
+    assert!(stderr.contains(chain), "{stderr}");
+    assert!(stderr.contains("cl-sync.toml: No such file"), "{stderr}");
+    assert!(!stderr.contains("cl-api.toml"), "{stderr}");
+}
+
+/// A config file that its service would refuse stops the launch before the services that start ahead of
+/// it run: a symlink (as in a mounted ConfigMap), or a file that others can write.
+#[test]
+fn a_config_file_that_its_service_refuses_refuses_the_start() {
+    if !non_root("a_config_file_that_its_service_refuses_refuses_the_start") {
+        return;
+    }
+    let walked = CONFIG_FILES.iter().filter(|n| **n != CONFIG_FILES[0]);
+    for name in walked {
+        for case in ["a symlink", "a file of the group"] {
+            let mut h = Harness::new(&[]);
+            h.config.change(|dir| {
+                let path = dir.join(name);
+                if case == "a symlink" {
+                    let moved = path.with_extension("moved");
+                    fs::rename(&path, &moved).unwrap();
+                    std::os::unix::fs::symlink(&moved, &path).unwrap();
+                } else {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o464)).unwrap();
+                }
+            });
+            let path = h.config.path().join(name).display().to_string();
+            let stderr = refused(&h, &format!("{name}: {case}"));
+            assert!(stderr.contains(&path), "{name}: {case}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn env_is_cleared() {
     if !non_root("env_is_cleared") {
@@ -612,6 +718,22 @@ fn launch_usage_errors() {
             "--network",
             "mainnet",
             "--credentials-dir",
+            "rel",
+        ][..],
+        &[
+            "launch",
+            "--foreground",
+            "--network",
+            "mainnet",
+            "--config-dir",
+            "rel",
+        ][..],
+        &[
+            "launch",
+            "--foreground",
+            "--network",
+            "mainnet",
+            "--state-dir",
             "rel",
         ][..],
     ] {

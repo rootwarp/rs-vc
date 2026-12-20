@@ -7,7 +7,8 @@ use cl_node::units::{generate, Config, Service, CREDENTIALS_DIR};
 
 #[test]
 fn the_generated_unit_loads_the_credential_the_binary_reads() {
-    let units = generate(&Config::default());
+    let config = Config::default().with_chain_uid(990).unwrap();
+    let units = generate(&config).unwrap();
     let unit = units
         .iter()
         .find(|unit| unit.name == UNIT)

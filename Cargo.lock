@@ -1291,7 +1291,9 @@ version = "0.9.0"
 dependencies = [
  "cl-node",
  "libc",
+ "network-config",
  "rustix",
+ "svc-runtime",
  "tempfile",
  "tokio",
 ]

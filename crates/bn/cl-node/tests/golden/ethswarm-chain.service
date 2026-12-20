@@ -19,6 +19,7 @@ ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/sto
 ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/ethswarm-chain/columns
 ExecStartPre=+/usr/bin/chgrp -h ethswarm-chain-store /var/lib/ethswarm-chain/columns
 ExecStartPre=/usr/bin/chmod 0710 /var/lib/ethswarm-chain/columns
+# It takes no argument: it reads /etc/ethswarm/cl-chain.toml.
 ExecStart=/usr/local/bin/cl-chain
 User=ethswarm-chain
 Group=ethswarm-chain

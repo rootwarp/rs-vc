@@ -6,6 +6,10 @@
 //!   the one before sent `READY=1` to its own `NOTIFY_SOCKET` (a datagram socket in a 0700
 //!   directory of its own) within the ready timeout. Only a datagram whose `SCM_CREDENTIALS` name
 //!   the child's own pid counts, which is the units' `NotifyAccess=main`.
+//! - **Config.** Each child gets the arguments of its unit ([`Config::args`]). The files that the
+//!   services read must be in the config directory. Before anything starts, each one goes through
+//!   the loader of its service, as the user of that service. If a service would refuse its file, the
+//!   launch is refused, and the message names each such file.
 //! - **Environment.** Cleared: a child sees `PATH` (systemd's default), `NOTIFY_SOCKET`,
 //!   `RUNTIME_DIRECTORY` (`<runtime-dir>/cl-<svc>`, 0750) and, only for a credential owner
 //!   ([`Service::credentials`]), `CREDENTIALS_DIRECTORY`: a 0700 directory holding copies (0400)
@@ -47,17 +51,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use network_config::network_dir::NetworkDir;
 use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use rustix::process::{kill_process_group, waitid, Gid, Pid, Signal, Uid, WaitId, WaitIdOptions};
+use svc_runtime::owned::read_root_owned;
 use tokio::io::Interest;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep_until, Instant};
 
 use crate::cli::Launch;
 use crate::ready::ready;
-use crate::units::{Config, Health, Service, DOPPELGANGER_EXIT, RVC_STOP_TIMEOUT_SECS};
+use crate::units::{
+    is_service_id, Config, Dirs, Health, Service, CONFIG_DIR, DOPPELGANGER_EXIT, NETWORK_DIR,
+    RVC_STOP_TIMEOUT_SECS, TRUSTED_SETUP,
+};
 
 /// The `PATH` of every child: systemd's default for system services.
 pub const CHILD_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -90,10 +99,14 @@ fn resolve(
 ) -> Result<Vec<Identity>, String> {
     let mut refused = BTreeSet::new();
     let mut need = |id: Option<u32>, kind: &str, name: &str| match id {
-        Some(id) if id != 0 => id,
+        Some(id) if is_service_id(id) => id,
         found => {
-            let root = if found.is_some() { " is root" } else { "" };
-            refused.insert(format!("{kind} {name}{root}"));
+            let is = match found {
+                Some(0) => " is root",
+                Some(_) => " is -1, nobody's id",
+                None => "",
+            };
+            refused.insert(format!("{kind} {name}{is}"));
             0
         }
     };
@@ -151,6 +164,101 @@ fn nss_id<T>(
         // SAFETY: a non-null `found` is `entry`, filled in.
         return (rc == 0 && !found.is_null()).then(|| id(unsafe { entry.assume_init_ref() }));
     }
+}
+
+/// The UID of the user `name`, through NSS.
+pub fn user_id(name: &str) -> Option<u32> {
+    nss_id(name, libc::getpwnam_r, |p: &libc::passwd| p.pw_uid)
+}
+
+/// Gives this thread, and no other one, the credentials of `id`.
+fn assume(id: &Identity) -> rustix::io::Result<()> {
+    let groups: Vec<Gid> = id.groups.iter().map(|g| Gid::from_raw(*g)).collect();
+    let (uid, gid) = (Uid::from_raw(id.uid), Gid::from_raw(id.gid));
+    rustix::thread::set_thread_groups(&groups)?;
+    rustix::thread::set_thread_res_gid(gid, gid, gid)?;
+    rustix::thread::set_thread_res_uid(uid, uid, uid)
+}
+
+/// Reads what `svc` reads from `dir` at its start, with the loader that `svc` has. `owner` may own the
+/// files next to root.
+fn read_config(svc: Service, dir: &Path, owner: u32) -> Result<(), Vec<String>> {
+    match svc {
+        Service::Verify => {
+            let setup = dir.join(TRUSTED_SETUP);
+            // Its loader follows a symlink: the digest of the file is pinned.
+            let opened = match fs::metadata(&setup) {
+                Ok(meta) if !meta.is_file() => Err(io::Error::other("not a regular file")),
+                Ok(_) => fs::File::open(&setup).map(drop),
+                Err(e) => Err(e),
+            };
+            let setup = opened.map_err(|e| format!("{}: {e}", setup.display()));
+            let network = NetworkDir::read(&dir.join(NETWORK_DIR)).map_err(|e| e.to_string());
+            let faults = [setup.err(), network.err()];
+            let faults: Vec<String> = faults.into_iter().flatten().collect();
+            if faults.is_empty() {
+                Ok(())
+            } else {
+                Err(faults)
+            }
+        }
+        Service::RvcSigner | Service::Rvc => Ok(()),
+        _ => {
+            let path = dir.join(format!("{}.toml", svc.binary()));
+            let euid = rustix::process::geteuid().as_raw();
+            let text = read_root_owned(&path, euid, owner);
+            text.map(drop)
+                .map_err(|e| vec![format!("{}: {e}", path.display())])
+        }
+    }
+}
+
+/// [`read_config`] as `id`, in a thread of its own, or as cl-node without one.
+fn read_config_as(
+    svc: Service,
+    dir: &Path,
+    owner: u32,
+    id: Option<&Identity>,
+) -> Result<(), Vec<String>> {
+    let read = || {
+        if let Some(id) = id {
+            assume(id).map_err(|e| vec![format!("run as {}: {e}", svc.user())])?;
+        }
+        read_config(svc, dir, owner)
+    };
+    std::thread::scope(|scope| scope.spawn(read).join())
+        .unwrap_or_else(|_| Err(vec![format!("the check of {} panicked", svc.binary())]))
+}
+
+/// Refuses a config directory `dir` that a service of the eight would refuse, and names each file.
+/// `ids` are what they run as, if cl-node is root.
+fn check_config(dir: &Path, ids: Option<&[Identity]>) -> Result<(), String> {
+    // The services accept files of root only, and read [`CONFIG_DIR`] only. Another directory is for
+    // tests, which can be without root.
+    let owner = if dir == Path::new(CONFIG_DIR) {
+        0
+    } else {
+        rustix::process::geteuid().as_raw()
+    };
+    let services = Service::START_ORDER.iter().enumerate();
+    let faults: Vec<String> = services
+        .filter_map(|(i, svc)| read_config_as(*svc, dir, owner, ids.map(|ids| &ids[i])).err())
+        .flatten()
+        .collect();
+    if faults.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was started, because the services cannot read these config files: {}",
+        faults.join("; ")
+    ))
+}
+
+/// The UID that cl-chain gets from `ids`, which are in start order.
+fn chain_uid(ids: &[Identity]) -> Option<u32> {
+    let mut ids = Service::START_ORDER.iter().zip(ids);
+    ids.find(|(svc, _)| **svc == Service::Chain)
+        .map(|(_, id)| id.uid)
 }
 
 /// What one child gets, made before any child starts.
@@ -297,7 +405,8 @@ fn prepare(
     Ok(out)
 }
 
-fn spawn(p: &Prepared, config: &Config) -> io::Result<Child> {
+fn spawn(p: &Prepared, launch: &Launch) -> io::Result<Child> {
+    let config: &Config = &launch.config;
     let mut cmd = Command::new(config.bin_dir().join(p.svc.binary()));
     cmd.env_clear()
         .env("PATH", CHILD_PATH)
@@ -305,11 +414,21 @@ fn spawn(p: &Prepared, config: &Config) -> io::Result<Child> {
         .current_dir("/")
         .stdin(Stdio::null())
         .process_group(0);
-    if p.svc.is_vc() {
-        let credentials = p.credentials.as_deref().and_then(Path::to_str);
-        let credentials = credentials.ok_or(io::Error::other("the runtime dir is not UTF-8"))?;
-        cmd.args(config.args(p.svc, credentials));
-    } else {
+    let utf8 = |dir: &Path| match dir.to_str() {
+        Some(dir) => Ok(dir.to_owned()),
+        None => Err(io::Error::other(format!("{} is not UTF-8", dir.display()))),
+    };
+    let credentials = p.credentials.as_deref().map(utf8).transpose()?;
+    cmd.args(config.args(
+        p.svc,
+        &Dirs {
+            config: &utf8(&launch.config_dir)?,
+            runtime: &utf8(&launch.runtime_dir)?,
+            state: &utf8(&launch.state_dir)?,
+            credentials: &credentials.unwrap_or_default(),
+        },
+    ));
+    if !p.svc.is_vc() {
         cmd.env("NOTIFY_SOCKET", &p.notify_path);
     }
     if let Some(dir) = &p.credentials {
@@ -541,7 +660,7 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
         // A failure here stops the ones already started, like any other.
         let started = p.notify.try_clone().and_then(|socket| {
             let notify = tokio::net::UnixDatagram::from_std(socket)?;
-            Ok((notify, spawn(p, &launch.config)?))
+            Ok((notify, spawn(p, launch)?))
         });
         let (notify, child) = match started {
             Ok(started) => started,
@@ -615,15 +734,26 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
 /// Launches the services and supervises them until one exits or a signal stops them all.
 /// `Ok` after SIGTERM or SIGINT; `Err` names what failed.
 pub fn run(launch: &Launch) -> Result<(), Failure> {
-    let ids = if rustix::process::geteuid().is_root() {
-        let user = |n: &str| nss_id(n, libc::getpwnam_r, |p: &libc::passwd| p.pw_uid);
+    let euid = rustix::process::geteuid();
+    let ids = if euid.is_root() {
         let group = |n: &str| nss_id(n, libc::getgrnam_r, |g: &libc::group| g.gr_gid);
-        let mut ids = identities(user, group)?;
-        ids.extend(resolve(&launch.config.vc_services(), user, group)?);
+        let mut ids = identities(user_id, group)?;
+        ids.extend(resolve(&launch.config.vc_services(), user_id, group)?);
         Some(ids)
     } else {
         None
     };
+    // The one that cl-chain gets below, and not a second lookup.
+    let uid = match &ids {
+        Some(ids) => chain_uid(ids).ok_or_else(|| "no UID for cl-chain".to_owned())?,
+        None => euid.as_raw(),
+    };
+    let config = launch.config.clone().with_chain_uid(uid);
+    let launch = &Launch {
+        config: config.map_err(|e| e.to_string())?,
+        ..launch.clone()
+    };
+    check_config(&launch.config_dir, ids.as_deref())?;
     unblock_signals();
     // The units' UMask=: the children inherit it; cl-node sets its own modes explicitly, and so
     // does the store env's writer (cl-chain, through store-schema) for that env.
@@ -685,8 +815,9 @@ mod tests {
         );
         // cl-store: the groups of cl-chain's socket and store.
         assert_eq!(ids[3].groups, [1002, 1008]);
-        // cl-verify calls no one.
+        // cl-verify calls no one, and serves the UID that cl-chain gets.
         assert_eq!(ids[0].groups, Vec::<u32>::new());
+        assert_eq!(chain_uid(&ids), Some(1002));
     }
 
     #[test]
@@ -705,10 +836,14 @@ mod tests {
         let err = identities(lookup(&table(&names)), lookup(&groups)).unwrap_err();
         assert!(err.contains("group ethswarm-p2p"), "{err}");
 
-        for (who, uid_zero) in [("ethswarm-store", true), ("ethswarm-chain", false)] {
+        for (who, uid_zero, id, why) in [
+            ("ethswarm-store", true, 0, "root"),
+            ("ethswarm-chain", false, 0, "root"),
+            ("ethswarm-chain", true, u32::MAX, "-1"),
+        ] {
             let mut zeroed = table(&names);
             for entry in zeroed.iter_mut().filter(|(n, _)| *n == who) {
-                entry.1 = 0;
+                entry.1 = id;
             }
             let (users, groups) = if uid_zero {
                 (zeroed, table(&names))
@@ -716,7 +851,7 @@ mod tests {
                 (table(&names), zeroed)
             };
             let err = identities(lookup(&users), lookup(&groups)).unwrap_err();
-            assert!(err.contains(&format!("{who} is root")), "{err}");
+            assert!(err.contains(&format!("{who} is {why}")), "{err}");
         }
     }
 
@@ -739,8 +874,10 @@ mod tests {
         symlink(&victim, root.join("decoy/jwt")).unwrap();
         let launch = Launch {
             config: Config::default(),
+            config_dir: root.join("etc"),
             credentials_dir: creds,
             runtime_dir: root.join("run"),
+            state_dir: root.join("state"),
             ready_timeout: Duration::from_secs(1),
             stop_grace: Duration::from_secs(1),
         };
@@ -843,6 +980,33 @@ mod tests {
                 groups: vec![],
             })
             .collect()
+    }
+
+    /// As root each config is read as the user of its service: what only root can read is refused, and
+    /// cl-node itself stays root.
+    #[test]
+    fn root_reads_each_config_as_its_service() {
+        if !as_root("root_reads_each_config_as_its_service") {
+            return;
+        }
+        let ids = throwaway_ids();
+        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("cl-engine.toml");
+        fs::write(&path, "").unwrap();
+        for (mode, group, reads) in [
+            (0o644, 0, true),
+            (0o640, ids[1].gid, true),
+            (0o640, 0, false),
+            (0o600, 0, false),
+            (0o664, 0, false),
+        ] {
+            std::os::unix::fs::chown(&path, Some(0), Some(group)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let read = read_config_as(Service::Engine, dir.path(), 0, Some(&ids[1]));
+            assert_eq!(read.is_ok(), reads, "{mode:o} {group}: {read:?}");
+        }
+        assert!(rustix::process::geteuid().is_root());
     }
 
     #[test]

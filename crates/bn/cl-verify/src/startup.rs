@@ -17,10 +17,9 @@
 //! process bound is removed. A second signal during the drain or the flush cuts it short
 //! ([`run_with_signals`], [`Stopped::Forced`]): the flush is skipped and the socket file removed.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
@@ -28,6 +27,7 @@ use std::time::Duration;
 
 use crypto_kzg::SetupError;
 use ipc::hello::{NetworkHello, NetworkHelloError};
+use ipc::uds::{self, Ownership, SocketDir, SocketGuard};
 use network_config::network_dir::{NetworkDir, NetworkDirError};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
@@ -56,7 +56,9 @@ usage: cl-verify --trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubke
 
   --trusted-setup    consensus-specs v1.7.0-beta.4
                      presets/mainnet/trusted_setups/trusted_setup_4096.json
-  --socket           Unix socket to serve ethswarm.verify.v1 on
+  --socket           Unix socket to serve ethswarm.verify.v1 on: <root>/<service>/<service>.sock;
+                     its directory is made if it is missing, else it must have mode 0750 and the
+                     user and group of this process
   --peer-uid         the only peer UID served (cl-chain's)
   --pubkey-snapshot  pubkey cache snapshot file (pubkeys.bin); its directory must be writable
                      only by the cl-verify user (e.g. the service's state directory)
@@ -297,65 +299,33 @@ fn setup_refused(err: SetupError) -> StartupError {
     StartupError::Setup(err)
 }
 
-/// Binds `path`, first removing a socket file left by a previous run. Anything else at `path` is
-/// left alone and fails the bind. The returned guard removes the socket file again on every exit
-/// path after the bind.
-fn bind(path: &Path) -> Result<(UnixListener, BoundSocket), StartupError> {
+/// Binds `path` as every service binds its socket ([`uds::bind`]): its directory must be 0750 and of this
+/// user and group (it is made if it is missing), the socket is 0660 from the moment it has its name, and a
+/// socket that a previous run left is removed. The guard removes the socket on every exit path.
+fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), StartupError> {
     let bind_err = |source| StartupError::Bind {
         path: path.to_owned(),
         source,
     };
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(path).map_err(bind_err)?,
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(bind_err(e)),
-    }
-    let listener = UnixListener::bind(path).map_err(bind_err)?;
-    let socket = BoundSocket::of(path, std::fs::symlink_metadata(path)).map_err(bind_err)?;
-    Ok((listener, socket))
+    let dir = socket_dir(path).map_err(bind_err)?;
+    let bound = uds::bind(&dir, Ownership::current()).map_err(|e| bind_err(e.into()))?;
+    bound.into_tokio().map_err(bind_err)
 }
 
-/// The socket file this process created. Dropping it unlinks the path only while it is still that
-/// file (same device and inode); a socket someone else has since put there is left alone.
-struct BoundSocket {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-}
-
-impl BoundSocket {
-    /// The guard for the socket just bound at `path`, given its metadata. Without the metadata the
-    /// guard could not tell the file apart later, so the path (bound a moment ago) is unlinked now
-    /// and the error returned: no socket file is left behind.
-    fn of(path: &Path, meta: io::Result<std::fs::Metadata>) -> io::Result<Self> {
-        match meta {
-            Ok(meta) => Ok(Self {
-                path: path.to_owned(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }),
-            Err(e) => {
-                if let Err(rm) = std::fs::remove_file(path) {
-                    tracing::warn!(socket = %path.display(), error = %rm, "cannot remove our socket");
-                }
-                Err(e)
-            }
+/// The directory of `path`, which must be `<root>/<service>/<service>.sock`.
+fn socket_dir(path: &Path) -> io::Result<SocketDir> {
+    let service = path.file_stem().and_then(OsStr::to_str);
+    let root = path.parent().and_then(Path::parent);
+    if let (Some(root), Some(service)) = (root, service) {
+        let dir = SocketDir::under(root, service)?;
+        if dir.socket_path() == path {
+            return Ok(dir);
         }
     }
-}
-
-impl Drop for BoundSocket {
-    fn drop(&mut self) {
-        let ours = std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|m| m.file_type().is_socket() && m.dev() == self.dev && m.ino() == self.ino);
-        if !ours {
-            return;
-        }
-        if let Err(e) = std::fs::remove_file(&self.path) {
-            tracing::warn!(socket = %self.path.display(), error = %e, "cannot remove our socket");
-        }
-    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "want <root>/<service>/<service>.sock",
+    ))
 }
 
 /// The startup warning for a hello without network configuration (see [`local_hello`]), or `None`
@@ -734,21 +704,22 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_whose_metadata_cannot_be_read_after_the_bind_is_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("verify.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let err = BoundSocket::of(&path, Err(io::Error::other("stat failed"))).err();
-        assert_eq!(err.map(|e| e.to_string()).as_deref(), Some("stat failed"));
-        assert!(!path.exists(), "socket file left behind");
-        drop(listener);
-
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let guard = BoundSocket::of(&path, std::fs::symlink_metadata(&path)).unwrap();
-        assert!(path.exists());
-        drop(guard);
-        assert!(!path.exists(), "the guard removes our socket");
-        drop(listener);
+    fn the_socket_path_has_the_layout_of_the_services() {
+        let dir = socket_dir(Path::new("/run/ethswarm/cl-verify/cl-verify.sock")).unwrap();
+        assert_eq!(dir.root(), Path::new("/run/ethswarm"));
+        assert_eq!(dir.service(), "cl-verify");
+        for path in [
+            "/run/ethswarm/cl-verify.sock",
+            "/run/ethswarm/cl-verify/verify.sock",
+            "/run/ethswarm/cl-verify/cl-verify",
+            "/run/ethswarm/cl-verify/cl-verify.socket",
+            "/run/ethswarm/CL/CL.sock",
+            "cl-verify.sock",
+            "/",
+        ] {
+            let refused = socket_dir(Path::new(path)).map_err(|e| e.kind());
+            assert_eq!(refused, Err(io::ErrorKind::InvalidInput), "{path}");
+        }
     }
 
     #[tokio::test]

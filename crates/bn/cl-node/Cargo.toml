@@ -34,8 +34,13 @@ rustix = { workspace = true, features = ["net", "thread"] }
 # launch: getpwnam_r/getgrnam_r for the units' users and groups (NSS, as systemd resolves them).
 # The version cl-p2p already uses.
 libc = { workspace = true }
+# launch: the loaders that the services read their config files with, so that the check before the
+# start is the one of the services. Libraries, not service crates.
+network-config = { workspace = true }
+svc-runtime = { workspace = true }
 
 [dev-dependencies]
 # test-fake-service: tests/launch.rs runs cl-node-fake-service.
 cl-node = { path = ".", features = ["test-fake-service"] }
+svc-runtime = { workspace = true, features = ["testkit"] }
 tempfile = { workspace = true }
