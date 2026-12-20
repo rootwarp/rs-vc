@@ -5,7 +5,7 @@
 //! `testkit::anchor::load_anchor`. The block to import is the slot 1 block of the same export.
 //! A fake cl-verify behind `BlsVerifier` gives the VerifyBls verdicts.
 
-use cl_chain::core::{queue, ChainCore, Head, Outcome};
+use cl_chain::core::{queue, ChainCore, CoreSender, Head, Outcome};
 use cl_chain::engine::fcu::PayloadStatus;
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::store::ImportStore;
@@ -23,12 +23,12 @@ use ssz::Decode;
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
 use state_transition::accessors::get_domain;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::Duration;
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 use tree_hash::TreeHash;
 
@@ -71,6 +71,8 @@ pub struct FakeVerify {
     answers: Vec<Answer>,
     calls: Mutex<Vec<Vec<BlsSet>>>,
     called: Mutex<Vec<Called>>,
+    /// The number of calls, and how many of them are out.
+    count: watch::Sender<(usize, usize)>,
     /// Ends one [`Answer::Held`].
     pub go: Notify,
 }
@@ -88,8 +90,21 @@ impl FakeVerify {
             answers,
             calls: Mutex::default(),
             called: Mutex::default(),
+            count: watch::channel((0, 0)).0,
             go: Notify::new(),
         })
+    }
+
+    /// Waits for call `calls`.
+    pub async fn has_calls(&self, calls: usize) {
+        let mut count = self.count.subscribe();
+        let count = count.wait_for(|(made, _)| *made >= calls).await;
+        count.expect("the fake has the sender");
+    }
+
+    /// How many calls are out: not answered and not dropped.
+    pub fn calls_out(&self) -> usize {
+        self.count.borrow().1
     }
 
     /// The sets of each call.
@@ -100,6 +115,15 @@ impl FakeVerify {
     /// The time and the deadline of each call.
     pub fn called(&self) -> Vec<Called> {
         self.called.lock().unwrap().clone()
+    }
+}
+
+/// A call that is out, until its drop.
+struct CallOut<'a>(&'a watch::Sender<(usize, usize)>);
+
+impl Drop for CallOut<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|(_, out)| *out -= 1);
     }
 }
 
@@ -114,6 +138,11 @@ impl BlsVerifier for FakeVerify {
             called.len() - 1
         };
         self.calls.lock().unwrap().push(sets);
+        self.count.send_modify(|(made, out)| {
+            *made += 1;
+            *out += 1;
+        });
+        let _out = CallOut(&self.count);
         match self.answers[call.min(self.answers.len() - 1)] {
             Answer::Valid => BlsOutcome::Valid,
             Answer::Invalid => BlsOutcome::Invalid,
@@ -235,6 +264,48 @@ pub fn export_block(slot: u64) -> SignedBeaconBlock<Minimal> {
     SignedBeaconBlock::from_ssz_bytes(&bytes).unwrap()
 }
 
+/// Holds the paused clock still until dropped: Tokio does not auto-advance paused time while a
+/// blocking task runs (`tokio::time::pause`, "Preventing auto-advance"), so only
+/// `tokio::time::advance` moves it.
+pub struct Frozen {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+pub fn freeze() -> Frozen {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        // Returns once the sender is dropped.
+        let _ = released.recv();
+    });
+    Frozen { _release: release }
+}
+
+/// The cl-verify `V`. A paused clock moves only while a call to it waits: else it can go to the slot timer
+/// of the core before the core takes an answer.
+struct MovesClock<V> {
+    verifier: Arc<V>,
+    frozen: Mutex<Option<Frozen>>,
+}
+
+/// Holds the clock again at the end of a call, also of one that its deadline drops.
+struct Freezes<'a>(&'a Mutex<Option<Frozen>>);
+
+impl Drop for Freezes<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut frozen) = self.0.lock() {
+            *frozen = Some(freeze());
+        }
+    }
+}
+
+impl<V: BlsVerifier> BlsVerifier for MovesClock<V> {
+    async fn verify_sets(&self, sets: Vec<BlsSet>, deadline: Instant) -> BlsOutcome {
+        drop(self.frozen.lock().unwrap().take());
+        let _freezes = Freezes(&self.frozen);
+        self.verifier.verify_sets(sets, deadline).await
+    }
+}
+
 /// Imports `block` on a core with a fake cl-verify that gives `answer`. Returns the outcome,
 /// the core after its writer thread stops, and the fake.
 pub async fn import_one(
@@ -255,10 +326,14 @@ pub async fn import_with<V: BlsVerifier + 'static>(
     verifier: Arc<V>,
 ) -> (Outcome, ChainCore<Minimal>) {
     let (sender, queue) = queue::<Minimal>(QUEUE);
-    // Queued before the core starts. An idle core has a slot timer, and a paused clock goes to it.
+    // Queued before the core starts, so that an idle core serves it in its first turn.
     let reply = sender
         .import(block)
         .expect("the import queue must have room");
+    let verifier = Arc::new(MovesClock {
+        verifier,
+        frozen: Mutex::new(Some(freeze())),
+    });
     let writer = core.spawn(queue, verifier, Handle::current()).unwrap();
     let served = reply.await.expect("the core must answer");
     drop(sender);
@@ -360,8 +435,9 @@ const FIXTURE_SLOT: u128 = 1_000;
 
 /// A clock at the start of slot [`FIXTURE_SLOT`], on a chain whose genesis is `genesis_ms` (Unix
 /// milliseconds) with slots of `slot_ms`. It moves with the system clock, one whole slot at a time.
-/// The core waits for cl-verify only until the next slot start of its clock, so on the system clock
-/// a test would get a wait that depends on when it runs. This clock always leaves the whole slot.
+/// An import waits for cl-verify only until the next slot start of the clock of its core, so on the
+/// system clock a test would get a wait that depends on when it runs. This clock always leaves the
+/// whole slot.
 pub fn slot_start_clock(genesis_ms: u128, slot_ms: u128) -> UnixClock {
     let start = std::time::Instant::now();
     Arc::new(move || {
@@ -402,6 +478,75 @@ impl SetClock {
         let ms = Arc::clone(&self.0);
         Arc::new(move || u128::from(ms.load(Ordering::SeqCst)))
     }
+}
+
+/// Holds the core thread at a read of its clock, so that the core serves nothing meanwhile.
+#[derive(Clone, Default)]
+pub struct HoldCore(Arc<(Mutex<Hold>, Condvar)>);
+
+#[derive(Default)]
+struct Hold {
+    is_on: bool,
+    has_core: bool,
+}
+
+impl HoldCore {
+    /// `clock`, for the core to hold.
+    pub fn clock(&self, clock: UnixClock) -> UnixClock {
+        let hold = Arc::clone(&self.0);
+        Arc::new(move || {
+            let (state, released) = &*hold;
+            let mut state = state.lock().unwrap();
+            while state.is_on {
+                state.has_core = true;
+                state = released.wait(state).unwrap();
+            }
+            state.has_core = false;
+            drop(state);
+            clock()
+        })
+    }
+
+    /// The clock of the fixture `f`, for its core to hold.
+    pub fn fixture_clock(&self, f: &Fixture) -> UnixClock {
+        let slot_ms = u128::from(f.config.slot_duration_ms());
+        self.clock(slot_start_clock(slot_start(f, 0), slot_ms))
+    }
+
+    /// Holds the idle core of `sender`, in a turn for a gossip item. Returns once it is held.
+    pub async fn hold(&self, sender: &CoreSender<Minimal>) {
+        let start = std::time::Instant::now();
+        self.0 .0.lock().unwrap().is_on = true;
+        drop(sender.gossip().expect("the gossip queue must have room"));
+        while !self.0 .0.lock().unwrap().has_core {
+            assert!(start.elapsed() < Duration::from_secs(10), "no turn");
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Lets the core go on.
+    pub fn release(&self) {
+        self.0 .0.lock().unwrap().is_on = false;
+        self.0 .1.notify_all();
+    }
+}
+
+/// A block on a parent that no core has. Its import ends in one turn, with no VerifyBls call.
+pub fn orphan() -> SignedBeaconBlock<Minimal> {
+    static ORPHAN: LazyLock<SignedBeaconBlock<Minimal>> = LazyLock::new(|| {
+        let mut block = export_block(1);
+        block.message.parent_root = Root::repeat_byte(0xee);
+        block
+    });
+    ORPHAN.clone()
+}
+
+/// Waits until the core of `sender` ended each import that it has: the one of this comes after them.
+pub async fn after_imports(sender: &CoreSender<Minimal>) {
+    let reply = sender.import(orphan());
+    let reply = reply.expect("the import queue must have room");
+    reply.await.expect("the core must answer");
 }
 
 /// The start of slot `slot` of the fixture chain, in Unix milliseconds.

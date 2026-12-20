@@ -393,12 +393,13 @@ pub fn block_item(block: &Block) -> Item {
     Item::Block(Box::new(block.clone()))
 }
 
-/// Commits `blocks` in order on `core`.
+/// Commits `blocks` in order on `core`. A paused clock stays still.
 pub async fn commit_all(
     mut core: ChainCore<Minimal>,
     blocks: &[&Block],
     verify: &Arc<FakeVerify>,
 ) -> ChainCore<Minimal> {
+    let _frozen = freeze();
     for block in blocks {
         let (outcome, next) = step(core, block_item(block), verify).await;
         assert_eq!(
@@ -610,20 +611,11 @@ pub fn invalid_on(post: &State) -> Reply {
 /// clock cannot move then, so no Tokio timer bounds the wait.
 pub const WALL_LIMIT: Duration = Duration::from_secs(10);
 
-/// Holds the paused clock still until dropped: Tokio does not auto-advance paused time while a
-/// blocking task runs (`tokio::time::pause`, "Preventing auto-advance"), so only
-/// `tokio::time::advance` moves it.
-pub struct Frozen {
-    _release: std::sync::mpsc::Sender<()>,
-}
+pub type Frozen = crate::support::Frozen;
 
+/// [`crate::support::freeze`].
 pub fn freeze() -> Frozen {
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    tokio::task::spawn_blocking(move || {
-        // Returns once the sender is dropped.
-        let _ = released.recv();
-    });
-    Frozen { _release: release }
+    crate::support::freeze()
 }
 
 /// The output of `fut`, or `None` if it has none within `limit` of wall-clock time.

@@ -9,7 +9,7 @@
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{queue, ChainCore, CoreSender};
+use cl_chain::core::{queue, ChainCore, CoreSender, Served};
 use cl_chain::import::backfill::{Backfill, BackfillError, MAX_PART_BLOCKS, MAX_PART_BYTES};
 use cl_chain::import::block::schedule_proposer_domain;
 use cl_chain::import::store::ImportStore;
@@ -36,8 +36,9 @@ use store_schema::stamp::Stamp;
 use store_schema::tables::META;
 use store_schema::txn::{self, Update};
 use store_schema::{backfill, finalized};
-use support::{export_block, fixture, Answer, FakeVerify, SetClock, QUEUE, VERIFY_TIMEOUT};
+use support::{export_block, fixture, orphan, Answer, FakeVerify, SetClock, QUEUE, VERIFY_TIMEOUT};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tree_hash::TreeHash;
 
@@ -144,8 +145,6 @@ struct Setup {
     /// Called before each commit with its number, from 1 on, and the free bytes of the volume. `true`
     /// stops that commit.
     before_commit: BeforeCommit,
-    /// The cl-verify of the imports of the core.
-    of_core: Arc<FakeVerify>,
 }
 
 impl Default for Setup {
@@ -154,7 +153,6 @@ impl Default for Setup {
             config: config(),
             sync_over_bytes: 16 * MIB,
             before_commit: Box::new(|_, _| false),
-            of_core: FakeVerify::new(Answer::Never),
         }
     }
 }
@@ -189,7 +187,6 @@ impl Node {
             config,
             sync_over_bytes,
             before_commit,
-            of_core,
         } = setup;
         let (files, _) = FileSet::open(dir).unwrap();
         let free = Arc::new(AtomicU64::new(20 * GIB));
@@ -215,6 +212,7 @@ impl Node {
             .with_import_store(store)
             .with_floor(Arc::clone(&floor));
         let (sender, queue) = queue::<Minimal>(QUEUE);
+        let of_core = FakeVerify::new(Answer::Never);
         let core = core.spawn(queue, of_core, Handle::current()).unwrap();
         let clock = SetClock::at(window_at(0));
         let network = ChainNetwork::new("test", config, GENESIS).unwrap();
@@ -721,19 +719,21 @@ async fn a_batch_goes_on_after_a_part_that_failed() {
 async fn an_import_goes_before_the_next_part() {
     let chain = chain(1..=2 * MAX_PART_BLOCKS as u64);
     let (anchor, below) = chain.split_last().unwrap();
-    let of_core = FakeVerify::new(Answer::Invalid);
     let (storing, mut stores) = tokio::sync::mpsc::unbounded_channel();
     let (go, wait) = std::sync::mpsc::channel::<()>();
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let import = Arc::new(Mutex::new(None));
+    let served = Arc::new(Mutex::new(Vec::new()));
     let setup = Setup {
-        of_core: Arc::clone(&of_core),
         before_commit: {
-            let seen = Arc::clone(&seen);
+            let (import, served) = (Arc::clone(&import), Arc::clone(&served));
             Box::new(move |at, _| {
-                seen.lock().unwrap().push(of_core.calls().len());
                 if at == 1 {
                     storing.send(()).unwrap();
                     wait.recv().unwrap();
+                } else {
+                    let import: Option<oneshot::Receiver<Served>> = import.lock().unwrap().take();
+                    let answer = import.map(|mut import| import.try_recv().is_ok());
+                    served.lock().unwrap().push(answer);
                 }
                 false
             })
@@ -743,14 +743,15 @@ async fn an_import_goes_before_the_next_part() {
     let dir = tempfile::tempdir().unwrap();
     let verify = FakeVerify::new(Answer::Valid);
     let node = Node::with(dir.path(), &anchor.as_ssz_bytes(), verify, setup);
-    let import = async {
+    let comes = async {
         stores.recv().await.unwrap();
-        let import = node.sender.import(export_block(1)).unwrap();
+        // It ends in one turn.
+        *import.lock().unwrap() = Some(node.sender.import(orphan()).unwrap());
         go.send(()).unwrap();
-        import.await.unwrap()
     };
-    let (stored, _served) = tokio::join!(node.import(below), import);
+    let (stored, ()) = tokio::join!(node.import(below), comes);
     stored.unwrap();
-    assert_eq!(*seen.lock().unwrap(), [0, 1], "the calls for the import");
+    let served = served.lock().unwrap();
+    assert_eq!(*served, [Some(true)], "the import before part 2");
     assert_eq!(node.progress(), (1, true));
 }

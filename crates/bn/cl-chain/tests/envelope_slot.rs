@@ -1,5 +1,5 @@
-//! Envelope import at the slot boundary. The chain core waits for cl-verify only until the next
-//! slot start of its wall clock, and it does not wait for the EL on its own thread. A newPayload
+//! Envelope import at the slot boundary. An import waits for cl-verify only until the next
+//! slot start of the wall clock, and the core does not wait for the EL on its own thread. A newPayload
 //! call that can still be sent before the next slot start runs off the core, and its verdict
 //! comes back to the core as a later turn, fail closed. A call that cannot be sent in time is not
 //! made: its envelope is IGNORE and can come again. The core ticks fork choice at each slot start.
@@ -43,11 +43,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{
-    clock_at, envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify, Fixture,
-    PayloadVerified, SetClock, QUEUE,
+    after_imports, clock_at, envelope_of, fixture, orphan, slot_start, tokio_clock, Answer,
+    FakeVerify, Fixture, HoldCore, PayloadVerified, SetClock, QUEUE,
 };
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 /// Wall-clock time for an answer that must come at once: well under the 8 s engine wait, so a
@@ -173,11 +173,12 @@ impl Live {
     }
 
     /// Queues `block`, and waits until the core has served it: the core has answered it, or the
-    /// block waits.
+    /// block waits for a newPayload call.
     async fn serve(&self, block: &Block) -> oneshot::Receiver<Served> {
         let answer = self.block(block);
-        let mut gossip = self.gossip();
-        soon(&mut gossip, "a gossip item after the block").await;
+        within_wall(after_imports(&self.sender), SOON)
+            .await
+            .expect("the core must serve the block soon");
         answer
     }
 
@@ -231,8 +232,8 @@ async fn served(answer: &mut oneshot::Receiver<Served>, what: &str) -> Served {
         .expect("the core answers")
 }
 
-/// No answer on `answer` yet, at once: for a block that the core has served (a later item of a
-/// lower queue has its answer), so it waits.
+/// No answer on `answer` yet, at once: for a block that the core has served ([`Live::serve`]), so it
+/// waits.
 fn waits(answer: &mut oneshot::Receiver<Served>, what: &str) {
     if let Ok(served) = answer.try_recv() {
         panic!("{what}: answered, it does not wait: {:?}", served.outcome);
@@ -357,51 +358,12 @@ impl ForkchoiceSink for Sent {
     }
 }
 
-/// A cl-verify that answers VALID, and INVALID for a set with a signature in `bad`. A call for
-/// the signature `gate` waits until the test opens the gate, and then answers INVALID: the core
-/// is busy meanwhile.
-struct Gate {
-    gate: BLSSignature,
-    bad: Vec<BLSSignature>,
-    entered: AtomicBool,
-    open: Notify,
-}
+/// A cl-verify that answers VALID, and INVALID for a set with the signature [`FORGED`].
+struct Forgeries;
 
-impl Gate {
-    fn new(gate: BLSSignature, bad: Vec<BLSSignature>) -> Arc<Self> {
-        Arc::new(Self {
-            gate,
-            bad,
-            entered: AtomicBool::new(false),
-            open: Notify::new(),
-        })
-    }
-
-    /// Lets the runtime run until a call waits at the gate.
-    async fn entered(&self) {
-        until("a call waits at the gate", || {
-            self.entered.load(Ordering::SeqCst)
-        })
-        .await;
-    }
-
-    fn open(&self) {
-        self.open.notify_one();
-    }
-}
-
-impl BlsVerifier for Gate {
+impl BlsVerifier for Forgeries {
     async fn verify_sets(&self, sets: Vec<BlsSet>, _: Instant) -> BlsOutcome {
-        let signed = |signature: &BLSSignature| {
-            sets.iter()
-                .any(|set| set.signature.as_slice() == signature.as_slice())
-        };
-        if signed(&self.gate) {
-            self.entered.store(true, Ordering::SeqCst);
-            self.open.notified().await;
-            return BlsOutcome::Invalid;
-        }
-        if self.bad.iter().any(signed) {
+        if sets.iter().any(|set| set.signature.as_slice() == FORGED) {
             BlsOutcome::Invalid
         } else {
             BlsOutcome::Valid
@@ -409,19 +371,8 @@ impl BlsVerifier for Gate {
     }
 }
 
-/// The signature of the block that keeps the core busy at the gate.
-const BUSY: BLSSignature = [0xb5; size_of::<BLSSignature>()];
-
-/// A signature that [`Gate`] answers INVALID.
+/// A signature that [`Forgeries`] answers INVALID.
 const FORGED: BLSSignature = [0xbd; size_of::<BLSSignature>()];
-
-/// A slot 1 block on the anchor whose proposer signature goes to the gate of [`Gate`]: it
-/// passes each check before that one.
-fn busy(f: &Fixture) -> Block {
-    let mut block = payload_block(f, 0xbb, 0xbb).0;
-    block.signature = BUSY;
-    block
-}
 
 /// The `data.index` of an attestation to `head` from a later slot (Gloas): 1 for the FULL node
 /// of its block, else 0.
@@ -1557,21 +1508,15 @@ async fn a_slot_timer_that_ends_before_the_slot_start_does_not_tick() {
     live.stop().await;
 }
 
-/// Commits `blocks` on `core`, whose cl-verify answers VALID. Returns the turn of each block and the
-/// core. The senders are gone before the core starts, so it has no turn after the last block.
-async fn commit_in_turns(
-    core: ChainCore<Minimal>,
-    blocks: &[&Block],
-) -> (Vec<u64>, ChainCore<Minimal>) {
-    let (outcomes, core) = serve_in_turns(core, blocks).await;
-    let turns = outcomes.iter().zip(blocks).map(|(served, block)| {
-        assert_eq!(served.outcome, committed(block));
-        served.turn
-    });
-    (turns.collect(), core)
+/// Commits `block` on `core` ([`serve_in_turns`]).
+async fn commit_last(core: ChainCore<Minimal>, block: &Block) -> ChainCore<Minimal> {
+    let (answers, core) = serve_in_turns(core, &[block]).await;
+    assert_eq!(answers[0].outcome, committed(block));
+    core
 }
 
-/// Serves `blocks` on `core` as [`commit_in_turns`], and returns each answer.
+/// Serves `blocks` on `core`, whose cl-verify answers VALID, and returns each answer. The senders are
+/// gone before the core starts, so it has no turn after the last block.
 async fn serve_in_turns(
     core: ChainCore<Minimal>,
     blocks: &[&Block],
@@ -1593,7 +1538,7 @@ async fn serve_in_turns(
 }
 
 /// One turn ticks fork choice at most [`MAX_TICK_SLOTS_PER_TURN`] slots forward. The store is in
-/// slot 0, and the wall clock is ten times that number of slots later. The import of a block is one
+/// slot 0, and the wall clock is ten times that number of slots later. The commit of a block is one
 /// turn, and it ticks the store more than once.
 #[tokio::test(start_paused = true)]
 async fn one_turn_ticks_fork_choice_at_most_the_cap() {
@@ -1602,7 +1547,7 @@ async fn one_turn_ticks_fork_choice_at_most_the_cap() {
     let cap = slot_start(&f, MAX_TICK_SLOTS_PER_TURN);
     let clock = clock_at(slot_start(&f, 10 * MAX_TICK_SLOTS_PER_TURN));
     let _frozen = freeze();
-    let (_, core) = commit_in_turns(f.core.with_clock(clock), &[&p]).await;
+    let core = commit_last(f.core.with_clock(clock), &p).await;
     assert_eq!(
         u128::from(core.fork_choice().time_ms()),
         cap,
@@ -1611,21 +1556,25 @@ async fn one_turn_ticks_fork_choice_at_most_the_cap() {
 }
 
 /// A store that catches up does not hold back the queues. The wall clock is ten caps after the
-/// store, and two blocks are in the queue. The core serves the second block in the turn after the
-/// first one, while the store is still behind the wall clock.
+/// store, and three blocks are in the queue. The first one commits, which ticks the store one cap. The
+/// other two have no parent, so each takes one turn. They come right after the first one, while the
+/// store is still behind the wall clock.
 #[tokio::test(start_paused = true)]
 async fn the_queues_come_before_the_ticks_of_a_store_that_catches_up() {
     let f = fixture();
-    let blocks = [1, 2].map(|graffiti| payload_block(&f, 0xd7, graffiti).0);
-    let caps = slot_start(&f, 2 * MAX_TICK_SLOTS_PER_TURN);
+    let (p, _) = payload_block(&f, 0xd7, 1);
+    let cap = slot_start(&f, MAX_TICK_SLOTS_PER_TURN);
     let clock = clock_at(slot_start(&f, 10 * MAX_TICK_SLOTS_PER_TURN));
     let _frozen = freeze();
     let core = f.core.with_clock(clock);
-    let (turns, core) = commit_in_turns(core, &[&blocks[0], &blocks[1]]).await;
-    assert_eq!(turns, [1, 2], "no tick may come between the two blocks");
+    let (answers, core) = serve_in_turns(core, &[&p, &orphan(), &orphan()]).await;
+    assert_eq!(answers[0].outcome, committed(&p));
+    let turns: Vec<u64> = answers.iter().map(|served| served.turn).collect();
+    let first = turns[0];
+    assert_eq!(turns, [first, first + 1, first + 2], "no tick between them");
     assert_eq!(
         u128::from(core.fork_choice().time_ms()),
-        caps,
+        cap,
         "the store must still be behind the wall clock"
     );
 }
@@ -1771,7 +1720,7 @@ async fn a_block_after_the_slot_of_a_store_that_catches_up_can_come_again() {
     let walls = [20, 21].map(|n| slot_start(&f, MAX_TICK_SLOTS_PER_TURN + n));
     let clock = SetClock::at(slot_start(&f, 1));
     let _frozen = freeze();
-    let (_, core) = commit_in_turns(f.core.with_clock(clock.clock()), &[&p]).await;
+    let core = commit_last(f.core.with_clock(clock.clock()), &p).await;
     let core = core.with_advanced_state(root(&p), epoch, kept);
 
     clock.set(walls[0]);
@@ -1783,7 +1732,7 @@ async fn a_block_after_the_slot_of_a_store_that_catches_up_can_come_again() {
     );
     assert!(!core.is_refused(&root(&c)), "the core must not keep it");
     clock.set(walls[1]);
-    let (_, core) = commit_in_turns(core, &[&c]).await;
+    let core = commit_last(core, &c).await;
     assert_eq!(u128::from(core.fork_choice().time_ms()), walls[1]);
 }
 
@@ -2057,7 +2006,7 @@ async fn blocks_with_a_forged_signature_take_no_place_of_the_blocks_that_wait() 
     let Fixture { core, config, .. } = f;
     let core = commit_all(core, &[&p], &FakeVerify::new(Answer::Valid)).await;
     let _frozen = freeze();
-    let mut live = Live::start(core, &Gate::new(BUSY, vec![FORGED]));
+    let mut live = Live::start(core, &Arc::new(Forgeries));
     let mut answer = live.envelope(envelope_of(&p, &post, &config));
     let call = live.call().await;
 
@@ -2066,13 +2015,9 @@ async fn blocks_with_a_forged_signature_take_no_place_of_the_blocks_that_wait() 
         let mut block = c.clone();
         block.message.body.graffiti = Bytes32::repeat_byte(u8::try_from(i).unwrap() + 1);
         block.signature = FORGED;
-        forged.push(live.block(&block));
-        let mut gossip = live.gossip();
-        soon(&mut gossip, "a gossip item after a forged block").await;
+        forged.push(live.serve(&block).await);
     }
-    let mut honest = live.block(&c);
-    let mut gossip = live.gossip();
-    soon(&mut gossip, "a gossip item after the honest block").await;
+    let mut honest = live.serve(&c).await;
     waits(&mut honest, "the honest block");
     for mut answer in forged {
         let outcome = soon(&mut answer, "a forged block").await;
@@ -2437,14 +2382,10 @@ async fn a_block_whose_caller_left_waits_again_for_another_caller() {
     let mut live = Live::start(core, &verify);
     let mut answer = live.envelope(envelope_of(&p, &post, &config));
     let call = live.call().await;
-    let mut gone = live.block(&c);
-    let mut gossip = live.gossip();
-    soon(&mut gossip, "a gossip item after the block").await;
+    let mut gone = live.serve(&c).await;
     waits(&mut gone, "the block");
     drop(gone);
-    let mut again = live.block(&c);
-    let mut gossip = live.gossip();
-    soon(&mut gossip, "a gossip item after the block again").await;
+    let mut again = live.serve(&c).await;
     waits(&mut again, "the block from another caller");
     call.answer(ElVerdict::Valid);
     assert_eq!(due(&mut answer, "the envelope").await, verified(&p));
@@ -2904,25 +2845,24 @@ async fn a_block_that_had_no_place_commits_after_the_verdict() {
 // ---------------------------------------------------------------------------------------------
 // The order of a verdict, the blocks that waited for it and the queues.
 
-/// The verdict of a call is served before the queues. The core is busy with a block whose
-/// signature check waits at the gate. Meanwhile the call of `p` lands, and a block, an envelope
-/// and a gossip item are queued. Then the core applies the verdict in an earlier turn than it
-/// serves each of the three.
+/// The verdict of a call is served before the queues. The core is busy ([`HoldCore`]). Meanwhile the
+/// call of `p` lands, and a block, an envelope and a gossip item are queued. Then the core applies the
+/// verdict in an earlier turn than it serves each of the three.
 #[tokio::test(start_paused = true)]
 async fn a_landed_verdict_comes_before_the_queues() {
     let f = fixture();
     let (p, post) = payload_block(&f, 0x73, 1);
     let (q, q_post) = payload_block(&f, 0x74, 2);
-    let busy = busy(&f);
+    let hold = HoldCore::default();
+    let clock = hold.fixture_clock(&f);
     let Fixture { core, config, .. } = f;
-    let core = commit_all(core, &[&p], &FakeVerify::new(Answer::Valid)).await;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(clock), &[&p], &verify).await;
     let _frozen = freeze();
-    let gate = Gate::new(BUSY, vec![]);
-    let mut live = Live::start(core, &gate);
+    let mut live = Live::start(core, &verify);
     let mut answer = live.envelope(envelope_of(&p, &post, &config));
     let call = live.call().await;
-    let _busy = live.block(&busy);
-    gate.entered().await;
+    hold.hold(&live.sender).await;
     call.answer(ElVerdict::Valid);
     live.answered(1).await;
     let mut queued = [
@@ -2933,7 +2873,7 @@ async fn a_landed_verdict_comes_before_the_queues() {
         ),
         ("a gossip item", live.gossip()),
     ];
-    gate.open();
+    hold.release();
 
     let verdict = served(&mut answer, "the envelope").await;
     assert_eq!(verdict.outcome, verified(&p));
@@ -2950,34 +2890,33 @@ async fn a_landed_verdict_comes_before_the_queues() {
 }
 
 /// A verdict that landed comes before the blocks that waited for an earlier one are tried again.
-/// `c` waits for the call of `p`. The core is busy with a block whose signature check waits at
-/// the gate, while the calls of `p` and then `q` land. The core applies the verdict of `p`, then
-/// that of `q`, and only then tries `c` again.
+/// `c` waits for the call of `p`. The core is busy ([`HoldCore`]) while the calls of `p` and then `q`
+/// land. The core applies the verdict of `p`, then that of `q`, and only then tries `c` again.
 #[tokio::test(start_paused = true)]
 async fn a_landed_verdict_comes_before_the_blocks_that_waited_for_an_earlier_one() {
     let f = fixture();
     let (p, p_post) = payload_block(&f, 0x75, 1);
     let (q, q_post) = payload_block(&f, 0x76, 2);
     let (c, _) = full_child(&f, &p, &p_post, 0x77);
-    let busy = busy(&f);
+    let hold = HoldCore::default();
+    let clock = hold.fixture_clock(&f);
     let Fixture { core, config, .. } = f;
-    let core = commit_all(core, &[&p, &q], &FakeVerify::new(Answer::Valid)).await;
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core.with_clock(clock), &[&p, &q], &verify).await;
     let _frozen = freeze();
-    let gate = Gate::new(BUSY, vec![]);
-    let mut live = Live::start(core, &gate);
+    let mut live = Live::start(core, &verify);
     let mut p_answer = live.envelope(envelope_of(&p, &p_post, &config));
     let p_call = live.call().await;
     let mut q_answer = live.envelope(envelope_of(&q, &q_post, &config));
     let q_call = live.call().await;
-    let mut held = live.block(&c);
-    let _busy = live.block(&busy);
-    gate.entered().await;
+    let mut held = live.serve(&c).await;
     waits(&mut held, "the child");
+    hold.hold(&live.sender).await;
     p_call.answer(ElVerdict::Valid);
     live.answered(1).await;
     q_call.answer(ElVerdict::Valid);
     live.answered(2).await;
-    gate.open();
+    hold.release();
 
     let p_served = served(&mut p_answer, "the envelope of p").await;
     let q_served = served(&mut q_answer, "the envelope of q").await;

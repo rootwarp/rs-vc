@@ -1510,7 +1510,7 @@ struct MovesClock {
 impl BlsVerifier for MovesClock {
     async fn verify_sets(&self, sets: Vec<BlsSet>, deadline: Instant) -> BlsOutcome {
         let outcome = self.inner.verify_sets(sets, deadline).await;
-        // The core waits for each call, so the calls do not overlap.
+        // The import waits for each call, so the calls do not overlap.
         if self.inner.called().len() == self.on_call {
             self.clock.set(self.then);
         }
@@ -1937,7 +1937,7 @@ struct StopsWaiting {
 impl BlsVerifier for StopsWaiting {
     async fn verify_sets(&self, sets: Vec<BlsSet>, deadline: Instant) -> BlsOutcome {
         let outcome = self.inner.verify_sets(sets, deadline).await;
-        // The core waits for each call, so the calls do not overlap.
+        // The import waits for each call, so the calls do not overlap.
         if self.inner.called().len() == self.on_call {
             self.waiting.stop();
         }

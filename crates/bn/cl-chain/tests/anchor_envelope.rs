@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use support::{
-    anchored, clock_at, envelope_of, fixture, slot_start, tokio_clock, Answer, FakeVerify,
-    PayloadVerified, SetClock, QUEUE, VERIFY_TIMEOUT,
+    after_imports, anchored, clock_at, envelope_of, fixture, slot_start, tokio_clock, Answer,
+    FakeVerify, PayloadVerified, SetClock, QUEUE, VERIFY_TIMEOUT,
 };
 use testkit::mock_el::Reply;
 use tokio::runtime::Handle;
@@ -158,10 +158,10 @@ impl Live {
         }
     }
 
-    /// Stops the core, after the blocks that a verified payload released.
+    /// Stops the core, after the imports of the blocks that a verified payload released.
     async fn stop(self) -> Core {
         for _ in 0..3 {
-            self.item(Item::Gossip).await;
+            after_imports(&self.sender).await;
         }
         drop(self.sender);
         join(self.writer).await

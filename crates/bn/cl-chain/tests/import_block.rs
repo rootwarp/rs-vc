@@ -34,8 +34,9 @@ use state_transition::StfError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{
-    anchored, assert_head_stays, assert_unchanged, fixture, import_one, import_with, proposer_set,
-    some_envelope, ungated_fixture, Answer, FakeVerify, PayloadVerified, QUEUE, VERIFY_TIMEOUT,
+    anchored, assert_head_stays, assert_unchanged, fixture, import_one, import_with, orphan,
+    proposer_set, some_envelope, ungated_fixture, Answer, FakeVerify, PayloadVerified, QUEUE,
+    VERIFY_TIMEOUT,
 };
 use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
 use testkit::anchor::load_anchor;
@@ -140,11 +141,12 @@ async fn queue_order() {
     let f = fixture();
     let verify = FakeVerify::new(Answer::Valid);
     let (sender, queue) = queue::<Minimal>(QUEUE);
-    // Each item waits in its queue before the writer starts. The import is the last to arrive.
-    // The core has no data availability check, so the envelope is IGNORE.
+    // Each item waits in its queue before the writer starts. The import is the last to arrive. Its block
+    // has no parent, so it ends in one turn.
+    // The core does not have the block of the envelope.
     let gossip = sender.gossip().unwrap();
     let envelope = sender.envelope(some_envelope(&f)).unwrap();
-    let import = sender.import(f.block).unwrap();
+    let import = sender.import(orphan()).unwrap();
     let writer = f
         .core
         .spawn(queue, Arc::clone(&verify), Handle::current())
@@ -163,8 +165,8 @@ async fn queue_order() {
         envelope.turn < gossip.turn,
         "the gossip item must run after the envelope"
     );
-    assert!(matches!(import.outcome, Outcome::Committed { .. }));
-    assert!(matches!(envelope.outcome, Outcome::Ignored(_)));
+    assert!(matches!(import.outcome, Outcome::UnknownBlock { .. }));
+    assert!(matches!(envelope.outcome, Outcome::UnknownBlock { .. }));
     assert!(matches!(gossip.outcome, Outcome::Ignored(_)));
     drop(sender);
     writer.join().unwrap();

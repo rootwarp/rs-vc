@@ -57,7 +57,7 @@ use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
 use ssz::{Decode, Encode};
 use ssz_types::{FixedVector, ProgressiveVariableList, VariableList};
-use support::{clock_at, envelope_of, fixture, Answer, FakeVerify, Fixture, QUEUE};
+use support::{clock_at, envelope_of, fixture, Answer, FakeVerify, Fixture, HoldCore, QUEUE};
 use testkit::da_peers::{Custody, DaPeer, Mode};
 use tokio::runtime::Handle;
 use tokio::sync::{watch, Notify, Semaphore};
@@ -436,7 +436,7 @@ async fn parked_envelope() -> Scene {
     }
 }
 
-/// A cl-verify for imports that says VALID once its semaphore has a permit. It tells of its first call.
+/// A cl-verify that says VALID once its semaphore has a permit. It tells of its first call.
 struct Hold(Semaphore, Notify);
 
 impl BlsVerifier for Hold {
@@ -447,29 +447,26 @@ impl BlsVerifier for Hold {
     }
 }
 
-/// While an import holds the core, one peer sends more copies of an envelope than its share, so one is
+/// While the core is busy, one peer sends more copies of an envelope than its share, so one is
 /// IGNORE. The copy of another peer waits for its turn, and one copy is accepted and kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_past_its_share_of_envelopes_does_not_hold_up_another_peer() {
     let f = fixture();
     let (block, post) = blob_block(&f, 0xb1, 1);
-    let (other, _) = blob_block(&f, 0xb2, 2);
     let envelope = envelope_of(&block, &post, &f.config).as_ssz_bytes();
     let genesis_time = f.core.state(&f.anchor.block_root).unwrap().genesis_time;
     let now = u128::from(genesis_time) * 1000 + u128::from(f.config.slot_duration_ms());
-    let verify = FakeVerify::new(Answer::Valid);
-    let core = commit_all(f.core.with_clock(clock_at(now)), &[&block], &verify).await;
+    let (verify, hold) = (FakeVerify::new(Answer::Valid), HoldCore::default());
+    let core = f.core.with_clock(hold.clock(clock_at(now)));
+    let core = commit_all(core, &[&block], &verify).await;
     let (sender, queue) = cl_chain::core::queue::<Minimal>(4 * MAX_BLOCK_CHECKS_PER_PEER);
-    let hold = Arc::new(Hold(Semaphore::new(0), Notify::new()));
     let (fetch, _dir) = open_fetch(Peers::withhold(root(&block), 1, &["a"]));
-    let core = core.with_verify_timeout(Duration::from_secs(30));
     let el = El::start().await;
     let core = core.with_column_fetch(fetch).with_engine(el.client());
-    let writer = core.spawn(queue, Arc::clone(&hold), Handle::current());
+    let writer = core.spawn(queue, Arc::clone(&verify), Handle::current());
     let dispatch = Dispatch::new(sender.clone(), verify, *f.config.fork_schedule());
     let dispatch = dispatch.with_timeout(Duration::from_secs(20));
-    let import = sender.import(other).unwrap();
-    hold.1.notified().await;
+    hold.hold(&sender).await;
     let verdict = |peer: &str| {
         let mut message = execution_payload_gossip(1, envelope.clone());
         message.propagation_source = Some(PeerId { id: peer.into() });
@@ -487,8 +484,7 @@ async fn a_peer_past_its_share_of_envelopes_does_not_hold_up_another_peer() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!honest.is_finished());
 
-    hold.0.add_permits(1);
-    import.await.unwrap();
+    hold.release();
     let mut verdicts = of_one.join_all().await;
     verdicts.push(honest.await.unwrap());
     let accepted = verdicts.iter().filter(|(wire, _)| *wire == Wire::Accept);

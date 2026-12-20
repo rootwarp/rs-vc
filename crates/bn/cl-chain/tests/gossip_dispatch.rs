@@ -52,7 +52,9 @@ use state_transition::{BackendError, SignatureSet, StfError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use support::{anchored, fixture, proposer_set, Answer, FakeVerify, Fixture, PayloadVerified};
+use support::{
+    anchored, fixture, proposer_set, Answer, FakeVerify, Fixture, HoldCore, PayloadVerified,
+};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch, Barrier, Notify};
 use tokio::time::Instant;
@@ -82,18 +84,8 @@ struct Served {
 }
 
 impl Served {
-    /// The core of `f`. `verifier` has the calls of gossip. Those of an import are VALID at once: the
-    /// core judges no message while it waits for one.
+    /// The core of `f`. `verifier` has the calls of gossip. Those of an import are VALID at once.
     async fn new<V: BlsVerifier + 'static>(f: Fixture, verifier: Arc<V>) -> Self {
-        Self::with_imports(f, verifier, Answer::Valid).await
-    }
-
-    /// [`Self::new`], where cl-verify gives `answer` to each call of an import.
-    async fn with_imports<V: BlsVerifier + 'static>(
-        f: Fixture,
-        verifier: Arc<V>,
-        answer: Answer,
-    ) -> Self {
         let state = f.core.state(&f.anchor.block_root).unwrap();
         let genesis = Genesis {
             genesis_time: state.genesis_time,
@@ -102,7 +94,7 @@ impl Served {
         let net = ChainNetwork::new("cl-chain/test", f.config, genesis).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
         let (core, items) = queue::<Minimal>(2 * MAX_BLOCK_CHECKS_PER_PEER);
-        let imports = FakeVerify::new(answer);
+        let imports = FakeVerify::new(Answer::Valid);
         let writer = f.core.spawn(items, imports, Handle::current()).unwrap();
         let (stop, stopped) = watch::channel(false);
         let dispatch = Dispatch::new(core.clone(), verifier, *net.config().fork_schedule())
@@ -416,7 +408,7 @@ async fn a_block_with_no_place_for_its_import_is_ignored() {
     let direct = Direct::new(f, Arc::clone(&imports), Arc::clone(&gate));
     let verdict = direct.verdict(&block);
     gate.is_called().await;
-    // The core is in this import, so nothing leaves the queue.
+    // This import waits for cl-verify, so nothing leaves the queue.
     let first = direct.core.import(signed_again(&block)).unwrap();
     imports.is_called().await;
     while direct.core.import(block.clone()).is_ok() {}
@@ -445,15 +437,16 @@ async fn waits(verdict: &mut tokio::task::JoinHandle<(Verdict, String)>) -> bool
     tokio::time::timeout(time, verdict).await.is_err()
 }
 
-/// While an import holds the core, one peer has only its share of blocks in the queue, and the block
+/// While the core is busy, one peer has only its share of blocks in the queue, and the block
 /// of another peer waits for its turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_past_its_share_is_ignored_and_another_peer_is_not() {
-    let f = fixture();
-    let (block, imports) = (f.block.clone(), Hold::new());
-    let direct = Direct::new(f, Arc::clone(&imports), FakeVerify::new(Answer::Valid));
-    let first = direct.core.import(signed_again(&block)).unwrap();
-    imports.is_called().await;
+    let (hold, mut f) = (HoldCore::default(), fixture());
+    let clock = hold.fixture_clock(&f);
+    f.core = f.core.with_clock(clock);
+    let (block, verify) = (f.block.clone(), FakeVerify::new(Answer::Valid));
+    let direct = Direct::new(f, Arc::clone(&verify), verify);
+    hold.hold(&direct.core).await;
     let mut of_one = tokio::task::JoinSet::new();
     for _ in 0..=MAX_BLOCK_CHECKS_PER_PEER {
         let verdict = direct.verdict_from("a", &block);
@@ -465,8 +458,7 @@ async fn a_peer_past_its_share_is_ignored_and_another_peer_is_not() {
     let mut other = direct.verdict_from("b", &block);
     assert!(waits(&mut other).await);
 
-    imports.open.send_replace(true);
-    first.await.unwrap();
+    hold.release();
     let mut verdicts = vec![other.await.unwrap()];
     verdicts.extend(of_one.join_all().await);
     let accepted = verdicts.iter().filter(|(v, _)| *v == Verdict::Accept);
@@ -477,18 +469,18 @@ async fn a_peer_past_its_share_is_ignored_and_another_peer_is_not() {
 /// A queue that is full of other messages does not refuse the commit of a valid block.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_gossip_queue_does_not_stop_a_valid_block() {
-    let f = fixture();
-    let (block, imports, gate) = (f.block.clone(), Hold::new(), Arc::new(Gate::default()));
-    let direct = Direct::new(f, Arc::clone(&imports), Arc::clone(&gate));
+    let (hold, mut f) = (HoldCore::default(), fixture());
+    let clock = hold.fixture_clock(&f);
+    f.core = f.core.with_clock(clock);
+    let (block, gate) = (f.block.clone(), Arc::new(Gate::default()));
+    let direct = Direct::new(f, FakeVerify::new(Answer::Valid), Arc::clone(&gate));
     let mut verdict = direct.verdict(&block);
     gate.is_called().await;
-    let first = direct.core.import(signed_again(&block)).unwrap();
-    imports.is_called().await;
+    hold.hold(&direct.core).await;
     while direct.core.gossip().is_ok() {}
     gate.open.notify_one();
     assert!(waits(&mut verdict).await);
-    imports.open.send_replace(true);
-    first.await.unwrap();
+    hold.release();
     let (verdict, why) = verdict.await.unwrap();
     assert_eq!(verdict, Verdict::Accept, "{why}");
 }
@@ -537,27 +529,26 @@ impl BlsVerifier for Gate {
     }
 }
 
-/// The verdict is in time, but an import holds the core until after the deadline. The block is
+/// The verdict is in time, but the core is busy until after the deadline. The block is
 /// IGNORE at the deadline, and the core does not add its key later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_core_ignores_and_does_not_add_the_key_later() {
+    let (hold, mut f) = (HoldCore::default(), fixture());
+    let clock = hold.fixture_clock(&f);
+    f.core = f.core.with_clock(clock);
     let gate = Arc::new(Gate::default());
-    let slow = Answer::ValidAfter(Duration::from_secs(2));
-    let mut served = Served::with_imports(fixture(), Arc::clone(&gate), slow).await;
-    let block = served.block.clone();
-    let import = served.core.clone();
-    let hold = async {
+    let mut served = Served::new(f, Arc::clone(&gate)).await;
+    let (block, core) = (served.block.clone(), served.core.clone());
+    let busy = async {
         gate.is_called().await;
-        // Each VerifyBls call of this import takes 2 s.
-        let imported = import.import(block.clone()).unwrap();
-        // The import goes before a gossip item, so it is in front of the commit.
+        hold.hold(&core).await;
         gate.open.notify_one();
-        imported.await.unwrap();
     };
-    let ((), (verdict, why)) = tokio::join!(hold, served.validate(&block));
+    let ((), (verdict, why)) = tokio::join!(busy, served.validate(&block));
     assert_eq!(verdict, Verdict::Ignore, "{why}");
     assert!(why.contains("chain core"), "{why}");
-    drop(import);
+    hold.release();
+    drop(core);
     let core = served.into_core().await;
     assert_eq!(core.seen(), &Seen::default());
 }
