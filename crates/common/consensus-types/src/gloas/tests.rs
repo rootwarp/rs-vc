@@ -178,3 +178,30 @@ fn apply_updates_on_a_decoded_state_is_a_no_op() {
     decoded.apply_updates().unwrap();
     assert_eq!(decoded.tree_hash_root(), state.tree_hash_root());
 }
+
+/// Two SSZ copies of one state keep their values and their hash after `rebase_on`.
+/// A field that differs stays the value of the state that is rebased.
+#[test]
+fn rebase_on_keeps_the_values_and_the_hash_of_the_state() {
+    let mut base = zero_state::<Minimal>();
+    mutate_every_tree(&mut base);
+    base.apply_updates().unwrap();
+    let bytes = base.as_ssz_bytes();
+    let mut decoded = BeaconState::<Minimal>::from_ssz_bytes(&bytes).unwrap();
+    let root = decoded.tree_hash_root();
+    decoded.rebase_on(&base).unwrap();
+    decoded.apply_updates().unwrap();
+    assert_eq!(decoded, base, "rebase_on must keep every field");
+    assert_eq!(decoded.tree_hash_root(), root, "rebase_on must keep the hash");
+
+    let mut other = BeaconState::<Minimal>::from_ssz_bytes(&bytes).unwrap();
+    other.slot = 9;
+    other.balances.push(3).unwrap();
+    other.apply_updates().unwrap();
+    let other_root = other.tree_hash_root();
+    other.rebase_on(&base).unwrap();
+    other.apply_updates().unwrap();
+    assert_eq!(other.slot, 9);
+    assert_eq!(other.balances.to_vec().last().copied(), Some(3));
+    assert_eq!(other.tree_hash_root(), other_root);
+}

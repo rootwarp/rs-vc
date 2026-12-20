@@ -534,6 +534,93 @@ impl<E: EthSpec> BeaconState<E> {
         payload_expected_withdrawals.apply_updates()?;
         ptc_window.apply_updates()
     }
+
+    /// Shares equal milhouse subtrees with `base`. The values and the hash stay the same.
+    ///
+    /// Call [`Self::apply_updates`] on both states first. A decoded state has no pending
+    /// updates. Hashing both states first makes the share of equal trees fast.
+    ///
+    /// The destructuring names every field, so adding one to the container does not compile
+    /// until it is listed here: as a tree to rebase, or as `_` for a plain field.
+    pub fn rebase_on(&mut self, base: &Self) -> Result<(), milhouse::Error> {
+        self.apply_updates()?;
+        let BeaconState {
+            genesis_time: _,
+            genesis_validators_root: _,
+            slot: _,
+            fork: _,
+            latest_block_header: _,
+            block_roots,
+            state_roots,
+            historical_roots,
+            eth1_data: _,
+            eth1_data_votes,
+            eth1_deposit_index: _,
+            validators,
+            balances,
+            randao_mixes,
+            slashings,
+            previous_epoch_participation,
+            current_epoch_participation,
+            justification_bits: _,
+            previous_justified_checkpoint: _,
+            current_justified_checkpoint: _,
+            finalized_checkpoint: _,
+            inactivity_scores,
+            current_sync_committee,
+            next_sync_committee,
+            latest_block_hash: _,
+            next_withdrawal_index: _,
+            next_withdrawal_validator_index: _,
+            historical_summaries,
+            deposit_requests_start_index: _,
+            deposit_balance_to_consume: _,
+            exit_balance_to_consume: _,
+            earliest_exit_epoch: _,
+            consolidation_balance_to_consume: _,
+            earliest_consolidation_epoch: _,
+            pending_deposits,
+            pending_partial_withdrawals,
+            pending_consolidations,
+            proposer_lookahead,
+            builders,
+            next_withdrawal_builder_index: _,
+            execution_payload_availability: _,
+            builder_pending_payments,
+            builder_pending_withdrawals,
+            latest_execution_payload_bid: _,
+            payload_expected_withdrawals,
+            ptc_window,
+        } = self;
+        block_roots.rebase_on(&base.block_roots)?;
+        state_roots.rebase_on(&base.state_roots)?;
+        historical_roots.rebase_on(&base.historical_roots)?;
+        eth1_data_votes.rebase_on(&base.eth1_data_votes)?;
+        validators.rebase_on(&base.validators)?;
+        balances.rebase_on(&base.balances)?;
+        randao_mixes.rebase_on(&base.randao_mixes)?;
+        slashings.rebase_on(&base.slashings)?;
+        previous_epoch_participation.rebase_on(&base.previous_epoch_participation)?;
+        current_epoch_participation.rebase_on(&base.current_epoch_participation)?;
+        inactivity_scores.rebase_on(&base.inactivity_scores)?;
+        historical_summaries.rebase_on(&base.historical_summaries)?;
+        pending_deposits.rebase_on(&base.pending_deposits)?;
+        pending_partial_withdrawals.rebase_on(&base.pending_partial_withdrawals)?;
+        pending_consolidations.rebase_on(&base.pending_consolidations)?;
+        proposer_lookahead.rebase_on(&base.proposer_lookahead)?;
+        builders.rebase_on(&base.builders)?;
+        builder_pending_payments.rebase_on(&base.builder_pending_payments)?;
+        builder_pending_withdrawals.rebase_on(&base.builder_pending_withdrawals)?;
+        payload_expected_withdrawals.rebase_on(&base.payload_expected_withdrawals)?;
+        ptc_window.rebase_on(&base.ptc_window)?;
+        if current_sync_committee == &base.current_sync_committee {
+            *current_sync_committee = base.current_sync_committee.clone();
+        }
+        if next_sync_committee == &base.next_sync_committee {
+            *next_sync_committee = base.next_sync_committee.clone();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@
 //!
 //! `wall` is the time that an import takes, and it needs a machine with a low load: the load is in
 //! the first and the last line. The hashes of a state use more than one thread. `process` is the CPU
-//! time of all threads, `thread` that of the calling thread. Each has the median and the worst.
+//! time of all threads, `thread` that of the calling thread. Each has the median, the worst, and the
+//! p99. With 100 repeats the p99 is the second-worst time.
 //!
 //! The last lines are the resident memory with one state and the kept caches, with the state alone,
 //! and with two branches from it, each past the start of the epoch. It needs `ps` and `uptime`.
@@ -83,8 +84,15 @@ impl Times {
         for (clock, times) in ["wall", "process", "thread"].iter().zip(&mut self.0) {
             times.sort_unstable();
             let (median, worst) = (times[times.len() / 2], times[times.len() - 1]);
+            // Nearest-rank p99: index ceil(0.99 n) - 1.
+            let p99 = times[(times.len() * 99).div_ceil(100).saturating_sub(1)];
             let ms = |time: Duration| time.as_secs_f64() * 1e3;
-            print!("{clock} {:>5.0} / {:>5.0} ms   ", ms(median), ms(worst));
+            print!(
+                "{clock} {:>5.0} / {:>5.0} ms  p99 {:>5.0}   ",
+                ms(median),
+                ms(worst),
+                ms(p99)
+            );
         }
         println!();
     }

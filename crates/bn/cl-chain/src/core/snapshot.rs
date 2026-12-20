@@ -13,9 +13,14 @@
 //! states that its walks keep for that parent (see [`advance`](super::advance)). There is no
 //! prune at finality yet; when one comes, it must also drop the kept walk states of the
 //! parents that it prunes.
+//!
+//! A [`BeaconState`] that insert keeps is rebased onto a held pre-state, so equal milhouse
+//! subtrees share memory. A decoded state from disk does not share until that rebase.
 
+use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::Root;
 use consensus_types::EthSpec;
+use tree_hash::TreeHash;
 
 /// The epochs of pre-states that the core keeps besides the anchor (provisional).
 pub const PRE_STATE_EPOCHS: u64 = 2;
@@ -35,6 +40,9 @@ pub struct Snapshots<S> {
     recent: Vec<(Root, S)>,
     /// The most entries in `recent`, at least 1.
     recent_max: usize,
+    /// The rebases of insert, for the test of sharing.
+    #[cfg(test)]
+    rebases: usize,
 }
 
 impl<S> Snapshots<S> {
@@ -45,6 +53,8 @@ impl<S> Snapshots<S> {
             anchor: (root, state),
             recent: Vec::new(),
             recent_max: max.saturating_sub(1).max(1),
+            #[cfg(test)]
+            rebases: 0,
         }
     }
 
@@ -80,10 +90,17 @@ impl<S> Snapshots<S> {
         self.peek(root).is_some()
     }
 
-    /// Keeps `state` as the pre-state of the children of block `root`, the most recently used.
-    /// It replaces an earlier pre-state of `root`, never the anchor. Past the bound, the least
-    /// recently used pre-state goes.
-    pub fn insert(&mut self, root: Root, state: S) {
+    /// The number of pre-states, the anchor included.
+    pub fn len(&self) -> usize {
+        1 + self.recent.len()
+    }
+
+    /// Always false: the anchor is always kept.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn keep(&mut self, root: Root, state: S) {
         if self.anchor.0 == root {
             return;
         }
@@ -93,14 +110,84 @@ impl<S> Snapshots<S> {
             self.recent.remove(0);
         }
     }
+}
 
-    /// The number of pre-states, the anchor included.
-    pub fn len(&self) -> usize {
-        1 + self.recent.len()
+impl Snapshots<u8> {
+    /// Keeps `state` as the pre-state of the children of block `root`, the most recently used.
+    /// It replaces an earlier pre-state of `root`, never the anchor. Past the bound, the least
+    /// recently used pre-state goes.
+    pub fn insert(&mut self, root: Root, state: u8) {
+        self.keep(root, state);
+    }
+}
+
+impl<E: EthSpec> Snapshots<BeaconState<E>> {
+    /// Keeps `state` as the pre-state of the children of block `root`, the most recently used.
+    /// It replaces an earlier pre-state of `root`, never the anchor. Past the bound, the least
+    /// recently used pre-state goes.
+    ///
+    /// The state is rebased onto the most recently used held state, or onto the anchor when no
+    /// other pre-state is held. The rebase shares equal subtrees. A rebase that fails keeps the
+    /// state as it is: the values stay right, and the trees stay unshared.
+    pub fn insert(&mut self, root: Root, mut state: BeaconState<E>) {
+        if self.anchor.0 == root {
+            return;
+        }
+        let shared = if let Some((_, base)) = self.recent.last_mut() {
+            share_beacon_state(&mut state, base)
+        } else {
+            share_beacon_state(&mut state, &mut self.anchor.1)
+        };
+        #[cfg(test)]
+        if shared {
+            self.rebases += 1;
+        }
+        #[cfg(not(test))]
+        let _ = shared;
+        self.keep(root, state);
     }
 
-    /// Always false: the anchor is always kept.
-    pub fn is_empty(&self) -> bool {
-        false
+    /// The number of inserts that rebased a beacon state onto a held one.
+    #[cfg(test)]
+    pub fn rebases(&self) -> usize {
+        self.rebases
+    }
+}
+
+fn share_beacon_state<E: EthSpec>(state: &mut BeaconState<E>, base: &mut BeaconState<E>) -> bool {
+    if base.apply_updates().is_err() {
+        return false;
+    }
+    let _ = base.tree_hash_root();
+    state.rebase_on(base).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use consensus_types::gloas::BeaconState;
+    use consensus_types::Minimal;
+    use ssz::{Decode, Encode};
+    use state_transition::testing::genesis_state;
+
+    fn root(byte: u8) -> Root {
+        Root::repeat_byte(byte)
+    }
+
+    /// A decoded copy of the anchor shares no tree with it. After insert, the values stay,
+    /// and the insert counts one rebase onto the held state.
+    #[test]
+    fn insert_rebases_a_decoded_state_onto_the_held_state() {
+        let state = genesis_state::<Minimal>(&[32_000_000_000; 64]);
+        let decoded =
+            BeaconState::<Minimal>::from_ssz_bytes(&state.as_ssz_bytes()).expect("a state");
+        let mut snaps = Snapshots::new(root(0), state.clone(), 4);
+        snaps.insert(root(1), decoded);
+        assert_eq!(snaps.rebases(), 1, "insert must rebase the new pre-state");
+        assert_eq!(snaps.peek(&root(1)), Some(&state));
+        let again = BeaconState::<Minimal>::from_ssz_bytes(&state.as_ssz_bytes()).expect("a state");
+        snaps.insert(root(2), again);
+        assert_eq!(snaps.rebases(), 2, "each insert rebases onto a held state");
+        assert_eq!(snaps.peek(&root(2)), Some(&state));
     }
 }
