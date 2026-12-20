@@ -46,9 +46,9 @@
 # must be a regular file of at most 1 MiB (GATE_MAX_BYTES, the binary's bound): a FIFO is
 # refused, not waited on, and at most 1 MiB + 1 byte is copied.
 #
-# Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store|contracts|services] <gate.json>...   verify the gate files
-#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store|contracts|services] --print-key        print this tree's decoder key
-#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store|contracts|services] --print-expected   print every value a gate file
+# Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services] <gate.json>...   verify the gate files
+#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services] --print-key        print this tree's decoder key
+#        fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services] --print-expected   print every value a gate file
 #                                                                     must hold
 # Exit: 0 valid, 1 invalid, stale or over the size bound, 2 usage error, a file that cannot be
 # opened or is not a regular file, or the key cannot be computed. With several files: the highest
@@ -65,7 +65,7 @@ set -euo pipefail
 GATE_MAX_BYTES=1048576
 
 usage() {
-  echo "Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store|contracts|services] <gate.json>... | --print-key | --print-expected"
+  echo "Usage: fuzz/check-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services] <gate.json>... | --print-key | --print-expected"
   exit 2
 }
 
@@ -86,7 +86,7 @@ expected_json() {
 }
 
 if (($# >= 3)) && [[ $1 == --gate ]]; then
-  gate_select "$2" || { echo "ERROR: --gate wants services, contracts, store, requests, prefilter, m2a, gate1 or gate2a, not '$2'"; usage; }
+  gate_select "$2" || { echo "ERROR: --gate wants services, contracts, store, requests, prefilter, m2a, gate1, gate2a or gate2b, not '$2'"; usage; }
   shift 2
 fi
 (($# >= 1)) || usage

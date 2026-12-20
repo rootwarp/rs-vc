@@ -42,6 +42,7 @@ PROTOC_JOBS = {
     ("ci.yml", "fast-tests"),
     ("fuzz-nightly.yml", "fuzz-gate1"),
     ("fuzz-nightly.yml", "fuzz-gate2a"),
+    ("fuzz-nightly.yml", "fuzz-gate2b"),
     ("fuzz-nightly.yml", "fuzz-prefilter"),
     ("fuzz-nightly.yml", "fuzz-requests"),
     ("fuzz-nightly.yml", "fuzz-store"),

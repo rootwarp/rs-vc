@@ -10,7 +10,8 @@
 #
 # Build: fuzz/build-m2a.sh. Gates: fuzz/run-m2a-gate.sh (the m2a-session decoders),
 # fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
-# column sidecar and the two column requests), fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic),
+# column sidecar and the two column requests), fuzz/run-gate2b.sh (the column path of node mode),
+# fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic),
 # fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters),
 # fuzz/run-store-gate.sh (the values of the store env and cl-chain's durable files),
 # fuzz/run-contracts-gate.sh (the envelopes of the IPC contracts and the requests to cl-chain,
@@ -60,10 +61,11 @@ futures = "0.3"
 # The timed req/resp codec runs under tokio's timer; the versions and features cl-p2p uses.
 # `test-util`: responder and the request targets run on a paused clock. `sync`: the stop and the views
 # of the servers.
-tokio = { version = "1", features = ["rt", "sync", "time", "test-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "test-util"] }
 # The column request targets run cl-chain's request bounds. store_values runs the readers of its
-# durable files, and the decoders of the column env.
-cl-chain = { path = "../crates/bn/cl-chain" }
+# durable files, and the decoders of the column env. test-hooks: Dispatch::verdict, the seam of
+# node_columns. The feature only adds code.
+cl-chain = { path = "../crates/bn/cl-chain", features = ["test-hooks"] }
 # test-hooks: the column stores of the request targets. The feature only adds code.
 cl-chain-columns = { path = "../crates/bn/cl-chain-columns", features = ["test-hooks"] }
 # store_values: the readers of the store env, over cl-store's fixture chain. test-hooks puts rows
@@ -91,6 +93,8 @@ http-body = "1"
 http-body-util = "0.1"
 bytes = "1"
 tempfile = "3"
+# node_columns: the retained gossip bytes of the fetch, from its metrics.
+prometheus-client = "0.25"
 # request_response::Codec (the timed codec's trait) and gossipsub's DataTransform; the root
 # workspace's libp2p, which cl-p2p already links with these features.
 libp2p = { version = "0.58.0", default-features = false, features = ["gossipsub", "request-response"] }
@@ -225,6 +229,13 @@ bench = false
 [[bin]]
 name = "columns_by_root_req"
 path = "fuzz_targets/columns_by_root_req.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_columns"
+path = "fuzz_targets/node_columns.rs"
 test = false
 doc = false
 bench = false

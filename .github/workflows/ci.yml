@@ -1307,6 +1307,7 @@ jobs:
           scripts/tests/run-m2a-gate.test.sh
           scripts/tests/run-gate1.test.sh
           scripts/tests/run-gate2a.test.sh
+          scripts/tests/gate2b-gate.test.sh
           scripts/tests/prefilter-gate.test.sh
           scripts/tests/requests-gate.test.sh
           scripts/tests/store-gate.test.sh

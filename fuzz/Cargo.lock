@@ -1938,6 +1938,7 @@ dependencies = [
  "libp2p",
  "network-config",
  "p2p-wire",
+ "prometheus-client",
  "prost",
  "prost-types",
  "sha2 0.10.9",

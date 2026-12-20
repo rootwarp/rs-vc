@@ -34,6 +34,9 @@
 //! [`columns_by_root_req`] (the `columns` module: the Gloas sidecar over gossip and req/resp on
 //! the Sepolia blob schedule's caps, with its gossip validation in the `validate` module, and the
 //! two column requests with their admission check and cl-chain's bounds).
+//! Gate 2b is [`node_columns`] (the column path of node mode: gossip columns, the
+//! fetch of columns that peers give, a temporary `cl-chain-columns` env, and the two
+//! column requests of `ColumnServer`).
 //! The requests gate answers whole requests: [`responder()`] (a peer's req/resp request,
 //! through cl-p2p's responders) and [`api_params`] (the parameters of a Beacon API request, through
 //! cl-api's router). The store gate reads the node's own disk: [`store_values`] (a hostile row of
@@ -46,6 +49,7 @@ mod chunk;
 mod columns;
 mod envelope;
 mod gossip;
+mod node_columns;
 mod params;
 mod proto;
 mod record;
@@ -68,6 +72,7 @@ pub use gossip::{
     message_input, prefilter_beacon_block, prefilter_message, prefilter_topic, split_message,
     topic_caps, DIGEST_MASK, PREFILTER_TOPICS, SSZ_BIT,
 };
+pub use node_columns::{node_columns, node_columns_trace};
 pub use params::{api_params, api_selector, ACCEPTS, ROUTES};
 pub use proto::{
     proto_init, proto_request, proto_rpcs, proto_targets, ProtoAnswer, PROTO_GENERATION_BIT,
@@ -107,9 +112,10 @@ pub type E = Mainnet;
 /// (`fuzz/run-gate2a.sh`), the nine of the prefilter
 /// gate (`fuzz/run-prefilter-gate.sh`): `prefilter_beacon_block` and [`PREFILTER_TOPICS`], the
 /// two of the requests gate (`fuzz/run-requests-gate.sh`), the one of the store gate
-/// (`fuzz/run-store-gate.sh`), the four of the contracts gate (`fuzz/run-contracts-gate.sh`), and
-/// the five of the services gate (`fuzz/run-services-gate.sh`).
-pub const TARGETS: [&str; 32] = [
+/// (`fuzz/run-store-gate.sh`), the four of the contracts gate (`fuzz/run-contracts-gate.sh`),
+/// the five of the services gate (`fuzz/run-services-gate.sh`), and
+/// the one of gate 2b (`fuzz/run-gate2b.sh`).
+pub const TARGETS: [&str; 33] = [
     "status_v2",
     "metadata_v3",
     "ping_goodbye",
@@ -121,6 +127,7 @@ pub const TARGETS: [&str; 32] = [
     "data_column_sidecar",
     "columns_by_range_req",
     "columns_by_root_req",
+    "node_columns",
     "prefilter_beacon_block",
     "prefilter_execution_payload",
     "prefilter_payload_attestation_message",
@@ -176,6 +183,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "data_column_sidecar" => data_column_sidecar(data),
         "columns_by_range_req" => columns_by_range_req(data),
         "columns_by_root_req" => columns_by_root_req(data),
+        "node_columns" => node_columns(data),
         "prefilter_beacon_block" => prefilter_beacon_block(data),
         "responder" => {
             responder(data);
