@@ -168,6 +168,18 @@ impl<E: Preset> Operation<E> {
         }
     }
 
+    /// The topic of this operation, for the drop metrics.
+    pub(super) fn topic(&self) -> &'static str {
+        match self {
+            Self::VoluntaryExit(_) => "voluntary_exit",
+            Self::ProposerSlashing(_) => "proposer_slashing",
+            Self::AttesterSlashing(_) => "attester_slashing",
+            Self::Aggregate(_) => "beacon_aggregate_and_proof",
+            Self::Attestation { .. } => "beacon_attestation",
+            Self::PayloadAttestation(_) => "payload_attestation_message",
+        }
+    }
+
     /// What the message does once it is ACCEPT, where cl-verify found each of `sets` VALID.
     pub(crate) fn effect(self, sets: Vec<SignatureSet>) -> Option<Effect<E>> {
         match self {

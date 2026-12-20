@@ -11,7 +11,9 @@
 //! off the core comes first, then the tick of a slot start (see [Fork choice](#fork-choice)), then the
 //! blocks that waited for a verdict (see [Envelope import](#envelope-import)). When more than one
 //! queue holds an item, the thread serves block import first, then envelope, then a block or an
-//! envelope of gossip, then each other gossip message. These two have a gossip queue of their own,
+//! envelope of gossip, then each other gossip message. Each gossip item carries the time it
+//! entered the queue. An item that waited [`GOSSIP_QUEUE_DEADLINE`] (500 ms) is IGNORE, and the
+//! core does not validate it. These two have a gossip queue of their own,
 //! with a limit for each peer and for all peers, so the commit of a valid block always has a place
 //! (`core/shares.rs`). An envelope accepted on gossip that can be tried now takes a turn of its own,
 //! and it and the items of those queues take turns: an item waits for one such envelope, and an
@@ -542,6 +544,7 @@ use super::envelope::{record, EnvelopeHooks};
 use super::gossip::{
     check_column, missing_state_ignores, AcceptedBlock, Effect, HeadView, Operation, SlotStart,
 };
+use super::gossip_metrics::GossipMetrics;
 use super::park::{Admit, EnvelopePark, Kept, Wait, MAX_PARKED_BYTES};
 use super::pause::{Answer, CallOut, Steps, PAUSED};
 use super::publish::{Publisher, Turn};
@@ -827,19 +830,39 @@ pub type Progress = Arc<dyn Fn() + Send + Sync>;
 /// The answer of the core to a gossip item: the verdict, or why there is none (IGNORE).
 pub(crate) type GossipAnswer = Result<Verdict, &'static str>;
 
-/// A gossip item, and where its answer goes. Past `deadline`, the answer is IGNORE.
+/// The most a gossip item waits in the queue \[est\]: the 500 ms of cl-p2p. Past it, the
+/// answer is IGNORE, and the core does not validate the item.
+pub const GOSSIP_QUEUE_DEADLINE: Duration = Duration::from_millis(500);
+
+/// A gossip item, and where its answer goes. Past `deadline`, or 500 ms after `enqueued`, the
+/// answer is IGNORE.
 struct GossipItem<E: Preset> {
     work: GossipWork<E>,
     deadline: Instant,
+    /// The time the item entered the queue.
+    enqueued: Instant,
     reply: oneshot::Sender<GossipAnswer>,
     /// Of the check of a block. It is back with the end of its turn.
     place: Option<Arc<Place>>,
 }
 
 impl<E: Preset> GossipItem<E> {
-    /// Its deadline passed at `now`, or nobody waits for its answer.
+    /// Its deadline passed at `now`, it waited 500 ms, or nobody waits for its answer.
     fn is_over(&self, now: Instant) -> bool {
-        now >= self.deadline || self.reply.is_closed()
+        now >= self.deadline
+            || now.saturating_duration_since(self.enqueued) >= GOSSIP_QUEUE_DEADLINE
+            || self.reply.is_closed()
+    }
+
+    /// Why the item is IGNORE at `now` without validation, if it is.
+    fn late_reason(&self, now: Instant) -> Option<&'static str> {
+        if now.saturating_duration_since(self.enqueued) >= GOSSIP_QUEUE_DEADLINE {
+            Some(QUEUE_TOO_OLD)
+        } else if now >= self.deadline {
+            Some(TOO_LATE)
+        } else {
+            None
+        }
     }
 
     fn bytes(&self) -> usize {
@@ -893,6 +916,22 @@ impl<E: Preset> GossipWork<E> {
             Self::Commit(..) | Self::Admit { .. } => None,
         }
     }
+
+    /// The topic of this item, for the drop metrics.
+    fn topic(&self) -> &'static str {
+        match self {
+            Self::Check(_) => "beacon_block",
+            Self::Operation(operation) => operation.topic(),
+            Self::Commit(_, Some(Effect::Import(_))) => "beacon_block",
+            Self::Commit(_, Some(Effect::Slashing(_))) => "attester_slashing",
+            Self::Commit(_, Some(Effect::Vote(_))) => "beacon_aggregate_and_proof",
+            Self::Commit(_, Some(Effect::SingleVote(_))) => "beacon_attestation",
+            Self::Commit(_, Some(Effect::PtcVote(_))) => "payload_attestation_message",
+            Self::Commit(_, None) => "commit",
+            Self::Envelope { .. } | Self::Admit { .. } => "execution_payload",
+            Self::Column { .. } => "data_column_sidecar",
+        }
+    }
 }
 
 /// An item of the gossip queue.
@@ -940,6 +979,8 @@ struct ImportItem<E: Preset> {
     /// Who gave it, for the admission budget of the walks.
     source: Source,
     reply: Reply,
+    /// The time the item entered the import queue.
+    submitted: Instant,
 }
 
 /// A block with a place in the import queue ([`CoreSender::reserve_import`]). It holds a sender of the
@@ -1022,6 +1063,16 @@ pub struct CoreSender<E: Preset> {
     data_ready: mpsc::Sender<()>,
     /// The checked blocks of a backfill. The core serves it last.
     backfill: mpsc::Sender<BackfillItem>,
+    /// Queue depth, deadline drops and import latency.
+    metrics: GossipMetrics,
+}
+
+impl<E: Preset> CoreSender<E> {
+    /// The metrics of the queues of this sender. Register them before the core serves items.
+    #[must_use]
+    pub fn metrics(&self) -> GossipMetrics {
+        self.metrics.clone()
+    }
 }
 
 /// The receiving side of the queues of the core, for [`ChainCore::spawn`].
@@ -1033,6 +1084,7 @@ pub struct CoreQueue<E: Preset> {
     /// The matching side of [`CoreSender::notify_data`].
     data_ready: mpsc::Receiver<()>,
     backfill: mpsc::Receiver<BackfillItem>,
+    metrics: GossipMetrics,
 }
 
 impl<E: Preset> CoreQueue<E> {
@@ -1077,6 +1129,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
     let (gossip, gossip_rx) = mpsc::channel(capacity);
     let (data_ready, data_ready_rx) = mpsc::channel(1);
     let (backfill, backfill_rx) = mpsc::channel(1);
+    let metrics = GossipMetrics::default();
     (
         CoreSender {
             import,
@@ -1086,6 +1139,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             gossip,
             data_ready,
             backfill,
+            metrics: metrics.clone(),
         },
         CoreQueue {
             import: import_rx,
@@ -1094,6 +1148,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             gossip: gossip_rx,
             data_ready: data_ready_rx,
             backfill: backfill_rx,
+            metrics,
         },
     )
 }
@@ -1113,6 +1168,7 @@ impl<E: Preset> CoreSender<E> {
             block: Arc::new(block),
             source: Source::Sync,
             reply,
+            submitted: Instant::now(),
         })
     }
 
@@ -1133,6 +1189,7 @@ impl<E: Preset> CoreSender<E> {
             block,
             source,
             reply,
+            submitted: Instant::now(),
         };
         Ok((ReservedImport { place, item }, answer))
     }
@@ -1181,7 +1238,11 @@ impl<E: Preset> CoreSender<E> {
         place: Arc<Place>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
-        submit_gossip(&self.block, GossipWork::Check(block), deadline, Some(place))
+        let answer = submit_gossip(&self.block, GossipWork::Check(block), deadline, Some(place));
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 
     /// Queues the gossip checks of `operation` that need no BLS (see [Gossip](#gossip)). Waits for
@@ -1193,7 +1254,11 @@ impl<E: Preset> CoreSender<E> {
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
         let work = GossipWork::Operation(operation);
-        wait_gossip(&self.gossip, work, deadline, place).await
+        let answer = wait_gossip(&self.gossip, work, deadline, place).await;
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 
     /// Queues the commit of `seen_key`, the key of a gossip message, with what the message does to
@@ -1209,9 +1274,17 @@ impl<E: Preset> CoreSender<E> {
         let is_import = matches!(effect, Some(Effect::Import(_)));
         let work = GossipWork::Commit(seen_key, effect);
         if is_import {
-            return submit_gossip(&self.block, work, deadline, None);
+            let answer = submit_gossip(&self.block, work, deadline, None);
+            if answer.is_ok() {
+                self.metrics.queued();
+            }
+            return answer;
         }
-        wait_gossip(&self.gossip, work, deadline, None).await
+        let answer = wait_gossip(&self.gossip, work, deadline, None).await;
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 
     /// Queues the gossip checks of `envelope` that need no BLS. The core writes the wire
@@ -1224,7 +1297,11 @@ impl<E: Preset> CoreSender<E> {
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
         let work = GossipWork::Envelope { envelope, wire };
-        submit_gossip(&self.block, work, deadline, Some(place))
+        let answer = submit_gossip(&self.block, work, deadline, Some(place));
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 
     /// Queues the gossip checks of `sidecar`, which came on subnet `subnet_id`, but the one of its KZG
@@ -1242,7 +1319,11 @@ impl<E: Preset> CoreSender<E> {
             subnet_id,
             commitments,
         };
-        wait_gossip(&self.gossip, work, deadline, None).await
+        let answer = wait_gossip(&self.gossip, work, deadline, None).await;
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 
     /// Queues the park or the import of `envelope`, whose signature is VALID. `place` is that of
@@ -1255,7 +1336,11 @@ impl<E: Preset> CoreSender<E> {
         deadline: Instant,
     ) -> Result<oneshot::Receiver<GossipAnswer>, SubmitError> {
         let work = GossipWork::Admit { seen_key, envelope };
-        submit_gossip(&self.block, work, deadline, Some(place))
+        let answer = submit_gossip(&self.block, work, deadline, Some(place));
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 
     /// Asks the core to read data availability again. A wake that is already queued is enough.
@@ -1280,7 +1365,11 @@ impl<E: Preset> CoreSender<E> {
     /// to see the turns of the core.
     #[cfg(feature = "test-hooks")]
     pub fn gossip(&self) -> Result<oneshot::Receiver<Served>, SubmitError> {
-        submit(&self.gossip, GossipQueued::Empty)
+        let answer = submit(&self.gossip, GossipQueued::Empty);
+        if answer.is_ok() {
+            self.metrics.queued();
+        }
+        answer
     }
 }
 
@@ -1295,6 +1384,7 @@ fn submit_gossip<E: Preset>(
         GossipQueued::Item(Box::new(GossipItem {
             work,
             deadline,
+            enqueued: Instant::now(),
             reply,
             place,
         }))
@@ -1316,6 +1406,7 @@ async fn wait_gossip<E: Preset>(
     let item = GossipItem {
         work,
         deadline,
+        enqueued: Instant::now(),
         reply,
         place,
     };
@@ -1395,7 +1486,8 @@ impl<E: Preset> Paused<E> {
         let (over, waiting): (Vec<_>, _) = waiting.into_iter().partition(|item| item.is_over(now));
         self.waiting = waiting;
         for item in over {
-            let _ = item.reply.send(Err(TOO_LATE));
+            let why = item.late_reason(now).unwrap_or(TOO_LATE);
+            let _ = item.reply.send(Err(why));
         }
     }
 }
@@ -1595,6 +1687,8 @@ pub struct ChainCore<E: Preset> {
     /// Fork-choice restore at startup. [`Self::register_restore_metrics`] exports this copy.
     restore_stats: RestoreStats,
     hooks: Hooks,
+    /// Queue depth, deadline drops and import latency. The spawn path takes them from the queue.
+    gossip_metrics: GossipMetrics,
 }
 
 impl<E: Preset> ChainCore<E> {
@@ -1687,6 +1781,7 @@ impl<E: Preset> ChainCore<E> {
             tick_stuck_at: None,
             restore_stats: RestoreStats::default(),
             hooks: Hooks::default(),
+            gossip_metrics: GossipMetrics::default(),
         })
     }
 
@@ -2316,6 +2411,7 @@ impl<E: Preset> ChainCore<E> {
         verifier: &Arc<V>,
         runtime: &Handle,
     ) -> Self {
+        self.gossip_metrics = queue.metrics.clone();
         // `false` once each sender is gone and the queues are empty: the calls out still land.
         let mut open = true;
         // `true` once that is so for the queues that a paused import leaves open. The others can have items.
@@ -2504,6 +2600,7 @@ impl<E: Preset> ChainCore<E> {
             Ok(Answer::Block(outcome)) => steps.add_block(outcome),
             Err(why) => {
                 self.freed.extend(waiting);
+                self.gossip_metrics.imported(item.submitted.elapsed());
                 return self::answer(item.reply, turn, Outcome::Ignored(why));
             }
         }
@@ -2547,6 +2644,7 @@ impl<E: Preset> ChainCore<E> {
             if let Outcome::ParentPayloadUnverified { parent_root, .. } = &outcome {
                 self.need_payload(*parent_root);
             }
+            self.gossip_metrics.imported(item.submitted.elapsed());
             answer(item.reply, turn, outcome);
         }
     }
@@ -2603,6 +2701,7 @@ impl<E: Preset> ChainCore<E> {
                 block: released.block,
                 source: released.source,
                 reply: released.reply,
+                submitted: Instant::now(),
             }));
         }
     }
@@ -2701,12 +2800,19 @@ impl<E: Preset> ChainCore<E> {
         let GossipItem {
             work,
             deadline,
+            enqueued,
             reply,
             place: _place,
         } = item;
+        let topic = work.topic();
         let mut accepted = None;
         let mut needs = None;
-        let answer = if now_on(runtime) >= deadline {
+        let now = now_on(runtime);
+        let answer = if now.saturating_duration_since(enqueued) >= GOSSIP_QUEUE_DEADLINE {
+            self.gossip_metrics.dropped(topic);
+            Err(QUEUE_TOO_OLD)
+        } else if now >= deadline {
+            self.gossip_metrics.dropped(topic);
             Err(TOO_LATE)
         } else if reply.is_closed() {
             Err(CALLER_GONE)
@@ -3129,6 +3235,7 @@ impl<E: Preset> ChainCore<E> {
             block,
             source,
             reply,
+            submitted: _,
         } = item;
         let deadline = steps.deadline();
         if let Some(why) = self.halted() {
@@ -5358,9 +5465,15 @@ async fn queued<E: Preset>(
         Some(()) = queue.data_ready.recv() => Some(Event::DataReady),
         Some(item) = queue.import.recv(), if imports => Some(Event::Item(Item::Import(item))),
         Some(item) = queue.envelope.recv(), if imports => Some(Event::Item(Item::Envelope(item))),
-        Some(item) = queue.block.recv() => Some(Event::Item(Item::Gossip(item))),
+        Some(item) = queue.block.recv() => {
+            queue.metrics.dequeued();
+            Some(Event::Item(Item::Gossip(item)))
+        }
         () = ready(()), if confirm => Some(Event::Confirm),
-        Some(item) = queue.gossip.recv() => Some(Event::Item(Item::Gossip(item))),
+        Some(item) = queue.gossip.recv() => {
+            queue.metrics.dequeued();
+            Some(Event::Item(Item::Gossip(item)))
+        }
         Some(item) = queue.backfill.recv() => Some(Event::Backfill(item)),
         else => None,
     }
@@ -5485,6 +5598,9 @@ pub(super) fn now_on(runtime: &Handle) -> Instant {
 
 /// Why a gossip message has no verdict that came to the core, or waited there, past its deadline.
 const TOO_LATE: &str = "the chain core was busy until the deadline";
+
+/// Why a gossip item is IGNORE after 500 ms in the queue. The core does not validate it.
+const QUEUE_TOO_OLD: &str = "the gossip item waited 500 ms in the queue";
 
 /// The no-verdict reason of a VerifyBls call without a verdict before its deadline.
 pub(super) const NO_VERDICT_IN_TIME: &str = "no verdict by the deadline";
@@ -5687,6 +5803,7 @@ mod tests {
                     subnet_id,
                 }),
                 deadline: Instant::now() + Duration::from_secs(1),
+                enqueued: Instant::now(),
                 reply,
                 place: None,
             };
@@ -5781,6 +5898,7 @@ mod tests {
             let item = GossipItem {
                 work: GossipWork::Check(Arc::clone(&child)),
                 deadline: later,
+                enqueued: now,
                 reply,
                 place,
             };
@@ -5795,6 +5913,7 @@ mod tests {
                 block: Arc::clone(&child),
                 source: Source::Sync,
                 reply: oneshot::channel().0,
+                submitted: Instant::now(),
             },
             root,
             steps,
@@ -5817,7 +5936,7 @@ mod tests {
         assert!(paused.wait(message().0, later).is_some());
         paused.root = root;
         assert!(paused.waiting.is_empty());
-        assert_eq!(answers[0].try_recv(), Ok(Err(TOO_LATE)));
+        assert_eq!(answers[0].try_recv(), Ok(Err(QUEUE_TOO_OLD)));
         let (item, _late) = message();
         assert!(paused.wait(item, later).is_some(), "past its deadline");
 
@@ -5934,6 +6053,227 @@ mod tests {
             to_next_slot(genesis_ms - 2_500, genesis_time, 6_000),
             Duration::from_millis(2_500),
             "before genesis"
+        );
+    }
+
+    /// Holds a paused clock. Tokio moves a paused clock when the runtime is idle.
+    #[cfg(feature = "test-hooks")]
+    struct Frozen {
+        _release: std::sync::mpsc::Sender<()>,
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn freeze() -> Frozen {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = released.recv();
+        });
+        Frozen { _release: release }
+    }
+
+    /// A cl-verify that answers VALID at once. The deadline tests do not need a real signature.
+    struct AlwaysValid;
+
+    impl crate::verify::client::BlsVerifier for AlwaysValid {
+        async fn verify_sets(
+            &self,
+            _: Vec<ethswarm_proto::verify::BlsSet>,
+            _: Instant,
+        ) -> crate::verify::client::BlsOutcome {
+            crate::verify::client::BlsOutcome::Valid
+        }
+    }
+
+    fn voluntary_exit() -> Operation<Minimal> {
+        Operation::VoluntaryExit(SignedVoluntaryExit {
+            message: VoluntaryExit {
+                epoch: 0,
+                validator_index: 0,
+            },
+            signature: [0; 96],
+        })
+    }
+
+    fn slot_one_block() -> consensus_types::gloas::SignedBeaconBlock<Minimal> {
+        let pinned = pinned_export().unwrap();
+        let entry = pinned
+            .export
+            .manifest()
+            .blocks
+            .iter()
+            .find(|entry| entry.slot == 1)
+            .expect("the export has a block at slot 1");
+        let bytes = pinned.export.block_ssz(entry).unwrap();
+        ssz::Decode::from_ssz_bytes(&bytes).unwrap()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn import_core() -> ChainCore<Minimal> {
+        let core = genesis_core();
+        let genesis_ms = u128::from(core.genesis_time) * 1000;
+        let slot_ms = u128::from(core.config.slot_duration_ms());
+        let anchor = core.head.block_root;
+        core.with_payload_gate(crate::import::block::PermitAll)
+            .with_import_store(crate::import::store::ImportStore::memory_only())
+            .with_clock(Arc::new(move || genesis_ms + slot_ms))
+            .with_fork_choice(|store| {
+                fork_choice::testing::mark_payload_verified(store, anchor);
+            })
+    }
+
+    /// Median of `samples`, in nanoseconds.
+    fn median_ns(mut samples: Vec<u128>) -> u128 {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    /// One import of the slot 1 block. `flood` keeps the gossip queue full during the import.
+    #[cfg(feature = "test-hooks")]
+    async fn import_latency_ns(flood: bool) -> u128 {
+        let (sender, items) = queue::<Minimal>(64);
+        let writer = import_core()
+            .spawn(items, Arc::new(AlwaysValid), Handle::current())
+            .expect("the core thread starts");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flood_task = if flood {
+            let sender = sender.clone();
+            let stop = Arc::clone(&stop);
+            Some(tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = sender
+                        .check_gossip_operation(voluntary_exit(), None, deadline)
+                        .await;
+                }
+            }))
+        } else {
+            None
+        };
+        if flood {
+            tokio::task::yield_now().await;
+        }
+        let start = std::time::Instant::now();
+        let served = sender
+            .import(slot_one_block())
+            .expect("the import queue has a place")
+            .await
+            .expect("the core answers the import");
+        let elapsed = start.elapsed().as_nanos();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(task) = flood_task {
+            task.abort();
+        }
+        drop(sender);
+        writer.join().expect("the core thread does not panic");
+        assert!(
+            matches!(served.outcome, Outcome::Committed { .. }),
+            "the slot 1 block must commit: {:?}",
+            served.outcome
+        );
+        elapsed
+    }
+
+    /// With a saturated gossip queue, block import latency stays within 10% of the idle case.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn import_priority() {
+        let mut idle = Vec::new();
+        let mut loaded = Vec::new();
+        for _ in 0..8 {
+            idle.push(import_latency_ns(false).await);
+            loaded.push(import_latency_ns(true).await);
+        }
+        let idle = median_ns(idle);
+        let loaded = median_ns(loaded);
+        let limit = idle.saturating_mul(110) / 100 + 2_000_000;
+        assert!(
+            loaded <= limit,
+            "import latency with a full gossip queue is {loaded} ns, idle is {idle} ns, limit is {limit} ns"
+        );
+    }
+
+    /// An item that waits 500 ms in the gossip queue is IGNORE. The core does not ACCEPT it.
+    /// The clock is paused, so the wait is exact.
+    #[tokio::test(start_paused = true)]
+    async fn gossip_deadline_ignore() {
+        let (sender, items) = queue::<Minimal>(8);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let answer = sender
+            .check_gossip_operation(voluntary_exit(), None, deadline)
+            .await
+            .expect("the gossip queue has a place");
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let writer = genesis_core()
+            .spawn(items, Arc::new(AlwaysValid), Handle::current())
+            .expect("the core thread starts");
+        let verdict = answer.await.expect("the core answers");
+        drop(sender);
+        writer.join().expect("the core thread does not panic");
+        assert!(
+            !matches!(verdict, Ok(Verdict::Accept)),
+            "an item older than 500 ms must never be ACCEPT: {verdict:?}"
+        );
+        assert!(
+            matches!(verdict, Err(why) if why.contains("500")),
+            "an item older than 500 ms is IGNORE without validation: {verdict:?}"
+        );
+    }
+
+    /// Queue depth and deadline drops are in the metrics registry, and an import records its time.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test(start_paused = true)]
+    async fn queue_depth_and_drop_metrics() {
+        let mut registry = prometheus_client::registry::Registry::default();
+        let (sender, items) = queue::<Minimal>(8);
+        sender.metrics().register_in(&mut registry);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let late = sender
+            .check_gossip_operation(voluntary_exit(), None, deadline)
+            .await
+            .expect("the gossip queue has a place");
+        assert!(
+            sender.metrics().depth() >= 1,
+            "a queued gossip item must raise the queue depth"
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let writer = import_core()
+            .spawn(items, Arc::new(AlwaysValid), Handle::current())
+            .expect("the core thread starts");
+        let verdict = late.await.expect("the core answers");
+        assert!(
+            matches!(verdict, Err(why) if why.contains("500")),
+            "the late item is IGNORE: {verdict:?}"
+        );
+        assert!(
+            sender.metrics().drops("voluntary_exit") >= 1,
+            "a deadline drop must count for the topic"
+        );
+        // Hold the clock. Else an idle runtime can pass the verify deadline.
+        let _clock = freeze();
+        let served = sender
+            .import(slot_one_block())
+            .expect("the import queue has a place")
+            .await
+            .expect("the core answers the import");
+        assert!(
+            matches!(served.outcome, Outcome::Committed { .. }),
+            "the slot 1 block must commit: {:?}",
+            served.outcome
+        );
+        drop(sender);
+        writer.join().expect("the core thread does not panic");
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        for name in [
+            "chain_gossip_queue_depth",
+            "chain_gossip_deadline_drops_total",
+            "chain_block_import_seconds",
+        ] {
+            assert!(text.contains(name), "metrics must export {name}: {text}");
+        }
+        assert!(
+            text.contains("topic=\"voluntary_exit\""),
+            "drops must carry the topic: {text}"
         );
     }
 }
