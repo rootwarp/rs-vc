@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
@@ -819,8 +820,32 @@ impl ColumnWriter {
     /// `cgc` and `advertised_cgc` above [`NUMBER_OF_CUSTODY_GROUPS`] are
     /// [`Error::CgcOutOfRange`].
     pub fn set_custody(&self, record: &CustodyRecord) -> Result<()> {
+        self.put_custody(record, None)
+    }
+
+    /// [`Self::set_custody`] and [`Self::set_custody_columns`] in one write transaction, so no reader
+    /// sees the count of one with the columns or the incomplete slot of another. If the store has both
+    /// already, it writes nothing. Only new indices look for the incomplete slot, which reads the keys of the
+    /// stored columns from the highest slot down to the first block that lacks one.
+    pub fn set_custody_with_columns(&self, record: &CustodyRecord, indices: &[u64]) -> Result<()> {
+        self.put_custody(record, Some(indices))
+    }
+
+    fn put_custody(&self, record: &CustodyRecord, indices: Option<&[u64]>) -> Result<()> {
         check_cgc(record.cgc)?;
         check_cgc(record.advertised_cgc)?;
+        let indices = indices.map(checked_indices).transpose()?;
+        let is_held = {
+            let held = self.reader.snapshot()?;
+            held.custody()? == Some(*record)
+                && match &indices {
+                    Some(indices) => held.custody_columns()? == *indices,
+                    None => true,
+                }
+        };
+        if is_held {
+            return Ok(());
+        }
         self.write_txn(Priority::Import, |txn| {
             refuse_decrease(txn, record.cgc)?;
             let meta = txn.open_table(Some(META_TABLE))?;
@@ -832,6 +857,11 @@ impl ColumnWriter {
                 (ATTNETS_KEY, record.attnets),
             ] {
                 txn.put(&meta, key, value.to_be_bytes(), WriteFlags::UPSERT)?;
+            }
+            if let Some(indices) = &indices {
+                if read_custody_columns(txn)? != *indices {
+                    write_custody_columns(txn, indices)?;
+                }
             }
             Ok(Commit::Yes(()))
         })
@@ -1371,25 +1401,39 @@ fn covers(txn: &impl ReadTxn, slot: u64, root: &BlockRoot, required: &[u64]) -> 
     }))
 }
 
-/// The highest slot of a stored block that lacks one of `required`.
+/// The highest slot of a stored block that lacks one of `required`. The column keys are in slot order, so it
+/// reads them from the last one to the first one after such a block. It reads them all if there is none.
 fn highest_incomplete(txn: &impl ReadTxn, required: &[u64]) -> Result<Option<u64>> {
-    let roots = txn.open_table(Some(ROOTS_TABLE))?;
-    let mut cursor = txn.cursor(&roots)?;
-    let mut max = None;
-    let mut row = cursor.first::<Vec<u8>, [u8; 8]>()?;
-    while let Some((root_bytes, slot_bytes)) = row {
-        if root_bytes.len() != 32 {
-            return Err(Error::Corrupt { table: ROOTS_TABLE });
-        }
-        let mut root = [0u8; 32];
-        root.copy_from_slice(&root_bytes);
-        let slot = u64::from_be_bytes(slot_bytes);
-        if !covers(txn, slot, &root, required)? {
-            max = Some(max.map_or(slot, |held: u64| held.max(slot)));
-        }
-        row = cursor.next::<Vec<u8>, [u8; 8]>()?;
+    let mut needed = [false; NUMBER_OF_COLUMNS as usize];
+    for &index in required {
+        let flag = usize::try_from(index).ok().and_then(|i| needed.get_mut(i));
+        *flag.ok_or(Error::ColumnIndexOutOfRange { index })? = true;
     }
-    Ok(max)
+    let columns = txn.open_table(Some(COLUMNS_TABLE))?;
+    let mut cursor = txn.cursor(&columns)?;
+    let mut row = cursor.last::<Cow<'_, [u8]>, ()>()?;
+    let mut block = None;
+    let mut missing = needed;
+    loop {
+        let key = row.map(|(key, ())| {
+            decode_column_key(&key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })
+        });
+        let key = key.transpose()?;
+        let next = key.map(|(slot, root, _)| (slot, root));
+        if next != block {
+            if let Some((slot, _)) = block.filter(|_| missing.contains(&true)) {
+                return Ok(Some(slot));
+            }
+            (block, missing) = (next, needed);
+        }
+        let Some((.., index)) = key else {
+            return Ok(None);
+        };
+        if let Some(flag) = usize::try_from(index).ok().and_then(|i| missing.get_mut(i)) {
+            *flag = false;
+        }
+        row = cursor.prev::<Cow<'_, [u8]>, ()>()?;
+    }
 }
 
 fn put_meta_u64(txn: &RwTxn<'_>, key: &[u8], value: u64) -> Result<()> {
@@ -2635,6 +2679,75 @@ mod tests {
         let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
         assert_eq!(writer.reader().custody().unwrap(), Some(custody(8, 20, 2)));
         assert_eq!(writer.reader().cgc().unwrap(), Some(8));
+    }
+
+    fn incomplete(writer: &ColumnWriter) -> Option<u64> {
+        writer.reader().incomplete_slot().unwrap()
+    }
+
+    /// New indices find the highest slot of a block that lacks one, from the order of the keys.
+    #[test]
+    fn the_incomplete_slot_is_the_highest_one_of_a_block_without_a_column() {
+        type Stored = &'static [(u64, u8, &'static [u64])];
+        let stores: [(Stored, Option<u64>); 9] = [
+            (&[], None),
+            (&[(9, 1, &[])], None),
+            (&[(5, 1, &[1, 2]), (6, 2, &[1, 2, 3])], None),
+            (&[(5, 1, &[1, 2]), (6, 2, &[1]), (7, 3, &[1, 2])], Some(6)),
+            (&[(5, 1, &[1]), (6, 2, &[1, 2]), (7, 3, &[2, 3])], Some(7)),
+            (&[(5, 1, &[3]), (300, 2, &[1, 2])], Some(5)),
+            // Two blocks at one slot: the last key is of a complete one, then of the other one.
+            (&[(5, 1, &[1]), (5, 2, &[1, 2])], Some(5)),
+            (&[(5, 1, &[1, 2]), (5, 2, &[2])], Some(5)),
+            // The two together have each column.
+            (&[(5, 1, &[1]), (5, 2, &[2]), (6, 3, &[1, 2])], Some(5)),
+        ];
+        for (blocks, want) in stores {
+            let dir = tempfile::tempdir().unwrap();
+            let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+            for (slot, root, indices) in blocks {
+                write_block(&writer, *slot, &[*root; 32], indices);
+            }
+            writer.set_custody_with_columns(&custody(4, 10, 1), &[1, 2]).unwrap();
+            assert_eq!(incomplete(&writer), want, "{blocks:?}");
+        }
+    }
+
+    /// An unchanged record with unchanged columns is not written, also after a reopen. A new record with the
+    /// same columns does not look for the incomplete slot: a value put there by hand stays. New columns do
+    /// look, and they stop after the first incomplete block: a bad key further down is not read.
+    #[test]
+    fn an_unchanged_custody_is_not_written_and_not_scanned_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let columns = [1, 2];
+        {
+            let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+            write_block(&writer, 4, &ROOT_B, &columns);
+            write_block(&writer, 5, &ROOT_A, &columns);
+            writer.set_custody_with_columns(&custody(4, 10, 1), &columns).unwrap();
+        }
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let before = writer.rw_txns_committed();
+        writer.set_custody_with_columns(&custody(4, 10, 1), &columns).unwrap();
+        writer.set_custody(&custody(4, 10, 1)).unwrap();
+        assert_eq!(writer.rw_txns_committed(), before);
+        // The same record with the columns of another count is written.
+        writer.set_custody_with_columns(&custody(4, 10, 1), &[1, 2, 3]).unwrap();
+        assert_eq!(incomplete(&writer), Some(5));
+        writer.set_custody_with_columns(&custody(4, 10, 1), &columns).unwrap();
+        assert_eq!((incomplete(&writer), writer.rw_txns_committed()), (None, before + 2));
+
+        let txn = writer.reader.db.raw().begin_rw_txn().unwrap();
+        let meta = txn.open_table(Some(META_TABLE)).unwrap();
+        txn.put(&meta, INCOMPLETE_SLOT_KEY, 3u64.to_be_bytes(), WriteFlags::UPSERT).unwrap();
+        let table = txn.open_table(Some(COLUMNS_TABLE)).unwrap();
+        txn.put(&table, [0u8], b"not a column key", WriteFlags::UPSERT).unwrap();
+        txn.commit().unwrap();
+        writer.set_custody_with_columns(&custody(4, 10, 2), &columns).unwrap();
+        assert_eq!(writer.rw_txns_committed(), before + 3);
+        assert_eq!(incomplete(&writer), Some(3));
+        writer.set_custody_with_columns(&custody(5, 10, 3), &[1, 2, 3]).unwrap();
+        assert_eq!(incomplete(&writer), Some(5));
     }
 
     #[test]

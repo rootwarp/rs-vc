@@ -35,11 +35,15 @@ impl CustodyStore for Record {
         self.writer.save(record)
     }
 
-    fn remember_columns(&self, indices: &[u64]) -> Result<(), ColumnError> {
+    fn save_with_columns(
+        &self,
+        record: &CustodyRecord,
+        indices: &[u64],
+    ) -> Result<(), ColumnError> {
         if self.read_only {
             return Ok(());
         }
-        self.writer.remember_columns(indices)
+        self.writer.save_with_columns(record, indices)
     }
 }
 

@@ -47,10 +47,14 @@ pub trait CustodyStore {
     fn load(&self) -> Result<Option<CustodyRecord>, cl_chain_columns::Error>;
     /// Stores `record` whole and durably. A `cgc` below the stored one is refused.
     fn save(&self, record: &CustodyRecord) -> Result<(), cl_chain_columns::Error>;
-    /// Records the custody column indices the node must hold. The default records nothing, so a
-    /// store that only keeps the [`CustodyRecord`] still compiles.
-    fn remember_columns(&self, _indices: &[u64]) -> Result<(), cl_chain_columns::Error> {
-        Ok(())
+    /// [`Self::save`], and in the same step the custody column indices the node must hold. An error stores
+    /// neither. The default is for a store that only keeps the [`CustodyRecord`].
+    fn save_with_columns(
+        &self,
+        record: &CustodyRecord,
+        _indices: &[u64],
+    ) -> Result<(), cl_chain_columns::Error> {
+        self.save(record)
     }
 }
 
@@ -63,8 +67,12 @@ impl CustodyStore for ColumnWriter {
         self.set_custody(record)
     }
 
-    fn remember_columns(&self, indices: &[u64]) -> Result<(), cl_chain_columns::Error> {
-        self.set_custody_columns(indices)
+    fn save_with_columns(
+        &self,
+        record: &CustodyRecord,
+        indices: &[u64],
+    ) -> Result<(), cl_chain_columns::Error> {
+        self.set_custody_with_columns(record, indices)
     }
 }
 
@@ -77,8 +85,12 @@ impl<T: CustodyStore + ?Sized> CustodyStore for Arc<T> {
         (**self).save(record)
     }
 
-    fn remember_columns(&self, indices: &[u64]) -> Result<(), cl_chain_columns::Error> {
-        (**self).remember_columns(indices)
+    fn save_with_columns(
+        &self,
+        record: &CustodyRecord,
+        indices: &[u64],
+    ) -> Result<(), cl_chain_columns::Error> {
+        (**self).save_with_columns(record, indices)
     }
 }
 
@@ -163,8 +175,7 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     /// count that differs from the stored one (the [`Advertise`] switch moved across a
     /// restart) bumps the MetaData `seq_number` once. `node_id` is the discv5 node id as the
     /// spec's `uint256` (`U256::from_be_bytes(node_id.raw())`). The custody column indices of
-    /// `node_id` at the count in effect are recorded after the record, including when the
-    /// record itself is unchanged.
+    /// `node_id` at the count in effect are stored in the same write, unless the store has both.
     ///
     /// # Errors
     ///
@@ -191,14 +202,11 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
         if stored.is_some() && record.advertised_cgc != current.advertised_cgc {
             record.metadata_seq += 1;
         }
-        if stored != Some(record) {
-            store.save(&record)?;
-        }
-        // Always, including when the record did not change: a crash between the record and the
-        // column indices is repaired the next time the store opens.
+        // Also when the record did not change: an older build stored the two in two steps, and a crash could
+        // leave the columns of another count. The store writes nothing if it has both.
         let indices = das::custody_columns(node_id, record.cgc)
             .expect("cgc is at most NUMBER_OF_CUSTODY_GROUPS");
-        store.remember_columns(&indices)?;
+        store.save_with_columns(&record, &indices)?;
         let mut custody = Self {
             store,
             enr,
@@ -220,8 +228,7 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     ///
     /// [`CustodyError::Decrease`] for a count below the current one and
     /// [`CustodyError::OutOfRange`] above `NUMBER_OF_CUSTODY_GROUPS`, both with nothing
-    /// changed; [`CustodyError::Store`] before the new count is in effect (a record that was
-    /// stored without its column indices is repaired on the next open); [`CustodyError::Enr`]
+    /// changed; [`CustodyError::Store`] with nothing changed; [`CustodyError::Enr`]
     /// with the new count stored and in effect.
     pub fn set_cgc(&mut self, cgc: u64, slot: Slot) -> Result<bool, CustodyError> {
         if cgc > NUMBER_OF_CUSTODY_GROUPS {
@@ -247,10 +254,9 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
             advertised_cgc,
             ..record
         };
-        self.store.save(&next)?;
         let indices = das::custody_columns(self.node_id, cgc)
             .expect("cgc is at most NUMBER_OF_CUSTODY_GROUPS");
-        self.store.remember_columns(&indices)?;
+        self.store.save_with_columns(&next, &indices)?;
         *self.lock() = next;
         if advertised_changed {
             self.publish_enr()?;
@@ -418,9 +424,10 @@ pub fn subnets_of(attnets: u64) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cl_chain_columns::Column;
     use cl_discv5::enr::{build_local_enr, CombinedKey, Enr, EnrFields, LocalAddr};
     use p2p_wire::enr::{EnrForkId, ForkFields};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::net::Ipv4Addr;
 
     /// The ENR as cl-discv5 holds it: the record and the key that signs it.
@@ -691,6 +698,68 @@ mod tests {
         let err =
             Custody::open(failing, FlakyEnr::default(), NODE, Advertise::Custody, 1).unwrap_err();
         assert!(matches!(err, CustodyError::Store(_)), "{err:?}");
+    }
+
+    /// The column store, where the write of the custody columns fails after the one of the record while
+    /// `fail` is set.
+    struct NoColumns {
+        writer: Arc<ColumnWriter>,
+        fail: Cell<bool>,
+    }
+
+    impl CustodyStore for NoColumns {
+        fn load(&self) -> Result<Option<CustodyRecord>, cl_chain_columns::Error> {
+            self.writer.load()
+        }
+
+        fn save(&self, record: &CustodyRecord) -> Result<(), cl_chain_columns::Error> {
+            self.writer.save(record)
+        }
+
+        fn save_with_columns(
+            &self,
+            record: &CustodyRecord,
+            indices: &[u64],
+        ) -> Result<(), cl_chain_columns::Error> {
+            let bad = [das::NUMBER_OF_COLUMNS];
+            let indices = if self.fail.get() { &bad } else { indices };
+            self.writer.save_with_columns(record, indices)
+        }
+    }
+
+    /// The count, its columns and the incomplete slot go to the store together. If one of them fails, the
+    /// store and the memory keep the old count, and the next change of the record is still taken.
+    #[test]
+    fn a_raise_that_fails_halfway_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let store = NoColumns {
+            writer: Arc::clone(&writer),
+            fail: Cell::new(false),
+        };
+        let mut custody =
+            Custody::open(store, FlakyEnr::default(), NODE, Advertise::Custody, 1).unwrap();
+        let columns: Vec<_> = custody.custody_columns();
+        let ssz = [7];
+        let held = columns.iter().map(|&index| Column { index, ssz: &ssz });
+        let held: Vec<_> = held.collect();
+        writer.write_columns(5, &[5; 32], &held).unwrap();
+        let before = (custody.record(), writer.rw_txns_committed());
+
+        custody.store.fail.set(true);
+        let err = custody.set_cgc(8, 5).unwrap_err();
+        assert!(matches!(err, CustodyError::Store(_)), "{err:?}");
+        assert_eq!((custody.record(), writer.rw_txns_committed()), before);
+        assert_eq!(custody.store.load().unwrap(), Some(before.0));
+        assert_eq!(writer.reader().incomplete_slot().unwrap(), None);
+        let after = custody.set_attnets(0b11).unwrap();
+        assert_eq!((after.cgc, after.metadata_seq), (4, 1));
+
+        custody.store.fail.set(false);
+        let before = writer.rw_txns_committed();
+        assert!(custody.set_cgc(8, 5).unwrap());
+        assert_eq!(writer.rw_txns_committed(), before + 1);
+        assert_eq!(writer.reader().incomplete_slot().unwrap(), Some(5));
     }
 
     /// New subnets take one `seq_number` each time and the same ones take none, across restarts
