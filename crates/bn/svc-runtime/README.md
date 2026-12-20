@@ -62,7 +62,7 @@ show which of the two it is. A soak run decides whether the levels change (#1916
 - Under `cl-node launch` and in the container image, all services are in one cgroup. The values
   are then the sum of all of them, and the alert levels of cl-chain are off.
 - cl-verify has its own bootstrap. It serves `/metrics` through `memory::serve`, with these
-  metrics only, on port 9107 (`--metrics-port`).
+  metrics and the pubkey feed lag gauges, on port 9107 (`--metrics-port`).
 
 ## Logging when the writer cannot start
 

@@ -6,13 +6,17 @@
 //! (a missing `--network-dir` included); 1 when startup or serving fails (including a network
 //! directory that does not read, a trusted setup whose sha256 is not the pinned one, and a pubkey
 //! snapshot flush that failed at shutdown); 3 when a second SIGTERM or SIGINT cut the
-//! shutdown short (the rest of the drain and the snapshot flush are skipped). Every failure is
-//! printed to stderr: no log subscriber is installed.
+//! shutdown short (the rest of the drain and the snapshot flush are skipped); 71 when the
+//! stderr log writer cannot start. Logs are JSON lines on stderr, through the subscriber of
+//! the other services.
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use cl_verify::startup::{run, termination, Args, StartupConfig, Stopped, UsageError, USAGE};
+use svc_runtime::lifecycle::LOG_FLUSH_DEADLINE;
+use svc_runtime::telemetry::{flush_logs, init_binary_tracing, queue_stderr, EXIT_NO_LOG_WRITER};
+use tracing::level_filters::LevelFilter;
 
 /// After `run` returns, how long blocking jobs still running get before the process exits anyway.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
@@ -29,6 +33,15 @@ enum Outcome {
 }
 
 fn main() -> ExitCode {
+    if init_binary_tracing(LevelFilter::INFO).is_err() {
+        return ExitCode::from(EXIT_NO_LOG_WRITER);
+    }
+    let code = run_main();
+    flush_logs(LOG_FLUSH_DEADLINE);
+    code
+}
+
+fn run_main() -> ExitCode {
     let config = match Args::parse(std::env::args_os().skip(1)) {
         Ok(args) => args.into_config(),
         Err(UsageError::Help) => {
@@ -36,14 +49,16 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("cl-verify: {e}\n{USAGE}");
+            tracing::error!("{e}");
+            let usage = format!("{USAGE}\n");
+            let _ = queue_stderr(usage.as_bytes());
             return ExitCode::from(2);
         }
     };
     let config = match config {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("cl-verify: {e}");
+            tracing::error!("{e}");
             return ExitCode::FAILURE;
         }
     };
@@ -53,7 +68,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(e) => {
-            eprintln!("cl-verify: cannot start the async runtime: {e}");
+            tracing::error!(error = %e, "cannot start the async runtime");
             return ExitCode::FAILURE;
         }
     };
@@ -73,18 +88,18 @@ async fn serve(config: StartupConfig) -> Outcome {
     let signals = match termination() {
         Ok(signals) => signals,
         Err(e) => {
-            eprintln!("cl-verify: cannot install signal handlers: {e}");
+            tracing::error!(error = %e, "cannot install signal handlers");
             return Outcome::Exit(ExitCode::FAILURE);
         }
     };
     match run(config, signals).await {
         Ok(Stopped::Graceful) => Outcome::Exit(ExitCode::SUCCESS),
         Ok(Stopped::Forced) => {
-            eprintln!("cl-verify: second signal; exiting without the pubkey snapshot flush");
+            tracing::warn!("second signal; exiting without the pubkey snapshot flush");
             Outcome::Forced
         }
         Err(e) => {
-            eprintln!("cl-verify: {e}");
+            tracing::error!("{e}");
             Outcome::Exit(ExitCode::FAILURE)
         }
     }

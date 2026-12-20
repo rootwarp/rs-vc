@@ -870,7 +870,7 @@ impl Default for MetricsLimits {
 /// `limits.max_connections` at a time.
 pub async fn serve_metrics(
     listener: TcpListener,
-    registries: Arc<[Registry]>,
+    registries: Arc<[Arc<Registry>]>,
     limits: MetricsLimits,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -914,7 +914,10 @@ pub async fn serve_metrics(
     }
 }
 
-fn respond<B>(request: &http::Request<B>, registries: &[Registry]) -> http::Response<Full<Bytes>> {
+fn respond<B>(
+    request: &http::Request<B>,
+    registries: &[Arc<Registry>],
+) -> http::Response<Full<Bytes>> {
     let reply = |status: http::StatusCode, content_type: &str, body: String| {
         http::Response::builder()
             .status(status)
@@ -939,7 +942,7 @@ fn respond<B>(request: &http::Request<B>, registries: &[Registry]) -> http::Resp
     let mut body = String::new();
     let encoded = registries
         .iter()
-        .try_for_each(|r| prometheus_client::encoding::text::encode_registry(&mut body, r))
+        .try_for_each(|r| prometheus_client::encoding::text::encode_registry(&mut body, r.as_ref()))
         .and_then(|()| prometheus_client::encoding::text::encode_eof(&mut body));
     match encoded {
         Ok(()) => reply(http::StatusCode::OK, METRICS_CONTENT_TYPE, body),
@@ -1738,7 +1741,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_metrics(
             listener,
-            Arc::from(vec![Registry::default()]),
+            Arc::from(vec![Arc::new(Registry::default())]),
             limits,
             async {
                 let _ = stopped.await;
@@ -1786,7 +1789,7 @@ mod tests {
         };
         tokio::spawn(serve_metrics(
             listener,
-            Arc::from(vec![Registry::default()]),
+            Arc::from(vec![Arc::new(Registry::default())]),
             limits,
             std::future::pending(),
         ));
@@ -1824,7 +1827,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_metrics(
             listener,
-            Arc::from(vec![registry]),
+            Arc::from(vec![Arc::new(registry)]),
             MetricsLimits::default(),
             async {
                 let _ = stopped.await;

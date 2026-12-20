@@ -458,13 +458,20 @@ impl MetricsServer {
 /// Serves the memory metrics of `service` at `/metrics` on `127.0.0.1:port` (0: the OS picks a
 /// port), for a service that does not run in [`crate::run_server`].
 ///
+/// `extra` is served after the memory registry, without its prefix. cl-verify puts the pubkey
+/// feed lag gauges there.
+///
 /// # Errors
 ///
 /// The port cannot be bound. A cgroup that cannot be read is no error: the watcher is then off.
-pub async fn serve(service: &str, port: u16) -> io::Result<MetricsServer> {
+pub async fn serve(
+    service: &str,
+    port: u16,
+    extra: impl IntoIterator<Item = Arc<Registry>>,
+) -> io::Result<MetricsServer> {
     // First, so that a port in use fails at once, also while the cgroup gives no answer.
     let listener = telemetry::bind_metrics(port).await?;
-    serve_in(Cgroup::own().await, service, listener)
+    serve_in(Cgroup::own().await, service, listener, extra)
 }
 
 /// [`serve`] in `cgroup`, on `listener`.
@@ -472,14 +479,17 @@ fn serve_in(
     cgroup: Result<Cgroup, NoCgroup>,
     service: &str,
     listener: TcpListener,
+    extra: impl IntoIterator<Item = Arc<Registry>>,
 ) -> io::Result<MetricsServer> {
     let mut registry = Registry::with_prefix("ethswarm");
     let watcher = Watcher::register(&mut registry, service, cgroup);
     let addr = listener.local_addr()?;
+    let mut registries = vec![Arc::new(registry)];
+    registries.extend(extra);
     let mut tasks = JoinSet::new();
     tasks.spawn(telemetry::serve_metrics(
         listener,
-        Arc::from(vec![registry]),
+        Arc::from(registries),
         MetricsLimits::default(),
         std::future::pending(),
     ));
@@ -910,7 +920,7 @@ mod tests {
         let fake = Fake::new();
         fake.write(EVENTS, &events(0, 0, 0, 3));
         let listener = telemetry::bind_metrics(0).await.unwrap();
-        let server = serve_in(fake.find(), "cl-verify", listener).unwrap();
+        let server = serve_in(fake.find(), "cl-verify", listener, []).unwrap();
         let addr = server.addr();
         assert!(addr.ip().is_loopback());
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -928,7 +938,7 @@ mod tests {
             assert!(Instant::now() < deadline, "{text}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let taken = serve("cl-verify", addr.port()).await;
+        let taken = serve("cl-verify", addr.port(), []).await;
         assert_eq!(taken.unwrap_err().kind(), io::ErrorKind::AddrInUse);
         drop(server);
         while tokio::net::TcpStream::connect(addr).await.is_ok() {

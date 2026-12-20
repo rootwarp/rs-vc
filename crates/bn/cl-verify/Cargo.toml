@@ -28,7 +28,8 @@ tracing = { workspace = true }
 prometheus-client = { workspace = true }
 # The recover lane: a bounded rayon pool of `Limits::lane_threads`.
 rayon = { workspace = true }
-# `memory::serve`: /metrics with the memory of the cgroup. cl-verify keeps its own bootstrap.
+# `memory::serve`: /metrics with the memory of the cgroup and the feed lag gauges.
+# cl-verify keeps its own bootstrap.
 svc-runtime = { workspace = true }
 
 [features]

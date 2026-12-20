@@ -22,7 +22,8 @@
 //!   (`ipc::acl`), `sd_notify` READY, and on SIGTERM stop accepting, send STOPPING, and drain
 //!   in-flight calls within the deadline.
 //! - [`memory`]: the cgroup memory of the service on `/metrics`, and the alert levels of cl-chain.
-//!   Also `/metrics` with only that memory, for a service with its own bootstrap (cl-verify).
+//!   Also `/metrics` with that memory, and any extra registry, for a service with its own
+//!   bootstrap (cl-verify).
 //! - [`services`]: the gRPC services served and their method paths; an ACL entry nothing
 //!   serves fails startup.
 //! - [`notify`]: `sd_notify(3)` without libsystemd.

@@ -1,4 +1,4 @@
-//! cl-verify metrics on a prometheus-client [`Registry`], served by the service runtime.
+//! cl-verify metrics on a prometheus-client [`Registry`], served at `/metrics`.
 //!
 //! Pubkey feed lag ([`FeedLagMetrics`]): how many epochs a cache's finalized registry trails
 //! cl-chain's finalized epoch, and an alert once that passes [`MAX_FEED_LAG_EPOCHS`]. The bound,
