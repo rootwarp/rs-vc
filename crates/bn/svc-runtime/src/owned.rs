@@ -1,4 +1,5 @@
-//! A config file that the service user cannot change: [`read_root_owned`].
+//! A config file that the service user cannot change: [`read_root_owned`]. [`read_root_owned_secret`] is
+//! for one that can hold a secret.
 //!
 //! A service reads its rules (its network, its callers, the sockets it trusts) from a file. If
 //! the service user could write that file, or a directory on its path, a compromised service
@@ -44,7 +45,7 @@ pub enum OwnedFileError {
         source: std::io::Error,
     },
     /// The path is not absolute, holds `..`, names no file, or reaches a symlink: nothing on
-    /// it is followed.
+    /// it is followed. Or others can read the secret there.
     #[error("the config path {}: {reason}", path.display())]
     Path {
         /// The path.
@@ -89,7 +90,8 @@ pub enum OwnedFileError {
     #[error(
         "the config is writable by the service's effective UID {euid}, or by group or others \
          (owner UID {owner}, mode {mode:04o}): install it so that the service user cannot \
-         change it, for example owned by root with mode 0644"
+         change it, for example owned by root with mode 0644, or with mode 0640 and the group \
+         of the service if it holds a secret"
     )]
     Writable {
         /// The effective UID.
@@ -119,6 +121,28 @@ pub fn read_root_owned(
     euid: u32,
     accepted_owner: u32,
 ) -> Result<String, OwnedFileError> {
+    read(path, euid, accepted_owner, false)
+}
+
+/// [`read_root_owned`] for a config that can hold a secret: others must have no access to the file.
+///
+/// # Errors
+///
+/// As [`read_root_owned`], and [`OwnedFileError::Path`] for a mode with a bit for others.
+pub fn read_root_owned_secret(
+    path: &Path,
+    euid: u32,
+    accepted_owner: u32,
+) -> Result<String, OwnedFileError> {
+    read(path, euid, accepted_owner, true)
+}
+
+fn read(
+    path: &Path,
+    euid: u32,
+    accepted_owner: u32,
+    secret: bool,
+) -> Result<String, OwnedFileError> {
     use std::os::unix::fs::MetadataExt as _;
     let read_error = |source| OwnedFileError::Read {
         path: path.to_owned(),
@@ -136,6 +160,15 @@ pub fn read_root_owned(
             euid,
             owner: meta.uid(),
             mode,
+        });
+    }
+    if secret && mode & 0o007 != 0 {
+        return Err(OwnedFileError::Path {
+            path: path.to_owned(),
+            reason: format!(
+                "others can read it (mode {mode:04o}), and it can hold a secret: install it owned \
+                 by root, with the group of the service and mode 0640"
+            ),
         });
     }
     let mut bytes = Vec::new();
@@ -479,6 +512,11 @@ mod tests {
             } else {
                 assert_eq!(got.ok().as_deref(), Some(TEXT), "{mode:04o} as {as_euid}");
             }
+        }
+        for (mode, closed) in [(0o640, true), (0o400, true), (0o644, false), (0o641, false)] {
+            chmod(mode);
+            let got = read_root_owned_secret(&path, euid + 1, me());
+            assert_eq!(got.is_ok(), closed, "{mode:04o}: {got:?}");
         }
         assert!(matches!(
             read_root_owned(dir.path(), euid + 1, me()),
