@@ -8,11 +8,13 @@ use cl_engine::client::{Config, EngineEndpoint};
 use cl_engine::queue::{Queue, GATE_REPLY_TIMEOUT};
 use cl_engine::server::{serve_counted, EngineServer, Limits};
 use common::{required_methods, test_secret, MockEl};
+use ethswarm_proto::common::ErrorCode;
 use ethswarm_proto::engine as pb;
 use ethswarm_proto::engine::engine_service_client::EngineServiceClient;
 use http::uri::PathAndQuery;
 use hyper_util::rt::TokioIo;
 use ipc::acl::{AclTables, MethodAcl};
+use ipc::error::ContractError;
 use ipc::frame::OutFrame;
 use ipc::hello::Generation;
 use ipc::linger::Linger;
@@ -2518,4 +2520,200 @@ async fn an_ordered_call_without_a_session_is_refused() {
     assert!(sent(&running.mock).is_empty());
     let reply = client.new_payload(payload()).await.unwrap().into_inner();
     assert_eq!(reply.error, None, "seq 1 is still free");
+}
+
+/// An enum value of 0 on a request is a contract violation. An unknown value that is not 0
+/// is IGNORE (`proto/README.md` rule 3): the call does not fail, the payload is not decoded,
+/// the EL is not called, and the `seq` is free for the next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_request_enum_is_ignored_and_zero_is_a_violation() {
+    const UNKNOWN: i32 = 99;
+    let paths = [NEW_PAYLOAD, FORKCHOICE, GET_PAYLOAD, GET_BLOBS];
+    let running = start(acl(me(), &paths), Limits::default()).await;
+    let mut client = EngineServiceClient::new(channel(&running.path).await);
+    let gloas = pb::EngineMethodVersion::GloasAmsterdam as i32;
+    let json = pb::PayloadEncoding::Json as i32;
+    let bad_json = b"not json".to_vec();
+
+    let violation = |status: Status, what: &str| {
+        assert_eq!(
+            ContractError::from_status(&status).code(),
+            ErrorCode::ContractViolation,
+            "{what}: {status:?}"
+        );
+    };
+
+    // Version 0 and encoding 0 stay contract violations, on each RPC that carries them.
+    let mut zero_version = new_payload(1, bad_json.clone());
+    zero_version.params.as_mut().unwrap().version = 0;
+    violation(
+        client.new_payload(zero_version).await.unwrap_err(),
+        "newPayload version 0",
+    );
+    let mut zero_encoding = new_payload(2, bad_json.clone());
+    zero_encoding.params.as_mut().unwrap().encoding = 0;
+    violation(
+        client.new_payload(zero_encoding).await.unwrap_err(),
+        "newPayload encoding 0",
+    );
+    violation(
+        client
+            .forkchoice_updated(pb::ForkchoiceUpdatedRequest {
+                seq: 3,
+                payload_attributes: Some(pb::VersionedData {
+                    version: 0,
+                    encoding: json,
+                    data: bad_json.clone(),
+                }),
+                ..forkchoice_updated(3)
+            })
+            .await
+            .unwrap_err(),
+        "forkchoiceUpdated version 0",
+    );
+    violation(
+        client
+            .forkchoice_updated(pb::ForkchoiceUpdatedRequest {
+                seq: 4,
+                payload_attributes: Some(pb::VersionedData {
+                    version: gloas,
+                    encoding: 0,
+                    data: bad_json.clone(),
+                }),
+                ..forkchoice_updated(4)
+            })
+            .await
+            .unwrap_err(),
+        "forkchoiceUpdated encoding 0",
+    );
+    violation(
+        client
+            .get_payload(pb::GetPayloadRequest {
+                session: SESSION,
+                seq: 5,
+                version: 0,
+                payload_id: vec![1; 8],
+                timeout_ms: 0,
+            })
+            .await
+            .unwrap_err(),
+        "getPayload version 0",
+    );
+    violation(
+        client
+            .get_blobs(pb::GetBlobsRequest {
+                version: 0,
+                ..get_blobs(
+                    6,
+                    pb::EngineMethodVersion::GloasAmsterdam,
+                    vec![vec![1; 32]],
+                    vec![],
+                )
+            })
+            .await
+            .unwrap_err(),
+        "getBlobs version 0",
+    );
+
+    // Unknown non-zero: IGNORE, and the bytes are not decoded.
+    let mut unknown_version = new_payload(7, bad_json.clone());
+    unknown_version.params.as_mut().unwrap().version = UNKNOWN;
+    let ignored = client
+        .new_payload(unknown_version)
+        .await
+        .expect("an unknown newPayload version is IGNORE")
+        .into_inner();
+    assert_eq!(ignored.seq, 7);
+    assert!(ignored.status.is_none(), "{ignored:?}");
+    assert!(ignored.error.is_none(), "{ignored:?}");
+
+    let mut unknown_encoding = new_payload(8, bad_json.clone());
+    unknown_encoding.params.as_mut().unwrap().encoding = UNKNOWN;
+    let ignored = client
+        .new_payload(unknown_encoding)
+        .await
+        .expect("an unknown newPayload encoding is IGNORE")
+        .into_inner();
+    assert_eq!(ignored.seq, 8);
+    assert!(ignored.status.is_none(), "{ignored:?}");
+
+    let ignored = client
+        .forkchoice_updated(pb::ForkchoiceUpdatedRequest {
+            seq: 9,
+            payload_attributes: Some(pb::VersionedData {
+                version: UNKNOWN,
+                encoding: json,
+                data: bad_json.clone(),
+            }),
+            ..forkchoice_updated(9)
+        })
+        .await
+        .expect("an unknown forkchoiceUpdated version is IGNORE")
+        .into_inner();
+    assert_eq!(ignored.seq, 9);
+    assert!(ignored.status.is_none(), "{ignored:?}");
+
+    let ignored = client
+        .forkchoice_updated(pb::ForkchoiceUpdatedRequest {
+            seq: 10,
+            payload_attributes: Some(pb::VersionedData {
+                version: gloas,
+                encoding: UNKNOWN,
+                data: bad_json,
+            }),
+            ..forkchoice_updated(10)
+        })
+        .await
+        .expect("an unknown forkchoiceUpdated encoding is IGNORE")
+        .into_inner();
+    assert_eq!(ignored.seq, 10);
+    assert!(ignored.status.is_none(), "{ignored:?}");
+
+    let ignored = client
+        .get_payload(pb::GetPayloadRequest {
+            session: SESSION,
+            seq: 11,
+            version: UNKNOWN,
+            payload_id: vec![1; 8],
+            timeout_ms: 0,
+        })
+        .await
+        .expect("an unknown getPayload version is IGNORE")
+        .into_inner();
+    assert_eq!(ignored.seq, 11);
+    assert!(ignored.result.is_none(), "{ignored:?}");
+    assert!(ignored.error.is_none(), "{ignored:?}");
+
+    let ignored = client
+        .get_blobs(pb::GetBlobsRequest {
+            version: UNKNOWN,
+            ..get_blobs(
+                12,
+                pb::EngineMethodVersion::GloasAmsterdam,
+                vec![vec![1; 32]],
+                vec![],
+            )
+        })
+        .await
+        .expect("an unknown getBlobs version is IGNORE")
+        .into_inner();
+    assert_eq!(ignored.seq, 12);
+    assert!(ignored.result.is_none(), "{ignored:?}");
+    assert!(ignored.error.is_none(), "{ignored:?}");
+
+    assert!(
+        sent(&running.mock).is_empty(),
+        "an IGNORE call reached the EL"
+    );
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.new_payload(new_payload(13, br#"[{"blockNumber":"0xd"}]"#.to_vec())),
+    )
+    .await
+    .expect("seq 13 waited behind IGNORE seqs")
+    .unwrap()
+    .into_inner();
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert_eq!(sent(&running.mock), ["engine_newPayloadV5"]);
 }

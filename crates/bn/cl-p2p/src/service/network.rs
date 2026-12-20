@@ -1337,8 +1337,8 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
     ) -> Result<Response<pb::ReportPeerResponse>, Status> {
         self.link.check_unary(&[]).map_err(|e| e.to_status())?;
         let request = request.into_inner();
-        let peer = named_peer(request.peer.as_ref(), "a report").map_err(|e| e.to_status())?;
-        let action = report_action(request.delta).map_err(|e| e.to_status())?;
+        let peer = named_peer(request.peer.as_ref(), "a report").map_err(|e| self.link.fail(&e))?;
+        let action = report_action(request.delta).map_err(|e| self.link.fail(&e))?;
         let (done, reply) = oneshot::channel();
         let call = ReportCall {
             peer,
@@ -1368,8 +1368,8 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
     ) -> Result<Response<pb::ConfirmDataColumnsResponse>, Status> {
         self.link.check_unary(&[]).map_err(|e| e.to_status())?;
         let request = request.into_inner();
-        let peer =
-            named_peer(request.peer.as_ref(), "ConfirmDataColumns").map_err(|e| e.to_status())?;
+        let peer = named_peer(request.peer.as_ref(), "ConfirmDataColumns")
+            .map_err(|e| self.link.fail(&e))?;
         let columns = columns_named(&request.ids).map_err(|e| e.to_status())?;
         // The queue keeps the order, so the next column request sees it.
         let call = OutboundCall::Confirm(ConfirmCall { peer, columns });
@@ -1384,9 +1384,9 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
         self.link.check_unary(&[]).map_err(|e| e.to_status())?;
         let request = request.into_inner();
         let peer =
-            named_peer(request.peer.as_ref(), "DisconnectPeer").map_err(|e| e.to_status())?;
+            named_peer(request.peer.as_ref(), "DisconnectPeer").map_err(|e| self.link.fail(&e))?;
         if disconnect_reason(request.reason)
-            .map_err(|e| e.to_status())?
+            .map_err(|e| self.link.fail(&e))?
             .is_none()
         {
             return Ok(Response::new(pb::DisconnectPeerResponse {}));
@@ -1924,5 +1924,104 @@ mod tests {
         common::PeerId {
             id: peer.to_base58(),
         }
+    }
+
+    /// The answer of a peer ID that does not decode, of report action 0 and of disconnect
+    /// reason 0 is a contract violation. The counter of that violation goes up by one.
+    /// ConfirmDataColumns counts a peer ID that does not decode in the same way.
+    #[tokio::test]
+    async fn a_contract_violation_of_a_report_or_a_disconnect_is_counted() {
+        let link = report_link();
+        let (server, _calls) = NetworkServer::<consensus_types::Minimal>::new(link.clone());
+        let bad_peer = Some(common::PeerId {
+            id: "not-a-peer-id".into(),
+        });
+        let counted = || link.metrics().counts().contract_violations;
+
+        let before = counted();
+        let status = server
+            .report_peer(Request::new(pb::ReportPeerRequest {
+                peer: bad_peer.clone(),
+                delta: PENALTY_DELTA,
+                reason: "invalid".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&status).code(),
+            ErrorCode::ContractViolation
+        );
+        assert_eq!(
+            counted(),
+            before + 1,
+            "a report peer ID that does not decode"
+        );
+
+        let before = counted();
+        let status = server
+            .report_peer(Request::new(pb::ReportPeerRequest {
+                peer: Some(named(&PeerId::random())),
+                delta: 0,
+                reason: "invalid".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&status).code(),
+            ErrorCode::ContractViolation
+        );
+        assert_eq!(counted(), before + 1, "report action 0");
+
+        let before = counted();
+        let status = server
+            .disconnect_peer(Request::new(pb::DisconnectPeerRequest {
+                peer: bad_peer,
+                reason: pb::DisconnectReason::InvalidKzg as i32,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&status).code(),
+            ErrorCode::ContractViolation
+        );
+        assert_eq!(
+            counted(),
+            before + 1,
+            "a disconnect peer ID that does not decode"
+        );
+
+        let before = counted();
+        let status = server
+            .disconnect_peer(Request::new(pb::DisconnectPeerRequest {
+                peer: Some(named(&PeerId::random())),
+                reason: 0,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&status).code(),
+            ErrorCode::ContractViolation
+        );
+        assert_eq!(counted(), before + 1, "disconnect reason 0");
+
+        let before = counted();
+        let status = server
+            .confirm_data_columns(Request::new(pb::ConfirmDataColumnsRequest {
+                peer: Some(common::PeerId {
+                    id: "not-a-peer-id".into(),
+                }),
+                ids: vec![],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            ContractError::from_status(&status).code(),
+            ErrorCode::ContractViolation
+        );
+        assert_eq!(
+            counted(),
+            before + 1,
+            "a ConfirmDataColumns peer ID that does not decode"
+        );
     }
 }
