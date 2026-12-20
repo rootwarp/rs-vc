@@ -25,7 +25,7 @@ usage: cl-node units --out <dir> [--network <name>] [--supernode] [--bin-dir <di
 
   units   write the eight services' systemd units and ethswarm.target into <dir>
           --network   names the network in Description= (default mainnet)
-          --supernode cl-p2p's supernode memory profile (MemoryHigh=1G, MemoryMax=1536M)
+          --supernode cl-p2p's supernode memory profile (MemoryHigh=1280M, MemoryMax=1536M)
           --bin-dir   where ExecStart= finds cl-<svc> (default /usr/local/bin)
   launch  run the eight services as children, in start order, each ready before the next
           (containers; crates/bn/cl-node/README.md)

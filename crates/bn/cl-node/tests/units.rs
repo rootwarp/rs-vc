@@ -276,7 +276,7 @@ fn memory_findings(units: &Units, supernode: bool) -> Vec<String> {
         let swap = values(text, "Service", "MemorySwapMax");
         let (want_high, want_swap): (&[&str], &[&str]) = match svc {
             "chain" => (&["2G"], &["0"]),
-            "p2p" if supernode => (&["1G"], &[]),
+            "p2p" if supernode => (&["1280M"], &[]),
             _ => (&[], &[]),
         };
         if high != want_high {
@@ -698,6 +698,11 @@ fn memory_max_matches_arch_section_9() {
         "supernode as default",
         memory_findings(&supernode_units(), false),
     );
+    // A load that the default profile takes does not throttle a supernode.
+    let supernode = supernode_units();
+    let soft = one(service_unit(&supernode, "p2p"), "Service", "MemoryHigh").unwrap();
+    let hard = one(service_unit(&units, "p2p"), "Service", "MemoryMax").unwrap();
+    assert!(mib(&soft) > mib(&hard), "{soft} and {hard}");
     for (svc, line) in [
         ("chain", "MemoryMax=3G"),
         ("chain", "MemoryHigh=2G"),

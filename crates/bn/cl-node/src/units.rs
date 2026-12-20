@@ -210,14 +210,15 @@ impl Service {
     }
 
     /// ARCH §9: `(MemoryHigh, MemoryMax, MemorySwapMax=0)`. Only cl-chain gets a soft limit
-    /// and no swap; the supernode profile (off by default) raises cl-p2p for its columns. None
-    /// for the validator client: ARCH sets no limit, and the OOM killer's SIGKILL would lose a
-    /// doppelganger detection that is not on disk yet.
+    /// and no swap; the supernode profile (off by default) raises cl-p2p for its columns, and
+    /// its soft limit stays above the `MemoryMax` of the default profile. None for the validator
+    /// client: ARCH sets no limit, and the OOM killer's SIGKILL would lose a doppelganger
+    /// detection that is not on disk yet.
     const fn memory(self, supernode: bool) -> Option<(Option<&'static str>, &'static str, bool)> {
         Some(match self {
             RvcSigner | Rvc => return None,
             Chain => (Some("2G"), "3G", true),
-            P2p if supernode => (Some("1G"), "1536M", false),
+            P2p if supernode => (Some("1280M"), "1536M", false),
             P2p => (None, "1152M", false),
             Verify | Store => (None, "512M", false),
             Engine => (None, "256M", false),
