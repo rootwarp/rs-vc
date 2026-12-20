@@ -601,7 +601,7 @@ use fork_choice::{
 };
 use gossip_validation::{
     validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, FinalizedWalks,
-    IgnoreReason, Seen, SeenKey, Verdict,
+    IgnoreReason, RejectReason, Seen, SeenKey, Verdict,
 };
 use network_config::ChainConfig;
 use prometheus_client::registry::Registry;
@@ -617,6 +617,8 @@ use std::num::NonZeroU64;
 use std::pin::pin;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::thread::JoinHandle;
@@ -1509,6 +1511,61 @@ enum Event<E: Preset> {
     Item(Item<E>),
     /// Checked blocks below the anchor, to store.
     Backfill(BackfillItem),
+    /// The states of a rebuild that ran off the core.
+    Rebuilt(Rebuilt<E>),
+}
+
+/// The states of one rebuild, or why it failed.
+struct Rebuilt<E: Preset> {
+    root: Root,
+    states: Result<Vec<(Root, BeaconState<E>)>, String>,
+}
+
+/// Rebuilds of a missing state that run off the core at once.
+const MAX_STATE_REBUILDS: usize = 1;
+/// Roots that wait for that rebuild.
+const MAX_PENDING_REBUILDS: usize = 4;
+
+/// A test closes this gate so the first gossip answer is IGNORE while the rebuild waits.
+#[cfg(test)]
+struct RebuildGate {
+    go: Mutex<bool>,
+    ready: Condvar,
+}
+
+#[cfg(test)]
+impl RebuildGate {
+    fn open() -> Self {
+        Self {
+            go: Mutex::new(true),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut go = self.go.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*go {
+            go = self.ready.wait(go).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn set(&self, go: bool) {
+        *self.go.lock().unwrap_or_else(PoisonError::into_inner) = go;
+        if go {
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// Opens the rebuild gate when the test ends.
+#[cfg(test)]
+pub(crate) struct RebuildHold(Arc<RebuildGate>);
+
+#[cfg(test)]
+impl Drop for RebuildHold {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
 }
 
 /// A newPayload call that is out, off the core thread (see [Envelope import](#envelope-import)).
@@ -1686,6 +1743,25 @@ pub struct ChainCore<E: Preset> {
     tick_stuck_at: Option<u64>,
     /// Fork-choice restore at startup. [`Self::register_restore_metrics`] exports this copy.
     restore_stats: RestoreStats,
+    /// Blocks whose state rebuild failed. A later use does not walk them again.
+    rebuild_failed: HashSet<Root>,
+    /// Roots whose state a rebuild is computing off the core.
+    rebuild_inflight: HashSet<Root>,
+    /// Roots that wait for a free rebuild.
+    rebuild_pending: VecDeque<Root>,
+    /// Where a finished rebuild sends its states.
+    rebuild_tx: mpsc::Sender<Rebuilt<E>>,
+    /// Where the core takes a finished rebuild.
+    rebuild_rx: mpsc::Receiver<Rebuilt<E>>,
+    /// Holds a rebuild until a test releases it. Open in production.
+    #[cfg(test)]
+    rebuild_gate: Arc<RebuildGate>,
+    /// Told when a rebuild finishes, for a test that does not run the core loop.
+    #[cfg(test)]
+    rebuild_watch: Option<std::sync::mpsc::Sender<()>>,
+    /// Rebuilds started. A failed root must not start another.
+    #[cfg(test)]
+    rebuild_started: u64,
     hooks: Hooks,
     /// Queue depth, deadline drops and import latency. The spawn path takes them from the queue.
     gossip_metrics: GossipMetrics,
@@ -1726,6 +1802,7 @@ impl<E: Preset> ChainCore<E> {
             statuses.prune_finalized(&bid.parent_block_hash);
         }
         let (landed, landing) = mpsc::channel(MAX_NEW_PAYLOAD_CALLS);
+        let (rebuild_tx, rebuild_rx) = mpsc::channel(MAX_STATE_REBUILDS);
         Ok(Self {
             config,
             genesis_time: state.genesis_time,
@@ -1780,6 +1857,17 @@ impl<E: Preset> ChainCore<E> {
             tick_limit: 0,
             tick_stuck_at: None,
             restore_stats: RestoreStats::default(),
+            rebuild_failed: HashSet::new(),
+            rebuild_inflight: HashSet::new(),
+            rebuild_pending: VecDeque::new(),
+            rebuild_tx,
+            rebuild_rx,
+            #[cfg(test)]
+            rebuild_gate: Arc::new(RebuildGate::open()),
+            #[cfg(test)]
+            rebuild_watch: None,
+            #[cfg(test)]
+            rebuild_started: 0,
             hooks: Hooks::default(),
             gossip_metrics: GossipMetrics::default(),
         })
@@ -1942,6 +2030,8 @@ impl<E: Preset> ChainCore<E> {
         if self.restore_stats.replayed_to_slot.is_none() {
             self.restore_stats.replayed_to_slot = caught.replayed_to;
         }
+        self.restore_stats.rebuilt_states = caught.rebuilt_states;
+        self.restore_stats.rebuilt_transitions = caught.rebuilt_transitions;
         self.bind_store(&caught.payloads)
             .map_err(crate::import::store::StoreError::Restore)
     }
@@ -2012,6 +2102,309 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn restore_stats(&self) -> RestoreStats {
         self.restore_stats
+    }
+
+    /// Rebuilds the post-state of `root` when the store holds the block and has no state.
+    /// A core without a disk, or a rebuild that fails, leaves the store as it is.
+    fn ensure_block_state(&mut self, root: Root) {
+        if self.store.block_state(root).is_some()
+            || self.store.block(root).is_none()
+            || self.rebuild_failed.contains(&root)
+        {
+            return;
+        }
+        let Some(imports) = self.imports.as_mut() else {
+            return;
+        };
+        let Some((env, files, schedule)) = imports.disk_mut() else {
+            return;
+        };
+        if let Err(why) = fc_restore::rebuild_missing_state::<E>(
+            env,
+            files,
+            schedule,
+            &self.config,
+            &mut self.store,
+            root,
+        ) {
+            self.rebuild_failed.insert(root);
+            tracing::debug!(%root, %why, "the state of a block was not rebuilt");
+        }
+    }
+
+    /// The blocks whose post-state a gossip check of `work` reads.
+    fn gossip_states(work: &GossipWork<E>) -> Vec<Root> {
+        match work {
+            GossipWork::Check(block) => vec![block.message.parent_root],
+            GossipWork::Operation(operation) => operation.named_states(),
+            GossipWork::Envelope { envelope, .. } | GossipWork::Admit { envelope, .. } => {
+                vec![envelope.message.beacon_block_root]
+            }
+            GossipWork::Commit(_, _) | GossipWork::Column { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether `answer` failed because a block that `work` names has no state.
+    fn gossip_needs_state(&self, work: &GossipWork<E>, answer: &GossipAnswer) -> bool {
+        let missing = Self::gossip_states(work)
+            .into_iter()
+            .any(|root| self.store.block(root).is_some() && self.store.block_state(root).is_none());
+        missing
+            && matches!(
+                answer,
+                Ok(Verdict::Reject(
+                    RejectReason::ParentNotValid(_) | RejectReason::BlockNotValid(_)
+                ) | Verdict::Ignore(IgnoreReason::NoTargetState { .. }))
+            )
+    }
+
+    /// Rebuilds each missing state that a gossip check of `work` reads.
+    #[cfg(test)]
+    fn ensure_gossip_states(&mut self, work: &GossipWork<E>) {
+        for root in Self::gossip_states(work) {
+            self.ensure_block_state(root);
+        }
+    }
+
+    /// Queues a rebuild of each missing state that `work` names. The core does not wait for it.
+    fn queue_gossip_rebuild(&mut self, work: &GossipWork<E>, runtime: &Handle) {
+        for root in Self::gossip_states(work) {
+            self.ask_rebuild(root, runtime);
+        }
+    }
+
+    /// Starts a rebuild of `root`, or holds it until one finishes. A failed root is not tried again.
+    fn ask_rebuild(&mut self, root: Root, runtime: &Handle) {
+        if self.store.block_state(root).is_some()
+            || self.store.block(root).is_none()
+            || self.rebuild_failed.contains(&root)
+            || self.rebuild_inflight.contains(&root)
+            || self.rebuild_pending.contains(&root)
+        {
+            return;
+        }
+        if self.rebuild_inflight.len() >= MAX_STATE_REBUILDS {
+            if self.rebuild_pending.len() < MAX_PENDING_REBUILDS {
+                self.rebuild_pending.push_back(root);
+            }
+            return;
+        }
+        self.spawn_rebuild(root, runtime);
+    }
+
+    /// Computes the states of the walk to `root` off the core. The core installs them later.
+    fn spawn_rebuild(&mut self, root: Root, runtime: &Handle) {
+        let Some((env, reads, schedule)) = self.imports.as_ref().and_then(ImportStore::disk_reads)
+        else {
+            return;
+        };
+        let config = self.config.clone();
+        let tx = self.rebuild_tx.clone();
+        #[cfg(test)]
+        let gate = Arc::clone(&self.rebuild_gate);
+        #[cfg(test)]
+        let watch = self.rebuild_watch.clone();
+        self.rebuild_inflight.insert(root);
+        #[cfg(test)]
+        {
+            self.rebuild_started = self.rebuild_started.saturating_add(1);
+        }
+        runtime.spawn_blocking(move || {
+            #[cfg(test)]
+            gate.wait();
+            let states = fc_restore::rebuild_walk::<E>(&env, &reads, &schedule, &config, root);
+            let _ = tx.blocking_send(Rebuilt { root, states });
+            #[cfg(test)]
+            if let Some(watch) = watch {
+                let _ = watch.send(());
+            }
+        });
+    }
+
+    /// Installs the states of a finished rebuild, then starts the next one that waits.
+    fn install_rebuilt(&mut self, done: Rebuilt<E>, runtime: &Handle) {
+        self.rebuild_inflight.remove(&done.root);
+        match done.states {
+            Ok(states) => {
+                for (root, state) in states {
+                    if self.store.block(root).is_some() && self.store.block_state(root).is_none() {
+                        let _ =
+                            fork_choice::persist::install_block_state(&mut self.store, root, state);
+                    }
+                }
+            }
+            Err(why) => {
+                self.rebuild_failed.insert(done.root);
+                tracing::debug!(root = %done.root, %why, "the state of a block was not rebuilt");
+            }
+        }
+        self.start_pending_rebuild(runtime);
+    }
+
+    /// Starts the next rebuild that waited, if one is free.
+    fn start_pending_rebuild(&mut self, runtime: &Handle) {
+        while self.rebuild_inflight.len() < MAX_STATE_REBUILDS {
+            let Some(root) = self.rebuild_pending.pop_front() else {
+                return;
+            };
+            if self.store.block_state(root).is_some() || self.rebuild_failed.contains(&root) {
+                continue;
+            }
+            self.spawn_rebuild(root, runtime);
+        }
+    }
+
+    /// [`Self::ensure_block_state`], for a test of a restart.
+    #[cfg(test)]
+    pub(crate) fn ensure_block_state_for_test(&mut self, root: Root) -> Result<(), String> {
+        self.ensure_block_state(root);
+        self.store
+            .block_state(root)
+            .map(|_| ())
+            .ok_or_else(|| format!("block {root} has no state"))
+    }
+
+    /// [`Self::serve_gossip`] of `operation`, for a test of a restart.
+    #[cfg(test)]
+    pub(crate) fn serve_operation_for_test(
+        &mut self,
+        operation: Operation<E>,
+        runtime: &Handle,
+    ) -> GossipAnswer {
+        let (reply, mut answer) = oneshot::channel();
+        let item = GossipItem {
+            work: GossipWork::Operation(operation),
+            deadline: Instant::now() + Duration::from_secs(5),
+            enqueued: Instant::now(),
+            reply,
+            place: None,
+        };
+        self.serve_gossip(item, runtime);
+        answer.try_recv().expect("the gossip answer is missing")
+    }
+
+    /// Holds each rebuild until the returned guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_rebuilds_for_test(&self) -> RebuildHold {
+        self.rebuild_gate.set(false);
+        RebuildHold(Arc::clone(&self.rebuild_gate))
+    }
+
+    /// Lets a held rebuild run.
+    #[cfg(test)]
+    pub(crate) fn open_rebuilds_for_test(&self) {
+        self.rebuild_gate.set(true);
+    }
+
+    /// Told when a rebuild finishes.
+    #[cfg(test)]
+    pub(crate) fn watch_rebuilds_for_test(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rebuild_watch = Some(tx);
+        rx
+    }
+
+    /// Installs each rebuild that finished.
+    #[cfg(test)]
+    pub(crate) fn install_rebuilds_for_test(&mut self, runtime: &Handle) {
+        while let Ok(done) = self.rebuild_rx.try_recv() {
+            self.install_rebuilt(done, runtime);
+        }
+    }
+
+    /// Rebuilds that started.
+    #[cfg(test)]
+    pub(crate) fn rebuilds_started_for_test(&self) -> u64 {
+        self.rebuild_started
+    }
+
+    /// `true` if a failed rebuild of `root` is remembered.
+    #[cfg(test)]
+    pub(crate) fn rebuild_failed_for_test(&self, root: Root) -> bool {
+        self.rebuild_failed.contains(&root)
+    }
+
+    /// The gossip check of `operation`, as [`Self::serve_gossip`] runs it.
+    #[cfg(test)]
+    pub(crate) fn check_operation_for_test(
+        &mut self,
+        operation: Operation<E>,
+        runtime: &Handle,
+    ) -> GossipAnswer {
+        let now_ms = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
+        let check = |core: &mut Self| {
+            let (seen, config) = (&core.seen, &core.config);
+            let view = HeadView {
+                store: &core.store,
+                head: core.head.block_root,
+                statuses: &core.statuses,
+                committees: RefCell::new(&mut core.committees),
+                walks: RefCell::new(&mut core.walks),
+                runtime,
+            };
+            operation.check(seen, &view, now_ms, config)
+        };
+        let answer = check(self);
+        let work = GossipWork::Operation(operation);
+        if self.gossip_needs_state(&work, &answer) {
+            self.ensure_gossip_states(&work);
+            let GossipWork::Operation(operation) = work else {
+                return answer;
+            };
+            let check = |core: &mut Self| {
+                let (seen, config) = (&core.seen, &core.config);
+                let view = HeadView {
+                    store: &core.store,
+                    head: core.head.block_root,
+                    statuses: &core.statuses,
+                    committees: RefCell::new(&mut core.committees),
+                    walks: RefCell::new(&mut core.walks),
+                    runtime,
+                };
+                operation.check(seen, &view, now_ms, config)
+            };
+            check(self)
+        } else {
+            answer
+        }
+    }
+
+    /// The gossip check of `envelope`, as [`Self::serve_gossip`] runs it.
+    #[cfg(test)]
+    pub(crate) fn check_envelope_for_test(
+        &mut self,
+        envelope: &SignedExecutionPayloadEnvelope<E>,
+    ) -> GossipAnswer {
+        let wire = Mutex::new(Vec::new());
+        let answer = self.check_envelope(envelope, &wire);
+        let root = envelope.message.beacon_block_root;
+        let missing = self.store.block(root).is_some() && self.store.block_state(root).is_none();
+        if missing && matches!(answer, Ok(Verdict::Reject(RejectReason::BlockNotValid(_)))) {
+            self.ensure_block_state(root);
+            self.check_envelope(envelope, &wire)
+        } else {
+            answer
+        }
+    }
+
+    /// Keeps the committees of `epoch` of `state`, so a gossip check of a vote can run.
+    #[cfg(test)]
+    pub(crate) fn keep_committees_for_test(&mut self, state: &BeaconState<E>, epoch: Epoch) {
+        self.committees
+            .get(state, epoch, For::Message, |shuffle| shuffle());
+    }
+
+    /// Rebuilds the target state of each vote whose slot is over.
+    fn ensure_vote_targets(&mut self) {
+        let roots: Vec<Root> = self
+            .votes
+            .due_targets(&self.store)
+            .into_iter()
+            .map(|target| target.root)
+            .collect();
+        for root in roots {
+            self.ensure_block_state(root);
+        }
     }
 
     /// Registers [`Self::restore_stats`] in `registry`.
@@ -2441,6 +2834,7 @@ impl<E: Preset> ChainCore<E> {
             // The block of a paused import goes before the update, as each block that waits.
             let confirm = self.is_confirm_due(None) && self.paused.is_none();
             let landing = &mut self.landing;
+            let rebuilds = &mut self.rebuild_rx;
             let mut waits = Waits {
                 paused: self.paused.as_mut(),
                 retry: &mut self.retry,
@@ -2451,7 +2845,9 @@ impl<E: Preset> ChainCore<E> {
                 statuses: &mut self.statuses_watch,
             };
             let reads = open && !drained;
-            let next = next_event(landing, &mut waits, &mut queue, reads, slot_start, behind);
+            let next = next_event(
+                landing, rebuilds, &mut waits, &mut queue, reads, slot_start, behind,
+            );
             let Some(event) = runtime.block_on(next) else {
                 if !open {
                     // No verdict can come: the core holds a sender of them.
@@ -2482,6 +2878,7 @@ impl<E: Preset> ChainCore<E> {
                         self.wake_park(Wake::Call);
                     }
                 }
+                Event::Rebuilt(done) => self.install_rebuilt(done, runtime),
                 Event::SlotStart => {
                     // Before the tick: a slot that starts during it gets a tick of its own.
                     slot_start = self.next_slot_start(runtime);
@@ -2759,6 +3156,7 @@ impl<E: Preset> ChainCore<E> {
     fn shuffle_ahead(&mut self, runtime: &Handle) {
         // Late votes, and those whose shuffle ended, do not wait for the next slot start: so they
         // leave before the next shuffle below can push out their committees.
+        self.ensure_vote_targets();
         if self.halted().is_none() && self.votes.is_ready(&self.store, &self.committees) {
             self.votes.apply(&mut self.store, &self.committees);
         }
@@ -2820,50 +3218,72 @@ impl<E: Preset> ChainCore<E> {
             Err(why)
         } else {
             let now_ms = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
-            let (seen, config) = (&self.seen, &self.config);
-            let view = HeadView {
-                store: &self.store,
-                head: self.head.block_root,
-                statuses: &self.statuses,
-                committees: RefCell::new(&mut self.committees),
-                walks: RefCell::new(&mut self.walks),
-                runtime,
-            };
-            match work {
-                GossipWork::Check(block) => {
-                    let blobs =
-                        |epoch: Epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
-                    Ok(validate_beacon_block_gossip(
-                        seen, &view, &block, now_ms, &blobs,
-                    ))
+            let check = |core: &mut Self, work: &GossipWork<E>| {
+                if let GossipWork::Envelope { envelope, wire } = work {
+                    return core.check_envelope(envelope, wire);
                 }
-                GossipWork::Operation(operation) => operation.check(seen, &view, now_ms, config),
-                GossipWork::Commit(seen_key, effect) => {
-                    let verdict = self.seen.resolve(seen_key, Ok(true));
-                    match verdict {
-                        Verdict::Accept => accepted = effect,
-                        Verdict::Ignore(IgnoreReason::ParentPayloadNotVerified(parent)) => {
-                            needs = Some(parent);
-                        }
-                        _ => {}
+                let (seen, config) = (&core.seen, &core.config);
+                let view = HeadView {
+                    store: &core.store,
+                    head: core.head.block_root,
+                    statuses: &core.statuses,
+                    committees: RefCell::new(&mut core.committees),
+                    walks: RefCell::new(&mut core.walks),
+                    runtime,
+                };
+                match work {
+                    GossipWork::Check(block) => {
+                        let blobs =
+                            |epoch: Epoch| config.get_blob_parameters(epoch).max_blobs_per_block;
+                        Ok(validate_beacon_block_gossip(
+                            seen, &view, block, now_ms, &blobs,
+                        ))
+                    }
+                    GossipWork::Operation(operation) => {
+                        operation.check(seen, &view, now_ms, config)
+                    }
+                    GossipWork::Column {
+                        sidecar,
+                        subnet_id,
+                        commitments,
+                    } => Ok(check_column(
+                        seen,
+                        &view,
+                        sidecar,
+                        (now_ms, *subnet_id),
+                        commitments,
+                    )),
+                    GossipWork::Envelope { .. }
+                    | GossipWork::Commit(_, _)
+                    | GossipWork::Admit { .. } => {
+                        Err("the gossip check of this item is not a read of the store")
+                    }
+                }
+            };
+            match &work {
+                GossipWork::Commit(seen_key, _) => {
+                    let verdict = self.seen.resolve(seen_key.clone(), Ok(true));
+                    if let Verdict::Ignore(IgnoreReason::ParentPayloadNotVerified(parent)) = verdict
+                    {
+                        needs = Some(parent);
                     }
                     Ok(verdict)
                 }
-                GossipWork::Envelope { envelope, wire } => self.check_envelope(&envelope, &wire),
-                GossipWork::Column {
-                    sidecar,
-                    subnet_id,
-                    commitments,
-                } => Ok(check_column(
-                    seen,
-                    &view,
-                    &sidecar,
-                    (now_ms, subnet_id),
-                    &commitments,
-                )),
-                GossipWork::Admit { seen_key, envelope } => self.admit_envelope(seen_key, envelope),
+                GossipWork::Admit { seen_key, envelope } => {
+                    self.admit_envelope(seen_key.clone(), Arc::clone(envelope))
+                }
+                _ => {
+                    let answer = check(self, &work);
+                    if self.gossip_needs_state(&work, &answer) {
+                        self.queue_gossip_rebuild(&work, runtime);
+                    }
+                    answer
+                }
             }
         };
+        if let (GossipWork::Commit(_, effect), Ok(Verdict::Accept)) = (work, &answer) {
+            accepted = effect;
+        }
         // The answer first: it has a deadline.
         let _ = reply.send(missing_state_ignores(answer));
         if let Some(parent) = needs {
@@ -3250,9 +3670,9 @@ impl<E: Preset> ChainCore<E> {
                 Outcome::Ignored(format!("the EL found payload {hash} of the parent INVALID"))
             });
         }
-        let Some(gate) = self.gate.as_deref() else {
+        if self.gate.is_none() {
             return Outcome::Ignored("no payload gate is set".into());
-        };
+        }
         if self.imports.is_none() {
             return Outcome::Ignored(NO_IMPORT_STORE.into());
         }
@@ -3275,6 +3695,10 @@ impl<E: Preset> ChainCore<E> {
             return refused.clone();
         }
         let parent = block.message.parent_root;
+        self.ensure_block_state(parent);
+        let Some(gate) = self.gate.as_deref() else {
+            return Outcome::Ignored("no payload gate is set".into());
+        };
         // A peek: the parent becomes the most recently used only if its child commits, so a
         // failed import does not change the order of use. A parent that the LRU dropped, such
         // as a head, gets its pre-state from the fork choice store.
@@ -3819,6 +4243,9 @@ impl<E: Preset> ChainCore<E> {
                 return Err("no newPayload engine is set");
             }
             let committed = self.committed.contains(&root);
+            if committed {
+                self.ensure_block_state(root);
+            }
             if !committed || pre_state(&self.snapshots, &self.store, &root).is_none() {
                 return Err("the block of the envelope is not committed");
             }
@@ -3959,6 +4386,9 @@ impl<E: Preset> ChainCore<E> {
             ))));
         }
         let committed = self.committed.contains(&root);
+        if committed {
+            self.ensure_block_state(root);
+        }
         let state = pre_state(&self.snapshots, &self.store, &root).filter(|_| committed);
         let Some(state) = state else {
             if !committed {
@@ -4203,6 +4633,7 @@ impl<E: Preset> ChainCore<E> {
             store_target_checkpoint_state(store, &CopyPost { post }, &justified)
                 .map_err(|err| err.to_string())
         };
+        self.ensure_block_state(block.message.parent_root);
         fork_choice::on_tick(&mut self.store, now).map_err(|err| err.to_string())?;
         keep_justified(&mut self.store)?;
         on_block(&mut self.store, &CopyPost { post }, block).map_err(|err| err.to_string())?;
@@ -4446,6 +4877,7 @@ impl<E: Preset> ChainCore<E> {
         verdict: &dyn Fn(Vec<BlsSet>) -> BlsOutcome,
     ) -> Result<(), String> {
         self.tick()?;
+        self.ensure_block_state(self.store.justified_checkpoint().root);
         let provider = Provider {
             post: Some(post),
             config: &self.config,
@@ -4529,6 +4961,7 @@ impl<E: Preset> ChainCore<E> {
             return false;
         }
         if *self.store.justified_checkpoint() != justified {
+            self.ensure_block_state(self.store.justified_checkpoint().root);
             // The epoch boundaries of `process_slots` need a verdict only for a deposit of a key
             // that is not in the registry. The import of a later block fetched it. If it is
             // missing, `get_head` fails, the head stays, and the next block import tries again.
@@ -4542,6 +4975,7 @@ impl<E: Preset> ChainCore<E> {
             };
             keep_justified_state(&mut self.store, &provider);
         }
+        self.ensure_vote_targets();
         self.votes.apply(&mut self.store, &self.committees);
         // It reads only the finalized checkpoint, so it does not wait for a head.
         self.note_finality();
@@ -4608,12 +5042,17 @@ impl<E: Preset> ChainCore<E> {
     /// write has a thread of its own, and a call here sees its end: each slot start gives one.
     fn advance_base(&mut self) -> Result<(), String> {
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
-        let Some(imports) = &mut self.imports else {
+        let Some(root) = self
+            .imports
+            .as_mut()
+            .map(|imports| imports.poll_base(now))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten()
+        else {
             return Ok(());
         };
-        let Some(root) = imports.poll_base(now).map_err(|e| e.to_string())? else {
-            return Ok(());
-        };
+        self.ensure_block_state(root);
         let (Some(block), Some(state)) = (self.store.block(root), self.store.block_state(root))
         else {
             return Err(format!("fork choice has no state of block {root}"));
@@ -4622,6 +5061,9 @@ impl<E: Preset> ChainCore<E> {
             let bytes = state.ssz_bytes_len() as u64;
             floor.before_write(bytes).map_err(|e| e.to_string())?;
         }
+        let Some(imports) = self.imports.as_mut() else {
+            return Ok(());
+        };
         // `on_block` keeps the state under the block whose `state_root` it has.
         imports
             .start_base(root, block.slot, state.clone(), |at| {
@@ -5432,6 +5874,7 @@ struct Waits<'a, E: Preset> {
 /// `None` once the queues are closed and empty and nothing is waiting.
 async fn next_event<'a, E: Preset>(
     landing: &mut mpsc::Receiver<Landed>,
+    rebuilds: &mut mpsc::Receiver<Rebuilt<E>>,
     waits: &mut Waits<'a, E>,
     queue: &mut CoreQueue<E>,
     open: bool,
@@ -5449,6 +5892,7 @@ async fn next_event<'a, E: Preset>(
     tokio::select! {
         biased;
         Some(landed) = landing.recv() => Some(Event::Landed(landed)),
+        Some(done) = rebuilds.recv() => Some(Event::Rebuilt(done)),
         () = passed => Some(Event::SlotStart),
         Some(answer) = resumed(&mut waits.paused) => Some(Event::Resume(answer)),
         // Polled, and so popped, only if no verdict landed.

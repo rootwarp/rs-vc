@@ -180,6 +180,27 @@ impl<E: Preset> Operation<E> {
         }
     }
 
+    /// The blocks whose post-state a check of this message reads.
+    /// An attester slashing reads the head state, so it names no block.
+    pub(super) fn named_states(&self) -> Vec<Root> {
+        match self {
+            Self::Aggregate(signed) => {
+                let data = &signed.message.aggregate.data;
+                vec![data.beacon_block_root, data.target.root]
+            }
+            Self::Attestation { attestation, .. } => {
+                vec![
+                    attestation.data.beacon_block_root,
+                    attestation.data.target.root,
+                ]
+            }
+            Self::PayloadAttestation(message) => vec![message.data.beacon_block_root],
+            Self::VoluntaryExit(_) | Self::ProposerSlashing(_) | Self::AttesterSlashing(_) => {
+                Vec::new()
+            }
+        }
+    }
+
     /// What the message does once it is ACCEPT, where cl-verify found each of `sets` VALID.
     pub(crate) fn effect(self, sets: Vec<SignatureSet>) -> Option<Effect<E>> {
         match self {

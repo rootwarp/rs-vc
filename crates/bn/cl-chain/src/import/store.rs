@@ -216,6 +216,18 @@ impl ImportStore {
         Some((&disk.env, &mut disk.files, &disk.schedule))
     }
 
+    /// The env, a reader of the durable files, and the fork schedule, for a rebuild off the core.
+    pub(crate) fn disk_reads(
+        &self,
+    ) -> Option<(
+        Arc<WriterEnv>,
+        crate::persist::durable::FileReads,
+        ForkSchedule,
+    )> {
+        let disk = self.disk.as_ref()?;
+        Some((Arc::clone(&disk.env), disk.files.reads(), disk.schedule))
+    }
+
     /// Counts the envelope writes in `metrics`.
     pub(crate) fn set_envelope_metrics(&mut self, metrics: envelopes::EnvelopeMetrics) {
         if let Some(disk) = &mut self.disk {

@@ -270,6 +270,11 @@ impl<E: Preset> Votes<E> {
         })
     }
 
+    /// The target of each vote whose slot is over.
+    pub(super) fn due_targets(&self, store: &Store<E>) -> Vec<Checkpoint> {
+        self.due(store).map(|(target, _)| target).collect()
+    }
+
     /// Whether [`Self::apply`] can end the wait of a vote.
     pub(super) fn is_ready(&self, store: &Store<E>, committees: &Committees) -> bool {
         self.due(store).any(|(target, state)| {

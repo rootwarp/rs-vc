@@ -562,7 +562,14 @@ impl FileSet {
 
     /// The base CURRENT names, or `None` before the first anchor.
     pub(crate) fn current_base(&self) -> Result<Option<Base>> {
-        self.current()?.map(|name| self.read_base(name)).transpose()
+        current_base_in(self.durable())
+    }
+
+    /// A reader of the same files. It opens no second writer.
+    pub(crate) fn reads(&self) -> FileReads {
+        FileReads {
+            dir: Arc::clone(&self.dir),
+        }
     }
 
     /// The root of the base CURRENT names and the operator anchor that it carries, without the block
@@ -581,14 +588,7 @@ impl FileSet {
 
     /// The SSZ of the state in `anchor-<root>/`, which is kept beside a finalized base.
     pub(crate) fn anchor_state(&self, root: [u8; 32]) -> Result<Option<Vec<u8>>> {
-        let name = BaseName {
-            kind: BaseKind::Anchor,
-            root,
-        };
-        match optional(self.durable().dir(name.to_string()))? {
-            Some(dir) => read_optional(&dir, STATE),
-            None => Ok(None),
-        }
+        anchor_state_in(self.durable(), root)
     }
 
     /// `import.log` in append order. A torn tail is cut, as on open.
@@ -598,25 +598,7 @@ impl FileSet {
 
     /// The base CURRENT names, `None` without a CURRENT.
     fn current(&self) -> Result<Option<BaseName>> {
-        let Some(bytes) = read_small(self.durable(), CURRENT)? else {
-            return Ok(None);
-        };
-        let name = bytes
-            .strip_suffix(b"\n")
-            .and_then(|text| std::str::from_utf8(text).ok())
-            .and_then(BaseName::parse)
-            .ok_or_else(|| Error::BadCurrent {
-                found: bytes.escape_ascii().to_string(),
-            })?;
-        match self.durable().dir(name.to_string()) {
-            Ok(_) => Ok(Some(name)),
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | NOT_FOLLOWED) => {
-                Err(Error::BaseNotDir {
-                    name: name.to_string(),
-                })
-            }
-            Err(e) => Err(e.into()),
-        }
+        current_in(self.durable())
     }
 
     /// The operator anchor that `name` carries, and the base before `name`.
@@ -625,18 +607,7 @@ impl FileSet {
     }
 
     fn read_base(&self, name: BaseName) -> Result<Base> {
-        let dir = self.durable().dir(name.to_string())?;
-        let required = |file| read_optional(&dir, file)?.ok_or_else(|| bad_base(name, file));
-        let (anchor, before) = read_anchor_in(&dir, name)?;
-        Ok(Base {
-            kind: name.kind,
-            root: name.root,
-            anchor,
-            before,
-            block: required(BLOCK)?,
-            state: required(STATE)?,
-            envelope: read_optional(&dir, ENVELOPE)?,
-        })
+        read_base_in(self.durable(), name)
     }
 
     fn load_log(&mut self) -> Result<Vec<ImportRecord>> {
@@ -680,6 +651,81 @@ impl BaseWrite {
         write_base(&self.dir, old, new, anchor, contents, envelope, false)?;
         make_current(&self.dir, new)?;
         clean(&self.dir, &kept(new, anchor))
+    }
+}
+
+/// Reads of `durable/` that another thread can hold while the core keeps the writer.
+#[derive(Clone)]
+pub(crate) struct FileReads {
+    dir: Arc<AtomicDir>,
+}
+
+impl FileReads {
+    /// The base CURRENT names, or `None` before the first anchor.
+    pub(crate) fn current_base(&self) -> Result<Option<Base>> {
+        current_base_in(&self.dir.dir)
+    }
+
+    /// The SSZ of the state in `anchor-<root>/`.
+    pub(crate) fn anchor_state(&self, root: [u8; 32]) -> Result<Option<Vec<u8>>> {
+        anchor_state_in(&self.dir.dir, root)
+    }
+}
+
+/// The base CURRENT names in `dir`, or `None` before the first anchor.
+fn current_base_in(dir: &Dir) -> Result<Option<Base>> {
+    current_in(dir)?
+        .map(|name| read_base_in(dir, name))
+        .transpose()
+}
+
+/// The base CURRENT names, `None` without a CURRENT.
+fn current_in(dir: &Dir) -> Result<Option<BaseName>> {
+    let Some(bytes) = read_small(dir, CURRENT)? else {
+        return Ok(None);
+    };
+    let name = bytes
+        .strip_suffix(b"\n")
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .and_then(BaseName::parse)
+        .ok_or_else(|| Error::BadCurrent {
+            found: bytes.escape_ascii().to_string(),
+        })?;
+    match dir.dir(name.to_string()) {
+        Ok(_) => Ok(Some(name)),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | NOT_FOLLOWED) => {
+            Err(Error::BaseNotDir {
+                name: name.to_string(),
+            })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_base_in(dir: &Dir, name: BaseName) -> Result<Base> {
+    let dir = dir.dir(name.to_string())?;
+    let required = |file| read_optional(&dir, file)?.ok_or_else(|| bad_base(name, file));
+    let (anchor, before) = read_anchor_in(&dir, name)?;
+    Ok(Base {
+        kind: name.kind,
+        root: name.root,
+        anchor,
+        before,
+        block: required(BLOCK)?,
+        state: required(STATE)?,
+        envelope: read_optional(&dir, ENVELOPE)?,
+    })
+}
+
+/// The SSZ of the state in `anchor-<root>/`.
+fn anchor_state_in(dir: &Dir, root: [u8; 32]) -> Result<Option<Vec<u8>>> {
+    let name = BaseName {
+        kind: BaseKind::Anchor,
+        root,
+    };
+    match optional(dir.dir(name.to_string()))? {
+        Some(dir) => read_optional(&dir, STATE),
+        None => Ok(None),
     }
 }
 

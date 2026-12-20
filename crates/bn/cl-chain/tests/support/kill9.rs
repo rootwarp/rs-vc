@@ -299,6 +299,10 @@ pub struct Resumed {
     pub snapshot_slot: u64,
     /// The slot of the last replayed block. `snapshot_slot` if there was none.
     pub replayed_to_slot: u64,
+    /// States that the restore rebuilt because they had no row.
+    pub rebuilt_states: u64,
+    /// Transitions that those rebuilds ran.
+    pub rebuilt_transitions: u64,
 }
 
 impl Resumed {
@@ -403,6 +407,8 @@ pub fn start<E: Preset>(
             snapshot_epoch: stats.snapshot_epoch,
             snapshot_slot,
             replayed_to_slot: stats.replayed_to_slot.unwrap_or(snapshot_slot),
+            rebuilt_states: stats.rebuilt_states,
+            rebuilt_transitions: stats.rebuilt_transitions,
         };
         found(&resumed);
         let (publisher, _) = Publisher::new(ChainEvents::new(E::slots_per_epoch()));
@@ -499,7 +505,8 @@ pub fn child<E: Preset>(config: ChainConfig) {
         let (next, slot, root) = (resumed.next, resumed.slot, hex::encode(resumed.root));
         let (from, to) = (resumed.snapshot_slot, resumed.replayed_to_slot);
         say(&format!(
-            "RESUMED {next} {slot} {root} {base} {epoch} {from} {to}"
+            "RESUMED {next} {slot} {root} {base} {epoch} {from} {to} {} {}",
+            resumed.rebuilt_states, resumed.rebuilt_transitions
         ));
     };
     let (resumed, node) = start::<E>(
@@ -641,7 +648,7 @@ pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Ru
     let resumed = said.iter().find_map(|line| line.strip_prefix("RESUMED "));
     let resumed = resumed.unwrap_or_else(|| panic!("{point:?}: no start: {said:?}"));
     let fields: Vec<_> = resumed.split(' ').collect();
-    let [next, slot, head, base, epoch, from, to] = fields[..] else {
+    let [next, slot, head, base, epoch, from, to, rebuilt, transitions] = fields[..] else {
         panic!("{resumed}");
     };
     let resumed = Resumed {
@@ -652,6 +659,8 @@ pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Ru
         snapshot_epoch: (epoch != "none").then(|| epoch.parse().unwrap()),
         snapshot_slot: from.parse().unwrap(),
         replayed_to_slot: to.parse().unwrap(),
+        rebuilt_states: rebuilt.parse().unwrap(),
+        rebuilt_transitions: transitions.parse().unwrap(),
     };
     let acked = said.iter().filter_map(|line| line.strip_prefix("ACK "));
     let acked = acked.map(|index| index.parse::<usize>().unwrap() + 1).max();
