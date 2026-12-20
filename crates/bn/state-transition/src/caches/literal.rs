@@ -6,7 +6,7 @@
 //! `get_active_validator_indices` and `get_committee_count_per_slot` with the fast code, so it
 //! cannot find a bug in them. Their own tests and the spec vectors test those.
 
-use super::committee::{compute_committee, compute_shuffled_index};
+use super::committee::{compute_committee, compute_shuffled_index, compute_shuffled_permutation};
 use crate::accessors::{
     attester_seed, get_active_validator_indices, get_committee_count_per_slot, get_seed, hash,
 };
@@ -89,6 +89,66 @@ pub(crate) fn ptc<E: Preset>(state: &BeaconState<E>, slot: Slot) -> Vec<Validato
     let seed = hash(&[seed.as_slice(), &slot.to_le_bytes()]);
     let indices: Vec<ValidatorIndex> = (0..get_committee_count_per_slot(state, epoch))
         .flat_map(|index| committee(state, slot, index))
+        .collect();
+    balance_weighted_selection(state, &indices, &seed, E::PtcSize::to_u64(), false)
+}
+
+/// The committees of `epoch`, from one `compute_shuffled_permutation` (P0 L1211-1234).
+///
+/// The permutation gives the same indices as [`committee`], which shuffles each index on its
+/// own. A Hoodi registry makes the per-index shuffle of every committee too slow for a test.
+pub(crate) fn committees_of_epoch<E: Preset>(
+    state: &BeaconState<E>,
+    epoch: Epoch,
+) -> Vec<Vec<ValidatorIndex>> {
+    let indices = get_active_validator_indices(state, epoch);
+    let seed = attester_seed(state, epoch).unwrap();
+    let permutation =
+        compute_shuffled_permutation(indices.len() as u64, seed.as_ref(), E::SHUFFLE_ROUND_COUNT);
+    let shuffled: Vec<ValidatorIndex> = permutation
+        .into_iter()
+        .map(|i| indices[i as usize])
+        .collect();
+    let per_slot = get_committee_count_per_slot(state, epoch);
+    let count = per_slot * E::slots_per_epoch();
+    let len = shuffled.len() as u64;
+    (0..count)
+        .map(|position| {
+            let start = (len * position / count) as usize;
+            let end = (len * (position + 1) / count) as usize;
+            shuffled[start..end].to_vec()
+        })
+        .collect()
+}
+
+/// [`committee`] of one slot and index, from [`committees_of_epoch`].
+pub(crate) fn committee_from_epoch(
+    committees: &[Vec<ValidatorIndex>],
+    slot: Slot,
+    index: CommitteeIndex,
+    slots_per_epoch: u64,
+    per_slot: u64,
+) -> &[ValidatorIndex] {
+    let position = (slot % slots_per_epoch * per_slot + index) as usize;
+    &committees[position]
+}
+
+/// [`ptc`] with the committees of [`committees_of_epoch`].
+pub(crate) fn ptc_from_epoch<E: Preset>(
+    state: &BeaconState<E>,
+    slot: Slot,
+    committees: &[Vec<ValidatorIndex>],
+) -> Vec<ValidatorIndex> {
+    let epoch = E::epoch_at_slot(slot);
+    let per_slot = get_committee_count_per_slot(state, epoch);
+    let seed = get_seed(state, epoch, DOMAIN_PTC_ATTESTER).unwrap();
+    let seed = hash(&[seed.as_slice(), &slot.to_le_bytes()]);
+    let indices: Vec<ValidatorIndex> = (0..per_slot)
+        .flat_map(|index| {
+            committee_from_epoch(committees, slot, index, E::slots_per_epoch(), per_slot)
+                .iter()
+                .copied()
+        })
         .collect();
     balance_weighted_selection(state, &indices, &seed, E::PtcSize::to_u64(), false)
 }

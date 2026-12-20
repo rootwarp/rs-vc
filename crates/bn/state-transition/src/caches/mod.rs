@@ -45,10 +45,12 @@ mod tests {
     use consensus_types::gloas::BeaconState;
     use consensus_types::primitives::{Bytes32, Epoch, Gwei};
     use consensus_types::signing::DOMAIN_BEACON_PROPOSER;
-    use consensus_types::{EthSpec, Minimal};
+    use consensus_types::{EthSpec, Mainnet, Minimal};
     use proptest::prelude::*;
+    use ssz::Decode;
     use ssz_types::typenum::Unsigned;
     use std::collections::BTreeSet;
+    use std::path::PathBuf;
 
     const ETH: Gwei = 1_000_000_000;
 
@@ -250,5 +252,107 @@ mod tests {
             counts.iter().zip(least).all(|(n, least)| *n >= least),
             "{counts:?}"
         );
+    }
+
+    /// The path of one Gloas Hoodi state, from `HOODI_STATE_SSZ`. The file is about 237 MB
+    /// and is not in the repository. Without the variable this test does not run the
+    /// comparison.
+    fn hoodi_state_path() -> Option<PathBuf> {
+        std::env::var_os("HOODI_STATE_SSZ").map(PathBuf::from)
+    }
+
+    /// On one Hoodi state, the committees of the previous, the current and the next epoch,
+    /// the proposer lookahead, and the PTC window equal the spec functions.
+    ///
+    /// The committees come from one shuffled permutation of each epoch. That permutation
+    /// equals the per-index oracle of [`literal::committee`]
+    /// ([`permutation_committees_equal_the_index_oracle`]).
+    #[test]
+    fn differential_hoodi() {
+        let Some(path) = hoodi_state_path() else {
+            eprintln!("HOODI_STATE_SSZ is unset: the Hoodi state comparison does not run");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap_or_else(|err| {
+            panic!("read {}: {err}", path.display());
+        });
+        let mut state = BeaconState::<Mainnet>::from_ssz_bytes(&bytes).expect("a Gloas state");
+        state.apply_updates().expect("milhouse updates");
+        assert!(
+            state.validators.len() >= 1_000_000,
+            "a Hoodi state has about 1.66 million validators, got {}",
+            state.validators.len()
+        );
+        let epoch = get_current_epoch(&state);
+        let mut kept = TransitionCaches::default();
+        let mut want_window = Vec::new();
+        for epoch in epoch.saturating_sub(1)..=epoch + 1 {
+            let cache = kept.committees(&state, epoch).expect("committees");
+            let committees = literal::committees_of_epoch(&state, epoch);
+            let per_slot = get_committee_count_per_slot(&state, epoch);
+            for slot in Mainnet::start_slot_at_epoch(epoch)..Mainnet::start_slot_at_epoch(epoch + 1)
+            {
+                for index in 0..per_slot {
+                    let want = literal::committee_from_epoch(
+                        &committees,
+                        slot,
+                        index,
+                        Mainnet::slots_per_epoch(),
+                        per_slot,
+                    );
+                    assert_eq!(
+                        cache.committee(slot, index),
+                        Ok(want),
+                        "slot {slot} committee {index}"
+                    );
+                }
+                want_window.push(literal::ptc_from_epoch(&state, slot, &committees));
+            }
+        }
+        let spe = Mainnet::slots_per_epoch() as usize;
+        let proposers = [
+            literal::proposers(&state, epoch),
+            literal::proposers(&state, epoch + 1),
+        ]
+        .concat();
+        assert_eq!(state.proposer_lookahead.to_vec(), proposers);
+        assert_eq!(proposers.len(), 2 * spe);
+        let window: Vec<Vec<u64>> = state.ptc_window.iter().map(|ptc| ptc.to_vec()).collect();
+        assert_eq!(window, want_window);
+        for (i, slot) in (Mainnet::start_slot_at_epoch(epoch.saturating_sub(1))
+            ..Mainnet::start_slot_at_epoch(epoch + 2))
+            .enumerate()
+        {
+            let got = get_ptc(&state, slot).expect("a PTC in the window");
+            assert_eq!(got.to_vec(), want_window[i], "PTC of slot {slot}");
+        }
+    }
+
+    /// The permutation committees and the PTC of one minimal epoch equal the per-index oracle.
+    #[test]
+    fn permutation_committees_equal_the_index_oracle() {
+        let balances: Vec<Gwei> = (0..128).map(|i| (17 + i % 40) * ETH).collect();
+        let state = genesis_state::<Minimal>(&balances);
+        let epoch = 0;
+        let committees = literal::committees_of_epoch(&state, epoch);
+        let per_slot = get_committee_count_per_slot(&state, epoch);
+        for slot in slots(epoch) {
+            for index in 0..per_slot {
+                let want = literal::committee(&state, slot, index);
+                let got = literal::committee_from_epoch(
+                    &committees,
+                    slot,
+                    index,
+                    Minimal::slots_per_epoch(),
+                    per_slot,
+                );
+                assert_eq!(got, want, "slot {slot} committee {index}");
+            }
+            assert_eq!(
+                literal::ptc_from_epoch(&state, slot, &committees),
+                literal::ptc(&state, slot),
+                "PTC of slot {slot}"
+            );
+        }
     }
 }
