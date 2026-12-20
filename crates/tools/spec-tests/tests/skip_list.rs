@@ -98,17 +98,20 @@ fn layout_runners_are_skipped_with_reasons() {
     }
 }
 
-/// The pinned tag has no Gloas `sync` vectors. Those of a later tag must fail the run until there
-/// is a runner or an entry for them.
+/// The pinned tag has `sync` vectors for bellatrix to fulu and none for Gloas. The Fulu skip is
+/// permanent. Gloas vectors of a later tag must fail the run: they start the work on a runner.
 #[test]
-fn gloas_sync_cases_are_not_skipped() {
+fn sync_skips_fulu_for_good_and_never_gloas() {
     let skips = committed();
     for preset in ["minimal", "mainnet"] {
         let gloas = consensus("gloas", preset, "sync", "optimistic");
-        assert!(skips.skipped_by(&gloas).is_none(), "{gloas}");
+        assert!(skips.skips_some_case_of(&gloas).is_none(), "{gloas}");
         let fulu = consensus("fulu", preset, "sync", "optimistic");
+        assert_eq!(issue_of(&skips, &fulu), "none", "{fulu}");
         let reason = skips.skipped_by(&fulu).unwrap().reason;
-        assert!(reason.contains("rootwarp/rvc#1835"), "{fulu}: {reason}");
+        for part in ["no Fulu state transition", "never run", "rootwarp/rvc#1835"] {
+            assert!(reason.contains(part), "{fulu}: no {part:?} in {reason}");
+        }
     }
 }
 
