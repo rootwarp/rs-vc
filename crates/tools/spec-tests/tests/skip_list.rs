@@ -932,29 +932,31 @@ expires = "2026-11-30"
     assert!(skipped[0].starts_with("minimal/gossip_execution_payload_envelope"));
 }
 
-/// The plan item in the `issue` of the entry of each Gloas gossip handler that does not run, and the
-/// GitHub issue that its reason names. `none`: rootwarp/rvc#1554 keeps the entry.
+/// The plan item in the `issue` of the entry of each Gloas gossip handler that does not run,
+/// and a phrase that its reason must contain. After [6.20a] each of these entries has
+/// `issue = "none"`: G8 stays skipped until v1.1, v1 does not subscribe
+/// `bls_to_execution_change`, and v1 does not validate the other three topics.
 const GOSSIP_ISSUES: [(&str, &str, &str); 5] = [
     (
         "gossip_bls_to_execution_change",
-        "6.20a",
-        "rootwarp/rvc#1554 ",
+        "none",
+        "v1 does not subscribe",
     ),
     (
         "gossip_partial_data_column_sidecar",
-        "6.20a",
-        "rootwarp/rvc#1554 ",
+        "none",
+        "v1 does not validate",
     ),
-    ("gossip_proposer_preferences", "none", "rootwarp/rvc#1554 "),
+    ("gossip_proposer_preferences", "none", "v1.1"),
     (
         "gossip_sync_committee_contribution_and_proof",
-        "6.20a",
-        "rootwarp/rvc#1554 ",
+        "none",
+        "v1 does not validate",
     ),
     (
         "gossip_sync_committee_message",
-        "6.20a",
-        "rootwarp/rvc#1554 ",
+        "none",
+        "v1 does not validate",
     ),
 ];
 
@@ -1043,8 +1045,17 @@ fn gloas_comptests_run_and_fulu_directories_are_skipped() {
     }
 }
 
+/// No skip entry names the plan item 6.20a. That item closes the gossip coverage: each
+/// remaining Gloas gossip skip is permanent for v1, or waits for v1.1.
+#[test]
+fn skip_toml_has_no_620a_entries() {
+    for e in committed().entries() {
+        assert_ne!(e.issue, "6.20a", "skip.toml still names 6.20a: {e:?}");
+    }
+}
+
 /// Each Gloas gossip handler that does not run is skipped by its own entry, whose reason names
-/// its topic and its issue, and each Fulu gossip handler is skipped as Fulu.
+/// its topic and why v1 does not run it, and each Fulu gossip handler is skipped as Fulu.
 #[test]
 fn gossip_handlers_that_do_not_run_are_skipped_with_reasons() {
     let skips = committed();
