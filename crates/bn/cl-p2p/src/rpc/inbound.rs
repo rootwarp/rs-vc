@@ -83,6 +83,7 @@
 //!   [`super::envelopes_root::EnvelopeRootResponder`]. More than 128 roots is past the request's SSZ
 //!   bound, `1: InvalidRequest` at the codec. Our own request is [`Control::ask_envelopes`].
 //!   Our own range request is [`Control::ask_envelopes_range`].
+//!   Our own column-range request is [`Control::ask_columns_range`].
 //!
 //!   With a [`Responder`] the answer is streamed ([`super::responder`]): the request is checked
 //!   first, as above, before the responder runs or anything is read or booked (a BlocksByRange
@@ -309,6 +310,10 @@ use super::columns::{
     column_chunks, error_answer, lookup_cost, AnswerBudget, ColumnLookup, ColumnReply,
     ColumnSource, Requested,
 };
+use super::columns_range::{
+    accept_columns_range, fits, ColumnsRangeAsk, ColumnsRangeAsked, ColumnsRangeNotAsked,
+    OpenColumnsRange,
+};
 use super::envelopes::{
     behaviour as envelope_behaviour, AnswerEnd, EnvelopeNotAsked, EnvelopePool, EnvelopesAsk,
     EnvelopesAsked, FetchedEnvelopes, OpenEnvelopes,
@@ -346,8 +351,8 @@ use libp2p::swarm::{
 use libp2p::{Multiaddr, PeerId};
 use p2p_wire::rpc::codec::ContextTable;
 use p2p_wire::rpc::messages::{
-    BlocksByRangeV2Request, EnvelopesByRangeV1Request, ErrorMessage, Goodbye, MetaDataV3, Ping,
-    StatusV2,
+    BlocksByRangeV2Request, DataColumnsByRangeV1Request, EnvelopesByRangeV1Request, ErrorMessage,
+    Goodbye, MetaDataV3, Ping, StatusV2,
 };
 use p2p_wire::rpc::protocols::{
     column_request_error, Protocol, Request, Response, ResponseChunk, ResultCode,
@@ -1194,6 +1199,8 @@ pub struct Control<E: EthSpec> {
     /// Our column requests in flight, by the by-root behaviour's request ID. They hold no slot
     /// of [`Self::outbound`] ([`super::by_root`]).
     columns_in_flight: HashMap<OutboundRequestId, OpenColumns<E>>,
+    /// Our column-range requests in flight, by the by-range behaviour's request ID.
+    columns_range_in_flight: HashMap<OutboundRequestId, OpenColumnsRange>,
     /// The bytes that they and their answers hold.
     column_pool: ColumnPool,
     /// Our block-by-root requests in flight, by that behaviour's request ID. Not the
@@ -1387,6 +1394,7 @@ impl<E: EthSpec> Control<E> {
             blocks: HashMap::new(),
             next_ticket: 0,
             columns_in_flight: HashMap::new(),
+            columns_range_in_flight: HashMap::new(),
             column_records: ColumnRecords::default(),
             timer: None,
             pending: VecDeque::new(),
@@ -2359,6 +2367,76 @@ impl<E: EthSpec> Control<E> {
         if let Some((_, reply, _held)) = self.envelopes_in_flight.remove(&id) {
             let _ = reply.send(outcome);
         }
+    }
+
+    /// Asks `ask.peer` for the columns of `[start_slot, start_slot + count)`.
+    ///
+    /// Nothing is sent when the peer cannot serve the range, or when the column pool has no
+    /// room. A missing column is legal.
+    ///
+    /// # Errors
+    ///
+    /// [`ColumnsRangeNotAsked`]: nothing was sent.
+    pub fn ask_columns_range(
+        &mut self,
+        ask: &ColumnsRangeAsk,
+    ) -> Result<ColumnsRangeAsked, ColumnsRangeNotAsked> {
+        if !fits(ask) {
+            return Err(ColumnsRangeNotAsked::Overloaded);
+        }
+        let status = self
+            .peers
+            .get(&ask.peer)
+            .filter(|state| state.status_valid == Some(true) && !state.leaving())
+            .and_then(|state| state.status.as_ref());
+        match status {
+            Some(status) if ask.start_slot >= status.earliest_available_slot => {}
+            _ => return Err(ColumnsRangeNotAsked::NoPeer),
+        }
+        let named = (ask.count as usize).saturating_mul(ask.columns.len());
+        let bytes = self
+            .column_pool
+            .reserve(named)
+            .ok_or(ColumnsRangeNotAsked::Overloaded)?;
+        let columns = ask
+            .columns
+            .clone()
+            .try_into()
+            .map_err(|_| ColumnsRangeNotAsked::Overloaded)?;
+        let request = DataColumnsByRangeV1Request {
+            start_slot: ask.start_slot,
+            count: ask.count,
+            columns,
+        };
+        let protocol = Protocol::DataColumnsByRangeV1;
+        let id = self.inner.of(protocol).send_request(
+            &ask.peer,
+            RpcRequest::Valid(Request::DataColumnsByRange(request.clone())),
+        );
+        let (reply, answer) = oneshot::channel();
+        self.in_flight.insert((protocol, id));
+        self.columns_range_in_flight
+            .insert(id, (reply, request.clone(), bytes.clone()));
+        Ok(ColumnsRangeAsked {
+            peer: ask.peer,
+            request,
+            answer,
+            bytes,
+        })
+    }
+
+    /// Column-range request `id` ended. A chunk that breaks the range drops the whole answer.
+    fn columns_range_done(
+        &mut self,
+        id: OutboundRequestId,
+        outcome: Result<Vec<ReceivedChunk<E>>, OutboundError>,
+    ) {
+        let Some((reply, request, _held)) = self.columns_range_in_flight.remove(&id) else {
+            return;
+        };
+        let outcome =
+            outcome.and_then(|chunks| accept_columns_range(&request, chunks, &self.cfg.contexts));
+        let _ = reply.send(outcome);
     }
 
     /// Asks `ask.peer` for the envelopes of `[start_slot, start_slot + count)`.
@@ -3546,9 +3624,12 @@ impl<E: EthSpec> Control<E> {
             }
             Protocol::DataColumnsByRootV1 => self.columns_done(id, Ok(chunks)),
             Protocol::BlocksByRootV2 => self.blocks_by_root_done(id, Ok(chunks)),
-            // We send no request for columns by range.
             Protocol::DataColumnsByRangeV1 => {
-                tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a column response");
+                if self.columns_range_in_flight.contains_key(&id) {
+                    self.columns_range_done(id, Ok(chunks));
+                } else {
+                    tracing::debug!(%peer, %protocol, chunks = chunks.len(), "a column response");
+                }
             }
             // Our own envelope request has a behaviour of its own.
             Protocol::EnvelopesByRangeV1 | Protocol::EnvelopesByRootV1 => {
@@ -3614,6 +3695,9 @@ impl<E: EthSpec> Control<E> {
             Protocol::MetaDataV3 => self.metadata_done(peer, None),
             Protocol::DataColumnsByRootV1 => {
                 return self.columns_done(id, Err(outbound_failure(error)))
+            }
+            Protocol::DataColumnsByRangeV1 => {
+                return self.columns_range_done(id, Err(outbound_failure(error)))
             }
             Protocol::BlocksByRootV2 => {
                 return self.blocks_by_root_done(id, Err(outbound_failure(error)))

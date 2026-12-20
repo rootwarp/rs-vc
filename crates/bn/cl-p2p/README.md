@@ -28,6 +28,7 @@ cl-sync = 996
 "/ethswarm.p2p.v1.NetworkService/ListPeers" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestBlocksByRange" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestPayloadEnvelopesByRange" = ["cl-sync"]
+"/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRange" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/ReportPeer" = ["cl-sync"]
 "/ethswarm.p2p.v1.NetworkService/RequestBlocksByRoot" = ["cl-chain"]
 "/ethswarm.p2p.v1.NetworkService/RequestDataColumnsByRoot" = ["cl-chain"]

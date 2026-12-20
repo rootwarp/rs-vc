@@ -11,6 +11,21 @@ A cl-p2p with `store_socket` and `store_uid` listens for `execution_payload_enve
 
 cl-p2p admits at most 16 inbound connections from one IPv4 /24 or IPv6 /48. Inbound peers cannot take the 32 reserved outbound slots. A custody-column request prefers a peer from a /24 or /48 that has not yet served that block, when such a peer is connected.
 
+## cl-sync: couple a block batch with its envelopes and custody columns
+
+`cl-sync` joins a validated block batch with its envelopes and custody columns into one
+`ImportBatch`. Items are keyed by block root. Columns leave in `(slot, column_index)` order.
+An envelope whose custody columns are missing or incomplete is `DaPending`, and the block still imports.
+A column or envelope whose slot is not the slot of its block is rejected.
+A batch over 128 blocks, 16,384 columns, or 8 MiB of column SSZ is split. No item is lost.
+
+## cl-p2p: RequestDataColumnsByRange asks a peer for the custody columns of a slot range
+
+- `cl-p2p` serves `RequestDataColumnsByRange` on `ethswarm.p2p.v1`. The caller names the
+  peer. `count * len(columns)` above 16,384 is a contract violation, and no peer is asked.
+  The columns return in `(slot, column_index)` order. Give the method to `cl-sync` in the
+  `[methods]` table of `/etc/ethswarm/cl-p2p.toml`.
+
 ## cl-p2p: RequestPayloadEnvelopesByRange asks a peer for the envelopes of a slot range
 
 - `cl-p2p` serves `RequestPayloadEnvelopesByRange` on `ethswarm.p2p.v1`. The caller names the

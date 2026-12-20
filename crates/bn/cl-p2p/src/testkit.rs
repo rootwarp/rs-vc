@@ -31,8 +31,8 @@ use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use p2p_wire::rpc::codec::{decode_request, encode_error_chunk, encode_success_chunk};
 use p2p_wire::rpc::messages::{
-    BlocksByRangeV2Request, BlocksByRootV2Request, DataColumnsByRootV1Request,
-    EnvelopesByRangeV1Request, ForkDigest, MetaDataV3, Ping, StatusV2,
+    BlocksByRangeV2Request, BlocksByRootV2Request, DataColumnsByRangeV1Request,
+    DataColumnsByRootV1Request, EnvelopesByRangeV1Request, ForkDigest, MetaDataV3, Ping, StatusV2,
 };
 use p2p_wire::rpc::protocols::{Protocol, Request, ResultCode};
 use prometheus_client::registry::Registry;
@@ -286,6 +286,16 @@ pub struct EnvelopeRangeSpawn {
     pub answer: Option<EnvelopeRangeResponder>,
 }
 
+/// Answers the `n`th (0-based) DataColumnSidecarsByRange request.
+pub type ColumnRangeResponder =
+    Box<dyn Fn(&DataColumnsByRangeV1Request, usize) -> Option<BlocksReply> + Send + Sync>;
+
+/// The column-range listener of [`StatusPeer::spawn_with_column_range`].
+pub struct ColumnRangeSpawn {
+    /// DataColumnSidecarsByRange v1, when the fixture should listen for it.
+    pub answer: Option<ColumnRangeResponder>,
+}
+
 /// One answer of the fixture, by protocol.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // see `MetaDataReply`
@@ -478,6 +488,7 @@ pub struct StatusPeer {
     block_root_requests: Arc<Mutex<Vec<BlocksByRootV2Request>>>,
     envelope_requests: Arc<Mutex<Vec<BlocksByRootV2Request>>>,
     envelope_range_requests: Arc<Mutex<Vec<EnvelopesByRangeV1Request>>>,
+    column_range_requests: Arc<Mutex<Vec<DataColumnsByRangeV1Request>>>,
     connections: Arc<AtomicU32>,
 }
 
@@ -585,7 +596,37 @@ impl StatusPeer {
             blocks,
             columns,
             block_roots,
-            (tail, EnvelopeRangeSpawn { answer: None }),
+            (
+                tail,
+                EnvelopeRangeSpawn { answer: None },
+                ColumnRangeSpawn { answer: None },
+            ),
+        )
+        .await
+    }
+
+    /// A peer that answers Status, MetaData, Ping and DataColumnSidecarsByRange v1.
+    pub async fn spawn_with_column_range(
+        respond: Responder,
+        metadata: Option<MetaDataResponder>,
+        ping: Option<PingResponder>,
+        range: ColumnRangeSpawn,
+    ) -> Self {
+        Self::spawn_with_both(
+            respond,
+            metadata,
+            ping,
+            None,
+            None,
+            None,
+            (
+                EnvelopeSpawn {
+                    answer: None,
+                    disconnect_after: None,
+                },
+                EnvelopeRangeSpawn { answer: None },
+                range,
+            ),
         )
         .await
     }
@@ -610,6 +651,7 @@ impl StatusPeer {
                     disconnect_after: None,
                 },
                 range,
+                ColumnRangeSpawn { answer: None },
             ),
         )
         .await
@@ -622,14 +664,15 @@ impl StatusPeer {
         blocks: Option<BlocksResponder>,
         columns: Option<ColumnsResponder>,
         block_roots: Option<BlockRootsResponder>,
-        listeners: (EnvelopeSpawn, EnvelopeRangeSpawn),
+        listeners: (EnvelopeSpawn, EnvelopeRangeSpawn, ColumnRangeSpawn),
     ) -> Self {
-        let (tail, range) = listeners;
+        let (tail, range, columns_range) = listeners;
         let EnvelopeSpawn {
             answer: envelopes,
             disconnect_after,
         } = tail;
         let envelopes_range = range.answer;
+        let columns_range = columns_range.answer;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let metadata_requests = Arc::new(AtomicU32::new(0));
         let pings = Arc::new(Mutex::new(Vec::new()));
@@ -638,6 +681,7 @@ impl StatusPeer {
         let block_root_requests = Arc::new(Mutex::new(Vec::new()));
         let envelope_requests = Arc::new(Mutex::new(Vec::new()));
         let envelope_range_requests = Arc::new(Mutex::new(Vec::new()));
+        let column_range_requests = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicU32::new(0));
         let mut protocols = vec![(Spoken::Spec(Protocol::StatusV2), ProtocolSupport::Inbound)];
         if metadata.is_some() {
@@ -669,6 +713,12 @@ impl StatusPeer {
         }
         if envelopes_range.is_some() {
             protocols.push((Spoken::EnvelopeRange, ProtocolSupport::Inbound));
+        }
+        if columns_range.is_some() {
+            protocols.push((
+                Spoken::Spec(Protocol::DataColumnsByRangeV1),
+                ProtocolSupport::Inbound,
+            ));
         }
         let mut swarm = SwarmBuilder::with_existing_identity(Keypair::generate_secp256k1())
             .with_tokio()
@@ -705,6 +755,7 @@ impl StatusPeer {
         let roots_seen = Arc::clone(&block_root_requests);
         let envelopes_seen = Arc::clone(&envelope_requests);
         let envelope_range_seen = Arc::clone(&envelope_range_requests);
+        let column_range_seen = Arc::clone(&column_range_requests);
         let established = Arc::clone(&connections);
         tokio::spawn(async move {
             let mut answered = 0usize;
@@ -780,6 +831,21 @@ impl StatusPeer {
                                     reply => Reply::Blocks(reply),
                                 }
                             }
+                            (Incoming::Spec(Request::DataColumnsByRange(asked)), _, _) => {
+                                let Some(answer) = &columns_range else {
+                                    continue;
+                                };
+                                let n = {
+                                    let mut seen = column_range_seen.lock().expect("not poisoned");
+                                    seen.push(asked.clone());
+                                    seen.len() - 1
+                                };
+                                let Some(reply) = answer(asked, n) else {
+                                    unanswered.push(channel);
+                                    continue;
+                                };
+                                Reply::Blocks(reply)
+                            }
                             (Incoming::Spec(Request::DataColumnsByRoot(asked)), _, _) => {
                                 let Some(answer) = &columns else { continue };
                                 let n = {
@@ -854,6 +920,7 @@ impl StatusPeer {
             block_root_requests,
             envelope_requests,
             envelope_range_requests,
+            column_range_requests,
             connections,
         }
     }
@@ -913,6 +980,14 @@ impl StatusPeer {
     /// Every ExecutionPayloadEnvelopesByRange request received, in order.
     pub fn envelope_range_requests(&self) -> Vec<EnvelopesByRangeV1Request> {
         self.envelope_range_requests
+            .lock()
+            .expect("not poisoned")
+            .clone()
+    }
+
+    /// Every DataColumnSidecarsByRange request received, in order.
+    pub fn column_range_requests(&self) -> Vec<DataColumnsByRangeV1Request> {
+        self.column_range_requests
             .lock()
             .expect("not poisoned")
             .clone()

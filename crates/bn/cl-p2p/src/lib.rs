@@ -4,13 +4,15 @@
 //! [`service`] is the `cl-p2p` process that `ethswarm-p2p.service` runs: the swarm,
 //! cl-chain's Status, columns and custody subscriptions over its socket, cl-discv5's peers, the
 //! Goodbye ledger's feed and `/metrics`. [`service::network::NetworkServer`] serves
-//! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestBlocksByRoot`,
+//! `ethswarm.p2p.v1` on its socket: `RequestDataColumnsByRoot`, `RequestDataColumnsByRange`,
+//! `RequestBlocksByRoot`,
 //! `RequestBlocksByRange`, `RequestPayloadEnvelopesByRoot`, `RequestPayloadEnvelopesByRange`,
 //! `ListPeers`, `ReportPeer`,
 //! `ConfirmDataColumns`, `DisconnectPeer`, and for cl-api `GetNodeIdentity` and `ListNodePeers`. Every other RPC is a
 //! stub that runs the `ipc` contract layer and then answers `UNIMPLEMENTED`. `RequestPayloadEnvelopesByRoot` dials
 //! `execution_payload_envelopes_by_root/1`. `RequestPayloadEnvelopesByRange` dials
-//! `execution_payload_envelopes_by_range/1`. The service listens for either id
+//! `execution_payload_envelopes_by_range/1`. `RequestDataColumnsByRange` dials
+//! `data_column_sidecars_by_range/1`. The service listens for either envelope id
 //! with a store, unless `serve_envelopes` is false.
 //! `tests/contract.rs` runs the
 //! contract suite against it, in process and over a Unix socket.

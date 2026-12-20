@@ -1,6 +1,6 @@
 //! `ethswarm.p2p.v1.NetworkService` on cl-p2p's socket.
 //!
-//! `RequestDataColumnsByRoot`, `RequestBlocksByRoot`, `RequestBlocksByRange`,
+//! `RequestDataColumnsByRoot`, `RequestDataColumnsByRange`, `RequestBlocksByRoot`, `RequestBlocksByRange`,
 //! `RequestPayloadEnvelopesByRoot`, `RequestPayloadEnvelopesByRange`, `ListPeers`, `ReportPeer`, `ConfirmDataColumns`,
 //! `DisconnectPeer`, and the two reads of cl-api, `GetNodeIdentity` and `ListNodePeers`
 //! ([`crate::service::node`]), are served.
@@ -27,6 +27,7 @@ use crate::rpc::by_root::{
     BlocksAsked, ColumnBytes, ColumnsAsk, NotAsked, Wanted,
 };
 use crate::rpc::codec::ReadError;
+use crate::rpc::columns_range::{ColumnsRangeAsk, ColumnsRangeAsked, ColumnsRangeNotAsked};
 use crate::rpc::envelopes::{
     AnswerEnd, EnvelopeBytes, EnvelopeNotAsked, EnvelopePlace, EnvelopesAsk, EnvelopesAsked,
     FetchedEnvelopes, ENVELOPE_REQUEST_TIME,
@@ -49,7 +50,7 @@ use hyper::body::{Body as HttpBody, Bytes, Frame};
 use ipc::error::ANSWER_OVER_CAP;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
-use ipc::stub::{self, StubStream};
+use ipc::stub::StubStream;
 use ipc::{ContractError, Link};
 use libp2p::PeerId;
 use p2p_wire::rpc::protocols::{
@@ -82,6 +83,13 @@ pub const MAX_EXCLUDED: usize = 128;
 pub struct ColumnsCall<E: EthSpec> {
     ask: ColumnsAsk,
     asked: oneshot::Sender<Result<Asked<E>, NotAsked>>,
+}
+
+/// One column-range call on its way to the owner of the swarm.
+#[derive(Debug)]
+pub struct ColumnsRangeCall {
+    ask: ColumnsRangeAsk,
+    asked: oneshot::Sender<Result<ColumnsRangeAsked, ColumnsRangeNotAsked>>,
 }
 
 /// One block call on its way to the owner of the swarm.
@@ -153,6 +161,8 @@ pub struct DisconnectCall {
 pub enum OutboundCall<E: EthSpec> {
     /// `RequestDataColumnsByRoot`.
     Columns(ColumnsCall<E>),
+    /// `RequestDataColumnsByRange`.
+    ColumnsRange(ColumnsRangeCall),
     /// `RequestBlocksByRoot`.
     Blocks(BlocksCall<E>),
     /// `RequestBlocksByRange`.
@@ -219,6 +229,11 @@ pub fn answer<E: EthSpec>(
         OutboundCall::Columns(call) => {
             if !call.asked.is_closed() {
                 let _ = call.asked.send(control.ask_columns(&call.ask));
+            }
+        }
+        OutboundCall::ColumnsRange(call) => {
+            if !call.asked.is_closed() {
+                let _ = call.asked.send(control.ask_columns_range(&call.ask));
             }
         }
         OutboundCall::Blocks(call) => {
@@ -1033,6 +1048,130 @@ fn parse_envelopes_range(
     ))
 }
 
+/// What `request` asks, and the time it gives. A column range names its peer.
+///
+/// # Errors
+///
+/// A contract violation: no named peer, a peer ID that is none, an empty column list, a
+/// column index past `NUMBER_OF_COLUMNS`, `count * len(columns)` past
+/// `MAX_REQUEST_DATA_COLUMN_SIDECARS`, or `start_slot + count` overflowing.
+fn parse_columns_range(
+    request: &pb::RequestDataColumnsByRangeRequest,
+) -> Result<(ColumnsRangeAsk, Duration), ContractError> {
+    let (peer, _, wait) = peer_target(request.target.as_ref(), REQUEST_TIMEOUT)?;
+    let Some(peer) = peer else {
+        return Err(ContractError::violation(
+            "a column range request names its peer",
+        ));
+    };
+    if request.count == 0 {
+        return Err(ContractError::violation("count 0"));
+    }
+    if request.columns.is_empty() {
+        return Err(ContractError::violation("no column index"));
+    }
+    let named = request.count.saturating_mul(request.columns.len() as u64);
+    if named > MAX_REQUEST_DATA_COLUMN_SIDECARS {
+        return Err(ContractError::violation(format!(
+            "{named} columns is past {MAX_REQUEST_DATA_COLUMN_SIDECARS}"
+        )));
+    }
+    if request.start_slot.checked_add(request.count).is_none() {
+        return Err(ContractError::violation(format!(
+            "start_slot {} + count {} overflows",
+            request.start_slot, request.count
+        )));
+    }
+    if let Some(index) = request
+        .columns
+        .iter()
+        .find(|index| **index >= NUMBER_OF_COLUMNS)
+    {
+        return Err(ContractError::violation(format!("column index {index}")));
+    }
+    Ok((
+        ColumnsRangeAsk {
+            peer,
+            start_slot: request.start_slot,
+            count: request.count,
+            columns: request.columns.clone(),
+        },
+        wait,
+    ))
+}
+
+/// The columns of one range answer, in `(slot, column_index)` order.
+async fn columns_range_answer<E: EthSpec>(
+    calls: &mpsc::Sender<OutboundCall<E>>,
+    ask: ColumnsRangeAsk,
+    wait: Duration,
+) -> (Vec<pb::ResponseChunk>, Option<ColumnBytes>) {
+    let peer = ask.peer;
+    let (tx, reply) = oneshot::channel();
+    if let Err(e) = calls.try_send(OutboundCall::ColumnsRange(ColumnsRangeCall {
+        ask,
+        asked: tx,
+    })) {
+        let (code, why) = match e {
+            TrySendError::Full(_) => (ErrorCode::Overloaded, "the call queue is full"),
+            TrySendError::Closed(_) => (ErrorCode::ResourceUnavailable, "stopping"),
+        };
+        return (vec![error(Some(peer), code, why)], None);
+    }
+    let mut bytes = None;
+    let exchange = async {
+        let asked = match reply.await {
+            Ok(Ok(asked)) => asked,
+            Ok(Err(e @ ColumnsRangeNotAsked::NoPeer)) => {
+                return Err((ErrorCode::ResourceUnavailable, e.to_string()))
+            }
+            Ok(Err(e @ ColumnsRangeNotAsked::Overloaded)) => {
+                return Err((ErrorCode::Overloaded, e.to_string()))
+            }
+            Err(_) => return Err((ErrorCode::ResourceUnavailable, "stopping".into())),
+        };
+        bytes = Some(asked.bytes);
+        asked
+            .answer
+            .await
+            .unwrap_or(Err(OutboundError::Disconnected))
+            .map_err(|e| {
+                let code = if e.is_peer_fault() {
+                    ErrorCode::Invalid
+                } else {
+                    ErrorCode::ResourceUnavailable
+                };
+                (code, e.to_string())
+            })
+    };
+    let fetched = tokio::time::timeout(wait, exchange)
+        .await
+        .unwrap_or_else(|_| Err((ErrorCode::DeadlineExceeded, format!("after {wait:?}"))));
+    let fetched = match fetched {
+        Ok(fetched) => fetched,
+        Err((code, why)) => {
+            tracing::debug!(?peer, ?code, %why, "no columns by range");
+            return (vec![error(Some(peer), code, &why)], None);
+        }
+    };
+    let items = (1..)
+        .zip(fetched)
+        .map(|(seq, column)| pb::ResponseChunk {
+            peer: wire_peer(Some(peer)),
+            result: Some(Item::Chunk(Envelope {
+                fork_digest: column.context.to_vec(),
+                slot: column.slot,
+                root: column.root.to_vec(),
+                ssz: column.ssz,
+                payload_type: PayloadType::DataColumnSidecar as i32,
+                trace_id: Vec::new(),
+                seq,
+            })),
+        })
+        .collect();
+    (items, bytes)
+}
+
 /// What `request` asks, and the time it gives. A range request names its peer.
 ///
 /// # Errors
@@ -1287,9 +1426,6 @@ fn stopping() -> Status {
     ContractError::new(ErrorCode::ResourceUnavailable, "stopping").to_status()
 }
 
-/// The answer of a stub RPC.
-type Stubbed<T> = Result<Response<StubStream<T>>, Status>;
-
 #[tonic::async_trait]
 impl<E: EthSpec> NetworkService for NetworkServer<E> {
     type RequestDataColumnsByRootStream = StubStream<pb::RequestDataColumnsByRootResponse>;
@@ -1499,17 +1635,37 @@ impl<E: EthSpec> NetworkService for NetworkServer<E> {
         Ok(Response::new(hold(frames, bytes)))
     }
 
-    type RequestDataColumnsByRangeStream = StubStream<pb::RequestDataColumnsByRangeResponse>;
+    type RequestDataColumnsByRangeStream =
+        HeldAnswer<pb::RequestDataColumnsByRangeResponse, ColumnBytes>;
 
     async fn request_data_columns_by_range(
         &self,
         request: Request<pb::RequestDataColumnsByRangeRequest>,
-    ) -> Stubbed<pb::RequestDataColumnsByRangeResponse> {
-        stub::server_stream(
-            &self.link,
-            "request_data_columns_by_range",
-            request.get_ref(),
-        )
+    ) -> Result<Response<Self::RequestDataColumnsByRangeStream>, Status> {
+        let request = request.into_inner();
+        self.link
+            .accept_hello_field(request.hello.as_ref())
+            .map_err(|e| e.to_status())?;
+        let (_, ours) = stream_hello(&self.link.local()).map_err(|e| e.to_status())?;
+        let hello = pb::RequestDataColumnsByRangeResponse::hello(ours);
+        let (ask, wait) = match parse_columns_range(&request) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.link.record(&e);
+                let body = pb::RequestDataColumnsByRangeResponseBody {
+                    item: Some(error(None, e.code(), e.detail())),
+                };
+                let frames = vec![hello, pb::RequestDataColumnsByRangeResponse::body(body)];
+                return Ok(Response::new(hold(frames, None)));
+            }
+        };
+        let (items, bytes) = columns_range_answer(&self.calls, ask, wait).await;
+        let mut frames = vec![hello];
+        frames.extend(items.into_iter().map(|item| {
+            let body = pb::RequestDataColumnsByRangeResponseBody { item: Some(item) };
+            pb::RequestDataColumnsByRangeResponse::body(body)
+        }));
+        Ok(Response::new(hold(frames, bytes)))
     }
 
     type RequestPayloadEnvelopesByRangeStream =

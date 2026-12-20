@@ -5,6 +5,7 @@
 //! - [`scheduler`]: which batch goes to which peer. No I/O and no time.
 //! - [`budget`]: the bytes that it can hold.
 //! - [`p2p`]: the client of `ethswarm.p2p.v1`.
+//! - [`coupling`]: one block batch with its envelopes and custody columns.
 //! - [`download`](mod@download): the loop that joins them.
 //! - `finalized`: a run of the download that gives each batch to cl-chain.
 //! - `head`: the blocks from there to the head of the peers, from one peer at a time.
@@ -41,6 +42,7 @@
 
 pub mod batch;
 pub mod budget;
+pub mod coupling;
 pub mod download;
 pub(crate) mod finalized;
 pub(crate) mod head;
