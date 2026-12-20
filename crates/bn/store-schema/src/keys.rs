@@ -106,6 +106,14 @@ pub const CONFIRMED_ROOT_KEY: &[u8] = b"confirmed_root";
 /// chain. The payload of the block at this slot is not settled yet.
 pub const ENVELOPES_SETTLED_KEY: &[u8] = b"envelopes_settled";
 
+/// `meta` row of the slot (`u64 BE`) of the lowest stored block of the finalized chain
+/// ([`crate::backfill`]): the anchor at first, then the lowest block of the backfill.
+pub const OLDEST_SLOT_KEY: &[u8] = b"oldest_slot";
+
+/// `meta` row that says that the blocks of the serve window are all stored ([`crate::backfill`]). Its
+/// value is the first slot of that window (`u64 BE`) when it was written. None until then.
+pub const BACKFILL_COMPLETE_KEY: &[u8] = b"backfill_complete";
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,9 @@
 //! [`keys::FINALIZED_INDEX_FROM_KEY`], the lowest slot `finalized_slots` covers (`u64 BE`);
 //! [`keys::CONFIRMED_ROOT_KEY`], the root of the latest confirmed block (32 bytes);
 //! [`keys::ENVELOPES_SETTLED_KEY`], the slot that the prune of `envelopes` goes on from (`u64 BE`);
+//! [`keys::OLDEST_SLOT_KEY`], the slot of the lowest stored block, and
+//! [`keys::BACKFILL_COMPLETE_KEY`], the start of the serve window once its blocks are all there (each
+//! `u64 BE`, [`backfill`]);
 //! cl-chain-columns' custody and watermark rows (`cgc`, `finalized_slot`, ...); the
 //! non-finality disk budget's counters ([`budget`]: `budget_<kind>`, 16 bytes). The version
 //! check reads only its own row, so a new row never needs a migration.
@@ -54,6 +57,7 @@
 //!   writer guard, and refuses a version or a table name it does not know, as the writer does,
 //!   and a version-1 or -2 env the writer has not upgraded yet.
 
+pub mod backfill;
 pub mod blocks;
 pub mod budget;
 pub mod env;

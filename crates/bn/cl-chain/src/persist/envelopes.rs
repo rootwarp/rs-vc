@@ -237,7 +237,10 @@ fn settle<E: EthSpec>(txn: &RwTxn<'_>, schedule: &ForkSchedule) -> Result<(), Er
         return Ok(());
     };
     let from = settled(txn)?.unwrap_or(0).max(floor);
-    if from >= stamp.finalized_slot {
+    // The first call records its slot also if it is the finalized one, as for an anchor: [`write`] refuses
+    // the envelopes below it.
+    let recorded = settled(txn)?.is_some();
+    if from > stamp.finalized_slot || (from == stamp.finalized_slot && recorded) {
         return Ok(());
     }
     let mut full = HashSet::new();

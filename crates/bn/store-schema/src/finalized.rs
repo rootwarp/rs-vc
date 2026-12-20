@@ -17,6 +17,7 @@
 //!   deletes the rows of another chain in its own slots only. No writer calls it: node mode made
 //!   its first store with version 3, so each of its stores has the index from the first stamp.
 //!   An upgraded version-2 store has no index below the block that was final at its upgrade.
+//! - [`crate::backfill::extend`] adds the rows of the blocks below an anchor, with the blocks.
 //! - [`indexed_from`], [`root_at`] and [`range`] read it (cl-store): a point lookup, and a range
 //!   in one seek and a row per block, at any depth below the finalized slot.
 //!
@@ -44,8 +45,27 @@ use crate::{
 pub const BACKFILL_BATCH: u64 = 8_192;
 
 /// The lowest slot the index covers without gaps, up to the stamp's finalized slot; `None`
-/// while it covers nothing.
+/// while it covers nothing. It is never below the lowest stored block, which
+/// [`crate::backfill::oldest_slot`] names, and else the first row of the index: the blocks below an
+/// anchor are not there, and that does not make their slots empty. Slot 0 has the genesis block, so it is
+/// not empty either.
 pub fn indexed_from(txn: &impl ReadTxn) -> Result<Option<u64>> {
+    let Some(from) = from_row(txn)? else {
+        return Ok(None);
+    };
+    let lowest = match crate::backfill::oldest_slot(txn)? {
+        Some(oldest) => Some(oldest),
+        None => {
+            let table = txn.open_table(Some(FINALIZED_SLOTS))?;
+            let first = txn.cursor(&table)?.first::<[u8; 8], ()>()?;
+            first.map(|(slot, ())| u64::from_be_bytes(slot))
+        }
+    };
+    Ok(Some(lowest.map_or(from, |lowest| from.max(lowest))))
+}
+
+/// The row of [`FINALIZED_INDEX_FROM_KEY`].
+pub(crate) fn from_row(txn: &impl ReadTxn) -> Result<Option<u64>> {
     let meta = txn.open_table(Some(META))?;
     Ok(txn.get::<[u8; 8]>(&meta, FINALIZED_INDEX_FROM_KEY)?.map(u64::from_be_bytes))
 }
@@ -101,7 +121,7 @@ pub(crate) fn advance(txn: &RwTxn<'_>, stored: Option<&Stamp>, new: &Stamp) -> R
         return Ok(());
     }
     let (lowest, end) = index_down(txn, top, old.map_or(0, |o| o.0), old.map(|o| o.1))?;
-    let from = match (end, old, indexed_from(txn)?) {
+    let from = match (end, old, from_row(txn)?) {
         (End::Joined, _, Some(from)) => from,
         (End::Joined, Some(old), None) => {
             put(txn, old)?;
@@ -127,7 +147,7 @@ pub fn backfill(txn: &RwTxn<'_>, floor: u64, batch: u64) -> Result<Option<u64>> 
     let Some(stamp) = stamp::read(txn)?.filter(|_| batch > 0) else {
         return Ok(None);
     };
-    let from = indexed_from(txn)?;
+    let from = from_row(txn)?;
     let (top, high) = match from {
         None => {
             let top = (stamp.finalized_slot, stamp.finalized_root);
@@ -212,7 +232,7 @@ fn bottom(txn: &RwTxn<'_>, lowest: u64, covered: u64) -> Result<u64> {
 }
 
 /// Deletes the rows of `low..high`.
-fn clear(txn: &RwTxn<'_>, low: u64, high: u64) -> Result<()> {
+pub(crate) fn clear(txn: &RwTxn<'_>, low: u64, high: u64) -> Result<()> {
     let table = txn.open_table(Some(FINALIZED_SLOTS))?;
     let mut stale = Vec::new();
     for row in txn.cursor(&table)?.iter_from::<[u8; 8], ()>(&low.to_be_bytes()) {
@@ -228,7 +248,7 @@ fn clear(txn: &RwTxn<'_>, low: u64, high: u64) -> Result<()> {
     Ok(())
 }
 
-fn put(txn: &RwTxn<'_>, (slot, root): (u64, Root)) -> Result<()> {
+pub(crate) fn put(txn: &RwTxn<'_>, (slot, root): (u64, Root)) -> Result<()> {
     let table = txn.open_table(Some(FINALIZED_SLOTS))?;
     txn.put(&table, slot.to_be_bytes(), root, WriteFlags::UPSERT)?;
     Ok(())

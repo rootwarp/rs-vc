@@ -85,8 +85,9 @@ fn index(writer: &WriterEnv) -> (BTreeMap<u64, Root>, Option<u64>) {
             (u64::from_be_bytes(slot), root)
         })
         .collect();
-    let from = finalized::indexed_from(&txn).unwrap();
-    (rows, from)
+    let meta = txn.open_table(Some(META)).unwrap();
+    let from = txn.get::<[u8; 8]>(&meta, FINALIZED_INDEX_FROM_KEY).unwrap();
+    (rows, from.map(u64::from_be_bytes))
 }
 
 /// The rows the index must hold: `blocks` with a slot in `from..=to`.

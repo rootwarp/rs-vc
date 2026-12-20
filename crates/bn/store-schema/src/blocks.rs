@@ -103,11 +103,17 @@ pub fn put<E: EthSpec>(
     let block =
         SignedBeaconBlock::<E>::from_ssz_bytes_by_slot(ssz, schedule).map_err(Error::Block)?;
     let (slot, root) = (block.slot(), block.message_root().0);
+    put_row(txn, slot, &root, ssz)?;
+    Ok((slot, root))
+}
+
+/// The two rows of the block `ssz`, whose slot and root the caller computed from it.
+pub(crate) fn put_row(txn: &RwTxn<'_>, slot: u64, root: &Root, ssz: &[u8]) -> Result<()> {
     let blocks = txn.open_table(Some(BLOCKS))?;
-    txn.put(&blocks, slot_root_key(slot, &root), ssz, WriteFlags::UPSERT)?;
+    txn.put(&blocks, slot_root_key(slot, root), ssz, WriteFlags::UPSERT)?;
     let index = txn.open_table(Some(BLOCK_INDEX))?;
     txn.put(&index, root, slot.to_be_bytes(), WriteFlags::UPSERT)?;
-    Ok((slot, root))
+    Ok(())
 }
 
 /// The `block_hash` and the `parent_block_hash` of the bid in a Gloas signed block, read from its SSZ

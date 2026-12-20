@@ -161,6 +161,14 @@ pub enum Error {
     /// Block bytes that do not decode as a block of their slot's fork. Nothing was written.
     #[error("block: {0}")]
     Block(consensus_types::codec::DecodeError),
+    /// A backfilled block that is not the parent of the lowest stored block. Nothing was written.
+    #[error("block 0x{} at slot {slot} is not the next one below the stored chain", hex(.root))]
+    Unlinked {
+        /// The block's slot.
+        slot: u64,
+        /// The block's root.
+        root: Root,
+    },
     /// Bytes that are no execution payload envelope of a stored block. Nothing was written.
     #[error("envelope: {0}")]
     Envelope(&'static str),

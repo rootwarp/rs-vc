@@ -306,7 +306,7 @@ async fn range_sync_across_finality_and_the_gloas_fork() {
             .map(Encode::as_ssz_bytes)
             .collect()
     };
-    for (start, count) in [(8, 24), (10, 30), (0, 128), (FINALIZED, 2), (HEAD + 1, 8)] {
+    for (start, count) in [(8, 24), (10, 30), (1, 128), (FINALIZED, 2), (HEAD + 1, 8)] {
         let blocks = tokio::time::timeout(WAIT, sync.blocks_by_range(node_id, start, count))
             .await
             .expect("answered")

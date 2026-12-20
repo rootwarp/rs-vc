@@ -95,6 +95,33 @@ fn deep_range_unavailable() {
     );
 }
 
+/// The slots below the lowest stored block (an anchor) are not empty ones, also in a store whose writer
+/// did not say how far down its blocks go. A chain from genesis has no such slots.
+#[test]
+fn the_slots_below_the_anchor_are_not_served_as_empty() {
+    let store = Store::new();
+    import(&store, &chain([7; 32], &[90, 92], 0));
+    let reader = store.reader();
+    for (start, count) in [(0, 1), (0, 128), (89, 1), (89, 4)] {
+        let refused = slots(&reader, start, count);
+        assert_eq!(refused, Err(ReadError::BelowFloor), "{start}+{count}");
+    }
+    assert_eq!(slots(&reader, 90, 4), Ok(vec![90, 92]));
+    let by_slot = |slot| {
+        let read = reader.block(BlockRef::Slot(slot), &deadline());
+        read.map(|block| block.value.slot)
+    };
+    assert_eq!(by_slot(89), Err(ReadError::Unavailable));
+    assert_eq!(by_slot(90), Ok(90));
+    assert_eq!(by_slot(91), Err(ReadError::NotFound), "skipped");
+
+    let store = Store::new();
+    import(&store, &chain([0; 32], &[0, 3], 0));
+    let reader = store.reader();
+    assert_eq!(slots(&reader, 0, 128), Ok(vec![0, 3]));
+    assert_eq!(slots(&reader, 1, 2), Ok(vec![]));
+}
+
 /// The work of a range read is the same at any depth: the rows (an index row and its block
 /// each) touched by a 4-block range at 10, 10,000 and 999,990 slots below the finalized slot
 /// are its 4 rows, though 1,000 and 2,000 stored blocks lie between the finalized block and the

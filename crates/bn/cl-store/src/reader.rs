@@ -449,8 +449,8 @@ impl Snapshot<'_> {
 
     /// The stamp's canonical block at `slot`: the one on the walk down from its head; at or
     /// below its finalized slot the index's, or below the index's floor
-    /// [`ReadError::Unavailable`]. `None` for a skipped slot, a slot above the head and one below
-    /// what is stored.
+    /// [`ReadError::Unavailable`]: so is a slot below the lowest stored block. `None` for a skipped
+    /// slot and a slot above the head.
     pub(crate) fn canonical_at(&self, stamp: &Stamp, slot: u64) -> Result<Option<Root>, ReadError> {
         if slot > stamp.head_slot {
             return Ok(None);
@@ -1270,7 +1270,7 @@ mod tests {
                     Err(e) => assert_eq!(e, ReadError::NotFound),
                 }
 
-                let start = head.stamp.finalized_slot.saturating_sub(63);
+                let start = head.stamp.finalized_slot.saturating_sub(63).max(at(1).slot);
                 let range = reader.finalized_rows(start, 128, &dl).unwrap();
                 assert_eq!(range.stamp, committed(range.stamp.head_seq));
                 let want: Vec<Block> = chain
@@ -1454,7 +1454,7 @@ mod tests {
         assert_eq!(by_slot(15), Err(ReadError::NotFound), "above the head");
         assert_eq!(
             by_slot(9),
-            Err(ReadError::NotFound),
+            Err(ReadError::Unavailable),
             "below the stored chain"
         );
         let got = reader.block(BlockRef::Slot(14), &dl).unwrap();
