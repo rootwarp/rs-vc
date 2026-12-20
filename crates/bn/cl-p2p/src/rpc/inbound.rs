@@ -2070,6 +2070,11 @@ impl<E: EthSpec> Control<E> {
         // The first request of a caller goes by the claim. The next ones do not, among the peers
         // that nothing is known of.
         let shuffle = (!ask.exclude.is_empty()).then(RandomState::new);
+        let used: HashSet<_> = ask
+            .exclude
+            .iter()
+            .filter_map(|peer| self.peers.get(peer).and_then(|state| state.ip))
+            .collect();
         for (peer, state) in &self.peers {
             let named = ask
                 .target
@@ -2106,8 +2111,10 @@ impl<E: EthSpec> Control<E> {
                 Some(random) if standing == Standing::New => random.hash_one(peer),
                 _ => claimed as u64,
             };
+            let fresh = state.ip.is_none_or(|bucket| !used.contains(&bucket));
             let rank = (
                 !resting,
+                fresh,
                 standing,
                 Reverse(misses),
                 weight,

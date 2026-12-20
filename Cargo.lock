@@ -7623,6 +7623,7 @@ dependencies = [
  "base64 0.22.1",
  "blst",
  "bytes",
+ "cl-p2p",
  "consensus-types",
  "crypto-bls",
  "crypto-kzg",

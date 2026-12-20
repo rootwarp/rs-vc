@@ -95,6 +95,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use super::da::{rotate_invalid_kzg, DaCandidates, DA_CANDIDATE_COOLDOWN};
+pub use super::slots::{AdmitError, PeerTable, SlotSnapshot};
+
+/// Inbound slots the default connection caps admit.
+pub const DEFAULT_INBOUND_SLOTS: usize = 128;
+
+/// Outbound slots inbound peers cannot take: `max_established` less `max_established_incoming`.
+pub const DEFAULT_OUTBOUND_RESERVED: usize = 32;
+
+/// Inbound peers one IPv4 /24 or IPv6 /48 may hold \[est\].
+pub const DEFAULT_INBOUND_PER_SUBNET: usize = 16;
 
 /// Goodbye reason 3, "Fault/error" (`phase0/p2p-interface.md` L1474).
 pub const GOODBYE_FAULT: u64 = 3;
@@ -905,6 +915,7 @@ mod tests {
     use libp2p::identity::Keypair;
     use libp2p::swarm::{ConnectionId, SwarmEvent};
     use p2p_wire::gossip::{GossipKind, GossipTopic};
+    use std::net::Ipv4Addr;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1837,5 +1848,52 @@ mod tests {
         let log = std::fs::read_to_string(&log).unwrap();
         let warnings = log.matches("a static peer is graylisted").count();
         assert_eq!(warnings, 1, "{log}");
+    }
+
+    /// Inbound saturation must not evict outbound peers.
+    ///
+    /// The table holds the reserved outbound peers. Then inbound peers fill every inbound
+    /// slot, and more inbound peers try to connect. Each reserved outbound peer must stay.
+    #[test]
+    fn outbound_reserved() {
+        let mut table = PeerTable::with_caps(
+            DEFAULT_INBOUND_SLOTS,
+            DEFAULT_OUTBOUND_RESERVED,
+            DEFAULT_INBOUND_PER_SUBNET,
+        );
+        let outbound: Vec<u64> = (1..=DEFAULT_OUTBOUND_RESERVED as u64).collect();
+        for (i, id) in outbound.iter().copied().enumerate() {
+            let ip = Ipv4Addr::new(198, 51, 100, u8::try_from(i + 1).expect("fits"));
+            table
+                .connect_outbound(id, ip)
+                .expect("The reserved outbound slot must accept this peer.");
+        }
+        for n in 0..DEFAULT_INBOUND_SLOTS {
+            let id = 1_000 + n as u64;
+            // Each inbound peer is in its own /24, so the subnet cap does not hide eviction.
+            let ip = Ipv4Addr::new(203, 0, u8::try_from(n).expect("fits"), 1);
+            table
+                .connect_inbound(id, ip)
+                .expect("An inbound slot must accept this peer.");
+        }
+        for n in 0..DEFAULT_OUTBOUND_RESERVED {
+            let id = 2_000 + n as u64;
+            let ip = Ipv4Addr::new(192, 0, 2, u8::try_from(n + 1).expect("fits"));
+            let refused = table.connect_inbound(id, ip);
+            assert_eq!(
+                refused,
+                Err(AdmitError::InboundFull),
+                "A further inbound peer must be refused when inbound slots are full."
+            );
+        }
+        assert_eq!(
+            table.outbound_ids(),
+            outbound,
+            "Inbound saturation must not evict a reserved outbound peer."
+        );
+        assert!(
+            table.inbound_len() <= DEFAULT_INBOUND_SLOTS,
+            "Inbound peers must not exceed the inbound slot count."
+        );
     }
 }

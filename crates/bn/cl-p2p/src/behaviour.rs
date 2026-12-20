@@ -52,6 +52,8 @@ pub struct ConnectionCaps {
     pub max_pending_incoming: u32,
     /// Established inbound connections from one IP (an IPv6 /58): 8 by default.
     pub max_established_incoming_per_ip: u32,
+    /// Established inbound connections from one IPv4 /24 or IPv6 /48: 16 by default.
+    pub max_established_incoming_per_subnet: u32,
 }
 
 impl Default for ConnectionCaps {
@@ -63,6 +65,8 @@ impl Default for ConnectionCaps {
             max_pending_incoming: PeerCapsConfig::default().max_pending_incoming,
             max_established_incoming_per_ip: PeerCapsConfig::default()
                 .max_established_incoming_per_ip,
+            max_established_incoming_per_subnet: PeerCapsConfig::default()
+                .max_established_incoming_per_subnet,
         }
     }
 }
@@ -131,6 +135,7 @@ impl<E: EthSpec> SpecBehaviour<E> {
             peer_caps: PeerCaps::new(PeerCapsConfig {
                 max_pending_incoming: caps.max_pending_incoming,
                 max_established_incoming_per_ip: caps.max_established_incoming_per_ip,
+                max_established_incoming_per_subnet: caps.max_established_incoming_per_subnet,
             }),
             bans: Bans::default(),
             asn: AsnCaps::default(),

@@ -49,6 +49,10 @@ pub mod checkpoint_server;
 #[cfg(feature = "da-peers")]
 pub mod da_peers;
 
+/// Sybil attackers from one /24, and the exit-1g saturation run (feature `sybil`).
+#[cfg(feature = "sybil")]
+pub mod sybil;
+
 /// Epoch-aligned checkpoint comparison and soak records.
 #[cfg(feature = "soak")]
 pub mod root_diff;

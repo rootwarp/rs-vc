@@ -645,6 +645,14 @@ file that is not a ban list is logged at ERROR and is as no bans; the first one 
 `bans.json.bad`. A later write that fails is logged at ERROR and tried again each 5 s. cl-discv5
 gets the list (`SetBannedNodes`) at the start, at each change and each 12 s.
 
+### Inbound per subnet
+
+One IPv4 /24 or IPv6 /48 holds at most 16 inbound connections \[est\]
+(`PeerCapsConfig::max_established_incoming_per_subnet`). The per-IP cap stays 8. Inbound peers
+fill the 128 inbound slots only: 32 outbound slots stay reserved for our dials
+(`ConnectionCaps::max_established` less `max_established_incoming`). A column request prefers a
+peer whose /24 or /48 has not yet served that block, when such a peer is available.
+
 ### Dials
 
 On a public network (`mode = "public"`) the candidates of one IPv4 /24 or IPv6 /48 hold at most 2

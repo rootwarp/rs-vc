@@ -35,6 +35,7 @@ pub mod behaviour;
 pub mod chain_link;
 pub mod custody;
 pub mod enr_text;
+pub mod fetch;
 pub mod gossip;
 pub mod identity;
 pub mod m2a_session;

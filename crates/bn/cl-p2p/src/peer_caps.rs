@@ -16,6 +16,8 @@
 //!   counts on its own and an IPv6 address by its /58, the buckets `connection_limits` uses for
 //!   its pending cap, so rotating through one allocation buys nothing. A remote address without
 //!   an IP (a relay, `/memory`) has no per-IP count. Our own dials are never counted.
+//! - **Established inbound, per subnet** ([`PeerCapsConfig::max_established_incoming_per_subnet`],
+//!   16 by default \[est\]): one IPv4 /24 or IPv6 /48. One subnet cannot take every inbound slot.
 //!
 //! A peer on the bypass list ([`PeerCaps::bypass`], the reference node) is neither checked nor
 //! counted per IP, as `connection_limits::Behaviour::bypass_peer_id` exempts it from that
@@ -24,6 +26,7 @@
 //!
 //! A denial is a [`CapExceeded`] inside the swarm's `ConnectionDenied`.
 
+use crate::rpc::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use libp2p::core::transport::PortUse;
 use libp2p::core::{ConnectedPoint, Endpoint};
 use libp2p::multiaddr::Protocol;
@@ -47,6 +50,8 @@ pub struct PeerCapsConfig {
     /// Established inbound connections from one IP (an IPv6 /58): 8 by default \[est\], so
     /// filling the 128 inbound connections takes at least 16 addresses.
     pub max_established_incoming_per_ip: u32,
+    /// Established inbound connections from one IPv4 /24 or IPv6 /48: 16 by default \[est\].
+    pub max_established_incoming_per_subnet: u32,
 }
 
 impl PeerCapsConfig {
@@ -54,6 +59,7 @@ impl PeerCapsConfig {
     pub const DEFAULT: Self = Self {
         max_pending_incoming: 32,
         max_established_incoming_per_ip: 8,
+        max_established_incoming_per_subnet: 16,
     };
 }
 
@@ -70,6 +76,8 @@ pub enum CapKind {
     PendingIncoming,
     /// [`PeerCapsConfig::max_established_incoming_per_ip`].
     EstablishedIncomingPerIp,
+    /// [`PeerCapsConfig::max_established_incoming_per_subnet`].
+    EstablishedIncomingPerSubnet,
 }
 
 impl fmt::Display for CapKind {
@@ -77,6 +85,7 @@ impl fmt::Display for CapKind {
         f.write_str(match self {
             CapKind::PendingIncoming => "pending incoming connections",
             CapKind::EstablishedIncomingPerIp => "established incoming connections per IP",
+            CapKind::EstablishedIncomingPerSubnet => "established incoming connections per subnet",
         })
     }
 }
@@ -133,6 +142,8 @@ pub struct PeerCaps {
     pending: HashSet<ConnectionId>,
     per_ip: HashMap<IpBucket, HashSet<ConnectionId>>,
     bucket_of: HashMap<ConnectionId, IpBucket>,
+    per_subnet: HashMap<AnswerBucket, HashSet<ConnectionId>>,
+    subnet_of: HashMap<ConnectionId, AnswerBucket>,
 }
 
 impl PeerCaps {
@@ -170,6 +181,15 @@ impl PeerCaps {
             .map_or(0, HashSet::len)
     }
 
+    /// Established inbound connections counted against the /24 or /48 of `remote`.
+    #[must_use]
+    pub fn established_from_subnet(&self, remote: &Multiaddr) -> usize {
+        AnswerPrefixes::default()
+            .of(remote)
+            .and_then(|bucket| self.per_subnet.get(&bucket))
+            .map_or(0, HashSet::len)
+    }
+
     fn check(limit: u32, current: usize, kind: CapKind) -> Result<(), ConnectionDenied> {
         if current >= limit as usize {
             return Err(ConnectionDenied::new(CapExceeded { limit, kind }));
@@ -183,6 +203,14 @@ impl PeerCaps {
                 set.remove(&connection);
                 if set.is_empty() {
                     self.per_ip.remove(&bucket);
+                }
+            }
+        }
+        if let Some(bucket) = self.subnet_of.remove(&connection) {
+            if let Some(set) = self.per_subnet.get_mut(&bucket) {
+                set.remove(&connection);
+                if set.is_empty() {
+                    self.per_subnet.remove(&bucket);
                 }
             }
         }
@@ -224,6 +252,11 @@ impl NetworkBehaviour for PeerCaps {
             self.established_from(remote_addr),
             CapKind::EstablishedIncomingPerIp,
         )?;
+        Self::check(
+            self.config.max_established_incoming_per_subnet,
+            self.established_from_subnet(remote_addr),
+            CapKind::EstablishedIncomingPerSubnet,
+        )?;
         Ok(dummy::ConnectionHandler)
     }
 
@@ -263,6 +296,13 @@ impl NetworkBehaviour for PeerCaps {
                         .or_default()
                         .insert(c.connection_id);
                     self.bucket_of.insert(c.connection_id, bucket);
+                }
+                if let Some(bucket) = AnswerPrefixes::default().of(send_back_addr) {
+                    self.per_subnet
+                        .entry(bucket)
+                        .or_default()
+                        .insert(c.connection_id);
+                    self.subnet_of.insert(c.connection_id, bucket);
                 }
             }
             FromSwarm::ConnectionClosed(c) => self.forget(c.connection_id),
@@ -311,6 +351,7 @@ mod tests {
         PeerCaps::new(PeerCapsConfig {
             max_pending_incoming: pending,
             max_established_incoming_per_ip: per_ip,
+            max_established_incoming_per_subnet: u32::MAX,
         })
     }
 
@@ -520,6 +561,30 @@ mod tests {
         let defaults = PeerCapsConfig::default();
         assert_eq!(defaults.max_pending_incoming, 32);
         assert_eq!(defaults.max_established_incoming_per_ip, 8);
+        assert_eq!(defaults.max_established_incoming_per_subnet, 16);
+    }
+
+    /// One IPv4 /24 must not hold more inbound peers than the subnet cap.
+    ///
+    /// Each peer has its own address, so the per-IP cap does not stop them. The next peer
+    /// of that /24 must be refused. A peer of another /24 must still connect.
+    #[test]
+    fn inbound_per_subnet_cap() {
+        let mut caps = PeerCaps::new(PeerCapsConfig {
+            max_pending_incoming: 32,
+            max_established_incoming_per_ip: 8,
+            max_established_incoming_per_subnet: 2,
+        });
+        inbound(&mut caps, 1, PeerId::random(), addr("203.0.113.1", 1)).unwrap();
+        inbound(&mut caps, 2, PeerId::random(), addr("203.0.113.2", 1)).unwrap();
+        let err = inbound(&mut caps, 3, PeerId::random(), addr("203.0.113.3", 1)).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            CapKind::EstablishedIncomingPerSubnet,
+            "The third inbound peer of one /24 must be refused by the subnet cap."
+        );
+        inbound(&mut caps, 4, PeerId::random(), addr("198.51.100.1", 1))
+            .expect("A peer of another /24 must still connect.");
     }
 
     // On the probe swarm: `build_swarm` against peers on 127.0.0.1.
