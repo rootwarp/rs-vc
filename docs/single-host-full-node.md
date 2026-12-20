@@ -16,6 +16,7 @@ The anchor needs `ws_checkpoint` and `checkpoint_config` in `[sync]` of `cl-sync
 
 No two of these collide. `cl-node` sets the rvc and rvc-signer addresses on their command lines,
 except the Keymanager API's. Set each `metrics_port` of the eight services in its config file.
+cl-verify has no config file: its port is the default of its flag `--metrics-port`.
 
 | Program | Protocol | Port | Purpose | Set by |
 |---|---|---|---|---|
@@ -25,7 +26,7 @@ except the Keymanager API's. Set each `metrics_port` of the eight services in it
 | cl-engine | tcp | 9104 | metrics | its config file |
 | cl-api | tcp | 9105 | metrics | its config file |
 | cl-store | tcp | 9106 | metrics | its config file |
-| cl-verify | tcp | 9107 | metrics | its config file |
+| cl-verify | tcp | 9107 | metrics | its default |
 | cl-sync | tcp | 9108 | metrics | its config file |
 | cl-p2p | tcp | 9000 | libp2p | its default |
 | cl-p2p | udp | 9001 | quic | its default |

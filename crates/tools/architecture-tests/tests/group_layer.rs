@@ -469,6 +469,7 @@ fn cl_verify_depends_on_bn_and_common_and_not_on_vc() {
         ("crypto-kzg", Group::Bn),
         ("ethswarm-proto", Group::Bn),
         ("ipc", Group::Bn),
+        ("svc-runtime", Group::Bn),
         ("network-config", Group::Common),
     ] {
         assert!(

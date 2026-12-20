@@ -26,6 +26,8 @@ hex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 prometheus-client = { workspace = true }
+# `memory::serve`: /metrics with the memory of the cgroup. cl-verify keeps its own bootstrap.
+svc-runtime = { workspace = true }
 
 [features]
 # Test-only: exposes `VerifyServer::with_backends*` and `kzg::KzgBackend`, which build a server

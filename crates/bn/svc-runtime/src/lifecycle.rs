@@ -244,7 +244,7 @@ where
     F: FnOnce(Served) -> S,
     S: Future<Output = Result<(), tonic::transport::Error>> + Send + 'static,
 {
-    run_server_in(Cgroup::own(), config, hooks, serve).await
+    run_server_in(Cgroup::own().await, config, hooks, serve).await
 }
 
 /// [`run_server`] in `cgroup`.
@@ -435,6 +435,7 @@ mod tests {
             let files = tempfile::tempdir().unwrap();
             std::fs::write(files.path().join("memory.current"), "1932735283\n").unwrap();
             std::fs::write(files.path().join("memory.events"), events).unwrap();
+            std::fs::write(files.path().join("memory.stat"), "anon 1\nfile 2\n").unwrap();
             let text = format!(
                 r#"network = "sepolia"
                 metrics_port = 9103

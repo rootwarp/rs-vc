@@ -1,7 +1,7 @@
 //! Process startup, in this order: read the network ([`Args::into_config`]: `--network-dir`
 //! gives the hello of every stream), load the KZG trusted setup and check its sha256 against
-//! [`crypto_kzg::BETA4_MAINNET_SHA256`], bind the Unix socket, start serving, then report READY to
-//! the service manager.
+//! [`crypto_kzg::BETA4_MAINNET_SHA256`], serve `/metrics` on 127.0.0.1 ([`svc_runtime::memory`]),
+//! bind the Unix socket, start serving, then report READY to the service manager.
 //!
 //! A refused setup ends startup before anything else happens: no socket is bound, c-kzg is never
 //! called (the digest is checked before the file is parsed) and READY is never sent. The error
@@ -20,6 +20,7 @@
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
@@ -29,6 +30,7 @@ use crypto_kzg::SetupError;
 use ipc::hello::{NetworkHello, NetworkHelloError};
 use ipc::uds::{self, Ownership, SocketDir, SocketGuard};
 use network_config::network_dir::{NetworkDir, NetworkDirError};
+use svc_runtime::config::METRICS_PORTS;
 use tokio::net::UnixListener;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
@@ -52,7 +54,7 @@ pub const BUILD: &str = concat!("cl-verify/", env!("CARGO_PKG_VERSION"));
 /// Command-line usage.
 pub const USAGE: &str = "\
 usage: cl-verify --trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubkey-snapshot <PATH>
-                 --network-dir <DIR>
+                 --network-dir <DIR> [--metrics-port <PORT>]
 
   --trusted-setup    consensus-specs v1.7.0-beta.4
                      presets/mainnet/trusted_setups/trusted_setup_4096.json
@@ -64,7 +66,13 @@ usage: cl-verify --trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubke
                      only by the cl-verify user (e.g. the service's state directory)
   --network-dir      the network's genesis data: DIR/config.yaml and DIR/genesis.ssz, the same
                      files cl-chain reads; every hello carries their genesis validators root,
-                     fork and blob schedules, and the KZG cell cap follows the blob schedule";
+                     fork and blob schedules, and the KZG cell cap follows the blob schedule
+  --metrics-port     port of /metrics on 127.0.0.1: 9100 to 9199, or 0 for one that the OS picks
+                     (default: 9107)";
+
+/// The `/metrics` port without `--metrics-port`: cl-verify's in the port table of
+/// `docs/single-host-full-node.md`.
+pub const DEFAULT_METRICS_PORT: u16 = 9107;
 
 /// How long open connections get to finish once shutdown begins.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,6 +85,8 @@ pub struct StartupConfig {
     /// Once shutdown begins, the longest wait for open connections (cl-chain keeps its streams
     /// open) before their streams are closed; the snapshot flush follows either way.
     pub drain_timeout: Duration,
+    /// The port of `/metrics` on 127.0.0.1 (0: the OS picks one).
+    pub metrics_port: u16,
 }
 
 /// Why the network of `--network-dir` was refused.
@@ -103,6 +113,12 @@ pub enum StartupError {
         #[source]
         source: io::Error,
     },
+    #[error("cannot serve /metrics on 127.0.0.1:{port}: {source}")]
+    Metrics {
+        port: u16,
+        #[source]
+        source: io::Error,
+    },
     #[error("cannot notify the service manager: {0}")]
     Notify(#[source] io::Error),
     #[error("serving failed: {0}")]
@@ -126,14 +142,15 @@ impl From<ServeError> for StartupError {
 
 /// How startup reports that it is serving (the READY seam).
 pub trait Readiness: Send + Sync {
-    fn ready(&self) -> io::Result<()>;
+    /// `metrics` is the address of `/metrics`.
+    fn ready(&self, metrics: SocketAddr) -> io::Result<()>;
 }
 
 /// `READY=1` to `$NOTIFY_SOCKET`; nothing when it is unset.
 pub struct SystemdReadiness;
 
 impl Readiness for SystemdReadiness {
-    fn ready(&self) -> io::Result<()> {
+    fn ready(&self, _metrics: SocketAddr) -> io::Result<()> {
         notify::notify_ready().map(drop)
     }
 }
@@ -233,8 +250,8 @@ pub async fn run_with_signals(
     }
 }
 
-/// Loads the pinned setup, binds `config.socket_path`, serves until `shutdown` resolves, and calls
-/// `readiness` once the server is running. If `shutdown` has already resolved after the setup is
+/// Loads the pinned setup, binds `/metrics` and `config.socket_path`, serves until `shutdown`
+/// resolves, and calls `readiness` once the server is running. If `shutdown` has already resolved after the setup is
 /// loaded, or right after the bind, it returns `Ok` there: nothing stays bound and READY is not
 /// sent. After `shutdown`, connections get `config.drain_timeout`, their streams are closed, the
 /// pubkey snapshot is flushed once if dirty (a failure is [`StartupError::Flush`]), and the socket
@@ -253,6 +270,11 @@ pub async fn run_with(
         tracing::info!("shutdown requested during startup; not serving");
         return Ok(());
     }
+    // Before the socket, so that a port in use leaves the socket path alone.
+    let port = config.metrics_port;
+    let metrics = svc_runtime::memory::serve("cl-verify", port)
+        .await
+        .map_err(|source| StartupError::Metrics { port, source })?;
     let (listener, _socket_file) = bind(&config.socket_path)?;
     if has_resolved(&mut shutdown).await {
         tracing::info!("shutdown requested during startup; not serving");
@@ -264,11 +286,15 @@ pub async fn run_with(
         shutdown,
         config.drain_timeout,
     )));
-    if let Err(e) = readiness.ready() {
+    if let Err(e) = readiness.ready(metrics.addr()) {
         tracing::error!(error = %e, "cannot notify the service manager");
         return Err(StartupError::Notify(e));
     }
-    tracing::info!(socket = %config.socket_path.display(), "cl-verify ready");
+    tracing::info!(
+        socket = %config.socket_path.display(),
+        metrics = %metrics.addr(),
+        "cl-verify ready"
+    );
     (&mut serving.0).await??;
     Ok(())
 }
@@ -347,6 +373,7 @@ pub struct Args {
     pub peer_uid: u32,
     pub pubkey_snapshot: PathBuf,
     pub network_dir: PathBuf,
+    pub metrics_port: u16,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -363,11 +390,14 @@ pub enum UsageError {
     Required(&'static str),
     #[error("--peer-uid: not a UID: {0:?}")]
     BadUid(OsString),
+    #[error("--metrics-port: want 9100 to 9199, or 0: {0:?}")]
+    BadMetricsPort(OsString),
 }
 
 impl Args {
     /// Parses `--trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubkey-snapshot <PATH>
-    /// --network-dir <DIR>` (any order, all required), or `--help`.
+    /// --network-dir <DIR>` (any order, all required) and `--metrics-port <PORT>`
+    /// ([`DEFAULT_METRICS_PORT`] without it), or `--help`.
     ///
     /// `--network-dir` is required: without the network, every cl-chain hello fails with
     /// `VERSION_MISMATCH` and the KZG cell cap is 0, so a process that started would serve
@@ -378,6 +408,7 @@ impl Args {
         let mut uid = None;
         let mut snapshot = None;
         let mut network = None;
+        let mut metrics = None;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let (name, slot) = match arg.to_str() {
@@ -387,6 +418,7 @@ impl Args {
                 Some("--peer-uid") => ("--peer-uid", &mut uid),
                 Some("--pubkey-snapshot") => ("--pubkey-snapshot", &mut snapshot),
                 Some("--network-dir") => ("--network-dir", &mut network),
+                Some("--metrics-port") => ("--metrics-port", &mut metrics),
                 _ => return Err(UsageError::Unknown(arg)),
             };
             let value = args.next().ok_or(UsageError::MissingValue(name))?;
@@ -395,6 +427,14 @@ impl Args {
             }
         }
         let uid = uid.ok_or(UsageError::Required("--peer-uid"))?;
+        let metrics_port = match metrics {
+            None => DEFAULT_METRICS_PORT,
+            Some(port) => port
+                .to_str()
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|port| *port == 0 || METRICS_PORTS.contains(port))
+                .ok_or(UsageError::BadMetricsPort(port))?,
+        };
         Ok(Self {
             trusted_setup: setup.ok_or(UsageError::Required("--trusted-setup"))?.into(),
             socket: socket.ok_or(UsageError::Required("--socket"))?.into(),
@@ -406,6 +446,7 @@ impl Args {
                 .to_str()
                 .and_then(|s| s.parse().ok())
                 .ok_or(UsageError::BadUid(uid))?,
+            metrics_port,
         })
     }
 
@@ -432,6 +473,7 @@ impl Args {
             },
             socket_path: self.socket,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            metrics_port: self.metrics_port,
         })
     }
 }
@@ -501,6 +543,7 @@ mod tests {
             peer_uid: 990,
             pubkey_snapshot: "/var/lib/cl-verify/pubkeys.bin".into(),
             network_dir: "/etc/ethswarm/network".into(),
+            metrics_port: 9107,
         };
         let a = [
             "--trusted-setup",
@@ -568,6 +611,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_metrics_port_is_optional_and_in_the_range_of_the_services() {
+        let with = |port: &str| parse(&[&OK[..], &["--metrics-port", port]].concat());
+        for (port, want) in [("9100", 9100), ("9199", 9199), ("0", 0)] {
+            let args = with(port).unwrap();
+            assert_eq!(args.metrics_port, want);
+        }
+        for port in ["9099", "9200", "65536", "-1", "x", ""] {
+            let refused = Err(UsageError::BadMetricsPort(port.into()));
+            assert_eq!(with(port), refused, "{port:?}");
+        }
+        assert_eq!(
+            parse(&[&OK[..], &["--metrics-port"]].concat()),
+            Err(UsageError::MissingValue("--metrics-port"))
+        );
+    }
+
     /// A network directory with the devnet of [`ipc::testkit::devnet::DEVNET_CONFIG`].
     fn devnet_dir() -> tempfile::TempDir {
         use ipc::testkit::devnet::{devnet_genesis_state, write_network_file, DEVNET_CONFIG};
@@ -589,6 +649,7 @@ mod tests {
         let dir = devnet_dir();
         let cfg = with_network(dir.path()).into_config().unwrap();
         assert_eq!(cfg.socket_path, PathBuf::from("k"));
+        assert_eq!(cfg.metrics_port, DEFAULT_METRICS_PORT);
         assert_eq!(cfg.server.peer_uid, 1);
         assert_eq!(cfg.server.pubkey_snapshot, PathBuf::from("p"));
         assert_eq!(cfg.server.snapshot_interval, DEFAULT_SNAPSHOT_INTERVAL);

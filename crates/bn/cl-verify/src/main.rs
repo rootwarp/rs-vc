@@ -1,6 +1,6 @@
 //! The cl-verify process:
 //! `cl-verify --trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubkey-snapshot <PATH>
-//! --network-dir <DIR>`.
+//! --network-dir <DIR> [--metrics-port <PORT>]`.
 //!
 //! Exit status: 0 after a graceful shutdown on SIGTERM or SIGINT, or `--help`; 2 on a usage error
 //! (a missing `--network-dir` included); 1 when startup or serving fails (including a network

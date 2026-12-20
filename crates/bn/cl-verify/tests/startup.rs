@@ -8,6 +8,7 @@
 mod common;
 
 use std::io;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,12 +46,15 @@ struct Recorder {
     /// The mode of `socket` at each READY.
     socket_mode: Mutex<Vec<u32>>,
     socket: Option<std::path::PathBuf>,
+    /// The address of `/metrics` at READY.
+    metrics: Mutex<Option<SocketAddr>>,
     woken: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Readiness for Recorder {
-    fn ready(&self) -> io::Result<()> {
+    fn ready(&self, metrics: SocketAddr) -> io::Result<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.metrics.lock().unwrap() = Some(metrics);
         if let Some(path) = &self.socket {
             let accepted = std::os::unix::net::UnixStream::connect(path).is_ok();
             self.socket_accepted.lock().unwrap().push(accepted);
@@ -86,6 +90,7 @@ fn startup_config(setup: cl_verify::kzg::TrustedSetupConfig, socket: &Path) -> S
         server,
         socket_path: socket.to_path_buf(),
         drain_timeout: Duration::from_secs(10),
+        metrics_port: 0,
     }
 }
 
@@ -228,6 +233,77 @@ async fn pinned_setup_binds_serves_then_reports_ready() {
     );
 }
 
+/// The answer of `/metrics` at `addr`.
+async fn scrape(addr: SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    stream.write_all(request).await.unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    text
+}
+
+#[tokio::test]
+async fn the_memory_metrics_are_served_from_ready_to_the_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = startup_config(setup_config(), &socket_in(dir.path()));
+    let (woken_tx, woken) = oneshot::channel();
+    let readiness = std::sync::Arc::new(Recorder {
+        woken: Mutex::new(Some(woken_tx)),
+        ..Recorder::default()
+    });
+    let (scraped_tx, scraped) = oneshot::channel();
+    let recorder = std::sync::Arc::clone(&readiness);
+    let stop = async move {
+        woken.await.unwrap();
+        let addr = recorder.metrics.lock().unwrap().expect("an address");
+        let _ = scraped_tx.send((addr, scrape(addr).await));
+    };
+    let run = run_with(cfg, readiness.as_ref(), stop);
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("a stop within 60 s")
+        .unwrap();
+    let (addr, text) = scraped.await.unwrap();
+    assert!(addr.ip().is_loopback(), "{addr}");
+    // The value is 0 on a host without cgroup v2. svc-runtime tests the values.
+    assert!(text.contains("\nethswarm_memory_watch_up "), "{text}");
+    for _ in 0..3_000 {
+        if tokio::net::TcpStream::connect(addr).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("/metrics outlives the server");
+}
+
+#[tokio::test]
+async fn a_metrics_port_in_use_fails_startup_and_leaves_the_socket_path_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = socket_in(dir.path());
+    make_socket_dir(&socket, 0o750);
+    let _theirs = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = other.local_addr().unwrap().port();
+    let mut cfg = startup_config(setup_config(), &socket);
+    cfg.metrics_port = taken;
+    let readiness = Recorder::default();
+    let run = run_with(cfg, &readiness, std::future::pending());
+    let err = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("a refused start within 60 s")
+        .unwrap_err();
+    assert!(
+        matches!(err, StartupError::Metrics { port, .. } if port == taken),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains(&taken.to_string()), "{err}");
+    assert_eq!(readiness.calls.load(Ordering::SeqCst), 0, "READY sent");
+    let connected = std::os::unix::net::UnixStream::connect(&socket);
+    assert!(connected.is_ok(), "{connected:?}");
+}
+
 #[tokio::test]
 async fn socket_replaced_while_serving_is_left_alone() {
     use std::os::unix::fs::MetadataExt;
@@ -272,7 +348,7 @@ async fn socket_replaced_while_serving_is_left_alone() {
 async fn failed_ready_notification_fails_startup() {
     struct NoManager;
     impl Readiness for NoManager {
-        fn ready(&self) -> io::Result<()> {
+        fn ready(&self, _metrics: SocketAddr) -> io::Result<()> {
             Err(io::Error::other("manager gone"))
         }
     }
@@ -479,6 +555,8 @@ fn chain_hello() -> Hello {
 fn cl_verify() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cl-verify"));
     cmd.env_remove("NOTIFY_SOCKET");
+    // The tests run at the same time, so each process gets a port of its own.
+    cmd.args(["--metrics-port", "0"]);
     cmd
 }
 

@@ -50,6 +50,8 @@ cl-verify has no config file. Its unit gives it five flags:
 | `--pubkey-snapshot` | `/var/lib/ethswarm-verify/pubkeys.bin` |
 | `--network-dir` | `/etc/ethswarm/network`, with `config.yaml` and `genesis.ssz` of the network. cl-chain must have the same network |
 
+It does not give the optional `--metrics-port`, so `/metrics` of cl-verify is on 127.0.0.1:9107.
+
 systemd cannot put the UID of another unit's user on a command line. So `units` looks it up on this
 host: create the users first. On another host, give `--chain-uid <uid>`. Without a UID, with 0 or with
 4294967295 (-1), `units` fails and writes nothing. A comment in the unit names the user. If the UID of

@@ -744,10 +744,10 @@ async fn ready_only_once_the_socket_is_0660() {
     assert_eq!(seen[1].1, None, "socket removed before STOPPING");
 }
 
-/// Each service has the memory watcher of its own cgroup. On a host without cgroup v2, such as
-/// macOS, it is off and the service runs.
+/// A service that the runtime starts has the memory watcher of its own cgroup. On a host without
+/// cgroup v2, such as macOS, it is off and the service runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn every_service_has_the_memory_watcher() {
+async fn a_service_has_the_memory_watcher_of_its_cgroup() {
     let tmp = tempdir();
     let root = runtime_root(tmp.path());
     let config = engine_config(tmp.path(), &config_text(&root, 1000)).unwrap();

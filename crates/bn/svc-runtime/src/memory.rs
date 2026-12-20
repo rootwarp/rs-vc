@@ -1,49 +1,70 @@
 //! The memory of the service's cgroup on `/metrics`, with the alert levels of cl-chain.
 //!
-//! [`crate::run_server`] starts one watcher for each service. Every [`INTERVAL`] it reads
-//! `memory.current` and `memory.events` of the cgroup v2 directory that `/proc/self/cgroup`
-//! names, and sets these metrics:
+//! [`crate::run_server`] starts one watcher for each service, and [`serve`] starts one for a
+//! service with its own bootstrap (cl-verify). Every [`INTERVAL`] it reads `memory.current`,
+//! `memory.events` and `memory.stat` of the cgroup v2 directory that `/proc/self/cgroup` names,
+//! and sets these metrics:
 //!
 //! | Metric | Value |
 //! |---|---|
-//! | `ethswarm_memory_watch_up` | 1 if the last read of the two files was good. 0 if not, and 0 if the watcher is off |
+//! | `ethswarm_memory_watch_up` | 1 if the last read of the three files was good. 0 if not, and 0 if the watcher is off |
+//! | `ethswarm_memory_last_read_timestamp_seconds` | the Unix time of the last good read of the three files, 0 before the first |
 //! | `ethswarm_memory_current_bytes` | `memory.current`. The kernel counts the page cache in it |
+//! | `ethswarm_memory_anon_bytes` | `anon` of `memory.stat`: the heap and the stacks |
+//! | `ethswarm_memory_file_bytes` | `file` of `memory.stat`: the page cache, with the MDBX map |
 //! | `ethswarm_memory_events_total{event="…"}` | `high`, `max`, `oom` and `oom_kill` of `memory.events`, since the cgroup was made |
 //! | `ethswarm_memory_alert{level="…"}` | `warn` and `page`: 1 while `memory.current` is at or above the level ([`Levels::of`]) |
+//! | `ethswarm_memory_alert_off` | 1 if the levels of this service are off, else 0 |
 //!
-//! Only `ethswarm_memory_watch_up` is there when the watcher is off, and
-//! `ethswarm_memory_alert` is there only for a service that has levels.
+//! Only `ethswarm_memory_watch_up` and `ethswarm_memory_alert_off` are there when the watcher is
+//! off. `ethswarm_memory_alert_off` is there only for a service that has levels, and
+//! `ethswarm_memory_alert` only while they are on.
 //!
 //! The watcher does not stop or slow the service. It has its own task, and it reads the files on
-//! the blocking pool. Without cgroup v2 it is off and logs one line. A file that is missing or
-//! has a bad value gives one log line, the metrics keep their last values, and the watcher tries
-//! again at the next interval.
+//! the blocking pool. Without cgroup v2 it is off and logs one line. A file that is missing, has
+//! a bad value or does not answer within [`READ_TIMEOUT`] gives one log line, its metrics keep
+//! their last values, and the watcher tries again at the next interval. A read that did not
+//! answer keeps its thread, so the next one of that file starts only after it ends.
 //!
 //! In a cgroup with more than one process (`cl-node launch`, the container image), the values
 //! are the sum of all its processes. The levels are for cl-chain alone, so they are off there.
 
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::{Registry, Unit};
-use tokio::time::MissedTickBehavior;
+use tokio::net::TcpListener;
+use tokio::task::{spawn_blocking, JoinHandle, JoinSet};
+use tokio::time::{timeout, MissedTickBehavior};
+
+use crate::telemetry::{self, MetricsLimits};
 
 /// The time between two reads of the cgroup files.
 pub const INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long one read of a cgroup file may take. All files are read at the same time.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const _: () = assert!(READ_TIMEOUT.as_millis() < INTERVAL.as_millis());
 
 /// Where systemd and the container runtimes mount cgroup v2.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 const CURRENT: &str = "memory.current";
 const EVENTS: &str = "memory.events";
+const STAT: &str = "memory.stat";
 
 /// The exported keys of `memory.events`.
 const EVENT_KEYS: [&str; 4] = ["high", "max", "oom", "oom_kill"];
+
+/// The exported keys of `memory.stat`.
+const STAT_KEYS: [&str; 2] = ["anon", "file"];
 
 const GIB: u64 = 1 << 30;
 
@@ -104,13 +125,26 @@ pub(crate) enum NoCgroup {
         #[source]
         source: io::Error,
     },
+    #[error("the cgroup files gave no answer within {0:?}")]
+    Stalled(Duration),
 }
 
 impl Cgroup {
     /// The cgroup of this process.
-    pub(crate) fn own() -> Result<Self, NoCgroup> {
-        let text = std::fs::read_to_string("/proc/self/cgroup").map_err(NoCgroup::Proc)?;
-        Self::find(&text, Path::new(CGROUP_ROOT))
+    pub(crate) async fn own() -> Result<Self, NoCgroup> {
+        Self::locate("/proc/self/cgroup".into(), CGROUP_ROOT.into(), READ_TIMEOUT).await
+    }
+
+    /// [`Self::find`] with the text of the file `proc`, within `limit`.
+    async fn locate(proc: PathBuf, root: PathBuf, limit: Duration) -> Result<Self, NoCgroup> {
+        let find = spawn_blocking(move || {
+            let text = std::fs::read_to_string(proc).map_err(NoCgroup::Proc)?;
+            Self::find(&text, &root)
+        });
+        match timeout(limit, find).await {
+            Ok(found) => found.unwrap_or_else(|e| Err(NoCgroup::Proc(e.into()))),
+            Err(_) => Err(NoCgroup::Stalled(limit)),
+        }
     }
 
     /// The cgroup that `text` (a `/proc/<pid>/cgroup`) names, below the mount `root`.
@@ -145,17 +179,68 @@ enum ReadError {
     },
     #[error("{file}: not the format of cgroup v2")]
     Value { file: &'static str },
+    #[error("{file}: no answer within {limit:?}")]
+    Stalled { file: &'static str, limit: Duration },
+}
+
+/// One file of the cgroup.
+struct File {
+    name: &'static str,
+    path: PathBuf,
+    /// The read that did not answer in time. While it is there, no other read starts: each one
+    /// would hold one more thread of the blocking pool, which the service needs.
+    pending: Option<JoinHandle<io::Result<String>>>,
+}
+
+impl File {
+    fn new(dir: &Path, name: &'static str) -> Self {
+        Self {
+            name,
+            path: dir.join(name),
+            pending: None,
+        }
+    }
+
+    /// The value that `parse` finds in the file, if the read ends within `limit`.
+    async fn read<T>(
+        &mut self,
+        limit: Duration,
+        parse: impl FnOnce(&str) -> Option<T>,
+    ) -> Result<T, ReadError> {
+        let file = self.name;
+        let read = self.pending.get_or_insert_with(|| {
+            let path = self.path.clone();
+            spawn_blocking(move || std::fs::read_to_string(path))
+        });
+        let ended = timeout(limit, read)
+            .await
+            .map_err(|_| ReadError::Stalled { file, limit })?;
+        self.pending = None;
+        let text = ended
+            .unwrap_or_else(|e| Err(e.into()))
+            .map_err(|source| ReadError::Io { file, source })?;
+        parse(&text).ok_or(ReadError::Value { file })
+    }
 }
 
 type Label = [(&'static str, &'static str); 1];
+type Bytes = Gauge<u64, AtomicU64>;
 
 /// Reads one cgroup into the metrics.
 pub(crate) struct Watcher {
-    cgroup: Cgroup,
+    dir: PathBuf,
+    current_file: File,
+    events_file: File,
+    stat_file: File,
+    /// [`READ_TIMEOUT`], except in tests.
+    read_timeout: Duration,
     levels: Option<Levels>,
     up: Gauge,
-    current: Gauge<u64, AtomicU64>,
+    last_read: Gauge<u64, AtomicU64>,
+    current: Bytes,
     events: [Counter; EVENT_KEYS.len()],
+    /// In the order of [`STAT_KEYS`].
+    stat: [Bytes; STAT_KEYS.len()],
     /// `warn`, then `page`.
     alerts: [Gauge; 2],
     alert: Alert,
@@ -176,6 +261,16 @@ impl Watcher {
             "1 if the last read of the memory files of the cgroup was good",
             up.clone(),
         );
+        let mut levels = Levels::of(service);
+        let alert_off = Gauge::<i64>::default();
+        if levels.is_some() {
+            registry.register(
+                "memory_alert_off",
+                "1 if the memory alert levels of this service are off",
+                alert_off.clone(),
+            );
+            alert_off.set(1);
+        }
         let cgroup = match cgroup {
             Ok(cgroup) => cgroup,
             Err(reason) => {
@@ -183,20 +278,35 @@ impl Watcher {
                 return None;
             }
         };
-        let current = Gauge::default();
+        let last_read = Gauge::default();
         registry.register_with_unit(
+            "memory_last_read_timestamp",
+            "Unix time of the last good read of the memory files of the cgroup",
+            Unit::Seconds,
+            last_read.clone(),
+        );
+        let mut bytes = |name: &str, help: &str| {
+            let gauge = Bytes::default();
+            registry.register_with_unit(name, help, Unit::Bytes, gauge.clone());
+            gauge
+        };
+        let current = bytes(
             "memory_current",
             "memory.current of the cgroup, page cache included",
-            Unit::Bytes,
-            current.clone(),
         );
+        let stat = [
+            bytes("memory_anon", "anon of memory.stat of the cgroup"),
+            bytes(
+                "memory_file",
+                "file of memory.stat of the cgroup: its page cache",
+            ),
+        ];
         let events = Family::<Label, Counter>::default();
         registry.register(
             "memory_events",
             "memory.events of the cgroup",
             events.clone(),
         );
-        let mut levels = Levels::of(service);
         if cgroup.shared && levels.take().is_some() {
             tracing::info!(
                 cgroup = %cgroup.dir.display(),
@@ -205,6 +315,7 @@ impl Watcher {
         }
         let alerts = Family::<Label, Gauge>::default();
         if levels.is_some() {
+            alert_off.set(0);
             registry.register(
                 "memory_alert",
                 "1 while memory.current is at or above the level",
@@ -212,10 +323,16 @@ impl Watcher {
             );
         }
         Some(Self {
-            cgroup,
+            current_file: File::new(&cgroup.dir, CURRENT),
+            events_file: File::new(&cgroup.dir, EVENTS),
+            stat_file: File::new(&cgroup.dir, STAT),
+            dir: cgroup.dir,
+            read_timeout: READ_TIMEOUT,
             levels,
             up,
+            last_read,
             current,
+            stat,
             events: EVENT_KEYS.map(|key| events.get_or_create_owned(&[("event", key)])),
             alerts: ["warn", "page"].map(|level| alerts.get_or_create_owned(&[("level", level)])),
             alert: Alert::None,
@@ -234,8 +351,14 @@ impl Watcher {
     }
 
     async fn sample(&mut self) {
-        let current = self.read(CURRENT, parse_bytes).await;
-        let events = self.read(EVENTS, parse_events).await;
+        let limit = self.read_timeout;
+        let (current, events, stat) = tokio::join!(
+            self.current_file.read(limit, parse_bytes),
+            self.events_file
+                .read(limit, |text| parse_keys(text, EVENT_KEYS)),
+            self.stat_file
+                .read(limit, |text| parse_keys(text, STAT_KEYS)),
+        );
         if let Ok(bytes) = current {
             self.current.set(bytes);
             self.check(bytes);
@@ -246,27 +369,24 @@ impl Watcher {
                 counter.inner().store(count, Ordering::Relaxed);
             }
         }
-        let error = current.err().or(events.err());
+        if let Ok(sizes) = stat {
+            for (gauge, bytes) in self.stat.iter().zip(sizes) {
+                gauge.set(bytes);
+            }
+        }
+        let error = current.err().or(events.err()).or(stat.err());
         self.up.set(error.is_none().into());
+        if error.is_none() {
+            self.last_read.set(unix_seconds());
+        }
         if let Some(error) = error.as_ref().filter(|_| !self.failing) {
             tracing::warn!(
                 %error,
-                cgroup = %self.cgroup.dir.display(),
+                cgroup = %self.dir.display(),
                 "cannot read the memory of the cgroup; the metrics keep their last values"
             );
         }
         self.failing = error.is_some();
-    }
-
-    async fn read<T>(
-        &self,
-        file: &'static str,
-        parse: impl FnOnce(&str) -> Option<T>,
-    ) -> Result<T, ReadError> {
-        let text = tokio::fs::read_to_string(self.cgroup.dir.join(file))
-            .await
-            .map_err(|source| ReadError::Io { file, source })?;
-        parse(&text).ok_or(ReadError::Value { file })
     }
 
     /// Sets the alerts for `bytes`, and logs a change.
@@ -300,25 +420,86 @@ fn parse_bytes(text: &str) -> Option<u64> {
     text.trim().parse().ok()
 }
 
-/// The values of [`EVENT_KEYS`] in `memory.events`, which has one `key value` on each line.
-fn parse_events(text: &str) -> Option<[u64; EVENT_KEYS.len()]> {
-    let mut counts = [0; EVENT_KEYS.len()];
-    for (count, key) in counts.iter_mut().zip(EVENT_KEYS) {
-        *count = text
+/// The values of `keys` in a file that has one `key value` on each line.
+fn parse_keys<const N: usize>(text: &str, keys: [&str; N]) -> Option<[u64; N]> {
+    let mut values = [0; N];
+    for (found, key) in values.iter_mut().zip(keys) {
+        *found = text
             .lines()
             .filter_map(|line| line.split_once(' '))
             .find(|(name, _)| *name == key)
             .and_then(|(_, value)| value.trim().parse().ok())?;
     }
-    Some(counts)
+    Some(values)
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |since| since.as_secs())
+}
+
+/// `/metrics` of a service with its own bootstrap. The drop ends it.
+#[derive(Debug)]
+#[must_use = "the drop stops /metrics"]
+pub struct MetricsServer {
+    addr: SocketAddr,
+    _tasks: JoinSet<()>,
+}
+
+impl MetricsServer {
+    /// Where `/metrics` is served.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+/// Serves the memory metrics of `service` at `/metrics` on `127.0.0.1:port` (0: the OS picks a
+/// port), for a service that does not run in [`crate::run_server`].
+///
+/// # Errors
+///
+/// The port cannot be bound. A cgroup that cannot be read is no error: the watcher is then off.
+pub async fn serve(service: &str, port: u16) -> io::Result<MetricsServer> {
+    // First, so that a port in use fails at once, also while the cgroup gives no answer.
+    let listener = telemetry::bind_metrics(port).await?;
+    serve_in(Cgroup::own().await, service, listener)
+}
+
+/// [`serve`] in `cgroup`, on `listener`.
+fn serve_in(
+    cgroup: Result<Cgroup, NoCgroup>,
+    service: &str,
+    listener: TcpListener,
+) -> io::Result<MetricsServer> {
+    let mut registry = Registry::with_prefix("ethswarm");
+    let watcher = Watcher::register(&mut registry, service, cgroup);
+    let addr = listener.local_addr()?;
+    let mut tasks = JoinSet::new();
+    tasks.spawn(telemetry::serve_metrics(
+        listener,
+        Arc::from(vec![registry]),
+        MetricsLimits::default(),
+        std::future::pending(),
+    ));
+    if let Some(watcher) = watcher {
+        tasks.spawn(watcher.watch());
+    }
+    Ok(MetricsServer {
+        addr,
+        _tasks: tasks,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::telemetry::json_subscriber;
+    use rustix::fs::{Mode, OFlags};
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
+    use std::time::Instant;
     use tracing_subscriber::filter::LevelFilter;
 
     const WARN: u64 = 1_610_612_736;
@@ -364,6 +545,7 @@ mod tests {
             std::fs::create_dir_all(fake.dir()).unwrap();
             fake.write(CURRENT, "1048576\n");
             fake.write(EVENTS, &events(0, 0, 0, 0));
+            fake.write(STAT, "anon 4096\nfile 8192\nkernel 5\nfile_mapped 6\n");
             fake.write("cgroup.procs", "4242\n");
             fake
         }
@@ -380,6 +562,12 @@ mod tests {
             std::fs::remove_file(self.dir().join(file)).unwrap();
         }
 
+        /// Makes the reads of `file` wait.
+        fn stall(&self, file: &str) -> Stalled {
+            self.remove(file);
+            Stalled::at(self.dir().join(file))
+        }
+
         fn current(&self, bytes: u64) {
             self.write(CURRENT, &format!("{bytes}\n"));
         }
@@ -392,6 +580,50 @@ mod tests {
             let mut registry = Registry::with_prefix("ethswarm");
             let watcher = Watcher::register(&mut registry, service, self.find());
             (registry, watcher.expect("a cgroup to watch"))
+        }
+    }
+
+    /// A file that gives no answer: a FIFO with no writer, so a read waits in its open. The drop
+    /// ends that read, because the runtime of a failed test waits for it.
+    struct Stalled(Option<PathBuf>);
+
+    impl Stalled {
+        fn at(path: PathBuf) -> Self {
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            Self(Some(path))
+        }
+
+        /// Opens the FIFO for a write. An error if no read waits.
+        fn writer(fifo: &Path) -> io::Result<std::fs::File> {
+            let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            Ok(rustix::fs::open(fifo, flags, Mode::empty())?.into())
+        }
+
+        /// Gives `text` to the read that waits. A later read gets `next`.
+        fn answer(mut self, text: &str, next: &str) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut writer = loop {
+                match Self::writer(self.0.as_deref().unwrap()) {
+                    Ok(writer) => break writer,
+                    Err(e) => assert!(Instant::now() < deadline, "no read waits: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // No read waits from here on, and the path is a plain file soon: nothing for the drop.
+            let path = self.0.take().unwrap();
+            let file = path.with_extension("next");
+            std::fs::write(&file, next).unwrap();
+            std::fs::rename(&file, &path).unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+        }
+    }
+
+    impl Drop for Stalled {
+        fn drop(&mut self) {
+            if let Some(fifo) = &self.0 {
+                let _ = Self::writer(fifo);
+            }
         }
     }
 
@@ -412,6 +644,22 @@ mod tests {
         for line in lines {
             assert!(text.lines().any(|l| l == *line), "no {line:?} in:\n{text}");
         }
+    }
+
+    /// `service` runs with no watcher in `found`: one log line, and only the metrics that say so.
+    #[track_caller]
+    fn assert_off(service: &str, found: Result<Cgroup, NoCgroup>) {
+        let (log, _guard) = Log::capture();
+        let mut registry = Registry::with_prefix("ethswarm");
+        assert!(Watcher::register(&mut registry, service, found).is_none());
+        assert_eq!(log.take().len(), 1, "{service}");
+        let text = scrape(&registry);
+        let shown: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+        let mut want = vec!["ethswarm_memory_watch_up 0"];
+        if service == "cl-chain" {
+            want.push("ethswarm_memory_alert_off 1");
+        }
+        assert_eq!(shown, want, "{service}");
     }
 
     #[tokio::test]
@@ -436,6 +684,7 @@ mod tests {
                     &format!("ethswarm_memory_current_bytes {bytes}"),
                     &format!("ethswarm_memory_alert{{level=\"warn\"}} {warn}"),
                     &format!("ethswarm_memory_alert{{level=\"page\"}} {page}"),
+                    "ethswarm_memory_alert_off 0",
                 ],
             );
             let lines = log.take();
@@ -455,7 +704,15 @@ mod tests {
 
     #[tokio::test]
     async fn every_service_exports_the_events_and_only_cl_chain_has_levels() {
-        for service in ["cl-p2p", "cl-store", "cl-api", "cl-engine", "cl-discv5"] {
+        for service in [
+            "cl-p2p",
+            "cl-store",
+            "cl-api",
+            "cl-engine",
+            "cl-discv5",
+            "cl-sync",
+            "cl-verify",
+        ] {
             let fake = Fake::new();
             let (registry, mut watcher) = fake.watch(service);
             fake.current(PAGE);
@@ -466,6 +723,8 @@ mod tests {
                 &[
                     "ethswarm_memory_watch_up 1",
                     "ethswarm_memory_current_bytes 1932735283",
+                    "ethswarm_memory_anon_bytes 4096",
+                    "ethswarm_memory_file_bytes 8192",
                     "ethswarm_memory_events_total{event=\"high\"} 1",
                     "ethswarm_memory_events_total{event=\"max\"} 2",
                     "ethswarm_memory_events_total{event=\"oom\"} 3",
@@ -488,6 +747,10 @@ mod tests {
             (EVENTS, Some("")),
             (EVENTS, Some("high 1\nmax 1\noom 1\n")),
             (EVENTS, Some("high x\nmax 1\noom 1\noom_kill 1\n")),
+            (STAT, None),
+            (STAT, Some("")),
+            (STAT, Some("anon 1\nfile_mapped 6\n")),
+            (STAT, Some("anon 1\nfile -1\n")),
         ] {
             let (log, _guard) = Log::capture();
             let fake = Fake::new();
@@ -495,6 +758,7 @@ mod tests {
             let (registry, mut watcher) = fake.watch("cl-chain");
             watcher.sample().await;
             assert_eq!(log.take(), [""; 0], "{file} {bad:?}");
+            watcher.last_read.set(5);
             match bad {
                 Some(text) => fake.write(file, text),
                 None => fake.remove(file),
@@ -509,19 +773,27 @@ mod tests {
                 &registry,
                 &[
                     "ethswarm_memory_watch_up 0",
+                    "ethswarm_memory_last_read_timestamp_seconds 5",
                     "ethswarm_memory_current_bytes 1048576",
+                    "ethswarm_memory_anon_bytes 4096",
                     "ethswarm_memory_events_total{event=\"oom_kill\"} 4",
                 ],
             );
             // Good again, and then the next failure has a line of its own.
             fake.current(7);
             fake.write(EVENTS, &events(1, 2, 3, 5));
+            fake.write(STAT, "anon 9\nfile 10\n");
+            let before = unix_seconds();
             watcher.sample().await;
+            let read = watcher.last_read.get();
+            assert!((before..=unix_seconds()).contains(&read), "{read}");
             assert_shows(
                 &registry,
                 &[
                     "ethswarm_memory_watch_up 1",
                     "ethswarm_memory_current_bytes 7",
+                    "ethswarm_memory_anon_bytes 9",
+                    "ethswarm_memory_file_bytes 10",
                     "ethswarm_memory_events_total{event=\"oom_kill\"} 5",
                 ],
             );
@@ -545,6 +817,124 @@ mod tests {
         watcher.sample().await;
         let oom_kill = "ethswarm_memory_events_total{event=\"oom_kill\"} 6";
         assert_shows(&registry, &[oom_kill]);
+    }
+
+    /// The real clock: a paused one does not advance by itself while a `spawn_blocking` task runs
+    /// (tokio's `inhibit_auto_advance`), so the limit of a stalled read would never pass. The same
+    /// rule keeps that limit from passing in the paused test below.
+    #[tokio::test]
+    async fn a_stalled_read_shows_and_no_other_read_of_the_file_starts() {
+        const LONG: Duration = Duration::from_secs(30);
+        for file in [CURRENT, EVENTS, STAT] {
+            let (log, _guard) = Log::capture();
+            let fake = Fake::new();
+            let (registry, mut watcher) = fake.watch("cl-chain");
+            watcher.read_timeout = LONG;
+            watcher.sample().await;
+            assert_shows(&registry, &["ethswarm_memory_watch_up 1"]);
+            watcher.last_read.set(5);
+            let stalled = fake.stall(file);
+            watcher.read_timeout = Duration::from_millis(50);
+            for _ in 0..3 {
+                watcher.sample().await;
+            }
+            assert_shows(
+                &registry,
+                &[
+                    "ethswarm_memory_watch_up 0",
+                    "ethswarm_memory_last_read_timestamp_seconds 5",
+                    "ethswarm_memory_current_bytes 1048576",
+                ],
+            );
+            let lines = log.take();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("no answer within"), "{lines:?}");
+
+            // The other two files are read all the same.
+            let (others, shown) = if file == EVENTS {
+                (CURRENT, "ethswarm_memory_current_bytes 2")
+            } else {
+                (EVENTS, "ethswarm_memory_events_total{event=\"oom_kill\"} 2")
+            };
+            let text = |n: u64| match file {
+                CURRENT => format!("{n}\n"),
+                EVENTS => events(0, 0, 0, n),
+                _ => format!("anon {n}\nfile 0\n"),
+            };
+            match others {
+                CURRENT => fake.current(2),
+                _ => fake.write(EVENTS, &events(0, 0, 0, 2)),
+            }
+            let deadline = Instant::now() + LONG;
+            while !scrape(&registry).lines().any(|line| line == shown) {
+                assert!(Instant::now() < deadline, "{file} holds back {others}");
+                watcher.sample().await;
+            }
+
+            // The read that waited gives the next value, and only then a new read starts.
+            stalled.answer(&text(7), &text(8));
+            watcher.read_timeout = LONG;
+            for n in [7, 8] {
+                watcher.sample().await;
+                let value = match file {
+                    CURRENT => format!("ethswarm_memory_current_bytes {n}"),
+                    EVENTS => format!("ethswarm_memory_events_total{{event=\"oom_kill\"}} {n}"),
+                    _ => format!("ethswarm_memory_anon_bytes {n}"),
+                };
+                assert_shows(&registry, &["ethswarm_memory_watch_up 1", &value]);
+            }
+            assert!(watcher.last_read.get() > 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cgroup_that_does_not_answer_turns_the_watcher_off() {
+        let fake = Fake::new();
+        let proc = fake.0.path().join("proc");
+        std::fs::write(&proc, Fake::SELF).unwrap();
+        let locate = |limit| Cgroup::locate(proc.clone(), fake.0.path().into(), limit);
+        let found = locate(Duration::from_secs(30)).await.unwrap();
+        assert_eq!(found.dir, fake.dir());
+        let stalled = fake.stall(CURRENT);
+        let found = locate(Duration::from_millis(50)).await;
+        assert!(matches!(found, Err(NoCgroup::Stalled(_))), "{found:?}");
+        stalled.answer("1\n", "1\n");
+        assert_off("cl-chain", found);
+        let limit = Duration::from_millis(50);
+        assert_off("cl-verify", Err(NoCgroup::Stalled(limit)));
+    }
+
+    #[tokio::test]
+    async fn a_service_with_its_own_bootstrap_serves_the_metrics_until_the_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fake = Fake::new();
+        fake.write(EVENTS, &events(0, 0, 0, 3));
+        let listener = telemetry::bind_metrics(0).await.unwrap();
+        let server = serve_in(fake.find(), "cl-verify", listener).unwrap();
+        let addr = server.addr();
+        assert!(addr.ip().is_loopback());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            stream.write_all(request).await.unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).await.unwrap();
+            if text.contains("ethswarm_memory_watch_up 1\n") {
+                let killed = "ethswarm_memory_events_total{event=\"oom_kill\"} 3\n";
+                assert!(text.contains(killed), "{text}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{text}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let taken = serve("cl-verify", addr.port()).await;
+        assert_eq!(taken.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        drop(server);
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            assert!(Instant::now() < deadline, "/metrics outlives its owner");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -585,15 +975,9 @@ mod tests {
         // hybrid host (the memory controller is on v1).
         let hybrid = format!("{v1}0::/system.slice/x\n");
         for text in [v1, "", "0::/\n", &hybrid] {
-            let (log, _guard) = Log::capture();
-            let mut registry = Registry::with_prefix("ethswarm");
-            let found = Cgroup::find(text, empty.path());
-            assert!(found.is_err(), "{text:?}");
-            assert!(Watcher::register(&mut registry, "cl-chain", found).is_none());
-            assert_eq!(log.take().len(), 1, "{text:?}");
-            let shown = scrape(&registry);
-            assert!(shown.contains("ethswarm_memory_watch_up 0\n"), "{shown}");
-            assert!(!shown.contains("ethswarm_memory_current"), "{shown}");
+            for service in ["cl-chain", "cl-verify"] {
+                assert_off(service, Cgroup::find(text, empty.path()));
+            }
         }
     }
 
@@ -604,8 +988,14 @@ mod tests {
         fake.current(PAGE);
         let (registry, mut watcher) = fake.watch("cl-chain");
         watcher.sample().await;
-        assert_shows(&registry, &["ethswarm_memory_current_bytes 1932735283"]);
-        assert!(!scrape(&registry).contains("memory_alert"));
+        assert_shows(
+            &registry,
+            &[
+                "ethswarm_memory_current_bytes 1932735283",
+                "ethswarm_memory_alert_off 1",
+            ],
+        );
+        assert!(!scrape(&registry).contains("memory_alert{"));
         // Not known: a false alert is better than none.
         fake.remove("cgroup.procs");
         assert!(!fake.find().unwrap().shared);

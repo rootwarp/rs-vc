@@ -524,7 +524,7 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         ),
     ),
     // BLS and KZG verification service. Edges to cl-verify-cache, crypto-kzg,
-    // ethswarm-proto, and ipc in bn, and to network-config in common.
+    // ethswarm-proto, ipc, and svc-runtime in bn, and to network-config in common.
     (
         "cl-verify",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-verify", "BLS and KZG verification"),
@@ -1581,6 +1581,7 @@ mod unit_tests {
             "network-config = { workspace = true }",
             "ethswarm-proto = { workspace = true }",
             "ipc = { workspace = true }",
+            "svc-runtime = { workspace = true }",
             "blst = { workspace = true }",
             "tonic = { workspace = true }",
             "prost = { workspace = true }",
