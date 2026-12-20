@@ -54,8 +54,7 @@ this stops the service.
   `oom_kill` that ended the service is in the journal, not in these counters.
 - Under `cl-node launch` and in the container image, all services are in one cgroup. The values
   are then the sum of all of them, and the alert levels of cl-chain are off.
-- cl-verify does not use this crate and serves no `/metrics`, so it has no watcher. cl-sync is a
-  stub.
+- cl-verify does not use this crate and serves no `/metrics`, so it has no watcher.
 
 ## Logging when the writer cannot start
 

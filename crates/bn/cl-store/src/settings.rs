@@ -13,7 +13,7 @@
 //! and never creates: one that is not there yet is opened when it appears ([`crate::recover`]).
 //! They must not be one env (under two names, through a symlink or a hard link either), because
 //! MDBX refuses a second open of one env in one process. Each path is absolute and below `/`,
-//! with no `..`. `store_dir`
+//! with no `..` and no NUL. `store_dir`
 //! has no default: it is `store` under cl-chain's `data_dir`, and `columns_dir` is `columns/env`
 //! there. Without `columns_dir`,
 //! `GetDataColumnsByRange` answers `UNIMPLEMENTED`, and cl-p2p gets every column from cl-chain.
@@ -37,11 +37,11 @@
 
 use std::{
     collections::BTreeMap,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
-use svc_runtime::Config;
+use svc_runtime::{config::path_fault, Config};
 
 use crate::recover::identity;
 
@@ -89,13 +89,10 @@ impl StoreSettings {
             ("columns_dir", settings.columns_dir.as_ref()),
             ("chain_socket", Some(&settings.chain_socket)),
         ] {
-            let up = |path: &Path| path.components().any(|c| c == Component::ParentDir);
-            let root = |path: &Path| path.parent().is_none();
-            if let Some(path) = path.filter(|path| !path.is_absolute() || root(path) || up(path)) {
+            let Some(path) = path else { continue };
+            if let Some(why) = path_fault(path) {
                 let path = path.display();
-                return Err(SettingsError(format!(
-                    "[store] {key} {path} is not an absolute path below / with no .."
-                )));
+                return Err(SettingsError(format!("[store] {key} {path:?} {why}")));
             }
         }
         if let Some(columns) = &settings.columns_dir {
@@ -255,6 +252,10 @@ mod tests {
             ),
             (
                 format!("{dir}chain_uid = 1\nchain_socket = \"/run/../chain.sock\"\n"),
+                "chain_socket",
+            ),
+            (
+                format!("{dir}chain_uid = 1\nchain_socket = \"/run\\u0000/chain.sock\"\n"),
                 "chain_socket",
             ),
             ("store_dir = \"/\"\nchain_uid = 1\n".into(), "store_dir"),

@@ -48,8 +48,8 @@ sorted. Nothing is in group `ethswarm-api`: its caller is the operator, who adds
 hand.
 
 Every unit also has: `Type=notify`, `NotifyAccess=main`, `TimeoutStartSec=90s`,
-`TimeoutStopSec=30s`, `Restart=on-failure`, `RestartSec=5s` (cl-chain also has
-`RestartPreventExitStatus=2 64`), `RuntimeDirectory=ethswarm/cl-<svc>`
+`TimeoutStopSec=30s`, `Restart=on-failure`, `RestartSec=5s` (cl-chain, cl-store and cl-sync
+also have `RestartPreventExitStatus=2 64`), `RuntimeDirectory=ethswarm/cl-<svc>`
 with `RuntimeDirectoryMode=0750`, `StateDirectoryMode=0700` where it has state (0710 for cl-chain),
 `PartOf=` and
 `[Install] WantedBy=ethswarm.target`, and the hardening block: `UMask=0077`,
@@ -172,9 +172,9 @@ command adds the other arguments. `--network` is required, so the image has no d
 
 - **User.** `ethswarm`, uid and gid 10002. cl-node is not root, so every service runs as that
   user: the `[callers]` UIDs and the `[socket] group` in each config are 10002.
-  cl-chain and cl-store refuse equal UIDs by default, because they cannot tell such services
-  apart. So `cl-chain.toml` needs `allow_shared_uid_without_caller_separation = true` in `[chain]`
-  here, and `cl-store.toml` needs it in `[store]`.
+  cl-chain, cl-store and cl-sync refuse equal UIDs by default, because they cannot tell such
+  services apart. So here `allow_shared_uid_without_caller_separation = true` is needed in `[chain]`
+  of `cl-chain.toml`, in `[store]` of `cl-store.toml` and in `[sync]` of `cl-sync.toml`.
 - **Mounts.** `/etc/ethswarm/cl-<svc>.toml`, owned by root and readable by uid 10002 (a service
   refuses a file it can change); `/etc/ethswarm/credentials/{jwt,nodekey}`, readable by uid 10002.
 - **State.** One volume for each `StateDirectory=` of the units (`/var/lib/ethswarm-chain` and so
@@ -185,9 +185,8 @@ command adds the other arguments. `--network` is required, so the image has no d
   status. Override `HEALTHCHECK` if `http_listen` has another port.
 - **Stopping.** `docker stop` sends SIGKILL after 10 s by default. cl-node gives each service
   `--stop-grace` (30 s), so use a longer `docker stop --time`.
-- **Not runnable yet.** cl-sync does not serve, and cl-verify needs
-  arguments that `launch` does not pass (see below). Until those are wired, the container exits 1
-  at its first service.
+- **Not runnable yet.** cl-verify needs arguments that `launch` does not pass (see below). Until
+  those are wired, the container exits 1 at its first service.
 
 ## The validator client: `--with-rvc`, `--with-rvc-signer`
 

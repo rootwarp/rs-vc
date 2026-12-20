@@ -541,8 +541,9 @@ const CLASSIFICATION: &[(&str, CrateClass)] = &[
         "cl-discv5",
         class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-discv5", "discv5 peer discovery"),
     ),
-    // ethswarm.sync.v1 and the checkpoint anchor fetcher. Edges to ethswarm-proto
-    // and ipc in bn, and to consensus-types in common.
+    // ethswarm.sync.v1 and the checkpoint anchor fetcher. Edges to ethswarm-proto,
+    // ipc, p2p-wire, state-transition, and svc-runtime in bn, and to consensus-types
+    // and network-config in common.
     ("cl-sync", class(Layer::Base, Group::Bn, Product::BeaconNode, "cl-sync", "checkpoint sync")),
     // Chain service. Edges to ethswarm-proto, ipc, cl-chain-columns, store-schema,
     // state-transition, engine-api, fork-choice, gossip-validation, and svc-runtime

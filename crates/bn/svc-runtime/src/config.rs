@@ -19,16 +19,16 @@
 //! [methods]
 //! "/ethswarm.engine.v1.EngineService/NewPayload" = ["cl-chain"]
 //!
-//! [chain]                      # the service's own table: [chain], [discv5], [p2p], [api], [store] or [engine]
+//! [chain]                      # the service's own table: [chain], [discv5], [p2p], [api], [store], [engine] or [sync]
 //! ```
 //!
 //! - **The network.** Exactly one of `network` (a pinned network, with its pinned genesis where
 //!   there is one) and `network_dir` (an absolute path to a devnet's `config.yaml` and
 //!   `genesis.ssz`, read by `network_config::network_dir`).
 //! - **The service's table.** cl-chain reads `[chain]`, cl-discv5 `[discv5]`, cl-p2p `[p2p]`,
-//!   cl-api `[api]`, cl-store `[store]` and cl-engine `[engine]` ([`Config::section`]); the table
-//!   of another service is refused, so a config cannot be put at the wrong path by mistake. The service's own type
-//!   refuses the keys it does not know.
+//!   cl-api `[api]`, cl-store `[store]`, cl-engine `[engine]` and cl-sync `[sync]`
+//!   ([`Config::section`]); the table of another service is refused, so a config cannot be put at
+//!   the wrong path by mistake. The service's own type refuses the keys it does not know.
 //!
 //! Unknown keys are refused, so a typo fails startup instead of silently falling back to a
 //! default. The socket's owner is the user the service runs as. A deployed binary reads the
@@ -37,7 +37,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use ipc::acl::{AclError, AclTables, MethodAcl};
@@ -83,6 +83,7 @@ struct File {
     api: Option<toml::Table>,
     store: Option<toml::Table>,
     engine: Option<toml::Table>,
+    sync: Option<toml::Table>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,9 +173,36 @@ impl NetworkSource {
     }
 }
 
+/// Why `path` is not one that a key of a service's own table may name: an absolute path below `/`,
+/// with no `..` (what it names would depend on the links on the way) and no NUL. `None` if it is.
+///
+/// ```
+/// use svc_runtime::config::path_fault;
+/// use std::path::Path;
+///
+/// assert_eq!(path_fault(Path::new("/run/x.sock")), None);
+/// assert_eq!(path_fault(Path::new("x.sock")), Some("must be an absolute path"));
+/// ```
+#[must_use]
+pub fn path_fault(path: &Path) -> Option<&'static str> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Some("must not have a NUL");
+    }
+    if !path.is_absolute() {
+        return Some("must be an absolute path");
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Some("must not have a ..");
+    }
+    if !path.components().any(|c| matches!(c, Component::Normal(_))) {
+        return Some("must not be /");
+    }
+    None
+}
+
 /// The table of `service` in its config file: `chain` for `cl-chain`, `discv5` for
 /// `cl-discv5`, `p2p` for `cl-p2p`, `api` for `cl-api`, `store` for `cl-store`, `engine` for
-/// `cl-engine`; `None` for a service without one.
+/// `cl-engine`, `sync` for `cl-sync`; `None` for a service without one.
 #[must_use]
 pub fn section_name(service: &str) -> Option<&'static str> {
     match service {
@@ -184,6 +212,7 @@ pub fn section_name(service: &str) -> Option<&'static str> {
         "cl-api" => Some("api"),
         "cl-store" => Some("store"),
         "cl-engine" => Some("engine"),
+        "cl-sync" => Some("sync"),
         _ => None,
     }
 }
@@ -299,6 +328,7 @@ impl Config {
             ("api", file.api),
             ("store", file.store),
             ("engine", file.engine),
+            ("sync", file.sync),
         ] {
             match table {
                 Some(table) if own == Some(name) => section = Some(table),
@@ -659,6 +689,48 @@ mod tests {
                 if table == "engine" && service == "cl-chain"),
             "{err}"
         );
+    }
+
+    /// cl-sync reads `[sync]`; no other service may have it.
+    #[test]
+    fn cl_sync_reads_the_sync_table() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SyncTable {
+            p2p_uid: u32,
+        }
+        let table = "[sync]\np2p_uid = 991\n";
+        let sync = "network = \"sepolia\"\nmetrics_port = 9108\n[socket]\ngroup = 996\n\
+                    [callers]\ncl-api = 995\n\
+                    [methods]\n\"/ethswarm.sync.v1.SyncService/GetSyncProgress\" = [\"cl-api\"]\n";
+        let text = format!("{sync}{table}");
+        let c = Config::from_toml("cl-sync", &text, Path::new("cl-sync.toml")).unwrap();
+        assert_eq!(
+            c.section::<SyncTable>().unwrap(),
+            SyncTable { p2p_uid: 991 }
+        );
+        let err = parse(&format!("{}{table}", engine(""))).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::ForeignTable { table, service }
+                if table == "sync" && service == "cl-engine"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_path_is_absolute_and_below_the_root_with_no_dots_and_no_nul() {
+        for (path, want) in [
+            ("/run/x.sock", None),
+            ("/run/..x", None),
+            ("run/x.sock", Some("must be an absolute path")),
+            ("", Some("must be an absolute path")),
+            ("/run/../x.sock", Some("must not have a ..")),
+            ("/", Some("must not be /")),
+            ("//", Some("must not be /")),
+            ("/run\0/x.sock", Some("must not have a NUL")),
+        ] {
+            assert_eq!(path_fault(Path::new(path)), want, "{path:?}");
+        }
     }
 
     #[test]

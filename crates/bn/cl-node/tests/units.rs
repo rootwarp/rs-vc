@@ -509,6 +509,9 @@ const LIFECYCLE: [(&str, &str); 5] = [
     ("RestartSec", "5s"),
 ];
 
+/// The services whose unit says which of their exit codes a restart cannot fix.
+const PREVENT: [&str; 3] = ["chain", "store", "sync"];
+
 fn lifecycle_findings(name: &str, text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (key, want) in LIFECYCLE {
@@ -518,8 +521,7 @@ fn lifecycle_findings(name: &str, text: &str) -> Vec<String> {
             Err(e) => out.push(format!("{name}: {e}")),
         }
     }
-    // Only cl-chain says which of its exit codes a restart cannot fix.
-    let want: &[&str] = if name == unit_name("chain") {
+    let want: &[&str] = if PREVENT.iter().any(|svc| name == unit_name(svc)) {
         &["2 64"]
     } else {
         &[]
@@ -1100,12 +1102,11 @@ fn notify_timeouts_restart() {
         let failed = with(text, "Service", "RestartPreventExitStatus=1");
         assert_caught("no restart after 1", lifecycle_findings(&name, &failed));
     }
-    let chain = without(
-        service_unit(&units, "chain"),
-        "RestartPreventExitStatus=2 64",
-    );
-    let found = lifecycle_findings(&unit_name("chain"), &chain);
-    assert_caught("a refused config restarts", found);
+    for svc in PREVENT {
+        let text = without(service_unit(&units, svc), "RestartPreventExitStatus=2 64");
+        let found = lifecycle_findings(&unit_name(svc), &text);
+        assert_caught(&format!("a refused config restarts cl-{svc}"), found);
+    }
 }
 
 #[test]

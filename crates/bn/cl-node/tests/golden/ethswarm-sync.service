@@ -11,6 +11,8 @@ TimeoutStartSec=90s
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=5s
+# A refused config (2) or argument (64): only an operator can fix it.
+RestartPreventExitStatus=2 64
 ExecStart=/usr/local/bin/cl-sync
 User=ethswarm-sync
 Group=ethswarm-sync

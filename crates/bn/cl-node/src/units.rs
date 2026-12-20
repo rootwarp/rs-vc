@@ -586,8 +586,8 @@ fn vc_lifecycle(svc: Service, config: &Config) -> String {
 /// Type=notify: ready when the service sends READY=1 (its socket is bound with its final owner
 /// and mode). RestartSec=5s stays under the default start limit, so a crash loop keeps retrying.
 fn lifecycle(svc: Service) -> String {
-    let prevent = if matches!(svc, Chain) {
-        CHAIN_PREVENT
+    let prevent = if matches!(svc, Chain | Store | Sync) {
+        CONFIG_PREVENT
     } else {
         ""
     };
@@ -597,9 +597,10 @@ fn lifecycle(svc: Service) -> String {
     )
 }
 
-/// The exit codes of cl-chain (`cl_chain::service`) that only an operator can fix. Not 1: a store
-/// that is still locked gives it too, and that goes away by itself.
-const CHAIN_PREVENT: &str = "\
+/// The exit codes of cl-chain, cl-store and cl-sync (the `service` module of each) that only an
+/// operator can fix. Not 1: in cl-chain a store that is still locked gives it too, and that goes away
+/// by itself. Not for cl-p2p: its 2 can also come from custody columns that cl-chain names.
+const CONFIG_PREVENT: &str = "\
 # A refused config (2) or argument (64): only an operator can fix it.
 RestartPreventExitStatus=2 64
 ";

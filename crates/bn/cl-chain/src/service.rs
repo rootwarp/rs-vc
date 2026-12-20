@@ -95,8 +95,9 @@ use ipc::acl::{AclTables, MethodAcl};
 use ipc::hello::Preset;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use svc_runtime::config::path_fault;
 use svc_runtime::{Config, Hooks};
 
 /// The config file of the deployed binary.
@@ -363,24 +364,6 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         engine_socket,
         engine_uid,
     })
-}
-
-/// Why `path` is not one that a key may name: an absolute path below `/`, with no `..` (what it
-/// names would depend on the links on the way) and no NUL.
-fn path_fault(path: &Path) -> Option<&'static str> {
-    if path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Some("must not have a NUL");
-    }
-    if !path.is_absolute() {
-        return Some("must be an absolute path");
-    }
-    if path.components().any(|c| c == Component::ParentDir) {
-        return Some("must not have a ..");
-    }
-    if !path.components().any(|c| matches!(c, Component::Normal(_))) {
-        return Some("must not be /");
-    }
-    None
 }
 
 /// Refuses UID 0 for a service, and one UID for two services unless the config allows it: the

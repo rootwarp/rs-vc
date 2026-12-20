@@ -5,18 +5,35 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-sync: the ethswarm.sync.v1 service (stub: contract layer only, every RPC answers UNIMPLEMENTED) and the two-provider checkpoint anchor fetcher."
+description = "cl-sync: the ethswarm.sync.v1 service and the two-provider checkpoint anchor fetcher."
 
 [[bin]]
 name = "anchor-fetch"
 path = "src/bin/anchor-fetch.rs"
 
+# The test binary of the service, built only with test-config. Its unit tests are cl-sync's.
+[[bin]]
+name = "cl-sync-test"
+path = "src/bin/cl-sync-test.rs"
+required-features = ["test-config"]
+test = false
+
 [lints]
 workspace = true
+
+[features]
+# Builds the test binary cl-sync-test (above): the same code as cl-sync, but it reads its config
+# from $CL_SYNC_TEST_CONFIG, accepts a config that the test user owns and lets the OS pick the
+# /metrics port. Also `SyncServer::routes`, the server with no ACL. Only cl-sync's own
+# dev-dependency turns it on; the cl-sync binary never reads the variable.
+test-config = []
 
 [dependencies]
 ethswarm-proto = { workspace = true }
 ipc = { workspace = true }
+# The binary: the config from /etc/ethswarm/cl-sync.toml with its `[sync]` table, the socket, the
+# method ACL, /metrics, JSON logs and the SIGTERM drain.
+svc-runtime = { workspace = true }
 tonic = { workspace = true }
 # Checkpoint anchor fetcher (`checkpoint::fetch`): Gloas block and state, decoded and hashed.
 consensus-types = { workspace = true }
@@ -53,6 +70,11 @@ rustix = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
+# test-config: tests/service.rs runs the test binary cl-sync-test, and tests/contract.rs serves
+# `SyncServer::routes`.
+cl-sync = { path = ".", features = ["test-config"] }
+# owned::testkit: temp directories with no symlink on their path, for the owner walk.
+svc-runtime = { workspace = true, features = ["testkit"] }
 ipc = { workspace = true, features = ["testkit"] }
 # Fixture beacon nodes: plain HTTP/1.1 on 127.0.0.1.
 hyper = { workspace = true, features = ["server", "http1"] }
