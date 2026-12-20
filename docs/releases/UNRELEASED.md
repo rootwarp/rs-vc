@@ -37,6 +37,15 @@ that became unavailable, or whose columns finality pruned, are cancelled. `/metr
 `da_reconstruct_queued`, `da_reconstruct_running`, `da_reconstruct_refused_total` and
 `da_reconstruct_duration_seconds`.
 
+## Beacon API: request concurrency 429, state and validator cost budgets, slow SSE readers closed
+
+The Beacon API now caps in-flight requests for all clients together and for each client IP.
+A request above either cap answers 429 and sends no partial body.
+A validator `id` list over the count budget answers 413 and sends no array.
+A state read over the size budget answers 413 and sends no partial body.
+An `/eth/v1/events` reader whose queue stays full for 5 s is closed.
+One more event stream than `http_max_event_streams` still answers 503.
+
 ## Shipped in v0.9.0 without a release note
 
 The code of the changes below is in v0.9.0. The v0.9.0 release notes do not describe them. The text of each change is the release note of its PR.

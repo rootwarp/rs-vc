@@ -26,8 +26,9 @@
 //!   connection. [`EventHub::follow`] renders each frame once and broadcasts it. A connection may
 //!   fall [`CLIENT_QUEUE_EVENTS`] events behind. Past that, its stream ends, and the other
 //!   connections and the subscription go on. The policy is to close the slow connection: the hub
-//!   never waits for one, and a stream never skips events silently. A client that has stopped
-//!   reading altogether is closed by the server's write timeout.
+//!   never waits for one, and a stream never skips events silently. A queue that stays full for
+//!   [`crate::limits::slow_reader_deadline`] closes that reader. A client that has stopped
+//!   reading altogether is also closed by the server's write timeout.
 //! - **Stream cap.** At most `http_max_event_streams` streams are open at once. One more answers
 //!   503, and the log has a warning with the count at most once in 10 s. The cap is below the
 //!   server's connection cap, so the other routes always have connections left. It is for all
@@ -76,6 +77,7 @@ use pb::EventKind;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::mpsc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tonic::transport::Channel;
@@ -89,7 +91,7 @@ pub const EVENTS_PATH: &str = "/eth/v1/events";
 
 /// Events one connection may fall behind the subscription before its stream ends: the
 /// per-connection queue. Its policy is to close that connection, never to wait for it or to skip
-/// events. [6.26] tunes the cap.
+/// events. A queue that stays full for [`crate::limits::slow_reader_deadline`] closes the reader.
 pub const CLIENT_QUEUE_EVENTS: usize = 256;
 
 /// Streams open at once, unless `http_max_event_streams` says otherwise: half of the
@@ -420,6 +422,8 @@ struct Hub {
     last_seq: AtomicU64,
     /// [`CLIENT_QUEUE_EVENTS`], or a test's.
     queue: usize,
+    /// How long a full per-connection queue may stay full.
+    slow_reader: Duration,
     /// A permit for each stream that may be open.
     places: Arc<Semaphore>,
     /// The warnings about streams over the cap.
@@ -450,6 +454,7 @@ impl EventHub {
                 live: Mutex::new(None),
                 last_seq: AtomicU64::new(0),
                 queue: events.max(1),
+                slow_reader: crate::limits::slow_reader_deadline(),
                 places: Arc::new(Semaphore::new(streams.min(Semaphore::MAX_PERMITS))),
                 refused: Mutex::new(WarnLimit::new()),
             }),
@@ -481,11 +486,9 @@ impl EventHub {
     /// # Errors
     ///
     /// 503 without an open subscription, or with every place taken.
-    fn attach(
-        &self,
-    ) -> Result<(broadcast::Receiver<Arc<Rendered>>, OwnedSemaphorePermit), ApiError> {
+    fn attach(&self) -> Result<(mpsc::Receiver<Arc<Rendered>>, OwnedSemaphorePermit), ApiError> {
         let refused = |message| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message);
-        let receiver = self
+        let upstream = self
             .live()
             .as_ref()
             .map(broadcast::Sender::subscribe)
@@ -496,7 +499,10 @@ impl EventHub {
                 self.log_refused(|limit, now| limit.record(now, ()));
                 refused("Too many event streams are open; try again later")
             })?;
-        Ok((receiver, place))
+        let (tx, rx) = mpsc::channel(self.inner.queue);
+        let deadline = self.inner.slow_reader;
+        tokio::spawn(forward(upstream, tx, deadline));
+        Ok((rx, place))
     }
 
     /// Logs the streams over the cap that `due` takes from the limit, if any.
@@ -661,6 +667,82 @@ impl Retry {
     }
 }
 
+/// Copies the hub broadcast into one connection's bounded queue. A queue that
+/// stays full for `deadline` closes that connection and no other.
+async fn forward(
+    mut upstream: broadcast::Receiver<Arc<Rendered>>,
+    tx: mpsc::Sender<Arc<Rendered>>,
+    deadline: Duration,
+) {
+    let mut full_since = None;
+    loop {
+        if tx.is_closed() {
+            return;
+        }
+        if tx.capacity() == 0 {
+            let since = *full_since.get_or_insert_with(Instant::now);
+            let left = deadline.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                tracing::info!("an /eth/v1/events reader stayed full past the deadline: closed");
+                return;
+            }
+            tokio::select! {
+                () = tx.closed() => return,
+                () = tokio::time::sleep(left) => {
+                    if tx.capacity() == 0 {
+                        tracing::info!(
+                            "an /eth/v1/events reader stayed full past the deadline: closed"
+                        );
+                        return;
+                    }
+                    full_since = None;
+                }
+                event = upstream.recv() => {
+                    if !push(&tx, event, left).await {
+                        return;
+                    }
+                }
+            }
+        } else {
+            full_since = None;
+            tokio::select! {
+                () = tx.closed() => return,
+                event = upstream.recv() => {
+                    if !push(&tx, event, deadline).await {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Puts one broadcast event on `tx`. `false` means this connection ends.
+async fn push(
+    tx: &mpsc::Sender<Arc<Rendered>>,
+    event: Result<Arc<Rendered>, RecvError>,
+    deadline: Duration,
+) -> bool {
+    let event = match event {
+        Ok(event) => event,
+        Err(RecvError::Lagged(missed)) => {
+            tracing::info!(missed, "an /eth/v1/events client fell behind: closed");
+            return false;
+        }
+        Err(RecvError::Closed) => return false,
+    };
+    match tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            matches!(
+                tokio::time::timeout(deadline, tx.send(event)).await,
+                Ok(Ok(()))
+            )
+        }
+    }
+}
+
 /// The route.
 pub fn routes() -> Router<ApiState> {
     Router::new().route(EVENTS_PATH, get(events))
@@ -684,12 +766,8 @@ async fn events(
         let keep_alive = Instant::now() + KEEP_ALIVE;
         loop {
             let chunk = match tokio::time::timeout_at(keep_alive, receiver.recv()).await {
-                Ok(Ok(event)) => event.chunk(topics),
-                Ok(Err(RecvError::Lagged(missed))) => {
-                    tracing::info!(missed, "an /eth/v1/events client fell behind: closed");
-                    return None;
-                }
-                Ok(Err(RecvError::Closed)) => return None,
+                Ok(Some(event)) => event.chunk(topics),
+                Ok(None) => return None,
                 Err(_) => Some(Bytes::from_static(KEEP_ALIVE_COMMENT)),
             };
             if let Some(chunk) = chunk {
@@ -1601,6 +1679,73 @@ mod tests {
         }
     }
 
+    /// A reader whose queue stays full past the deadline is closed. A reader
+    /// that keeps up stays open. Time is paused, so the deadline does not wait
+    /// on the wall clock.
+    #[tokio::test(start_paused = true)]
+    async fn slow_reader_evicted() {
+        const QUEUE: usize = 2;
+        let hub = EventHub::with_limits(QUEUE, 4);
+        let (sender, _) = broadcast::channel(QUEUE);
+        *hub.live() = Some(sender.clone());
+        let state = ApiState {
+            events: hub.clone(),
+            ..testing::api_state(NodeState::new(testing::clock()))
+        };
+        let uri = Uri::from_static("/eth/v1/events?topics=block");
+        let slow = events(State(state.clone()), HeaderMap::new(), uri.clone())
+            .await
+            .expect("the slow reader takes a place");
+        let fast = events(State(state), HeaderMap::new(), uri)
+            .await
+            .expect("the reading client takes a place");
+        let mut fast_body = fast.into_body().into_data_stream();
+        let send = |seq: u64, slot: u64| {
+            let event = render(&block(seq, slot, None), &forks()).unwrap().unwrap();
+            sender.send(Arc::new(event)).unwrap();
+        };
+        send(1, GLOAS_SLOT);
+        send(2, GLOAS_SLOT + 1);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            names(&SseParser::default().push(&fast_body.next().await.unwrap().unwrap())),
+            ["block"],
+            "the reading client must receive the first event"
+        );
+        tokio::time::sleep(crate::limits::slow_reader_deadline() + Duration::from_millis(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let mut slow_body = slow.into_body().into_data_stream();
+        // Eviction drops the sender. Events already queued may still be read,
+        // then the stream ends.
+        let mut queued = 0;
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(1), slow_body.next()).await;
+            match next {
+                Ok(None) => break,
+                Ok(Some(Ok(_))) => {
+                    queued += 1;
+                    assert!(
+                        queued <= QUEUE,
+                        "the slow reader must not receive events after eviction"
+                    );
+                }
+                other => panic!(
+                    "a reader whose queue stays full past the deadline must be closed, got {other:?}"
+                ),
+            }
+        }
+        send(3, GLOAS_SLOT + 2);
+        assert_eq!(
+            names(&SseParser::default().push(&fast_body.next().await.unwrap().unwrap())),
+            ["block"],
+            "the reading client must stay open after the slow reader is closed"
+        );
+    }
+
     /// With the cap's streams open, one more answers 503 and the other routes are served. A
     /// stream whose client leaves frees its place, also without an event.
     #[tokio::test]
@@ -1639,6 +1784,60 @@ mod tests {
         api.fake.push(reorg(1, GLOAS_SLOT, 1));
         assert_eq!(names(&first.take(1).await), ["chain_reorg"]);
         assert_eq!(names(&third.take(1).await), ["chain_reorg"]);
+    }
+
+    /// Dropping an SSE client must end `forward` at once. The hub must not keep
+    /// the broadcast receiver until a later upstream event arrives.
+    #[tokio::test]
+    async fn disconnect_exits_forward() {
+        let hub = EventHub::with_limits(CLIENT_QUEUE_EVENTS, 2);
+        let (sender, _) = broadcast::channel(8);
+        *hub.live() = Some(sender.clone());
+        let (mut rx, place) = hub.attach().expect("a live hub must attach one stream");
+        let event = render(&block(1, GLOAS_SLOT, None), &forks())
+            .unwrap()
+            .expect("a block frame must render");
+        sender
+            .send(Arc::new(event))
+            .expect("the attached stream must receive the first event");
+        let got = tokio::time::timeout(WITHIN, rx.recv())
+            .await
+            .expect("the attached stream must receive the first event in time")
+            .expect("the queue must still be open");
+        assert!(
+            got.chunk(topics("topics=block")).is_some(),
+            "the attached stream must receive the block event"
+        );
+        assert_eq!(
+            sender.receiver_count(),
+            1,
+            "attach must keep one broadcast receiver while the client is open"
+        );
+        drop(rx);
+        drop(place);
+        let start = Instant::now();
+        while sender.receiver_count() != 0 {
+            assert!(
+                start.elapsed() < WITHIN,
+                "dropping the client must end forward without a later upstream event"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sender.receiver_count(),
+            0,
+            "a dropped client must free the broadcast receiver without an upstream event"
+        );
+        assert!(
+            sender
+                .send(Arc::new(
+                    render(&block(2, GLOAS_SLOT + 1, None), &forks())
+                        .unwrap()
+                        .expect("a block frame must render")
+                ))
+                .is_err(),
+            "no broadcast receiver must remain after the client drops"
+        );
     }
 
     /// A stream that has sent nothing for [`KEEP_ALIVE`] sends a comment, which is no event.

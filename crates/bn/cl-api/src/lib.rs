@@ -11,6 +11,8 @@
 //! - [`routes`]: `node/{health,syncing,version,identity,peers,peer_count}`, `config/{spec,fork_schedule,deposit_contract}`,
 //!   `beacon/{genesis,headers,blocks/{block_id}/root,v2 blocks,states}`, and
 //!   `debug/beacon/states/{state_id}` as SSZ. Every other debug route stays off.
+//! - [`limits`]: global and per-client request concurrency (429) and the state/validator cost
+//!   budgets. A refused request never returns a partial body.
 //! - [`sse`]: `/eth/v1/events`, cl-chain's chain.v1 events as the beacon-APIs event stream, one
 //!   subscription shared by every client.
 //! - [`service`]: the process. It reads the config's `[api]` table, serves the gRPC service on
@@ -20,6 +22,7 @@
 //! a Unix socket.
 
 pub mod health;
+pub mod limits;
 pub mod network;
 pub mod node_state;
 pub mod routes;
