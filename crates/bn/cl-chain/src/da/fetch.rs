@@ -187,6 +187,7 @@
 //! Gossip of a data column calls [`ColumnFetch::gossip`] ([`crate::gossip::dispatch`]): for a column
 //! that is valid, and with its publisher for one that had no verdict in time. That one is checked here.
 
+use crate::da::reconstruct::{Reconstruct, ReconstructMetrics, ReconstructOutcome, HALF_COLUMNS};
 use crate::da::sampling::DaStatus;
 use crate::da::source::{ColumnSource, Fetched};
 use crate::persist::budget::Branch;
@@ -711,6 +712,7 @@ pub struct ColumnFetch {
     drops: Drops,
     /// `da_jobs_gave_up_total`: blocks whose result became `GaveUp`.
     gave_up: Counter,
+    reconstruct_metrics: ReconstructMetrics,
     #[cfg(test)]
     writes: Arc<AtomicUsize>,
 }
@@ -817,6 +819,26 @@ impl ColumnFetch {
         );
         self.drops.register(registry);
         registry.register_collector(Box::new(RetainedBytes(Arc::clone(&self.retained))));
+        registry.register(
+            "da_reconstruct_queued",
+            "Reconstruction jobs admitted and not yet running",
+            self.reconstruct_metrics.queued_gauge(),
+        );
+        registry.register(
+            "da_reconstruct_running",
+            "Reconstruction jobs that run now",
+            self.reconstruct_metrics.running_gauge(),
+        );
+        registry.register(
+            "da_reconstruct_refused",
+            "Reconstruction jobs refused because the pending cap or the memory cap was full",
+            self.reconstruct_metrics.refused_counter(),
+        );
+        registry.register(
+            "da_reconstruct_duration_seconds",
+            "Seconds of one reconstruction job, from start to finish",
+            self.reconstruct_metrics.duration_histogram(),
+        );
     }
 
     /// How many blocks got the result `GaveUp`. A later round does not count again.
@@ -954,10 +976,12 @@ enum Done {
     BadGossip(Root, String),
     /// The disconnect of that peer ended. Ask another peer unless a ByRoot request is already in flight.
     Disconnected(Root),
+    /// Reconstruction of `root` ended.
+    Reconstructed(Root, ReconstructOutcome),
 }
 
 /// The task that owns every job and the clock.
-pub struct Fetcher<E, S, V> {
+pub struct Fetcher<E: EthSpec, S, V> {
     source: Arc<S>,
     verifier: Arc<V>,
     store: Arc<ColumnWriter>,
@@ -983,6 +1007,9 @@ pub struct Fetcher<E, S, V> {
     /// The warning that the disk budget refuses columns is given, for this finality.
     warned_budget: bool,
     gave_up: Counter,
+    reconstruct: Option<Arc<Reconstruct<E>>>,
+    reconstruct_waiting: HashSet<Root>,
+    reconstruct_metrics: ReconstructMetrics,
     #[cfg(test)]
     hold_writes: Option<watch::Receiver<bool>>,
     #[cfg(test)]
@@ -1027,6 +1054,9 @@ where
             drops: Drops::default(),
             warned_budget: false,
             gave_up: Counter::default(),
+            reconstruct: None,
+            reconstruct_waiting: HashSet::new(),
+            reconstruct_metrics: ReconstructMetrics::default(),
             #[cfg(test)]
             hold_writes: None,
             #[cfg(test)]
@@ -1057,6 +1087,15 @@ where
         self
     }
 
+    /// The same fetcher, with reconstruction of a block that holds at least [`HALF_COLUMNS`]
+    /// verified columns.
+    #[must_use]
+    pub fn with_reconstruct(mut self, reconstruct: Arc<Reconstruct<E>>) -> Self {
+        self.reconstruct_metrics = reconstruct.metrics();
+        self.reconstruct = Some(reconstruct);
+        self
+    }
+
     /// The same fetcher, holding each column write until `hold` is true. Tests use it to see
     /// that gossip writes stay at [`MAX_GOSSIP_WRITES`].
     #[cfg(test)]
@@ -1078,6 +1117,7 @@ where
         let early = Arc::clone(&self.early);
         let drops = self.drops.clone();
         let gave_up = self.gave_up.clone();
+        let reconstruct_metrics = self.reconstruct_metrics.clone();
         #[cfg(test)]
         let writes = Arc::clone(&self.writes);
         ipc::spawn_in_span(self.run(blocks_rx, columns_rx, told_rx));
@@ -1091,6 +1131,7 @@ where
             early,
             drops,
             gave_up,
+            reconstruct_metrics,
             #[cfg(test)]
             writes,
         }
@@ -1128,6 +1169,9 @@ where
                             });
                         }
                         Ok(Done::Disconnected(root)) => self.ask_after_bad_gossip(root),
+                        Ok(Done::Reconstructed(root, outcome)) => {
+                            self.on_reconstructed(root, outcome);
+                        }
                         Err(e) if e.is_cancelled() => {}
                         Err(e) => tracing::error!(error = %e, "a column fetch task failed"),
                     }
@@ -1195,6 +1239,7 @@ where
                 Self::end_job(block, &mut self.late);
                 block.close();
             }
+            self.cancel_reconstruct(root);
             self.publish(root, None);
             self.note(root, Some(DaStatus::Available));
         }
@@ -1429,6 +1474,7 @@ where
             (keep, !done, block.slot)
         });
         if let Some(oldest) = oldest.map(|(root, _)| *root) {
+            self.cancel_reconstruct(oldest);
             self.blocks.remove(&oldest);
             self.publish(oldest, None);
             self.note(oldest, None);
@@ -1997,6 +2043,7 @@ where
             }
         }
         if pruned {
+            self.cancel_reconstruct(root);
             self.publish(root, None);
             self.note(root, None);
             return;
@@ -2005,13 +2052,87 @@ where
             .blocks
             .get(&root)
             .is_some_and(|block| block.slot <= *self.inputs.finalized.borrow())
-            || self.finish_if_complete(root)
         {
+            self.cancel_reconstruct(root);
+            return;
+        }
+        self.maybe_start_reconstruct(root);
+        if self.finish_if_complete(root) {
             return;
         }
         let job = self.blocks.get(&root).and_then(|block| block.job.as_ref());
         if id.is_some() && job.map(|job| job.id) == id {
             self.ask(root);
+        }
+    }
+
+    /// Starts reconstruction of `root` when the block holds at least [`HALF_COLUMNS`] verified
+    /// columns and not yet every column.
+    fn maybe_start_reconstruct(&mut self, root: Root) {
+        let Some(reconstruct) = self.reconstruct.clone() else {
+            return;
+        };
+        let Some(block) = self.blocks.get(&root) else {
+            return;
+        };
+        let have = block.have.with(|have| have.len());
+        if !(HALF_COLUMNS..128).contains(&have) {
+            return;
+        }
+        let slot = block.slot;
+        let blobs = block.commitments.len();
+        self.tasks.spawn(async move {
+            let outcome = reconstruct.maybe_reconstruct(root, slot, blobs).await;
+            Done::Reconstructed(root, outcome)
+        });
+    }
+
+    /// Applies the result of reconstruction and starts a queued job if a place is free.
+    fn on_reconstructed(&mut self, root: Root, outcome: ReconstructOutcome) {
+        match outcome {
+            ReconstructOutcome::Reconstructed(_) => {
+                self.reconstruct_waiting.remove(&root);
+                if let Ok(columns) = self.store.reader().columns_for_root(&root.0) {
+                    if let Some(block) = self.blocks.get(&root) {
+                        block.have.with(|have| {
+                            for (index, _) in columns {
+                                have.insert(index);
+                            }
+                        });
+                    }
+                }
+                let _ = self.finish_if_complete(root);
+                self.pump_reconstruct();
+            }
+            ReconstructOutcome::Queued => {
+                self.reconstruct_waiting.insert(root);
+            }
+            ReconstructOutcome::Skipped(admit) => {
+                self.reconstruct_waiting.remove(&root);
+                tracing::debug!(%root, ?admit, "reconstruction did not start");
+            }
+            ReconstructOutcome::Failed(why) => {
+                self.reconstruct_waiting.remove(&root);
+                tracing::warn!(%root, why, "reconstruction did not recover the columns");
+                self.pump_reconstruct();
+            }
+        }
+    }
+
+    /// Starts reconstruction of roots that waited for a free place.
+    fn pump_reconstruct(&mut self) {
+        let waiting: Vec<Root> = self.reconstruct_waiting.iter().copied().collect();
+        for root in waiting {
+            self.reconstruct_waiting.remove(&root);
+            self.maybe_start_reconstruct(root);
+        }
+    }
+
+    /// Cancels reconstruction of `root`.
+    fn cancel_reconstruct(&mut self, root: Root) {
+        self.reconstruct_waiting.remove(&root);
+        if let Some(reconstruct) = &self.reconstruct {
+            reconstruct.cancel(root);
         }
     }
 
@@ -2137,12 +2258,17 @@ async fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::da::reconstruct::{CellRecoverer, Reconstruct, ReconstructBounds};
     use crate::persist::verdict_frame::Errors;
     use crate::testing::{blobs, ClVerify};
+    use crate::verify::client::RecoverOutcome;
     use consensus_types::das::custody_columns;
     use consensus_types::primitives::U256;
     use consensus_types::Minimal;
+    use ethswarm_proto::verify::{RecoverCellsRow, RecoveredRow};
     use ssz::Encode;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -3137,5 +3263,208 @@ mod tests {
         finalized.send_replace(6);
         until_for(10, || held(&fetch) == 0).await;
         assert_eq!(dropped(&fetch), [0, 0, 0, 1, 0, 0]);
+    }
+
+    struct FakeRecover;
+
+    impl CellRecoverer for FakeRecover {
+        fn recover_cells(
+            &self,
+            rows: Vec<RecoverCellsRow>,
+            _: Duration,
+        ) -> Pin<Box<dyn Future<Output = RecoverOutcome> + Send + '_>> {
+            Box::pin(async move {
+                let recovered = rows
+                    .iter()
+                    .map(|_| RecoveredRow {
+                        cells: vec![vec![7; 2_048]; 128],
+                        proofs: vec![vec![9; 48]; 128],
+                    })
+                    .collect();
+                RecoverOutcome::Recovered(recovered)
+            })
+        }
+    }
+
+    fn store_n(store: &ColumnWriter, n: u64) {
+        let owned: Vec<(ColumnIndex, Vec<u8>)> = (0..n)
+            .map(|index| (index, one_blob(ROOT, index, SLOT)))
+            .collect();
+        let rows: Vec<Column<'_>> = owned
+            .iter()
+            .map(|(index, ssz)| Column { index: *index, ssz })
+            .collect();
+        store.write_columns(SLOT, &ROOT.0, &rows).unwrap();
+    }
+
+    /// The fetch starts reconstruction when a block holds 64 verified columns, and not before.
+    #[tokio::test]
+    async fn fetch_reconstructs_from_64_verified_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let reconstruct = Arc::new(Reconstruct::<Minimal>::new(
+            ReconstructBounds::default(),
+            Arc::new(FakeRecover),
+            Arc::clone(&store),
+        ));
+        let mut fetcher = fetcher_with(Arc::clone(&store), reconstruct);
+        fetcher.on_committed(commit(ROOT, SLOT));
+        store_n(&store, 63);
+        fetcher.on_stored(ROOT, None, &(0..63).collect::<Vec<_>>(), None);
+        assert!(
+            fetcher.tasks.is_empty(),
+            "63 verified columns must not start reconstruction"
+        );
+        store_n(&store, 64);
+        fetcher.on_stored(ROOT, None, &[63], None);
+        let done = fetcher.tasks.join_next().await.unwrap().unwrap();
+        assert!(
+            matches!(
+                done,
+                Done::Reconstructed(_, ReconstructOutcome::Reconstructed(_))
+            ),
+            "64 verified columns must start reconstruction"
+        );
+        fetcher.on_reconstructed(ROOT, ReconstructOutcome::Reconstructed(Vec::new()));
+        let held = store.reader().columns_for_root(&ROOT.0).unwrap();
+        assert_eq!(
+            held.len(),
+            128,
+            "reconstruction must store every missing column"
+        );
+    }
+
+    struct HoldRecover {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl CellRecoverer for HoldRecover {
+        fn recover_cells(
+            &self,
+            rows: Vec<RecoverCellsRow>,
+            _: Duration,
+        ) -> Pin<Box<dyn Future<Output = RecoverOutcome> + Send + '_>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                let recovered = rows
+                    .iter()
+                    .map(|_| RecoveredRow {
+                        cells: vec![vec![7; 2_048]; 128],
+                        proofs: vec![vec![9; 48]; 128],
+                    })
+                    .collect();
+                RecoverOutcome::Recovered(recovered)
+            })
+        }
+    }
+
+    fn store_root(store: &ColumnWriter, root: Root, slot: Slot, n: u64) {
+        let owned: Vec<(ColumnIndex, Vec<u8>)> = (0..n)
+            .map(|index| (index, one_blob(root, index, slot)))
+            .collect();
+        let rows: Vec<Column<'_>> = owned
+            .iter()
+            .map(|(index, ssz)| Column { index: *index, ssz })
+            .collect();
+        store.write_columns(slot, &root.0, &rows).unwrap();
+    }
+
+    fn fetcher_with(
+        store: Arc<ColumnWriter>,
+        reconstruct: Arc<Reconstruct<Minimal>>,
+    ) -> Fetcher<Minimal, Empty, NoKzg> {
+        let inputs = Inputs {
+            sampling: watch::channel(BTreeSet::from([1, 2, 3])).1,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        };
+        Fetcher::<Minimal, _, _>::new(
+            Arc::new(Empty),
+            Arc::new(NoKzg),
+            store,
+            inputs,
+            Arc::new(|_| Duration::ZERO),
+        )
+        .with_reconstruct(reconstruct)
+    }
+
+    /// A queued reconstruction must wait for a free slot. `Queued` must not spawn again.
+    #[tokio::test]
+    async fn queued_reconstruct_waits_for_a_free_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let recover = Arc::new(HoldRecover {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let reconstruct = Arc::new(Reconstruct::<Minimal>::new(
+            ReconstructBounds {
+                max_pending: 2,
+                ..ReconstructBounds::default()
+            },
+            recover.clone(),
+            Arc::clone(&store),
+        ));
+        let mut fetcher = fetcher_with(Arc::clone(&store), reconstruct);
+        let root2 = Root::repeat_byte(8);
+        fetcher.on_committed(commit(ROOT, SLOT));
+        store_root(&store, ROOT, SLOT, 64);
+        fetcher.on_stored(ROOT, None, &(0..64).collect::<Vec<_>>(), None);
+        recover.started.notified().await;
+        fetcher.on_committed(commit(root2, SLOT + 1));
+        store_root(&store, root2, SLOT + 1, 64);
+        fetcher.on_stored(root2, None, &(0..64).collect::<Vec<_>>(), None);
+        let done = fetcher.tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            done,
+            Done::Reconstructed(root, ReconstructOutcome::Queued) if root == root2
+        ));
+        fetcher.on_reconstructed(root2, ReconstructOutcome::Queued);
+        assert_eq!(fetcher.tasks.len(), 1, "Queued must not spawn again");
+        recover.release.notify_one();
+        let done = fetcher.tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            done,
+            Done::Reconstructed(root, ReconstructOutcome::Reconstructed(_)) if root == ROOT
+        ));
+        fetcher.on_reconstructed(ROOT, ReconstructOutcome::Reconstructed(Vec::new()));
+        recover.release.notify_one();
+        let done = fetcher.tasks.join_next().await.unwrap().unwrap();
+        assert!(matches!(
+            done,
+            Done::Reconstructed(root, ReconstructOutcome::Reconstructed(_)) if root == root2
+        ));
+    }
+
+    /// `Failed` and `Skipped` must drop the root from the waiting set.
+    #[tokio::test]
+    async fn failed_or_skipped_reconstruct_leaves_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let reconstruct = Arc::new(Reconstruct::<Minimal>::new(
+            ReconstructBounds::default(),
+            Arc::new(FakeRecover),
+            Arc::clone(&store),
+        ));
+        let mut fetcher = fetcher_with(store, reconstruct);
+        fetcher.reconstruct_waiting.insert(ROOT);
+        fetcher.on_reconstructed(ROOT, ReconstructOutcome::Failed("no".into()));
+        assert!(
+            !fetcher.reconstruct_waiting.contains(&ROOT),
+            "Failed must drop the waiting root"
+        );
+        fetcher.reconstruct_waiting.insert(ROOT);
+        fetcher.on_reconstructed(
+            ROOT,
+            ReconstructOutcome::Skipped(crate::da::reconstruct::Admit::TooFew),
+        );
+        assert!(
+            !fetcher.reconstruct_waiting.contains(&ROOT),
+            "Skipped must drop the waiting root"
+        );
+        // Failed or Skipped must not spawn the same root again.
+        assert!(fetcher.tasks.is_empty(), "must not spawn again");
     }
 }

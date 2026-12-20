@@ -38,6 +38,12 @@
 //! [chain.engine]
 //! socket = "/run/ethswarm/cl-engine/cl-engine.sock"   # this default
 //! uid = 994                                     # UID of cl-engine's user
+//!
+//! [chain.reconstruct]                           # optional, every key: the proposed values
+//! max_pending = 8                               # IGNORE a new root when this many jobs wait or run
+//! max_inflight = 1
+//! lane_threads = 2                              # 4 for a supernode (`custody_groups = 128`)
+//! max_job_bytes = 5505024                       # 21 blobs × 128 cells × 2048 bytes
 //! ```
 //!
 //! - **The network config** must have the values that the state transition compiles in
@@ -77,6 +83,9 @@
 //! - **`[chain.engine]`** is for the forkchoiceUpdated sender ([`crate::engine::client`]): `socket`
 //!   is cl-engine's socket ([`DEFAULT_ENGINE_SOCKET`]), an absolute path, and `uid` is the UID that
 //!   its server must run as, which the config must give. The newPayload client uses them too.
+//! - **`[chain.reconstruct]`** is the CPU, memory and queue bounds of reconstruction. A missing
+//!   key is its default. A supernode (`custody_groups = 128`) uses a 4-thread lane unless
+//!   `lane_threads` is given.
 //! - **`node_id`** is public (the discv5 node ID of the node's key, which cl-discv5 logs).
 //!   cl-chain never gets the key itself. The custody columns follow it.
 //!
@@ -218,9 +227,21 @@ struct ChainTable {
     verify_timeout_ms: Option<u64>,
     verify_wait_ms: Option<u64>,
     #[serde(default)]
+    reconstruct: ReconstructTable,
+    #[serde(default)]
     disk_budget: DiskBudget,
     #[serde(default)]
     engine: EngineTable,
+}
+
+/// The `[chain.reconstruct]` table. A missing key is its default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ReconstructTable {
+    max_pending: Option<usize>,
+    max_inflight: Option<usize>,
+    lane_threads: Option<usize>,
+    max_job_bytes: Option<usize>,
 }
 
 /// The `[chain.engine]` table.
@@ -275,6 +296,8 @@ pub struct ChainSettings {
     pub engine_socket: PathBuf,
     /// The UID cl-engine runs as.
     pub engine_uid: u32,
+    /// CPU, memory and queue bounds of reconstruction (`[chain.reconstruct]`).
+    pub reconstruct: crate::da::reconstruct::ReconstructBounds,
 }
 
 /// Why the config was refused.
@@ -330,6 +353,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
     let network = ChainNetwork::new(BUILD, config.chain.clone(), genesis)
         .map_err(|e| SettingsError::Network(e.to_string()))?;
     check_uids(config, &table)?;
+    let reconstruct = reconstruct_bounds(&table, &key)?;
     let caller_uid = caller(config)?;
     let node_id = node_id(&table.node_id).map_err(|why| key("node_id", why))?;
     let path = |name: &'static str, path: PathBuf| match path_fault(&path) {
@@ -387,7 +411,46 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         disk_budget: table.disk_budget,
         engine_socket,
         engine_uid,
+        reconstruct,
     })
+}
+
+fn reconstruct_bounds(
+    table: &ChainTable,
+    key: &impl Fn(&'static str, &str) -> SettingsError,
+) -> Result<crate::da::reconstruct::ReconstructBounds, SettingsError> {
+    let mut bounds = if table.custody_groups.unwrap_or(CUSTODY_REQUIREMENT)
+        >= consensus_types::das::NUMBER_OF_CUSTODY_GROUPS
+    {
+        crate::da::reconstruct::ReconstructBounds::supernode()
+    } else {
+        crate::da::reconstruct::ReconstructBounds::default()
+    };
+    if let Some(n) = table.reconstruct.max_pending {
+        if n == 0 {
+            return Err(key("reconstruct.max_pending", "want 1 or more"));
+        }
+        bounds.max_pending = n;
+    }
+    if let Some(n) = table.reconstruct.max_inflight {
+        if n == 0 {
+            return Err(key("reconstruct.max_inflight", "want 1 or more"));
+        }
+        bounds.max_inflight = n;
+    }
+    if let Some(n) = table.reconstruct.lane_threads {
+        if n == 0 {
+            return Err(key("reconstruct.lane_threads", "want 1 or more"));
+        }
+        bounds.lane_threads = n;
+    }
+    if let Some(n) = table.reconstruct.max_job_bytes {
+        if n == 0 {
+            return Err(key("reconstruct.max_job_bytes", "want 1 or more"));
+        }
+        bounds.max_job_bytes = n;
+    }
+    Ok(bounds)
 }
 
 /// Refuses UID 0 for a service, and one UID for two services unless the config allows it: the
@@ -800,6 +863,34 @@ mod tests {
             assert_eq!(err.to_string(), want, "{mode}");
         }
         assert!(parse(&node("mode = \"node\"\n")).is_ok());
+    }
+
+    /// Default reconstruct bounds use a 2-thread lane. A supernode uses 4. A bound of 0 is refused.
+    #[test]
+    fn reconstruct_bounds_default_supernode_and_zero() {
+        let s = parse(&node("")).unwrap();
+        assert_eq!(s.reconstruct.lane_threads, 2);
+        assert_eq!(s.reconstruct.max_pending, 8);
+        let super_node = parse(&node("custody_groups = 128\n")).unwrap();
+        assert_eq!(
+            super_node.reconstruct.lane_threads, 4,
+            "a supernode reconstruct lane has 4 threads"
+        );
+        let text = node("").replace(
+            "[chain.engine]",
+            "[chain.reconstruct]\nmax_pending = 3\n\n[chain.engine]",
+        );
+        let s = parse(&text).unwrap();
+        assert_eq!(s.reconstruct.max_pending, 3);
+        let zero = node("").replace(
+            "[chain.engine]",
+            "[chain.reconstruct]\nmax_pending = 0\n\n[chain.engine]",
+        );
+        let err = parse(&zero).unwrap_err();
+        assert!(
+            matches!(&err, SettingsError::Key { key, .. } if *key == "reconstruct.max_pending"),
+            "{err}"
+        );
     }
 
     /// The config of a node with each caller, and `extra` in its `[chain]` table.

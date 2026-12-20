@@ -122,6 +122,8 @@ pub struct Limits {
     /// is also the most requests of one RecoverCells stream that are outstanding, and the most
     /// responses that stream queues: a request and its response hold up to 8 MiB each.
     pub max_recoveries: usize,
+    /// Threads of the recover lane (at least 1). 2 by default. A supernode sets 4.
+    pub lane_threads: usize,
     /// Open RPC streams across all connections; more are refused with `OVERLOADED`.
     pub max_streams: usize,
     /// HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` per connection.
@@ -145,6 +147,7 @@ impl Default for Limits {
             max_in_flight: 64,
             max_outstanding_per_stream: 32,
             max_recoveries: 4,
+            lane_threads: 2,
             max_streams: 16,
             max_concurrent_streams_per_connection: 16,
             hello_timeout: Duration::from_secs(5),
@@ -203,6 +206,7 @@ struct Inner {
     kzg: Arc<dyn KzgBackend>,
     permits: Arc<Semaphore>,
     recoveries: Arc<Semaphore>,
+    recover_pool: Arc<rayon::ThreadPool>,
     streams: Arc<Semaphore>,
     clock: Arc<dyn WallClock>,
     contract_violations: AtomicU64,
@@ -282,12 +286,20 @@ impl VerifyServer {
             > 0;
         let mut metrics = MetricsRegistry::default();
         let feed_lag = FeedLagMetrics::register(&mut metrics);
+        let lane_threads = config.limits.lane_threads.max(1);
+        let recover_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(lane_threads)
+            .thread_name(|i| format!("kzg-recover-{i}"))
+            .build()
+            .or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(1).build())
+            .expect("invariant: a recover lane of 1 thread can start");
         Self {
             inner: Arc::new(Inner {
                 handshake: config.handshake,
                 peer_uid: config.peer_uid,
                 permits: Arc::new(Semaphore::new(config.limits.max_in_flight.max(1))),
                 recoveries: Arc::new(Semaphore::new(config.limits.max_recoveries.max(1))),
+                recover_pool: Arc::new(recover_pool),
                 streams: Arc::new(Semaphore::new(config.limits.max_streams)),
                 limits: config.limits,
                 max_kzg_cells,
@@ -1005,13 +1017,15 @@ impl Inner {
                 let inner = Arc::clone(&self);
                 let work = spawn_blocking(move || {
                     let _held = (permit, recovery);
-                    kzg::recover_rows_gated(
-                        &body.rows,
-                        &deadline,
-                        &closed,
-                        inner.clock.as_ref(),
-                        inner.kzg.as_ref(),
-                    )
+                    inner.recover_pool.install(|| {
+                        kzg::recover_rows_gated(
+                            &body.rows,
+                            &deadline,
+                            &closed,
+                            inner.clock.as_ref(),
+                            inner.kzg.as_ref(),
+                        )
+                    })
                 });
                 let recovered = match by_deadline(&deadline, self.clock.as_ref(), work).await {
                     Some(Ok(Some(recovered))) => recovered,

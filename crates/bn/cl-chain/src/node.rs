@@ -257,6 +257,7 @@ pub async fn serve<E: Preset>(
             finalized: final_seen.clone(),
             gossip_wait: columns::gossip_wait(genesis_ms, slot_ms, steady()),
             window: columns::window(clock.clone()),
+            reconstruct: settings.reconstruct,
         }
     };
 

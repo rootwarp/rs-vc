@@ -26,6 +26,17 @@ The local ENR `seq` stays the same when the record content stays the same. A con
 While chain.v1 is down, gossip IGNOREs without a Validate call, Status answers from the cache, and no peer is penalised.
 The grace lasts 2 epochs. After 2 epochs plus 1 slot, the peer set is trimmed to 6 and only Status and Ping stay.
 
+## Reconstruction of missing columns under CPU, memory and queue bounds
+
+cl-chain reconstructs the missing columns of a block when that block holds at least 64 verified
+columns. One block root starts at most one reconstruction. A new root is IGNORE when
+`[chain.reconstruct] max_pending` jobs already wait or run. A job whose memory estimate
+(`blobs × 128` cells) is above `max_job_bytes` is IGNORE. The recover lane of cl-verify uses
+2 threads by default (`--lane-threads`). A supernode sets `--lane-threads 4`. Jobs of a block
+that became unavailable, or whose columns finality pruned, are cancelled. `/metrics` shows
+`da_reconstruct_queued`, `da_reconstruct_running`, `da_reconstruct_refused_total` and
+`da_reconstruct_duration_seconds`.
+
 ## Shipped in v0.9.0 without a release note
 
 The code of the changes below is in v0.9.0. The v0.9.0 release notes do not describe them. The text of each change is the release note of its PR.

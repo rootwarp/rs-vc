@@ -54,7 +54,7 @@ pub const BUILD: &str = concat!("cl-verify/", env!("CARGO_PKG_VERSION"));
 /// Command-line usage.
 pub const USAGE: &str = "\
 usage: cl-verify --trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubkey-snapshot <PATH>
-                 --network-dir <DIR> [--metrics-port <PORT>]
+                 --network-dir <DIR> [--metrics-port <PORT>] [--lane-threads <N>]
 
   --trusted-setup    consensus-specs v1.7.0-beta.4
                      presets/mainnet/trusted_setups/trusted_setup_4096.json
@@ -68,7 +68,8 @@ usage: cl-verify --trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubke
                      files cl-chain reads; every hello carries their genesis validators root,
                      fork and blob schedules, and the KZG cell cap follows the blob schedule
   --metrics-port     port of /metrics on 127.0.0.1: 9100 to 9199, or 0 for one that the OS picks
-                     (default: 9107)";
+                     (default: 9107)
+  --lane-threads     threads of the recover lane: 1 or more (default: 2; a supernode sets 4)";
 
 /// The `/metrics` port without `--metrics-port`: cl-verify's in the port table of
 /// `docs/single-host-full-node.md`.
@@ -374,6 +375,7 @@ pub struct Args {
     pub pubkey_snapshot: PathBuf,
     pub network_dir: PathBuf,
     pub metrics_port: u16,
+    pub lane_threads: usize,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -392,12 +394,14 @@ pub enum UsageError {
     BadUid(OsString),
     #[error("--metrics-port: want 9100 to 9199, or 0: {0:?}")]
     BadMetricsPort(OsString),
+    #[error("--lane-threads: want 1 or more: {0:?}")]
+    BadLaneThreads(OsString),
 }
 
 impl Args {
     /// Parses `--trusted-setup <PATH> --socket <PATH> --peer-uid <UID> --pubkey-snapshot <PATH>
-    /// --network-dir <DIR>` (any order, all required) and `--metrics-port <PORT>`
-    /// ([`DEFAULT_METRICS_PORT`] without it), or `--help`.
+    /// --network-dir <DIR>` (any order, all required), `--metrics-port <PORT>`
+    /// ([`DEFAULT_METRICS_PORT`] without it) and `--lane-threads <N>` (2 without it), or `--help`.
     ///
     /// `--network-dir` is required: without the network, every cl-chain hello fails with
     /// `VERSION_MISMATCH` and the KZG cell cap is 0, so a process that started would serve
@@ -409,6 +413,7 @@ impl Args {
         let mut snapshot = None;
         let mut network = None;
         let mut metrics = None;
+        let mut lane = None;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let (name, slot) = match arg.to_str() {
@@ -419,6 +424,7 @@ impl Args {
                 Some("--pubkey-snapshot") => ("--pubkey-snapshot", &mut snapshot),
                 Some("--network-dir") => ("--network-dir", &mut network),
                 Some("--metrics-port") => ("--metrics-port", &mut metrics),
+                Some("--lane-threads") => ("--lane-threads", &mut lane),
                 _ => return Err(UsageError::Unknown(arg)),
             };
             let value = args.next().ok_or(UsageError::MissingValue(name))?;
@@ -435,6 +441,14 @@ impl Args {
                 .filter(|port| *port == 0 || METRICS_PORTS.contains(port))
                 .ok_or(UsageError::BadMetricsPort(port))?,
         };
+        let lane_threads = match lane {
+            None => 2,
+            Some(n) => n
+                .to_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n >= 1)
+                .ok_or(UsageError::BadLaneThreads(n))?,
+        };
         Ok(Self {
             trusted_setup: setup.ok_or(UsageError::Required("--trusted-setup"))?.into(),
             socket: socket.ok_or(UsageError::Required("--socket"))?.into(),
@@ -447,6 +461,7 @@ impl Args {
                 .and_then(|s| s.parse().ok())
                 .ok_or(UsageError::BadUid(uid))?,
             metrics_port,
+            lane_threads,
         })
     }
 
@@ -467,7 +482,10 @@ impl Args {
                 trusted_setup: TrustedSetupConfig {
                     path: self.trusted_setup,
                 },
-                limits: Limits::default(),
+                limits: Limits {
+                    lane_threads: self.lane_threads,
+                    ..Limits::default()
+                },
                 pubkey_snapshot: self.pubkey_snapshot,
                 snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
             },
@@ -544,6 +562,7 @@ mod tests {
             pubkey_snapshot: "/var/lib/cl-verify/pubkeys.bin".into(),
             network_dir: "/etc/ethswarm/network".into(),
             metrics_port: 9107,
+            lane_threads: 2,
         };
         let a = [
             "--trusted-setup",
@@ -626,6 +645,21 @@ mod tests {
             parse(&[&OK[..], &["--metrics-port"]].concat()),
             Err(UsageError::MissingValue("--metrics-port"))
         );
+    }
+
+    /// `--lane-threads` is optional. 2 is the default. 4 is the supernode lane. 0 is refused.
+    #[test]
+    fn the_lane_threads_are_optional_and_at_least_one() {
+        assert_eq!(parse(&OK).unwrap().lane_threads, 2);
+        let four = parse(&[&OK[..], &["--lane-threads", "4"]].concat()).unwrap();
+        assert_eq!(four.lane_threads, 4, "a supernode lane has 4 threads");
+        for n in ["0", "-1", "x", ""] {
+            assert_eq!(
+                parse(&[&OK[..], &["--lane-threads", n]].concat()),
+                Err(UsageError::BadLaneThreads(n.into())),
+                "{n:?}"
+            );
+        }
     }
 
     /// A network directory with the devnet of [`ipc::testkit::devnet::DEVNET_CONFIG`].
