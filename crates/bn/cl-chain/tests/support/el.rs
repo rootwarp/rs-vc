@@ -37,8 +37,8 @@ use state_transition::accessors::get_randao_mix;
 use state_transition::caches::proposer::get_beacon_proposer_index;
 use state_transition::per_slot::process_slots;
 use state_transition::{
-    state_root, state_transition, AggregationError, BackendError, BlsContext, PubkeyAggregator,
-    SignatureBackend, SignatureSet,
+    state_root, state_transition, AggregationError, BackendError, BlsContext, Preset,
+    PubkeyAggregator, SignatureBackend, SignatureSet,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,7 @@ pub fn hash(n: u8) -> Hash32 {
     Hash32::repeat_byte(n)
 }
 
-pub fn root(block: &Block) -> Root {
+pub fn root<E: EthSpec>(block: &SignedBeaconBlock<E>) -> Root {
     block.message.tree_hash_root()
 }
 
@@ -448,7 +448,11 @@ fn local<R>(config: &ChainConfig, f: impl FnOnce(&BlsContext) -> R) -> R {
 }
 
 /// `block` with the state root of its post-state on `parent`, and that post-state.
-pub fn sealed(parent: &State, mut block: Block, config: &ChainConfig) -> (Block, State) {
+pub fn sealed<E: Preset>(
+    parent: &BeaconState<E>,
+    mut block: SignedBeaconBlock<E>,
+    config: &ChainConfig,
+) -> (SignedBeaconBlock<E>, BeaconState<E>) {
     let mut post = parent.clone();
     local(config, |bls| {
         state_transition(&mut post, &block, false, bls)
@@ -459,7 +463,11 @@ pub fn sealed(parent: &State, mut block: Block, config: &ChainConfig) -> (Block,
 }
 
 /// `state` after `process_slots` to `slot`: the empty slots up to it.
-pub fn advanced(state: &State, slot: u64, config: &ChainConfig) -> State {
+pub fn advanced<E: Preset>(
+    state: &BeaconState<E>,
+    slot: u64,
+    config: &ChainConfig,
+) -> BeaconState<E> {
     let mut state = state.clone();
     local(config, |bls| process_slots(&mut state, slot, bls)).expect("the empty slots must apply");
     state
@@ -543,9 +551,24 @@ fn child_at(
     n: u8,
     parent_hash: Hash32,
 ) -> (Block, State) {
+    let block = child_of(config, export_block(2), parent, pre, slot, n, parent_hash);
+    sealed(pre, block, config)
+}
+
+/// `block` moved to `slot` on `parent`, with no attestation and the state root of before: its proposer is
+/// the one of `slot`, and its bid for the payload `hash(n)` builds on the payload `parent_hash` and
+/// commits to the empty execution requests. `pre` is the post-state of `parent`.
+pub fn child_of<E: Preset>(
+    config: &ChainConfig,
+    mut block: SignedBeaconBlock<E>,
+    parent: &SignedBeaconBlock<E>,
+    pre: &BeaconState<E>,
+    slot: u64,
+    n: u8,
+    parent_hash: Hash32,
+) -> SignedBeaconBlock<E> {
     let parent_root = root(parent);
     let at = advanced(pre, slot, config);
-    let mut block = export_block(2);
     let requests_root = block
         .message
         .body
@@ -561,9 +584,9 @@ fn child_at(
     bid.parent_block_root = parent_root;
     bid.parent_block_hash = parent_hash;
     bid.block_hash = hash(n);
-    bid.prev_randao = get_randao_mix(&at, Minimal::epoch_at_slot(slot));
+    bid.prev_randao = get_randao_mix(&at, E::epoch_at_slot(slot));
     bid.execution_requests_root = requests_root;
-    sealed(pre, block, config)
+    block
 }
 
 /// The envelope of `block`, whose post-state is `post`, on the network of `config`.

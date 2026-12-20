@@ -1,7 +1,8 @@
 # One epoch of Sepolia
 
 The data of `tests/sepolia_epoch.rs` (#1581): the anchor state and block of epoch 368448, and each
-block with its payload envelope through the first slot of epoch 368449.
+block with its payload envelope through the first slot of epoch 368449. `tests/support/sepolia.rs` reads
+the files. `tests/ac3_restart.rs` (#1577) builds blocks of its own on the anchor.
 
 **Do not refresh these files, on a schedule or otherwise.** They are 8.5 MB, and each version stays in
 the git history. The providers drop old states, so the same files cannot be downloaded again.

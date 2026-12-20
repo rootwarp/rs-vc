@@ -18,6 +18,9 @@ mod support;
 #[path = "../src/testing.rs"]
 mod testing;
 
+#[path = "support/sepolia.rs"]
+mod sepolia;
+
 #[path = "fixtures/sepolia-epoch/capture.rs"]
 mod capture;
 
@@ -37,13 +40,12 @@ use cl_chain::persist::durable::{
 };
 use cl_chain::persist::fc_restore::restore_latest;
 use cl_chain::persist::{fc_snapshot, state_snapshot};
-use consensus_types::gloas::{BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use consensus_types::gloas::BeaconState;
 use consensus_types::primitives::Slot;
 use consensus_types::{EthSpec, Mainnet};
 use el::{Data, El, ENGINE_TIMEOUT};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope as Wire, PayloadType};
-use flate2::read::GzDecoder;
 use fork_choice::persist::{encode_snapshot, set_header_epoch};
 use fork_choice::{
     get_forkchoice_store, get_head, insert_verified_payload, DataAvailability, LatestMessage,
@@ -55,14 +57,12 @@ use ipc::testkit::{Mode, Server};
 use network_config::{ChainConfig, Network};
 use pb::import_batch_response::Frame;
 use pb::import_service_client::ImportServiceClient;
-use sha2::{Digest, Sha256};
+use sepolia::{read, segment, Block, Payload, ANCHOR_SLOT, STATE};
 use ssz::{Decode, Encode};
 use state_transition::accessors::get_attesting_indices_with;
 use state_transition::caches::CommitteeCache;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::num::NonZeroU64;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store_schema::blocks;
@@ -76,11 +76,6 @@ use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tree_hash::TreeHash;
 
-type Block = SignedBeaconBlock<Mainnet>;
-type Payload = SignedExecutionPayloadEnvelope<Mainnet>;
-
-/// The anchor: the first slot of epoch 368448.
-const ANCHOR_SLOT: Slot = 11_790_336;
 /// The last slot of the segment: the first slot of epoch 368449, so its import runs the epoch
 /// transition.
 const LAST_SLOT: Slot = 11_790_368;
@@ -92,57 +87,6 @@ const ANCHOR_ROOT: &str = "0xc0326f36828a572701aea34382b2bba93b4237dff0f32861bec
 const LAST_ROOT: &str = "0xed2e6e28caefa37b65bce61616ad553996d3c1a7a049ed1d1fef562f4a184a67";
 /// The `state_root` of the last block on Sepolia.
 const LAST_STATE_ROOT: &str = "0x9deb6df717c9ff2f061f60626f3c7d305a586a2ea1499dfcb60525a4bb6f3c1d";
-
-/// A gzip file of the fixture: its name, its sha256, and its size without gzip.
-struct Pinned(&'static str, &'static str, usize);
-
-/// The anchor state as SSZ.
-const STATE: Pinned = Pinned(
-    "state.ssz.gz",
-    "258a9d7804fa3e924efd85b1545171f3d9b73f9015f7528a8665c351df53addc",
-    3_512_891,
-);
-/// The anchor block and its envelope, then each block with its envelope, in the order of their
-/// slots. Each one is SSZ after its length in 4 bytes, little-endian.
-const SEGMENT: Pinned = Pinned(
-    "segment.bin.gz",
-    "117a28b4698c2dc747590741ac292c64071a3300fe55989d24ea527173602a76",
-    8_208_307,
-);
-
-/// The content of `file`. Nothing is decompressed before its sha256 is checked, and never more
-/// than its size.
-fn read(Pinned(name, sha256, size): Pinned) -> Vec<u8> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sepolia-epoch");
-    let gz = std::fs::read(dir.join(name)).unwrap();
-    assert_eq!(hex::encode(Sha256::digest(&gz)), sha256, "{name}");
-    let mut bytes = Vec::with_capacity(size);
-    let most = u64::try_from(size).unwrap() + 1;
-    GzDecoder::new(gz.as_slice())
-        .take(most)
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert_eq!(bytes.len(), size, "{name}");
-    bytes
-}
-
-/// The blocks and the envelopes of the segment, the ones of the anchor first.
-fn segment() -> (Vec<Block>, Vec<Payload>) {
-    let bytes = read(SEGMENT);
-    let mut rest = bytes.as_slice();
-    let mut next = || {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let (ssz, tail) = tail.split_at(u32::from_le_bytes(*len) as usize);
-        rest = tail;
-        Some(ssz)
-    };
-    let (mut blocks, mut payloads) = (Vec::new(), Vec::new());
-    while let Some(block) = next() {
-        blocks.push(Block::from_ssz_bytes(block).unwrap());
-        payloads.push(Payload::from_ssz_bytes(next().unwrap()).unwrap());
-    }
-    (blocks, payloads)
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_post_state_of_a_sepolia_epoch_has_the_state_root_of_its_block() {

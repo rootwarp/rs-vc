@@ -27,7 +27,7 @@ use fork_choice::fcr::{
 };
 use fork_choice::testing::set_latest_message;
 use fork_choice::{get_current_slot, LatestMessage, StateProvider};
-use harness::{open_env, run_killed, start, Chain, Node, Point};
+use harness::{open_env, pinned_config, run_killed, start, Chain, Node, Point};
 use libmdbx::WriteFlags;
 use network_config::ChainConfig;
 use state_transition::caches::TransitionCaches;
@@ -57,7 +57,7 @@ const WAIT: Duration = Duration::from_secs(20);
 /// Runs only in a child of [`run_killed`]. A normal run passes straight through.
 #[test]
 fn child_entry() {
-    harness::child();
+    harness::child::<Minimal>(pinned_config());
 }
 
 /// The empty slots of the fast confirmation rule. It imports no block.
@@ -78,12 +78,7 @@ impl StateProvider<Minimal> for Slots<'_> {
 fn import_and_kill(chain: &Chain, data: &Path, last_slot: u64) {
     let items = tempfile::tempdir().unwrap();
     chain.write_items(items.path(), last_slot);
-    let at_the_end = Point {
-        steps: u64::MAX,
-        parks: false,
-        in_advance: false,
-    };
-    let run = run_killed(data, items.path(), WALL_SLOT, at_the_end);
+    let run = run_killed(data, items.path(), WALL_SLOT, Point::AT_THE_END);
     assert_eq!(run.has as u64, 2 * last_slot, "{run:?}");
 }
 
@@ -141,10 +136,10 @@ fn kill9_then_option_b_then_fcr() {
     let genesis_ms = chain.state.genesis_time * 1000;
     let start_of = |slot: Slot| u128::from(genesis_ms + slot * chain.config.slot_duration_ms());
     let clock = SetClock::at(start_of(WALL_SLOT));
-    let (found, node) = start(
+    let (found, node) = start::<Minimal>(
         data.path(),
         &runtime,
-        WALL_SLOT,
+        chain.setup(WALL_SLOT),
         |_, _| false,
         |_, _| (),
         |_| (),
@@ -226,7 +221,8 @@ fn a_corrupt_confirmed_root_does_not_stop_the_start() {
     let runtime = Runtime::new().unwrap();
     let resume = || {
         let (path, no_hook) = (data.path(), |_, _: &str| false);
-        let started = start(path, &runtime, 2, no_hook, |_, _| (), |_| (), |core| core);
+        let setup = chain.setup(2);
+        let started = start::<Minimal>(path, &runtime, setup, no_hook, |_, _| (), |_| (), |c| c);
         started.unwrap().1.stop()
     };
     drop(resume());

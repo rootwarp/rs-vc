@@ -30,7 +30,7 @@ mod support;
 use cl_chain::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
 use consensus_types::Minimal;
 use el::root;
-use harness::{open_env, run_killed, start, Chain, Point};
+use harness::{open_env, pinned_config, run_killed, seed, start, Chain, Point, Random};
 use ssz::Encode;
 use std::collections::BTreeSet;
 use std::fs;
@@ -39,8 +39,6 @@ use std::time::Instant as WallInstant;
 use store_schema::tables::FC_SNAPSHOT;
 use store_schema::txn::{self, Update};
 use tokio::runtime::Runtime;
-
-const SEED_VAR: &str = "CL_CHAIN_KILL9_SEED";
 
 const KILLS: usize = 50;
 const SEED: u64 = 0x1589;
@@ -57,20 +55,7 @@ const WALL_SLOT: u64 = 100;
 /// Runs only in a child of [`run_killed`]. A normal run passes straight through.
 #[test]
 fn child_entry() {
-    harness::child();
-}
-
-/// SplitMix64, so that a seed gives the same points on each host.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, end: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % end
-    }
+    harness::child::<Minimal>(pinned_config());
 }
 
 /// Deletes the fork-choice snapshots of `data`, which nothing has open.
@@ -99,7 +84,7 @@ fn random_points() {
     let all = 2 * chain.blocks.len();
     let built = begun.elapsed();
 
-    let seed = std::env::var(SEED_VAR).map_or(SEED, |seed| seed.parse().unwrap());
+    let seed = seed(SEED);
     let mut random = Random(seed);
     // The steps of an advance that no kill reached yet, in a seeded order.
     let mut unreached: Vec<u64> = (1..=ADVANCE_STEPS).collect();
@@ -124,6 +109,7 @@ fn random_points() {
                 .unwrap_or(steps),
             parks: in_advance || random.below(2) == 0,
             in_advance,
+            awaits_base: false,
         };
         // A new datadir has no table yet.
         let forgets = random.below(3) == 0 && has > 0;
@@ -135,7 +121,7 @@ fn random_points() {
         let run = run_killed(data.path(), items.path(), WALL_SLOT, point);
         let what = format!("seed {seed}, kill {kills}, {point:?}: {run:?}");
         println!("{what}");
-        assert!(!(forgets && run.resumed.from_snapshot), "{what}");
+        assert!(!(forgets && run.resumed.snapshot_epoch.is_some()), "{what}");
         assert!(
             (has..=has + 1).contains(&run.resumed.next),
             "{has} items were there. {what}"
@@ -143,7 +129,8 @@ fn random_points() {
         assert_eq!(run.resumed.root, chain.root_at(run.resumed.slot), "{what}");
         assert_eq!(run.asked, Vec::<String>::new(), "{what}");
         on_finalized += usize::from(run.resumed.finalized_base);
-        without_snapshot += usize::from(run.resumed.finalized_base && !run.resumed.from_snapshot);
+        without_snapshot +=
+            usize::from(run.resumed.finalized_base && run.resumed.snapshot_epoch.is_none());
         if let Some(step) = run.died_in_advance {
             unreached.retain(|left| !in_advance || *left != point.steps);
             reached.insert(step);
@@ -175,10 +162,10 @@ fn ws_ancestry_broken_refuses() {
     let data = chain.datadir();
     let runtime = Runtime::new().unwrap();
     let resume = || {
-        let started = start(
+        let started = start::<Minimal>(
             data.path(),
             &runtime,
-            WALL_SLOT,
+            chain.setup(WALL_SLOT),
             |_, _| false,
             |_, _| (),
             |_| (),

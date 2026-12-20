@@ -296,13 +296,13 @@ pub fn assert_unchanged(core: &ChainCore<Minimal>, anchor: Head, block_root: Roo
 /// The envelope of `block`, whose post-state is `post`, on the network of `config`. It passes
 /// each check of `verify_execution_payload_envelope` on `post` when the bid of the block commits
 /// to the empty execution requests. Its signature is no real one.
-pub fn envelope_of(
-    block: &SignedBeaconBlock<Minimal>,
-    post: &BeaconState<Minimal>,
+pub fn envelope_of<E: EthSpec>(
+    block: &SignedBeaconBlock<E>,
+    post: &BeaconState<E>,
     config: &ChainConfig,
-) -> SignedExecutionPayloadEnvelope<Minimal> {
+) -> SignedExecutionPayloadEnvelope<E> {
     let bid = &post.latest_execution_payload_bid;
-    let payload = ExecutionPayload::<Minimal> {
+    let payload = ExecutionPayload::<E> {
         parent_hash: post.latest_block_hash,
         fee_recipient: bid.fee_recipient,
         state_root: Bytes32::repeat_byte(0x33),

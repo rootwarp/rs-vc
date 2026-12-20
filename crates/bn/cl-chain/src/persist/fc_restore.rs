@@ -4,9 +4,9 @@
 //! caller already built. A bad hash, a bad length, a parent walk that misses its anchor, a
 //! finalized block that does not descend from that anchor, an anchor that does not descend
 //! from the operator anchor, a missing block body, a missing state, or a corrupt state skips
-//! that row and counts one fallback. A corrupt state also counts in its own alert counter: its
-//! root is checked against the root it was stored under. A database error, a tick that fails, a
-//! recorded import that will not replay, or no durable anchor fails the startup.
+//! that row, logs why, and counts one fallback. A corrupt state also counts in its own alert
+//! counter: its root is checked against the root it was stored under. A database error, a tick that
+//! fails, a recorded import that will not replay, or no durable anchor fails the startup.
 //!
 //! **The operator anchor.** The stored blocks must lead from the restart base down to the base before
 //! it, which the base names: that one led to the anchor of the operator when it was the base. Each block
@@ -121,6 +121,8 @@ pub(crate) struct CaughtUp {
 pub struct RestoreStats {
     /// The epoch of the row that was used.
     pub snapshot_epoch: Option<u64>,
+    /// The slot of the newest block in that row. The replay starts after it.
+    pub snapshot_slot: Option<u64>,
     /// The first replayed slot, or the snapshot tip when nothing was replayed.
     pub replayed_from_slot: Option<u64>,
     /// The last replayed slot, or the snapshot tip when nothing was replayed.
@@ -219,7 +221,8 @@ pub fn restore_latest<E: Preset>(
     for (epoch, bytes) in rows {
         match apply_snapshot::<E, _>(&disk, &records, now_ms, &bytes) {
             Err(Refusal::Startup(err)) => return Err(err),
-            Err(Refusal::Unusable | Refusal::NotReplayed(_)) => {
+            Err(Refusal::Unusable(why) | Refusal::NotReplayed(why)) => {
+                tracing::warn!(epoch, %why, "fork-choice snapshot skipped");
                 fallbacks = fallbacks.saturating_add(1);
             }
             Err(Refusal::CorruptState(err)) => {
@@ -232,6 +235,7 @@ pub fn restore_latest<E: Preset>(
                     store: Some(done.store),
                     stats: RestoreStats {
                         snapshot_epoch: Some(epoch),
+                        snapshot_slot: Some(done.tip),
                         replayed_from_slot: Some(
                             done.replayed.first().copied().unwrap_or(done.tip),
                         ),
@@ -244,6 +248,11 @@ pub fn restore_latest<E: Preset>(
             }
         }
     }
+    tracing::warn!(
+        fallbacks,
+        base = %Root::from(base.root),
+        "no fork-choice snapshot is usable: the start replays from the restart base"
+    );
     Ok(Outcome {
         store: None,
         stats: RestoreStats {
@@ -290,8 +299,7 @@ pub(crate) fn catch_up<E: Preset>(
         tick_and_replay(&disk, store, &records, now, tip).map_err(|refusal| match refusal {
             Refusal::Startup(err) => err,
             Refusal::CorruptState(err) => Error::Replay(err.to_string()),
-            Refusal::Unusable => Error::Replay("a block has no state".into()),
-            Refusal::NotReplayed(why) => Error::Replay(why),
+            Refusal::Unusable(why) | Refusal::NotReplayed(why) => Error::Replay(why),
         })?;
     Ok(CaughtUp {
         replayed_from: replayed.first().copied(),
@@ -349,14 +357,20 @@ struct Done<E: Preset> {
 
 /// Why one snapshot was not restored. Only [`Refusal::Startup`] stops the walk.
 enum Refusal {
-    /// A check failed, or a block or a state is not stored.
-    Unusable,
+    /// A check failed, or a block or a state is not stored. Why, which the walk logs.
+    Unusable(String),
     /// A stored block did not replay. Why, which is in the log.
     NotReplayed(String),
     /// A stored state did not decode to its root.
     CorruptState(DecodeError),
     /// The startup fails.
     Startup(Error),
+}
+
+impl Refusal {
+    fn unusable(why: impl Display) -> Self {
+        Self::Unusable(why.to_string())
+    }
 }
 
 impl<T: Into<Error>> From<T> for Refusal {
@@ -371,25 +385,32 @@ fn apply_snapshot<E: Preset, T: ReadTxn>(
     now_ms: u64,
     bytes: &[u8],
 ) -> Result<Done<E>, Refusal> {
-    let mut store = persist::decode_snapshot::<E>(bytes).map_err(|_| Refusal::Unusable)?;
-    let base = disk.base.ok_or(Refusal::Unusable)?;
-    if !descends(
-        &store,
-        store.finalized_checkpoint().root,
-        store.anchor_root(),
-    ) || persist::check_ancestry(&store).is_err()
-        || !is_on_chain_of(disk, &store, base)?
-    {
-        return Err(Refusal::Unusable);
+    let mut store = persist::decode_snapshot::<E>(bytes).map_err(Refusal::unusable)?;
+    let base = disk
+        .base
+        .ok_or_else(|| Refusal::unusable("there is no restart base"))?;
+    let (finalized, anchor) = (store.finalized_checkpoint().root, store.anchor_root());
+    if !descends(&store, finalized, anchor) {
+        return Err(Refusal::unusable(format!(
+            "its finalized block {finalized} does not descend from its anchor {anchor}"
+        )));
+    }
+    persist::check_ancestry(&store).map_err(Refusal::unusable)?;
+    if !is_on_chain_of(disk, &store, base)? {
+        return Err(Refusal::unusable(format!(
+            "its anchor {anchor} is not on the chain of the restart base {}, or it does not have that \
+             block",
+            Root::from(base.root)
+        )));
     }
     install_bodies(disk, &mut store)?;
     install_states(disk, &mut store)?;
-    persist::rebuild_indexes(&mut store).map_err(|_| Refusal::Unusable)?;
+    persist::rebuild_indexes(&mut store).map_err(Refusal::unusable)?;
     persist::clear_proposer_boost(&mut store);
     let tip = tip_slot(&store);
     let now = now_ms.max(store.time_ms());
     let (replayed, payloads) = tick_and_replay(disk, &mut store, records, now, tip)?;
-    let head = get_head(&store).map_err(|_| Refusal::Unusable)?.root;
+    let head = get_head(&store).map_err(Refusal::unusable)?.root;
     disk.ensure_state(&mut store, head)?;
     Ok(Done {
         store,
@@ -527,10 +548,13 @@ impl<T: ReadTxn> Disk<'_, T> {
     /// A block that is not stored, or is not a Gloas block, makes the snapshot unusable.
     fn block<E: Preset>(&self, root: Root) -> Result<SignedBeaconBlock<E>, Refusal> {
         (self.progress)();
-        let stored = store_schema::blocks::stored(self.txn, &root.0)?.ok_or(Refusal::Unusable)?;
+        let stored = store_schema::blocks::stored(self.txn, &root.0)?
+            .ok_or_else(|| Refusal::unusable(format!("block {root} is not stored")))?;
         match ForkedBlock::<E>::from_ssz_bytes_by_slot(&stored.ssz, self.schedule) {
             Ok(ForkedBlock::Gloas(signed)) => Ok(signed),
-            _ => Err(Refusal::Unusable),
+            _ => Err(Refusal::unusable(format!(
+                "block {root} does not decode as a Gloas block"
+            ))),
         }
     }
 
@@ -589,7 +613,9 @@ impl<T: ReadTxn> Disk<'_, T> {
             }
             let block = self.block::<E>(at)?.message;
             if block.slot >= below {
-                return Err(Refusal::Unusable);
+                return Err(Refusal::unusable(format!(
+                    "block {at} is not at a lower slot than its child"
+                )));
             }
             if let Some(state) = self.state(at, &block)? {
                 break state;
@@ -614,10 +640,12 @@ impl<T: ReadTxn> Disk<'_, T> {
             return Ok(());
         }
         if store.block(root).is_none() {
-            return Err(Refusal::Unusable);
+            return Err(Refusal::unusable(format!(
+                "fork choice has no block {root}"
+            )));
         }
         let state = self.rebuilt_state(store, root)?;
-        persist::install_block_state(store, root, state).map_err(|_| Refusal::Unusable)
+        persist::install_block_state(store, root, state).map_err(Refusal::unusable)
     }
 
     /// Keeps the state of the justified checkpoint of `store`, which `get_head` reads, and the
@@ -646,7 +674,7 @@ impl<T: ReadTxn> Disk<'_, T> {
     ) -> Result<BeaconState<E>, Refusal> {
         let before = store
             .block_state(checkpoint.root)
-            .ok_or(Refusal::Unusable)?;
+            .ok_or_else(|| Refusal::unusable(format!("block {} has no state", checkpoint.root)))?;
         let mut state = before.clone();
         let start = E::start_slot_at_epoch(checkpoint.epoch);
         if state.slot >= start {
@@ -656,7 +684,13 @@ impl<T: ReadTxn> Disk<'_, T> {
         let proof = if pending_deposit_signature_sets(&state, start, version).is_empty() {
             None
         } else {
-            Some(child_after(store, checkpoint.root, start).ok_or(Refusal::Unusable)?)
+            let child = child_after(store, checkpoint.root, start);
+            Some(child.ok_or_else(|| {
+                Refusal::unusable(format!(
+                    "no block after slot {start} proves the deposits of checkpoint block {}",
+                    checkpoint.root
+                ))
+            })?)
         };
         let deposits = Stored::new(self.txn);
         run_with(self.config, &deposits, |bls| {
@@ -690,7 +724,7 @@ fn install_bodies<E: Preset, T: ReadTxn>(
     let roots: Vec<Root> = store.block_roots().collect();
     for root in roots {
         let signed = disk.block(root)?;
-        persist::install_block(store, root, signed.message).map_err(|_| Refusal::Unusable)?;
+        persist::install_block(store, root, signed.message).map_err(Refusal::unusable)?;
     }
     Ok(())
 }
@@ -711,7 +745,7 @@ fn install_states<E: Preset, T: ReadTxn>(
             continue;
         };
         if let Some(state) = disk.state(*root, block)? {
-            persist::install_block_state(store, *root, state).map_err(|_| Refusal::Unusable)?;
+            persist::install_block_state(store, *root, state).map_err(Refusal::unusable)?;
         }
     }
     disk.ensure_state(store, store.anchor_root())?;
@@ -725,7 +759,7 @@ fn install_states<E: Preset, T: ReadTxn>(
             // A later import can build on these. With finality they are all the other blocks.
             // Without it there is no bound on the older ones. A missing row is not walked past.
             1 | 2 if has_parent_state(store, root) => match disk.ensure_state(store, root) {
-                Err(Refusal::Unusable | Refusal::NotReplayed(_)) => without += 1,
+                Err(Refusal::Unusable(_) | Refusal::NotReplayed(_)) => without += 1,
                 done => done?,
             },
             _ => without += u64::from(store.block_state(root).is_none()),
@@ -1034,6 +1068,14 @@ impl Collector for RestoreStats {
                 epoch,
             )?;
         }
+        if let Some(slot) = self.snapshot_slot {
+            gauge(
+                &mut encoder,
+                "chain_fc_restore_snapshot_slot",
+                "Slot of the newest block in the fork-choice snapshot used at startup",
+                slot,
+            )?;
+        }
         if let Some(slot) = self.replayed_from_slot {
             gauge(
                 &mut encoder,
@@ -1126,6 +1168,7 @@ mod tests {
         assert_same(&chain.live, restored.fork_choice_store());
         let stats = restored.restore_stats();
         assert_eq!(stats.snapshot_epoch, Some(2));
+        assert_eq!(stats.snapshot_slot, Some(24));
         assert_eq!(stats.replayed_from_slot, Some(25));
         assert_eq!(stats.replayed_to_slot, Some(26));
         assert_eq!(stats.fallbacks, 0);
@@ -1135,7 +1178,13 @@ mod tests {
     fn corrupt_newest_falls_back() {
         let chain = drive(&[8, 9]);
         plant_corrupt_newest(&chain.env);
-        let restored = restart(&chain);
+        let log = Errors::default();
+        let restored = tracing::subscriber::with_default(log.clone(), || restart(&chain));
+        let logged = log.0.lock().unwrap().join("\n");
+        for text in ["snapshot skipped", "epoch=1", "does not match the header"] {
+            assert!(logged.contains(text), "{text}: {logged}");
+        }
+        assert!(!logged.contains("from the restart base"), "{logged}");
         assert_same(&chain.live, restored.fork_choice_store());
         let stats = restored.restore_stats();
         assert_eq!(stats.fallbacks, 1);
@@ -1196,7 +1245,7 @@ mod tests {
         assert_same(&chain.live, restored.fork_choice_store());
         assert_eq!(chain.live.time_ms(), restored.fork_choice_store().time_ms());
         let stats = restored.restore_stats();
-        assert_eq!(stats.snapshot_epoch, None);
+        assert_eq!((stats.snapshot_epoch, stats.snapshot_slot), (None, None));
         assert_eq!(stats.replayed_from_slot, Some(1));
         assert_eq!(stats.replayed_to_slot, Some(1));
         assert_eq!(stats.fallbacks, 0);
@@ -1212,7 +1261,16 @@ mod tests {
             finalize: None,
         });
         plant_garbage(&chain.env);
-        let restored = restart(&chain);
+        let log = Errors::default();
+        let restored = tracing::subscriber::with_default(log.clone(), || restart(&chain));
+        let logged = log.0.lock().unwrap().join("\n");
+        for text in [
+            "snapshot skipped",
+            "shorter than the header",
+            "replays from the restart base",
+        ] {
+            assert!(logged.contains(text), "{text}: {logged}");
+        }
         assert_same(&chain.live, restored.fork_choice_store());
         assert_eq!(chain.live.time_ms(), restored.fork_choice_store().time_ms());
         let stats = restored.restore_stats();
@@ -2182,16 +2240,19 @@ mod tests {
         let unset = encode_stats(RestoreStats::default());
         assert!(unset.contains("chain_fc_restore_fallbacks_total 0"));
         assert!(!unset.contains("chain_fc_restore_snapshot_epoch"));
+        assert!(!unset.contains("chain_fc_restore_snapshot_slot"));
         assert!(!unset.contains("chain_fc_restore_replayed_from_slot"));
         assert!(!unset.contains("chain_fc_restore_replayed_to_slot"));
         let used = encode_stats(RestoreStats {
             snapshot_epoch: Some(0),
+            snapshot_slot: Some(7),
             replayed_from_slot: Some(8),
             replayed_to_slot: Some(8),
             fallbacks: 2,
             corrupt_states: 1,
         });
         assert!(used.contains("chain_fc_restore_snapshot_epoch 0"));
+        assert!(used.contains("chain_fc_restore_snapshot_slot 7"));
         assert!(used.contains("chain_fc_restore_replayed_from_slot 8"));
         assert!(used.contains("chain_fc_restore_replayed_to_slot 8"));
         assert!(used.contains("chain_fc_restore_fallbacks_total 2"));

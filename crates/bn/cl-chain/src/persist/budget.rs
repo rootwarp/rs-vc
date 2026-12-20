@@ -85,7 +85,8 @@ pub struct DiskBudget {
     pub pending_items: u64,
     /// Of `pending_items`, the share only the canonical chain's rows may take.
     pub pending_canonical_percent: u64,
-    /// Fork-choice snapshots kept.
+    /// Fork-choice snapshots kept above finality. At least 1: without one, a restart replays from the
+    /// restart base.
     pub fc_snapshots_kept: u64,
     /// How far over the aggregate canonical writes are still admitted.
     pub canonical_headroom_percent: u64,
@@ -121,8 +122,8 @@ impl Default for DiskBudget {
 
 impl DiskBudget {
     /// Why the table is refused at startup, if it is: a per-type cap above the aggregate, an
-    /// aggregate of zero, a percentage over 100, or a size over `u64::MAX` bytes. Names the
-    /// keys, never the values.
+    /// aggregate of zero, no fork-choice snapshot, a percentage over 100, or a size over
+    /// `u64::MAX` bytes. Names the keys, never the values.
     ///
     /// # Errors
     ///
@@ -144,6 +145,9 @@ impl DiskBudget {
         }
         if self.aggregate_mib == 0 {
             return Err("aggregate_mib must be positive".into());
+        }
+        if self.fc_snapshots_kept == 0 {
+            return Err("fc_snapshots_kept must be positive".into());
         }
         if let Some((key, _)) = sizes[1..6]
             .iter()

@@ -2,12 +2,13 @@
 //!
 //! [`run_killed`] starts the test binary again for the test `child_entry`, which must call [`child`].
 //! The child resumes the datadir, imports the items of a [`Chain`] in order, and says each
-//! acknowledgement on stdout. Included by the test files that need it (`#[path]`), next to `support`
-//! and `el`.
+//! acknowledgement on stdout. The chain has any preset; the pinned one is minimal. Included by the test
+//! files that need it (`#[path]`), next to `support` and `el`.
 
-use crate::el::{self, advanced, empty_child, full_child_at, root, sealed};
-use crate::el::{Block, Data, Envelope, State};
-use crate::support::{clock_at, envelope_of, Answer, FakeVerify, QUEUE, VERIFY_TIMEOUT};
+use crate::el::{self, advanced, child_of, root, sealed, Data};
+use crate::support::{
+    clock_at, envelope_of, export_block, Answer, FakeVerify, QUEUE, VERIFY_TIMEOUT,
+};
 use cl_chain::core::publish::Publisher;
 use cl_chain::core::{queue, ChainCore, CoreSender, Outcome};
 use cl_chain::engine::client::{NewPayload, NewPayloadFuture};
@@ -22,7 +23,10 @@ use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
 use consensus_types::common::AttestationData;
-use consensus_types::gloas::{self, Attestation, ExecutionPayloadBid, ExecutionPayloadEnvelope};
+use consensus_types::gloas::{
+    self, Attestation, BeaconState, ExecutionPayloadBid, ExecutionPayloadEnvelope,
+    SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
 use consensus_types::primitives::Root;
 use consensus_types::{EthSpec, Minimal};
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
@@ -32,7 +36,7 @@ use network_config::{ChainConfig, Genesis};
 use ssz::{BitVector, Decode, Encode, ProgressiveBitList};
 use state_transition::accessors::{get_block_root, get_block_root_at_slot};
 use state_transition::caches::CommitteeCache;
-use state_transition::{state_root, SignatureSet};
+use state_transition::{state_root, Preset, SignatureSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -54,7 +58,7 @@ use tree_hash::TreeHash;
 
 const CHILD_DATA: &str = "CL_CHAIN_KILL9_DATA";
 const CHILD_ITEMS: &str = "CL_CHAIN_KILL9_ITEMS";
-/// `<steps> <park|go> <any|advance>`: the [`Point`] of the child.
+/// `<steps> <park|go> <any|advance> <now|base>`: the [`Point`] of the child.
 const CHILD_POINT: &str = "CL_CHAIN_KILL9_POINT";
 /// The slot of the clock of the child.
 const CHILD_SLOT: &str = "CL_CHAIN_KILL9_SLOT";
@@ -62,26 +66,37 @@ const CHILD_SLOT: &str = "CL_CHAIN_KILL9_SLOT";
 const SAYS: &str = "KILL9 ";
 /// How long one child can run.
 const CHILD_LIMIT: Duration = Duration::from_secs(60);
+/// How long a child waits for a restart base that it must write. Below [`CHILD_LIMIT`], so the child
+/// says what it waited for.
+const BASE_LIMIT: Duration = Duration::from_secs(40);
 
 // ---------------------------------------------------------------------------------------------
 // The chain.
 
-/// An anchor at slot 0, and a chain on it with one block and one envelope in each slot.
-pub struct Chain {
+/// The name in the items dir of the slot of each block, one in a line.
+const SLOTS: &str = "slots";
+
+/// An anchor, and a chain on it with a block and its envelope in some slots.
+pub struct Chain<E: Preset = Minimal> {
     pub config: ChainConfig,
-    anchor: Block,
-    pub state: State,
-    pub blocks: Vec<(Block, Envelope)>,
+    anchor: SignedBeaconBlock<E>,
+    pub state: BeaconState<E>,
+    pub blocks: Vec<(SignedBeaconBlock<E>, SignedExecutionPayloadEnvelope<E>)>,
+}
+
+/// The config of the pinned export.
+pub fn pinned_config() -> ChainConfig {
+    pinned_export().unwrap().config
 }
 
 impl Chain {
+    /// The chain on the genesis of the pinned export, with a block in each slot up to `last_slot`.
     pub fn new(last_slot: u64) -> Self {
         let pinned = pinned_export().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let genesis = AnchorFiles::genesis(&pinned.export).unwrap();
         genesis.write(dir.path()).unwrap();
         let (mut state, mut anchor) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
-        let config = pinned.config;
         // The payload of the anchor is not the one the first block builds on, so nothing waits for it.
         let hash = el::hash(0xaa);
         assert_ne!(state.latest_block_hash, hash);
@@ -90,19 +105,43 @@ impl Chain {
         state.latest_execution_payload_bid.block_hash = hash;
         state.latest_block_header.body_root = body.tree_hash_root();
         anchor.message.state_root = state_root(&mut state).unwrap();
+        Self::on(
+            pinned.config,
+            anchor,
+            state,
+            &export_block(2),
+            1..=last_slot,
+            last_slot,
+        )
+    }
+}
 
+impl<E: Preset> Chain<E> {
+    /// The chain on `anchor`, whose post-state is `state`, with a copy of `template` in each one of
+    /// `slots`. Each block up to the slot `voted_to` has the votes of the slot before it. The first block
+    /// builds on the EMPTY node of the anchor, and each later one on the FULL node of its parent.
+    pub fn on(
+        config: ChainConfig,
+        anchor: SignedBeaconBlock<E>,
+        state: BeaconState<E>,
+        template: &SignedBeaconBlock<E>,
+        slots: impl IntoIterator<Item = u64>,
+        voted_to: u64,
+    ) -> Self {
         let mut blocks = Vec::new();
         let (mut parent, mut pre) = (anchor.clone(), state.clone());
-        for slot in 1..=last_slot {
-            let n = u8::try_from(slot).unwrap();
-            let child = if slot == 1 {
-                empty_child
+        for (n, slot) in (1..).zip(slots) {
+            let parent_hash = if n == 1 {
+                pre.latest_block_hash
             } else {
-                full_child_at
+                pre.latest_execution_payload_bid.block_hash
             };
-            let (mut block, _) = child(&config, &parent, &pre, slot, n);
-            let votes = votes(&advanced(&pre, slot, &config));
-            block.message.body.attestations.push(votes).unwrap();
+            let block = template.clone();
+            let mut block = child_of(&config, block, &parent, &pre, slot, n, parent_hash);
+            if slot <= voted_to {
+                let votes = votes(&advanced(&pre, slot, &config));
+                block.message.body.attestations.push(votes).unwrap();
+            }
             let (block, post) = sealed(&pre, block, &config);
             let envelope = envelope_of(&block, &post, &config);
             blocks.push((block.clone(), envelope));
@@ -116,22 +155,34 @@ impl Chain {
         }
     }
 
+    /// The slot of each block after the anchor.
+    pub fn slots(&self) -> Vec<u64> {
+        self.blocks.iter().map(|(b, _)| b.message.slot).collect()
+    }
+
     /// The root of the block at `slot`.
     pub fn root_at(&self, slot: u64) -> Root {
-        match usize::try_from(slot).unwrap() {
-            0 => root(&self.anchor),
-            slot => root(&self.blocks[slot - 1].0),
-        }
+        std::iter::once(&self.anchor)
+            .chain(self.blocks.iter().map(|(block, _)| block))
+            .find(|block| block.message.slot == slot)
+            .map(root)
+            .unwrap_or_else(|| panic!("no block at slot {slot}"))
     }
 
     /// Writes the items for a child up to `last_slot`: `<index>.ssz`, the block and then the envelope of
-    /// each slot.
+    /// each slot that has a block.
     pub fn write_items(&self, dir: &Path, last_slot: u64) {
-        let slots = usize::try_from(last_slot).unwrap();
-        for (n, (block, envelope)) in self.blocks[..slots].iter().enumerate() {
+        let mut slots = String::new();
+        for (n, (block, envelope)) in self.blocks.iter().enumerate() {
+            let slot = block.message.slot;
+            if slot > last_slot {
+                break;
+            }
+            slots += &format!("{slot}\n");
             fs::write(item(dir, 2 * n), block.as_ssz_bytes()).unwrap();
             fs::write(item(dir, 2 * n + 1), envelope.as_ssz_bytes()).unwrap();
         }
+        fs::write(dir.join(SLOTS), slots).unwrap();
     }
 
     /// A new datadir with the anchor in its file set. The first start writes the part in MDBX.
@@ -144,11 +195,20 @@ impl Chain {
         };
         let anchor = Checkpoint {
             root: root(&self.anchor).0,
-            epoch: 0,
+            epoch: E::epoch_at_slot(self.anchor.message.slot),
         };
         let mut set = FileSet::open(dir.path()).unwrap().0;
         set.install_anchor(anchor, &files).unwrap();
         dir
+    }
+
+    /// A start on a datadir of this chain, with its clock at the start of `wall_slot`.
+    pub fn setup(&self, wall_slot: u64) -> Setup {
+        Setup {
+            config: self.config.clone(),
+            slots: self.slots(),
+            wall_slot,
+        }
     }
 }
 
@@ -157,9 +217,9 @@ fn item(dir: &Path, index: usize) -> std::path::PathBuf {
 }
 
 /// The vote of each validator of the slot before `state.slot`, for the chain of `state`.
-fn votes(state: &State) -> Attestation<Minimal> {
+fn votes<E: Preset>(state: &BeaconState<E>) -> Attestation<E> {
     let slot = state.slot - 1;
-    let epoch = Minimal::epoch_at_slot(slot);
+    let epoch = E::epoch_at_slot(slot);
     let cache = CommitteeCache::new(state, epoch).unwrap();
     let mut committee_bits = BitVector::new();
     let mut voters = 0;
@@ -172,7 +232,7 @@ fn votes(state: &State) -> Attestation<Minimal> {
     for voter in 0..voters {
         aggregation_bits.set(voter, true).unwrap();
     }
-    let source = if epoch == Minimal::epoch_at_slot(state.slot) {
+    let source = if epoch == E::epoch_at_slot(state.slot) {
         &state.current_justified_checkpoint
     } else {
         &state.previous_justified_checkpoint
@@ -181,7 +241,8 @@ fn votes(state: &State) -> Attestation<Minimal> {
         aggregation_bits,
         data: AttestationData {
             slot,
-            index: 0,
+            // A vote in an empty slot is for the FULL node of the last block.
+            index: u64::from(state.latest_block_header.slot < slot),
             beacon_block_root: get_block_root_at_slot(state, slot).unwrap(),
             source: source.clone(),
             target: gloas::Checkpoint {
@@ -205,14 +266,22 @@ impl DepositVerifier for AllValid {
     }
 }
 
-impl NewPayload<Minimal> for AllValid {
+impl<E: EthSpec> NewPayload<E> for AllValid {
     fn new_payload<'a>(
         &'a self,
-        _: &'a ExecutionPayloadEnvelope<Minimal>,
-        _: &'a ExecutionPayloadBid<Minimal>,
+        _: &'a ExecutionPayloadEnvelope<E>,
+        _: &'a ExecutionPayloadBid<E>,
     ) -> NewPayloadFuture<'a> {
         Box::pin(async { ElVerdict::Valid })
     }
+}
+
+/// What a start works with, next to its datadir.
+pub struct Setup {
+    config: ChainConfig,
+    /// The slot of each block of the chain after the anchor.
+    slots: Vec<u64>,
+    wall_slot: u64,
 }
 
 /// What a start found on the disk.
@@ -224,26 +293,37 @@ pub struct Resumed {
     pub root: Root,
     /// The base was a finalized block, not the anchor.
     pub finalized_base: bool,
-    /// Fork choice came from a snapshot, not from the base.
-    pub from_snapshot: bool,
+    /// The epoch of the snapshot that fork choice came from. `None` if it came from the base.
+    pub snapshot_epoch: Option<u64>,
+    /// The slot of the newest block of that snapshot, or the slot of the base.
+    pub snapshot_slot: u64,
+    /// The slot of the last replayed block. `snapshot_slot` if there was none.
+    pub replayed_to_slot: u64,
+}
+
+impl Resumed {
+    /// The slots that the start replayed, with those that have no block.
+    pub fn span(&self) -> u64 {
+        self.replayed_to_slot - self.snapshot_slot
+    }
 }
 
 /// A running cl-chain.
-pub struct Node {
-    pub sender: CoreSender<Minimal>,
-    writer: JoinHandle<ChainCore<Minimal>>,
+pub struct Node<E: Preset = Minimal> {
+    pub sender: CoreSender<E>,
+    writer: JoinHandle<ChainCore<E>>,
 }
 
-impl Node {
+impl<E: Preset> Node<E> {
     /// Runs `core` on a thread of its own.
-    pub fn spawn(core: ChainCore<Minimal>, runtime: &Handle) -> std::io::Result<Self> {
+    pub fn spawn(core: ChainCore<E>, runtime: &Handle) -> std::io::Result<Self> {
         let (sender, queue) = queue(QUEUE);
         let writer = core.spawn(queue, FakeVerify::new(Answer::Valid), runtime.clone())?;
         Ok(Self { sender, writer })
     }
 
     /// Stops the thread. Once the core is dropped, nothing has the datadir open.
-    pub fn stop(self) -> ChainCore<Minimal> {
+    pub fn stop(self) -> ChainCore<E> {
         drop(self.sender);
         self.writer.join().unwrap()
     }
@@ -260,17 +340,22 @@ pub fn open_env(data: &Path) -> Arc<WriterEnv> {
 /// step of the file set, and `asked` each request for data. `found` gets what is on the disk before the
 /// core writes: its first head can already move the base. `arm` has the last word on the core.
 ///
-/// The clock stands at the start of `wall_slot`, for the restore too. So no result depends on the time
+/// The clock stands at the start of the wall slot of `setup`, for the restore too. So no result depends on the time
 /// that a start, a kill or the host takes.
-pub fn start(
+pub fn start<E: Preset>(
     data: &Path,
     runtime: &Runtime,
-    wall_slot: u64,
+    setup: Setup,
     hook: impl Fn(Step, &str) -> bool + Send + Sync + 'static,
     asked: impl Fn(Root, u64) + Send + 'static,
     found: impl FnOnce(&Resumed),
-    arm: impl FnOnce(ChainCore<Minimal>) -> ChainCore<Minimal>,
-) -> Result<(Resumed, Node), String> {
+    arm: impl FnOnce(ChainCore<E>) -> ChainCore<E>,
+) -> Result<(Resumed, Node<E>), String> {
+    let Setup {
+        config,
+        slots,
+        wall_slot,
+    } = setup;
     let _entered = runtime.enter();
     let env = open_env(data);
     let (files, loaded) = FileSet::open_crashing(data, hook).map_err(|e| e.to_string())?;
@@ -279,15 +364,15 @@ pub fn start(
         .as_ref()
         .expect("the parent installed an anchor");
     let finalized_base = base.kind == BaseKind::Finalized;
-    let genesis_time = State::from_ssz_bytes(&base.state).unwrap().genesis_time;
-    let config = pinned_export().unwrap().config;
+    let state = BeaconState::<E>::from_ssz_bytes(&base.state).unwrap();
+    let (genesis_time, base_slot) = (state.genesis_time, state.slot);
     let clock = clock_at((genesis_time * 1000 + wall_slot * config.slot_duration_ms()).into());
     let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
     let parts = Parts {
         config,
         genesis: Genesis {
             genesis_time,
-            genesis_validators_root: [0x42; 32],
+            genesis_validators_root: state.genesis_validators_root.0,
         },
         env,
         deposits: Arc::new(AllValid),
@@ -301,22 +386,26 @@ pub fn start(
     };
     let handle = runtime.handle().clone();
     let mut started = None;
-    let run = |core: ChainCore<Minimal>| -> std::io::Result<()> {
+    let run = |core: ChainCore<E>| -> std::io::Result<()> {
         let head = core.head();
         let full = is_payload_verified(core.fork_choice(), head.block_root);
-        let next = match usize::try_from(head.slot).unwrap() {
+        let next = match slots.partition_point(|slot| *slot <= head.slot) {
             0 => 0,
-            slot => 2 * slot - 1 + usize::from(full),
+            blocks => 2 * blocks - 1 + usize::from(full),
         };
+        let stats = core.restore_stats();
+        let snapshot_slot = stats.snapshot_slot.unwrap_or(base_slot);
         let resumed = Resumed {
             next,
             slot: head.slot,
             root: head.block_root,
             finalized_base,
-            from_snapshot: core.restore_stats().snapshot_epoch.is_some(),
+            snapshot_epoch: stats.snapshot_epoch,
+            snapshot_slot,
+            replayed_to_slot: stats.replayed_to_slot.unwrap_or(snapshot_slot),
         };
         found(&resumed);
-        let (publisher, _) = Publisher::new(ChainEvents::new(Minimal::slots_per_epoch()));
+        let (publisher, _) = Publisher::new(ChainEvents::new(E::slots_per_epoch()));
         let core = core
             .with_verify_timeout(VERIFY_TIMEOUT)
             .with_payload_gate(PermitAll)
@@ -352,26 +441,38 @@ fn wait_for_the_kill() -> ! {
 }
 
 /// The body of the test `child_entry`, which each test binary with [`run_killed`] must have. It runs
-/// only in a child. A normal run passes straight through.
-pub fn child() {
+/// only in a child, on the network of `config`. A normal run passes straight through.
+pub fn child<E: Preset>(config: ChainConfig) {
     let var = |name| std::env::var(name).ok();
     let (Some(data), Some(items), Some(point)) =
         (var(CHILD_DATA), var(CHILD_ITEMS), var(CHILD_POINT))
     else {
         return;
     };
-    let wall_slot = var(CHILD_SLOT).unwrap().parse().unwrap();
+    let slots = fs::read_to_string(Path::new(&items).join(SLOTS)).unwrap();
+    let slots: Vec<u64> = slots.lines().map(|slot| slot.parse().unwrap()).collect();
+    let wall_slot: u64 = var(CHILD_SLOT).unwrap().parse().unwrap();
+    let end = 2 * slots.partition_point(|slot| *slot <= wall_slot);
+    let setup = Setup {
+        config,
+        slots,
+        wall_slot,
+    };
     let point: Vec<_> = point.split(' ').collect();
-    let [steps, then, of] = point[..] else {
+    let [steps, then, of, at_the_end] = point[..] else {
         panic!("not a point: {point:?}");
     };
     let steps: usize = steps.parse().unwrap();
     let (parks, in_advance) = (then == "park", of == "advance");
     let seen = AtomicUsize::new(0);
+    let (swapped, base) = mpsc::channel();
     let hook = move |step: Step, name: &str| {
         // An open syncs the directory, before the child says what it found.
         if step == Step::DirSynced {
             return false;
+        }
+        if step == Step::Swapped {
+            let _ = swapped.send(());
         }
         // A child writes only the records and the base. An append to the log is only `Written`.
         let advance = name != "import.log" || step != Step::Written;
@@ -393,33 +494,37 @@ pub fn child() {
         } else {
             "anchor"
         };
-        let from = if resumed.from_snapshot {
-            "snapshot"
-        } else {
-            "base"
-        };
+        let epoch = resumed.snapshot_epoch;
+        let epoch = epoch.map_or_else(|| "none".to_owned(), |epoch| epoch.to_string());
         let (next, slot, root) = (resumed.next, resumed.slot, hex::encode(resumed.root));
-        say(&format!("RESUMED {next} {slot} {root} {base} {from}"));
+        let (from, to) = (resumed.snapshot_slot, resumed.replayed_to_slot);
+        say(&format!(
+            "RESUMED {next} {slot} {root} {base} {epoch} {from} {to}"
+        ));
     };
-    let (resumed, node) = start(
+    let (resumed, node) = start::<E>(
         Path::new(&data),
         &runtime,
-        wall_slot,
+        setup,
         hook,
         asked,
         found,
         |core| core,
     )
     .unwrap();
-    for index in resumed.next.. {
-        let Ok(ssz) = fs::read(item(Path::new(&items), index)) else {
-            break;
-        };
+    // `next` comes from the head, so it is wrong for a head that is not the last block on the disk.
+    assert_eq!(
+        resumed.slot, resumed.replayed_to_slot,
+        "the head is not the last block: {resumed:?}"
+    );
+    for index in resumed.next..end {
+        let ssz = fs::read(item(Path::new(&items), index)).unwrap();
         let reply = if index % 2 == 0 {
-            node.sender.import(Block::from_ssz_bytes(&ssz).unwrap())
+            let block = SignedBeaconBlock::from_ssz_bytes(&ssz).unwrap();
+            node.sender.import(block)
         } else {
-            node.sender
-                .envelope(Envelope::from_ssz_bytes(&ssz).unwrap())
+            let envelope = SignedExecutionPayloadEnvelope::from_ssz_bytes(&ssz).unwrap();
+            node.sender.envelope(envelope)
         };
         let outcome = runtime.block_on(reply.unwrap()).unwrap().outcome;
         let done = match outcome {
@@ -429,6 +534,10 @@ pub fn child() {
         };
         assert!(done, "item {index}: {outcome:?}");
         say(&format!("ACK {index}"));
+    }
+    if at_the_end == "base" && !resumed.finalized_base {
+        let swapped = base.recv_timeout(BASE_LIMIT);
+        swapped.expect("no finalized block became the restart base");
     }
     say("DONE");
     wait_for_the_kill();
@@ -444,6 +553,36 @@ pub struct Point {
     pub steps: u64,
     pub parks: bool,
     pub in_advance: bool,
+    /// The kill after the last item waits until a finalized block is the restart base.
+    pub awaits_base: bool,
+}
+
+impl Point {
+    /// After the last item.
+    pub const AT_THE_END: Self = Self {
+        steps: u64::MAX,
+        parks: false,
+        in_advance: false,
+        awaits_base: false,
+    };
+}
+
+/// SplitMix64, so that a seed gives the same points on each host.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, end: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % end
+    }
+}
+
+/// The seed of the points of a test: `CL_CHAIN_KILL9_SEED`, or `default`.
+pub fn seed(default: u64) -> u64 {
+    std::env::var("CL_CHAIN_KILL9_SEED").map_or(default, |seed| seed.parse().unwrap())
 }
 
 /// What a killed child said.
@@ -452,22 +591,29 @@ pub struct Run {
     pub resumed: Resumed,
     /// The items that the chain has for sure: those of the start, and each acknowledged one.
     pub has: usize,
+    /// It was killed at a step of the file set, not after its last item.
+    pub at_a_step: bool,
     /// The step of an advance of the restart base where it stopped and was killed.
     pub died_in_advance: Option<String>,
     /// Its requests for data.
     pub asked: Vec<String>,
 }
 
-/// Runs a child on `data` with its clock at `wall_slot`. Kills it at `point`, or after its last item.
+/// Runs a child on `data` with its clock at `wall_slot`. It imports the items of the slots up to that
+/// one. Kills it at `point`, or after its last item.
 pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Run {
     let then = if point.parks { "park" } else { "go" };
     let of = if point.in_advance { "advance" } else { "any" };
+    let at_the_end = if point.awaits_base { "base" } else { "now" };
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
         .env(CHILD_DATA, data)
         .env(CHILD_ITEMS, items)
         .env(CHILD_SLOT, wall_slot.to_string())
-        .env(CHILD_POINT, format!("{} {then} {of}", point.steps))
+        .env(
+            CHILD_POINT,
+            format!("{} {then} {of} {at_the_end}", point.steps),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -508,7 +654,7 @@ pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Ru
     let resumed = said.iter().find_map(|line| line.strip_prefix("RESUMED "));
     let resumed = resumed.unwrap_or_else(|| panic!("{point:?}: no start: {said:?}"));
     let fields: Vec<_> = resumed.split(' ').collect();
-    let [next, slot, head, base, from] = fields[..] else {
+    let [next, slot, head, base, epoch, from, to] = fields[..] else {
         panic!("{resumed}");
     };
     let resumed = Resumed {
@@ -516,7 +662,9 @@ pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Ru
         slot: slot.parse().unwrap(),
         root: Root::from_slice(&hex::decode(head).unwrap()),
         finalized_base: base == "finalized",
-        from_snapshot: from == "snapshot",
+        snapshot_epoch: (epoch != "none").then(|| epoch.parse().unwrap()),
+        snapshot_slot: from.parse().unwrap(),
+        replayed_to_slot: to.parse().unwrap(),
     };
     let acked = said.iter().filter_map(|line| line.strip_prefix("ACK "));
     let acked = acked.map(|index| index.parse::<usize>().unwrap() + 1).max();
@@ -526,6 +674,7 @@ pub fn run_killed(data: &Path, items: &Path, wall_slot: u64, point: Point) -> Ru
     Run {
         has: acked.unwrap_or(resumed.next),
         resumed,
+        at_a_step: said.iter().any(|line| line.starts_with("STEP")),
         died_in_advance: step.filter(|_| point.parks).map(str::to_owned),
         asked: said
             .into_iter()

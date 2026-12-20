@@ -169,6 +169,7 @@ fn the_budget_table_is_checked_at_startup() {
     }
     for bad in [
         "aggregate_mib = 0",
+        "fc_snapshots_kept = 0",
         "floor_percent = 101",
         "canonical_headroom_percent = 101",
         "aggregate_mib = 9223372036854775807",
