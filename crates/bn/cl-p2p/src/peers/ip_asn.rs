@@ -70,7 +70,7 @@ const V6_BYTES: usize = MAX_V6_RANGES * (size_of::<u128>() + AS_BYTES);
 
 /// The most bytes of a table, a row of the table at
 /// [`MAX_COLUMN_BYTES`](crate::rpc::by_root::MAX_COLUMN_BYTES). The limits of the prefixes are
-/// rounded down from the largest ones that keep the sum there at 1,000 MiB.
+/// rounded down from the largest ones that keep the sum there at 1,088 MiB.
 pub const TABLE_BYTES: usize = V4_BYTES + V6_BYTES;
 
 /// The most bytes that [`AsnTable::load`] holds, the largest of its three steps:
