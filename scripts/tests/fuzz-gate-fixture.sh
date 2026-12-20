@@ -16,8 +16,9 @@ fake_git() {
 # fake_fuzz_tools <bin dir>: writes a fake `cargo` and `rustc` there (put it first on PATH).
 #   - cargo logs each call to $CALLS (an offline call once more, as "offline: <args>"), then
 #     acts like cargo / cargo-fuzz: `fuzz run` prints libFuzzer's output for the outcome
-#     FAKE_<target> picks (ok, crash, oom, timeout, cut, noop or shrink; default ok) and writes
-#     a unit to the work corpus; FAKE_METADATA_RC and FAKE_CARGO_FUZZ change `metadata` and
+#     FAKE_<target> picks (ok, crash, oom, timeout, cut, noop, shrink, slow or lost; default ok)
+#     and writes a unit to the work corpus; `slow` ends clean but leaves an artifact, and `lost`
+#     leaves no file of the run; FAKE_METADATA_RC and FAKE_CARGO_FUZZ change `metadata` and
 #     `fuzz --version`;
 #   - rustc prints a version, and FAKE_RUSTC_COMMIT (default the pinned commit) as its commit.
 # The heredocs stay at column 0: their bodies are the scripts.
@@ -56,7 +57,13 @@ if [[ $outcome == shrink ]]; then final_ft=5000; fi
 echo "INFO: Seed: 1"
 echo "#2	INITED cov: 3000 ft: $seed_ft corp: 1/4b exec/s: 0 rss: 30Mb"
 case $outcome in
-  ok|noop|shrink)
+  lost)
+    rm -rf "$(dirname "$corpus")"
+    exit 0 ;;
+  ok|noop|shrink|slow)
+    if [[ $outcome == slow ]]; then
+      mkdir -p artifacts/"$target" && printf 'boom' > artifacts/"$target"/slow-unit-abc
+    fi
     echo "#4242	DONE   cov: 3100 ft: $final_ft corp: 3/12b lim: 4096 exec/s: 42 rss: 99Mb"
     echo "Done 4242 runs in $((secs + 1)) second(s)"
     printf 'stat::number_of_executed_units: 4242\nstat::average_exec_per_sec:     42\n'
@@ -65,15 +72,20 @@ case $outcome in
   crash)
     echo "thread '<unnamed>' panicked at src/lib.rs:1:1:"
     echo "==1== ERROR: libFuzzer: deadly signal"
+    echo "    #0 0x1 in fake_frame src/lib.rs:1:1"
+    echo "SUMMARY: libFuzzer: deadly signal"
     printf 'stat::number_of_executed_units: 17\nstat::peak_rss_mb:              50\n'
     mkdir -p artifacts/"$target" && printf 'boom' > artifacts/"$target"/crash-abc
     echo "artifact_prefix='artifacts/$target/'; Test unit written to artifacts/$target/crash-abc"
+    echo "Base64: Ym9vbQ=="
     exit 77 ;;
   oom)
     echo "==1== ERROR: libFuzzer: out-of-memory (malloc(200000000))"
+    echo "Base64: Ym9vbQ=="
     exit 71 ;;
   timeout)
     echo "==1== ERROR: libFuzzer: timeout after 10 seconds"
+    echo "Base64: Ym9vbQ=="
     exit 70 ;;
   cut)
     echo "#100	pulse  cov: 10 ft: 10 corp: 1/4b exec/s: 0 rss: 30Mb"

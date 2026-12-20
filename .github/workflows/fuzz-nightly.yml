@@ -2,6 +2,12 @@
 # requests gate, and the store gate each fuzz for an hour per target. Also runnable by hand via workflow_dispatch. A push to fuzz-gate/**
 # runs the same jobs: workflow_dispatch reads this file from the default branch,
 # and a push reads it from the pushed branch.
+#
+# The input of a failed run stays off the public log. The run script says the
+# target, the commit, the executions, the number of crash files and the
+# libFuzzer seed, and the job is red. Run the target again on a private host. The
+# steps that print or upload run only after a clean run, and they name the gate
+# file and its log (scripts/tests/test_fuzz_run_output.py).
 name: fuzz nightly
 
 on:
@@ -49,14 +55,14 @@ jobs:
       - name: The gate file passes the checker
         run: bash fuzz/check-gate1.sh fuzz/artifacts/gate1.json
       - name: Gate file and log
-        if: always()
         run: cat fuzz/artifacts/gate1.json fuzz/artifacts/gate1.log
-      - name: Keep the gate file, its log and any crash inputs
-        if: always()
+      - name: Keep the gate file and its log
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-gate1-${{ github.sha }}
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/gate1.json
+            fuzz/artifacts/gate1.log
           if-no-files-found: error
           retention-days: 30
 
@@ -86,14 +92,14 @@ jobs:
       - name: The gate file passes the checker
         run: bash fuzz/check-gate2a.sh fuzz/artifacts/gate2a.json
       - name: Gate file and log
-        if: always()
         run: cat fuzz/artifacts/gate2a.json fuzz/artifacts/gate2a.log
-      - name: Keep the gate file, its log and any crash inputs
-        if: always()
+      - name: Keep the gate file and its log
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-gate2a-${{ github.sha }}
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/gate2a.json
+            fuzz/artifacts/gate2a.log
           if-no-files-found: error
           retention-days: 30
 
@@ -124,14 +130,14 @@ jobs:
       - name: The gate file passes the checker
         run: bash fuzz/check-prefilter-gate.sh fuzz/artifacts/prefilter-gate.json
       - name: Gate file and log
-        if: always()
         run: cat fuzz/artifacts/prefilter-gate.json fuzz/artifacts/prefilter-gate.log
-      - name: Keep the gate file, its log and any crash inputs
-        if: always()
+      - name: Keep the gate file and its log
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-prefilter-${{ github.sha }}
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/prefilter-gate.json
+            fuzz/artifacts/prefilter-gate.log
           if-no-files-found: error
           retention-days: 30
 
@@ -162,14 +168,14 @@ jobs:
       - name: The gate file passes the checker
         run: bash fuzz/check-requests-gate.sh fuzz/artifacts/requests-gate.json
       - name: Gate file and log
-        if: always()
         run: cat fuzz/artifacts/requests-gate.json fuzz/artifacts/requests-gate.log
-      - name: Keep the gate file, its log and any crash inputs
-        if: always()
+      - name: Keep the gate file and its log
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-requests-${{ github.sha }}
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/requests-gate.json
+            fuzz/artifacts/requests-gate.log
           if-no-files-found: error
           retention-days: 30
 
@@ -199,13 +205,13 @@ jobs:
       - name: The gate file passes the checker
         run: bash fuzz/check-store-gate.sh fuzz/artifacts/store-gate.json
       - name: Gate file and log
-        if: always()
         run: cat fuzz/artifacts/store-gate.json fuzz/artifacts/store-gate.log
-      - name: Keep the gate file, its log and any crash inputs
-        if: always()
+      - name: Keep the gate file and its log
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-store-${{ github.sha }}
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/store-gate.json
+            fuzz/artifacts/store-gate.log
           if-no-files-found: error
           retention-days: 30

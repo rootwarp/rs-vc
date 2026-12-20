@@ -11,7 +11,7 @@
 #
 # The gate holds when the file is of this gate and lists exactly its targets (m2a: status_v2,
 # metadata_v3, ping_goodbye, blocks_by_range_resp), each run to completion for >= 3600 s with
-# executions, exit 0 and 0 crashes, 0 OOMs and 0 timeouts, from a clean tree, and:
+# executions, exit 0, no artifact and 0 crashes, 0 OOMs and 0 timeouts, from a clean tree, and:
 #   - its decoder key equals this tree's: `git rev-parse HEAD:<path>` of every keyed path and the
 #     sha256 of Cargo.lock and fuzz/Cargo.lock (fuzz/m2a-common.sh lists them). A keyed path with
 #     uncommitted changes fails too, and so does one git is told not to look at (assume-unchanged
@@ -323,6 +323,8 @@ for t in targets if isinstance(targets, list) else []:
     for field in ("crashes", "ooms", "timeouts", "exit_code"):
         if t.get(field) != 0:
             errors.append(f"{name}: {field} {t.get(field)!r}, want 0")
+    if t.get("artifacts") != []:
+        errors.append(f"{name}: artifacts {t.get('artifacts')!r}, want none")
     if name in want["corpus_sha256"] and t.get("corpus_sha256") != want["corpus_sha256"][name]:
         errors.append(f"{name}: corpus_sha256 {t.get('corpus_sha256')!r} is not fuzz/corpus/{name} ({want['corpus_sha256'][name]})")
     seed_ft, final_ft = t.get("seed_ft"), t.get("final_ft")

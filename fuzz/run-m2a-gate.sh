@@ -34,11 +34,17 @@
 # 2a: fuzz/artifacts/gate2a.json) records the gate
 # ("m2a-fuzz", "gate1-fuzz" or "gate2a-fuzz") and the commit (head), and per target: seconds
 # (libFuzzer's "Done ... in N second(s)"), execs (stat::number_of_executed_units), crashes, ooms, timeouts,
-# whether the run completed, the exit code, the crash inputs, the sha256 of the seed corpus and
+# whether the run completed (to the end, with exit 0 and no file in fuzz/artifacts/<target>/; a run
+# that left no files of its own did not), the exit code, the crash inputs, the sha256 of the seed corpus and
 # the largest input the run kept; plus the decoder key (fuzz/check-m2a-gate.sh --print-key), the
 # toolchain (channel, rustc commit), cargo-fuzz and the limits. The log (default: the gate file
-# with .log) keeps libFuzzer's seed-corpus and final stats lines and any error report; each
-# run's full output is in run.log beside the target's work corpus.
+# with .log) keeps libFuzzer's seed-corpus and final stats lines of a target that ran to the end.
+#
+# The input of a failed run stays off the log and off stdout. For such a target both say only the
+# commit, the executions, the number of crash files and the libFuzzer seed: run it again on a
+# private host. The full output is in run.log beside the target's work corpus, and the crash files
+# are in fuzz/artifacts/<target>/. A workflow must not print or upload them
+# (scripts/tests/test_fuzz_run_output.py).
 #
 # Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store] [--seconds N] [--out FILE] [--log FILE]
 #                             [--sequential] [--allow-dirty]
@@ -173,7 +179,8 @@ if ((parallel)); then
   done
   for pid in "${pids[@]}"; do wait "$pid" || true; done
 else
-  for target in "${GATE_TARGETS[@]}"; do run_one "$target"; done
+  # A shell of its own, as above: a target that stops early does not stop the report.
+  for target in "${GATE_TARGETS[@]}"; do run_one "$target" & wait $! || true; done
 fi
 
 mkdir -p "$(dirname "$out")" "$(dirname "$log")"
@@ -188,27 +195,40 @@ work, fuzz_dir, out, log_path = sys.argv[1:5]
 env = os.environ
 
 def files(d):
-    return sorted(f for f in os.listdir(d) if os.path.isfile(os.path.join(d, f)))
+    names = os.listdir(d) if os.path.isdir(d) else []
+    return sorted(f for f in names if os.path.isfile(os.path.join(d, f)))
+
+# A run that was killed, or had no disk space, can leave a file out or empty.
+def read(d, name):
+    try:
+        with open(os.path.join(d, name), errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+def number(text):
+    return int(text) if text.strip().isdigit() else None
 
 def stat(text, name):
     m = re.findall(rf"^stat::{name}:\s*(\d+)", text, re.M)
     return int(m[-1]) if m else None
 
 floors = json.loads(env["FLOORS"])
-targets, log = [], []
+targets, log, report = [], [], []
 for name in env["TARGETS"].split():
     d = os.path.join(work, name)
-    with open(os.path.join(d, "run.log"), errors="replace") as f:
-        text = f.read()
-    rc = int(open(os.path.join(d, "exit")).read())
-    start = int(open(os.path.join(d, "start")).read())
-    end = int(open(os.path.join(d, "end")).read())
+    text = read(d, "run.log")
+    rc, start, end = (number(read(d, f)) for f in ("exit", "start", "end"))
+    whole = None not in (rc, start, end)
     done = re.findall(r"^Done (\d+) runs in (\d+) second", text, re.M)
     oom = "ERROR: libFuzzer: out-of-memory" in text
     timed_out = "ERROR: libFuzzer: timeout" in text
     crashed = not oom and not timed_out and (
-        rc != 0 or re.search(r"ERROR: (libFuzzer: deadly signal|AddressSanitizer|LeakSanitizer)|panicked at", text) is not None)
-    completed = bool(done) and rc == 0 and not (oom or timed_out or crashed)
+        rc not in (0, None) or re.search(r"ERROR: (libFuzzer: deadly signal|AddressSanitizer|LeakSanitizer)|panicked at", text) is not None)
+    art_dir = os.path.join(fuzz_dir, "artifacts", name)
+    since = os.stat(os.path.join(d, "start")).st_mtime_ns if start is not None else 0
+    artifacts = [a for a in files(art_dir) if os.stat(os.path.join(art_dir, a)).st_mtime_ns >= since]
+    completed = whole and bool(done) and rc == 0 and not (oom or timed_out or crashed or artifacts)
     inited = re.findall(r"^#\d+\s+INITED\s+cov: (\d+) ft: (\d+)", text, re.M)
     final = re.findall(r"^#\d+\s+DONE\s+cov: (\d+) ft: (\d+)", text, re.M)
     seed_ft = int(inited[-1][1]) if inited else 0
@@ -218,18 +238,14 @@ for name in env["TARGETS"].split():
     if execs is None:
         pulses = re.findall(r"^#(\d+)\s", text, re.M)
         execs = int(pulses[-1]) if pulses else 0
-    art_dir = os.path.join(fuzz_dir, "artifacts", name)
-    artifacts = sorted(
-        a for a in (os.listdir(art_dir) if os.path.isdir(art_dir) else [])
-        if os.path.getmtime(os.path.join(art_dir, a)) >= start - 1)
-    seed_sha = open(os.path.join(d, "seed_sha256")).read().strip()
+    seed_sha = read(d, "seed_sha256").strip()
     seed_files = len(files(os.path.join(fuzz_dir, "corpus", name)))
     found_dir = os.path.join(d, "corpus")
     found = len(files(found_dir))
     largest = max((os.path.getsize(os.path.join(found_dir, f)) for f in files(found_dir)), default=0)
     targets.append({
         "target": name,
-        "seconds": int(done[-1][1]) if done else end - start,
+        "seconds": int(done[-1][1]) if done else end - start if whole else 0,
         "execs": execs,
         "crashes": int(crashed),
         "ooms": int(oom),
@@ -249,14 +265,22 @@ for name in env["TARGETS"].split():
         "largest_found_input": largest,
     })
     keep = [l for l in text.splitlines()
-            if l.startswith(("stat::", "Done ", "INFO: seed corpus")) or re.match(r"#\d+\s+(INITED|DONE)\s", l) or "ERROR: " in l or "SUMMARY:" in l
-            or "panicked at" in l or "Test unit written to" in l]
-    status = ("clean" if exercised else f"not exercised (seed ft {seed_ft} < floor {floors[name]} or final ft {final_ft} < seed ft)") if completed \
-        else ("OOM" if oom else "timeout" if timed_out else "crash" if crashed else "incomplete")
-    log.append(f"== {name}: {status}, exit {rc}, {targets[-1]['seconds']} s\n" + "\n".join(keep) + "\n")
-    if not (completed and exercised):
-        log.append(f"-- last lines of {d}/run.log --\n" + "\n".join(text.splitlines()[-40:]) + "\n")
+            if l.startswith(("stat::", "Done ", "INFO: seed corpus")) or re.match(r"#\d+\s+(INITED|DONE)\s", l)]
+    if completed:
+        status = "clean" if exercised else (
+            f"NOT CLEAN: not exercised (seed ft {seed_ft} < floor {floors[name]} or final ft {final_ft} < seed ft)")
+        log.append(f"== {name}: {status}, {targets[-1]['seconds']} s\n" + "\n".join(keep) + "\n")
+        report.append(f"{name:22} {targets[-1]['seconds']:>6} s {execs:>12} execs  largest kept input {largest} B"
+                      f"  ft {seed_ft}->{final_ft}{'' if exercised else '  NOT CLEAN'}")
+    else:
+        # Nothing of the input, of the error or of the stack: see the header.
+        seed = re.findall(r"^INFO: Seed: (\d+)", text, re.M)
+        report.append(f"{name}: NOT CLEAN at {env['HEAD_SHA']}: {execs} execs, {len(artifacts)} crash files, "
+                      f"libFuzzer seed {seed[0] if seed else 'unknown'}. Run it again on a private host.")
+        log.append(f"== {report[-1]}\n")
 
+# First, so a disk that is full does not hide it.
+print("\n".join(report), flush=True)
 gate = {
     "gate": env["GATE_ID"],
     "format": 1,
@@ -275,10 +299,6 @@ with open(out, "w") as f:
     f.write("\n")
 with open(log_path, "w") as f:
     f.write("\n".join(log))
-for t in targets:
-    print(f"{t['target']:22} {t['seconds']:>6} s {t['execs']:>12} execs  crashes {t['crashes']} "
-          f"ooms {t['ooms']} timeouts {t['timeouts']}  largest kept input {t['largest_found_input']} B"
-          f"  ft {t['seed_ft']}->{t['final_ft']}{'' if t['completed'] and t['exercised'] else '  NOT CLEAN'}")
 print(f"wrote {out} and {log_path}")
 sys.exit(0 if all(t["completed"] and t["exercised"] for t in targets) else 1)
 PY

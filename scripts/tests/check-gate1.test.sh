@@ -114,7 +114,7 @@ gate = {
     "overrides": {},
     "targets": [
         {"target": t, "seconds": 3601, "execs": 1000, "crashes": 0, "ooms": 0, "timeouts": 0,
-         "completed": True, "exercised": True, "exit_code": 0,
+         "completed": True, "exercised": True, "exit_code": 0, "artifacts": [],
          "seed_ft": want["min_seed_ft"][t], "final_ft": want["min_seed_ft"][t] + 1,
          "corpus_sha256": want["corpus_sha256"][t]}
         for t in targets

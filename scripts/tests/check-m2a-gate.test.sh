@@ -115,7 +115,7 @@ gate = {
     "overrides": {},
     "targets": [
         {"target": t, "seconds": 3601, "execs": 1000, "crashes": 0, "ooms": 0, "timeouts": 0,
-         "completed": True, "exercised": True, "exit_code": 0,
+         "completed": True, "exercised": True, "exit_code": 0, "artifacts": [],
          "seed_ft": want["min_seed_ft"][t], "final_ft": want["min_seed_ft"][t] + 1,
          "corpus_sha256": want["corpus_sha256"][t]}
         for t in targets
@@ -146,6 +146,10 @@ check fail "a run that did not complete" "completed" bash "$checker" \
   "$(gate "$tmp/incomplete.json" 'gate["targets"][1]["completed"] = False')"
 check fail "a non-zero exit" "exit_code" bash "$checker" \
   "$(gate "$tmp/exit.json" 'gate["targets"][1]["exit_code"] = 1')"
+check fail "an artifact" "artifacts" bash "$checker" \
+  "$(gate "$tmp/artifact.json" 'gate["targets"][1]["artifacts"] = ["slow-unit-abc"]')"
+check fail "a file that does not name the artifacts" "artifacts" bash "$checker" \
+  "$(gate "$tmp/no-artifacts.json" 'del gate["targets"][1]["artifacts"]')"
 check fail "no executions" "execs" bash "$checker" \
   "$(gate "$tmp/noexec.json" 'gate["targets"][1]["execs"] = 0')"
 check fail "three targets" "want exactly" bash "$checker" \

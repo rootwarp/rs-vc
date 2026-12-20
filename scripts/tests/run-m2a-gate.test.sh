@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for fuzz/run-m2a-gate.sh and fuzz/build-m2a.sh. Run: bash scripts/tests/run-m2a-gate.test.sh
 # Offline: a fake `cargo` and `rustc` (first on PATH) stand in for cargo-fuzz and the compiler and
-# print libFuzzer's output (FAKE_<target> picks ok, crash, oom, timeout, cut or noop), in a
+# print libFuzzer's output (FAKE_<target> picks the outcome), in a
 # throwaway git repo holding the keyed paths and a copy of the scripts. Every run starts from an
 # empty environment (env -i), so nothing the caller has set leaks in. Needs git and python3.
 # Works on bash 3.2.
@@ -164,7 +164,31 @@ fail_case "features that shrank during the run fail the gate" FAKE_blocks_by_ran
 rc=0 out=$(gate_run FAKE_status_v2=crash -- "$runner" --sequential --seconds 3 --out "$tmp/seq.json" 2>&1) || rc=$?
 ((rc == 1)) && [[ $(field "$tmp/seq.json" "len(gate['targets'])") == 4 ]] \
   && ok "--sequential runs every target, even after a crash" || bad "--sequential (exit $rc)" "$out"
-grep -q 'deadly signal' "$tmp/seq.log" && ok "the crash report is in the log" || bad "crash in log" "$(cat "$tmp/seq.log")"
+want="status_v2: NOT CLEAN at $(g rev-parse HEAD): 17 execs, 1 crash files, libFuzzer seed 1. Run it again on a private host."
+grep -qxF "== $want" "$tmp/seq.log" && grep -qxF "$want" <<<"$out" \
+  && ok "a crash: the log and stdout have the report" || bad "crash report" "$out
+$(cat "$tmp/seq.log")"
+# Nothing of the run's own output, of any kind of failure, and the line of each other target.
+for mode in "" --sequential; do
+for outcome in crash oom timeout cut slow lost; do
+  rm -rf "$fx/fuzz/artifacts/status_v2"
+  rc=0 out=$(gate_run "FAKE_status_v2=$outcome" -- "$runner" $mode --seconds 3 --out "$tmp/private.json" 2>&1) || rc=$?
+  if ((rc == 1)) && grep -q "^== status_v2: NOT CLEAN at" "$tmp/private.log" && grep -q "^status_v2: NOT CLEAN at" <<<"$out" \
+    && [[ $(grep -c ' 4242 execs  largest kept input' <<<"$out") == 3 ]] \
+    && [[ $(field "$tmp/private.json" "[t['target'] for t in gate['targets'] if not t['completed']]") == "['status_v2']" ]] \
+    && ! grep -qE 'Base64|Ym9v|ERROR|SUMMARY|panicked|fake_frame|-abc|Test unit' "$tmp/private.log" - <<<"$out"; then
+    ok "the input of a run that ends with $outcome stays off the log and stdout $mode"
+  else
+    bad "output of $outcome $mode (exit $rc)" "$out
+$(cat "$tmp/private.log")"
+  fi
+done
+done
+# An artifact from before the run is not one of the run.
+rm -rf "$fx/fuzz/artifacts/status_v2"
+mkdir -p "$fx/fuzz/artifacts/status_v2" && touch -t 202001010000 "$fx/fuzz/artifacts/status_v2/crash-old"
+rc=0 out=$(gate_run -- "$runner" --seconds 3 --out "$tmp/old.json" 2>&1) || rc=$?
+((rc == 0)) && ok "an older artifact leaves the run clean" || bad "older artifact (exit $rc)" "$out"
 
 # --- an environment that would change the build or the run ---
 # refused <description> <script> <VAR=value...>: exit 2 naming the variable, and nothing built.
