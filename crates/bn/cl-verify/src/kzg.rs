@@ -350,6 +350,7 @@ pub(crate) mod tests {
     use crate::proto::verify::{
         recover_cells_response, RecoverCellsRequest, RecoverCellsRequestBody,
     };
+    use crypto_kzg::{Blob, BYTES_PER_BLOB};
     use std::sync::OnceLock;
 
     /// crypto-kzg's vendored consensus-specs v1.7.0-beta.4 mainnet setup.
@@ -713,6 +714,31 @@ pub(crate) mod tests {
         let got = recover(&[half(1), half(2)], &Rows::new(|_| {})).unwrap();
         let first: Vec<u8> = got.iter().map(|row| row.cells[0][0]).collect();
         assert_eq!(first, [1, 2]);
+    }
+
+    /// Records the time to recover 21 blobs from 64 cells each. The time is not a pass condition.
+    #[test]
+    fn recover_21_blobs_timing() {
+        let setup = backend();
+        let mut blob_bytes = vec![0u8; BYTES_PER_BLOB];
+        blob_bytes[31] = 1;
+        let blob = Blob::from_bytes(&blob_bytes).unwrap();
+        let (cells, _) = setup.setup.compute_cells_and_kzg_proofs(&blob).unwrap();
+        let row = RecoverCellsRow {
+            cell_indices: (0..64).collect(),
+            cells: (0..64).map(|i| cells[i].to_bytes().to_vec()).collect(),
+        };
+        let rows = vec![row; 21];
+        let started = std::time::Instant::now();
+        let got = recover(&rows, setup).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("recover 21 blobs from 64 cells: {elapsed:?} (ARCH §11.5: 1.6-2.2 s on 2 cores)");
+        assert_eq!(got.len(), 21, "recovery must return one row for each blob");
+        assert_eq!(
+            got[0].cells.len(),
+            NUMBER_OF_COLUMNS as usize,
+            "each recovered row must hold every cell"
+        );
     }
 
     #[test]

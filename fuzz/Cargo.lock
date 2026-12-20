@@ -1088,6 +1088,7 @@ dependencies = [
  "prometheus-client",
  "prost",
  "rand 0.8.6",
+ "rayon",
  "svc-runtime",
  "thiserror 2.0.21",
  "tokio",

@@ -57,8 +57,10 @@ custody_groups = 4                      # this default, the least; see below for
 uid = 994                               # UID of ethswarm-engine
 ```
 
-With `custody_groups = 128` the node keeps and serves each column, but it gets each one from its peers. It does
-not yet make the missing columns from half of them, or send them on (#1543).
+With `custody_groups = 128` the node keeps and serves each column. When a block holds at least
+64 verified columns, the node reconstructs the missing columns under `[chain.reconstruct]`
+(pending cap, in-flight cap, recover lane, memory estimate). It does not yet send the
+reconstructed columns on (#1543).
 
 cl-store reads the two envs in `data_dir`. This is one table of `/etc/ethswarm/cl-store.toml`, and not the
 complete file. `crates/bn/cl-store/src/service.rs` has the other tables.

@@ -54,6 +54,7 @@ use super::custody::NodeCustody;
 use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
 use crate::da::fetch::{until_payload_due, ColumnFetch, Fetcher, GossipWait, Inputs, Window};
+use crate::da::reconstruct::{Reconstruct, ReconstructBounds};
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
 use crate::persist::durable::PayloadStatus;
@@ -92,6 +93,8 @@ pub(super) struct Source {
     pub gossip_wait: GossipWait,
     /// The first slot whose columns peers must serve.
     pub window: Window,
+    /// CPU, memory and queue bounds of reconstruction.
+    pub reconstruct: ReconstructBounds,
 }
 
 /// The open column store and the fetch that fills it.
@@ -128,7 +131,14 @@ impl Columns {
         };
         let (peers, kzg) = (Arc::new(source.peers), Arc::new(source.kzg));
         let store = Arc::clone(&writer);
-        let fetcher = Fetcher::<E, _, _>::new(peers, kzg, store, inputs, source.gossip_wait);
+        let recoverer: Arc<dyn crate::da::reconstruct::CellRecoverer> = kzg.clone();
+        let reconstruct = Arc::new(Reconstruct::<E>::new(
+            source.reconstruct,
+            recoverer,
+            Arc::clone(&store),
+        ));
+        let fetcher = Fetcher::<E, _, _>::new(peers, kzg, store, inputs, source.gossip_wait)
+            .with_reconstruct(reconstruct);
         Ok(Self {
             fetch: fetcher.with_window(source.window).spawn(),
             custody,
