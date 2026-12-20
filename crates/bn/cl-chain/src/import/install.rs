@@ -261,6 +261,32 @@ impl<E: Preset> Installer<E> {
         progress: Progress,
         start: impl FnOnce(ChainCore<E>) -> std::io::Result<()>,
     ) -> Result<(Self, RestoreStats), StoreError> {
+        Self::resume_with(parts, files, loaded, progress, |core| core, start)
+    }
+
+    /// [`Self::resume`] whose restore ticks to `clock` and not to the system clock.
+    #[cfg(feature = "test-hooks")]
+    pub fn resume_at(
+        parts: Parts,
+        files: FileSet,
+        loaded: Loaded,
+        progress: Progress,
+        clock: UnixClock,
+        start: impl FnOnce(ChainCore<E>) -> std::io::Result<()>,
+    ) -> Result<(Self, RestoreStats), StoreError> {
+        let at = |core: ChainCore<E>| core.with_clock(clock);
+        Self::resume_with(parts, files, loaded, progress, at, start)
+    }
+
+    /// [`Self::resume`] with `before` applied to the core before its restore.
+    fn resume_with(
+        parts: Parts,
+        files: FileSet,
+        loaded: Loaded,
+        progress: Progress,
+        before: impl FnOnce(ChainCore<E>) -> ChainCore<E>,
+        start: impl FnOnce(ChainCore<E>) -> std::io::Result<()>,
+    ) -> Result<(Self, RestoreStats), StoreError> {
         let failed = |why: String| StoreError::Restore(why);
         let base = loaded.base.ok_or_else(|| failed("no anchor".into()))?;
         let schedule = *parts.config.fork_schedule();
@@ -285,6 +311,7 @@ impl<E: Preset> Installer<E> {
             .with_deposit_verifier(Arc::clone(&parts.deposits))
             .with_restore_progress(progress);
         let store = ImportStore::new(Arc::clone(&parts.env), files, schedule)?;
+        let core = before(core);
         let core = arm_core(core, store, &parts.env, Arc::clone(&parts.disk_budget))?;
         let core = with_payload(core, base.envelope.as_deref());
         let (head, stats) = (core.head(), core.restore_stats());

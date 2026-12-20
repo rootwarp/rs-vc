@@ -9,9 +9,10 @@ use consensus_types::gloas::{BeaconBlock, BeaconState, Checkpoint, SignedBeaconB
 use consensus_types::primitives::{Gwei, Hash32, Root, Slot, ValidatorIndex};
 use consensus_types::Minimal;
 use fork_choice::fcr::{
-    get_fast_confirmation_store, get_latest_confirmed, get_safe_execution_block_hash,
-    on_fast_confirmation, update_fast_confirmation_variables, BalanceSources, ExecutionStatus,
-    FastConfirmationStore,
+    block_should_be_finalized, get_fast_confirmation_store, get_latest_confirmed,
+    get_restart_resilient_confirmed_root, get_safe_execution_block_hash, on_fast_confirmation,
+    update_fast_confirmation_variables, BalanceSources, ExecutionStatus, FastConfirmation,
+    FastConfirmationStore, FcrState,
 };
 use fork_choice::testing::{
     mark_payload_verified, remove_checkpoint_state, set_finalized_checkpoint,
@@ -180,6 +181,25 @@ impl Node {
             &status(self.optimistic),
         )?;
         Ok(self.fcr.confirmed_root())
+    }
+
+    /// The update of `rule` at the start of `slot`, and then its state and its confirmed block.
+    fn on_slot(
+        &mut self,
+        rule: &mut FastConfirmation,
+        slot: Slot,
+        is_synced: bool,
+    ) -> Result<(FcrState, Option<Root>), Error> {
+        self.tick(slot);
+        rule.on_slot(
+            &self.store,
+            &mut TransitionCaches::default(),
+            &mut BalanceSources::default(),
+            &Provider,
+            &status(self.optimistic),
+            is_synced,
+        )?;
+        Ok((rule.state(), rule.confirmed_root(&self.store)))
     }
 
     /// `get_latest_confirmed` in the current slot.
@@ -492,4 +512,169 @@ fn a_previous_head_that_a_prune_dropped_is_not_an_error() {
     assert!(node.store.block(fork).is_none());
     assert_eq!(node.confirm(16), Ok(root_at(&chain, 10)));
     assert_eq!(node.fcr.previous_slot_head(), fork);
+}
+
+const REBUILDING: (FcrState, Option<Root>) = (FcrState::Rebuilding, None);
+
+/// The store of a node that starts again in epoch 2, with a block in each slot from 8 to 17. Nothing is
+/// finalized after the anchor, so a new rule stays at the anchor. If the chain is not safe, less than a
+/// third of the validators vote for its head, and the others for the anchor.
+fn restarted(is_safe: bool) -> (Node, Vec<(Slot, Root)>) {
+    let mut node = Node::new();
+    let chain = node.chain(8..=17);
+    node.vote(17, root_at(&chain, 17), false);
+    if !is_safe {
+        node.vote_of(20..VALIDATORS, 17, node.anchor.tree_hash_root(), false);
+    }
+    (node, chain)
+}
+
+/// The confirmed block of before the restart comes back in the first update, and it is not given to a
+/// caller. The update of the next slot checks its chain, also in the middle of an epoch. If the chain is
+/// not safe any more, the rule goes back to the finalized block.
+#[test]
+fn a_restored_block_is_confirmed_only_after_the_check_of_its_chain() {
+    for is_safe in [true, false] {
+        let (mut node, chain) = restarted(is_safe);
+        let (before, finalized) = (root_at(&chain, 12), node.anchor.tree_hash_root());
+        let mut rule = FastConfirmation::new(&node.store, Some(before));
+        assert_eq!(rule.state(), FcrState::Rebuilding);
+        assert_eq!(rule.confirmed_root(&node.store), None);
+
+        assert_eq!(node.on_slot(&mut rule, 18, true), Ok(REBUILDING));
+        assert_eq!(rule.fcr_store().confirmed_root(), before);
+        let want = if is_safe { before } else { finalized };
+        let ready = (FcrState::Ready, Some(want));
+        assert_eq!(node.on_slot(&mut rule, 19, true), Ok(ready), "{is_safe}");
+        assert_eq!(node.on_slot(&mut rule, 20, true), Ok(ready), "{is_safe}");
+    }
+}
+
+/// The check is owed also in epoch 0, which has no epoch before it.
+#[test]
+fn a_restored_block_of_epoch_0_is_checked_too() {
+    let mut node = Node::new();
+    let chain = node.chain(1..=4);
+    let finalized = node.anchor.tree_hash_root();
+    node.vote(4, root_at(&chain, 4), false);
+    node.vote_of(20..VALIDATORS, 4, finalized, false);
+    let before = root_at(&chain, 3);
+    let mut rule = FastConfirmation::new(&node.store, Some(before));
+    assert_eq!(node.on_slot(&mut rule, 5, true), Ok(REBUILDING));
+    assert_eq!(rule.fcr_store().confirmed_root(), before);
+    let ready = (FcrState::Ready, Some(finalized));
+    assert_eq!(node.on_slot(&mut rule, 6, true), Ok(ready));
+}
+
+/// With no block to restore, the first update gives the confirmed block: here the finalized one. A
+/// stored root that the store does not have is no error, and it does not stop the rebuild.
+#[test]
+fn the_first_update_is_enough_without_a_block_to_restore() {
+    let (node, _) = restarted(true);
+    let ready = (FcrState::Ready, Some(node.anchor.tree_hash_root()));
+    for before in [None, Some(Root::repeat_byte(0x77))] {
+        let mut node = node.clone();
+        let mut rule = FastConfirmation::new(&node.store, before);
+        assert_eq!(node.on_slot(&mut rule, 18, true), Ok(ready), "{before:?}");
+    }
+}
+
+/// An update of a node that is not synced, or one with an error, does not end the rebuild and does not
+/// lose the stored root.
+#[test]
+fn only_a_full_update_of_a_synced_node_ends_the_rebuild() {
+    let (mut node, chain) = restarted(true);
+    let before = root_at(&chain, 12);
+    let mut rule = FastConfirmation::new(&node.store, Some(before));
+    for slot in [18, 19] {
+        assert_eq!(node.on_slot(&mut rule, slot, false), Ok(REBUILDING));
+        let confirmed = rule.fcr_store().confirmed_root();
+        assert_eq!(confirmed, node.anchor.tree_hash_root(), "{slot}");
+    }
+    let store = node.store.clone();
+    remove_checkpoint_state(&mut node.store, store.justified_checkpoint());
+    assert!(node.on_slot(&mut rule, 20, true).is_err());
+    assert_eq!(rule.state(), FcrState::Rebuilding);
+    assert_eq!(rule.confirmed_root(&node.store), None);
+    node.store = store;
+    assert_eq!(node.on_slot(&mut rule, 21, true), Ok(REBUILDING));
+    let ready = (FcrState::Ready, Some(before));
+    assert_eq!(node.on_slot(&mut rule, 22, true), Ok(ready));
+}
+
+/// The first checkpoint at or after a block is final two epochs later: for the first slot of an epoch
+/// that is the checkpoint of the same epoch.
+#[test]
+fn a_block_should_be_finalized_two_epochs_after_its_checkpoint() {
+    let (node, chain) = restarted(true);
+    for (block, slot, want) in [
+        (16, 31, false),
+        (16, 32, true),
+        (17, 39, false),
+        (17, 40, true),
+    ] {
+        let mut node = node.clone();
+        node.tick(slot);
+        let got = block_should_be_finalized(&node.store, root_at(&chain, block));
+        assert_eq!(got, Ok(want), "block {block} at {slot}");
+    }
+}
+
+/// The stored root comes back only if it is later than the confirmed block, canonical, and too new to
+/// be finalized.
+#[test]
+fn the_root_of_before_the_restart_comes_back_only_if_the_spec_lets_it() {
+    let mut node = Node::new();
+    let anchor = node.anchor.clone();
+    let (_, fork) = node.extend(&anchor, 7, Hash32::repeat_byte(0xee));
+    let chain = node.chain(8..=17);
+    node.vote(17, root_at(&chain, 17), false);
+    node.tick(18);
+    let (at_10, at_12) = (root_at(&chain, 10), root_at(&chain, 12));
+    let finalized = anchor.tree_hash_root();
+    let resilient = |node: &Node, fcr: &FastConfirmationStore, before| {
+        get_restart_resilient_confirmed_root(&node.store, fcr, before)
+    };
+    let new = node.fcr.clone();
+    assert_eq!(resilient(&node, &new, at_12), Ok(at_12));
+    assert_eq!(resilient(&node, &new, fork), Ok(finalized), "not canonical");
+    let unknown = Root::repeat_byte(0x77);
+    assert_eq!(resilient(&node, &new, unknown), Ok(finalized));
+
+    let mut later = node.clone();
+    let mut rule = FastConfirmation::new(&later.store, Some(at_12));
+    assert_eq!(later.on_slot(&mut rule, 18, true), Ok(REBUILDING));
+    assert_eq!(resilient(&later, rule.fcr_store(), at_10), Ok(at_12));
+
+    for (slot, want) in [(31, at_12), (32, finalized)] {
+        node.tick(slot);
+        assert_eq!(resilient(&node, &new, at_12), Ok(want), "{slot}");
+    }
+}
+
+/// Finality can pass the confirmed block before the next update. The caller then gets the finalized
+/// block, never one before it. A confirmed block after the finalized one stays. It is the safe block only
+/// for a head on its chain, and for no head during the rebuild.
+#[test]
+fn the_confirmed_block_is_never_before_the_finalized_one() {
+    let (mut node, chain) = restarted(true);
+    let before = root_at(&chain, 12);
+    let mut rule = FastConfirmation::new(&node.store, Some(before));
+    let (parent, head) = (root_at(&chain, 11), root_at(&chain, 17));
+    node.on_slot(&mut rule, 18, true).unwrap();
+    assert_eq!(rule.safe_root(&node.store, head), None);
+    node.on_slot(&mut rule, 19, true).unwrap();
+    assert_eq!(rule.confirmed_root(&node.store), Some(before));
+    let block = node.store.block(parent).unwrap().clone();
+    let (_, sibling) = node.extend(&block, 19, Hash32::repeat_byte(0xee));
+    let safe = |head| rule.safe_root(&node.store, head);
+    assert_eq!([head, before].map(safe), [Some(before); 2]);
+    assert_eq!([sibling, parent].map(safe), [None; 2]);
+    for (epoch, finalized, want) in [(1, 8, 12), (2, 16, 16)] {
+        let mut node = node.clone();
+        node.finalize(epoch, root_at(&chain, finalized), 24);
+        assert_eq!(rule.fcr_store().confirmed_root(), before);
+        let got = rule.confirmed_root(&node.store);
+        assert_eq!(got, Some(root_at(&chain, want)), "finalized {finalized}");
+    }
 }

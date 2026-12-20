@@ -6,9 +6,9 @@
 //! - **Finalized** (`gloas/fork-choice.md` L120, L125-126): the finalized block's bid
 //!   `parent_block_hash`, whatever the status of its own payload.
 //! - **Safe** (`gloas/fork-choice.md` L121, `gloas/fast-confirmation.md` L38-41): the safe
-//!   block's bid `parent_block_hash`. The fast confirmation rule is not wired yet (#1517), so the
-//!   safe block is the justified checkpoint's block. That is a stand-in: fast confirmation needs
-//!   a confirmed root in [`ForkchoiceView`].
+//!   block's bid `parent_block_hash`. The safe block is the confirmed block of the fast
+//!   confirmation rule. Until the rule is rebuilt after a start, and while that block is not
+//!   on the chain of the head, it is the justified checkpoint's block ([`ForkchoiceView::confirmed_root`]).
 //! - **Unknown blocks.** A head, safe or finalized block the view has no bid for gives no
 //!   arguments ([`MissingBid`]). The zero hash means that no payload is finalized yet
 //!   (`bellatrix/fork-choice.md` L84-87). Only a known block gives it: the genesis block, whose
@@ -65,8 +65,12 @@ pub trait ForkchoiceView {
     fn bid_of(&self, root: &Root) -> Option<Bid>;
     /// `store.finalized_checkpoint.root`.
     fn finalized_root(&self) -> Root;
-    /// `store.justified_checkpoint.root`: the safe block until fast confirmation is wired.
+    /// `store.justified_checkpoint.root`: the safe block while there is no confirmed one.
     fn justified_root(&self) -> Root;
+    /// The confirmed block of the fast confirmation rule, if it is on the chain of [`Self::head`], as
+    /// the EL refuses a safe block that is not ([`fork_choice::fcr::FastConfirmation::safe_root`]).
+    /// `None` also until the rule is rebuilt after a start.
+    fn confirmed_root(&self) -> Option<Root>;
 }
 
 /// One `forkchoiceUpdatedV4` call's arguments, without its `seq`.
@@ -157,9 +161,12 @@ pub fn forkchoice_args(
             .map(|bid| bid.parent_block_hash)
             .ok_or(missing(root))
     };
+    let safe = view
+        .confirmed_root()
+        .unwrap_or_else(|| view.justified_root());
     Ok(ForkchoiceArgs {
         head_block_hash,
-        safe_block_hash: parent_hash(view.justified_root(), MissingBid::Safe)?,
+        safe_block_hash: parent_hash(safe, MissingBid::Safe)?,
         finalized_block_hash: parent_hash(view.finalized_root(), MissingBid::Finalized)?,
         custody_columns,
     })

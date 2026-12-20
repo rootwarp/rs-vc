@@ -30,8 +30,10 @@ pub struct FastConfirmationStore {
     /// The last epoch whose reconfirmation is done: `is_confirmed_chain_safe` was true for
     /// `confirmed_root`, or the rule went back to the finalized block. The spec does not have this
     /// field, because its check at the start of an epoch always has a result. Here the check is still
-    /// owed while this is before the current epoch, and `confirmed_root` does not advance.
-    pub(crate) reconfirmed_epoch: Epoch,
+    /// owed while this is before the current epoch, and `confirmed_root` does not advance. `None` after a
+    /// restart put a stored root into `confirmed_root`: no epoch of this run has the check, also not
+    /// epoch 0.
+    pub(crate) reconfirmed_epoch: Option<Epoch>,
 }
 
 impl FastConfirmationStore {
@@ -79,7 +81,7 @@ pub fn get_fast_confirmation_store<E: Preset>(store: &Store<E>) -> FastConfirmat
         previous_epoch_greatest_unrealized_checkpoint: finalized.clone(),
         previous_slot_head: finalized.root,
         current_slot_head: finalized.root,
-        reconfirmed_epoch: get_current_store_epoch(store),
+        reconfirmed_epoch: Some(get_current_store_epoch(store)),
     }
 }
 

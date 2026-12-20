@@ -506,6 +506,7 @@ use crate::import::store::{EpochSnap, FcSnap, ImportStore, StoreError};
 use crate::persist::budget::{
     Branch as DiskBranch, Budget as DiskAccount, EnvelopeWindow, FloorWatcher,
 };
+use crate::persist::confirmed_root;
 use crate::persist::envelopes;
 use crate::persist::fc_restore::{self, RestoreStats};
 use crate::persist::fc_snapshot;
@@ -524,6 +525,7 @@ use consensus_types::signing::{
     SignatureSet, SignerRef, BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_PROPOSER,
 };
 use ethswarm_proto::verify::{BlsSet, KeyNamespace, Signer, VerifyOrigin};
+use fork_choice::fcr::FastConfirmation;
 use fork_choice::{
     get_ancestor, get_checkpoint_block, get_current_slot, get_current_store_epoch,
     get_forkchoice_store, get_head, insert_verified_payload, invalidate_after_latest_valid_hash,
@@ -1339,6 +1341,9 @@ pub struct ChainCore<E: Preset> {
     store: Store<E>,
     /// The finalized checkpoint of the store at the last prune of `statuses`.
     finalized: Checkpoint,
+    /// The fast confirmation rule on `store`. Nothing updates it in a slot yet (#1588), so it stays
+    /// [`FcrState::Rebuilding`](fork_choice::fcr::FcrState) and the safe block is the justified one.
+    confirmation: FastConfirmation,
     /// The EL did not find the finalized payload VALID before `statuses` dropped it.
     finalized_optimistic: bool,
     /// The slot of the block of [`Self::from_anchor`]. After a restart on a finalized block, the slot
@@ -1457,6 +1462,7 @@ impl<E: Preset> ChainCore<E> {
             statuses,
             head,
             finalized: store.finalized_checkpoint().clone(),
+            confirmation: FastConfirmation::new(&store, None),
             finalized_optimistic: true,
             anchor_slot: head.slot,
             anchor: Anchor::new(head.block_root),
@@ -1580,7 +1586,31 @@ impl<E: Preset> ChainCore<E> {
     /// # Errors
     ///
     /// The disk could not be read, a tick or a replay failed, or there is no durable anchor.
-    pub(crate) fn restore_fork_choice(&mut self) -> Result<(), crate::import::store::StoreError> {
+    pub(crate) fn restore_fork_choice(&mut self) -> Result<(), StoreError> {
+        self.restore_store()?;
+        let before_restart = self.stored_confirmed_root()?;
+        self.confirmation = FastConfirmation::new(&self.store, before_restart);
+        Ok(())
+    }
+
+    /// The confirmed root on the disk, if there is one. A row that is not a root counts as none: the
+    /// start does not need it, and the next write replaces it.
+    fn stored_confirmed_root(&mut self) -> Result<Option<Root>, StoreError> {
+        let Some((env, _, _)) = self.imports.as_mut().and_then(ImportStore::disk_mut) else {
+            return Ok(None);
+        };
+        let txn = env.begin_ro_txn().map_err(StoreError::ConfirmedRoot)?;
+        match confirmed_root::read(&txn) {
+            Err(error @ store_schema::Error::Corrupt { .. }) => {
+                tracing::warn!(%error, "the stored confirmed root is not used");
+                Ok(None)
+            }
+            read => read.map_err(StoreError::ConfirmedRoot),
+        }
+    }
+
+    /// The store of [`Self::restore_fork_choice`], and what the core keeps of it.
+    fn restore_store(&mut self) -> Result<(), crate::import::store::StoreError> {
         let now = u64::try_from((self.clock)()).unwrap_or(u64::MAX);
         let progress = self.restore_progress.take();
         let progress = progress.unwrap_or_else(|| Arc::new(|| ()));
@@ -1795,6 +1825,18 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_fork_choice(mut self, edit: impl FnOnce(&mut Store<E>)) -> Self {
         edit(&mut self.store);
+        self
+    }
+
+    /// The same core after `update` of its fast confirmation, on its fork choice store. A test seam that
+    /// stands for the update of a slot.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn with_confirmation(
+        mut self,
+        update: impl FnOnce(&Store<E>, &mut FastConfirmation),
+    ) -> Self {
+        update(&self.store, &mut self.confirmation);
         self
     }
 
@@ -4103,6 +4145,9 @@ impl<E: Preset> ChainCore<E> {
         let view = View {
             store: &self.store,
             head: (self.head.block_root, self.head.payload_status),
+            confirmed: self
+                .confirmation
+                .safe_root(&self.store, self.head.block_root),
         };
         match forkchoice_args(&view, self.custody) {
             Ok(args) if self.sent != Some(args) => {
@@ -4562,6 +4607,7 @@ fn bid_of<E: Preset>(store: &Store<E>, root: &Root) -> Option<Bid> {
 struct View<'a, E: Preset> {
     store: &'a Store<E>,
     head: (Root, PayloadStatus),
+    confirmed: Option<Root>,
 }
 
 impl<E: Preset> ForkchoiceView for View<'_, E> {
@@ -4579,6 +4625,10 @@ impl<E: Preset> ForkchoiceView for View<'_, E> {
 
     fn justified_root(&self) -> Root {
         self.store.justified_checkpoint().root
+    }
+
+    fn confirmed_root(&self) -> Option<Root> {
+        self.confirmed
     }
 }
 

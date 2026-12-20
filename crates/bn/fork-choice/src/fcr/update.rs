@@ -251,7 +251,7 @@ pub(crate) fn latest_confirmed<E: Preset, P: StateProvider<E> + ?Sized>(
             let (head, confirmed) = (get_node_for_root(head), get_node_for_root(confirmed_root));
             E::epoch_at_slot(block.slot) + 1 >= current_epoch
                 && is_ancestor(store, head, confirmed)?
-                && (!(is_epoch_start || fcr_store.reconfirmed_epoch < current_epoch)
+                && (!(is_epoch_start || fcr_store.reconfirmed_epoch < Some(current_epoch))
                     || confirmed_chain_safe(
                         sums,
                         fcr_store,
@@ -318,7 +318,7 @@ pub fn on_fast_confirmation<E: Preset, P: StateProvider<E> + ?Sized>(
         provider,
         execution_status,
     )?;
-    fcr_store.reconfirmed_epoch = get_current_store_epoch(store);
+    fcr_store.reconfirmed_epoch = Some(get_current_store_epoch(store));
     Ok(())
 }
 

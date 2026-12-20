@@ -32,6 +32,7 @@ struct View {
     bids: HashMap<Root, Bid>,
     finalized: Root,
     justified: Root,
+    confirmed: Option<Root>,
 }
 
 impl ForkchoiceView for View {
@@ -49,6 +50,10 @@ impl ForkchoiceView for View {
 
     fn justified_root(&self) -> Root {
         self.justified
+    }
+
+    fn confirmed_root(&self) -> Option<Root> {
+        self.confirmed
     }
 }
 
@@ -68,6 +73,7 @@ fn gloas(status: PayloadStatus) -> View {
         ]),
         finalized: root(FINALIZED),
         justified: root(JUSTIFIED),
+        confirmed: None,
     }
 }
 
@@ -125,7 +131,7 @@ fn finalized_bid_parent_hash() {
     assert_eq!(args(&genesis).finalized_block_hash, Hash32::ZERO);
 }
 
-/// Without fast confirmation the safe block is the justified one, and its hash is that block's
+/// Without a confirmed block the safe block is the justified one, and its hash is that block's
 /// bid `parent_block_hash` (`gloas/fast-confirmation.md` L38-41). At a justified block that is also
 /// the finalized one, safe and finalized agree.
 #[test]
@@ -141,6 +147,26 @@ fn safe_is_justified_bid_parent_hash() {
     let same = args(&same);
     assert_eq!(same.safe_block_hash, same.finalized_block_hash);
     assert_eq!(same.safe_block_hash, hash(0xf0));
+}
+
+/// With a confirmed block, that one is the safe block, not the justified one, and its hash is one payload
+/// behind too. A confirmed block without a bid gives no arguments: the justified block does not
+/// replace it.
+#[test]
+fn safe_is_the_confirmed_block_if_there_is_one() {
+    const CONFIRMED: u8 = 0x2c;
+    let mut view = gloas(PayloadStatus::Full);
+    view.confirmed = Some(root(CONFIRMED));
+    let missing = MissingBid::Safe(root(CONFIRMED));
+    assert_eq!(forkchoice_args(&view, CUSTODY), Err(missing));
+    let bid = Bid {
+        block_hash: hash(0xc1),
+        parent_block_hash: hash(0xc0),
+    };
+    view.bids.insert(root(CONFIRMED), bid);
+    assert_eq!(args(&view).safe_block_hash, hash(0xc0));
+    view.confirmed = None;
+    assert_eq!(args(&view).safe_block_hash, hash(0xa0));
 }
 
 /// A Fulu head is FULL and its view gives its payload `block_hash` as both bid fields: the head,
@@ -163,6 +189,7 @@ fn fulu_head_uses_payload_hash() {
         ]),
         finalized: root(FINALIZED),
         justified: root(JUSTIFIED),
+        confirmed: None,
     };
     let args = args(&view);
     assert_eq!(args.head_block_hash, hash(0x41));

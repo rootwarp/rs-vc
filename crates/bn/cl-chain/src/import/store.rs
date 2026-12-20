@@ -543,7 +543,9 @@ impl ImportStore {
     }
 
     /// Stores `root`, the latest confirmed block of the fast confirmation rule
-    /// ([`confirmed_root`]). It is durable once this returns.
+    /// ([`confirmed_root`]). It is durable once this returns. Store only what
+    /// [`fork_choice::fcr::FastConfirmation::confirmed_root`] gives: while that is `None`, the row still
+    /// has the root of before the restart.
     ///
     /// # Errors
     ///

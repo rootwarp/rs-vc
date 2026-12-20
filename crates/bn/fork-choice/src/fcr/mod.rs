@@ -11,6 +11,7 @@
 //!   justified.
 //! - [`update`]: [`on_fast_confirmation`], which moves [`FastConfirmationStore::confirmed_root`] one
 //!   time for each slot, and [`get_safe_execution_block_hash`].
+//! - [`restart`]: [`FastConfirmation`], the rule of a node that can restart.
 //!
 //! The private module `sums` has the sums over the votes and over the committees for one call of the
 //! rule. A public helper of [`support`], [`safety`] and [`ffg`] for one block uses the sums of the spec,
@@ -24,6 +25,7 @@
 //! `gloas/fast-confirmation.md`.
 
 pub mod ffg;
+pub mod restart;
 pub mod safety;
 pub mod store;
 pub(crate) mod sums;
@@ -33,6 +35,9 @@ pub mod update;
 pub use ffg::{
     compute_honest_ffg_support_for_current_target, get_current_target_score,
     will_current_target_be_justified, will_no_conflicting_checkpoint_be_justified, CurrentTarget,
+};
+pub use restart::{
+    block_should_be_finalized, get_restart_resilient_confirmed_root, FastConfirmation, FcrState,
 };
 pub use safety::{
     compute_empty_slot_support_discount, compute_safety_threshold, get_support_discount,
