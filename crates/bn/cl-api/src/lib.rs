@@ -9,7 +9,8 @@
 //! - [`network`]: what `node/{identity,peers,peer_count}` report: cl-p2p's node identity and peer
 //!   list, checked against the contract, with one call for many requests.
 //! - [`routes`]: `node/{health,syncing,version,identity,peers,peer_count}`, `config/{spec,fork_schedule,deposit_contract}`,
-//!   `beacon/{genesis,headers,blocks/{block_id}/root,v2 blocks,states}`, and
+//!   `beacon/{genesis,headers,blocks/{block_id}/root,v2 blocks,states}`,
+//!   `validator/{prepare_beacon_proposer,beacon_committee_subscriptions}`, and
 //!   `debug/beacon/states/{state_id}` as SSZ. Every other debug route stays off.
 //! - [`limits`]: global and per-client request concurrency (429) and the state/validator cost
 //!   budgets. A refused request never returns a partial body.

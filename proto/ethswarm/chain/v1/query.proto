@@ -182,6 +182,15 @@ message GetHotCommitteesResponse {
   ethswarm.common.v1.ReadStamp stamp = 4;
 }
 
+// Validator indices of this node, from the proposer preparation and the committee
+// subscriptions of the Beacon API. Each index stays. cl-chain takes the balances from the
+// latest finalized state and can raise the custody group count.
+message NoteNodeValidatorsRequest {
+  repeated uint64 indices = 1;
+}
+
+message NoteNodeValidatorsResponse {}
+
 service QueryService {
   rpc GetForkChoice(GetForkChoiceRequest) returns (GetForkChoiceResponse);
   // Hot (unfinalized / head) reads served by the single writer; exact, never one write behind.
@@ -193,4 +202,5 @@ service QueryService {
   // Deadline bound to slot timing; never queued behind other queries.
   rpc Produce(ProduceRequest) returns (ProduceResponse);
   rpc Submit(SubmitRequest) returns (SubmitResponse);
+  rpc NoteNodeValidators(NoteNodeValidatorsRequest) returns (NoteNodeValidatorsResponse);
 }

@@ -11,7 +11,8 @@
 //! CHAIN_REORG, BLOCK and FINALIZED_CHECKPOINT events to it. Node mode connects them
 //! ([`core::publish`]).
 //!
-//! [`query`] serves the head state's summary, and `GetChainStatus`, from what the core publishes.
+//! [`query`] serves the head state's summary, the validator indices of the node, and
+//! `GetChainStatus`, from what the core publishes.
 //!
 //! [`reqresp`] serves the custody columns of the column store to cl-p2p (`ReqRespService`
 //! `DataColumnsByRange` and `DataColumnsByRoot`), for peers' `DataColumnSidecarsByRange` and
@@ -277,6 +278,7 @@ ipc::stub_service!(ChainStub => QueryService {
         get_hot_committees(pb::GetHotCommitteesRequest) -> pb::GetHotCommitteesResponse,
         get_duties(pb::GetDutiesRequest) -> pb::GetDutiesResponse,
         produce(pb::ProduceRequest) -> pb::ProduceResponse,
+        note_node_validators(pb::NoteNodeValidatorsRequest) -> pb::NoteNodeValidatorsResponse,
     ],
     unary_envelopes: [
         submit(pb::SubmitRequest) -> pb::SubmitResponse => |r| r.items.iter().collect(),

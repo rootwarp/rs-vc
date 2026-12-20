@@ -102,11 +102,12 @@
 //!   again. A later copy is IGNORE, so it comes from cl-sync.
 //! - `BootstrapStream`, `ImportBatch`, `GetChainStatus`, `Subscribe`, `Validate`,
 //!   `WatchSubscriptions`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`, `PayloadEnvelopesByRange`,
-//!   `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot` and the head of `GetStateSummary`
-//!   do their work. The other methods check the contract and answer `UNIMPLEMENTED`.
+//!   `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot`, the head of `GetStateSummary`
+//!   and `NoteNodeValidators` do their work. The other methods check the contract and answer `UNIMPLEMENTED`.
 
 mod columns;
 mod custody;
+pub(crate) mod validators;
 
 pub use columns::COLUMNS_DIR;
 
@@ -401,6 +402,7 @@ pub async fn serve<E: Preset>(
     let mut tasks = JoinSet::new();
     tasks.spawn(columns::follow::<E>(views.clone(), head, finalized));
     tasks.spawn(free_pages.run(slot));
+    let validators = Arc::new(validators::NodeValidators::new());
     let pruner = Pruner {
         writer: Arc::clone(&columns.writer),
         env: Arc::clone(&env),
@@ -460,6 +462,15 @@ pub async fn serve<E: Preset>(
     }
 
     let (stop, stopped) = watch::channel(false);
+    tasks.spawn(validators::follow::<E>(
+        Arc::clone(&env),
+        Arc::clone(&columns.custody),
+        Arc::clone(&validators),
+        settings.custody_groups,
+        data_dir.clone(),
+        views.clone(),
+        stopped.clone(),
+    ));
     let dispatch = Dispatch::new(core.clone(), Arc::new(judge), schedule)
         .with_parent_fetch(parents.clone())
         .with_columns(kzg, columns.fetch.clone());
@@ -506,7 +517,7 @@ pub async fn serve<E: Preset>(
     let services = ChainStub::new(link.clone())
         .serving(req_resp)
         .serving_events(events)
-        .serving_queries(QueryServer::new(link, views))
+        .serving_queries(QueryServer::new(link, views).with_validators(validators))
         .services_of_node(imports, gossip);
 
     let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(pending()));

@@ -2,6 +2,7 @@
 //! (unchanged in Gloas).
 //!
 //! - [`get_custody_groups`]: the custody groups of a node id for a custody group count.
+//! - [`get_validators_custody_requirement`]: the custody groups of a node that has validators.
 //! - [`compute_columns_for_custody_group`]: the columns of one custody group.
 //! - [`compute_subnet_for_data_column_sidecar`]: the `data_column_sidecar_{subnet_id}` subnet of
 //!   a column.
@@ -33,8 +34,28 @@ pub const NUMBER_OF_CUSTODY_GROUPS: u64 = 128;
 /// `CUSTODY_REQUIREMENT` (`fulu/das-core.md` "Custody setting"): the fewest custody groups an
 /// honest node custodies and serves.
 pub const CUSTODY_REQUIREMENT: u64 = 4;
+/// `VALIDATOR_CUSTODY_REQUIREMENT` (`fulu/validator.md` "Custody setting"): the fewest custody
+/// groups of a node that has validators.
+pub const VALIDATOR_CUSTODY_REQUIREMENT: u64 = 8;
+/// `BALANCE_PER_ADDITIONAL_CUSTODY_GROUP` (`fulu/validator.md` "Custody setting"): 32 ETH.
+pub const BALANCE_PER_ADDITIONAL_CUSTODY_GROUP: u64 = 32_000_000_000;
 /// `DATA_COLUMN_SIDECAR_SUBNET_COUNT` (`fulu` config).
 pub const DATA_COLUMN_SIDECAR_SUBNET_COUNT: u64 = 128;
+
+/// `get_validators_custody_requirement` (`fulu/validator.md`).
+///
+/// `effective_balances` holds the finalized effective balance of each attached validator that
+/// is in the state. Call this only when the node has at least one validator. An index that is
+/// not in the state adds no balance. The result is at least [`VALIDATOR_CUSTODY_REQUIREMENT`]
+/// and at most [`NUMBER_OF_CUSTODY_GROUPS`].
+#[must_use]
+pub fn get_validators_custody_requirement(
+    effective_balances: impl IntoIterator<Item = u64>,
+) -> u64 {
+    let total = effective_balances.into_iter().fold(0u64, u64::saturating_add);
+    let count = total / BALANCE_PER_ADDITIONAL_CUSTODY_GROUP;
+    count.clamp(VALIDATOR_CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS)
+}
 
 /// `ATTESTATION_SUBNET_COUNT` (`phase0/p2p-interface.md` "Configuration", the same on every
 /// network).
@@ -253,6 +274,46 @@ mod tests {
         assert_eq!(compute_columns_for_custody_group(0), Ok(vec![0]));
         assert_eq!(compute_columns_for_custody_group(127), Ok(vec![127]));
         assert_eq!(compute_columns_for_custody_group(128), Err(DasError::CustodyGroup(128)));
+    }
+
+    /// Spec values of `get_validators_custody_requirement` (`fulu/validator.md`).
+    /// Each 32 ETH of effective balance is one group. The result is at least 8 and at most 128.
+    #[test]
+    fn validators_custody_requirement_matches_the_spec() {
+        const ETH: u64 = 1_000_000_000;
+        let cases = [
+            // No balance in the finalized state still needs the validator minimum.
+            (&[][..], 8),
+            (&[0][..], 8),
+            (&[32 * ETH][..], 8),
+            (&[256 * ETH][..], 8),
+            (&[288 * ETH][..], 9),
+            (
+                &[
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                    32 * ETH,
+                ][..],
+                9,
+            ),
+            (&[4096 * ETH][..], 128),
+            (&[4128 * ETH][..], 128),
+        ];
+        for (balances, want) in cases {
+            assert_eq!(
+                get_validators_custody_requirement(balances.iter().copied()),
+                want,
+                "{balances:?}"
+            );
+        }
+        assert_eq!(VALIDATOR_CUSTODY_REQUIREMENT, 8);
+        assert_eq!(BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, 32 * ETH);
     }
 
     #[test]

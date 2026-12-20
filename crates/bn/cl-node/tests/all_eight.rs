@@ -159,7 +159,11 @@ fn write_config(execution_client: &str) {
             &["GetChainStatus"],
             &["cl-sync", "cl-api"],
         ),
-        methods("chain.v1.QueryService", &["GetStateSummary"], &["cl-api"]),
+        methods(
+            "chain.v1.QueryService",
+            &["GetStateSummary", "NoteNodeValidators"],
+            &["cl-api"],
+        ),
     ];
     config(
         "chain",

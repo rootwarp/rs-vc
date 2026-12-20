@@ -52,7 +52,9 @@
 //!   (`ipc::uds::PeerCheckedConnector`). The channel connects lazily, so cl-api starts, and
 //!   answers 503 from `node/health`, while cl-chain is still down. cl-chain's ACL must give
 //!   cl-api [`CHAIN_METHODS`]: `ImportService/GetChainStatus` (the poller),
-//!   `QueryService/GetStateSummary` (`states/head/fork`) and `EventsService/Subscribe`
+//!   `QueryService/GetStateSummary` (`states/head/fork`),
+//!   `QueryService/NoteNodeValidators` (the validator indices of this node) and
+//!   `EventsService/Subscribe`
 //!   (`/eth/v1/events`, one subscription for every client: [`crate::sse`]). Without the subscription, `/eth/v1/events` answers 503.
 //! - **cl-store** (`store_socket` and `store_uid`, both or neither). With them the beacon
 //!   block routes call `StoreService.GetBlock` and the state routes call `StoreService.GetState`.
@@ -117,9 +119,10 @@ pub const SERVICE: &str = "cl-api";
 pub const DEFAULT_CHAIN_SOCKET: &str = "/run/ethswarm/cl-chain/cl-chain.sock";
 
 /// The chain.v1 methods cl-api calls. cl-chain's method ACL must give each of them to cl-api.
-pub const CHAIN_METHODS: [&str; 3] = [
+pub const CHAIN_METHODS: [&str; 4] = [
     "/ethswarm.chain.v1.ImportService/GetChainStatus",
     "/ethswarm.chain.v1.QueryService/GetStateSummary",
+    "/ethswarm.chain.v1.QueryService/NoteNodeValidators",
     "/ethswarm.chain.v1.EventsService/Subscribe",
 ];
 
@@ -623,6 +626,8 @@ mod tests {
     use super::*;
     use crate::server::DEFAULT_HTTP_ADDR;
     use crate::testing::{self, sync_status, FakeChain, SseClient, WITHIN};
+    use cl_chain::query::NodeValidators;
+    use cl_chain::query::QueryServer;
 
     const HEALTH: &str = "/ethswarm.api.v1.ApiService/GetHealth";
 
@@ -1511,5 +1516,62 @@ mod tests {
         }
         let client = SseClient::connect(http.addr, "/eth/v1/events?topics=head").await;
         assert_eq!(client.status, 503);
+    }
+
+    /// The proposer preparation and the committee subscriptions name the validators of this node.
+    /// cl-chain keeps each index. Without the ACL entry the POST is 503.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_validator_post_notes_the_index_on_cl_chain() {
+        const NOTE: &str = "/ethswarm.chain.v1.QueryService/NoteNodeValidators";
+        let tmp = tempfile::tempdir().unwrap();
+        let chain_socket = tmp.path().join("cl-chain.sock");
+        let validators = std::sync::Arc::new(NodeValidators::new());
+        let (_tell, views) = watch::channel(None);
+        let queries = QueryServer::new(testing::link(), views).with_validators(validators.clone());
+        let chain = cl_chain::ChainStub::new(testing::link()).serving_queries(queries);
+        let without: Vec<&str> = CHAIN_METHODS.into_iter().filter(|m| *m != NOTE).collect();
+        let (_, _denied) = serve_chain(&chain_socket, chain.routes(), &without);
+        let (_stop, stopped) = watch::channel(false);
+        let http = api_for(&chain_socket, stopped).await;
+        let body = r#"[{"validator_index":"3","fee_recipient":"0x0000000000000000000000000000000000000000"}]"#;
+        let (status, _) =
+            http_post(http.addr, "/eth/v1/validator/prepare_beacon_proposer", body).await;
+        assert_eq!(status, 503);
+        drop(_denied);
+
+        let chain_socket = tmp.path().join("cl-chain-ok.sock");
+        let (_tell, views) = watch::channel(None);
+        let queries = QueryServer::new(testing::link(), views).with_validators(validators.clone());
+        let chain = cl_chain::ChainStub::new(testing::link()).serving_queries(queries);
+        let (_, _chain) = serve_chain(&chain_socket, chain.routes(), &CHAIN_METHODS);
+        let (_stop, stopped) = watch::channel(false);
+        let http = api_for(&chain_socket, stopped).await;
+        let (status, _) =
+            http_post(http.addr, "/eth/v1/validator/prepare_beacon_proposer", body).await;
+        assert_eq!(status, 200);
+        let sub = r#"[{"validator_index":"5","committee_index":"0","committees_at_slot":"1","slot":"1","is_aggregator":false}]"#;
+        let (status, _) = http_post(
+            http.addr,
+            "/eth/v1/validator/beacon_committee_subscriptions",
+            sub,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(validators.indices(), [3, 5].into_iter().collect());
+    }
+
+    async fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, Vec<u8>) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response).into_owned();
+        let code = text.split(' ').nth(1).unwrap().parse().unwrap();
+        let body = text.split_once("\r\n\r\n").unwrap().1.as_bytes().to_vec();
+        (code, body)
     }
 }
