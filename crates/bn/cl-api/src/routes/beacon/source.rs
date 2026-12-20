@@ -674,6 +674,7 @@ mod tests {
             type GetEnvelopesByRangeStream = Empty<store_pb::GetEnvelopesByRangeResponse>;
             type GetEnvelopesByRootStream = Empty<store_pb::GetEnvelopesByRootResponse>;
             type GetValidatorsStream = Empty<store_pb::GetValidatorsResponse>;
+            type GetStateSszStream = Empty<store_pb::GetStateSszResponse>;
 
             async fn get_block(
                 &self,
@@ -771,6 +772,13 @@ mod tests {
                 _: Request<store_pb::GetValidatorsRequest>,
             ) -> Result<Response<Self::GetValidatorsStream>, Status> {
                 Err(Status::unimplemented("get_validators"))
+            }
+
+            async fn get_state_ssz(
+                &self,
+                _: Request<store_pb::GetStateSszRequest>,
+            ) -> Result<Response<Self::GetStateSszStream>, Status> {
+                Err(Status::unimplemented("get_state_ssz"))
             }
         }
 

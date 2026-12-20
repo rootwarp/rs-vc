@@ -547,6 +547,31 @@ impl Envelopes for store::GetValidatorsResponseBody {
     }
 }
 
+impl Envelopes for store::GetStateSszResponseBody {
+    fn envelopes(&self) -> Vec<&Envelope> {
+        self.chunk.iter().collect()
+    }
+
+    /// A chunk or an error. Neither, or an error whose code is 0, is a contract violation.
+    fn check_shape(&self) -> Result<(), ContractError> {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == ErrorCode::Unspecified as i32)
+        {
+            return Err(ContractError::violation(
+                "GetStateSszResponseBody carries error code 0",
+            ));
+        }
+        if self.chunk.is_none() && self.error.is_none() {
+            return Err(ContractError::violation(
+                "GetStateSszResponseBody has neither chunk nor error",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

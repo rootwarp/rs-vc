@@ -106,7 +106,7 @@ use p2p::{
 use store::{
     get_blocks_by_head_response, get_blocks_by_range_response, get_blocks_by_root_response,
     get_data_columns_by_range_response, get_data_columns_response, get_envelopes_by_range_response,
-    get_envelopes_by_root_response, get_validators_response,
+    get_envelopes_by_root_response, get_state_ssz_response, get_validators_response,
 };
 use verify::{
     builder_key_feed_request, builder_key_feed_response, pubkey_feed_request, pubkey_feed_response,
@@ -150,6 +150,7 @@ framed!(store:
     GetEnvelopesByRangeResponse / get_envelopes_by_range_response / GetEnvelopesByRangeResponseBody,
     GetEnvelopesByRootResponse / get_envelopes_by_root_response / GetEnvelopesByRootResponseBody,
     GetValidatorsResponse / get_validators_response / GetValidatorsResponseBody,
+    GetStateSszResponse / get_state_ssz_response / GetStateSszResponseBody,
 );
 framed!(p2p:
     RequestBlocksByRangeResponse / request_blocks_by_range_response / RequestBlocksByRangeResponseBody,
@@ -200,6 +201,7 @@ hello_field!(store:
     GetEnvelopesByRangeRequest,
     GetEnvelopesByRootRequest,
     GetValidatorsRequest,
+    GetStateSszRequest,
 );
 hello_field!(p2p:
     RequestBlocksByRangeRequest,

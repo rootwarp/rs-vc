@@ -16,7 +16,8 @@
 //!   other RPCs run the contract checks and answer `UNIMPLEMENTED`. `GetState` serves a stored
 //!   epoch snapshot as JSON; a snapshot the table does not hold is `NOT_FOUND`, and full SSZ is
 //!   not a unary response. `GetValidators` streams an unfiltered validator list one chunk at a
-//!   time from that snapshot. `tests/contract.rs` runs the contract suite against the server, in
+//!   time from that snapshot. `GetStateSsz` streams the stored SSZ of that snapshot in chunks of
+//!   at most `MAX_PAYLOAD_SIZE`. `tests/contract.rs` runs the contract suite against the server, in
 //!   process and over a Unix socket.
 //! - [`stamp`]: the client side every caller of cl-store uses: a response without its full
 //!   `ReadMeta` stamp is refused.

@@ -50,6 +50,7 @@ stamped!(
     GetEnvelopesByRangeResponseBody,
     GetEnvelopesByRootResponseBody,
     GetValidatorsResponseBody,
+    GetStateSszResponseBody,
 );
 
 /// The stamp of `response`, or the contract violation of a missing one.
@@ -161,6 +162,7 @@ store_items!(
     GetEnvelopesByRangeResponseBody => envelope,
     GetEnvelopesByRootResponseBody => envelope,
     GetValidatorsResponseBody => chunk,
+    GetStateSszResponseBody => chunk,
 );
 
 impl StoreItem for pb::GetChainHeadResponse {

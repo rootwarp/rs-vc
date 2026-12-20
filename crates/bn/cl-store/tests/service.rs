@@ -616,6 +616,9 @@ async fn a_caller_off_the_acl_is_refused_on_every_method() {
         c.get_validators(pb::GetValidatorsRequest::default())
             .await
             .err(),
+        c.get_state_ssz(pb::GetStateSszRequest::default())
+            .await
+            .err(),
         c.get_data_columns(pb::GetDataColumnsRequest::default())
             .await
             .err(),

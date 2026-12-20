@@ -103,6 +103,82 @@ pub(crate) fn read(
     reader.read(deadline, |snap, stamp| load(snap, stamp, ask, spe))
 }
 
+/// The stored SSZ of `ask`, from one stamped read. The row is inflated and checked, then the
+/// bytes are returned. A snapshot the table does not hold is [`ReadError::NotFound`].
+///
+/// # Errors
+///
+/// [`ReadError::NotFound`] when the snapshot is not stored, and [`ReadError::Internal`] when a
+/// stored row is corrupt or larger than [`MAX_STATE_SSZ`].
+pub(crate) fn read_ssz(
+    reader: &Reader,
+    ask: &Ask,
+    deadline: &Deadline,
+) -> Result<crate::reader::Stamped<SszBody>, ReadError> {
+    let spe = preset_len(ask.spe)?;
+    reader.read(deadline, |snap, stamp| load_ssz(snap, stamp, ask, spe))
+}
+
+/// Inflated SSZ of one stored snapshot.
+pub(crate) struct SszBody {
+    pub ssz: Vec<u8>,
+    pub slot: u64,
+    pub root: Root,
+    pub finalized: bool,
+}
+
+fn load_ssz(snap: &Snapshot<'_>, stamp: &Stamp, ask: &Ask, spe: u64) -> Result<SszBody, ReadError> {
+    let Loaded {
+        epoch,
+        root,
+        block_slot,
+        compressed,
+    } = locate(snap, stamp, ask, spe)?;
+    let raw = inflate(&compressed)?;
+    drop(compressed);
+    if raw.len() > MAX_STATE_SSZ {
+        return Err(ReadError::Internal);
+    }
+    let slot = check_raw(&raw, root, spe, &ask.schedule)?;
+    if block_slot.is_some_and(|block_slot| block_slot != slot) || slot / spe != epoch {
+        return Err(ReadError::Internal);
+    }
+    Ok(SszBody {
+        ssz: raw,
+        slot,
+        root,
+        finalized: proven(snap, stamp, slot, root)?,
+    })
+}
+
+fn check_raw(
+    raw: &[u8],
+    expect: Root,
+    spe: u64,
+    schedule: &ForkSchedule,
+) -> Result<u64, ReadError> {
+    match spe {
+        8 => check_preset::<Minimal>(raw, expect, schedule),
+        _ => check_preset::<Mainnet>(raw, expect, schedule),
+    }
+}
+
+fn check_preset<E: EthSpec>(
+    raw: &[u8],
+    expect: Root,
+    schedule: &ForkSchedule,
+) -> Result<u64, ReadError> {
+    let mut state =
+        BeaconState::<E>::from_ssz_bytes_by_slot(raw, schedule).map_err(|_| ReadError::Internal)?;
+    if let BeaconState::Gloas(state) = &mut state {
+        state.apply_updates().map_err(|_| ReadError::Internal)?;
+    }
+    if state.tree_hash_root().0 != expect {
+        return Err(ReadError::Internal);
+    }
+    Ok(state.slot())
+}
+
 fn preset_len(spe: u64) -> Result<u64, ReadError> {
     match spe {
         8 | 32 => Ok(spe),

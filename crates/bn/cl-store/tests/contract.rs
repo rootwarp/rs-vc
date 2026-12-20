@@ -153,6 +153,7 @@ impl StoreService for FakeStore {
     type GetEnvelopesByRangeStream = StubStream<pb::GetEnvelopesByRangeResponse>;
     type GetEnvelopesByRootStream = StubStream<pb::GetEnvelopesByRootResponse>;
     type GetValidatorsStream = StubStream<pb::GetValidatorsResponse>;
+    type GetStateSszStream = StubStream<pb::GetStateSszResponse>;
 
     async fn get_block(
         &self,
@@ -283,6 +284,22 @@ impl StoreService for FakeStore {
             chunk,
             meta: self.meta.clone(),
             error: None,
+        }))
+    }
+    async fn get_state_ssz(
+        &self,
+        _: Request<pb::GetStateSszRequest>,
+    ) -> Result<Response<Self::GetStateSszStream>, Status> {
+        let ssz_len = self
+            .envelope
+            .as_ref()
+            .and_then(|envelope| u64::try_from(envelope.ssz.len()).ok())
+            .unwrap_or(0);
+        Ok(self.stream(|chunk| pb::GetStateSszResponseBody {
+            chunk,
+            meta: self.meta.clone(),
+            error: None,
+            ssz_len,
         }))
     }
 }
