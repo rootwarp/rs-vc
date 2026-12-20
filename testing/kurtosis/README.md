@@ -134,6 +134,18 @@ kurtosis enclave rm -f ethswarm-gloas            # teardown
 kurtosis clean -a                                # also removes stopped enclaves (a clean engine)
 ```
 
+## QUIC matrix (issue 1558)
+
+`quic-matrix.yaml` starts two Lighthouse + Geth pairs. `quic-matrix.sh` starts or reuses the
+`quic-matrix` enclave, writes a facts file, and runs the ignored test
+`transport::tests::matrix`. The test dials one Lighthouse peer on QUIC and one on TCP, then
+accepts one inbound TCP connection and one inbound QUIC connection. It asserts
+`p2p_peers{direction,transport}` at each step.
+
+```bash
+testing/kurtosis/quic-matrix.sh
+```
+
 With `genesis_time: 0`, genesis is the start time plus `genesis_delay` (120 s) plus the package's
 startup padding. That is fine for a single run, but two runs get different genesis times and so
 different genesis roots. The two-run check is a concurrent pair from one rendered args file

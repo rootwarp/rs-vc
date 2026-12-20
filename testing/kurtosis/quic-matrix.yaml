@@ -1,0 +1,29 @@
+# Two Lighthouse + Geth pairs for transport::tests::matrix (issue 1558, exit 1c).
+# Image pins match gloas-genesis.yaml. Both CL nodes speak QUIC on UDP 9001.
+participants:
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    vc_type: lighthouse
+    vc_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    supernode: true
+  - el_type: geth
+    el_image: ethereum/client-go:v1.17.8@sha256:abf3605177f8bdcfce436985a8054cca4ae59256323a4ffb72c56c04f3d1fadd
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+    vc_type: lighthouse
+    vc_image: ethpandaops/lighthouse:unstable-c8ddac7@sha256:5b666c7b7d18454828a205bd94edd76c8d19068d62365c0fa676980cdd548bdd
+
+network_params:
+  preset: minimal
+  network_id: "3151908"
+  fulu_fork_epoch: 0
+  gloas_fork_epoch: 0
+  genesis_delay: 30
+  genesis_time: 0
+  num_validator_keys_per_node: 8
+
+# Builds the EL and CL genesis: pinned, so a newer generator cannot move the genesis root.
+ethereum_genesis_generator_params:
+  image: ethpandaops/ethereum-genesis-generator:6.2.6@sha256:f9a6d6b3a54942d3adbf057435a230241261d1af7d963637962d1644c29408cb
