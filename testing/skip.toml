@@ -267,10 +267,12 @@ expires = "2027-07-01"
 # Networking gossip validation and fast confirmation. The networking custody handlers
 # (get_custody_groups, compute_columns_for_custody_group) run, and so do the Gloas gossip
 # handlers of crates/tools/spec-tests/src/gossip.rs RUNNABLE: no entry may reach them. Each other
-# Gloas gossip handler (gossip.rs NOT_RUN) has its own entry, whose reason names its GitHub issue.
-# A new Gloas handler fails setup until gossip.rs classifies it. The fast confirmation vectors are
-# minimal only. Each Gloas handler runs (RUNNABLE in crates/tools/spec-tests/src/fast_confirmation.rs),
-# and no entry may reach one.
+# Gloas gossip handler (gossip.rs NOT_RUN) has its own entry. G8 `proposer_preferences` stays
+# skipped until v1.1. v1 does not subscribe `bls_to_execution_change`. v1 does not
+# validate `partial_data_column_sidecar`, `sync_committee_contribution_and_proof` or
+# `sync_committee_message`. A new Gloas handler fails setup until gossip.rs classifies it.
+# The fast confirmation vectors are minimal only. Each Gloas handler runs (RUNNABLE in
+# crates/tools/spec-tests/src/fast_confirmation.rs), and no entry may reach one.
 
 [[skip]]
 source  = "consensus-specs"
@@ -300,9 +302,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_bls_to_execution_change"
-reason  = "No gossip validation of the Gloas `bls_to_execution_change` topic, which v1 does not subscribe to: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
+reason  = "No gossip validation of the Gloas `bls_to_execution_change` topic: v1 does not subscribe to it, and no open issue plans it"
 owner   = "rust-developer"
-issue   = "6.20a"
+issue   = "none"
 expires = "2027-07-01"
 
 [[skip]]
@@ -311,9 +313,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_partial_data_column_sidecar"
-reason  = "No gossip validation of the Gloas `partial_data_column_sidecar` topic: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
+reason  = "No gossip validation of the Gloas `partial_data_column_sidecar` topic: v1 does not validate it, and no open issue plans it"
 owner   = "rust-developer"
-issue   = "6.20a"
+issue   = "none"
 expires = "2027-07-01"
 
 [[skip]]
@@ -322,7 +324,7 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_proposer_preferences"
-reason  = "No gossip validation of the Gloas `proposer_preferences` topic: rootwarp/rvc#1554 [6.20a] keeps it skipped until v1.1, and no open issue plans it"
+reason  = "No gossip validation of the Gloas `proposer_preferences` topic: G8 stays skipped until v1.1, and no open issue plans it"
 owner   = "rust-developer"
 issue   = "none"
 expires = "2027-07-01"
@@ -333,9 +335,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_sync_committee_contribution_and_proof"
-reason  = "No gossip validation of the Gloas `sync_committee_contribution_and_proof` topic: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
+reason  = "No gossip validation of the Gloas `sync_committee_contribution_and_proof` topic: v1 does not validate it, and no open issue plans it"
 owner   = "rust-developer"
-issue   = "6.20a"
+issue   = "none"
 expires = "2027-07-01"
 
 [[skip]]
@@ -344,9 +346,9 @@ fork    = "gloas"
 preset  = "*"
 runner  = "networking"
 handler = "gossip_sync_committee_message"
-reason  = "No gossip validation of the Gloas `sync_committee_message` topic: no open issue plans it, and rootwarp/rvc#1554 [6.20a], which closes the gossip coverage, decides about this entry"
+reason  = "No gossip validation of the Gloas `sync_committee_message` topic: v1 does not validate it, and no open issue plans it"
 owner   = "rust-developer"
-issue   = "6.20a"
+issue   = "none"
 expires = "2027-07-01"
 
 # ---------------------------------------------------------------------------------------

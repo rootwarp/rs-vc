@@ -18,6 +18,10 @@
 //!   `voluntary_exit`, `proposer_slashing` and `attester_slashing`): the functions of
 //!   `gossip_validation::ops`.
 //!
+//! These are every topic that v1 validates, plus `execution_payload_bid` (the function only).
+//! G8 `proposer_preferences` stays in `testing/skip.toml` until v1.1. An unknown topic fails
+//! the run.
+//!
 //! A case holds `meta.yaml`, `state.ssz_snappy` (the anchor state), the block and message files
 //! that `meta.yaml` names, an optional `config.yaml` and `manifest.yaml` (the suite checks it).
 //! [`run`]:
@@ -1836,6 +1840,44 @@ mod tests {
             let err = case.run(BID, &format!("{head}{messages}")).unwrap_err();
             assert!(err.contains(needle), "{needle}: {err}");
         }
+    }
+
+    /// The [6.20a] runner takes every topic that v1 validates, including
+    /// `beacon_attestation`, `data_column_sidecar` and the ops topics. G8
+    /// `proposer_preferences` stays out of `RUNNABLE`.
+    #[test]
+    fn the_v1_runner_takes_attestation_column_and_ops_topics() {
+        const V1: [&str; 10] = [
+            "gossip_attester_slashing",
+            "gossip_beacon_aggregate_and_proof",
+            "gossip_beacon_attestation",
+            "gossip_beacon_block",
+            "gossip_data_column_sidecar",
+            "gossip_execution_payload_bid",
+            "gossip_execution_payload_envelope",
+            "gossip_payload_attestation_message",
+            "gossip_proposer_slashing",
+            "gossip_voluntary_exit",
+        ];
+        assert_eq!(RUNNABLE, V1, "RUNNABLE is the v1 validated topic table");
+        for handler in [
+            "gossip_beacon_attestation",
+            "gossip_data_column_sidecar",
+            "gossip_voluntary_exit",
+            "gossip_proposer_slashing",
+            "gossip_attester_slashing",
+        ] {
+            assert_eq!(
+                handler_runs(handler),
+                Ok(true),
+                "{handler} is a v1 validated topic and must run"
+            );
+        }
+        assert_eq!(
+            handler_runs("gossip_proposer_preferences"),
+            Ok(false),
+            "G8 proposer_preferences stays skipped until v1.1"
+        );
     }
 
     #[test]
