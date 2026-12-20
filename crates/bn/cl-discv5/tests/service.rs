@@ -141,6 +141,7 @@ impl Host {
         write_network_file(net.join("config.yaml"), KURTOSIS_CONFIG);
         write_network_file(net.join("genesis.ssz"), devnet_genesis_state(64));
         mkdir(&root.join("run"), 0o755);
+        mkdir(&root.join("state"), 0o700);
         let credentials = root.join("credentials");
         mkdir(&credentials, 0o700);
         let key = credentials.join(node_key::CREDENTIAL);
@@ -157,10 +158,12 @@ impl Host {
              \"/ethswarm.discv5.v1.DiscoveryService/FindPeers\" = [\"cl-p2p\"]\n\
              \"/ethswarm.discv5.v1.DiscoveryService/UpdateEnr\" = [\"cl-p2p\"]\n\n\
              [discv5]\nmode = \"local\"\nlisten_ip = \"127.0.0.1\"\nudp_port = {}\n\
-             enr_ip = \"127.0.0.1\"\ntcp_port = 9000\nlookup_interval_ms = 200\n",
+             enr_ip = \"127.0.0.1\"\ntcp_port = 9000\nlookup_interval_ms = 200\n\
+             state_dir = \"{}\"\n",
             net.display(),
             root.join("run").display(),
-            free_udp_port()
+            free_udp_port(),
+            root.join("state").display()
         );
         let config = root.join("cl-discv5.toml");
         write_read_only(&config, &text);

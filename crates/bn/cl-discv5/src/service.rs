@@ -674,6 +674,12 @@ impl Discovery {
         self.guard.retain_unbanned(table)
     }
 
+    /// Every record in the routing table, as discv5 holds it ([`Discv5::table_entries_enr`]).
+    #[must_use]
+    pub fn table_entries_enr(&self) -> Vec<Enr> {
+        self.discv5.table_entries_enr()
+    }
+
     /// Bans exactly `nodes`, each for the time given with it (at most a day, which
     /// `SetBannedNodes` checks): a node banned before and not in `nodes` is no longer banned. The
     /// record of each leaves the routing table.

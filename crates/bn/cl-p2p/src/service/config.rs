@@ -33,7 +33,8 @@
 //!   `gossip-topics.toml` of this crate ([`TopicList`]), which names every topic that cl-chain
 //!   validates ([`crate::service::validate::lanes`]).
 //! - **`state_dir`** is a directory that only this service writes: the unit's `StateDirectory`. It
-//!   keeps the ban list ([`crate::peers::bans::BANS_FILE`]).
+//!   keeps the ban list ([`crate::peers::bans::BANS_FILE`]) and the peer DB
+//!   ([`crate::persist::PEER_DB_FILE`]).
 //! - **`static_peers`** are `/ip4|ip6/<addr>/tcp/<port>/p2p/<peer id>` ([`PinnedPeer`]): the
 //!   reference nodes. They are dialled at start and again after each disconnect, and the
 //!   connection caps do not apply to them.

@@ -15,6 +15,7 @@
 //! metrics (`topic_msg_sent_counts`, `topic_msg_published`, `mesh_peer_counts`, ...) go on the
 //! registry given to [`IgnoreAll::new`].
 
+pub mod bridge;
 pub mod config;
 pub mod ignore_all;
 pub mod topics;

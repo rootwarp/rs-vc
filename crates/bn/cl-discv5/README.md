@@ -36,6 +36,7 @@ mode = "public"                  # public, devnet or local: the routing table's 
 bootnodes = ["enr:<record>"]
 # listen_ip = "0.0.0.0"  udp_port = 9000  tcp_port = 9000  (cl-p2p's port, in our record)
 # enr_ip = "<our IPv4 address>"  lookup_interval_ms = 30000  lookup_peers = 16
+# state_dir = "/var/lib/ethswarm-discv5"  # the unit's StateDirectory: table.enrs and local.enr
 ```
 
 ## FindPeers

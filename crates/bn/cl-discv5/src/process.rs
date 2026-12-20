@@ -32,6 +32,7 @@
 //! enr_ip = "203.0.113.7"           # optional: the IPv4 address in our record
 //! lookup_interval_ms = 30000       # optional, this default: one lookup this often
 //! lookup_peers = 16                # optional, this default: the most one lookup returns
+//! state_dir = "/var/lib/ethswarm-discv5"  # optional, this default: the table and the local ENR
 //! ```
 //!
 //! - **Our record** carries the fork fields of the wall-clock epoch, and takes the new ones at each
@@ -147,6 +148,7 @@ struct Discv5Table {
     cgc: Option<serde::de::IgnoredAny>,
     lookup_interval_ms: Option<u64>,
     lookup_peers: Option<usize>,
+    state_dir: Option<std::path::PathBuf>,
 }
 
 /// What cl-discv5 runs with, from its config, checked.
@@ -174,7 +176,12 @@ pub struct Discv5Settings {
     pub lookup_peers: usize,
     /// cl-p2p's UID.
     pub caller_uid: u32,
+    /// Where the routing table and the local ENR are kept.
+    pub state_dir: std::path::PathBuf,
 }
+
+/// The state directory unless `state_dir` says otherwise.
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/ethswarm-discv5";
 
 /// The ACL of cl-discv5: [`DISCV5_METHODS`] to [`P2P_CALLER`] at `caller_uid`, nothing else.
 ///
@@ -267,6 +274,9 @@ pub fn settings(config: &Config) -> Result<Discv5Settings, String> {
         lookup_interval,
         lookup_peers,
         caller_uid,
+        state_dir: table
+            .state_dir
+            .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_STATE_DIR)),
     })
 }
 
@@ -356,8 +366,11 @@ pub async fn serve(
         udp_port: settings.udp_port,
         quic_port: settings.quic_port,
     };
-    let enr = build_local_enr(&key, &fork, START_CGC, &addr)
+    let built = build_local_enr(&key, &fork, START_CGC, &addr)
         .map_err(|e| ServeError::Failed(e.to_string()))?;
+    let _ = std::fs::create_dir_all(&settings.state_dir);
+    let persisted = crate::persist::load_local_enr(&settings.state_dir).unwrap_or(None);
+    let enr = crate::persist::reuse_enr(persisted, &key, built);
     let mut discovery_config = DiscoveryConfig::new(settings.listen_ip, settings.mode);
     discovery_config.udp_port = settings.udp_port;
     discovery_config.sweep_interval = SWEEP_INTERVAL;
@@ -371,6 +384,9 @@ pub async fn serve(
         .map_err(|e| ServeError::Failed(e.to_string()))?
         .with_fork_grace(grace)
         .with_metrics(EvictionMetrics::register(&mut hooks.unprefixed));
+    if let Ok(entries) = crate::persist::load_table(&settings.state_dir) {
+        crate::persist::restore_table(&discovery, &entries);
+    }
     let events = discovery
         .start()
         .await
@@ -403,6 +419,11 @@ pub async fn serve(
             Arc::clone(&discovery),
             Arc::clone(&settings.network),
         )),
+        tokio::spawn(persist_loop(
+            Arc::clone(&discovery),
+            settings.state_dir.clone(),
+            stop.clone(),
+        )),
     ];
     let link = Link::network(Arc::clone(&settings.network), 1)
         .map_err(|e| ServeError::Failed(format!("the digest schedule: {e}")))?;
@@ -412,15 +433,48 @@ pub async fn serve(
     let server = DiscoveryServer::new(link, Arc::clone(&discovery), feed, stop, slots);
     let services = Services::new().add_service(server.into_service());
     let shutdown = std::mem::replace(&mut hooks.shutdown, Box::pin(std::future::pending()));
+    let persist_on_stop = Arc::clone(&discovery);
+    let persist_dir = settings.state_dir.clone();
     hooks.shutdown = Box::pin(async move {
         shutdown.await;
+        persist_now(&persist_on_stop, &persist_dir);
         stop_tx.send_replace(true);
     });
     let result = svc_runtime::run_with(config, services, hooks).await;
+    persist_now(&discovery, &settings.state_dir);
     for task in tasks {
         task.abort();
     }
     result.map_err(ServeError::from)
+}
+
+fn persist_now(discovery: &Discovery, dir: &Path) {
+    if let Err(e) = crate::persist::save_table(dir, discovery) {
+        tracing::warn!(error = %e, "the discv5 table was not written");
+    }
+    if let Err(e) = crate::persist::save_local_enr(dir, &discovery.local_enr()) {
+        tracing::warn!(error = %e, "the local ENR was not written");
+    }
+}
+
+async fn persist_loop(
+    discovery: Arc<Discovery>,
+    dir: std::path::PathBuf,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut ticks = tokio::time::interval(crate::persist::PERSIST_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => persist_now(&discovery, &dir),
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    persist_now(&discovery, &dir);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Every record discv5 reports, to the watchers.
@@ -666,6 +720,7 @@ mod tests {
         assert_eq!(s.lookup_interval, DEFAULT_LOOKUP_INTERVAL);
         assert_eq!(s.lookup_peers, DEFAULT_LOOKUP_PEERS);
         assert_eq!(s.caller_uid, 991);
+        assert_eq!(s.state_dir, Path::new(DEFAULT_STATE_DIR));
         let table = format!(
             "mode = \"local\"\nbootnodes = [\"{}\"]\nlisten_ip = \"127.0.0.1\"\nudp_port = 9100\n\
              tcp_port = 9200\nquic_port = 9300\nenr_ip = \"10.0.0.9\"\n\

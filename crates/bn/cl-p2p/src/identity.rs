@@ -71,6 +71,12 @@ mod tests {
         ));
         assert_eq!(key.peer_id(), want.public().to_peer_id());
         assert_eq!(format!("{key:?} {key}"), "<redacted> <redacted>");
+        let again = load(Some(dir.path().as_os_str()), euid()).unwrap();
+        assert_eq!(
+            again.peer_id(),
+            key.peer_id(),
+            "A restart that loads the same credential must keep the peer ID."
+        );
     }
 
     #[test]

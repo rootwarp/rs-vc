@@ -1238,6 +1238,8 @@ pub struct Control<E: EthSpec> {
     penalty_decayed: Instant,
     /// How often they decay: one slot of the score parameters.
     penalty_every: Duration,
+    /// After the AC8 grace, only Status, Ping and Goodbye are answered.
+    status_ping_only: bool,
 }
 
 /// The `ErrorMessage` of `text`, cut at 256 bytes.
@@ -1378,7 +1380,20 @@ impl<E: EthSpec> Control<E> {
             disconnects_left: MAX_PEER_DISCONNECTS,
             penalty_decayed: Instant::now(),
             penalty_every: scoring::global_params(12_000, 32).decay_interval,
+            status_ping_only: false,
         }
+    }
+
+    /// After the AC8 grace, answer only Status, Ping and Goodbye.
+    pub fn set_status_ping_only(&mut self, on: bool) {
+        self.status_ping_only = on;
+    }
+
+    /// Whether inbound req/resp answers only Status, Ping and Goodbye.
+    #[cfg(test)]
+    #[must_use]
+    pub fn status_ping_only(&self) -> bool {
+        self.status_ping_only
     }
 
     /// Scores with the same parameters as gossipsub. Called once, before any report.
@@ -2824,6 +2839,16 @@ impl<E: EthSpec> Control<E> {
                 return;
             }
         };
+        if self.status_ping_only
+            && !matches!(
+                request,
+                Request::Status(_) | Request::Ping(_) | Request::Goodbye(_)
+            )
+        {
+            let answer = error_chunk(ResultCode::ServerError, "chain.v1 is down");
+            self.respond(peer, protocol, channel, answer);
+            return;
+        }
         match request {
             Request::Status(theirs) => {
                 if let Some(read) = self.cfg.status.fresh() {

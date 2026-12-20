@@ -46,6 +46,9 @@
 //!   `state_dir`, replaced at each change, before a call that caused it is answered. The start
 //!   reads it before the swarm is built, so the bans hold from the first dial and the first
 //!   accept. cl-discv5 gets the list too.
+//! - **The peer DB** ([`crate::persist::PeerDb`]): peers, addresses, last-seen, score and bans,
+//!   written every 30 s and on SIGTERM. After the first subscriptions, the start dials the
+//!   best known peers.
 //! - **The owner loop** ([`Owner`]): `p2p_peers{direction,transport}` and `p2p_dial_failures_total`
 //!   ([`PeerMetrics`]), identify logs, and the Goodbye ledger's feed ([`feed::run_feed`]), whose
 //!   dropped events count on `p2p_ledger_feed_dropped_total` ([`feed::FeedSender`]).
@@ -532,7 +535,11 @@ pub async fn serve<E: EthSpec>(
         ..RpcLimits::default()
     };
     let status = ChainStatusSource::new(ChainStatus::new(chain.clone()));
-    let refresh = status.keep_current(DEFAULT_STATUS_REFRESH);
+    let health = Arc::new(crate::chain_link::Health::new(
+        Duration::from_millis(network.config().slot_duration_ms()),
+        E::slots_per_epoch(),
+    ));
+    let refresh = status.keep_current_health(DEFAULT_STATUS_REFRESH, Arc::clone(&health));
     let grace = digest_grace(network.config().slot_duration_ms(), E::slots_per_epoch());
     let mut digest_topics =
         digests::DigestTopics::new(settings.topics.clone(), grace, first.clone());
@@ -546,7 +553,10 @@ pub async fn serve<E: EthSpec>(
     let metadata = Arc::new(SharedMetaData::new(first.metadata(groups)));
     let (enr, enr_rx) = watch::channel(enr_values(&first, groups));
     let sources = swarm::Sources {
-        status: Arc::new(status.clone()) as Arc<dyn StatusSource>,
+        status: Arc::new(crate::chain_link::CachedWhileDown::new(
+            Arc::new(status.clone()) as Arc<dyn StatusSource>,
+            Arc::clone(&health),
+        )) as Arc<dyn StatusSource>,
         metadata: Arc::clone(&metadata),
         columns: Some(column_source(store, chain.clone(), link.clone(), &limits)),
         blocks,
@@ -576,7 +586,10 @@ pub async fn serve<E: EthSpec>(
     );
     let gossip = swarm::Gossip {
         topics,
-        handler: Some(handler),
+        handler: Some(crate::gossip::bridge::with_grace(
+            Arc::clone(&health),
+            handler,
+        )),
         thresholds: settings.score_thresholds,
     };
     let genesis = network.genesis();
@@ -665,6 +678,10 @@ pub async fn serve<E: EthSpec>(
         banned,
         faulted,
         verdicts,
+        peer_db: Some(crate::persist::PeerDb::new(&settings.state_dir)),
+        known: std::collections::HashMap::new(),
+        health,
+        target_peers: settings.target_peers,
     };
     let driving = tokio::spawn(fail_on(fatal, owner.drive(candidates, subs_rx, stop)));
 
@@ -931,6 +948,14 @@ pub struct Owner<E: EthSpec> {
     faulted: mpsc::Sender<network::Fault>,
     /// The verdicts of cl-chain on the gossip messages.
     verdicts: mpsc::UnboundedReceiver<validate::lanes::Judged>,
+    /// The peer DB; `None` in a test owner that has no state directory.
+    peer_db: Option<crate::persist::PeerDb>,
+    /// Peers seen this run, for the peer DB.
+    known: std::collections::HashMap<PeerId, crate::persist::PeerRecord>,
+    /// chain.v1 health and the AC8 grace.
+    health: Arc<crate::chain_link::Health>,
+    /// Outbound slots, for the peers restored from the DB.
+    target_peers: usize,
 }
 
 impl<E: EthSpec> Owner<E> {
@@ -950,6 +975,12 @@ impl<E: EthSpec> Owner<E> {
     ) -> Result<(), ServeError> {
         let mut dials = tokio::time::interval(DIAL_EVERY);
         dials.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        self.restore_peers();
+        let mut persist = tokio::time::interval_at(
+            tokio::time::Instant::now() + crate::persist::PEER_DB_EVERY,
+            crate::persist::PEER_DB_EVERY,
+        );
+        persist.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let ended = loop {
             tokio::select! {
                 changed = stop.changed() => {
@@ -988,12 +1019,69 @@ impl<E: EthSpec> Owner<E> {
                         break Err(e);
                     }
                     self.decay_scores();
+                    self.apply_grace();
                     self.dial();
                 }
+                _ = persist.tick() => self.save_peers(),
             }
         };
+        self.save_peers();
         self.goodbye().await;
         ended
+    }
+
+    /// Dials the best known peers from the peer DB, after subscriptions are restored.
+    fn restore_peers(&mut self) {
+        let Some(db) = &self.peer_db else {
+            return;
+        };
+        let Ok(snapshot) = db.load() else {
+            return;
+        };
+        for record in crate::persist::best_peers(&snapshot.peers, self.target_peers) {
+            if snapshot.bans.iter().any(|ban| ban.peer == record.peer) || record.addrs.is_empty() {
+                continue;
+            }
+            self.dialer.add(peers::Candidate {
+                peer: record.peer,
+                addrs: record.addrs,
+                enr: None,
+            });
+        }
+    }
+
+    /// Writes the peer DB.
+    fn save_peers(&self) {
+        let Some(db) = &self.peer_db else {
+            return;
+        };
+        let snapshot = crate::persist::PeerSnapshot {
+            peers: self.known.values().cloned().collect(),
+            bans: self.swarm.behaviour().bans.active(),
+        };
+        if let Err(e) = db.save(&snapshot) {
+            tracing::warn!(error = %e, "the peer DB was not written");
+        }
+    }
+
+    /// After the grace, trim to the minimum peer count and keep Status and Ping.
+    /// When chain.v1 recovers, full req/resp serves again.
+    fn apply_grace(&mut self) {
+        let over = self.health.grace_over();
+        self.swarm
+            .behaviour_mut()
+            .req_resp
+            .set_status_ping_only(over);
+        if !over {
+            return;
+        }
+        let connected: Vec<_> = self.swarm.connected_peers().copied().collect();
+        if connected.len() <= crate::chain_link::MIN_PEERS {
+            return;
+        }
+        for peer in connected.into_iter().skip(crate::chain_link::MIN_PEERS) {
+            let _ = self.swarm.disconnect_peer_id(peer);
+        }
     }
 
     /// Gives gossipsub the verdict of a message: it forwards the message after ACCEPT.
@@ -1059,6 +1147,9 @@ impl<E: EthSpec> Owner<E> {
     /// Cuts off and bans the graylisted peers ([`GraylistWatch::check`]). The list goes out once
     /// for all of them, because a check can ban each peer that we have.
     fn cut_graylisted(&mut self) {
+        if !self.health.may_penalise() {
+            return;
+        }
         let cut = self.graylist.check(&mut self.swarm);
         if cut.is_empty() {
             return;
@@ -1126,7 +1217,25 @@ impl<E: EthSpec> Owner<E> {
                 let address = endpoint.get_remote_address().clone();
                 let direction = Direction::of(endpoint.is_dialer());
                 let enr = self.dialer.enr(&peer_id).cloned();
-                self.connected.opened(peer_id, address, direction, enr);
+                self.connected
+                    .opened(peer_id, address.clone(), direction, enr);
+                let score = self
+                    .swarm
+                    .behaviour()
+                    .gossipsub
+                    .as_ref()
+                    .and_then(|g| g.gossipsub().peer_score(&peer_id))
+                    .unwrap_or(0.0);
+                self.known.insert(
+                    peer_id,
+                    crate::persist::PeerRecord {
+                        peer: peer_id,
+                        addrs: vec![address],
+                        last_seen_unix_ms: u64::try_from(ipc::hello::system_ms())
+                            .unwrap_or(u64::MAX),
+                        score,
+                    },
+                );
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
@@ -1148,6 +1257,13 @@ impl<E: EthSpec> Owner<E> {
             SwarmEvent::Behaviour(SpecBehaviourEvent::Identify(event)) => {
                 log_identify(&event);
                 if let identify::Event::Received { peer_id, info, .. } = event {
+                    if let Some(record) = self.known.get_mut(&peer_id) {
+                        if !info.listen_addrs.is_empty() {
+                            record.addrs = info.listen_addrs.clone();
+                        }
+                        record.last_seen_unix_ms =
+                            u64::try_from(ipc::hello::system_ms()).unwrap_or(u64::MAX);
+                    }
                     self.feed.identified(peer_id, info.agent_version);
                 }
             }
@@ -1208,9 +1324,19 @@ impl<E: EthSpec> Owner<E> {
         if self.status.status().is_none() {
             return;
         }
+        // After the grace, keep the peer set at the minimum: a dial toward
+        // `target_peers` would reconnect the peers that [`Self::apply_grace`] cut.
+        let configured = self.dialer.target();
+        if self.health.grace_over() {
+            self.dialer
+                .set_target(configured.min(crate::chain_link::MIN_PEERS));
+        }
         let mut room = self.swarm.behaviour().asn.room();
         let now = tokio::time::Instant::now();
         let due = self.dialer.due_where(now, |addrs| room.take(addrs));
+        if self.health.grace_over() {
+            self.dialer.set_target(configured);
+        }
         for (peer, addrs) in due {
             self.spawn(DialSteps::new(peer, addrs));
         }

@@ -139,6 +139,36 @@ impl ChainStatusSource {
     pub fn keep_current(&self, every: Duration) -> tokio::task::JoinHandle<()> {
         self.client.clone().keep_current(self.cached(), every)
     }
+
+    /// [`Self::keep_current`], and [`crate::chain_link::Health`] follows each call.
+    #[must_use]
+    pub fn keep_current_health(
+        &self,
+        every: Duration,
+        health: std::sync::Arc<crate::chain_link::Health>,
+    ) -> tokio::task::JoinHandle<()> {
+        let client = self.client.clone();
+        let shared = self.cached();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(every);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                match client.status().await {
+                    Ok(status) => {
+                        health.recovered();
+                        shared.set(status);
+                    }
+                    Err(e) => {
+                        if matches!(e, StatusCallError::Deadline) {
+                            health.missed_deadline();
+                        }
+                        tracing::warn!(error = %e, "our Status: keeping the last good one");
+                    }
+                }
+            }
+        })
+    }
 }
 
 impl StatusSource for ChainStatusSource {
