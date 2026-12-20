@@ -217,7 +217,7 @@ check fail "a valid file padded past 1 MiB" "not a regular file of at most 10485
 mkfifo "$tmp/sizes/fifo.json"
 check fail "a FIFO with no writer, refused without blocking" "not a regular file" \
   deadline 30 bash "$checker" "$tmp/sizes/fifo.json"
-check fail "an unknown gate" "m2a, gate1 or gate2a" bash "$m2a_checker" --gate gate3 "$ok2a"
+check fail "an unknown gate" "m2a, gate1, gate2a or gate2b" bash "$m2a_checker" --gate gate3 "$ok2a"
 
 # The path only gate 2a keys makes a gate-2a file stale and leaves the gate-1 and m2a files
 # valid; a path every gate keys (network-config, cl-chain and the rest of the closure of the

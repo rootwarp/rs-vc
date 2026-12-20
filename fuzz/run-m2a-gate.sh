@@ -52,7 +52,7 @@
 # are in fuzz/artifacts/<target>/. A workflow must not print or upload them
 # (scripts/tests/test_fuzz_run_output.py).
 #
-# Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store|contracts|services] [--seconds N] [--out FILE] [--log FILE]
+# Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services] [--seconds N] [--out FILE] [--log FILE]
 #                             [--sequential] [--allow-dirty]
 #   --gate NAME    the gate to run (default m2a; fuzz/run-gate1.sh passes gate1,
 #                  fuzz/run-gate2a.sh gate2a)
@@ -79,7 +79,7 @@ set -euo pipefail
 . "$(dirname "$0")/m2a-common.sh"
 
 usage() {
-  echo "Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|prefilter|requests|store|contracts|services] [--seconds N] [--out FILE] [--log FILE] [--sequential] [--allow-dirty]"
+  echo "Usage: fuzz/run-m2a-gate.sh [--gate m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services] [--seconds N] [--out FILE] [--log FILE] [--sequential] [--allow-dirty]"
   exit 2
 }
 
@@ -101,7 +101,7 @@ while (($#)); do
   esac
 done
 [[ $seconds =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --seconds wants a positive integer"; usage; }
-gate_select "${gate:-m2a}" || { echo "ERROR: --gate wants services, contracts, store, requests, prefilter, m2a, gate1 or gate2a, not '$gate'"; usage; }
+gate_select "${gate:-m2a}" || { echo "ERROR: --gate wants services, contracts, store, requests, prefilter, m2a, gate1, gate2a or gate2b, not '$gate'"; usage; }
 [[ -n $out ]] || out="$fuzz_dir/artifacts/$GATE_FILE"
 
 m2a_require_clean_env

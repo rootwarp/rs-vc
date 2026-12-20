@@ -12,6 +12,7 @@
 //! directions (the column protocols' sidecars of both forks, the payload envelopes and their
 //! requests among them); the gossip and ENR seeds are in [`gossip`] and [`record`], the gate-2a
 //! column seeds (sidecars over gossip and req/resp, the two column requests) in [`columns`],
+//! the gate-2b seeds of `node_columns` in [`node_columns`],
 //! the `responder` requests in
 //! [`responder`], the `api_params` requests in [`params`], the `store_values` rows in [`store`], and
 //! the `open_envelope` envelopes and the requests to the servers of the IPC contracts in [`proto`].
@@ -21,6 +22,7 @@
 
 mod columns;
 mod gossip;
+mod node_columns;
 mod params;
 mod proto;
 mod record;
@@ -119,6 +121,17 @@ pub fn all(vector_blocks: &[VectorBlock]) -> Vec<Seed> {
     gossip::all(&mut seeds, vector_blocks);
     record::all(&mut seeds);
     columns::all(&mut seeds);
+    let gate2a: Vec<Seed> = seeds
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.target,
+                "data_column_sidecar" | "columns_by_range_req" | "columns_by_root_req"
+            )
+        })
+        .cloned()
+        .collect();
+    node_columns::all(&mut seeds, &gate2a);
     responder::all(&mut seeds);
     params::all(&mut seeds);
     store::all(&mut seeds);

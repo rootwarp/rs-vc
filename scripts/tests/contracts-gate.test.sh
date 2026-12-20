@@ -26,7 +26,7 @@ fx="$tmp/repo"
 mkdir -p "$fx/fuzz/src" "$fx/fuzz/fuzz_targets" "$fx/fuzz/corpus-slow" "$fx/scripts"
 # targets_of <gate>: its targets, each on a line.
 targets_of() { bash -c '. "$1/fuzz/m2a-common.sh" && gate_select "$2" && printf "%s\n" "${GATE_TARGETS[@]}"' _ "$repo" "$1"; }
-gates=(m2a gate1 gate2a prefilter requests store contracts services)
+gates=(m2a gate1 gate2a gate2b prefilter requests store contracts services)
 for t in $(for gate in "${gates[@]}"; do targets_of "$gate"; done | sort -u); do
   mkdir -p "$fx/fuzz/corpus/$t"
   printf 'seed-%s' "$t" > "$fx/fuzz/corpus/$t/valid"

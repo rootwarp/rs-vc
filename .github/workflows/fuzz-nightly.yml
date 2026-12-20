@@ -1,4 +1,4 @@
-# Nightly fuzz gates. Gate 1, gate 2a, the prefilter gate, the
+# Nightly fuzz gates. Gate 1, gate 2a, gate 2b, the prefilter gate, the
 # requests gate, the store gate, the contracts gate, and the services gate each fuzz for an hour per target. Also runnable by hand via workflow_dispatch. A push to fuzz-gate/**
 # runs the same jobs: workflow_dispatch reads this file from the default branch,
 # and a push reads it from the pushed branch.
@@ -100,6 +100,42 @@ jobs:
           path: |
             fuzz/artifacts/gate2a.json
             fuzz/artifacts/gate2a.log
+          if-no-files-found: error
+          retention-days: 30
+
+  fuzz-gate2b:
+    # fuzz/run-gate2b.sh: node_columns. The target runs 3600 s.
+    # fuzz/check-gate2b.sh must accept the gate file.
+    name: fuzz gate 2b, the column path of node mode x 1 h
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned nightly (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: rustup toolchain install && rustc --version
+      - name: Install protoc
+        uses: ./.github/actions/install-protoc
+      - name: Install cargo-fuzz (pinned)
+        working-directory: fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: fuzz/Cargo.lock resolves every shared crate exactly as Cargo.lock does
+        run: bash scripts/check-fuzz-lock.sh
+      - name: Run gate 2b (3600 s per target)
+        run: bash fuzz/run-gate2b.sh
+      - name: The gate file passes the checker
+        run: bash fuzz/check-gate2b.sh fuzz/artifacts/gate2b.json
+      - name: Gate file and log
+        run: cat fuzz/artifacts/gate2b.json fuzz/artifacts/gate2b.log
+      - name: Keep the gate file and its log
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-gate2b-${{ github.sha }}
+          path: |
+            fuzz/artifacts/gate2b.json
+            fuzz/artifacts/gate2b.log
           if-no-files-found: error
           retention-days: 30
 

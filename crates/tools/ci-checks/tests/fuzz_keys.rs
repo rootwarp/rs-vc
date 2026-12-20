@@ -89,10 +89,11 @@ fn path_patches(manifest: &Path) -> Vec<String> {
 }
 
 /// The gates that `gate_select` of the script knows.
-const GATES: [&str; 8] = [
+const GATES: [&str; 9] = [
     "m2a",
     "gate1",
     "gate2a",
+    "gate2b",
     "prefilter",
     "requests",
     "store",

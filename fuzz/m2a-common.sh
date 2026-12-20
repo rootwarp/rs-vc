@@ -1,6 +1,7 @@
 # Shared by fuzz/build-m2a.sh, fuzz/run-m2a-gate.sh, fuzz/check-m2a-gate.sh and
 # fuzz/coverage-m2a.sh (and so by fuzz/run-gate1.sh and fuzz/check-gate1.sh, which run the gate
-# scripts with --gate gate1, fuzz/run-gate2a.sh and fuzz/check-gate2a.sh, with --gate gate2a, and
+# scripts with --gate gate1, fuzz/run-gate2a.sh and fuzz/check-gate2a.sh, with --gate gate2a,
+# fuzz/run-gate2b.sh and fuzz/check-gate2b.sh, with --gate gate2b, and
 # fuzz/run-prefilter-gate.sh and fuzz/check-prefilter-gate.sh, with --gate prefilter, and fuzz/run-requests-gate.sh and
 # fuzz/check-requests-gate.sh, with --gate requests, and fuzz/run-store-gate.sh and
 # fuzz/check-store-gate.sh, with --gate store, and fuzz/run-contracts-gate.sh and
@@ -29,6 +30,10 @@ GATE1_TARGETS=(rpc_chunk gossip_transform message_id enr_fields status_v2 metada
 # column requests (DataColumnSidecarsByRange v1, DataColumnSidecarsByRoot v1) through the timed codec
 # and the request decoder, then the admission check.
 GATE2A_TARGETS=(data_column_sidecar columns_by_range_req columns_by_root_req)
+
+# Gate 2b: the column path of node mode. Gossip columns, the fetch of columns that peers give,
+# a temporary cl-chain-columns env, and the two column requests of ColumnServer.
+GATE2B_TARGETS=(node_columns)
 
 # The prefilter gate: the store-free checks and the bounded decode of a gossip message
 # (p2p-wire's Prefilter), one target for each topic that cl-p2p subscribes.
@@ -158,6 +163,13 @@ GATE2A_KEY_PATHS=(
   fuzz/run-gate2a.sh
 )
 
+# Gate 2b's key: the m2a key (the closure holds cl-chain and cl-chain-columns), plus
+# fuzz/run-gate2b.sh. Both lockfiles are keyed as for m2a.
+GATE2B_KEY_PATHS=(
+  "${M2A_KEY_PATHS[@]}"
+  fuzz/run-gate2b.sh
+)
+
 # The prefilter gate's key: the m2a key (the closure holds p2p-wire's prefilter and the decoders of
 # consensus-types), plus fuzz/run-prefilter-gate.sh. Both lockfiles are keyed as for m2a.
 PREFILTER_KEY_PATHS=(
@@ -192,7 +204,7 @@ SERVICES_KEY_PATHS=(
   fuzz/run-services-gate.sh
 )
 
-# gate_select <m2a|gate1|gate2a|prefilter|requests|store|contracts|services>: the gate the scripts run and check. Sets GATE_ID (the gate file's
+# gate_select <m2a|gate1|gate2a|gate2b|prefilter|requests|store|contracts|services>: the gate the scripts run and check. Sets GATE_ID (the gate file's
 # "gate"), GATE_LABEL (for messages), GATE_TARGETS, GATE_KEY_PATHS (the files are M2A_KEY_FILES
 # for every gate), GATE_FILE (the default gate file under fuzz/artifacts/), GATE_WORK (the run's work
 # directory under fuzz/target/), and GATE_RUNNER and GATE_CHECKER (the scripts, for messages).
@@ -216,6 +228,12 @@ gate_select() {
       GATE_RUNNER=fuzz/run-gate2a.sh GATE_CHECKER=fuzz/check-gate2a.sh
       GATE_TARGETS=("${GATE2A_TARGETS[@]}")
       GATE_KEY_PATHS=("${GATE2A_KEY_PATHS[@]}")
+      ;;
+    gate2b)
+      GATE_ID=gate2b-fuzz GATE_LABEL="gate 2b" GATE_FILE=gate2b.json GATE_WORK=gate2b
+      GATE_RUNNER=fuzz/run-gate2b.sh GATE_CHECKER=fuzz/check-gate2b.sh
+      GATE_TARGETS=("${GATE2B_TARGETS[@]}")
+      GATE_KEY_PATHS=("${GATE2B_KEY_PATHS[@]}")
       ;;
     prefilter)
       GATE_ID=prefilter-fuzz GATE_LABEL="prefilter gate" GATE_FILE=prefilter-gate.json
@@ -301,6 +319,8 @@ M2A_REQUIRED_SECONDS=3600
 # store_values gets 64 KiB: most inputs are an edit of a valid value that the target holds.
 # open_envelope and the request targets get 64 KiB: a batch of many messages. proto_verify_request
 # gets 256 KiB: a row of 64 cells for RecoverCells has 131,072 B of cells.
+# node_columns gets 64 KiB: a sequence of column operations, a gossip sidecar at the Sepolia
+# cap, or one wrapped column request of gate 2a.
 M2A_RSS_LIMIT_MB=2048
 M2A_MALLOC_LIMIT_MB=128
 M2A_TIMEOUT_S=10
@@ -308,7 +328,7 @@ m2a_max_len() {
   case $1 in
     blocks_by_range_resp | gossip_transform | message_id) echo 2097152 ;;
     prefilter_beacon_block | prefilter_execution_payload | prefilter_attester_slashing) echo 2097152 ;;
-    prefilter_beacon_aggregate_and_proof | prefilter_data_column_sidecar | store_values) echo 65536 ;;
+    prefilter_beacon_aggregate_and_proof | prefilter_data_column_sidecar | store_values | node_columns) echo 65536 ;;
     proto_verify_request) echo 262144 ;;
     open_envelope | proto_*_request) echo 65536 ;;
     rpc_chunk | data_column_sidecar) echo 1048576 ;;
