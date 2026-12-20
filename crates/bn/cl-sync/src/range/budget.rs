@@ -35,14 +35,15 @@ pub fn set_test_budget(range: usize, answer: usize, payload: usize) {
 
 /// The SSZ bytes of all blocks that a range sync holds, at most \[est\].
 ///
-/// cl-sync has `MemoryMax=1G` (`cl-node`, `units.rs`). The sum:
+/// The budgets here must fit in 1 GiB. cl-sync has `MemoryMax=1536M` (`cl-node`, `units.rs`), but the rest
+/// is for the anchor fetch only. The sum:
 ///
 /// - 384 MiB: this budget.
 /// - 60 MiB: for each of the 2 open answers, one message of 10 MiB in the buffer of gRPC, which can have
 ///   twice that size while it grows, and the block that is decoded from it and not kept yet.
 /// - 128 MiB: the blocks of backfill ([`BACKFILL_BYTES`]). It asks for none while range sync runs, and
 ///   what its receiver has can stay.
-/// - 452 MiB are left for the rest of the process.
+/// - 452 MiB of the 1 GiB are left for the rest of the process.
 pub const RANGE_BYTES: usize = 384 << 20;
 
 /// The SSZ bytes of all blocks that block backfill holds, at most \[est\]: the answer that is on its way,

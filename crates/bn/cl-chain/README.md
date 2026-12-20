@@ -42,7 +42,7 @@ cl-api = 997
 "/ethswarm.chain.v1.EventsService/Subscribe" = ["cl-store", "cl-api"]
 "/ethswarm.chain.v1.ImportService/BootstrapStream" = ["cl-sync"]
 "/ethswarm.chain.v1.ImportService/ImportBatch" = ["cl-sync"]
-"/ethswarm.chain.v1.ImportService/GetChainStatus" = ["cl-api"]
+"/ethswarm.chain.v1.ImportService/GetChainStatus" = ["cl-sync", "cl-api"]
 "/ethswarm.chain.v1.QueryService/GetStateSummary" = ["cl-api"]
 
 [chain]

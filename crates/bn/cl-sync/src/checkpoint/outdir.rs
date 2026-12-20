@@ -184,6 +184,13 @@ impl Dir {
         }
     }
 
+    /// Whether `name` is a regular file. A symlink to one is none.
+    pub fn is_file(&self, name: &str) -> Result<bool, AnchorError> {
+        let st = rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| io_err("stat", &self.join(name), e.into()))?;
+        Ok(FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+    }
+
     /// Renames `name` to `to_name`, which it replaces.
     pub fn rename(&self, name: &str, to_name: &str) -> io::Result<()> {
         Ok(rustix::fs::renameat(&self.fd, name, &self.fd, to_name)?)
@@ -249,9 +256,7 @@ impl Dir {
             let Some(&file) = allowed.iter().find(|a| name == **a) else {
                 return Ok(None);
             };
-            let st = rustix::fs::statat(&self.fd, file, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| io_err("stat", &self.join(file), e.into()))?;
-            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            if !self.is_file(file)? {
                 return Ok(None);
             }
             files.push(file);
@@ -286,6 +291,8 @@ impl Dir {
                 rustix::fs::unlinkat(&child, file, AtFlags::empty())?;
             }
         }
+        // Some file systems refuse to remove a directory that is open.
+        drop(child);
         Ok(rustix::fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR)?)
     }
 }

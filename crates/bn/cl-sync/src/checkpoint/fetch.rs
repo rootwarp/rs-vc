@@ -66,15 +66,18 @@
 //! rollback of a failed publish fails too: then the error and the `abort` line's `left` list
 //! name every file that may remain, and the operator deletes them.
 //!
+//! **A run that is dropped**, as on a SIGTERM of cl-sync, deletes its quarantined bodies too. It writes no
+//! `abort` line.
+//!
 //! **A killed run** deletes nothing. Its `quarantine/<random>/` stays, with bodies that no check
 //! passed or that were not published. Nothing reads them, as a consumer starts at `anchor.json`. The
-//! next run into the directory removes them before its first request: it holds the lock, so each such
-//! directory is of a run that is gone. It removes only a directory with the name of a run that has
-//! nothing but `block.ssz` and `state.ssz`, as regular files. Any other one stays as it is. If the
-//! run died while it published, with no `anchor.json`, the links that it made in the output directory
-//! go too: each is one file with the one in quarantine, so it is of that run. A `block.ssz` from
-//! anywhere else is never deleted, and it refuses the run
-//! ([`AnchorError::OutputExists`]).
+//! next run into the directory removes them before its first request, and so does [`discard`]: it holds
+//! the lock, so each such directory is of a run that is gone. The temp file of a cut publish goes too.
+//! It removes only a directory with the name of a run that has nothing but `block.ssz` and `state.ssz`,
+//! as regular files. Any other one stays as it is. If the run died while it published, with no
+//! `anchor.json`, the links that it made in the output directory go too: each is one file with the one in
+//! quarantine, so it is of that run. A `block.ssz` from anywhere else is never deleted, and it refuses
+//! the run ([`AnchorError::OutputExists`]).
 //!
 //! [`check`] compares the two providers only. It takes no operator checkpoint and gives no
 //! anchor: its candidate is the finalized checkpoint that both report, with the header asked
@@ -539,7 +542,7 @@ pub async fn run<E: Preset>(
     echo: bool,
 ) -> Result<Anchor, AnchorError> {
     run_with::<E>(
-        config_path,
+        Source::File(config_path),
         out_dir,
         ws,
         chain,
@@ -550,9 +553,56 @@ pub async fn run<E: Preset>(
     .await
 }
 
+/// [`run`] with a `config` that is loaded already, and no echo.
+pub async fn run_config<E: Preset>(
+    config: &Config,
+    out_dir: &Path,
+    ws: WsCheckpoint,
+    chain: &Chain<'_>,
+) -> Result<Anchor, AnchorError> {
+    let config = Source::Loaded(config);
+    run_with::<E>(config, out_dir, ws, chain, false, &RealFs, &SystemResolver).await
+}
+
+/// Removes the anchor of an earlier run from `out_dir`, if it is there: `anchor.json` first, as it
+/// is the commit marker. What a killed run left goes as the module docs say. The run log stays.
+///
+/// # Errors
+///
+/// `out_dir` is not safe to use or another run has its lock, or a file cannot be removed.
+pub fn discard(out_dir: &Path) -> Result<(), AnchorError> {
+    // `open_out` creates a directory that is not there.
+    if !out_dir.exists() {
+        return Ok(());
+    }
+    let out = Dir::open_out(out_dir)?;
+    let _lock = lock_out_dir(&out)?;
+    for file in [ANCHOR_FILE, STATE_FILE, BLOCK_FILE] {
+        if out.exists(file)? {
+            out.unlink(file)
+                .map_err(|e| io_err("remove", &out.join(file), e))?;
+        }
+    }
+    remove_temp_files(&out)?;
+    if out.exists(QUARANTINE_DIR)? {
+        let quarantine = out.open_child(QUARANTINE_DIR, false)?;
+        Fetch::remove_leftovers(&out, &quarantine, |_, _| Ok(()))?;
+    }
+    out.sync().map_err(|e| io_err("fsync", out.path(), e))
+}
+
+/// Where a run has its config from.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// The file at this path, which the run reads.
+    File(&'a Path),
+    /// The caller.
+    Loaded(&'a Config),
+}
+
 /// [`run`] with the publish step's file operations from `fs`.
 pub(crate) async fn run_with<E: Preset>(
-    config_path: &Path,
+    config: Source<'_>,
     out_dir: &Path,
     ws: WsCheckpoint,
     chain: &Chain<'_>,
@@ -561,14 +611,17 @@ pub(crate) async fn run_with<E: Preset>(
     resolver: &dyn Resolve,
 ) -> Result<Anchor, AnchorError> {
     let out = Dir::open_out(out_dir)?;
-    let _lock = lock_out_dir(&out)?;
+    let lock = lock_out_dir(&out)?;
     let mut log = RunLog::open_in(&out, RUN_LOG_FILE, echo)?;
     log_event(
         &mut log,
         "start",
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "config": config_path.display().to_string(),
+            "config": match config {
+                Source::File(path) => path.display().to_string(),
+                Source::Loaded(_) => "(given)".to_owned(),
+            },
             "out_dir": out_dir.display().to_string(),
             "ws_checkpoint": ws.to_string(),
             "network": chain.config.config_name(),
@@ -580,8 +633,8 @@ pub(crate) async fn run_with<E: Preset>(
         out,
         quarantine: None,
     };
-    let result = fetch.run::<E>(config_path, ws, chain, fs, resolver).await;
-    fetch.discard_quarantine();
+    let result = fetch.run::<E>(config, ws, chain, fs, resolver).await;
+    let _lock = remove(fetch.quarantine.take(), lock).await;
     result.map_err(|e| abort(&mut fetch.log, e))
 }
 
@@ -642,7 +695,7 @@ pub(crate) async fn check_logged<E: EthSpec>(
         quarantine: None,
     };
     let result = fetch.check_anchor::<E>(config, resolver).await;
-    fetch.discard_quarantine();
+    remove(fetch.quarantine.take(), ()).await;
     let Fetch { mut log, out, .. } = fetch;
     drop(out);
     // A check writes nothing: a scratch directory it cannot remove fails it.
@@ -787,11 +840,32 @@ impl PublishFs for RealFs {
     }
 }
 
-/// `quarantine/` and this run's own `quarantine/<random>/` in it.
+/// `quarantine/` and this run's own `quarantine/<random>/` in it, which goes with it: after a failure the
+/// bodies are untrusted, and after publishing they are hard-linked into the output directory.
 struct Quarantine {
     parent: Dir,
     name: String,
-    run: Dir,
+    /// `None` only in the drop.
+    run: Option<Dir>,
+}
+
+/// Drops `quarantine` on a blocking thread, as a state can have 512 MiB to free, and gives `lock` back.
+/// The thread has the lock until then, also if this future is dropped.
+async fn remove<L: Send + 'static>(quarantine: Option<Quarantine>, lock: L) -> Option<L> {
+    let remove = move || {
+        drop(quarantine);
+        lock
+    };
+    tokio::task::spawn_blocking(remove).await.ok()
+}
+
+/// For a run that is dropped or that panics. Else [`remove`] does it.
+impl Drop for Quarantine {
+    fn drop(&mut self) {
+        // Some file systems refuse to remove a directory that is open.
+        drop(self.run.take());
+        let _ = self.parent.remove_child(&self.name);
+    }
 }
 
 /// Everything both providers agreed on, every check passed.
@@ -840,30 +914,31 @@ impl Fetch {
         self.event("check", json!({"check": check, "ok": ok}))
     }
 
-    /// Removes this run's quarantine directory: after a failure the bodies are untrusted, and
-    /// after publishing they are hard-linked into the output directory.
-    fn discard_quarantine(&mut self) {
-        if let Some(q) = self.quarantine.take() {
-            drop(q.run);
-            let _ = q.parent.remove_child(&q.name);
-        }
-    }
-
     /// Opens `quarantine/` (mode 0700, created if missing), removes what killed runs left in it, and
     /// creates this run's own `quarantine/<random>/` (mode 0700). Both are refused unless safe.
     fn open_quarantine(&mut self) -> Result<(), AnchorError> {
         let parent = self.out.open_child(QUARANTINE_DIR, true)?;
         parent.make_private()?;
-        self.remove_leftovers(&parent)?;
+        remove_temp_files(&self.out)?;
+        let Self { out, log, .. } = self;
+        Self::remove_leftovers(out, &parent, |name, files| {
+            let fields = json!({"quarantine": name, "files": files});
+            log_event(log, "leftover_removed", fields)
+        })?;
         let name = random_name()?;
-        let run = parent.create_child(&name)?;
+        let run = Some(parent.create_child(&name)?);
         self.quarantine = Some(Quarantine { parent, name, run });
         Ok(())
     }
 
     /// Removes what killed runs left in `quarantine`, and the links of a publish that one of them did
-    /// not end (see the module docs). The caller holds the lock, so no such run is alive.
-    fn remove_leftovers(&mut self, quarantine: &Dir) -> Result<(), AnchorError> {
+    /// not end (see the module docs). `removed` gets the name and the files of each directory. The
+    /// caller holds the lock of `out`, so no such run is alive.
+    fn remove_leftovers(
+        out: &Dir,
+        quarantine: &Dir,
+        mut removed: impl FnMut(&str, &[&str]) -> Result<(), AnchorError>,
+    ) -> Result<(), AnchorError> {
         for name in quarantine.names()? {
             let Some(name) = name.to_str().filter(|n| is_random_name(n)) else {
                 continue;
@@ -875,18 +950,15 @@ impl Fetch {
             let Some(files) = run.only_files(&[BLOCK_FILE, STATE_FILE])? else {
                 continue;
             };
-            if !self.out.exists(ANCHOR_FILE)? {
+            if !out.exists(ANCHOR_FILE)? {
                 for file in &files {
-                    if run.same_file(file, &self.out)? {
-                        let path = self.out.join(file);
-                        self.out
-                            .unlink(file)
-                            .map_err(|e| io_err("remove", &path, e))?;
+                    if run.same_file(file, out)? {
+                        let path = out.join(file);
+                        out.unlink(file).map_err(|e| io_err("remove", &path, e))?;
                     }
                 }
                 // Before the proof that they are of that run goes.
-                let path = self.out.path();
-                self.out.sync().map_err(|e| io_err("fsync", path, e))?;
+                out.sync().map_err(|e| io_err("fsync", out.path(), e))?;
             }
             for file in &files {
                 run.unlink(file)
@@ -895,10 +967,7 @@ impl Fetch {
             quarantine
                 .remove_empty(name)
                 .map_err(|e| io_err("remove", run.path(), e))?;
-            self.event(
-                "leftover_removed",
-                json!({"quarantine": name, "files": files}),
-            )?;
+            removed(name, &files)?;
         }
         Ok(())
     }
@@ -907,7 +976,7 @@ impl Fetch {
     fn run_dir(&self) -> Result<&Dir, AnchorError> {
         self.quarantine
             .as_ref()
-            .map(|q| &q.run)
+            .and_then(|q| q.run.as_ref())
             .ok_or_else(|| AnchorError::Io {
                 context: "quarantine".into(),
                 source: io::Error::other("not opened"),
@@ -1036,14 +1105,17 @@ impl Fetch {
 
     async fn run<E: Preset>(
         &mut self,
-        config_path: &Path,
+        config: Source<'_>,
         ws: WsCheckpoint,
         chain: &Chain<'_>,
         fs: &dyn PublishFs,
         resolver: &dyn Resolve,
     ) -> Result<Anchor, AnchorError> {
         self.open_quarantine()?;
-        let config = Config::load(config_path)?;
+        let config = match config {
+            Source::File(path) => Config::load(path)?,
+            Source::Loaded(config) => config.clone(),
+        };
         self.log_providers(&config)?;
         // Checked up front so a run does not download for nothing; publish enforces it.
         for file in [ANCHOR_FILE, BLOCK_FILE, STATE_FILE] {
@@ -1361,12 +1433,9 @@ impl Fetch {
         )?;
         // The file is at most `max_body_bytes`; decoding needs it in memory.
         let run_dir = self.run_dir()?;
-        let read = |e| io_err("read", &run_dir.join(file), e);
-        let mut bytes = Vec::new();
-        let mut f = tokio::fs::File::from_std(run_dir.open_read(file).map_err(read)?);
-        tokio::io::AsyncReadExt::read_to_end(&mut f, &mut bytes)
+        let bytes = read_whole(run_dir, file, d.len)
             .await
-            .map_err(read)?;
+            .map_err(|e| io_err("read", &run_dir.join(file), e))?;
         Ok((d, bytes))
     }
 
@@ -1458,6 +1527,20 @@ impl Fetch {
             });
         }
         Ok((state, d))
+    }
+}
+
+/// The file `name` in `dir`, which has `len` bytes. The buffer has that length at once and never grows: a
+/// buffer that grows holds a state two times.
+async fn read_whole(dir: &Dir, name: &str, len: u64) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    let mut file = tokio::fs::File::from_std(dir.open_read(name)?);
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes).await?;
+    match file.read(&mut [0u8]).await? {
+        0 => Ok(bytes),
+        _ => Err(io::Error::other("it grew after the download")),
     }
 }
 
@@ -1586,6 +1669,29 @@ fn random_name() -> Result<String, AnchorError> {
 /// Whether [`random_name`] can give `name`.
 fn is_random_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Removes the temp files that killed runs left in `out`. The caller holds its lock.
+fn remove_temp_files(out: &Dir) -> Result<(), AnchorError> {
+    for name in out.names()? {
+        let Some(name) = name.to_str().filter(|n| is_temp_name(n)) else {
+            continue;
+        };
+        if out.is_file(name)? {
+            out.unlink(name)
+                .map_err(|e| io_err("remove", &out.join(name), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether [`publish`] can give `name` to its temp file.
+fn is_temp_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|n| n.strip_prefix(ANCHOR_FILE))
+        .and_then(|n| n.strip_prefix('.'))
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .is_some_and(is_random_name)
 }
 
 /// Publishes the checked bodies in `run_dir` and `anchor_json` into `out`, never replacing an

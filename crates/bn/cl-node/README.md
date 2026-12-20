@@ -39,11 +39,11 @@ wiring (cl-verify's command-line flags included) comes with the service mains.
 | cl-store | ethswarm-store | chain chain-store | 512M | AF_UNIX AF_INET, loopback | – | – |
 | cl-discv5 | ethswarm-discv5 | – | 128M | AF_UNIX AF_INET AF_INET6 | nodekey | ethswarm-discv5 |
 | cl-p2p | ethswarm-p2p | chain discv5 store | 1152M (supernode: 1536M, `MemoryHigh=1280M`) | AF_UNIX AF_INET AF_INET6 AF_NETLINK | nodekey | ethswarm-p2p |
-| cl-sync | ethswarm-sync | chain p2p store | 1G | AF_UNIX AF_INET, loopback | – | ethswarm-sync |
+| cl-sync | ethswarm-sync | chain p2p store | 1536M | AF_UNIX AF_INET AF_INET6 | – | ethswarm-sync |
 | cl-api | ethswarm-api | chain discv5 p2p store sync | 1G | AF_UNIX AF_INET AF_INET6 | – | – |
 
 "loopback": also `IPAddressAllow=localhost` and `IPAddressDeny=any`.
-MemoryMax adds up to 7,680 MiB (8,064 MiB with `--supernode`). Groups are `ethswarm-<svc>`,
+MemoryMax adds up to 8,192 MiB (8,576 MiB with `--supernode`). Groups are `ethswarm-<svc>`,
 sorted. Nothing is in group `ethswarm-api`: its caller is the operator, who adds an account by
 hand.
 
@@ -66,15 +66,22 @@ one `Wants=` per service, in start order, and `WantedBy=multi-user.target`.
 - **Socket groups.** svc-runtime refuses a socket group that is not the process's primary group
   (a chown would be killed by `~@privileged`). So each service's own group is its socket's
   group, and a caller holds the callee's group as a supplementary group. No UID or GID is shared.
-- **IP on loopback only for cl-verify, cl-chain, cl-store and cl-sync.** svc-runtime binds each
+- **IP on loopback only for cl-verify, cl-chain and cl-store.** svc-runtime binds each
   service's `/metrics` on 127.0.0.1 before READY=1 (ARCH: every service serves its registry
   there), and `RestrictAddressFamilies=AF_UNIX` refuses that socket, loopback included: the unit
   would never get ready. So they get AF_INET (no AF_INET6: `LOOPBACK_ADDRESS_FAMILIES` in
   `src/units.rs`, the one place to change if that ruling does) with `IPAddressAllow=localhost`
-  and `IPAddressDeny=any`; the four network services get no such pair. ARCH lists "cl-sync →
-  providers HTTPS" (the checkpoint fetch), but today's cl-sync service makes no network call: it
-  stays loopback only until the [5.1] (#79) fetch runs inside it (outbound HTTPS, #283; the TODO
-  on `SYNC_LOOPBACK_ONLY` in `src/units.rs`).
+  and `IPAddressDeny=any`; the five network services get no such pair. cl-sync is one of them: it
+  gets the anchor from its two checkpoint providers (ARCH: "cl-sync → providers HTTPS").
+- **1536M for cl-sync, not the 1G of ARCH §9, is for the checkpoint fetch only** \[est\], not measured
+  yet (#1916). The budgets of range sync and backfill still fit in 1G. The bodies go to a file first. Then the state is in memory as SSZ (139 bytes
+  for each validator, and 3 MB) and decoded (about 460 bytes, and 18 MB) at the same time, which is the
+  peak. For 1.2 million validators that is about 170 MB and 570 MB. For 1.75 million it is about 245 MB
+  and 820 MB, so 1,065 MB of the 1,611 MB. About 2.5 million validators fit. `max_body_bytes` of the fetch
+  (512 MiB, which is also its largest value) is not a bound that fits. The hand-over reads the state in
+  chunks. A kill by the limit leaves no anchor, and the next start fetches again.
+- **The provider file of cl-sync** (`checkpoint_config`) is `root:ethswarm-sync` with mode 0640. cl-sync
+  refuses one that others can read, as a provider URL can have an API key in it.
 - **AF_NETLINK for cl-p2p** only: libp2p-tcp watches the interfaces (if-watch) through a netlink
   route socket for its wildcard listen.
 - **Timeouts.** 90 s to start covers cl-chain's 30 s wait for cl-verify and opening its store;
@@ -226,4 +233,4 @@ the command lines, the exit status and the port table against the real programs.
 - #84: the Kurtosis run logs (reaching head through `cl-node launch`).
 - Per-service config wiring: `ExecStart=` arguments (cl-verify's flags), config files, and
   `STATE_DIRECTORY` in launch mode.
-- cl-sync's outbound HTTPS once it fetches its checkpoint (#283, above).
+- The peak of cl-sync in a real checkpoint fetch under its unit (above).

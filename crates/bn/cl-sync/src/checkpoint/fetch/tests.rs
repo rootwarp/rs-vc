@@ -244,7 +244,7 @@ impl Net {
 
     async fn run_with(&self, fs: &dyn PublishFs) -> Result<Anchor, AnchorError> {
         run_with::<Mainnet>(
-            &self.config,
+            Source::File(&self.config),
             &self.out,
             self.ws,
             &fixture_chain(),
@@ -1545,7 +1545,7 @@ async fn providers_resolving_to_a_common_address_are_refused_before_any_request(
     ] {
         let answer = answer.iter().map(|a| a.parse().unwrap()).collect();
         let err = run_with::<Mainnet>(
-            &net.config,
+            Source::File(&net.config),
             &net.out,
             net.ws,
             &fixture_chain(),
@@ -1582,7 +1582,7 @@ async fn a_provider_that_does_not_resolve_is_unreachable() {
     let net = Net::start(Node::honest(&a0, 5), Node::honest(&a0, 5)).await;
     for answer in [Err(std::io::Error::other("NXDOMAIN")), Ok(vec![])] {
         let err = run_with::<Mainnet>(
-            &net.config,
+            Source::File(&net.config),
             &net.out,
             net.ws,
             &fixture_chain(),
@@ -1670,8 +1670,9 @@ async fn a_name_lookup_has_the_time_of_a_request() {
     let (a, b) = (Node::honest(&a0, 5), Node::honest(&a0, 5));
     let net = Net::start_with(a, b, ("A", "B"), "request_timeout_secs = 1").await;
     let chain = fixture_chain();
+    let source = Source::File(&net.config);
     let run = run_with::<Mainnet>(
-        &net.config,
+        source,
         &net.out,
         net.ws,
         &chain,
@@ -1688,6 +1689,19 @@ async fn a_name_lookup_has_the_time_of_a_request() {
 }
 
 #[tokio::test]
+async fn a_body_is_read_at_its_exact_length() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(STATE_FILE), [7; 100]).unwrap();
+    let out = Dir::open_out(dir.path()).unwrap();
+    let whole = read_whole(&out, STATE_FILE, 100).await.unwrap();
+    assert_eq!((whole.len(), whole.capacity()), (100, 100));
+    for (len, why) in [(99, "it grew"), (101, "eof")] {
+        let err = read_whole(&out, STATE_FILE, len).await.unwrap_err();
+        assert!(err.to_string().contains(why), "{len}: {err}");
+    }
+}
+
+#[tokio::test]
 async fn the_fetch_dials_exactly_the_addresses_the_independence_check_saw() {
     // After the check, beta.test "moves" onto A's address. The fetch still dials ::1, and the
     // name is never looked up again: no second answer can put both providers on one machine.
@@ -1699,7 +1713,7 @@ async fn the_fetch_dials_exactly_the_addresses_the_independence_check_saw() {
         lookups: AtomicUsize::new(0),
     };
     let anchor = run_with::<Mainnet>(
-        &net.config,
+        Source::File(&net.config),
         &net.out,
         net.ws,
         &fixture_chain(),

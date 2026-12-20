@@ -1,7 +1,9 @@
 //! The hand-over of an anchor directory to cl-chain: to its real `BootstrapStream` server, and to a
 //! scripted one that fails or lies.
 
-use cl_chain::core::queue;
+use cl_chain::core::publish::Publisher;
+use cl_chain::core::{queue, ChainCore};
+use cl_chain::events::ChainEvents;
 use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::install::{Installer, Parts};
 use cl_chain::import::service::ImportServer;
@@ -12,14 +14,18 @@ use cl_chain::verify::client::BlsOutcome;
 use cl_chain::verify::deposits::{DepositVerdictsFuture, DepositVerifier};
 use cl_chain::verify::key_feeds::KeyFeeds;
 use cl_sync::bootstrap::{hand_over, HandOverError, ATTEMPTS};
+use cl_sync::checkpoint::config::Config;
 use cl_sync::checkpoint::fetch::{
     root_hex, Anchor, FileRecord, ANCHOR_FILE, BLOCK_FILE, STATE_FILE,
 };
+use cl_sync::settings::Checkpoint;
+use cl_sync::sync_loop::{not_started, SyncLoop, Waits, NO_RANGE_SYNC};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::primitives::Root;
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
+use ethswarm_proto::sync::SyncState;
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
 use ipc::error::wire_error;
 use ipc::fence::{FencedRequest, FencedResult};
@@ -36,11 +42,14 @@ use pb::import_service_server::{ImportService, ImportServiceServer};
 use sha2::{Digest, Sha256};
 use state_transition::SignatureSet;
 use std::collections::VecDeque;
+use std::net::Ipv6Addr;
 use std::path::Path;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use store_schema::env::{open_writer, WriterOptions, MIN_MAX_SIZE};
 use testkit::anchor::fixtures::pinned_export;
-use testkit::checkpoint_server::{self, CLOCK};
+use testkit::checkpoint_server::{self, CheckpointServer, CLOCK};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -119,11 +128,20 @@ impl InstallAnchor for Install {
 
 /// The real cl-chain server with `install`.
 async fn chain(install: Arc<dyn InstallAnchor>, link: &Link, mode: &Mode) -> Connection {
+    serve(link, mode, |imports| imports.with_anchor_install(install)).await
+}
+
+/// The real cl-chain server with the parts that `with` gives it.
+async fn serve(
+    link: &Link,
+    mode: &Mode,
+    with: impl FnOnce(ImportServer<Minimal>) -> ImportServer<Minimal>,
+) -> Connection {
     let (stop, stopped) = watch::channel(false);
     // The server ends its streams when the sender is gone.
     std::mem::forget(stop);
     let (core, _) = queue::<Minimal>(1);
-    let imports = ImportServer::new(link.clone(), core, stopped).with_anchor_install(install);
+    let imports = with(ImportServer::new(link.clone(), core, stopped));
     mode.connect(Server::new(Routes::new(imports.into_service())))
         .await
 }
@@ -182,11 +200,28 @@ async fn starts_the_core(honest: checkpoint_server::Mode, slot: u64) {
         .unwrap();
     assert_eq!((anchor.slot, anchor.finalized_epoch), (slot, 2));
 
+    let (server, link, cores) = new_chain(data.path()).await;
+    for time in ["first", "second"] {
+        let got = hand_over(server.transport.clone(), &link, &out).await;
+        let got = got.unwrap_or_else(|e| panic!("{time}: {e}"));
+        assert_eq!(got.anchor_slot, anchor.slot, "{time}");
+        let root = Root::from_slice(&got.head_root);
+        assert_eq!(format!("{root:#x}"), anchor.block_root, "{time}");
+    }
+    assert_eq!(cores.try_iter().count(), 1, "one core");
+    let base = FileSet::open(data.path()).unwrap().1.base.unwrap();
+    let fetched = std::fs::read(out.join(STATE_FILE)).unwrap();
+    assert!(base.state == fetched, "{honest:?}: the state as it came");
+}
+
+/// The real cl-chain with no anchor, and its files in `data`: `GetChainStatus` and `BootstrapStream`
+/// as node mode serves them. The core that an install starts goes out.
+async fn new_chain(data: &Path) -> (Connection, Link, Receiver<ChainCore<Minimal>>) {
     let config = pinned_export().unwrap().config;
     let net = ChainNetwork::new("cl-sync/test", config.clone(), support::GENESIS).unwrap();
     let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
     let max_size = MIN_MAX_SIZE;
-    let env = open_writer(&data.path().join("env"), WriterOptions { max_size }).unwrap();
+    let env = open_writer(&data.join("env"), WriterOptions { max_size }).unwrap();
     let nowhere = Endpoint::from_static("http://[::1]:1").connect_lazy();
     let parts = Parts {
         config,
@@ -201,26 +236,68 @@ async fn starts_the_core(honest: checkpoint_server::Mode, slot: u64) {
         runtime: Handle::current(),
         disk_budget: Arc::new(Budget::new(DiskBudget::default().caps())),
     };
-    let (files, loaded) = FileSet::open(data.path()).unwrap();
+    let (files, loaded) = FileSet::open(data).unwrap();
     let (started, cores) = std::sync::mpsc::channel();
+    let (publisher, views) = Publisher::new(ChainEvents::new(link.slots_per_epoch()));
     let installer = Installer::<Minimal>::new(parts, files, &loaded, move |core| {
-        started.send(core).unwrap();
+        let core = core.with_publisher(publisher);
+        started.send(core.map_err(std::io::Error::other)?).unwrap();
         Ok(())
     })
     .unwrap();
-    let server = chain(Arc::new(installer), &link, &Mode::InProcess).await;
+    let server = serve(&link, &Mode::InProcess, |imports| {
+        imports
+            .with_anchor_install(Arc::new(installer))
+            .with_status(views)
+    })
+    .await;
+    (server, link, cores)
+}
 
-    for time in ["first", "second"] {
-        let got = hand_over(server.transport.clone(), &link, &out).await;
-        let got = got.unwrap_or_else(|e| panic!("{time}: {e}"));
-        assert_eq!(got.anchor_slot, anchor.slot, "{time}");
-        let root = Root::from_slice(&got.head_root);
-        assert_eq!(format!("{root:#x}"), anchor.block_root, "{time}");
-    }
+/// The whole way of the service: cl-chain says that it has no anchor, so the loop fetches the one of
+/// the operator and hands it over. The status then has it, and the files are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_loop_gives_a_new_chain_its_anchor() {
+    let (dir, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (server, link, cores) = new_chain(data.path()).await;
+    let a = CheckpointServer::start(checkpoint_server::Mode::Match);
+    let a = a.await.unwrap();
+    let b = CheckpointServer::start_on(Ipv6Addr::LOCALHOST.into(), checkpoint_server::Mode::Match);
+    let b = b.await.unwrap();
+    let anchor_dir = dir.path().join("anchor");
+    let (progress, mut reports) = watch::channel(not_started());
+    let sync = SyncLoop {
+        chain: server.transport.clone(),
+        link,
+        config: pinned_export().unwrap().config,
+        genesis: support::GENESIS,
+        clock: support::clock,
+        checkpoint: Some(Checkpoint {
+            ws: a.anchor().ws_checkpoint().parse().unwrap(),
+            providers: Config::from_toml(&support::providers("", &a.url(), &b.url())).unwrap(),
+        }),
+        anchor_dir: anchor_dir.clone(),
+        waits: Waits {
+            poll: Duration::from_millis(10),
+            ..Waits::default()
+        },
+        progress,
+    };
+    let anchored = reports.wait_for(|report| match report {
+        Ok(progress) => progress.reason == NO_RANGE_SYNC,
+        Err(_) => false,
+    });
+    let anchored = tokio::select! {
+        anchored = anchored => anchored.unwrap().clone().unwrap(),
+        () = sync.run::<Minimal>() => panic!("the loop ended"),
+        () = tokio::time::sleep(Duration::from_secs(120)) => panic!("no anchor in time"),
+    };
+    assert_eq!(anchored.state(), SyncState::Stalled);
+    assert_eq!((anchored.head_slot, anchored.anchor_slot), (16, 16));
     assert_eq!(cores.try_iter().count(), 1, "one core");
-    let base = FileSet::open(data.path()).unwrap().1.base.unwrap();
-    let fetched = std::fs::read(out.join(STATE_FILE)).unwrap();
-    assert!(base.state == fetched, "{honest:?}: the state as it came");
+    for file in [ANCHOR_FILE, BLOCK_FILE, STATE_FILE] {
+        assert!(!anchor_dir.join(file).exists(), "{file} stays");
+    }
 }
 
 /// `anchor.json` is the commit marker of a fetch, and it names the bytes of both files.

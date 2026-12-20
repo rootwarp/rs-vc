@@ -6,27 +6,10 @@ use cl_sync::checkpoint::checks::RefusalReason;
 use cl_sync::checkpoint::fetch::{self, AnchorError};
 use network_config::Genesis;
 use std::path::Path;
-use support::{fetch_at, GENESIS};
+use support::{fetch_at, stale_genesis, GENESIS, SECONDS_PER_EPOCH, WS_PERIOD};
 use testkit::checkpoint_server::{Mode, ANCHOR_EPOCH, CLOCK};
 
 mod support;
-
-/// 8 slots of 6 s.
-const SECONDS_PER_EPOCH: u64 = 48;
-/// The weak-subjectivity period of the devnet state, by hand from `gloas/weak-subjectivity.md`
-/// with the minimal config: t = 64 * 32 = 2,048 ETH. The exit churn is max(64, 2,048 / 16) = 128
-/// ETH, the activation churn min(128, 128) = 128 ETH and the consolidation churn 2,048 / 32 = 64
-/// ETH, so delta = 2 * 128 / 3 + 128 / 3 + 64 = 192 ETH. 256 + 10 * 2,048 / (2 * 192 * 100) = 256.
-const WS_PERIOD: u64 = 256;
-
-/// The genesis of the devnet of [`Mode::Stale`]: earlier, so that its anchor's period ended
-/// `epochs_past` epochs before [`CLOCK`].
-fn stale_genesis(epochs_past: u64) -> Genesis {
-    Genesis {
-        genesis_time: CLOCK - (ANCHOR_EPOCH + WS_PERIOD + epochs_past) * SECONDS_PER_EPOCH,
-        ..GENESIS
-    }
-}
 
 /// The names in `dir`, sorted.
 fn names(dir: &Path) -> Vec<String> {

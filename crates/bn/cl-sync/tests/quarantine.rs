@@ -4,7 +4,7 @@
 use cl_sync::bootstrap::{hand_over, HandOverError};
 use cl_sync::checkpoint::config::Config;
 use cl_sync::checkpoint::fetch::{
-    Anchor, AnchorError, ANCHOR_FILE, BLOCK_FILE, QUARANTINE_DIR, STATE_FILE,
+    discard, Anchor, AnchorError, ANCHOR_FILE, BLOCK_FILE, QUARANTINE_DIR, STATE_FILE,
 };
 use cl_sync::checkpoint::http::Client;
 use cl_sync::checkpoint::outdir::Dir;
@@ -20,7 +20,6 @@ use testkit::checkpoint_server::{Mode, CLOCK};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::transport::Endpoint;
 
-#[allow(dead_code)]
 mod support;
 
 const CHILD_OUT: &str = "CL_SYNC_QUARANTINE_CHILD_OUT";
@@ -142,8 +141,10 @@ async fn quarantine_mode_0700() {
             fs::create_dir_all(&quarantine).unwrap();
             fs::set_permissions(&quarantine, fs::Permissions::from_mode(mode)).unwrap();
         }
+        // It lives until the modes are read: a dropped run removes its directory.
+        let mut fetching = std::pin::pin!(fetch("", ENDLESS, &out));
         let state = tokio::select! {
-            got = fetch("", ENDLESS, &out) => panic!("the fetch ended: {got:?}"),
+            got = &mut fetching => panic!("the fetch ended: {got:?}"),
             state = partial_state(&out) => state,
         };
         let run = state.parent().unwrap();
@@ -152,6 +153,19 @@ async fn quarantine_mode_0700() {
             assert_eq!(mode, want, "{earlier:?}: {} {mode:o}", path.display());
         }
     }
+}
+
+/// cl-sync drops a run on a SIGTERM.
+#[tokio::test]
+async fn a_dropped_run_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    tokio::select! {
+        got = fetch("", ENDLESS, &out) => panic!("the fetch ended: {got:?}"),
+        _ = partial_state(&out) => {}
+    }
+    assert!(entries(&out.join(QUARANTINE_DIR)).is_empty());
+    assert_installs_nothing(&out, "dropped").await;
 }
 
 /// Runs only in a child of [`killed`]. A normal run passes straight through.
@@ -224,6 +238,31 @@ async fn the_next_run_removes_what_a_killed_one_left() {
         assert_eq!(fs::read(path.join(BLOCK_FILE)).unwrap(), b"keep");
     }
     assert_eq!(entries(&named("a")).len(), 2);
+}
+
+/// With an anchor in cl-chain no other run comes, so `discard` removes what a killed one left too.
+#[tokio::test]
+async fn discard_removes_what_a_killed_run_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let left = killed(&out);
+    let older = out.join(QUARANTINE_DIR).join("older");
+    fs::create_dir(&older).unwrap();
+    let temp = |name: &str| out.join(format!(".{ANCHOR_FILE}.{name}.tmp"));
+    let (cut, notes, directory) = (temp(&"a".repeat(32)), temp("notes"), temp(&"b".repeat(32)));
+    for file in [&cut, &notes] {
+        fs::write(file, b"{").unwrap();
+    }
+    fs::create_dir(&directory).unwrap();
+    discard(&out).unwrap();
+    assert!(!left.exists() && !cut.exists());
+    assert_eq!(entries(&out.join(QUARANTINE_DIR)), [older]);
+    assert!(notes.exists() && directory.exists());
+    // The temp file goes without a quarantine too.
+    fs::remove_dir_all(out.join(QUARANTINE_DIR)).unwrap();
+    fs::write(&cut, b"{").unwrap();
+    discard(&out).unwrap();
+    assert!(!cut.exists());
 }
 
 /// A directory with the name of a run stays as it is if `plant` puts something in it that no run makes,

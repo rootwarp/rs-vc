@@ -1,8 +1,7 @@
 //! The `cl-sync` process: checkpoint, range and backfill sync, as a service.
 //!
-//! **No sync runs in this version.** The process has its config, its socket, its ACL, `/metrics`
-//! and a clean stop. The loop that gets the anchor and the blocks comes next (#1778). Until then
-//! each RPC says that no sync runs ([`crate::server`]), and each start logs it.
+//! Beside its server runs [`crate::sync_loop`], which gives cl-chain an anchor if cl-chain has none.
+//! **There is no range sync and no backfill in this version** (#1778).
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-sync.toml` ([`CONFIG_PATH`])
 //! through the owner walk ([`svc_runtime::Config::load_root_owned`]: root owns the file and its
@@ -26,15 +25,21 @@
 //! [sync]                                  # crate::settings
 //! chain_uid = 990                         # UID of ethswarm-chain
 //! p2p_uid = 991                           # UID of ethswarm-p2p
+//! ws_checkpoint = "0x<64 hex digits>:<epoch>"
+//! checkpoint_config = "/etc/ethswarm/anchor-fetch.toml"
 //! ```
 //!
 //! - **The ACL** must be exactly [`sync_acl`]. A config that leaves out a method, or names another
 //!   caller, is refused. [`crate::settings`] has the rules of the UIDs.
 //! - **READY=1** comes when the socket is bound. It does not wait for cl-chain or cl-p2p, and it
-//!   does not say that the node is synced.
+//!   does not say that the node is synced. The sync starts after it: a second instance does not get
+//!   the lock of the socket, so it changes no file.
+//! - **A sync that stops** does not stop the process: `GetSyncProgress` and the log say why. A
+//!   restart alone does not correct a wrong anchor, and would download it each time.
 //! - **`/metrics`** has svc-runtime's metrics.
-//! - **SIGTERM or SIGINT** stops new calls. The calls in flight get `drain_timeout_ms` (10 s
-//!   unless set) to finish.
+//! - **SIGTERM or SIGINT** first drops a fetch or a hand-over that runs, so that the sync ends before
+//!   another instance can have the lock of the socket. Then it stops new calls. The calls in flight
+//!   get `drain_timeout_ms` (10 s unless set) to finish. The next start asks cl-chain first.
 //!
 //! Exit codes:
 //!
@@ -47,12 +52,34 @@
 //! | 70 ([`EXIT_SOFTWARE`]) | a fault of the run: the server task, a drain past its deadline, `/metrics`, the service manager | yes |
 //! | 71 | the log writer could not start (`svc_runtime::telemetry::EXIT_NO_LOG_WRITER`) | yes |
 
-use std::{path::Path, time::Duration};
+use std::{
+    future::pending,
+    io, mem,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
-use svc_runtime::{Config, Hooks, RuntimeError};
+use consensus_types::{Mainnet, Minimal};
+use ipc::{
+    hello::{NetworkHello, Preset, API_VERSION_V1},
+    uds::PeerCheckedConnector,
+    Link,
+};
+use network_config::Genesis;
+use svc_runtime::{
+    notify::{Notifier, READY},
+    Config, Hooks, RuntimeError,
+};
+use tokio::{
+    sync::{oneshot, watch, Notify},
+    task::JoinSet,
+};
+use tonic::transport::Endpoint;
 
-use crate::server::{sync_acl, SyncServer, CALLER, NOT_RUNNING};
-use crate::settings::SyncSettings;
+use crate::server::{sync_acl, SyncServer, CALLER};
+use crate::settings::{Checkpoint, SyncSettings};
+use crate::sync_loop::{not_started, stalled, SyncLoop, Waits};
 
 /// The config file of the deployed binary.
 pub const CONFIG_PATH: &str = "/etc/ethswarm/cl-sync.toml";
@@ -63,6 +90,12 @@ pub const TEST_CONFIG_ENV: &str = "CL_SYNC_TEST_CONFIG";
 
 /// The service's name: its socket directory, its ACL and its config table.
 pub const SERVICE: &str = "cl-sync";
+
+/// The build string of our hellos.
+pub const BUILD: &str = concat!("cl-sync/", env!("CARGO_PKG_VERSION"));
+
+/// The directory of the anchor, in `[sync] data_dir`.
+pub const ANCHOR_DIR: &str = "anchor";
 
 /// A start that a restart cannot fix.
 pub const EXIT_FAILED: u8 = 1;
@@ -81,18 +114,45 @@ const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
 pub struct Service {
     config: Config,
     settings: SyncSettings,
+    checkpoint: Option<Checkpoint>,
+    genesis: Genesis,
+    link: Link,
+    preset: Preset,
 }
 
 impl Service {
-    /// Checks `config` (see the module docs).
+    /// Checks `config` (see the module docs), and reads its `checkpoint_config` for a process of
+    /// the effective UID `euid`. `accepted_owner` may own that file, next to root.
     ///
     /// # Errors
     ///
-    /// The `[sync]` table or the ACL is refused. The text names why.
-    pub fn new(config: Config) -> Result<Self, String> {
+    /// The `[sync]` table, its file or the ACL is refused, or the network has no genesis or no
+    /// digest schedule. The text names why.
+    pub fn new(config: Config, euid: u32, accepted_owner: u32) -> Result<Self, String> {
         let settings = SyncSettings::load(&config).map_err(|e| e.to_string())?;
         check_acl(&config)?;
-        Ok(Self { config, settings })
+        let checkpoint = settings
+            .checkpoint(euid, accepted_owner)
+            .map_err(|e| e.to_string())?;
+        let genesis = config.genesis.ok_or_else(|| {
+            format!(
+                "the network {} has no pinned genesis: give network_dir",
+                config.network.name()
+            )
+        })?;
+        let network = NetworkHello::new(BUILD, &config.chain, genesis)
+            .map_err(|e| format!("the network: {e}"))?;
+        let link = Link::network(Arc::new(network), API_VERSION_V1)
+            .map_err(|e| format!("the network: {e}"))?;
+        let preset = Preset::of(&config.chain).map_err(|e| format!("the network: {e}"))?;
+        Ok(Self {
+            config,
+            settings,
+            checkpoint,
+            genesis,
+            link,
+            preset,
+        })
     }
 }
 
@@ -117,26 +177,104 @@ fn check_acl(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Serves `service` behind its method ACL until `hooks.shutdown`, then drains. Must be called
-/// within a tokio runtime.
+/// The service manager, and the loop that waits for [`READY`].
+struct Ready {
+    manager: Arc<dyn Notifier>,
+    sync: Arc<Notify>,
+}
+
+impl Notifier for Ready {
+    fn notify(&self, state: &str) -> io::Result<()> {
+        self.manager.notify(state)?;
+        if state.starts_with(READY) {
+            self.sync.notify_one();
+        }
+        Ok(())
+    }
+}
+
+/// Serves `service` until `hooks.shutdown`, then drains: the RPCs behind the method ACL, and from
+/// READY on the loop beside them. Must be called within a tokio runtime.
 ///
 /// # Errors
 ///
 /// As [`svc_runtime::run_with`].
-pub async fn serve(service: Service, hooks: Hooks) -> Result<(), RuntimeError> {
-    let Service { config, settings } = service;
+pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeError> {
+    let Service {
+        config,
+        settings,
+        checkpoint,
+        genesis,
+        link,
+        preset,
+    } = service;
     if settings.allow_shared_uid_without_caller_separation {
         tracing::warn!(
             "[sync] allow_shared_uid_without_caller_separation = true: services may have one \
              UID, and cl-sync cannot tell such services apart"
         );
     }
-    tracing::warn!(
+    tracing::info!(
         chain_socket = %settings.chain_socket.display(),
-        p2p_socket = %settings.p2p_socket.display(),
-        "{NOT_RUNNING}"
+        data_dir = %settings.data_dir.display(),
+        ws_checkpoint = checkpoint.as_ref().map(|c| c.ws.to_string()),
+        "syncing cl-chain: the anchor only, with no range sync and no backfill"
     );
-    svc_runtime::run_with(config, SyncServer.into_services(), hooks).await
+    let connector = PeerCheckedConnector::new(&settings.chain_socket, settings.chain_uid);
+    let (progress, reports) = watch::channel(not_started());
+    let sync = SyncLoop {
+        // The authority routes nothing: the connector picks the socket.
+        chain: Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector),
+        link,
+        config: config.chain.clone(),
+        genesis,
+        clock: SystemTime::now,
+        checkpoint,
+        anchor_dir: settings.data_dir.join(ANCHOR_DIR),
+        waits: Waits::default(),
+        progress: progress.clone(),
+    };
+    let ready = Arc::new(Notify::new());
+    hooks.notifier = Arc::new(Ready {
+        manager: hooks.notifier,
+        sync: Arc::clone(&ready),
+    });
+    let mut tasks = JoinSet::new();
+    let (running, ended) = oneshot::channel::<()>();
+    let sync = tasks.spawn(async move {
+        // Dropped last, also if the task is aborted.
+        let _running = running;
+        ready.notified().await;
+        match preset {
+            Preset::Minimal => sync.run::<Minimal>().await,
+            Preset::Mainnet => sync.run::<Mainnet>().await,
+        }
+    });
+    let shutdown = mem::replace(&mut hooks.shutdown, Box::pin(pending()));
+    hooks.shutdown = Box::pin(async move {
+        shutdown.await;
+        // Before the drain, as the next instance gets the lock of the socket after it.
+        sync.abort();
+        let _ = ended.await;
+    });
+    // Without it, the last report of a loop that failed would stay as if it were true.
+    let failed = async {
+        match tasks.join_next().await {
+            Some(Err(e)) if e.is_panic() => {
+                tracing::error!(error = %e, "the sync loop failed");
+                let why = "the sync loop failed: see the log of cl-sync";
+                let _ = progress.send_replace(stalled(why));
+            }
+            _ => {}
+        }
+        pending().await
+    };
+    let served = tokio::select! {
+        served = svc_runtime::run_with(config, SyncServer::new(reports).into_services(), hooks) => served,
+        never = failed => never,
+    };
+    tasks.shutdown().await;
+    served
 }
 
 /// Which binary runs.
@@ -156,18 +294,22 @@ pub enum Build {
 /// The file is refused, as [`Service::new`] refuses it, or (`Test`) the variable is not set.
 pub fn load(build: Build) -> Result<Service, String> {
     let euid = ipc::peercred::effective_uid();
+    let owner = match build {
+        Build::Deployed => 0,
+        Build::Test => euid,
+    };
     let config = match build {
-        Build::Deployed => Config::load_root_owned(SERVICE, Path::new(CONFIG_PATH), euid, 0)
+        Build::Deployed => Config::load_root_owned(SERVICE, Path::new(CONFIG_PATH), euid, owner)
             .map_err(|e| e.to_string())?,
         Build::Test => {
             let path = std::env::var_os(TEST_CONFIG_ENV)
                 .ok_or_else(|| format!("{TEST_CONFIG_ENV} is not set"))?;
-            Config::load_root_owned(SERVICE, Path::new(&path), euid, euid)
+            Config::load_root_owned(SERVICE, Path::new(&path), euid, owner)
                 .map_err(|e| e.to_string())?
                 .with_ephemeral_metrics_port()
         }
     };
-    Service::new(config)
+    Service::new(config, euid, owner)
 }
 
 /// The process: no argument, the config of `build`, the logs, the runtime; the exit code.
@@ -272,7 +414,7 @@ mod tests {
     fn the_acl_is_both_methods_to_cl_api() {
         let (api, both) = ("cl-api = 1\n", "cl-api = 1\ncl-x = 2\n");
         let to_api = r#"["cl-api"]"#;
-        Service::new(config(api, &METHODS, to_api)).expect("the whole ACL");
+        Service::new(config(api, &METHODS, to_api), 996, 0).expect("the whole ACL");
         for (callers, methods, to) in [
             ("cl-x = 2\n", &METHODS[..], r#"["cl-x"]"#),
             (both, &METHODS[..], to_api),
@@ -280,7 +422,7 @@ mod tests {
             (api, &METHODS[..1], to_api),
             (api, &METHODS[1..], to_api),
         ] {
-            let err = Service::new(config(callers, methods, to)).unwrap_err();
+            let err = Service::new(config(callers, methods, to), 996, 0).unwrap_err();
             assert!(err.starts_with("method ACL: "), "{err}");
         }
     }

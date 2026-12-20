@@ -163,6 +163,13 @@ else
   else
     bad "control: without the IP pair the probe on $host_ip fails" "$out"
   fi
+  # cl-sync gets its anchor from the two providers over HTTPS.
+  mapfile -t sync < <(grep -E '^(RestrictAddressFamilies|IPAddress(Allow|Deny))=' default/ethswarm-sync.service)
+  if probe "$host_ip" "${sync[@]}"; then
+    ok "probe: cl-sync's lines allow IP beyond loopback ($host_ip)"
+  else
+    bad "probe: cl-sync's lines refuse IP beyond loopback ($host_ip)" "$out"
+  fi
   # No AF_INET6 unless the ruling (LOOPBACK_ADDRESS_FAMILIES) grants it: socket() is refused.
   if [[ " ${families#*=} " != *" AF_INET6 "* ]]; then
     if probe ::1 "$families" "${pair[@]}"; then

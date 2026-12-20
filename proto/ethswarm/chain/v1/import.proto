@@ -253,5 +253,7 @@ service ImportService {
   // takes too long, in total or for one message, with ERROR_CODE_DEADLINE_EXCEEDED.
   rpc BootstrapStream(stream BootstrapStreamRequest) returns (stream BootstrapStreamResponse);
   rpc ImportBatch(stream ImportBatchRequest) returns (stream ImportBatchResponse);
+  // Fails with ERROR_CODE_NOT_FOUND while the chain has no anchor. cl-sync then fetches one. No other
+  // error says that there is none.
   rpc GetChainStatus(GetChainStatusRequest) returns (GetChainStatusResponse);
 }

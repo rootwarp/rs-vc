@@ -28,18 +28,10 @@ pub const DEFAULT_NETWORK: &str = "mainnet";
 /// Where `LoadCredential=` reads the secrets from (root-owned, ADR-009).
 pub const CREDENTIALS_DIR: &str = "/etc/ethswarm/credentials";
 
-/// Whether cl-sync is loopback only. ARCH lists "cl-sync → providers HTTPS" (the checkpoint
-/// fetch), but today's cl-sync service makes no network call: its IP is its /metrics on
-/// 127.0.0.1, and the stricter profile wins until it does.
-// TODO(cl-sync checkpoint fetch): set this to false (outbound HTTPS, #283) when the [5.1] (#79)
-// checkpoint fetch runs inside the cl-sync service, with a test that the fetch runs under the
-// unit.
-pub const SYNC_LOOPBACK_ONLY: bool = true;
-
-/// `RestrictAddressFamilies=` of the loopback-only units (cl-verify, cl-chain, cl-store and, for
-/// now, cl-sync): AF_UNIX for the sockets, AF_INET for the /metrics svc-runtime binds on
-/// 127.0.0.1 before READY=1. With `IPAddressAllow=localhost` and `IPAddressDeny=any`. No
-/// AF_INET6: nothing of theirs uses it (the ruling may change: then add it here, nowhere else).
+/// `RestrictAddressFamilies=` of the loopback-only units (cl-verify, cl-chain and cl-store):
+/// AF_UNIX for the sockets, AF_INET for the /metrics svc-runtime binds on 127.0.0.1 before READY=1.
+/// With `IPAddressAllow=localhost` and `IPAddressDeny=any`. No AF_INET6: nothing of theirs uses it
+/// (the ruling may change: then add it here, nowhere else).
 pub const LOOPBACK_ADDRESS_FAMILIES: &str = "AF_UNIX AF_INET";
 
 /// rvc's and rvc-signer's config files unless `--rvc-config` and `--rvc-signer-config` say
@@ -184,8 +176,8 @@ impl Service {
     }
 
     /// `RestrictAddressFamilies=`: AF_UNIX for the sockets, IP for the services that talk to
-    /// the network (the EL, peers, discovery, the REST API), [`LOOPBACK_ADDRESS_FAMILIES`] for
-    /// the others.
+    /// the network (the EL, peers, discovery, checkpoint providers, the REST API),
+    /// [`LOOPBACK_ADDRESS_FAMILIES`] for the others.
     const fn address_families(self) -> &'static str {
         match self {
             // libp2p-tcp watches the interfaces (if-watch) through a netlink route socket for
@@ -197,21 +189,22 @@ impl Service {
     }
 
     /// IP on loopback only (`IPAddressAllow=localhost`, `IPAddressDeny=any`): a service that
-    /// talks to none of the EL, peers, discovery or REST clients still needs IP for its /metrics
-    /// on 127.0.0.1, which svc-runtime binds before READY=1.
+    /// talks to none of the EL, peers, discovery, checkpoint providers or REST clients still needs
+    /// IP for its /metrics on 127.0.0.1, which svc-runtime binds before READY=1.
     const fn loopback_only(self) -> bool {
         match self {
             // rvc-signer holds the keys and serves rvc on this host only.
             Verify | Chain | Store | RvcSigner => true,
-            Sync => SYNC_LOOPBACK_ONLY,
-            // rvc may call other beacon nodes, remote signers, proposer-config and tracing URLs.
-            Engine | Discv5 | P2p | Api | Rvc => false,
+            // cl-sync gets the anchor from its two checkpoint providers (HTTPS). rvc may call other
+            // beacon nodes, remote signers, proposer-config and tracing URLs.
+            Engine | Discv5 | P2p | Sync | Api | Rvc => false,
         }
     }
 
     /// ARCH §9: `(MemoryHigh, MemoryMax, MemorySwapMax=0)`. Only cl-chain gets a soft limit
     /// and no swap; the supernode profile (off by default) raises cl-p2p for its columns, and
-    /// its soft limit stays above the `MemoryMax` of the default profile. None for the validator
+    /// its soft limit stays above the `MemoryMax` of the default profile. cl-sync has 1536M, not the 1G of
+    /// ARCH, for the state of the anchor fetch. None for the validator
     /// client: ARCH sets no limit, and the OOM killer's SIGKILL would lose a doppelganger
     /// detection that is not on disk yet.
     const fn memory(self, supernode: bool) -> Option<(Option<&'static str>, &'static str, bool)> {
@@ -223,7 +216,8 @@ impl Service {
             Verify | Store => (None, "512M", false),
             Engine => (None, "256M", false),
             Discv5 => (None, "128M", false),
-            Sync | Api => (None, "1G", false),
+            Sync => (None, "1536M", false),
+            Api => (None, "1G", false),
         })
     }
 

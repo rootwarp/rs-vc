@@ -325,7 +325,7 @@ pub(crate) fn main_with(
                 clock,
             };
             let run = fetch::run_with::<Mainnet>(
-                &config,
+                fetch::Source::File(&config),
                 &out,
                 ws,
                 &chain,

@@ -19,7 +19,8 @@ const SERVICES: [&str; 8] = [
     "verify", "engine", "chain", "store", "discv5", "p2p", "sync", "api",
 ];
 
-/// ARCH §9 MemoryMax, MiB. The one of cl-p2p is from the table in its `rpc/by_root.rs`.
+/// ARCH §9 MemoryMax, MiB. The one of cl-p2p is from the table in its `rpc/by_root.rs`,
+/// and the one of cl-sync from the decision on #1778.
 const MEMORY_MAX_MIB: [(&str, u64); 8] = [
     ("chain", 3072),
     ("verify", 512),
@@ -27,7 +28,7 @@ const MEMORY_MAX_MIB: [(&str, u64); 8] = [
     ("store", 512),
     ("p2p", 1152),
     ("discv5", 128),
-    ("sync", 1024),
+    ("sync", 1536),
     ("api", 1024),
 ];
 
@@ -84,7 +85,7 @@ const ADDRESS_FAMILIES: [(&str, &str); 8] = [
     ("store", LOOPBACK_ADDRESS_FAMILIES),
     ("discv5", "AF_UNIX AF_INET AF_INET6"),
     ("p2p", "AF_UNIX AF_INET AF_INET6 AF_NETLINK"),
-    ("sync", LOOPBACK_ADDRESS_FAMILIES),
+    ("sync", "AF_UNIX AF_INET AF_INET6"),
     ("api", "AF_UNIX AF_INET AF_INET6"),
 ];
 
@@ -92,9 +93,10 @@ const ADDRESS_FAMILIES: [(&str, &str); 8] = [
 /// AF_INET6 is a ruling that may still change. Today's ruling is the first.
 const LOOPBACK_RULINGS: [&str; 2] = ["AF_UNIX AF_INET", "AF_UNIX AF_INET AF_INET6"];
 
-/// The services that talk to the network (the EL, discovery, peers, the REST API). Every other
-/// unit is loopback only: exactly `IPAddressAllow=localhost` and `IPAddressDeny=any`.
-const NETWORK: [&str; 4] = ["engine", "discv5", "p2p", "api"];
+/// The services that talk to the network (the EL, discovery, peers, checkpoint providers, the REST
+/// API). Every other unit is loopback only: exactly `IPAddressAllow=localhost` and
+/// `IPAddressDeny=any`.
+const NETWORK: [&str; 5] = ["engine", "discv5", "p2p", "sync", "api"];
 
 /// The loopback pair of a unit that is not in [`NETWORK`].
 const LOOPBACK: [&str; 2] = ["IPAddressAllow=localhost", "IPAddressDeny=any"];
@@ -292,7 +294,7 @@ fn memory_findings(units: &Units, supernode: bool) -> Vec<String> {
             out.push(format!("{svc}: MemorySwapMax={swap:?}, want {want_swap:?}"));
         }
     }
-    let want_total = if supernode { 7680 - 1152 + 1536 } else { 7680 };
+    let want_total = if supernode { 8192 - 1152 + 1536 } else { 8192 };
     if out.is_empty() && total != want_total {
         out.push(format!(
             "MemoryMax adds up to {total} MiB, want {want_total}"
@@ -706,7 +708,7 @@ fn units_golden() {
 #[test]
 fn memory_max_matches_arch_section_9() {
     let sum: u64 = MEMORY_MAX_MIB.iter().map(|(_, m)| m).sum();
-    assert_eq!(sum, 7680, "the oracle table itself");
+    assert_eq!(sum, 8192, "the oracle table itself");
     let units = default_units();
     assert_clean(memory_findings(&units, false));
     assert_clean(memory_findings(&supernode_units(), true));
@@ -725,6 +727,7 @@ fn memory_max_matches_arch_section_9() {
         ("chain", "MemoryMax=3G"),
         ("chain", "MemoryHigh=2G"),
         ("chain", "MemorySwapMax=0"),
+        ("sync", "MemoryMax=1536M"),
         ("api", "MemoryMax=1G"),
         ("discv5", "MemoryMax=128M"),
     ] {

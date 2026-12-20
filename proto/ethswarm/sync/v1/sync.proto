@@ -22,6 +22,9 @@ message GetSyncProgressResponse {
   uint64 backfill_slot = 4;
   uint64 anchor_slot = 5;
   uint32 peers = 6;
+  // For the operator: why the state is STALLED, or what holds up CHECKPOINT_FETCH. Empty if there is
+  // nothing to say. Max 1024 bytes.
+  string reason = 7;
 }
 
 message StartBackfillRequest {
@@ -32,6 +35,7 @@ message StartBackfillRequest {
 message StartBackfillResponse {}
 
 service SyncService {
+  // Fails with ERROR_CODE_RESOURCE_UNAVAILABLE while the state is not known: cl-chain does not answer.
   rpc GetSyncProgress(GetSyncProgressRequest) returns (GetSyncProgressResponse);
   rpc StartBackfill(StartBackfillRequest) returns (StartBackfillResponse);
 }

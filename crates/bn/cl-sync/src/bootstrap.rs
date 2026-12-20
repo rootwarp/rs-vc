@@ -18,8 +18,7 @@
 //! # When the anchor goes again
 //!
 //! An install runs to its end, also if its client is gone. So a client with no answer does not know if
-//! cl-chain has the anchor, and the same anchor again is a success if it has. `GetChainStatus` tells
-//! it too, but the method ACL of cl-chain does not give it to cl-sync.
+//! cl-chain has the anchor, and the same anchor again is a success if it has.
 //!
 //! | What came | What follows |
 //! |---|---|

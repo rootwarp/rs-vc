@@ -145,6 +145,7 @@ pub const NODE_CALLERS: [(&str, &[&str]); 4] = [
         &[
             "/ethswarm.chain.v1.ImportService/BootstrapStream",
             "/ethswarm.chain.v1.ImportService/ImportBatch",
+            "/ethswarm.chain.v1.ImportService/GetChainStatus",
         ],
     ),
     (

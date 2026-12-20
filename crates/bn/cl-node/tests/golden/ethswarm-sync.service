@@ -22,11 +22,8 @@ RuntimeDirectory=ethswarm/cl-sync
 RuntimeDirectoryMode=0750
 StateDirectory=ethswarm-sync
 StateDirectoryMode=0700
-MemoryMax=1G
-RestrictAddressFamilies=AF_UNIX AF_INET
-# IP only for /metrics on 127.0.0.1 (crates/bn/cl-node/README.md).
-IPAddressAllow=localhost
-IPAddressDeny=any
+MemoryMax=1536M
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
