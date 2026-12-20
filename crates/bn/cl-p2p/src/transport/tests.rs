@@ -3167,12 +3167,27 @@ impl ConnectionHandler for SinkHandler {
 use crate::behaviour::{
     log_identify, BehaviourEvent, ConnectionCaps, SpecBehaviour, SpecBehaviourEvent,
 };
+use crate::gossip::{GossipConfig, IgnoreAll};
+use crate::rpc::inbound::SharedStatus;
+use crate::rpc::inbound::{Control, ControlConfig, ControlEvent, Relevance};
+use crate::rpc::metrics::RpcMetrics;
+use cl_discv5::enr::{build_local_enr, CombinedKey, Enr, LocalAddr};
+use consensus_types::{EthSpec, Minimal};
 use futures::channel::mpsc::UnboundedSender;
 use libp2p::connection_limits::Exceeded;
 use libp2p::core::transport::TransportError;
+use libp2p::multiaddr::Protocol;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionDenied as Denied, DialError, ListenError};
 use libp2p::{identify, yamux as yamux_};
+use p2p_wire::enr::ForkFields;
+use p2p_wire::gossip::{GossipTopic, TopicCaps};
+use p2p_wire::rpc::messages::StatusV2;
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// What a test asks a running probe swarm to do.
 enum Cmd {
@@ -4129,14 +4144,527 @@ async fn both_transports_share_the_inbound_caps() {
     assert_eq!(metrics.peers(Direction::Inbound, Transport::Quic), 0);
 }
 
-/// Kurtosis against QUIC-capable Lighthouse peers. This host has no such devnet.
+/// Kurtosis against QUIC-capable Lighthouse peers.
+///
+/// `RVC_QUIC_MATRIX` is the facts file from `testing/kurtosis/quic-matrix.sh`. The test dials
+/// one Lighthouse peer on QUIC and another on TCP, then accepts one inbound TCP connection and
+/// one inbound QUIC connection. Each step asserts `p2p_peers{direction,transport}`.
 #[tokio::test]
 #[ignore = "needs a Kurtosis devnet with QUIC-capable Lighthouse peers (RVC_QUIC_MATRIX)"]
 async fn matrix() {
-    let _facts = std::env::var("RVC_QUIC_MATRIX").expect(
-        "RVC_QUIC_MATRIX names the Kurtosis devnet; this host has none, so the test stays ignored",
+    let facts = MatrixFacts::load();
+    let net = network_config::network_dir::NetworkDir::read(&facts.network_dir)
+        .unwrap_or_else(|e| panic!("network dir {}: {e}", facts.network_dir.display()));
+    let status = matrix_status(&facts).await;
+    let keypair = Keypair::generate_secp256k1();
+    // Outbound: QUIC to the first Lighthouse peer, TCP to the second.
+    let (registry, metrics, mut ours) =
+        start_matrix(&net, status.clone(), keypair.clone(), true, true).await;
+    ours.dial_peer(dial_opts_for(&facts.quic1));
+    assert!(ours.established(peer_of(&facts.quic1)).await);
+    ours.status_relevant(peer_of(&facts.quic1)).await;
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Quic), 1);
+    ours.dial_peer(dial_opts_for(&facts.tcp2));
+    assert!(ours.established(peer_of(&facts.tcp2)).await);
+    ours.status_relevant(peer_of(&facts.tcp2)).await;
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Outbound, Transport::Quic), 1);
+    assert_matrix_metric(&registry, "outbound", "quic", 1);
+    assert_matrix_metric(&registry, "outbound", "tcp", 1);
+    ours.disconnect(peer_of(&facts.quic1));
+    ours.closed(peer_of(&facts.quic1)).await;
+    ours.disconnect(peer_of(&facts.tcp2));
+    ours.closed(peer_of(&facts.tcp2)).await;
+    drop(ours);
+
+    // Inbound TCP: the first Lighthouse peer dials a TCP-only record.
+    let (registry, metrics, mut ours) =
+        start_matrix(&net, status.clone(), keypair.clone(), true, false).await;
+    let tcp_port = port_of(&ours.addr, false);
+    let enr = matrix_enr(&keypair, &net, facts.gateway, tcp_port, None);
+    add_peer(&facts.api1, &enr).await;
+    let inbound = wait_inbound(&mut ours).await;
+    assert!(
+        !inbound.1,
+        "the TCP inbound connection is dialed by the peer"
     );
-    panic!("dialling Lighthouse peers in Kurtosis is not run from this checkout");
+    ours.status_relevant(inbound.0).await;
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Tcp), 1);
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Quic), 0);
+    assert_matrix_metric(&registry, "inbound", "tcp", 1);
+    drop(ours);
+
+    // Inbound QUIC: the second Lighthouse peer dials a record that carries `quic`.
+    let (registry, metrics, mut ours) =
+        start_matrix(&net, status, keypair.clone(), true, true).await;
+    let tcp_port = port_of(&ours.addr, false);
+    let quic_port = ours.quic_port.expect("QUIC listen port");
+    let enr = matrix_enr(&keypair, &net, facts.gateway, tcp_port, Some(quic_port));
+    add_peer(&facts.api2, &enr).await;
+    let inbound = wait_inbound(&mut ours).await;
+    assert!(
+        !inbound.1,
+        "the QUIC inbound connection is dialed by the peer"
+    );
+    ours.status_relevant(inbound.0).await;
+    assert_eq!(metrics.peers(Direction::Inbound, Transport::Quic), 1);
+    assert_matrix_metric(&registry, "inbound", "quic", 1);
+}
+
+/// How long the Kurtosis matrix waits for a Lighthouse handshake.
+const MATRIX_WAIT: Duration = Duration::from_secs(30);
+
+/// Facts of one Kurtosis run, written by `testing/kurtosis/quic-matrix.sh`.
+struct MatrixFacts {
+    network_dir: PathBuf,
+    gateway: Ipv4Addr,
+    api1: String,
+    api2: String,
+    quic1: Multiaddr,
+    tcp2: Multiaddr,
+}
+
+impl MatrixFacts {
+    fn load() -> Self {
+        let path = std::env::var("RVC_QUIC_MATRIX")
+            .expect("RVC_QUIC_MATRIX names the facts file of a Kurtosis Lighthouse run");
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("facts file {path}: {e}"));
+        let mut map = HashMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .unwrap_or_else(|| panic!("facts line is key=value: {line}"));
+            map.insert(key.to_owned(), value.to_owned());
+        }
+        let get = |key: &str| {
+            map.get(key)
+                .unwrap_or_else(|| panic!("facts file has no {key}"))
+                .clone()
+        };
+        Self {
+            network_dir: get("network_dir").into(),
+            gateway: get("gateway").parse().expect("gateway is an IPv4 address"),
+            api1: get("api1"),
+            api2: get("api2"),
+            quic1: get("quic1").parse().expect("quic1 is a multiaddr"),
+            tcp2: get("tcp2").parse().expect("tcp2 is a multiaddr"),
+        }
+    }
+}
+
+/// A matrix swarm event the test waits for.
+#[derive(Debug)]
+enum MatrixEvent {
+    Listening(Multiaddr),
+    Established { peer: PeerId, dialer: bool },
+    Closed(PeerId),
+    DialFailed(String),
+    Status { peer: PeerId, relevant: bool },
+}
+
+/// A running matrix swarm.
+struct MatrixNode {
+    cmds: UnboundedSender<Cmd>,
+    events: UnboundedReceiver<MatrixEvent>,
+    addr: Multiaddr,
+    quic_port: Option<u16>,
+}
+
+impl MatrixNode {
+    fn dial_peer(&self, opts: DialOpts) {
+        self.cmds.unbounded_send(Cmd::Dial(opts)).unwrap();
+    }
+
+    fn disconnect(&self, peer: PeerId) {
+        self.cmds.unbounded_send(Cmd::Disconnect(peer)).unwrap();
+    }
+
+    async fn established(&mut self, peer: PeerId) -> bool {
+        matrix_wait(&mut self.events, "the connection", |seen| match seen {
+            MatrixEvent::Established { peer: p, dialer } if *p == peer => Some(*dialer),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn closed(&mut self, peer: PeerId) {
+        matrix_wait(
+            &mut self.events,
+            "the connection to close",
+            |seen| match seen {
+                MatrixEvent::Closed(p) if *p == peer => Some(()),
+                _ => None,
+            },
+        )
+        .await;
+    }
+
+    async fn status_relevant(&mut self, peer: PeerId) {
+        let relevant = matrix_wait(&mut self.events, "a Status verdict", |seen| match seen {
+            MatrixEvent::Status { peer: p, relevant } if *p == peer => Some(*relevant),
+            _ => None,
+        })
+        .await;
+        assert!(relevant, "Lighthouse Status is relevant");
+    }
+}
+
+/// Starts a Minimal probe that answers Status, speaks gossipsub, and listens on TCP
+/// and, when `quic` is set, on QUIC.
+async fn start_matrix(
+    net: &network_config::network_dir::NetworkDir,
+    status: StatusV2,
+    keypair: Keypair,
+    tcp: bool,
+    quic: bool,
+) -> (Registry, PeerMetrics, MatrixNode) {
+    let mut registry = Registry::default();
+    let transport = TransportMetrics::register(&mut registry);
+    let peers = PeerMetrics::register(&mut registry);
+    let mut cfg = SwarmConfig::new(MuxerBudget::with_defaults(&transport));
+    cfg.listen_addrs = Vec::new();
+    if tcp {
+        cfg.listen_addrs.push("/ip4/0.0.0.0/tcp/0".parse().unwrap());
+    }
+    if quic {
+        cfg.listen_addrs
+            .push("/ip4/0.0.0.0/udp/0/quic-v1".parse().unwrap());
+    }
+    let digest = status.fork_digest;
+    let topic = GossipTopic::parse(&format!(
+        "/eth2/{:02x}{:02x}{:02x}{:02x}/beacon_block/ssz_snappy",
+        digest[0], digest[1], digest[2], digest[3]
+    ))
+    .expect("beacon_block topic");
+    let caps = TopicCaps::from_config::<Minimal>(&net.config, &net.genesis.genesis_validators_root);
+    let gossip_cfg = GossipConfig::ethereum_profile::<Minimal>(&net.config, vec![topic], caps);
+    let gossip = IgnoreAll::new(&gossip_cfg, &mut registry).expect("gossipsub");
+    let mut control_cfg: ControlConfig = crate::testkit::control_config(Some(status));
+    control_cfg.status = Arc::new(SharedStatus::new(Some(
+        control_cfg
+            .status
+            .status()
+            .expect("the matrix Status is set"),
+    )));
+    let control = Control::<Minimal>::new(control_cfg, RpcMetrics::register(&mut registry));
+    let mut swarm = build_swarm_with_gossip(keypair, &cfg, control, gossip).expect("matrix swarm");
+    let (cmds, mut cmd_rx) = mpsc::unbounded::<Cmd>();
+    let (tx, mut events) = mpsc::unbounded();
+    let metrics = peers.clone();
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                cmd = cmd_rx.next() => {
+                    match cmd {
+                        Some(Cmd::Dial(opts)) => {
+                            if let Err(e) = swarm.dial(opts) {
+                                metrics.observe_dial_error(&e);
+                                let _ = tx.unbounded_send(MatrixEvent::DialFailed(chain(&e)));
+                            }
+                        }
+                        Some(Cmd::Disconnect(peer)) => {
+                            let _ = swarm.disconnect_peer_id(peer);
+                        }
+                        Some(Cmd::Steps(_)) | None => return,
+                    }
+                    continue;
+                }
+                event = swarm.select_next_some() => event,
+            };
+            metrics.observe(&event);
+            let seen = match event {
+                SwarmEvent::NewListenAddr { address, .. } => MatrixEvent::Listening(address),
+                SwarmEvent::ConnectionEstablished {
+                    peer_id, endpoint, ..
+                } => MatrixEvent::Established {
+                    peer: peer_id,
+                    dialer: endpoint.is_dialer(),
+                },
+                SwarmEvent::ConnectionClosed { peer_id, .. } => MatrixEvent::Closed(peer_id),
+                SwarmEvent::OutgoingConnectionError { error, .. } => {
+                    MatrixEvent::DialFailed(chain(&error))
+                }
+                SwarmEvent::Behaviour(SpecBehaviourEvent::ReqResp(ControlEvent::Status {
+                    peer,
+                    relevance,
+                    ..
+                })) => MatrixEvent::Status {
+                    peer,
+                    relevant: relevance == Relevance::Relevant,
+                },
+                _ => continue,
+            };
+            if tx.unbounded_send(seen).is_err() {
+                return;
+            }
+        }
+    });
+    let mut tcp_addr = None;
+    let mut quic_port = None;
+    while (tcp && tcp_addr.is_none()) || (quic && quic_port.is_none()) {
+        let addr = matrix_wait(&mut events, "a listen address", |seen| match seen {
+            MatrixEvent::Listening(addr) => Some(addr.clone()),
+            _ => None,
+        })
+        .await;
+        if is_quic(&addr) {
+            quic_port = Some(port_of(&addr, true));
+        } else if addr.iter().any(|p| matches!(p, Protocol::Tcp(_))) {
+            tcp_addr = Some(addr);
+        }
+    }
+    (
+        registry,
+        peers,
+        MatrixNode {
+            cmds,
+            events,
+            addr: tcp_addr.unwrap_or_else(|| "/ip4/0.0.0.0/tcp/0".parse().unwrap()),
+            quic_port,
+        },
+    )
+}
+
+async fn matrix_wait<T>(
+    rx: &mut UnboundedReceiver<MatrixEvent>,
+    what: &str,
+    mut pick: impl FnMut(&MatrixEvent) -> Option<T>,
+) -> T {
+    let found = tokio::time::timeout(MATRIX_WAIT, async {
+        while let Some(seen) = rx.next().await {
+            if let Some(found) = pick(&seen) {
+                return found;
+            }
+            match seen {
+                MatrixEvent::DialFailed(err) => panic!("{what}: dial failed: {err}"),
+                MatrixEvent::Closed(peer) => panic!("{what}: {peer} closed"),
+                _ => {}
+            }
+        }
+        panic!("{what}: the matrix swarm stopped");
+    });
+    found
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn wait_inbound(ours: &mut MatrixNode) -> (PeerId, bool) {
+    matrix_wait(
+        &mut ours.events,
+        "an inbound connection",
+        |seen| match seen {
+            MatrixEvent::Established { peer, dialer } => Some((*peer, *dialer)),
+            _ => None,
+        },
+    )
+    .await
+}
+
+fn dial_opts_for(addr: &Multiaddr) -> DialOpts {
+    let peer = peer_of(addr);
+    DialOpts::peer_id(peer)
+        .addresses(vec![addr.clone()])
+        .condition(PeerCondition::Always)
+        .build()
+}
+
+fn peer_of(addr: &Multiaddr) -> PeerId {
+    addr.iter()
+        .find_map(|p| match p {
+            Protocol::P2p(peer) => Some(peer),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{addr} has no peer id"))
+}
+
+fn port_of(addr: &Multiaddr, quic: bool) -> u16 {
+    addr.iter()
+        .find_map(|p| match (quic, p) {
+            (true, Protocol::Udp(port)) | (false, Protocol::Tcp(port)) => Some(port),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{addr} has no port"))
+}
+
+fn matrix_enr(
+    keypair: &Keypair,
+    net: &network_config::network_dir::NetworkDir,
+    ip: Ipv4Addr,
+    tcp_port: u16,
+    quic_port: Option<u16>,
+) -> String {
+    let mut secret = keypair
+        .clone()
+        .try_into_secp256k1()
+        .expect("the matrix key is secp256k1")
+        .secret()
+        .to_bytes();
+    let key = CombinedKey::secp256k1_from_bytes(&mut secret).expect("the ENR key");
+    let epoch = 0;
+    let fork = ForkFields::from_schedule(&net.config, &net.genesis.genesis_validators_root, epoch)
+        .expect("fork fields");
+    let enr = if let Some(quic_port) = quic_port {
+        let addr = LocalAddr {
+            ip,
+            tcp_port,
+            udp_port: tcp_port,
+            quic_port,
+        };
+        build_local_enr(&key, &fork, 1, &addr).expect("local ENR")
+    } else {
+        let mut builder = Enr::builder();
+        builder.ip4(ip).tcp4(tcp_port).udp4(tcp_port);
+        builder.add_value("eth2", &fork.eth2.to_bytes().to_vec());
+        builder.add_value("cgc", &p2p_wire::enr::encode_cgc(1));
+        builder.add_value("nfd", &fork.nfd.to_vec());
+        builder.build(&key).expect("TCP ENR")
+    };
+    let text = enr.to_base64();
+    if text.starts_with("enr:") {
+        text
+    } else {
+        format!("enr:{text}")
+    }
+}
+
+async fn matrix_status(facts: &MatrixFacts) -> StatusV2 {
+    let api = &facts.api1;
+    let head = http_json(api, "GET", "/eth/v1/beacon/headers/head", None).await;
+    let fin = http_json(
+        api,
+        "GET",
+        "/eth/v1/beacon/states/head/finality_checkpoints",
+        None,
+    )
+    .await;
+    let genesis = http_json(api, "GET", "/eth/v1/beacon/genesis", None).await;
+    let gvr = hex32(
+        genesis["data"]["genesis_validators_root"]
+            .as_str()
+            .expect("genesis_validators_root"),
+    );
+    let net =
+        network_config::network_dir::NetworkDir::read(&facts.network_dir).expect("network dir");
+    let slot: u64 = head["data"]["header"]["message"]["slot"]
+        .as_str()
+        .expect("head slot")
+        .parse()
+        .expect("head slot number");
+    let epoch = slot / Minimal::slots_per_epoch();
+    let digest =
+        network_config::digest::compute_fork_digest(&net.config, &gvr, epoch).expect("fork digest");
+    StatusV2 {
+        fork_digest: digest,
+        finalized_root: hex32(
+            fin["data"]["finalized"]["root"]
+                .as_str()
+                .expect("finalized root"),
+        )
+        .into(),
+        finalized_epoch: fin["data"]["finalized"]["epoch"]
+            .as_str()
+            .expect("finalized epoch")
+            .parse()
+            .expect("finalized epoch number"),
+        head_root: hex32(head["data"]["root"].as_str().expect("head root")).into(),
+        head_slot: slot,
+        earliest_available_slot: 0,
+    }
+}
+
+async fn add_peer(api: &str, enr: &str) {
+    let body = serde_json::json!({ "enr": enr }).to_string();
+    let reply = http_json(api, "POST", "/lighthouse/add_peer", Some(&body)).await;
+    assert!(
+        reply.is_null() || reply.get("code").is_none(),
+        "add_peer {api}: {reply}"
+    );
+}
+
+fn assert_matrix_metric(registry: &Registry, direction: &str, transport: &str, n: i64) {
+    let text = metrics_text(registry);
+    let line = format!("p2p_peers{{direction=\"{direction}\",transport=\"{transport}\"}} {n}");
+    assert!(text.contains(&line), "{line}:\n{text}");
+}
+
+fn hex32(text: &str) -> [u8; 32] {
+    let hex = text.strip_prefix("0x").unwrap_or(text);
+    let bytes = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(hex.as_bytes())
+        .unwrap_or_else(|e| panic!("hex {text}: {e}"));
+    bytes
+        .try_into()
+        .unwrap_or_else(|v: Vec<u8>| panic!("hex {text} is {} bytes", v.len()))
+}
+
+async fn http_json(api: &str, method: &str, path: &str, body: Option<&str>) -> serde_json::Value {
+    let url = api.strip_prefix("http://").unwrap_or(api);
+    let (host, _) = url.split_once('/').unwrap_or((url, ""));
+    let mut stream = tokio::net::TcpStream::connect(host)
+        .await
+        .unwrap_or_else(|e| panic!("connect {host}: {e}"));
+    let payload = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write {path}: {e}"));
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let text = String::from_utf8_lossy(&buf);
+    let (headers, rest) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("{path}: no HTTP body\n{text}"));
+    let status = headers
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("");
+    assert!(
+        status.starts_with('2'),
+        "{method} {path}: HTTP {status}\n{text}"
+    );
+    let body = if headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(rest)
+    } else {
+        rest.to_owned()
+    };
+    if body.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("{path} JSON: {e}\n{body}"))
+    }
+}
+
+fn decode_chunked(body: &str) -> String {
+    let mut rest = body;
+    let mut out = String::new();
+    loop {
+        let (size_line, after) = rest.split_once("\r\n").unwrap_or((rest, ""));
+        let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after.get(size + 2..).unwrap_or("");
+    }
+    out
 }
 
 /// A listen error names its cause: libp2p's `TransportError::Other` prints nothing of its own,
