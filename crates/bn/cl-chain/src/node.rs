@@ -299,6 +299,7 @@ pub async fn serve<E: Preset>(
 
     let runtime = Handle::current();
     let (core, items) = queue::<E>(CORE_QUEUE);
+    core.metrics().register_in(metrics);
     // Until the core serves them, each item is IGNORE.
     let (serving, served) = oneshot::channel::<()>();
     let served = async { served.await.unwrap_or(()) };

@@ -15,6 +15,7 @@ mod confirm;
 mod da_metrics;
 mod envelope;
 mod gossip;
+mod gossip_metrics;
 mod park;
 mod pause;
 pub mod publish;
@@ -27,8 +28,9 @@ pub(crate) use actor::GossipAnswer;
 pub use actor::{
     queue, AnchorError, BadEnvelope, ChainCore, CoreQueue, CoreSender, Head, Outcome, Progress,
     ReservedImport, Served, SubmitError, DEFAULT_ENGINE_TIMEOUT, DEFAULT_VERIFY_TIMEOUT,
-    MAX_FUTURE_SLOTS, MAX_HELD_BLOCKS, MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT,
-    MAX_NEW_PAYLOAD_CALLS, MAX_REFUSED_ROOTS, MAX_TICK_SLOTS_PER_TURN,
+    GOSSIP_QUEUE_DEADLINE, MAX_FUTURE_SLOTS, MAX_HELD_BLOCKS,
+    MAX_HELD_BLOCKS_PER_PROPOSER_PER_SLOT, MAX_NEW_PAYLOAD_CALLS, MAX_REFUSED_ROOTS,
+    MAX_TICK_SLOTS_PER_TURN,
 };
 pub use advance::{
     PeerKey, Source, MAX_ADVANCED_STATES, MAX_ADVANCE_BUDGET_PROPOSERS, MAX_ADVANCE_EPOCHS,
@@ -40,6 +42,7 @@ pub(crate) use committees::Committees;
 pub use confirm::ConfirmMetrics;
 pub use da_metrics::DaMetrics;
 pub(crate) use gossip::{AcceptedBlock, Effect, Operation, SlotStart};
+pub use gossip_metrics::GossipMetrics;
 pub use park::{
     MAX_IMPORT_TRIES, MAX_PARKED_AGE_SLOTS, MAX_PARKED_BYTES, MAX_PARKED_BYTES_PER_PROPOSER,
     MAX_PARKED_ENVELOPES, MAX_PARKED_PER_PROPOSER,
