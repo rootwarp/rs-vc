@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
@@ -21,9 +23,10 @@ use crate::{
     error::{Error, Result},
     keys::{
         block_prefix, column_key, decode_column_key, BlockLink, BlockRoot, ADVERTISED_CGC_KEY,
-        ATTNETS_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, CONTIGUOUS_FROM_KEY,
-        CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY, INCOMPLETE_SLOT_KEY,
-        LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY, ROOTS_TABLE,
+        ATTNETS_KEY, CGC_KEY, CGC_SET_SLOT_KEY, COLUMNS_TABLE, COMPLETE_THROUGH_KEY,
+        CONTIGUOUS_FROM_KEY, CUSTODY_COLUMNS_KEY, FINALIZED_SLOT_KEY, FIRST_STORED_SLOT_KEY,
+        INCOMPLETE_SLOT_KEY, LINKS_TABLE, METADATA_SEQ_KEY, META_TABLE, RETAINED_FROM_KEY,
+        ROOTS_TABLE,
     },
     reader::{
         meta_u64, read_custody_columns, retained_from, scan_block, stored_link, stored_slot,
@@ -1341,6 +1344,7 @@ fn write_custody_columns(txn: &RwTxn<'_>, indices: &[u64]) -> Result<()> {
     if indices.is_empty() {
         del_meta(txn, CUSTODY_COLUMNS_KEY)?;
         del_meta(txn, INCOMPLETE_SLOT_KEY)?;
+        del_meta(txn, COMPLETE_THROUGH_KEY)?;
         return Ok(());
     }
     {
@@ -1352,8 +1356,15 @@ fn write_custody_columns(txn: &RwTxn<'_>, indices: &[u64]) -> Result<()> {
         txn.put(&meta, CUSTODY_COLUMNS_KEY, bytes, WriteFlags::UPSERT)?;
     }
     match highest_incomplete(txn, indices)? {
-        Some(slot) => put_meta_u64(txn, INCOMPLETE_SLOT_KEY, slot)?,
-        None => del_meta(txn, INCOMPLETE_SLOT_KEY)?,
+        Some(slot) => {
+            put_meta_u64(txn, INCOMPLETE_SLOT_KEY, slot)?;
+            // The scan stops at this slot, so the complete prefix below it is not known.
+            del_meta(txn, COMPLETE_THROUGH_KEY)?;
+        }
+        None => {
+            del_meta(txn, INCOMPLETE_SLOT_KEY)?;
+            put_meta_u64(txn, COMPLETE_THROUGH_KEY, last_stored_slot(txn)?.unwrap_or(0))?;
+        }
     }
     Ok(())
 }
@@ -1373,15 +1384,58 @@ fn note_coverage(txn: &RwTxn<'_>, slot: u64, root: &BlockRoot) -> Result<()> {
         if current != Some(next) {
             put_meta_u64(txn, INCOMPLETE_SLOT_KEY, next)?;
         }
+        lower_complete_through(txn, slot)?;
         return Ok(());
     }
     if current == Some(slot) {
-        match highest_incomplete(txn, &required)? {
+        let floor = meta_u64(txn, COMPLETE_THROUGH_KEY)?;
+        match highest_incomplete_above(txn, &required, floor)? {
             Some(found) => put_meta_u64(txn, INCOMPLETE_SLOT_KEY, found)?,
-            None => del_meta(txn, INCOMPLETE_SLOT_KEY)?,
+            None => {
+                del_meta(txn, INCOMPLETE_SLOT_KEY)?;
+                raise_complete_through(txn, slot)?;
+            }
         }
+        return Ok(());
+    }
+    if complete && current.is_none() {
+        raise_complete_through(txn, slot)?;
     }
     Ok(())
+}
+
+/// Records that every stored block at or below `slot` holds the custody columns, when that
+/// slot is above the stored bound.
+fn raise_complete_through(txn: &RwTxn<'_>, slot: u64) -> Result<()> {
+    match meta_u64(txn, COMPLETE_THROUGH_KEY)? {
+        Some(through) if slot <= through => Ok(()),
+        _ => put_meta_u64(txn, COMPLETE_THROUGH_KEY, slot),
+    }
+}
+
+/// Drops [`COMPLETE_THROUGH_KEY`] below `slot` when that slot is inside the complete prefix.
+fn lower_complete_through(txn: &RwTxn<'_>, slot: u64) -> Result<()> {
+    let Some(through) = meta_u64(txn, COMPLETE_THROUGH_KEY)? else {
+        return Ok(());
+    };
+    if slot > through {
+        return Ok(());
+    }
+    if slot == 0 {
+        del_meta(txn, COMPLETE_THROUGH_KEY)
+    } else {
+        put_meta_u64(txn, COMPLETE_THROUGH_KEY, slot - 1)
+    }
+}
+
+/// The slot of the last column key, or `None` when the table is empty.
+fn last_stored_slot(txn: &impl ReadTxn) -> Result<Option<u64>> {
+    let columns = txn.open_table(Some(COLUMNS_TABLE))?;
+    let Some((key, ())) = txn.cursor(&columns)?.last::<Vec<u8>, ()>()? else {
+        return Ok(None);
+    };
+    let (slot, ..) = decode_column_key(&key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })?;
+    Ok(Some(slot))
 }
 
 /// Whether `root` at `slot` holds every index in `required`.
@@ -1401,9 +1455,41 @@ fn covers(txn: &impl ReadTxn, slot: u64, root: &BlockRoot, required: &[u64]) -> 
     }))
 }
 
+// Column keys that `highest_incomplete_above` read on this thread. The tests of
+// `note_coverage` use this count.
+#[cfg(test)]
+thread_local! {
+    static COVERAGE_KEYS_READ: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn coverage_keys_read() -> u64 {
+    COVERAGE_KEYS_READ.with(Cell::get)
+}
+
+#[cfg(test)]
+fn reset_coverage_keys_read() {
+    COVERAGE_KEYS_READ.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn note_coverage_key() {
+    COVERAGE_KEYS_READ.with(|count| count.set(count.get() + 1));
+}
+
 /// The highest slot of a stored block that lacks one of `required`. The column keys are in slot order, so it
 /// reads them from the last one to the first one after such a block. It reads them all if there is none.
 fn highest_incomplete(txn: &impl ReadTxn, required: &[u64]) -> Result<Option<u64>> {
+    highest_incomplete_above(txn, required, None)
+}
+
+/// As [`highest_incomplete`], and stops at `floor`: each stored block at or below `floor` holds
+/// `required`. `None` reads every remaining key.
+fn highest_incomplete_above(
+    txn: &impl ReadTxn,
+    required: &[u64],
+    floor: Option<u64>,
+) -> Result<Option<u64>> {
     let mut needed = [false; NUMBER_OF_COLUMNS as usize];
     for &index in required {
         let flag = usize::try_from(index).ok().and_then(|i| needed.get_mut(i));
@@ -1419,10 +1505,17 @@ fn highest_incomplete(txn: &impl ReadTxn, required: &[u64]) -> Result<Option<u64
             decode_column_key(&key).ok_or(Error::Corrupt { table: COLUMNS_TABLE })
         });
         let key = key.transpose()?;
+        #[cfg(test)]
+        if key.is_some() {
+            note_coverage_key();
+        }
         let next = key.map(|(slot, root, _)| (slot, root));
         if next != block {
             if let Some((slot, _)) = block.filter(|_| missing.contains(&true)) {
                 return Ok(Some(slot));
+            }
+            if next.is_some_and(|(slot, _)| floor.is_some_and(|floor| slot <= floor)) {
+                return Ok(None);
             }
             (block, missing) = (next, needed);
         }
@@ -2748,6 +2841,126 @@ mod tests {
         assert_eq!(incomplete(&writer), Some(3));
         writer.set_custody_with_columns(&custody(5, 10, 3), &[1, 2, 3]).unwrap();
         assert_eq!(incomplete(&writer), Some(5));
+    }
+
+    /// The store holds many complete blocks and one incomplete block at the highest slot.
+    /// The last custody column of that block is stored. The write must not read the keys of
+    /// the complete blocks to learn that no incomplete slot remains.
+    #[test]
+    fn completing_a_block_does_not_read_the_keys_of_the_complete_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        let columns = [1, 2];
+        writer.set_custody_columns(&columns).unwrap();
+        const COMPLETE_BLOCKS: u64 = 32;
+        for slot in 1..=COMPLETE_BLOCKS {
+            let mut root = [0u8; 32];
+            root[..8].copy_from_slice(&slot.to_be_bytes());
+            write_block(&writer, slot, &root, &columns);
+        }
+        write_block(&writer, COMPLETE_BLOCKS + 1, &ROOT_A, &[1]);
+        assert_eq!(incomplete(&writer), Some(COMPLETE_BLOCKS + 1));
+
+        reset_coverage_keys_read();
+        write_block(&writer, COMPLETE_BLOCKS + 1, &ROOT_A, &[2]);
+        let keys_read = coverage_keys_read();
+        assert_eq!(incomplete(&writer), None);
+        assert!(
+            keys_read < 8,
+            "the write read {keys_read} column keys; the complete blocks hold {} keys",
+            COMPLETE_BLOCKS * columns.len() as u64
+        );
+    }
+
+    /// Slot 5 lacks a custody column. Slot 6 is complete. Slot 7 gets its last custody column.
+    /// The incomplete slot stays 5.
+    #[test]
+    fn completing_the_newest_block_keeps_an_older_incomplete_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[1, 2]).unwrap();
+        write_block(&writer, 5, &ROOT_A, &[1]);
+        write_block(&writer, 6, &ROOT_B, &[1, 2]);
+        let root_c = [0xcc; 32];
+        write_block(&writer, 7, &root_c, &[1]);
+        assert_eq!(incomplete(&writer), Some(7));
+        write_block(&writer, 7, &root_c, &[2]);
+        assert_eq!(incomplete(&writer), Some(5));
+        write_block(&writer, 5, &ROOT_A, &[2]);
+        assert_eq!(incomplete(&writer), None);
+    }
+
+    /// Two blocks share slot 5. One of them gets its last custody column. The other still
+    /// lacks a column, so the incomplete slot stays 5.
+    #[test]
+    fn completing_one_block_keeps_an_incomplete_sibling_at_the_same_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[1, 2]).unwrap();
+        let root_c = [0xcc; 32];
+        write_block(&writer, 4, &root_c, &[1, 2]);
+        write_block(&writer, 5, &ROOT_A, &[1]);
+        write_block(&writer, 5, &ROOT_B, &[1]);
+        write_block(&writer, 5, &ROOT_A, &[2]);
+        assert_eq!(incomplete(&writer), Some(5));
+        write_block(&writer, 5, &ROOT_B, &[2]);
+        assert_eq!(incomplete(&writer), None);
+    }
+
+    /// A store from before the complete-through bound has no such row. The last custody
+    /// column of the newest block still clears the incomplete slot, and a later block uses
+    /// the bound.
+    #[test]
+    fn a_store_without_the_complete_through_bound_still_finds_the_incomplete_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[1, 2]).unwrap();
+        write_block(&writer, 1, &ROOT_A, &[1, 2]);
+        write_block(&writer, 2, &ROOT_B, &[1]);
+        let txn = writer.reader.db.raw().begin_rw_txn().unwrap();
+        let meta = txn.open_table(Some(META_TABLE)).unwrap();
+        txn.del(&meta, COMPLETE_THROUGH_KEY, None).unwrap();
+        txn.commit().unwrap();
+        write_block(&writer, 2, &ROOT_B, &[2]);
+        assert_eq!(incomplete(&writer), None);
+        let root_c = [0xcc; 32];
+        write_block(&writer, 3, &root_c, &[1]);
+        write_block(&writer, 3, &root_c, &[2]);
+        assert_eq!(incomplete(&writer), None);
+    }
+
+    /// A prune that leaves a stored block without a custody column makes that slot incomplete.
+    /// Filling the column clears it. A prune that removes the whole block does not.
+    #[test]
+    fn a_prune_that_drops_a_custody_column_moves_the_incomplete_slot() {
+        let wide: Vec<u64> = (0..=MAX_ROWS_PER_PRUNE_TXN).collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[1, 2]).unwrap();
+        write_block(&writer, 5, &ROOT_A, &wide);
+        write_block(&writer, 6, &ROOT_B, &[1, 2]);
+        assert_eq!(incomplete(&writer), None);
+        writer.prune_orphaned(&[ROOT_A]).unwrap();
+        assert_eq!(writer.reader().slot_of(&ROOT_A).unwrap(), None);
+        assert_eq!(incomplete(&writer), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ColumnWriter::open_seeded(dir.path()).unwrap();
+        writer.set_custody_columns(&[1, 2]).unwrap();
+        write_block(&writer, 5, &ROOT_A, &wide);
+        write_block(&writer, 6, &ROOT_B, &[1, 2]);
+        // One prune transaction deletes the first 16 columns and leaves the block stored.
+        writer
+            .write_txn(Priority::Background, |txn| {
+                delete_chunk(txn, &writer.budget, &ROOT_A)?;
+                Ok(Commit::Yes(()))
+            })
+            .unwrap();
+        assert_eq!(writer.reader().slot_of(&ROOT_A).unwrap(), Some(5));
+        assert_eq!(incomplete(&writer), Some(5));
+        write_block(&writer, 5, &ROOT_A, &[1, 2]);
+        assert_eq!(incomplete(&writer), None);
     }
 
     #[test]
