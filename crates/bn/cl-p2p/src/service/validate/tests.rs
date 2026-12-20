@@ -196,13 +196,40 @@ pub(super) struct FakeChain {
 /// The last byte of a message whose batch gets no answer, whatever the [`Answer`] is.
 pub(super) const NO_VERDICT: u8 = 98;
 
-fn last_byte(message: &pb::GossipMessage) -> Option<u8> {
-    message.payload.as_ref()?.ssz.last().copied()
+/// The proposer index of a `beacon_block` SSZ, at its fixed offset.
+fn proposer_index(message: &pb::GossipMessage) -> Option<u64> {
+    let ssz = message.payload.as_ref()?.ssz.as_slice();
+    // SignedBeaconBlock: 4-byte offset, 96-byte signature, then slot, then proposer_index.
+    let bytes: [u8; 8] = ssz.get(108..116)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
-/// The verdict that the last byte of `message` names. A column gets IGNORE.
+/// The byte that names the verdict of `message`. A column gets IGNORE.
+///
+/// A lane test puts the verdict in the first byte of the message-id, and for a block also in
+/// `proposer_index` from 100. The forwarding test names the verdict with a `proposer_index` of
+/// 0 to 4, and keeps the SSZ valid.
+fn verdict_byte(message: &pb::GossipMessage) -> Option<u8> {
+    if message.topic() == pb::Topic::BeaconBlock {
+        if let Some(index) = proposer_index(message) {
+            if index >= 100 {
+                return u8::try_from(index - 100).ok();
+            }
+            return Some(match index {
+                0 | 4 => Verdict::Accept as u8,
+                1 => Verdict::Ignore as u8,
+                2 => NO_VERDICT,
+                3 => Verdict::Reject as u8,
+                _ => message.message_id.first().copied().unwrap_or(0),
+            });
+        }
+    }
+    message.message_id.first().copied()
+}
+
+/// The verdict that [`verdict_byte`] names. A column gets IGNORE.
 fn named(message: &pb::GossipMessage) -> pb::GossipVerdict {
-    let last = last_byte(message).map_or(0, i32::from);
+    let last = verdict_byte(message).map_or(0, i32::from);
     let column = message.topic() == pb::Topic::DataColumnSidecar;
     pb::GossipVerdict {
         verdict: if column { Verdict::Ignore as i32 } else { last },
@@ -257,7 +284,7 @@ impl GossipService for FakeChain {
                 if batch
                     .messages
                     .iter()
-                    .any(|m| last_byte(m) == Some(NO_VERDICT))
+                    .any(|m| verdict_byte(m) == Some(NO_VERDICT))
                 {
                     continue;
                 }

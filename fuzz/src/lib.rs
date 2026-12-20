@@ -29,7 +29,7 @@
 //! The other targets: [`rpc_chunk`] (one chunk or request payload of any protocol, and the
 //! incremental scanners), [`gossip_transform`] and [`message_id`] (the gossip transform, the Gloas
 //! block decode and the message-id), [`prefilter_beacon_block`] and the targets of
-//! [`PREFILTER_TOPICS`] (the gossip prefilter: size, snappy, digest, slot and decode), [`enr_fields`] (a node record's `eth2`, `cgc` and `nfd`),
+//! [`PREFILTER_TOPICS`] (the gossip checks of cl-p2p: the transform, then the prefilter on the SSZ), [`enr_fields`] (a node record's `eth2`, `cgc` and `nfd`),
 //! the column targets of gate 2a, [`data_column_sidecar`], [`columns_by_range_req`] and
 //! [`columns_by_root_req`] (the `columns` module: the Gloas sidecar over gossip and req/resp on
 //! the Sepolia blob schedule's caps, with its gossip validation in the `validate` module, and the
@@ -64,7 +64,7 @@ pub use columns::{
 };
 pub use envelope::open_envelope;
 pub use gossip::{
-    gossip_digests, gossip_first_slot, gossip_prefilter, gossip_transform, message_id,
+    gossip_check, gossip_digests, gossip_first_slot, gossip_prefilter, gossip_transform, message_id,
     message_input, prefilter_beacon_block, prefilter_message, prefilter_topic, split_message,
     topic_caps, DIGEST_MASK, PREFILTER_TOPICS, SSZ_BIT,
 };

@@ -4,11 +4,11 @@
 //! # With verdicts
 //!
 //! The service gives the behaviour a [`Handler`] ([`IgnoreAll::with_handler`]), which hands each
-//! message to cl-chain. The handler takes each message of a subscribed topic, and the poll then reports
-//! nothing. The owner reports the verdict with [`IgnoreAll::report`], and gossipsub forwards the
-//! message only after ACCEPT. IGNORE in the poll is for a message that the handler does not take, and
-//! for one of a topic that is not in the subscribed set, as after we left it
-//! ([`IgnoreAll::unsubscribe`]) or its fork digest retired ([`IgnoreAll::retire_digest`]).
+//! message to the prefilter and then to cl-chain. [`Handled::Later`] takes the message, and the poll
+//! then reports nothing. The owner reports the verdict with [`IgnoreAll::report`], and gossipsub
+//! forwards the message only after ACCEPT. [`Handled::Ignore`] and [`Handled::Reject`] report in
+//! the poll. IGNORE is also for a message of a topic that is not in the subscribed set, as after we
+//! left it ([`IgnoreAll::unsubscribe`]) or its fork digest retired ([`IgnoreAll::retire_digest`]).
 //!
 //! # Without verdicts
 //!
@@ -22,7 +22,9 @@
 //! [`IgnoreAll`] wraps the gossipsub behaviour and keeps it private. It reports each message
 //! inside its own `poll`, the moment gossipsub hands it over and before the swarm's owner sees
 //! anything, and it exposes no `publish`: no code path can send a data message. The owner gets
-//! [`IgnoreAllEvent::Ignored`] for each message, and every other gossipsub event as is.
+//! [`IgnoreAllEvent::Ignored`] or [`IgnoreAllEvent::Rejected`] for a message reported in the poll,
+//! [`IgnoreAllEvent::Handed`] for a message whose verdict comes later, and every other gossipsub
+//! event as is.
 
 use super::config::{digest_of, topic_hash, HEARTBEAT_INTERVAL};
 use super::{GossipConfig, GossipError, TopicSet};
@@ -95,13 +97,35 @@ pub struct Captured {
     pub data: Vec<u8>,
 }
 
+/// What a [`Handler`] does with one message. It never ACCEPTs: only cl-chain ACCEPTs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handled {
+    /// The verdict comes later, through [`IgnoreAll::report`].
+    Later,
+    /// IGNORE now. Do not penalize the peer.
+    Ignore,
+    /// REJECT now. Penalize the peer.
+    Reject,
+}
+
 /// Takes a message whose verdict comes later, through [`IgnoreAll::report`]. It must not wait.
-/// `false` says that it has no place for the message, which is then IGNORE at once.
-pub type Handler = Box<dyn FnMut(Captured) -> bool + Send>;
+/// [`Handled::Ignore`] and [`Handled::Reject`] report in the poll that delivered the message.
+pub type Handler = Box<dyn FnMut(Captured) -> Handled + Send>;
 
 /// What [`IgnoreAll`] tells the swarm's owner.
 #[derive(Debug)]
 pub enum IgnoreAllEvent {
+    /// A message arrived and was reported REJECT.
+    Rejected {
+        /// The peer it came from.
+        source: PeerId,
+        /// Its message-id.
+        message_id: MessageId,
+        /// Its topic.
+        topic: TopicHash,
+        /// Whether gossipsub still had it cached when the report arrived.
+        in_cache: bool,
+    },
     /// A message arrived and was reported IGNORE.
     Ignored {
         /// The peer it came from.
@@ -430,20 +454,38 @@ impl<G: ValidationSink> IgnoreAll<G> {
         // Only a topic still subscribed (its digest live, not retired) reaches the handler.
         let live = self.topics.contains(&topic);
         if let Some(handler) = self.handler.as_mut().filter(|_| live) {
-            let taken = handler(Captured {
+            match handler(Captured {
                 recv_mono,
                 recv_wall,
                 topic: topic.to_string(),
                 message_id: message_id.0.clone(),
                 source,
                 data,
-            });
-            if taken {
-                return IgnoreAllEvent::Handed {
-                    source,
-                    message_id,
-                    topic,
-                };
+            }) {
+                Handled::Later => {
+                    return IgnoreAllEvent::Handed {
+                        source,
+                        message_id,
+                        topic,
+                    };
+                }
+                Handled::Reject => {
+                    let in_cache = self.report(&message_id, &source, MessageAcceptance::Reject);
+                    if !in_cache {
+                        tracing::warn!(
+                            %message_id,
+                            peer = %source,
+                            "rejected message was not in the cache"
+                        );
+                    }
+                    return IgnoreAllEvent::Rejected {
+                        source,
+                        message_id,
+                        topic,
+                        in_cache,
+                    };
+                }
+                Handled::Ignore => {}
             }
         }
         let in_cache = self.report(&message_id, &source, MessageAcceptance::Ignore);
@@ -764,7 +806,11 @@ mod tests {
         let handler: Handler = Box::new(move |captured: Captured| {
             let first = captured.message_id == [0];
             handed.send(captured).unwrap();
-            first
+            if first {
+                Handled::Later
+            } else {
+                Handled::Ignore
+            }
         });
         let mut behaviour = live(IgnoreAll::with_inner(inner).with_handler(handler));
         let events = drain(&mut behaviour);
@@ -789,6 +835,32 @@ mod tests {
         let late = drain(&mut behaviour);
         assert!(matches!(late[..], [IgnoreAllEvent::Ignored { .. }]));
         assert_eq!(taken.try_iter().count(), 1, "only the second message");
+    }
+
+    /// A REJECT of the handler is reported in the poll that delivers the message.
+    #[test]
+    fn a_rejected_message_is_reported_in_the_poll() {
+        let peer = PeerId::random();
+        let mut inner = Scripted {
+            cached: true,
+            ..Default::default()
+        };
+        inner.events.push_back(message(0, peer));
+        let handler: Handler = Box::new(|_| Handled::Reject);
+        let mut behaviour = live(IgnoreAll::with_inner(inner).with_handler(handler));
+        let events = drain(&mut behaviour);
+        assert!(
+            matches!(
+                events[..],
+                [IgnoreAllEvent::Rejected { in_cache: true, .. }]
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            behaviour.gossipsub().reports,
+            [(MessageId::new(&[0]), peer, MessageAcceptance::Reject)]
+        );
+        assert_eq!(behaviour.ignored(), 0);
     }
 
     #[test]
