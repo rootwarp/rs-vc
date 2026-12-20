@@ -78,7 +78,9 @@ ipc = { path = "../crates/bn/ipc", features = ["testkit"] }
 ethswarm-proto = { path = "../crates/bn/ethswarm-proto" }
 cl-engine = { path = "../crates/bn/cl-engine", features = ["test-support"] }
 cl-sync = { path = "../crates/bn/cl-sync", features = ["test-config"] }
-cl-verify = { path = "../crates/bn/cl-verify" }
+# test-backends: each input builds a server of its own over the setup that proto_init loaded.
+# The fuzz workspace never goes into a release (scripts/check-test-backends.sh).
+cl-verify = { path = "../crates/bn/cl-verify", features = ["test-backends"] }
 cl-verify-cache = { path = "../crates/bn/cl-verify-cache" }
 # A gRPC call without a socket: the request and response bodies, and the raw frames in them.
 tonic = "0.14"

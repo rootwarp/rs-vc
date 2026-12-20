@@ -9,14 +9,13 @@
 //! - cl-discv5 without its socket, over a table of one other node, which is on the attestation subnet
 //!   1. `WatchPeers` has no news.
 //! - cl-sync with one report, and without its loop.
-//! - cl-verify with its own backends and the pinned KZG setup. Its validator key cache is restored and
-//!   has one key, [`PUBKEY`].
+//! - cl-verify with its own backends and the pinned KZG setup. Each input has a server of its own.
+//!   The validator key cache starts empty, then the harness puts one key, [`PUBKEY`], so VerifyBls
+//!   has a key. The first PubkeyFeed frame still restores the cache. The seed `restore-the-keys`
+//!   covers that restore.
 //! - cl-api without cl-store.
 //!
-//! The load of the KZG setup takes seconds, so all inputs share one cl-verify. The validator keys are
-//! put back for each input. The builder keys, and the epochs of the two feeds, stay from one input to
-//! the next, so a crash of `BuilderKeyFeed` can need more than one input. A restore of the validator keys
-//! does not run. Issue #1962 is for a server of its own for each input.
+//! The load of the KZG setup takes seconds, so each cl-verify server shares that loaded setup.
 
 use super::{chain_slot, detached, Started};
 use crate::proto::proto_rpcs;
@@ -40,10 +39,10 @@ use cl_p2p::service::node::{self, ConnectedPeers, Identity, LocalRecord, NodeCal
 use cl_p2p::service::peers::Dialer;
 use cl_p2p::testkit::control_config;
 use cl_sync::server::SyncServer;
-use cl_verify::bls::decode_pubkey;
+use cl_verify::bls::{decode_pubkey, BlstBackend};
 use cl_verify::feed::SharedCache;
 use cl_verify::handshake::Handshake;
-use cl_verify::kzg::TrustedSetupConfig;
+use cl_verify::kzg::{PinnedKzgBackend, TrustedSetupConfig};
 use cl_verify::server::{ServerConfig, VerifyServer};
 use cl_verify_cache::PubkeyCache;
 use ethswarm_proto::sync::{GetSyncProgressResponse, SyncState};
@@ -261,8 +260,6 @@ pub(crate) fn verify() -> Started {
         keys.append(0, key).expect("the first key");
         keys
     };
-    let cache = SharedCache::default();
-    *cache.write().expect("no panic") = keys();
     let config = ServerConfig {
         handshake: Handshake::new(link.local(), link.floor()),
         peer_uid: effective_uid(),
@@ -274,10 +271,15 @@ pub(crate) fn verify() -> Started {
         pubkey_snapshot: detached(|dir| dir.join("pubkeys.bin")),
         snapshot_interval: Duration::from_secs(86_400),
     };
-    let server = VerifyServer::new(config, cache.clone()).expect("the pinned setup");
+    let kzg = Arc::new(PinnedKzgBackend::load(&config.trusted_setup).expect("the pinned setup"));
+    let bls = Arc::new(BlstBackend);
     let routes = move || {
+        let cache = SharedCache::default();
+        let server =
+            VerifyServer::with_backends(config.clone(), cache.clone(), bls.clone(), kzg.clone());
+        // The cache starts empty, so the first PubkeyFeed restores. VerifyBls still has this key.
         *cache.write().expect("no panic") = keys();
-        let routes = Routes::new(server.clone().into_service());
+        let routes = Routes::new(server.into_service());
         (routes, watch::channel(false).0)
     };
     (link, Box::new(routes))

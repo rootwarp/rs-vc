@@ -33,7 +33,8 @@ svc-runtime = { workspace = true }
 
 [features]
 # Test-only: exposes `VerifyServer::with_backends*` and `kzg::KzgBackend`, which build a server
-# over any verifier. Only this crate's own tests enable it (scripts/check-test-backends.sh).
+# over any verifier. This crate's own tests and the fuzz package enable it
+# (scripts/check-test-backends.sh).
 test-backends = []
 
 [dev-dependencies]

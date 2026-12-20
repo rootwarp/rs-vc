@@ -21,8 +21,7 @@
 //! - The start of an anchor announces [`MAX_STATE`] bytes at most, if its length is a valid one. The
 //!   gate has no memory for a longer state, and no input is that long.
 //!
-//! With any flags, the finalized epoch of cl-chain in a frame of a key feed is [`FINALIZED`]. It must
-//! not go down, and cl-verify lives for longer than one input.
+//! With any flags, the finalized epoch of cl-chain in a frame of a key feed is [`FINALIZED`].
 //!
 //! What holds for each call: no panic; the server answers; a unary call gets one message or an
 //! error; a stream sends its hello first and only once, then bodies; a client stream that does not
@@ -30,7 +29,7 @@
 //! service gets an error.
 //!
 //! All inputs run in one runtime, and each has servers of its own: the semaphores, the queues and the
-//! channels are new, and the stores are only read. Only cl-verify is the same for all inputs. After an
+//! channels are new, and the stores are only read. After an
 //! input, the harness drops the call, stops the servers and waits until no task is left. If one is
 //! left, the next input has a new runtime. The clock of the runtime is paused, so a deadline on it
 //! costs no time.

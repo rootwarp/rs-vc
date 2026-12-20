@@ -374,10 +374,10 @@ jobs:
       - name: cl-verify is the only load_pinned caller, with the beta.4 mainnet digest
         run: bash scripts/tests/check-setup-pin.test.sh && bash scripts/check-setup-pin.sh
 
-      # Only cl-verify's own dev-dependency enables cl-verify/test-backends.
-      # cargo metadata covers every member, including bin/. Do not set
-      # CARGO_NET_OFFLINE.
-      - name: Only cl-verify's own tests enable cl-verify/test-backends
+      # Only cl-verify's own dev-dependency and the fuzz package enable
+      # cl-verify/test-backends. cargo metadata covers every member, including
+      # bin/. The script also checks fuzz/Cargo.toml. Do not set CARGO_NET_OFFLINE.
+      - name: Only cl-verify tests and the fuzz package enable cl-verify/test-backends
         run: bash scripts/tests/check-test-backends.test.sh && bash scripts/check-test-backends.sh
 
       # The bash test uses fixture workspaces. The script then checks this workspace.

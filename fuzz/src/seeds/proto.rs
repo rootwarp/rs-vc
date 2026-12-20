@@ -11,6 +11,7 @@ use ethswarm_proto::{chain, discv5, engine, p2p, store, sync, verify};
 use ipc::testkit::fixture::{digest_epochs, SLOTS_PER_EPOCH};
 use p2p_wire::testkit;
 use prost::Message;
+use sha2::{Digest, Sha256};
 use ssz::Encode;
 use store::block_id::Id;
 use tonic::Code;
@@ -478,11 +479,15 @@ pub fn proto_cases() -> Vec<ProtoCase> {
         };
         body.encode_to_vec()
     };
-    let registry = verify::FinalizedRegistry { len: 2, sha256: vec![1; 32] };
-    let keys = verify::PubkeyFeedRequestBody {
-        start_index: 1,
+    let pubkey = unhex(PUBKEY);
+    let registry = verify::FinalizedRegistry {
+        len: 1,
+        sha256: Sha256::digest(&pubkey).to_vec(),
+    };
+    let restore = verify::PubkeyFeedRequestBody {
+        start_index: 0,
         count: 1,
-        pubkeys: vec![unhex(PUBKEY)],
+        pubkeys: vec![pubkey],
         finalized_registry: Some(registry),
         ..Default::default()
     };
@@ -502,7 +507,8 @@ pub fn proto_cases() -> Vec<ProtoCase> {
         ("kzg", "VerifyKzg", kzg(1), ok, None, 2),
         ("recover-2-cells", "RecoverCells", recover(2), invalid, violation, 1),
         (RECOVER_ROW, "RecoverCells", recover(64), ok, None, 2),
-        ("feed-a-key", "PubkeyFeed", keys.encode_to_vec(), ok, None, 3),
+        ("restore-the-keys", "PubkeyFeed", restore.encode_to_vec(), ok, None, 3),
+        ("feed-a-key", "PubkeyFeed", restore.encode_to_vec(), ok, None, 3),
         ("feed-a-builder", "BuilderKeyFeed", builders.encode_to_vec(), ok, None, 3),
     ] {
         add(VERIFY, name, rpc, 0, request, code, error, answers);

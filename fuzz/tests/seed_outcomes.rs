@@ -21,9 +21,9 @@ use ethswarm_proto::verify::bls_result::Result as Checked;
 use ethswarm_proto::verify::recover_cells_response_body::Result as Recovery;
 use ethswarm_proto::verify::{
     builder_key_feed_request, pubkey_feed_request, BuilderKeyFeedRequest,
-    BuilderKeyFeedRequestBody, BuilderKeyFeedResponseBody, FinalizedRegistry, KeyNamespace,
+    BuilderKeyFeedRequestBody, BuilderKeyFeedResponseBody, BuilderSigner, KeyNamespace,
     PubkeyFeedRequest, PubkeyFeedRequestBody, PubkeyFeedResponseBody, RecoverCellsResponseBody,
-    VerifyBlsRequestBody, VerifyBlsResponseBody, VerifyKzgResponseBody, VerifyStatus,
+    Signer, VerifyBlsRequestBody, VerifyBlsResponseBody, VerifyKzgResponseBody, VerifyStatus,
 };
 use futures::executor::block_on;
 use futures::io::Cursor;
@@ -1638,14 +1638,14 @@ fn open_envelope_seeds() {
 fn proto_request_seeds() {
     let cases = seeds::proto_cases();
     let again = cases.iter().rev().map(|case| (case, true));
-    for (case, again) in cases.iter().map(|case| (case, false)).chain(again) {
+    for (case, _again) in cases.iter().map(|case| (case, false)).chain(again) {
         let what = format!("{}/{}", case.target, case.name);
         let answer = proto_request(case.target, &seed(case.target, case.name)).unwrap();
         assert_eq!(answer.code, case.code, "{what}: {answer:?}");
         assert_eq!(answer.error, case.error, "{what}");
         assert_eq!(answer.messages.len(), case.answers, "{what}");
-        // The first key that cl-verify gets starts its snapshot saver, which ends with this runtime.
-        let saver = case.name == "feed-a-key" && !again;
+        // A restore starts the snapshot saver of that server. The saver ends with the runtime.
+        let saver = matches!(case.name, "feed-a-key" | "restore-the-keys");
         assert!(answer.settled || saver, "{what}: a task is left");
     }
     for target in proto_targets() {
@@ -1751,8 +1751,14 @@ fn a_request_gets_to_the_end_of_its_handler() {
     assert_eq!(kzg.status(), VerifyStatus::Valid);
     let row = RecoverCellsResponseBody::decode(&body("verify", "recover-a-row")[..]).unwrap();
     assert!(matches!(row.result, Some(Recovery::Recovered(rows)) if rows.rows.len() == 1));
+    let restored = PubkeyFeedResponseBody::decode(&body("verify", "restore-the-keys")[..]).unwrap();
+    assert_eq!(
+        (restored.high_water, restored.err),
+        (1, None),
+        "the restore seed rebuilds the validator key cache"
+    );
     let key = PubkeyFeedResponseBody::decode(&body("verify", "feed-a-key")[..]).unwrap();
-    assert_eq!((key.high_water, key.err), (2, None));
+    assert_eq!((key.high_water, key.err), (1, None));
     let builder = body("verify", "feed-a-builder");
     let builder = BuilderKeyFeedResponseBody::decode(&builder[..]).unwrap();
     assert_eq!((builder.high_water, builder.err), (1, None));
@@ -1799,20 +1805,45 @@ fn applied(seed: &str, bodies: &[Vec<u8>]) -> u64 {
     high_water
 }
 
-/// All inputs share one cl-verify, and the finalized epoch of a feed must not go down there. So an
-/// input of any mode with a higher epoch leaves the next feed as it was.
+/// Each input of proto_verify_request starts a new cl-verify. A builder key from one input is
+/// not in the cache of the next input.
+#[test]
+fn a_builder_key_of_one_input_is_not_in_the_next() {
+    let target = "proto_verify_request";
+    let fed = proto_request(target, &seed(target, "feed-a-builder")).unwrap();
+    assert_eq!(fed.code, Some(tonic::Code::Ok), "{fed:?}");
+    let feed = seed(target, "feed-a-builder");
+    let entry = BuilderKeyFeedRequestBody::decode(&feed[4..]).unwrap();
+    let pubkey = entry.entries[0].pubkey.clone();
+    let bls = seed(target, "bls");
+    let mut body = VerifyBlsRequestBody::decode(&bls[4..]).unwrap();
+    body.sets[0].signers[0] = Signer {
+        namespace: KeyNamespace::Builder as i32,
+        builder: Some(BuilderSigner {
+            builder_index: 0,
+            pubkey,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let input = [&bls[..2], &message(&body)].concat();
+    let answer = proto_request(target, &input).unwrap();
+    let result = VerifyBlsResponseBody::decode(&answer.bodies()[0][..]).unwrap();
+    let unknown = Checked::Status(VerifyStatus::UnknownIndex as i32);
+    assert_eq!(
+        result.results[0].result,
+        Some(unknown),
+        "the next input has an empty builder cache"
+    );
+}
+
+/// Each input has a new cl-verify. An input of any mode with a higher epoch does not change the
+/// next feed.
 #[test]
 fn no_input_moves_the_finalized_epoch_of_a_feed() {
     let target = "proto_verify_request";
-    let keys = PubkeyFeedRequestBody {
-        start_index: 1,
-        finalized_registry: Some(FinalizedRegistry {
-            len: 1,
-            sha256: vec![0; 32],
-        }),
-        chain_finalized_epoch: u64::MAX,
-        ..Default::default()
-    };
+    let mut keys = PubkeyFeedRequestBody::decode(&seed(target, "feed-a-key")[4..]).unwrap();
+    keys.chain_finalized_epoch = u64::MAX;
     let builders = BuilderKeyFeedRequestBody {
         namespace: KeyNamespace::Builder as i32,
         chain_finalized_epoch: u64::MAX,
@@ -1836,7 +1867,7 @@ fn no_input_moves_the_finalized_epoch_of_a_feed() {
     for (name, mark, body, given, raw) in [
         (
             "feed-a-key",
-            2,
+            1,
             message(&keys),
             key_frames.each_ref().map(message).concat(),
             key_frames.map(|frame| raw(frame.encode_to_vec())).concat(),
