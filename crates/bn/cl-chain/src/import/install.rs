@@ -310,6 +310,7 @@ impl<E: Preset> Installer<E> {
         let core = ChainCore::from_anchor(state.clone(), block, parts.config.clone())
             .map_err(|e| failed(e.to_string()))?
             .with_deposit_verifier(Arc::clone(&parts.deposits))
+            .with_key_feeds(parts.feeds.clone())
             .with_restore_progress(progress);
         let store = ImportStore::new(Arc::clone(&parts.env), files, schedule)?;
         let core = before(core);
@@ -469,7 +470,8 @@ impl<E: Preset> Installer<E> {
                 }
                 e => unavailable(&e),
             })?
-            .with_deposit_verifier(Arc::clone(&parts.deposits));
+            .with_deposit_verifier(Arc::clone(&parts.deposits))
+            .with_key_feeds(parts.feeds.clone());
         let state = core
             .state(&root)
             .ok_or_else(|| unavailable(&"the core has no state of the anchor"))?;

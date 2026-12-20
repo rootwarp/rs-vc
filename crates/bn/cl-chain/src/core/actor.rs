@@ -578,6 +578,7 @@ use crate::persist::fc_snapshot;
 use crate::persist::state_snapshot::{self, opens_epoch};
 use crate::verify::client::{BlsOutcome, BlsVerifier, UnixClock};
 use crate::verify::deposits::{self, DepositVerdicts, DepositVerifier, MAX_DEPOSIT_VERDICTS};
+use crate::verify::key_feeds::KeyFeeds;
 use crate::verify::pubkey_feed::{builder_signer, BuilderFeed};
 use consensus_types::gloas::{
     BeaconState, Checkpoint, DataColumnSidecar, ExecutionPayloadBid, SignedBeaconBlock,
@@ -1650,6 +1651,8 @@ pub struct ChainCore<E: Preset> {
     import_lost: bool,
     /// The deposit verdicts of the imports.
     deposits: DepositVerdicts,
+    /// The key feeds of a running node. `None` until [`Self::with_key_feeds`].
+    key_feeds: Option<KeyFeeds>,
     /// `None` until [`Self::with_data_availability`]: no envelope imports without it.
     data: Option<Box<dyn DataAvailabilityCheck + Send>>,
     /// The accepted envelopes that wait for their next try.
@@ -1762,6 +1765,7 @@ impl<E: Preset> ChainCore<E> {
             restore_progress: None,
             import_lost: false,
             deposits: DepositVerdicts::new(MAX_DEPOSIT_VERDICTS),
+            key_feeds: None,
             data: None,
             park: EnvelopePark::new(),
             told: HashMap::new(),
@@ -2025,6 +2029,13 @@ impl<E: Preset> ChainCore<E> {
     #[must_use]
     pub fn with_deposit_verifier(mut self, verifier: Arc<dyn DepositVerifier>) -> Self {
         self.deposits.set_verifier(verifier);
+        self
+    }
+
+    /// The same core that publishes each later finalized registry to `feeds`.
+    #[must_use]
+    pub fn with_key_feeds(mut self, feeds: KeyFeeds) -> Self {
+        self.key_feeds = Some(feeds);
         self
     }
 
@@ -4822,8 +4833,22 @@ impl<E: Preset> ChainCore<E> {
                 self.statuses.prune_finalized(&bid.parent_block_hash);
             }
             self.finalized = finalized.clone();
+            self.feed_finalized();
         }
         self.prune_park();
+    }
+
+    /// Publishes the registries of the new finalized checkpoint to the key feeds.
+    fn feed_finalized(&self) {
+        let Some(feeds) = &self.key_feeds else {
+            return;
+        };
+        let finalized = self.store.finalized_checkpoint();
+        let Some(state) = self.store.block_state(finalized.root) else {
+            tracing::warn!(root = %finalized.root, "no finalized state: the key feeds keep the last registry");
+            return;
+        };
+        feeds.finalized(state.clone(), finalized.epoch);
     }
 
     /// Drops the parked envelopes that finality or age has passed, but for that of the anchor while the

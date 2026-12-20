@@ -341,6 +341,60 @@ pub struct BlsClient {
     origin: VerifyOrigin,
     /// The key feeds to the same cl-verify ([`Self::with_key_feeds`]).
     feeds: Option<KeyFeeds>,
+    /// Holds each VerifyBls answer until a test releases it.
+    #[cfg(feature = "test-hooks")]
+    pause: Option<AnswerPause>,
+    /// Tells a test that a request is about to take the send lock.
+    #[cfg(feature = "test-hooks")]
+    send_wait: Option<SendWait>,
+}
+
+/// A pause of VerifyBls answers. A test holds a request in flight with it.
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Default)]
+pub struct AnswerPause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl AnswerPause {
+    /// A pause that has not started.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Waits until a request has gone out and is held.
+    pub async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets the held request read its answer.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+/// A signal that a VerifyBls request is about to take the send lock.
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Default)]
+pub struct SendWait {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl SendWait {
+    /// A wait that has not started.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Waits until a request is about to take the send lock.
+    pub async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
 }
 
 /// The stream of one method: its hello, its fencing and the open stream.
@@ -664,6 +718,10 @@ impl BlsClient {
             streams: Streams::new(client, hello),
             origin: VerifyOrigin::Import,
             feeds: None,
+            #[cfg(feature = "test-hooks")]
+            pause: None,
+            #[cfg(feature = "test-hooks")]
+            send_wait: None,
         }
     }
 
@@ -673,6 +731,33 @@ impl BlsClient {
     pub fn with_key_feeds(mut self, feeds: KeyFeeds) -> Self {
         self.feeds = Some(feeds);
         self
+    }
+
+    /// Holds each VerifyBls answer until `pause` releases it.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn pause_answers(mut self, pause: AnswerPause) -> Self {
+        self.pause = Some(pause);
+        self
+    }
+
+    /// Signals `wait` when a request is about to take the send lock.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn watch_send(mut self, wait: SendWait) -> Self {
+        self.send_wait = Some(wait);
+        self
+    }
+
+    /// Opens the stream if needed and holds its send lock until the guard drops.
+    #[cfg(feature = "test-hooks")]
+    pub async fn hold_send_lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let link = self
+            .streams
+            .live()
+            .await
+            .expect("the VerifyBls stream opens");
+        link.send.lock_owned().await
     }
 
     /// [`Self::new`] for gossip validation ([`Self::for_gossip`]).
@@ -743,6 +828,30 @@ impl BlsClient {
             Ok(link) => link?,
             Err(_) => return Err(LATE.into()),
         };
+        // Hold the candidate indices before the last status check and before the send. Either
+        // this request then sees the new FeedStatus and drops those keys, or the feed sees the
+        // flight and holds the covering range.
+        let candidates = inline_validator_indices(&sets);
+        let mut hold = match &self.feeds {
+            Some(feeds) if !candidates.is_empty() => Some(feeds.hold_inline(candidates, unix_ms)),
+            _ => None,
+        };
+        // A range that became ready while the stream opened takes those indices out of the request.
+        let sets = match &self.feeds {
+            Some(feeds) => match for_cache(sets, *feeds.status().borrow()) {
+                Ok(sets) => sets,
+                Err(why) => {
+                    if let Some(hold) = hold.as_mut() {
+                        hold.cancel();
+                    }
+                    return Err(why);
+                }
+            },
+            None => sets,
+        };
+        if let Some(hold) = hold.as_mut() {
+            hold.keep_only(inline_validator_indices(&sets));
+        }
         let build = |tag: RequestTag| {
             let body = VerifyBlsRequestBody {
                 request_id: tag.request_id,
@@ -758,10 +867,22 @@ impl BlsClient {
             (request, hashes)
         };
         // Not sent: the call holds no id, so there is no request on the stream to close it for.
-        let pending = link
-            .send(build, deadline, Box::new(()))
-            .await
-            .map_err(Failure::why)?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(wait) = &self.send_wait {
+            wait.entered.notify_one();
+        }
+        let pending = match link.send(build, deadline, Box::new(())).await {
+            Ok(pending) => pending,
+            Err(failure) => {
+                if let Some(hold) = hold.as_mut() {
+                    hold.cancel();
+                }
+                return Err(failure.why());
+            }
+        };
+        if let Some(hold) = hold.as_mut() {
+            hold.on_wire();
+        }
         // The request is on the stream from here, with no await before: until it is settled,
         // a drop or a late answer closes the stream.
         let mut unsettled = Unsettled {
@@ -769,10 +890,20 @@ impl BlsClient {
             link: &link,
             settled: false,
         };
+        #[cfg(feature = "test-hooks")]
+        if let Some(pause) = &self.pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         let answer = answer::<Bls>(pending, deadline).await;
         // A late one is not settled: `unsettled` closes the stream on its drop. After any other failure the
         // stream has ended, and there is no request on it to wait for.
         unsettled.settled = !matches!(answer, Err(Failure::Late));
+        if answer.is_ok() {
+            if let Some(hold) = hold.as_mut() {
+                hold.answered();
+            }
+        }
         answer.map_err(Failure::why)
     }
 }
@@ -875,6 +1006,17 @@ impl Load {
 /// marked inline.
 fn is_inline(signer: &Signer) -> bool {
     !signer.inline_pubkey.is_empty() || signer.builder.as_ref().is_some_and(|b| b.inline)
+}
+
+/// The validator indices that `sets` still carry inline.
+fn inline_validator_indices(sets: &[BlsSet]) -> Vec<u64> {
+    sets.iter()
+        .flat_map(|set| &set.signers)
+        .filter(|signer| {
+            signer.namespace == KeyNamespace::Validator as i32 && !signer.inline_pubkey.is_empty()
+        })
+        .map(|signer| signer.validator_index)
+        .collect()
 }
 
 /// `sets` with the validator keys that cl-verify can take inline beside its key feed (verify.v1, the
