@@ -74,6 +74,7 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::cli::Launch;
 use crate::get_health::connected;
+use crate::log::say;
 use crate::ready::ready;
 use crate::units::{
     is_service_id, Config, Dirs, Health, Service, CONFIG_DIR, DOPPELGANGER_EXIT, NETWORK_DIR,
@@ -736,7 +737,7 @@ impl Supervisor {
                 0
             };
             let grace = grace.max(Duration::from_secs(least));
-            eprintln!("cl-node: stopping {name}");
+            say(format_args!("stopping {name}"));
             let _ = kill_process_group(pid, Signal::TERM);
             let mut deadline = Some(Instant::now() + grace);
             while self.running[i].status.is_none() {
@@ -745,7 +746,7 @@ impl Supervisor {
                 tokio::select! {
                     _ = self.chld.recv() => {}
                     _ = sleep_until(until), if deadline.is_some() => {
-                        eprintln!("cl-node: {name} did not stop within {grace:?}: SIGKILL");
+                        say(format_args!("{name} did not stop within {grace:?}: SIGKILL"));
                         let _ = kill_process_group(pid, Signal::KILL);
                         deadline = None;
                     }
@@ -782,7 +783,7 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
             }
         };
         let pid = Pid::from_child(&child);
-        eprintln!("cl-node: started {name} (pid {})", child.id());
+        say(format_args!("started {name} (pid {})", child.id()));
         sup.running.push(Running {
             svc: p.svc,
             child,
@@ -815,7 +816,7 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
         }
         for (gate, limit, missed, passed) in waits {
             match sup.next(Some(gate), Some(Instant::now() + limit)).await {
-                Ok(Event::Ready) => eprintln!("cl-node: {passed}"),
+                Ok(Event::Ready) => say(format_args!("{passed}")),
                 Ok(Event::Signal) => stopped = true,
                 Ok(Event::Exited(e)) => outcome = Err(e),
                 Ok(Event::Timeout) => {
@@ -833,7 +834,7 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
     }
     if !stopped && outcome.is_ok() {
         let all = launch.config.described().replacen("the", "all", 1);
-        eprintln!("cl-node: {all} are ready");
+        say(format_args!("{all} are ready"));
         outcome = match sup.next(None, None).await {
             Ok(Event::Exited(e)) => Err(e),
             Err(e) => Err(e),
@@ -841,7 +842,7 @@ async fn supervise(prepared: Vec<Prepared>, launch: &Launch) -> Result<(), Failu
         };
     }
     if let Err(e) = &outcome {
-        eprintln!("cl-node: {e}; stopping the others");
+        say(format_args!("{e}; stopping the others"));
     }
     sup.stop(launch.stop_grace).await;
     // Whatever ended the launch, and whenever rvc exited: a restart cannot help.
@@ -870,11 +871,11 @@ pub fn run(launch: &Launch) -> Result<(), Failure> {
         ids.extend(resolve(&launch.config.vc_services(), user_id, group)?);
         Some(ids)
     } else {
-        eprintln!(
-            "cl-node: WARNING: not started as root, so every service runs as uid {}: each can read the \
+        say(format_args!(
+            "WARNING: not started as root, so every service runs as uid {}: each can read the \
              secrets and the state of the others, and their UID checks separate nothing",
             euid.as_raw()
-        );
+        ));
         None
     };
     // The one that cl-chain gets below, and not a second lookup.
@@ -892,11 +893,11 @@ pub fn run(launch: &Launch) -> Result<(), Failure> {
     // The units' UMask=: the children inherit it; cl-node sets its own modes explicitly, and so
     // does the store env's writer (cl-chain, through store-schema) for that env.
     rustix::process::umask(Mode::from_raw_mode(0o077));
-    eprintln!(
-        "cl-node: launching {} (network {})",
+    say(format_args!(
+        "launching {} (network {})",
         launch.config.described(),
         launch.config.network()
-    );
+    ));
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
         .map_err(io_err("PR_SET_CHILD_SUBREAPER"))?;
     let secrets = read_credentials(launch)?;

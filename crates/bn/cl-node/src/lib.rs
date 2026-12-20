@@ -10,5 +10,6 @@ pub mod cli;
 mod get_health;
 #[cfg(target_os = "linux")]
 pub mod launch;
+pub mod log;
 pub mod ready;
 pub mod units;

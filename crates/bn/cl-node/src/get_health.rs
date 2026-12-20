@@ -12,6 +12,8 @@ use tokio::time::{sleep, timeout};
 use tonic::transport::Endpoint;
 use tonic::{Code, Request, Status};
 
+use crate::log::say;
+
 /// The limit of one call, after which it is tried again. cl-api gives cl-store 2 s of it.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// The wait between two calls.
@@ -64,7 +66,7 @@ where
             Err(_) => Some(format!("no answer within {CALL_TIMEOUT:?}")),
         };
         if let Some(why) = failed.filter(|why| *why != logged) {
-            eprintln!("cl-node: GetHealth of cl-api: {why}; trying again");
+            say(format_args!("GetHealth of cl-api: {why}; trying again"));
             logged = why;
         }
         sleep(CALL_INTERVAL).await;
