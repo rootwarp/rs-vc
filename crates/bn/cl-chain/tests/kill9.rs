@@ -30,7 +30,7 @@ mod support;
 use cl_chain::persist::durable::{ElStatus, FileSet, ImportRecord, PayloadStatus};
 use consensus_types::Minimal;
 use el::root;
-use harness::{open_env, pinned_config, run_killed, seed, start, Chain, Point, Random};
+use harness::{open_env, pinned_config, run_killed, seed, start, Chain, Point};
 use ssz::Encode;
 use std::collections::BTreeSet;
 use std::fs;
@@ -38,6 +38,7 @@ use std::path::Path;
 use std::time::Instant as WallInstant;
 use store_schema::tables::FC_SNAPSHOT;
 use store_schema::txn::{self, Update};
+use support::Random;
 use tokio::runtime::Runtime;
 
 const KILLS: usize = 50;

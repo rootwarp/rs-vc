@@ -32,11 +32,12 @@ mod support;
 use consensus_types::gloas::BeaconState;
 use consensus_types::signing::BUILDER_INDEX_SELF_BUILD;
 use consensus_types::{EthSpec, Mainnet};
-use harness::{run_killed, seed, Chain, Point, Random, Resumed};
+use harness::{run_killed, seed, Chain, Point, Resumed};
 use network_config::{ChainConfig, Network};
 use sepolia::ANCHOR_SLOT;
 use ssz::Decode;
 use std::time::Instant;
+use support::Random;
 
 const SEED: u64 = 0x1577;
 /// AC3: the most slots that a start replays.

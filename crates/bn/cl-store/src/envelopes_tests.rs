@@ -71,7 +71,7 @@ fn a_range_serves_the_full_blocks_below_the_finalized_one() {
     };
     assert_eq!(read.unwrap().value.served, [want]);
 
-    // A backfill under way: the index has no block below the slot 13.
+    // The index has no block below the slot 13.
     let floor = 13u64.to_be_bytes();
     let row = (&b"finalized_index_from"[..], &floor[..]);
     txn::seed_unstamped(store.writer(), META, &[row]).unwrap();

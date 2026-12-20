@@ -2281,12 +2281,6 @@ mod unit_tests {
         let mut hits = Vec::new();
         collect_unsafe_lines(&src, &root, &mut hits);
         assert!(hits.is_empty(), "production cl-chain source must not use unsafe: {hits:?}");
-        let fixture = std::fs::read_to_string(root.join("tests/finalized_index.rs"))
-            .expect("tests/finalized_index.rs");
-        assert!(
-            fixture.contains("#![allow(unsafe_code)]"),
-            "tests/finalized_index.rs must allow unsafe_code for the test-only table drop"
-        );
     }
 
     #[test]

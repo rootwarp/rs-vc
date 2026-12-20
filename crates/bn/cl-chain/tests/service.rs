@@ -805,6 +805,79 @@ async fn node_mode_stores_the_columns_that_gossip_accepts() {
     assert_eq!(code, Some(0), "{log}");
 }
 
+/// A SIGKILL from 0 to 4 ms after the ACCEPT of a column, so before, in or after its write. The next start has
+/// each column whole or not at all, and has the ones that an earlier start had. The node takes the columns
+/// again, and serves them.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_has_only_whole_columns_after_a_kill() {
+    use ethswarm_proto::common::Verdict;
+    use ssz::Encode as _;
+    let network = node::Net::new();
+    let floor = "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let host = node::host(&network, floor);
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let (block, _) = network.signed_child_with_blob(7);
+    let root = el::root(&block);
+    let sampled = das::custody_columns(U256::from(7), 8).unwrap();
+    let env = node::data_dir(&host).join("columns/env");
+    let stored = || {
+        let store = cl_chain_columns::ColumnReader::open(&env).unwrap();
+        store.columns_for_root(&root.0).unwrap()
+    };
+    let mut random = support::Random(0x1503);
+    let mut kept = Vec::new();
+    for sent in 0..=sampled.len() {
+        let mut child = host.start();
+        let channel = connect(&host.socket, &child).await;
+        let (_open, told) = node::subscriptions(&channel, &network).await;
+        if sent == 0 {
+            let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+            installed.unwrap();
+        }
+        let by = Instant::now() + WAIT;
+        while node::import(&channel, &network, &block).await.0 != 1 {
+            assert!(Instant::now() < by, "no import:\n{}", child.log());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let columns = stored();
+        for (index, ssz) in &columns {
+            assert!(sampled[..sent].contains(index), "column {index} came");
+            let valid = node::zero_column(&block, *index).as_ssz_bytes();
+            assert_eq!(*ssz, valid, "column {index} after {sent} kills");
+        }
+        let now: Vec<u64> = columns.into_iter().map(|(index, _)| index).collect();
+        assert!(kept.iter().all(|index| now.contains(index)), "{now:?}");
+        kept = now;
+
+        let mut gossip = node::Validate::open(&channel, &network).await;
+        if let Some(&index) = sampled.get(sent) {
+            let column = node::zero_column(&block, index);
+            let (verdict, why) = gossip.column(&column).await;
+            assert_eq!(verdict, Verdict::Accept, "{why}\n{}", child.log());
+            std::thread::sleep(Duration::from_micros(random.below(4_000)));
+            child.kill();
+            continue;
+        }
+
+        for &index in &sampled {
+            let (verdict, why) = gossip.column(&node::zero_column(&block, index)).await;
+            assert_eq!(verdict, Verdict::Accept, "{why}\n{}", child.log());
+        }
+        let custody = &told.custody_columns;
+        let rows = Ok(vec![(1, root.to_vec()); custody.len()]);
+        let by = Instant::now() + WAIT;
+        while stored().len() < sampled.len()
+            || node::columns_served(&channel, &network, root, custody).await[1] != rows
+        {
+            assert!(Instant::now() < by, "not served:\n{}", child.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (code, log) = stop(child).await;
+        assert_eq!(code, Some(0), "{log}");
+        return;
+    }
+}
+
 /// An install that fails after its anchor is on disk ends the process with 70, so systemd starts it
 /// again, and that start completes the install.
 #[tokio::test(flavor = "multi_thread")]

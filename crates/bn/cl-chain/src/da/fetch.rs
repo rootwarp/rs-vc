@@ -152,6 +152,22 @@
 //! of the peer that has the most. A column older than the job time, and a column whose slot is already
 //! final, is dropped. An unknown root cannot hold the cap.
 //!
+//! [`ColumnFetch::register_metrics`] has the retained bytes as `da_gossip_column_retained_bytes`, and the
+//! gossip columns that the fetch loses as `da_gossip_columns_dropped_total{reason}`:
+//!
+//! | `reason` | What is dropped |
+//! |---|---|
+//! | `budget` | A column that does not fit in the byte cap. |
+//! | `queue` | A column past the channel, or after the end of the fetcher. |
+//! | `early` | A column of the early buffer that makes room, or one that finds no room there. |
+//! | `expired` | A column of the early buffer whose time is over, or whose slot is final. |
+//! | `no_verdict` | A column that the fetch checks itself, and for which cl-verify has no verdict. |
+//! | `store` | A column that the store does not take, for example past the disk budget. |
+//!
+//! A column that is not wanted, that is there already, that is bad, or whose block is final or orphaned at
+//! its write, is not counted. Each reason but `expired` also gives a warning, at most one in a minute for
+//! all of them.
+//!
 //! # What calls it
 //!
 //! The core ([`ChainCore::with_column_fetch`](crate::core::ChainCore::with_column_fetch)) tells it of
@@ -173,7 +189,12 @@ use consensus_types::EthSpec;
 use ethswarm_proto::common::Verdict;
 use ethswarm_proto::verify::KzgCellProof;
 use fork_choice::PAYLOAD_ATTESTATION_DUE_BPS;
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric as _};
 use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::ConstGauge;
+use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
 use ssz::Decode;
 use std::cmp::Reverse;
@@ -247,6 +268,9 @@ fn round_wait(rounds: u32) -> Duration {
     let doubled = 2u32.saturating_pow(rounds.saturating_sub(1));
     ROUND_WAIT.saturating_mul(doubled).min(MAX_ROUND_WAIT)
 }
+
+/// The least time between two warnings of dropped gossip columns \[est\].
+const WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// The time cl-verify has for one column \[est\].
 const VERIFY_TIME: Duration = Duration::from_secs(2);
@@ -335,6 +359,110 @@ fn try_retain(retained: &AtomicUsize, n: usize) -> bool {
 fn release_bytes(retained: &AtomicUsize, n: usize) {
     if n != 0 {
         retained.fetch_sub(n, Ordering::Release);
+    }
+}
+
+/// Why a gossip column is dropped: the `reason` label of `da_gossip_columns_dropped_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropReason {
+    Budget,
+    Queue,
+    Early,
+    Expired,
+    NoVerdict,
+    Store,
+}
+
+impl DropReason {
+    const ALL: [Self; 6] = [
+        Self::Budget,
+        Self::Queue,
+        Self::Early,
+        Self::Expired,
+        Self::NoVerdict,
+        Self::Store,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Budget => "budget",
+            Self::Queue => "queue",
+            Self::Early => "early",
+            Self::Expired => "expired",
+            Self::NoVerdict => "no_verdict",
+            Self::Store => "store",
+        }
+    }
+
+    fn label(self) -> [(&'static str, &'static str); 1] {
+        [("reason", self.name())]
+    }
+}
+
+/// Counts the gossip columns that are dropped, and warns of them.
+#[derive(Debug, Clone, Default)]
+struct Drops {
+    counts: Family<[(&'static str, &'static str); 1], Counter>,
+    warned: Arc<Mutex<Warned>>,
+}
+
+#[derive(Debug, Default)]
+struct Warned {
+    /// When the last warning was.
+    at: Option<Instant>,
+    /// The columns dropped after it.
+    since: u64,
+}
+
+impl Drops {
+    /// Counts one column. Returns the number in the warning, if there is one: the columns dropped since
+    /// the last warning. An expired column is usual (its block never came), so it gives none.
+    fn count(&self, reason: DropReason) -> Option<u64> {
+        self.counts.get_or_create(&reason.label()).inc();
+        if reason == DropReason::Expired {
+            return None;
+        }
+        let dropped = {
+            let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+            warned.since += 1;
+            let now = Instant::now();
+            if warned.at.is_some_and(|at| now < at + WARN_EVERY) {
+                return None;
+            }
+            warned.at = Some(now);
+            std::mem::take(&mut warned.since)
+        };
+        let last = reason.name();
+        tracing::warn!(last, dropped, "gossip columns are dropped");
+        Some(dropped)
+    }
+
+    /// Registers the counter in `registry`, with each reason at 0.
+    fn register(&self, registry: &mut Registry) {
+        for reason in DropReason::ALL {
+            drop(self.counts.get_or_create(&reason.label()));
+        }
+        registry.register(
+            "da_gossip_columns_dropped",
+            "Gossip columns that the column fetch lost, by reason",
+            self.counts.clone(),
+        );
+    }
+}
+
+/// `da_gossip_column_retained_bytes`, read at each scrape.
+#[derive(Debug)]
+struct RetainedBytes(Arc<AtomicUsize>);
+
+impl Collector for RetainedBytes {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> std::fmt::Result {
+        let bytes = self.0.load(Ordering::Acquire) as u64;
+        ConstGauge::new(bytes).encode(encoder.encode_descriptor(
+            "da_gossip_column_retained_bytes",
+            "Bytes of the gossip columns that the column fetch holds",
+            None,
+            MetricType::Gauge,
+        )?)
     }
 }
 
@@ -597,6 +725,7 @@ pub struct ColumnFetch {
     statuses: watch::Receiver<DaStatuses>,
     retained: Arc<AtomicUsize>,
     early: EarlyColumns,
+    drops: Drops,
     /// `da_jobs_gave_up_total`: blocks whose result became `GaveUp`.
     gave_up: Counter,
     #[cfg(test)]
@@ -637,15 +766,12 @@ impl ColumnFetch {
         let n = column.ssz.len();
         self.evict_early_for(&column);
         if !try_retain(&self.retained, n) {
-            tracing::debug!(
-                bytes = n,
-                "a gossip column is dropped: the column budget is full"
-            );
+            self.drops.count(DropReason::Budget);
             return;
         }
-        if let Err(e) = self.columns.try_send(column) {
+        if self.columns.try_send(column).is_err() {
             release_bytes(&self.retained, n);
-            tracing::debug!(error = %e, "a gossip column is dropped");
+            self.drops.count(DropReason::Queue);
         }
     }
 
@@ -666,6 +792,7 @@ impl ColumnFetch {
                 return;
             };
             release_bytes(&self.retained, old.column.ssz.len());
+            self.drops.count(DropReason::Early);
         }
     }
 
@@ -697,13 +824,16 @@ impl ColumnFetch {
         self.writes.load(Ordering::Relaxed)
     }
 
-    /// Registers `da_jobs_gave_up_total` in `registry`.
+    /// Registers `da_jobs_gave_up_total`, `da_gossip_columns_dropped_total{reason}` and
+    /// `da_gossip_column_retained_bytes` in `registry`.
     pub fn register_metrics(&self, registry: &mut Registry) {
         registry.register(
             "da_jobs_gave_up",
             "Blocks whose first column fetch round ended with a sampling column still missing",
             self.gave_up.clone(),
         );
+        self.drops.register(registry);
+        registry.register_collector(Box::new(RetainedBytes(Arc::clone(&self.retained))));
     }
 
     /// How many blocks got the result `GaveUp`. A later round does not count again.
@@ -854,6 +984,7 @@ pub struct Fetcher<E, S, V> {
     retained: Arc<AtomicUsize>,
     /// `(root, index)` of a gossip column whose write has not finished.
     writing: Arc<Mutex<HashSet<(Root, ColumnIndex)>>>,
+    drops: Drops,
     gave_up: Counter,
     #[cfg(test)]
     hold_writes: Option<watch::Receiver<bool>>,
@@ -896,6 +1027,7 @@ where
             statuses: watch::channel(DaStatuses::new()).0,
             retained: Arc::new(AtomicUsize::new(0)),
             writing: Arc::new(Mutex::new(HashSet::new())),
+            drops: Drops::default(),
             gave_up: Counter::default(),
             #[cfg(test)]
             hold_writes: None,
@@ -946,6 +1078,7 @@ where
         let statuses = self.statuses.subscribe();
         let retained = Arc::clone(&self.retained);
         let early = Arc::clone(&self.early);
+        let drops = self.drops.clone();
         let gave_up = self.gave_up.clone();
         #[cfg(test)]
         let writes = Arc::clone(&self.writes);
@@ -958,6 +1091,7 @@ where
             statuses,
             retained,
             early,
+            drops,
             gave_up,
             #[cfg(test)]
             writes,
@@ -1153,9 +1287,11 @@ where
             };
             let Some(old) = victim.and_then(|at| early.remove(at)) else {
                 release_bytes(&self.retained, n);
+                self.drops.count(DropReason::Early);
                 return;
             };
             release_bytes(&self.retained, old.column.ssz.len());
+            self.drops.count(DropReason::Early);
         }
         early.push_back(EarlyColumn {
             column,
@@ -1200,6 +1336,7 @@ where
             let final_slot = entry.slot.is_some_and(|slot| slot <= finalized);
             if aged || final_slot {
                 release_bytes(&self.retained, entry.column.ssz.len());
+                self.drops.count(DropReason::Expired);
             } else {
                 keep.push_back(entry);
             }
@@ -1497,6 +1634,7 @@ where
         let hold = self.write_hold();
         let place = self.place(root);
         let store = Arc::clone(&self.store);
+        let drops = self.drops.clone();
         #[cfg(test)]
         let writes = Arc::clone(&self.writes);
         self.tasks.spawn(async move {
@@ -1544,7 +1682,9 @@ where
                         Done::BadGossip(root)
                     }
                     KzgOutcome::NoVerdict(why) => {
-                        tracing::warn!(index, why, "no KZG verdict for a gossip column");
+                        if drops.count(DropReason::NoVerdict).is_some() {
+                            tracing::warn!(index, why, "no KZG verdict for a gossip column");
+                        }
                         Done::Stored(root, None, Vec::new(), None)
                     }
                 },
@@ -1819,6 +1959,12 @@ where
             &error,
             Some(StoreError::SlotFinalized { .. } | StoreError::RootOrphaned)
         );
+        if let Some(e) = error.filter(|_| !pruned) {
+            // Only a gossip column has no job.
+            if id.is_some() || self.drops.count(DropReason::Store).is_some() {
+                tracing::warn!(%root, error = %e, "the columns of a block are not stored");
+            }
+        }
         {
             let Some(block) = self.blocks.get_mut(&root) else {
                 return;
@@ -1837,8 +1983,6 @@ where
             if pruned {
                 Self::end_job(block, &mut self.late);
                 block.close();
-            } else if let Some(e) = &error {
-                tracing::warn!(%root, error = %e, "the columns of a block are not stored");
             }
         }
         if pruned {
@@ -2375,6 +2519,83 @@ mod tests {
         fetch.retained.load(Ordering::Acquire)
     }
 
+    /// The columns dropped for each of [`DropReason::ALL`].
+    fn dropped(fetch: &ColumnFetch) -> [u64; 6] {
+        DropReason::ALL.map(|reason| {
+            let count = fetch.drops.counts.get_or_create(&reason.label());
+            count.get()
+        })
+    }
+
+    /// The first drop gives a warning. The next one comes a minute later, with the number of columns
+    /// dropped since then. An expired column is only counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_warning_of_dropped_columns_comes_once_in_a_minute() {
+        let drops = Drops::default();
+        assert_eq!(drops.count(DropReason::Expired), None);
+        assert_eq!(drops.count(DropReason::Budget), Some(1));
+        assert_eq!(drops.count(DropReason::Queue), None);
+        tokio::time::advance(WARN_EVERY - Duration::from_millis(1)).await;
+        assert_eq!(drops.count(DropReason::Early), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(drops.count(DropReason::Expired), None);
+        assert_eq!(drops.count(DropReason::Early), Some(3));
+        assert_eq!(drops.count(DropReason::Early), None);
+    }
+
+    #[tokio::test]
+    async fn the_metrics_have_each_reason_and_the_retained_bytes() {
+        let (fetch, _store, _dir, _, _) =
+            open_fetch(Empty, BTreeSet::new(), FetchLimits::default(), None, None);
+        let mut registry = Registry::default();
+        fetch.register_metrics(&mut registry);
+        fetch.drops.count(DropReason::Queue);
+        assert!(try_retain(&fetch.retained, 77));
+        let mut text = String::new();
+        prometheus_client::encoding::text::encode(&mut text, &registry).unwrap();
+        for line in [
+            "da_jobs_gave_up_total 0",
+            "da_gossip_columns_dropped_total{reason=\"budget\"} 0",
+            "da_gossip_columns_dropped_total{reason=\"queue\"} 1",
+            "da_gossip_columns_dropped_total{reason=\"early\"} 0",
+            "da_gossip_columns_dropped_total{reason=\"expired\"} 0",
+            "da_gossip_columns_dropped_total{reason=\"no_verdict\"} 0",
+            "da_gossip_columns_dropped_total{reason=\"store\"} 0",
+            "da_gossip_column_retained_bytes 77",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}:\n{text}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_with_no_verdict_or_no_write_is_counted() {
+        /// Not a column of the spec: the store refuses it.
+        const NO_COLUMN: ColumnIndex = 128;
+        let sampling = BTreeSet::from([3, NO_COLUMN]);
+        let (fetch, store, _dir, _, _) =
+            open_fetch(Empty, sampling, FetchLimits::default(), None, None);
+        fetch.committed(CommittedBlock {
+            root: ROOT,
+            parent: Root::ZERO,
+            slot: SLOT,
+            commitments: [[7; 48]].into(),
+        });
+        until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
+        let send = |index, source: Option<&str>| {
+            fetch.gossip(GossipColumn {
+                block_root: ROOT,
+                index,
+                ssz: one_blob(ROOT, index, SLOT),
+                source: source.map(str::to_owned),
+            });
+        };
+        send(3, Some("a"));
+        until_for(10, || dropped(&fetch) == [0, 0, 0, 0, 1, 0]).await;
+        send(NO_COLUMN, None);
+        until_for(10, || dropped(&fetch) == [0, 0, 0, 0, 1, 1]).await;
+        assert!(store.reader().columns_for_root(&ROOT.0).unwrap().is_empty());
+    }
+
     async fn until_for(secs: u64, mut ready: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(secs);
         while !ready() {
@@ -2414,7 +2635,7 @@ mod tests {
         fetch.committed(commit(ROOT, SLOT));
         until(|| fetch.is_data_available(ROOT) == crate::da::sampling::DaStatus::Pending).await;
 
-        let mut dropped = None;
+        let mut lost = None;
         let mut accepted = 0usize;
         for index in 0..40 {
             let ssz = preset_column(ROOT, index, SLOT);
@@ -2430,14 +2651,15 @@ mod tests {
             assert!(after <= RETAINED_COLUMN_BYTES, "retained {after}");
             if before.saturating_add(n) > RETAINED_COLUMN_BYTES {
                 assert_eq!(after, before, "a column past the cap is kept");
-                dropped = Some(index);
+                lost = Some(index);
                 break;
             }
             assert!(after >= before);
             accepted += 1;
         }
-        let dropped = dropped.expect("the cap was never reached");
+        let lost = lost.expect("the cap was never reached");
         assert!(accepted > 1);
+        assert_eq!(dropped(&fetch), [1, 0, 0, 0, 0, 0]);
         assert!(held(&fetch) > RETAINED_COLUMN_BYTES / 2);
 
         hold_tx.send_replace(true);
@@ -2446,7 +2668,7 @@ mod tests {
         })
         .await;
         let stored = store.reader().columns_for_root(&ROOT.0).unwrap();
-        assert!(stored.iter().all(|(index, _)| *index != dropped));
+        assert!(stored.iter().all(|(index, _)| *index != lost));
         until_for(10, || held(&fetch) == 0).await;
 
         // Channel full: the send that does not fit is released at once. The queued columns are
@@ -2489,9 +2711,11 @@ mod tests {
             source: None,
         });
         assert_eq!(held(&fetch), full, "a column past a full channel is kept");
+        assert_eq!(dropped(&fetch), [0, 1, 0, 0, 0, 0]);
         hold_tx.send_replace(true);
         until_for(30, || held(&fetch) == 0).await;
         assert_eq!(store.reader().columns_for_root(&ROOT.0).unwrap().len(), 2);
+        assert_eq!(dropped(&fetch), [0, 1, 0, 0, 0, 0], "a copy is not counted");
 
         // Early eviction drops the oldest column's bytes. The block then wants none of them,
         // and the buffer releases the rest.
@@ -2511,7 +2735,8 @@ mod tests {
                 source: None,
             });
         }
-        until(|| held(&fetch) == super::MAX_EARLY_COLUMNS * n).await;
+        until(|| dropped(&fetch) == [0, 0, 1, 0, 0, 0]).await;
+        assert_eq!(held(&fetch), super::MAX_EARLY_COLUMNS * n);
         fetch.committed(commit(early_root, SLOT));
         until_for(10, || held(&fetch) == 0).await;
         assert!(store
@@ -2603,6 +2828,7 @@ mod tests {
         until(|| queued() == 0 && kept(Some("a")).last() == Some(&(2 * share - 1))).await;
         let newest: Vec<_> = (share..2 * share).collect();
         assert_eq!(kept(Some("a")), newest);
+        assert_eq!(dropped(&fetch), [0, 0, share, 0, 0, 0]);
 
         for peer in ["b", "c", "d"] {
             (0..share).for_each(|index| send(Some(peer), index));
@@ -2745,5 +2971,6 @@ mod tests {
         .await;
         finalized.send_replace(6);
         until_for(10, || held(&fetch) == 0).await;
+        assert_eq!(dropped(&fetch), [0, 0, 0, 1, 0, 0]);
     }
 }

@@ -34,8 +34,8 @@
 //!    asked for only if it is not empty. Finality only advances and cl-store is never ahead of
 //!    cl-chain, so a later store read still holds every finalized block up to `F0`, and
 //!    cl-chain's head descends from `F0`'s block: no gap and no duplicate, whatever finality
-//!    does meanwhile. A start inside the window that cl-store has not indexed yet (its backfill
-//!    still under way) is its `OUT_OF_RANGE`: `3`.
+//!    does meanwhile. A start inside the window that the index of cl-store does not cover is
+//!    its `OUT_OF_RANGE`: `3`.
 //! 4. **One chain**: blocks go out in ascending slot order inside the range, each block's
 //!    `parent_root` the root of the block before it (L1558–1572). A block that breaks that ends
 //!    the answer at the last whole chunk (L1574–1575: the view changed), counted, never an

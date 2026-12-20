@@ -3,9 +3,8 @@
 //!
 //! - [`SCHEMA_VERSION`] (3): opens.
 //! - 2 (no `finalized_slots`): the writer upgrades it in place, creating the table empty and
-//!   writing 3 in its open transaction, rewriting no other row; the index is backfilled after
-//!   the open ([`crate::finalized::backfill`]). A reader refuses it ([`Error::NeedsUpgrade`])
-//!   until then.
+//!   writing 3 in its open transaction, rewriting no other row. The open does not fill the index
+//!   ([`crate::finalized`]). A reader refuses the env ([`Error::NeedsUpgrade`]) until then.
 //! - 1, #291's layout (no `block_index`, `envelopes`, `fc_snapshot` either): the same, and
 //!   `block_index` is filled from `blocks` in that transaction.
 //! - Absent: a fresh env, or one cl-chain-columns wrote before this crate (its four tables

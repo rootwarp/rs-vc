@@ -567,19 +567,6 @@ impl Point {
     };
 }
 
-/// SplitMix64, so that a seed gives the same points on each host.
-pub struct Random(pub u64);
-
-impl Random {
-    pub fn below(&mut self, end: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % end
-    }
-}
-
 /// The seed of the points of a test: `CL_CHAIN_KILL9_SEED`, or `default`.
 pub fn seed(default: u64) -> u64 {
     std::env::var("CL_CHAIN_KILL9_SEED").map_or(default, |seed| seed.parse().unwrap())

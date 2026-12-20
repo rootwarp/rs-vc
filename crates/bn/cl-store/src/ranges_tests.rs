@@ -41,7 +41,7 @@ fn import(store: &Store, blocks: &[(u64, Root, Vec<u8>)]) {
     store.import(&ssz, stamp(1, (*slot, *root), (*slot, *root)));
 }
 
-/// The index's floor raised to `slot`, as a backfill still under way leaves it: the row alone,
+/// The index's floor raised to `slot`, as an index that does not go further down has it: the row alone,
 /// committed raw (the stamp is unchanged).
 fn index_from(store: &Store, slot: u64) {
     seed_unstamped(
@@ -61,7 +61,7 @@ const F: u64 = 100_000;
 
 /// Cole B1, Vera N1: a range is found in the finalized slot index, at any depth below the
 /// finalized slot: a one-block range 99,999 slots down is served (the 2,048-slot cap is gone).
-/// One that starts below the index's floor (the part a backfill has not reached yet) is
+/// One that starts below the index's floor (the part that the index does not cover) is
 /// `BelowFloor` before any block is read, even when its end reaches into what is served
 /// (never a part of it); one that starts at the floor is served.
 #[test]

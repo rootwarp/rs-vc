@@ -9,7 +9,7 @@
 //! writes with the stamp that finalizes them ([`store_schema::finalized`]): a fork block the
 //! writer still holds at a finalized slot is never served. A range costs one seek and a row per
 //! block, at any depth below the finalized slot. One that starts below the index's floor (what
-//! cl-chain's backfill has not reached yet) is [`ReadError::BelowFloor`], unread.
+//! the index does not cover) is [`ReadError::BelowFloor`], unread.
 //!
 //! By root ([`Reader::blocks_by_root`], `GetBlocksByRoot`): a point lookup per root in
 //! `block_index` and one in the index, in one read transaction; only a finalized block is

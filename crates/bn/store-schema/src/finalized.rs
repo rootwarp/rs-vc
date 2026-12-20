@@ -13,9 +13,10 @@
 //!   finalized block whose chain does not lead to the one before (no writer path does that)
 //!   raises the from slot to its own lowest row, so no row of the other chain is trusted. It
 //!   deletes none of them: they can be many.
-//! - [`backfill`] lowers the from slot by one bounded batch per write transaction: what the
-//!   writer runs after it opens a store the index came after (version 2). Each batch deletes the
-//!   rows of another chain in its own slots only.
+//! - [`backfill`] lowers the from slot by one bounded batch per write transaction. Each batch
+//!   deletes the rows of another chain in its own slots only. No writer calls it: node mode made
+//!   its first store with version 3, so each of its stores has the index from the first stamp.
+//!   An upgraded version-2 store has no index below the block that was final at its upgrade.
 //! - [`indexed_from`], [`root_at`] and [`range`] read it (cl-store): a point lookup, and a range
 //!   in one seek and a row per block, at any depth below the finalized slot.
 //!

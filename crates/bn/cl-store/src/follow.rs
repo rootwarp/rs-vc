@@ -484,6 +484,21 @@ mod tests {
         (sleep, rx)
     }
 
+    /// [`until`], and ends each delay that the follower asks for meanwhile. After a cl-chain stopped, a
+    /// `Subscribe` can still go to its connection and fail. The next one connects again.
+    async fn until_with_retries(what: &str, delays: &mut Delays, done: impl FnMut() -> bool) {
+        let retries = async {
+            while let Some((_, go)) = delays.recv().await {
+                let _ = go.send(());
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = until(what, done) => {}
+            () = retries => {}
+        }
+    }
+
     async fn next_delay(delays: &mut Delays) -> (Duration, oneshot::Sender<()>) {
         tokio::time::timeout(WITHIN, delays.recv())
             .await
@@ -655,7 +670,10 @@ mod tests {
         );
         let chain = Chain::serve(&socket, &CHAIN_METHODS, 64);
         go.send(()).unwrap();
-        until("subscribed again", || seen.subscriptions() == 2).await;
+        until_with_retries("subscribed again", &mut delays, || {
+            seen.subscriptions() == 2
+        })
+        .await;
         chain.events.head(head(6), &Line);
         until("the restarted bus's first event", || {
             seen.head_slot() == 6 && seen.seq() == 1
