@@ -969,6 +969,26 @@ pub async fn subscribe(
 
 /// Sends `block` through `ImportBatch`: how many blocks the core has, and the error.
 pub async fn import(channel: &Channel, network: &Net, block: &Block) -> (u64, Option<ErrorCode>) {
+    let body = import_batch(channel, network, std::slice::from_ref(block), false).await;
+    (body.imported, body.error.map(|e| e.code()))
+}
+
+/// How far down the blocks of the node go: `GetChainStatus`.
+pub async fn backfilled(channel: &Channel) -> pb::BackfillProgress {
+    let answer = ImportServiceClient::new(channel.clone())
+        .get_chain_status(pb::GetChainStatusRequest::default())
+        .await
+        .unwrap();
+    answer.into_inner().backfill.unwrap()
+}
+
+/// Sends `blocks` as one batch, and gives the answer.
+pub async fn import_batch(
+    channel: &Channel,
+    network: &Net,
+    blocks: &[Block],
+    backfill: bool,
+) -> pb::ImportBatchResponseBody {
     let link = network.link();
     let (tx, rx) = mpsc::channel(8);
     let hello = pb::ImportBatchRequest::hello(link.local());
@@ -983,14 +1003,19 @@ pub async fn import(channel: &Channel, network: &Net, block: &Block) -> (u64, Op
         other => panic!("a hello, got {other:?}"),
     };
     let mut out = Outstanding::new(Generation::from_hello(&hello).unwrap(), 1);
-    let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
+    let blocks = (1..).zip(blocks).map(|(seq, block)| {
+        let (slot, ssz) = (block.message.slot, block.as_ssz_bytes());
+        wire(&link, PayloadType::SignedBeaconBlock, slot, seq, ssz)
+    });
+    let blocks: Vec<_> = blocks.collect();
     let (_, body) = out
         .issue(|tag| {
             let body = pb::ImportBatchRequestBody {
                 request_id: tag.request_id,
                 generation: tag.generation.get(),
                 batch_id: vec![7; 32],
-                blocks: vec![wire(&link, PayloadType::SignedBeaconBlock, slot, 1, ssz)],
+                blocks,
+                backfill,
                 ..Default::default()
             };
             let hashes = body.item_hashes();
@@ -1000,9 +1025,7 @@ pub async fn import(channel: &Channel, network: &Net, block: &Block) -> (u64, Op
     let frame = pb::ImportBatchRequest::body(body);
     tx.send(frame).await.unwrap();
     match answers.message().await.unwrap().unwrap().frame {
-        Some(pb::import_batch_response::Frame::Body(body)) => {
-            (body.imported, body.error.map(|e| e.code()))
-        }
+        Some(pb::import_batch_response::Frame::Body(body)) => body,
         other => panic!("an answer, got {other:?}"),
     }
 }

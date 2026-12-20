@@ -34,6 +34,7 @@ use ethswarm_proto::common::ErrorCode;
 use host::{connect, ended, me, mkdir, stop, Host, Owned, SHARED_UID, VERIFY_WAIT, WAIT};
 use ipc::Link;
 use pb::gossip_service_client::GossipServiceClient;
+use pb::import_failed_item::Item;
 use pb::req_resp_service_client::ReqRespServiceClient;
 use pb::subscribe_response::Frame;
 use pb::EventKind;
@@ -41,6 +42,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
+use store_schema::backfill;
+use store_schema::env::{open_writer, WriterEnv, WriterOptions};
+use store_schema::keys::OLDEST_SLOT_KEY;
+use store_schema::tables::META;
 
 /// The program of a [`Host`].
 const CL_CHAIN: &str = env!("CARGO_BIN_EXE_cl-chain-test");
@@ -569,6 +574,105 @@ async fn node_mode_starts_on_a_checkpoint_block() {
     assert_eq!(below, Err(ErrorCode::ResourceUnavailable));
     let rows = node::blocks_from(&channel, &network, 15).await;
     assert_eq!(rows, Ok(vec![(15, root)]));
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
+/// The row of the lowest stored block.
+fn oldest(env: &WriterEnv) -> Option<u64> {
+    backfill::oldest_slot(&env.begin_ro_txn().unwrap()).unwrap()
+}
+
+/// The blocks below a checkpoint anchor come in `backfill` batches. The real cl-verify finds the
+/// signatures of their proposers VALID by index. The node serves what is stored, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_stores_the_blocks_below_its_anchor() {
+    let network = node::Net::at_checkpoint(15);
+    let floor = "\n[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let host = node::host(&network, floor);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+    let blocks: Vec<_> = (9..=14).map(support::export_block).collect();
+    let parent = |block: &el::Block| block.message.parent_root.to_vec();
+    let progress = node::backfilled(&channel).await;
+    let anchor = (15, parent(&network.anchor));
+    assert_eq!((progress.oldest_slot, progress.oldest_parent_root), anchor);
+
+    // A signature of another block: the roots are good, and cl-verify says INVALID.
+    let mut forged = blocks.clone();
+    forged[2].signature = blocks[0].signature;
+    let mut broken = blocks.clone();
+    broken[2].message.body.graffiti.0[0] ^= 1;
+    let hole = blocks[..5].to_vec();
+    let cases = [
+        (forged, ErrorCode::Invalid, None),
+        (broken, ErrorCode::Invalid, Some(Item::Block(2))),
+        (hole, ErrorCode::NotFound, Some(Item::Block(4))),
+    ];
+    for (batch, code, item) in cases {
+        let answer = node::import_batch(&channel, &network, &batch, true).await;
+        assert_eq!(answer.imported, 0);
+        assert_eq!(answer.error.unwrap().code(), code);
+        assert_eq!(answer.failed_item.and_then(|failed| failed.item), item);
+        assert_eq!(node::backfilled(&channel).await.oldest_slot, 15);
+    }
+    let by = Instant::now() + WAIT;
+    while let Err(none) = node::p2p_status(&channel).await {
+        assert!(Instant::now() < by, "{none}:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let earliest = async || {
+        node::p2p_status(&channel)
+            .await
+            .unwrap()
+            .earliest_available_slot
+    };
+    assert_eq!(earliest().await, 15);
+    let answer = node::import_batch(&channel, &network, &blocks, true).await;
+    assert_eq!((answer.imported, answer.error), (6, None));
+    // It promises the sidecars too, and the batch has none.
+    assert_eq!(earliest().await, 15);
+    let rows = blocks[..2]
+        .iter()
+        .map(|block| (block.message.slot, el::root(block).to_vec()))
+        .collect();
+    assert_eq!(node::blocks_from(&channel, &network, 9).await, Ok(rows));
+    let below = node::blocks_from(&channel, &network, 8).await;
+    assert_eq!(below, Err(ErrorCode::ResourceUnavailable));
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+
+    // The store of a version before the row. The start writes it again.
+    let store = node::data_dir(&host).join("store");
+    {
+        let env = open_writer(&store, WriterOptions::default()).unwrap();
+        assert_eq!(oldest(&env), Some(9));
+        let txn = env.raw_env().begin_rw_txn().unwrap();
+        let meta = txn.open_table(Some(META)).unwrap();
+        txn.del(&meta, OLDEST_SLOT_KEY, None).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(oldest(&env), None);
+    }
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    assert_eq!(node::backfilled(&channel).await.oldest_slot, 9);
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+    let env = open_writer(&store, WriterOptions::default()).unwrap();
+    assert_eq!(oldest(&env), Some(9));
+    drop(env);
+
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let progress = node::backfilled(&channel).await;
+    let lowest = (9, parent(&blocks[0]));
+    assert_eq!((progress.oldest_slot, progress.oldest_parent_root), lowest);
+    // The window of now starts above the anchor, whose slots are years old.
+    assert!(progress.window_complete);
     let (code, log) = stop(child).await;
     assert_eq!(code, Some(0), "{log}");
 }

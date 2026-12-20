@@ -63,8 +63,11 @@
 //! the votes of the block count for it, and a slot start or an envelope moves it too. So step 4 uses
 //! `Update::Carry`, and [`crate::core::publish`] commits the stamp of each new head.
 //!
+//! **Backfill.** The blocks below the anchor have no state transition and no record: [`backfill`].
+//!
 //! [`bootstrap`] takes the anchor that all of this starts from, and [`install`] installs it.
 
+pub mod backfill;
 mod base;
 pub mod block;
 pub mod bootstrap;

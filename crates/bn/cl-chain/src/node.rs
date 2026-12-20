@@ -60,6 +60,9 @@
 //!   cl-p2p: the parent that a block of cl-sync needs, and a gossip block whose parent is not known, with
 //!   its ancestors. cl-p2p waits for cl-chain at its start, so the channel connects at its first call,
 //!   and again after a break. While cl-p2p is away each lookup waits.
+//! - The import of the blocks below the anchor ([`crate::import::backfill`]), from the `backfill`
+//!   batches of cl-sync. The core stores them when it has nothing else to do. It goes on from the
+//!   lowest stored block after a restart.
 //! - The fetch of the sampling columns of each imported block ([`crate::da::fetch`]). It is the data
 //!   availability check of the core. The columns come from gossip, and by root if gossip did not bring them.
 //!   They go to the column env, and the old ones leave it.
@@ -79,7 +82,7 @@
 //! | Block fetch ([`crate::fetch`]) | 32 of SSZ, 20 for the answer that comes, 20 for one block that is decoded | 72 |
 //! | Answers to cl-p2p ([`crate::reqresp`]) | 4 envelopes and 16 blocks of 10, 8 column answers of 8 | 264 |
 //! | `Validate` ([`crate::gossip`]) | 5 frames of 10.1, 102 for their decoded votes, 64 for the decoded blocks and envelopes | 216 |
-//! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block | 168 |
+//! | `ImportBatch` ([`crate::import::service`]) | 2 frames of 64, 20 for each one's decoded block. A `backfill` batch is the same: it keeps the SSZ of its frame | 168 |
 //! | Blocks that wait for the payload of the anchor (`core/anchor.rs`) | 20 of SSZ, kept decoded | 40 |
 //! | The write of the restart base ([`crate::persist::durable`]) | a piece of 64 KiB. The block is read from the map of the store, and the state is the one of fork choice | 1 |
 //! | Sum of the parts before they are rounded up | | 1,536 |
@@ -122,6 +125,7 @@ use crate::fetch::envelopes::{import_envelope, lost_envelopes, EnvelopeFetch, En
 use crate::fetch::{self, submit_import, wanted_parents, P2pBlocks, ParentFetch};
 use crate::gossip::subscriptions::Subscriptions;
 use crate::gossip::{Dispatch, GossipServer, MAX_GOSSIP_IMPORTS};
+use crate::import::backfill::Backfill;
 use crate::import::block::PermitAll;
 use crate::import::install::{Installer, Parts};
 use crate::import::service::{ImportServer, MAX_IMPORT_STREAMS};
@@ -155,8 +159,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use store_schema::blocks;
 use store_schema::env::{open_writer, WriterEnv, WriterOptions, DIR_MODE};
+use store_schema::{backfill, blocks};
 use svc_runtime::notify::Notifier;
 use svc_runtime::{Config, Hooks};
 use tokio::runtime::Handle;
@@ -264,6 +268,8 @@ pub async fn serve<E: Preset>(
     let (_feeding, fed) = watch::channel(false);
     let feeds = KeyFeeds::new(verify.clone(), link.clone(), fed);
     let judge = BlsClient::network(verify.clone(), Arc::clone(net.hello())).for_gossip();
+    // The proposers of the backfill go by index, so this one needs no key feeds.
+    let old_proposers = Arc::new(BlsClient::network(verify.clone(), Arc::clone(net.hello())));
     let verifier = BlsClient::network(verify, Arc::clone(net.hello()));
     let verifier = Arc::new(verifier.with_key_feeds(feeds.clone()));
 
@@ -452,7 +458,15 @@ pub async fn serve<E: Preset>(
         subscriptions.with_backbone(Arc::new(backbone)),
         Arc::new(system_ms),
     );
-    let imports = ImportServer::new(link.clone(), core, stopped.clone());
+    let backfill = Backfill::new(
+        core.clone(),
+        Arc::clone(&env),
+        net.params(),
+        old_proposers,
+        settings.verify_timeout,
+        Arc::new(system_ms),
+    );
+    let imports = ImportServer::new(link.clone(), core, stopped.clone()).with_backfill(backfill);
     let installer = installer.with_on_dead(move || {
         dead.send_replace(Some(Err("the anchor is on disk and no core runs")));
     });
@@ -605,6 +619,8 @@ fn open_chain<E: Preset, S: FnOnce(ChainCore<E>) -> std::io::Result<()> + Send +
     store_out_of_reach()?;
     let (files, loaded) = FileSet::open(data_dir).map_err(|e| failed("the file set", &e))?;
     let room = floor.tick().map_err(|e| failed("the free space", &e))?;
+    // Before cl-store gets READY of this service. Until then it finds the lowest block by itself.
+    backfill::adopt(&env).map_err(|e| failed("the oldest slot", &e))?;
     let env = Arc::new(env);
     let columns = columns(&columns_dir);
     let columns = Arc::new(columns.map_err(|e| failed("the column store", &e))?);

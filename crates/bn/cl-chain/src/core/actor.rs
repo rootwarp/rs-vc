@@ -15,7 +15,8 @@
 //! with a limit for each peer and for all peers, so the commit of a valid block always has a place
 //! (`core/shares.rs`). An envelope accepted on gossip that can be tried now takes a turn of its own,
 //! and it and the items of those queues take turns: an item waits for one such envelope, and an
-//! envelope for one item. A data-availability wake, the end of a newPayload call and a slot start end
+//! envelope for one item. The blocks of a backfill ([`crate::import::backfill`]) come after each other
+//! queue. A data-availability wake, the end of a newPayload call and a slot start end
 //! the wait of the envelopes parked for it. The tick of a store that catches up with the wall clock
 //! comes last (see [Fork choice](#fork-choice)). Once each sender
 //! is gone, the thread still applies the verdicts of the calls out, imports the blocks that waited
@@ -520,6 +521,7 @@ use crate::engine::fcu::{
     CUSTODY_COLUMN_BYTES,
 };
 use crate::engine::verdict::{map_proto, ElVerdict, ExecutionStatus, ExecutionStatuses, Reason};
+use crate::import::backfill::BackfillItem;
 use crate::import::block::{
     check_proposer_signature, check_proposer_signature_in, import_block, process_empty_slots,
     schedule_proposer_domain, NotImported, PayloadImportGate,
@@ -946,6 +948,8 @@ pub struct CoreSender<E: Preset> {
     gossip: mpsc::Sender<GossipQueued<E>>,
     /// Wakes the core to read data availability again. One wake is enough.
     data_ready: mpsc::Sender<()>,
+    /// The checked blocks of a backfill. The core serves it last.
+    backfill: mpsc::Sender<BackfillItem>,
 }
 
 /// The receiving side of the queues of the core, for [`ChainCore::spawn`].
@@ -956,6 +960,7 @@ pub struct CoreQueue<E: Preset> {
     gossip: mpsc::Receiver<GossipQueued<E>>,
     /// The matching side of [`CoreSender::notify_data`].
     data_ready: mpsc::Receiver<()>,
+    backfill: mpsc::Receiver<BackfillItem>,
 }
 
 impl<E: Preset> CoreQueue<E> {
@@ -999,6 +1004,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
     let (block, block_rx) = mpsc::channel(capacity);
     let (gossip, gossip_rx) = mpsc::channel(capacity);
     let (data_ready, data_ready_rx) = mpsc::channel(1);
+    let (backfill, backfill_rx) = mpsc::channel(1);
     (
         CoreSender {
             import,
@@ -1007,6 +1013,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             shares: Shares::of_queue(capacity),
             gossip,
             data_ready,
+            backfill,
         },
         CoreQueue {
             import: import_rx,
@@ -1014,6 +1021,7 @@ pub fn queue<E: Preset>(capacity: usize) -> (CoreSender<E>, CoreQueue<E>) {
             block: block_rx,
             gossip: gossip_rx,
             data_ready: data_ready_rx,
+            backfill: backfill_rx,
         },
     )
 }
@@ -1183,6 +1191,19 @@ impl<E: Preset> CoreSender<E> {
         let _ = self.data_ready.try_send(());
     }
 
+    /// Stores `item` when no other queue has an item, and waits for that. `Err` says why nothing of it
+    /// is stored.
+    pub(crate) async fn store_backfill(
+        &self,
+        item: impl FnOnce(oneshot::Sender<Result<(), String>>) -> BackfillItem,
+    ) -> Result<(), String> {
+        let (reply, answer) = oneshot::channel();
+        let stopped = || SubmitError::Stopped.to_string();
+        let sent = self.backfill.send(item(reply)).await;
+        sent.map_err(|_| stopped())?;
+        answer.await.unwrap_or_else(|_| Err(stopped()))
+    }
+
     /// Queues an item of the gossip queue that asks nothing: the answer is IGNORE. A test seam,
     /// to see the turns of the core.
     #[cfg(feature = "test-hooks")]
@@ -1264,6 +1285,8 @@ enum Event<E: Preset> {
     /// Data availability may have changed.
     DataReady,
     Item(Item<E>),
+    /// Checked blocks below the anchor, to store.
+    Backfill(BackfillItem),
 }
 
 /// A newPayload call that is out, off the core thread (see [Envelope import](#envelope-import)).
@@ -2183,7 +2206,7 @@ impl<E: Preset> ChainCore<E> {
             let turn = self.begin_turn();
             match event {
                 Event::Kept(_) => item_first = true,
-                Event::Item(_) => item_first = false,
+                Event::Item(_) | Event::Backfill(_) => item_first = false,
                 _ => {}
             }
             match event {
@@ -2224,12 +2247,34 @@ impl<E: Preset> ChainCore<E> {
                 Event::Item(Item::Gossip(GossipQueued::Empty(reply))) => {
                     answer(reply, turn, Outcome::Ignored("an empty gossip item".into()));
                 }
+                Event::Backfill(item) => self.store_backfill(item),
             }
             self.settle_anchor(queue.import.is_closed());
             self.report_lost();
             behind = self.is_behind(behind);
         }
         self
+    }
+
+    /// Stores the blocks of `item` in one transaction ([`crate::import::backfill`]). An error stops no
+    /// import: fork choice does not have these blocks.
+    fn store_backfill(&mut self, item: BackfillItem) {
+        if item.reply.is_closed() {
+            return;
+        }
+        let wrote = (|| {
+            if let Some(why) = self.halted() {
+                return Err(why.to_owned());
+            }
+            if let Some(floor) = &self.floor {
+                floor.before_part(item.bytes()).map_err(|e| e.to_string())?;
+            }
+            let imports = self.imports.as_mut().ok_or("the core has no store")?;
+            imports
+                .write_backfill(&item.blocks, item.window_start)
+                .map_err(|e| e.to_string())
+        })();
+        let _ = item.reply.send(wrote);
     }
 
     /// Starts a turn, and gives its number. Before its item or verdict: the limit of its ticks, the
@@ -4991,6 +5036,7 @@ async fn queued<E: Preset>(queue: &mut CoreQueue<E>, confirm: bool) -> Option<Ev
         Some(item) = queue.block.recv() => Some(Event::Item(Item::Gossip(item))),
         () = ready(()), if confirm => Some(Event::Confirm),
         Some(item) = queue.gossip.recv() => Some(Event::Item(Item::Gossip(item))),
+        Some(item) = queue.backfill.recv() => Some(Event::Backfill(item)),
         else => None,
     }
 }
@@ -5165,6 +5211,31 @@ mod tests {
         files.write(dir.path()).unwrap();
         let (state, block) = load_anchor::<Minimal>(dir.path()).unwrap().into_parts();
         ChainCore::from_anchor(state, block, pinned.config.clone()).unwrap()
+    }
+
+    /// A backfill that came first still waits for each other item.
+    #[tokio::test]
+    async fn the_blocks_of_a_backfill_come_last() {
+        let (sender, mut queue) = queue::<Minimal>(1);
+        let mut store = pin!(sender.store_backfill(|reply| BackfillItem {
+            blocks: Vec::new(),
+            window_start: 1,
+            reply,
+        }));
+        tokio::select! {
+            biased;
+            stored = &mut store => panic!("no core serves it: {stored:?}"),
+            () = ready(()) => {}
+        }
+        let block = p2p_wire::testkit::gloas_block::<Minimal>(1);
+        let _import = sender.import(block).unwrap();
+        sender.notify_data();
+        let first = queued(&mut queue, false).await;
+        assert!(matches!(first, Some(Event::DataReady)));
+        let next = queued(&mut queue, false).await;
+        assert!(matches!(next, Some(Event::Item(Item::Import(_)))));
+        let last = queued(&mut queue, false).await;
+        assert!(matches!(last, Some(Event::Backfill(_))));
     }
 
     #[test]

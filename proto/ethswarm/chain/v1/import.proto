@@ -130,7 +130,11 @@ message ImportBatchRequestBody {
   // FULL payload of its parent needs the envelope of that parent in this batch, or in one before it.
   repeated ethswarm.common.v1.Envelope payload_envelopes = 3;
   repeated ethswarm.common.v1.Envelope data_columns = 4;
-  // Below the checkpoint anchor: verify by parent-root chain only.
+  // The blocks are below the checkpoint anchor: no state transition. cl-chain checks the batch as a
+  // whole. The last block must be the parent of the lowest stored block (BackfillProgress), and each
+  // other one the parent of the one after it. Then each proposer signature must be valid, and only then
+  // a block is stored. Blocks that are stored already are no error. `payload_envelopes` and
+  // `data_columns` must be empty. With no blocks, cl-chain looks again if the window is complete.
   bool backfill = 5;
   // Per-stream, strictly increasing from 1. Echoed in ImportBatchResponseBody.request_id and in its
   // fence. It names the request on this stream; batch_id names the batch across streams.
@@ -156,11 +160,14 @@ message ImportBatchResponseBody {
   // How many of `blocks` cl-chain has, counted from the first: imported now, or before this batch. So
   // a batch can come again as it is. They stay imported on an error, and `blocks` goes on from this
   // index. It counts blocks only and does not say what failed: see failed_item.
+  // A `backfill` batch: each of its blocks, or 0 with an error. An error of the store can leave its last
+  // blocks stored. The batch can come again as it is.
   uint64 imported = 2;
   // Unset if each item is imported. The code says what to do with failed_item:
   //   INVALID, SSZ_DECODE: a proven spec violation. Do not send it again; its peer is at fault.
   //   NOT_FOUND: no verdict. cl-chain does not have the parent of the block, or the block of the
-  //     payload envelope. Send that one first.
+  //     payload envelope. Send that one first. In a `backfill` batch: the last block is not the parent
+  //     of the lowest stored block. GetChainStatus says which one is next.
   //   FORK_DIGEST_MISMATCH: no verdict. The digest is not the one of the slot, so it is not decoded.
   //   OVERLOADED: no verdict. The import queue is full. Send it again later.
   //   RESOURCE_UNAVAILABLE: no verdict for each other reason, such as a payload that is not verified,
@@ -186,10 +193,11 @@ message ImportBatchResponseBody {
 
 // One item of an ImportBatchRequestBody, by its index in its list.
 message ImportFailedItem {
-  // Unset: the batch as a whole is refused and none of it is imported, as a `backfill` batch that
-  // cl-chain does not serve. The same batch again gets the same answer.
+  // Unset: the batch as a whole has the error. Only a `backfill` batch does: the code says if a peer is
+  // at fault, as for a proposer signature that is not valid.
   oneof item {
     // The first block that failed, equal to `imported`. It stops the batch: nothing after it is tried.
+    // In a `backfill` batch: the block that does not decode or does not link. `imported` is 0.
     uint32 block = 1;
     // A payload envelope that failed. It does not stop the batch, since a block on the EMPTY node of
     // its parent does not need it. The answer has an envelope in two cases:
@@ -221,6 +229,20 @@ message GetChainStatusRequest {}
 
 message GetChainStatusResponse {
   SyncStatus status = 1;
+  // Where a backfill goes on, also after a restart. Unset if the store does not say it.
+  BackfillProgress backfill = 2;
+}
+
+// How far down the stored blocks of the finalized chain go, with no gap.
+message BackfillProgress {
+  // The slot of the lowest stored block: the anchor before the first `backfill` batch.
+  uint64 oldest_slot = 1;
+  // 32 bytes. Its parent_root: the root of the next block down.
+  bytes oldest_parent_root = 2;
+  // The blocks of the serve window are all stored. A stored block at the first slot of the window or
+  // below it proves that. While the last slots of the window are only said to be empty, it is false. It
+  // is of the window at the time it was set, and it stays true, because the window only moves up.
+  bool window_complete = 3;
 }
 
 service ImportService {

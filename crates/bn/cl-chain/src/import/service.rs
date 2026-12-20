@@ -48,10 +48,20 @@
 //! `ERROR_CODE_OVERLOADED` for a full queue, and `ERROR_CODE_RESOURCE_UNAVAILABLE` for the rest,
 //! such as no verdict of cl-verify, or a core that halted.
 //!
+//! # Backfill
+//!
+//! A batch with `backfill` has blocks below the anchor only. It takes another way
+//! ([`crate::import::backfill`]): it is checked as a whole, and `imported` is the number of its blocks
+//! if each one is stored, else 0. `failed_item` is a block that does not decode or does not link, and
+//! nothing for each other error. `ERROR_CODE_INVALID` says that a block is not the parent of the one after it in
+//! the batch, or that a signature is not valid. `ERROR_CODE_NOT_FOUND` says that the last block is not the
+//! parent of the lowest stored block. `GetChainStatus` says which one is next.
+//!
 //! # Not served yet
 //!
-//! A batch with `backfill` (#1582) or with `data_columns` (no column import of cl-chain takes
-//! them) gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is imported. `Bootstrap` is a
+//! A batch with `data_columns` (no column import of cl-chain takes them), and one with `backfill`
+//! until [`ImportServer::with_backfill`], gets `ERROR_CODE_RESOURCE_UNAVAILABLE`, and nothing of it is
+//! imported. `Bootstrap` is a
 //! stub. `BootstrapStream` is one too, until [`ImportServer::with_anchor_install`]
 //! ([`crate::import::bootstrap`]), and so is `GetChainStatus` until [`ImportServer::with_status`].
 
@@ -60,6 +70,7 @@ use crate::core::{CoreSender, Outcome, Served, SubmitError};
 use crate::da::fetch::{ColumnFetch, CommittedBlock};
 use crate::fetch::ParentHandle;
 use crate::gossip::server::{stopped, stopping};
+use crate::import::backfill::{Backfill, BackfillError};
 use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
 use crate::query::last_view;
 use consensus_types::caps::ObjectKind;
@@ -81,7 +92,7 @@ use pb::import_service_server::{ImportService, ImportServiceServer};
 use state_transition::Preset;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 use tree_hash::TreeHash;
@@ -130,6 +141,8 @@ impl<E: Preset> ImportServer<E> {
                 core,
                 columns: None,
                 parents: None,
+                backfill: None,
+                place: None,
                 decoding: Arc::new(Semaphore::new(1)),
             },
             stop,
@@ -181,6 +194,14 @@ impl<E: Preset> ImportServer<E> {
         self
     }
 
+    /// The same server that gives the `backfill` batches to `backfill`, and its progress to
+    /// `GetChainStatus`.
+    #[must_use]
+    pub fn with_backfill(mut self, backfill: Backfill<E>) -> Self {
+        self.importer.backfill = Some(Arc::new(backfill));
+        self
+    }
+
     /// The tonic service. It decodes request frames of up to [`MAX_IMPORT_REQUEST_BYTES`].
     #[must_use]
     pub fn into_service(self) -> ImportServiceServer<Self> {
@@ -207,7 +228,21 @@ impl<E: Preset> ImportService for ImportServer<E> {
             return ipc::stub::unary(&self.importer.link, "get_chain_status", &[]);
         };
         let status = Some((&last_view(views)?).into());
-        Ok(Response::new(pb::GetChainStatusResponse { status }))
+        let backfill = match self.importer.backfill.clone() {
+            // It reads the store, which can wait for the disk.
+            Some(backfill) => tokio::task::spawn_blocking(move || backfill.progress())
+                .await
+                .map_err(|e| Status::internal(format!("the read of the progress: {e}")))?
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the store does not say how far down its blocks go");
+                    None
+                }),
+            None => None,
+        };
+        Ok(Response::new(pb::GetChainStatusResponse {
+            status,
+            backfill,
+        }))
     }
 
     type BootstrapStreamStream = StubStream<pb::BootstrapStreamResponse>;
@@ -235,10 +270,10 @@ impl<E: Preset> ImportService for ImportServer<E> {
                 "{MAX_IMPORT_STREAMS} ImportBatch streams are open already"
             ))
         })?;
-        let (importer, mut stop) = (self.importer.clone(), self.stop.clone());
+        let (mut importer, mut stop) = (self.importer.clone(), self.stop.clone());
+        importer.place = Some(Arc::new(place));
         let (tx, rx) = mpsc::channel(1);
         ipc::spawn_in_span(async move {
-            let _place = place;
             let served = tokio::select! {
                 served = importer.serve(request.into_inner(), &tx) => served,
                 () = stopped(&mut stop) => Err(stopping()),
@@ -282,6 +317,11 @@ struct Importer<E: Preset> {
     columns: Option<ColumnFetch>,
     /// `None` until [`ImportServer::with_parent_fetch`].
     parents: Option<ParentHandle>,
+    /// `None` until [`ImportServer::with_backfill`].
+    backfill: Option<Arc<Backfill<E>>>,
+    /// The place of the stream that this one serves. A check of a backfill holds it too: it goes on
+    /// with its batch after the stream is closed.
+    place: Option<Arc<OwnedSemaphorePermit>>,
     /// [`ImportServer::with_decoding`].
     decoding: Arc<Semaphore>,
 }
@@ -293,6 +333,8 @@ impl<E: Preset> Clone for Importer<E> {
             core: self.core.clone(),
             columns: self.columns.clone(),
             parents: self.parents.clone(),
+            backfill: self.backfill.clone(),
+            place: self.place.clone(),
             decoding: Arc::clone(&self.decoding),
         }
     }
@@ -375,7 +417,7 @@ impl<E: Preset> Importer<E> {
         imported: &mut u64,
     ) -> Result<(), Failure> {
         if batch.backfill {
-            return Err(no_verdict("no backfill import yet"));
+            return self.import_backfill(batch, dropped, imported).await;
         }
         if !batch.data_columns.is_empty() {
             return Err(no_verdict("no import of data columns yet").of(Item::DataColumn(0)));
@@ -409,6 +451,34 @@ impl<E: Preset> Importer<E> {
             .into_iter()
             .next()
             .map_or(Ok(()), |(_, first)| Err(first))
+    }
+
+    /// Imports a batch of blocks below the anchor, as a whole (see the module docs).
+    async fn import_backfill(
+        &self,
+        batch: pb::ImportBatchRequestBody,
+        mut dropped: HashMap<usize, EnvelopeError>,
+        imported: &mut u64,
+    ) -> Result<(), Failure> {
+        let Some(backfill) = &self.backfill else {
+            return Err(no_verdict("no backfill import here"));
+        };
+        if !batch.payload_envelopes.is_empty() || !batch.data_columns.is_empty() {
+            return Err(no_verdict("a backfill batch has blocks only"));
+        }
+        let mut blocks = Vec::with_capacity(batch.blocks.len());
+        for (at, wire) in (0u32..).zip(batch.blocks) {
+            let dropped = dropped.remove(&(at as usize));
+            usable(&wire, dropped, PayloadType::SignedBeaconBlock)
+                .and_then(|()| same_slot(SignedBeaconBlock::<E>::peek_slot(&wire.ssz)?, &wire))
+                .map_err(|failure| failure.of(Item::Block(at)))?;
+            blocks.push(wire.ssz);
+        }
+        let count = blocks.len() as u64;
+        let place = self.place.clone();
+        backfill.import_holding(blocks, place).await?;
+        *imported = count;
+        Ok(())
     }
 
     async fn import_block(
@@ -568,6 +638,31 @@ impl From<DecodeError> for Failure {
             root: None,
             code,
             why: e.to_string(),
+        }
+    }
+}
+
+impl From<BackfillError> for Failure {
+    fn from(e: BackfillError) -> Self {
+        let why = e.to_string();
+        let (code, item, root) = match e {
+            BackfillError::Decode { at, why } => {
+                return Self::from(why).of(Item::Block(at));
+            }
+            BackfillError::NotLinked { at, root, .. } => (ErrorCode::Invalid, Some(at), Some(root)),
+            BackfillError::NotNext { at, root, .. } => (ErrorCode::NotFound, Some(at), Some(root)),
+            BackfillError::Genesis { at } => (ErrorCode::ResourceUnavailable, Some(at), None),
+            BackfillError::BadSignature => (ErrorCode::Invalid, None, None),
+            BackfillError::NoAnchor | BackfillError::NoVerdict(_) | BackfillError::Store(_) => {
+                (ErrorCode::ResourceUnavailable, None, None)
+            }
+        };
+        Self {
+            item: item.map(Item::Block),
+            needs: None,
+            root,
+            code,
+            why,
         }
     }
 }

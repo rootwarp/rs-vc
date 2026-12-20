@@ -301,6 +301,8 @@ pub struct FloorWatcher {
     floor: Floor,
     gate: Arc<ImportGate>,
     free: AtomicU64,
+    /// The bytes of the parts since the last look of [`Self::before_part`].
+    parts: AtomicU64,
 }
 
 impl FloorWatcher {
@@ -313,6 +315,7 @@ impl FloorWatcher {
             floor,
             gate: Arc::default(),
             free: AtomicU64::new(0),
+            parts: AtomicU64::new(0),
         }
     }
 
@@ -373,6 +376,23 @@ impl FloorWatcher {
         if bytes > self.floor.sync_over_bytes {
             self.tick().map_err(FloorError::Stats)?;
         }
+        self.gate.check()
+    }
+
+    /// [`Self::before_write`] for one part of `bytes` of a long write. It counts the parts together, so
+    /// that many small ones do not go below the floor between two looks of [`Self::run`]: at most the
+    /// sync threshold goes in before it looks again. One writer calls it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::before_write`].
+    pub fn before_part(&self, bytes: u64) -> Result<(), FloorError> {
+        let mut parts = self.parts.load(Ordering::Relaxed).saturating_add(bytes);
+        if parts > self.floor.sync_over_bytes {
+            self.tick().map_err(FloorError::Stats)?;
+            parts = bytes;
+        }
+        self.parts.store(parts, Ordering::Relaxed);
         self.gate.check()
     }
 

@@ -319,6 +319,7 @@ impl ImportService for FakeChain {
         let status = self.status.lock().unwrap().clone();
         Ok(tonic::Response::new(pb::GetChainStatusResponse {
             status: Some(status),
+            ..Default::default()
         }))
     }
 }

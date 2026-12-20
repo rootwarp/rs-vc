@@ -92,6 +92,7 @@ use std::fmt::Display;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use store_schema::backfill;
 use store_schema::blocks;
 use store_schema::env::WriterEnv;
 use store_schema::stamp::{self, Stamp};
@@ -603,6 +604,7 @@ fn stamp_anchor<E: Preset>(
         finalized_slot: slot,
     };
     if old != Some(stamp) {
+        backfill::start(&txn, slot)?;
         txn::commit(txn, Update::New(stamp))?;
     }
     Ok(())

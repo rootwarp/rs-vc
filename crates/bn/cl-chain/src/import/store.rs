@@ -16,6 +16,7 @@ use ssz::Encode;
 use state_transition::SignatureSet;
 use std::fmt;
 use std::sync::Arc;
+use store_schema::backfill::{self, HashedBlock};
 use store_schema::blocks;
 use store_schema::env::WriterEnv;
 use store_schema::stamp::{self, Stamp};
@@ -496,6 +497,28 @@ impl ImportStore {
             return Ok(());
         }
         wrote
+    }
+
+    /// Stores `blocks`, newest first, below the lowest stored block, and the rows that say how far the
+    /// blocks go down ([`backfill::extend`]), in one transaction. It is durable once this returns.
+    pub(crate) fn write_backfill(
+        &mut self,
+        blocks: &[HashedBlock],
+        window_start: Slot,
+    ) -> Result<(), StoreError> {
+        let Some(disk) = &self.disk else {
+            return Ok(());
+        };
+        let txn = txn::begin(&disk.env)?;
+        if !backfill::extend(&txn, blocks, window_start)? {
+            return Ok(());
+        }
+        #[cfg(feature = "test-hooks")]
+        if disk.before_commit.as_ref().is_some_and(|stop| stop()) {
+            return Err(StoreError::Stopped);
+        }
+        txn::commit(txn, Update::Carry)?;
+        Ok(())
     }
 
     /// Deletes the envelopes above the slot `finalized` whose payload is not `verified` any more

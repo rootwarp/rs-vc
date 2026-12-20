@@ -13,7 +13,8 @@
 //! - `earliest_available_slot`: the first slot from which the node has the blocks and can serve each sidecar.
 //!   It has the blocks from the anchor on. The slot of the columns is [`ServedColumns::status_floor`]. It is
 //!   `head_slot` at most. If the column store cannot be read, or does not know the chain of the head, it is
-//!   `head_slot`, which promises no more than the head.
+//!   `head_slot`, which promises no more than the head. The blocks of a backfill
+//!   ([`crate::import::backfill`]) do not lower it: their sidecars are not there.
 //!
 //! While the chain has no anchor, or before genesis, there is no Status: `UNAVAILABLE`.
 
