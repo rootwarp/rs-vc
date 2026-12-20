@@ -1,8 +1,7 @@
 //! The `cl-sync` process: checkpoint, range and backfill sync, as a service.
 //!
-//! Beside its server runs [`crate::sync_loop`], which gives cl-chain an anchor if cl-chain has none, and
-//! then the blocks up to the head of the peers.
-//! **There is no backfill in this version** (#1778).
+//! Beside its server runs [`crate::sync_loop`], which gives cl-chain an anchor if cl-chain has none, then
+//! the blocks up to the head of the peers, and then those below the anchor.
 //!
 //! The unit passes no argument. The binary reads `/etc/ethswarm/cl-sync.toml` ([`CONFIG_PATH`])
 //! through the owner walk ([`svc_runtime::Config::load_root_owned`]: root owns the file and its
@@ -220,7 +219,7 @@ pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeErro
         p2p_socket = %settings.p2p_socket.display(),
         data_dir = %settings.data_dir.display(),
         ws_checkpoint = checkpoint.as_ref().map(|c| c.ws.to_string()),
-        "syncing cl-chain: the anchor, then the blocks up to the head of the peers, with no backfill"
+        "syncing cl-chain: the anchor, the blocks up to the head of the peers, then those below the anchor"
     );
     // The authority routes nothing: the connector picks the socket.
     let connect = |socket: &Path, uid| {
@@ -228,6 +227,7 @@ pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeErro
         Endpoint::from_static("http://localhost").connect_with_connector_lazy(connector)
     };
     let (progress, reports) = watch::channel(not_started());
+    let start_backfill = Arc::new(Notify::new());
     let sync = SyncLoop {
         chain: connect(&settings.chain_socket, settings.chain_uid),
         p2p: connect(&settings.p2p_socket, settings.p2p_uid),
@@ -239,7 +239,9 @@ pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeErro
         anchor_dir: settings.data_dir.join(ANCHOR_DIR),
         waits: Waits::default(),
         progress: progress.clone(),
+        start_backfill: Arc::clone(&start_backfill),
     };
+    let server = SyncServer::new(reports, start_backfill);
     let ready = Arc::new(Notify::new());
     hooks.notifier = Arc::new(Ready {
         manager: hooks.notifier,
@@ -276,7 +278,7 @@ pub async fn serve(service: Service, mut hooks: Hooks) -> Result<(), RuntimeErro
         pending().await
     };
     let served = tokio::select! {
-        served = svc_runtime::run_with(config, SyncServer::new(reports).into_services(), hooks) => served,
+        served = svc_runtime::run_with(config, server.into_services(), hooks) => served,
         never = failed => never,
     };
     tasks.shutdown().await;

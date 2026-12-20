@@ -319,7 +319,7 @@ async fn stuck(mut stands: watch::Receiver<Stand>) -> String {
 }
 
 /// cl-chain can take the same blocks later.
-pub(super) fn is_transient(why: &ContractError) -> bool {
+pub(crate) fn is_transient(why: &ContractError) -> bool {
     use ErrorCode::{
         DeadlineExceeded, EngineUnavailable, NotSynced, Overloaded, ResourceUnavailable,
     };
@@ -337,7 +337,7 @@ fn kind(why: &ContractError) -> String {
     format!("{} {}", why.raw_code(), words.join(" "))
 }
 
-pub(super) fn of_chain(why: ContractError) -> String {
+pub(crate) fn of_chain(why: ContractError) -> String {
     format!("cl-chain: {why}")
 }
 

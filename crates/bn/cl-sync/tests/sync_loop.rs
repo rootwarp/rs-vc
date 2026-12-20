@@ -155,6 +155,7 @@ async fn run_at<F: Future<Output = Report>>(
             retry_max: Duration::from_millis(4),
         },
         progress,
+        start_backfill: Arc::default(),
     };
     tokio::select! {
         report = until(reports.clone()) => report,

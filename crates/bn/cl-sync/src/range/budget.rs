@@ -43,7 +43,9 @@ pub fn set_test_budget(range: usize, answer: usize, payload: usize) {
 ///   twice that size while it grows, and the block that is decoded from it and not kept yet.
 /// - 128 MiB: the blocks of backfill ([`BACKFILL_BYTES`]). It asks for none while range sync runs, and
 ///   what its receiver has can stay.
-/// - 452 MiB of the 1 GiB are left for the rest of the process.
+/// - 96 MiB: a range and the backfill can have one `ImportBatch` request open each, with at most 16 MiB of
+///   blocks. They are there three times: the copy, the message, and the buffer of gRPC.
+/// - 356 MiB of the 1 GiB are left for the rest of the process.
 pub const RANGE_BYTES: usize = 384 << 20;
 
 /// The SSZ bytes of all blocks that block backfill holds, at most \[est\]: the answer that is on its way,

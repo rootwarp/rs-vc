@@ -1,7 +1,7 @@
 //! Backfill: the history below the anchor.
 //!
-//! [`blocks`] fills the blocks. The rest of this module fills the custody columns of blocks that are
-//! imported already.
+//! [`blocks`] gets the blocks from the peers, and `fill` brings them to cl-chain in the service. The rest
+//! of this module fills the custody columns of blocks that are imported already.
 //!
 //! # Custody columns
 //!
@@ -15,11 +15,12 @@
 //! starts at the slot after the newest block and steps down only through complete slots. A slot
 //! with no block is complete. A missing column leaves the claim at the slot after the hole.
 //!
-//! No binary calls this. cl-chain's `ImportBatch` still refuses `data_columns` and `backfill`
+//! No binary calls this. cl-chain's `ImportBatch` still refuses `data_columns`
 //! (`no import of data columns yet`). The caller that accepts the batch is the test's chain.
 
 pub mod blocks;
 mod column;
+pub(crate) mod fill;
 mod plan;
 mod rpc;
 mod walk;

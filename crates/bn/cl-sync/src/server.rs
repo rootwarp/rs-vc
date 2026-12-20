@@ -1,15 +1,18 @@
 //! The `ethswarm.sync.v1` server and its method ACL.
 //!
 //! `GetSyncProgress` answers the last report of [`crate::sync_loop`]. While the state is not known,
-//! it fails with `ERROR_CODE_RESOURCE_UNAVAILABLE` and the reason. `StartBackfill` fails with that
-//! code and [`NO_BACKFILL`]: it does not accept work that nobody does.
+//! it fails with `ERROR_CODE_RESOURCE_UNAVAILABLE` and the reason.
+//!
+//! The backfill starts by itself. `StartBackfill` only ends a wait or a stop of it, so that it tries again
+//! now. With a `to_slot` other than 0 it fails with that code and [`ONLY_THE_WINDOW`].
 
 use ethswarm_proto::sync as pb;
 use ipc::acl::{AclError, AclTables, MethodAcl};
 use ipc::{error::ErrorCode, ContractError};
 use pb::sync_service_server::{SyncService, SyncServiceServer};
+use std::sync::Arc;
 use svc_runtime::Services;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tonic::{Request, Response, Status};
 
 use crate::sync_loop::Report;
@@ -23,8 +26,9 @@ pub const METHODS: [&str; 2] = [
 /// The only caller.
 pub const CALLER: &str = "cl-api";
 
-/// Why `StartBackfill` fails.
-pub const NO_BACKFILL: &str = "this version of cl-sync has no backfill";
+/// Why `StartBackfill` with a `to_slot` fails.
+pub const ONLY_THE_WINDOW: &str =
+    "the backfill goes to the start of the serve window only: to_slot must be 0";
 
 /// The ACL of cl-sync: each of [`METHODS`] to [`CALLER`] with UID `api`, and to nobody else.
 ///
@@ -46,13 +50,18 @@ pub fn sync_acl(api: u32) -> Result<MethodAcl, AclError> {
 #[derive(Clone, Debug)]
 pub struct SyncServer {
     progress: watch::Receiver<Report>,
+    start_backfill: Arc<Notify>,
 }
 
 impl SyncServer {
-    /// A server that tells the last report of `progress`.
+    /// A server that tells the last report of `progress`. Each `StartBackfill` is one notification of
+    /// `start_backfill`.
     #[must_use]
-    pub fn new(progress: watch::Receiver<Report>) -> Self {
-        Self { progress }
+    pub fn new(progress: watch::Receiver<Report>, start_backfill: Arc<Notify>) -> Self {
+        Self {
+            progress,
+            start_backfill,
+        }
     }
 
     /// The service for svc-runtime, which puts the ACL in front of it.
@@ -80,8 +89,13 @@ impl SyncService for SyncServer {
 
     async fn start_backfill(
         &self,
-        _: Request<pb::StartBackfillRequest>,
+        request: Request<pb::StartBackfillRequest>,
     ) -> Result<Response<pb::StartBackfillResponse>, Status> {
-        Err(ContractError::new(ErrorCode::ResourceUnavailable, NO_BACKFILL).to_status())
+        if request.get_ref().to_slot != 0 {
+            let why = ContractError::new(ErrorCode::ResourceUnavailable, ONLY_THE_WINDOW);
+            return Err(why.to_status());
+        }
+        self.start_backfill.notify_one();
+        Ok(Response::new(pb::StartBackfillResponse {}))
     }
 }

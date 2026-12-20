@@ -19,16 +19,18 @@ message GetSyncProgressResponse {
   SyncState state = 1;
   uint64 head_slot = 2;
   uint64 target_slot = 3;
+  // The slot of the lowest block that cl-chain stored: the anchor before the backfill.
   uint64 backfill_slot = 4;
   uint64 anchor_slot = 5;
   uint32 peers = 6;
-  // For the operator: why the state is STALLED, or what holds up CHECKPOINT_FETCH. Empty if there is
-  // nothing to say. Max 1024 bytes.
+  // For the operator: why the state is STALLED, what holds up CHECKPOINT_FETCH, or why the backfill
+  // waits or stopped while the state is SYNCED. Empty if there is nothing to say. Max 1024 bytes.
   string reason = 7;
 }
 
 message StartBackfillRequest {
-  // 0 = to MIN_EPOCHS_FOR_BLOCK_REQUESTS horizon.
+  // 0 = to MIN_EPOCHS_FOR_BLOCK_REQUESTS horizon. Any other value fails with
+  // ERROR_CODE_RESOURCE_UNAVAILABLE.
   uint64 to_slot = 1;
 }
 
@@ -37,5 +39,7 @@ message StartBackfillResponse {}
 service SyncService {
   // Fails with ERROR_CODE_RESOURCE_UNAVAILABLE while the state is not known: cl-chain does not answer.
   rpc GetSyncProgress(GetSyncProgressRequest) returns (GetSyncProgressResponse);
+  // The backfill starts by itself while the state is SYNCED. This ends a wait or a stop of it, so that it
+  // tries again now.
   rpc StartBackfill(StartBackfillRequest) returns (StartBackfillResponse);
 }

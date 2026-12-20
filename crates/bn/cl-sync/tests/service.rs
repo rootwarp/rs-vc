@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cl_sync::checkpoint::fetch::LOCK_FILE;
-use cl_sync::server::{METHODS, NO_BACKFILL};
+use cl_sync::server::{METHODS, ONLY_THE_WINDOW};
 use cl_sync::service::{serve, Service, ANCHOR_DIR, CONFIG_PATH, TEST_CONFIG_ENV};
 use cl_sync::sync_loop::NO_CHECKPOINT;
 use ethswarm_proto::chain as chain_pb;
@@ -201,19 +201,22 @@ impl Host {
 
     /// What both RPCs fail with. The child said READY, so its socket is bound.
     async fn refusals(&self) -> [Status; 2] {
-        let channel: Channel = ipc::uds::connect_path(&self.socket, me().0).await.unwrap();
-        let mut client = SyncServiceClient::new(channel);
+        let mut client = self.client().await;
         let progress = client.get_sync_progress(GetSyncProgressRequest {}).await;
         let backfill = client
-            .start_backfill(StartBackfillRequest { to_slot: 0 })
+            .start_backfill(StartBackfillRequest { to_slot: 1 })
             .await;
         [progress.unwrap_err(), backfill.unwrap_err()]
     }
 
+    async fn client(&self) -> SyncServiceClient<Channel> {
+        let channel: Channel = ipc::uds::connect_path(&self.socket, me().0).await.unwrap();
+        SyncServiceClient::new(channel)
+    }
+
     /// The first progress that the service knows.
     async fn progress(&self, child: &Owned) -> GetSyncProgressResponse {
-        let channel: Channel = ipc::uds::connect_path(&self.socket, me().0).await.unwrap();
-        let mut client = SyncServiceClient::new(channel);
+        let mut client = self.client().await;
         let by = Instant::now() + WAIT;
         loop {
             match client.get_sync_progress(GetSyncProgressRequest {}).await {
@@ -477,8 +480,8 @@ async fn the_sync_ends_before_the_drain() {
     assert_eq!(at_stop.recv().unwrap(), Ok(()), "a fetch runs");
 }
 
-/// READY needs neither cl-chain nor cl-p2p. The RPCs say that the state is not known, and that there
-/// is no backfill. `/metrics` answers, and SIGTERM ends the process with 0.
+/// READY needs neither cl-chain nor cl-p2p. The RPCs say that the state is not known, and that the backfill
+/// goes to the window only. `StartBackfill` with no slot is accepted. `/metrics` answers, and SIGTERM ends the process with 0.
 #[tokio::test(flavor = "multi_thread")]
 async fn it_is_ready_without_cl_chain() {
     let host = Host::new(me().0, "");
@@ -491,7 +494,9 @@ async fn it_is_ready_without_cl_chain() {
         error.detail().to_owned()
     });
     assert!(details[0].contains("cl-chain"), "{details:?}");
-    assert_eq!(details[1], NO_BACKFILL);
+    assert_eq!(details[1], ONLY_THE_WINDOW);
+    let start = StartBackfillRequest { to_slot: 0 };
+    host.client().await.start_backfill(start).await.unwrap();
     assert_eq!(metric(&metrics, "ethswarm_acl_denied_total"), 0);
     let log = stop(&host, child);
     let line = "allow_shared_uid_without_caller_separation = true";

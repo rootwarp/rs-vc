@@ -4,9 +4,10 @@
 units, or as its child processes in a container. rvc and rvc-signer are opt-in. Their units and
 the reasons for them are in `crates/bn/cl-node/README.md`.
 
-Today this does not bring a whole node up: cl-sync gives cl-chain its anchor and the blocks up to
-the head of the peers, but it does not bring the blocks before the anchor yet. Each of the eight
-services needs its config files below `/etc/ethswarm` ("Config files and arguments" in that README).
+This does not bring a whole node up by itself: each of the eight services needs its config files
+below `/etc/ethswarm` ("Config files and arguments" in that README). cl-sync gives cl-chain its anchor
+and the blocks up to the head of the peers. Then it brings the blocks before the anchor, down to the
+start of the serve window.
 The anchor needs `ws_checkpoint` and `checkpoint_config` in `[sync]` of `cl-sync.toml`
 (`crates/bn/cl-sync/src/settings.rs`). The file that `checkpoint_config` names must be
 `root:ethswarm-sync` with mode 0640: cl-sync refuses one that others can read.

@@ -18,8 +18,8 @@
 //!
 //! # Progress
 //!
-//! Nothing is written to disk here. [`Linked::lowest`] is where the next run can begin. Until the caller
-//! stores it, a restart begins at the anchor again. No binary calls this yet.
+//! Nothing is written to disk here. [`Linked::lowest`] is where the next run can begin. In the service
+//! (`backfill::fill`) it is the lowest block that cl-chain stored.
 
 use super::walk::{Step, Walk};
 use crate::range::batch::Batch;
@@ -58,7 +58,7 @@ pub struct Load {
 }
 
 impl Load {
-    fn has_room(&self, now: Slot) -> bool {
+    pub(super) fn has_room(&self, now: Slot) -> bool {
         !self.range_sync && now.saturating_sub(self.head_slot) <= MAX_HEAD_LAG
     }
 }

@@ -1,5 +1,6 @@
 //! The loop of the service: it gives cl-chain an anchor if cl-chain has none, then the blocks up to the
-//! finalized checkpoint of the peers, and then those up to their head.
+//! finalized checkpoint of the peers, and then those up to their head. Beside it, `backfill::fill` brings
+//! the blocks below the anchor while the state is SYNCED.
 //!
 //! Each round starts with `ImportService/GetChainStatus` of cl-chain:
 //!
@@ -43,7 +44,13 @@
 //! finalized range that ended early. The loop asks cl-chain in such a wait too. When gossip brought it to
 //! where the range had to bring it, the wait ends, and the next round says what is left.
 //!
-//! One range runs at a time, so cl-sync has one `ImportBatch` stream.
+//! One range runs at a time, so the ranges have one `ImportBatch` stream. The backfill opens one for each of
+//! its requests.
+//!
+//! # The backfill in the report
+//!
+//! `backfill_slot` is the slot of the lowest block that cl-chain stored. The state stays SYNCED during the
+//! backfill, and its reason says why the backfill waits or stopped.
 //!
 //! # The fetch
 //!
@@ -60,6 +67,7 @@
 //! while it is younger than [`MAX_ANCHOR_AGE`]. When cl-chain has an anchor, the files go, as a state
 //! can have 512 MiB. If they cannot go, each round tries again.
 
+use crate::backfill::fill::Fill;
 use crate::bootstrap::{hand_over, HandOverError};
 use crate::checkpoint::checks::Chain;
 use crate::checkpoint::fetch::{self, AnchorError};
@@ -79,8 +87,9 @@ use state_transition::Preset;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout, Instant};
 use tonic::codegen::{Body, Bytes, StdError};
 
@@ -153,6 +162,8 @@ pub struct SyncLoop<T> {
     pub waits: Waits,
     /// What `GetSyncProgress` answers.
     pub progress: watch::Sender<Report>,
+    /// `StartBackfill`: a backfill that waits or stopped tries again now.
+    pub start_backfill: Arc<Notify>,
 }
 
 /// The report before the first round.
@@ -176,6 +187,13 @@ fn unknown(why: impl Into<String>) -> Report {
 /// `reason` within the limit of the proto, which is the one of an error detail.
 fn bounded(reason: &str) -> String {
     ipc::error::wire_error(ErrorCode::ResourceUnavailable, reason).detail
+}
+
+/// What `GetChainStatus` says.
+pub(crate) struct ChainStatus {
+    sync: chain_pb::SyncStatus,
+    /// `None` if cl-chain cannot say it now.
+    pub(crate) backfill: Option<chain_pb::BackfillProgress>,
 }
 
 /// What the loop knows of the ranges.
@@ -241,6 +259,21 @@ where
 {
     /// Runs until the operator has to act. The last report says why.
     pub async fn run<E: Preset>(self) {
+        let p2p = P2p::new(self.p2p.clone(), self.link.clone());
+        let (why, backfill) = watch::channel(String::new());
+        let fill = Fill {
+            sync: &self,
+            p2p: &p2p,
+            why,
+        };
+        tokio::select! {
+            () = self.rounds::<E>(&p2p, &backfill) => {}
+            never = fill.run::<E>() => match never {},
+        }
+    }
+
+    /// [`Self::run`] without the backfill, which says in `backfill` why it waits.
+    async fn rounds<E: Preset>(&self, p2p: &P2p<T>, backfill: &watch::Receiver<String>) {
         let mut client = ImportServiceClient::new(self.chain.clone());
         // Files can be there: those of an earlier run, or of this one.
         let mut files = true;
@@ -248,7 +281,6 @@ where
         let mut stay = String::new();
         let mut fetched: Option<Instant> = None;
         let mut retry = self.waits.retry;
-        let p2p = P2p::new(self.p2p.clone(), self.link.clone());
         let mut place = Place::default();
         loop {
             let status = match chain_status(&mut client).await {
@@ -270,7 +302,7 @@ where
                     }
                     (files, fetched, stay) = (!why.is_empty(), None, why);
                 }
-                match self.range::<E>(&p2p, &status, &mut place).await {
+                match self.range::<E>(p2p, &status, &mut place, backfill).await {
                     Ok(()) => {
                         retry = self.waits.retry;
                         sleep(self.waits.poll).await;
@@ -314,8 +346,9 @@ where
     async fn range<E: Preset>(
         &self,
         p2p: &P2p<T>,
-        status: &chain_pb::SyncStatus,
+        status: &ChainStatus,
         place: &mut Place,
+        backfill: &watch::Receiver<String>,
     ) -> Result<(), String> {
         place.enough = None;
         let view = match finalized::peers(p2p).await {
@@ -336,7 +369,7 @@ where
             self.still(status, peers, NO_PEER);
             return Ok(());
         };
-        let start = match start::<E>(status) {
+        let start = match start::<E>(&status.sync) {
             Ok(start) => start,
             Err(why) => {
                 self.still(status, peers, &why);
@@ -351,10 +384,11 @@ where
             peers: count(peers),
             ..anchored(status)
         };
-        if !is_finalized && is_near(status, target) {
+        if !is_finalized && is_near(&status.sync, target) {
             place.walk.end();
             self.tell(Ok(pb::GetSyncProgressResponse {
                 state: pb::SyncState::Synced.into(),
+                reason: bounded(&backfill.borrow()),
                 ..at
             }));
             return Ok(());
@@ -389,7 +423,7 @@ where
         let range = HeadRange {
             chain: self.chain.clone(),
             p2p,
-            head: status.head_slot,
+            head: status.sync.head_slot,
             checkpoint: start.0,
             target,
             now,
@@ -401,7 +435,7 @@ where
             return Ok(());
         }
         match chain_status(&mut ImportServiceClient::new(self.chain.clone())).await {
-            Ok(Some(status)) if !is_near(&status, target) => {
+            Ok(Some(ChainStatus { sync: status, .. })) if !is_near(&status, target) => {
                 // A later target alone is no progress.
                 place.imported = status.head_slot;
                 self.change(|progress| progress.head_slot = status.head_slot);
@@ -428,7 +462,9 @@ where
                 return;
             }
             match chain_status(client).await {
-                Ok(Some(status)) if !enough.is_some_and(|e| e.is_there::<E>(&status)) => {
+                Ok(Some(ChainStatus { sync: status, .. }))
+                    if !enough.is_some_and(|e| e.is_there::<E>(&status)) =>
+                {
                     self.change(|progress| progress.head_slot = status.head_slot);
                 }
                 _ => return,
@@ -437,7 +473,7 @@ where
     }
 
     /// Says that a cl-chain with `status` gets no blocks now, and why. cl-p2p has `peers` peers.
-    fn still(&self, status: &chain_pb::SyncStatus, peers: usize, why: &str) {
+    fn still(&self, status: &ChainStatus, peers: usize, why: &str) {
         self.tell(Ok(pb::GetSyncProgressResponse {
             peers: count(peers),
             reason: bounded(why),
@@ -455,7 +491,7 @@ where
     }
 
     /// The slot of now, or `None` before the genesis.
-    fn slot(&self) -> Option<Slot> {
+    pub(crate) fn slot(&self) -> Option<Slot> {
         let now = (self.clock)().duration_since(UNIX_EPOCH).ok()?;
         let slot_ms = self.config.slot_duration_ms();
         // With one slot in each epoch, the epoch is the slot.
@@ -564,12 +600,14 @@ fn count(peers: usize) -> u32 {
 }
 
 /// The progress of a cl-chain with `status` that stands still. The caller gives the reason.
-fn anchored(status: &chain_pb::SyncStatus) -> pb::GetSyncProgressResponse {
+fn anchored(status: &ChainStatus) -> pb::GetSyncProgressResponse {
+    let ChainStatus { sync, backfill } = status;
+    let oldest = backfill.as_ref().map(|backfill| backfill.oldest_slot);
     pb::GetSyncProgressResponse {
         state: pb::SyncState::Stalled.into(),
-        head_slot: status.head_slot,
-        anchor_slot: status.anchor_slot,
-        backfill_slot: status.anchor_slot,
+        head_slot: sync.head_slot,
+        anchor_slot: sync.anchor_slot,
+        backfill_slot: oldest.unwrap_or(sync.anchor_slot),
         ..Default::default()
     }
 }
@@ -590,9 +628,9 @@ fn start<E: Preset>(status: &chain_pb::SyncStatus) -> Result<(Slot, Root), Strin
 }
 
 /// The status of cl-chain, or `None` if it says that it has no anchor.
-async fn chain_status<T>(
+pub(crate) async fn chain_status<T>(
     client: &mut ImportServiceClient<T>,
-) -> Result<Option<chain_pb::SyncStatus>, ContractError>
+) -> Result<Option<ChainStatus>, ContractError>
 where
     T: tonic::client::GrpcService<tonic::body::Body>,
     T::Error: Into<StdError>,
@@ -605,10 +643,12 @@ where
         ContractError::new(ErrorCode::DeadlineExceeded, why)
     })?;
     match answer {
-        Ok(answer) => match answer.into_inner().status {
-            Some(status) => Ok(Some(status)),
-            None => Err(ContractError::violation("an answer with no status")),
-        },
+        Ok(answer) => {
+            let chain_pb::GetChainStatusResponse { status, backfill } = answer.into_inner();
+            let sync =
+                status.ok_or_else(|| ContractError::violation("an answer with no status"))?;
+            Ok(Some(ChainStatus { sync, backfill }))
+        }
         Err(status) => match ContractError::from_status(&status) {
             why if why.code() == ErrorCode::NotFound => Ok(None),
             why => Err(why),

@@ -1,10 +1,13 @@
-//! The finalized range and the head range of the service's loop, against a scripted cl-chain and a scripted
-//! cl-p2p: what is asked, what is imported, and what follows each answer of cl-chain.
-//! `tests/range_scheduler.rs` has the download alone.
+//! The finalized range, the head range and the backfill of the service's loop, against a scripted cl-chain and
+//! a scripted cl-p2p: what is asked, what is imported, and what follows each answer of cl-chain.
+//! `tests/range_scheduler.rs` and `tests/backfill.rs` have the downloads alone.
 
 #[allow(dead_code)]
 mod chain_blocks;
 mod support;
+
+#[path = "range_sync/backfill.rs"]
+mod backfill;
 
 use chain_blocks::{Chain as Blocks, ANCHOR};
 use cl_chain::import::service::{MAX_BATCH_BLOCKS, MAX_IMPORT_REQUEST_BYTES, MAX_IMPORT_STREAMS};
@@ -26,7 +29,7 @@ use ipc::stub::StubStream;
 use ipc::testkit::fixture::{v1_link, SLOTS_PER_EPOCH};
 use ipc::testkit::{Connection, Mode, Server};
 use ipc::ContractError;
-use network_config::Genesis;
+use network_config::{ChainConfig, Genesis};
 use p2p::network_service_server::{NetworkService, NetworkServiceServer};
 use p2p::response_chunk::Result as Item;
 use pb::import_service_server::{ImportService, ImportServiceServer};
@@ -38,7 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use testkit::anchor::fixtures::pinned_export;
 use testkit::checkpoint_server::CLOCK;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Instant};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
@@ -57,6 +60,20 @@ thread_local! {
     static TIME: Cell<u64> = const { Cell::new(CLOCK) };
 }
 
+/// The config of the export with the values of the serve window, which is then 69 epochs:
+/// `3 * 16 * 32 // (2 * 32 + 3 * 16) // 2` is 6.
+fn config() -> ChainConfig {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../testing/replay/config.yaml"
+    );
+    let yaml = std::fs::read_to_string(path).unwrap()
+        + "MIN_VALIDATOR_WITHDRAWABILITY_DELAY: 63\n\
+           CHURN_LIMIT_QUOTIENT_GLOAS: 16\n\
+           CONSOLIDATION_CHURN_LIMIT_QUOTIENT: 32\n";
+    ChainConfig::from_devnet_yaml(yaml.as_bytes()).unwrap()
+}
+
 fn clock() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(TIME.get())
 }
@@ -69,6 +86,8 @@ struct Peer {
     epoch: u64,
     head: u64,
     earliest: u64,
+    /// It gives no block before this slot.
+    first: u64,
     /// It gives no block after this slot.
     last: u64,
     gives: Gives,
@@ -94,6 +113,7 @@ fn finalized(id: &str, epoch: u64) -> Peer {
         epoch,
         head: epoch * SLOTS_PER_EPOCH,
         earliest: 0,
+        first: 0,
         last: u64::MAX,
         gives: Gives::Branch(0),
     }
@@ -107,6 +127,22 @@ fn at_head(id: &str, slot: u64) -> Peer {
     }
 }
 
+/// The blocks of cl-chain below its anchor.
+#[derive(Debug, Default)]
+struct Below {
+    /// The slot of the lowest one, or of the anchor.
+    oldest: u64,
+    /// The first slot of the window.
+    window: u64,
+    complete: bool,
+    /// The slots of each `backfill` batch.
+    batches: Vec<Vec<u64>>,
+    /// It takes this many batches before `refusals`.
+    takes: usize,
+    /// The next answers to one: the code, and the block that cl-chain names.
+    refusals: Vec<(ErrorCode, Option<u32>)>,
+}
+
 /// The script of both services, and what they saw.
 #[derive(Default)]
 struct State {
@@ -117,6 +153,9 @@ struct State {
     names_nothing: bool,
     /// The epoch that cl-chain finalized.
     finalized: u64,
+    /// The slot of its anchor.
+    anchor: u64,
+    below: Below,
     /// The roots of the blocks that cl-chain has.
     known: BTreeSet<Root>,
     /// The slot of the head of cl-chain: the one of the last block that was new.
@@ -135,6 +174,8 @@ struct State {
     lists: usize,
     /// The status of cl-chain has no finalized checkpoint.
     no_checkpoint: bool,
+    /// A peer that a report disconnects is back at once.
+    reported_stay: bool,
     /// The peer, the delta and the reason of each `ReportPeer`.
     reports: Vec<(String, i32, String)>,
 }
@@ -228,6 +269,38 @@ impl Script {
         answer
     }
 
+    /// Takes a `backfill` batch as a whole, unless the script refuses it.
+    fn fill(&self, batch: &pb::ImportBatchRequestBody) -> pb::ImportBatchResponseBody {
+        let slots: Vec<u64> = batch.blocks.iter().map(|block| block.slot).collect();
+        let mut state = self.state();
+        let below = &mut state.below;
+        let refusal = if below.refusals.is_empty() || below.batches.len() < below.takes {
+            let next = below.oldest - 1;
+            let links = slots.last().is_none_or(|last| *last == next);
+            let last = u32::try_from(slots.len()).unwrap().checked_sub(1);
+            (!links).then_some((ErrorCode::NotFound, last))
+        } else {
+            Some(below.refusals.remove(0))
+        };
+        below.batches.push(slots.clone());
+        let mut answer = pb::ImportBatchResponseBody {
+            batch_id: batch.batch_id.clone(),
+            request_id: batch.request_id,
+            credits: 1,
+            ..Default::default()
+        };
+        if let Some((code, item)) = refusal {
+            answer.error = Some(wire_error(code, "scripted"));
+            let item = item.map(pb::import_failed_item::Item::Block);
+            answer.failed_item = item.map(|item| pb::ImportFailedItem { item: Some(item) });
+            return answer;
+        }
+        answer.imported = slots.len() as u64;
+        below.oldest = slots.first().copied().unwrap_or(below.oldest);
+        below.complete |= below.oldest <= below.window;
+        answer
+    }
+
     /// The frames of one `ImportBatch` stream, with the checks of the real cl-chain.
     async fn serve(
         &self,
@@ -250,7 +323,11 @@ impl Script {
             check_batch(&batch, last_id)?;
             check_request(&batch, generation)?;
             last_id = batch.request_id;
-            let mut answer = self.import(&batch);
+            let mut answer = if batch.backfill {
+                self.fill(&batch)
+            } else {
+                self.import(&batch)
+            };
             answer.stamp(&batch.result_fences());
             frame = pb::ImportBatchResponse::body(answer);
         }
@@ -270,7 +347,7 @@ fn check_batch(batch: &pb::ImportBatchRequestBody, last_id: u64) -> Result<(), C
         block.payload_type() == PayloadType::SignedBeaconBlock
             && slot.is_ok_and(|slot| slot == block.slot)
     };
-    let blocks = 1..=MAX_BATCH_BLOCKS;
+    let blocks = usize::from(!batch.backfill)..=MAX_BATCH_BLOCKS;
     let holds = batch.request_id > last_id
         && batch.batch_id.len() <= 32
         && blocks.contains(&batch.blocks.len())
@@ -290,6 +367,12 @@ impl ImportService for Script {
         &self,
         _: Request<pb::GetChainStatusRequest>,
     ) -> Result<Response<pb::GetChainStatusResponse>, Status> {
+        let (oldest_slot, window_complete) = {
+            let state = self.state();
+            (state.below.oldest, state.below.complete)
+        };
+        let oldest = self.block(0, oldest_slot);
+        let parent = oldest.map_or(ANCHOR, |block| parent_of(&block));
         let mut state = self.state();
         let asked = state.asked.len();
         state.rounds.push(asked);
@@ -299,13 +382,17 @@ impl ImportService for Script {
                 epoch: state.finalized,
                 root: ANCHOR.to_vec(),
             }),
-            anchor_slot: START,
+            anchor_slot: state.anchor,
             ..Default::default()
         };
         let status = Some(status);
         Ok(Response::new(pb::GetChainStatusResponse {
             status,
-            backfill: None,
+            backfill: Some(pb::BackfillProgress {
+                oldest_slot,
+                oldest_parent_root: parent.to_vec(),
+                window_complete,
+            }),
         }))
     }
 
@@ -410,6 +497,7 @@ impl NetworkService for Script {
             asked.expect("a peer of the list").clone()
         };
         let until = asked.last.min(start + count - 1);
+        let start = start.max(asked.first);
         let count = (until + 1).saturating_sub(start);
         let items: Vec<Item> = match asked.gives {
             Gives::Silence => Vec::new(),
@@ -447,7 +535,7 @@ impl NetworkService for Script {
         let request = request.into_inner();
         let id = request.peer.unwrap().id;
         let mut state = self.state.lock().unwrap();
-        if request.delta == i32::MIN {
+        if request.delta == i32::MIN && !state.reported_stay {
             state.peers.retain(|peer| peer.id != id);
         }
         state.reports.push((id, request.delta, request.reason));
@@ -486,6 +574,7 @@ fn slot_seconds() -> u64 {
 struct Sync {
     state: Arc<Mutex<State>>,
     reports: watch::Receiver<Report>,
+    start_backfill: Arc<Notify>,
     run: JoinHandle<()>,
     _server: Connection,
     _dir: tempfile::TempDir,
@@ -513,6 +602,12 @@ impl Sync {
             peers: peers.to_vec(),
             errors: errors.to_vec(),
             finalized: EPOCH,
+            anchor: START,
+            below: Below {
+                oldest: START,
+                complete: true,
+                ..Default::default()
+            },
             known: BTreeSet::from([ANCHOR]),
             head: START,
             ..Default::default()
@@ -529,13 +624,13 @@ impl Sync {
         let server = Mode::InProcess.connect(Server::new(routes)).await;
         let dir = tempfile::tempdir().unwrap();
         let (progress, reports) = watch::channel(not_started());
-        let config = pinned_export().unwrap().config;
+        let start_backfill = Arc::new(Notify::new());
         let age = NOW * SLOTS_PER_EPOCH * slot_seconds();
         let sync = SyncLoop {
             chain: server.transport.clone(),
             p2p: server.transport.clone(),
             link: v1_link(),
-            config,
+            config: config(),
             genesis: Genesis {
                 genesis_time: CLOCK - age,
                 ..support::GENESIS
@@ -545,10 +640,12 @@ impl Sync {
             anchor_dir: dir.path().join("anchor"),
             waits,
             progress,
+            start_backfill: Arc::clone(&start_backfill),
         };
         Self {
             state,
             reports,
+            start_backfill,
             run: tokio::spawn(sync.run::<Mainnet>()),
             _server: server,
             _dir: dir,

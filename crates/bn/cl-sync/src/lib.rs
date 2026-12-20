@@ -1,8 +1,8 @@
 //! `cl-sync`: serves `ethswarm.sync.v1`, checkpoint, range and backfill sync.
 //!
 //! [`service`] is the process: its config ([`settings`]), its socket, its exit codes. [`server`]
-//! answers the RPCs. [`sync_loop`] gives cl-chain an anchor if it has none, and then the blocks up to the
-//! head of the peers. There is no backfill in the service yet, and `StartBackfill` says so.
+//! answers the RPCs. [`sync_loop`] gives cl-chain an anchor if it has none, then the blocks up to the
+//! head of the peers, and then those below the anchor.
 //! `tests/contract.rs` runs the contract suite against the server, in process and over a Unix
 //! socket. The parts:
 //!
@@ -15,7 +15,7 @@
 //! [`range`] downloads the blocks after the anchor from the peers of cl-p2p.
 //!
 //! [`backfill`] downloads the blocks below the anchor, and the custody columns of slots whose blocks
-//! are already imported. No binary calls it yet.
+//! are already imported. No binary calls the part for the columns yet.
 
 pub mod backfill;
 pub mod bootstrap;
