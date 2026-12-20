@@ -398,6 +398,14 @@ impl<G> IgnoreAll<G> {
     }
 }
 
+impl IgnoreAll<ProbeGossipsub> {
+    /// How many peers are in the mesh of `topic`.
+    #[must_use]
+    pub fn mesh_len(&self, topic: &libp2p::gossipsub::TopicHash) -> usize {
+        self.inner.mesh_peers(topic).count()
+    }
+}
+
 impl<G: ValidationSink> IgnoreAll<G> {
     /// Reports the verdict of a message that the [`Handler`] took: gossipsub forwards it after
     /// ACCEPT, and REJECT costs each peer that sent it its score (P4). `false` if the message was

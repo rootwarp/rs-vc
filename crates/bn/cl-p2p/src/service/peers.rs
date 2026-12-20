@@ -194,6 +194,17 @@ impl Dialer {
         }
     }
 
+    /// How many of our dials stay connected or dialling.
+    #[must_use]
+    pub(crate) fn target(&self) -> usize {
+        self.target
+    }
+
+    /// Sets how many of our dials stay connected or dialling.
+    pub(crate) fn set_target(&mut self, target: usize) {
+        self.target = target;
+    }
+
     /// The subnets that a peer at `addrs` counts in, each once.
     fn subnets(&self, addrs: &[Multiaddr]) -> Vec<AnswerBucket> {
         let mut subnets = Vec::new();

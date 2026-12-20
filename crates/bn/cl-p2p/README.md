@@ -48,7 +48,7 @@ serve_envelopes = true
 # chain_socket = "/run/ethswarm/cl-chain/cl-chain.sock"
 # discv5_socket = "/run/ethswarm/cl-discv5/cl-discv5.sock"
 # gossip_topics = "/etc/ethswarm/gossip-topics.toml"   (read only if root owns it)
-# state_dir = "/var/lib/ethswarm-p2p"    # the unit's StateDirectory: bans.json
+# state_dir = "/var/lib/ethswarm-p2p"    # the unit's StateDirectory: bans.json and peers.json
 # target_peers = 32  (1 to 32: our own dials)  static_peers = []
 # answer_prefix_v4 = 24  answer_prefix_v6 = 48  chain_wait_ms = 30000
 # mode = "public"                       # public, devnet or local: as cl-discv5's mode

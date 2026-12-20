@@ -358,6 +358,10 @@ pub(super) fn sepolia_owner(
         banned: watch::channel(Vec::new()).0,
         faulted: mpsc::channel(1).0,
         verdicts: mpsc::unbounded_channel().1,
+        peer_db: None,
+        known: std::collections::HashMap::new(),
+        health: std::sync::Arc::new(crate::chain_link::Health::new(Duration::from_secs(12), 32)),
+        target_peers: 1,
     };
     (owner, feed_rx)
 }
@@ -1242,4 +1246,114 @@ async fn identify_names_blocks_by_range_only_with_a_source() {
             "{told:?}"
         );
     }
+}
+
+fn grace_status() -> StatusV2 {
+    StatusV2 {
+        fork_digest: [1, 2, 3, 4],
+        finalized_root: [7; 32].into(),
+        finalized_epoch: 1,
+        head_root: [8; 32].into(),
+        head_slot: 32,
+        earliest_available_slot: 0,
+    }
+}
+
+/// After the grace ends, inbound req/resp keeps only Status and Ping. When chain.v1
+/// recovers, the owner must serve the full req/resp set again.
+#[tokio::test]
+async fn grace_restores_full_req_resp_when_chain_v1_recovers() {
+    tokio::time::pause();
+    let mut registry = Registry::default();
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(Some(grace_status())));
+    let id = node_id(&Keypair::generate_secp256k1()).unwrap();
+    let (mut owner, _feed) = sepolia_owner(status, id, &mut registry);
+
+    owner.health.missed_deadline();
+    owner.apply_grace();
+    assert!(
+        !owner.swarm.behaviour().req_resp.status_ping_only(),
+        "During the grace, req/resp must still serve more than Status and Ping."
+    );
+
+    tokio::time::advance(owner.health.grace() + owner.health.slot()).await;
+    owner.apply_grace();
+    assert!(
+        owner.swarm.behaviour().req_resp.status_ping_only(),
+        "After the grace, req/resp must keep only Status and Ping."
+    );
+
+    owner.health.recovered();
+    owner.apply_grace();
+    assert!(
+        !owner.swarm.behaviour().req_resp.status_ping_only(),
+        "After chain.v1 recovers, req/resp must serve the full set again."
+    );
+}
+
+/// After the grace ends, the owner must not dial above the minimum peer count. A later
+/// dial toward `target_peers` would reconnect the peers that the trim just cut.
+#[tokio::test]
+async fn grace_does_not_dial_above_the_minimum_peer_count() {
+    tokio::time::pause();
+    let mut registry = Registry::default();
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(Some(grace_status())));
+    let id = node_id(&Keypair::generate_secp256k1()).unwrap();
+    let (mut owner, _feed) = sepolia_owner(status, id, &mut registry);
+    owner.target_peers = 12;
+    owner.dialer = peers::Dialer::new(12, Vec::new(), p2p_wire::ip::NetworkMode::Devnet);
+    owner
+        .swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    for i in 0..12 {
+        owner.dialer.add(peers::Candidate {
+            peer: libp2p::PeerId::random(),
+            addrs: vec![format!("/ip4/127.0.0.1/tcp/{}", 9100 + i).parse().unwrap()],
+            enr: None,
+        });
+    }
+
+    owner.dial();
+    let before = owner.dialer.dialling().count();
+    assert!(
+        before > crate::chain_link::MIN_PEERS,
+        "Without the grace, the owner must dial more than the minimum peer count."
+    );
+
+    let mut registry = Registry::default();
+    let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(Some(grace_status())));
+    let id = node_id(&Keypair::generate_secp256k1()).unwrap();
+    let (mut owner, _feed) = sepolia_owner(status, id, &mut registry);
+    owner.target_peers = 12;
+    owner.dialer = peers::Dialer::new(12, Vec::new(), p2p_wire::ip::NetworkMode::Devnet);
+    owner
+        .swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    for i in 0..12 {
+        owner.dialer.add(peers::Candidate {
+            peer: libp2p::PeerId::random(),
+            addrs: vec![format!("/ip4/127.0.0.1/tcp/{}", 9200 + i).parse().unwrap()],
+            enr: None,
+        });
+    }
+
+    owner.health.missed_deadline();
+    tokio::time::advance(owner.health.grace() + owner.health.slot()).await;
+    owner.apply_grace();
+    owner.dial();
+    let after = owner.dialer.dialling().count();
+    assert!(
+        after <= crate::chain_link::MIN_PEERS,
+        "After the grace, the owner must not dial above the minimum peer count."
+    );
+
+    owner.health.recovered();
+    owner.dial();
+    let recovered = owner.dialer.dialling().count();
+    assert!(
+        recovered > crate::chain_link::MIN_PEERS,
+        "After chain.v1 recovers, the owner must dial toward the configured peer count again."
+    );
 }

@@ -26,9 +26,11 @@
 //! ([`peers::manager::GoodbyeLedger`]), reason-3 Goodbyes from Status-valid peers per hour,
 //! and the DA candidate cooldown ([`peers::manager::DaCandidates`]). It
 //! also sets how gossipsub scores them ([`peers::scoring`]), and holds the banned peers
-//! ([`peers::bans`]), which [`persist`] keeps across a restart.
+//! ([`peers::bans`]), which [`persist`] keeps across a restart, with the peer DB.
+//! [`chain_link`] is the AC8 grace while chain.v1 is down.
 
 pub mod behaviour;
+pub mod chain_link;
 pub mod custody;
 pub mod enr_text;
 pub mod gossip;

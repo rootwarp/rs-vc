@@ -7,6 +7,17 @@ are folded into `docs/releases/vX.Y.Z.md` at release time.
 
 cl-api now serves `GET /eth/v2/debug/beacon/states/{state_id}` as SSZ when the request asks for `application/octet-stream`. The route reads a stored epoch snapshot from cl-store. A state id with no stored snapshot is 404. Every other debug route stays off. The Beacon API still binds to `127.0.0.1` by default (#1547).
 
+## cl-p2p warm restart: node key, peer DB, and discv5 table
+
+After a restart, cl-p2p loads the same node key from the systemd credential. The peer ID stays the same.
+`state_dir` keeps `peers.json`: peer IDs, addresses, last-seen times, scores, and bans.
+The file is written every 30 s and on SIGTERM, through a temporary file and a rename.
+After the first subscriptions, the start dials the recent high-score peers from that file.
+cl-discv5 keeps `table.enrs` and `local.enr` in its `state_dir`. On start it adds each saved record before discv5 starts.
+The local ENR `seq` stays the same when the record content stays the same. A content change bumps `seq` by one.
+While chain.v1 is down, gossip IGNOREs without a Validate call, Status answers from the cache, and no peer is penalised.
+The grace lasts 2 epochs. After 2 epochs plus 1 slot, the peer set is trimmed to 6 and only Status and Ping stay.
+
 ## Shipped in v0.9.0 without a release note
 
 The code of the changes below is in v0.9.0. The v0.9.0 release notes do not describe them. The text of each change is the release note of its PR.
