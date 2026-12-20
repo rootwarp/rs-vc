@@ -378,7 +378,7 @@ impl PeerSource for Lookups {
         *self.digest.lock().unwrap()
     }
 
-    fn set_attnets(&self, _: u64) -> Result<bool, ServiceError> {
+    fn set_attnets_and_cgc(&self, _: u64, _: Option<u64>) -> Result<bool, ServiceError> {
         unreachable!("no UpdateEnr in these tests")
     }
 

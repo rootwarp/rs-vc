@@ -213,16 +213,20 @@ async fn the_service_serves_and_stops_cleanly_on_sigterm() {
         .unwrap()
         .text;
     assert!(enr.starts_with("enr:"), "{enr}");
-    // cl-p2p tells our attestation subnets: the running record takes them through the ACL.
+    let started: cl_discv5::enr::Enr = enr.parse().unwrap();
+    // cl-p2p tells our attestation subnets and custody group count: the running record takes them
+    // through the ACL.
     let attnets = 0b11u64 << 30;
     let request = pb::UpdateEnrRequest {
         attnets: attnets.to_le_bytes().to_vec(),
+        cgc: 128,
         ..Default::default()
     };
     let updated = client.update_enr(request).await.unwrap().into_inner();
     let updated: cl_discv5::enr::Enr = updated.enr.unwrap().text.parse().unwrap();
     let read = cl_discv5::enr::EnrFields::read(&updated).unwrap();
-    assert_eq!(read.attnets, attnets);
+    assert_eq!((read.attnets, read.cgc), (attnets, Some(128)));
+    assert_eq!(updated.seq(), started.seq() + 1, "one change of both");
     // The config is from before `SetBannedNodes`: the service starts, and denies that method.
     let bans = client.set_banned_nodes(pb::SetBannedNodesRequest::default());
     let denied = bans.await.unwrap_err();

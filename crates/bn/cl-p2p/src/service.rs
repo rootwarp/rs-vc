@@ -10,7 +10,8 @@
 //!   the custody and attestation subnets from `WatchSubscriptions`. The start waits for
 //!   cl-chain up to `chain_wait_ms`, and for its first subscriptions. Then it refuses a key whose
 //!   custody columns are not the ones cl-chain names ([`check_custody`]): cl-chain's `node_id`
-//!   is then another key's. Each later body is held to the same key and group count.
+//!   is then another key's. Each later body is held to the same key. It can name more custody
+//!   groups, and never fewer: cl-chain owns the count, which only goes up.
 //! - **cl-store**, if `store_socket` is set (its server's UID checked, under the same wait):
 //!   the finalized blocks from `GetBlocksByRange` and the split point from `GetChainHead`.
 //!   With cl-chain's `BlocksByRange` it is the source of our BeaconBlocksByRange v2 answers
@@ -24,14 +25,15 @@
 //!   (`gossip_topics`), the attestation subnets and the custody column subnets, under the fork digests that cl-chain's
 //!   subscriptions name ([`digests::DigestTopics`]): a superseded digest's topics leave two
 //!   epochs after its change ([`DIGEST_GRACE_EPOCHS`]), so the topic set stays within its bound
-//!   across every change. And the req/resp responders. New attestation subnets in a later body
-//!   are subscribed first, then they go into our MetaData, with the `seq_number` that cl-chain
-//!   gave them, and into our ENR ([`record::keep_attnets`]).
-//! - **cl-discv5** ([`peers::watch_peers`]): its record's `cgc` (`GetLocalEnr`) must be our
-//!   custody group count. The candidates it finds, their addresses held to the `mode`'s IP
-//!   rule, are dialled by the [`peers::Dialer`] up to `target_peers` of our own dials (inbound
-//!   peers come in addition), with the static peers first and always. With an `asn_table` one
-//!   autonomous system gets at most 25 % of the dials and of the connections
+//!   across every change. And the req/resp responders. New attestation subnets and custody
+//!   columns in a later body are subscribed first, then they go into our MetaData, with the
+//!   `seq_number` that cl-chain gave them, and into our ENR ([`record::keep_record`]). A peer that
+//!   announced a new column subnet before joins its mesh only once it connects again
+//!   ([`crate::gossip::IgnoreAll::subscribe`]).
+//! - **cl-discv5** ([`peers::watch_peers`]): the candidates it finds, their addresses held to the
+//!   `mode`'s IP rule, are dialled by the [`peers::Dialer`] up to `target_peers` of our own dials
+//!   (inbound peers come in addition), with the static peers first and always. With an `asn_table`
+//!   one autonomous system gets at most 25 % of the dials and of the connections
 //!   ([`crate::peers::ip_asn`]); on a public network without one the start logs a warning. A dial
 //!   waits for our first Status: a reference CL drops a peer that sends none.
 //! - **The column hand-off** ([`validate`]): the gossipsub's capture tap gives a copy of each
@@ -65,12 +67,11 @@
 //! Exit codes (the unit starts the process again after each but 0): 0 a clean stop; 1 a refused
 //! credential or a start that a restart cannot fix (the swarm, the socket's bind, an ACL of
 //! unserved methods, a cl-chain or cl-store server of another user); 2 a refused config, custody
-//! columns that are not our key's (at the start or later), or a cl-discv5 record of another
-//! `cgc`; 64 an argument; 69 cl-chain or a configured cl-store (its directory included) not
-//! there within `chain_wait_ms`, or a
-//! clock before genesis; 70 a fault of the run that a restart can fix, such as a
-//! topic set that cannot follow the fork digests, or a `state_dir` that cannot be read
-//! or written; 71 no log writer.
+//! columns that are not our key's at the start; 64 an argument; 69 cl-chain or a configured
+//! cl-store (its directory included) not there within `chain_wait_ms`, or a clock before genesis;
+//! 70 a fault of the run that a restart can fix, such as custody columns that are not our key's or
+//! are fewer than before, a topic set that cannot follow the fork digests, or a `state_dir` that
+//! cannot be read or written; 71 no log writer.
 
 pub mod backoff;
 pub mod bans;
@@ -443,9 +444,8 @@ pub async fn run(loaded: Loaded, key: Keypair) -> Result<(), ServeError> {
 /// # Errors
 ///
 /// cl-chain did not accept or send its subscriptions within `chain_wait_ms`
-/// ([`ServeError::Unavailable`]), the custody columns are not our key's or cl-discv5's record
-/// has another `cgc` ([`ServeError::Config`]), the swarm could not be built, a task of the run
-/// found a fault, or the runtime stopped on an error.
+/// ([`ServeError::Unavailable`]), the custody columns are not our key's ([`ServeError::Config`]), the
+/// swarm could not be built, a task of the run found a fault, or the runtime stopped on an error.
 pub async fn serve<E: EthSpec>(
     loaded: Loaded,
     key: Keypair,
@@ -551,7 +551,7 @@ pub async fn serve<E: EthSpec>(
         "custody columns are our key's"
     );
     let metadata = Arc::new(SharedMetaData::new(first.metadata(groups)));
-    let (attnets, attnets_rx) = watch::channel(first.attnets());
+    let (enr, enr_rx) = watch::channel(enr_values(&first, groups));
     let sources = swarm::Sources {
         status: Arc::new(status.clone()) as Arc<dyn StatusSource>,
         metadata: Arc::clone(&metadata),
@@ -640,13 +640,12 @@ pub async fn serve<E: EthSpec>(
         socket: settings.discv5_socket.clone(),
         uid: settings.discv5_uid,
         mode: settings.mode,
-        groups,
     };
     let (record_tx, record) = watch::channel(None);
-    let telling_attnets = tokio::spawn(record::keep_attnets(
+    let telling_record = tokio::spawn(record::keep_record(
         discv5.clone(),
         record::TELL_EVERY,
-        attnets_rx,
+        enr_rx,
         record_tx,
         stop.clone(),
     ));
@@ -658,9 +657,11 @@ pub async fn serve<E: EthSpec>(
     ));
     let (faulted, faulted_rx) = mpsc::channel(bans::MAX_UNSAVED);
     let saving_bans = tokio::spawn(bans::keep_saved(ban_file, banned_rx, faulted_rx));
-    let watching_peers = tokio::spawn(fail_on(
-        fatal.clone(),
-        peers::watch_peers(discv5, link.clone(), candidates_tx, stop.clone()),
+    let watching_peers = tokio::spawn(peers::watch_peers(
+        discv5,
+        link.clone(),
+        candidates_tx,
+        stop.clone(),
     ));
     let (network, calls) = network::NetworkServer::new(link);
     let (network, node_calls) = network.with_node_calls();
@@ -681,7 +682,7 @@ pub async fn serve<E: EthSpec>(
         status: Arc::new(status),
         topics: digest_topics,
         metadata,
-        attnets,
+        enr,
         node,
         groups,
         fallbacks: Fallback::new(),
@@ -723,7 +724,7 @@ pub async fn serve<E: EthSpec>(
             let _ = telling_bans.await;
             let _ = feeding.await;
             let _ = watching_peers.await;
-            let _ = telling_attnets.await;
+            let _ = telling_record.await;
             let _ = watching_subs.await;
             futures::future::join_all(handing_off).await;
         },
@@ -787,6 +788,14 @@ async fn fail_on(
 ) {
     if let Err(e) = task.await {
         let _ = fatal.try_send(e);
+    }
+}
+
+/// What our ENR says of `body`, which names the columns of `cgc` custody groups.
+fn enr_values(body: &CustodySubscriptions, cgc: u64) -> record::EnrValues {
+    record::EnrValues {
+        attnets: body.attnets(),
+        cgc,
     }
 }
 
@@ -921,7 +930,7 @@ pub struct Owner<E: EthSpec> {
     node_calls: mpsc::Receiver<node::NodeCall>,
     /// The connections, for [`Self::node_calls`].
     connected: node::ConnectedPeers,
-    /// Our record, as cl-discv5 last gave it ([`record::keep_attnets`]).
+    /// Our record, as cl-discv5 last gave it ([`record::keep_record`]).
     record: watch::Receiver<Option<node::LocalRecord>>,
     peer_metrics: PeerMetrics,
     dialer: peers::Dialer,
@@ -932,11 +941,11 @@ pub struct Owner<E: EthSpec> {
     topics: digests::DigestTopics,
     /// The MetaData that the swarm answers with.
     metadata: Arc<SharedMetaData>,
-    /// The attestation subnets of [`Self::metadata`], for our ENR ([`record::keep_attnets`]).
-    attnets: watch::Sender<u64>,
+    /// The values of [`Self::metadata`] for our ENR ([`record::keep_record`]).
+    enr: watch::Sender<record::EnrValues>,
     /// Our discv5 node ID: each subscriptions body must name its custody columns.
     node: U256,
-    /// The custody group count of our MetaData: each body must name as many groups.
+    /// The custody group count of the last body: the next one must not name fewer groups.
     groups: u64,
     /// TCP addresses to dial after a peer's QUIC dial fails.
     fallbacks: Fallback,
@@ -994,7 +1003,7 @@ impl<E: EthSpec> Owner<E> {
                     if let Err(e) = self.follow_digests() {
                         break Err(e);
                     }
-                    self.tell_attnets(&body);
+                    self.tell_peers(&body);
                 }
                 () = self.graylist.due() => self.cut_graylisted(),
                 _ = dials.tick() => {
@@ -1086,33 +1095,34 @@ impl<E: EthSpec> Owner<E> {
         }
     }
 
-    /// Holds a subscriptions body to our key ([`check_custody`]) and to the group count of our
-    /// MetaData, as the first body was at the start (decision D4).
+    /// Holds a subscriptions body to our key ([`check_custody`]), as the first body was at the start
+    /// (decision D4), and takes its custody group count, which can only be higher than before.
     ///
     /// # Errors
     ///
-    /// [`ServeError::Software`] (exit 70, logged at ERROR): cl-chain's `node_id` or custody
-    /// group count changed under us after the start. The start's own check of the first body is
-    /// exit 2; a later one restarts the unit, so a bad peer service cannot stop cl-p2p for good.
-    fn check(&self, body: &CustodySubscriptions) -> Result<(), ServeError> {
+    /// [`ServeError::Software`] (exit 70, logged at ERROR): cl-chain's `node_id` changed under us
+    /// after the start, or its custody group count went down (another column store). The start's
+    /// own check of the first body is exit 2; a later one restarts the unit, so a bad peer service
+    /// cannot stop cl-p2p for good.
+    fn check(&mut self, body: &CustodySubscriptions) -> Result<(), ServeError> {
         let later = |why: String| {
             tracing::error!(error = %why, "cl-chain's subscriptions changed after the start");
             ServeError::Software(why)
         };
         let groups = check_custody(self.node, body).map_err(|e| later(e.to_string()))?;
-        if groups != self.groups {
+        if groups < self.groups {
             return Err(later(format!(
-                "cl-chain changed its custody group count from {} to {groups}: our MetaData and \
-                 record carry {}; restart cl-chain, cl-discv5 and cl-p2p on one cgc",
+                "cl-chain lowered its custody group count from {} to {groups}: peers were told {}",
                 self.groups, self.groups
             )));
         }
+        self.groups = groups;
         Ok(())
     }
 
-    /// Tells peers the attestation subnets of `body`, which are subscribed now: in the MetaData
-    /// that the swarm answers with, and in the ENR.
-    fn tell_attnets(&self, body: &CustodySubscriptions) {
+    /// Tells peers the attestation subnets and the custody group count of `body`, whose topics are
+    /// subscribed now: in the MetaData that the swarm answers with, and in the ENR.
+    fn tell_peers(&self, body: &CustodySubscriptions) {
         let metadata = body.metadata(self.groups);
         if self.metadata.metadata() == metadata {
             return;
@@ -1120,10 +1130,11 @@ impl<E: EthSpec> Owner<E> {
         tracing::info!(
             seq_number = metadata.seq_number,
             attnets = %format_args!("{:#018x}", body.attnets()),
+            custody_groups = self.groups,
             "our MetaData changed"
         );
         self.metadata.set(metadata);
-        self.attnets.send_replace(body.attnets());
+        self.enr.send_replace(enr_values(body, self.groups));
     }
 
     fn on_event(&mut self, event: SwarmEvent<SpecBehaviourEvent<E>>) {

@@ -128,7 +128,7 @@ pub fn set_cgc(
     key: &CombinedKey,
     custody_group_count: u64,
 ) -> Result<bool, BuildError> {
-    set_value(enr, key, CGC_KEY, encode_cgc(custody_group_count))
+    set_values(enr, key, &[(CGC_KEY, encode_cgc(custody_group_count))])
 }
 
 /// Sets the local record's `attnets` to `attnets` (bit `i` is subnet `i`), with the rules of
@@ -139,16 +139,31 @@ pub fn set_cgc(
 ///
 /// As [`set_cgc`].
 pub fn set_attnets(enr: &mut Enr, key: &CombinedKey, attnets: u64) -> Result<bool, BuildError> {
-    match attnets_change(enr, attnets) {
-        Some(value) => set_value(enr, key, ATTNETS_KEY, value.to_vec()),
-        None => Ok(false),
-    }
+    set_attnets_and_cgc(enr, key, attnets, None)
+}
+
+/// [`set_attnets`] and, if there is a `custody_group_count`, [`set_cgc`] in one step: a change of both
+/// bumps `seq` by one, and an error changes neither.
+///
+/// # Errors
+///
+/// As [`set_cgc`].
+pub fn set_attnets_and_cgc(
+    enr: &mut Enr,
+    key: &CombinedKey,
+    attnets: u64,
+    custody_group_count: Option<u64>,
+) -> Result<bool, BuildError> {
+    let attnets = attnets_change(enr, attnets).map(|value| (ATTNETS_KEY, value.to_vec()));
+    let cgc = custody_group_count.map(|count| (CGC_KEY, encode_cgc(count)));
+    let values: Vec<_> = attnets.into_iter().chain(cgc).collect();
+    set_values(enr, key, &values)
 }
 
 /// The `attnets` value that `enr` must take to advertise the subnets `attnets`; `None` if peers
 /// read them from it already. `phase0/p2p-interface.md`: the ENR MUST hold the `attnets` of the
 /// MetaData when they are not all zero, and MAY leave them out when they are.
-pub(crate) fn attnets_change(enr: &Enr, attnets: u64) -> Option<[u8; 8]> {
+fn attnets_change(enr: &Enr, attnets: u64) -> Option<[u8; 8]> {
     let wanted = attnets.to_le_bytes();
     match value(enr, ATTNETS_KEY) {
         Ok(Some(current)) if *current == wanted => None,
@@ -157,27 +172,27 @@ pub(crate) fn attnets_change(enr: &Enr, attnets: u64) -> Option<[u8; 8]> {
     }
 }
 
-fn set_value(
+/// Sets those of `values` that differ, with one `seq` bump for all of them.
+fn set_values(
     enr: &mut Enr,
     key: &CombinedKey,
-    name: &'static str,
-    value: Vec<u8>,
+    values: &[(&'static str, Vec<u8>)],
 ) -> Result<bool, BuildError> {
     use enr::EnrKey as _;
     if key.public() != enr.public_key() {
         return Err(BuildError::WrongKey);
     }
-    let value = Bytes::from(value);
-    if value_eq(enr, name, &value) {
+    let changed: Vec<_> = values
+        .iter()
+        .filter(|(name, value)| !value_eq(enr, name, &Bytes::copy_from_slice(value)))
+        .map(|(name, value)| (*name, value.as_slice()))
+        .collect();
+    if changed.is_empty() {
         return Ok(false);
     }
-    // `insert` can fail after it has bumped `seq` and re-signed (a longer `seq` encoding past
-    // 300 bytes), so the change is made on a copy and kept only once it succeeded.
-    let mut updated = enr.clone();
-    updated
-        .insert(name, &value, key)
+    // It changes a copy, which takes the place of `enr` only once it is signed and has at most 300 bytes.
+    enr.remove_insert(std::iter::empty::<&str>(), changed.into_iter(), key)
         .map_err(|e| BuildError::Enr(e.to_string()))?;
-    *enr = updated;
     Ok(true)
 }
 
@@ -550,6 +565,35 @@ mod tests {
             (enr.seq(), EnrFields::read(&enr).unwrap().cgc),
             (seq + 1, Some(4))
         );
+    }
+
+    /// New subnets and a new count are one `seq` bump. An error takes neither, not only the one that fails.
+    #[test]
+    fn attnets_and_cgc_are_one_change() {
+        let key = CombinedKey::generate_secp256k1();
+        let addr = LocalAddr::new(Ipv4Addr::LOCALHOST);
+        let mut enr = build_local_enr(&key, &sepolia_fields(274_175), 4, &addr).unwrap();
+        let seq = enr.seq();
+        for (attnets, cgc, changed, held, bumps) in [
+            (0b11 << 62, Some(128), true, 128, 1),
+            (0b11 << 62, Some(128), false, 128, 1),
+            (0b11, None, true, 128, 2),
+        ] {
+            assert_eq!(
+                set_attnets_and_cgc(&mut enr, &key, attnets, cgc),
+                Ok(changed)
+            );
+            let read = EnrFields::read(&enr).unwrap();
+            assert_eq!((read.attnets, read.cgc), (attnets, Some(held)));
+            assert_eq!(enr.seq(), seq + bumps);
+            assert!(enr.verify());
+        }
+
+        let mut full = record_at_the_seq_boundary(&key);
+        let before = full.clone();
+        let refused = set_attnets_and_cgc(&mut full, &key, 1, Some(8));
+        assert!(matches!(refused, Err(BuildError::Enr(_))), "{refused:?}");
+        assert_eq!(full, before);
     }
 
     /// A 300-byte record at `seq` 127 whose `cgc` is 4: re-signing it at `seq` 128 (two RLP

@@ -138,9 +138,10 @@ multistream-select negotiation. With `serve_envelopes` in `[p2p]`, the MUST-supp
   cl-chain): the `seq_number` and the fields it numbers are read together, so an answer that
   waits for its rate-limit token never pairs a bumped `seq_number` with old fields, or the
   reverse. `attnets` are the subnets of the attestation backbone that cl-chain names
-  (`WatchSubscriptions`, with their `seq_number`). cl-p2p subscribes them, serves them here, and
-  gives the same value to the ENR through cl-discv5's `UpdateEnr` (`service::record`). No sync
-  subnets, and `custody_group_count` equal to the ENR `cgc`.
+  (`WatchSubscriptions`, with their `seq_number`), and `custody_group_count` is that of the custody
+  columns that it names. cl-p2p subscribes the subnets of both, serves the values here, and
+  gives the same ones to the ENR through cl-discv5's `UpdateEnr` (`service::record`). The count can
+  go up while cl-p2p runs. No sync subnets.
 - **Ping**: answered with our `seq_number`. A peer `seq_number` above that of the peer MetaData
   we hold, or any while we hold none, triggers one GetMetaData; no second one while it is open.
   A higher one announced while it is open is asked for once more as soon as it ends, if its

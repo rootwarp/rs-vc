@@ -9,8 +9,8 @@
 //!   fences), and on SIGTERM ends those streams, drains, removes its socket and exits 0. A
 //!   second start on the same state directory opens the store again, with the same custody.
 //! - `cl-chain-test` on the network of `support/node.rs`: the install of an anchor, the restart from the
-//!   data directory, and the starts that are refused. `crates/tools/bn-e2e` runs it with the
-//!   real cl-p2p.
+//!   data directory, a start with more custody groups, and the starts that are refused.
+//!   `crates/tools/bn-e2e` runs it with the real cl-p2p.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -443,6 +443,67 @@ async fn node_mode_restarts_on_the_head_of_its_imports() {
     assert_eq!(code, Some(0), "{log}");
 }
 
+/// `custody_groups` sets the custody of a store with blocks at the head of the start. The subscriptions, the
+/// MetaData and the EL follow, and the Status claims nothing before that head. A later start with fewer
+/// groups keeps the count.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_raises_its_custody_and_keeps_it() {
+    let network = node::Net::new();
+    let el = el::El::start_on(network.link()).await;
+    let engine = format!("socket = \"{}\"\n", el.socket().display());
+    let host = node::host(&network, &engine);
+    node::import_before(&node::data_dir(&host), &network, &el, 7).await;
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    for (groups, want) in [
+        ("", 4),
+        ("custody_groups = 128\n", 128),
+        ("custody_groups = 8\n", 128),
+    ] {
+        let table = "[chain]\n";
+        host.edit(table, &format!("{table}{groups}"));
+        let child = host.start();
+        let channel = connect(&host.socket, &child).await;
+        let (mut open, mut told) = node::subscriptions(&channel, &network).await;
+        // Before the core runs, these are of the stored custody.
+        while told.custody_columns.len() < want || told.metadata_seq == 0 {
+            told = node::next_subscriptions(&mut open).await;
+        }
+        let columns = das::custody_columns(U256::from(7), want as u64).unwrap();
+        assert_eq!(told.custody_columns, columns, "{groups}");
+        let bits = format!("0x{}", hex::encode(custody_column_bits(&columns)));
+        let by = Instant::now() + WAIT;
+        while el.custody().as_ref() != Some(&bits) {
+            assert!(Instant::now() < by, "{groups}:\n{}", child.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Until the columns follow the head, the Status claims no slot.
+        while node::p2p_status(&channel)
+            .await
+            .unwrap()
+            .earliest_available_slot
+            != 1
+        {
+            assert!(Instant::now() < by, "{groups}:\n{}", child.log());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(open);
+        let (code, log) = stop(child).await;
+        assert_eq!(code, Some(0), "{log}");
+        if !groups.is_empty() {
+            host.edit(&format!("{table}{groups}"), table);
+        }
+        let store = node::data_dir(&host).join("columns/env");
+        let store = cl_chain_columns::ColumnReader::open(store).unwrap();
+        let record = store.custody().unwrap().unwrap();
+        assert_eq!(record.cgc, want as u64);
+        assert_eq!(record.cgc_set_slot, 1, "{groups}");
+        assert_eq!(
+            log.contains("the custody group count went up"),
+            groups.contains("128")
+        );
+    }
+}
+
 /// The callers of node mode read the chain through the method ACL of `NODE_CALLERS`: no status
 /// before the anchor, then the HEAD of the anchor on an open stream, and after a restart the head of
 /// the imports, which the stamp has too.
@@ -484,8 +545,8 @@ async fn node_mode_tells_its_head_to_its_callers() {
         }),
         head_root: root.to_vec(),
         head_slot: slot,
-        // No payload of the chain has a blob.
-        earliest_available_slot: 0,
+        // The store of each start gets its custody at the head.
+        earliest_available_slot: slot,
     };
     let status = node::p2p_status(&channel).await.unwrap();
     assert_eq!(status, want(0, network.anchor_root()));
@@ -505,7 +566,7 @@ async fn node_mode_tells_its_head_to_its_callers() {
     let status = node::status(&channel).await.unwrap();
     assert_eq!((status.head_slot, status.head_root), (1, root.to_vec()));
     let by = Instant::now() + WAIT;
-    // Until the columns follow the head, the Status claims the head only.
+    // Until the columns follow the head, the Status claims no slot up to the head.
     while node::p2p_status(&channel).await.unwrap() != want(1, root) {
         assert!(Instant::now() < by, "another Status:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(20)).await;

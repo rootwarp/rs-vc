@@ -47,14 +47,13 @@
 //! server gives no block above finality.
 //!
 //! [`Claim`] is the slot of our Status. It covers no slot for which the node lacks a block or a custody column
-//! ([`crate::reqresp`]). While the chain of the head is not followed yet, it covers the head only. The
+//! ([`crate::reqresp`]). While the chain of the head is not followed yet, it covers no slot. The
 //! pruner writes the slot into the store when finality passes it.
 
 use super::custody::NodeCustody;
 use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
 use crate::da::fetch::{until_payload_due, ColumnFetch, Fetcher, GossipWait, Inputs, Window};
-use crate::da::sampling::sampling_columns;
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
 use crate::persist::durable::PayloadStatus;
@@ -122,10 +121,8 @@ impl Columns {
         let has_custody = writer.reader().custody()?.is_some();
         claim_node_id(dir, node_id, has_custody)?;
         let custody = Arc::new(NodeCustody::open(Arc::clone(&writer), node_id)?);
-        let sampling = sampling_columns(node_id, custody.now().cgc())?;
         let inputs = Inputs {
-            // The custody does not change while the node runs.
-            sampling: watch::channel(sampling.into_iter().collect()).1,
+            sampling: custody.sampling(),
             head: source.head,
             finalized: source.finalized,
         };
@@ -140,12 +137,15 @@ impl Columns {
         })
     }
 
-    /// Stamps a new store with the finalized block of `env`, and writes the custody. The core of `env`
-    /// has loaded its own counters into the account, so those of the columns are set again. It blocks.
+    /// Stamps a new store with the finalized block of `env`, and writes the custody of at least `groups`
+    /// custody groups. `head` is the slot of the head: a raise counts from there. The core of `env` has
+    /// loaded its own counters into the account, so those of the columns are set again. It blocks.
     pub(super) fn arm<E: Preset>(
         &self,
         env: &WriterEnv,
         schedule: &ForkSchedule,
+        groups: u64,
+        head: Slot,
     ) -> Result<(), Failure> {
         let anchor = {
             let txn = env.begin_ro_txn()?;
@@ -158,8 +158,8 @@ impl Columns {
             }
         };
         let writer = &self.writer;
-        let stamp = stamp_from_anchor::<E>(writer, schedule, &anchor)?;
-        self.custody.write(stamp.finalized_slot)?;
+        stamp_from_anchor::<E>(writer, schedule, &anchor)?;
+        self.custody.write(groups, head)?;
         writer.budget().set(Kind::Columns, self.used);
         Ok(())
     }
@@ -451,7 +451,7 @@ impl ServedColumns for Claim {
         if is_followed {
             self.served.status_floor()
         } else {
-            // The Status takes the slot of its head.
+            // The Status takes the slot after its head.
             Ok(Slot::MAX)
         }
     }

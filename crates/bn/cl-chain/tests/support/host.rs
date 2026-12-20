@@ -183,6 +183,15 @@ impl Host {
         }
     }
 
+    /// Puts `to` in the place of `from` in the config, for the next start.
+    pub fn edit(&self, from: &str, to: &str) {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        assert!(text.contains(from), "{from}");
+        let writable = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&self.config, writable).unwrap();
+        write_read_only(&self.config, &text.replace(from, to));
+    }
+
     pub fn start(&self) -> Owned {
         self.start_notifying(Path::new(""))
     }

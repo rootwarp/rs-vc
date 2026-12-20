@@ -68,14 +68,12 @@
 //!   of that address family, so a session's record can pass the IP rules while the session
 //!   comes from a loopback or private address.
 
-use crate::enr::{
-    attnets_change, fork_id, value_eq, CombinedKey, Enr, FieldError, NodeId, DEFAULT_PORT,
-};
+use crate::enr::{fork_id, value_eq, CombinedKey, Enr, FieldError, NodeId, DEFAULT_PORT};
 use crate::metrics::EvictionMetrics;
 use alloy_rlp::Bytes;
 use discv5::kbucket::{Entry, KBucketsTable, Key};
 use discv5::{ConfigBuilder, Discv5, Event, ListenConfig};
-use p2p_wire::enr::{encode_cgc, ForkFields, ATTNETS_KEY, CGC_KEY, ETH2_KEY, NFD_KEY};
+use p2p_wire::enr::{ForkFields, ETH2_KEY, NFD_KEY};
 use p2p_wire::rpc::messages::ForkDigest;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -521,6 +519,8 @@ impl TableGuard {
 /// A running discv5 node whose lookups return only peers on its fork digest.
 pub struct Discovery {
     discv5: Arc<Discv5>,
+    /// Signs the local record, as the copy in `discv5` does.
+    key: CombinedKey,
     guard: TableGuard,
     sweep_interval: Duration,
     /// The routing-table sweep, from the moment discv5 runs; aborted when this is dropped.
@@ -541,9 +541,14 @@ impl Discovery {
         let discv5_config = ConfigBuilder::new(listen)
             .table_filter(table_filter(config.mode))
             .build();
+        let own_key = match &key {
+            CombinedKey::Secp256k1(key) => CombinedKey::Secp256k1(key.clone()),
+            CombinedKey::Ed25519(key) => CombinedKey::Ed25519(key.clone()),
+        };
         let discv5 = Discv5::new(enr, key, discv5_config).map_err(ServiceError::Setup)?;
         Ok(Self {
             discv5: Arc::new(discv5),
+            key: own_key,
             guard: TableGuard::new(config.mode, fork_digest),
             sweep_interval: config.sweep_interval,
             sweep: None,
@@ -623,31 +628,23 @@ impl Discovery {
         self.discv5.local_enr()
     }
 
-    /// Sets the local record's `cgc` (see [`crate::enr::set_cgc`]): one `seq` bump per change,
-    /// none when the value is already there. Returns whether the record changed. The check and
-    /// the insert are two steps; cl-chain, which owns the count, is the only caller.
-    pub fn set_cgc(&self, custody_group_count: u64) -> Result<bool, ServiceError> {
-        let value = Bytes::from(encode_cgc(custody_group_count));
-        if value_eq(&self.discv5.local_enr(), CGC_KEY, &value) {
-            return Ok(false);
-        }
-        self.discv5
-            .enr_insert(CGC_KEY, &value)
-            .map_err(|e| ServiceError::UpdateEnr(e.to_string()))?;
-        Ok(true)
-    }
-
-    /// Sets the local record's `attnets` (see [`crate::enr::set_attnets`]): one `seq` bump per
-    /// change, none when peers read the subnets from the record already. Returns whether the
-    /// record changed. `UpdateEnr` is the only caller.
-    pub fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
-        let Some(value) = attnets_change(&self.discv5.local_enr(), attnets) else {
-            return Ok(false);
-        };
-        self.discv5
-            .enr_insert(ATTNETS_KEY, &Bytes::from(value.to_vec()))
-            .map_err(|e| ServiceError::UpdateEnr(e.to_string()))?;
-        Ok(true)
+    /// Sets the local record's `attnets` and, if it is given, its `cgc` (see
+    /// [`crate::enr::set_attnets_and_cgc`]): one `seq` bump for the change, none if peers read the same from
+    /// the record already. Returns whether the record changed. An error changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::UpdateEnr`].
+    pub fn set_attnets_and_cgc(
+        &self,
+        attnets: u64,
+        custody_group_count: Option<u64>,
+    ) -> Result<bool, ServiceError> {
+        // The record that the service of discv5 reads, changed under its lock.
+        let record = self.discv5.external_enr();
+        let mut record = record.write();
+        crate::enr::set_attnets_and_cgc(&mut record, &self.key, attnets, custody_group_count)
+            .map_err(|e| ServiceError::UpdateEnr(e.to_string()))
     }
 
     /// Sets the local record's `eth2` and `nfd` to `fork` (the fork fields of the wall-clock
@@ -1864,42 +1861,32 @@ mod tests {
         assert!(!found.contains(&peer_id), "{found:?}");
     }
 
-    /// The running node's record takes a new `cgc` with one seq bump, and only on a change.
+    /// The running record takes new `attnets` and a new `cgc` with one seq bump, and only on a change; no
+    /// subnet is no change for a record without the key, but takes the subnets out of one that has them.
+    /// discv5 gives the same record to peers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn set_cgc_updates_the_running_record_once() {
+    async fn set_attnets_and_cgc_updates_the_running_record_once() {
         let (node, _events) = node(&sepolia_fields(274_175)).await;
         let seq = node.local_enr().seq();
-        assert_eq!(node.set_cgc(4), Ok(false));
-        assert_eq!(node.local_enr().seq(), seq);
-        assert_eq!(node.set_cgc(8), Ok(true));
-        let enr = node.local_enr();
-        assert_eq!(enr.seq(), seq + 1);
-        assert!(enr.verify());
-        assert_eq!(crate::enr::EnrFields::read(&enr).unwrap().cgc, Some(8));
-        assert_eq!(node.set_cgc(8), Ok(false));
-        assert_eq!(node.local_enr().seq(), seq + 1);
-    }
-
-    /// The running record takes new `attnets` with one seq bump, and only on a change; no subnet
-    /// is no change for a record without the key, but takes the subnets out of one that has them.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn set_attnets_updates_the_running_record_once() {
-        let (node, _events) = node(&sepolia_fields(274_175)).await;
-        let seq = node.local_enr().seq();
-        for (attnets, changed, bumps) in [
-            (0, false, 0),
-            (0b11 << 62, true, 1),
-            (0b11 << 62, false, 1),
-            (1 << 63 | 1, true, 2),
-            (0, true, 3),
-            (0, false, 3),
+        for (attnets, cgc, changed, held, bumps) in [
+            (0, Some(4), false, 4, 0),
+            (0b11 << 62, Some(8), true, 8, 1),
+            (0b11 << 62, Some(8), false, 8, 1),
+            (1 << 63 | 1, None, true, 8, 2),
+            (1 << 63 | 1, Some(128), true, 128, 3),
+            (0, None, true, 128, 4),
+            (0, None, false, 128, 4),
         ] {
-            assert_eq!(node.set_attnets(attnets), Ok(changed), "{attnets:#x}");
-            let enr = node.local_enr();
+            assert_eq!(
+                node.set_attnets_and_cgc(attnets, cgc),
+                Ok(changed),
+                "{attnets:#x}"
+            );
+            let enr = node.discv5.local_enr();
             assert_eq!(enr.seq(), seq + bumps);
             assert!(enr.verify());
             let read = crate::enr::EnrFields::read(&enr).unwrap();
-            assert_eq!(read.attnets, attnets);
+            assert_eq!((read.attnets, read.cgc), (attnets, Some(held)));
         }
     }
 

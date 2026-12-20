@@ -10,8 +10,9 @@
 //! - **`cgc_set_slot`.** The slot the count was last raised at, the value Status
 //!   `earliest_available_slot` reflects (`fulu/validator.md`).
 //! - **MetaData and ENR.** A change of the advertised count bumps the MetaData `seq_number`
-//!   once ([`Custody::metadata`]) and sets the ENR `cgc` once through [`EnrCgc`] (cl-discv5
-//!   re-signs the record, one `seq` bump).
+//!   once ([`Custody::metadata`]) and sets the ENR `cgc` once through [`EnrCgc`]. In node mode
+//!   cl-p2p does that: it reads the count from the subscriptions and gives it to cl-discv5
+//!   (`UpdateEnr`), which signs the record again with one `seq` bump.
 //! - **The attestation backbone.** The record also has the attestation subnets that peers are
 //!   told (`attnets`). [`Custody::set_attnets`] stores new ones together with the next
 //!   `seq_number`, so the pair survives a restart. [`Custody::rotate_attnets`] takes them from the
@@ -102,8 +103,7 @@ pub trait EnrCgc {
     fn set_cgc(&mut self, cgc: u64) -> Result<(), EnrError>;
 }
 
-/// cl-chain publishes no ENR: the custody group count reaches cl-discv5 another
-/// way.
+/// cl-chain publishes no ENR: cl-p2p gives the custody group count to cl-discv5.
 pub struct NoEnr;
 
 impl EnrCgc for NoEnr {
@@ -168,19 +168,7 @@ pub struct Custody<S, E> {
 }
 
 impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
-    /// Loads the stored record, or on a first start creates one at `CUSTODY_REQUIREMENT` set
-    /// at `slot`, and sets the ENR `cgc` to the advertised count.
-    ///
-    /// A stored count below `CUSTODY_REQUIREMENT` is raised to it (at `slot`). An advertised
-    /// count that differs from the stored one (the [`Advertise`] switch moved across a
-    /// restart) bumps the MetaData `seq_number` once. `node_id` is the discv5 node id as the
-    /// spec's `uint256` (`U256::from_be_bytes(node_id.raw())`). The custody column indices of
-    /// `node_id` at the count in effect are stored in the same write, unless the store has both.
-    ///
-    /// # Errors
-    ///
-    /// [`CustodyError::OutOfRange`] for a stored count above `NUMBER_OF_CUSTODY_GROUPS`,
-    /// [`CustodyError::Store`] and [`CustodyError::Enr`].
+    /// [`Self::open_at_least`] with the least count, `CUSTODY_REQUIREMENT`, and with its errors.
     pub fn open(
         store: S,
         enr: E,
@@ -188,14 +176,41 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
         advertise: Advertise,
         slot: Slot,
     ) -> Result<Self, CustodyError> {
+        Self::open_at_least(store, enr, node_id, advertise, slot, 0)
+    }
+
+    /// Loads the stored record, or on a first start creates one with `groups` custody groups set
+    /// at `slot`, and sets the ENR `cgc` to the advertised count.
+    ///
+    /// The least `groups` is `CUSTODY_REQUIREMENT`: a lower one is that count. A stored count below
+    /// `groups` is raised to it (at `slot`). An advertised
+    /// count that differs from the stored one (the [`Advertise`] switch moved across a
+    /// restart) bumps the MetaData `seq_number` once. `node_id` is the discv5 node id as the
+    /// spec's `uint256` (`U256::from_be_bytes(node_id.raw())`). The custody column indices of
+    /// `node_id` at the count in effect are stored in the same write, unless the store has both.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::OutOfRange`] for `groups` or a stored count above `NUMBER_OF_CUSTODY_GROUPS`,
+    /// [`CustodyError::Store`] and [`CustodyError::Enr`].
+    pub fn open_at_least(
+        store: S,
+        enr: E,
+        node_id: U256,
+        advertise: Advertise,
+        slot: Slot,
+        groups: u64,
+    ) -> Result<Self, CustodyError> {
         let stored = store.load()?;
         let current = stored.unwrap_or_default();
-        if current.cgc > NUMBER_OF_CUSTODY_GROUPS {
-            return Err(CustodyError::OutOfRange(current.cgc));
+        let groups = groups.max(CUSTODY_REQUIREMENT);
+        let highest = current.cgc.max(groups);
+        if highest > NUMBER_OF_CUSTODY_GROUPS {
+            return Err(CustodyError::OutOfRange(highest));
         }
         let mut record = current;
-        if record.cgc < CUSTODY_REQUIREMENT {
-            record.cgc = CUSTODY_REQUIREMENT;
+        if record.cgc < groups {
+            record.cgc = groups;
             record.cgc_set_slot = slot;
         }
         record.advertised_cgc = advertise.of(record.cgc);
@@ -231,37 +246,18 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
     /// changed; [`CustodyError::Store`] with nothing changed; [`CustodyError::Enr`]
     /// with the new count stored and in effect.
     pub fn set_cgc(&mut self, cgc: u64, slot: Slot) -> Result<bool, CustodyError> {
-        if cgc > NUMBER_OF_CUSTODY_GROUPS {
-            return Err(CustodyError::OutOfRange(cgc));
-        }
-        let record = self.record();
-        let stored = record.cgc;
-        if cgc < stored {
+        let before = self.record();
+        if cgc < before.cgc {
             return Err(CustodyError::Decrease {
-                stored,
+                stored: before.cgc,
                 requested: cgc,
             });
         }
-        if cgc == stored {
-            return Ok(false);
-        }
-        let advertised_cgc = self.advertise.of(cgc);
-        let advertised_changed = advertised_cgc != record.advertised_cgc;
-        let next = CustodyRecord {
-            cgc,
-            cgc_set_slot: slot,
-            metadata_seq: record.metadata_seq + u64::from(advertised_changed),
-            advertised_cgc,
-            ..record
-        };
-        let indices = das::custody_columns(self.node_id, cgc)
-            .expect("cgc is at most NUMBER_OF_CUSTODY_GROUPS");
-        self.store.save_with_columns(&next, &indices)?;
-        *self.lock() = next;
-        if advertised_changed {
+        let raised = self.raise(cgc, slot)?;
+        if self.advertised_cgc() != before.advertised_cgc {
             self.publish_enr()?;
         }
-        Ok(true)
+        Ok(raised)
     }
 
     /// Sets the ENR `cgc` to the advertised count again, after a [`CustodyError::Enr`].
@@ -276,6 +272,36 @@ impl<S: CustodyStore, E: EnrCgc> Custody<S, E> {
 }
 
 impl<S: CustodyStore, E> Custody<S, E> {
+    /// [`Self::set_cgc`] for a count that is a minimum: one that is not above the current count
+    /// changes nothing. It does not tell [`EnrCgc`].
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::OutOfRange`] and [`CustodyError::Store`], as [`Self::set_cgc`].
+    pub fn raise(&self, cgc: u64, slot: Slot) -> Result<bool, CustodyError> {
+        if cgc > NUMBER_OF_CUSTODY_GROUPS {
+            return Err(CustodyError::OutOfRange(cgc));
+        }
+        let mut record = self.lock();
+        if cgc <= record.cgc {
+            return Ok(false);
+        }
+        let advertised_cgc = self.advertise.of(cgc);
+        let advertised_changed = advertised_cgc != record.advertised_cgc;
+        let next = CustodyRecord {
+            cgc,
+            cgc_set_slot: slot,
+            metadata_seq: record.metadata_seq + u64::from(advertised_changed),
+            advertised_cgc,
+            ..*record
+        };
+        let indices = das::custody_columns(self.node_id, cgc)
+            .expect("cgc is at most NUMBER_OF_CUSTODY_GROUPS");
+        self.store.save_with_columns(&next, &indices)?;
+        *record = next;
+        Ok(true)
+    }
+
     /// Tells peers the attestation subnets `attnets` (bit `i` is subnet `i`) from now on. Returns
     /// the record that is in effect: new subnets come with the next MetaData `seq_number`, and
     /// the same ones again change nothing. The new record is stored before it takes effect.

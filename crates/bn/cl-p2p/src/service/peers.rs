@@ -13,10 +13,6 @@
 //!   layer. When it ends or fails, it is opened again after a backoff (1 s, doubled to 30 s,
 //!   and 1 s again after a stream that gave candidates), until the stop. A server of another
 //!   user on the socket is logged at ERROR at each try, and nothing is read from it.
-//! - **cl-discv5's record** ([`check_record_cgc`]): before each stream, `GetLocalEnr`. Its
-//!   `cgc` must be the custody group count of our MetaData (cl-chain's custody), as peers read
-//!   both. Another count, or none, stops the process with a refused config (exit 2): the two
-//!   configs disagree, and a restart does not fix that.
 //! - **The dialer** ([`Dialer`]): it keeps up to `target_peers` of our own dials connected or
 //!   dialling. Inbound peers do not count: they have their own slots in the connection caps,
 //!   and a peer that connects to us must not stop the dials of the peers we chose. A peer
@@ -40,12 +36,11 @@
 //!   peers of other AS get the dials. The candidates of one AS hold at most
 //!   [`MAX_CANDIDATES_PER_ASN`] places, so they push out only each other.
 
-use crate::enr_text::{self, custody_group_count, EnrError};
+use crate::enr_text;
 use crate::m2a_session::PinnedPeer;
 use crate::peers::ip_asn::AsnBucket;
 use crate::rpc::answer_bucket::{AnswerBucket, AnswerPrefixes};
 use crate::service::backoff::Backoff;
-use crate::service::ServeError;
 use ethswarm_proto::discv5 as pb;
 use ipc::frame::Inbound;
 use ipc::Link;
@@ -379,8 +374,7 @@ impl Dialer {
     }
 }
 
-/// Where cl-discv5 is, who it must be, what its record must say, and which addresses of its
-/// candidates may be dialled.
+/// Where cl-discv5 is, who it must be, and which addresses of its candidates may be dialled.
 #[derive(Debug, Clone)]
 pub struct Discv5Peer {
     /// Its socket.
@@ -389,90 +383,27 @@ pub struct Discv5Peer {
     pub uid: u32,
     /// The IP rule of the candidates' addresses.
     pub mode: NetworkMode,
-    /// The custody group count of our MetaData: its record's `cgc` must be the same.
-    pub groups: u64,
-}
-
-/// Why cl-discv5's record does not fit our custody.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum RecordCgc {
-    /// The record advertises another custody group count than our MetaData.
-    #[error(
-        "cl-discv5's record advertises cgc {record}, but cl-chain custodies {ours} groups: set \
-         cgc = {ours} in cl-discv5's [discv5] table"
-    )]
-    Differs {
-        /// The record's count.
-        record: u64,
-        /// Ours.
-        ours: u64,
-    },
-    /// The record advertises none.
-    #[error(
-        "cl-discv5's record has no cgc, but cl-chain custodies {ours} groups: set cgc = {ours} \
-         in cl-discv5's [discv5] table"
-    )]
-    Missing {
-        /// Ours.
-        ours: u64,
-    },
-    /// The record does not decode.
-    #[error("cl-discv5's record: {0}")]
-    Unreadable(EnrError),
-}
-
-/// Fails unless the textual record `text` advertises `ours` custody groups.
-///
-/// # Errors
-///
-/// [`RecordCgc`].
-pub fn check_record_cgc(text: &str, ours: u64) -> Result<(), RecordCgc> {
-    match custody_group_count(text) {
-        Ok(record) if record == ours => Ok(()),
-        Ok(record) => Err(RecordCgc::Differs { record, ours }),
-        Err(EnrError::NoCgc) => Err(RecordCgc::Missing { ours }),
-        Err(e) => Err(RecordCgc::Unreadable(e)),
-    }
 }
 
 /// Reads cl-discv5's `WatchPeers` stream into `candidates` until `stop` turns true or its
 /// sender goes, opening it again after each end or failure (see the module docs). A candidate
 /// that the dialer does not take in time is dropped: the next lookup finds it again.
-///
-/// # Errors
-///
-/// cl-discv5's record does not advertise our custody group count ([`check_record_cgc`]):
-/// nothing more is read, and the process must stop. At the first record that is
-/// [`ServeError::Config`] (exit 2, a refused start); after a record passed it is
-/// [`ServeError::Software`] (exit 70, logged at ERROR), so that systemd starts the unit again and
-/// a bad peer service cannot stop cl-p2p for good.
 pub async fn watch_peers(
     discv5: Discv5Peer,
     link: Link,
     candidates: mpsc::Sender<Candidate>,
     mut stop: watch::Receiver<bool>,
-) -> Result<(), ServeError> {
+) {
     let mut backoff = Backoff::default();
-    let mut passed = false;
     loop {
         if *stop.borrow_and_update() {
-            return Ok(());
+            return;
         }
-        let started = passed;
-        let read = read_stream(&discv5, &link, &candidates, &mut passed);
+        let read = read_stream(&discv5, &link, &candidates);
         let ended = tokio::select! {
             ended = read => ended,
-            _ = stop.changed() => return Ok(()),
+            _ = stop.changed() => return,
         };
-        if let Err(Unread::Cgc(e)) = ended {
-            if !started {
-                return Err(ServeError::Config(e.to_string()));
-            }
-            tracing::error!(error = %e, "cl-discv5's record changed its custody group count");
-            return Err(ServeError::Software(format!(
-                "cl-discv5's record changed after the start: {e}"
-            )));
-        }
         let refused = matches!(&ended, Err(Unread::Refused(_)));
         let delivered = match ended {
             Ok(got) => {
@@ -492,7 +423,7 @@ pub async fn watch_peers(
         }
         tokio::select! {
             () = tokio::time::sleep(backoff.after(delivered)) => {}
-            _ = stop.changed() => return Ok(()),
+            _ = stop.changed() => return,
         }
     }
 }
@@ -503,9 +434,6 @@ enum Unread {
     /// The server on the socket is not cl-discv5's user.
     #[error("{0}")]
     Refused(String),
-    /// cl-discv5's record does not advertise our custody group count.
-    #[error("{0}")]
-    Cgc(RecordCgc),
     /// Anything else: not there yet, gone, or a contract error.
     #[error("{0}")]
     Other(String),
@@ -517,13 +445,11 @@ impl From<String> for Unread {
     }
 }
 
-/// One `WatchPeers` stream: how many candidates it gave before it ended. `passed` turns true
-/// once cl-discv5's record passed the custody check.
+/// One `WatchPeers` stream: how many candidates it gave before it ended.
 async fn read_stream(
     discv5: &Discv5Peer,
     link: &Link,
     candidates: &mpsc::Sender<Candidate>,
-    passed: &mut bool,
 ) -> Result<usize, Unread> {
     let channel = ipc::uds::connect_path(&discv5.socket, discv5.uid)
         .await
@@ -536,19 +462,6 @@ async fn read_stream(
             }
         })?;
     let mut client = DiscoveryServiceClient::new(channel);
-    let record = client
-        .get_local_enr(pb::GetLocalEnrRequest {})
-        .await
-        .map_err(|e| format!("GetLocalEnr: {}", e.message()))?
-        .into_inner()
-        .enr
-        .map(|enr| enr.text)
-        .unwrap_or_default();
-    match check_record_cgc(&record, discv5.groups) {
-        Ok(()) => *passed = true,
-        Err(e @ RecordCgc::Unreadable(_)) => return Err(Unread::Other(e.to_string())),
-        Err(e) => return Err(Unread::Cgc(e)),
-    }
     let stream = client
         .watch_peers(pb::WatchPeersRequest {
             hello: Some(link.local()),
@@ -725,33 +638,6 @@ mod tests {
         // Only private addresses, on a public network: nothing to dial.
         let private = wire(&p, &["/ip4/10.0.0.2/tcp/9000", "/ip4/127.0.0.1/tcp/9000"]);
         assert!(Candidate::from_wire(&private, NetworkMode::Public).is_none());
-    }
-
-    /// cl-discv5's record must advertise the custody group count of our MetaData: another
-    /// count, or none, is a config to fix ([`RecordCgc::Differs`], [`RecordCgc::Missing`]); a
-    /// record that does not decode is a fault of the stream, tried again.
-    #[test]
-    fn the_record_must_carry_our_custody_group_count() {
-        use crate::testkit::record_text;
-        let eth2 = [0u8; 16];
-        let with = |cgc: &[u8]| record_text(&[(b"cgc", cgc), (b"eth2", &eth2)]);
-        assert_eq!(check_record_cgc(&with(&[4]), 4), Ok(()));
-        assert_eq!(check_record_cgc(&with(&[128]), 128), Ok(()));
-        assert_eq!(
-            check_record_cgc(&with(&[8]), 4),
-            Err(RecordCgc::Differs { record: 8, ours: 4 })
-        );
-        let err = check_record_cgc(&record_text(&[(b"eth2", &eth2)]), 4).unwrap_err();
-        assert_eq!(err, RecordCgc::Missing { ours: 4 });
-        assert!(err.to_string().contains("cgc = 4"), "{err}");
-        assert!(matches!(
-            check_record_cgc(&with(&[0, 4]), 4),
-            Err(RecordCgc::Unreadable(_))
-        ));
-        assert!(matches!(
-            check_record_cgc("", 4),
-            Err(RecordCgc::Unreadable(_))
-        ));
     }
 
     fn candidate(n: u8) -> Candidate {

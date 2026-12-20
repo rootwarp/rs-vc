@@ -1,20 +1,17 @@
-//! A node record (EIP-778) in its textual form, read for one field at a time: the `eth2` field
-//! ([`eth2_fork_id`]) that m2a-session compares with the reference node's, and the `cgc` field
-//! ([`custody_group_count`]) that cl-p2p compares with its custody group count in cl-discv5's
-//! own record (`GetLocalEnr`).
+//! A node record (EIP-778) in its textual form, read for one field at a time ([`field`]), as the
+//! `eth2` field ([`eth2_fork_id`]) that m2a-session compares with the reference node's.
 //!
 //! The textual form is `enr:` and the URL-safe base64 of the record's RLP, without padding. The
 //! record is `[signature, seq, k1, v1, k2, v2, ...]` with keys sorted and unique, at most 300
 //! bytes. The `eth2` value is the SSZ `ENRForkID` (`phase0/p2p-interface.md`): `fork_digest`
 //! (4 bytes), `next_fork_version` (4) and `next_fork_epoch` (`uint64`, little-endian), 16
-//! bytes in all. The `cgc` value is a big-endian integer with no leading zero byte
-//! (`fulu/p2p-interface.md`, [`p2p_wire::enr::decode_cgc`]).
+//! bytes in all.
 //!
 //! The signature is not verified: each record comes from a source that its reader trusts (the
 //! reference node's own API, or cl-discv5 behind its socket's peer check), and only one field is
 //! compared.
 
-use p2p_wire::enr::{decode_cgc, EnrFieldError, CGC_KEY, ETH2_KEY};
+use p2p_wire::enr::ETH2_KEY;
 
 /// The largest record EIP-778 allows.
 pub const MAX_RECORD_LEN: usize = 300;
@@ -59,12 +56,6 @@ pub enum EnrError {
     /// The `eth2` value is not 16 bytes.
     #[error("eth2 field of {0} bytes, want 16")]
     Eth2Len(usize),
-    /// No `cgc` key.
-    #[error("no cgc field")]
-    NoCgc,
-    /// The `cgc` value is not a canonical `uint64`.
-    #[error("cgc field: {0}")]
-    Cgc(EnrFieldError),
 }
 
 /// One RLP item: a byte string or a list's payload.
@@ -200,16 +191,6 @@ pub fn eth2_fork_id(text: &str) -> Result<EnrForkId, EnrError> {
     })
 }
 
-/// The `cgc` field of the textual record `text`: the custody group count it advertises.
-///
-/// # Errors
-///
-/// The record is malformed ([`field`]), or its `cgc` field is missing or not canonical.
-pub fn custody_group_count(text: &str) -> Result<u64, EnrError> {
-    let v = field(text, CGC_KEY.as_bytes())?.ok_or(EnrError::NoCgc)?;
-    decode_cgc(&v).map_err(EnrError::Cgc)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,33 +320,17 @@ mod tests {
     }
 
     #[test]
-    fn reads_cgc_of_a_record() {
+    fn reads_one_field_of_a_record() {
         let eth2 = rlp_bytes(&[0u8; 16]);
         for cgc in [4u64, 8, 128, 0x1234] {
             let text = record(&[
                 (b"cgc", rlp_bytes(&p2p_wire::enr::encode_cgc(cgc))),
                 (b"eth2", eth2.clone()),
             ]);
-            assert_eq!(custody_group_count(&text), Ok(cgc));
+            let want = p2p_wire::enr::encode_cgc(cgc);
+            assert_eq!(field(&text, b"cgc"), Ok(Some(want)));
             assert!(eth2_fork_id(&text).is_ok());
         }
-        // The pinned records carry no cgc.
-        assert_eq!(custody_group_count(ENR_GLOAS), Err(EnrError::NoCgc));
-        let zero = record(&[(b"cgc", rlp_bytes(&[0, 4]))]);
-        assert_eq!(
-            custody_group_count(&zero),
-            Err(EnrError::Cgc(EnrFieldError::CgcLeadingZero))
-        );
-        let long = record(&[(b"cgc", rlp_bytes(&[1; 9]))]);
-        assert_eq!(
-            custody_group_count(&long),
-            Err(EnrError::Cgc(EnrFieldError::CgcTooLong(9)))
-        );
-        assert_eq!(
-            custody_group_count("enr:***"),
-            Err(EnrError::Text),
-            "the whole record is checked"
-        );
         assert_eq!(field(ENR_GLOAS, b"nope"), Ok(None));
     }
 }

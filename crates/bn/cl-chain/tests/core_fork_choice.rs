@@ -316,6 +316,38 @@ async fn no_forkchoice_update_is_sent_while_the_head_safe_and_finalized_hashes_s
     assert_eq!(core.forkchoice_sent(), sent);
 }
 
+/// New custody columns go to the EL with the next head, also when the hashes stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forkchoice_update_has_the_custody_of_now() {
+    let el = El::start().await;
+    let f = fixture();
+    let (p, _) = payload_block(&f, 0x31, 1);
+    let (lower, _) = (2..=40)
+        .map(|graffiti| payload_block(&f, 0x33, graffiti))
+        .find(|(sibling, _)| root(sibling) < root(&p))
+        .expect("a sibling with a lower root");
+    let sink = Sink::default();
+    let (custody, custody_rx) = tokio::sync::watch::channel(CUSTODY);
+    let core = ready(f.core, &el)
+        .with_forkchoice_sink(sink.clone(), [0; CUSTODY_COLUMN_BYTES])
+        .with_custody(custody_rx);
+    let verify = FakeVerify::new(Answer::Valid);
+    let core = commit_all(core, &[&p], &verify).await;
+    let first = sink.sent();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].custody_columns, CUSTODY);
+
+    let raised = [0xff; CUSTODY_COLUMN_BYTES];
+    custody.send_replace(raised);
+    let core = commit_all(core, &[&lower], &verify).await;
+    assert_eq!(core.head(), head_of(&p, PayloadStatus::Empty));
+    let want = ForkchoiceArgs {
+        custody_columns: raised,
+        ..first[0]
+    };
+    assert_eq!(sink.sent()[1..], [want]);
+}
+
 /// When `get_head` fails, the head stays and no forkchoiceUpdated is sent: the old head with the
 /// safe and finalized hashes that the store has now is no fork choice of the store. Here test
 /// seams take the state of the justified checkpoint out of the store, which `get_head` reads,

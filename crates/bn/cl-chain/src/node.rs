@@ -305,10 +305,11 @@ pub async fn serve<E: Preset>(
     let start = {
         let (floor, verifier) = (Arc::clone(&floor), Arc::clone(&verifier));
         let (runtime, verify_timeout) = (runtime.clone(), settings.verify_timeout);
+        let custody_groups = settings.custody_groups;
         move |env: Arc<WriterEnv>, columns: Arc<Columns>| {
             move |core: ChainCore<E>| {
                 columns
-                    .arm::<E>(&env, &schedule)
+                    .arm::<E>(&env, &schedule, custody_groups, core.head().slot)
                     .map_err(std::io::Error::other)?;
                 let head = core.head().block_root;
                 // After a restart the core imports this block no more.
@@ -323,6 +324,7 @@ pub async fn serve<E: Preset>(
                     .with_verify_timeout(verify_timeout)
                     .with_engine(payloads)
                     .with_forkchoice_sink(heads, columns.custody.now().forkchoice_custody_bits())
+                    .with_custody(columns.custody.forkchoice_bits())
                     .with_column_fetch(columns.fetch.clone())
                     .with_lost_envelopes(lost.hook())
                     .with_publisher(publisher)
@@ -454,7 +456,8 @@ pub async fn serve<E: Preset>(
     let dispatch = Dispatch::new(core.clone(), Arc::new(judge), schedule)
         .with_parent_fetch(parents.clone())
         .with_columns(kzg, columns.fetch.clone());
-    let subscriptions = Subscriptions::new(net, columns.custody.now().custody_columns());
+    // The backbone has the custody columns, which can change.
+    let subscriptions = Subscriptions::new(net, Vec::new());
     let backbone = StoreBackbone::<E>::new(Arc::clone(&columns.custody));
     let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone()).with_subscriptions(
         subscriptions.with_backbone(Arc::new(backbone)),

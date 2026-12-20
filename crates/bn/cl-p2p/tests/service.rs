@@ -4,29 +4,27 @@
 //!
 //! cl-chain is its real servers in this test process, as the test user, with no chain (so there is no
 //! Status and nothing is dialled) and an empty column store. `crates/tools/bn-e2e` runs the whole
-//! cl-chain. cl-discv5 is a fake ([`FakeDiscovery`]): `GetLocalEnr`
-//! answers a record with a chosen `cgc`, and `WatchPeers` sends its hello and fails, so cl-p2p
-//! tries again. Without it cl-p2p runs on and keeps trying.
-//! It takes our attestation subnets from `UpdateEnr`.
+//! cl-chain. cl-discv5 is a fake ([`FakeDiscovery`]): `UpdateEnr` takes our attestation subnets and
+//! custody group count and answers with a record, and `WatchPeers` sends its hello and fails, so
+//! cl-p2p tries again. Without it cl-p2p runs on and keeps trying.
 //!
 //! - `cl-p2p` itself: an argument is a usage error (exit 64).
 //! - An `asn_table` with another sha256 than the configured one: exit 2. With the right one the
 //!   swarm has the cap per AS, and on a devnet it has none and no warning.
-//! - `cl-p2p-test` with cl-chain's custody of our key and cl-discv5's record of its group count:
-//!   it starts, reads the record and watches the peers, `/metrics` shows the swarm's names
-//!   without a prefix, and SIGTERM ends it with Goodbye to every peer, exit 0 and no socket
-//!   left. Its log never shows the key.
+//! - `cl-p2p-test` with cl-chain's custody of our key: it starts, gives cl-discv5 the subnets and
+//!   the group count, also after a raise in cl-chain, and watches the peers, `/metrics` shows the
+//!   swarm's names without a prefix, and SIGTERM ends it with Goodbye to every peer, exit 0 and no
+//!   socket left. Its log never shows the key.
 //! - A peer that `ReportPeer` banned is still banned after a `kill -9` and a new start, and the new
 //!   process gives the ban to cl-discv5.
 //! - With a `store_socket`, a peer gets the finalized columns that only cl-store holds.
 //! - With cl-chain's custody of another key (cl-chain's `node_id` is wrong): exit 2.
-//! - With cl-discv5's record of another `cgc` than cl-chain's custody: exit 2.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use cl_chain::core::queue;
 use cl_chain::da::custody::{Advertise, Custody, EnrCgc, EnrError};
-use cl_chain::gossip::subscriptions::{Attnets, Backbone, Subscriptions};
+use cl_chain::gossip::subscriptions::{Backbone, Subscriptions, Told};
 use cl_chain::gossip::{Dispatch, GossipServer};
 use cl_chain::import::service::ImportServer;
 use cl_chain::network::{chain_link, system_ms, ChainNetwork};
@@ -38,8 +36,11 @@ use cl_chain::ChainStub;
 use cl_chain_columns::testing::Seeded;
 use cl_chain_columns::ColumnWriter;
 use cl_p2p::rpc::codec::{Deadlines, RpcCodec, RpcRequest};
+use cl_p2p::service::record::EnrValues;
 use cl_p2p::testkit::FakeDiscovery;
-use consensus_types::das::{compute_subscribed_subnets, custody_columns, CUSTODY_REQUIREMENT};
+use consensus_types::das::{
+    compute_subscribed_subnets, custody_columns, CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS,
+};
 use consensus_types::primitives::U256;
 use consensus_types::Minimal;
 use ethswarm_proto::common::ErrorCode;
@@ -104,13 +105,17 @@ impl EnrCgc for NoEnr {
     }
 }
 
-/// The attestation subnets of the custody record, as node mode of cl-chain names them.
+/// The custody of a cl-chain in this process.
+type ChainCustody = Arc<Custody<Arc<ColumnWriter>, NoEnr>>;
+
+/// What the custody record of a node ID tells peers, as node mode of cl-chain names it.
 #[derive(Debug)]
-struct Subnets(Custody<Arc<ColumnWriter>, NoEnr>);
+struct Subnets(ChainCustody, U256);
 
 impl Backbone for Subnets {
-    fn at(&self, epoch: u64) -> Option<Attnets> {
-        Some(self.0.rotate_attnets::<Minimal>(epoch).into())
+    fn at(&self, epoch: u64) -> Option<Told> {
+        let record = self.0.rotate_attnets::<Minimal>(epoch);
+        Some(Told::new(&record, self.1))
     }
 }
 
@@ -352,6 +357,11 @@ impl Host {
 
     /// cl-chain's servers for `node_id`, on its socket until dropped.
     fn chain(&self, node_id: U256) -> tokio::task::JoinHandle<()> {
+        self.chain_with_custody(node_id).0
+    }
+
+    /// [`Self::chain`], and its custody.
+    fn chain_with_custody(&self, node_id: U256) -> (tokio::task::JoinHandle<()>, ChainCustody) {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
         let net = ChainNetwork::new("cl-chain/test", config, DEVNET_GENESIS).unwrap();
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
@@ -362,13 +372,14 @@ impl Host {
         let store = Arc::new(ColumnWriter::open_seeded(dir).unwrap());
         let advertise = Advertise::default();
         let custody = Custody::open(Arc::clone(&store), NoEnr, node_id, advertise, 0).unwrap();
+        let custody = Arc::new(custody);
         let clock = WallClock::new(net.params()).unwrap();
         let columns = ColumnServer::new(store, node_id, Arc::new(clock), ServeBudget::default());
         let columns = Arc::new(columns.following(Arc::default()));
         let req_resp = ReqRespServer::new(link.clone(), columns).serving_status(Arc::new(NoStatus));
 
-        let subscriptions = Subscriptions::new(&net, custody.custody_columns())
-            .with_backbone(Arc::new(Subnets(custody)));
+        let backbone = Arc::new(Subnets(Arc::clone(&custody), node_id));
+        let subscriptions = Subscriptions::new(&net, Vec::new()).with_backbone(backbone);
         let schedule = *net.config().fork_schedule();
         let dispatch = Dispatch::new(core.clone(), Arc::new(NoVerify), schedule);
         let gossip = GossipServer::new(link.clone(), dispatch, stopped.clone())
@@ -379,36 +390,31 @@ impl Host {
             .services_of_node(imports, gossip)
             .into_routes();
         let listener = tokio::net::UnixListener::bind(&self.chain_socket).unwrap();
-        tokio::spawn(async move {
+        let serving = tokio::spawn(async move {
             let _stop = stop;
             tokio::select! {
                 _ = ipc::stub::serve_uds(listener, routes, std::future::pending()) => {}
                 _ = items.ignore_until(std::future::pending(), "no chain yet") => {}
             }
-        })
+        });
+        (serving, custody)
     }
 }
 
 impl Host {
     /// A fake cl-discv5 whose record advertises `cgc`, served on its socket until dropped.
     fn discv5(&self, cgc: u64) -> tokio::task::JoinHandle<()> {
-        self.discv5_records(&[cgc]).1
+        self.fake_discv5(cgc).1
     }
 
-    /// A fake cl-discv5 whose record advertises `cgcs[n]` at its n-th `GetLocalEnr` (the last
-    /// one past them), served on its socket until dropped.
-    fn discv5_records(&self, cgcs: &[u64]) -> (FakeDiscovery, tokio::task::JoinHandle<()>) {
+    /// [`Self::discv5`], and the fake.
+    fn fake_discv5(&self, cgc: u64) -> (FakeDiscovery, tokio::task::JoinHandle<()>) {
         let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
         let net = ChainNetwork::new("cl-discv5/test", config, DEVNET_GENESIS).unwrap();
-        let records = cgcs
-            .iter()
-            .map(|&cgc| {
-                let cgc = p2p_wire::enr::encode_cgc(cgc);
-                cl_p2p::testkit::record_text(&[(b"cgc", &cgc), (b"eth2", &[0; 16])])
-            })
-            .collect();
+        let cgc = p2p_wire::enr::encode_cgc(cgc);
+        let record = cl_p2p::testkit::record_text(&[(b"cgc", &cgc), (b"eth2", &[0; 16])]);
         let link = chain_link::<Minimal>(&net, system_ms()).unwrap();
-        let fake = FakeDiscovery::new(link, records);
+        let fake = FakeDiscovery::new(link, vec![record]);
         let serving = fake.serve(&self.discv5_socket);
         (fake, serving)
     }
@@ -449,8 +455,9 @@ async fn scrape(addr: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     let host = Host::for_api();
-    let chain = host.chain(our_node_id());
-    let (fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
+    let (chain, custody) = host.chain_with_custody(our_node_id());
+    // The record of a cl-discv5 that started before us can have another count.
+    let (fake, discv5) = host.fake_discv5(CUSTODY_REQUIREMENT * 2);
     let mut child = host.start();
     let by = Instant::now() + WAIT;
     let addr = loop {
@@ -465,19 +472,20 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
         "{}",
         child.log()
     );
-    // cl-discv5's record has our group count: the peers are watched.
     while !child.log().contains("watching cl-discv5's peers") {
         assert!(Instant::now() < by, "never watched:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // The attestation subnets of our key now, from cl-chain through our process to cl-discv5.
+    // The attestation subnets of our key now and the custody group count, from cl-chain through our
+    // process to cl-discv5.
     let config = ChainConfig::from_devnet_yaml(network_yaml().as_bytes()).unwrap();
     let net = ChainNetwork::new("cl-p2p/test", config, DEVNET_GENESIS).unwrap();
     let epoch = net.epoch_at(system_ms()).unwrap();
     let bits = compute_subscribed_subnets::<Minimal>(our_node_id(), epoch)
         .iter()
         .fold(0u64, |bits, subnet| bits | 1 << subnet);
-    fake.wait_for_attnets(bits).await;
+    let values = |cgc| EnrValues { attnets: bits, cgc };
+    fake.wait_for_values(values(CUSTODY_REQUIREMENT)).await;
     assert!(
         std::fs::symlink_metadata(&host.p2p_socket).is_ok(),
         "our socket"
@@ -492,7 +500,7 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(!shows_secret(&identity.encode_to_vec()), "{identity:?}");
-    let cgc = p2p_wire::enr::encode_cgc(CUSTODY_REQUIREMENT);
+    let cgc = p2p_wire::enr::encode_cgc(CUSTODY_REQUIREMENT * 2);
     let record = cl_p2p::testkit::record_text(&[(b"cgc", &cgc), (b"eth2", &[0; 16])]);
     assert_eq!(identity.enr, record);
     assert!(child.log().contains(&identity.peer_id), "our peer ID");
@@ -500,6 +508,13 @@ async fn the_service_runs_and_stops_cleanly_on_sigterm() {
     assert_eq!(metadata.attnets, bits.to_le_bytes());
     assert_eq!(metadata.seq_number, 1);
     assert_eq!(metadata.custody_group_count, CUSTODY_REQUIREMENT);
+    // A raise in the running cl-chain reaches the MetaData and the record, with one new number.
+    assert!(custody.raise(NUMBER_OF_CUSTODY_GROUPS, 0).unwrap());
+    fake.wait_for_values(values(NUMBER_OF_CUSTODY_GROUPS)).await;
+    let raised = client.get_node_identity(GetNodeIdentityRequest {}).await;
+    let raised = raised.unwrap().into_inner().metadata.unwrap();
+    assert_eq!(raised.custody_group_count, NUMBER_OF_CUSTODY_GROUPS);
+    assert_eq!((raised.seq_number, &raised.attnets), (2, &metadata.attnets));
     let [listening] = &identity.p2p_addresses[..] else {
         panic!("{:?}", identity.p2p_addresses);
     };
@@ -678,9 +693,6 @@ async fn finalized_columns_come_from_cl_store() {
     discv5.abort();
 }
 
-/// cl-discv5's record advertises another custody group count than cl-chain's custody, which
-/// our MetaData carries: peers would read two counts. cl-p2p stops with exit 2, naming the key
-/// to set, and says Goodbye first.
 /// A gossipsub peer on `topic`, connected to `addr` and driven until dropped.
 fn gossip_peer(addr: &str, topic: &str) -> tokio::task::JoinHandle<()> {
     let config = gossipsub::ConfigBuilder::default()
@@ -892,7 +904,7 @@ async fn report(host: &Host, peer: PeerId, delta: i32, by: Instant) -> bool {
 async fn a_banned_peer_is_still_banned_after_a_kill_9() {
     let host = Host::new();
     let chain = host.chain(our_node_id());
-    let (first_fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
+    let (first_fake, discv5) = host.fake_discv5(CUSTODY_REQUIREMENT);
     let mut child = host.start();
     let (addr, addr_rx) = watch::channel(Some(listen_addr(&child).await));
     let (banned, closed) = stubborn_peer(addr_rx.clone());
@@ -906,7 +918,7 @@ async fn a_banned_peer_is_still_banned_after_a_kill_9() {
     let _ = discv5.await;
     std::fs::remove_file(&host.discv5_socket).unwrap();
 
-    let (fake, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT]);
+    let (fake, discv5) = host.fake_discv5(CUSTODY_REQUIREMENT);
     let child = host.start();
     let restarted = listen_addr(&child).await;
     let before = closed.load(SeqCst);
@@ -922,26 +934,6 @@ async fn a_banned_peer_is_still_banned_after_a_kill_9() {
         assert!(!connected, "the banned peer is connected:\n{}", child.log());
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    chain.abort();
-    discv5.abort();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_record_of_another_cgc_is_refused() {
-    let host = Host::new();
-    let chain = host.chain(our_node_id());
-    let discv5 = host.discv5(CUSTODY_REQUIREMENT * 2);
-    let mut child = host.start();
-    let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
-        .await
-        .unwrap();
-    assert_eq!(code, Some(2), "{log}");
-    assert!(
-        log.contains(&format!("set cgc = {CUSTODY_REQUIREMENT}")),
-        "{log}"
-    );
-    assert!(log.contains("Goodbye sent to every peer"), "{log}");
-    assert!(!log.contains("watching cl-discv5's peers"), "{log}");
     chain.abort();
     discv5.abort();
 }
@@ -1042,28 +1034,6 @@ async fn the_swarm_has_the_cap_of_the_config() {
         chain.abort();
         discv5.abort();
     }
-}
-
-/// cl-discv5's record changes its custody group count after the start: cl-p2p logs an ERROR
-/// and stops with 70, so systemd starts it again, and its start then refuses with exit 2. A
-/// bad peer service cannot stop cl-p2p for good this way.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_record_whose_cgc_changes_after_the_start_restarts_the_unit() {
-    let host = Host::new();
-    let chain = host.chain(our_node_id());
-    let (_, discv5) = host.discv5_records(&[CUSTODY_REQUIREMENT, CUSTODY_REQUIREMENT * 2]);
-    let mut child = host.start();
-    let (code, log) = tokio::task::spawn_blocking(move || (child.wait(), child.log()))
-        .await
-        .unwrap();
-    assert_eq!(code, Some(70), "{log}");
-    assert!(
-        log.contains("watching cl-discv5's peers"),
-        "the first record passed: {log}"
-    );
-    assert!(log.contains(r#""level":"ERROR""#), "{log}");
-    chain.abort();
-    discv5.abort();
 }
 
 /// cl-chain custodies another key's columns (its `node_id` is wrong): cl-p2p refuses to start

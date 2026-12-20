@@ -353,7 +353,7 @@ pub(super) fn sepolia_owner(
             first,
         ),
         metadata: swarm::fixed_metadata(CUSTODY_REQUIREMENT),
-        attnets: watch::channel(0).0,
+        enr: watch::channel(record::EnrValues { attnets: 0, cgc: 0 }).0,
         node,
         groups: CUSTODY_REQUIREMENT,
         fallbacks: Fallback::new(),
@@ -364,10 +364,10 @@ pub(super) fn sepolia_owner(
     (owner, feed_rx)
 }
 
-/// Every subscriptions body is held to our key, not only the first: a cl-chain that starts to
-/// name another key's columns, or another group count than our MetaData and record carry, stops
-/// the owner with a fault that a restart can fix (exit 70, so systemd starts the unit again and
-/// its start checks the first body with exit 2). A body equal to the first goes on.
+/// Every subscriptions body is held to our key, not only the first: a cl-chain that starts to name
+/// another key's columns, or fewer groups than before, stops the owner with a fault that a restart
+/// can fix (exit 70, so systemd starts the unit again and its start checks the first body with exit
+/// 2). A body equal to the first goes on, and so does one with more groups.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_body_of_another_key_stops_the_owner() {
     let id = node_id(&Keypair::generate_secp256k1()).unwrap();
@@ -375,9 +375,9 @@ async fn a_later_body_of_another_key_stops_the_owner() {
     let other = node_id(&Keypair::generate_secp256k1()).unwrap();
     let theirs = custody_columns(other, CUSTODY_REQUIREMENT).unwrap();
     let more = custody_columns(id, CUSTODY_REQUIREMENT * 2).unwrap();
-    for (later, why) in [
-        (theirs, "set cl-chain's node_id"),
-        (more, "custody group count"),
+    for (second, later, why) in [
+        (ours.clone(), theirs, "set cl-chain's node_id"),
+        (more, ours.clone(), "custody group count from 8 to 4"),
     ] {
         let mut registry = Registry::default();
         let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
@@ -385,7 +385,7 @@ async fn a_later_body_of_another_key_stops_the_owner() {
         let (subs, subs_rx) = mpsc::channel(4);
         let (_candidates, candidates_rx) = mpsc::channel(1);
         let (_stop, stopped) = watch::channel(false);
-        for columns in [ours.clone(), ours.clone(), later.clone()] {
+        for columns in [ours.clone(), second, later.clone()] {
             let body = CustodySubscriptions::from_chain(&body(columns, &[[1; 4]])).unwrap();
             subs.send(body).await.unwrap();
         }
@@ -398,54 +398,57 @@ async fn a_later_body_of_another_key_stops_the_owner() {
         assert_eq!(err.exit_code(), EXIT_SOFTWARE, "{err}");
         assert!(err.to_string().contains(why), "{err}");
         assert!(
-            err.to_string().contains(&format!("{later:?}")) || why == "custody group count",
+            err.to_string().contains(&format!("{later:?}")) || later == ours,
             "names the later columns: {err}"
         );
     }
 }
 
-/// New attestation subnets in a body reach our MetaData with their `seq_number`, and the task that
-/// keeps our ENR gets the same ones. The same body again tells nobody.
+/// New attestation subnets and more custody groups in a body reach our MetaData with their
+/// `seq_number`, and the task that keeps our ENR gets the same values. The same body again tells nobody.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_body_with_new_attnets_changes_the_metadata_and_the_enr() {
+async fn a_body_with_new_values_changes_the_metadata_and_the_enr() {
     use crate::rpc::inbound::MetaDataSource as _;
     let id = node_id(&Keypair::generate_secp256k1()).unwrap();
-    let columns = custody_columns(id, CUSTODY_REQUIREMENT).unwrap();
     let status: Arc<dyn StatusSource> = Arc::new(SharedStatus::new(None));
     let (owner, _feed) = sepolia_owner(status, id, &mut Registry::default());
     let metadata = Arc::clone(&owner.metadata);
-    let mut enr = owner.attnets.subscribe();
+    let mut enr = owner.enr.subscribe();
     let (subs, subs_rx) = mpsc::channel(1);
     let (_candidates, candidates_rx) = mpsc::channel(1);
     let (stop, stopped) = watch::channel(false);
     let driving = tokio::spawn(owner.drive(candidates_rx, subs_rx, stopped));
-    let body = |attnets: [u32; 2], metadata_seq| {
+    let body = |attnets: [u32; 2], groups, metadata_seq| {
         let body = pb::WatchSubscriptionsResponseBody {
             attnets: attnets.to_vec(),
             metadata_seq,
-            ..body(columns.clone(), &[[1; 4]])
+            ..body(custody_columns(id, groups).unwrap(), &[[1; 4]])
         };
         CustodySubscriptions::from_chain(&body).unwrap()
     };
-    for (attnets, seq) in [([5, 6], 7), ([63, 0], 8)] {
-        subs.send(body(attnets, seq)).await.unwrap();
+    for (attnets, groups, seq) in [([5, 6], 4, 7), ([63, 0], 4, 8), ([63, 0], 128, 9)] {
+        subs.send(body(attnets, groups, seq)).await.unwrap();
         let changed = tokio::time::timeout(Duration::from_secs(30), enr.changed());
         changed.await.expect("the ENR task was told").unwrap();
-        assert_eq!(*enr.borrow_and_update(), body(attnets, seq).attnets());
+        let want = record::EnrValues {
+            attnets: body(attnets, groups, seq).attnets(),
+            cgc: groups,
+        };
+        assert_eq!(*enr.borrow_and_update(), want);
         let ours = metadata.metadata();
         assert_eq!(ours.seq_number, seq);
-        assert_eq!(ours.custody_group_count, CUSTODY_REQUIREMENT);
+        assert_eq!(ours.custody_group_count, groups);
         let set = |subnet: &u32| ours.attnets.get(*subnet as usize).unwrap();
         assert!(attnets.iter().all(set) && ours.attnets.num_set_bits() == 2);
     }
-    subs.send(body([63, 0], 8)).await.unwrap();
+    subs.send(body([63, 0], 128, 9)).await.unwrap();
     // The queue has one place: it is free once the owner took the body.
     drop(subs.reserve().await.unwrap());
     stop.send_replace(true);
     driving.await.unwrap().unwrap();
     // A new value would come before the error that the owner is gone.
-    assert!(enr.changed().await.is_err(), "told the same subnets again");
-    assert_eq!(metadata.metadata().seq_number, 8);
+    assert!(enr.changed().await.is_err(), "told the same values again");
+    assert_eq!(metadata.metadata().seq_number, 9);
 }
 
 /// The owner loop dials a candidate once there is a Status, hands the peer's judged Status to

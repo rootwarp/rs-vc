@@ -64,8 +64,8 @@ message FindPeersResponseBody {
   PeerCandidate candidate = 1;
 }
 
-// cl-discv5 takes attnets only. It follows its own config and clock for the rest of its record, so
-// a request with another field set is INVALID_ARGUMENT and changes nothing.
+// cl-discv5 takes attnets and cgc only. It follows its own config and clock for the rest of its
+// record, so a request with another field set is INVALID_ARGUMENT and changes nothing.
 message UpdateEnrRequest {
   // ENRForkID SSZ, 16 bytes ("eth2" field).
   bytes eth2 = 1;
@@ -75,6 +75,8 @@ message UpdateEnrRequest {
   bytes attnets = 2;
   // 1 byte.
   bytes syncnets = 3;
+  // The custody group count of our MetaData, 4 to 128. cl-chain owns it. The ENR seq increases by 1
+  // if the record holds another value. 0 is not given: the record keeps its value.
   uint64 cgc = 4;
   // 4 bytes.
   bytes nfd = 5;

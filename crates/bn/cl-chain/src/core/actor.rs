@@ -1539,7 +1539,7 @@ pub struct ChainCore<E: Preset> {
     /// `None` until [`Self::with_forkchoice_sink`]: no forkchoiceUpdated without it.
     sink: Option<Box<dyn ForkchoiceSink>>,
     /// The custody columns of each forkchoiceUpdated.
-    custody: [u8; CUSTODY_COLUMN_BYTES],
+    custody: watch::Receiver<[u8; CUSTODY_COLUMN_BYTES]>,
     /// The arguments of the last forkchoiceUpdated the core sent.
     sent: Option<ForkchoiceArgs>,
     verify_timeout: Duration,
@@ -1657,7 +1657,7 @@ impl<E: Preset> ChainCore<E> {
             publisher: None,
             store,
             sink: None,
-            custody: [0; CUSTODY_COLUMN_BYTES],
+            custody: watch::channel([0; CUSTODY_COLUMN_BYTES]).1,
             sent: None,
             verify_timeout: DEFAULT_VERIFY_TIMEOUT,
             engine_timeout: DEFAULT_ENGINE_TIMEOUT,
@@ -2054,7 +2054,15 @@ impl<E: Preset> ChainCore<E> {
         custody_columns: [u8; CUSTODY_COLUMN_BYTES],
     ) -> Self {
         self.sink = Some(Box::new(sink));
-        self.custody = custody_columns;
+        self.custody = watch::channel(custody_columns).1;
+        self
+    }
+
+    /// The same core that reads the `custody_columns` of each forkchoiceUpdated from `custody`, in
+    /// place of those of [`Self::with_forkchoice_sink`]. New ones go out with the next head.
+    #[must_use]
+    pub fn with_custody(mut self, custody: watch::Receiver<[u8; CUSTODY_COLUMN_BYTES]>) -> Self {
+        self.custody = custody;
         self
     }
 
@@ -4652,6 +4660,7 @@ impl<E: Preset> ChainCore<E> {
     /// Sends forkchoiceUpdated for the head when its arguments differ from the last ones sent.
     fn send_forkchoice(&mut self) {
         let confirmed = self.safe_root();
+        let custody = *self.custody.borrow();
         let Some(sink) = self.sink.as_deref() else {
             return;
         };
@@ -4660,7 +4669,7 @@ impl<E: Preset> ChainCore<E> {
             head: (self.head.block_root, self.head.payload_status),
             confirmed,
         };
-        match forkchoice_args(&view, self.custody) {
+        match forkchoice_args(&view, custody) {
             Ok(args) if self.sent != Some(args) => {
                 sink.send(args);
                 self.sent = Some(args);

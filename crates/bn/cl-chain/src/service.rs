@@ -27,6 +27,7 @@
 //! data_dir = "/var/lib/ethswarm-chain"          # optional, this default
 //! p2p_socket = "/run/ethswarm/cl-p2p/cl-p2p.sock"   # optional, this default
 //! store_map_gib = 6144                          # optional, this default
+//! custody_groups = 4                            # optional, this default
 //! verify_timeout_ms = 5000                      # optional, this default
 //! verify_wait_ms = 30000                        # optional, this default: cl-verify's start
 //! allow_shared_uid_without_caller_separation = false   # optional, this default
@@ -51,6 +52,11 @@
 //!   ([`DEFAULT_STORE_MAP_GIB`] unless given). It takes address space and no disk. Stop cl-store
 //!   before a start with another value: MDBX cannot change it while a reader has the store open,
 //!   and then cl-chain does not start.
+//! - **`custody_groups`** is the least custody group count of the node, 4 (`CUSTODY_REQUIREMENT`, the
+//!   default) to 128 (a supernode, which has each column). It is the only setting of the count: the
+//!   MetaData, the ENR and the subnets follow it. The stored count never goes down, so a lower value changes
+//!   nothing. After a raise the node serves columns only from the head of that start on, until it has the
+//!   older ones (#1541).
 //! - **`fast_confirmation`** set to `true` updates the fast confirmation rule in each slot, and its
 //!   confirmed block gives the safe block of the execution layer. `false` unless given: the safe block is
 //!   then the justified one. Leave it `false` until the update is measured on the reference host (#1841),
@@ -93,6 +99,7 @@ use crate::verify::link::{
     connect_verify, error_chain, verify_dir_state, VerifyDirError, DEFAULT_VERIFY_TIMEOUT,
     VERIFY_SOCKET_WAIT,
 };
+use consensus_types::das::{CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use consensus_types::primitives::U256;
 use consensus_types::{Mainnet, Minimal};
 use ipc::acl::{AclTables, MethodAcl};
@@ -206,6 +213,7 @@ struct ChainTable {
     verify_uid: u32,
     p2p_socket: Option<PathBuf>,
     store_map_gib: Option<u32>,
+    custody_groups: Option<u64>,
     fast_confirmation: Option<bool>,
     verify_timeout_ms: Option<u64>,
     verify_wait_ms: Option<u64>,
@@ -241,6 +249,8 @@ pub struct ChainSettings {
     pub p2p_socket: PathBuf,
     /// The upper limit of the memory map of the store, in GiB (`store_map_gib`).
     pub store_map_gib: u32,
+    /// The least custody group count (`custody_groups`).
+    pub custody_groups: u64,
     /// Whether the fast confirmation rule gives the safe block (`fast_confirmation`).
     pub fast_confirmation: bool,
     /// The network.
@@ -336,6 +346,10 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         0 => return Err(key("store_map_gib", "want 1 or more")),
         gib => gib,
     };
+    let custody_groups = table.custody_groups.unwrap_or(CUSTODY_REQUIREMENT);
+    if !(CUSTODY_REQUIREMENT..=NUMBER_OF_CUSTODY_GROUPS).contains(&custody_groups) {
+        return Err(key("custody_groups", "want 4 to 128"));
+    }
     let engine_uid = (table.engine.uid).ok_or_else(|| key("engine.uid", "missing"))?;
     let engine_socket = path("engine.socket", table.engine.socket)?;
     let verify_timeout = match table.verify_timeout_ms {
@@ -360,6 +374,7 @@ pub fn settings(config: &Config) -> Result<ChainSettings, SettingsError> {
         data_dir,
         p2p_socket,
         store_map_gib,
+        custody_groups,
         fast_confirmation: table.fast_confirmation.unwrap_or(false),
         network,
         node_id,
@@ -838,6 +853,7 @@ mod tests {
                 s.engine_socket,
                 s.p2p_socket,
                 s.store_map_gib,
+                s.custody_groups,
                 s.fast_confirmation,
             ))
         };
@@ -849,13 +865,14 @@ mod tests {
                 DEFAULT_ENGINE_SOCKET.into(),
                 DEFAULT_P2P_SOCKET.into(),
                 6144,
+                4,
                 false
             )
         );
         assert_eq!(
             node(
                 "data_dir = \"/srv/chain\"\np2p_socket = \"/srv/p2p.sock\"\nstore_map_gib = 1\n\
-                 fast_confirmation = true\n",
+                 custody_groups = 128\nfast_confirmation = true\n",
                 "uid = 7\nsocket = \"/srv/engine.sock\"\n"
             )
             .unwrap(),
@@ -865,6 +882,7 @@ mod tests {
                 "/srv/engine.sock".into(),
                 "/srv/p2p.sock".into(),
                 1,
+                128,
                 true
             )
         );
@@ -873,6 +891,8 @@ mod tests {
         for (extra, engine, want) in [
             ("", "", "engine.uid"),
             ("store_map_gib = 0\n", "uid = 994\n", "store_map_gib"),
+            ("custody_groups = 3\n", "uid = 994\n", "custody_groups"),
+            ("custody_groups = 129\n", "uid = 994\n", "custody_groups"),
             ("data_dir = \"chain\"\n", "uid = 994\n", "data_dir"),
             ("p2p_socket = \"p2p.sock\"\n", "uid = 994\n", "p2p_socket"),
         ] {

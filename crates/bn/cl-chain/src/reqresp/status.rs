@@ -12,8 +12,8 @@
 //! - `head_root`, `head_slot`: the head of fork choice, also while it is optimistic.
 //! - `earliest_available_slot`: the first slot from which the node has the blocks and can serve each sidecar.
 //!   It has the blocks from the anchor on. The slot of the columns is [`ServedColumns::status_floor`]. It is
-//!   `head_slot` at most. If the column store cannot be read, or does not know the chain of the head, it is
-//!   `head_slot`, which promises no more than the head. The blocks of a backfill
+//!   `head_slot + 1` at most, which claims no slot up to the head: the head lacks a custody column, the
+//!   column store cannot be read, or it does not know the chain of the head. The blocks of a backfill
 //!   ([`crate::import::backfill`]) do not lower it: their sidecars are not there.
 //!
 //! While the chain has no anchor, or before genesis, there is no Status: `UNAVAILABLE`.
@@ -22,7 +22,7 @@ use super::{ChainStatus, StatusLookup};
 use crate::core::publish::ChainViews;
 use crate::network::{ChainNetwork, WallMs};
 use crate::query::last_view;
-use consensus_types::primitives::Root;
+use consensus_types::primitives::{Root, Slot};
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::Checkpoint;
 use ipc::hello::NetworkHello;
@@ -36,7 +36,7 @@ pub trait ServedColumns: Send + Sync {
     ///
     /// # Errors
     ///
-    /// The store cannot say: the Status is then refused, never advertised lower.
+    /// The store cannot say: the Status then claims no slot up to its head, never a lower one.
     fn status_floor(&self) -> Result<u64, String>;
 }
 
@@ -73,9 +73,10 @@ impl ViewStatus {
         let floor = tokio::task::spawn_blocking(move || columns.status_floor()).await;
         let floor = floor.unwrap_or_else(|e| Err(e.to_string()));
         let floor = floor.unwrap_or_else(|error| {
-            tracing::warn!(%error, "the column store gives no slot: our Status claims the head only");
-            view.head.slot
+            tracing::warn!(%error, "the column store gives no slot: our Status claims none up to the head");
+            Slot::MAX
         });
+        let after_head = view.head.slot.saturating_add(1);
         let hello = (self.network.at((self.clock)()))
             .map_err(|e| Status::unavailable(format!("no fork digest at the wall clock: {e}")))?;
         let anchor = view.anchor_slot.div_ceil(self.network.slots_per_epoch());
@@ -93,7 +94,7 @@ impl ViewStatus {
             }),
             head_root: view.head.block_root.to_vec(),
             head_slot: view.head.slot,
-            earliest_available_slot: floor.max(view.anchor_slot).min(view.head.slot),
+            earliest_available_slot: floor.max(view.anchor_slot).min(after_head),
         })
     }
 }
@@ -106,7 +107,7 @@ impl ChainStatus for ViewStatus {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::core::publish::ChainView;
     use crate::core::Head;
@@ -119,7 +120,7 @@ mod tests {
     use tokio::sync::watch;
     use tonic::Code;
 
-    const HEAD: u64 = 21;
+    pub(in crate::reqresp) const HEAD: u64 = 21;
 
     /// The slot that the column store gives, or `None` if it cannot be read.
     struct Floor(Mutex<Option<u64>>);
@@ -131,7 +132,7 @@ mod tests {
     }
 
     /// The view of a core on the anchor at `anchor_slot`, whose fork choice finalized `epoch`.
-    fn view(anchor_slot: u64, epoch: u64) -> ChainView {
+    pub(in crate::reqresp) fn view(anchor_slot: u64, epoch: u64) -> ChainView {
         let checkpoint = gloas::Checkpoint {
             epoch,
             root: [0xaa; 32].into(),
@@ -206,12 +207,13 @@ mod tests {
             assert_eq!(got, want(told, [0xaa; 32], 2), "{anchor} {epoch}");
         }
 
-        // The node has no block before its anchor, and claims nothing after its head.
+        // The node has no block before its anchor. The slot after the head claims nothing up to the head.
         for (held_from, earliest) in [
             (Some(3), 15),
             (Some(18), 18),
-            (Some(30), HEAD),
-            (None, HEAD),
+            (Some(HEAD + 1), HEAD + 1),
+            (Some(30), HEAD + 1),
+            (None, HEAD + 1),
         ] {
             *floor.0.lock().unwrap() = held_from;
             let got = source.status().await.unwrap();

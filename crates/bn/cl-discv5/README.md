@@ -3,14 +3,15 @@
 discv5 0.12.0 peer discovery with the `eth2`/`cgc`/`nfd` local record (`src/enr.rs`), and the
 `ethswarm.discv5.v1` service. `src/service.rs` is the discovery itself; its module docs are the
 detailed reference. `src/server.rs` serves `WatchPeers`, `GetLocalEnr`, `FindPeers`,
-`UpdateEnr` (the attestation subnets only) and `SetBannedNodes` to cl-p2p, and `src/process.rs` is the
+`UpdateEnr` (the attestation subnets and the custody group count) and `SetBannedNodes` to cl-p2p, and `src/process.rs` is the
 `cl-discv5` process that `ethswarm-discv5.service` (`cl-node units`) runs.
 
 ## Config
 
 `src/process.rs` has the rules and the exit codes. The node key is the systemd credential `nodekey`
 (crate `node-key`), the same key as that of cl-p2p. cl-discv5 logs its node ID at the start: it is the
-`node_id` of cl-chain. `cgc` must be the custody group count of cl-chain, because cl-p2p refuses another.
+`node_id` of cl-chain. The custody group count of the record comes from cl-chain, through cl-p2p. The old
+key `cgc` is refused: `custody_groups` of cl-chain is the setting.
 
 ```toml
 # /etc/ethswarm/cl-discv5.toml
@@ -34,7 +35,7 @@ cl-p2p = 991                            # the UID of ethswarm-p2p
 mode = "public"                  # public, devnet or local: the routing table's IP rules
 bootnodes = ["enr:<record>"]
 # listen_ip = "0.0.0.0"  udp_port = 9000  tcp_port = 9000  (cl-p2p's port, in our record)
-# enr_ip = "<our IPv4 address>"  cgc = 4  lookup_interval_ms = 30000  lookup_peers = 16
+# enr_ip = "<our IPv4 address>"  lookup_interval_ms = 30000  lookup_peers = 16
 ```
 
 ## FindPeers

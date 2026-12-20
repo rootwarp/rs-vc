@@ -1,8 +1,7 @@
 //! The peer feed from cl-discv5 to cl-p2p over a Unix socket: cl-discv5's `WatchPeers` server
 //! (`cl_discv5::server`) and cl-p2p's client and parse (`cl_p2p::service::peers`). The peer ID
 //! that cl-discv5 writes for a record is the one libp2p derives from the same key, and cl-p2p's
-//! node ID of a key is the record's node ID, so the custody columns of both agree. cl-p2p reads
-//! the `cgc` of cl-discv5's own record (`GetLocalEnr`) and refuses one that is not its own.
+//! node ID of a key is the record's node ID, so the custody columns of both agree.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -75,7 +74,7 @@ impl PeerSource for Table {
         fork_id(&self.0[0]).unwrap().fork_digest
     }
 
-    fn set_attnets(&self, _: u64) -> Result<bool, ServiceError> {
+    fn set_attnets_and_cgc(&self, _: u64, _: Option<u64>) -> Result<bool, ServiceError> {
         unreachable!("no UpdateEnr in these tests")
     }
 
@@ -123,28 +122,7 @@ async fn cl_p2p_gets_cl_discv5s_peers_over_the_socket() {
         socket,
         uid: ipc::uds::Ownership::current().uid,
         mode: NetworkMode::Devnet,
-        groups: 4,
     };
-    // A cl-p2p of another group count than the record's: refused before any peer, a config
-    // to fix (exit 2).
-    let (other_tx, mut other_rx) = mpsc::channel(8);
-    let other = Discv5Peer {
-        groups: 8,
-        ..discv5.clone()
-    };
-    let refused = tokio::time::timeout(
-        Duration::from_secs(30),
-        watch_peers(other, link.clone(), other_tx, stopped.clone()),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
-    assert_eq!(refused.exit_code(), 2, "{refused}");
-    assert!(
-        refused.to_string().contains("advertises cgc 4"),
-        "{refused}"
-    );
-    assert!(other_rx.try_recv().is_err(), "no peer");
     let watching = tokio::spawn(watch_peers(discv5, link, tx, stopped));
     let next = |rx: &mut mpsc::Receiver<Candidate>| {
         let got = rx.try_recv();
@@ -190,7 +168,6 @@ async fn cl_p2p_gets_cl_discv5s_peers_over_the_socket() {
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(10), watching)
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
 }

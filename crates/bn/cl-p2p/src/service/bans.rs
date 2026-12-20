@@ -283,7 +283,6 @@ mod tests {
             socket: dir.join("discv5.sock"),
             uid: ipc::uds::Ownership::current().uid,
             mode: p2p_wire::ip::NetworkMode::Local,
-            groups: 4,
         }
     }
 

@@ -21,6 +21,7 @@ use crate::m2a_session::PinnedPeer;
 use crate::rpc::codec::Deadlines;
 use crate::rpc::inbound::{ControlConfig, SharedMetaData, SharedStatus};
 use crate::rpc::metrics::RpcMetrics;
+use crate::service::record::EnrValues;
 use ethswarm_proto::discv5 as dpb;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use ipc::stub::StubStream;
@@ -882,29 +883,26 @@ fn refused(addr: std::net::SocketAddr) -> Result<std::net::SocketAddr, String> {
     }
 }
 
-/// cl-discv5 as cl-p2p uses it: its record from `GetLocalEnr`, the subnets it takes from
-/// `UpdateEnr`
-/// (which answers with its last record), the bans it takes from `SetBannedNodes`, and a `WatchPeers` stream that sends its hello and fails. `FindPeers` is a stub.
+/// cl-discv5 as cl-p2p uses it: the values it takes from `UpdateEnr` (which answers with its last
+/// record), the bans it takes from `SetBannedNodes`, and a `WatchPeers` stream that sends its hello
+/// and fails. `FindPeers` is a stub.
 #[derive(Debug, Clone)]
 pub struct FakeDiscovery {
     link: ipc::Link,
-    /// The record of each `GetLocalEnr`, in turn; the last one again past them.
     records: Vec<String>,
-    asked: Arc<AtomicU32>,
-    /// The `attnets` of the last `UpdateEnr`.
-    attnets: tokio::sync::watch::Sender<Option<u64>>,
+    /// The values of the last `UpdateEnr`.
+    told: tokio::sync::watch::Sender<Option<EnrValues>>,
     /// The nodes of the last `SetBannedNodes`.
     banned: tokio::sync::watch::Sender<Vec<dpb::BannedNode>>,
 }
 
 impl FakeDiscovery {
-    /// One that answers `records` in turn, and holds its streams to `link`.
+    /// One whose record is the last of `records`, and that holds its streams to `link`.
     pub fn new(link: ipc::Link, records: Vec<String>) -> Self {
         Self {
             link,
             records,
-            asked: Arc::default(),
-            attnets: tokio::sync::watch::Sender::new(None),
+            told: tokio::sync::watch::Sender::new(None),
             banned: tokio::sync::watch::Sender::new(Vec::new()),
         }
     }
@@ -919,16 +917,16 @@ impl FakeDiscovery {
         })
     }
 
-    /// Waits until the last `UpdateEnr` had `attnets`.
+    /// Waits until the last `UpdateEnr` had `values`.
     ///
     /// # Panics
     ///
     /// None came in 60 s.
-    pub async fn wait_for_attnets(&self, attnets: u64) {
-        let mut told = self.attnets.subscribe();
-        let told = told.wait_for(|told| *told == Some(attnets));
+    pub async fn wait_for_values(&self, values: EnrValues) {
+        let mut told = self.told.subscribe();
+        let told = told.wait_for(|told| *told == Some(values));
         let waited = tokio::time::timeout(Duration::from_secs(60), told).await;
-        assert!(waited.is_ok(), "no UpdateEnr with {attnets:#x}");
+        assert!(waited.is_ok(), "no UpdateEnr with {values:x?}");
     }
 
     /// Waits until the last `SetBannedNodes` named exactly the nodes of `peers`, in any order;
@@ -977,7 +975,8 @@ impl dpb::discovery_service_server::DiscoveryService for FakeDiscovery {
     ) -> Result<Response<dpb::UpdateEnrResponse>, Status> {
         let attnets = p2p_wire::enr::decode_attnets(&request.get_ref().attnets)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        self.attnets.send_replace(Some(attnets));
+        let cgc = request.get_ref().cgc;
+        self.told.send_replace(Some(EnrValues { attnets, cgc }));
         let enr = self.records.last().cloned().map(|text| dpb::Enr { text });
         Ok(Response::new(dpb::UpdateEnrResponse { enr }))
     }
@@ -994,11 +993,8 @@ impl dpb::discovery_service_server::DiscoveryService for FakeDiscovery {
         &self,
         _: tonic::Request<dpb::GetLocalEnrRequest>,
     ) -> Result<Response<dpb::GetLocalEnrResponse>, Status> {
-        let n = self.asked.fetch_add(1, Ordering::SeqCst) as usize;
-        let text = self.records[n.min(self.records.len() - 1)].clone();
-        Ok(Response::new(dpb::GetLocalEnrResponse {
-            enr: Some(dpb::Enr { text }),
-        }))
+        let enr = self.records.last().cloned().map(|text| dpb::Enr { text });
+        Ok(Response::new(dpb::GetLocalEnrResponse { enr }))
     }
 }
 

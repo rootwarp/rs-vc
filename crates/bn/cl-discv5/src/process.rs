@@ -30,15 +30,16 @@
 //! tcp_port = 9000                  # optional, this default: cl-p2p's port, in our record
 //! quic_port = 9001                 # optional, this default: cl-p2p's QUIC port, in our record
 //! enr_ip = "203.0.113.7"           # optional: the IPv4 address in our record
-//! cgc = 4                          # optional, this default: the record's custody group count
 //! lookup_interval_ms = 30000       # optional, this default: one lookup this often
 //! lookup_peers = 16                # optional, this default: the most one lookup returns
 //! ```
 //!
-//! - **Our record** carries the fork fields of the wall-clock epoch, and takes the new ones at
-//!   each fork or BPO digest change ([`Discovery::set_fork_fields`], checked every
-//!   [`FORK_CHECK`]). cl-p2p gives it the attestation subnets (`UpdateEnr`): none until the first
-//!   call after a start. It logs its node ID and record at start: both are public.
+//! - **Our record** carries the fork fields of the wall-clock epoch, and takes the new ones at each
+//!   fork or BPO digest change ([`Discovery::set_fork_fields`], checked every [`FORK_CHECK`]).
+//!   cl-p2p gives it the attestation subnets and the custody group count of cl-chain (`UpdateEnr`):
+//!   no subnet and [`START_CGC`] until the first call after a start. A config with the old key
+//!   `cgc` is refused: cl-chain owns the count. It logs its node ID and record at start: both are
+//!   public.
 //! - **Bans** come from cl-p2p (`SetBannedNodes`) and are in memory only: none until the first
 //!   call after a start.
 //! - **Lookups** run every `lookup_interval_ms` towards a random node ID. Every record found,
@@ -116,8 +117,9 @@ pub const EXIT_USAGE: u8 = 64;
 /// A fault of the run that a restart can fix (`EX_SOFTWARE`): restarted.
 pub const EXIT_SOFTWARE: u8 = 70;
 
-/// The custody group count of our record unless `cgc` says otherwise: `CUSTODY_REQUIREMENT`.
-pub const DEFAULT_CGC: u64 = 4;
+/// The custody group count of our record until cl-p2p gives the one of cl-chain:
+/// `CUSTODY_REQUIREMENT`.
+pub const START_CGC: u64 = 4;
 
 /// One lookup this often unless `lookup_interval_ms` says otherwise \[est\].
 pub const DEFAULT_LOOKUP_INTERVAL: Duration = Duration::from_secs(30);
@@ -141,7 +143,8 @@ struct Discv5Table {
     tcp_port: Option<u16>,
     quic_port: Option<u16>,
     enr_ip: Option<Ipv4Addr>,
-    cgc: Option<u64>,
+    /// Older builds had it. It is here for the error only.
+    cgc: Option<serde::de::IgnoredAny>,
     lookup_interval_ms: Option<u64>,
     lookup_peers: Option<usize>,
 }
@@ -165,8 +168,6 @@ pub struct Discv5Settings {
     pub quic_port: u16,
     /// The IPv4 address in our record; unspecified leaves it to what peers observe.
     pub enr_ip: Ipv4Addr,
-    /// Our record's `cgc`.
-    pub cgc: u64,
     /// One lookup this often.
     pub lookup_interval: Duration,
     /// The most one lookup returns.
@@ -219,9 +220,10 @@ pub fn settings(config: &Config) -> Result<Discv5Settings, String> {
             Ok(enr)
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let cgc = table.cgc.unwrap_or(DEFAULT_CGC);
-    if cgc > 128 {
-        return Err(key("cgc", "want at most NUMBER_OF_CUSTODY_GROUPS (128)"));
+    if table.cgc.is_some() {
+        let why = "cl-chain owns the count now. Remove this key, and set custody_groups in the \
+                   [chain] table of cl-chain if it was more than 4";
+        return Err(key("cgc", why));
     }
     let lookup_interval = match table.lookup_interval_ms {
         None => DEFAULT_LOOKUP_INTERVAL,
@@ -262,7 +264,6 @@ pub fn settings(config: &Config) -> Result<Discv5Settings, String> {
         tcp_port: table.tcp_port.unwrap_or(DEFAULT_PORT),
         quic_port: table.quic_port.unwrap_or(DEFAULT_QUIC_PORT),
         enr_ip: table.enr_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
-        cgc,
         lookup_interval,
         lookup_peers,
         caller_uid,
@@ -355,7 +356,7 @@ pub async fn serve(
         udp_port: settings.udp_port,
         quic_port: settings.quic_port,
     };
-    let enr = build_local_enr(&key, &fork, settings.cgc, &addr)
+    let enr = build_local_enr(&key, &fork, START_CGC, &addr)
         .map_err(|e| ServeError::Failed(e.to_string()))?;
     let mut discovery_config = DiscoveryConfig::new(settings.listen_ip, settings.mode);
     discovery_config.udp_port = settings.udp_port;
@@ -662,23 +663,19 @@ mod tests {
             (DEFAULT_PORT, DEFAULT_PORT, DEFAULT_QUIC_PORT)
         );
         assert_eq!(s.enr_ip, Ipv4Addr::UNSPECIFIED);
-        assert_eq!(s.cgc, DEFAULT_CGC);
         assert_eq!(s.lookup_interval, DEFAULT_LOOKUP_INTERVAL);
         assert_eq!(s.lookup_peers, DEFAULT_LOOKUP_PEERS);
         assert_eq!(s.caller_uid, 991);
         let table = format!(
             "mode = \"local\"\nbootnodes = [\"{}\"]\nlisten_ip = \"127.0.0.1\"\nudp_port = 9100\n\
-             tcp_port = 9200\nquic_port = 9300\nenr_ip = \"10.0.0.9\"\ncgc = 8\n\
+             tcp_port = 9200\nquic_port = 9300\nenr_ip = \"10.0.0.9\"\n\
              lookup_interval_ms = 500\nlookup_peers = 4\n",
             bootnode()
         );
         let s = parse(&text(&DISCV5_METHODS, &table)).unwrap();
         assert_eq!(s.mode, NetworkMode::Local);
         assert_eq!(s.bootnodes.len(), 1);
-        assert_eq!(
-            (s.udp_port, s.tcp_port, s.quic_port, s.cgc),
-            (9100, 9200, 9300, 8)
-        );
+        assert_eq!((s.udp_port, s.tcp_port, s.quic_port), (9100, 9200, 9300));
         assert_eq!(s.enr_ip, Ipv4Addr::new(10, 0, 0, 9));
         assert_eq!(s.lookup_interval, Duration::from_millis(500));
         assert_eq!(s.lookup_peers, 4);
@@ -693,7 +690,7 @@ mod tests {
         for (table, want) in [
             ("mode = \"open\"\n", "mode"),
             ("bootnodes = [\"enr:nope\"]\n", "bootnodes"),
-            ("cgc = 129\n", "cgc"),
+            ("cgc = 4\n", "[discv5] cgc: cl-chain owns the count now"),
             ("lookup_interval_ms = 99\n", "lookup_interval_ms"),
             ("lookup_peers = 0\n", "lookup_peers"),
             ("listen = 1\n", "listen"),

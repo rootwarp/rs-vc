@@ -295,6 +295,22 @@ fn a_rotation_at_a_digest_change_replaces_the_subnets() {
     assert_eq!(topics(&gossip), under(b, &new));
 }
 
+/// The columns of a raised custody are subscribed under each named digest, and nothing leaves.
+#[test]
+fn a_raised_custody_adds_its_subnets() {
+    let mut run = Run::start(SHIPPED, CUSTODY_REQUIREMENT);
+    run.epoch(0);
+    let (before, digests) = (run.gossip.subscribed_len(), run.tracked().len());
+    let all = custody_columns(U256::from(7u64), NUMBER_OF_CUSTODY_GROUPS).unwrap();
+    run.subs = Subscriptions::new(&run.net, all);
+    let [raised, again] = run.epoch(0);
+    assert_eq!(raised.subscribed, digests * 124);
+    assert_eq!(raised.unsubscribed, 0);
+    assert!(raised.retired.is_empty() && raised.deferred.is_empty());
+    assert!(again.is_empty());
+    assert_eq!(run.gossip.subscribed_len(), before + digests * 124);
+}
+
 /// A supernode with two digests rotates through all 64 subnets: the whitelist has each subnet
 /// before its rotation, and stays within its bound.
 #[test]

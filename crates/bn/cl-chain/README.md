@@ -51,10 +51,14 @@ node_id = "0x<64 hex digits>"           # our discv5 node ID: cl-discv5 logs it
 verify_socket = "/run/ethswarm/cl-verify/cl-verify.sock"
 verify_uid = 993                        # UID of ethswarm-verify
 data_dir = "/var/lib/ethswarm-chain"    # this default
+custody_groups = 4                      # this default, the least; see below for 128
 
 [chain.engine]
 uid = 994                               # UID of ethswarm-engine
 ```
+
+With `custody_groups = 128` the node keeps and serves each column, but it gets each one from its peers. It does
+not yet make the missing columns from half of them, or send them on (#1543).
 
 cl-store reads the two envs in `data_dir`. This is one table of `/etc/ethswarm/cl-store.toml`, and not the
 complete file. `crates/bn/cl-store/src/service.rs` has the other tables.
@@ -65,6 +69,19 @@ store_dir = "/var/lib/ethswarm-chain/store"
 columns_dir = "/var/lib/ethswarm-chain/columns/env"
 chain_uid = 990                         # UID of ethswarm-chain
 ```
+
+### The custody group count
+
+cl-chain owns the custody group count of the node. `custody_groups` is its minimum, and no other service has
+a key for it. cl-p2p reads the count from cl-chain, subscribes the column subnets, and then changes the
+MetaData. It gives the count to cl-discv5 for the ENR, and again every 12 s, so a restart of one of the
+services does not change it.
+
+The count never goes down: a lower `custody_groups` changes nothing. After a start with a higher one, the
+Status claims no slot before the head of that start, because the older blocks do not have the new columns.
+
+Before an update, remove `cgc` from `/etc/ethswarm/cl-discv5.toml`, because cl-discv5 refuses it now. If it
+was more than 4, write that value in `custody_groups`. Update cl-p2p and cl-discv5 together.
 
 ### From the probe of an older build
 

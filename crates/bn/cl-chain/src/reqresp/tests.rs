@@ -384,6 +384,54 @@ fn the_status_claims_the_known_chain_past_the_last_block_that_is_not_held() {
     assert_eq!(keys(&served), [(6, 1), (8, 1)]);
 }
 
+/// After a raise of the custody group count `GetStatus` claims no slot whose block lacks a new column: not
+/// the slot of the raise, and not a later block that became available with the old columns, because the raise
+/// did not reach the fetch yet. At the head that is the slot after it, and a range request at the head is
+/// refused, as the Status says. The claim comes back with the columns.
+#[tokio::test]
+async fn the_status_claims_no_slot_without_the_columns_of_a_raise() {
+    use super::status::tests::{view, HEAD};
+    use super::status::ViewStatus;
+    use crate::da::custody::{Advertise, Custody, NoEnr};
+    use crate::network::testkit::{devnet, epoch_ms};
+    let (_dir, writer) = store();
+    let writer = Arc::new(writer);
+    let custody = Custody::open(writer.clone(), NoEnr, U256::MAX, Advertise::Custody, 5).unwrap();
+    let blocks = [HEAD - 2, HEAD - 1, HEAD];
+    let known = Arc::new(CanonicalChain::fixed(known(&blocks, &blocks)));
+    let columns = Arc::new(column_server(Arc::clone(&writer), known));
+    let (_tell, views) = watch::channel(Some(view(0, 1)));
+    let clock = Arc::new(|| epoch_ms(3));
+    let source = ViewStatus::new(&devnet(), views, clock, Arc::clone(&columns) as _);
+    let server = ReqRespServer::new(status_link(), Arc::clone(&columns));
+    let server = server.serving_status(Arc::new(source));
+    let claim = async || {
+        let status = server.get_status(Request::new(pb::GetStatusRequest {}));
+        let status = status.await.unwrap().into_inner();
+        assert_eq!(status.head_slot, HEAD);
+        status.earliest_available_slot
+    };
+    chain(&writer, &blocks, &CUSTODY);
+    assert_eq!(claim().await, HEAD - 2);
+
+    assert!(custody.raise(8, HEAD - 1).unwrap());
+    assert_eq!(claim().await, HEAD + 1);
+    let mut new: Vec<u64> = custody.custody_columns();
+    new.retain(|column| !CUSTODY.contains(column));
+    assert_eq!(new.len(), 4);
+    unavailable(columns.by_range(HEAD, 1, &new, None));
+
+    let put = |slot| {
+        let link = BlockLink::Parent(root(slot - 1));
+        put_root(&writer, slot, root(slot), link, &new);
+    };
+    put(HEAD);
+    assert_eq!(claim().await, HEAD);
+    assert_eq!(columns.by_range(HEAD, 1, &new, None).unwrap().len(), 4);
+    put(HEAD - 1);
+    assert_eq!(claim().await, HEAD - 1, "the slot of the raise");
+}
+
 /// The custody record of node `U256::MAX` in `writer`, set at `slot`.
 fn open_custody(writer: &Arc<ColumnWriter>, slot: Slot) {
     use crate::da::custody::{Advertise, Custody, EnrCgc, EnrError};

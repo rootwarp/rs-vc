@@ -113,8 +113,9 @@ impl PeerSource for Fixed {
         self.local.lock().unwrap().clone()
     }
 
-    fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
-        crate::enr::set_attnets(&mut self.local.lock().unwrap(), &self.key, attnets)
+    fn set_attnets_and_cgc(&self, attnets: u64, cgc: Option<u64>) -> Result<bool, ServiceError> {
+        let mut local = self.local.lock().unwrap();
+        crate::enr::set_attnets_and_cgc(&mut local, &self.key, attnets, cgc)
             .map_err(|e| ServiceError::UpdateEnr(e.to_string()))
     }
 
@@ -225,10 +226,11 @@ async fn watch_peers_sends_the_table_then_the_feed() {
     assert!(stream.next().await.is_none());
 }
 
-/// `UpdateEnr` sets the attestation subnets, once for each change, and answers with the record
-/// that `GetLocalEnr` gives. A request for more than that is refused and changes nothing.
+/// `UpdateEnr` sets the attestation subnets and the custody group count, once for each change, and
+/// answers with the record that `GetLocalEnr` gives. Without a count the record keeps its own. A
+/// request for more than that is refused and changes nothing.
 #[tokio::test]
-async fn update_enr_sets_the_attestation_subnets_only() {
+async fn update_enr_sets_the_attestation_subnets_and_the_custody_only() {
     let (server, _feed, _stop, _link) = server(Vec::new());
     let update = async |request: pb::UpdateEnrRequest| -> Result<Enr, Status> {
         let answer = server.update_enr(Request::new(request)).await?;
@@ -236,17 +238,27 @@ async fn update_enr_sets_the_attestation_subnets_only() {
         assert_eq!(text, server.source.local_enr().to_base64());
         Ok(text.parse().unwrap())
     };
-    let attnets = |bits: u64| pb::UpdateEnrRequest {
+    let values = |bits: u64, cgc| pb::UpdateEnrRequest {
         attnets: bits.to_le_bytes().to_vec(),
+        cgc,
         ..Default::default()
     };
     let before = server.source.local_enr();
-    for (bits, seq) in [(0b11 << 40, 1), (0b11 << 40, 1), (0b11 << 7, 2)] {
-        let enr = update(attnets(bits)).await.unwrap();
+    for (bits, cgc, held, seq) in [
+        (0b11 << 40, 4, 4, 1),
+        (0b11 << 40, 4, 4, 1),
+        (0b11 << 7, 4, 4, 2),
+        (0b11 << 7, 128, 128, 3),
+        (0b11 << 7, 128, 128, 3),
+        (0b11 << 7, 0, 128, 3),
+        // Both at once are one change.
+        (0b11 << 20, 64, 64, 4),
+    ] {
+        let enr = update(values(bits, cgc)).await.unwrap();
         assert_eq!(enr.seq(), before.seq() + seq);
         let read = EnrFields::read(&enr).unwrap();
         assert_eq!(read.attnets, bits);
-        assert_eq!(read.cgc, Some(4));
+        assert_eq!(read.cgc, Some(held));
     }
     let held = server.source.local_enr();
     for refused in [
@@ -255,17 +267,15 @@ async fn update_enr_sets_the_attestation_subnets_only() {
             attnets: vec![0; 7],
             ..Default::default()
         },
-        pb::UpdateEnrRequest {
-            cgc: 8,
-            ..attnets(1)
-        },
+        values(1, 3),
+        values(1, 129),
         pb::UpdateEnrRequest {
             eth2: vec![0; 16],
-            ..attnets(1)
+            ..values(1, 4)
         },
         pb::UpdateEnrRequest {
             tcp_port: 9001,
-            ..attnets(1)
+            ..values(1, 4)
         },
     ] {
         let err = update(refused.clone()).await.unwrap_err();

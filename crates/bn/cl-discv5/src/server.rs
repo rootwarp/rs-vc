@@ -15,9 +15,10 @@
 //!   that got no peers in its `grpc-timeout`, or in [`MAX_REQUEST_TIME`], with
 //!   `DEADLINE_EXCEEDED`.
 //! - **`GetLocalEnr`**: the local record as it is now, in its `enr:` text form.
-//! - **`UpdateEnr`**: sets `attnets` of the local record, the attestation subnets that cl-p2p
-//!   has in its MetaData, and answers with the record. The same subnets again change nothing. A
-//!   request with another field set, or with `attnets` not of 8 bytes, is `INVALID_ARGUMENT` and
+//! - **`UpdateEnr`**: sets `attnets` and `cgc` of the local record, the attestation subnets and the
+//!   custody group count that cl-p2p has in its MetaData, and answers with the record. The same values
+//!   again change nothing, and a `cgc` of 0 (not given) leaves the count. A request with another field
+//!   set, with `attnets` not of 8 bytes, or with a `cgc` that is not 4 to 128 is `INVALID_ARGUMENT` and
 //!   changes nothing: this process keeps the other fields itself.
 //! - **`SetBannedNodes`**: the nodes that cl-p2p bans now, in place of the ones before. More than
 //!   [`MAX_BANNED_NODES`], a node ID not of 32 bytes or a ban of no time or of more than
@@ -34,6 +35,7 @@
 use crate::enr::{quic4, quic6, CombinedPublicKey, Enr, EnrFields, NodeId};
 use crate::service::{Discovery, ServiceError};
 use crate::subnet_query::{Finder, SlotClock, SubnetQuery, Wanted, MAX_REQUEST_TIME, MAX_TARGET};
+use consensus_types::das::{CUSTODY_REQUIREMENT, NUMBER_OF_CUSTODY_GROUPS};
 use ethswarm_proto::discv5 as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
@@ -72,12 +74,13 @@ pub trait PeerSource: Send + Sync + 'static {
     fn table_records(&self) -> Vec<Enr>;
     /// Our fork digest now.
     fn fork_digest(&self) -> ForkDigest;
-    /// Sets the attestation subnets of the local record (bit `i` is subnet `i`); whether it changed.
+    /// Sets the attestation subnets of the local record (bit `i` is subnet `i`) and, if it is given, its
+    /// custody group count, with one `seq` bump; whether it changed.
     ///
     /// # Errors
     ///
     /// The record refused them, and is as it was.
-    fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError>;
+    fn set_attnets_and_cgc(&self, attnets: u64, cgc: Option<u64>) -> Result<bool, ServiceError>;
     /// Bans exactly `nodes`, each for the time given with it.
     fn set_banned(&self, nodes: &[(NodeId, Duration)]);
     /// Whether `node` is banned now.
@@ -104,8 +107,8 @@ impl PeerSource for Discovery {
         Discovery::fork_digest(self)
     }
 
-    fn set_attnets(&self, attnets: u64) -> Result<bool, ServiceError> {
-        Discovery::set_attnets(self, attnets)
+    fn set_attnets_and_cgc(&self, attnets: u64, cgc: Option<u64>) -> Result<bool, ServiceError> {
+        Discovery::set_attnets_and_cgc(self, attnets, cgc)
     }
 
     fn set_banned(&self, nodes: &[(NodeId, Duration)]) {
@@ -314,18 +317,26 @@ fn grpc_timeout(metadata: &MetadataMap) -> Option<Duration> {
     }
 }
 
-/// The subnets of an `UpdateEnr` request (see the module docs).
-fn attnets_of(request: &pb::UpdateEnrRequest) -> Result<u64, Status> {
-    let only_attnets = pb::UpdateEnrRequest {
+/// The subnets of an `UpdateEnr` request, and its custody group count if it has one (see the module
+/// docs).
+fn update_of(request: &pb::UpdateEnrRequest) -> Result<(u64, Option<u64>), Status> {
+    let known = pb::UpdateEnrRequest {
         attnets: request.attnets.clone(),
+        cgc: request.cgc,
         ..Default::default()
     };
-    if *request != only_attnets {
+    if *request != known {
         return Err(Status::invalid_argument(
-            "cl-discv5 takes attnets only: it keeps the other fields of its record itself",
+            "cl-discv5 takes attnets and cgc only: it keeps the other fields of its record itself",
         ));
     }
-    decode_attnets(&request.attnets).map_err(|e| Status::invalid_argument(e.to_string()))
+    let cgc = (request.cgc != 0).then_some(request.cgc);
+    if cgc.is_some_and(|cgc| !(CUSTODY_REQUIREMENT..=NUMBER_OF_CUSTODY_GROUPS).contains(&cgc)) {
+        return Err(Status::invalid_argument("cgc: want 4 to 128"));
+    }
+    let attnets = decode_attnets(&request.attnets);
+    let attnets = attnets.map_err(|e| Status::invalid_argument(e.to_string()))?;
+    Ok((attnets, cgc))
 }
 
 /// The nodes of a `SetBannedNodes` request, checked (see the module docs).
@@ -489,15 +500,14 @@ impl<S: PeerSource> DiscoveryService for DiscoveryServer<S> {
         request: Request<pb::UpdateEnrRequest>,
     ) -> Result<Response<pb::UpdateEnrResponse>, Status> {
         self.link.check_unary(&[]).map_err(|e| e.to_status())?;
-        let attnets = attnets_of(request.get_ref())?;
-        let changed = self
-            .source
-            .set_attnets(attnets)
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let (attnets, cgc) = update_of(request.get_ref())?;
+        let refused = |e: ServiceError| Status::internal(e.to_string());
+        let changed = self.source.set_attnets_and_cgc(attnets, cgc);
+        let changed = changed.map_err(refused)?;
         let enr = self.source.local_enr();
         if changed {
-            tracing::info!(attnets = %format_args!("{attnets:#018x}"), seq = enr.seq(), enr = %enr.to_base64(),
-                "our record has new attestation subnets");
+            tracing::info!(attnets = %format_args!("{attnets:#018x}"), cgc, seq = enr.seq(),
+                enr = %enr.to_base64(), "our record has new attestation subnets or a new cgc");
         }
         Ok(Response::new(pb::UpdateEnrResponse {
             enr: Some(pb::Enr {

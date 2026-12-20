@@ -40,7 +40,8 @@
 //!
 //! The columns wanted are the sampling columns the caller publishes **now**
 //! ([`Inputs::sampling`], [`crate::da::sampling::sampling_columns`]). Custody columns are a subset
-//! of that set. If the set grows during a job, the job wants the new columns too. A block whose
+//! of that set. If the set grows during a job, the job wants the new columns too: each step reads the set
+//! again, so no job ends as complete with the set of before. A block whose
 //! fetch already ended is opened again when the set grows and a new column is missing: until
 //! those columns are stored the block is not available. A grown set is never left at Available.
 //!
@@ -863,7 +864,6 @@ enum Phase {
 struct ColumnJob {
     /// Tells this job from an earlier one of the same block.
     id: u64,
-    wanted: BTreeSet<ColumnIndex>,
     deadline: Instant,
     /// Peers of this round that brought no new column.
     attempts: usize,
@@ -1470,7 +1470,6 @@ where
         block.again = None;
         block.job = Some(ColumnJob {
             id: self.next_job,
-            wanted: self.inputs.sampling.borrow().clone(),
             deadline: until + self.limits.job_time,
             attempts: 0,
             asked: 0,
@@ -1560,14 +1559,15 @@ where
         })
     }
 
-    /// Ends the fetch of `root` as complete if each wanted column is stored.
+    /// Ends the fetch of `root` as complete if each column that the node samples now is stored.
     fn finish_if_complete(&mut self, root: Root) -> bool {
         let Some(block) = self.blocks.get(&root) else {
             return false;
         };
-        let sampling = self.inputs.sampling.borrow().clone();
-        let wanted = block.job.as_ref().map_or(&sampling, |job| &job.wanted);
-        let complete = !wanted.is_empty() && block.have.missing(wanted).is_empty();
+        let complete = {
+            let sampling = self.inputs.sampling.borrow();
+            !sampling.is_empty() && block.have.missing(&sampling).is_empty()
+        };
         if complete {
             self.finish(root, FetchResult::Complete);
         }
@@ -1709,16 +1709,18 @@ where
         }
     }
 
-    /// The sampling set changed. Running jobs want the new columns. Each other block that misses a
+    /// The sampling set changed. Running jobs ask each peer again. Each other block that misses a
     /// column of the new set starts a round now, also one that was complete.
     fn on_sampling(&mut self) {
         let sampling = self.inputs.sampling.borrow_and_update().clone();
         let running = self
             .blocks
             .iter_mut()
-            .filter_map(|(root, block)| {
-                block.job.as_mut()?.wanted.clone_from(&sampling);
-                Some(*root)
+            .filter(|(_, block)| block.job.is_some())
+            .map(|(root, block)| {
+                // Who had no old column can have a new one.
+                block.tried.clear();
+                *root
             })
             .collect::<Vec<_>>();
         for root in running {
@@ -1741,7 +1743,6 @@ where
         for root in reopen {
             if let Some(block) = self.blocks.get_mut(&root) {
                 block.closed = false;
-                // Who had no old column can have a new one.
                 block.tried.clear();
             }
             self.start(root);
@@ -1818,7 +1819,7 @@ where
         if job.attempts >= self.limits.max_attempts {
             return self.finish(root, FetchResult::GaveUp);
         }
-        let missing = block.have.missing(&job.wanted);
+        let missing = block.have.missing(&self.inputs.sampling.borrow());
         if missing.is_empty() {
             // The sampling set is empty, so nothing is missing yet.
             job.phase = Phase::Retry(Instant::now() + self.limits.retry_every);
@@ -2384,6 +2385,39 @@ mod tests {
         ) -> crate::verify::client::KzgOutcome {
             crate::verify::client::KzgOutcome::NoVerdict("test".into())
         }
+    }
+
+    /// The last column of the old sampling set is stored after the set grew, and before the fetcher saw that:
+    /// the block is not available. The peers that were asked for the old columns are asked for the new ones.
+    #[tokio::test]
+    async fn a_sampling_set_that_grew_counts_before_the_fetcher_saw_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ColumnWriter::open_seeded(dir.path()).unwrap());
+        let (sampling, sampling_rx) = watch::channel(BTreeSet::from([1, 2]));
+        let inputs = Inputs {
+            sampling: sampling_rx,
+            head: watch::channel(None).1,
+            finalized: watch::channel(0).1,
+        };
+        let wait: GossipWait = Arc::new(|_| Duration::ZERO);
+        let mut fetcher =
+            Fetcher::<Minimal, _, _>::new(Arc::new(Empty), Arc::new(NoKzg), store, inputs, wait);
+        let statuses = fetcher.statuses.subscribe();
+        let status = || statuses.borrow().get(&ROOT).copied();
+        fetcher.on_committed(commit(ROOT, SLOT));
+        fetcher.on_stored(ROOT, None, &[1], None);
+        fetcher.blocks.get_mut(&ROOT).unwrap().leave_out("a".into());
+        assert_eq!(status(), Some(DaStatus::Pending));
+
+        sampling.send_replace(BTreeSet::from([1, 2, 3]));
+        fetcher.on_stored(ROOT, None, &[2], None);
+        assert_eq!(status(), Some(DaStatus::Pending));
+        assert!(!fetcher.blocks[&ROOT].tried.is_empty());
+        fetcher.on_sampling();
+        assert_eq!(status(), Some(DaStatus::Pending));
+        assert!(fetcher.blocks[&ROOT].tried.is_empty());
+        fetcher.on_stored(ROOT, None, &[3], None);
+        assert_eq!(status(), Some(DaStatus::Available));
     }
 
     /// The refusals of a block that is not the head give one warning until finality moves. Those of a gossip

@@ -1,5 +1,5 @@
 //! `GossipService/WatchSubscriptions`: cl-chain tells cl-p2p what to subscribe to
-//! ([`Subscriptions`]).
+//! ([`Subscriptions`]). cl-p2p takes the custody group count from the custody columns.
 //!
 //! A stream sends our hello, then the body, then a new body each time it changes (checked at each epoch
 //! start of the wall clock, and each [`CLOCK_CHECK`]). It ends with `UNAVAILABLE` when cl-chain stops,
@@ -9,6 +9,8 @@ use super::server::stopping;
 use crate::da::custody::subnets_of;
 use crate::network::{ChainNetwork, WallMs};
 use cl_chain_columns::CustodyRecord;
+use consensus_types::das::custody_columns;
+use consensus_types::primitives::U256;
 use ethswarm_proto::chain as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
@@ -36,32 +38,44 @@ pub const SUBSCRIBE_AHEAD: Epoch = 2;
 /// sleeps, so a wait to the next epoch start can end an epoch late.
 pub const CLOCK_CHECK: Duration = Duration::from_secs(6);
 
-/// The attestation subnets that peers are told, and the MetaData `seq_number` that goes with
-/// them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Attnets {
+/// What peers are told from one custody record: the attestation subnets and the custody, with the
+/// MetaData `seq_number` that goes with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
     /// Bit `i` is subnet `i`.
-    pub bits: u64,
+    pub attnets: u64,
     /// The MetaData `seq_number`.
     pub metadata_seq: u64,
+    /// The custody columns, ascending.
+    pub columns: Vec<u64>,
 }
 
-impl From<CustodyRecord> for Attnets {
-    fn from(record: CustodyRecord) -> Self {
+impl Told {
+    /// `record` of the node `node_id`.
+    #[must_use]
+    pub fn new(record: &CustodyRecord, node_id: U256) -> Self {
         Self {
-            bits: record.attnets,
+            attnets: record.attnets,
             metadata_seq: record.metadata_seq,
+            columns: custody_columns(node_id, record.cgc)
+                .expect("the custody group count is checked against NUMBER_OF_CUSTODY_GROUPS"),
         }
     }
 }
 
 /// The attestation backbone of the node (`phase0/p2p-interface.md`, "Attestation subnet
-/// subscription").
+/// subscription"), and its custody, which can grow.
 pub trait Backbone: std::fmt::Debug + Send + Sync + 'static {
-    /// Our subnets at `epoch`, stored before they are given; `None` once the service has
+    /// Our subnets and custody at `epoch`, stored before they are given; `None` once the service has
     /// stopped. Before the store takes a write (node mode without an anchor), they are the stored
-    /// ones: none in a new store, or those of an older period. It can block on the store.
-    fn at(&self, epoch: Epoch) -> Option<Attnets>;
+    /// ones: no subnet in a new store, or those of an older period. It can block on the store.
+    fn at(&self, epoch: Epoch) -> Option<Told>;
+
+    /// Fires when [`Self::at`] gives another custody, so the streams send it at once. The default never
+    /// fires: they then see a change within [`CLOCK_CHECK`].
+    fn changes(&self) -> watch::Receiver<()> {
+        watch::channel(()).1
+    }
 }
 
 /// What `WatchSubscriptions` tells cl-p2p: our custody columns and the subnets of the attestation
@@ -69,8 +83,9 @@ pub trait Backbone: std::fmt::Debug + Send + Sync + 'static {
 /// digest change, the next digest too.
 #[derive(Debug, Clone)]
 pub struct Subscriptions {
+    /// The columns without a [`Self::backbone`].
     columns: Vec<u64>,
-    /// None: no attestation subnets.
+    /// None: no attestation subnets, and always the same columns.
     backbone: Option<Arc<dyn Backbone>>,
     net: ChainNetwork,
     /// Every digest change of the schedule: its first epoch and its digest, ascending.
@@ -93,7 +108,7 @@ impl Subscriptions {
         }
     }
 
-    /// The same subscriptions with the attestation subnets of `backbone`.
+    /// The same subscriptions with the attestation subnets and the columns of `backbone`.
     #[must_use]
     pub fn with_backbone(mut self, backbone: Arc<dyn Backbone>) -> Self {
         self.backbone = Some(backbone);
@@ -115,15 +130,19 @@ impl Subscriptions {
                 fork_digests.push(digest);
             }
         }
-        let backbone = match &self.backbone {
-            Some(backbone) => Some(backbone.at(epoch)?),
-            None => None,
+        let told = match &self.backbone {
+            Some(backbone) => backbone.at(epoch)?,
+            None => Told {
+                attnets: 0,
+                metadata_seq: 0,
+                columns: self.columns.clone(),
+            },
         };
         Some(pb::WatchSubscriptionsResponseBody {
-            attnets: backbone.map_or_else(Vec::new, |b| subnets_of(b.bits)),
-            metadata_seq: backbone.map_or(0, |b| b.metadata_seq),
+            attnets: subnets_of(told.attnets),
+            metadata_seq: told.metadata_seq,
             syncnets: Vec::new(),
-            custody_columns: self.columns.clone(),
+            custody_columns: told.columns,
             fork_digests,
         })
     }
@@ -204,6 +223,9 @@ impl WatchSubscriptions {
                 return;
             }
             let mut sent = None;
+            // From before the first read, so no change is missed.
+            let backbone = subscriptions.backbone.as_ref();
+            let mut changes = backbone.map_or_else(|| watch::channel(()).1, |b| b.changes());
             loop {
                 if *stop.borrow_and_update() {
                     let _ = tx.send(Err(stopping())).await;
@@ -224,6 +246,7 @@ impl WatchSubscriptions {
                 }
                 tokio::select! {
                     () = tokio::time::sleep(subscriptions.wait_from(now).min(CLOCK_CHECK)) => {}
+                    Ok(()) = changes.changed() => {}
                     changed = stop.changed() => if changed.is_err() {
                         let _ = tx.send(Err(stopping())).await;
                         return;
@@ -332,10 +355,11 @@ mod tests {
         #[derive(Debug)]
         struct Epochs;
         impl Backbone for Epochs {
-            fn at(&self, epoch: Epoch) -> Option<Attnets> {
-                Some(Attnets {
-                    bits: 0b11 << (epoch / 256),
+            fn at(&self, epoch: Epoch) -> Option<Told> {
+                Some(Told {
+                    attnets: 0b11 << (epoch / 256),
                     metadata_seq: epoch / 256,
+                    columns: vec![3],
                 })
             }
         }
@@ -366,6 +390,47 @@ mod tests {
         now.store(epoch_ms(600) as u64, Ordering::SeqCst);
         let next = tokio::time::timeout(CLOCK_CHECK * 2, attnets()).await;
         assert_eq!(next.expect("within the check"), (vec![2, 3], 2));
+    }
+
+    /// A change of the custody goes out at once, not at the next look at the clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_stream_sends_a_new_custody_at_once() {
+        #[derive(Debug)]
+        struct Grows(watch::Sender<()>, std::sync::Mutex<Vec<u64>>);
+        impl Backbone for Grows {
+            fn at(&self, _: Epoch) -> Option<Told> {
+                Some(Told {
+                    attnets: 0,
+                    metadata_seq: 0,
+                    columns: self.1.lock().unwrap().clone(),
+                })
+            }
+
+            fn changes(&self) -> watch::Receiver<()> {
+                self.0.subscribe()
+            }
+        }
+        let net = devnet();
+        let link = chain_link::<Minimal>(&net, epoch_ms(3)).unwrap();
+        let (_stop, stopped) = watch::channel(false);
+        let custody = Arc::new(Grows(watch::Sender::new(()), vec![3].into()));
+        let backbone = Arc::clone(&custody) as Arc<dyn Backbone>;
+        let subs = Subscriptions::new(&net, Vec::new()).with_backbone(backbone);
+        let mut stream = WatchSubscriptions::new(subs, Arc::new(|| epoch_ms(3)), stopped)
+            .serve(&link, &watch_request(&link))
+            .unwrap()
+            .into_inner();
+        assert!(stream.next().await.unwrap().is_ok(), "our hello");
+        let mut columns = async || match stream.next().await.unwrap().unwrap().frame {
+            Some(pb::watch_subscriptions_response::Frame::Body(b)) => b.custody_columns,
+            other => panic!("a body, got {other:?}"),
+        };
+        assert_eq!(columns().await, [3]);
+        let start = tokio::time::Instant::now();
+        *custody.1.lock().unwrap() = vec![3, 70];
+        custody.0.send_replace(());
+        assert_eq!(columns().await, [3, 70]);
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     /// A stream ends when the service is gone, and a request without a hello is a contract
