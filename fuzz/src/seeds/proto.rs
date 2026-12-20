@@ -369,8 +369,8 @@ pub fn proto_cases() -> Vec<ProtoCase> {
     add(CHAIN, "bootstrap-too-long", "BootstrapStream", 0, too_long, invalid, violation, 1);
     add(CHAIN, "bootstrap", "BootstrapStream", 0, start(5), ok, None, 2);
 
-    // The services without a store. A unary engine call has no IGNORE: cl-engine refuses each version
-    // that it does not know.
+    // The services without a store. Version 0 of an engine call is a contract violation. An
+    // unknown non-zero version is IGNORE.
     let gloas = engine::EngineMethodVersion::GloasAmsterdam as i32;
     let payload = new_payload(gloas, SESSION);
     let forkchoice = engine::ForkchoiceUpdatedRequest {
@@ -401,7 +401,7 @@ pub fn proto_cases() -> Vec<ProtoCase> {
     };
     for (name, rpc, request, code, error, answers) in [
         ("new-payload-version-zero", "NewPayload", new_payload(0, 1), invalid, violation, 0),
-        ("new-payload-version-unknown", "NewPayload", new_payload(UNKNOWN, 1), invalid, violation, 0),
+        ("new-payload-version-unknown", "NewPayload", new_payload(UNKNOWN, 1), ok, None, 1),
         ("new-payload-no-session", "NewPayload", new_payload(gloas, 0), invalid, violation, 0),
         ("new-payload", "NewPayload", payload, ok, None, 1),
         ("forkchoice", "ForkchoiceUpdated", forkchoice.encode_to_vec(), ok, None, 1),

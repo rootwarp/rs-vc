@@ -142,7 +142,11 @@ impl EngineServer {
     }
 
     /// The queue job of a forkchoiceUpdated, or the refusal of a request the EL could not take.
-    async fn forkchoice_job(&self, req: &pb::ForkchoiceUpdatedRequest) -> Result<FcuJob, Status> {
+    /// `None` is IGNORE: an unknown non-zero version or encoding. The `seq` is released.
+    async fn forkchoice_job(
+        &self,
+        req: &pb::ForkchoiceUpdatedRequest,
+    ) -> Result<Option<FcuJob>, Status> {
         let queue = self.queue_of(req.session)?;
         let version = req
             .payload_attributes
@@ -150,16 +154,24 @@ impl EngineServer {
             .map(|attrs| attrs.version)
             .unwrap_or(pb::EngineMethodVersion::GloasAmsterdam as i32);
         let prepared = (|| {
-            let method = forkchoice_method(version)?;
+            let Some(method) = forkchoice_method(version)? else {
+                return Ok(None);
+            };
             if let Some(attrs) = &req.payload_attributes {
-                require_json(attrs.encoding)?;
+                if !require_json(attrs.encoding)? {
+                    return Ok(None);
+                }
             }
             let params = forkchoice_params(method, req)
                 .map_err(|_| contract("forkchoice params are malformed"))?;
-            Ok((method, params))
+            Ok(Some((method, params)))
         })();
         let (method, params) = match prepared {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                let _ = queue.release(req.seq).await;
+                return Ok(None);
+            }
             Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let timeout = timeout_of(
@@ -167,13 +179,13 @@ impl EngineServer {
             spec_timeout(method),
             self.forkchoice_max_wait,
         );
-        Ok(FcuJob {
+        Ok(Some(FcuJob {
             queue,
             seq: req.seq,
             method,
             params,
             timeout,
-        })
+        }))
     }
 
     /// Runs `job` in the queue, gated by `gate` if given, and gives its answer. A caller with a
@@ -340,9 +352,15 @@ impl EngineService for EngineServer {
         let req = request.into_inner();
         let queue = self.queue_of(req.session)?;
         let prepared = (|| {
-            let method = new_payload_method(req.params.as_ref().map(|p| p.version).unwrap_or(0))?;
+            let Some(method) =
+                new_payload_method(req.params.as_ref().map(|p| p.version).unwrap_or(0))?
+            else {
+                return Ok(None);
+            };
             let encoding = req.params.as_ref().map(|p| p.encoding).unwrap_or(0);
-            require_json(encoding)?;
+            if !require_json(encoding)? {
+                return Ok(None);
+            }
             let params = json_params(
                 req.params
                     .as_ref()
@@ -350,10 +368,18 @@ impl EngineService for EngineServer {
                     .unwrap_or(b""),
             )
             .map_err(|_| contract("newPayload params are not JSON"))?;
-            Ok((method, params))
+            Ok(Some((method, params)))
         })();
         let (method, params) = match prepared {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                let _ = queue.release(req.seq).await;
+                return Ok(Response::new(pb::NewPayloadResponse {
+                    seq: req.seq,
+                    status: None,
+                    error: None,
+                }));
+            }
             Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let timeout = timeout_of(req.timeout_ms, spec_timeout(method), self.max_wait);
@@ -386,7 +412,10 @@ impl EngineService for EngineServer {
     ) -> Result<Response<pb::ForkchoiceUpdatedResponse>, Status> {
         self.admit(&request)?;
         let caller = request.extensions().get::<CallerDeadline>().copied();
-        let job = self.forkchoice_job(request.get_ref()).await?;
+        let seq = request.get_ref().seq;
+        let Some(job) = self.forkchoice_job(request.get_ref()).await? else {
+            return Ok(Response::new(ignored_forkchoice(seq)));
+        };
         Ok(Response::new(
             self.forkchoice_answer(job, caller, None).await,
         ))
@@ -427,7 +456,19 @@ impl EngineService for EngineServer {
             }
             Err(err) => return Err(err.to_status()),
         };
-        let job = self.forkchoice_job(&req).await?;
+        let job = match self.forkchoice_job(&req).await? {
+            Some(job) => job,
+            None => {
+                let hello = stream_hello(&self.link.local())
+                    .map_err(|err| err.to_status())?
+                    .1;
+                let (frames, rx) = mpsc::channel(2);
+                let _ = frames.try_send(Ok(pb::ForkchoiceUpdatedGatedResponse::hello(hello)));
+                let ignored = ignored_forkchoice(req.seq);
+                let _ = frames.try_send(gated_body(GatedReply::Response(ignored)));
+                return Ok(Response::new(ReceiverStream::new(rx)));
+            }
+        };
         let hello = match stream_hello(&self.link.local()) {
             Ok((_, hello)) => hello,
             Err(err) => return Err(refuse(&job.queue, job.seq, self.link.fail(&err)).await),
@@ -460,15 +501,24 @@ impl EngineService for EngineServer {
         self.admit(&request)?;
         let req = request.into_inner();
         let queue = self.queue_of(req.session)?;
-        let method = get_payload_method(req.version).and_then(|method| {
-            if req.payload_id.len() == PAYLOAD_ID_BYTES {
-                Ok(method)
-            } else {
-                Err(contract("getPayload payload_id is not 8 bytes"))
+        let method = match get_payload_method(req.version) {
+            Ok(Some(method)) if req.payload_id.len() == PAYLOAD_ID_BYTES => method,
+            Ok(Some(_)) => {
+                return Err(refuse(
+                    &queue,
+                    req.seq,
+                    contract("getPayload payload_id is not 8 bytes"),
+                )
+                .await);
             }
-        });
-        let method = match method {
-            Ok(method) => method,
+            Ok(None) => {
+                let _ = queue.release(req.seq).await;
+                return Ok(Response::new(pb::GetPayloadResponse {
+                    seq: req.seq,
+                    result: None,
+                    error: None,
+                }));
+            }
             Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let id = hex_id(&req.payload_id);
@@ -495,10 +545,21 @@ impl EngineService for EngineServer {
         self.admit(&request)?;
         let req = request.into_inner();
         let queue = self.queue_of(req.session)?;
-        let prepared = get_blobs_method(req.version, req.partial)
-            .and_then(|method| Ok((method, get_blobs_params(method, &req)?)));
+        let prepared = match get_blobs_method(req.version, req.partial) {
+            Ok(Some(method)) => get_blobs_params(method, &req).map(|params| Some((method, params))),
+            Ok(None) => Ok(None),
+            Err(status) => Err(status),
+        };
         let (method, params) = match prepared {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                let _ = queue.release(req.seq).await;
+                return Ok(Response::new(pb::GetBlobsResponse {
+                    seq: req.seq,
+                    result: None,
+                    error: None,
+                }));
+            }
             Err(status) => return Err(refuse(&queue, req.seq, status).await),
         };
         let timeout = timeout_of(req.timeout_ms, spec_timeout(method), self.max_wait);
@@ -1087,33 +1148,39 @@ fn spec_timeout(method: &str) -> Duration {
     }
 }
 
-fn new_payload_method(version: i32) -> Result<&'static str, Status> {
+/// The JSON-RPC method of `version`. `None` is an unknown non-zero version: IGNORE.
+fn new_payload_method(version: i32) -> Result<Option<&'static str>, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(NEW_PAYLOAD_V5),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(NEW_PAYLOAD_V4),
-        Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(Some(NEW_PAYLOAD_V5)),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(Some(NEW_PAYLOAD_V4)),
+        Ok(pb::EngineMethodVersion::Unspecified) => {
             Err(contract("newPayload version is unspecified"))
         }
+        Err(_) => Ok(None),
     }
 }
 
-fn forkchoice_method(version: i32) -> Result<&'static str, Status> {
+/// The JSON-RPC method of `version`. `None` is an unknown non-zero version: IGNORE.
+fn forkchoice_method(version: i32) -> Result<Option<&'static str>, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(FORKCHOICE_UPDATED_V4),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(FORKCHOICE_UPDATED_V3),
-        Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(Some(FORKCHOICE_UPDATED_V4)),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(Some(FORKCHOICE_UPDATED_V3)),
+        Ok(pb::EngineMethodVersion::Unspecified) => {
             Err(contract("forkchoiceUpdated version is unspecified"))
         }
+        Err(_) => Ok(None),
     }
 }
 
-fn get_payload_method(version: i32) -> Result<&'static str, Status> {
+/// The JSON-RPC method of `version`. `None` is an unknown non-zero version: IGNORE.
+fn get_payload_method(version: i32) -> Result<Option<&'static str>, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(GET_PAYLOAD_V6),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(GET_PAYLOAD_V5),
-        Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(Some(GET_PAYLOAD_V6)),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(Some(GET_PAYLOAD_V5)),
+        Ok(pb::EngineMethodVersion::Unspecified) => {
             Err(contract("getPayload version is unspecified"))
         }
+        Err(_) => Ok(None),
     }
 }
 
@@ -1154,26 +1221,38 @@ fn get_blobs_params(method: &str, req: &pb::GetBlobsRequest) -> Result<Value, St
     }
 }
 
-fn get_blobs_method(version: i32, partial: bool) -> Result<&'static str, Status> {
+/// The JSON-RPC method of `version`. `None` is an unknown non-zero version: IGNORE.
+fn get_blobs_method(version: i32, partial: bool) -> Result<Option<&'static str>, Status> {
     match pb::EngineMethodVersion::try_from(version) {
-        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(GET_BLOBS_V4),
-        Ok(pb::EngineMethodVersion::FuluOsaka) if partial => Ok(GET_BLOBS_V3),
-        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(GET_BLOBS_V2),
-        Ok(pb::EngineMethodVersion::Unspecified) | Err(_) => {
+        Ok(pb::EngineMethodVersion::GloasAmsterdam) => Ok(Some(GET_BLOBS_V4)),
+        Ok(pb::EngineMethodVersion::FuluOsaka) if partial => Ok(Some(GET_BLOBS_V3)),
+        Ok(pb::EngineMethodVersion::FuluOsaka) => Ok(Some(GET_BLOBS_V2)),
+        Ok(pb::EngineMethodVersion::Unspecified) => {
             Err(contract("getBlobs version is unspecified"))
         }
+        Err(_) => Ok(None),
     }
 }
 
-fn require_json(encoding: i32) -> Result<(), Status> {
+/// `true` is JSON. `false` is an unknown non-zero encoding: IGNORE, and the bytes stay unread.
+fn require_json(encoding: i32) -> Result<bool, Status> {
     match pb::PayloadEncoding::try_from(encoding) {
-        Ok(pb::PayloadEncoding::Json) => Ok(()),
+        Ok(pb::PayloadEncoding::Json) => Ok(true),
         Ok(pb::PayloadEncoding::Ssz) => Err(contract(
             "SSZ engine payloads are not decoded; cl-engine does not decode consensus types",
         )),
-        Ok(pb::PayloadEncoding::Unspecified) | Err(_) => {
-            Err(contract("payload encoding is unspecified"))
-        }
+        Ok(pb::PayloadEncoding::Unspecified) => Err(contract("payload encoding is unspecified")),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The answer of an IGNORE forkchoiceUpdated: no status, and the EL was not called.
+fn ignored_forkchoice(seq: u64) -> pb::ForkchoiceUpdatedResponse {
+    pb::ForkchoiceUpdatedResponse {
+        seq,
+        status: None,
+        payload_id: Vec::new(),
+        error: None,
     }
 }
 
@@ -1641,11 +1720,11 @@ mod tests {
         ] {
             let version = version as i32;
             for method in [
-                new_payload_method(version).unwrap(),
-                forkchoice_method(version).unwrap(),
-                get_payload_method(version).unwrap(),
-                get_blobs_method(version, false).unwrap(),
-                get_blobs_method(version, true).unwrap(),
+                new_payload_method(version).unwrap().unwrap(),
+                forkchoice_method(version).unwrap().unwrap(),
+                get_payload_method(version).unwrap().unwrap(),
+                get_blobs_method(version, false).unwrap().unwrap(),
+                get_blobs_method(version, true).unwrap().unwrap(),
             ] {
                 assert!(advertised.contains(&method), "{method}");
             }
@@ -1668,12 +1747,14 @@ mod tests {
             (get_blobs_method(gloas, false), "engine_getBlobsV4"),
             (get_blobs_method(gloas, true), "engine_getBlobsV4"),
         ] {
-            assert_eq!(method.unwrap(), want);
+            assert_eq!(method.unwrap().unwrap(), want);
         }
         let unspecified = pb::EngineMethodVersion::Unspecified as i32;
         assert!(new_payload_method(unspecified).is_err());
+        assert_eq!(new_payload_method(99).unwrap(), None);
         assert!(require_json(pb::PayloadEncoding::Ssz as i32).is_err());
-        assert!(require_json(pb::PayloadEncoding::Json as i32).is_ok());
+        assert!(require_json(pb::PayloadEncoding::Json as i32).unwrap());
+        assert!(!require_json(99).unwrap());
     }
 
     /// `payloadId` is `DATA|null`, 8 bytes (paris.md).

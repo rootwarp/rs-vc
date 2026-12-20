@@ -833,6 +833,7 @@ impl Run<'_> {
         let target = (self.factory)(fixture::v1_link());
         let conn = self.mode.connect(target.server.clone()).await;
         for rpc in unary {
+            let before = (target.violations)();
             let r = call_unary_empty(conn.transport.clone(), &rpc).await;
             if let Err(status) = &r {
                 // tonic answers an unrouted call itself with a bare UNIMPLEMENTED (or NOT_FOUND):
@@ -855,12 +856,27 @@ impl Run<'_> {
                     "{rpc} wants a hello: {e}"
                 );
             }
+            let after = (target.violations)();
+            // An empty body can be a contract violation for a reason that is not hello
+            // (a missing peer, an unset enum). That count is allowed. A hello count is not.
+            if after != before {
+                let status = match &r {
+                    Err(status) => status,
+                    Ok(()) => panic!("{rpc}: a counted violation fails the call"),
+                };
+                let e = ContractError::from_status(status);
+                assert_eq!(
+                    e.code(),
+                    ErrorCode::ContractViolation,
+                    "{rpc}: a counted call is a contract violation: {e}"
+                );
+                assert!(
+                    !e.detail().contains("hello"),
+                    "{rpc} counted a hello violation: {e}"
+                );
+                assert_eq!(after, before + 1, "{rpc}: one violation per call");
+            }
         }
-        assert_eq!(
-            (target.violations)(),
-            0,
-            "unary calls without hello are not violations"
-        );
     }
 
     /// Calls every RPC through the target behind `acl`; returns which were let through, and
