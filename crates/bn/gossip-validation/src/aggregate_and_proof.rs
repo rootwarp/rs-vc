@@ -21,8 +21,9 @@
 //!
 //! Each check that needs no committee comes first. Then come at most one [`StoreView::committees`],
 //! one read of the one committee (at most `MAX_VALIDATORS_PER_COMMITTEE`, 2,048 members) and the
-//! roots of the three sets. The walk to the target block passes at most the blocks of two epochs,
-//! and the last walk the blocks since finality.
+//! roots of the three sets. The walk to the target block passes at most the blocks of two epochs.
+//! The last walk passes the blocks since finality ([`StoreView::finalized_ancestor`]), so a view that
+//! serves unsigned messages must keep its result.
 //!
 //! # The signature sets
 //!
@@ -45,7 +46,7 @@
 //! The checks of the finalized block and of the payload status are after the signatures, as in the
 //! spec: the [`SeenKey`] carries their result.
 
-use crate::beacon_block::{checkpoint_block, is_future_slot};
+use crate::beacon_block::is_future_slot;
 use crate::payload_attestation::oldest_current_slot;
 use crate::seen::{AggregateKey, Seen, SeenKey};
 use crate::verdict::{Failure, IgnoreReason, RejectReason, Verdict};
@@ -276,11 +277,8 @@ where
     S: StoreView<E> + ?Sized,
 {
     // [IGNORE] The finalized checkpoint is an ancestor of the block
-    let finalized = store.finalized_checkpoint();
-    let finalized_slot = E::start_slot_at_epoch(finalized.epoch);
-    let finalized = finalized.root;
-    let checkpoint_block =
-        checkpoint_block(store, data.beacon_block_root, finalized, finalized_slot)?;
+    let finalized = store.finalized_checkpoint().root;
+    let checkpoint_block = store.finalized_ancestor(data.beacon_block_root)?;
     if checkpoint_block != finalized {
         return Err(IgnoreReason::FinalizedNotAncestor {
             finalized,

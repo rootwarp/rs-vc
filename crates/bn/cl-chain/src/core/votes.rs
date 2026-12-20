@@ -19,8 +19,8 @@
 //! A vote leaves without a place in fork choice, and [`Votes::dropped`] counts it, if
 //!
 //! - [`MAX_HELD_VOTES`] votes wait, or for a single attestation [`MAX_HELD_SINGLE_VOTES`] of them,
-//!   and it has the oldest slot. The two limits are apart, so single attestations push out no
-//!   aggregate;
+//!   and it is the first to come of the oldest slot. The two limits are apart, so single
+//!   attestations push out no aggregate;
 //! - the store has no state for its target: the target block is unknown, or more than one epoch
 //!   before the target. The spec runs `process_slots` there, which one block could ask for several
 //!   times with old targets;
@@ -39,7 +39,7 @@ use super::committees::{shuffling, Committees, For, Shuffle, Shuffling};
 use super::gossip::ValidPtcVote;
 use consensus_types::common::{AttestationData, SingleAttestation};
 use consensus_types::gloas::{Attestation, BeaconState, Checkpoint, SignedBeaconBlock};
-use consensus_types::primitives::{Root, Slot};
+use consensus_types::primitives::{Epoch, Root, Slot};
 use fork_choice::{
     get_current_slot, get_current_store_epoch, on_attestation_with, on_attester_slashing, Error,
     SignatureVerifier, Store,
@@ -47,7 +47,8 @@ use fork_choice::{
 use ssz::{BitVector, ProgressiveBitList};
 use state_transition::caches::CommitteeCache;
 use state_transition::{BackendError, Preset, SignatureSet, SignerRef};
-use std::collections::VecDeque;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// The most votes that wait for fork choice \[est\]: two slots of mainnet, each with 16 aggregators
@@ -94,20 +95,135 @@ pub(crate) struct ValidVote<E: Preset> {
     pub(super) checked: Checked,
 }
 
+/// The votes that have one [`Turn`] together: those of a slot for a target, apart for the votes of
+/// blocks, which can wait longer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Group {
+    slot: Slot,
+    epoch: Epoch,
+    root: Root,
+    from_block: bool,
+}
+
+impl Group {
+    fn new(data: &AttestationData, from_block: bool) -> Self {
+        Self {
+            slot: data.slot,
+            epoch: data.target.epoch,
+            root: data.target.root,
+            from_block,
+        }
+    }
+
+    fn target(&self) -> Checkpoint {
+        Checkpoint {
+            epoch: self.epoch,
+            root: self.root,
+        }
+    }
+}
+
+/// A vote that can wait in a [`Queue`].
+trait Waits {
+    fn group(&self) -> Group;
+}
+
+impl<E: Preset> Waits for ValidVote<E> {
+    fn group(&self) -> Group {
+        let from_block = matches!(self.checked, Checked::InBlock(_));
+        Group::new(&self.attestation.data, from_block)
+    }
+}
+
+impl Waits for SingleAttestation {
+    fn group(&self) -> Group {
+        Group::new(&self.data, false)
+    }
+}
+
+/// Votes in the order they came, and by [`Group`]. Neither a vote at the limit nor a turn of the core
+/// reads each vote: a slot has few groups, and a node on all subnets gets thousands of votes in it.
+struct Queue<V> {
+    /// By slot, and in a slot by the number of the vote: the first to come is the first.
+    votes: BTreeMap<(Slot, u64), V>,
+    /// The numbers of the votes of each group, the first to come first. No list is empty.
+    groups: BTreeMap<Group, VecDeque<u64>>,
+    /// The number of the next vote.
+    next: u64,
+}
+
+impl<V> Default for Queue<V> {
+    fn default() -> Self {
+        Self {
+            votes: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            next: 0,
+        }
+    }
+}
+
+impl<V: Waits> Queue<V> {
+    fn push(&mut self, vote: V) {
+        let group = vote.group();
+        self.groups.entry(group).or_default().push_back(self.next);
+        self.votes.insert((group.slot, self.next), vote);
+        self.next += 1;
+    }
+
+    /// Drops the votes past `max`, and gives their number: those of the oldest slot first, and in a
+    /// slot the first to come first. So late votes cannot push out the votes of the current slot.
+    fn trim(&mut self, max: usize) -> u64 {
+        let mut dropped = 0;
+        while self.votes.len() > max {
+            let Some((_, vote)) = self.votes.pop_first() else {
+                break;
+            };
+            // The first vote of its slot is the first one of its group too.
+            if let Entry::Occupied(mut group) = self.groups.entry(vote.group()) {
+                group.get_mut().pop_front();
+                if group.get().is_empty() {
+                    group.remove();
+                }
+            }
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// The groups of the slots before `slot`, in the order of their first votes.
+    fn due(&self, slot: Slot) -> Vec<Group> {
+        let over = self
+            .groups
+            .iter()
+            .take_while(|(group, _)| group.slot < slot);
+        let mut due: Vec<_> = over.map(|(group, of)| (of.front(), *group)).collect();
+        due.sort_unstable();
+        due.into_iter().map(|(_, group)| group).collect()
+    }
+
+    /// Takes the votes of `group`, the first to come first.
+    fn take(&mut self, group: &Group) -> Vec<V> {
+        let of = self.groups.remove(group).unwrap_or_default();
+        let votes = of.into_iter();
+        votes
+            .filter_map(|number| self.votes.remove(&(group.slot, number)))
+            .collect()
+    }
+}
+
 /// The votes that wait for fork choice (see the module docs).
 pub(crate) struct Votes<E: Preset> {
-    /// The first to come is the first.
-    held: VecDeque<ValidVote<E>>,
-    /// Accepted single attestations, the first to come first. Each is [`Checked::InGossip`].
-    singles: VecDeque<SingleAttestation>,
+    held: Queue<ValidVote<E>>,
+    /// Accepted single attestations. Each is [`Checked::InGossip`].
+    singles: Queue<SingleAttestation>,
     dropped: u64,
 }
 
 impl<E: Preset> Default for Votes<E> {
     fn default() -> Self {
         Self {
-            held: VecDeque::new(),
-            singles: VecDeque::new(),
+            held: Queue::default(),
+            singles: Queue::default(),
             dropped: 0,
         }
     }
@@ -130,17 +246,19 @@ impl<E: Preset> Votes<E> {
     fn due<'a>(
         &'a self,
         store: &'a Store<E>,
-    ) -> impl Iterator<Item = (&'a Checkpoint, Option<&'a BeaconState<E>>)> {
+    ) -> impl Iterator<Item = (Checkpoint, Option<&'a BeaconState<E>>)> {
         let slot = get_current_slot(store);
-        let mut targets: Vec<&Checkpoint> = Vec::new();
-        let held = self.held.iter().map(|vote| &vote.attestation.data);
-        for data in held.chain(self.singles.iter().map(|vote| &vote.data)) {
-            if data.slot < slot && !targets.contains(&&data.target) {
-                targets.push(&data.target);
+        let mut targets: Vec<Checkpoint> = Vec::new();
+        for group in [self.held.due(slot), self.singles.due(slot)].concat() {
+            let target = group.target();
+            if !targets.contains(&target) {
+                targets.push(target);
             }
         }
-        let with_state = |target| (target, store.committee_state(target));
-        targets.into_iter().map(with_state)
+        targets.into_iter().map(|target| {
+            let state = store.committee_state(&target);
+            (target, state)
+        })
     }
 
     /// Whether [`Self::apply`] can end the wait of a vote.
@@ -157,7 +275,7 @@ impl<E: Preset> Votes<E> {
         &'a self,
         store: &'a Store<E>,
         committees: &Committees,
-    ) -> Option<(&'a Checkpoint, &'a BeaconState<E>)> {
+    ) -> Option<(Checkpoint, &'a BeaconState<E>)> {
         self.due(store)
             .filter_map(|(target, state)| Some((target, state?)))
             .find(|(target, state)| !committees.is_asked(state, target.epoch))
@@ -165,25 +283,21 @@ impl<E: Preset> Votes<E> {
 
     /// Keeps `vote` for [`Self::apply`], at most [`MAX_HELD_VOTES`].
     pub(super) fn hold(&mut self, vote: ValidVote<E>) {
-        self.held.push_back(vote);
+        self.held.push(vote);
         self.trim();
     }
 
     /// Keeps the accepted single attestation `vote` for [`Self::apply`], at most
     /// [`MAX_HELD_SINGLE_VOTES`].
     pub(super) fn hold_single(&mut self, vote: SingleAttestation) {
-        self.singles.push_back(vote);
+        self.singles.push(vote);
         self.trim();
     }
 
-    /// Drops the votes past the limits ([`trim`]).
+    /// Drops the votes past the limits ([`Queue::trim`]).
     fn trim(&mut self) {
-        self.dropped += trim(&mut self.held, MAX_HELD_VOTES, |vote| {
-            vote.attestation.data.slot
-        });
-        self.dropped += trim(&mut self.singles, MAX_HELD_SINGLE_VOTES, |vote| {
-            vote.data.slot
-        });
+        self.dropped += self.held.trim(MAX_HELD_VOTES);
+        self.dropped += self.singles.trim(MAX_HELD_SINGLE_VOTES);
     }
 
     /// Keeps the attestations of `block`, whose import gave the post-state `post`. They can pass the
@@ -195,7 +309,7 @@ impl<E: Preset> Votes<E> {
                 self.dropped += 1;
                 continue;
             };
-            self.held.push_back(ValidVote {
+            self.held.push(ValidVote {
                 attestation: attestation.clone(),
                 checked: Checked::InBlock(of_block),
             });
@@ -204,31 +318,45 @@ impl<E: Preset> Votes<E> {
 
     /// Gives each vote of a slot before the one of `store` to fork choice.
     pub(super) fn apply(&mut self, store: &mut Store<E>, committees: &Committees) {
+        self.apply_by(store, |store, group| turn(store, committees, group));
+    }
+
+    /// [`Self::apply`] with `turn`, which decides one time for each group.
+    fn apply_by(&mut self, store: &mut Store<E>, turn: impl Fn(&Store<E>, &Group) -> Turn) {
         let before = self.dropped;
-        for vote in std::mem::take(&mut self.held) {
-            let from_block = matches!(vote.checked, Checked::InBlock(_));
-            match turn(store, committees, &vote.attestation.data, from_block) {
-                Turn::Wait => self.held.push_back(vote),
-                Turn::Drop => self.dropped += 1,
+        let slot = get_current_slot(store);
+        for group in self.held.due(slot) {
+            match turn(store, &group) {
+                Turn::Wait => {}
+                Turn::Drop => self.dropped += self.held.take(&group).len() as u64,
                 Turn::Now(kept) => {
-                    let (checked, vote) = (&vote.checked, &vote.attestation);
-                    let applied = on_attestation_with(store, checked, vote, from_block, &kept);
-                    self.count_refused(applied, from_block);
+                    let from_block = group.from_block;
+                    for ValidVote {
+                        attestation,
+                        checked,
+                    } in self.held.take(&group)
+                    {
+                        let applied =
+                            on_attestation_with(store, &checked, &attestation, from_block, &kept);
+                        self.count_refused(applied, from_block);
+                    }
                 }
             }
         }
-        for vote in std::mem::take(&mut self.singles) {
-            match turn(store, committees, &vote.data, false) {
-                Turn::Wait => self.singles.push_back(vote),
-                Turn::Drop => self.dropped += 1,
+        for group in self.singles.due(slot) {
+            match turn(store, &group) {
+                Turn::Wait => {}
+                Turn::Drop => self.dropped += self.singles.take(&group).len() as u64,
                 Turn::Now(kept) => {
-                    let Some(vote) = of_one::<E>(&vote, &kept) else {
-                        self.dropped += 1;
-                        continue;
-                    };
-                    let applied =
-                        on_attestation_with(store, &Checked::InGossip, &vote, false, &kept);
-                    self.count_refused(applied, false);
+                    for vote in self.singles.take(&group) {
+                        let Some(vote) = of_one::<E>(&vote, &kept) else {
+                            self.dropped += 1;
+                            continue;
+                        };
+                        let applied =
+                            on_attestation_with(store, &Checked::InGossip, &vote, false, &kept);
+                        self.count_refused(applied, false);
+                    }
                 }
             }
         }
@@ -273,21 +401,9 @@ impl<E: Preset> Votes<E> {
     }
 }
 
-/// Drops the votes of `queue` past `max`, those of the oldest slot first, and gives their number. So
-/// late votes cannot push out the votes of the current slot.
-fn trim<T>(queue: &mut VecDeque<T>, max: usize, slot: impl Fn(&T) -> Slot) -> u64 {
-    let mut dropped = 0;
-    while queue.len() > max {
-        let oldest = (0..queue.len()).min_by_key(|at| slot(&queue[*at]));
-        queue.remove(oldest.unwrap_or_default());
-        dropped += 1;
-    }
-    dropped
-}
-
-/// What [`Votes::apply`] does with a vote.
+/// What [`Votes::apply`] does with a group whose slot is over.
 enum Turn {
-    /// Its slot is not over, or its committees are not there.
+    /// Its committees are not there.
     Wait,
     /// It has no state, or its target epoch went by without committees.
     Drop,
@@ -295,24 +411,15 @@ enum Turn {
     Now(Arc<CommitteeCache>),
 }
 
-/// The turn of a vote for `data`.
-fn turn<E: Preset>(
-    store: &Store<E>,
-    committees: &Committees,
-    data: &AttestationData,
-    from_block: bool,
-) -> Turn {
-    if data.slot >= get_current_slot(store) {
-        return Turn::Wait;
-    }
-    let target = &data.target;
-    let Some(state) = store.committee_state(target) else {
+/// The turn of `group`, whose slot is over.
+fn turn<E: Preset>(store: &Store<E>, committees: &Committees, group: &Group) -> Turn {
+    let Some(state) = store.committee_state(&group.target()) else {
         return Turn::Drop;
     };
-    match committees.kept(state, target.epoch) {
+    match committees.kept(state, group.epoch) {
         Some(kept) => Turn::Now(kept),
-        None if from_block => Turn::Wait,
-        None if target.epoch.saturating_add(1) >= get_current_store_epoch(store) => Turn::Wait,
+        None if group.from_block => Turn::Wait,
+        None if group.epoch.saturating_add(1) >= get_current_store_epoch(store) => Turn::Wait,
         None => Turn::Drop,
     }
 }
@@ -395,6 +502,7 @@ mod tests {
     use fork_choice::{get_forkchoice_store, on_tick, LatestMessage};
     use state_transition::state_root;
     use state_transition::testing::{genesis_state, signed_block};
+    use std::cell::Cell;
     use std::num::NonZeroU64;
     use tree_hash::TreeHash;
 
@@ -441,13 +549,18 @@ mod tests {
 
         /// The vote of committee 0 of `slot` for the anchor, and its members.
         fn vote(&self, slot: Slot) -> (ValidVote<E>, Vec<ValidatorIndex>) {
+            self.vote_of(slot, 0)
+        }
+
+        /// The vote of committee `index` of `slot` for the anchor, and its members.
+        fn vote_of(&self, slot: Slot, index: usize) -> (ValidVote<E>, Vec<ValidatorIndex>) {
             let (state, epoch) = (self.state(), slot / 8);
             let cache = CommitteeCache::new(state, epoch).unwrap();
-            let members = cache.committee(slot, 0).unwrap().to_vec();
+            let members = cache.committee(slot, index as u64).unwrap().to_vec();
             let mut aggregation_bits = ProgressiveBitList::with_capacity(members.len());
             (0..members.len()).for_each(|i| aggregation_bits.set(i, true).unwrap());
             let mut committee_bits = BitVector::new();
-            committee_bits.set(0, true).unwrap();
+            committee_bits.set(index, true).unwrap();
             let checkpoint = |epoch| Checkpoint {
                 epoch,
                 root: self.root,
@@ -489,7 +602,7 @@ mod tests {
         }
 
         fn held(&self) -> usize {
-            self.votes.held.len()
+            self.votes.held.votes.len()
         }
 
         /// How many of `members` have the latest message of `slot`.
@@ -533,18 +646,141 @@ mod tests {
         w.votes.hold_single(w.single(1, members[2]));
         w.apply();
         assert!(w.votes.first_unasked(&w.store, &w.committees).is_none());
-        assert_eq!(w.votes.singles.len(), 1, "slot 1 is not over");
+        assert_eq!(w.votes.singles.votes.len(), 1, "slot 1 is not over");
         w.tick(2);
         w.apply();
-        assert_eq!(w.votes.singles.len(), 1, "no committees");
+        assert_eq!(w.votes.singles.votes.len(), 1, "no committees");
         let next = w.votes.first_unasked(&w.store, &w.committees);
         assert_eq!(next.map(|(target, _)| target.epoch), Some(0));
         w.shuffle(0);
         assert!(w.votes.is_ready(&w.store, &w.committees));
         w.apply();
-        assert_eq!((w.votes.singles.len(), w.votes.dropped()), (0, 0));
+        assert_eq!((w.votes.singles.votes.len(), w.votes.dropped()), (0, 0));
         assert_eq!(w.counted(&members, 1), 1);
         assert_eq!(w.counted(&members[2..3], 1), 1);
+    }
+
+    /// A vote of the second committee of a slot counts for the members of that committee.
+    #[test]
+    fn a_vote_of_another_committee_counts_for_its_members() {
+        let mut w = world();
+        w.shuffle(0);
+        let (_, first) = w.vote(1);
+        let (aggregate, second) = w.vote_of(1, 1);
+        assert!(first.iter().all(|member| !second.contains(member)));
+        let single = SingleAttestation {
+            committee_index: 1,
+            ..w.single(1, second[2])
+        };
+        w.votes.hold_single(single);
+        w.tick(2);
+        w.apply();
+        assert_eq!(w.counted(&second, 1), 1);
+        assert_eq!(w.counted(&second[2..3], 1), 1);
+        w.votes.hold(aggregate);
+        w.apply();
+        let counted = (w.counted(&first, 1), w.counted(&second, 1));
+        assert_eq!((counted, w.votes.dropped()), ((0, second.len()), 0));
+    }
+
+    /// A vote at the limit, and a turn of the core in the slot of the votes, read no vote that waits.
+    #[test]
+    fn a_vote_at_the_limit_reads_no_other_vote() {
+        struct Counted<'a>(Group, &'a Cell<usize>);
+        impl Waits for Counted<'_> {
+            fn group(&self) -> Group {
+                self.1.set(self.1.get() + 1);
+                self.0
+            }
+        }
+        const MAX: usize = 100;
+        let (w, reads) = (world(), Cell::new(0));
+        let vote = |slot| Counted(w.vote(slot).0.group(), &reads);
+        let mut queue = Queue::default();
+        for slot in [[2; MAX], [3; MAX]].concat() {
+            queue.push(vote(slot));
+            queue.trim(MAX);
+            assert_eq!(queue.due(2), []);
+        }
+        assert_eq!((queue.votes.len(), queue.groups.len()), (MAX, 1));
+        assert_eq!(
+            reads.get(),
+            3 * MAX,
+            "one for each vote, and one as it leaves"
+        );
+        assert_eq!(queue.due(3), []);
+        let [group] = queue.due(4)[..] else {
+            panic!("one group");
+        };
+        assert_eq!(queue.take(&group).len(), MAX);
+        assert!(queue.votes.is_empty() && queue.groups.is_empty());
+        assert_eq!(reads.get(), 3 * MAX);
+    }
+
+    /// In one slot the last votes to come stay at the limit, for each target, whatever the roots are.
+    /// The turns go in the order of the first votes too.
+    #[test]
+    fn the_order_of_arrival_decides_at_the_limit() {
+        const MAX: usize = 100;
+        let w = world();
+        for roots in [[1, 2], [2, 1]] {
+            let vote = |n: usize| {
+                let mut vote = w.single(1, n as u64);
+                vote.data.target.root = Root::repeat_byte(roots[n % 2]);
+                vote
+            };
+            let mut queue = Queue::default();
+            let dropped: u64 = (0..3 * MAX)
+                .map(|n| {
+                    queue.push(vote(n));
+                    queue.trim(MAX)
+                })
+                .sum();
+            assert_eq!(dropped, 2 * MAX as u64);
+            let due = queue.due(2);
+            let of_group: Vec<_> = due.iter().map(|group| group.root).collect();
+            assert_eq!(of_group, roots.map(Root::repeat_byte));
+            for (first, group) in (2 * MAX as u64..).zip(&due) {
+                let got = queue
+                    .take(group)
+                    .into_iter()
+                    .map(|vote| vote.attester_index);
+                let want = (first..3 * MAX as u64).step_by(2);
+                assert!(got.eq(want), "roots {roots:?}");
+            }
+        }
+    }
+
+    /// The core decides one time for all votes of a group. A group that waits stays, and one without a
+    /// place leaves as a whole.
+    #[test]
+    fn a_group_of_votes_has_one_turn() {
+        const VOTES: usize = 50;
+        let mut w = world();
+        for _ in 0..VOTES {
+            w.votes.hold(w.vote(1).0);
+            w.votes.hold_single(w.single(1, 0));
+            w.votes.hold_single(w.single(2, 0));
+        }
+        // Slots 2 and 15 have the votes wait, and from slot 16 they have no place.
+        for (slot, turns, want) in [
+            (2, 2, (3, 0)),
+            (15, 3, (3, 0)),
+            (16, 3, (0, 3)),
+            (17, 0, (0, 3)),
+        ] {
+            w.tick(slot);
+            let count = Cell::new(0);
+            let (store, committees) = (&mut w.store, &w.committees);
+            w.votes.apply_by(store, |store, group| {
+                count.set(count.get() + 1);
+                turn(store, committees, group)
+            });
+            assert_eq!(count.get(), turns, "slot {slot}");
+            let left = w.held() + w.votes.singles.votes.len();
+            let want = (want.0 * VOTES, want.1 * VOTES as u64);
+            assert_eq!((left, w.votes.dropped()), want, "slot {slot}");
+        }
     }
 
     /// Without committees a single attestation leaves with its epoch. One whose attester is not in
@@ -557,7 +793,7 @@ mod tests {
         for (slot, want) in [(15, (1, 0)), (16, (0, 1))] {
             w.tick(slot);
             w.apply();
-            let got = (w.votes.singles.len(), w.votes.dropped());
+            let got = (w.votes.singles.votes.len(), w.votes.dropped());
             assert_eq!(got, want, "slot {slot}");
         }
 
@@ -566,7 +802,7 @@ mod tests {
         w.votes.hold_single(w.single(1, 64));
         w.tick(2);
         w.apply();
-        assert_eq!((w.votes.singles.len(), w.votes.dropped()), (0, 1));
+        assert_eq!((w.votes.singles.votes.len(), w.votes.dropped()), (0, 1));
     }
 
     /// Single attestations have a limit of their own: the oldest slot goes first, and no aggregate
@@ -584,8 +820,8 @@ mod tests {
             w.votes.hold_single(new.clone());
         }
         let singles = &w.votes.singles;
-        assert_eq!(singles.len(), MAX_HELD_SINGLE_VOTES);
-        assert!(singles.iter().all(|vote| vote.data.slot == 3));
+        assert_eq!(singles.votes.len(), MAX_HELD_SINGLE_VOTES);
+        assert!(singles.groups.keys().all(|group| group.slot == 3));
         assert_eq!((w.held(), w.votes.dropped()), (MAX_HELD_VOTES, 1));
     }
 
@@ -598,8 +834,7 @@ mod tests {
             w.votes.hold(w.vote(slot).0);
         }
         assert_eq!((w.held(), w.votes.dropped()), (MAX_HELD_VOTES, 3));
-        let slots = w.votes.held.iter().map(|vote| vote.attestation.data.slot);
-        assert!(slots.eq([8].repeat(MAX_HELD_VOTES)));
+        assert!(w.votes.held.groups.keys().all(|group| group.slot == 8));
     }
 
     /// The attestations of a block are due at once, so they need no place of a vote that waits.

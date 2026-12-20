@@ -47,6 +47,7 @@ pub mod beacon_block;
 pub mod data_column_sidecar;
 pub mod execution_payload;
 pub mod execution_payload_bid;
+mod finalized;
 pub mod ops;
 pub mod payload_attestation;
 pub mod seen;
@@ -69,6 +70,7 @@ pub use execution_payload::{
     verify_withdrawals_limit, RequestCounts,
 };
 pub use execution_payload_bid::{should_build_on_full, validate_execution_payload_bid_gossip};
+pub use finalized::FinalizedWalks;
 pub use ops::{
     validate_attester_slashing_gossip, validate_proposer_slashing_gossip,
     validate_voluntary_exit_gossip,
@@ -124,6 +126,19 @@ pub trait StoreView<E: Preset> {
 
     /// `store.finalized_checkpoint`.
     fn finalized_checkpoint(&self) -> &Checkpoint;
+
+    /// `get_checkpoint_block(store, root, store.finalized_checkpoint.epoch)`
+    /// ([`FinalizedWalks::ancestor`]).
+    ///
+    /// This default walks each time. A view that serves unsigned messages must keep one
+    /// [`FinalizedWalks`] for all of them.
+    ///
+    /// # Errors
+    ///
+    /// [`IgnoreReason::UnknownAncestor`] if the store does not have a block of the walk.
+    fn finalized_ancestor(&self, root: Root) -> Result<Root, IgnoreReason> {
+        FinalizedWalks::default().ancestor(self, root)
+    }
 
     /// `store.genesis_time_ms`.
     fn genesis_time_ms(&self) -> u64;

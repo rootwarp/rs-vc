@@ -597,8 +597,8 @@ use fork_choice::{
     ForkChoiceNode, PayloadImport, StateProvider, Store,
 };
 use gossip_validation::{
-    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, IgnoreReason, Seen,
-    SeenKey, Verdict,
+    validate_beacon_block_gossip, validate_execution_payload_envelope_gossip, FinalizedWalks,
+    IgnoreReason, Seen, SeenKey, Verdict,
 };
 use network_config::ChainConfig;
 use prometheus_client::registry::Registry;
@@ -1506,6 +1506,8 @@ pub struct ChainCore<E: Preset> {
     refused: Refused<Outcome>,
     /// The keys of the valid gossip messages (see [Gossip](#gossip)).
     seen: Seen,
+    /// The walks of the gossip checks to the finalized block.
+    walks: FinalizedWalks,
     committees: Committees,
     /// What the imports keep for the next ones.
     caches: TransitionCaches,
@@ -1639,6 +1641,7 @@ impl<E: Preset> ChainCore<E> {
             committed: HashSet::from([head.block_root]),
             refused: Refused::new(MAX_REFUSED_ROOTS),
             seen: Seen::default(),
+            walks: FinalizedWalks::default(),
             committees: Committees::default(),
             caches: TransitionCaches::default(),
             votes: Votes::default(),
@@ -2709,6 +2712,7 @@ impl<E: Preset> ChainCore<E> {
                 head: self.head.block_root,
                 statuses: &self.statuses,
                 committees: RefCell::new(&mut self.committees),
+                walks: RefCell::new(&mut self.walks),
                 runtime,
             };
             match work {
@@ -5529,7 +5533,9 @@ impl<E: Preset> StateProvider<E> for CopyPost<'_, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus_types::common::{AttestationData, SingleAttestation};
     use consensus_types::Minimal;
+    use state_transition::caches::CommitteeCache;
     use state_transition::testing::signed_block;
     use testkit::anchor::fixtures::{pinned_export, AnchorFiles};
     use testkit::anchor::load_anchor;
@@ -5624,6 +5630,60 @@ mod tests {
             let mut updates = core.slot_updates.take().unwrap();
             core.update_confirmation(&mut updates, head, 3).unwrap();
             assert_eq!(core.caches.shuffles(), usize::from(!is_ready));
+        }
+    }
+
+    /// The core keeps the walks to the finalized block, so the next message for a block walks no block.
+    #[tokio::test(start_paused = true)]
+    async fn the_walks_to_the_finalized_block_are_kept() {
+        let mut core = genesis_core();
+        let anchor = core.anchor.root();
+        let mut post = core.store.block_state(anchor).unwrap().clone();
+        post.slot = 1;
+        let mut block = signed_block::<Minimal>(1, 0);
+        block.message.parent_root = anchor;
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.parent_block_hash = post.latest_block_hash;
+        let at_1 = core.genesis_time * 1000 + core.config.slot_duration_ms();
+        fork_choice::on_tick(&mut core.store, at_1).unwrap();
+        fork_choice::testing::mark_payload_verified(&mut core.store, anchor);
+        on_block(&mut core.store, &CopyPost { post: &post }, &block).unwrap();
+        core.clock = Arc::new(move || u128::from(at_1));
+        let state = core.store.block_state(anchor).unwrap();
+        core.committees
+            .get(state, 0, For::Message, |shuffle| shuffle());
+        let committee = CommitteeCache::new(state, 0).unwrap();
+        let root = tree_hash::TreeHash::tree_hash_root(&block.message);
+        let checkpoint = |root| Checkpoint { epoch: 0, root };
+        let vote = |member: usize| SingleAttestation {
+            committee_index: 0,
+            attester_index: committee.committee(1, 0).unwrap()[member],
+            data: AttestationData {
+                slot: 1,
+                index: 0,
+                beacon_block_root: root,
+                source: checkpoint(Root::ZERO),
+                target: checkpoint(anchor),
+            },
+            signature: [1; 96],
+        };
+        let subnet_id = committee.committees_per_slot();
+        for member in [0, 1] {
+            let (reply, mut answer) = oneshot::channel();
+            let attestation = Box::new(vote(member));
+            let item = GossipItem {
+                work: GossipWork::Operation(Operation::Attestation {
+                    attestation,
+                    subnet_id,
+                }),
+                deadline: Instant::now() + Duration::from_secs(1),
+                reply,
+                place: None,
+            };
+            core.serve_gossip(item, &Handle::current());
+            let verdict = answer.try_recv().unwrap().unwrap();
+            assert!(matches!(verdict, Verdict::Pending { .. }), "{verdict:?}");
+            assert_eq!(core.walks.len(), 1, "the block of the vote");
         }
     }
 

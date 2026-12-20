@@ -21,8 +21,8 @@ use gossip_validation::{
     validate_attester_slashing_gossip, validate_beacon_aggregate_and_proof_gossip,
     validate_beacon_attestation_gossip, validate_data_column_sidecar_gossip,
     validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
-    validate_voluntary_exit_gossip, PayloadValidationStatus, PendingColumn, RejectReason, Seen,
-    StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
+    validate_voluntary_exit_gossip, FinalizedWalks, IgnoreReason, PayloadValidationStatus,
+    PendingColumn, RejectReason, Seen, StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use network_config::ChainConfig;
 use state_transition::accessors::get_current_epoch;
@@ -310,6 +310,8 @@ pub(super) struct HeadView<'a, E: Preset> {
     pub(super) head: Root,
     pub(super) statuses: &'a ExecutionStatuses,
     pub(super) committees: RefCell<&'a mut Committees>,
+    /// The ones of the core, for all messages: a copy of a message or a bad signature costs no walk.
+    pub(super) walks: RefCell<&'a mut FinalizedWalks>,
     /// Where a shuffle runs.
     pub(super) runtime: &'a Handle,
 }
@@ -359,6 +361,10 @@ impl<E: Preset> StoreView<E> for HeadView<'_, E> {
 
     fn finalized_checkpoint(&self) -> &Checkpoint {
         self.store.finalized_checkpoint()
+    }
+
+    fn finalized_ancestor(&self, root: Root) -> Result<Root, IgnoreReason> {
+        self.walks.borrow_mut().ancestor(self.store, root)
     }
 
     fn genesis_time_ms(&self) -> u64 {
@@ -492,11 +498,13 @@ mod tests {
                 statuses.record(hash, parent, verdict);
             }
             let mut committees = Committees::default();
+            let mut walks = FinalizedWalks::default();
             let view = HeadView {
                 store: &store,
                 head: root,
                 statuses: &statuses,
                 committees: RefCell::new(&mut committees),
+                walks: RefCell::new(&mut walks),
                 runtime: &Handle::current(),
             };
             assert_eq!(view.payload_status(root), want, "{verdict:?}");

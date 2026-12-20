@@ -201,7 +201,7 @@ where
             block.slot,
             block.proposer_index,
             finalized_slot,
-            after_signature(store, block, parent, finalized_slot, blob_schedule),
+            after_signature(store, block, parent, blob_schedule),
         ),
     }
 }
@@ -270,7 +270,6 @@ fn after_signature<E, S>(
     store: &S,
     block: &BeaconBlock<E>,
     (parent, parent_state): Parent<'_, E>,
-    finalized_slot: Slot,
     blob_schedule: &dyn BlobSchedule,
 ) -> Result<(), Failure>
 where
@@ -292,7 +291,7 @@ where
         .into());
     }
     let finalized = store.finalized_checkpoint().root;
-    let checkpoint_block = checkpoint_block(store, block.parent_root, finalized, finalized_slot)?;
+    let checkpoint_block = store.finalized_ancestor(block.parent_root)?;
     if checkpoint_block != finalized {
         return Err(RejectReason::NotFinalizedDescendant {
             finalized,
@@ -333,34 +332,4 @@ where
         .into());
     }
     Ok(())
-}
-
-/// `get_checkpoint_block(store, root, finalized_epoch)` (`gloas/fork-choice.md` L421-428), where
-/// `finalized_slot` is the first slot of that epoch. It reads [`StoreView::block`], so it also
-/// walks the blocks that a prune dropped and the store retains: such a block does not descend
-/// from the finalized block.
-///
-/// The walk stops at the block `finalized` also if its slot is after `finalized_slot`. That is
-/// the anchor of a checkpoint sync, and the store has no block below it, as in
-/// [`fork_choice::get_ancestor`].
-pub(crate) fn checkpoint_block<E, S>(
-    store: &S,
-    mut root: Root,
-    finalized: Root,
-    finalized_slot: Slot,
-) -> Result<Root, IgnoreReason>
-where
-    E: Preset,
-    S: StoreView<E> + ?Sized,
-{
-    while root != finalized {
-        let block = store
-            .block(root)
-            .ok_or(IgnoreReason::UnknownAncestor(root))?;
-        if block.slot <= finalized_slot {
-            break;
-        }
-        root = block.parent_root;
-    }
-    Ok(root)
 }

@@ -8,7 +8,7 @@
 //!
 //! Each check that needs no committee comes first. Then come at most one [`StoreView::committees`]
 //! and one read of the one committee (at most `MAX_VALIDATORS_PER_COMMITTEE`, 2,048 members). The one
-//! signature set has one signer.
+//! signature set has one signer. The walks are those of the aggregates.
 //!
 //! # Deviations
 //!
