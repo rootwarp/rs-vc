@@ -7,6 +7,7 @@
 //! - [`p2p`]: the client of `ethswarm.p2p.v1`.
 //! - [`download`](mod@download): the loop that joins them.
 //! - `finalized`: a run of the download that gives each batch to cl-chain.
+//! - `head`: the blocks from there to the head of the peers, from one peer at a time.
 //!
 //! # Who has what
 //!
@@ -42,6 +43,7 @@ pub mod batch;
 pub mod budget;
 pub mod download;
 pub(crate) mod finalized;
+pub(crate) mod head;
 pub mod p2p;
 pub mod peers;
 pub mod scheduler;

@@ -77,6 +77,14 @@ impl Batch {
         Some(Self::pending(start_slot, last.min(target)))
     }
 
+    /// The slots after `after`, at most `count` of them and none after `target`. It has no edges, so one
+    /// peer can give a short range alone. `None` if no slot is left.
+    pub(crate) fn span(after: Slot, target: Slot, count: u64) -> Option<Self> {
+        let count = count.min(MAX_REQUEST_BLOCKS_DENEB);
+        let last = after.saturating_add(count).min(target);
+        (last > after).then(|| Self::pending(after + 1, last))
+    }
+
     /// The batch that ends just before slot `before`, or `None` if `lowest` is `before` or later. This is
     /// [`after`](Self::after) in reverse: it begins at the edge before, or at `lowest`.
     pub(crate) fn before(before: Slot, lowest: Slot, slots_per_epoch: u64) -> Option<Self> {

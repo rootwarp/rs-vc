@@ -28,7 +28,7 @@ use consensus_types::primitives::{Root, U256};
 use consensus_types::Minimal;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{
-    Envelope, Error as WireError, ErrorCode, PayloadType, PeerId, Verdict,
+    Checkpoint, Envelope, Error as WireError, ErrorCode, PayloadType, PeerId, Verdict,
 };
 use ethswarm_proto::p2p;
 use ethswarm_proto::verify::verify_service_client::VerifyServiceClient;
@@ -103,8 +103,13 @@ impl Net {
     /// [`Self::new`] with its genesis one slot ago, and a key for each proposer. So a block and its
     /// envelope can have the slot of now ([`Self::next_slot`]).
     pub fn of_now() -> Self {
+        Self::begun(1)
+    }
+
+    /// [`Self::of_now`] with its genesis `slots` slots ago.
+    pub fn begun(slots: u64) -> Self {
         let now = u64::try_from(system_ms() / 1000).unwrap();
-        Self::build(Some(now - 6))
+        Self::build(Some(now - 6 * slots))
     }
 
     fn build(genesis_time: Option<u64>) -> Self {
@@ -166,11 +171,11 @@ impl Net {
         panic!("the export has no block at slot {slot}");
     }
 
-    fn config(&self) -> ChainConfig {
+    pub fn config(&self) -> ChainConfig {
         ChainConfig::from_devnet_yaml(self.yaml.as_bytes()).unwrap()
     }
 
-    fn times(&self) -> Genesis {
+    pub fn times(&self) -> Genesis {
         Genesis {
             genesis_time: self.state.genesis_time,
             genesis_validators_root: self.genesis[8..40].try_into().unwrap(),
@@ -244,14 +249,27 @@ impl Net {
 
     /// The signed block at slot 2 on the payload of `parent`, whose post-state is `pre`.
     pub fn signed_on_payload(&self, parent: &Block, pre: &State, n: u8) -> Block {
-        let (block, _) = el::full_child_at(&self.config(), parent, pre, 2, n);
-        self.signed(block, pre).0
+        self.signed_on_payload_at(parent, pre, 2, n).0
+    }
+
+    /// [`Self::signed_on_payload`] at `slot`, with its post-state.
+    pub fn signed_on_payload_at(
+        &self,
+        parent: &Block,
+        pre: &State,
+        slot: u64,
+        n: u8,
+    ) -> (Block, State) {
+        let (block, _) = el::full_child_at(&self.config(), parent, pre, slot, n);
+        self.signed(block, pre)
     }
 
     /// `block` on `pre` with the signatures of its proposer, and its post-state.
     fn signed(&self, mut block: Block, pre: &State) -> (Block, State) {
         let key = key_of(block.message.proposer_index);
-        let randao = randao_signature_set(pre, &block.message.body).unwrap();
+        // The reveal is for the epoch of the block, and `pre` can be in the one before.
+        let at = el::advanced(pre, block.message.slot, &self.config());
+        let randao = randao_signature_set(&at, &block.message.body).unwrap();
         block.message.body.randao_reveal = sign(&key, randao.signing_root().as_slice());
         let (mut block, post) = el::sealed(pre, block, &self.config());
         block.signature = sign(&key, &proposer_set(pre, &block).signing_root);
@@ -358,19 +376,41 @@ pub fn host_of(network: &Net, node_id: U256, extra: &str) -> Host {
     Host::on(genesis, node_id, |text| text + extra)
 }
 
-/// cl-p2p with one peer. A request gets the objects that it names.
+/// [`host`] with the longest wait for cl-verify, for a test that must not depend on the load.
+pub fn patient_host(network: &Net, extra: &str) -> Host {
+    let genesis = (network.yaml.clone(), network.genesis.clone());
+    let engine = "[chain.engine]\n";
+    let wait = format!("verify_timeout_ms = 60000\n\n{engine}");
+    let edit = |text: String| text.replace(engine, &wait) + extra;
+    Host::on(genesis, U256::from(7), edit)
+}
+
+/// cl-p2p with one peer, whose head is the last of the blocks. A request gets the objects that it names.
 pub struct OnePeer {
     link: Link,
     /// The peer also has each column of those with a blob ([`zero_column`]).
     blocks: Vec<Block>,
     envelopes: Vec<el::Envelope>,
     confirmed: Arc<Mutex<Vec<u64>>>,
+    /// The epoch that the peer finalized.
+    finalized: u64,
 }
 
 impl OnePeer {
     /// Serves at the `p2p_socket` of `host`, until the runtime of the test ends. Returns the columns that
     /// the node confirmed.
     pub fn start(
+        host: &Host,
+        network: &Net,
+        blocks: Vec<Block>,
+        envelopes: Vec<el::Envelope>,
+    ) -> Arc<Mutex<Vec<u64>>> {
+        Self::start_at(0, host, network, blocks, envelopes)
+    }
+
+    /// [`Self::start`] with a peer that finalized the epoch `finalized`.
+    pub fn start_at(
+        finalized: u64,
         host: &Host,
         network: &Net,
         blocks: Vec<Block>,
@@ -383,6 +423,7 @@ impl OnePeer {
             blocks,
             envelopes,
             confirmed: Arc::clone(&confirmed),
+            finalized,
         });
         let server = tonic::transport::Server::builder().add_service(server);
         tokio::spawn(server.serve_with_incoming(UnixListenerStream::new(listener)));
@@ -432,14 +473,40 @@ impl NetworkService for OnePeer {
     type RequestPayloadEnvelopesByRangeStream = StubStream<p2p::RequestPayloadEnvelopesByRangeResponse>;
     type RequestPayloadEnvelopesByRootStream = StubStream<p2p::RequestPayloadEnvelopesByRootResponse>;
     not_here! {
-        list_peers(ListPeersRequest) -> p2p::ListPeersResponse;
-        request_blocks_by_range(RequestBlocksByRangeRequest) -> Self::RequestBlocksByRangeStream;
         request_data_columns_by_range(RequestDataColumnsByRangeRequest) -> Self::RequestDataColumnsByRangeStream;
         request_payload_envelopes_by_range(RequestPayloadEnvelopesByRangeRequest) -> Self::RequestPayloadEnvelopesByRangeStream;
         report_peer(ReportPeerRequest) -> p2p::ReportPeerResponse;
         disconnect_peer(DisconnectPeerRequest) -> p2p::DisconnectPeerResponse;
         get_node_identity(GetNodeIdentityRequest) -> p2p::GetNodeIdentityResponse;
         list_node_peers(ListNodePeersRequest) -> p2p::ListNodePeersResponse;
+    }
+
+    async fn list_peers(
+        &self,
+        _: Request<p2p::ListPeersRequest>,
+    ) -> Result<Response<p2p::ListPeersResponse>, Status> {
+        let status = p2p::PeerStatus {
+            finalized: Some(Checkpoint { epoch: self.finalized, ..Default::default() }),
+            head_slot: self.blocks.last().map_or(0, |block| block.message.slot),
+            ..Default::default()
+        };
+        let peer = p2p::PeerInfo {
+            peer: Some(PeerId { id: "peer".into() }),
+            status: Some(status),
+            ..Default::default()
+        };
+        Ok(Response::new(p2p::ListPeersResponse { peers: vec![peer] }))
+    }
+
+    async fn request_blocks_by_range(
+        &self,
+        request: Request<p2p::RequestBlocksByRangeRequest>,
+    ) -> Result<Response<Self::RequestBlocksByRangeStream>, Status> {
+        let request = request.into_inner();
+        let slots = request.start_slot..request.start_slot + request.count;
+        let found = self.blocks.iter().filter(|block| slots.contains(&block.message.slot));
+        let found = found.map(|block| (block.message.slot, el::root(block), block.as_ssz_bytes()));
+        answer_with!(self, request, RequestBlocksByRangeResponse, RequestBlocksByRangeResponseBody, SignedBeaconBlock, found)
     }
 
     async fn request_blocks_by_root(

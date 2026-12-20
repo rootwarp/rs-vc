@@ -1,11 +1,11 @@
 //! The loop of the service: it gives cl-chain an anchor if cl-chain has none, then the blocks up to the
-//! finalized checkpoint of the peers.
+//! finalized checkpoint of the peers, and then those up to their head.
 //!
 //! Each round starts with `ImportService/GetChainStatus` of cl-chain:
 //!
 //! | cl-chain | What the round does |
 //! |---|---|
-//! | has an anchor | gets the finalized range. It fetches no anchor, also after a restart |
+//! | has an anchor | gets the finalized range or the head range. It fetches no anchor, also after a restart |
 //! | says that it has none (`ERROR_CODE_NOT_FOUND`) | fetches the anchor of the operator, and hands it over |
 //! | does not answer, or answers with another error | waits. It fetches nothing, because cl-chain can have an anchor |
 //!
@@ -24,7 +24,26 @@
 //! The report does not go back while a range runs, or after it ended early: the next `GetChainStatus` says
 //! what is true then.
 //!
-//! The blocks from there to the head come in the next part of #1778.
+//! # The head range
+//!
+//! With each finalized block, the target is the last slot that the heads of more than half of the peers
+//! reached. A head after the slot of the clock is a false claim. So empty slots before now leave no gap:
+//! the head of the peers stays behind the clock too.
+//!
+//! | The head of cl-chain | The state |
+//! |---|---|
+//! | at most 32 slots before the target | SYNCED. Gossip and the parent fetch of cl-chain bring the blocks, and the loop only looks |
+//! | further behind | RANGE. `range::head` brings the blocks, in rounds with a bound on time and on requests |
+//!
+//! So SYNCED says only how far the head is. The EL can still have no verdict on it: `optimistic` and
+//! `el_offline` are in `GetChainStatus` of cl-chain, and `GetSyncProgressResponse` has no field for them.
+//!
+//! After a round that reached the target the head can stay behind, because fork choice prefers another
+//! branch. Then, and after a round in which no peer helped, the state is STALLED, with the waits of a
+//! finalized range that ended early. The loop asks cl-chain in such a wait too. When gossip brought it to
+//! where the range had to bring it, the wait ends, and the next round says what is left.
+//!
+//! One range runs at a time, so cl-sync has one `ImportBatch` stream.
 //!
 //! # The fetch
 //!
@@ -45,6 +64,7 @@ use crate::bootstrap::{hand_over, HandOverError};
 use crate::checkpoint::checks::Chain;
 use crate::checkpoint::fetch::{self, AnchorError};
 use crate::range::finalized::{self, FinalizedRange};
+use crate::range::head::{Ended, HeadRange, HeadWalk, MAX_LAG};
 use crate::range::p2p::P2p;
 use crate::range::peers::PeerId;
 use crate::settings::Checkpoint;
@@ -74,12 +94,13 @@ pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// weak-subjectivity period, which has 256 epochs at least.
 pub const MAX_ANCHOR_AGE: Duration = Duration::from_secs(3600);
 
-/// Why the state is STALLED while cl-chain has each finalized block.
-pub const NO_HEAD_SYNC: &str =
-    "cl-chain has the finalized blocks, and this version of cl-sync has no sync to the head";
-
 /// Why the state is STALLED while no peer says how far the chain is.
-pub const NO_PEER: &str = "cl-p2p has no peer with a finalized checkpoint that can be true";
+pub const NO_PEER: &str =
+    "cl-p2p has no peer with a finalized checkpoint and a head that can be true";
+
+/// Why the state is STALLED if the blocks up to the target do not move the head.
+pub const HEAD_STAYS: &str =
+    "cl-chain has blocks up to the head of the peers, and its own head is on another branch";
 
 /// Why the state is STALLED if no claim of a peer can be judged.
 pub const BEFORE_GENESIS: &str = "the clock of this host is before the genesis of the network";
@@ -157,10 +178,10 @@ fn bounded(reason: &str) -> String {
     ipc::error::wire_error(ErrorCode::ResourceUnavailable, reason).detail
 }
 
-/// What the loop knows of the finalized range.
+/// What the loop knows of the ranges.
 #[derive(Default)]
 struct Place {
-    /// The target of the last run that came to it, and the slot of the clock then.
+    /// The target of the last finalized range that came to it, and the slot of the clock then.
     reached: Option<(Slot, Slot)>,
     /// The peers that said that the last slots before a target are empty.
     empty_tail: BTreeSet<PeerId>,
@@ -168,6 +189,26 @@ struct Place {
     imported: Slot,
     /// The same of the last run that ended early.
     stood_at: Slot,
+    walk: HeadWalk,
+    /// `None` if no range ran in the last round.
+    enough: Option<Enough>,
+}
+
+/// Where cl-chain needs the last range no more.
+enum Enough {
+    /// Its finalized checkpoint is here.
+    Finalized(Slot),
+    /// Its head is here.
+    Head(Slot),
+}
+
+impl Enough {
+    fn is_there<E: Preset>(&self, status: &chain_pb::SyncStatus) -> bool {
+        match self {
+            Self::Finalized(slot) => start::<E>(status).is_ok_and(|(at, _)| at >= *slot),
+            Self::Head(slot) => status.head_slot >= *slot,
+        }
+    }
 }
 
 impl Place {
@@ -242,7 +283,8 @@ where
                         if place.imported > place.stood_at {
                             (place.stood_at, retry) = (place.imported, self.waits.retry);
                         }
-                        sleep(retry).await;
+                        self.wait::<E>(&mut client, retry, place.enough.as_ref())
+                            .await;
                         retry = (retry * 2).min(self.waits.retry_max);
                     }
                 }
@@ -267,14 +309,15 @@ where
         }
     }
 
-    /// Brings the blocks up to the finalized checkpoint of the peers, if cl-chain does not have them.
-    /// The error says why a range ended early.
+    /// Brings the blocks up to the finalized checkpoint of the peers, or else up to their head, if cl-chain
+    /// does not have them. The error says why a range ended early.
     async fn range<E: Preset>(
         &self,
         p2p: &P2p<T>,
         status: &chain_pb::SyncStatus,
         place: &mut Place,
     ) -> Result<(), String> {
+        place.enough = None;
         let view = match finalized::peers(p2p).await {
             Ok(view) => view,
             Err(why) => {
@@ -288,7 +331,8 @@ where
             return Ok(());
         };
         let epoch = E::slots_per_epoch();
-        let Some(finalized) = view.finalized_epoch(now / epoch, epoch) else {
+        let finalized = view.finalized_epoch(now, epoch);
+        let Some((finalized, head)) = finalized.zip(view.head_slot(now, epoch)) else {
             self.still(status, peers, NO_PEER);
             return Ok(());
         };
@@ -299,15 +343,18 @@ where
                 return Err(why);
             }
         };
-        let target = finalized.saturating_mul(epoch);
+        let finalized = finalized.saturating_mul(epoch);
+        let is_finalized = finalized > start.0.max(place.reached(now, epoch));
+        let target = if is_finalized { finalized } else { head };
         let at = pb::GetSyncProgressResponse {
             target_slot: target,
             peers: count(peers),
             ..anchored(status)
         };
-        if target <= start.0.max(place.reached(now, epoch)) {
+        if !is_finalized && is_near(status, target) {
+            place.walk.end();
             self.tell(Ok(pb::GetSyncProgressResponse {
-                reason: NO_HEAD_SYNC.into(),
+                state: pb::SyncState::Synced.into(),
                 ..at
             }));
             return Ok(());
@@ -316,24 +363,77 @@ where
             state: pb::SyncState::Range.into(),
             ..at
         }));
-        let imported = AtomicU64::new(0);
-        let range = FinalizedRange {
+        let last = AtomicU64::new(0);
+        let imported = |slot| {
+            last.fetch_max(slot, Relaxed);
+            self.change(|progress| progress.head_slot = progress.head_slot.max(slot));
+        };
+        if is_finalized {
+            place.enough = Some(Enough::Finalized(target));
+            let range = FinalizedRange {
+                chain: self.chain.clone(),
+                p2p,
+                start,
+                target,
+                poll: self.waits.poll,
+                imported: &imported,
+                connected: &|peers| self.change(|progress| progress.peers = count(peers)),
+            };
+            let end = range.run::<E>(view, &mut place.empty_tail).await;
+            place.imported = last.load(Relaxed);
+            end?;
+            place.reached = Some((target, self.slot().unwrap_or(now)));
+            return Ok(());
+        }
+        place.enough = Some(Enough::Head(target.saturating_sub(MAX_LAG)));
+        let range = HeadRange {
             chain: self.chain.clone(),
             p2p,
-            start,
+            head: status.head_slot,
+            checkpoint: start.0,
             target,
-            poll: self.waits.poll,
-            imported: &|slot| {
-                imported.fetch_max(slot, Relaxed);
-                self.change(|progress| progress.head_slot = progress.head_slot.max(slot));
-            },
-            connected: &|peers| self.change(|progress| progress.peers = count(peers)),
+            now,
+            imported: &imported,
         };
-        let end = range.run::<E>(view, &mut place.empty_tail).await;
-        place.imported = imported.load(Relaxed);
-        end?;
-        place.reached = Some((target, self.slot().unwrap_or(now)));
-        Ok(())
+        let end = range.run::<E>(view, &mut place.walk).await;
+        place.imported = last.load(Relaxed);
+        if end? == Ended::Paused {
+            return Ok(());
+        }
+        match chain_status(&mut ImportServiceClient::new(self.chain.clone())).await {
+            Ok(Some(status)) if !is_near(&status, target) => {
+                // A later target alone is no progress.
+                place.imported = status.head_slot;
+                self.change(|progress| progress.head_slot = status.head_slot);
+                Err(HEAD_STAYS.into())
+            }
+            // The next round asks again.
+            _ => Ok(()),
+        }
+    }
+
+    /// Waits for `time` after a range that ended early, or until cl-chain is at `enough`. An answer with no
+    /// head ends the wait too: the next round says what it means.
+    async fn wait<E: Preset>(
+        &self,
+        client: &mut ImportServiceClient<T>,
+        time: Duration,
+        enough: Option<&Enough>,
+    ) {
+        let by = Instant::now() + time;
+        loop {
+            let left = by.saturating_duration_since(Instant::now());
+            sleep(left.min(self.waits.poll)).await;
+            if Instant::now() >= by {
+                return;
+            }
+            match chain_status(client).await {
+                Ok(Some(status)) if !enough.is_some_and(|e| e.is_there::<E>(&status)) => {
+                    self.change(|progress| progress.head_slot = status.head_slot);
+                }
+                _ => return,
+            }
+        }
     }
 
     /// Says that a cl-chain with `status` gets no blocks now, and why. cl-p2p has `peers` peers.
@@ -452,6 +552,11 @@ where
             Err(why) => tracing::warn!(error = %why, "the sync waits for cl-chain"),
         }
     }
+}
+
+/// Whether the head of a cl-chain with `status` needs no range to the head `target` of the peers.
+fn is_near(status: &chain_pb::SyncStatus, target: Slot) -> bool {
+    target.saturating_sub(status.head_slot) <= MAX_LAG
 }
 
 fn count(peers: usize) -> u32 {

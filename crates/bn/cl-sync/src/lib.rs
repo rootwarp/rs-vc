@@ -2,8 +2,7 @@
 //!
 //! [`service`] is the process: its config ([`settings`]), its socket, its exit codes. [`server`]
 //! answers the RPCs. [`sync_loop`] gives cl-chain an anchor if it has none, and then the blocks up to the
-//! finalized checkpoint of the peers. There is no sync to the head and no backfill in the service yet, and
-//! the RPCs say so.
+//! head of the peers. There is no backfill in the service yet, and `StartBackfill` says so.
 //! `tests/contract.rs` runs the contract suite against the server, in process and over a Unix
 //! socket. The parts:
 //!

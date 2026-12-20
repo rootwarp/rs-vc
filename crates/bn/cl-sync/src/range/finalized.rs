@@ -65,9 +65,9 @@ pub const STUCK_AFTER: Duration = Duration::from_secs(300);
 pub const IMPORT_BYTES: usize = 16 << 20;
 
 /// The first wait before cl-chain gets a block again \[est\]. It doubles up to [`MAX_IMPORT_WAIT`].
-const IMPORT_WAIT: Duration = Duration::from_millis(200);
+pub(super) const IMPORT_WAIT: Duration = Duration::from_millis(200);
 
-const MAX_IMPORT_WAIT: Duration = Duration::from_secs(5);
+pub(super) const MAX_IMPORT_WAIT: Duration = Duration::from_secs(5);
 
 /// The time for the hello of cl-chain, and for one `ListPeers`.
 pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -98,16 +98,16 @@ struct Seen {
 }
 
 /// Since when cl-chain takes no block, and why.
-struct Stand {
+pub(super) struct Stand {
     since: Instant,
     /// Its last reason since then.
-    why: Option<String>,
+    pub(super) why: Option<String>,
     /// The last reason that is in the log ([`kind`]).
     told: String,
 }
 
 impl Stand {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             since: Instant::now(),
             why: None,
@@ -121,7 +121,7 @@ impl Stand {
     }
 
     /// cl-chain does not take the block at `slot` yet.
-    fn waits(&mut self, slot: Slot, why: &ContractError) {
+    pub(super) fn waits(&mut self, slot: Slot, why: &ContractError) {
         let kind = kind(why);
         if self.told != kind {
             tracing::warn!(slot, %why, "range sync: cl-chain does not take a block yet");
@@ -319,7 +319,7 @@ async fn stuck(mut stands: watch::Receiver<Stand>) -> String {
 }
 
 /// cl-chain can take the same blocks later.
-fn is_transient(why: &ContractError) -> bool {
+pub(super) fn is_transient(why: &ContractError) -> bool {
     use ErrorCode::{
         DeadlineExceeded, EngineUnavailable, NotSynced, Overloaded, ResourceUnavailable,
     };
@@ -337,12 +337,12 @@ fn kind(why: &ContractError) -> String {
     format!("{} {}", why.raw_code(), words.join(" "))
 }
 
-fn of_chain(why: ContractError) -> String {
+pub(super) fn of_chain(why: ContractError) -> String {
     format!("cl-chain: {why}")
 }
 
 /// The first of `blocks` that go in one request: at least one, then up to [`IMPORT_BYTES`].
-fn part(blocks: &[Envelope]) -> &[Envelope] {
+pub(super) fn part(blocks: &[Envelope]) -> &[Envelope] {
     let mut bytes = 0;
     let fit = blocks.iter().take_while(|block| {
         bytes += block.ssz.len();
@@ -353,17 +353,20 @@ fn part(blocks: &[Envelope]) -> &[Envelope] {
 }
 
 /// What one answer says about the blocks of its request.
-struct Taken {
+pub(super) struct Taken {
     /// How many of them cl-chain has, from the first on.
-    blocks: usize,
+    pub(super) blocks: usize,
     /// Why it does not have the next one.
-    error: Option<ContractError>,
+    pub(super) error: Option<ContractError>,
     /// The error is a proof against the next one. An error about the whole request is none.
-    is_fault: bool,
+    pub(super) is_fault: bool,
 }
 
 impl Taken {
-    fn of(answer: &pb::ImportBatchResponseBody, sent: usize) -> Result<Self, ContractError> {
+    pub(super) fn of(
+        answer: &pb::ImportBatchResponseBody,
+        sent: usize,
+    ) -> Result<Self, ContractError> {
         let blocks = usize::try_from(answer.imported).unwrap_or(usize::MAX);
         let violation = |why: String| Err(ContractError::violation(why));
         match &answer.error {

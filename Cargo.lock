@@ -905,6 +905,7 @@ dependencies = [
  "cl-chain",
  "cl-engine",
  "cl-p2p",
+ "cl-sync",
  "cl-verify",
  "consensus-types",
  "crypto-bls",

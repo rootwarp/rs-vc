@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "End-to-end tests of the beacon node services: the real cl-p2p with the real cl-verify and a cl-chain process."
+description = "End-to-end tests of the beacon node services: the real cl-p2p and the loop of cl-sync, with the real cl-verify and a cl-chain process."
 
 [lints]
 workspace = true
@@ -25,14 +25,15 @@ test = false
 [dependencies]
 cl-chain = { workspace = true }
 
-# cl-chain and cl-p2p cannot have this test: each would then depend on the other
-# (scripts/check-dep-cycles.sh). The test includes the support modules of cl-chain by path
+# cl-chain cannot have these tests: it would then depend on cl-p2p and on cl-sync, which depend on it
+# (scripts/check-dep-cycles.sh). The tests include the support modules of cl-chain by path
 # (crates/bn/cl-chain/tests/support), and most of these crates are for them.
 [dev-dependencies]
 bn-e2e = { path = ".", features = ["test-config"] }
 cl-chain = { workspace = true, features = ["test-hooks"] }
 cl-engine = { workspace = true }
 cl-p2p = { workspace = true }
+cl-sync = { workspace = true }
 cl-verify = { workspace = true }
 consensus-types = { workspace = true }
 crypto-bls = { workspace = true }
