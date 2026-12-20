@@ -3,10 +3,11 @@
 //! (`crates/bn/ipc/tests/fence.rs`), and a valid request to each handler, each with its outcome.
 
 use super::{cat, Seed};
-use crate::servers::{block_root, chain_slot, COLUMNS};
+use crate::servers::{block_root, chain_slot, unhex, COLUMNS, PEER, PUBKEY, SESSION};
 use crate::{proto_rpcs, proto_targets, E, PROTO_GENERATION_BIT, PROTO_GIVEN_BIT, PROTO_RAW_BIT};
-use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType};
-use ethswarm_proto::{chain, store};
+use chain::bootstrap_stream_request_body::Part;
+use ethswarm_proto::common::{Envelope, ErrorCode, PayloadType, PeerId};
+use ethswarm_proto::{chain, discv5, engine, p2p, store, sync, verify};
 use ipc::testkit::fixture::{digest_epochs, SLOTS_PER_EPOCH};
 use p2p_wire::testkit;
 use prost::Message;
@@ -16,7 +17,21 @@ use tonic::Code;
 
 const CHAIN: &str = "proto_chain_request";
 const STORE: &str = "proto_store_request";
+const ENGINE: &str = "proto_engine_request";
+const P2P: &str = "proto_p2p_request";
+const DISCV5: &str = "proto_discv5_request";
+const SYNC: &str = "proto_sync_request";
+const VERIFY: &str = "proto_verify_request";
+const API: &str = "proto_api_request";
 
+/// 2100-01-01: after each run.
+const DEADLINE_MS: u64 = 4_102_444_800_000;
+/// The signature of the secret key 1 on 32 bytes of 7, from py_ecc.
+const SIGNATURE: &str = "9612a38c6153eac236a65dad00c711f74fc26ed501024d7886ab26c38401bf3237d1e69b\
+    5f797f6167906ab78cf9911416df6aff81176fd783db8dd3ea83f26cc7d4341615b7026b48bd91c3fa8d2e2ded13\
+    6a0e1fa326ee9872baeda044f480";
+/// A row that cl-verify recovers. It takes too long to fuzz from.
+const RECOVER_ROW: &str = "recover-a-row";
 /// An enum value that v1 does not have.
 const UNKNOWN: i32 = 99;
 
@@ -110,6 +125,63 @@ fn import(block: Envelope) -> Vec<u8> {
         ..Default::default()
     };
     batch.encode_to_vec()
+}
+
+fn new_payload(version: i32, session: u64) -> Vec<u8> {
+    let params = engine::VersionedData {
+        version,
+        encoding: engine::PayloadEncoding::Json as i32,
+        data: b"[]".to_vec(),
+    };
+    let request = engine::NewPayloadRequest {
+        seq: 1,
+        params: Some(params),
+        session,
+        ..Default::default()
+    };
+    request.encode_to_vec()
+}
+
+fn disconnect(reason: i32) -> Vec<u8> {
+    let peer = Some(PeerId { id: PEER.into() });
+    p2p::DisconnectPeerRequest { peer, reason }.encode_to_vec()
+}
+
+/// One set of the validator `index`, with a true signature of the validator 0.
+fn bls(origin: i32, index: u64) -> Vec<u8> {
+    let signer = verify::Signer {
+        validator_index: index,
+        namespace: verify::KeyNamespace::Validator as i32,
+        ..Default::default()
+    };
+    let set = verify::BlsSet {
+        signers: vec![signer],
+        signing_root: vec![7; 32],
+        signature: unhex(SIGNATURE),
+    };
+    let body = verify::VerifyBlsRequestBody {
+        request_id: 1,
+        sets: vec![set],
+        deadline_unix_ms: DEADLINE_MS,
+        origin,
+        generation: 0,
+    };
+    body.encode_to_vec()
+}
+
+/// One row with the first `cells` cells of the zero blob.
+fn recover(cells: u64) -> Vec<u8> {
+    let row = verify::RecoverCellsRow {
+        cell_indices: (0..cells).collect(),
+        cells: (0..cells).map(|_| vec![0; 2048]).collect(),
+    };
+    let body = verify::RecoverCellsRequestBody {
+        request_id: 1,
+        rows: vec![row],
+        deadline_unix_ms: DEADLINE_MS,
+        generation: 0,
+    };
+    body.encode_to_vec()
 }
 
 /// `body` as a frame.
@@ -277,6 +349,186 @@ pub fn proto_cases() -> Vec<ProtoCase> {
     ] {
         add(STORE, name, rpc, 0, request, ok, None, answers);
     }
+
+    // An anchor that is whole goes to the install.
+    let start = |state_bytes| {
+        let start = chain::BootstrapStart {
+            request_id: 1,
+            state_bytes,
+            block: Some(block.clone()),
+            ..Default::default()
+        };
+        chain::BootstrapStreamRequestBody { part: Some(Part::Start(start)) }.encode_to_vec()
+    };
+    let state = Some(object(PayloadType::BeaconState, 2, b"state".to_vec()));
+    let chunk = Part::StateChunk(chain::BootstrapStateChunk { state, offset: 0 });
+    let chunk = chain::BootstrapStreamRequestBody { part: Some(chunk) };
+    let too_long = start((1 << 30) + 1);
+    add(CHAIN, "bootstrap-too-long", "BootstrapStream", 0, too_long, invalid, violation, 1);
+    add(CHAIN, "bootstrap", "BootstrapStream", 0, start(5), ok, None, 2);
+
+    // The services without a store. A unary engine call has no IGNORE: cl-engine refuses each version
+    // that it does not know.
+    let gloas = engine::EngineMethodVersion::GloasAmsterdam as i32;
+    let payload = new_payload(gloas, SESSION);
+    let forkchoice = engine::ForkchoiceUpdatedRequest {
+        seq: 1,
+        head_block_hash: vec![1; 32],
+        safe_block_hash: vec![1; 32],
+        finalized_block_hash: vec![1; 32],
+        custody_columns: vec![0; 16],
+        session: SESSION,
+        ..Default::default()
+    };
+    let gated = engine::forkchoice_updated_gated_request_body::Step::Request(forkchoice.clone());
+    let gated = engine::ForkchoiceUpdatedGatedRequestBody { step: Some(gated) };
+    let get_payload = engine::GetPayloadRequest {
+        seq: 1,
+        version: gloas,
+        payload_id: vec![1; 8],
+        session: SESSION,
+        ..Default::default()
+    };
+    let blobs = engine::GetBlobsRequest {
+        seq: 1,
+        version: gloas,
+        versioned_hashes: vec![vec![1; 32]],
+        indices_bitarray: vec![1; 16],
+        session: SESSION,
+        ..Default::default()
+    };
+    for (name, rpc, request, code, error, answers) in [
+        ("new-payload-version-zero", "NewPayload", new_payload(0, 1), invalid, violation, 0),
+        ("new-payload-version-unknown", "NewPayload", new_payload(UNKNOWN, 1), invalid, violation, 0),
+        ("new-payload-no-session", "NewPayload", new_payload(gloas, 0), invalid, violation, 0),
+        ("new-payload", "NewPayload", payload, ok, None, 1),
+        ("forkchoice", "ForkchoiceUpdated", forkchoice.encode_to_vec(), ok, None, 1),
+        ("forkchoice-gated", "ForkchoiceUpdatedGated", gated.encode_to_vec(), ok, None, 2),
+        ("get-payload", "GetPayload", get_payload.encode_to_vec(), ok, None, 1),
+        ("get-blobs", "GetBlobs", blobs.encode_to_vec(), ok, None, 1),
+    ] {
+        add(ENGINE, name, rpc, 0, request, code, error, answers);
+    }
+
+    let peer = || Some(PeerId { id: PEER.into() });
+    let any = || Some(p2p::PeerTarget::default());
+    let named = Some(p2p::PeerTarget { peer: peer(), ..Default::default() });
+    let range = p2p::RequestBlocksByRangeRequest { target: named, count: 1, ..Default::default() };
+    let roots = vec![vec![1; 32]];
+    let by_root =
+        p2p::RequestBlocksByRootRequest { target: any(), roots: roots.clone(), hello: None };
+    let payloads = p2p::RequestPayloadEnvelopesByRootRequest { target: any(), roots, hello: None };
+    let ids = vec![p2p::ColumnsIdentifier { block_root: vec![1; 32], columns: vec![1, 2] }];
+    let columns =
+        p2p::RequestDataColumnsByRootRequest { target: any(), ids: ids.clone(), hello: None };
+    let report = p2p::ReportPeerRequest { peer: peer(), delta: -1, reason: "seed".into() };
+    let confirm = p2p::ConfirmDataColumnsRequest { peer: peer(), ids };
+    let (gone, not_found) = (Some(Code::Unavailable), Some(ErrorCode::NotFound));
+    let bad_kzg = disconnect(p2p::DisconnectReason::InvalidKzg as i32);
+    for (name, rpc, request, code, error, answers) in [
+        ("disconnect-reason-zero", "DisconnectPeer", disconnect(0), invalid, violation, 0),
+        ("disconnect-reason-unknown", "DisconnectPeer", disconnect(UNKNOWN), ok, None, 1),
+        ("disconnect", "DisconnectPeer", bad_kzg, gone, not_found, 0),
+        ("report", "ReportPeer", report.encode_to_vec(), gone, not_found, 0),
+        ("confirm", "ConfirmDataColumns", confirm.encode_to_vec(), ok, None, 1),
+        ("blocks-by-range", "RequestBlocksByRange", range.encode_to_vec(), ok, None, 2),
+        ("blocks-by-root", "RequestBlocksByRoot", by_root.encode_to_vec(), ok, None, 2),
+        ("envelopes-by-root", "RequestPayloadEnvelopesByRoot", payloads.encode_to_vec(), ok, None, 2),
+        ("columns-by-root", "RequestDataColumnsByRoot", columns.encode_to_vec(), ok, None, 2),
+    ] {
+        add(P2P, name, rpc, 0, request, code, error, answers);
+    }
+
+    let update = |cgc| {
+        let attnets = vec![1, 0, 0, 0, 0, 0, 0, 0x80];
+        discv5::UpdateEnrRequest { attnets, cgc, ..Default::default() }.encode_to_vec()
+    };
+    let banned = discv5::BannedNode { node_id: vec![7; 32], remaining_ms: 1000 };
+    let banned = discv5::SetBannedNodesRequest { nodes: vec![banned] };
+    let find = discv5::FindPeersRequest { attnets: vec![1], target: 1, ..Default::default() };
+    add(DISCV5, "update-enr", "UpdateEnr", 0, update(0), ok, None, 1);
+    add(DISCV5, "update-enr-cgc", "UpdateEnr", 0, update(8), ok, None, 1);
+    add(DISCV5, "update-enr-cgc-129", "UpdateEnr", 0, update(129), invalid, violation, 0);
+    add(DISCV5, "ban-a-node", "SetBannedNodes", 0, banned.encode_to_vec(), ok, None, 1);
+    add(DISCV5, "find-peers", "FindPeers", 0, find.encode_to_vec(), ok, None, 2);
+
+    let to_slot = sync::StartBackfillRequest { to_slot: 1 }.encode_to_vec();
+    let unavailable = Some(ErrorCode::ResourceUnavailable);
+    let down = Some(Code::Unavailable);
+    add(SYNC, "backfill-to-a-slot", "StartBackfill", 0, to_slot, down, unavailable, 0);
+
+    // cl-verify. The zero blob has the point at infinity as its commitment and as each proof.
+    let gossip = verify::VerifyOrigin::Gossip as i32;
+    let no_fence = bls(UNKNOWN, 0);
+    let infinity = || [&[0xc0][..], &[0; 47]].concat();
+    let cell = verify::KzgCellProof {
+        commitment: infinity(),
+        cell_index: 0,
+        cell: vec![0; 2048],
+        proof: infinity(),
+    };
+    let kzg = |cells| {
+        let body = verify::VerifyKzgRequestBody {
+            request_id: 1,
+            cells: vec![cell.clone(); cells],
+            deadline_unix_ms: DEADLINE_MS,
+            ..Default::default()
+        };
+        body.encode_to_vec()
+    };
+    let registry = verify::FinalizedRegistry { len: 2, sha256: vec![1; 32] };
+    let keys = verify::PubkeyFeedRequestBody {
+        start_index: 1,
+        count: 1,
+        pubkeys: vec![unhex(PUBKEY)],
+        finalized_registry: Some(registry),
+        ..Default::default()
+    };
+    let entry = verify::BuilderKeyEntry { pubkey: unhex(PUBKEY), ..Default::default() };
+    let builders = verify::BuilderKeyFeedRequestBody {
+        namespace: verify::KeyNamespace::Builder as i32,
+        count: 1,
+        entries: vec![entry],
+        ..Default::default()
+    };
+    for (name, rpc, request, code, error, answers) in [
+        ("bls-origin-zero", "VerifyBls", bls(0, 0), invalid, violation, 1),
+        ("bls-origin-unknown", "VerifyBls", bls(UNKNOWN, 0), ok, None, 2),
+        ("bls", "VerifyBls", bls(gossip, 0), ok, None, 2),
+        ("bls-unknown-index", "VerifyBls", bls(gossip, 5), ok, None, 2),
+        ("kzg-no-cells", "VerifyKzg", kzg(0), invalid, violation, 1),
+        ("kzg", "VerifyKzg", kzg(1), ok, None, 2),
+        ("recover-2-cells", "RecoverCells", recover(2), invalid, violation, 1),
+        (RECOVER_ROW, "RecoverCells", recover(64), ok, None, 2),
+        ("feed-a-key", "PubkeyFeed", keys.encode_to_vec(), ok, None, 3),
+        ("feed-a-builder", "BuilderKeyFeed", builders.encode_to_vec(), ok, None, 3),
+    ] {
+        add(VERIFY, name, rpc, 0, request, code, error, answers);
+    }
+    add(VERIFY, "bls-no-generation", "VerifyBls", own, no_fence.clone(), invalid, violation, 1);
+    let body = body_frame(&no_fence);
+    add(VERIFY, "bls-no-hello", "VerifyBls", given, body, invalid, violation, 0);
+
+    // As above: no hello, and a message that claims too much.
+    for (target, name, rpc) in [
+        (P2P, "blocks-by-range-no-hello", "RequestBlocksByRange"),
+        (DISCV5, "find-peers-no-hello", "FindPeers"),
+    ] {
+        add(target, name, rpc, given, vec![], invalid, violation, 0);
+    }
+    for (target, rpc, code) in [
+        (ENGINE, "NewPayload", over),
+        (P2P, "ListPeers", over),
+        (DISCV5, "GetLocalEnr", over),
+        (SYNC, "StartBackfill", over),
+        (API, "GetHealth", over),
+        (VERIFY, "VerifyBls", invalid),
+    ] {
+        add(target, "claims-4-gib", rpc, raw, claim.clone(), code, violation, 0);
+    }
+
+    let bootstrap = cases.iter_mut().find(|case| case.name == "bootstrap");
+    bootstrap.expect("the anchor").messages.push(chunk.encode_to_vec());
     cases
 }
 
@@ -301,7 +553,7 @@ pub(super) fn all(seeds: &mut Vec<Seed>) {
     let mut add = |target, name: String, bytes| {
         seeds.push(Seed {
             target,
-            slow: false,
+            slow: name == RECOVER_ROW,
             name,
             bytes,
         });

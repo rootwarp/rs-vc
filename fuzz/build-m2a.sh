@@ -2,8 +2,9 @@
 # Builds the fuzz targets exactly as fuzz/run-m2a-gate.sh runs them, for every gate (m2a, gate 1
 # through fuzz/run-gate1.sh, gate 2a through fuzz/run-gate2a.sh, the prefilter
 # gate through fuzz/run-prefilter-gate.sh, the requests gate
-# through fuzz/run-requests-gate.sh, the store gate through fuzz/run-store-gate.sh and the contracts
-# gate through fuzz/run-contracts-gate.sh): release, with debug assertions and overflow checks,
+# through fuzz/run-requests-gate.sh, the store gate through fuzz/run-store-gate.sh, the contracts
+# gate through fuzz/run-contracts-gate.sh and the services gate through
+# fuzz/run-services-gate.sh): release, with debug assertions and overflow checks,
 # AddressSanitizer, from the committed fuzz/Cargo.lock, with the rustc commit and cargo-fuzz
 # release pinned in fuzz/m2a-common.sh.
 #

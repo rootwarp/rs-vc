@@ -30,9 +30,10 @@
 # must execute.
 #
 # With --gate contracts, the checks of an envelope, which open_envelope must execute, the checks of a
-# stream, which proto_chain_request must execute, and the handlers of each request target.
+# stream, which proto_chain_request must execute, and the handlers of each request target. With --gate
+# services, the handlers of each request target.
 #
-# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store|contracts] [--out FILE]
+# Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store|contracts|services] [--out FILE]
 #   (default fuzz/artifacts/<gate>-coverage.txt)
 # Exit: 0 every required line ran, 1 one did not, 2 setup error (including an environment or
 # cargo config m2a_require_clean_env refuses).
@@ -43,10 +44,10 @@ set -euo pipefail
 
 gate=m2a
 out=""
-usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store|contracts] [--out FILE]"
+usage="Usage: fuzz/coverage-m2a.sh [--gate m2a|prefilter|requests|store|contracts|services] [--out FILE]"
 while (($#)); do
   case $1 in
-    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests || $2 == store || $2 == contracts ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
+    --gate) (($# >= 2)) && [[ $2 == m2a || $2 == prefilter || $2 == requests || $2 == store || $2 == contracts || $2 == services ]] || { echo "$usage"; exit 2; }; gate=$2; shift 2 ;;
     --out) (($# >= 2)) || { echo "$usage"; exit 2; }; out=$2; shift 2 ;;
     *) echo "$usage"; exit 2 ;;
   esac
@@ -165,11 +166,31 @@ if [[ $gate == contracts ]]; then
     "chain: an object at the core|$bn/cl-chain/src/gossip/dispatch.rs|Ok(Err(_)) => Err(ignore(\"the chain core stopped\")),|0|proto_chain_request"
     "chain: BlocksByRange|$bn/cl-chain/src/reqresp/blocks.rs|for root in chain.iter().rev() {|0|proto_chain_request"
     "chain: PayloadEnvelopesByRange|$bn/cl-chain/src/reqresp/envelopes.rs|full.push((slot, root));|0|proto_chain_request"
+    "chain: BootstrapStream|$bn/cl-chain/src/import/bootstrap.rs|ssz.append(&mut chunk.ssz);|0|proto_chain_request"
     "store: GetBlock|$bn/cl-store/src/server.rs|Some(Id::Named(name)) if name == \"head\" => BlockRef::Head,|0|proto_store_request"
     "store: GetState|$bn/cl-store/src/state.rs|StateRef::Justified => justified(snap, stamp, ask),|0|proto_store_request"
     "store: GetBlocksByRange|$bn/cl-store/src/ranges.rs|rows.push(FinalizedRow { slot, root });|0|proto_store_request"
     "store: GetEnvelopesByRange|$bn/cl-store/src/envelopes.rs|if !answer.take(at, full, &row.ssz) {|0|proto_store_request"
     "store: GetDataColumnsByRange|$bn/cl-store/src/ranges.rs|served.extend(got.into_iter().map(|0|proto_store_request"
+    "api: GetHealth|$bn/cl-api/src/health.rs|let db_readable = self.db_readable().await;|0|proto_api_request"
+  )
+fi
+
+if [[ $gate == services ]]; then
+  bn=crates/bn
+  CHECKS=(
+    "engine: GetPayload|$bn/cl-engine/src/server.rs|let id = hex_id(&req.payload_id);|0|proto_engine_request"
+    "engine: ForkchoiceUpdatedGated|$bn/cl-engine/src/server.rs|let relayed = relay_gate(answer, prompt, &mut inbound, &frames, &server.link);|0|proto_engine_request"
+    "p2p: GetNodeIdentity|$bn/cl-p2p/src/service/network.rs|let call = NodeCall::Identity(reply);|0|proto_p2p_request"
+    "p2p: DisconnectPeer|$bn/cl-p2p/src/service/network.rs|return Ok(Response::new(pb::DisconnectPeerResponse {}));|0|proto_p2p_request"
+    "p2p: RequestBlocksByRange|$bn/cl-p2p/src/service/network.rs|let _ = call.asked.send(control.ask_range(&call.ask));|0|proto_p2p_request"
+    "discv5: SetBannedNodes|$bn/cl-discv5/src/server.rs|self.source.set_banned(&nodes);|0|proto_discv5_request"
+    "discv5: UpdateEnr|$bn/cl-discv5/src/server.rs|let (attnets, cgc) = update_of(request.get_ref())?;|0|proto_discv5_request"
+    "sync: GetSyncProgress|$bn/cl-sync/src/server.rs|let report = self.progress.borrow().clone();|0|proto_sync_request"
+    "sync: StartBackfill|$bn/cl-sync/src/server.rs|self.start_backfill.notify_one();|0|proto_sync_request"
+    "verify: VerifyBls|$bn/cl-verify/src/server.rs|bls::verify_request_gated(|0|proto_verify_request"
+    "verify: RecoverCells|$bn/cl-verify/src/server.rs|kzg::recover_rows_gated(|0|proto_verify_request"
+    "verify: BuilderKeyFeed|$bn/cl-verify/src/server.rs|builder_feed::apply(&cache, &body)|0|proto_verify_request"
   )
 fi
 

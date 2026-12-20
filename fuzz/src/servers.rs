@@ -1,5 +1,6 @@
-//! The servers of the `proto_<svc>_request` targets (see [`crate::proto`]): the services of cl-chain
-//! and cl-store over small stores, which are written once and only read after that.
+//! The servers of the `proto_<svc>_request` targets (see [`crate::proto`]): here the services of
+//! cl-chain and cl-store over small stores, which are written once and only read after that, and those
+//! of the other packages in [`storeless`].
 //!
 //! cl-chain has the same services as in node mode, with these differences:
 //!
@@ -7,6 +8,7 @@
 //!   a payload envelope or an operation is decoded and goes to the queue, and no rule of the state or
 //!   of fork choice runs on it.
 //! - No cl-verify: each signature has no verdict.
+//! - No anchor is installed: a whole one is refused at the end, because an install writes the stores.
 //! - The clock is the first Gloas slot of Sepolia.
 //!
 //! The paused clock of the runtime is not the clock of a read of a store, which looks at the real one.
@@ -14,8 +16,8 @@
 //! its 2 s, which nothing here can set: on a machine that stops that long in one read, the request ends
 //! with an error instead of the columns.
 //!
-//! `BootstrapStream` is not wired yet. These RPCs are stubs in the services too, or need a part that
-//! the harness does not start. A request to one of them gets to the contract layer only:
+//! These RPCs are stubs in the services too, or need a part that the harness does not start. A request
+//! to one of them gets to the contract layer only:
 //!
 //! - cl-chain: `Bootstrap`, `GetMetadata`, `WatchPublish`, `GetForkSchedule`, and each call of
 //!   `QueryService` but `GetStateSummary`. In `ImportBatch`, the data columns and the backfill. In
@@ -23,12 +25,17 @@
 //!   `Subscribe` has no publisher, so its stream has the hello and no event.
 //! - cl-store: `GetDataColumns` and `GetPayloadEnvelope`. `GetState` with an empty path, the whole state.
 
+mod storeless;
+
+pub(crate) use storeless::{api, discv5, engine, p2p, sync, unhex, verify, PEER, PUBKEY, SESSION};
+
 use crate::E;
 use cl_chain::core::publish::{ChainView, ChainViews};
 use cl_chain::core::Head;
 use cl_chain::events::{ChainEvents, EventsServer};
 use cl_chain::gossip::subscriptions::Subscriptions;
 use cl_chain::gossip::{Dispatch, GossipServer};
+use cl_chain::import::bootstrap::{BootstrapError, InstallAnchor};
 use cl_chain::import::service::ImportServer;
 use cl_chain::network::{ChainNetwork, WallMs};
 use cl_chain::persist::durable::PayloadStatus;
@@ -43,6 +50,7 @@ use consensus_types::common::{Fork, Validator};
 use consensus_types::gloas::{BeaconState, Checkpoint};
 use consensus_types::primitives::{Slot, B256, FAR_FUTURE_EPOCH, U256};
 use consensus_types::{EthSpec, ForkName, ForkSchedule, Minimal};
+use ethswarm_proto::chain::{BootstrapRequest, SyncStatus};
 use ethswarm_proto::common::Hello;
 use ethswarm_proto::verify::BlsSet;
 use ipc::envelope::DigestTable;
@@ -160,6 +168,19 @@ struct NoVerdict;
 impl BlsVerifier for NoVerdict {
     async fn verify_sets(&self, _: Vec<BlsSet>, _: Instant) -> BlsOutcome {
         BlsOutcome::NoVerdict("no cl-verify".into())
+    }
+}
+
+/// Installs no anchor: see the module docs.
+struct NoInstall;
+
+impl InstallAnchor for NoInstall {
+    fn install(&self, _: BootstrapRequest) -> Result<SyncStatus, BootstrapError> {
+        Err(BootstrapError::Unavailable("no install".into()))
+    }
+
+    fn may_have_anchor(&self) -> bool {
+        false
     }
 }
 
@@ -285,14 +306,17 @@ pub(crate) fn chain() -> Started {
             Subscriptions::new(&network, COLUMNS.to_vec()),
             clock.clone(),
         );
-        let imports = ImportServer::new(link.clone(), core, stopped).with_status(views.clone());
+        let imports = ImportServer::new(link.clone(), core, stopped.clone())
+            .with_status(views.clone())
+            .with_anchor_install(Arc::new(NoInstall));
         let bus = ChainEvents::new(link.slots_per_epoch());
+        let events = EventsServer::new(link.clone(), bus).stopping(stopped);
         // The services of `ChainStub::services_of_node`, which decodes the descriptor set for each one.
         let routes = Routes::new(gossip.into_service())
             .add_service(req_resp.into_service())
-            .add_service(QueryServer::new(link.clone(), views).into_service())
+            .add_service(QueryServer::new(link, views).into_service())
             .add_service(imports.into_service())
-            .add_service(EventsServer::new(link, bus).into_service());
+            .add_service(events.into_service());
         (routes, stop)
     };
     (link, Box::new(routes))

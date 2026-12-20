@@ -576,6 +576,45 @@ fn cl_engine_depends_on_bn_and_tools_and_not_on_vc() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
+/// `cl-engine/test-support` has a session with no EL, so no release build may have it.
+#[test]
+fn only_a_dev_dependency_turns_on_the_test_support_of_cl_engine() {
+    let metadata = rvc_architecture_tests::load_cargo_metadata();
+    let packages = metadata["packages"].as_array().expect("packages");
+    let has = |list: &serde_json::Value, wanted: &str| {
+        list.as_array().expect("a list").iter().any(|item| item == wanted)
+    };
+    let (mut dev, mut faults) = (0, Vec::new());
+    for package in packages {
+        let name = package["name"].as_str().expect("name");
+        let mut forwards = Vec::new();
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            if dep["name"] != "cl-engine" {
+                continue;
+            }
+            if dep["kind"] == "dev" {
+                dev += usize::from(has(&dep["features"], "test-support"));
+                continue;
+            }
+            if has(&dep["features"], "test-support") {
+                faults.push(format!("{name}: a dependency"));
+            }
+            let key = dep["rename"].as_str().unwrap_or("cl-engine");
+            forwards.extend(["/", "?/"].map(|sep| format!("{key}{sep}test-support")));
+        }
+        if name == "cl-engine" {
+            forwards.push("test-support".to_string());
+        }
+        for (feature, enables) in package["features"].as_object().expect("features") {
+            if forwards.iter().any(|forward| has(enables, forward)) {
+                faults.push(format!("{name}: the feature {feature}"));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{faults:?}");
+    assert_ne!(dev, 0, "no test uses the feature, or it has another name");
+}
+
 #[test]
 fn gossip_validation_depends_on_bn_and_common_and_not_on_vc() {
     let root = rvc_architecture_tests::workspace_root();

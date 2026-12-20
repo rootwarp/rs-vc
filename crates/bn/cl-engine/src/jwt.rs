@@ -46,6 +46,12 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct JwtSecret(Zeroizing<[u8; SECRET_LEN]>);
 
 impl JwtSecret {
+    /// A secret for [`crate::client::Session::offline`], which signs nothing with it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn unused() -> Self {
+        Self(Zeroizing::new([0; SECRET_LEN]))
+    }
+
     /// The secret bytes. Never log them or put them in an error.
     #[must_use]
     pub fn expose_secret(&self) -> &[u8; SECRET_LEN] {

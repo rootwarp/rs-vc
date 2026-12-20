@@ -3,7 +3,6 @@
 //! the `seq` check, the request fence and the handler, as it does on the socket.
 //!
 //! [`crate::servers`] says what each server has, and which RPC a request does not get through to.
-//! `ethswarm.api.v1` has no target yet.
 //!
 //! Input: the RPC (its index in [`proto_rpcs`], modulo their number), the flags, then the messages,
 //! each after its length (`u16 LE`, where `0xffff` takes the rest). Without a flag, the harness is a
@@ -14,8 +13,16 @@
 //! - [`PROTO_GIVEN_BIT`]: the messages are whole frames, and the harness sends no hello.
 //! - [`PROTO_GENERATION_BIT`]: the bodies are sent as they are.
 //!
-//! For the correct client, a gossip message with a `received_unix_ms` came just now, by any clock, so
-//! it has the whole time for its validation. A message with the value 0 is late.
+//! The correct client also sets values that an input cannot choose well:
+//!
+//! - A gossip message with a `received_unix_ms` came just now, by any clock, so it has the whole time
+//!   for its validation. A message with the value 0 is late. The same holds for the
+//!   `deadline_unix_ms` of a request to cl-verify.
+//! - The start of an anchor announces [`MAX_STATE`] bytes at most, if its length is a valid one. The
+//!   gate has no memory for a longer state, and no input is that long.
+//!
+//! With any flags, the finalized epoch of cl-chain in a frame of a key feed is [`FINALIZED`]. It must
+//! not go down, and cl-verify lives for longer than one input.
 //!
 //! What holds for each call: no panic; the server answers; a unary call gets one message or an
 //! error; a stream sends its hello first and only once, then bodies; a client stream that does not
@@ -23,18 +30,26 @@
 //! service gets an error.
 //!
 //! All inputs run in one runtime, and each has servers of its own: the semaphores, the queues and the
-//! channels are new, and the stores are only read. After an input, the harness drops the call, stops
-//! the servers and waits until no task is left. If one is left, the next input has a new runtime. The
-//! clock of the runtime is paused, so a deadline on it costs no time.
+//! channels are new, and the stores are only read. Only cl-verify is the same for all inputs. After an
+//! input, the harness drops the call, stops the servers and waits until no task is left. If one is
+//! left, the next input has a new runtime. The clock of the runtime is paused, so a deadline on it
+//! costs no time.
 //!
 //! [`FrameGuard`]: ipc::frame::FrameGuard
 
 use crate::servers::{self, Served, Started, STORE_TIMEOUT};
 use bytes::Bytes;
 use cl_chain::gossip::server::MAX_GOSSIP_REQUEST_BYTES;
+use cl_chain::import::bootstrap::MAX_STATE_BYTES;
 use cl_chain::import::service::MAX_IMPORT_REQUEST_BYTES;
-use ethswarm_proto::chain::{GossipMessage, ValidateBatch};
+use cl_verify::caps::{MAX_KZG_MESSAGE_BYTES, MAX_MESSAGE_BYTES};
+use ethswarm_proto::chain::bootstrap_stream_request_body::Part;
+use ethswarm_proto::chain::{BootstrapStreamRequestBody, GossipMessage, ValidateBatch};
 use ethswarm_proto::common::{ErrorCode, Hello};
+use ethswarm_proto::verify::{
+    builder_key_feed_request, pubkey_feed_request, BuilderKeyFeedRequest, PubkeyFeedRequest,
+    RecoverCellsRequestBody, VerifyBlsRequestBody, VerifyKzgRequestBody,
+};
 use ethswarm_proto::FILE_DESCRIPTOR_SET;
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -67,9 +82,15 @@ pub const PROTO_GIVEN_BIT: u8 = 2;
 pub const PROTO_GENERATION_BIT: u8 = 4;
 
 /// The request targets, and the package of each.
-const PACKAGES: [(&str, &str); 2] = [
+const PACKAGES: [(&str, &str); 8] = [
     ("proto_chain_request", "ethswarm.chain.v1"),
     ("proto_store_request", "ethswarm.store.v1"),
+    ("proto_engine_request", "ethswarm.engine.v1"),
+    ("proto_p2p_request", "ethswarm.p2p.v1"),
+    ("proto_discv5_request", "ethswarm.discv5.v1"),
+    ("proto_sync_request", "ethswarm.sync.v1"),
+    ("proto_verify_request", "ethswarm.verify.v1"),
+    ("proto_api_request", "ethswarm.api.v1"),
 ];
 
 /// The messages of one input at most.
@@ -85,6 +106,10 @@ const IDLE: Duration = Duration::from_secs(1);
 const YIELDS: usize = 8;
 /// The largest request of a service that sets no cap: the default of tonic.
 const DEFAULT_CAP: usize = 4 << 20;
+/// The longest anchor state that a start announces, under the 128 MiB of one allocation in a gate run.
+const MAX_STATE: u64 = 64 << 20;
+/// The finalized epoch of cl-chain in each frame of a key feed.
+pub(crate) const FINALIZED: u64 = 1000;
 
 const HELLO: &str = ".ethswarm.common.v1.Hello";
 
@@ -144,10 +169,12 @@ fn calls(package: &str) -> Vec<Call> {
             let request = message(&files, method.input_type());
             let hello = request.field.iter().find(|f| f.type_name() == HELLO);
             let body = request.field.iter().find(|f| f.number() == 2);
-            let generation = body.filter(|_| method.client_streaming()).and_then(|body| {
-                let body = message(&files, body.type_name());
-                body.field.iter().find(|f| f.name() == "generation")
-            });
+            let body = body.filter(|_| method.client_streaming());
+            let body = body.map(|body| message(&files, body.type_name()));
+            let field = |name| {
+                let field = body?.field.iter().find(|f| f.name() == name)?;
+                Some(field.number() as u32)
+            };
             calls.push(Call {
                 path: format!("/{package}.{}/{}", service.name(), method.name()),
                 client_streaming: method.client_streaming(),
@@ -155,14 +182,18 @@ fn calls(package: &str) -> Vec<Call> {
                 hello: hello
                     .filter(|_| !method.client_streaming())
                     .map(|f| f.number() as u32),
-                generation: generation.map(|f| f.number() as u32),
-                cap: match service.name() {
-                    "GossipService" => MAX_GOSSIP_REQUEST_BYTES,
-                    "ImportService" => MAX_IMPORT_REQUEST_BYTES,
+                generation: field("generation"),
+                cap: match (service.name(), method.name()) {
+                    ("GossipService", _) => MAX_GOSSIP_REQUEST_BYTES,
+                    ("ImportService", _) => MAX_IMPORT_REQUEST_BYTES,
+                    ("EngineService", _) => cl_engine::server::Limits::default().max_request_bytes,
+                    ("DiscoveryService", _) => cl_discv5::server::MAX_REQUEST_BYTES,
+                    ("VerifyService", "VerifyKzg" | "RecoverCells") => MAX_KZG_MESSAGE_BYTES,
+                    ("VerifyService", _) => MAX_MESSAGE_BYTES,
                     _ => DEFAULT_CAP,
                 },
                 wait: match method.name() {
-                    "Subscribe" | "WatchSubscriptions" => IDLE,
+                    "Subscribe" | "WatchSubscriptions" | "WatchPeers" => IDLE,
                     _ => WAIT,
                 },
             });
@@ -224,7 +255,13 @@ fn server(target: &str) -> &'static Server {
     let start = || {
         let started = match target {
             "proto_chain_request" => servers::chain(),
-            _ => servers::store(STORE_TIMEOUT),
+            "proto_store_request" => servers::store(STORE_TIMEOUT),
+            "proto_engine_request" => servers::engine(),
+            "proto_p2p_request" => servers::p2p(),
+            "proto_discv5_request" => servers::discv5(),
+            "proto_sync_request" => servers::sync(),
+            "proto_verify_request" => servers::verify(),
+            _ => servers::api(),
         };
         &*Box::leak(Box::new(Server::new(package, started)))
     };
@@ -342,6 +379,52 @@ fn prefixed(message: &[u8]) -> Bytes {
     [&[0], &len.to_be_bytes()[..], message].concat().into()
 }
 
+/// `wire` with the epoch [`FINALIZED`] in each body of a key feed. A message that does not decode here
+/// does not decode in cl-verify.
+fn pinned(call: &Call, wire: Bytes) -> Bytes {
+    let pin = match call.path.rsplit('/').next() {
+        Some("PubkeyFeed") => |message: &[u8]| {
+            let mut frame = PubkeyFeedRequest::decode(message).ok()?;
+            if let Some(pubkey_feed_request::Frame::Body(body)) = &mut frame.frame {
+                body.chain_finalized_epoch = FINALIZED;
+            }
+            Some(frame.encode_to_vec())
+        },
+        Some("BuilderKeyFeed") => |message: &[u8]| {
+            let mut frame = BuilderKeyFeedRequest::decode(message).ok()?;
+            if let Some(builder_key_feed_request::Frame::Body(body)) = &mut frame.frame {
+                body.chain_finalized_epoch = FINALIZED;
+            }
+            Some(frame.encode_to_vec())
+        },
+        _ => return wire,
+    };
+    let (mut pinned, mut rest) = (Vec::new(), &wire[..]);
+    while let Some((&[0, a, b, c, d], tail)) = rest.split_first_chunk::<5>() {
+        let len = u32::from_be_bytes([a, b, c, d]) as usize;
+        let Some((message, tail)) = tail.split_at_checked(len) else {
+            break;
+        };
+        let message = pin(message).map_or_else(|| prefixed(message), |frame| prefixed(&frame));
+        pinned.extend(message);
+        rest = tail;
+    }
+    pinned.extend(rest);
+    pinned.into()
+}
+
+/// `body` with the last deadline that there is, if it has one that is not 0.
+fn in_time<M: Message + Default>(body: &[u8], deadline: fn(&mut M) -> &mut u64) -> Vec<u8> {
+    let Ok(mut message) = M::decode(body) else {
+        return body.to_vec();
+    };
+    let deadline = deadline(&mut message);
+    if *deadline != 0 {
+        *deadline = u64::MAX;
+    }
+    message.encode_to_vec()
+}
+
 /// `body` as a correct client sends it on the stream `generation`: see the module docs.
 fn correct(call: &Call, body: &[u8], generation: u64) -> Vec<u8> {
     if call.path.ends_with("/Validate") {
@@ -354,9 +437,26 @@ fn correct(call: &Call, body: &[u8], generation: u64) -> Vec<u8> {
             return batch.encode_to_vec();
         }
     }
-    let mut body = body.to_vec();
+    if call.path.ends_with("/BootstrapStream") {
+        if let Ok(mut body) = BootstrapStreamRequestBody::decode(body) {
+            if let Some(Part::Start(start)) = &mut body.part {
+                start.generation = generation;
+                if start.state_bytes <= MAX_STATE_BYTES {
+                    start.state_bytes = start.state_bytes.min(MAX_STATE);
+                }
+            }
+            return body.encode_to_vec();
+        }
+    }
+    let mut body = match call.path.rsplit('/').next() {
+        Some("VerifyBls") => in_time(body, |b: &mut VerifyBlsRequestBody| &mut b.deadline_unix_ms),
+        Some("VerifyKzg") => in_time(body, |b: &mut VerifyKzgRequestBody| &mut b.deadline_unix_ms),
+        Some("RecoverCells") => in_time(body, |b: &mut RecoverCellsRequestBody| {
+            &mut b.deadline_unix_ms
+        }),
+        _ => body.to_vec(),
+    };
     if let Some(field) = call.generation {
-        // The last value of a field wins.
         encoding::uint64::encode(field, &generation, &mut body);
     }
     body
@@ -382,7 +482,9 @@ async fn ask(server: &Server, call: &Call, flags: u8, data: &[u8]) -> ProtoAnswe
         sent.extend(messages.iter().map(|message| prefixed(message)));
     } else {
         sent.push(Kind::Hello(hello).wire());
-        later = flags & PROTO_GENERATION_BIT == 0;
+        // cl-engine reads the request of a gated call before it says hello.
+        let gated = call.path.ends_with("/ForkchoiceUpdatedGated");
+        later = flags & PROTO_GENERATION_BIT == 0 && !gated;
         if !later {
             let bodies = messages.iter().map(|body| Kind::Body(body.to_vec()));
             sent.extend(bodies.map(Kind::wire));
@@ -391,6 +493,7 @@ async fn ask(server: &Server, call: &Call, flags: u8, data: &[u8]) -> ProtoAnswe
 
     let (wire, body) = mpsc::unbounded();
     for bytes in sent {
+        let bytes = pinned(call, bytes);
         wire.unbounded_send(bytes).expect("the request is open");
     }
     // Without bodies to come, the request ends here.
@@ -431,7 +534,7 @@ async fn ask(server: &Server, call: &Call, flags: u8, data: &[u8]) -> ProtoAnswe
                     for body in &messages {
                         let body = correct(call, body, generation);
                         // The server can have ended the stream already.
-                        let _ = wire.unbounded_send(Kind::Body(body).wire());
+                        let _ = wire.unbounded_send(pinned(call, Kind::Body(body).wire()));
                     }
                 }
                 messages_out.push(message);

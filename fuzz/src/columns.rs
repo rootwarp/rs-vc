@@ -115,11 +115,6 @@ pub fn column_schedule() -> &'static ForkSchedule {
     &columns().schedule
 }
 
-/// The gossip transform on the Gloas topics, with [`column_network`]'s caps.
-pub(crate) fn column_transform() -> &'static SnappyTransform {
-    &columns().snappy
-}
-
 /// The fixture context table (Fulu, a Fulu BPO digest, Gloas) with [`column_network`]'s caps.
 pub fn column_contexts() -> &'static ContextTable {
     &columns().contexts

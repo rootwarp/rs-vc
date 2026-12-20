@@ -21,3 +21,6 @@ artifacts/*
 !artifacts/contracts-gate.json
 !artifacts/contracts-gate.log
 !artifacts/contracts-coverage.txt
+!artifacts/services-gate.json
+!artifacts/services-gate.log
+!artifacts/services-coverage.txt

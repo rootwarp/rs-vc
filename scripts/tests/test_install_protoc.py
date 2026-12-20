@@ -46,6 +46,7 @@ PROTOC_JOBS = {
     ("fuzz-nightly.yml", "fuzz-requests"),
     ("fuzz-nightly.yml", "fuzz-store"),
     ("fuzz-nightly.yml", "fuzz-contracts"),
+    ("fuzz-nightly.yml", "fuzz-services"),
 }
 
 _VERSION_RE = re.compile(r"^PROTOC_VERSION=(\d+\.\d+(?:\.\d+)?)$", re.MULTILINE)

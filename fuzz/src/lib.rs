@@ -57,7 +57,6 @@ mod timed;
 mod validate;
 
 pub use chunk::{rpc_chunk, REQUEST_SELECTOR};
-pub(crate) use columns::column_transform;
 pub use columns::{
     chain_request_bounds, column_contexts, column_network, column_schedule, column_topic,
     columns_by_range_req, columns_by_root_req, data_column_sidecar, spec_max_sidecar_size,
@@ -108,8 +107,9 @@ pub type E = Mainnet;
 /// (`fuzz/run-gate2a.sh`), the nine of the prefilter
 /// gate (`fuzz/run-prefilter-gate.sh`): `prefilter_beacon_block` and [`PREFILTER_TOPICS`], the
 /// two of the requests gate (`fuzz/run-requests-gate.sh`), the one of the store gate
-/// (`fuzz/run-store-gate.sh`), and the three of the contracts gate (`fuzz/run-contracts-gate.sh`).
-pub const TARGETS: [&str; 26] = [
+/// (`fuzz/run-store-gate.sh`), the four of the contracts gate (`fuzz/run-contracts-gate.sh`), and
+/// the five of the services gate (`fuzz/run-services-gate.sh`).
+pub const TARGETS: [&str; 32] = [
     "status_v2",
     "metadata_v3",
     "ping_goodbye",
@@ -136,6 +136,12 @@ pub const TARGETS: [&str; 26] = [
     "open_envelope",
     "proto_chain_request",
     "proto_store_request",
+    "proto_engine_request",
+    "proto_p2p_request",
+    "proto_discv5_request",
+    "proto_sync_request",
+    "proto_verify_request",
+    "proto_api_request",
 ];
 
 /// `ping_goodbye`: a first byte with this bit set selects a `Goodbye` request (the body a

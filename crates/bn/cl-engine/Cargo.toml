@@ -54,7 +54,8 @@ rustix = { workspace = true }
 
 [features]
 # Makes test-only queue reads public (`Queue::waiting`), for the integration tests of cl-engine
-# and cl-chain. Only a `[dev-dependencies]` entry turns it on.
+# and cl-chain, and a session with no EL (`Session::offline`), for the fuzz workspace. In this
+# workspace only a `[dev-dependencies]` entry turns it on (architecture-tests checks this).
 test-support = []
 # Builds the test binary cl-engine-test (above): the same code as cl-engine, but it reads its
 # config from $CL_ENGINE_TEST_CONFIG, accepts a config that the test user owns and lets the OS

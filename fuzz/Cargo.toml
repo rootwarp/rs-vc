@@ -12,8 +12,9 @@
 # fuzz/run-gate1.sh (the probe's control, gossip and ENR decoders), fuzz/run-gate2a.sh (the
 # column sidecar and the two column requests), fuzz/run-prefilter-gate.sh (the gossip prefilter, one target for each topic),
 # fuzz/run-requests-gate.sh (cl-p2p's responders and cl-api's parameters),
-# fuzz/run-store-gate.sh (the values of the store env and cl-chain's durable files), and
-# fuzz/run-contracts-gate.sh (the envelopes and the requests of the IPC contracts).
+# fuzz/run-store-gate.sh (the values of the store env and cl-chain's durable files),
+# fuzz/run-contracts-gate.sh (the envelopes of the IPC contracts and the requests to cl-chain,
+# cl-store and cl-api), and fuzz/run-services-gate.sh (the requests to the other five services).
 # Seeds: fuzz/gen-seeds.sh.
 # Lock: fuzz/regen-lock.sh.
 [package]
@@ -71,9 +72,14 @@ cl-store = { path = "../crates/bn/cl-store", features = ["test-hooks"] }
 store-schema = { path = "../crates/bn/store-schema", features = ["test-hooks"] }
 fork-choice = { path = "../crates/bn/fork-choice" }
 # open_envelope and the proto_<svc>_request targets: the contract layer (testkit: its fixture
-# schedule and hello) and the messages.
+# schedule and hello), the messages, and the servers that no target above links. test-support:
+# cl-engine's session without an EL. test-config: cl-sync's server without its process.
 ipc = { path = "../crates/bn/ipc", features = ["testkit"] }
 ethswarm-proto = { path = "../crates/bn/ethswarm-proto" }
+cl-engine = { path = "../crates/bn/cl-engine", features = ["test-support"] }
+cl-sync = { path = "../crates/bn/cl-sync", features = ["test-config"] }
+cl-verify = { path = "../crates/bn/cl-verify" }
+cl-verify-cache = { path = "../crates/bn/cl-verify-cache" }
 # A gRPC call without a socket: the request and response bodies, and the raw frames in them.
 tonic = "0.14"
 prost = "0.14"
@@ -315,6 +321,48 @@ bench = false
 [[bin]]
 name = "proto_store_request"
 path = "fuzz_targets/proto_store_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_engine_request"
+path = "fuzz_targets/proto_engine_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_p2p_request"
+path = "fuzz_targets/proto_p2p_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_discv5_request"
+path = "fuzz_targets/proto_discv5_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_sync_request"
+path = "fuzz_targets/proto_sync_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_verify_request"
+path = "fuzz_targets/proto_verify_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_api_request"
+path = "fuzz_targets/proto_api_request.rs"
 test = false
 doc = false
 bench = false

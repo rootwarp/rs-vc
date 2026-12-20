@@ -89,7 +89,7 @@ fn path_patches(manifest: &Path) -> Vec<String> {
 }
 
 /// The gates that `gate_select` of the script knows.
-const GATES: [&str; 7] = [
+const GATES: [&str; 8] = [
     "m2a",
     "gate1",
     "gate2a",
@@ -97,6 +97,7 @@ const GATES: [&str; 7] = [
     "requests",
     "store",
     "contracts",
+    "services",
 ];
 
 /// The keys of `fuzz/m2a-common.sh` as the gate scripts use them: `GATE_KEY_PATHS` after

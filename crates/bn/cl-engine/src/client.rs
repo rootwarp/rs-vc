@@ -542,6 +542,18 @@ impl Session {
         Ok(session)
     }
 
+    /// A session whose EL is away, and which opens no socket: it has no connection, and each
+    /// [`Session::reconnect`] fails at once with [`StartError::Unavailable`]. Only with the
+    /// `test-support` feature.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offline() -> Self {
+        let endpoint = EngineEndpoint::parse("http://127.0.0.1", false).expect("a loopback URL");
+        let mut config = Config::new(endpoint, JwtSecret::unused());
+        config.max_reconnect_attempts = 0;
+        Self::unconnected(config)
+    }
+
     /// Dials for generation 1, checks the capabilities, and installs the connection.
     async fn first_connection(&self) -> Result<(), StartError> {
         let (sender, listed) = self.dial_and_check(1).await?;
@@ -1120,6 +1132,24 @@ mod tests {
                 initial: Duration::ZERO,
                 cap: Duration::ZERO,
             })
+    }
+
+    /// The runtime has no I/O, so a dial would panic.
+    #[test]
+    fn an_offline_session_fails_without_a_dial() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        runtime.unwrap().block_on(async {
+            let session = Session::offline();
+            for _ in 0..2 {
+                assert!(!session.is_connected());
+                assert!(matches!(
+                    session.reconnect().await,
+                    Err(StartError::Unavailable)
+                ));
+            }
+        });
     }
 
     /// A reconnect for generation 2 dials an EL that is down. Its refused dial stops before it

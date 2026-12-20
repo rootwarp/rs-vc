@@ -763,6 +763,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "c-kzg"
+version = "2.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38d04308254695569fdb9bfe3bacc1c91837a670d0806605eb82d63748fbd3a6"
+dependencies = [
+ "blst",
+ "cc",
+ "glob",
+ "hex",
+ "libc",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -935,6 +948,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cl-engine"
+version = "0.9.0"
+dependencies = [
+ "bytes",
+ "engine-api",
+ "ethswarm-proto",
+ "hmac 0.13.0",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipc",
+ "prost",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "svc-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "cl-p2p"
 version = "0.9.0"
 dependencies = [
@@ -997,6 +1038,69 @@ dependencies = [
  "tonic",
  "tracing",
  "tree_hash",
+]
+
+[[package]]
+name = "cl-sync"
+version = "0.9.0"
+dependencies = [
+ "alloy-primitives",
+ "bytes",
+ "consensus-types",
+ "ethswarm-proto",
+ "getrandom 0.3.4",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipc",
+ "network-config",
+ "p2p-wire",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "state-transition",
+ "svc-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tonic",
+ "tracing",
+ "tree_hash",
+ "webpki-roots",
+]
+
+[[package]]
+name = "cl-verify"
+version = "0.9.0"
+dependencies = [
+ "blst",
+ "cl-verify-cache",
+ "crypto-kzg",
+ "ethswarm-proto",
+ "hex",
+ "ipc",
+ "network-config",
+ "prometheus-client",
+ "prost",
+ "rand 0.8.6",
+ "svc-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
+name = "cl-verify-cache"
+version = "0.9.0"
+dependencies = [
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1271,6 +1375,18 @@ dependencies = [
  "getrandom 0.4.2",
  "hybrid-array",
  "rand_core 0.10.0",
+]
+
+[[package]]
+name = "crypto-kzg"
+version = "0.9.0"
+dependencies = [
+ "c-kzg",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1798,8 +1914,12 @@ dependencies = [
  "cl-chain",
  "cl-chain-columns",
  "cl-discv5",
+ "cl-engine",
  "cl-p2p",
  "cl-store",
+ "cl-sync",
+ "cl-verify",
+ "cl-verify-cache",
  "consensus-types",
  "enr",
  "ethereum_ssz",
@@ -4674,6 +4794,7 @@ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -5479,6 +5600,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-stream"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6085,6 +6216,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

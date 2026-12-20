@@ -2,8 +2,8 @@
 # The contracts fuzz gate: the IPC contracts between the processes of the node, fuzzed for an hour.
 #
 # Targets (CONTRACTS_TARGETS in fuzz/m2a-common.sh): open_envelope (an envelope on the fixture
-# schedule), and proto_chain_request and proto_store_request (a gRPC request through the contract
-# layer and the handlers of cl-chain or cl-store).
+# schedule), and one proto_<svc>_request for cl-chain, cl-store and cl-api (a gRPC request
+# through the contract layer and the handlers of the server). fuzz/run-services-gate.sh has the others.
 # This is fuzz/run-m2a-gate.sh with --gate contracts: the same build, environment refusals, limits
 # and clean-tree rule. The gate file fuzz/artifacts/contracts-gate.json (log: contracts-gate.log
 # beside it) is the fuzz report: the commit, and the executions and the crashes of each target.

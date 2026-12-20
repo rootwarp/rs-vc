@@ -8,11 +8,23 @@ use ethswarm_fuzz::seeds::{self, Seed};
 use ethswarm_fuzz::{
     api_params, contexts, gossip_digests, gossip_prefilter, open_envelope, prefilter_message,
     proto_request, proto_rpcs, proto_targets, responder, rpc_chunk, split_message, store_kind,
-    store_rows, store_values, structured_record, topic_caps, E, PREFILTER_TOPICS, REQUEST_SELECTOR,
-    ROUTES, STORE_KINDS, STORE_PATCH_BIT,
+    store_rows, store_values, structured_record, topic_caps, E, PREFILTER_TOPICS,
+    PROTO_GENERATION_BIT, PROTO_GIVEN_BIT, PROTO_RAW_BIT, REQUEST_SELECTOR, ROUTES, STORE_KINDS,
+    STORE_PATCH_BIT,
 };
-use ethswarm_proto::chain::{ImportBatchResponseBody, VerdictBatch};
+use ethswarm_proto::chain::bootstrap_stream_response_body::Result as Installed;
+use ethswarm_proto::chain::{BootstrapStreamResponseBody, ImportBatchResponseBody, VerdictBatch};
 use ethswarm_proto::common::Verdict;
+use ethswarm_proto::engine::forkchoice_updated_gated_response_body::Step;
+use ethswarm_proto::engine::{EngineErrorKind, ForkchoiceUpdatedGatedResponseBody};
+use ethswarm_proto::verify::bls_result::Result as Checked;
+use ethswarm_proto::verify::recover_cells_response_body::Result as Recovery;
+use ethswarm_proto::verify::{
+    builder_key_feed_request, pubkey_feed_request, BuilderKeyFeedRequest,
+    BuilderKeyFeedRequestBody, BuilderKeyFeedResponseBody, FinalizedRegistry, KeyNamespace,
+    PubkeyFeedRequest, PubkeyFeedRequestBody, PubkeyFeedResponseBody, RecoverCellsResponseBody,
+    VerifyBlsRequestBody, VerifyBlsResponseBody, VerifyKzgResponseBody, VerifyStatus,
+};
 use futures::executor::block_on;
 use futures::io::Cursor;
 use ipc::envelope::EnvelopeError;
@@ -1625,13 +1637,16 @@ fn open_envelope_seeds() {
 #[test]
 fn proto_request_seeds() {
     let cases = seeds::proto_cases();
-    for case in cases.iter().chain(cases.iter().rev()) {
+    let again = cases.iter().rev().map(|case| (case, true));
+    for (case, again) in cases.iter().map(|case| (case, false)).chain(again) {
         let what = format!("{}/{}", case.target, case.name);
         let answer = proto_request(case.target, &seed(case.target, case.name)).unwrap();
         assert_eq!(answer.code, case.code, "{what}: {answer:?}");
         assert_eq!(answer.error, case.error, "{what}");
         assert_eq!(answer.messages.len(), case.answers, "{what}");
-        assert!(answer.settled, "{what}: a task is left");
+        // The first key that cl-verify gets starts its snapshot saver, which ends with this runtime.
+        let saver = case.name == "feed-a-key" && !again;
+        assert!(answer.settled || saver, "{what}: a task is left");
     }
     for target in proto_targets() {
         for path in proto_rpcs(target) {
@@ -1695,5 +1710,160 @@ fn a_whole_object_gets_to_the_core() {
     for name in ["import-block", "import-envelope"] {
         let answer = ImportBatchResponseBody::decode(&body(name)[..]).unwrap();
         assert_eq!(answer.error.unwrap().detail, "no chain core", "{name}");
+    }
+}
+
+/// The install of an anchor, the EL of cl-engine and the peers of cl-p2p are away, and the handlers
+/// tell it. cl-verify checks the signature and the proof.
+#[test]
+fn a_request_gets_to_the_end_of_its_handler() {
+    let body = |svc, name| {
+        let target = format!("proto_{svc}_request");
+        let answer = proto_request(&target, &seed(&target, name)).unwrap();
+        answer.bodies().pop().unwrap()
+    };
+    let installed = BootstrapStreamResponseBody::decode(&body("chain", "bootstrap")[..]).unwrap();
+    let Some(Installed::Error(error)) = installed.result else {
+        panic!("{installed:?}");
+    };
+    assert!(error.detail.contains("no install"), "{}", error.detail);
+
+    let gated = body("engine", "forkchoice-gated");
+    let gated = ForkchoiceUpdatedGatedResponseBody::decode(&gated[..]).unwrap();
+    let Some(Step::Response(response)) = gated.step else {
+        panic!("{gated:?}");
+    };
+    let error = response.error.unwrap();
+    assert_eq!(error.kind(), EngineErrorKind::ElUnreachable, "{error:?}");
+    assert_eq!(error.message, "engine connection failed");
+
+    let status = |name| {
+        let answer = VerifyBlsResponseBody::decode(&body("verify", name)[..]).unwrap();
+        answer.results[0].result.clone()
+    };
+    assert_eq!(
+        status("bls"),
+        Some(Checked::Status(VerifyStatus::Valid as i32))
+    );
+    let unknown = Checked::Status(VerifyStatus::UnknownIndex as i32);
+    assert_eq!(status("bls-unknown-index"), Some(unknown));
+    let kzg = VerifyKzgResponseBody::decode(&body("verify", "kzg")[..]).unwrap();
+    assert_eq!(kzg.status(), VerifyStatus::Valid);
+    let row = RecoverCellsResponseBody::decode(&body("verify", "recover-a-row")[..]).unwrap();
+    assert!(matches!(row.result, Some(Recovery::Recovered(rows)) if rows.rows.len() == 1));
+    let key = PubkeyFeedResponseBody::decode(&body("verify", "feed-a-key")[..]).unwrap();
+    assert_eq!((key.high_water, key.err), (2, None));
+    let builder = body("verify", "feed-a-builder");
+    let builder = BuilderKeyFeedResponseBody::decode(&builder[..]).unwrap();
+    assert_eq!((builder.high_water, builder.err), (1, None));
+}
+
+/// The deadline of a request is on the real clock: 0 is late, and each other one is open.
+#[test]
+fn a_verify_request_with_a_deadline_is_in_time() {
+    let target = "proto_verify_request";
+    let status = |deadline_unix_ms| {
+        let seed = seed(target, "bls");
+        let mut body = VerifyBlsRequestBody::decode(&seed[4..]).unwrap();
+        body.deadline_unix_ms = deadline_unix_ms;
+        let input = [&seed[..2], &message(&body)].concat();
+        let body = proto_request(target, &input).unwrap().bodies().remove(0);
+        let answer = VerifyBlsResponseBody::decode(&body[..]).unwrap();
+        answer.results[0].result.clone()
+    };
+    let valid = Some(Checked::Status(VerifyStatus::Valid as i32));
+    assert_eq!(status(1), valid);
+    assert_eq!(status(u64::MAX), valid);
+    let late = Checked::Status(VerifyStatus::DeadlineExceeded as i32);
+    assert_eq!(status(0), Some(late));
+}
+
+/// `message` after its length, as an input has it.
+fn message(message: &impl Message) -> Vec<u8> {
+    let bytes = message.encode_to_vec();
+    let len = u16::try_from(bytes.len()).unwrap();
+    [&len.to_le_bytes()[..], &bytes].concat()
+}
+
+/// The high-water mark of a key feed after its last frame, which must be applied.
+fn applied(seed: &str, bodies: &[Vec<u8>]) -> u64 {
+    assert_eq!(bodies.len(), 2, "{seed}");
+    let (high_water, err) = if seed == "feed-a-key" {
+        let body = PubkeyFeedResponseBody::decode(&bodies[1][..]).unwrap();
+        (body.high_water, body.err)
+    } else {
+        let body = BuilderKeyFeedResponseBody::decode(&bodies[1][..]).unwrap();
+        (body.high_water, body.err)
+    };
+    assert_eq!(err, None, "{seed}");
+    high_water
+}
+
+/// All inputs share one cl-verify, and the finalized epoch of a feed must not go down there. So an
+/// input of any mode with a higher epoch leaves the next feed as it was.
+#[test]
+fn no_input_moves_the_finalized_epoch_of_a_feed() {
+    let target = "proto_verify_request";
+    let keys = PubkeyFeedRequestBody {
+        start_index: 1,
+        finalized_registry: Some(FinalizedRegistry {
+            len: 1,
+            sha256: vec![0; 32],
+        }),
+        chain_finalized_epoch: u64::MAX,
+        ..Default::default()
+    };
+    let builders = BuilderKeyFeedRequestBody {
+        namespace: KeyNamespace::Builder as i32,
+        chain_finalized_epoch: u64::MAX,
+        ..Default::default()
+    };
+    let hello = ipc::testkit::fixture::v1_link().local();
+    let key_frames = [
+        pubkey_feed_request::Frame::Hello(hello.clone()),
+        pubkey_feed_request::Frame::Body(keys.clone()),
+    ];
+    let key_frames = key_frames.map(|frame| PubkeyFeedRequest { frame: Some(frame) });
+    let builder_frames = [
+        builder_key_feed_request::Frame::Hello(hello),
+        builder_key_feed_request::Frame::Body(builders.clone()),
+    ];
+    let builder_frames = builder_frames.map(|frame| BuilderKeyFeedRequest { frame: Some(frame) });
+    let raw = |frame: Vec<u8>| {
+        let len = u32::try_from(frame.len()).unwrap();
+        [&[0], &len.to_be_bytes()[..], &frame].concat()
+    };
+    for (name, mark, body, given, raw) in [
+        (
+            "feed-a-key",
+            2,
+            message(&keys),
+            key_frames.each_ref().map(message).concat(),
+            key_frames.map(|frame| raw(frame.encode_to_vec())).concat(),
+        ),
+        (
+            "feed-a-builder",
+            1,
+            message(&builders),
+            builder_frames.each_ref().map(message).concat(),
+            builder_frames
+                .map(|frame| raw(frame.encode_to_vec()))
+                .concat(),
+        ),
+    ] {
+        let rpc = seed(target, name)[0];
+        for (flags, rest) in [
+            (0, &body),
+            (PROTO_GENERATION_BIT, &body),
+            (PROTO_GIVEN_BIT, &given),
+            (PROTO_RAW_BIT, &raw),
+        ] {
+            let input = [&[rpc, flags], &rest[..]].concat();
+            let answer = proto_request(target, &input).unwrap();
+            applied(name, &answer.bodies());
+            let answer = proto_request(target, &seed(target, name)).unwrap();
+            let after = applied(name, &answer.bodies());
+            assert_eq!(after, mark, "{name} after flags {flags}");
+        }
     }
 }
