@@ -91,6 +91,8 @@ signer = { workspace = true, features = ["test-utils"] }
 slashing = { workspace = true, features = ["test-utils"] }
 # test-utils: detection-latch rendezvous hooks (FU-A2a). Not a production feature.
 doppelganger = { workspace = true, features = ["test-utils"] }
+# test-utils: `ValidatorStore::hold_save_lock` for the slashing-monitor tests.
+validator-store = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
