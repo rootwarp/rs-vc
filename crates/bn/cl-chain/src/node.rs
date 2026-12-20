@@ -67,7 +67,7 @@
 //!   availability check of the core. The columns come from gossip, and by root if gossip did not bring them.
 //!   They go to the column env, and the old ones leave it.
 //! - The fetch of the payload envelopes that a block needs and gossip did not bring
-//!   ([`crate::fetch::envelopes`]).
+//!   ([`crate::fetch::envelopes`]), once the data of its block is available.
 //!
 //! # Memory
 //!
@@ -416,7 +416,8 @@ pub async fn serve<E: Preset>(
     // One envelope that did not come from gossip is decoded at a time (see Memory above).
     let decoding = Arc::new(Semaphore::new(1));
     {
-        let fetch = EnvelopeFetch::<E>::new(digests(&link), metrics);
+        let data = columns.fetch.statuses();
+        let fetch = EnvelopeFetch::<E>::new(digests(&link), data, metrics);
         let fetch = fetch.with_decoding(Arc::clone(&decoding));
         let (peers, core) = (peers.clone(), core.clone());
         let ask = move |query: EnvelopeQuery| {

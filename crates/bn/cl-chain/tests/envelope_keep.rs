@@ -16,6 +16,7 @@ use cl_chain::core::{
     queue, BadEnvelope, ChainCore, CoreSender, Outcome, Served, MAX_IMPORT_TRIES,
     MAX_NEW_PAYLOAD_CALLS, MAX_PARKED_AGE_SLOTS,
 };
+use cl_chain::da::sampling::DaStatus;
 use cl_chain::engine::client::{NewPayload, NewPayloadFuture};
 use cl_chain::engine::verdict::{ElVerdict, ExecutionStatus, Reason};
 use cl_chain::fetch::envelopes::{
@@ -39,7 +40,7 @@ use network_config::ChainConfig;
 use prometheus_client::registry::Registry;
 use ssz::Encode;
 use ssz_types::ProgressiveVariableList;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -716,7 +717,9 @@ async fn a_lost_envelope_comes_back_from_a_peer() {
         async move { import_envelope(&core, envelope).await }
     };
     let (_finality, finalized) = watch::channel(0);
-    let fetch = EnvelopeFetch::new(Arc::new(|_| [1; 4]), &mut Registry::default());
+    let available = HashMap::from([(wanted, DaStatus::Available)]);
+    let (_statuses, data) = watch::channel(available);
+    let fetch = EnvelopeFetch::new(Arc::new(|_| [1; 4]), data, &mut Registry::default());
     let driver = tokio::spawn(fetch.run(ask, import, lost, finalized));
     let call = live.call().await;
     assert_eq!(call.hash, old.1.latest_execution_payload_bid.block_hash);

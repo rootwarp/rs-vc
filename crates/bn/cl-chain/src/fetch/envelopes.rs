@@ -13,7 +13,54 @@
 //! when its payload is verified, or when finality passes its slot. Until then it is asked in rounds
 //! of [`MAX_ATTEMPTS`] peers. A round with no envelope waits [`ROUND_WAIT`], twice as long after each
 //! round, up to [`MAX_ROUND_WAIT`]. A peer that was asked for a root is not asked for it again
-//! before each other peer was. At [`MAX_PENDING`] the root with the most rounds is dropped.
+//! before each other peer was.
+//!
+//! At [`MAX_PENDING`] a root whose data is not available makes room first, whatever its rounds, and a new
+//! root without data takes no place of one that can be fetched. Such a root is not lost: it is remembered,
+//! and goes back in the queue when its data comes. [`MAX_PENDING`] of them are remembered. With no root of
+//! that kind, the one with the most rounds is dropped.
+//!
+//! # The data of the block comes first
+//!
+//! The core imports an envelope only when the data of its block is available. So a root is asked for only
+//! while the status of its block is [`DaStatus::Available`], which the core reads too. The wait uses no
+//! attempt and no round, and it has no time of its own. A change of the statuses ends it at once, whatever
+//! made the data available. If the data never comes, the root leaves the queue as each other one does: at
+//! finality, or at the caps.
+//!
+//! The data can also go away while the envelope is here, for example when the node samples more columns.
+//! The envelope then stays for the data, and no try of it is used.
+//!
+//! # The limit for each peer
+//!
+//! One peer is asked for at most [`PEER_ROOTS`] roots at once, and then for one more in each
+//! [`PEER_ROOT_EVERY`]. That is the lowest default limit for `ExecutionPayloadEnvelopesByRoot` of the
+//! clients below, in roots that a request names (read on 2026-12-20). Teku, Nimbus and Grandine were not
+//! read.
+//!
+//! | Client | Limit for each peer | Where |
+//! |---|---|---|
+//! | Prysm `b469a26e` | 128 at once, then 64 in 30 s. Past it the peer loses score | `beacon-chain/sync/rate_limiter.go` |
+//! | Lighthouse `57c2abc1` | 128 in 10 s | `lighthouse_network/src/rpc/config.rs` |
+//! | Lodestar `02a513bf` | 128 in 10 s | `network/reqresp/rateLimit.ts` |
+//! | cl-p2p | 128 at once, then 50 in 1 s | `cl_p2p::rpc::limits::RateLimits` |
+//!
+//! The spec has no rate. It allows `MAX_CONCURRENT_REQUESTS` (2) open requests for each protocol, and cl-p2p
+//! opens no more to one peer. So a request names at most half of [`PEER_ROOTS`]: with one peer only, both
+//! requests go to it.
+//!
+//! cl-p2p picks the peer, and only the answer names it. So the roots of each request that is out count for
+//! each peer, and those of an answer count for its peer from the time of the answer. The peer counted them
+//! before that. A peer without room for a request is in its `exclude`. If no other peer is left, the round
+//! does not end, and no attempt is used. Then no request that leaves out a peer for its limit starts for
+//! [`LIMITED_WAIT`], and after that one at a time, until one finds a peer. The other requests go on.
+//!
+//! The counts of 128 peers are kept, and a request leaves out at most 128 peers. Past that, the peer with
+//! the least time left is not left out, and can then refuse a request.
+//!
+//! An answer that names no peer does not count. cl-p2p names each peer that it asked, and a request without
+//! an answer is out for longer than its roots count. Only if the link to cl-p2p breaks is a peer that was
+//! asked not known.
 //!
 //! # One bad chunk
 //!
@@ -23,9 +70,10 @@
 //! [`disposition`] reads how `RequestPayloadEnvelopesByRoot` ended. A full pool is
 //! [`Answer::NotSent`]: no attempt is used, and the roots wait [`RETRY_EVERY`]. A first envelope that
 //! has no room beside the answer of the other request is [`Answer::NoRoom`]: no attempt is used
-//! either, and the roots wait until that request ends. An answer that cl-p2p ended at its memory limit or at its deadline keeps its envelopes, and the other roots go
-//! out again at once, with no attempt used. A peer that sent an error chunk rests for [`ERROR_REST`]:
-//! it can have too much to do.
+//! either, and the roots wait until that request ends. They count for the limit of the peer, which was
+//! asked. An answer that cl-p2p ended at its memory limit or at its deadline keeps its envelopes, and the
+//! other roots go out again at once, with no attempt used. A peer that sent an error chunk rests for
+//! [`ERROR_REST`]: it can have too much to do.
 //!
 //! # An envelope that does not import
 //!
@@ -48,7 +96,8 @@
 //! # Memory
 //!
 //! No request starts while the envelopes that wait have more than [`MAX_WAITING_BYTES`] of SSZ. Those
-//! that the core gave back make room first, and their roots are asked again after a round. An
+//! that the core gave back make room first, and their roots are asked again after a round. Those whose data
+//! went away make room too, and their roots are asked again when the data is there. An
 //! answer has at most 14.7 MiB of SSZ, which is what cl-p2p holds for it, and two can come after
 //! that check. So 61.4 MiB wait at most.
 //! A root remembers 64 peers at most, so a full queue has about 20 MiB of its own.
@@ -61,6 +110,8 @@
 
 use super::{done, P2pBlocks};
 use crate::core::{BadEnvelope, CoreSender, Outcome, Served, SubmitError};
+use crate::da::fetch::DaStatuses;
+use crate::da::sampling::DaStatus;
 use consensus_types::codec::DecodeError;
 use consensus_types::gloas::SignedExecutionPayloadEnvelope;
 use consensus_types::primitives::{Root, Slot};
@@ -89,17 +140,32 @@ use tonic::body::Body as RequestBody;
 use tonic::client::GrpcService;
 use tonic::codegen::{Body, Bytes, StdError};
 
-/// Roots queued at once. One more drops the root with the most rounds that is not in flight.
+/// Roots queued at once. One more drops a root that is not in flight: one without data, or the one with the
+/// most rounds.
 pub const MAX_PENDING: usize = 4096;
 
 /// Peers asked for one root in a round.
 pub const MAX_ATTEMPTS: u8 = 3;
 
-/// Roots in one request. `MAX_REQUEST_PAYLOADS`.
-pub const MAX_ROOTS: usize = 128;
-
-/// Requests out at once: the places that cl-p2p has for them.
+/// Requests out at once: the places that cl-p2p has for them, and the `MAX_CONCURRENT_REQUESTS` of the spec
+/// for one peer.
 pub const MAX_REQUESTS: usize = 2;
+
+/// Roots that one peer is asked for at once. The module docs say where the number comes from.
+pub const PEER_ROOTS: usize = 128;
+
+/// The time after which a peer can be asked for one more root: 64 in 30 s.
+pub const PEER_ROOT_EVERY: Duration = Duration::from_micros(468_750);
+
+/// The wait after a request that found no peer because of [`PEER_ROOTS`].
+pub const LIMITED_WAIT: Duration = Duration::from_secs(1);
+
+/// The most peers whose roots count for [`PEER_ROOTS`].
+const MAX_BUSY: usize = 128;
+
+/// Roots in one request. All requests that are out fit in [`PEER_ROOTS`], also if one peer gets them.
+/// `MAX_REQUEST_PAYLOADS` is 128.
+pub const MAX_ROOTS: usize = PEER_ROOTS / MAX_REQUESTS;
 
 /// One request. Longer than cl-p2p takes for one exchange.
 pub const REQUEST_TIME: Duration = Duration::from_secs(45);
@@ -223,7 +289,10 @@ pub enum Answer {
     /// cl-p2p did not ask a peer: the pool is full.
     NotSent,
     /// cl-p2p had no memory for the first chunk beside the other answers.
-    NoRoom,
+    NoRoom {
+        /// The peer that sent it.
+        peer: Option<String>,
+    },
     /// No connected peer is left to ask.
     NoPeer,
 }
@@ -262,7 +331,8 @@ pub struct EnvelopeQuery {
     pub id: u64,
     /// The roots, at most [`Limits::max_roots`].
     pub roots: Vec<Root>,
-    /// The peers not to ask: those asked before for these roots, and those that rest.
+    /// The peers not to ask: those asked before for these roots, those that rest, and those without room
+    /// for these roots in [`PEER_ROOTS`].
     pub exclude: Vec<String>,
     /// How long the request may run.
     pub time: Duration,
@@ -398,12 +468,26 @@ struct Flight {
     id: u64,
     roots: Vec<Root>,
     until: Instant,
+    /// A peer was left out only for its limit.
+    is_limited: bool,
+}
+
+/// The time in which a peer gives up its count of `roots` roots.
+fn time_of(roots: usize) -> Duration {
+    PEER_ROOT_EVERY.saturating_mul(u32::try_from(roots).unwrap_or(u32::MAX))
+}
+
+/// `true` if the data of block `root` is available. A block that `data` does not have is not.
+fn is_available(data: &watch::Receiver<DaStatuses>, root: &Root) -> bool {
+    data.borrow().get(root) == Some(&DaStatus::Available)
 }
 
 /// The pending envelopes.
 pub struct EnvelopeFetch<E: EthSpec> {
     limits: Limits,
     digest_at: Arc<dyn Fn(Slot) -> [u8; 4] + Send + Sync>,
+    /// The data availability of the blocks, as the core reads it.
+    data: watch::Receiver<DaStatuses>,
     /// Hashes the envelopes of [`Entry::refused`]. Its keys are random, so no peer can choose two
     /// envelopes with one hash.
     hasher: RandomState,
@@ -413,6 +497,13 @@ pub struct EnvelopeFetch<E: EthSpec> {
     out: Option<(Root, usize)>,
     /// Until when a peer is not asked.
     resting: HashMap<String, Instant>,
+    /// When a peer has no root left that counts for [`PEER_ROOTS`]. At most [`MAX_BUSY`].
+    busy: HashMap<String, Instant>,
+    /// The end of [`LIMITED_WAIT`]. It stays when it is past, until a request finds a peer.
+    limited_until: Option<Instant>,
+    /// The roots that had no place in the queue, at most [`Limits::max_pending`]. Each goes back when its
+    /// data is available.
+    dropped: VecDeque<(Root, Slot)>,
     /// The requests that are out, the oldest first.
     flights: Vec<Flight>,
     /// The requests so far.
@@ -426,11 +517,13 @@ pub struct EnvelopeFetch<E: EthSpec> {
 }
 
 impl<E: EthSpec> EnvelopeFetch<E> {
-    /// A fetcher. `digest_at` is the fork digest of the epoch of the slot.
+    /// A fetcher. `digest_at` is the fork digest of the epoch of the slot, and `data` is
+    /// [`ColumnFetch::statuses`](crate::da::fetch::ColumnFetch::statuses) of the column fetch of the core.
     /// `chain_envelope_fetch_abandoned` counts roots that left the queue with no envelope.
     #[must_use]
     pub fn new(
         digest_at: Arc<dyn Fn(Slot) -> [u8; 4] + Send + Sync>,
+        data: watch::Receiver<DaStatuses>,
         registry: &mut Registry,
     ) -> Self {
         let abandoned = Counter::default();
@@ -442,11 +535,15 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         Self {
             limits: Limits::default(),
             digest_at,
+            data,
             hasher: RandomState::new(),
             queued: 0,
             pending: HashMap::new(),
             out: None,
             resting: HashMap::new(),
+            busy: HashMap::new(),
+            limited_until: None,
+            dropped: VecDeque::new(),
             flights: Vec::new(),
             asked: 0,
             filled: HashSet::new(),
@@ -474,23 +571,41 @@ impl<E: EthSpec> EnvelopeFetch<E> {
 
     /// Queues `root` at `slot` when it is not already queued or filled.
     ///
-    /// At the cap, the root with the most rounds is dropped first, and the oldest of those. A root
-    /// with a request or an import that is out stays.
+    /// At the cap, a root without data makes room first, then the one with the most rounds, and the oldest of
+    /// those. A root with a request or an import that is out stays. A root without data that has no place is
+    /// remembered, and queued when its data comes.
     pub fn enqueue(&mut self, root: Root, slot: Slot) {
         if self.filled.contains(&root) || self.pending.contains_key(&root) {
             return;
         }
+        let has_data = is_available(&self.data, &root);
+        let is_full = self.pending.len() >= self.limits.max_pending;
+        if is_full && !has_data && self.dropped.iter().any(|(old, _)| *old == root) {
+            return;
+        }
+        self.dropped.retain(|(old, _)| *old != root);
         while self.pending.len() >= self.limits.max_pending {
             let idle = self
                 .pending
                 .iter()
                 .filter(|(_, entry)| !matches!(entry.state, State::Asked | State::Out))
-                .max_by_key(|(_, entry)| (entry.rounds, Reverse(entry.seq)));
-            let Some((&old, _)) = idle else {
-                return;
+                .map(|(root, entry)| {
+                    let no_data = !is_available(&self.data, root);
+                    ((no_data, entry.rounds, Reverse(entry.seq)), *root)
+                })
+                .max();
+            let Some(((no_data, ..), old)) = idle else {
+                return self.remember_dropped(root, slot);
             };
-            self.pending.remove(&old);
-            self.abandoned.inc();
+            if !no_data && !has_data {
+                return self.remember_dropped(root, slot);
+            }
+            match self.pending.remove(&old) {
+                Some(entry) if no_data => self.remember_dropped(old, entry.slot),
+                _ => {
+                    self.abandoned.inc();
+                }
+            }
         }
         self.queued += 1;
         self.pending.insert(
@@ -511,15 +626,23 @@ impl<E: EthSpec> EnvelopeFetch<E> {
 
     /// Finality is at `slot`. No root at or before it is asked again.
     pub fn on_finalized(&mut self, slot: Slot) {
-        let before = self.pending.len();
+        let before = self.pending.len() + self.dropped.len();
         self.pending.retain(|_, entry| entry.slot > slot);
-        self.abandoned.inc_by((before - self.pending.len()) as u64);
+        self.dropped.retain(|(_, dropped)| *dropped > slot);
+        let left = self.pending.len() + self.dropped.len();
+        self.abandoned.inc_by((before - left) as u64);
     }
 
-    /// The next request, or nothing while [`Limits::max_requests`] are out, no root is due, or too
-    /// many bytes wait for the core. Roots with fewer rounds and fewer attempts go first.
+    /// The next request, or nothing while [`Limits::max_requests`] are out, no root is due whose data is
+    /// available, or too many bytes wait for the core. Roots with fewer rounds and fewer attempts go first. If
+    /// a root must wait for a peer, the next one gets its turn.
     pub fn next_query(&mut self, now: Instant) -> Option<EnvelopeQuery> {
-        if self.flights.len() >= self.limits.max_requests.max(1) {
+        self.resting.retain(|_, until| *until > now);
+        self.busy.retain(|_, until| *until > now);
+        self.take_back();
+        let out: usize = self.flights.iter().map(|flight| flight.roots.len()).sum();
+        let room = PEER_ROOTS.saturating_sub(out);
+        if self.flights.len() >= self.limits.max_requests.max(1) || room == 0 {
             return None;
         }
         let mut due: Vec<_> = self
@@ -528,34 +651,86 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             .filter(
                 |(_, entry)| matches!(entry.state, State::Due(at) if at.is_none_or(|at| at <= now)),
             )
+            .filter(|(root, _)| is_available(&self.data, root))
             .map(|(root, entry)| ((entry.rounds, entry.attempts, entry.seq), *root))
             .collect();
         if due.is_empty() || !self.make_room(now) {
             return None;
         }
         due.sort_unstable();
-        let tried = self.pending.get(&due[0].1)?.tried.clone();
-        // A root in the same request was not asked of a peer that is not excluded.
-        let roots: Vec<Root> = due
-            .into_iter()
-            .map(|(_, root)| root)
-            .filter(|root| {
-                self.pending
-                    .get(root)
-                    .is_some_and(|entry| entry.tried.iter().all(|peer| tried.contains(peer)))
-            })
-            .take(self.limits.max_roots.max(1))
-            .collect();
-        for root in &roots {
-            if let Some(entry) = self.pending.get_mut(root) {
-                entry.state = State::Asked;
+        let mut due: Vec<Root> = due.into_iter().map(|(_, root)| root).collect();
+        let is_limited_out = self.flights.iter().any(|flight| flight.is_limited);
+        let limited_waits = self
+            .limited_until
+            .is_some_and(|until| until > now || is_limited_out);
+        while let Some(first) = due.first() {
+            let tried = self.pending.get(first)?.tried.clone();
+            // A root in the same request was not asked of a peer that is not excluded.
+            let roots: Vec<Root> = due
+                .iter()
+                .copied()
+                .filter(|root| {
+                    self.pending
+                        .get(root)
+                        .is_some_and(|entry| entry.tried.iter().all(|peer| tried.contains(peer)))
+                })
+                .take(self.limits.max_roots.clamp(1, room))
+                .collect();
+            let (exclude, is_limited) = self.left_out(&tried, out + roots.len(), now);
+            if !(is_limited && limited_waits) {
+                return Some(self.send(roots, exclude, is_limited, now));
             }
+            due.retain(|root| self.pending.get(root).is_some_and(|e| e.tried != tried));
         }
-        self.resting.retain(|_, until| *until > now);
-        let mut exclude: Vec<String> = tried.into();
+        None
+    }
+
+    /// The peers that a request of roots asked of `tried` before leaves out, when `roots` roots are out with
+    /// it. `true` if one is left out only for its limit. Past [`super::MAX_EXCLUDED`] peers, those with the
+    /// least time left are not left out.
+    fn left_out(
+        &self,
+        tried: &VecDeque<String>,
+        roots: usize,
+        now: Instant,
+    ) -> (Vec<String>, bool) {
+        let mut exclude: Vec<String> = tried.iter().cloned().collect();
         for peer in self.resting.keys() {
             if !exclude.contains(peer) {
                 exclude.push(peer.clone());
+            }
+        }
+        let has_no_room = |until: &Instant| {
+            until.saturating_duration_since(now) + time_of(roots) > time_of(PEER_ROOTS)
+        };
+        let mut limited: Vec<_> = self
+            .busy
+            .iter()
+            .filter(|(peer, until)| has_no_room(until) && !exclude.contains(peer))
+            .collect();
+        limited.sort_unstable_by_key(|(_, until)| Reverse(**until));
+        let places = super::MAX_EXCLUDED.saturating_sub(exclude.len());
+        let is_limited = places > 0 && !limited.is_empty();
+        exclude.extend(
+            limited
+                .into_iter()
+                .take(places)
+                .map(|(peer, _)| peer.clone()),
+        );
+        (exclude, is_limited)
+    }
+
+    /// The request for `roots`, which is out from now on.
+    fn send(
+        &mut self,
+        roots: Vec<Root>,
+        exclude: Vec<String>,
+        is_limited: bool,
+        now: Instant,
+    ) -> EnvelopeQuery {
+        for root in &roots {
+            if let Some(entry) = self.pending.get_mut(root) {
+                entry.state = State::Asked;
             }
         }
         let time = self.limits.request_time;
@@ -565,13 +740,14 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             id,
             roots: roots.clone(),
             until: now + time,
+            is_limited,
         });
-        Some(EnvelopeQuery {
+        EnvelopeQuery {
             id,
             roots,
             exclude,
             time,
-        })
+        }
     }
 
     /// The ids of the requests that are out, the oldest first.
@@ -588,12 +764,30 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let place = self.flights.iter().position(|flight| flight.id == id)?;
         let flight = self.flights.remove(place);
         self.make_due(flight.id);
+        let asked = match &answer {
+            Answer::Missed { peer } | Answer::NoRoom { peer } | Answer::Chunks { peer, .. } => {
+                peer.as_deref()
+            }
+            Answer::NotSent | Answer::NoPeer => None,
+        };
+        if let Some(peer) = asked {
+            let until = self.busy.entry(peer.to_owned()).or_insert(now);
+            *until = now.max(*until) + time_of(flight.roots.len());
+            keep_longest(&mut self.busy, MAX_BUSY);
+        }
+        if flight.is_limited {
+            match answer {
+                Answer::NoPeer => self.limited_until = Some(now + LIMITED_WAIT),
+                Answer::NotSent => {}
+                _ => self.limited_until = self.limited_until.filter(|until| *until > now),
+            }
+        }
         match answer {
             Answer::NotSent => {
                 self.release(&flight.roots, Some(now + self.limits.retry_every));
                 None
             }
-            Answer::NoRoom => {
+            Answer::NoRoom { .. } => {
                 // With no other request, another caller of cl-p2p has the room.
                 let Some(other) = self.flights.first().map(|flight| flight.id) else {
                     self.release(&flight.roots, Some(now + self.limits.retry_every));
@@ -604,6 +798,11 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                         entry.state = State::Room(other);
                     }
                 }
+                None
+            }
+            // A peer that was not asked yet has room again later.
+            Answer::NoPeer if flight.is_limited => {
+                self.release(&flight.roots, None);
                 None
             }
             Answer::NoPeer => {
@@ -667,17 +866,19 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         self.next_ready(now)
     }
 
-    /// The next envelope for the core, the one that waits longest. Nothing while the caller has one:
-    /// each one ends in [`Self::settle`]. [`Self::run`] sees to that, so this is private.
+    /// The next envelope for the core whose data is available, the one that waits longest. Nothing while
+    /// the caller has one: each one ends in [`Self::settle`]. [`Self::run`] sees to that, so this is private.
     fn next_ready(&mut self, now: Instant) -> Option<ReadyEnvelope> {
         if self.out.is_some() {
             return None;
         }
         let entry = self
             .pending
-            .values_mut()
-            .filter_map(|entry| match entry.state {
-                State::Held(_, at) if at <= now => Some((at, entry.seq, entry)),
+            .iter_mut()
+            .filter_map(|(root, entry)| match entry.state {
+                State::Held(_, at) if at <= now && is_available(&self.data, root) => {
+                    Some((at, entry.seq, entry))
+                }
                 _ => None,
             })
             .min_by_key(|(at, seq, _)| (*at, *seq))?
@@ -739,8 +940,9 @@ impl<E: EthSpec> EnvelopeFetch<E> {
 
     /// The core did not take `item`.
     ///
-    /// [`RefuseWhy::Later`] keeps `item` for another try, at most [`MAX_HOLDS`] times. After the
-    /// others the root is asked of another peer.
+    /// [`RefuseWhy::Later`] keeps `item` for another try, at most [`MAX_HOLDS`] times. While the data of the
+    /// block is not available, `item` waits for that, and no try is used. After the others the root is
+    /// asked of another peer.
     pub fn refuse(&mut self, item: ReadyEnvelope, why: RefuseWhy, now: Instant) {
         let root = item.root;
         self.out.take_if(|(out, _)| *out == root);
@@ -748,6 +950,10 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let Some(entry) = self.pending.get_mut(&root) else {
             return;
         };
+        if why == RefuseWhy::Later && !is_available(&self.data, &root) {
+            entry.state = State::Held(item, now);
+            return;
+        }
         if why != RefuseWhy::Later || entry.holds >= MAX_HOLDS {
             entry.holds = 0;
             if why == RefuseWhy::NotThisOne {
@@ -795,7 +1001,8 @@ impl<E: EthSpec> EnvelopeFetch<E> {
             State::Room(_) | State::Asked | State::Out => None,
         });
         let flights = self.flights.iter().map(|flight| flight.until);
-        waits.filter(|at| *at > now).chain(flights).min()
+        let waits = waits.chain(self.limited_until).filter(|at| *at > now);
+        waits.chain(flights).min()
     }
 
     /// Drives the queue: `ask` sends a request, and `import` gives an envelope to the core and
@@ -813,6 +1020,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         let mut asking = Vec::new();
         let decoding = Arc::clone(&self.decoding);
         let mut importing = None;
+        let mut data = self.data.clone();
         loop {
             let now = Instant::now();
             let slot = *finalized.borrow_and_update();
@@ -837,6 +1045,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                     None => return,
                 },
                 Ok(()) = finalized.changed() => {}
+                Ok(()) = data.changed() => {}
                 (id, answer) = first_done(&mut asking) => {
                     if let Some(why) = self.on_answer(id, answer, Instant::now()) {
                         tracing::debug!(?why, "an envelope chunk broke a rule");
@@ -907,13 +1116,7 @@ impl<E: EthSpec> EnvelopeFetch<E> {
         };
         let rest = self.resting.entry(peer.to_owned()).or_insert(until);
         *rest = until.max(*rest);
-        while self.resting.len() > MAX_PEERS {
-            let first = self.resting.iter().min_by_key(|(_, until)| **until);
-            let Some(first) = first.map(|(peer, _)| peer.clone()) else {
-                return;
-            };
-            self.resting.remove(&first);
-        }
+        keep_longest(&mut self.resting, MAX_PEERS);
     }
 
     /// `peer` did not give `roots`. An attempt of each one is used.
@@ -969,21 +1172,47 @@ impl<E: EthSpec> EnvelopeFetch<E> {
     }
 
     /// `true` when the bytes that wait for the core are within the limit. The envelopes that the core
-    /// gave back most often make room.
+    /// gave back most often make room, and then those whose data is not available.
     fn make_room(&mut self, now: Instant) -> bool {
         while self.waiting_bytes() > self.limits.max_waiting_bytes {
             let given_back = self
                 .pending
-                .values_mut()
-                .filter(|entry| entry.holds > 0 && matches!(entry.state, State::Held(..)))
-                .max_by_key(|entry| (entry.holds, Reverse(entry.seq)));
-            let Some(entry) = given_back else {
+                .iter_mut()
+                .filter(|(_, entry)| matches!(entry.state, State::Held(..)))
+                .map(|(root, entry)| (is_available(&self.data, root), entry))
+                .filter(|(has_data, entry)| entry.holds > 0 || !has_data)
+                .max_by_key(|(_, entry)| (entry.holds, Reverse(entry.seq)));
+            let Some((has_data, entry)) = given_back else {
                 return false;
             };
             entry.holds = 0;
-            end_round(entry, now);
+            if has_data {
+                end_round(entry, now);
+            } else {
+                entry.state = State::Due(None);
+            }
         }
         true
+    }
+
+    /// `root` has no place in the queue. The oldest one past the cap is lost.
+    fn remember_dropped(&mut self, root: Root, slot: Slot) {
+        self.dropped.push_back((root, slot));
+        if self.dropped.len() > self.limits.max_pending {
+            self.dropped.pop_front();
+            self.abandoned.inc();
+        }
+    }
+
+    /// Queues the roots of [`Self::dropped`] whose data came.
+    fn take_back(&mut self) {
+        let dropped = self.dropped.iter().copied();
+        let came: Vec<_> = dropped
+            .filter(|(root, _)| is_available(&self.data, root))
+            .collect();
+        for (root, slot) in came {
+            self.enqueue(root, slot);
+        }
     }
 
     fn remember(&mut self, root: Root) {
@@ -996,6 +1225,17 @@ impl<E: EthSpec> EnvelopeFetch<E> {
                 self.filled.remove(&old);
             }
         }
+    }
+}
+
+/// Drops the peers of `table` with the least time left, past `most` of them.
+fn keep_longest(table: &mut HashMap<String, Instant>, most: usize) {
+    while table.len() > most {
+        let first = table.iter().min_by_key(|(_, until)| **until);
+        let Some(first) = first.map(|(peer, _)| peer.clone()) else {
+            return;
+        };
+        table.remove(&first);
     }
 }
 
@@ -1116,7 +1356,7 @@ fn ended(
     }
     match disposition(code, detail) {
         Disposition::NotSent => Answer::NotSent,
-        Disposition::NoRoom => Answer::NoRoom,
+        Disposition::NoRoom => Answer::NoRoom { peer },
         Disposition::NoPeer => Answer::NoPeer,
         Disposition::Fault => chunks(AnswerEnd::Fault),
         Disposition::Partial => chunks(AnswerEnd::Short),
@@ -1231,6 +1471,96 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fetcher that has the data of each of `roots`, with each one queued.
+    fn fetch_of(roots: &[Root]) -> EnvelopeFetch<consensus_types::Minimal> {
+        let available = roots.iter().map(|root| (*root, DaStatus::Available));
+        let (_statuses, data) = watch::channel(available.collect::<DaStatuses>());
+        let mut fetch = EnvelopeFetch::new(Arc::new(|_| [1; 4]), data, &mut Registry::default());
+        for root in roots {
+            fetch.enqueue(*root, 1);
+        }
+        fetch
+    }
+
+    /// The table of the limits holds only the peers whose roots still count, also when no root is due.
+    #[test]
+    fn a_peer_leaves_the_table_when_its_roots_no_longer_count() {
+        let mut fetch = fetch_of(&[Root::repeat_byte(1)]);
+        let mut now = Instant::now();
+        for n in 0..100 {
+            let id = fetch.next_query(now).expect("a request").id;
+            assert_eq!(fetch.busy.len(), 0, "{n}");
+            let peer = Some(n.to_string());
+            fetch.on_answer(id, Answer::Missed { peer }, now);
+            assert_eq!(fetch.busy.len(), 1, "{n}");
+            now += MAX_ROUND_WAIT;
+        }
+        fetch.next_query(now).expect("a request");
+        let id = fetch.flights[0].id;
+        let peer = Some("last".to_owned());
+        fetch.on_answer(id, Answer::Missed { peer }, now);
+        fetch.on_finalized(1);
+        assert_eq!((fetch.len(), fetch.busy.len()), (0, 1));
+        assert!(fetch.next_query(now + PEER_ROOT_EVERY).is_none());
+        assert_eq!(fetch.busy.len(), 0, "no root is due");
+    }
+
+    /// A full table of the limits stops no request. One more peer drops the one with the least time left.
+    #[test]
+    fn a_full_table_forgets_the_peer_with_the_least_time_left() {
+        let mut fetch = fetch_of(&[1, 2, 3].map(Root::repeat_byte));
+        let now = Instant::now();
+        for n in 0..MAX_BUSY {
+            fetch.busy.insert(n.to_string(), now + time_of(n + 1));
+        }
+        let query = fetch.next_query(now).expect("a full table stops nothing");
+        assert_eq!(query.roots.len(), 3);
+        let peer = Some("new".to_owned());
+        fetch.on_answer(query.id, Answer::Missed { peer }, now);
+        assert_eq!(fetch.busy.len(), MAX_BUSY);
+        let has = ["new", "1", "0"].map(|peer| fetch.busy.contains_key(peer));
+        assert_eq!(has, [true, true, false]);
+    }
+
+    /// A request leaves out at most [`crate::fetch::MAX_EXCLUDED`] peers. Those at their limit with the least
+    /// time left are asked, so a full table stops no request.
+    #[test]
+    fn a_request_leaves_out_no_more_peers_than_cl_p2p_takes() {
+        let mut fetch = fetch_of(&[Root::repeat_byte(1)]);
+        let now = Instant::now();
+        fetch.resting.insert("rests".to_owned(), now + PEER_REST);
+        for n in 0..MAX_BUSY {
+            let full = now + time_of(PEER_ROOTS + n);
+            fetch.busy.insert(n.to_string(), full);
+        }
+        let exclude = fetch.next_query(now).expect("a request").exclude;
+        assert_eq!(exclude.len(), crate::fetch::MAX_EXCLUDED);
+        let has = ["rests", "1", "0"].map(|peer| exclude.iter().any(|known| known == peer));
+        assert_eq!(has, [true, true, false]);
+    }
+
+    /// With no place left in `exclude`, no peer is left out for its limit, so the request does not wait.
+    #[test]
+    fn a_request_with_no_place_for_a_peer_at_its_limit_does_not_wait_for_it() {
+        let root = Root::repeat_byte(1);
+        let mut fetch = fetch_of(&[root]);
+        let now = Instant::now();
+        let full = now + time_of(PEER_ROOTS);
+        fetch.busy.insert("full".to_owned(), full);
+        fetch.limited_until = Some(now + LIMITED_WAIT);
+        assert!(fetch.next_query(now).is_none(), "full is left out");
+        for n in 0..MAX_PEERS {
+            let rests = format!("rests {n}");
+            fetch.resting.insert(rests, now + PEER_REST);
+            let entry = fetch.pending.get_mut(&root).unwrap();
+            entry.tried.push_back(format!("tried {n}"));
+        }
+        let exclude = fetch.next_query(now).expect("a request").exclude;
+        assert_eq!(exclude.len(), crate::fetch::MAX_EXCLUDED);
+        assert!(!exclude.contains(&"full".to_owned()));
+        assert!(!fetch.flights[0].is_limited);
+    }
 
     #[test]
     fn a_pool_or_share_limit_is_not_a_peer_fault() {
