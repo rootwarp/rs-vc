@@ -1,5 +1,6 @@
 //! Our own `ExecutionPayloadEnvelopesByRange` v1 requests. Outbound only.
-//! [`super::envelopes_range`] answers peers when `serve_envelopes` is on.
+//! [`super::envelopes_range`] answers peers when the service has a store and `serve_envelopes` is
+//! not false.
 
 use super::codec::{Deadline, Deadlines, ReadError};
 use super::envelopes::{

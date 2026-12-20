@@ -57,8 +57,8 @@
 //! pinned rust-libp2p set.
 //! - [`store_status`]: the result code of an answer that a failed cl-store call ends
 //!   (`3: ResourceUnavailable` only for a range below what cl-store has).
-//! - [`unsupported`]: the payload envelope protocols while they are off, and the count of peers'
-//!   proposals of them.
+//! - [`unsupported`]: the payload envelope protocols while a swarm has no responder for them,
+//!   and the count of peers' proposals of them.
 
 pub mod answer_bucket;
 pub mod blocks;

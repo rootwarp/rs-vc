@@ -1,13 +1,13 @@
-//! The req/resp protocols the spec makes MUST-support that are off by default:
-//! `ExecutionPayloadEnvelopesByRange` v1 and `ExecutionPayloadEnvelopesByRoot` v1
-//! (`gloas/p2p-interface.md` L1396, L1446). Their responders are [`super::envelopes_range`] and
-//! [`super::envelopes_root`], and `serve_envelopes` turns both on (the README's §Deviations). The
-//! probe leaves them off. `BeaconBlocksByHead` v1 was not served until [6.42] (#230) registered it
-//! ([`super::blocks_head`]).
+//! The req/resp protocols the spec makes MUST-support that a swarm without their responders
+//! does not listen for: `ExecutionPayloadEnvelopesByRange` v1 and `ExecutionPayloadEnvelopesByRoot`
+//! v1 (`gloas/p2p-interface.md` L1396, L1446). Their responders are [`super::envelopes_range`] and
+//! [`super::envelopes_root`]. The service turns both on with a store, unless `serve_envelopes` is
+//! false (the README's §Deviations). The probe leaves them off. `BeaconBlocksByHead` v1 was not
+//! served until [6.42] (#230) registered it ([`super::blocks_head`]).
 //!
 //! # Rejection
 //!
-//! While they are off, no inbound behaviour offers these ids. Our own requests dial
+//! Without their responders, no inbound behaviour offers these ids. Our own requests dial
 //! `execution_payload_envelopes_by_root/1` all the same. A peer's proposal of either id gets `na`
 //! from multistream-select
 //! (`phase0/p2p-interface.md` L187–196): no
@@ -51,7 +51,7 @@ const REJECTING: &str = "Listener: rejecting protocol";
 /// message, so a longer value cannot be one of them.
 const MAX_FIELD_LEN: usize = 96;
 
-/// A protocol that we do not listen for while `serve_envelopes` is off.
+/// A protocol that we do not listen for without its responder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unsupported {
     /// `/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy` (Gloas).

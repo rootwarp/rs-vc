@@ -2,7 +2,7 @@
 //!
 //! The behaviour dials `/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy`
 //! and does not listen for it. [`super::envelopes_root`] answers the requests of the peers, when
-//! `serve_envelopes` is on. The request is the same `List[Root, MAX_REQUEST_PAYLOADS]` as
+//! the service has a store and `serve_envelopes` is not false. The request is the same `List[Root, MAX_REQUEST_PAYLOADS]` as
 //! `BeaconBlocksByRoot` v2. Each success chunk is a Gloas `SignedExecutionPayloadEnvelope` under the
 //! fork digest of its context bytes. An error chunk ends the answer. More chunks than roots, or bytes after the error chunk, are a fault.
 //! A stream that closes before any byte is a miss.
