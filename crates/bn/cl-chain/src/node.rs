@@ -45,6 +45,8 @@
 //! - The chain core, with cl-verify for its signatures and cl-engine for its payloads. If its thread
 //!   ends before the stop, the process ends with 70. It does the same if an install fails after its
 //!   anchor is on disk: the next start completes it.
+//! - The forkchoiceUpdated of the last head again, when no call to cl-engine ended for one slot. So
+//!   `SyncStatus.el_offline` also follows the EL of a node without a new head ([`crate::engine::reach`]).
 //! - The [`FloorWatcher`], one look for each slot. Below the floor the core takes no block and no
 //!   envelope, and no anchor is installed.
 //! - The key feeds to cl-verify.
@@ -102,7 +104,6 @@
 //!   `WatchSubscriptions`, `GetStatus`, `BlocksByRange`, `BlocksByRoot`, `PayloadEnvelopesByRange`,
 //!   `PayloadEnvelopesByRoot`, `DataColumnsByRange`, `DataColumnsByRoot` and the head of `GetStateSummary`
 //!   do their work. The other methods check the contract and answer `UNIMPLEMENTED`.
-//! - `SyncStatus.el_offline` is always false: engine.v1 does not say it.
 
 mod columns;
 mod custody;
@@ -271,7 +272,9 @@ pub async fn serve<E: Preset>(
     let verifier = BlsClient::network(verify, Arc::clone(net.hello()));
     let verifier = Arc::new(verifier.with_key_feeds(feeds.clone()));
 
+    let slot = Duration::from_millis(net.config().slot_duration_ms());
     let seq = EngineSeq::new(link.clone());
+    let el = seq.reach().clone();
     let payloads = NewPayloadClient::new(
         &settings.engine_socket,
         engine_uid,
@@ -284,6 +287,7 @@ pub async fn serve<E: Preset>(
         link.clone(),
         seq,
         FcuMetrics::register(metrics),
+        Some(slot),
     );
 
     let envelopes = EnvelopeMetrics::register(metrics);
@@ -389,7 +393,6 @@ pub async fn serve<E: Preset>(
     let metrics = &mut hooks.unprefixed;
     columns.fetch.register_metrics(metrics);
     let free_pages = FreePages::register(metrics, Arc::clone(&env), Arc::clone(&columns.writer));
-    let slot = Duration::from_millis(net.config().slot_duration_ms());
     // Two of them have a sender of the core.
     let mut tasks = JoinSet::new();
     tasks.spawn(columns::follow::<E>(views.clone(), head, finalized));
@@ -479,7 +482,8 @@ pub async fn serve<E: Preset>(
         .with_decoding(decoding)
         .with_anchor_install(Arc::new(installer))
         .with_parent_fetch(parents)
-        .with_status(views.clone());
+        .with_status(views.clone())
+        .with_el_reach(el);
     let events = EventsServer::new(link.clone(), bus).stopping(stopped.clone());
     let env: Arc<dyn BlockStore> = env;
     let claim = Claim {

@@ -76,7 +76,8 @@ request (`authentication.md` says the JWT is in an HTTP header and does not name
 what execution clients check). The URL must be loopback (`127.0.0.0/8`, `::1`, or an
 IPv4-mapped loopback address) unless `EngineEndpoint::parse` is given `allow_non_loopback`.
 A response larger than the cap (48 MiB, the proto's `GetBlobs` bound) fails the call, whether
-`Content-Length` says so or the body streams past it. A dial (TCP connect plus handshake) is
+`Content-Length` says so or the body streams past it. An HTTP status other than 200 comes first: it is
+the error of the call, however large its body is. A dial (TCP connect plus handshake) is
 bounded by 1 s. Each call has a timeout:
 
 | method | wait |

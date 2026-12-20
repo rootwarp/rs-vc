@@ -580,6 +580,53 @@ async fn node_mode_tells_its_head_to_its_callers() {
     assert_eq!(stop(child).await.0, Some(0));
 }
 
+/// The node has no new head, and its EL stops: `el_offline` of `GetChainStatus` becomes true. The EL
+/// starts again: it becomes false. The node sees it one slot after its last call to cl-engine, so this
+/// test waits for a slot of 6 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_tells_if_its_el_is_offline() {
+    let network = node::Net::new();
+    let mut el = el::El::start_on(network.link()).await;
+    let engine = format!("socket = \"{}\"\n", el.socket().display());
+    let host = node::host(&network, &engine);
+    let _verify = node::ClVerify::start(&host.verify, &network);
+    let child = host.start();
+    let channel = connect(&host.socket, &child).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    // The answer is there, and not only the request: the call that fails is then the repeat.
+    let answered = |metrics: String| {
+        let mut counts = metrics
+            .lines()
+            .filter_map(|line| line.strip_prefix("chain_fcu_answers_total{status=\"valid\"} "));
+        counts.any(|count| count != "0")
+    };
+    let by = Instant::now() + WAIT;
+    while !answered(node::metrics(&child.log()).await) {
+        assert!(Instant::now() < by, "no head answered:\n{}", child.log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let becomes = |offline: bool| {
+        let (channel, child) = (&channel, &child);
+        async move {
+            let by = Instant::now() + WAIT;
+            let is = |status: pb::SyncStatus| status.el_offline == offline;
+            while !node::status(channel).await.is_ok_and(is) {
+                let log = child.log();
+                assert!(Instant::now() < by, "not el_offline = {offline}:\n{log}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    becomes(false).await;
+    let address = el.stop_mock().await;
+    becomes(true).await;
+    el.start_mock(address);
+    becomes(false).await;
+    let (code, log) = stop(child).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
 /// The node serves the blocks of its chain, and the payload envelope of the block that has one. Without
 /// a chain, and for a column, the answer is that the resource is not available.
 #[tokio::test(flavor = "multi_thread")]

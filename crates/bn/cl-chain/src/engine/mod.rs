@@ -6,6 +6,7 @@
 //! - [`client`]: [`client::FcuSender`], which sends those arguments to cl-engine in `seq` order,
 //!   latest value wins; and [`client::NewPayloadClient`], which sends an envelope's
 //!   `engine_newPayloadV5` params and gives the EL's verdict, as a [`client::NewPayload`].
+//! - [`reach`]: whether the EL answers, from the results of those calls.
 //! - [`verdict`]: the verdict of a `PayloadStatusV1` (fail closed: never `Valid` without a
 //!   `VALID` for the submitted payload), the EL verdict import gate, and the execution status
 //!   of each payload, with the optimistic-sync rules, pruning at finality and a bound on the
@@ -18,4 +19,5 @@
 
 pub mod client;
 pub mod fcu;
+pub mod reach;
 pub mod verdict;

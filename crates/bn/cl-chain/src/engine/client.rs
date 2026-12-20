@@ -56,7 +56,13 @@
 //!
 //!   Any other gRPC status is a contract violation, and so is a stream that breaks the framing
 //!   rules. Neither is retried: the same arguments would be refused again. Newer ones go out, no
-//!   sooner than [`RETRY_GAP`] after the refusal.
+//!   sooner than [`RETRY_GAP`] after the refusal. The repeat (next) can send the same ones, at most once
+//!   in each idle time.
+//! - **The repeat.** With an idle time, the task sends its last arguments again when no call of either
+//!   client is in flight and the last one ended that long ago: a node without a new head must see that
+//!   the EL is gone ([`super::reach`]). It is a call as each other one, with the gate and the retries.
+//!   The slot's lock decides it: once halted there is none, new arguments go before it, and it needs a
+//!   place for its answer as each call does.
 //! - **Answers.** The response, `PayloadStatus` included, goes to the caller as it is
 //!   ([`FcuSender::outcomes`], and once each through [`ForkchoiceSink::take_outcome`]), an
 //!   `EngineError` other than the retried ones too. This module reads no verdict from it. It
@@ -79,6 +85,7 @@
 //!   (the answers with a status of the EL, so a `SYNCING` EL shows there).
 
 use super::fcu::{ForkchoiceArgs, ForkchoiceSink};
+use super::reach::{ElReach, Heard, ReachCall};
 use super::verdict::{self, ElVerdict, Reason};
 use consensus_types::gloas::{ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope};
 use consensus_types::EthSpec;
@@ -165,6 +172,8 @@ struct Sessions {
     current: Mutex<Option<EngineSession>>,
     /// Held by the one caller that is opening a session, and only while it does.
     opening: tokio::sync::Mutex<()>,
+    /// What the calls say of the EL.
+    reach: ElReach,
 }
 
 impl EngineSeq {
@@ -175,7 +184,14 @@ impl EngineSeq {
             link,
             current: Mutex::default(),
             opening: tokio::sync::Mutex::default(),
+            reach: ElReach::default(),
         }))
+    }
+
+    /// Whether the EL answers the calls that take their `seq` here.
+    #[must_use]
+    pub fn reach(&self) -> &ElReach {
+        &self.0.reach
     }
 
     /// The open session, or a new one opened over `client`. One caller at a time opens it, and
@@ -207,11 +223,11 @@ impl EngineSeq {
         Ok(session)
     }
 
-    /// The place of the next call in `session`. Dropped before [`Place::answered`], it retires
-    /// the session.
-    fn place(&self, session: EngineSession) -> Place {
+    /// The place of the next call in `session`, which is `call` of [`Self::reach`]. Dropped before
+    /// [`Place::answered`], it retires the session.
+    fn place(&self, session: EngineSession, call: &mut ReachCall) -> Place {
         Place {
-            order: session.next(),
+            order: call.placed(|| session.next()),
             session,
             seq: self.clone(),
             answered: false,
@@ -448,6 +464,14 @@ struct Waiting {
     failed: bool,
 }
 
+/// The last arguments, which go out again when no call is in flight and the last one ended `idle` ago.
+#[derive(Clone, Copy)]
+struct Repeat<'a> {
+    args: ForkchoiceArgs,
+    reach: &'a ElReach,
+    idle: Duration,
+}
+
 /// The one-value slot between [`FcuSender::send`] and the task. Once halted, it is empty for
 /// good. `halted` changes only under the lock of `latest`. The task answers cl-engine's prompt
 /// under the same lock ([`Slot::clear`]).
@@ -492,11 +516,15 @@ impl Slot {
         }
     }
 
-    /// Takes the latest arguments, waiting until there are some and `may_send`: `None` once
-    /// halted.
-    async fn take(&self, may_send: impl Fn() -> bool) -> Option<ForkchoiceArgs> {
+    /// Takes the latest arguments, or those of `repeat` once the calls are idle, waiting until there
+    /// are some and `may_send`: `None` once halted.
+    async fn take(
+        &self,
+        may_send: impl Fn() -> bool,
+        repeat: Option<Repeat<'_>>,
+    ) -> Option<ForkchoiceArgs> {
         loop {
-            {
+            let waits_for = {
                 let mut latest = self.lock();
                 if self.halted() {
                     return None;
@@ -505,9 +533,25 @@ impl Slot {
                     if let Some(waiting) = latest.take() {
                         return Some(waiting.args);
                     }
+                    if let Some(due) = repeat.filter(|last| last.reach.is_idle(last.idle)) {
+                        return Some(due.args);
+                    }
+                    repeat
+                } else {
+                    // Only room or the halt ends this wait, and both wake the task.
+                    None
                 }
+            };
+            let idle = async {
+                match waits_for {
+                    Some(last) => last.reach.idle(last.idle).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = self.ready.notified() => {}
+                () = idle => {}
             }
-            self.ready.notified().await;
         }
     }
 
@@ -676,6 +720,10 @@ struct Task {
     outcomes: watch::Sender<Option<FcuOutcome>>,
     unread: Arc<Mutex<Unread>>,
     client: Option<EngineServiceClient<Channel>>,
+    /// How long no call is in flight before the last arguments go out again. `None`: they never do.
+    idle: Option<Duration>,
+    /// The last arguments taken from the slot.
+    last: Option<ForkchoiceArgs>,
 }
 
 impl Task {
@@ -684,9 +732,15 @@ impl Task {
         let mut stale = false;
         loop {
             let room = || lock_unread(&self.unread).has_room();
-            let Some(args) = self.slot.take(room).await else {
+            let repeat = self.last.zip(self.idle).map(|(args, idle)| Repeat {
+                args,
+                reach: self.seq.reach(),
+                idle,
+            });
+            let Some(args) = self.slot.take(room, repeat).await else {
                 return;
             };
+            self.last = Some(args);
             let mut cleared = false;
             let called = self.call(args, &mut cleared).await;
             let stale_again =
@@ -732,6 +786,8 @@ impl Task {
         args: ForkchoiceArgs,
         cleared: &mut bool,
     ) -> Result<FcuOutcome, Failed> {
+        // Dropped where the call is lost, it says that the EL does not answer.
+        let mut reach = self.seq.reach().call();
         let mut client = match self.client.take() {
             Some(client) => client,
             None => {
@@ -772,6 +828,7 @@ impl Task {
                 if lost {
                     return Err(Failed::Lost);
                 }
+                reach.ended(Heard::Nothing);
                 self.client = Some(client);
                 return Err(Failed::Refused);
             }
@@ -779,15 +836,17 @@ impl Task {
         // Halted while it connected or opened the session: the call does not go out. A later
         // halt stops it at cl-engine's prompt ([`Slot::clear`]).
         if self.slot.halted() {
+            reach.ended(Heard::Nothing);
             return Err(Failed::Refused);
         }
-        let place = self.seq.place(session);
+        let place = self.seq.place(session, &mut reach);
         let seq = place.order.seq;
         self.metrics.sent.inc();
         let call = self.gated_call(&mut client, args.request(place.order), cleared);
         let response = match tokio::time::timeout(FCU_CALL_TIMEOUT, call).await {
             Ok(Ok(response)) => response,
             Ok(Err(Broken::Stopped)) if self.slot.halted() => {
+                reach.ended(Heard::Nothing);
                 tracing::info!(seq, "forkchoiceUpdated: stopped by the halt, not sent");
                 return Err(Failed::Refused);
             }
@@ -811,6 +870,7 @@ impl Task {
                 if lost {
                     return Err(Failed::Lost);
                 }
+                reach.ended(Heard::Nothing);
                 self.client = Some(client);
                 return Err(Failed::Refused);
             }
@@ -826,6 +886,7 @@ impl Task {
         };
         self.client = Some(client);
         if let Some(error) = &response.error {
+            reach.ended(Heard::of_error(error));
             self.metrics.error(FcuErrorKind::Engine);
             if is_stale_session(error) {
                 tracing::warn!(seq, "forkchoiceUpdated: cl-engine has another session open");
@@ -848,6 +909,7 @@ impl Task {
                 return Err(Failed::Lost);
             }
         } else {
+            reach.ended(Heard::of_status(response.status.as_ref()));
             place.answered();
             if let Some(status) = &response.status {
                 let label = [("status", status_label(status))];
@@ -942,7 +1004,8 @@ pub struct FcuSender {
 impl FcuSender {
     /// Starts the task that sends to cl-engine's socket at `socket`, served by `expected_uid`,
     /// with `seq` from `seq`. Each call's stream opens with `link`'s hello. It connects at the
-    /// first send. Must be called within a Tokio runtime.
+    /// first send. When no call in `seq` was in flight for `idle`, the last arguments go out again. Must be
+    /// called within a Tokio runtime.
     #[must_use]
     pub fn spawn(
         socket: impl Into<PathBuf>,
@@ -950,6 +1013,7 @@ impl FcuSender {
         link: Link,
         seq: EngineSeq,
         metrics: FcuMetrics,
+        idle: Option<Duration>,
     ) -> Self {
         let slot = Arc::new(Slot::default());
         let (outcomes_tx, outcomes) = watch::channel(None);
@@ -964,6 +1028,8 @@ impl FcuSender {
             outcomes: outcomes_tx,
             unread: Arc::clone(&unread),
             client: None,
+            idle,
+            last: None,
         };
         Self {
             slot,
@@ -1323,6 +1389,8 @@ impl NewPayloadClient {
         let Some(data) = new_payload_json(envelope, bid) else {
             return not_verified(Reason::TooLarge);
         };
+        // Dropped where the call is lost, it says that the EL does not answer.
+        let mut reach = self.seq.reach().call();
         let mut client = match self.connection(deadline).await {
             Ok(client) => client,
             Err(reason) => return not_verified(reason),
@@ -1333,6 +1401,8 @@ impl NewPayloadClient {
             Ok(Err(status)) => {
                 if lost_in_transport(status.code()) {
                     self.disconnect();
+                } else {
+                    reach.ended(Heard::Nothing);
                 }
                 return not_verified(Reason::Rpc(status.code()));
             }
@@ -1351,7 +1421,7 @@ impl NewPayloadClient {
         if let Some(hook) = &self.checked {
             hook().await;
         }
-        let place = self.seq.place(session);
+        let place = self.seq.place(session, &mut reach);
         let CallOrder { session, seq } = place.order;
         let mut request = tonic::Request::new(pb::NewPayloadRequest {
             session,
@@ -1378,12 +1448,15 @@ impl NewPayloadClient {
                 Err(status) => {
                     if lost_in_transport(status.code()) {
                         self.disconnect();
+                    } else {
+                        reach.ended(Heard::Nothing);
                     }
                     return not_verified(Reason::Rpc(status.code()));
                 }
             },
         };
         if response.seq != seq {
+            reach.ended(Heard::Nothing);
             return not_verified(Reason::Malformed);
         }
         if let Some(error) = &response.error {
@@ -1391,9 +1464,11 @@ impl NewPayloadClient {
             if !is_stale_session(error) {
                 place.answered();
             }
+            reach.ended(Heard::of_error(error));
             return not_verified(Reason::Engine(error.kind));
         }
         place.answered();
+        reach.ended(Heard::of_status(response.status.as_ref()));
         response
             .status
             .as_ref()
@@ -1511,6 +1586,7 @@ fn lost_in_transport(code: Code) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use consensus_types::primitives::Hash32;
 
     /// Two calls find one session stale. The first opens another. The second then retires only
     /// the session of its own call, so the new one stays.
@@ -1604,5 +1680,68 @@ mod tests {
         slot.publish(false, || published.push("not cleared"));
         slot.publish(true, || published.push("cleared"));
         assert_eq!(published, ["before the halt", "cleared"]);
+    }
+
+    /// The idle time of the tests below: one slot.
+    const SLOT: Duration = Duration::from_secs(12);
+
+    /// Arguments told apart by their head hash.
+    fn args(n: u8) -> ForkchoiceArgs {
+        ForkchoiceArgs {
+            head_block_hash: Hash32::repeat_byte(n),
+            safe_block_hash: Hash32::ZERO,
+            finalized_block_hash: Hash32::ZERO,
+            custody_columns: [0; 16],
+        }
+    }
+
+    /// What the task takes when its idle time ends, and `first` happens after that but before the task
+    /// has the lock of the slot. `None` if it still waits. The arguments of the repeat are `args(1)`.
+    async fn taken_after(
+        slot: &Slot,
+        may_send: impl Fn() -> bool,
+        first: impl FnOnce(&Slot) + Send + 'static,
+    ) -> Option<Option<ForkchoiceArgs>> {
+        let reach = ElReach::default();
+        reach.call().ended(Heard::Answer);
+        let repeat = Repeat {
+            args: args(1),
+            reach: &reach,
+            idle: SLOT,
+        };
+        let mut taking = std::pin::pin!(slot.take(may_send, Some(repeat)));
+        let early = tokio::time::timeout(SLOT - Duration::from_millis(1), &mut taking).await;
+        assert!(early.is_err(), "a repeat before the slot is over");
+        *slot.before_lock.lock().unwrap() = Some(Box::new(first));
+        tokio::time::timeout(Duration::from_millis(2), taking)
+            .await
+            .ok()
+    }
+
+    /// The idle time ends, and a halt, newer arguments or an INVALID that fills the last place come just
+    /// before the task decides. It sees them: no repeat goes out after the halt or without a place, and
+    /// the newer arguments go before it.
+    #[tokio::test(start_paused = true)]
+    async fn what_comes_as_the_idle_time_ends_goes_before_the_repeat() {
+        let slot = Slot::default();
+        let taken = taken_after(&slot, || true, |_| {}).await;
+        assert_eq!(taken, Some(Some(args(1))), "nothing came: the repeat");
+
+        let slot = Slot::default();
+        let taken = taken_after(&slot, || true, Slot::halt).await;
+        assert_eq!(taken, Some(None), "a repeat after the halt");
+
+        let slot = Slot::default();
+        let put = |slot: &Slot| assert!(!slot.put(args(2)));
+        let taken = taken_after(&slot, || true, put).await;
+        assert_eq!(taken, Some(Some(args(2))), "the old arguments first");
+        assert!(slot.lock().is_none());
+
+        let slot = Slot::default();
+        let room = Arc::new(AtomicBool::new(true));
+        let fills = Arc::clone(&room);
+        let has_room = || room.load(Ordering::SeqCst);
+        let fill = move |_: &Slot| fills.store(false, Ordering::SeqCst);
+        assert_eq!(taken_after(&slot, has_room, fill).await, None);
     }
 }

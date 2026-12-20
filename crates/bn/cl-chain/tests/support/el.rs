@@ -22,6 +22,7 @@ use cl_chain::core::{queue, ChainCore, Outcome};
 use cl_chain::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
 };
+use cl_chain::engine::reach::ElReach;
 use cl_engine::client::{Config, EngineEndpoint};
 use cl_engine::jwt::{self, JwtSecret};
 use cl_engine::queue::Queue;
@@ -47,7 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use testkit::mock_el::{self, MockEl, Reply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpSocket, UnixListener, UnixStream};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tree_hash::TreeHash;
@@ -130,13 +131,7 @@ impl El {
 
     /// [`Self::start`] with the hello of `link`, in place of the one of the v1 fixture.
     pub async fn start_on(link: Link) -> Self {
-        let mock = MockEl::start(mock_el::Config {
-            key: KEY,
-            skew: Duration::from_secs(60),
-            now: SystemTime::now,
-        })
-        .await
-        .unwrap();
+        let mock = MockEl::start(Self::config()).await.unwrap();
         let dir = ipc::testkit::tempdir();
         let socket = dir.path().join("engine.sock");
         Self {
@@ -147,6 +142,39 @@ impl El {
             link,
             _dir: dir,
         }
+    }
+
+    fn config() -> mock_el::Config {
+        mock_el::Config {
+            key: KEY,
+            skew: Duration::from_secs(60),
+            now: SystemTime::now,
+        }
+    }
+
+    /// The EL stops. Its address refuses each connection, and it stays taken for
+    /// [`Self::start_mock`].
+    pub async fn stop_mock(&mut self) -> TcpSocket {
+        self.mock.stop().await;
+        let address = TcpSocket::new_v4().unwrap();
+        address.set_reuseaddr(true).unwrap();
+        address.bind(self.mock.addr()).unwrap();
+        address
+    }
+
+    /// A new EL, with no script, on the `address` of the one that stopped.
+    pub fn start_mock(&mut self, address: TcpSocket) {
+        let listener = address.listen(16).unwrap();
+        self.mock = MockEl::start_on(listener, Self::config()).unwrap();
+    }
+
+    /// cl-engine stops, and its socket is gone.
+    pub async fn stop_cl_engine(&mut self) {
+        let (stop, _) = oneshot::channel();
+        let _ = std::mem::replace(&mut self.engine.0, stop).send(());
+        let ended = tokio::time::timeout(Duration::from_secs(20), &mut self.engine.1).await;
+        ended.expect("cl-engine stops").unwrap().unwrap();
+        std::fs::remove_file(&self.socket).unwrap();
     }
 
     /// A new cl-engine process: its queue, and its server on `socket`.
@@ -175,11 +203,7 @@ impl El {
     /// cl-engine restarts alone: it stops, with all it holds in memory, and a new one takes its
     /// socket. The mock EL and the clients stay.
     pub async fn restart_cl_engine(&mut self) {
-        let (stop, _) = oneshot::channel();
-        let _ = std::mem::replace(&mut self.engine.0, stop).send(());
-        let ended = tokio::time::timeout(Duration::from_secs(20), &mut self.engine.1).await;
-        ended.expect("cl-engine stops").unwrap().unwrap();
-        std::fs::remove_file(&self.socket).unwrap();
+        self.stop_cl_engine().await;
         self.engine = Self::serve(&self.mock, &self.socket, &self.link).await;
     }
 
@@ -216,13 +240,29 @@ impl El {
 
     /// The same, to the socket at `path`, which leads to cl-engine, with `metrics`.
     pub fn fcu_at(&self, path: &Path, metrics: FcuMetrics) -> FcuSender {
+        self.sender(path, metrics, None)
+    }
+
+    /// [`Self::fcu`] that sends its last arguments again `idle` after the end of the last call, as that of a
+    /// node.
+    pub fn fcu_idle(&self, idle: Duration) -> FcuSender {
+        self.sender(&self.socket, FcuMetrics::default(), Some(idle))
+    }
+
+    fn sender(&self, path: &Path, metrics: FcuMetrics, idle: Option<Duration>) -> FcuSender {
         FcuSender::spawn(
             path,
             ipc::testkit::own_cred().uid(),
             self.link.clone(),
             self.seq.clone(),
             metrics,
+            idle,
         )
+    }
+
+    /// What the calls of the clients say of the EL.
+    pub fn reach(&self) -> &ElReach {
+        self.seq.reach()
     }
 
     /// A wire to cl-engine's socket that can lose a call ([`Wire::lose_next`]).

@@ -1,6 +1,7 @@
 //! `chain.v1` `QueryService`, and the status of `ImportService/GetChainStatus`, from the
 //! [`ChainView`] that the chain core publishes ([`crate::core::publish`]). An answer waits for no
-//! turn of the core, and all of it is from one turn.
+//! turn of the core, and all of it is from one turn. Only `SyncStatus.el_offline` is not from the view:
+//! it is the state of [`crate::engine::reach`] at the answer.
 //!
 //! `GetStateSummary` serves the head state only. Each other method checks the contract and answers
 //! `UNIMPLEMENTED`. While the chain has no anchor, the answer is `UNAVAILABLE`.
@@ -53,17 +54,15 @@ pub(crate) fn last_view(views: &ChainViews) -> Result<ChainView, Status> {
     view.ok_or_else(|| Status::unavailable("the chain has no anchor yet"))
 }
 
-impl From<&ChainView> for pb::SyncStatus {
-    fn from(view: &ChainView) -> Self {
-        Self {
-            head_slot: view.head.slot,
-            head_root: view.head.block_root.to_vec(),
-            finalized: Some(wire(&view.finalized)),
-            anchor_slot: view.anchor_slot,
-            optimistic: view.optimistic,
-            // engine.v1 does not say it.
-            el_offline: false,
-        }
+/// The status of the chain of `view`. The view does not say if the EL answers.
+pub(crate) fn sync_status(view: &ChainView, el_offline: bool) -> pb::SyncStatus {
+    pb::SyncStatus {
+        head_slot: view.head.slot,
+        head_root: view.head.block_root.to_vec(),
+        finalized: Some(wire(&view.finalized)),
+        anchor_slot: view.anchor_slot,
+        optimistic: view.optimistic,
+        el_offline,
     }
 }
 

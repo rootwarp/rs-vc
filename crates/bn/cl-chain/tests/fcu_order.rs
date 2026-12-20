@@ -9,13 +9,20 @@
 //! "ready" prompt, then the answer. A call reaches its EL only on "go".
 
 use cl_chain::engine::client::{
-    CallOrder, EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, BACKOFF_MAX, BACKOFF_MIN,
-    FCU_CALL_TIMEOUT, FORKCHOICE_UPDATED_TIMEOUT, MAX_UNREAD_INVALID, RETRY_GAP,
+    CallOrder, EngineSeq, FcuErrorKind, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
+    BACKOFF_MAX, BACKOFF_MIN, FCU_CALL_TIMEOUT, FORKCHOICE_UPDATED_TIMEOUT, MAX_UNREAD_INVALID,
+    RETRY_GAP,
 };
 use cl_chain::engine::fcu::{custody_column_bits, ForkchoiceArgs, ForkchoiceSink};
+use cl_chain::engine::reach::ElReach;
+use cl_chain::engine::verdict::{ElVerdict, Reason};
 use cl_chain::service::NODE_CALLERS;
 use consensus_types::das;
+use consensus_types::gloas::{
+    ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
+};
 use consensus_types::primitives::{Hash32, U256};
+use consensus_types::Minimal;
 use ethswarm_proto::engine as pb;
 use ipc::frame::{Inbound, OutFrame};
 use ipc::link::Accepted;
@@ -374,12 +381,20 @@ async fn next(
 }
 
 fn sender(path: &Path) -> (FcuSender, FcuMetrics, Registry) {
+    let (sender, metrics, registry, _) = sender_idle(path, None);
+    (sender, metrics, registry)
+}
+
+/// The same, which sends its last arguments again `idle` after the end of the last call, and what its calls say
+/// of the EL.
+fn sender_idle(path: &Path, idle: Option<Duration>) -> (FcuSender, FcuMetrics, Registry, ElReach) {
     let mut registry = Registry::default();
     let metrics = FcuMetrics::register(&mut registry);
     let link = ipc::testkit::fixture::v1_link();
     let seq = EngineSeq::new(link.clone());
-    let sender = FcuSender::spawn(path, uid(), link, seq, metrics.clone());
-    (sender, metrics, registry)
+    let reach = seq.reach().clone();
+    let sender = FcuSender::spawn(path, uid(), link, seq, metrics.clone(), idle);
+    (sender, metrics, registry, reach)
 }
 
 /// Waits until the sender has an answer to the call with `seq`.
@@ -553,7 +568,7 @@ async fn a_halt_while_the_prompt_is_pending_is_answered_stop() {
     let (mut mock, mut arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
     mock.hold_prompts();
     let server = Server::start(&path, mock.clone());
-    let (sender, metrics, _registry) = sender(&path);
+    let (sender, metrics, _registry, reach) = sender_idle(&path, None);
     sender.send(args(1));
     tokio::time::timeout(WAIT, async {
         while mock.calls().is_empty() {
@@ -587,6 +602,7 @@ async fn a_halt_while_the_prompt_is_pending_is_answered_stop() {
     assert_eq!(*sender.outcomes().borrow(), None);
     assert_eq!(sender.take_outcome(), None);
     assert_eq!(metrics.sent(), 1);
+    assert!(!reach.is_offline(), "a halt says nothing of the EL");
     server.stop().await;
 }
 
@@ -1082,7 +1098,14 @@ async fn a_late_invalid_for_a_superseded_head_comes_back_through_a_busy_cl_engin
     let mut registry = Registry::default();
     let metrics = FcuMetrics::register(&mut registry);
     let link = ipc::testkit::fixture::v1_link();
-    let sender = FcuSender::spawn(&engine.socket, uid(), link, seq.clone(), metrics.clone());
+    let sender = FcuSender::spawn(
+        &engine.socket,
+        uid(),
+        link,
+        seq.clone(),
+        metrics.clone(),
+        None,
+    );
     let start = Instant::now();
 
     let channel = ipc::uds::connect_path(&engine.socket, uid()).await.unwrap();
@@ -1202,7 +1225,14 @@ const HELD_PAYLOAD: Duration = Duration::from_secs(1);
 fn engine_sender(engine: &Engine, seq: &EngineSeq) -> (FcuSender, FcuMetrics) {
     let metrics = FcuMetrics::default();
     let link = ipc::testkit::fixture::v1_link();
-    let sender = FcuSender::spawn(&engine.socket, uid(), link, seq.clone(), metrics.clone());
+    let sender = FcuSender::spawn(
+        &engine.socket,
+        uid(),
+        link,
+        seq.clone(),
+        metrics.clone(),
+        None,
+    );
     (sender, metrics)
 }
 
@@ -1324,7 +1354,7 @@ async fn a_halt_while_the_session_opens_sends_no_call() {
     let (mut mock, _arrived) = MockEngine::new(Semaphore::MAX_PERMITS);
     mock.opens = Arc::new(Semaphore::new(0));
     let server = Server::start(&path, mock.clone());
-    let (sender, metrics, _registry) = sender(&path);
+    let (sender, metrics, _registry, reach) = sender_idle(&path, None);
     sender.send(args(1));
     tokio::time::timeout(WAIT, until(|| mock.opening.load(Ordering::SeqCst) == 1))
         .await
@@ -1337,6 +1367,7 @@ async fn a_halt_while_the_session_opens_sends_no_call() {
     assert_eq!(metrics.sent(), 0);
     assert_eq!(mock.calls(), [], "a call was sent");
     assert_eq!(sender.take_outcome(), None);
+    assert!(!reach.is_offline(), "a halt says nothing of the EL");
     server.stop().await;
 }
 
@@ -1355,7 +1386,8 @@ async fn a_refused_session_is_not_retried() {
         let metrics = FcuMetrics::default();
         let link = ipc::testkit::fixture::v1_link();
         let seq = EngineSeq::new(link.clone());
-        let sender = FcuSender::spawn(&path, uid(), link.clone(), seq, metrics.clone());
+        let reach = seq.reach().clone();
+        let sender = FcuSender::spawn(&path, uid(), link.clone(), seq, metrics.clone(), None);
         for n in [1, 2] {
             sender.send(args(n));
             let refused = || metrics.errors(FcuErrorKind::Rpc) == u64::from(n);
@@ -1371,6 +1403,7 @@ async fn a_refused_session_is_not_retried() {
         }
         let violations = link.metrics().counts().contract_violations;
         assert_eq!(violations, refusal.map_or(0, |_| 2), "{refusal:?}");
+        assert!(!reach.is_offline(), "a refusal says nothing of the EL");
         assert_eq!(metrics.sent(), 0);
         server.stop().await;
     }
@@ -1411,6 +1444,7 @@ async fn a_second_stale_session_in_a_row_waits_for_the_backoff() {
 struct Paused {
     sender: FcuSender,
     metrics: FcuMetrics,
+    reach: ElReach,
     mock: MockEngine,
     _frozen: Frozen,
     _server: Server,
@@ -1419,15 +1453,21 @@ struct Paused {
 
 impl Paused {
     fn start() -> Self {
+        Self::start_idle(None)
+    }
+
+    /// [`Self::start`] with a sender that sends its last arguments again after `idle`.
+    fn start_idle(idle: Option<Duration>) -> Self {
         let frozen = freeze();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("engine.sock");
         let (mock, _) = MockEngine::new(Semaphore::MAX_PERMITS);
         let server = Server::start(&path, mock.clone());
-        let (sender, metrics, _) = sender(&path);
+        let (sender, metrics, _, reach) = sender_idle(&path, idle);
         Self {
             sender,
             metrics,
+            reach,
             mock,
             _frozen: frozen,
             _server: server,
@@ -1517,6 +1557,8 @@ async fn a_failure_on_the_way_to_the_el_is_tried_again() {
         let t = Paused::start();
         t.mock.script([fate]);
         t.sender.send(args(1));
+        t.reaches("the call fails", |t| t.failed() == 1).await;
+        assert!(t.reach.is_offline(), "{fate:?}");
         t.tries_again_after(1, BACKOFF_MIN).await;
         assert_eq!(t.metrics.errors(kind), 1, "{fate:?}");
         let (session, seq) = next;
@@ -1529,6 +1571,7 @@ async fn a_failure_on_the_way_to_the_el_is_tried_again() {
         let taken = t.sender.take_outcome().expect("the answer");
         assert_eq!((taken.args, taken.response.error), (args(1), None));
         assert_eq!(t.failed(), 1, "{fate:?}");
+        assert!(!t.reach.is_offline(), "{fate:?}: the EL answered the retry");
     }
 }
 
@@ -1561,6 +1604,7 @@ async fn any_other_failure_is_not_tried_again() {
         t.mock.script([fate]);
         t.sender.send(args(1));
         t.reaches("the call fails", |t| t.failed() == 1).await;
+        assert!(!t.reach.is_offline(), "{fate:?} says nothing of a gone EL");
         let taken = t.sender.take_outcome();
         let next = if let Fate::Engine(kind) = fate {
             let taken = taken.unwrap_or_else(|| panic!("{fate:?} is not reported"));
@@ -1763,4 +1807,229 @@ async fn the_sender_waits_for_a_caller_that_does_not_read_its_invalids() {
         .collect();
     let want: Vec<_> = (2..=max).chain([max + 2]).map(args).collect();
     assert_eq!(taken, want);
+}
+
+/// The idle time of a node: one slot.
+const SLOT: Duration = Duration::from_secs(12);
+
+/// No new head comes. One slot after the end of the last call, and not before, the sender sends the
+/// same arguments again. So it sees an EL that stopped, and then one that is back. A sender without
+/// arguments yet, and a halted one, send nothing.
+#[tokio::test(start_paused = true)]
+async fn an_idle_sender_sends_its_last_head_again() {
+    let t = Paused::start_idle(Some(SLOT));
+    let ms = Duration::from_millis(1);
+    let slot_passes = || async {
+        tokio::time::advance(SLOT + ms).await;
+        settle().await;
+    };
+    slot_passes().await;
+    assert_eq!(t.mock.calls(), [], "there is no head to send");
+
+    t.sender.send(args(1));
+    t.answered(1).await;
+    tokio::time::advance(SLOT - ms).await;
+    settle().await;
+    assert_eq!(t.mock.calls().len(), 1, "a repeat before the slot is over");
+    t.mock
+        .script([Fate::Engine(pb::EngineErrorKind::ElUnreachable)]);
+    tokio::time::advance(ms * 2).await;
+    t.reaches("the repeat fails", |t| t.failed() == 1).await;
+    assert!(t.reach.is_offline());
+    tokio::time::advance(BACKOFF_MIN + ms).await;
+    t.reaches("the retry", |t| t.mock.calls().len() == 3).await;
+    assert!(!t.reach.is_offline());
+    let repeats = [1, 2, 3].map(|seq| call(1, seq, 1));
+    assert_eq!(t.mock.calls(), repeats);
+
+    ForkchoiceSink::halt(&t.sender);
+    slot_passes().await;
+    assert_eq!(t.mock.calls().len(), 3, "a repeat after the halt");
+}
+
+/// The EL answers INVALID to the last head each time, and the caller takes no answer. The repeats stop
+/// at [`MAX_UNREAD_INVALID`] too, and go on when the caller has taken one.
+#[tokio::test(start_paused = true)]
+async fn an_idle_sender_waits_for_a_caller_that_does_not_read_its_invalids() {
+    let t = Paused::start_idle(Some(SLOT));
+    t.mock.answer(hash(1), pb::PayloadStatusKind::Invalid);
+    t.sender.send(args(1));
+    t.answered(1).await;
+    let slots = |n: usize| async move {
+        for _ in 0..n {
+            tokio::time::advance(SLOT + Duration::from_millis(2)).await;
+            settle().await;
+        }
+    };
+    slots(MAX_UNREAD_INVALID + 2).await;
+    assert_eq!(t.mock.calls().len(), MAX_UNREAD_INVALID);
+    assert!(t.sender.take_outcome().is_some());
+    slots(2).await;
+    assert_eq!(t.mock.calls().len(), MAX_UNREAD_INVALID + 1);
+}
+
+/// The two clients of a node on one [`EngineSeq`], a real cl-engine and the mock EL, on paused time held
+/// still.
+struct BusyEl {
+    engine: Engine,
+    seq: EngineSeq,
+    sender: FcuSender,
+    metrics: FcuMetrics,
+    _frozen: Frozen,
+}
+
+impl BusyEl {
+    /// The EL answers a newPayload `delay` late, and it has answered the head `hash(1)`.
+    async fn start(delay: Duration) -> Self {
+        let frozen = freeze();
+        let engine = Engine::start().await;
+        let payload = Hash32::ZERO;
+        engine
+            .el
+            .on_new_payload(payload.0, mock_el::Reply::Delay(delay));
+        let link = ipc::testkit::fixture::v1_link();
+        let seq = EngineSeq::new(link.clone());
+        let metrics = FcuMetrics::default();
+        let sender = FcuSender::spawn(
+            &engine.socket,
+            uid(),
+            link,
+            seq.clone(),
+            metrics.clone(),
+            Some(SLOT),
+        );
+        let t = Self {
+            engine,
+            seq,
+            sender,
+            metrics,
+            _frozen: frozen,
+        };
+        t.sender.send(args(1));
+        let answered = || t.sender.outcomes().borrow().is_some();
+        t.reaches("an answer to the first head", answered).await;
+        t
+    }
+
+    async fn reaches(&self, what: &str, done: impl Fn() -> bool) {
+        let reached = within_wall(until(done), WALL_LIMIT).await;
+        assert!(reached.is_some(), "never: {what}");
+        settle().await;
+    }
+
+    /// The newPayload of a node, once it is at the EL.
+    async fn payload_at_the_el(&self) -> JoinHandle<ElVerdict> {
+        let metrics = NewPayloadMetrics::default();
+        let client = NewPayloadClient::new(&self.engine.socket, uid(), self.seq.clone(), metrics);
+        let call = tokio::spawn(async move {
+            let envelope = ExecutionPayloadEnvelope::<Minimal> {
+                payload: ExecutionPayload {
+                    parent_hash: Hash32::ZERO,
+                    fee_recipient: Default::default(),
+                    state_root: Hash32::ZERO,
+                    receipts_root: Hash32::ZERO,
+                    logs_bloom: Default::default(),
+                    prev_randao: Hash32::ZERO,
+                    block_number: 0,
+                    gas_limit: 0,
+                    gas_used: 0,
+                    timestamp: 0,
+                    extra_data: Default::default(),
+                    base_fee_per_gas: U256::ZERO,
+                    block_hash: Hash32::ZERO,
+                    transactions: Default::default(),
+                    withdrawals: Default::default(),
+                    blob_gas_used: 0,
+                    excess_blob_gas: 0,
+                    block_access_list: Default::default(),
+                    slot_number: 0,
+                },
+                execution_requests: ExecutionRequests {
+                    deposits: Default::default(),
+                    withdrawals: Default::default(),
+                    consolidations: Default::default(),
+                    builder_deposits: Default::default(),
+                    builder_exits: Default::default(),
+                },
+                builder_index: 0,
+                beacon_block_root: Hash32::ZERO,
+                parent_beacon_block_root: Hash32::ZERO,
+            };
+            let bid = ExecutionPayloadBid::default();
+            client.new_payload(&envelope, &bid).await
+        });
+        let sent = || {
+            let requests = self.engine.el.requests();
+            requests.iter().any(|r| r.method == "engine_newPayloadV5")
+        };
+        self.reaches("the newPayload at the EL", sent).await;
+        call
+    }
+
+    async fn passes(&self, time: Duration) {
+        tokio::time::advance(time).await;
+        settle().await;
+    }
+
+    fn is_offline(&self) -> bool {
+        self.seq.reach().is_offline()
+    }
+}
+
+/// The idle time ends while a newPayload is at a slow EL. No repeat goes out: cl-engine would hold it
+/// back and answer `TIMEOUT`, and the EL would count as offline. The repeat comes one slot after the
+/// answer.
+#[tokio::test(start_paused = true)]
+async fn no_repeat_goes_out_while_a_new_payload_is_at_the_el() {
+    let ms = Duration::from_millis(1);
+    let secs = Duration::from_secs;
+    let t = BusyEl::start(secs(4)).await;
+    t.passes(SLOT - secs(1)).await;
+    let payload = t.payload_at_the_el().await;
+    // The idle time is over, and later the time that cl-engine would hold a repeat back (1.5 s).
+    t.passes(secs(1) + ms).await;
+    assert_eq!(t.metrics.sent(), 1, "a repeat behind the newPayload");
+    t.passes(secs(2)).await;
+    assert_eq!(t.metrics.errors(FcuErrorKind::Engine), 0);
+    assert!(!t.is_offline(), "the EL is slow, and it answers");
+
+    t.passes(secs(1)).await;
+    let verdict = within_wall(payload, WALL_LIMIT).await.unwrap().unwrap();
+    assert_eq!(verdict, ElVerdict::Valid);
+    t.passes(SLOT - ms * 2).await;
+    assert_eq!(t.metrics.sent(), 1, "a repeat before the slot is over");
+    t.passes(ms * 4).await;
+    t.reaches("the repeat", || t.engine.heads() == [hash(1); 2])
+        .await;
+    assert!(!t.is_offline());
+}
+
+/// A new head waits in cl-engine behind a newPayload, and cl-engine answers `TIMEOUT` without a send. That
+/// says nothing of the EL. The end of the newPayload does: an answer, or the `TIMEOUT` of an EL that
+/// hangs.
+#[tokio::test(start_paused = true)]
+async fn a_head_held_back_behind_a_new_payload_says_nothing_of_the_el() {
+    let secs = Duration::from_secs;
+    let timeout = ElVerdict::NotVerified(Reason::Engine(pb::EngineErrorKind::Timeout as i32));
+    for (delay, want) in [(secs(2), ElVerdict::Valid), (secs(60), timeout)] {
+        let t = BusyEl::start(delay).await;
+        // An EL that hangs does not answer the head either.
+        let reply = mock_el::Reply::Delay(delay);
+        t.engine.el.on_forkchoice_updated(hash(2).0, reply);
+        let payload = t.payload_at_the_el().await;
+        t.sender.send(args(2));
+        t.reaches("the head in cl-engine", || t.engine.queue.waiting() == 1)
+            .await;
+        t.passes(Duration::from_millis(1501)).await;
+        let held_back = || t.metrics.errors(FcuErrorKind::Engine) == 1;
+        t.reaches("the TIMEOUT of the head", held_back).await;
+        assert_eq!(t.engine.heads(), [hash(1)], "the head was not sent");
+        assert!(!t.is_offline(), "a call that was not sent");
+
+        // The EL answers, or cl-engine ends its wait of 6 s.
+        t.passes(delay.min(secs(6)) - secs(1)).await;
+        let verdict = within_wall(payload, WALL_LIMIT).await.unwrap().unwrap();
+        assert_eq!(verdict, want);
+        assert_eq!(t.is_offline(), want != ElVerdict::Valid, "{want:?}");
+    }
 }

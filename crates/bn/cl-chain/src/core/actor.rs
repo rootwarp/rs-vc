@@ -4657,7 +4657,8 @@ impl<E: Preset> ChainCore<E> {
             .safe_root(&self.store, self.head.block_root)
     }
 
-    /// Sends forkchoiceUpdated for the head when its arguments differ from the last ones sent.
+    /// Sends forkchoiceUpdated for the head when its arguments differ from the last ones sent. The sink
+    /// of a node repeats the last ones by itself ([`crate::engine::reach`]).
     fn send_forkchoice(&mut self) {
         let confirmed = self.safe_root();
         let custody = *self.custody.borrow();

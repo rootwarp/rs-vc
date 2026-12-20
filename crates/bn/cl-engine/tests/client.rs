@@ -7,7 +7,7 @@ use cl_engine::client::{
     Backoff, CallError, Clock, Config, EndpointError, EngineEndpoint, Session, StartError,
 };
 use cl_engine::jwt;
-use common::{required_methods, test_secret, MockEl};
+use common::{required_methods, test_secret, HttpError, MockEl};
 use data_encoding::BASE64URL_NOPAD;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -201,6 +201,33 @@ async fn chunked_response_over_the_cap_fails() {
         matches!(err, CallError::BodyTooLarge { limit: 256 }),
         "{err:?}"
     );
+}
+
+/// An HTTP error is that error, also when its body is larger than the cap. Else cl-chain would take it
+/// for an answer of the EL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_error_with_a_body_over_the_cap_stays_an_http_error() {
+    let secret = test_secret(SECRET);
+    let mock = MockEl::start(secret.expose_secret(), required_methods()).await;
+    for chunked in [false, true] {
+        for (status, want) in [
+            (401, CallError::Unauthorized),
+            (503, CallError::HttpStatus { status: 503 }),
+        ] {
+            // A body that is not read to its end closes the connection.
+            let config = config(&mock.url(), test_secret(SECRET)).max_body_bytes(256);
+            let session = Session::connect(config).await.unwrap();
+            mock.http_error_next(HttpError {
+                status,
+                bytes: 4_000,
+                chunked,
+            });
+            let got = session
+                .call("engine_newPayloadV5", &json!([1]), Duration::from_secs(2))
+                .await;
+            assert_eq!(got, Err(want), "{status}, chunked: {chunked}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

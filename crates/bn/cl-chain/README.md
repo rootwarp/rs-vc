@@ -301,6 +301,21 @@ The `[methods]` of cl-p2p must give cl-chain these methods of `/ethswarm.p2p.v1.
 The log has a warning when one of them is denied. For the three requests it also has one, at most once a
 minute, while cl-p2p is away or does not answer.
 
+## An EL that does not answer
+
+`el_offline` of `GetChainStatus` says that the EL does not answer, and cl-api passes it on in
+`/eth/v1/node/syncing` and `/eth/v1/node/health`. It comes from the results of the newPayload and
+forkchoiceUpdated calls (`src/engine/reach.rs` has the rules). A node without a new head sends its last
+forkchoiceUpdated again one slot after the end of its last call, and never while a call is in flight.
+
+With slots of 12 s, an EL that stops shows after at most 22 s. A cl-engine that takes connections and
+hangs can add 12 s.
+
+Two limits:
+
+- An EL that is too slow for one call counts as offline until its next answer.
+- A halted chain core makes no call, so `el_offline` stays as it was.
+
 ## Column store
 
 cl-chain keeps the data columns in `columns/env` under `data_dir`, and cl-store reads them there. The

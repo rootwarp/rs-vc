@@ -150,6 +150,13 @@ impl MockEl {
         })
     }
 
+    /// Stops the fixture: its address refuses each connection once this returns, and the open ones are
+    /// closed.
+    pub async fn stop(&mut self) {
+        self.server.abort();
+        let _ = (&mut self.server).await;
+    }
+
     /// The bound loopback endpoint.
     pub fn addr(&self) -> SocketAddr {
         self.addr

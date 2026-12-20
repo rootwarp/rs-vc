@@ -68,11 +68,12 @@
 use crate::core::publish::ChainViews;
 use crate::core::{CoreSender, Outcome, Served, SubmitError};
 use crate::da::fetch::{ColumnFetch, CommittedBlock};
+use crate::engine::reach::ElReach;
 use crate::fetch::ParentHandle;
 use crate::gossip::server::{stopped, stopping};
 use crate::import::backfill::{Backfill, BackfillError};
 use crate::import::bootstrap::{BootstrapServer, InstallAnchor};
-use crate::query::last_view;
+use crate::query::{last_view, sync_status};
 use consensus_types::caps::ObjectKind;
 use consensus_types::codec::{decode, DecodeError, Object};
 use consensus_types::forked::SignedBeaconBlock;
@@ -128,6 +129,8 @@ pub struct ImportServer<E: Preset> {
     bootstrap: Option<BootstrapServer>,
     /// `None` until [`Self::with_status`].
     status: Option<ChainViews>,
+    /// `None` until [`Self::with_el_reach`].
+    el: Option<ElReach>,
 }
 
 impl<E: Preset> ImportServer<E> {
@@ -149,6 +152,7 @@ impl<E: Preset> ImportServer<E> {
             places: Arc::new(Semaphore::new(MAX_IMPORT_STREAMS)),
             bootstrap: None,
             status: None,
+            el: None,
         }
     }
 
@@ -158,6 +162,13 @@ impl<E: Preset> ImportServer<E> {
     #[must_use]
     pub fn with_status(mut self, views: ChainViews) -> Self {
         self.status = Some(views);
+        self
+    }
+
+    /// The same server that sets `SyncStatus.el_offline` from `el`. Without it, the field is false.
+    #[must_use]
+    pub fn with_el_reach(mut self, el: ElReach) -> Self {
+        self.el = Some(el);
         self
     }
 
@@ -240,7 +251,8 @@ impl<E: Preset> ImportService for ImportServer<E> {
             };
             why.to_status()
         })?;
-        let status = Some((&view).into());
+        let el_offline = self.el.as_ref().is_some_and(ElReach::is_offline);
+        let status = Some(sync_status(&view, el_offline));
         let backfill = match self.importer.backfill.clone() {
             // It reads the store, which can wait for the disk.
             Some(backfill) => tokio::task::spawn_blocking(move || backfill.progress())

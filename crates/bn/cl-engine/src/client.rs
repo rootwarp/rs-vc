@@ -736,9 +736,10 @@ impl Session {
     /// that a reconnect has replaced is dropped, so a late success cannot clear the flag and a
     /// refused dial that a newer reconnect overtook cannot set it.
     ///
-    /// Nothing outside this crate reads the flag yet. No engine.v1 field carries it, so cl-chain
-    /// does not set `SyncStatus.el_offline` in its `ImportService.GetChainStatus` from it. When a `SyncStatus` with `el_offline` set reaches cl-api, cl-api answers
-    /// `node/health` with 206; [`health_status`] gives the same code from this flag alone.
+    /// Nothing outside this crate reads the flag yet, and no engine.v1 field carries it. cl-chain sets
+    /// `SyncStatus.el_offline` from the results of its own calls, so that it also covers a cl-engine that
+    /// is away. With that field set, cl-api answers `node/health` with 206; [`health_status`] gives the
+    /// same code from this flag alone.
     #[must_use]
     pub fn el_offline(&self) -> bool {
         let reach = *lock(&self.inner.reach);
@@ -946,11 +947,15 @@ impl Session {
             .await
             .map_err(|_| CallError::Transport)?;
         let status = response.status();
+        // An HTTP error stays one, however large its body is.
+        let too_large = || {
+            http_error(status).unwrap_or(CallError::BodyTooLarge {
+                limit: self.inner.max_body,
+            })
+        };
         let declared = content_length(response.headers());
         if declared.is_some_and(|len| len > self.inner.max_body) {
-            return Err(CallError::BodyTooLarge {
-                limit: self.inner.max_body,
-            });
+            return Err(too_large());
         }
         let collected = Limited::new(response.into_body(), self.inner.max_body)
             .collect()
@@ -960,22 +965,26 @@ impl Session {
                     .downcast_ref::<http_body_util::LengthLimitError>()
                     .is_some()
                 {
-                    CallError::BodyTooLarge {
-                        limit: self.inner.max_body,
-                    }
+                    too_large()
                 } else {
                     CallError::Transport
                 }
             })?;
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(CallError::Unauthorized);
-        }
-        if status != StatusCode::OK {
-            return Err(CallError::HttpStatus {
-                status: status.as_u16(),
-            });
+        if let Some(error) = http_error(status) {
+            return Err(error);
         }
         decode_rpc(id, &collected.to_bytes())
+    }
+}
+
+/// The error of an HTTP `status` other than 200.
+fn http_error(status: StatusCode) -> Option<CallError> {
+    match status {
+        StatusCode::OK => None,
+        StatusCode::UNAUTHORIZED => Some(CallError::Unauthorized),
+        _ => Some(CallError::HttpStatus {
+            status: status.as_u16(),
+        }),
     }
 }
 

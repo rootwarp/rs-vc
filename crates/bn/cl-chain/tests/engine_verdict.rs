@@ -11,6 +11,7 @@ use cl_chain::engine::client::{
     NEW_PAYLOAD_CALL_TIMEOUT, NEW_PAYLOAD_RESPONSE_MARGIN, NEW_PAYLOAD_SEND_BY,
     NEW_PAYLOAD_V5_TIMEOUT,
 };
+use cl_chain::engine::reach::Heard;
 use cl_chain::engine::verdict::{self, ElVerdict, ExecutionStatus, ExecutionStatuses, Reason};
 use consensus_types::gloas::{
     ExecutionPayload, ExecutionPayloadBid, ExecutionPayloadEnvelope, ExecutionRequests,
@@ -617,6 +618,43 @@ async fn status_table() {
         assert_eq!(data.encoding, pb::PayloadEncoding::Json as i32);
         let sent: NewPayloadV5Params = serde_json::from_slice(&data.data).unwrap();
         assert_eq!(sent, params);
+    }
+}
+
+/// What each end of a newPayload call says of the EL: it answered, it did not, or nothing. The last one
+/// leaves the state as it was.
+#[tokio::test(start_paused = true)]
+async fn each_answer_says_if_the_el_is_there() {
+    use pb::EngineErrorKind as Error;
+    let (online, offline, as_before) = (Some(false), Some(true), None);
+    let no_status = |other_seq: bool| Answer::Response {
+        status: other_seq.then(|| status_of(Kind::Valid)).flatten(),
+        error: None,
+        other_seq,
+    };
+    let s = setup();
+    let block = block(1, 0);
+    for (answer, want) in [
+        (Answer::Valid, online),
+        (status(Kind::Syncing, None), online),
+        (engine_error(Error::UnsupportedFork), online),
+        (engine_error(Error::ElUnreachable), offline),
+        (engine_error(Error::Timeout), offline),
+        (Answer::Rpc(Code::Unavailable), offline),
+        (Answer::Stall, offline),
+        (engine_error(Error::Other), as_before),
+        (Answer::Rpc(Code::InvalidArgument), as_before),
+        (no_status(false), as_before),
+        (no_status(true), as_before),
+    ] {
+        for (before, heard) in [(false, Heard::Answer), (true, Heard::Silence)] {
+            let reach = s.seq.reach();
+            reach.call().ended(heard);
+            assert_eq!(reach.is_offline(), before);
+            s.send(&block, Duration::ZERO, answer.clone()).await;
+            let is = reach.is_offline();
+            assert_eq!(is, want.unwrap_or(before), "{answer:?} after {before}");
+        }
     }
 }
 
@@ -1269,6 +1307,9 @@ async fn without_a_session_nothing_is_sent() {
         let start = Instant::now();
         let verdict = s.client.new_payload(&block.envelope, &block.bid).await;
         assert_eq!(verdict, ElVerdict::NotVerified(reason), "{open:?}");
+        // A refusal changes nothing. The first case is one, and the EL counts as online there.
+        let offline = !matches!(open, Open::Rpc(Code::PermissionDenied));
+        assert_eq!(s.seq.reach().is_offline(), offline, "{open:?}");
         if reason == Reason::Timeout {
             assert_eq!(start.elapsed(), CLIENT_WAIT);
         }
@@ -1277,6 +1318,8 @@ async fn without_a_session_nothing_is_sent() {
     let verdict = s.send(&block, Duration::ZERO, Answer::Valid).await;
     assert_eq!(verdict, ElVerdict::Valid);
     assert_eq!(s.mock.opens.lock().unwrap().1, 5);
+    // The session that came: the EL answered. Each case before it ended with no answer or a refusal.
+    assert!(!s.seq.reach().is_offline());
     // Session 0 only.
     assert_eq!(s.link.metrics().counts().contract_violations, 1);
 }

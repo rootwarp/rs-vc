@@ -40,7 +40,17 @@ struct State {
     delay: Mutex<Duration>,
     method_delays: Mutex<Vec<(String, Duration)>>,
     chunked: AtomicU32,
+    http_error: Mutex<Option<HttpError>>,
     capability_calls: AtomicU64,
+}
+
+/// A scripted HTTP error: its status and the size of its body, which is chunked or has a
+/// `Content-Length`.
+#[derive(Clone, Copy)]
+pub struct HttpError {
+    pub status: u16,
+    pub bytes: u32,
+    pub chunked: bool,
 }
 
 pub struct MockEl {
@@ -86,6 +96,7 @@ impl MockEl {
             delay: Mutex::new(Duration::ZERO),
             method_delays: Mutex::new(Vec::new()),
             chunked: AtomicU32::new(0),
+            http_error: Mutex::new(None),
             capability_calls: AtomicU64::new(0),
         });
         let serve = Arc::clone(&state);
@@ -179,6 +190,11 @@ impl MockEl {
         self.state.chunked.store(bytes, Ordering::Relaxed);
     }
 
+    /// The next engine call (not the capability exchange) answers with `error`.
+    pub fn http_error_next(&self, error: HttpError) {
+        *self.state.http_error.lock().unwrap() = Some(error);
+    }
+
     pub fn seen(&self) -> Vec<Seen> {
         self.state
             .seen
@@ -267,7 +283,16 @@ async fn handle(
     }
     let chunked = state.chunked.swap(0, Ordering::Relaxed);
     if chunked > 0 {
-        return Ok(chunked_response(chunked));
+        return Ok(chunked_response(200, chunked));
+    }
+    let http_error = state.http_error.lock().unwrap().take();
+    if let Some(error) = http_error {
+        return Ok(if error.chunked {
+            chunked_response(error.status, error.bytes)
+        } else {
+            let body = vec![b'x'; usize::try_from(error.bytes).unwrap()];
+            status(error.status, Bytes::from(body))
+        });
     }
     let extra: Duration = state
         .method_delays
@@ -344,6 +369,7 @@ fn status(
 }
 
 fn chunked_response(
+    code: u16,
     total: u32,
 ) -> hyper::Response<http_body_util::combinators::BoxBody<Bytes, Infallible>> {
     let chunk = Bytes::from(vec![b'x'; 32]);
@@ -354,7 +380,7 @@ fn chunked_response(
     let stream =
         tokio_stream::iter((0..n).map(move |_| Ok::<_, Infallible>(Frame::data(chunk.clone()))));
     hyper::Response::builder()
-        .status(200)
+        .status(code)
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(StreamBody::new(stream).boxed())
         .unwrap()
