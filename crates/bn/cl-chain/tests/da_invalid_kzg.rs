@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cl_chain::da::fetch::{
-    column_gossip_verdict, BadColumn, ColumnFetch, CommittedBlock, FetchLimits, FetchResult,
-    Fetcher, GossipColumn, Inputs,
+    BadColumn, ColumnFetch, CommittedBlock, FetchLimits, FetchResult, Fetcher, GossipColumn, Inputs,
 };
 use cl_chain::da::sampling::DaStatus;
 use cl_chain::da::source::{ColumnSource, Fetched, P2pColumns};
@@ -23,7 +22,6 @@ use consensus_types::fulu;
 use consensus_types::gloas::DataColumnSidecar;
 use consensus_types::primitives::{ColumnIndex, Root, Slot};
 use consensus_types::{ForkName, Minimal};
-use ethswarm_proto::common::Verdict;
 use ethswarm_proto::p2p::network_service_server::NetworkServiceServer;
 use ethswarm_proto::verify::KzgCellProof;
 use ipc::testkit::fixture::{digest_epochs, v1_link};
@@ -289,7 +287,6 @@ async fn sender_disconnected() {
         .expect("the ByRoot fault")
         .clone();
     assert!(by_root.why.contains("invalid KZG"));
-    assert!(by_root.gossip_verdict.is_none());
 
     let columns = gossip_peer.gossip().await.expect("invalid-KZG gossip");
     let sidecar =
@@ -322,8 +319,7 @@ async fn sender_disconnected() {
         .find(|bad| bad.peer == "gossip-src")
         .expect("the gossip fault")
         .clone();
-    assert_eq!(gossip.gossip_verdict, Some(column_gossip_verdict()));
-    assert_eq!(column_gossip_verdict(), Verdict::Ignore);
+    assert!(gossip.why.contains("invalid KZG"), "{}", gossip.why);
     assert!(scene
         .store
         .reader()

@@ -23,8 +23,8 @@
 //! and its columns. So while the anchor is the finalized block, the last final slot is the one before
 //! it ([`last_final`]).
 //!
-//! The column fetch also asks for nothing before `data_column_serve_range` ([`window`]), with the clock
-//! of the core and of our Status.
+//! The column fetch also asks for nothing before `data_column_serve_range` ([`window`]), and waits for
+//! gossip until the payload is due ([`gossip_wait`]). Both have the clock of the core and of our Status.
 //!
 //! # What leaves
 //!
@@ -53,14 +53,14 @@
 use super::custody::NodeCustody;
 use crate::canon::{Canonical, CanonicalChain, ChainView, MAX_CANON_BLOCKS};
 use crate::core::publish::ChainViews;
-use crate::da::fetch::{ColumnFetch, Fetcher, GossipWait, Inputs, Window};
+use crate::da::fetch::{until_payload_due, ColumnFetch, Fetcher, GossipWait, Inputs, Window};
 use crate::da::sampling::sampling_columns;
 use crate::da::source::P2pColumns;
 use crate::persist::budget::{Budget, Kind, Usage};
 use crate::persist::durable::PayloadStatus;
 use crate::reqresp::{ColumnServer, ServeClock, ServedColumns, WallClock};
 use crate::store_dir::{claim_node_id, open_store_dir, stamp_from_anchor, Anchor};
-use crate::verify::client::KzgClient;
+use crate::verify::client::{KzgClient, UnixClock};
 use cl_chain_columns::{BlockRoot, ColumnWriter, WriterOptions};
 use consensus_types::primitives::{Epoch, Root, Slot, U256};
 use consensus_types::ForkSchedule;
@@ -213,6 +213,14 @@ pub(super) async fn follow<E: Preset>(
 /// The first slot of `data_column_serve_range` by `clock`. Before Fulu each slot is in the window.
 pub(super) fn window(clock: impl ServeClock) -> Window {
     Arc::new(move || clock.serve_range().map_or(0, |(from, _)| from))
+}
+
+/// How long the fetch of a block waits for gossip by `clock`: until the payload of its slot is due.
+pub(super) fn gossip_wait(genesis_ms: u64, slot_ms: u64, clock: UnixClock) -> GossipWait {
+    Arc::new(move |slot| {
+        let now = u64::try_from(clock()).unwrap_or(u64::MAX);
+        until_payload_due(genesis_ms, slot_ms, slot, now)
+    })
 }
 
 /// Removes the columns that nobody needs (see the module docs).
@@ -456,6 +464,8 @@ mod tests {
     use network_config::{ChainConfig, ScheduledFork};
     use p2p_wire::testkit::gloas_block;
     use ssz::Encode as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     use store_schema::env::test_writer;
     use store_schema::stamp::Stamp;
     use store_schema::txn::{self, Update};
@@ -491,6 +501,20 @@ mod tests {
         }
         assert_eq!(window(At(Some((64, 95))))(), 64);
         assert_eq!(window(At(None))(), 0);
+    }
+
+    /// Each block reads the clock that it gets, at the time of its call.
+    #[test]
+    fn the_gossip_wait_follows_its_clock() {
+        let now = Arc::new(AtomicU64::new(25_000));
+        let clock = Arc::clone(&now);
+        let clock: UnixClock = Arc::new(move || u128::from(clock.load(Ordering::SeqCst)));
+        let wait = gossip_wait(1_000, 12_000, clock);
+        // Slot 2 starts at 25 s, and its payload is due 9 s later.
+        assert_eq!(wait(2), Duration::from_secs(9));
+        now.store(33_000, Ordering::SeqCst);
+        assert_eq!(wait(2), Duration::from_secs(1));
+        assert_eq!(wait(1), Duration::ZERO);
     }
 
     /// Gloas from epoch 4 on, at slot 32.

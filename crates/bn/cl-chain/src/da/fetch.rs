@@ -55,7 +55,7 @@
 //! The header and the inclusion proof are of Fulu, and no Fulu block is imported. A gossip column
 //! with no [`GossipColumn::source`] passed all of it already ([`ColumnFetch::gossip`]). A column
 //! that names its publisher is checked here, and a bad one disconnects that peer. The gossipsub
-//! verdict of that column was [`Verdict::Ignore`] already. It counts during a request too: the next
+//! verdict of that column was IGNORE already. It counts during a request too: the next
 //! request leaves it out, and the last one ends the job at once. A copy from the peer is checked too,
 //! but not stored.
 //!
@@ -120,7 +120,11 @@
 //! does: the peer is disconnected ([`ColumnSource::invalid_kzg`]), and the column goes to the hook of
 //! [`Fetcher::on_bad_column`]. A missing column, a timeout, or no verdict from cl-verify is no fault
 //! of the peer. A column with no verdict does not count, and the block stays Pending while the job
-//! runs.
+//! runs. A bid without commitments has no columns, so each column of its block is bad.
+//!
+//! cl-p2p has 1 s to take a disconnect. Meanwhile the column holds no gossip write and no bytes, and an
+//! answer with several bad columns disconnects its peer once. The sender of a bad gossip column counts as
+//! a peer that the block asked, so the next request does not go to it, also if that call has no answer.
 //!
 //! cl-p2p picks the next peer by what each one sent. It counts a column only once the fetcher says
 //! that it is valid ([`ColumnSource::confirm`]). So an answer that came is checked to its end, also
@@ -135,10 +139,11 @@
 //!
 //! | What | Bound |
 //! |---|---|
-//! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut. |
+//! | One by-root answer, and the check that follows it | [`MAX_ANSWER_BYTES`] (16 MiB), cl-p2p's `MAX_COLUMN_REQUEST_BYTES`. A longer answer is cut while it comes ([`crate::da::source`]). |
 //! | Those answers at once | [`FetchLimits::max_jobs`] (12), so 192 MiB. One [`AbortHandle`] per job: eviction, finality and completion abort its request. The check of an answer goes on after its job, for at most 4 answers (64 MiB). |
 //! | Gossip column SSZ retained (the channel, the early buffer, the writes in flight) | [`RETAINED_COLUMN_BYTES`] (32 MiB). Past it [`ColumnFetch::gossip`] drops the column. |
 //! | Gossip writes in flight | [`MAX_GOSSIP_WRITES`] (2), and one write per `(root, index)`. Further columns stay in the channel (256), which is what pushes back on the sender. |
+//! | Disconnect calls without an answer | One for each bad gossip column, and one for each by-root answer with a bad column, for at most 1 s. Each holds one peer ID and no column. A cl-p2p that does not answer brings no new column, so the channel (256) and the early buffer (128) limit them. |
 //! | The block table | [`FetchLimits::max_blocks`] (256) records, each the bid's commitments and at most 64 peer IDs (about 1.2 MiB for all, not in [`fetcher_memory`]). |
 //!
 //! Sampling asks for 8 groups, not the 4 custody groups, one column per group here. Eight columns
@@ -186,7 +191,6 @@ use cl_chain_columns::{BlockLink, Column, ColumnWriter, Error as StoreError};
 use consensus_types::gloas::{BeaconBlock, DataColumnSidecar, SignedBeaconBlock};
 use consensus_types::primitives::{ColumnIndex, KZGCommitment, Root, Slot};
 use consensus_types::EthSpec;
-use ethswarm_proto::common::Verdict;
 use ethswarm_proto::verify::KzgCellProof;
 use fork_choice::PAYLOAD_ATTESTATION_DUE_BPS;
 use prometheus_client::collector::Collector;
@@ -275,7 +279,7 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 /// The time cl-verify has for one column \[est\].
 const VERIFY_TIME: Duration = Duration::from_secs(2);
 
-/// The time cl-p2p has to take the confirmation of an answer \[est\].
+/// The time cl-p2p has to take the confirmation of an answer, or the disconnect of a peer \[est\].
 const CONFIRM_TIME: Duration = Duration::from_secs(1);
 
 /// Checks that go on after the end of their job \[est\]. One more aborts the oldest.
@@ -288,7 +292,7 @@ pub const CHAIN_MEMORY_HIGH: usize = 2 << 30;
 pub const CHAIN_MEMORY_MAX: usize = 3 << 30;
 
 /// The most bytes of one by-root answer the fetcher holds. cl-p2p's `MAX_COLUMN_REQUEST_BYTES`
-/// is the same 16 MiB: a request reserves no more, and an answer past this is cut here.
+/// is the same 16 MiB: a request reserves no more, and [`ColumnSource::by_root`] cuts a longer answer.
 pub const MAX_ANSWER_BYTES: usize = 16 << 20;
 
 /// Gossip column SSZ the fetcher retains at once \[est\]: queued, waiting for a block, and writing.
@@ -466,29 +470,6 @@ impl Collector for RetainedBytes {
     }
 }
 
-/// Keeps a prefix of `columns` that fits in [`MAX_ANSWER_BYTES`]. A longer answer is cut here.
-/// The peer is not blamed: the cut is this process's own bound.
-fn bounded_answer(columns: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let mut kept = Vec::new();
-    let mut bytes = 0usize;
-    for column in columns {
-        let Some(next) = bytes
-            .checked_add(column.len())
-            .filter(|n| *n <= MAX_ANSWER_BYTES)
-        else {
-            tracing::warn!(
-                kept = kept.len(),
-                bytes,
-                "a by-root answer is cut at the column budget"
-            );
-            break;
-        };
-        bytes = next;
-        kept.push(column);
-    }
-    kept
-}
-
 /// Drops the in-flight mark of one gossip write.
 struct WriteSlot {
     columns: Arc<Mutex<HashSet<(Root, ColumnIndex)>>>,
@@ -598,15 +579,6 @@ pub struct BadColumn {
     pub index: ColumnIndex,
     /// Why, for the log.
     pub why: String,
-    /// Set when the column arrived on gossip. The gossipsub verdict was [`Verdict::Ignore`].
-    pub gossip_verdict: Option<Verdict>,
-}
-
-/// Gossipsub's verdict for a column that the fetcher has to check: no check had a verdict in time. A bad
-/// one disconnects its sender.
-#[must_use]
-pub fn column_gossip_verdict() -> Verdict {
-    Verdict::Ignore
 }
 
 /// A committed block, as far as the fetcher needs it.
@@ -758,7 +730,7 @@ impl ColumnFetch {
 
     /// Gossip brought `column`. [`GossipColumn::source`] `None` means the checks already passed.
     /// A named source is checked before the column is stored: a bad column disconnects that peer,
-    /// and the gossipsub verdict was [`Verdict::Ignore`] already. Never waits: past the queue, or past
+    /// and the gossipsub verdict was IGNORE already. Never waits: past the queue, or past
     /// [`RETAINED_COLUMN_BYTES`], it is dropped. Early columns are dropped when this column needs their
     /// bytes, first those of the peer that has the most. A second copy of a column already being written is
     /// dropped once the fetcher reads it.
@@ -932,7 +904,7 @@ struct Block {
     ended: Option<Instant>,
     /// The start of the next round. `None` while a job runs, and for a closed block.
     again: Option<Instant>,
-    /// The peers asked, in this round and before, the oldest first.
+    /// The peers asked, in this round and before, and the senders of bad gossip columns, the oldest first.
     tried: VecDeque<String>,
 }
 
@@ -943,6 +915,17 @@ impl Block {
         self.needed = false;
         self.again = None;
         self.tried.clear();
+    }
+
+    /// The next requests leave out `peer`.
+    fn leave_out(&mut self, peer: String) {
+        if self.tried.contains(&peer) {
+            return;
+        }
+        if self.tried.len() >= MAX_TRIED {
+            self.tried.pop_front();
+        }
+        self.tried.push_back(peer);
     }
 
     /// `true` between rounds, and while the block waits for a place.
@@ -957,8 +940,10 @@ enum Done {
     Answer(Root, u64, BTreeSet<ColumnIndex>, Option<Fetched>),
     /// The columns stored, for the attempt of this job, or `None` for a gossip column.
     Stored(Root, Option<u64>, Vec<ColumnIndex>, Option<StoreError>),
-    /// A gossip column was bad. Ask another peer unless a ByRoot request is already in flight.
-    BadGossip(Root),
+    /// This peer sent a bad gossip column.
+    BadGossip(Root, String),
+    /// The disconnect of that peer ended. Ask another peer unless a ByRoot request is already in flight.
+    Disconnected(Root),
 }
 
 /// The task that owns every job and the clock.
@@ -1118,7 +1103,18 @@ where
                             self.on_answer(root, job, asked, answer);
                         }
                         Ok(Done::Stored(root, job, new, e)) => self.on_stored(root, job, &new, e),
-                        Ok(Done::BadGossip(root)) => self.ask_after_bad_gossip(root),
+                        Ok(Done::BadGossip(root, peer)) => {
+                            if let Some(block) = self.blocks.get_mut(&root) {
+                                block.leave_out(peer.clone());
+                            }
+                            // The task of the column is over, and with it its place and its bytes.
+                            let cut = disconnect(Arc::clone(&self.source), peer);
+                            self.tasks.spawn(async move {
+                                cut.await;
+                                Done::Disconnected(root)
+                            });
+                        }
+                        Ok(Done::Disconnected(root)) => self.ask_after_bad_gossip(root),
                         Err(e) if e.is_cancelled() => {}
                         Err(e) => tracing::error!(error = %e, "a column fetch task failed"),
                     }
@@ -1629,7 +1625,6 @@ where
         let index = column.index;
         let ssz = column.ssz;
         let verifier = Arc::clone(&self.verifier);
-        let source = Arc::clone(&self.source);
         let on_bad = Arc::clone(&self.on_bad_column);
         let hold = self.write_hold();
         let place = self.place(root);
@@ -1641,20 +1636,18 @@ where
             let _slot = slot;
             let _held = held;
             let open = BTreeSet::from([index]);
-            let verdict = column_gossip_verdict();
+            let bad = |why| {
+                on_bad(BadColumn {
+                    peer: peer.clone(),
+                    block_root: root,
+                    index,
+                    why,
+                });
+                Done::BadGossip(root, peer.clone())
+            };
             match check::<E>(root, block_slot, &commitments, &open, &ssz) {
                 Ok(None) => Done::Stored(root, None, Vec::new(), None),
-                Err(why) => {
-                    source.invalid_kzg(peer.clone()).await;
-                    on_bad(BadColumn {
-                        peer,
-                        block_root: root,
-                        index,
-                        why,
-                        gossip_verdict: Some(verdict),
-                    });
-                    Done::BadGossip(root)
-                }
+                Err(why) => bad(why),
                 Ok(Some((index, cells))) => match verifier.verify_cells(cells, VERIFY_TIME).await {
                     KzgOutcome::Valid => {
                         #[cfg(test)]
@@ -1670,17 +1663,7 @@ where
                         )
                         .await
                     }
-                    KzgOutcome::Invalid => {
-                        source.invalid_kzg(peer.clone()).await;
-                        on_bad(BadColumn {
-                            peer,
-                            block_root: root,
-                            index,
-                            why: format!("column {index}: invalid KZG"),
-                            gossip_verdict: Some(verdict),
-                        });
-                        Done::BadGossip(root)
-                    }
+                    KzgOutcome::Invalid => bad(format!("column {index}: invalid KZG")),
                     KzgOutcome::NoVerdict(why) => {
                         if drops.count(DropReason::NoVerdict).is_some() {
                             tracing::warn!(index, why, "no KZG verdict for a gossip column");
@@ -1880,33 +1863,35 @@ where
         job.attempts += 1;
         job.asked += 1;
         job.checks = true;
-        if block.tried.len() >= MAX_TRIED {
-            block.tried.pop_front();
-        }
-        block.tried.push_back(peer.clone());
         let (slot, deadline) = (block.slot, job.deadline);
+        block.leave_out(peer.clone());
         let (mut open, have) = (asked, block.have.clone());
         let commitments = Arc::clone(&block.commitments);
         let (verifier, store) = (Arc::clone(&self.verifier), Arc::clone(&self.store));
         let source = Arc::clone(&self.source);
         let on_bad = Arc::clone(&self.on_bad_column);
         let hold = self.write_hold();
-        let columns = bounded_answer(columns);
         let task = self.tasks.spawn(async move {
+            let mut is_cut = false;
+            let mut bad = |index, why| {
+                on_bad(BadColumn {
+                    peer: peer.clone(),
+                    block_root: root,
+                    index,
+                    why,
+                });
+                if !std::mem::replace(&mut is_cut, true) {
+                    // The other columns do not wait for cl-p2p.
+                    tokio::spawn(disconnect(Arc::clone(&source), peer.clone()));
+                }
+            };
             let mut valid = Vec::new();
             for ssz in columns {
                 let (index, cells) = match check::<E>(root, slot, &commitments, &open, &ssz) {
                     Ok(None) => continue,
                     Ok(Some(checked)) => checked,
                     Err(why) => {
-                        source.invalid_kzg(peer.clone()).await;
-                        on_bad(BadColumn {
-                            peer: peer.clone(),
-                            block_root: root,
-                            index: 0,
-                            why,
-                            gossip_verdict: None,
-                        });
+                        bad(0, why);
                         continue;
                     }
                 };
@@ -1915,16 +1900,7 @@ where
                         open.remove(&index);
                         valid.push((index, ssz));
                     }
-                    KzgOutcome::Invalid => {
-                        source.invalid_kzg(peer.clone()).await;
-                        on_bad(BadColumn {
-                            peer: peer.clone(),
-                            block_root: root,
-                            index,
-                            why: format!("column {index}: invalid KZG"),
-                            gossip_verdict: None,
-                        });
-                    }
+                    KzgOutcome::Invalid => bad(index, format!("column {index}: invalid KZG")),
                     KzgOutcome::NoVerdict(why) => {
                         tracing::warn!(index, why, "no KZG verdict for a column");
                         if Instant::now() >= deadline {
@@ -2029,6 +2005,14 @@ where
     }
 }
 
+/// Disconnects `peer`, which sent a bad column. It waits for cl-p2p no longer than [`CONFIRM_TIME`].
+async fn disconnect<S: ColumnSource>(source: Arc<S>, peer: String) {
+    let call = source.invalid_kzg(peer.clone());
+    if tokio::time::timeout(CONFIRM_TIME, call).await.is_err() {
+        tracing::warn!(peer, "cl-p2p does not answer the disconnect of a peer");
+    }
+}
+
 /// The column of `ssz` and its cells for cl-verify, if it is a column of the block that is in
 /// `open`: the checks of `verify_data_column_sidecar` (`gloas/p2p-interface.md`) with the
 /// commitments of the bid. `None` for a column that is not open any more. `Err` says what is wrong.
@@ -2049,6 +2033,9 @@ fn check<E: EthSpec>(
     }
     let (cells, proofs) = (&sidecar.column, &sidecar.kzg_proofs);
     let (n, have) = (commitments.len(), (cells.len(), proofs.len()));
+    if n == 0 {
+        return Err(format!("column {index}: its block has no blobs"));
+    }
     if have != (n, n) {
         return Err(format!(
             "column {index}: {have:?} cells and proofs, not {n}"
@@ -2274,10 +2261,6 @@ mod tests {
         assert!(mem.total < CHAIN_MEMORY_HIGH);
         assert!(mem.total < CHAIN_MEMORY_MAX);
         assert_eq!(sampling_columns(U256::MAX, 4).unwrap().len(), 8);
-
-        let over = vec![vec![1u8; MAX_ANSWER_BYTES], vec![2u8; 1]];
-        assert_eq!(super::bounded_answer(over).len(), 1);
-        assert!(super::bounded_answer(vec![vec![1u8; MAX_ANSWER_BYTES + 1]]).is_empty());
     }
 
     async fn until(mut ready: impl FnMut() -> bool) {
@@ -2325,6 +2308,33 @@ mod tests {
             }
             self.live.fetch_add(1, Ordering::Relaxed);
             let _guard = Guard(Arc::clone(&self.live));
+            std::future::pending().await
+        }
+    }
+
+    /// cl-p2p without an answer to `DisconnectPeer`. It counts the calls that wait for one.
+    struct NoDisconnect(Arc<AtomicUsize>);
+
+    impl ColumnSource for NoDisconnect {
+        async fn by_root(
+            &self,
+            _: Root,
+            _: BTreeSet<ColumnIndex>,
+            _: Vec<String>,
+            _: Duration,
+        ) -> Fetched {
+            Fetched::default()
+        }
+
+        async fn invalid_kzg(&self, _: String) {
+            struct Guard<'a>(&'a AtomicUsize);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.0.fetch_add(1, Ordering::AcqRel);
+            let _guard = Guard(&self.0);
             std::future::pending().await
         }
     }
@@ -2611,6 +2621,30 @@ mod tests {
             slot,
             commitments: [[7; 48]].into(),
         }
+    }
+
+    /// The call that disconnects the sender of a bad gossip column ends after its time, and holds no
+    /// bytes of the column.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_without_an_answer_ends_and_holds_no_column() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = NoDisconnect(Arc::clone(&calls));
+        let sampling = BTreeSet::from([3]);
+        let (fetch, _store, _dir, _, _) =
+            open_fetch(source, sampling, FetchLimits::default(), None, None);
+        fetch.committed(commit(ROOT, SLOT));
+        fetch.gossip(GossipColumn {
+            block_root: ROOT,
+            index: 3,
+            ssz: one_blob(ROOT, 3, SLOT + 1),
+            source: Some("a".into()),
+        });
+        until(|| calls.load(Ordering::Acquire) == 1).await;
+        assert_eq!(held(&fetch), 0);
+        tokio::time::sleep(CONFIRM_TIME - Duration::from_millis(1)).await;
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(calls.load(Ordering::Acquire), 0);
     }
 
     /// Real sidecars fill the retained-byte cap. The next column is dropped, the counter never

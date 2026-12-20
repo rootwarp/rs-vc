@@ -1,5 +1,6 @@
 //! Where the column fetch gets columns by root: cl-p2p, over `ethswarm.p2p.v1`.
 
+use crate::da::fetch::MAX_ANSWER_BYTES;
 use crate::fetch::calls::Calls;
 use consensus_types::primitives::{ColumnIndex, Root};
 use ethswarm_proto::common::{ErrorCode, PayloadType, PeerId};
@@ -26,7 +27,7 @@ const SILENT_AFTER: Duration = Duration::from_millis(500);
 pub struct Fetched {
     /// The peer asked, base58; `None` if none was.
     pub peer: Option<String>,
-    /// The SSZ of each sidecar it sent.
+    /// The SSZ of the sidecars it sent: the first ones, of at most [`MAX_ANSWER_BYTES`] in all.
     pub columns: Vec<Vec<u8>>,
     /// No peer was asked, because each one that can have the columns is in `exclude`, or there is
     /// none. `false` if a later try can ask one, as when cl-p2p is overloaded.
@@ -56,7 +57,7 @@ pub trait ColumnSource: Send + Sync {
     }
 
     /// Disconnects `peer` for a column that is not one of its block: its KZG proofs are invalid, or it
-    /// does not match the block or the bid. The default does nothing.
+    /// does not match the block or the bid. The fetch does not wait long for it. The default does nothing.
     fn invalid_kzg(&self, _peer: String) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -168,6 +169,7 @@ where
         };
         let mut got = Fetched::default();
         let read = async {
+            let mut bytes = 0usize;
             let mut client = self.client.clone();
             let stream = client
                 .request_data_columns_by_root(request)
@@ -190,6 +192,13 @@ where
                         if !dropped
                             && envelope.payload_type == PayloadType::DataColumnSidecar as i32 =>
                     {
+                        bytes = bytes.saturating_add(envelope.ssz.len());
+                        if bytes > MAX_ANSWER_BYTES {
+                            // The peer is not blamed: this is our own bound.
+                            let kept = got.columns.len();
+                            tracing::warn!(kept, "a by-root answer is cut at the column budget");
+                            break;
+                        }
                         got.columns.push(envelope.ssz);
                     }
                     Some(Item::Error(e)) => {

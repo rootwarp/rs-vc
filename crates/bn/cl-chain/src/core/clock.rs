@@ -1,5 +1,6 @@
 //! The wall clock of the core, which does not follow a long step ahead at once. Our Status and the
-//! range of slots that we serve use it too ([`steady_ms`]), so they agree with the head.
+//! range of slots that we serve use it too ([`steady_ms`]), so they agree with the head. So does the
+//! column fetch, for its window and for its wait for gossip.
 //!
 //! The time of the fork choice store never goes back (`on_tick` of the spec runs only for a later
 //! time). So if the system clock steps ahead by mistake and is then corrected, a store that followed

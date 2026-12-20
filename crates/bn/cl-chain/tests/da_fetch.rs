@@ -7,7 +7,7 @@ use cl_chain::da::fetch::{
     GossipColumn, Inputs,
 };
 use cl_chain::da::sampling::DaStatus;
-use cl_chain::da::source::P2pColumns;
+use cl_chain::da::source::{ColumnSource, P2pColumns};
 use cl_chain::verify::client::{KzgOutcome, KzgVerifier};
 use cl_chain_columns::{Column, ColumnWriter};
 use consensus_types::gloas::DataColumnSidecar;
@@ -49,6 +49,8 @@ enum Act {
     Silent,
     /// Sends exactly these bytes.
     Sends(Vec<Vec<u8>>),
+    /// Sends exactly these bytes, and does not end its answer.
+    Stalls(Vec<Vec<u8>>),
 }
 
 /// A peer that answers at once with those of `columns` that are asked.
@@ -56,7 +58,7 @@ fn has(columns: impl Into<Vec<ColumnIndex>>) -> Act {
     Act::HasAfter(Duration::ZERO, columns.into())
 }
 
-/// What the mock does with `ConfirmDataColumns`.
+/// What the mock does with `ConfirmDataColumns` and with `DisconnectPeer`.
 #[derive(Clone, Copy, Debug, Default)]
 enum Confirm {
     #[default]
@@ -82,6 +84,8 @@ struct MockP2p {
     busy_until: Arc<Mutex<Option<Instant>>>,
     confirm: Arc<Mutex<Confirm>>,
     confirmed: Arc<Mutex<Vec<pb::ConfirmDataColumnsRequest>>>,
+    /// Each call, also one without an answer.
+    disconnected: Arc<Mutex<Vec<pb::DisconnectPeerRequest>>>,
 }
 
 type Answer<T> = Result<Response<T>, Status>;
@@ -120,6 +124,18 @@ macro_rules! mock_p2p {
                 }
                 Ok(Response::new(pb::ConfirmDataColumnsResponse {}))
             }
+            async fn disconnect_peer(
+                &self,
+                request: Request<pb::DisconnectPeerRequest>,
+            ) -> Answer<pb::DisconnectPeerResponse> {
+                self.disconnected.lock().unwrap().push(request.into_inner());
+                let confirm = *self.confirm.lock().unwrap();
+                match confirm {
+                    Confirm::Takes => Ok(Response::new(pb::DisconnectPeerResponse {})),
+                    Confirm::Refuses => Err(Status::permission_denied("a mock")),
+                    Confirm::Hangs => std::future::pending().await,
+                }
+            }
             $(
                 async fn $unary(&self, _: Request<pb::$ask>) -> Answer<pb::$answer> {
                     Err(Status::unimplemented("not in this mock"))
@@ -137,7 +153,6 @@ mock_p2p! {
     request_payload_envelopes_by_root(RequestPayloadEnvelopesByRootRequest) -> RequestPayloadEnvelopesByRootResponse as RequestPayloadEnvelopesByRootStream,]
     list_peers(ListPeersRequest) -> ListPeersResponse;
     report_peer(ReportPeerRequest) -> ReportPeerResponse;
-    disconnect_peer(DisconnectPeerRequest) -> DisconnectPeerResponse;
     get_node_identity(GetNodeIdentityRequest) -> GetNodeIdentityResponse;
     list_node_peers(ListNodePeersRequest) -> ListNodePeersResponse;
 }
@@ -177,13 +192,14 @@ impl MockP2p {
         let timeout = Duration::from_millis(target.timeout_ms.into());
         let digest = digest_epochs().last().unwrap().digest.to_vec();
         tokio::spawn(async move {
+            let stalls = matches!(act, Act::Stalls(_));
             let sent: Vec<Vec<u8>> = match act {
                 Act::HasAfter(wait, columns) => {
                     tokio::time::sleep(wait).await;
                     let asked = columns.into_iter().filter(|i| wanted.contains(i));
                     asked.map(|i| sidecar(root, i, 1)).collect()
                 }
-                Act::Sends(sent) => sent,
+                Act::Sends(sent) | Act::Stalls(sent) => sent,
                 Act::Silent => {
                     tokio::time::sleep(timeout).await;
                     return send(&tx, Some(peer), error(ErrorCode::DeadlineExceeded)).await;
@@ -201,6 +217,9 @@ impl MockP2p {
                     seq,
                 });
                 send(&tx, Some(peer), chunk).await;
+            }
+            if stalls {
+                std::future::pending::<()>().await;
             }
             if came < wanted.len() {
                 send(&tx, Some(peer), error(ErrorCode::ResourceUnavailable)).await;
@@ -323,6 +342,75 @@ async fn the_columns_are_stored_without_a_confirmation() {
     }
 }
 
+/// `DisconnectPeer` names the sender of a bad column and the reason. It comes once for an answer, also if
+/// two of its columns are bad.
+#[tokio::test(start_paused = true)]
+async fn the_sender_of_a_bad_column_is_disconnected() {
+    let bad = |index| sidecar(root(1), index, BAD_PROOF);
+    let twice = Act::Sends(vec![bad(1), bad(47)]);
+    let node = Node::new(vec![("a", twice), ("b", has(CUSTODY))]).await;
+    node.fetch.committed(block(1));
+    node.unchecked("gossip", 1, 87, bad(87));
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let want = ["gossip", "a"].map(|id| pb::DisconnectPeerRequest {
+        peer: Some(PeerId { id: id.into() }),
+        reason: pb::DisconnectReason::InvalidKzg as i32,
+    });
+    assert_eq!(*node.disconnected.lock().unwrap(), want);
+    assert_eq!(node.bad.lock().unwrap().len(), 3);
+}
+
+/// While cl-p2p does not answer `DisconnectPeer`, the valid columns are stored at once: those of gossip,
+/// where only two writes have a place, and those of the same answer.
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_without_an_answer_holds_no_valid_column() {
+    let sent = [(1, BAD_PROOF), (47, 1), (102, 1)];
+    let sent = sent.map(|(index, proof)| sidecar(root(1), index, proof));
+    let node = Node::new(vec![("a", Act::Sends(sent.into()))]).await;
+    *node.confirm.lock().unwrap() = Confirm::Hangs;
+    node.fetch.committed(block(1));
+    for (index, proof) in [(1, BAD_PROOF), (47, BAD_PROOF), (87, 1)] {
+        node.unchecked("gossip", 1, index, sidecar(root(1), index, proof));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(node.disconnected.lock().unwrap().len(), 2);
+    assert_eq!(node.stored(1), [87]);
+    tokio::time::sleep(GOSSIP_WAIT).await;
+    assert_eq!(node.stored(1), [47, 87, 102]);
+}
+
+/// The payload is due while cl-p2p still has no answer to `DisconnectPeer`. The first request does not go
+/// to the sender of the bad gossip column.
+#[tokio::test(start_paused = true)]
+async fn the_sender_of_a_bad_gossip_column_is_not_asked() {
+    let node = Node::new(vec![("a", has(CUSTODY)), ("b", has(CUSTODY))]).await;
+    *node.confirm.lock().unwrap() = Confirm::Hangs;
+    node.fetch.committed(block(1));
+    tokio::time::sleep(GOSSIP_WAIT - Duration::from_millis(100)).await;
+    node.unchecked("a", 1, 47, sidecar(root(1), 47, BAD_PROOF));
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    assert_eq!(node.peers(), ["b"]);
+    let waited = node.asks(1)[0] - node.start;
+    assert!(
+        waited < GOSSIP_WAIT + Duration::from_millis(500),
+        "{waited:?}"
+    );
+}
+
+/// An answer past 16 MiB is cut while it comes, and the fetch does not wait for the rest of it.
+#[tokio::test(start_paused = true)]
+async fn a_long_answer_is_cut_while_it_comes() {
+    const MIB: usize = 1 << 20;
+    let node = Node::new(vec![("a", Act::Stalls(vec![vec![0; MIB]; 17]))]).await;
+    let source = P2pColumns::new(node.p2p.transport.clone(), v1_link());
+    let answer = source.by_root(root(1), BTreeSet::from(CUSTODY), Vec::new(), REQUEST);
+    let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+    let answer = answer.expect("the rest of the answer is waited for");
+    assert_eq!(answer.peer.as_deref(), Some("a"));
+    assert_eq!(answer.columns.len(), 16);
+}
+
 /// The wait after the first round.
 const ROUND_WAIT: Duration = Duration::from_secs(1);
 
@@ -333,6 +421,7 @@ struct Node {
     busy_until: Arc<Mutex<Option<Instant>>>,
     confirm: Arc<Mutex<Confirm>>,
     confirmed: Arc<Mutex<Vec<pb::ConfirmDataColumnsRequest>>>,
+    disconnected: Arc<Mutex<Vec<pb::DisconnectPeerRequest>>>,
     kzg: Arc<FakeKzg>,
     bad: Arc<Mutex<Vec<BadColumn>>>,
     store: Arc<ColumnWriter>,
@@ -342,7 +431,7 @@ struct Node {
     /// The first slot of the window.
     window: Arc<AtomicU64>,
     start: Instant,
-    _p2p: Connection,
+    p2p: Connection,
     _dir: tempfile::TempDir,
 }
 
@@ -373,9 +462,11 @@ impl Node {
             busy_until: Arc::default(),
             confirm: Arc::default(),
             confirmed: Arc::default(),
+            disconnected: Arc::default(),
         };
         let confirm = Arc::clone(&p2p.confirm);
         let confirmed = Arc::clone(&p2p.confirmed);
+        let disconnected = Arc::clone(&p2p.disconnected);
         let (asked, busy_until) = (Arc::clone(&p2p.asked), Arc::clone(&p2p.busy_until));
         let peers = Arc::clone(&p2p.peers);
         let routes = tonic::service::Routes::new(NetworkServiceServer::new(p2p));
@@ -412,6 +503,7 @@ impl Node {
             busy_until,
             confirm,
             confirmed,
+            disconnected,
             kzg,
             bad,
             store,
@@ -420,7 +512,7 @@ impl Node {
             finalized,
             window,
             start: Instant::now(),
-            _p2p: p2p,
+            p2p,
             _dir: dir,
         }
     }
@@ -431,6 +523,16 @@ impl Node {
             index,
             ssz: sidecar(root(n), index, 1),
             source: None,
+        });
+    }
+
+    /// `peer` publishes the column `ssz`, which had no verdict.
+    fn unchecked(&self, peer: &str, n: u8, index: ColumnIndex, ssz: Vec<u8>) {
+        self.fetch.gossip(GossipColumn {
+            block_root: root(n),
+            index,
+            ssz,
+            source: Some(peer.into()),
         });
     }
 
@@ -986,6 +1088,31 @@ async fn a_block_without_blobs_gets_no_job() {
     assert_eq!(node.start.elapsed(), Duration::ZERO);
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert!(node.peers().is_empty());
+}
+
+/// A block without blobs has no columns, so an empty one is bad: its sender is disconnected, and nothing
+/// is stored or goes to cl-verify.
+#[tokio::test(start_paused = true)]
+async fn a_column_of_a_block_without_blobs_is_bad() {
+    let node = Node::new(vec![("a", has(CUSTODY))]).await;
+    let ssz = sidecar(root(1), 1, 1);
+    let mut column = DataColumnSidecar::<Minimal>::from_ssz_bytes(&ssz).unwrap();
+    (column.column, column.kzg_proofs) = Default::default();
+    node.unchecked("gossip", 1, 1, column.as_ssz_bytes());
+    node.fetch.committed(CommittedBlock {
+        commitments: [].into(),
+        ..block(1)
+    });
+    assert_eq!(node.result(1).await, FetchResult::Complete);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let bad = node.bad.lock().unwrap().clone();
+    let bad: Vec<_> = bad.iter().map(|bad| (&bad.peer[..], bad.index)).collect();
+    assert_eq!(bad, [("gossip", 1)]);
+    assert_eq!(node.disconnected.lock().unwrap().len(), 1);
+    assert!(node.kzg.0.lock().unwrap().is_empty());
+    assert!(node.stored(1).is_empty());
+    assert!(node.peers().is_empty());
+    assert_eq!(node.fetch.is_data_available(root(1)), DaStatus::Available);
 }
 
 #[test]

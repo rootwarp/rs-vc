@@ -115,7 +115,7 @@ use crate::core::publish::{ChainViews, Publisher};
 use crate::core::{
     queue, ChainCore, ConfirmMetrics, DaMetrics, Progress, MAX_BLOCK_CHECKS_PER_PEER,
 };
-use crate::da::fetch::{until_payload_due, CommittedBlock};
+use crate::da::fetch::CommittedBlock;
 use crate::da::source::P2pColumns;
 use crate::engine::client::{
     EngineSeq, FcuMetrics, FcuSender, NewPayloadClient, NewPayloadMetrics,
@@ -253,10 +253,7 @@ pub async fn serve<E: Preset>(
             kzg: verify_client(net, verify.clone()),
             head: head_seen,
             finalized: final_seen.clone(),
-            gossip_wait: Arc::new(move |slot| {
-                let now = u64::try_from(system_ms()).unwrap_or(u64::MAX);
-                until_payload_due(genesis_ms, slot_ms, slot, now)
-            }),
+            gossip_wait: columns::gossip_wait(genesis_ms, slot_ms, steady()),
             window: columns::window(clock.clone()),
         }
     };

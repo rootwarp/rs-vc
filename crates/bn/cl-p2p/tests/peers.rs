@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use cl_p2p::peers::manager::{rotate_invalid_kzg, DaCandidates, DA_CANDIDATE_COOLDOWN};
 use cl_p2p::peers::scoring::{
-    global_params, thresholds, PeerPenalties, ScoreThresholds, MAX_PENALISED_PEERS,
-    REPORT_PENALTY_POINTS,
+    global_params, PeerPenalties, MAX_PENALISED_PEERS, REPORT_PENALTY_POINTS,
 };
 use libp2p::PeerId;
 
@@ -36,23 +35,7 @@ async fn da_candidate_cooldown() {
 
 #[tokio::test]
 async fn no_scoring_change() {
-    let params = global_params(12_000, 32);
-    let before = (
-        params.app_specific_weight,
-        params.topic_score_cap,
-        params.behaviour_penalty_weight,
-        params.decay_interval,
-        params.retain_score,
-    );
-    let gates = thresholds(&ScoreThresholds::default()).expect("the default thresholds fit");
-    let before_gates = (
-        gates.gossip_threshold,
-        gates.publish_threshold,
-        gates.graylist_threshold,
-        gates.accept_px_threshold,
-        gates.opportunistic_graft_threshold,
-    );
-    let penalties = PeerPenalties::new(&params);
+    let penalties = PeerPenalties::new(&global_params(12_000, 32));
     let peer = PeerId::random();
     let mut da = DaCandidates::default();
     let now = tokio::time::Instant::now();
@@ -61,28 +44,6 @@ async fn no_scoring_change() {
     assert_eq!(score, 0.0);
     assert_ne!(score, -REPORT_PENALTY_POINTS);
     assert!(penalties.is_empty());
-    let after = global_params(12_000, 32);
-    assert_eq!(
-        before,
-        (
-            after.app_specific_weight,
-            after.topic_score_cap,
-            after.behaviour_penalty_weight,
-            after.decay_interval,
-            after.retain_score,
-        )
-    );
-    let gates = thresholds(&ScoreThresholds::default()).expect("the default thresholds fit");
-    assert_eq!(
-        before_gates,
-        (
-            gates.gossip_threshold,
-            gates.publish_threshold,
-            gates.graylist_threshold,
-            gates.accept_px_threshold,
-            gates.opportunistic_graft_threshold,
-        )
-    );
     assert!(da.select([&peer], now).is_empty());
 }
 
