@@ -2,8 +2,9 @@
 //!
 //! [`ParentFetch`] holds the lookups, and [`ParentFetch::run`] drives them: one request and one import
 //! at a time. The roots come from each [`ParentHandle`]: import, for the parent that a block needs, and
-//! gossip, for a block whose parent is not known. Of the second kind the block itself is asked for, with
-//! its ancestors: nothing checked its signature yet, so its bytes are not kept.
+//! gossip, for a block whose parent is not known, or which needs the payload of its parent before that
+//! payload is verified. Of the second kind the block itself is asked for, with its ancestors, as gossip
+//! does not keep its bytes.
 //!
 //! # Made-up blocks
 //!
@@ -16,8 +17,9 @@
 //!   blocks slow an honest walk and do not end it.
 //! - The lookups of import are asked for first and imported first, and they take the place and the bytes
 //!   of gossip when there is no room. After a request that import leads, gossip leads one.
-//! - A gossip block more than [`MAX_DEPTH`] slots after the head gets no lookup: a walk does not reach the
-//!   head then, and cl-sync brings these slots.
+//! - A gossip block without a known parent gets no lookup more than [`MAX_DEPTH`] slots after the head: a
+//!   walk does not reach the head then, and cl-sync brings these slots. A block that needs only the payload
+//!   of its parent has no walk, and gossip checked its slot and its signature. So it has no such limit.
 //!
 //! # A block that does not import
 //!
@@ -26,7 +28,12 @@
 //! fault, the blocks stay, and another peer is asked. Any other refusal says nothing about the block:
 //! the payload of its parent can come later, or the queue was full. It is tried again after
 //! [`Limits::retry_every`], twice as long after each try, up to [`MAX_IMPORT_WAIT`], until the time of
-//! its lookup is over.
+//! its lookup is over. While only the payload of its parent is missing, the wait is at most
+//! [`MAX_PAYLOAD_WAIT`], because the head stays on the parent for that time. A payload that is INVALID or
+//! never comes ends the lookup at the end of its time.
+//!
+//! The peer that sent such a block is asked for it first, for [`SENDER_TIME`] at most: few other peers can
+//! have the block before the payload of its parent is there. If that peer left, another one is asked.
 //!
 //! # Bounds
 //!
@@ -87,6 +94,13 @@ pub const MAX_LOOKUPS_PER_PEER: usize = 8;
 
 /// The longest wait before a block that the core did not take is tried again \[est\].
 pub const MAX_IMPORT_WAIT: Duration = Duration::from_secs(8);
+
+/// The longest wait of a block that needs the payload of its parent \[est\]. A try that comes too early
+/// has no VerifyBls call.
+pub const MAX_PAYLOAD_WAIT: Duration = Duration::from_secs(2);
+
+/// The time of a request to the sender of a gossip block \[est\]. No other request is out meanwhile.
+pub const SENDER_TIME: Duration = Duration::from_secs(2);
 
 /// The wants that wait for the fetcher \[est\].
 const WANTED: usize = MAX_PENDING;
@@ -211,6 +225,8 @@ pub struct HeldBlock {
 pub struct BlocksQuery {
     /// Roots, at most [`MAX_ROOTS_PER_REQUEST`], in the order they were queued.
     pub roots: Vec<Root>,
+    /// The peer to ask. `None` lets cl-p2p pick one.
+    pub peer: Option<String>,
     /// Peers the request must not ask.
     pub exclude: Vec<String>,
     /// How long the request may take.
@@ -312,6 +328,12 @@ enum Want {
         slot: Slot,
         peer: PeerKey,
     },
+    /// A gossip block from `peer` at `slot` that needs the payload of its parent.
+    AfterPayload {
+        root: Root,
+        slot: Slot,
+        peer: PeerKey,
+    },
 }
 
 /// The wants of each [`ParentHandle`], for [`ParentFetch::run`].
@@ -334,6 +356,12 @@ impl ParentHandle {
     /// Gossip has the block `root` at `slot` from `peer`, and not its parent.
     pub fn want_block(&self, root: Root, slot: Slot, peer: PeerKey) {
         self.send(Want::Block { root, slot, peer });
+    }
+
+    /// Gossip has the block `root` at `slot` from `peer`, with a valid signature. The payload of its parent
+    /// is not verified.
+    pub fn want_after_payload(&self, root: Root, slot: Slot, peer: PeerKey) {
+        self.send(Want::AfterPayload { root, slot, peer });
     }
 
     fn send(&self, want: Want) {
@@ -362,6 +390,8 @@ struct Lookup {
     anchored: bool,
     /// The gossip peer whose block it is, or an ancestor of it. `None` for import.
     from: Option<PeerKey>,
+    /// The peer to ask first, until it was asked.
+    sender: Option<String>,
     attempts: u8,
     excluded: Vec<String>,
     inflight: bool,
@@ -464,7 +494,27 @@ impl<E: EthSpec> ParentFetch<E> {
     /// the module docs.
     pub fn want_block(&mut self, root: Root, slot: Slot, peer: PeerKey, now: Instant) {
         let reach = (self.view.head)().saturating_add(u64::from(self.limits.max_depth));
-        if slot <= (self.view.finalized)() || slot > reach {
+        if slot <= reach {
+            self.want_gossip(root, slot, peer, None, now);
+        }
+    }
+
+    /// Queues the gossip block `root` at `slot` from `peer`, which needs the payload of its parent. `peer`
+    /// is asked first.
+    pub fn want_after_payload(&mut self, root: Root, slot: Slot, peer: PeerKey, now: Instant) {
+        let sender = peer.id().map(str::to_owned);
+        self.want_gossip(root, slot, peer, sender, now);
+    }
+
+    fn want_gossip(
+        &mut self,
+        root: Root,
+        slot: Slot,
+        peer: PeerKey,
+        sender: Option<String>,
+        now: Instant,
+    ) {
+        if slot <= (self.view.finalized)() {
             return;
         }
         if self.pending.contains_key(&root) || self.is_known(root) {
@@ -475,6 +525,7 @@ impl<E: EthSpec> ParentFetch<E> {
         }
         let mut look = self.open(1, false, now);
         look.from = Some(peer);
+        look.sender = sender;
         let _ = self.insert(root, look);
     }
 
@@ -563,13 +614,14 @@ impl<E: EthSpec> ParentFetch<E> {
             due[..=at].rotate_right(1);
         }
         self.gossip_turn = !of_gossip(&due[0]);
-        let exclude = self.pending.get(&due[0])?.excluded.clone();
+        let lead = self.pending.get(&due[0])?;
+        let (exclude, peer) = (lead.excluded.clone(), lead.sender.clone());
         let roots: Vec<Root> = due
             .into_iter()
             .filter(|root| {
                 self.pending
                     .get(root)
-                    .is_some_and(|look| look.excluded == exclude)
+                    .is_some_and(|look| look.excluded == exclude && look.sender == peer)
             })
             .take(self.limits.max_roots)
             .collect();
@@ -579,15 +631,18 @@ impl<E: EthSpec> ParentFetch<E> {
         for root in &roots {
             if let Some(look) = self.pending.get_mut(root) {
                 look.inflight = true;
+                look.sender = None;
             }
         }
         let time = self.limits.request_time;
+        let time = peer.as_ref().map_or(time, |_| time.min(SENDER_TIME));
         self.inflight = Some(InFlight {
             roots: roots.clone(),
             until: now + time,
         });
         Some(BlocksQuery {
             roots,
+            peer,
             exclude: exclude.into_iter().take(MAX_EXCLUDED).collect(),
             time,
         })
@@ -654,8 +709,8 @@ impl<E: EthSpec> ParentFetch<E> {
     }
 
     /// The next held block whose parent is known. Its parent is not still held. The answer of the core
-    /// goes to [`Self::imported`], [`Self::refuse`], [`Self::bad_signature`] or [`Self::put_back`] before
-    /// the next call.
+    /// goes to [`Self::imported`], [`Self::refuse`], [`Self::bad_signature`], [`Self::put_back`] or
+    /// [`Self::await_payload`] before the next call.
     pub fn next_import(&mut self, now: Instant) -> Option<HeldBlock> {
         if self.idle_until.is_some_and(|at| now < at) {
             return None;
@@ -723,6 +778,16 @@ impl<E: EthSpec> ParentFetch<E> {
     /// The core did not take `block`, and nobody is at fault. It is held until its next try, or dropped
     /// with its descendants when the time of its lookup is over.
     pub fn put_back(&mut self, block: HeldBlock, now: Instant) {
+        self.hold_again(block, now, MAX_IMPORT_WAIT);
+    }
+
+    /// [`Self::put_back`] for a block that needs the payload of its parent.
+    pub fn await_payload(&mut self, block: HeldBlock, now: Instant) {
+        self.hold_again(block, now, MAX_PAYLOAD_WAIT);
+    }
+
+    /// Holds `block` until its next try, after `longest` at most.
+    fn hold_again(&mut self, block: HeldBlock, now: Instant, longest: Duration) {
         self.idle_until = None;
         let Some((root, mut look)) = self.importing.take() else {
             return;
@@ -735,7 +800,7 @@ impl<E: EthSpec> ParentFetch<E> {
         let doubled = 2u32.saturating_pow(look.tries);
         let wait = self.limits.retry_every.saturating_mul(doubled);
         look.tries = look.tries.saturating_add(1);
-        look.retry_at = now + wait.min(MAX_IMPORT_WAIT);
+        look.retry_at = now + wait.min(longest);
         self.held_bytes = self.held_bytes.saturating_add(block.ssz.len());
         look.held = Some(Stored {
             slot: block.slot,
@@ -789,6 +854,9 @@ impl<E: EthSpec> ParentFetch<E> {
                     Some(Want::Block { root, slot, peer }) => {
                         self.want_block(root, slot, peer, clock());
                     }
+                    Some(Want::AfterPayload { root, slot, peer }) => {
+                        self.want_after_payload(root, slot, peer, clock());
+                    }
                     None => return,
                 },
                 answer = done(&mut asking) => {
@@ -801,6 +869,7 @@ impl<E: EthSpec> ParentFetch<E> {
                         Ok(()) => self.imported(block.root),
                         Err(ImportRefusal::Invalid) => self.refuse(&block, "the block is invalid"),
                         Err(ImportRefusal::Signature) => self.bad_signature(&block, clock()),
+                        Err(ImportRefusal::NoPayload) => self.await_payload(block, clock()),
                         Err(ImportRefusal::NotImported) => self.put_back(block, clock()),
                     }
                 }
@@ -877,6 +946,7 @@ impl<E: EthSpec> ParentFetch<E> {
             depth,
             anchored,
             from: None,
+            sender: None,
             attempts: 0,
             excluded: Vec::new(),
             inflight: false,
@@ -1212,6 +1282,7 @@ pub async fn submit_import<E: EthSpec + Preset>(
         Ok(Outcome::Committed { .. } | Outcome::AlreadyImported { .. }) => Ok(()),
         Ok(Outcome::Invalid(StfError::InvalidBlockSignature)) => Err(ImportRefusal::Signature),
         Ok(Outcome::Invalid(_) | Outcome::InvalidEnvelope(_)) => Err(ImportRefusal::Invalid),
+        Ok(Outcome::ParentPayloadUnverified { .. }) => Err(ImportRefusal::NoPayload),
         _ => Err(ImportRefusal::NotImported),
     }
 }
@@ -1224,6 +1295,8 @@ pub enum ImportRefusal {
     /// The signature is invalid. The peer that sent it is at fault, and another one can have the block
     /// with a valid signature.
     Signature,
+    /// The block needs the payload of its parent, which is not verified. The peer is not at fault.
+    NoPayload,
     /// The block was not imported, and the peer is not at fault.
     NotImported,
 }
@@ -1256,11 +1329,11 @@ where
         }
     }
 
-    /// Asks one peer that is not in `query.exclude` for `query.roots`.
+    /// Asks `query.peer`, or one peer that is not in `query.exclude`, for `query.roots`.
     pub async fn by_roots(&self, query: &BlocksQuery) -> BlocksGot {
         let request = pb::RequestBlocksByRootRequest {
             target: Some(pb::PeerTarget {
-                peer: None,
+                peer: query.peer.clone().map(|id| PeerId { id }),
                 timeout_ms: u32::try_from(query.time.as_millis()).unwrap_or(u32::MAX),
                 exclude: query
                     .exclude

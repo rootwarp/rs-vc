@@ -4,7 +4,7 @@
 use cl_chain::fetch::{AnswerEnd, BlocksGot, BlocksQuery, P2pBlocks};
 use consensus_types::caps::MAX_PAYLOAD_SIZE;
 use consensus_types::primitives::Root;
-use ethswarm_proto::common::{Envelope, Error, ErrorCode, PayloadType, PeerId};
+use ethswarm_proto::common::{Envelope, Error, ErrorCode, PayloadType};
 use ethswarm_proto::p2p as pb;
 use ipc::frame::OutFrame;
 use ipc::hello::stream_hello;
@@ -54,7 +54,8 @@ impl NetworkService for Script {
         &self, request: Request<pb::RequestBlocksByRootRequest>,
     ) -> Result<Response<Self::RequestBlocksByRootStream>, Status> {
         let link = v1_link();
-        link.accept_hello_field(request.into_inner().hello.as_ref()).map_err(|e| e.to_status())?;
+        let request = request.into_inner();
+        link.accept_hello_field(request.hello.as_ref()).map_err(|e| e.to_status())?;
         let (_, hello) = stream_hello(&link.local()).map_err(|e| e.to_status())?;
         let slot = 272_640 * 32;
         let item = match self {
@@ -69,7 +70,7 @@ impl NetworkService for Script {
             }),
         };
         let chunk = pb::ResponseChunk {
-            peer: Some(PeerId { id: "peer-a".into() }), result: Some(item),
+            peer: request.target.and_then(|target| target.peer), result: Some(item),
         };
         let body = pb::RequestBlocksByRootResponseBody { item: Some(chunk) };
         let frames = vec![
@@ -85,7 +86,7 @@ async fn ask(script: Script) -> BlocksGot {
         NetworkServiceServer::new(script).max_encoding_message_size(16 << 20),
     ))).await;
     P2pBlocks::new(server.transport.clone(), v1_link()).by_roots(&BlocksQuery {
-        roots: vec![Root::from([1u8; 32])], exclude: vec![], time: Duration::from_secs(1),
+        roots: vec![Root::from([1u8; 32])], peer: Some("peer-a".into()), exclude: vec![], time: Duration::from_secs(1),
     }).await
 }
 #[tokio::test]
@@ -93,6 +94,7 @@ async fn a_clean_stream_is_done() {
     let ssz = vec![7, 7, 7, 7];
     let got = ask(Script::Clean(ssz.clone())).await;
     assert_eq!(got.end, AnswerEnd::Done);
+    assert_eq!(got.peer.as_deref(), Some("peer-a"), "the peer of the query");
     assert_eq!(got.blocks.len(), 1);
     assert_eq!(got.blocks[0].ssz, ssz);
 }

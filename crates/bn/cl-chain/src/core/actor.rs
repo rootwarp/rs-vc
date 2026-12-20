@@ -520,7 +520,8 @@
 //! block starts its import ([`crate::gossip::imports`]), which is an item of the import queue from
 //! [`Source::Peer`]. A block with a valid signature on a FULL parent whose payload is not verified is
 //! IGNORE, and the envelope and the columns of that parent are asked for by root, as after an import
-//! ([`ChainCore::with_lost_envelopes`]). An execution payload envelope is imported too: after a VALID
+//! ([`ChainCore::with_lost_envelopes`]). The dispatch asks for the block by root again, so it is imported
+//! after that payload. An execution payload envelope is imported too: after a VALID
 //! signature the core parks it, or queues its import, and only then commits `Seen`. ACCEPT does not wait for the data or
 //! the EL. A park that refuses the envelope (the proposer already holds its share) is IGNORE and `Seen`
 //! does not change, so a later copy can be accepted. Its signature is checked first, unless the hook

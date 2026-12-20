@@ -15,6 +15,7 @@ mod support;
 use cl_chain::core::{queue, ChainCore, CoreSender, Outcome, MAX_BLOCK_CHECKS_PER_PEER};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
+use cl_chain::fetch::{self, wanted_parents, ChainView, ParentFetch};
 use cl_chain::gossip::{Dispatch, GossipServer, MAX_BATCH_MESSAGES};
 use cl_chain::import::block::PermitAll;
 use cl_chain::import::store::ImportStore;
@@ -46,6 +47,7 @@ use ipc::frame::OutFrame;
 use ipc::hello::{system_ms, Generation};
 use network_config::Genesis;
 use pb::gossip_service_client::GossipServiceClient;
+use prometheus_client::registry::Registry;
 use ssz::{BitVector, Encode, ProgressiveBitList};
 use state_transition::caches::CommitteeCache;
 use state_transition::{BackendError, SignatureSet, StfError};
@@ -715,6 +717,48 @@ async fn a_core_that_cannot_judge_ignores() {
     assert_eq!(verify.calls().len(), 1);
     let core = served.into_core().await;
     assert_eq!(core.seen(), &Seen::default());
+}
+
+/// A block on a payload that is not verified is IGNORE, and the parent fetch asks its sender for it. One
+/// without a VALID signature starts no lookup. The import of the fetch says that the payload is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_needs_the_payload_of_its_parent_is_asked_for() {
+    let (mut f, imports) = (anchored(), FakeVerify::new(Answer::Valid));
+    f.core = f.core.with_payload_gate(PermitAll);
+    let (block, schedule) = (f.block.clone(), *f.config.fork_schedule());
+    let verify = FakeVerify::answers(vec![Answer::Invalid, Answer::Valid]);
+    let mut direct = Direct::new(f, imports, verify);
+    let (parents, wanted) = wanted_parents();
+    direct.dispatch = direct.dispatch.with_parent_fetch(parents);
+    let view = ChainView {
+        digest_at: Arc::new(|_| [0; 4]),
+        known: Arc::new(|_| false),
+        finalized: Arc::new(|| 0),
+        head: Arc::new(|| 0),
+    };
+    let fetch = ParentFetch::<Minimal>::new(schedule, view, &mut Registry::default());
+    let (tell, mut asked) = mpsc::unbounded_channel();
+    let ask = move |query: fetch::BlocksQuery| {
+        tell.send((query.roots, query.peer)).unwrap();
+        std::future::pending()
+    };
+    let import = |block: fetch::HeldBlock| std::future::ready((block, Ok(())));
+    let run = tokio::spawn(fetch.run(ask, import, wanted));
+
+    let mut forged = block.clone();
+    forged.message.body.graffiti.0[0] ^= 1;
+    let (verdict, why) = direct.verdict(&forged).await.unwrap();
+    assert_eq!(verdict, Verdict::Reject, "{why}");
+    let (verdict, why) = direct.verdict_from("a", &block).await.unwrap();
+    assert_eq!(verdict, Verdict::Ignore, "{why}");
+    assert!(why.contains("ParentPayloadNotVerified"), "{why}");
+    let first = tokio::time::timeout(Duration::from_secs(10), asked.recv()).await;
+    let root = block.message.tree_hash_root();
+    assert_eq!(first.unwrap().unwrap(), (vec![root], Some("a".to_owned())));
+    let imported = fetch::submit_import(&direct.core, &block.as_ssz_bytes(), &schedule).await;
+    assert_eq!(imported, Err(fetch::ImportRefusal::NoPayload));
+    run.abort();
+    assert_eq!(direct.into_core().await.seen(), &Seen::default());
 }
 
 /// A message of an operation topic.

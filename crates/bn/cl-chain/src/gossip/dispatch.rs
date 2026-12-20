@@ -32,7 +32,8 @@
 //! nowhere, a column too.
 //!
 //! A block whose parent is not known is IGNORE, and goes to the parent fetch
-//! ([`Dispatch::with_parent_fetch`]).
+//! ([`Dispatch::with_parent_fetch`]). So does a block with a VALID signature on the payload of a parent
+//! that is not verified yet.
 //! A block, an attester slashing, an aggregate, an attestation, a payload attestation and that envelope have
 //! an effect ([`crate::core::actor`]).
 //!
@@ -68,6 +69,7 @@ use consensus_types::forked::{
     fork_at_slot, AttesterSlashing, SignedAggregateAndProof, SignedBeaconBlock,
 };
 use consensus_types::gloas::{self, SignedExecutionPayloadEnvelope};
+use consensus_types::primitives::{Root, Slot};
 use consensus_types::ForkName;
 use ethswarm_proto::chain as pb;
 use ethswarm_proto::common::{Envelope, PayloadType, Verdict as Wire};
@@ -210,8 +212,9 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         }
     }
 
-    /// The same dispatch, which tells `parents` of each block whose parent is not known. The block is
-    /// IGNORE, and gossip does not bring it again: the fetch gets and imports it with its ancestors.
+    /// The same dispatch, which tells `parents` of each block whose parent is not known, or which needs
+    /// the payload of its parent and that is not verified. The block is IGNORE, and gossip does not bring it
+    /// again: the fetch gets it, and imports it after its ancestors and that payload.
     #[must_use]
     pub fn with_parent_fetch(mut self, parents: ParentHandle) -> Self {
         self.parents = Some(parents);
@@ -354,10 +357,8 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
         let (sets, seen_key) = match core_answer(checked, deadline).await? {
             Verdict::Pending { bls_sets, seen_key } => (bls_sets, seen_key),
             verdict => {
-                let unknown = matches!(verdict, Verdict::Ignore(IgnoreReason::UnknownParent(_)));
-                if let (true, Some(block), Some(parents)) = (unknown, block, &self.parents) {
-                    let root = block.message.tree_hash_root();
-                    parents.want_block(root, block.message.slot, peer(message));
+                if matches!(verdict, Verdict::Ignore(IgnoreReason::UnknownParent(_))) {
+                    self.ask_for(block.as_deref(), message, ParentHandle::want_block);
                 }
                 return settled(verdict);
             }
@@ -370,12 +371,33 @@ impl<E: Preset, V: BlsVerifier + 'static> Dispatch<E, V> {
             }
             BlsOutcome::NoVerdict(why) => return Err(Refusal::Ignore(why)),
         }
-        let effect = match block {
-            Some(block) => Some(self.import_of(block, message)?),
+        let effect = match &block {
+            Some(block) => Some(self.import_of(Arc::clone(block), message)?),
             None => kept.and_then(|operation| operation.effect(sets)),
         };
         let added = self.core.commit_seen(seen_key, effect, deadline).await;
-        settled(core_answer(added, deadline + COMMIT_GRACE).await?)
+        let verdict = core_answer(added, deadline + COMMIT_GRACE).await?;
+        if matches!(
+            verdict,
+            Verdict::Ignore(IgnoreReason::ParentPayloadNotVerified(_))
+        ) {
+            let want = ParentHandle::want_after_payload;
+            self.ask_for(block.as_deref(), message, want);
+        }
+        settled(verdict)
+    }
+
+    /// Tells the parent fetch with `want` of `block`, which came in `message` and cannot be imported yet.
+    fn ask_for(
+        &self,
+        block: Option<&gloas::SignedBeaconBlock<E>>,
+        message: &pb::GossipMessage,
+        want: fn(&ParentHandle, Root, Slot, PeerKey),
+    ) {
+        if let (Some(block), Some(parents)) = (block, &self.parents) {
+            let root = block.message.tree_hash_root();
+            want(parents, root, block.message.slot, peer(message));
+        }
     }
 
     /// The import of `block`, which came in `message`. It starts with the commit to `Seen`.
@@ -587,7 +609,7 @@ mod tests {
     use crate::testing::{gloas_block, gloas_block_on, Spec};
     use consensus_types::common::{AttestationData, Checkpoint, SingleAttestation};
     use consensus_types::gloas::IndexedAttestation;
-    use consensus_types::primitives::{Root, ValidatorIndex};
+    use consensus_types::primitives::ValidatorIndex;
     use consensus_types::{fulu, Mainnet, Minimal};
     use ethswarm_proto::common::PeerId;
     use gossip_validation::Seen;

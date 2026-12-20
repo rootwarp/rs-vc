@@ -9,7 +9,7 @@ use cl_chain::core::PeerKey;
 use cl_chain::fetch::{
     wanted_parents, AnswerEnd, BlocksGot, BlocksQuery, ChainView, FetchEnd, GapWhy, GotBlock,
     HeldBlock, ImportRefusal, Limits, ParentFetch, RangeGap, MAX_DEPTH, MAX_GOSSIP_LOOKUPS,
-    MAX_LOOKUPS_PER_PEER, MAX_PENDING_BYTES, MAX_ROOTS_PER_REQUEST,
+    MAX_LOOKUPS_PER_PEER, MAX_PENDING_BYTES, MAX_ROOTS_PER_REQUEST, SENDER_TIME,
 };
 use consensus_types::fulu;
 use consensus_types::primitives::{Root, Slot};
@@ -830,6 +830,94 @@ fn a_block_that_the_core_did_not_take_is_tried_again() {
     let block = fetch.next_import(start).unwrap();
     fetch.put_back(block, end);
     left(&fetch);
+}
+
+/// A block that needs the payload of its parent is tried again soon, for the time of its lookup. Then it
+/// leaves, and nobody is at fault.
+#[test]
+fn a_block_that_waits_for_a_payload_is_tried_again_soon() {
+    let (root, ssz) = chain(1, 24).remove(0);
+    let start = Instant::now();
+    let end = start + Limits::default().job_time;
+    let mut fetch = machine(root_n(1), 0);
+    fetch.want_after_payload(root, 24, PeerKey::new("a"), start);
+    deliver(&mut fetch, ssz, "p", start);
+    let (mut now, mut waits) = (start, Vec::new());
+    while now < end {
+        let block = fetch.next_import(now).expect("a try");
+        fetch.await_payload(block, now);
+        let next = fetch.next_wake(now).expect("a next try");
+        waits.push((next - now).as_millis());
+        now = next;
+    }
+    assert_eq!(waits[..4], [500, 1000, 2000, 2000]);
+    assert!(fetch.next_query(now).is_none());
+    assert!(fetch.is_empty());
+    assert_eq!(fetch.pending_bytes(), 0);
+    assert!(fetch.faults().is_empty());
+}
+
+/// The driver keeps these short waits while the import says that the payload is missing.
+#[tokio::test(start_paused = true)]
+async fn the_driver_tries_a_block_again_soon_after_no_payload() {
+    let (root, ssz) = chain(1, 24).remove(0);
+    let ask =
+        move |_: BlocksQuery| std::future::ready(got("p", vec![ssz.clone()], AnswerEnd::Done));
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let import = move |block: HeldBlock| {
+        tell.send(tokio::time::Instant::now()).unwrap();
+        std::future::ready((block, Err(ImportRefusal::NoPayload)))
+    };
+    let (parents, wanted) = wanted_parents();
+    let run = tokio::spawn(machine(root_n(1), 0).run(ask, import, wanted));
+    parents.want_after_payload(root, 24, PeerKey::new("a"));
+    let mut tries = Vec::new();
+    while tries.len() < 6 {
+        let next = tokio::time::timeout(Duration::from_secs(20), told.recv());
+        tries.push(next.await.unwrap().unwrap());
+    }
+    // A timer can end up to some milliseconds late.
+    let waits = tries.windows(2).map(|w| (w[1] - w[0]).as_millis() / 100);
+    assert_eq!(waits.collect::<Vec<_>>(), [5, 10, 20, 20, 20]);
+    run.abort();
+}
+
+/// The sender of a block that needs a payload is asked first, alone and for a short time. If it left, or
+/// does not have the block, another peer is asked. The block can be far after the head.
+#[test]
+fn the_sender_of_a_block_that_waits_for_a_payload_is_asked_first() {
+    for end in [AnswerEnd::Retry, AnswerEnd::Done] {
+        let mut fetch = machine(root_n(1), 10);
+        let mut now = Instant::now();
+        let far = 10 + u64::from(MAX_DEPTH) + 1;
+        fetch.want_after_payload(root_n(2), 10, PeerKey::new("a"), now);
+        assert!(fetch.is_empty(), "a finalized slot");
+        fetch.want_after_payload(root_n(3), far, PeerKey::new("a"), now);
+        fetch.want_block(root_n(4), 24, PeerKey::new("b"), now);
+        fetch.want_after_payload(root_n(5), 24, PeerKey::new(""), now);
+
+        let first = fetch.next_query(now).unwrap();
+        assert_eq!(first.roots, [root_n(3)]);
+        assert_eq!(first.peer.as_deref(), Some("a"));
+        assert_eq!(first.time, SENDER_TIME);
+        fetch.on_answer(got("a", vec![], end), now);
+        let others = fetch.next_query(now).unwrap();
+        assert_eq!((others.roots.len(), others.peer), (2, None));
+        fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
+
+        now += Limits::default().retry_every;
+        let rest: Vec<BlocksQuery> = std::iter::from_fn(|| {
+            let query = fetch.next_query(now)?;
+            fetch.on_answer(got("p", vec![], AnswerEnd::Retry), now);
+            Some(query)
+        })
+        .collect();
+        let again = rest.iter().find(|query| query.roots.contains(&root_n(3)));
+        let again = again.expect("another peer is asked");
+        assert_eq!(again.peer, None);
+        let is_asked = end == AnswerEnd::Done;
+        assert_eq!(again.exclude.contains(&"a".to_owned()), is_asked);
+    }
 }
 
 /// The driver asks for a gossip block and then for its parent, and imports the parent first. A refusal

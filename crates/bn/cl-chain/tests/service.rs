@@ -871,6 +871,71 @@ async fn node_mode_gets_the_columns_and_the_envelope_of_a_payload() {
     assert_eq!(snapshot.custody_columns().unwrap(), told.custody_columns);
 }
 
+/// A gossip block comes before the envelope of its parent. It is IGNORE. Then the node gets the envelope
+/// by root, and the block becomes the head, with no child and no other copy from gossip.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_mode_imports_a_gossip_block_after_the_payload_of_its_parent() {
+    use ethswarm_proto::common::{PayloadType, Verdict};
+    use ssz::Encode;
+    let network = node::Net::new();
+    let el = el::El::start_on(network.link()).await;
+    let floor = "[chain.disk_budget]\nfloor_min_mib = 1\nfloor_percent = 0\n";
+    let extra = format!("socket = \"{}\"\n\n{floor}", el.socket().display());
+    let host = node::host(&network, &extra);
+    let verify = node::ClVerify::start(&host.verify, &network);
+    let (parent, post) = network.signed_child(7);
+    let block = network.signed_on_payload(&parent, &post, 8);
+    let envelope = network.signed_envelope(&parent, &post);
+    let blocks = vec![parent.clone(), block.clone()];
+    node::OnePeer::start(&host, &network, blocks, vec![envelope]);
+    let process = host.start();
+    let channel = connect(&host.socket, &process).await;
+    let mut heads = node::subscribe(&channel, &network).await;
+    let installed = node::bootstrap(&channel, &network, &network.anchor).await;
+    installed.unwrap();
+    verify.holds(network.state.validators.len() as u64).await;
+    let by = Instant::now() + WAIT;
+    while node::import(&channel, &network, &parent).await.0 != 1 {
+        assert!(Instant::now() < by, "the parent:\n{}", process.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut gossip = node::Validate::open(&channel, &network).await;
+    let (topic, kind) = (pb::Topic::BeaconBlock, PayloadType::SignedBeaconBlock);
+    let (by, mut is_late) = (Instant::now() + WAIT, false);
+    loop {
+        let verdict = gossip.verdict_at(2, topic, kind, block.as_ssz_bytes());
+        let (verdict, why) = verdict.await;
+        if why.contains("ParentPayloadNotVerified") {
+            assert_eq!(verdict, Verdict::Ignore, "{why}");
+            break;
+        }
+        // A commit whose answer came late can already bring the payload.
+        if is_late && verdict == Verdict::Accept {
+            break;
+        }
+        assert!(why.contains("deadline"), "{verdict:?}: {why}");
+        assert!(
+            Instant::now() < by,
+            "no verdict in time:\n{}",
+            process.log()
+        );
+        is_late = true;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    loop {
+        let head = tokio::time::timeout(WAIT, heads.message()).await;
+        let head = head.unwrap_or_else(|_| panic!("not the head:\n{}", process.log()));
+        match head.unwrap().unwrap().frame.unwrap() {
+            Frame::Body(body) if body.root == el::root(&block).to_vec() => break,
+            Frame::Body(_) => {}
+            Frame::Hello(hello) => panic!("an event, got {hello:?}"),
+        }
+    }
+    let (code, log) = stop(process).await;
+    assert_eq!(code, Some(0), "{log}");
+}
+
 /// A custody column from gossip is ACCEPT after the real cl-verify found its proofs VALID, and REJECT with
 /// another cell. No peer is there to ask, and the node stores the column and serves it.
 #[tokio::test(flavor = "multi_thread")]

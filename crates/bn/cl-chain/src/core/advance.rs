@@ -251,6 +251,11 @@ impl PeerKey {
         let known = id.len() <= MAX_PEER_ID_BYTES;
         Self(if known { id } else { "" }.into())
     }
+
+    /// The ID, or `None` for the unknown peer.
+    pub(crate) fn id(&self) -> Option<&str> {
+        Some(&*self.0).filter(|id| !id.is_empty())
+    }
 }
 
 /// The admission budget of the walks, on the slots of the clock of the core. The core is the
