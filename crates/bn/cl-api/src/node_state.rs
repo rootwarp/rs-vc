@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ethswarm_proto::chain as pb;
+use ethswarm_proto::common::ErrorCode;
+use ipc::ContractError;
 use pb::import_service_client::ImportServiceClient;
 use tonic::codegen::{Body, Bytes, StdError};
 
@@ -147,6 +149,8 @@ struct Last {
     head: Option<ChainHead>,
     /// Whether the last poll got a status.
     reachable: bool,
+    /// Whether cl-chain answered the last poll, with a status or with the reason why it has none.
+    answers: bool,
 }
 
 impl NodeState {
@@ -170,6 +174,7 @@ impl NodeState {
         *last = Last {
             head: Some(head),
             reachable: true,
+            answers: true,
         };
         was
     }
@@ -177,7 +182,14 @@ impl NodeState {
     /// Records a poll that got no status, keeping the last head; returns whether the poll
     /// before got one.
     pub fn record_unreachable(&self) -> bool {
+        self.record_no_status(false)
+    }
+
+    /// [`Self::record_unreachable`]; `answers` is whether cl-chain itself said that it has no status.
+    /// Only [`Self::chain_answers`] tells the two apart.
+    fn record_no_status(&self, answers: bool) -> bool {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.answers = answers;
         std::mem::replace(&mut last.reachable, false)
     }
 
@@ -185,6 +197,12 @@ impl NodeState {
     #[must_use]
     pub fn chain_reachable(&self) -> bool {
         self.last().reachable
+    }
+
+    /// Whether cl-chain answered the last poll. Without an anchor it answers, and it has no status.
+    #[must_use]
+    pub fn chain_answers(&self) -> bool {
+        self.last().answers
     }
 
     /// A reachable head whose verdict is VALID.
@@ -249,6 +267,14 @@ impl NodeState {
     }
 }
 
+/// Whether `status` is cl-chain's own answer that it has no chain status now: `NOT_FOUND` without an
+/// anchor, `RESOURCE_UNAVAILABLE` while it has no view of the chain. An error without the contract's
+/// details is not from cl-chain, but from the connection, for example.
+fn has_no_status(status: &tonic::Status) -> bool {
+    let codes = [ErrorCode::NotFound, ErrorCode::ResourceUnavailable];
+    !status.details().is_empty() && codes.contains(&ContractError::from_status(status).code())
+}
+
 /// One poll: a `GetChainStatus` call, given at most `timeout`, recorded in `state`.
 pub async fn poll_once<T>(client: &mut ImportServiceClient<T>, state: &NodeState, timeout: Duration)
 where
@@ -258,6 +284,7 @@ where
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
     let call = client.get_chain_status(pb::GetChainStatusRequest {});
+    let mut answers = false;
     let failure = match tokio::time::timeout(timeout, call).await {
         Ok(Ok(response)) => match response.into_inner().status {
             Some(status) => {
@@ -268,13 +295,16 @@ where
             }
             None => "GetChainStatus answered without a status".to_owned(),
         },
-        Ok(Err(status)) => format!("GetChainStatus failed: {status}"),
+        Ok(Err(status)) => {
+            answers = has_no_status(&status);
+            format!("GetChainStatus failed: {status}")
+        }
         Err(_) => format!("GetChainStatus took longer than {timeout:?}"),
     };
-    if state.record_unreachable() {
-        tracing::warn!(error = %failure, "cl-chain unreachable: node/syncing reports syncing");
+    if state.record_no_status(answers) {
+        tracing::warn!(error = %failure, "no status from cl-chain: node/syncing reports syncing");
     } else {
-        tracing::debug!(error = %failure, "cl-chain still unreachable");
+        tracing::debug!(error = %failure, "still no status from cl-chain");
     }
 }
 

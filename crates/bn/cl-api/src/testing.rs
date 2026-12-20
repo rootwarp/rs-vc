@@ -221,17 +221,17 @@ pub fn sync_status(head_slot: u64, optimistic: bool, el_offline: bool) -> pb::Sy
 }
 
 /// A fake cl-chain `ImportService`: `GetChainStatus` answers the status the test set last (or
-/// never, [`Self::hanging`]); the other RPCs are not implemented.
+/// never, [`Self::hanging`]), or the error; the other RPCs are not implemented.
 #[derive(Clone)]
 pub struct FakeChain {
-    status: Arc<Mutex<pb::SyncStatus>>,
+    status: Arc<Mutex<Result<pb::SyncStatus, Status>>>,
     hang: bool,
 }
 
 impl FakeChain {
     pub fn new(status: pb::SyncStatus) -> Self {
         Self {
-            status: Arc::new(Mutex::new(status)),
+            status: Arc::new(Mutex::new(Ok(status))),
             hang: false,
         }
     }
@@ -243,7 +243,12 @@ impl FakeChain {
     }
 
     pub fn set(&self, status: pb::SyncStatus) {
-        *self.status.lock().unwrap() = status;
+        *self.status.lock().unwrap() = Ok(status);
+    }
+
+    /// `GetChainStatus` fails with `error` from now on.
+    pub fn refuse(&self, error: Status) {
+        *self.status.lock().unwrap() = Err(error);
     }
 
     pub fn routes(&self) -> Routes {
@@ -316,7 +321,7 @@ impl ImportService for FakeChain {
         if self.hang {
             std::future::pending::<()>().await;
         }
-        let status = self.status.lock().unwrap().clone();
+        let status = self.status.lock().unwrap().clone()?;
         Ok(tonic::Response::new(pb::GetChainStatusResponse {
             status: Some(status),
             ..Default::default()

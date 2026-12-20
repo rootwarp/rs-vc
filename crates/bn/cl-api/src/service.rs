@@ -55,9 +55,9 @@
 //!   `QueryService/GetStateSummary` (`states/head/fork`) and `EventsService/Subscribe`
 //!   (`/eth/v1/events`, one subscription for every client: [`crate::sse`]). Without the subscription, `/eth/v1/events` answers 503.
 //! - **cl-store** (`store_socket` and `store_uid`, both or neither). With them the beacon
-//!   block routes call `StoreService.GetBlock` and the state routes call `StoreService.GetState`
-//!   ([`STORE_METHODS`]). Without them those routes answer 503, but `/eth/v1/beacon/genesis` and
-//!   `states/head/fork` still answer. cl-store opens MDBX read-only; this process never opens it and never sees
+//!   block routes call `StoreService.GetBlock` and the state routes call `StoreService.GetState`.
+//!   `GetHealth` calls `StoreService.GetChainHead` ([`STORE_METHODS`], [`crate::health`]). Without
+//!   them those routes answer 503, but `/eth/v1/beacon/genesis` and `states/head/fork` still answer. cl-store opens MDBX read-only; this process never opens it and never sees
 //!   the JWT secret.
 //! - **cl-p2p** (`p2p_socket` and `p2p_uid`, both or neither). With them `node/identity`,
 //!   `node/peers` and `node/peer_count` read `NetworkService.GetNodeIdentity` and
@@ -93,6 +93,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
 
+use crate::health::ApiServer;
 use crate::network::NodeNetwork;
 use crate::node_state::{poll_chain, NodeState, SlotClock};
 use crate::routes::beacon::{BeaconBlocks, BeaconStates, GenesisInfo, Preset};
@@ -101,7 +102,6 @@ use crate::server::{
     is_bare_host, router, ApiState, BindError, HttpBind, HttpLimits, MAX_CONNECTIONS,
 };
 use crate::sse::{EventHub, CLIENT_QUEUE_EVENTS};
-use crate::ApiStub;
 
 /// The exit code of a config that does not load.
 pub const EXIT_CONFIG: u8 = 2;
@@ -123,8 +123,9 @@ pub const CHAIN_METHODS: [&str; 3] = [
 ];
 
 /// The store.v1 methods cl-api calls. cl-store's method ACL must give each of them to cl-api.
-pub const STORE_METHODS: [&str; 3] = [
+pub const STORE_METHODS: [&str; 4] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
+    "/ethswarm.store.v1.StoreService/GetChainHead",
     "/ethswarm.store.v1.StoreService/GetState",
     "/ethswarm.store.v1.StoreService/GetValidators",
 ];
@@ -378,6 +379,8 @@ pub struct Http {
     pub poller: JoinHandle<()>,
     /// [`EventHub::follow`].
     pub events: JoinHandle<()>,
+    /// The gRPC service over the same state, for [`serve`].
+    pub grpc: ApiServer,
 }
 
 /// cl-api's link: the network's hello, on its gRPC service and on every chain.v1 stream.
@@ -458,6 +461,7 @@ pub async fn start_http(
         Some((socket, uid)) => NodeNetwork::connect(socket, uid),
         None => NodeNetwork::absent(),
     };
+    let grpc = ApiServer::new(node.clone(), events.clone(), settings.store());
     let app = router(
         ApiState {
             node,
@@ -483,6 +487,7 @@ pub async fn start_http(
         server,
         poller,
         events: follower,
+        grpc,
     })
 }
 
@@ -504,7 +509,6 @@ pub async fn serve(
     mut hooks: Hooks,
 ) -> Result<(), ServiceError> {
     let genesis = config.genesis.ok_or(ServiceError::NoGenesis)?;
-    let link = link(&config.chain, genesis)?;
     let (stop, stop_rx) = watch::channel(false);
     let http = start_http(&settings, &config.chain, genesis, stop_rx).await?;
     tracing::info!(
@@ -519,7 +523,7 @@ pub async fn serve(
         let _ = stop.send(true);
     });
     let drain = config.drain_timeout;
-    let services = Services::new().add_service(ApiServiceServer::new(ApiStub::new(link)));
+    let services = Services::new().add_service(ApiServiceServer::new(http.grpc));
     let result = svc_runtime::run_with(config, services, hooks).await;
     match tokio::time::timeout(drain, http.server).await {
         Ok(Ok(())) => {}
@@ -609,7 +613,7 @@ mod tests {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use ethswarm_proto::api::api_service_client::ApiServiceClient;
-    use ethswarm_proto::api::GetHealthRequest;
+    use ethswarm_proto::api::{GetHealthRequest, GetHealthResponse};
     use libp2p::PeerId;
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -764,6 +768,7 @@ mod tests {
             STORE_METHODS,
             [
                 "/ethswarm.store.v1.StoreService/GetBlock",
+                "/ethswarm.store.v1.StoreService/GetChainHead",
                 "/ethswarm.store.v1.StoreService/GetState",
                 "/ethswarm.store.v1.StoreService/GetValidators",
             ]
@@ -878,15 +883,18 @@ mod tests {
             "11155111"
         );
 
-        // gRPC: the service socket answers, behind the ACL (GetHealth is still a stub).
+        // gRPC: the service socket answers, behind the ACL. This cl-chain has no events, and there
+        // is no cl-store.
         let channel = ipc::uds::connect_path(&socket, ipc::peercred::effective_uid())
             .await
             .unwrap();
-        let err = ApiServiceClient::new(channel)
-            .get_health(GetHealthRequest {})
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err}");
+        let mut grpc = ApiServiceClient::new(channel);
+        let health = grpc.get_health(GetHealthRequest {}).await.unwrap();
+        let connected = GetHealthResponse {
+            chain_connected: true,
+            ..Default::default()
+        };
+        assert_eq!(health.into_inner(), connected);
         assert!(notes
             .0
             .lock()
@@ -902,6 +910,9 @@ mod tests {
         let data = serde_json::from_slice::<Value>(&body).unwrap()["data"].clone();
         assert_eq!(data["is_syncing"], true);
         assert_eq!(data["head_slot"], "1000");
+        let health = grpc.get_health(GetHealthRequest {}).await.unwrap();
+        assert_eq!(health.into_inner(), GetHealthResponse::default());
+        drop(grpc);
 
         // SIGTERM: both sides stop.
         stop.send(()).unwrap();

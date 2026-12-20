@@ -53,6 +53,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -415,6 +416,8 @@ pub struct EventHub {
 struct Hub {
     /// The open subscription's events, `None` while there is none.
     live: Mutex<Option<broadcast::Sender<Arc<Rendered>>>>,
+    /// [`EventHub::last_seq`].
+    last_seq: AtomicU64,
     /// [`CLIENT_QUEUE_EVENTS`], or a test's.
     queue: usize,
     /// A permit for each stream that may be open.
@@ -445,6 +448,7 @@ impl EventHub {
         Self {
             inner: Arc::new(Hub {
                 live: Mutex::new(None),
+                last_seq: AtomicU64::new(0),
                 queue: events.max(1),
                 places: Arc::new(Semaphore::new(streams.min(Semaphore::MAX_PERMITS))),
                 refused: Mutex::new(WarnLimit::new()),
@@ -463,6 +467,13 @@ impl EventHub {
     #[must_use]
     pub fn is_live(&self) -> bool {
         self.live().is_some()
+    }
+
+    /// The `seq` of the last event of the last subscription, 0 before its first one. It is kept while
+    /// no subscription is open.
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        self.inner.last_seq.load(Ordering::Relaxed)
     }
 
     /// The open subscription's next events, and the place of the stream that sends them.
@@ -572,6 +583,7 @@ impl EventHub {
             .await
             .map_err(|e| format!("Subscribe: {e}"))?;
         let (sender, _) = broadcast::channel(self.inner.queue);
+        self.inner.last_seq.store(0, Ordering::Relaxed);
         *self.live() = Some(sender.clone());
         tracing::info!("subscribed to cl-chain's events: /eth/v1/events is served");
         let forks = Forks::of(link);
@@ -599,6 +611,7 @@ impl EventHub {
                 }
             };
             last = body.seq;
+            self.inner.last_seq.store(last, Ordering::Relaxed);
             let Some(mut event) = rendered else {
                 continue;
             };
@@ -1476,8 +1489,10 @@ mod tests {
         let mut client = api.client(ALL).await;
         api.fake.push(block(1, GLOAS_SLOT, None));
         assert_eq!(names(&client.take(1).await), ["block"]);
+        assert_eq!(api.hub.last_seq(), 1);
         api.fake.end_streams();
         assert_eq!(client.next().await, None);
+        assert_eq!(api.hub.last_seq(), 1, "a lost subscription keeps it");
         let start = Instant::now();
         let mut refused = 0;
         let mut again = loop {
