@@ -279,7 +279,7 @@ where
     let (stop_metrics, metrics_stopped) = oneshot::channel::<()>();
     let metrics_task = tokio::spawn(telemetry::serve_metrics(
         metrics_listener,
-        Arc::from(vec![registry, unprefixed]),
+        Arc::from(vec![Arc::new(registry), Arc::new(unprefixed)]),
         config.metrics_limits,
         async {
             let _ = metrics_stopped.await;

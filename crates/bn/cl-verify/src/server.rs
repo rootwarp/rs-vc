@@ -219,7 +219,7 @@ struct Inner {
     /// the cache.
     feed_open: Arc<RwLock<bool>>,
     /// Holds every metric below; served by the service runtime.
-    metrics: MetricsRegistry,
+    metrics: Arc<MetricsRegistry>,
     feed_lag: FeedLagMetrics,
 }
 
@@ -318,7 +318,7 @@ impl VerifyServer {
                 contract_violations: AtomicU64::new(0),
                 closing: watch::Sender::new(false),
                 feed_open: Arc::new(RwLock::new(true)),
-                metrics,
+                metrics: Arc::new(metrics),
                 feed_lag,
             }),
         }
@@ -334,7 +334,13 @@ impl VerifyServer {
     /// service runtime to serve.
     #[must_use]
     pub fn metrics_registry(&self) -> &MetricsRegistry {
-        &self.inner.metrics
+        self.inner.metrics.as_ref()
+    }
+
+    /// The same registry as [`Self::metrics_registry`], shared with `/metrics`.
+    #[must_use]
+    pub(crate) fn shared_metrics_registry(&self) -> Arc<MetricsRegistry> {
+        Arc::clone(&self.inner.metrics)
     }
 
     /// Snapshots written since start (the snapshot-save metric).

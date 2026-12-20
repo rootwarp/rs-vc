@@ -187,8 +187,7 @@ Families that exist and are not on a production `/metrics` response:
 
 `crates/bn/cl-verify` registers two gauges, `verify_pubkey_feed_lag_epochs` and `verify_pubkey_feed_lag_alert`, on a private registry.
 `metrics_registry` is public.
-The HTTP server of this crate does not encode it.
-Tests encode it.
+`/metrics` of cl-verify encodes that registry after the memory series.
 
 `crates/bn/cl-store` can register seven families.
 Five gauges and one counter are `store_follower_*`.
@@ -439,4 +438,5 @@ Follow-up 6 (#1658) replaced the process-global validator registry with one regi
 
 What a metric measures does not change.
 A family that is defined and not scraped today stays unscraped.
-Wiring `crates/bn/cl-store`, the engine-client metrics, or the cl-verify registry onto `/metrics` is a separate issue.
+Wiring `crates/bn/cl-store` or the engine-client metrics onto `/metrics` is a separate issue.
+The cl-verify registry is on `/metrics` (#1948).

@@ -278,6 +278,48 @@ async fn the_memory_metrics_are_served_from_ready_to_the_stop() {
     panic!("/metrics outlives the server");
 }
 
+/// `/metrics` shows the pubkey feed lag gauges with the memory series.
+/// The gauges start at 0 for `validator` and for `builder`.
+#[tokio::test]
+async fn the_pubkey_feed_lag_metrics_are_on_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = startup_config(setup_config(), &socket_in(dir.path()));
+    let (woken_tx, woken) = oneshot::channel();
+    let readiness = std::sync::Arc::new(Recorder {
+        woken: Mutex::new(Some(woken_tx)),
+        ..Recorder::default()
+    });
+    let (scraped_tx, scraped) = oneshot::channel();
+    let recorder = std::sync::Arc::clone(&readiness);
+    let stop = async move {
+        woken.await.unwrap();
+        let addr = recorder.metrics.lock().unwrap().expect("an address");
+        let _ = scraped_tx.send(scrape(addr).await);
+    };
+    let run = run_with(cfg, readiness.as_ref(), stop);
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .expect("a stop within 60 s")
+        .unwrap();
+    let text = scraped.await.unwrap();
+    assert!(
+        text.contains("\nethswarm_memory_watch_up "),
+        "the memory series is on /metrics: {text}"
+    );
+    for ns in ["validator", "builder"] {
+        for gauge in [
+            "verify_pubkey_feed_lag_epochs",
+            "verify_pubkey_feed_lag_alert",
+        ] {
+            let line = format!("\n{gauge}{{namespace=\"{ns}\"}} 0\n");
+            assert!(
+                text.contains(&line),
+                "{line} is missing from /metrics: {text}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_metrics_port_in_use_fails_startup_and_leaves_the_socket_path_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -916,4 +958,28 @@ fn binary_help_exits_0() {
     let out = cl_verify().arg("--help").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("--trusted-setup"));
+}
+
+/// The binary installs the JSON log subscriber of the other services.
+/// The READY line of startup is on stderr. The memory watcher uses the same subscriber.
+#[test]
+fn binary_writes_startup_logs_as_json_on_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = spawn_binary_with(
+        dir.path(),
+        &dir.path().join("pubkeys.bin"),
+        std::process::Stdio::piped(),
+    );
+    let status = signal_and_wait(&mut child, "-TERM");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.code(), Some(0), "{status:?}: {stderr}");
+    assert!(
+        stderr.contains("\"message\":\"cl-verify ready\""),
+        "the READY log line is JSON on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("\"level\":\"INFO\""),
+        "the log line has the JSON level field: {stderr}"
+    );
 }

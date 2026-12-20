@@ -1,6 +1,7 @@
 //! Process startup, in this order: read the network ([`Args::into_config`]: `--network-dir`
 //! gives the hello of every stream), load the KZG trusted setup and check its sha256 against
-//! [`crypto_kzg::BETA4_MAINNET_SHA256`], serve `/metrics` on 127.0.0.1 ([`svc_runtime::memory`]),
+//! [`crypto_kzg::BETA4_MAINNET_SHA256`], serve `/metrics` on 127.0.0.1 ([`svc_runtime::memory`]:
+//! the memory series and the pubkey feed lag gauges),
 //! bind the Unix socket, start serving, then report READY to the service manager.
 //!
 //! A refused setup ends startup before anything else happens: no socket is bound, c-kzg is never
@@ -273,7 +274,7 @@ pub async fn run_with(
     }
     // Before the socket, so that a port in use leaves the socket path alone.
     let port = config.metrics_port;
-    let metrics = svc_runtime::memory::serve("cl-verify", port)
+    let metrics = svc_runtime::memory::serve("cl-verify", port, [server.shared_metrics_registry()])
         .await
         .map_err(|source| StartupError::Metrics { port, source })?;
     let (listener, _socket_file) = bind(&config.socket_path)?;
