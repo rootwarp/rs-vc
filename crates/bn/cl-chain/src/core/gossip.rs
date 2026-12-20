@@ -21,11 +21,11 @@ use gossip_validation::{
     validate_beacon_attestation_gossip, validate_data_column_sidecar_gossip,
     validate_payload_attestation_message_gossip, validate_proposer_slashing_gossip,
     validate_voluntary_exit_gossip, PayloadValidationStatus, PendingColumn, RejectReason, Seen,
-    StoreView, Verdict,
+    StoreView, Verdict, MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS,
 };
 use network_config::ChainConfig;
 use state_transition::caches::CommitteeCache;
-use state_transition::{BackendError, Preset, SignatureSet};
+use state_transition::{BackendError, Preset, SignatureSet, StfError};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -114,6 +114,24 @@ pub(super) fn missing_state_ignores(answer: GossipAnswer) -> GossipAnswer {
     }
 }
 
+/// Whether the check behind `reason` reads the registry or the PTC of the head state. A later state can have
+/// the validator, or have it as active. An exit that is too early has a rule of its own
+/// ([`Operation::check`]).
+fn is_from_head_state(reason: &RejectReason) -> bool {
+    use StfError as Stf;
+    matches!(
+        reason,
+        RejectReason::UnknownValidator(_)
+            | RejectReason::NotInPtc { .. }
+            | RejectReason::InvalidOperation(
+                Stf::UnknownValidator(_)
+                    | Stf::ExitNotActive(_)
+                    | Stf::ValidatorNotSlashable(_)
+                    | Stf::NoValidatorSlashed
+            )
+    )
+}
+
 /// The checks of `sidecar`, which came on `subnet_id`, but the one of its KZG proofs. If they are all that is
 /// left, the answer is Pending, and `commitments` gets the commitments of the bid.
 pub(super) fn check_column<E: Preset>(
@@ -156,7 +174,38 @@ impl<E: Preset> Operation<E> {
     }
 
     /// The checks that need no BLS, on the network of `config`. It changes nothing.
+    ///
+    /// While the head is old ([`HeadView::is_old`]), a REJECT that comes from its state is IGNORE: a node
+    /// that starts from an old checkpoint, or comes back after some time, has the chain behind it, and the
+    /// state proves nothing about the message. A message that is wrong on each state stays REJECT.
+    ///
+    /// The epoch from which an active validator can exit does not change. So an exit that is too early on the
+    /// head state is IGNORE if the clock is in that epoch, for a head of each age, and REJECT before it. A
+    /// peer that has the first block of the epoch forwards the exit.
     pub(super) fn check(
+        &self,
+        seen: &Seen,
+        store: &HeadView<'_, E>,
+        now_ms: u64,
+        config: &ChainConfig,
+    ) -> GossipAnswer {
+        let answer = self.check_on_head(seen, store, now_ms, config)?;
+        match &answer {
+            Verdict::Reject(RejectReason::InvalidOperation(StfError::ExitTooEarly {
+                earliest_epoch,
+                ..
+            })) if *earliest_epoch <= store.epoch_at(now_ms) => {
+                Err("the head is before the first epoch of the exit, and the clock is not")
+            }
+            Verdict::Reject(why) if is_from_head_state(why) && store.is_old(now_ms) => {
+                Err("the head is more than an epoch behind the clock")
+            }
+            _ => Ok(answer),
+        }
+    }
+
+    /// The validation function of the topic, as the spec has it.
+    fn check_on_head(
         &self,
         seen: &Seen,
         store: &HeadView<'_, E>,
@@ -217,6 +266,23 @@ pub(super) struct HeadView<'a, E: Preset> {
 }
 
 impl<E: Preset> HeadView<'_, E> {
+    /// The slot of `now_ms` (Unix milliseconds).
+    fn slot_at(&self, now_ms: u64) -> Slot {
+        now_ms.saturating_sub(self.genesis_time_ms()) / self.slot_duration_ms()
+    }
+
+    /// The last epoch that a peer can be in at `now_ms`: its clock can be ahead by the disparity.
+    fn epoch_at(&self, now_ms: u64) -> Epoch {
+        E::epoch_at_slot(self.slot_at(now_ms.saturating_add(MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS)))
+    }
+
+    /// Whether the head is more than an epoch behind the slot of `now_ms` (Unix milliseconds).
+    fn is_old(&self, now_ms: u64) -> bool {
+        let now = self.slot_at(now_ms);
+        self.head_state()
+            .is_some_and(|state| now > state.slot.saturating_add(E::slots_per_epoch()))
+    }
+
     /// The EL's verdict on the payload that the bid of block `root` commits to. Fork choice drops an
     /// invalidated payload, so a vote for one is already IGNORE as not verified.
     fn payload_status(&self, root: Root) -> PayloadValidationStatus {
@@ -385,6 +451,31 @@ mod tests {
                 runtime: &Handle::current(),
             };
             assert_eq!(view.payload_status(root), want, "{verdict:?}");
+        }
+    }
+
+    /// Only what a later state can change. A vote reads the state of its target, not the head.
+    #[test]
+    fn a_fault_of_the_message_does_not_come_from_the_head_state() {
+        let (index, slot) = (5, 1);
+        for reason in [
+            RejectReason::UnknownValidator(index),
+            RejectReason::NotInPtc {
+                validator_index: index,
+                slot,
+            },
+            RejectReason::InvalidOperation(StfError::UnknownValidator(index)),
+        ] {
+            assert!(is_from_head_state(&reason), "{reason:?}");
+        }
+        for reason in [
+            RejectReason::InvalidSignature,
+            RejectReason::NotInCommittee(index),
+            RejectReason::InvalidOperation(StfError::InvalidIndexedAttestation),
+            RejectReason::InvalidOperation(StfError::NotSlashableAttestationData),
+            RejectReason::InvalidOperation(StfError::ProposerSlashingSameHeaders),
+        ] {
+            assert!(!is_from_head_state(&reason), "{reason:?}");
         }
     }
 

@@ -6,13 +6,18 @@
 //! the slot 1 block of the pinned export, on its genesis anchor. Each test settles the fences of
 //! its verdicts as cl-p2p does.
 
+#[path = "support/el.rs"]
+#[allow(dead_code)]
+mod el;
 #[allow(dead_code)]
 mod support;
 
-use cl_chain::core::{queue, ChainCore, CoreSender, MAX_BLOCK_CHECKS_PER_PEER};
+use cl_chain::core::{queue, ChainCore, CoreSender, Outcome, MAX_BLOCK_CHECKS_PER_PEER};
 use cl_chain::engine::client::FcuOutcome;
 use cl_chain::engine::fcu::{ForkchoiceArgs, ForkchoiceSink};
 use cl_chain::gossip::{Dispatch, GossipServer, MAX_BATCH_MESSAGES};
+use cl_chain::import::block::PermitAll;
+use cl_chain::import::store::ImportStore;
 use cl_chain::network::{chain_link, ChainNetwork};
 use cl_chain::verify::client::{BlsOutcome, BlsVerifier};
 use consensus_types::common::{
@@ -218,6 +223,12 @@ impl Served {
         self.send(vec![message]).await;
         let one = self.verdicts().await.unwrap().remove(0);
         (one.verdict(), one.reason)
+    }
+
+    /// Imports `block` as sync does, so that it is the head.
+    async fn imports(&self, block: SignedBeaconBlock<Minimal>) {
+        let outcome = self.core.import(block).unwrap().await.unwrap().outcome;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     }
 
     /// Ends the stream, and gives the core after its thread stops.
@@ -762,31 +773,40 @@ impl Op {
     }
 }
 
-/// Validator 5 exits, proposes twice, and votes twice: a message of each topic that is valid on
-/// [`aged`].
-fn operations() -> [Op; 3] {
+fn exit(validator_index: ValidatorIndex) -> Op {
+    Op::Exit(SignedVoluntaryExit {
+        message: VoluntaryExit {
+            epoch: 0,
+            validator_index,
+        },
+        signature: [1; 96],
+    })
+}
+
+/// Two headers of slot 3 by `proposer_index`.
+fn headers(proposer_index: ValidatorIndex) -> ProposerSlashing {
     let header = |n: u8| SignedBeaconBlockHeader {
         message: BeaconBlockHeader {
             slot: 3,
-            proposer_index: 5,
+            proposer_index,
             parent_root: Root::ZERO,
             state_root: Root::ZERO,
             body_root: Root::repeat_byte(n),
         },
         signature: [n; 96],
     };
+    ProposerSlashing {
+        signed_header_1: header(1),
+        signed_header_2: header(2),
+    }
+}
+
+/// Validator 5 exits, proposes twice, and votes twice: a message of each topic that is valid on
+/// [`aged`].
+fn operations() -> [Op; 3] {
     [
-        Op::Exit(SignedVoluntaryExit {
-            message: VoluntaryExit {
-                epoch: 0,
-                validator_index: 5,
-            },
-            signature: [1; 96],
-        }),
-        Op::Proposer(ProposerSlashing {
-            signed_header_1: header(1),
-            signed_header_2: header(2),
-        }),
+        exit(5),
+        Op::Proposer(headers(5)),
         Op::Attester(votes(&[2, 5], &[5, 7])),
     ]
 }
@@ -839,6 +859,13 @@ fn anchor_at(slot: u64, edit: impl FnOnce(&mut BeaconState<Minimal>)) -> Fixture
         .with_clock(support::slot_start_clock(genesis_ms, slot_ms));
     let anchor = core.head();
     Fixture { core, anchor, ..f }
+}
+
+/// `f` with a clock that stands `slots` after the slot of its head.
+fn behind(f: Fixture, slots: u64) -> Fixture {
+    let clock = support::clock_at(support::slot_start(&f, f.anchor.slot + slots));
+    let core = f.core.with_clock(clock);
+    Fixture { core, ..f }
 }
 
 /// The operation topics: ACCEPT once, with one VerifyBls call that names each signer by its index
@@ -911,7 +938,7 @@ async fn an_operation_without_a_valid_signature_changes_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_is_judged_before_its_signature() {
     let verify = FakeVerify::new(Answer::Valid);
-    let mut served = Served::new(fixture(), Arc::clone(&verify)).await;
+    let mut served = Served::new(behind(fixture(), 0), Arc::clone(&verify)).await;
     for op in operations() {
         let mut other_type = served.operation(&op, 0);
         envelope(&mut other_type).payload_type = PayloadType::SignedBeaconBlock as i32;
@@ -938,6 +965,154 @@ async fn an_operation_is_judged_before_its_signature() {
     assert_eq!(verify.calls().len(), 0);
     let core = served.into_core().await;
     assert_eq!(core.seen(), &Seen::default());
+}
+
+/// A head of up to an epoch behind the clock proves that the registry does not allow an operation. An older
+/// one does not: the chain can have the validator, and have it as active. What is wrong on each state up to
+/// the clock is REJECT on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_head_does_not_reject_an_operation_for_its_state() {
+    /// Active since the epoch before the one of the head.
+    const YOUNG: ValidatorIndex = 6;
+    /// Active from the epoch after the one of the head.
+    const NEXT: ValidatorIndex = 8;
+    let epoch = Minimal::epoch_at_slot(AGED_SLOT);
+    let unknown = u64::MAX;
+    let state_says = [
+        (exit(unknown), "UnknownValidator"),
+        (exit(NEXT), "ExitNotActive"),
+        (Op::Proposer(headers(unknown)), "UnknownValidator"),
+        (Op::Proposer(headers(NEXT)), "ValidatorNotSlashable"),
+        (Op::Attester(votes(&[NEXT], &[NEXT])), "NoValidatorSlashed"),
+        (Op::Attester(votes(&[5, unknown], &[5])), "UnknownValidator"),
+    ];
+    let mut same = headers(5);
+    same.signed_header_2 = same.signed_header_1.clone();
+    let mut one_vote = votes(&[5], &[5]);
+    one_vote.attestation_2 = one_vote.attestation_1.clone();
+    let wrong = [
+        (exit(YOUNG), "ExitTooEarly"),
+        (Op::Proposer(same), "ProposerSlashingSameHeaders"),
+        (Op::Attester(one_vote), "NotSlashableAttestationData"),
+        (
+            Op::Attester(votes(&[5, 2], &[5])),
+            "InvalidIndexedAttestation",
+        ),
+    ];
+    let spe = Minimal::slots_per_epoch();
+    for (slots, is_old) in [(0, false), (spe, false), (spe + 1, true), (9 * spe, true)] {
+        let f = anchor_at(AGED_SLOT, |state| {
+            for (index, active_from) in [(YOUNG, epoch - 1), (NEXT, epoch + 1)] {
+                let validator = state.validators.get_mut(index as usize).unwrap();
+                validator.activation_epoch = active_from;
+            }
+        });
+        let verify = FakeVerify::answers(vec![Answer::Invalid, Answer::Valid]);
+        let mut served = Served::new(behind(f, slots), verify).await;
+        for (op, reason) in &state_says {
+            let message = served.operation(op, AGED_SLOT);
+            let (verdict, why) = served.judge(message).await;
+            let (want, reason) = if is_old {
+                (Verdict::Ignore, "more than an epoch behind the clock")
+            } else {
+                (Verdict::Reject, *reason)
+            };
+            assert_eq!(verdict, want, "{slots} slots: {why}");
+            assert!(why.contains(reason), "{slots} slots: {why}");
+        }
+        for (op, reason) in &wrong {
+            let message = served.operation(op, AGED_SLOT);
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, Verdict::Reject, "{slots} slots: {why}");
+            assert!(why.contains(reason), "{slots} slots: {why}");
+        }
+        for (want, reason) in [
+            (Verdict::Reject, "InvalidSignature"),
+            (Verdict::Accept, "ACCEPT"),
+        ] {
+            let message = served.operation(&exit(5), AGED_SLOT);
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, want, "{slots} slots: {why}");
+            assert!(why.contains(reason), "{slots} slots: {why}");
+        }
+    }
+}
+
+/// The first slot of the epoch N of [`around_epoch`]: N is 66. The transitions to N-1 and to N begin no period
+/// of the sync committee, whose keys the state transition of these tests cannot aggregate.
+const EPOCH_SLOT: u64 = 66 * 8;
+
+/// A core on an anchor at the start of the epoch N-1, and the blocks of the last slot of N-1 and of the first
+/// slot of N. `edit` is for the state under the anchor.
+fn around_epoch(
+    clock: &support::SetClock,
+    edit: impl FnOnce(&mut BeaconState<Minimal>),
+) -> (Fixture, [SignedBeaconBlock<Minimal>; 2]) {
+    let spe = Minimal::slots_per_epoch();
+    let f = fixture();
+    let (mut parent, mut pre) = el::payload_block(&f, 0x51, 1);
+    pre.slot = EPOCH_SLOT - spe - 1;
+    // Fork choice takes only blocks whose justified checkpoint is at most two epochs old.
+    pre.current_justified_checkpoint.epoch = Minimal::epoch_at_slot(pre.slot);
+    edit(&mut pre);
+    parent.message.state_root = state_transition::state_root(&mut pre).unwrap();
+    let child = |parent: &el::Block, pre: &el::State, slot, n| {
+        el::empty_child(&f.config, parent, pre, slot, n)
+    };
+    let (block, state) = child(&parent, &pre, EPOCH_SLOT - spe, 0x52);
+    let (last, post) = child(&block, &state, EPOCH_SLOT - 1, 0x53);
+    let (first, _) = child(&last, &post, EPOCH_SLOT, 0x54);
+    let core = ChainCore::from_anchor(state, block, f.config.clone())
+        .unwrap()
+        .with_import_store(ImportStore::memory_only())
+        .with_payload_gate(PermitAll)
+        .with_clock(clock.clock());
+    let anchor = core.head();
+    (Fixture { core, anchor, ..f }, [last, first])
+}
+
+/// The head is the last block of epoch N-1, and the first block of N is late. An exit that is valid from N on
+/// is REJECT until a peer can be in N, then IGNORE, and the same exit is ACCEPT after the head moves to N. One
+/// that is valid from N+1 on is REJECT at each of these times.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exit_of_the_epoch_of_the_clock_waits_for_the_head() {
+    /// Active for long enough from N on, and from N+1 on.
+    const NOW: ValidatorIndex = 5;
+    const LATER: ValidatorIndex = 6;
+    let start = support::slot_start(&fixture(), EPOCH_SLOT);
+    let clock = support::SetClock::at(support::slot_start(&fixture(), EPOCH_SLOT - 1));
+    let (f, [last, first]) = around_epoch(&clock, |state| {
+        for (index, active_from) in [(NOW, 2), (LATER, 3)] {
+            let validator = state.validators.get_mut(index as usize).unwrap();
+            validator.activation_epoch = active_from;
+        }
+    });
+    let mut served = Served::new(f, FakeVerify::new(Answer::Valid)).await;
+    served.imports(last).await;
+    let too_early = (Verdict::Reject, "ExitTooEarly");
+    let waits = (Verdict::Ignore, "before the first epoch of the exit");
+    for (now, want) in [
+        (start - 501, too_early),
+        (start - 500, waits),
+        (start, waits),
+    ] {
+        clock.set(now);
+        for (index, (want, reason)) in [(NOW, want), (LATER, too_early)] {
+            let message = served.operation(&exit(index), EPOCH_SLOT - 1);
+            let (verdict, why) = served.judge(message).await;
+            assert_eq!(verdict, want, "{index}: {why}");
+            assert!(why.contains(reason), "{index}: {why}");
+        }
+    }
+
+    served.imports(first).await;
+    for (index, want) in [(LATER, Verdict::Reject), (NOW, Verdict::Accept)] {
+        let message = served.operation(&exit(index), EPOCH_SLOT - 1);
+        let (verdict, why) = served.judge(message).await;
+        assert_eq!(verdict, want, "{index}: {why}");
+    }
+    let core = served.into_core().await;
+    assert!(core.seen().has_voluntary_exit(NOW) && !core.seen().has_voluntary_exit(LATER));
 }
 
 /// The weight of the block `root`.

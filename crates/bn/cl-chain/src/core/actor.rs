@@ -432,6 +432,10 @@
 //!   weight of the equivocating validators from the store. The head moves with the next head of
 //!   the core, at the latest at the next slot start.
 //!
+//! While the head is more than an epoch behind the clock, a check of an operation that fails on the head
+//! state is IGNORE: the state proves nothing about a message of a later one (`core/gossip.rs`). An exit that
+//! is too early on that state is IGNORE once the clock is in the first epoch of the exit.
+//!
 //! The check of a data column gives the commitments of the bid of its block, for the KZG proofs that
 //! cl-verify checks. Its commit has no effect on fork choice: the column goes to the column fetch.
 //!

@@ -16,15 +16,18 @@
 //! # The cost before the signature check
 //!
 //! An attester slashing has at most `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT`
-//! indices in each attestation (131,072 in the mainnet preset). The checks copy and sort each list
-//! once, and then read each list a fixed number of times. They compute no shuffling and read no
-//! block. The signature sets come last, after each check that needs no BLS.
+//! indices in each attestation (131,072 in the mainnet preset). The checks read each list a fixed
+//! number of times. They sort no list, compute no shuffling and read no block. The signature sets come
+//! last, after each check that needs no BLS.
 //!
 //! # Deviations
 //!
 //! - The spec checks the signature of the first attestation before the indices of the second one,
 //!   and both before a slashable validator. Here the signatures are last. Each of these checks is
 //!   REJECT, so the verdict is the same.
+//! - A list of indices that is not sorted and unique is REJECT before the IGNORE for validators that are
+//!   already seen. The spec has the IGNORE first, and rejects such a list only for a new validator. The
+//!   list proves the attestation invalid on each state, so no node that follows the spec forwards it.
 //! - A store without its head state ([`IgnoreReason::NoHeadState`]) proves nothing against the
 //!   message: IGNORE.
 
@@ -150,17 +153,20 @@ where
     S: StoreView<E> + ?Sized,
 {
     let check = || -> Result<Verdict, Failure> {
-        // [IGNORE] At least one index in the intersection has not yet been seen
-        let slashable_indices = intersection(
-            &attester_slashing.attestation_1.attesting_indices,
-            &attester_slashing.attestation_2.attesting_indices,
-        );
+        let first = &attester_slashing.attestation_1.attesting_indices;
+        let second = &attester_slashing.attestation_2.attesting_indices;
+        // [REJECT] The indices of each attestation are sorted and unique (see the module docs)
+        if !is_sorted_and_unique(first) || !is_sorted_and_unique(second) {
+            return Err(failure(StfError::InvalidIndexedAttestation));
+        }
+        // [IGNORE] At least one index in the intersection has not yet been seen. This is also the
+        // verdict for an empty intersection.
+        let slashable_indices = intersection(first, second);
         if seen.has_attester_slashing_of_all(&slashable_indices) {
             return Err(IgnoreReason::AttesterSlashingAlreadySeen.into());
         }
         let state = store.head_state().ok_or(IgnoreReason::NoHeadState)?;
-        // [REJECT] The data is slashable, and the indices of each attestation are valid, sorted
-        // and unique
+        // [REJECT] The data is slashable, and the indices of each attestation are valid
         check_attester_slashing(state, attester_slashing).map_err(failure)?;
         // [REJECT] At least one validator in the intersection is slashable
         let current_epoch = get_current_epoch(state);
@@ -204,17 +210,21 @@ where
     u128::from(current_time_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY_MS) < epoch_time_ms
 }
 
-/// `set(first).intersection(set(second))`, sorted. The lists come from a peer: they can be in any
-/// order and have an index more than once.
+fn is_sorted_and_unique(indices: &[ValidatorIndex]) -> bool {
+    indices.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// `set(first).intersection(set(second))`, sorted, for two lists that are sorted and unique: one walk
+/// over both, with no copy of a list.
 fn intersection(first: &[ValidatorIndex], second: &[ValidatorIndex]) -> Vec<ValidatorIndex> {
-    let sorted = |indices: &[ValidatorIndex]| {
-        let mut indices = indices.to_vec();
-        indices.sort_unstable();
-        indices.dedup();
-        indices
-    };
-    let (mut both, second) = (sorted(first), sorted(second));
-    both.retain(|index| second.binary_search(index).is_ok());
+    let mut second = second.iter().copied().peekable();
+    let mut both = Vec::new();
+    for &index in first {
+        while second.next_if(|other| *other < index).is_some() {}
+        if second.next_if_eq(&index).is_some() {
+            both.push(index);
+        }
+    }
     both
 }
 
@@ -622,16 +632,16 @@ mod tests {
                 assert_eq!(seen.has_attester_slashing(index), [5, 6].contains(&index));
             }
             let already = ignore(IgnoreReason::AttesterSlashingAlreadySeen);
-            // 8 and 9 are in one attestation only. The check is before any other check, so it
-            // holds for a list that is not sorted, and for no validator in both.
+            // 8 and 9 are in one attestation only. The check is before the check of the data, and it
+            // holds for no validator in both.
             let mut same = votes(&[5], &[5]);
             same.attestation_2.data = same.attestation_1.data.clone();
             for slashing in [
                 votes(&[5, 8], &[5, 9]),
-                votes(&[6, 5, 5], &[5, 6]),
                 votes(&[], &[5]),
                 votes(&[5], &[]),
                 votes(&[8], &[9]),
+                votes(&[0, 8, 63], &[1, 9, 62]),
                 same,
             ] {
                 assert_eq!(head.validate(&seen, &Op::Attester(slashing)), already);
@@ -697,6 +707,23 @@ mod tests {
             }
         }
 
+        /// Also without a validator in both, and for validators that are already seen.
+        #[test]
+        fn attester_slashing_reject_unsorted_before_already_seen() {
+            let (head, mut seen) = (Head::new(), Seen::default());
+            head.accept(&mut seen, &Op::Attester(votes(&[5, 6], &[5, 6])));
+            let invalid = reject(StfError::InvalidIndexedAttestation);
+            for (first, second) in [
+                (&[6, 5][..], &[5, 6][..]),
+                (&[5, 6][..], &[5, 5, 6][..]),
+                (&[9, 8][..], &[2][..]),
+                (&[2][..], &[9, 8][..]),
+            ] {
+                let op = Op::Attester(votes(first, second));
+                assert_eq!(head.validate(&seen, &op), invalid);
+            }
+        }
+
         /// Validator 2 is slashable, but is in one attestation only. One slashable validator of
         /// both is enough.
         #[test]
@@ -708,6 +735,21 @@ mod tests {
                 reject(StfError::NoValidatorSlashed),
             );
             head.accept(&mut Seen::default(), &Op::Attester(votes(&[5, 6], &[5, 6])));
+        }
+    }
+
+    #[test]
+    fn the_intersection_has_each_index_of_both_lists() {
+        for (first, second, want) in [
+            (&[][..], &[][..], &[][..]),
+            (&[][..], &[1][..], &[][..]),
+            (&[1, 3, 5][..], &[0, 2, 4, 6][..], &[][..]),
+            (&[1, 2, 3][..], &[1, 2, 3][..], &[1, 2, 3][..]),
+            (&[0, 4, 5, 9][..], &[1, 4, 9, 10][..], &[4, 9][..]),
+            (&[7, u64::MAX][..], &[0, u64::MAX][..], &[u64::MAX][..]),
+        ] {
+            assert_eq!(intersection(first, second), want);
+            assert_eq!(intersection(second, first), want);
         }
     }
 
