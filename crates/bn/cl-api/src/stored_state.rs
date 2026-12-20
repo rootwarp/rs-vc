@@ -603,6 +603,7 @@ impl StoreService for HoodiRows {
     type GetEnvelopesByRangeStream = Scripted<store_pb::GetEnvelopesByRangeResponse>;
     type GetEnvelopesByRootStream = Scripted<store_pb::GetEnvelopesByRootResponse>;
     type GetValidatorsStream = Scripted<store_pb::GetValidatorsResponse>;
+    type GetStateSszStream = Scripted<store_pb::GetStateSszResponse>;
 
     async fn get_block(
         &self,
@@ -701,6 +702,13 @@ impl StoreService for HoodiRows {
             }))));
         }
         Ok(RpcResponse::new(Box::pin(hoodi_frames(link))))
+    }
+
+    async fn get_state_ssz(
+        &self,
+        _: RpcRequest<store_pb::GetStateSszRequest>,
+    ) -> Result<RpcResponse<Self::GetStateSszStream>, Status> {
+        idle()
     }
 }
 

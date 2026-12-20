@@ -32,6 +32,7 @@ use json::signed_json;
 pub use blocks::execution_optimistic;
 pub use header::{Preset, SignedHeader};
 pub use source::{BeaconBlocks, BlockError, BlockView, Catalog, ChainCtx, HEADER_READ_BOUND};
+pub(crate) use states::debug_state_ssz;
 pub use states::{BeaconStates, GeneratedState, LiveProbe, StateCatalog};
 
 use id::{parse_block_id, parse_root};

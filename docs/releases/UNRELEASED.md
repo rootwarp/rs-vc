@@ -3,6 +3,10 @@
 Operator-visible behavior changes land here during the development cycle and
 are folded into `docs/releases/vX.Y.Z.md` at release time.
 
+## Beacon API: debug state SSZ on loopback
+
+cl-api now serves `GET /eth/v2/debug/beacon/states/{state_id}` as SSZ when the request asks for `application/octet-stream`. The route reads a stored epoch snapshot from cl-store. A state id with no stored snapshot is 404. Every other debug route stays off. The Beacon API still binds to `127.0.0.1` by default (#1547).
+
 ## Shipped in v0.9.0 without a release note
 
 The code of the changes below is in v0.9.0. The v0.9.0 release notes do not describe them. The text of each change is the release note of its PR.

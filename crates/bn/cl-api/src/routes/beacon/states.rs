@@ -77,7 +77,7 @@ const STATUSES: [&str; 9] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StateError {
+pub(crate) enum StateError {
     NotFound,
     ValidatorNotFound,
     Unavailable(&'static str),
@@ -440,7 +440,199 @@ impl StateClient {
             optimistic, finalized, chunk.ssz, guarded,
         ))
     }
+
+    async fn stream_ssz(&self, id: BlockId) -> Result<SszStream, StateError> {
+        let request = store_pb::GetStateSszRequest {
+            id: Some(wire_state_id(id)),
+            by_block_root: false,
+            hello: Some(self.link.local()),
+        };
+        let mut client = self.client.clone();
+        let response = client.get_state_ssz(request).await.map_err(status_error)?;
+        let mut guarded = self
+            .link
+            .open(Inbound::from_server(response.into_inner()))
+            .await
+            .map_err(|_| StateError::Unavailable(STORE_DOWN))?;
+        let Some(first) = guarded
+            .body()
+            .await
+            .map_err(|_| StateError::Unavailable(STORE_DOWN))?
+        else {
+            return Err(StateError::Unavailable(STORE_DOWN));
+        };
+        if first.body.error.is_some() || !first.dropped.is_empty() {
+            return Err(StateError::Unavailable(STORE_DOWN));
+        }
+        if first.body.ssz_len == 0 || first.body.ssz_len > MAX_STATE_SSZ {
+            return Err(StateError::Server(STATE_BAD));
+        }
+        let Some(chunk) = first.body.chunk else {
+            return Err(StateError::Server(STATE_BAD));
+        };
+        Ok(SszStream {
+            len: first.body.ssz_len,
+            slot: chunk.slot,
+            first: chunk.ssz,
+            rest: guarded,
+        })
+    }
 }
+
+/// One stored state, opened on its first SSZ chunk.
+pub(crate) struct SszStream {
+    len: u64,
+    slot: u64,
+    first: Vec<u8>,
+    rest: ipc::link::Guarded<tonic::Streaming<store_pb::GetStateSszResponse>>,
+}
+
+impl SszStream {
+    /// The SSZ response. `Content-Length` is the stored size. A later chunk failure aborts the body.
+    pub(crate) fn into_response(self) -> Response {
+        let len = self.len;
+        let body = Body::from_stream(stream::unfold(
+            SszFeed::First {
+                bytes: self.first,
+                rest: self.rest,
+                seen: 0,
+                len,
+            },
+            next_ssz_piece,
+        ));
+        (
+            StatusCode::OK,
+            [
+                (
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (http::header::CONTENT_LENGTH, HeaderValue::from(len)),
+            ],
+            body,
+        )
+            .into_response()
+    }
+
+    pub(crate) fn slot(&self) -> u64 {
+        self.slot
+    }
+}
+
+enum SszFeed {
+    First {
+        bytes: Vec<u8>,
+        rest: ipc::link::Guarded<tonic::Streaming<store_pb::GetStateSszResponse>>,
+        seen: u64,
+        len: u64,
+    },
+    Rest {
+        rest: ipc::link::Guarded<tonic::Streaming<store_pb::GetStateSszResponse>>,
+        seen: u64,
+        len: u64,
+    },
+    Done,
+}
+
+async fn next_ssz_piece(feed: SszFeed) -> Option<(Result<Bytes, std::io::Error>, SszFeed)> {
+    match feed {
+        SszFeed::Done => None,
+        SszFeed::First {
+            bytes,
+            rest,
+            seen,
+            len,
+        } => {
+            let seen = seen.saturating_add(bytes.len() as u64);
+            Some((Ok(Bytes::from(bytes)), SszFeed::Rest { rest, seen, len }))
+        }
+        SszFeed::Rest {
+            mut rest,
+            seen,
+            len,
+        } => match rest.body().await {
+            Ok(None) if seen == len => None,
+            Ok(None) => Some((Err(ssz_abort()), SszFeed::Done)),
+            Ok(Some(accepted)) => match ssz_piece_of(accepted) {
+                Ok(bytes) => {
+                    let seen = seen.saturating_add(bytes.len() as u64);
+                    if seen > len {
+                        Some((Err(ssz_abort()), SszFeed::Done))
+                    } else {
+                        Some((Ok(bytes), SszFeed::Rest { rest, seen, len }))
+                    }
+                }
+                Err(err) => Some((Err(err), SszFeed::Done)),
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "state SSZ stopped");
+                Some((Err(ssz_abort()), SszFeed::Done))
+            }
+        },
+    }
+}
+
+fn ssz_piece_of(
+    accepted: ipc::link::Accepted<store_pb::GetStateSszResponseBody>,
+) -> Result<Bytes, std::io::Error> {
+    if !accepted.dropped.is_empty() || accepted.body.error.is_some() {
+        return Err(ssz_abort());
+    }
+    match accepted.body.chunk {
+        Some(chunk) => Ok(Bytes::from(chunk.ssz)),
+        None => Err(ssz_abort()),
+    }
+}
+
+fn ssz_abort() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "state SSZ stopped")
+}
+
+/// `GET /eth/v2/debug/beacon/states/{state_id}`: SSZ of a stored snapshot.
+pub(crate) async fn debug_state_ssz(
+    headers: &http::HeaderMap,
+    state: &ApiState,
+    raw: &str,
+) -> Response {
+    let id = match parse_state_id(raw) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    match crate::server::negotiate(headers, true) {
+        Ok(crate::server::Encoding::Ssz) => {}
+        Ok(crate::server::Encoding::Json) => {
+            return ApiError::not_acceptable().into_response();
+        }
+        Err(err) => return err.into_response(),
+    }
+    let stream = match state.states.stream_ssz(id).await {
+        Ok(stream) => stream,
+        Err(err) => return fail(err).into_response(),
+    };
+    let fork = match state_fork(state, stream.slot()) {
+        Some(fork) => fork,
+        None => {
+            return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, STATE_BAD).into_response();
+        }
+    };
+    crate::server::with_consensus_version(stream.into_response(), fork)
+}
+
+fn state_fork(state: &ApiState, slot: u64) -> Option<network_config::ForkName> {
+    match state.preset {
+        super::Preset::Mainnet => {
+            consensus_types::forked::fork_at_slot::<consensus_types::Mainnet>(&state.schedule, slot)
+                .ok()
+        }
+        super::Preset::Minimal => {
+            consensus_types::forked::fork_at_slot::<consensus_types::Minimal>(&state.schedule, slot)
+                .ok()
+        }
+    }
+}
+
+/// 1 GiB, the proto bound of a stored `BeaconState`.
+const MAX_STATE_SSZ: u64 = 1 << 30;
 
 /// Absent answers 503. Store calls `GetState` and does not invent a state.
 #[derive(Clone)]
@@ -462,6 +654,14 @@ impl BeaconStates {
             client: StoreServiceClient::new(channel).max_decoding_message_size(STATE_DECODE_LIMIT),
             link,
         })
+    }
+
+    /// The stored SSZ of `id`, streamed from cl-store. The catalog holds no SSZ.
+    pub(crate) async fn stream_ssz(&self, id: BlockId) -> Result<SszStream, StateError> {
+        match self {
+            Self::Catalog(_) | Self::Absent => Err(StateError::Unavailable(STORE_ABSENT)),
+            Self::Store(store) => store.stream_ssz(id).await,
+        }
     }
 
     /// `Some` is the HTTP body of an unfiltered store list. `None` is the catalog, which streams

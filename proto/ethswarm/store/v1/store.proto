@@ -57,14 +57,14 @@ message GetStateRequest {
   // Root here is a state root, or a block root when by_block_root is set.
   BlockId id = 1;
   bool by_block_root = 2;
-  // Optional sub-resource, e.g. "validators", "committees", "ptc", "finality_checkpoints". Empty = full SSZ state.
+  // Optional sub-resource, e.g. "validators", "committees", "ptc", "finality_checkpoints". Empty is not served: full SSZ is GetStateSsz.
   string path = 3;
   // JSON-encoded query params. Max 64 KiB (65536 bytes). Enough for an ID list of ~1000 validator indices/pubkeys (beacon-APIs POST validators); larger filters are rejected with CONTRACT_VIOLATION.
   bytes params_json = 4;
 }
 
 message GetStateResponse {
-  // PAYLOAD_TYPE_BEACON_STATE when path is empty. SSZ max 1 GiB (1073741824 bytes), operational and configurable; same bound and rationale as chain.v1.BootstrapRequest.state (4.58x the measured Hoodi state of 234,500,681 B, 1,664,885 validators). Streamed in chunks of <= MAX_PAYLOAD_SIZE (10485760 bytes).
+  // Unused. Full SSZ is GetStateSsz, not this unary response. SSZ max 1 GiB (1073741824 bytes), operational and configurable; same bound and rationale as chain.v1.BootstrapRequest.state (4.58x the measured Hoodi state of 234,500,681 B, 1,664,885 validators).
   ethswarm.common.v1.Envelope state = 1;
   // Sub-resource result as beacon-APIs JSON. Max 16 MiB (16777216 bytes), operational; same as chain.v1.QueryResult.json. An unfiltered validator list past this is GetValidators, not a bigger unary body.
   bytes json = 2;
@@ -376,10 +376,42 @@ message GetValidatorsResponseBody {
   ethswarm.common.v1.Error error = 3;
 }
 
+// Full stored BeaconState SSZ, a chunk at a time. One read transaction locates and inflates
+// the snapshot. A failure before the first chunk fails the call. A snapshot the table does
+// not hold is NOT_FOUND.
+message GetStateSszRequest {
+  // Root here is a state root, or a block root when by_block_root is set.
+  BlockId id = 1;
+  bool by_block_root = 2;
+  // Required: the client's handshake. This server-streaming request is the client's only frame,
+  // so it carries hello in-line; missing hello is ERROR_CODE_CONTRACT_VIOLATION.
+  ethswarm.common.v1.Hello hello = 3;
+}
+
+message GetStateSszResponse {
+  // Exactly one `hello` first, then only `body` frames. A first frame that is not hello, or a
+  // hello mid-stream, is ERROR_CODE_CONTRACT_VIOLATION.
+  oneof frame {
+    ethswarm.common.v1.Hello hello = 1;
+    GetStateSszResponseBody body = 2;
+  }
+}
+
+message GetStateSszResponseBody {
+  // PAYLOAD_TYPE_BEACON_STATE. `ssz` is a part of the state, at most MAX_PAYLOAD_SIZE (10485760 bytes).
+  ethswarm.common.v1.Envelope chunk = 1;
+  // The stamp of the read that opened the snapshot. The same on every body.
+  ReadMeta meta = 2;
+  ethswarm.common.v1.Error error = 3;
+  // Uncompressed SSZ size of the whole state. The same on every body. Max 1 GiB (1073741824 bytes).
+  uint64 ssz_len = 4;
+}
+
 service StoreService {
   rpc GetBlock(GetBlockRequest) returns (GetBlockResponse);
   rpc GetState(GetStateRequest) returns (GetStateResponse);
   rpc GetValidators(GetValidatorsRequest) returns (stream GetValidatorsResponse);
+  rpc GetStateSsz(GetStateSszRequest) returns (stream GetStateSszResponse);
   rpc GetDataColumns(GetDataColumnsRequest) returns (stream GetDataColumnsResponse);
   rpc GetPayloadEnvelope(GetPayloadEnvelopeRequest) returns (GetPayloadEnvelopeResponse);
   rpc GetBlocksByRange(GetBlocksByRangeRequest) returns (stream GetBlocksByRangeResponse);

@@ -320,6 +320,7 @@ pub fn proto_cases() -> Vec<ProtoCase> {
     };
     let filter = r#"{"ids":["0"],"statuses":["active"]}"#;
     let validators = store::GetValidatorsRequest { id: block_id(named("head")), ..Default::default() };
+    let state_ssz = store::GetStateSszRequest { id: block_id(named("finalized")), ..Default::default() };
     let range = store::GetBlocksByRangeRequest { count: 25, ..Default::default() };
     let roots = vec![block_root(0).to_vec(), block_root(2).to_vec()];
     let by_root = store::GetBlocksByRootRequest { roots: roots.clone(), hello: None };
@@ -340,6 +341,7 @@ pub fn proto_cases() -> Vec<ProtoCase> {
         ("state-justified", "GetState", state("root", named("justified"), ""), 1),
         ("state-validators", "GetState", state("validators", named("head"), filter), 1),
         ("validators", "GetValidators", validators.encode_to_vec(), 2),
+        ("state-ssz", "GetStateSsz", state_ssz.encode_to_vec(), 2),
         ("blocks-by-range", "GetBlocksByRange", range.encode_to_vec(), 5),
         ("blocks-by-root", "GetBlocksByRoot", by_root.encode_to_vec(), 3),
         ("blocks-by-head", "GetBlocksByHead", by_head.encode_to_vec(), 4),

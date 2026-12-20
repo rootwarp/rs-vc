@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "cl-api: the Beacon API on HTTP (node with its network identity and peers, config, beacon genesis/headers/v2 blocks/block root/state, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
+description = "cl-api: the Beacon API on HTTP (node with its network identity and peers, config, beacon genesis/headers/v2 blocks/block root/state, the debug state SSZ route, and event-stream routes) and the ethswarm.api.v1 service (contract layer only, every RPC answers UNIMPLEMENTED)."
 
 [lints]
 workspace = true

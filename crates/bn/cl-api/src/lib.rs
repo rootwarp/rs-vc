@@ -9,7 +9,8 @@
 //! - [`network`]: what `node/{identity,peers,peer_count}` report: cl-p2p's node identity and peer
 //!   list, checked against the contract, with one call for many requests.
 //! - [`routes`]: `node/{health,syncing,version,identity,peers,peer_count}`, `config/{spec,fork_schedule,deposit_contract}`,
-//!   and `beacon/{genesis,headers,blocks/{block_id}/root,v2 blocks,states}`.
+//!   `beacon/{genesis,headers,blocks/{block_id}/root,v2 blocks,states}`, and
+//!   `debug/beacon/states/{state_id}` as SSZ. Every other debug route stays off.
 //! - [`sse`]: `/eth/v1/events`, cl-chain's chain.v1 events as the beacon-APIs event stream, one
 //!   subscription shared by every client.
 //! - [`service`]: the process. It reads the config's `[api]` table, serves the gRPC service on

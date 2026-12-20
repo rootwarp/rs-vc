@@ -65,6 +65,8 @@
 //!   wait ends the gRPC stream with `DEADLINE_EXCEEDED`, not a clean close. A failure
 //!   before the first chunk fails the call. A failure after a chunk is an error body.
 //!   An empty list is one empty chunk, so the body still carries `ReadMeta`.
+//!   `GetStateSsz` streams the stored SSZ of one snapshot, a chunk of at most
+//!   `MAX_PAYLOAD_SIZE` at a time, from one read transaction.
 //! - `GetEnvelopesByRange` and `GetEnvelopesByRoot` serve the payload envelopes of finalized blocks
 //!   (`crate::envelopes`), at most [`MAX_BLOCKS`] slots or roots and 8 MiB (but at least one
 //!   envelope). Their last body says where the next call goes on. A range ends before a block whose
@@ -129,10 +131,11 @@ const CALLERS: [&str; 3] = ["cl-api", "cl-sync", "cl-p2p"];
 
 /// Every `StoreService` method: cl-store's config gives each of them to its three callers
 /// ([`store_acl`]).
-pub const METHODS: [&str; 12] = [
+pub const METHODS: [&str; 13] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
     "/ethswarm.store.v1.StoreService/GetState",
     "/ethswarm.store.v1.StoreService/GetValidators",
+    "/ethswarm.store.v1.StoreService/GetStateSsz",
     "/ethswarm.store.v1.StoreService/GetDataColumns",
     "/ethswarm.store.v1.StoreService/GetPayloadEnvelope",
     "/ethswarm.store.v1.StoreService/GetBlocksByRange",
@@ -648,6 +651,44 @@ async fn send_chunk<T>(tx: &mpsc::Sender<T>, frame: T, stream_end: tokio::time::
     send_by(tx, frame, chunk_end.min(stream_end)).await
 }
 
+/// Holds a state-read permit until the SSZ stream ends.
+struct HeldSsz {
+    inner: StubStream<pb::GetStateSszResponse>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Stream for HeldSsz {
+    type Item = Result<pb::GetStateSszResponse, Status>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().inner.as_mut().poll_next(cx)
+    }
+}
+
+fn state_envelope(
+    link: &Link,
+    slot: u64,
+    root: Root,
+    seq: u64,
+    ssz: Vec<u8>,
+) -> Result<Envelope, Status> {
+    if ssz.len() > crate::stamp::MAX_SSZ_BYTES {
+        return Err(status(ReadError::Internal));
+    }
+    let digest = link
+        .fork_digest_at_slot(slot)
+        .ok_or_else(|| status(ReadError::Internal))?;
+    Ok(Envelope {
+        fork_digest: digest.to_vec(),
+        slot,
+        root: root.to_vec(),
+        ssz,
+        payload_type: PayloadType::BeaconState as i32,
+        trace_id: Vec::new(),
+        seq,
+    })
+}
+
 fn validator_envelope(
     link: &Link,
     head: &crate::state::ValidatorHead,
@@ -939,6 +980,7 @@ impl StoreService for Rpc {
     type GetEnvelopesByRangeStream = StubStream<pb::GetEnvelopesByRangeResponse>;
     type GetEnvelopesByRootStream = StubStream<pb::GetEnvelopesByRootResponse>;
     type GetValidatorsStream = StubStream<pb::GetValidatorsResponse>;
+    type GetStateSszStream = StubStream<pb::GetStateSszResponse>;
 
     async fn get_block(
         &self,
@@ -1068,6 +1110,70 @@ impl StoreService for Rpc {
             inner: ReceiverStream::new(rx),
             aborted,
             reported: false,
+        })))
+    }
+
+    async fn get_state_ssz(
+        &self,
+        request: Request<pb::GetStateSszRequest>,
+    ) -> Result<Response<Self::GetStateSszStream>, Status> {
+        let req = request.into_inner();
+        self.link
+            .accept_hello_field(req.hello.as_ref())
+            .map_err(|err| err.to_status())?;
+        let id = state_ref(req.id.as_ref(), req.by_block_root)?;
+        let permit = Arc::clone(&self.state_reads)
+            .try_acquire_owned()
+            .map_err(|_| status(ReadError::Unavailable))?;
+        let ask = crate::state::Ask {
+            id,
+            view: crate::state::View::Root,
+            filter: crate::state::Filter {
+                ids: Vec::new(),
+                statuses: Vec::new(),
+            },
+            spe: self.link.slots_per_epoch().max(1),
+            schedule: *self.link.schedule(),
+        };
+        let read = self
+            .blocking(move |r, d| crate::state::read_ssz(r, &ask, d))
+            .await?;
+        let hello = pb::GetStateSszResponse::hello(self.hello()?);
+        let meta = read_meta(&read.stamp, read.value.finalized);
+        let slot = read.value.slot;
+        let root = read.value.root;
+        let ssz = read.value.ssz;
+        let ssz_len = u64::try_from(ssz.len()).map_err(|_| status(ReadError::Internal))?;
+        let ssz = Arc::new(ssz);
+        let parts = ssz.len().div_ceil(crate::stamp::MAX_SSZ_BYTES).max(1);
+        let link = self.link.clone();
+        let bodies = tokio_stream::iter(0..parts).then(move |index| {
+            let (link, meta, ssz) = (link.clone(), meta.clone(), Arc::clone(&ssz));
+            async move {
+                let seq = u64::try_from(index)
+                    .ok()
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| status(ReadError::Internal))?;
+                let start = index.saturating_mul(crate::stamp::MAX_SSZ_BYTES);
+                let end = start
+                    .saturating_add(crate::stamp::MAX_SSZ_BYTES)
+                    .min(ssz.len());
+                let part = ssz
+                    .get(start..end)
+                    .ok_or_else(|| status(ReadError::Internal))?
+                    .to_vec();
+                let chunk = state_envelope(&link, slot, root, seq, part)?;
+                Ok(pb::GetStateSszResponse::body(pb::GetStateSszResponseBody {
+                    chunk: Some(chunk),
+                    meta: Some(meta),
+                    error: None,
+                    ssz_len,
+                }))
+            }
+        });
+        Ok(Response::new(Box::pin(HeldSsz {
+            inner: Box::pin(tokio_stream::once(Ok(hello)).chain(bodies)),
+            _permit: permit,
         })))
     }
 

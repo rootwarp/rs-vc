@@ -56,6 +56,7 @@
 //!   (`/eth/v1/events`, one subscription for every client: [`crate::sse`]). Without the subscription, `/eth/v1/events` answers 503.
 //! - **cl-store** (`store_socket` and `store_uid`, both or neither). With them the beacon
 //!   block routes call `StoreService.GetBlock` and the state routes call `StoreService.GetState`.
+//!   The debug state route calls `StoreService.GetStateSsz`.
 //!   `GetHealth` calls `StoreService.GetChainHead` ([`STORE_METHODS`], [`crate::health`]). Without
 //!   them those routes answer 503, but `/eth/v1/beacon/genesis` and `states/head/fork` still answer. cl-store opens MDBX read-only; this process never opens it and never sees
 //!   the JWT secret.
@@ -123,11 +124,12 @@ pub const CHAIN_METHODS: [&str; 3] = [
 ];
 
 /// The store.v1 methods cl-api calls. cl-store's method ACL must give each of them to cl-api.
-pub const STORE_METHODS: [&str; 4] = [
+pub const STORE_METHODS: [&str; 5] = [
     "/ethswarm.store.v1.StoreService/GetBlock",
     "/ethswarm.store.v1.StoreService/GetChainHead",
     "/ethswarm.store.v1.StoreService/GetState",
     "/ethswarm.store.v1.StoreService/GetValidators",
+    "/ethswarm.store.v1.StoreService/GetStateSsz",
 ];
 
 /// The p2p.v1 methods cl-api calls. cl-p2p's method ACL must give each of them to cl-api.
@@ -771,6 +773,7 @@ mod tests {
                 "/ethswarm.store.v1.StoreService/GetChainHead",
                 "/ethswarm.store.v1.StoreService/GetState",
                 "/ethswarm.store.v1.StoreService/GetValidators",
+                "/ethswarm.store.v1.StoreService/GetStateSsz",
             ]
         );
     }

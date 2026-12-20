@@ -8,6 +8,7 @@
 //! - **Content negotiation** ([`negotiate`]). Without `Accept`, the answer is JSON. A route that
 //!   can produce none of the accepted types answers 406. The v1 beacon routes take [`JsonOnly`].
 //!   `/eth/v2/beacon/blocks/{block_id}` also produces `application/octet-stream`.
+//!   `/eth/v2/debug/beacon/states/{state_id}` produces `application/octet-stream` only.
 //!   `/eth/v1/events` produces `text/event-stream` only ([`accepts`]).
 //! - **`Eth-Consensus-Version`** ([`with_consensus_version`]): set on fork-versioned responses.
 //!   Genesis, headers and the block root are not fork-versioned. The v2 block route is.
@@ -413,7 +414,8 @@ pub fn router(state: ApiState, request_timeout: Duration) -> Router {
         Router::new()
             .merge(crate::routes::node::routes())
             .merge(crate::routes::config::routes())
-            .merge(crate::routes::beacon::routes()),
+            .merge(crate::routes::beacon::routes())
+            .merge(crate::routes::debug::routes()),
         crate::sse::routes(),
         request_timeout,
     )

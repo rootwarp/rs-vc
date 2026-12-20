@@ -187,6 +187,7 @@ fn write_config(execution_client: &str) {
                 "GetBlock",
                 "GetState",
                 "GetValidators",
+                "GetStateSsz",
                 "GetDataColumns",
                 "GetPayloadEnvelope",
                 "GetBlocksByRange",
